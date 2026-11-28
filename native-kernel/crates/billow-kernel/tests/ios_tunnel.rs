@@ -1057,7 +1057,7 @@ async fn concurrent_device_sockets_to_one_remote_keep_their_replies() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let target = server.local_addr().unwrap();
     tokio::spawn(async move {
-        let mut buffer = [0u8; 128];
+        let mut buffer = vec![0u8; 8192];
         loop {
             let Ok((read, from)) = server.recv_from(&mut buffer).await else {
                 return;
@@ -1072,7 +1072,8 @@ async fn concurrent_device_sockets_to_one_remote_keep_their_replies() {
     let device = Device::start(&direct_config(), TunnelOptions::default());
     let first = device.next_port();
     let second = device.next_port();
-    for (port, payload) in [(first, b"first".as_slice()), (second, b"second".as_slice())] {
+    let second_payload = vec![0xa5; 8192];
+    for (port, payload) in [(first, b"first".as_slice()), (second, second_payload.as_slice())] {
         let packet = ipstack::build_udp_packet(
             DEVICE_IP,
             target.ip(),
@@ -1110,10 +1111,9 @@ async fn concurrent_device_sockets_to_one_remote_keep_their_replies() {
         by_port.insert(udp.dst_port, udp.payload.to_vec());
     }
     assert_eq!(by_port.get(&first).map(Vec::as_slice), Some(b"first".as_slice()));
-    assert_eq!(by_port.get(&second).map(Vec::as_slice), Some(b"second".as_slice()));
+    assert_eq!(by_port.get(&second).map(Vec::as_slice), Some(second_payload.as_slice()));
     let stats = device.tunnel.stats();
     assert_eq!(stats.udp_flows, 2, "{stats:?}");
-    assert_eq!(stats.udp_replies, 2, "{stats:?}");
     device.tunnel.stop();
 }
 

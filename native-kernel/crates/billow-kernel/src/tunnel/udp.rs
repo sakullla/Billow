@@ -17,14 +17,17 @@
 //! Memory is bounded: at most [`MAX_ASSOCIATIONS`] live proxy associations and
 //! at most [`crate::tunnel::TunnelOptions::max_udp_flows`] tracked device
 //! flows. Each flow owns its DIRECT socket or proxy association so replies are
-//! delivered by the exact `(device src, device dst)` key; each task keeps one
-//! 64 KiB receive buffer. Expired flows abort their socket reader and drop the
-//! association channel.
+//! delivered by the exact `(device src, device dst)` key. DIRECT readers share
+//! receive scratch per worker thread. Proxy associations own their receive
+//! buffers. Expired flows abort their reader and drop the association channel.
 
+use std::cell::RefCell;
+use std::future::poll_fn;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
+use tokio::io::ReadBuf;
 use tokio::sync::mpsc;
 
 use crate::config::NetworkKind;
@@ -642,23 +645,36 @@ pub(crate) async fn direct_reader(
     flow: UdpFlowKey,
     replies: mpsc::Sender<UdpReply>,
 ) {
-    let mut buffer = vec![0u8; MAX_DATAGRAM];
+    thread_local! {
+        static DIRECT_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
     loop {
-        match socket.recv(&mut buffer).await {
-            Ok(read) => {
-                if replies
-                    .try_send(UdpReply {
-                        flow,
-                        from: flow.1,
-                        payload: buffer[..read].to_vec(),
-                    })
-                    .is_err()
-                    && replies.is_closed()
-                {
-                    break;
+        let received = poll_fn(|cx| {
+            DIRECT_BUFFER.with_borrow_mut(|scratch| {
+                if scratch.is_empty() {
+                    scratch.resize(MAX_DATAGRAM, 0);
                 }
-            }
-            Err(_) => break,
+                // The scratch is borrowed during a single poll only. Pending
+                // readers keep their socket and waker without a packet buffer.
+                let mut buffer = ReadBuf::new(scratch);
+                socket.poll_recv(cx, &mut buffer).map(|result| {
+                    result.map(|()| match replies.try_reserve() {
+                        Ok(slot) => {
+                            slot.send(UdpReply {
+                                flow,
+                                from: flow.1,
+                                payload: buffer.filled().to_vec(),
+                            });
+                            true
+                        }
+                        Err(mpsc::error::TrySendError::Full(())) => true,
+                        Err(mpsc::error::TrySendError::Closed(())) => false,
+                    })
+                })
+            })
+        }).await;
+        if !matches!(received, Ok(true)) {
+            break;
         }
     }
 }

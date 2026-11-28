@@ -1422,12 +1422,12 @@ fn named_socks_and_tcp_udp_tunnels_rebind_without_interrupting_tcp() {
 
     let bind_both = || {
         for _ in 0..50 {
-            let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = tcp.local_addr().unwrap();
-            match UdpSocket::bind(address) {
-                Ok(udp) => return (tcp, udp, address),
+            let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let address = udp.local_addr().unwrap();
+            match TcpListener::bind(address) {
+                Ok(tcp) => return (tcp, udp, address),
                 Err(error) if matches!(error.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AddrInUse) => continue,
-                Err(error) => panic!("cannot bind UDP at {address}: {error}"),
+                Err(error) => panic!("cannot bind TCP at {address}: {error}"),
             }
         }
         panic!("cannot allocate a shared TCP and UDP port");
