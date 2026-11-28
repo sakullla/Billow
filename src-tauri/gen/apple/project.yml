@@ -139,6 +139,11 @@ targets:
     info:
       path: network-extension/MihomoExtension/Info.plist
       properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).MihomoTunnelProvider
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
     entitlements:
@@ -190,6 +195,11 @@ targets:
     info:
       path: network-extension/RustExtension/Info.plist
       properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).RustTunnelProvider
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
     entitlements:

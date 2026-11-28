@@ -49,15 +49,37 @@ extensions=("$app/PlugIns/"*.appex)
 [[ ${#extensions[@]} == 1 && "${extensions[0]##*/}" == "$tunnel_name.appex" ]]
 tunnel=${extensions[0]}
 plist=/usr/libexec/PlistBuddy
-version=$($plist -c 'Print CFBundleShortVersionString' "$app/Info.plist")
-[[ "$version" == "${RELEASE_VERSION:-$version}" ]]
-[[ $($plist -c 'Print CFBundleShortVersionString' "$tunnel/Info.plist") == "$version" ]]
-[[ $($plist -c 'Print CFBundleIdentifier' "$app/Info.plist") == "$host_id" ]]
-[[ $($plist -c 'Print CFBundleIdentifier' "$tunnel/Info.plist") == "$host_id.$edition" ]]
+version=$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$app/Info.plist")
+build=$(/usr/bin/plutil -extract CFBundleVersion raw -o - "$app/Info.plist")
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$version" == "${RELEASE_VERSION:-$version}" ]]
+[[ $($plist -c 'Print :CFBundleIdentifier' "$app/Info.plist") == "$host_id" ]]
+[[ $($plist -c 'Print :CFBundleIdentifier' "$tunnel/Info.plist") == "$host_id.$edition" ]]
+point=com.apple.networkextension.packet-tunnel
+principal="$tunnel_name.${tunnel_name#Billow}TunnelProvider"
+# Tagged builds may predate the XcodeGen extension properties. Normalize the
+# packaged extension before signing so iOS can load the provider after re-signing.
+if "$plist" -c 'Print :NSExtension' "$tunnel/Info.plist" >/dev/null 2>&1; then
+  "$plist" -c 'Delete :NSExtension' "$tunnel/Info.plist"
+fi
+"$plist" \
+  -c "Set :CFBundleShortVersionString $version" \
+  -c "Set :CFBundleVersion $build" \
+  -c 'Add :NSExtension dict' \
+  -c "Add :NSExtension:NSExtensionPointIdentifier string $point" \
+  -c "Add :NSExtension:NSExtensionPrincipalClass string $principal" \
+  "$tunnel/Info.plist"
 
 # Preserve the signed entitlement metadata for tools that re-sign the app.
 codesign --force --sign - --entitlements "$root/network-extension/${tunnel_name#Billow}Extension/$tunnel_name.entitlements" "$tunnel"
 codesign --force --sign - --entitlements "$root/billow_iOS/billow_iOS.entitlements" "$app"
 codesign --verify --deep --strict "$app"
 ditto -c -k --keepParent "$scratch/ipa/Payload" "$scratch/Billow.ipa"
+ditto -x -k "$scratch/Billow.ipa" "$scratch/check"
+checked_app="$scratch/check/Payload/${app##*/}"
+checked_tunnel="$checked_app/PlugIns/$tunnel_name.appex/Info.plist"
+[[ $(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$checked_tunnel") == "$version" ]]
+[[ $(/usr/bin/plutil -extract CFBundleVersion raw -o - "$checked_tunnel") == "$build" ]]
+[[ $(/usr/bin/plutil -extract NSExtension.NSExtensionPointIdentifier raw -o - "$checked_tunnel") == "$point" ]]
+[[ $(/usr/bin/plutil -extract NSExtension.NSExtensionPrincipalClass raw -o - "$checked_tunnel") == "$principal" ]]
+codesign --verify --deep --strict "$checked_app"
 cp "$scratch/Billow.ipa" "$output"
