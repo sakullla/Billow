@@ -1,0 +1,1676 @@
+//! Userspace IP data plane for device tunnels (feature `device-vpn`).
+//!
+//! Both device entries hand whole IP packets to this module and expect IP
+//! packets back: the iOS Packet Tunnel through `packetFlow` and the Android
+//! VpnService through an inherited TUN fd. The module terminates the device's
+//! TCP and UDP flows in userspace, routes every flow through the engine
+//! (rules, proxy groups, outbound dialling, DNS) and emits the replies as IP
+//! packets. It is deliberately independent of Tauri/NetworkExtension so a host
+//! can drive it in tests; the C ABIs in `ios_vpn` and `android_vpn` are thin
+//! wrappers, and [`stage`] prepares the shared `config.yaml` for either.
+//!
+//! Layout:
+//! * [`tcp_server`] — the passive-open TCP endpoint (device -> kernel);
+//! * [`udp`] — UDP associations (the same transports the mixed listener uses);
+//! * [`route`] — rule/group/outbound decisions shared with the listener path;
+//! * [`stage`] — device-side config staging (tun/sniffer removal, provider paths).
+//!
+//! Bounds (R3/R4): one task per TCP flow up to [`TunnelOptions::max_tcp_flows`],
+//! at most [`TunnelOptions::max_udp_flows`] UDP flows, an inbound queue per flow
+//! and one datagram queue, a bounded egress queue (drain mode) and a fixed
+//! number of UDP associations. Every drop is counted and named; nothing is
+//! buffered without a limit.
+
+mod route;
+pub mod stage;
+pub mod tcp_server;
+pub mod udp;
+
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::future::poll_fn;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{ready, Poll};
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
+use tokio::sync::mpsc;
+
+use crate::config::NetworkKind;
+use crate::engine::{ControlCore, Kernel, KernelOptions, Limits, SessionContext};
+use crate::outbound::ipstack;
+#[cfg(test)]
+use crate::outbound::tcp::build_segment;
+use crate::outbound::tcp::{
+    build_tcp_packet, parse_segment_from_ip, FLAG_ACK, FLAG_FIN, FLAG_RST, FLAG_SYN,
+};
+use crate::tunnel::tcp_server::{ServerConfig, ServerTcp};
+use crate::tunnel::udp::{direct_reader, AssocCommand, UdpFlowKey, UdpReply, MAX_ASSOCIATIONS};
+
+/// Default tunnel MTU: the extension configures 9000 for the Mihomo (gVisor)
+/// stack, but this stack advertises a conservative Ethernet-sized MSS so the
+/// kernel never builds a segment larger than a normal network path.
+pub const DEFAULT_MTU: usize = 1500;
+/// Fixed hop limit of emitted packets (nothing routes them further).
+const HOP_LIMIT: u8 = 64;
+/// Upper bound for the explicit `Tunnel::stop` teardown wait.
+const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// DNS queries answered concurrently (each is one UDP packet in flight).
+const DNS_SLOTS: usize = 32;
+
+// The bytes go into the flow's send queue within the same poll. Idle reads
+// release the scratch buffer immediately, so each tunnel worker only needs one.
+thread_local! {
+    static TCP_READ_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Tunables of one tunnel. The defaults are the values the iOS extension
+/// starts with; tests shrink them.
+#[derive(Debug, Clone)]
+pub struct TunnelOptions {
+    /// Tunnel MTU used for the advertised TCP MSS (never for receiving).
+    pub mtu: usize,
+    /// TCP flows alive at once; a new SYN beyond this is refused with RST.
+    pub max_tcp_flows: usize,
+    /// UDP flows (device 4-tuples) tracked at once.
+    pub max_udp_flows: usize,
+    /// Packets held for a polling host when no egress callback is installed.
+    pub packet_queue: usize,
+    /// Packets queued per flow before the device side is dropped (bounded).
+    pub inbound_queue: usize,
+    /// Datagrams queued for the UDP task before they are dropped.
+    pub datagram_queue: usize,
+    /// An idle UDP flow is released after this long.
+    pub udp_idle: Duration,
+    /// An idle TCP flow is closed after this long.
+    pub tcp_idle: Duration,
+    /// Pinned `ShouldHijackDns`: exact targets, or an unspecified entry that
+    /// matches any target on port 53.
+    pub dns_hijack: Vec<SocketAddr>,
+    /// Maximum size of each upstream TCP read.
+    pub buffer_size: usize,
+    /// GEO data directory, falling back to the tunnel home.
+    pub geodata_dir: Option<PathBuf>,
+    /// Engine limits (dial timeouts, UDP association idle) for this host.
+    pub limits: Limits,
+}
+
+impl Default for TunnelOptions {
+    fn default() -> Self {
+        TunnelOptions {
+            mtu: DEFAULT_MTU,
+            max_tcp_flows: 128,
+            max_udp_flows: 256,
+            packet_queue: 128,
+            inbound_queue: 32,
+            datagram_queue: 256,
+            udp_idle: Duration::from_secs(60),
+            tcp_idle: Duration::from_secs(300),
+            dns_hijack: vec![SocketAddr::from(([0, 0, 0, 0], 53))],
+            buffer_size: 16 * 1024,
+            geodata_dir: None,
+            limits: Limits {
+                // The extension relays whole packets; a 16 KiB copy buffer per
+                // direction matches the engine default and keeps R3 in reach.
+                buffer_size: 16 * 1024,
+                max_sessions: 256,
+                ..Limits::default()
+            },
+        }
+    }
+}
+
+impl TunnelOptions {
+    /// Pinned `ShouldHijackDns`: exact target match, or an unspecified entry
+    /// matching any target on port 53.
+    pub fn should_hijack_dns(&self, target: SocketAddr) -> bool {
+        self.dns_hijack
+            .iter()
+            .any(|entry| *entry == target || (entry.ip().is_unspecified() && target.port() == 53))
+    }
+}
+
+/// Where emitted packets go. The iOS extension installs a callback that writes
+/// to `packetFlow`; tests and polling hosts leave it unset and drain.
+pub trait PacketSink: Send + Sync {
+    /// Deliver one IP packet; the slice is only valid during the call.
+    /// `false` means the host refused it (counted as a drop).
+    fn emit(&self, packet: &[u8]) -> bool;
+
+    /// Queue-based sinks can take ownership of the packet without copying it.
+    fn emit_owned(&self, packet: Vec<u8>) -> bool {
+        self.emit(&packet)
+    }
+}
+
+/// Why an inbound packet did not start or continue a flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ingest {
+    Accepted,
+    /// A named rejection: malformed packet, unsupported protocol, refused flow.
+    Dropped(&'static str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct FlowKey {
+    pub proto: u8,
+    pub src: SocketAddr,
+    pub dst: SocketAddr,
+}
+
+struct TcpFlowEntry {
+    id: u64,
+    sender: mpsc::Sender<Vec<u8>>,
+}
+
+struct TcpFlowRegistration {
+    inner: Arc<Inner>,
+    key: FlowKey,
+    id: u64,
+}
+
+impl Drop for TcpFlowRegistration {
+    fn drop(&mut self) {
+        let mut flows = self
+            .inner
+            .tcp
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        // A reload can clear the index and admit the same 4-tuple again.
+        if flows.get(&self.key).is_some_and(|entry| entry.id == self.id) {
+            flows.remove(&self.key);
+        }
+        self.inner.stats.tcp_closed.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// One device UDP datagram on its way through the engine.
+struct UdpIn {
+    src: SocketAddr,
+    dst: SocketAddr,
+    payload: Vec<u8>,
+}
+
+/// Control message of the UDP task (a reload drops every association so the
+/// previous generation's transports and rules are released).
+enum UdpCommand {
+    Datagram(UdpIn),
+    Reload,
+}
+
+#[derive(Default)]
+pub(crate) struct Stats {
+    in_packets: AtomicU64,
+    in_bytes: AtomicU64,
+    out_packets: AtomicU64,
+    out_bytes: AtomicU64,
+    tcp_opened: AtomicU64,
+    tcp_closed: AtomicU64,
+    tcp_rejected: AtomicU64,
+    udp_datagrams: AtomicU64,
+    udp_replies: AtomicU64,
+    udp_flow_high: AtomicUsize,
+    dns_queries: AtomicU64,
+    dns_failures: AtomicU64,
+    invalid_packets: AtomicU64,
+    fragments: AtomicU64,
+    unsupported_protocols: AtomicU64,
+    icmp_dropped: AtomicU64,
+    dropped_inbound: AtomicU64,
+    dropped_egress: AtomicU64,
+    queue_high: AtomicUsize,
+    tcp_flow_high: AtomicUsize,
+    reloads: AtomicU64,
+    generation: AtomicU64,
+}
+
+/// A point-in-time copy, printed by `billow_ios_vpn_stats`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunnelStats {
+    pub in_packets: u64,
+    pub in_bytes: u64,
+    pub out_packets: u64,
+    pub out_bytes: u64,
+    pub tcp_opened: u64,
+    pub tcp_closed: u64,
+    pub tcp_rejected: u64,
+    pub udp_datagrams: u64,
+    pub udp_replies: u64,
+    pub dns_queries: u64,
+    pub dns_failures: u64,
+    pub invalid_packets: u64,
+    pub fragments: u64,
+    pub unsupported_protocols: u64,
+    pub icmp_dropped: u64,
+    pub dropped_inbound: u64,
+    pub dropped_egress: u64,
+    pub queue_high: u64,
+    pub tcp_flow_high: u64,
+    pub udp_flow_high: u64,
+    pub reloads: u64,
+    pub generation: u64,
+    /// Live TCP flows and queued packets at the moment of the snapshot.
+    pub tcp_flows: u64,
+    pub udp_flows: u64,
+    pub queued_packets: u64,
+}
+
+pub(crate) struct Inner {
+    kernel: Mutex<Option<Kernel>>,
+    core: std::sync::Weak<ControlCore>,
+    config_path: PathBuf,
+    options: TunnelOptions,
+    /// Egress callback. A TUN pump installs the device sink after the engine
+    /// has started; polling hosts leave it unset and drain the queue.
+    sink: Mutex<Option<Arc<dyn PacketSink>>>,
+    queue: Mutex<VecDeque<Vec<u8>>>,
+    tcp: Mutex<HashMap<FlowKey, TcpFlowEntry>>,
+    udp: Mutex<Option<mpsc::Sender<UdpCommand>>>,
+    udp_flows: Arc<Mutex<HashMap<(SocketAddr, SocketAddr), tokio::time::Instant>>>,
+    associations: Mutex<HashMap<String, mpsc::Sender<AssocCommand>>>,
+    dns_slots: Arc<tokio::sync::Semaphore>,
+    stats: Stats,
+    closed: AtomicBool,
+    runtime: Mutex<Option<tokio::runtime::Handle>>,
+}
+
+impl Inner {
+    pub(crate) fn session(&self) -> Option<Arc<SessionContext>> {
+        if self.closed.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.core.upgrade().map(|core| core.packet_session())
+    }
+
+    pub(crate) fn udp_idle(&self) -> Duration {
+        self.options.udp_idle
+    }
+
+    pub(crate) fn note_udp_unsupported(&self, proxy: &str, family: &'static str) {
+        self.stats
+            .unsupported_protocols
+            .fetch_add(1, Ordering::Relaxed);
+        tracing::debug!(
+            proxy,
+            family,
+            "UDP datagram dropped: no UDP association for this proxy type"
+        );
+    }
+
+    pub(crate) fn note_udp_association_error(&self, proxy: &str, error: &str) {
+        self.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(proxy, error, "UDP association failed");
+    }
+
+    pub(crate) fn note_udp_association_ready(&self, proxy: &str) {
+        tracing::debug!(proxy, "UDP association established");
+    }
+
+    pub(crate) fn note_udp_association_closed(&self, proxy: &str) {
+        tracing::debug!(proxy, "UDP association closed");
+    }
+
+    /// Emit one packet: the host callback when installed, the bounded queue
+    /// otherwise.
+    fn emit(&self, packet: Vec<u8>) {
+        if packet.is_empty() {
+            return;
+        }
+        let bytes = packet.len() as u64;
+        let sink = self
+            .sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        match sink {
+            Some(sink) => {
+                if sink.emit_owned(packet) {
+                    self.stats.out_packets.fetch_add(1, Ordering::Relaxed);
+                    self.stats.out_bytes.fetch_add(bytes, Ordering::Relaxed);
+                } else {
+                    self.stats.dropped_egress.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            None => {
+                let mut queue = self
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if queue.len() >= self.options.packet_queue {
+                    self.stats.dropped_egress.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                queue.push_back(packet);
+                let len = queue.len();
+                self.stats.queue_high.fetch_max(len, Ordering::Relaxed);
+                self.stats.out_packets.fetch_add(1, Ordering::Relaxed);
+                self.stats.out_bytes.fetch_add(bytes, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn spawn<F>(&self, future: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        if let Some(handle) = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .cloned()
+        {
+            handle.spawn(future);
+        }
+    }
+}
+
+/// One running tunnel: the engine plus the device data plane.
+pub struct Tunnel {
+    pub(crate) inner: Arc<Inner>,
+    /// Taken by [`Tunnel::stop`] so the shutdown can wait for the flow tasks.
+    runtime: Mutex<Option<tokio::runtime::Runtime>>,
+}
+
+impl Tunnel {
+    /// Load `config_yaml` (already the effictive configuration) from
+    /// `base_dir`, start the engine and the data plane.
+    pub fn start(
+        config_yaml: &str,
+        base_dir: PathBuf,
+        options: TunnelOptions,
+        sink: Option<Arc<dyn PacketSink>>,
+    ) -> Result<Tunnel, String> {
+        let config_path = base_dir.join("config.yaml");
+        Self::start_at(config_yaml, config_path, base_dir, options, sink)
+    }
+
+    /// [`Tunnel::start`] with an explicit configuration file: the iOS host
+    /// stages a Rust-specific view (`config.rust.yaml`, `tun` stripped and
+    /// referenced assets copied into the home) while the shared `config.yaml`
+    /// stays untouched for the Mihomo extension.
+    pub fn start_at(
+        config_yaml: &str,
+        config_path: PathBuf,
+        base_dir: PathBuf,
+        options: TunnelOptions,
+        sink: Option<Arc<dyn PacketSink>>,
+    ) -> Result<Tunnel, String> {
+        let loaded = crate::config::load_config(config_yaml, &config_path.display().to_string())
+            .map_err(|error| format!("configuration: {error}"))?;
+        let (kernel, warnings) = Kernel::start_with_options(
+            &loaded,
+            Some(options.geodata_dir.clone().unwrap_or_else(|| base_dir.clone())),
+            base_dir.clone(),
+            options.limits,
+            &KernelOptions {
+                cache_dir: Some(base_dir.clone()),
+                log_bus: None,
+            },
+        )
+        .map_err(|error| format!("kernel start: {error}"))?;
+        for warning in &warnings {
+            tracing::warn!(warning, "kernel configuration warning");
+        }
+        let core = Arc::downgrade(&kernel.control());
+        Self::start_data_plane(Some(kernel), core, config_path, options, sink)
+    }
+
+    #[cfg(feature = "desktop-tun")]
+    pub(crate) fn start_attached(
+        core: &Arc<ControlCore>,
+        options: TunnelOptions,
+    ) -> Result<Self, String> {
+        Self::start_data_plane(None, Arc::downgrade(core), core.base_dir.join("config.yaml"), options, None)
+    }
+
+    fn start_data_plane(
+        kernel: Option<Kernel>,
+        core: std::sync::Weak<ControlCore>,
+        config_path: PathBuf,
+        options: TunnelOptions,
+        sink: Option<Arc<dyn PacketSink>>,
+    ) -> Result<Self, String> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("billow-tunnel")
+            .enable_all()
+            .build()
+            .map_err(|error| format!("tunnel runtime: {error}"))?;
+        let mtu = options.mtu;
+        let datagram_queue = options.datagram_queue;
+        let inner = Arc::new(Inner {
+            kernel: Mutex::new(kernel),
+            core,
+            config_path,
+            options,
+            sink: Mutex::new(sink),
+            queue: Mutex::new(VecDeque::new()),
+            tcp: Mutex::new(HashMap::new()),
+            udp: Mutex::new(None),
+            udp_flows: Arc::new(Mutex::new(HashMap::new())),
+            associations: Mutex::new(HashMap::new()),
+            dns_slots: Arc::new(tokio::sync::Semaphore::new(DNS_SLOTS)),
+            stats: Stats::default(),
+            closed: AtomicBool::new(false),
+            runtime: Mutex::new(Some(runtime.handle().clone())),
+        });
+        let (udp_tx, udp_rx) = mpsc::channel::<UdpCommand>(datagram_queue.max(1));
+        *inner
+            .udp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(udp_tx);
+        let (reply_tx, reply_rx) = mpsc::channel::<UdpReply>(datagram_queue.max(1));
+        let task_inner = inner.clone();
+        runtime.spawn(udp_task(task_inner, udp_rx, reply_rx, reply_tx));
+        tracing::info!(
+            listen = %inner
+                .session()
+                .map(|session| session.listen_port().to_string())
+                .unwrap_or_else(|| "?".to_string()),
+            mtu = mtu,
+            "tunnel data plane started"
+        );
+        Ok(Tunnel {
+            inner,
+            runtime: Mutex::new(Some(runtime)),
+        })
+    }
+
+    /// Feed one IP packet from the device. Never blocks: work is queued to the
+    /// flow tasks and a full queue is a counted drop.
+    pub fn ingest(&self, packet: &[u8]) -> Ingest {
+        let stats = &self.inner.stats;
+        stats.in_packets.fetch_add(1, Ordering::Relaxed);
+        stats
+            .in_bytes
+            .fetch_add(packet.len() as u64, Ordering::Relaxed);
+        if self.inner.closed.load(Ordering::Relaxed) {
+            return Ingest::Dropped("tunnel stopped");
+        }
+        let parsed = match ipstack::parse_ip_packet(packet) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                match &error {
+                    ipstack::IpError::Unsupported(what) => {
+                        if what.contains("fragment") {
+                            stats.fragments.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            stats.unsupported_protocols.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    ipstack::IpError::Malformed(_) => {
+                        stats.invalid_packets.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                tracing::debug!(error = %error, "device packet dropped");
+                return Ingest::Dropped("unsupported or malformed IP packet");
+            }
+        };
+        match parsed.protocol {
+            ipstack::IPPROTO_TCP => self.ingest_tcp(packet, &parsed),
+            ipstack::IPPROTO_UDP => self.ingest_udp(&parsed),
+            // ICMP is not answered by this stack (the pinned adapter answers
+            // ping through gVisor); it is counted and dropped by name.
+            1 | 58 => {
+                stats.icmp_dropped.fetch_add(1, Ordering::Relaxed);
+                Ingest::Dropped("ICMP")
+            }
+            other => {
+                stats.unsupported_protocols.fetch_add(1, Ordering::Relaxed);
+                if let Some(reply) = build_icmp_unreachable(packet, 2) {
+                    self.inner.emit(reply);
+                }
+                tracing::debug!(protocol = other, "device packet dropped: no handler");
+                Ingest::Dropped("unsupported IP protocol")
+            }
+        }
+    }
+
+    fn ingest_tcp(&self, packet: &[u8], parsed: &ipstack::IpPacket<'_>) -> Ingest {
+        let segment = match parse_segment_from_ip(parsed) {
+            Ok(segment) => segment,
+            Err(error) => {
+                self.inner
+                    .stats
+                    .invalid_packets
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(error, "TCP segment dropped");
+                return Ingest::Dropped("malformed TCP segment");
+            }
+        };
+        let key = FlowKey {
+            proto: ipstack::IPPROTO_TCP,
+            src: SocketAddr::new(parsed.src, segment.src_port),
+            dst: SocketAddr::new(parsed.dst, segment.dst_port),
+        };
+        let mut map = self
+            .inner
+            .tcp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = map.get(&key) {
+            let Ok(permit) = entry.sender.try_reserve() else {
+                self.inner
+                    .stats
+                    .dropped_inbound
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ingest::Dropped("flow queue full");
+            };
+            permit.send(packet.to_vec());
+            return Ingest::Accepted;
+        }
+        if segment.flags & FLAG_SYN == 0 || segment.flags & FLAG_ACK != 0 {
+            drop(map);
+            // Not a connection attempt and no flow knows the segment: answer a
+            // RST the way a closed port does, so the device fails fast.
+            if let Some(reply) = reset_for(&segment) {
+                self.inner.emit(reply);
+            }
+            self.inner
+                .stats
+                .tcp_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return Ingest::Dropped("no such TCP flow");
+        }
+        if map.len() >= self.inner.options.max_tcp_flows {
+            drop(map);
+            if let Some(reply) = reset_for(&segment) {
+                self.inner.emit(reply);
+            }
+            self.inner
+                .stats
+                .tcp_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return Ingest::Dropped("TCP flow limit");
+        }
+        let config = ServerConfig {
+            local: parsed.dst,
+            remote: parsed.src,
+            local_port: segment.dst_port,
+            remote_port: segment.src_port,
+            mss: self.inner.mss(parsed.dst),
+            initial_seq: rand::random::<u32>(),
+            hop_limit: HOP_LIMIT,
+        };
+        let tcp = ServerTcp::accept(config, &segment);
+        let (sender, receiver) = mpsc::channel(self.inner.options.inbound_queue.max(1));
+        let id = self.inner.stats.tcp_opened.fetch_add(1, Ordering::Relaxed);
+        map.insert(key, TcpFlowEntry { id, sender });
+        let len = map.len();
+        drop(map);
+        self.inner
+            .stats
+            .tcp_flow_high
+            .fetch_max(len, Ordering::Relaxed);
+        let registration = TcpFlowRegistration {
+            inner: self.inner.clone(),
+            key,
+            id,
+        };
+        self.inner.spawn(tcp_flow(registration, tcp, receiver));
+        Ingest::Accepted
+    }
+
+    fn ingest_udp(&self, parsed: &ipstack::IpPacket<'_>) -> Ingest {
+        let datagram = match ipstack::parse_udp(parsed) {
+            Ok(datagram) => datagram,
+            Err(error) => {
+                self.inner
+                    .stats
+                    .invalid_packets
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(error = %error, "UDP datagram dropped");
+                return Ingest::Dropped("malformed UDP datagram");
+            }
+        };
+        let src = SocketAddr::new(datagram.src, datagram.src_port);
+        let dst = SocketAddr::new(datagram.dst, datagram.dst_port);
+        if self.inner.options.should_hijack_dns(dst) {
+            if let Some(session) = self.inner.session() {
+                if let Some(dns) = session.runtime.dns.clone() {
+                    let Ok(slot) = self.inner.dns_slots.clone().try_acquire_owned() else {
+                        self.inner
+                            .stats
+                            .dropped_inbound
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Ingest::Dropped("DNS concurrency limit");
+                    };
+                    let query = datagram.payload.to_vec();
+                    let inner = self.inner.clone();
+                    self.inner.spawn(async move {
+                        let _slot = slot;
+                        inner.stats.dns_queries.fetch_add(1, Ordering::Relaxed);
+                        let answer = dns.answer_query(&query).await;
+                        if answer.is_empty() {
+                            inner.stats.dns_failures.fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                        match ipstack::build_udp_packet(
+                            dst.ip(),
+                            src.ip(),
+                            dst.port(),
+                            src.port(),
+                            &answer,
+                            HOP_LIMIT,
+                        ) {
+                            Ok(reply) => inner.emit(reply),
+                            Err(error) => {
+                                tracing::debug!(error = %error, "DNS reply could not be built");
+                                inner.stats.dns_failures.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    });
+                    return Ingest::Accepted;
+                }
+            }
+        }
+        self.inner
+            .stats
+            .udp_datagrams
+            .fetch_add(1, Ordering::Relaxed);
+        let command = UdpCommand::Datagram(UdpIn {
+            src,
+            dst,
+            payload: datagram.payload.to_vec(),
+        });
+        let sender = self
+            .inner
+            .udp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        match sender {
+            Some(sender) => {
+                if sender.try_send(command).is_err() {
+                    self.inner
+                        .stats
+                        .dropped_inbound
+                        .fetch_add(1, Ordering::Relaxed);
+                    Ingest::Dropped("UDP queue full")
+                } else {
+                    Ingest::Accepted
+                }
+            }
+            None => Ingest::Dropped("UDP task stopped"),
+        }
+    }
+
+    /// Install or replace the egress callback after start. The desktop TUN
+    /// pump builds its bounded device sink around a running [`Tunnel`]; an
+    /// existing sink is replaced and its queued egress is left untouched.
+    pub fn set_sink(&self, sink: Arc<dyn PacketSink>) {
+        *self
+            .inner
+            .sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sink);
+    }
+
+    /// Packets waiting for a polling host, as `[4-byte big-endian
+    /// length][packet]` records. Returns the number of records copied; a
+    /// record that does not fit is left in the queue.
+    pub fn drain_into(&self, out: &mut [u8], max_count: usize) -> usize {
+        let mut queue = self
+            .inner
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut count = 0;
+        let mut offset = 0;
+        while count < max_count {
+            let Some(front) = queue.front() else {
+                break;
+            };
+            let needed = 4 + front.len();
+            if offset + needed > out.len() {
+                break;
+            }
+            out[offset..offset + 4].copy_from_slice(&(front.len() as u32).to_be_bytes());
+            out[offset + 4..offset + needed].copy_from_slice(front);
+            offset += needed;
+            count += 1;
+            queue.pop_front();
+        }
+        count
+    }
+
+    /// Queued packets waiting for [`Tunnel::drain_into`].
+    pub fn queued(&self) -> usize {
+        self.inner
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    /// Reload the same configuration file. A rejected reload keeps the running
+    /// generation; an accepted one closes every flow and association so the
+    /// previous generation's rules/providers are released (R4).
+    pub fn reload(&self) -> Result<Vec<String>, String> {
+        let yaml = std::fs::read_to_string(&self.inner.config_path)
+            .map_err(|error| format!("read {}: {error}", self.inner.config_path.display()))?;
+        let warnings = {
+            let mut guard = self
+                .inner
+                .kernel
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let kernel = guard.as_mut().ok_or_else(|| "kernel stopped".to_string())?;
+            kernel.reload(&yaml).map_err(|error| error.to_string())?
+        };
+        self.inner.stats.reloads.fetch_add(1, Ordering::Relaxed);
+        self.inner.stats.generation.fetch_add(1, Ordering::Relaxed);
+        self.reset_flows();
+        Ok(warnings)
+    }
+
+    /// Close every flow and association (a reload, or a host request).
+    pub fn reset_flows(&self) {
+        self.inner
+            .tcp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.inner
+            .associations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        if let Some(sender) = self
+            .inner
+            .udp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            let _ = sender.try_send(UdpCommand::Reload);
+        }
+        let mut queue = self
+            .inner
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.clear();
+    }
+
+    /// Identity line of the engine inside this tunnel. The iOS and Android
+    /// hosts print it so a launch can be verified by instance, not just by a
+    /// listening port.
+    pub fn identity(&self) -> Option<crate::identity::Identity> {
+        if self.inner.closed.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.inner.core.upgrade().map(|core| core.identity())
+    }
+
+    /// Live counters for the extension (`billow_ios_vpn_stats`).
+    pub fn stats(&self) -> TunnelStats {
+        let stats = &self.inner.stats;
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        TunnelStats {
+            in_packets: load(&stats.in_packets),
+            in_bytes: load(&stats.in_bytes),
+            out_packets: load(&stats.out_packets),
+            out_bytes: load(&stats.out_bytes),
+            tcp_opened: load(&stats.tcp_opened),
+            tcp_closed: load(&stats.tcp_closed),
+            tcp_rejected: load(&stats.tcp_rejected),
+            udp_datagrams: load(&stats.udp_datagrams),
+            udp_replies: load(&stats.udp_replies),
+            dns_queries: load(&stats.dns_queries),
+            dns_failures: load(&stats.dns_failures),
+            invalid_packets: load(&stats.invalid_packets),
+            fragments: load(&stats.fragments),
+            unsupported_protocols: load(&stats.unsupported_protocols),
+            icmp_dropped: load(&stats.icmp_dropped),
+            dropped_inbound: load(&stats.dropped_inbound),
+            dropped_egress: load(&stats.dropped_egress),
+            queue_high: stats.queue_high.load(Ordering::Relaxed) as u64,
+            tcp_flow_high: stats.tcp_flow_high.load(Ordering::Relaxed) as u64,
+            udp_flow_high: stats.udp_flow_high.load(Ordering::Relaxed) as u64,
+            reloads: load(&stats.reloads),
+            generation: load(&stats.generation),
+            tcp_flows: self
+                .inner
+                .tcp
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len() as u64,
+            udp_flows: self
+                .inner
+                .udp_flows
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len() as u64,
+            queued_packets: self.queued() as u64,
+        }
+    }
+
+    /// Stop the data plane and the engine; every buffer, flow and socket is
+    /// released before this returns.
+    pub fn stop(&self) {
+        self.inner.closed.store(true, Ordering::Relaxed);
+        self.inner
+            .tcp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.inner
+            .associations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        *self
+            .inner
+            .udp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        *self
+            .inner
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        if let Some(runtime) = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            // The FFI contract says stop must not return while a task can
+            // still call the packet sink. `shutdown_timeout` cancels and joins
+            // every task; dropping the runtime on a plain thread keeps the
+            // call safe even when a host invokes stop from an async context.
+            let stopper = std::thread::Builder::new()
+                .name("billow-tunnel-stop".to_string())
+                .spawn(move || runtime.shutdown_timeout(STOP_TIMEOUT));
+            match stopper {
+                Ok(thread) => {
+                    let _ = thread.join();
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "tunnel stop thread could not start; tasks are detached");
+                }
+            }
+        }
+        // Take the kernel out of the lock first: stopping it joins its
+        // supervisor thread, and a tunnel task may still be asking for a
+        // session snapshot.
+        let kernel = self
+            .inner
+            .kernel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(mut kernel) = kernel {
+            let _ = kernel.stop();
+        }
+        self.inner
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        tracing::info!("tunnel data plane stopped");
+    }
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        // `stop` consumes the tunnel; dropping it is the same teardown minus
+        // the shutdown wait the explicit path performs.
+        self.inner.closed.store(true, Ordering::Relaxed);
+        self.inner
+            .tcp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.inner
+            .udp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let kernel = self
+            .inner
+            .kernel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(mut kernel) = kernel {
+            let _ = kernel.stop();
+        }
+    }
+}
+
+impl Inner {
+    fn mss(&self, dst: IpAddr) -> u16 {
+        let overhead = if dst.is_ipv4() {
+            ipstack::IPV4_TCP_OVERHEAD
+        } else {
+            ipstack::IPV6_TCP_OVERHEAD
+        };
+        self.options.mtu.saturating_sub(overhead).clamp(536, 65_495) as u16
+    }
+}
+
+fn build_icmp_unreachable(original: &[u8], code: u8) -> Option<Vec<u8>> {
+    // Only IPv4 is answered: an ICMP error quotes the original IP header plus
+    // 8 bytes (RFC 792), and IPv6 has no equivalent shape here.
+    if original.first().map(|byte| byte >> 4) != Some(4) || original.len() < 20 {
+        return None;
+    }
+    let header_len = usize::from(original[0] & 0x0f) * 4;
+    if header_len < 20 || header_len > original.len() {
+        return None;
+    }
+    let quote_end = (header_len + 8).min(original.len());
+    let mut icmp = vec![3u8, code, 0, 0, 0, 0, 0, 0];
+    icmp.extend_from_slice(&original[..quote_end]);
+    let checksum = ipstack::checksum16(&icmp);
+    icmp[2..4].copy_from_slice(&checksum.to_be_bytes());
+    let src = IpAddr::V4(std::net::Ipv4Addr::new(
+        original[16],
+        original[17],
+        original[18],
+        original[19],
+    ));
+    let dst = IpAddr::V4(std::net::Ipv4Addr::new(
+        original[12],
+        original[13],
+        original[14],
+        original[15],
+    ));
+    ipstack::build_packet(src, dst, 1, &icmp, 64).ok()
+}
+
+/// A RST for a segment that no flow accepts.
+fn reset_for(segment: &crate::outbound::tcp::TcpSegment<'_>) -> Option<Vec<u8>> {
+    let mut ack = segment.seq.wrapping_add(segment.payload.len() as u32);
+    if segment.flags & FLAG_SYN != 0 || segment.flags & FLAG_FIN != 0 {
+        ack = ack.wrapping_add(1);
+    }
+    let seq = if segment.flags & FLAG_ACK != 0 {
+        segment.ack
+    } else {
+        0
+    };
+    let flags = if segment.flags & FLAG_ACK != 0 {
+        FLAG_RST
+    } else {
+        FLAG_RST | FLAG_ACK
+    };
+    build_tcp_packet(
+        segment.dst,
+        segment.src,
+        segment.dst_port,
+        segment.src_port,
+        seq,
+        ack,
+        flags,
+        0,
+        None,
+        &[],
+        HOP_LIMIT,
+    )
+    .ok()
+}
+
+fn flush(inner: &Inner, tcp: &mut ServerTcp) {
+    while let Some(packet) = tcp.poll_transmit(Instant::now()) {
+        inner.emit(packet);
+    }
+}
+
+/// One device TCP flow: answer the handshake, route the connection through the
+/// engine and splice the byte stream to the outbound socket.
+async fn tcp_flow(
+    registration: TcpFlowRegistration,
+    mut tcp: ServerTcp,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+) {
+    let inner = registration.inner.as_ref();
+    let key = registration.key;
+    let Some(session) = inner.session() else {
+        tcp.reset();
+        flush(inner, &mut tcp);
+        return;
+    };
+    // The SYN-ACK goes out before any dial so the device does not retransmit
+    // while the outbound is being established.
+    flush(inner, &mut tcp);
+    let idle_limit = inner.options.tcp_idle;
+    let mut idle = Instant::now() + idle_limit;
+
+    let target = match route::destination(
+        &session,
+        key.dst.ip(),
+        key.dst.port(),
+        NetworkKind::Tcp,
+        key.src,
+    )
+    .await
+    {
+        Ok(target) => target,
+        Err(reason) => {
+            tracing::warn!(dst = %key.dst, reason, "tunnel destination mapping failed");
+            tcp.reset();
+            flush(inner, &mut tcp);
+            inner.stats.tcp_rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    };
+    let dns = session.runtime.dns.clone();
+    if inner.options.should_hijack_dns(key.dst) && dns.is_some() {
+        dns_tcp_flow(inner, tcp, rx, dns.expect("checked above"), idle_limit).await;
+        return;
+    }
+
+    // 1. Route the flow (rule -> group -> outbound).
+    let mut target = target;
+    let sniffer = &session.runtime.config.sniffer;
+    let mut original_destination = None;
+    if sniffer.wants_tcp(&target.host, key.src.ip(), key.dst.ip(), key.dst.port()) {
+        let mut prefix = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        let sniffed = loop {
+            tcp.append_received_prefix(&mut prefix, crate::sniff::MAX_PREFIX);
+            match sniffer.inspect_tcp(&prefix, key.dst.port()) {
+                crate::sniff::Inspection::Host(host, rewrite) => break Some((host, rewrite)),
+                crate::sniff::Inspection::NoHost => break None,
+                crate::sniff::Inspection::NeedMore => {}
+            }
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(packet)) => {
+                    tcp.on_packet(&packet, Instant::now());
+                    flush(inner, &mut tcp);
+                    if tcp.failure().is_some() { return; }
+                }
+                Ok(None) => return,
+                Err(_) => break None,
+            }
+        };
+        if let Some((host, rewrite)) = sniffed {
+            if !rewrite {
+                original_destination = Some((target.host.clone(), target.ip.or(Some(key.dst.ip()))));
+            }
+            target.host = host;
+            if rewrite {
+                target.ip = None;
+            }
+        }
+    }
+    let (route, decision) = match route::decide(&session, &mut target, false).await {
+        Ok(pair) => pair,
+        Err(failure) => {
+            tracing::info!(dst = %key.dst, reason = %failure.reason, "tunnel TCP flow refused");
+            tcp.reset();
+            flush(inner, &mut tcp);
+            inner.stats.tcp_rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    };
+    if let Some((host, ip)) = original_destination {
+        target.host = host;
+        target.ip = ip;
+    }
+    let host = target.host.clone();
+    let ip = target.ip;
+
+    // 2. Dial while acknowledging and buffering incoming device packets.
+    let timeout = session.limits.dial_timeout;
+    let dial = crate::outbound::with_tcp_keepalive(
+        session.runtime.config.tcp_keepalive,
+        route::dial_tcp(&session, route, &decision, &target, host.clone(), ip, timeout),
+    );
+    tokio::pin!(dial);
+    let routed = loop {
+        let deadline = tcp.next_timer().unwrap_or(idle).min(idle);
+        tokio::select! {
+            biased;
+            result = &mut dial => break result,
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                let now = Instant::now();
+                if now >= idle {
+                    tcp.reset();
+                    flush(inner, &mut tcp);
+                    return;
+                }
+                tcp.on_timer(now);
+                flush(inner, &mut tcp);
+                if tcp.failure().is_some() {
+                    return;
+                }
+            },
+            packet = rx.recv() => match packet {
+                Some(packet) => {
+                    tcp.on_packet(&packet, Instant::now());
+                    flush(inner, &mut tcp);
+                    if tcp.failure().is_some() {
+                        return;
+                    }
+                }
+                None => {
+                    tcp.reset();
+                    flush(inner, &mut tcp);
+                    return;
+                }
+            },
+        }
+    };
+    let routed = match routed {
+        Ok(routed) => routed,
+        Err(failure) => {
+            tracing::warn!(dst = %key.dst, reason = %failure.reason, "tunnel TCP dial failed");
+            tcp.reset();
+            flush(inner, &mut tcp);
+            return;
+        }
+    };
+    tracing::info!(
+        dst = %key.dst,
+        rule = %routed.rule,
+        outbound = %routed.outbound,
+        "tunnel TCP flow established"
+    );
+    idle = Instant::now() + idle_limit;
+
+    // 3. Register the flow for the control API (`/connections`).
+    let upload = Arc::new(AtomicU64::new(0));
+    let download = Arc::new(AtomicU64::new(0));
+    let closed = Arc::new(tokio::sync::Notify::new());
+    let connection_id = uuid::Uuid::new_v4().to_string();
+    let _registration = session.connections.register(crate::engine::OpenConnection {
+        id: connection_id,
+        host: routed.host.clone(),
+        destination_ip: routed.ip,
+        destination_port: key.dst.port(),
+        source_ip: key.src.ip(),
+        source_port: key.src.port(),
+        kind: "Tun",
+        network: "tcp",
+        process_name: target.process_name.clone(),
+        process_path: target.process_path.clone(),
+        inbound_port: session.listen_port(),
+        chains: routed.chains.clone(),
+        rule: routed.rule_kind.clone(),
+        rule_payload: routed.rule_payload.clone(),
+        start: std::time::SystemTime::now(),
+        upload: upload.clone(),
+        download: download.clone(),
+        close: closed.clone(),
+    });
+
+    // 4. Relay.
+    let (mut read_half, mut write_half) = tokio::io::split(routed.stream);
+    let buffer_size = inner.options.buffer_size.clamp(1, tcp_server::SEND_BUFFER);
+    // Hold at most one dequeued segment while the upstream write is blocked.
+    // Keep processing device packets, reads and deadlines during that wait.
+    let mut pending_write = None;
+    let mut write_offset = 0;
+    let mut upstream_half_closed = false;
+    loop {
+        if let Some(error) = tcp.failure() {
+            tracing::debug!(dst = %key.dst, error = %error, "tunnel TCP flow failed");
+            break;
+        }
+        if pending_write.is_none() {
+            pending_write = tcp.take_received();
+            write_offset = 0;
+        }
+        flush(inner, &mut tcp);
+        let shutdown_due = tcp.peer_closed() && !upstream_half_closed;
+        if tcp.finished() && pending_write.is_none() && !shutdown_due {
+            break;
+        }
+        let deadline = tcp.next_timer().unwrap_or(idle).min(idle);
+        tokio::select! {
+            packet = rx.recv() => match packet {
+                Some(packet) => {
+                    idle = Instant::now() + idle_limit;
+                    tcp.on_packet(&packet, Instant::now());
+                }
+                None => {
+                    tcp.reset();
+                    flush(inner, &mut tcp);
+                    break;
+                }
+            },
+            write = async {
+                if let Some(data) = &pending_write {
+                    // write is cancellation safe; retain the offset across polls.
+                    write_half.write(&data[write_offset..]).await.map(Some)
+                } else {
+                    write_half.shutdown().await.map(|()| None)
+                }
+            }, if pending_write.is_some() || shutdown_due => match write {
+                Ok(Some(written)) if written > 0 => {
+                    idle = Instant::now() + idle_limit;
+                    upload.fetch_add(written as u64, Ordering::Relaxed);
+                    write_offset += written;
+                    if pending_write.as_ref().is_some_and(|data| write_offset == data.len()) {
+                        pending_write = None;
+                    }
+                }
+                Ok(None) => upstream_half_closed = true,
+                _ if pending_write.is_none() => upstream_half_closed = true,
+                _ => {
+                    tcp.reset();
+                    flush(inner, &mut tcp);
+                    break;
+                }
+            },
+            read = read_into_tcp(&mut read_half, &mut tcp, buffer_size), if tcp.can_accept() => match read {
+                Ok(0) => tcp.shutdown(),
+                Ok(read) => {
+                    idle = Instant::now() + idle_limit;
+                    download.fetch_add(read as u64, Ordering::Relaxed);
+                }
+                Err(_) => {
+                    tcp.shutdown();
+                }
+            },
+            _ = closed.notified() => {
+                tcp.reset();
+                flush(inner, &mut tcp);
+                break;
+            },
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                let now = Instant::now();
+                if now >= idle {
+                    tracing::debug!(dst = %key.dst, "tunnel TCP flow idle timeout");
+                    tcp.reset();
+                    flush(inner, &mut tcp);
+                    break;
+                }
+                tcp.on_timer(now);
+            },
+        }
+    }
+}
+
+async fn read_into_tcp(
+    reader: &mut (impl AsyncRead + Unpin),
+    tcp: &mut ServerTcp,
+    buffer_size: usize,
+) -> io::Result<usize> {
+    // Leave excess data upstream until ACKs free space in the send queue.
+    let limit = buffer_size.min(tcp.send_capacity());
+    poll_fn(|cx| {
+        TCP_READ_BUFFER.with_borrow_mut(|scratch| {
+            if scratch.len() < buffer_size {
+                *scratch = vec![0; buffer_size];
+            }
+            let mut read = ReadBuf::new(&mut scratch[..limit]);
+            ready!(Pin::new(&mut *reader).poll_read(cx, &mut read))?;
+            let accepted = tcp.enqueue(read.filled());
+            debug_assert_eq!(accepted, read.filled().len());
+            Poll::Ready(Ok(accepted))
+        })
+    })
+    .await
+}
+
+/// DNS over the tunnel's own TCP listener (`:53` hijack): read length-prefixed
+/// queries, answer from the configured resolver, never dial.
+async fn dns_tcp_flow(
+    inner: &Inner,
+    mut tcp: ServerTcp,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    dns: Arc<crate::dns::DnsService>,
+    idle_limit: Duration,
+) {
+    let mut pending = Vec::new();
+    let mut idle = Instant::now() + idle_limit;
+    loop {
+        flush(inner, &mut tcp);
+        if tcp.finished() || tcp.failure().is_some() {
+            break;
+        }
+        while let Some(data) = tcp.take_received() {
+            pending.extend_from_slice(&data);
+        }
+        // Each query is a 2-byte length prefix plus a DNS message.
+        while pending.len() >= 2 {
+            let length = usize::from(u16::from_be_bytes([pending[0], pending[1]]));
+            if length == 0 || pending.len() < 2 + length {
+                break;
+            }
+            let query = pending[2..2 + length].to_vec();
+            pending.drain(..2 + length);
+            inner.stats.dns_queries.fetch_add(1, Ordering::Relaxed);
+            let answer = dns.answer_query(&query).await;
+            if answer.is_empty() {
+                inner.stats.dns_failures.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let mut framed = Vec::with_capacity(2 + answer.len());
+            framed.extend_from_slice(&(answer.len() as u16).to_be_bytes());
+            framed.extend_from_slice(&answer);
+            if tcp.enqueue(&framed) < framed.len() {
+                inner.stats.dns_failures.fetch_add(1, Ordering::Relaxed);
+                break;
+            }
+            flush(inner, &mut tcp);
+        }
+        if tcp.peer_closed() {
+            tcp.shutdown();
+            flush(inner, &mut tcp);
+        }
+        let timer = tcp
+            .next_timer()
+            .map(tokio::time::Instant::from_std)
+            .unwrap_or_else(|| tokio::time::Instant::now() + idle_limit);
+        tokio::select! {
+            biased;
+            packet = rx.recv() => match packet {
+                Some(packet) => {
+                    idle = Instant::now() + idle_limit;
+                    tcp.on_packet(&packet, Instant::now());
+                }
+                None => {
+                    tcp.reset();
+                    flush(inner, &mut tcp);
+                    break;
+                }
+            },
+            _ = tokio::time::sleep_until(timer) => tcp.on_timer(Instant::now()),
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(idle)) => {
+                tcp.reset();
+                flush(inner, &mut tcp);
+                break;
+            },
+        }
+    }
+}
+
+/// The UDP data plane: one task owns the DIRECT sockets, the associations and
+/// the flow index, so replies map back to device flows without locks.
+async fn udp_task(
+    inner: Arc<Inner>,
+    mut rx: mpsc::Receiver<UdpCommand>,
+    mut replies: mpsc::Receiver<UdpReply>,
+    reply_tx: mpsc::Sender<UdpReply>,
+) {
+    let Some(mut session) = inner.session() else {
+        return;
+    };
+    // The flow index is shared with `Tunnel::stats`, so the high-water values
+    // a host samples are the ones this task keeps.
+    let flows: Arc<Mutex<HashMap<UdpFlowKey, tokio::time::Instant>>> = inner.udp_flows.clone();
+    // One DIRECT socket per device flow: a shared socket cannot tell two
+    // device 4-tuples that reach the same remote apart. The task handle lets
+    // an expired flow release the socket immediately (R4) instead of leaving
+    // a reader blocked on a socket the map has already forgotten.
+    let mut direct: HashMap<UdpFlowKey, (Arc<tokio::net::UdpSocket>, tokio::task::JoinHandle<()>)> =
+        HashMap::new();
+    // One association per device flow, so every reply carries the exact
+    // `(device src, device dst)` key.
+    let mut associations: HashMap<UdpFlowKey, (String, mpsc::Sender<AssocCommand>)> = HashMap::new();
+    loop {
+        let next_expiry = {
+            let guard = flows
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.values().copied().min()
+        };
+        tokio::select! {
+            biased;
+            command = rx.recv() => match command {
+                Some(UdpCommand::Datagram(datagram)) => {
+                    handle_datagram(
+                        &inner,
+                        &session,
+                        datagram,
+                        &flows,
+                        &mut direct,
+                        &mut associations,
+                        &reply_tx,
+                    ).await;
+                }
+                Some(UdpCommand::Reload) => {
+                    // Release the previous generation's transports and flows.
+                    associations.clear();
+                    for (_key, (_socket, task)) in direct.drain() {
+                        task.abort();
+                    }
+                    flows.lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clear();
+                    if let Some(refreshed) = inner.session() {
+                        session = refreshed;
+                    }
+                }
+                None => return,
+            },
+            reply = replies.recv() => match reply {
+                Some(reply) => {
+                    emit_udp_reply(&inner, &flows, &reply);
+                }
+                None => return,
+            },
+            _ = async {
+                match next_expiry {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                let now = tokio::time::Instant::now();
+                let mut live = flows.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                live.retain(|_, deadline| *deadline > now);
+                // Release expired per-flow sockets and associations with the
+                // flow entry: a later flow to the same destination starts a
+                // fresh transport instead of inheriting a stale generation.
+                direct.retain(|key, entry| {
+                    if live.contains_key(key) {
+                        true
+                    } else {
+                        entry.1.abort();
+                        false
+                    }
+                });
+                associations.retain(|key, _| live.contains_key(key));
+            },
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_datagram(
+    inner: &Arc<Inner>,
+    session: &SessionContext,
+    datagram: UdpIn,
+    flows: &Arc<Mutex<HashMap<UdpFlowKey, tokio::time::Instant>>>,
+    direct: &mut HashMap<UdpFlowKey, (Arc<tokio::net::UdpSocket>, tokio::task::JoinHandle<()>)>,
+    associations: &mut HashMap<UdpFlowKey, (String, mpsc::Sender<AssocCommand>)>,
+    reply_tx: &mpsc::Sender<UdpReply>,
+) {
+    let key = (datagram.src, datagram.dst);
+    let deadline = tokio::time::Instant::now() + inner.udp_idle();
+    {
+        let mut guard = flows
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.contains_key(&key) && guard.len() >= inner.options.max_udp_flows {
+            drop(guard);
+            inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(dst = %datagram.dst, "UDP flow limit reached");
+            return;
+        }
+        guard.insert(key, deadline);
+        let len = guard.len();
+        inner.stats.udp_flow_high.fetch_max(len, Ordering::Relaxed);
+    }
+
+    let target = match route::destination(
+        session,
+        datagram.dst.ip(),
+        datagram.dst.port(),
+        NetworkKind::Udp,
+        datagram.src,
+    )
+    .await
+    {
+        Ok(target) => target,
+        Err(reason) => {
+            tracing::warn!(dst = %datagram.dst, reason, "tunnel UDP destination mapping failed");
+            inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    };
+    let mut target = target;
+    let (route, _decision) = match route::decide(session, &mut target, true).await {
+        Ok(pair) => pair,
+        Err(failure) => {
+            tracing::info!(dst = %datagram.dst, reason = %failure.reason, "tunnel UDP refused");
+            inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    };
+    match route {
+        route::Route::Direct => {
+            associations.remove(&key);
+            if !direct.contains_key(&key) {
+                let address = match crate::engine::direct_udp_destination(
+                    session, &target.host, target.ip, datagram.dst.port(),
+                ).await {
+                    Ok(address) => address,
+                    Err(error) => {
+                        tracing::warn!(dst = %datagram.dst, %error, "UDP DIRECT resolution failed");
+                        inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                };
+                let ipv4 = address.is_ipv4();
+                let bind = if ipv4 { "0.0.0.0:0" } else { "[::]:0" };
+                match crate::outbound::bind_udp_str(bind).await {
+                    Ok(socket) => {
+                        // Connect the socket to the flow's remote: the kernel
+                        // then only delivers packets from that remote, and the
+                        // reader task owns exactly this device flow.
+                        if let Err(error) = socket.connect(address).await {
+                            tracing::warn!(dst = %datagram.dst, %error, "UDP DIRECT connect failed");
+                            inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                        let socket = Arc::new(socket);
+                        let task = tokio::spawn(direct_reader(socket.clone(), key, reply_tx.clone()));
+                        direct.insert(key, (socket, task));
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "UDP DIRECT bind failed");
+                        inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                }
+            }
+            let socket = &direct.get(&key).expect("bound above").0;
+            if let Err(error) = socket.send(&datagram.payload).await {
+                tracing::debug!(dst = %datagram.dst, %error, "UDP DIRECT send failed");
+                inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        route::Route::Proxy { proxy, .. } => {
+            if let Some((_, reader)) = direct.remove(&key) {
+                reader.abort();
+            }
+            let name = proxy.name.clone();
+            if associations.get(&key).is_some_and(|(active, sender)| active != &name || sender.is_closed()) {
+                associations.remove(&key);
+            }
+            let sender = match associations.get(&key) {
+                Some((_, sender)) => sender.clone(),
+                None => {
+                    if associations.len() >= MAX_ASSOCIATIONS {
+                        inner
+                            .stats
+                            .unsupported_protocols
+                            .fetch_add(1, Ordering::Relaxed);
+                        tracing::debug!(proxy = %name, "UDP association limit reached");
+                        return;
+                    }
+                    let (sender, receiver) = mpsc::channel::<AssocCommand>(32);
+                    let task_inner = inner.clone();
+                    let task_name = name.clone();
+                    tokio::spawn(udp::association_task(
+                        task_inner,
+                        task_name,
+                        proxy.clone(),
+                        key,
+                        receiver,
+                        reply_tx.clone(),
+                    ));
+                    associations.insert(key, (name.clone(), sender.clone()));
+                    sender
+                }
+            };
+            let outgoing = crate::outbound::Target {
+                host: if target.host.is_empty() {
+                    target
+                        .ip
+                        .map(|ip| ip.to_string())
+                        .unwrap_or_else(|| datagram.dst.ip().to_string())
+                } else {
+                    target.host.clone()
+                },
+                port: datagram.dst.port(),
+            };
+            if sender
+                .try_send(AssocCommand::Send {
+                    target: outgoing,
+                    payload: datagram.payload,
+                })
+                .is_err()
+            {
+                inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+fn emit_udp_reply(
+    inner: &Inner,
+    flows: &Arc<Mutex<HashMap<UdpFlowKey, tokio::time::Instant>>>,
+    reply: &UdpReply,
+) {
+    let (src, _dst) = reply.flow;
+    let mut dropped = false;
+    {
+        let guard = flows
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.contains_key(&reply.flow) {
+            dropped = true;
+        }
+    }
+    if dropped {
+        tracing::debug!(
+            from = %reply.from,
+            src = %src,
+            "UDP reply for an expired device flow dropped"
+        );
+        return;
+    }
+    match ipstack::build_udp_packet(
+        reply.from.ip(),
+        src.ip(),
+        reply.from.port(),
+        src.port(),
+        &reply.payload,
+        HOP_LIMIT,
+    ) {
+        Ok(packet) => {
+            inner.emit(packet);
+            inner.stats.udp_replies.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(error) => {
+            tracing::debug!(error = %error, "UDP reply could not be built");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
