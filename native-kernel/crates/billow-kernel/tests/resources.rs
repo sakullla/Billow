@@ -359,11 +359,11 @@ fn indexed_classical_provider_keeps_resolve_order_and_switches_snapshots() {
 fn classical_provider_names_unsupported_rule_types_instead_of_dropping_them() {
     let dir = temp_dir("classical-reject");
     std::fs::create_dir_all(dir.join("providers")).unwrap();
-    // `DSCP` is a pinned rule type but this kernel has no DSCP metadata, so
+    // `REMATCH-NAME` is a pinned rule type but this kernel cannot evaluate it, so
     // the provider must fail by name rather than load an incomplete set.
     std::fs::write(
         dir.join("providers/classical.yaml"),
-        "payload:\n  - DOMAIN-SUFFIX,dropped.example\n  - DSCP,10\n",
+        "payload:\n  - DOMAIN-SUFFIX,dropped.example\n  - REMATCH-NAME,tun\n",
     )
     .unwrap();
     let yaml = format!(
@@ -371,7 +371,7 @@ fn classical_provider_names_unsupported_rule_types_instead_of_dropping_them() {
         free_port()
     );
     let error = start_error(&yaml, dir.clone());
-    assert!(error.contains("classical") && error.contains("DSCP"), "{error}");
+    assert!(error.contains("classical") && error.contains("REMATCH-NAME"), "{error}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

@@ -30,9 +30,14 @@ pub struct Target {
     pub source_port: u16,
     pub in_port: u16,
     pub in_type: Option<InType>,
+    pub(crate) in_name: Option<Arc<str>>,
+    pub(crate) in_user: Option<String>,
     pub process_name: Option<String>,
     pub process_path: Option<String>,
+    pub uid: Option<u32>,
+    pub dscp: u8,
     pub(crate) process_checked: bool,
+    pub(crate) process_peer: Option<std::net::SocketAddr>,
 }
 
 impl Target {
@@ -51,9 +56,14 @@ impl Target {
             source_port: 0,
             in_port: 0,
             in_type: None,
+            in_name: None,
+            in_user: None,
             process_name: None,
             process_path: None,
+            uid: None,
+            dscp: 0,
             process_checked: false,
+            process_peer: None,
         }
     }
 
@@ -83,6 +93,19 @@ impl Target {
         self.process_name = name.map(str::to_string);
         self.process_path = path.map(str::to_string);
         self.process_checked = true;
+        self
+    }
+
+    pub(crate) fn inbound_name(&self) -> &str {
+        self.in_name.as_deref().unwrap_or(match self.in_type {
+            Some(InType::Tun) => "DEFAULT-TUN",
+            Some(InType::Socks5 | InType::Http | InType::Https) => "DEFAULT-MIXED",
+            _ => "",
+        })
+    }
+
+    pub(crate) fn with_process_peer(mut self, peer: Option<std::net::SocketAddr>) -> Self {
+        self.process_peer = peer;
         self
     }
 }
@@ -185,8 +208,12 @@ pub enum CompiledMatcher {
     IpCidr { net: crate::config::ipnet_like::IpNet, source: bool },
     IpSuffix { net: crate::config::ipnet_like::IpNet, source: bool },
     Port { kind: PortKind, ranges: Vec<PortRange> },
+    Dscp(u64),
+    Uid(Vec<(u32, u32)>),
     Network(NetworkKind),
     InType(Vec<InType>),
+    InName(Vec<String>),
+    InUser(Vec<String>),
     Process { kind: ProcessKind, pattern: String, regex: Option<regex::Regex> },
     ProcessWildcard { kind: ProcessKind, pattern: String },
     RuleSet { name: String, source: bool },
@@ -595,10 +622,22 @@ impl CompiledMatcher {
                         .iter()
                         .any(|(start, end)| (*start..=*end).contains(&port))
             }
+            CompiledMatcher::Dscp(mask) => *mask & (1 << target.dscp.min(63)) != 0,
+            CompiledMatcher::Uid(ranges) => {
+                if state.find_process {
+                    return Outcome::Process;
+                }
+                target.uid.is_some_and(|uid| {
+                    uid != 0 && ranges.iter().any(|&(start, end)| (start..=end).contains(&uid))
+                })
+            }
             CompiledMatcher::Network(network) => target.network == Some(*network),
             CompiledMatcher::InType(types) => target
                 .in_type
                 .is_some_and(|in_type| types.iter().any(|candidate| *candidate == in_type)),
+            CompiledMatcher::InName(names) => names.iter().any(|name| name == target.inbound_name()),
+            CompiledMatcher::InUser(users) => target.in_user.as_ref()
+                .is_some_and(|user| users.contains(user)),
             CompiledMatcher::Process {
                 kind,
                 pattern,
@@ -608,10 +647,7 @@ impl CompiledMatcher {
                 let value = match kind {
                     ProcessKind::Name => target.process_name.as_deref(),
                     ProcessKind::Path => target.process_path.as_deref(),
-                };
-                let Some(value) = value else {
-                    return Outcome::No;
-                };
+                }.unwrap_or_default();
                 match regex {
                     Some(regex) => regex.is_match(value),
                     None => value.eq_ignore_ascii_case(pattern),
@@ -622,10 +658,7 @@ impl CompiledMatcher {
                 let value = match kind {
                     ProcessKind::Name => target.process_name.as_deref(),
                     ProcessKind::Path => target.process_path.as_deref(),
-                };
-                let Some(value) = value else {
-                    return Outcome::No;
-                };
+                }.unwrap_or_default();
                 // Pinned `rules/common/process.go` lowercases both sides and
                 // uses `component/wildcard`.
                 wildcard_match(
@@ -819,8 +852,20 @@ pub(crate) fn compile_matcher(
             kind: *kind,
             ranges: ranges.clone(),
         },
+        Matcher::Dscp { ranges, .. } => {
+            let mut mask = if ranges.is_empty() { u64::MAX } else { 0 };
+            for &(start, end) in ranges {
+                for value in start..=end {
+                    mask |= 1 << value;
+                }
+            }
+            CompiledMatcher::Dscp(mask)
+        }
+        Matcher::Uid { ranges, .. } => CompiledMatcher::Uid(ranges.clone()),
         Matcher::Network(network) => CompiledMatcher::Network(*network),
         Matcher::InType(types) => CompiledMatcher::InType(types.clone()),
+        Matcher::InName(payload) => CompiledMatcher::InName(payload.split('/').map(|value| value.trim().to_owned()).collect()),
+        Matcher::InUser(payload) => CompiledMatcher::InUser(payload.split('/').map(|value| value.trim().to_owned()).collect()),
         Matcher::Process {
             kind,
             pattern,

@@ -46,7 +46,7 @@ export function extractBinary(asset, bytes) {
     const name = bytes.subarray(offset + 46, offset + 46 + nameLength).toString('utf8')
     const payloadStart = localOffset + 30 + bytes.readUInt16LE(localOffset + 26) + bytes.readUInt16LE(localOffset + 28)
     const payload = bytes.subarray(payloadStart, payloadStart + compressed)
-    if (/(^|\/)(mihomo|mihomo\.exe)$/.test(name)) {
+    if (/(^|\/)mihomo(?:-windows-[\w-]+)?(?:\.exe)?$/.test(name)) {
       if (method === 0) binary = payload
       else if (method === 8) binary = inflateRawSync(payload)
       else throw new Error(`${asset}: unsupported compression method ${method}`)
@@ -59,8 +59,9 @@ export function extractBinary(asset, bytes) {
 
 // Materializes the executable next to the cache under a content-addressed name so repeated
 // runs reuse the same path and the binary can never be confused with the archive digest.
-async function materialize(cacheDir, binary) {
-  const path = resolve(cacheDir, 'baseline', `mihomo-${sha256(binary).slice(0, 12)}`)
+async function materialize(cacheDir, binary, target) {
+  const extension = target.startsWith('windows-') ? '.exe' : ''
+  const path = resolve(cacheDir, 'baseline', `mihomo-${sha256(binary).slice(0, 12)}${extension}`)
   const existing = await readFile(path).catch(() => null)
   if (!existing || sha256(existing) !== sha256(binary)) {
     await writeAtomic(path, binary)
@@ -86,7 +87,7 @@ export async function resolveBaseline({ cacheDir = defaultCacheDir, target = cur
   const archive = await fetchVerified(`https://github.com/${desktop.repository}/releases/download/${desktop.version}/${entry.asset}`,
     resolve(cacheDir, 'baseline', desktop.version, entry.asset), entry.sha256)
   const binary = extractBinary(entry.asset, await readFile(archive.path))
-  const path = await materialize(cacheDir, binary)
+  const path = await materialize(cacheDir, binary, target)
   let reported = null
   try {
     reported = /^Mihomo Meta (\S+) (\S+ \S+)?/.exec((await run(path, ['-v'], { timeout: 30000 })).stdout) ?? null

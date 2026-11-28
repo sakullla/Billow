@@ -114,10 +114,10 @@ pub(super) async fn serve(
                 },
                 queue,
             };
-            let forced = listener.entry.proxy;
+            let entry = listener.entry.clone();
             let keepalive = session.runtime.config.tcp_keepalive;
             tasks.spawn(crate::outbound::with_tcp_keepalive(keepalive, async move {
-                let _ = route_udp(None, &mut source, id, &session, local.port(), forced).await;
+                let _ = route_udp(None, &mut source, id, &session, local.port(), Some(&entry)).await;
                 (key, id)
             }));
         }

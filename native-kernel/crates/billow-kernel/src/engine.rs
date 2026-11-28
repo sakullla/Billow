@@ -146,6 +146,10 @@ pub(crate) struct OpenConnection {
     pub network: &'static str,
     pub process_name: Option<String>,
     pub process_path: Option<String>,
+    pub uid: Option<u32>,
+    pub dscp: u8,
+    pub inbound_name: String,
+    pub inbound_user: Option<String>,
     pub inbound_port: u16,
     pub chains: Vec<String>,
     pub rule: String,
@@ -1390,6 +1394,8 @@ async fn serve(
             protocol: inbound::Protocol::Forward,
             command: inbound::Command::Connect,
             headers: Vec::new(),
+            http_forward: None,
+            auth_user: None,
         }),
         _ => tokio::time::timeout(
             context.limits.handshake_timeout,
@@ -1587,7 +1593,8 @@ async fn resolve_for_rules(context: &SessionContext, host: &str) -> Option<IpAdd
 pub(crate) async fn rule_decision(context: &SessionContext, target: &mut Target) -> RuleMatch {
     use crate::config::FindProcessMode;
     let process_mode = context.runtime.config.find_process_mode;
-    if cfg!(windows) && process_mode == FindProcessMode::Always && !target.process_checked {
+    let process_available = crate::process::available();
+    if process_available && process_mode == FindProcessMode::Always && !target.process_checked {
         lookup_process(target).await;
     }
     let action = match context.runtime.mode() {
@@ -1613,7 +1620,7 @@ pub(crate) async fn rule_decision(context: &SessionContext, target: &mut Target)
     }
     let mut input = MatchInput::default();
     loop {
-        let find_process = cfg!(windows) && process_mode == FindProcessMode::Strict && !target.process_checked;
+        let find_process = process_available && process_mode == FindProcessMode::Strict && !target.process_checked;
         match context.runtime.rules.evaluate_with_process(target, input, 0, find_process) {
             MatchStep::Matched(found) => return found,
             MatchStep::Fallthrough => return RuleSet::fallthrough_match(),
@@ -1632,10 +1639,10 @@ pub(crate) async fn rule_decision(context: &SessionContext, target: &mut Target)
 
 async fn lookup_process(target: &mut Target) {
     target.process_checked = true;
-    if let Some(path) = crate::process::find(target.network, target.source_ip, target.source_port).await {
-        target.process_name = std::path::Path::new(&path).file_name()
-            .map(|name| name.to_string_lossy().into_owned());
-        target.process_path = Some(path);
+    if let Some(owner) = crate::process::find(target.network, target.source_ip, target.source_port, target.process_peer).await {
+        target.process_name = owner.name;
+        target.process_path = owner.path;
+        target.uid = owner.uid;
     }
 }
 
@@ -1827,6 +1834,9 @@ pub(crate) fn rule_type_name(matcher: &Matcher) -> String {
         "DST-PORT" => "DstPort",
         "IN-PORT" => "InPort",
         "IN-TYPE" => "InType",
+        "IN-NAME" => "InName",
+        "IN-USER" => "InUser",
+        "UID" => "Uid",
         "PROCESS-NAME" => "ProcessName",
         "PROCESS-PATH" => "ProcessPath",
         "PROCESS-NAME-REGEX" => "ProcessNameRegex",
@@ -1877,7 +1887,7 @@ async fn serve_request(
     let counters = &context.counters;
     let config: &Config = &context.runtime.config;
 
-    let request = match request {
+    let mut request = match request {
         Ok(request) => request,
         Err(err) => {
             warn!(session = id, peer = %peer, code = err.code(), "handshake failed: {err}");
@@ -1885,17 +1895,22 @@ async fn serve_request(
         }
     };
     let protocol = request.protocol;
-    if protocol == inbound::Protocol::HttpConnect && !inbound::http_authorized(&request, auth) {
-        info!(session = id, peer = %peer, "HTTP CONNECT without a valid Proxy-Authorization");
-        inbound::reply_http_auth_required(&mut client).await;
-        return Err(SessionOutcome::Failed);
+    if matches!(protocol, inbound::Protocol::HttpConnect | inbound::Protocol::HttpForward) {
+        request.auth_user = match inbound::http_auth_user(&request, auth) {
+            Ok(user) => user,
+            Err(()) => {
+                info!(session = id, peer = %peer, "HTTP request without a valid Proxy-Authorization");
+                inbound::reply_http_auth_required(&mut client).await;
+                return Err(SessionOutcome::Failed);
+            }
+        };
     }
     if request.command == inbound::Command::UdpAssociate {
         if entry.is_some_and(|entry| !entry.udp) {
             inbound::reply_failure(&mut client, protocol, 0x07).await;
             return Err(SessionOutcome::Rejected);
         }
-        return serve_udp_associate(client, peer, id, context, config, entry.and_then(|entry| entry.proxy)).await;
+        return serve_udp_associate(client, peer, id, context, entry).await;
     }
     let raw_ip: Option<IpAddr> = request.host.parse().ok();
     // Pinned `preHandleMetadata`: a fake-ip/redir-host mapped address becomes
@@ -1913,17 +1928,21 @@ async fn serve_request(
         .with_port(request.port)
         .with_network(NetworkKind::Tcp)
         .with_source(peer.ip(), peer.port())
+        .with_process_peer(client.local_addr().ok())
         .with_inbound(
             inbound_port,
             match protocol {
                 inbound::Protocol::Socks5 => InType::Socks5,
                 inbound::Protocol::HttpConnect => InType::Https,
+                inbound::Protocol::HttpForward => InType::Http,
                 inbound::Protocol::Forward => InType::Tunnel,
             },
         );
+    target.in_name = entry.and_then(|entry| entry.route_name.clone());
+    target.in_user = request.auth_user.take();
     let decision = match entry.and_then(|entry| entry.proxy) {
         Some(action) => {
-            if cfg!(windows) && config.find_process_mode == crate::config::FindProcessMode::Always {
+            if crate::process::available() && config.find_process_mode == crate::config::FindProcessMode::Always {
                 lookup_process(&mut target).await;
             }
             forced_action(action)
@@ -1997,7 +2016,7 @@ async fn serve_request(
     };
     let rule_kind = rule_type_name(&decision.rule.matcher);
     let rule_payload = rule_payload_text(&decision.rule.matcher);
-    let (upstream, outbound, outbound_kind): (Box<dyn outbound::Stream>, String, &str) = match selected {
+    let (mut upstream, outbound, outbound_kind): (Box<dyn outbound::Stream>, String, &str) = match selected {
         Selected::Direct => {
             let stream = match tokio::time::timeout(
                 limits.dial_timeout,
@@ -2103,6 +2122,24 @@ async fn serve_request(
 
     let upload = Arc::new(AtomicU64::new(0));
     let download = Arc::new(AtomicU64::new(0));
+    let body_len = if let Some(forward) = request.http_forward {
+        if upstream.write_all(forward.head.as_bytes()).await.is_err() {
+            inbound::reply_failure(&mut client, protocol, 0x01).await;
+            return Err(SessionOutcome::Failed);
+        }
+        let written = forward.head.len() as u64;
+        upload.store(written, Ordering::Relaxed);
+        counters.bytes_up.fetch_add(written, Ordering::Relaxed);
+        if forward.expect_continue
+            && forward.body_len > 0
+            && client.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.is_err()
+        {
+            return Err(SessionOutcome::Failed);
+        }
+        Some(forward.body_len)
+    } else {
+        None
+    };
     let _connection = context.connections.register(OpenConnection {
         id: uuid::Uuid::new_v4().to_string(),
         host: host.clone(),
@@ -2113,11 +2150,16 @@ async fn serve_request(
         kind: match protocol {
             inbound::Protocol::Socks5 => "Socks5",
             inbound::Protocol::HttpConnect => "HTTPS",
+            inbound::Protocol::HttpForward => "HTTP",
             inbound::Protocol::Forward => "Tunnel",
         },
         network: "tcp",
+        inbound_name: target.inbound_name().to_owned(),
+        inbound_user: target.in_user,
         process_name: target.process_name,
         process_path: target.process_path,
+        uid: target.uid,
+        dscp: target.dscp,
         inbound_port,
         chains,
         rule: rule_kind,
@@ -2131,6 +2173,7 @@ async fn serve_request(
     let relayed = relay(
         client,
         upstream,
+        body_len,
         limits.buffer_size,
         limits.half_close_timeout,
         upload,
@@ -2165,8 +2208,7 @@ async fn serve_udp_associate(
     peer: SocketAddr,
     id: u64,
     context: &SessionContext,
-    config: &Config,
-    forced_proxy: Option<Action>,
+    entry: Option<&ExtraInbound>,
 ) -> Result<(), SessionOutcome> {
     let local = client.local_addr().map_err(|_| SessionOutcome::Failed)?;
     let relay = match tokio::net::UdpSocket::bind((local.ip(), 0)).await {
@@ -2179,9 +2221,9 @@ async fn serve_udp_associate(
     };
     let relay_addr = relay.local_addr().map_err(|_| SessionOutcome::Failed)?;
     inbound::reply_udp_associate(&mut client, relay_addr).await.map_err(|_| SessionOutcome::Failed)?;
-    info!(session = id, peer = %peer, relay = %relay_addr, config = %config.digest, "UDP association established");
+    info!(session = id, peer = %peer, relay = %relay_addr, config = %context.runtime.config.digest, "UDP association established");
     let mut source = UdpSource::Socks { relay, peer };
-    route_udp(Some(&mut client), &mut source, id, context, local.port(), forced_proxy).await
+    route_udp(Some(&mut client), &mut source, id, context, local.port(), entry).await
 }
 
 enum UdpSource {
@@ -2243,9 +2285,9 @@ async fn route_udp(
     id: u64,
     context: &SessionContext,
     inbound_port: u16,
-    forced_proxy: Option<Action>,
+    entry: Option<&ExtraInbound>,
 ) -> Result<(), SessionOutcome> {
-    let route = Box::pin(serve_udp_associate_inner(client, source, id, context, inbound_port, forced_proxy));
+    let route = Box::pin(serve_udp_associate_inner(client, source, id, context, inbound_port, entry));
     match context.runtime.dns.clone() {
         Some(dns) => outbound::with_proxy_dns(dns, route).await,
         None => route.await,
@@ -2323,13 +2365,14 @@ async fn serve_udp_associate_inner(
     id: u64,
     context: &SessionContext,
     inbound_port: u16,
-    forced_proxy: Option<Action>,
+    entry: Option<&ExtraInbound>,
 ) -> Result<(), SessionOutcome> {
     let limits = context.limits;
     let counters = &context.counters;
     let peer = udp.peer();
     let forwarding = matches!(udp, UdpSource::Forward { .. });
     let in_type = if forwarding { InType::Tunnel } else { InType::Socks5 };
+    let forced_proxy = entry.and_then(|entry| entry.proxy);
     macro_rules! resolve_chain {
         ($proxy:ident, $network:expr, $failed:ident) => {{
             match context.runtime.groups.proxy_chain(&$proxy, $network) {
@@ -2595,6 +2638,7 @@ async fn serve_udp_associate_inner(
                     .with_network(NetworkKind::Udp)
                     .with_source(source.ip(), source.port())
                     .with_inbound(inbound_port, in_type);
+                udp_target.in_name = entry.and_then(|entry| entry.route_name.clone());
                 if let Some((peer, checked, name, path)) = &process_owner {
                     if *peer == source && checked.elapsed() < Duration::from_secs(2) {
                         udp_target = udp_target.with_process(name.as_deref(), path.as_deref());
@@ -3895,6 +3939,7 @@ struct Relayed {
 async fn relay(
     client: TcpStream,
     upstream: Box<dyn outbound::Stream>,
+    body_len: Option<u64>,
     buffer_size: usize,
     linger: Duration,
     up_bytes: Arc<AtomicU64>,
@@ -3904,7 +3949,14 @@ async fn relay(
 ) -> Relayed {
     let (client_r, client_w) = client.into_split();
     let (upstream_r, upstream_w) = tokio::io::split(upstream);
-    let upload = copy_half(client_r, upstream_w, buffer_size, up_bytes.clone(), total_up);
+    let upload = async {
+        // A forward request owns one outbound decision. Stop after its body
+        // so extra requests on the same socket cannot reuse that decision.
+        match body_len {
+            Some(limit) => copy_half(client_r.take(limit), upstream_w, buffer_size, up_bytes.clone(), total_up).await,
+            None => copy_half(client_r, upstream_w, buffer_size, up_bytes.clone(), total_up).await,
+        }
+    };
     let download = copy_half(upstream_r, client_w, buffer_size, down_bytes.clone(), total_down);
     tokio::pin!(upload);
     tokio::pin!(download);

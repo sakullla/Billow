@@ -6,7 +6,7 @@
 // sequence: auth failures, routing/status codes, CORS preflight, configs
 // GET/PATCH/PUT (reload), proxies/selection/delay, rules, providers (list,
 // update success/failure), connections (list + DELETE), traffic/logs first
-// frames, the Unix socket and the TLS listener.
+// frames, the local socket or named pipe, and the TLS listener.
 //
 // Command:
 //   node tool/kernel-compat/t25-differential.mjs \
@@ -18,14 +18,17 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import http from 'node:http'
 import https from 'node:https'
 import net from 'node:net'
+import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { reservePort } from './ports.mjs'
+import { reserveMixedPort, reservePort } from './ports.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 
 const SECRET = 't25-secret'
+const localTransport = process.platform === 'win32' ? 'pipe' : 'unix'
+const localCase = localTransport === 'pipe' ? 'named-pipe' : 'unix-socket'
 
 function parseArgs(argv) {
   const args = { mihomo: null, rust: null, out: null, keep: false }
@@ -47,14 +50,14 @@ function sleep(ms) {
 // Local peers: a held tunnel target and a delay target.
 // ---------------------------------------------------------------------------
 
-function startHeldServer() {
+function startHeldServer(reply = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok') {
   const clients = []
   const server = net.createServer((socket) => {
     clients.push(socket)
     socket.on('data', () => {
       if (!socket.wroteHead) {
         socket.wroteHead = true
-        socket.write('HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok')
+        if (reply !== null) socket.write(reply)
       }
     })
     socket.on('error', () => {})
@@ -131,7 +134,7 @@ function requestNode(module, options, body) {
   })
 }
 
-function fetchUnix(socketPath, method, path, headers = {}, body = null) {
+function fetchLocal(socketPath, method, path, headers = {}, body = null) {
   return requestNode(
     http,
     {
@@ -218,13 +221,13 @@ async function freePort() {
   return reservePort()
 }
 
-function engineConfig({ mixed, controller, unixPath, tlsPort, certPath, keyPath }) {
+function engineConfig({ mixed, controller, localPath, tlsPort, certPath, keyPath, rejectPort }) {
   return `mixed-port: ${mixed}
 mode: rule
 log-level: info
 ipv6: true
 external-controller: 127.0.0.1:${controller}
-external-controller-unix: ${unixPath}
+external-controller-${localTransport}: ${JSON.stringify(localPath)}
 external-controller-tls: 127.0.0.1:${tlsPort}
 secret: ${SECRET}
 external-controller-cors: {allow-origins: ["*"], allow-private-network: true}
@@ -232,7 +235,7 @@ tls:
   certificate: ${certPath}
   private-key: ${keyPath}
 proxies:
-  - {name: n1, type: socks5, server: 127.0.0.1, port: 1}
+  - {name: n1, type: socks5, server: 127.0.0.1, port: ${rejectPort}}
   - {name: n2, type: http, server: 127.0.0.1, port: 2}
 proxy-groups:
   - {name: Sel, type: select, proxies: [n1, n2, DIRECT]}
@@ -327,6 +330,7 @@ async function main() {
     process.exit(2)
   }
   const root = await mkdtemp(join(tmpdir(), 'billow-t25-'))
+  const rejectingProxy = await startHeldServer(Buffer.from([5, 255]))
 
   const engines = {}
   for (const engine of ['mihomo', 'rust']) {
@@ -346,10 +350,13 @@ async function main() {
       throw new Error(`openssl certificate generation failed: ${openssl.stderr}`)
     }
     const config = {
-      mixed: await freePort(),
+      mixed: await reserveMixedPort(),
       controller: await freePort(),
       tlsPort: await freePort(),
-      unixPath: join(root, `${engine}.sock`),
+      rejectPort: rejectingProxy.port,
+      localPath: localTransport === 'pipe'
+        ? `\\\\.\\pipe\\billow-t25-${randomUUID()}`
+        : join(root, `${engine}.sock`),
       certPath,
       keyPath,
     }
@@ -374,6 +381,7 @@ async function main() {
   }
 
   const held = await startHeldServer()
+  const stalled = await startHeldServer(null)
   const delay = await startDelayServer()
   const auth = { Authorization: `Bearer ${SECRET}` }
   const results = []
@@ -611,7 +619,23 @@ async function main() {
       results.push(compareObject('delay-unknown-proxy', leftBad, rightBad, ['status', 'body']))
       const dead = await engines.rust.authed('GET', '/proxies/n1/delay?timeout=500&url=http://127.0.0.1:9/')
       const deadPinned = await engines.mihomo.authed('GET', '/proxies/n1/delay?timeout=500&url=http://127.0.0.1:9/')
-      results.push(compareStatus('delay-dead-node', deadPinned, dead))
+      results.push({
+        id: 'delay-rejected',
+        equal: deadPinned.status === 503 && dead.status === 503,
+        mihomo: { status: deadPinned.status },
+        rust: { status: dead.status },
+      })
+      const stalledQuery = `?timeout=500&url=${encodeURIComponent(`http://127.0.0.1:${stalled.port}/`)}`
+      const stalledReplies = await Promise.all([
+        engines.mihomo.authed('GET', `/proxies/DIRECT/delay${stalledQuery}`),
+        engines.rust.authed('GET', `/proxies/DIRECT/delay${stalledQuery}`),
+      ])
+      results.push({
+        id: 'delay-timeout',
+        equal: stalledReplies.every((reply) => reply.status === 504),
+        mihomo: { status: stalledReplies[0].status },
+        rust: { status: stalledReplies[1].status },
+      })
     }
 
     {
@@ -831,21 +855,21 @@ async function main() {
       })
     }
 
-    // Unix socket: pinned starts it without a secret (socket permissions).
+    // Local transports rely on the OS permissions of the socket or pipe.
     {
-      const left = await fetchUnix(engines.mihomo.unixPath, 'GET', '/version')
-      const right = await fetchUnix(engines.rust.unixPath, 'GET', '/version')
+      const left = await fetchLocal(engines.mihomo.localPath, 'GET', '/version')
+      const right = await fetchLocal(engines.rust.localPath, 'GET', '/version')
       results.push({
-        id: 'unix-socket-version',
+        id: `${localCase}-version`,
         equal: left.status === right.status && left.status === 200,
         mihomo: { status: left.status },
         rust: { status: right.status },
-        note: 'Neither engine requires the Bearer secret on the Unix socket.',
+        note: 'The local transport is tested without a Bearer secret.',
       })
-      const leftAuth = await fetchUnix(engines.mihomo.unixPath, 'GET', '/configs', auth)
-      const rightAuth = await fetchUnix(engines.rust.unixPath, 'GET', '/configs', auth)
+      const leftAuth = await fetchLocal(engines.mihomo.localPath, 'GET', '/configs', auth)
+      const rightAuth = await fetchLocal(engines.rust.localPath, 'GET', '/configs', auth)
       results.push({
-        id: 'unix-socket-configs',
+        id: `${localCase}-configs`,
         equal:
           leftAuth.status === rightAuth.status &&
           jsonOf(leftAuth)?.['mixed-port'] === engines.mihomo.mixed &&
@@ -930,7 +954,8 @@ async function main() {
         const right = await engines.rust.request('GET', path, { headers: auth })
         results.push({
           id: `unimplemented${path.replaceAll('/', '-')}`,
-          equal: right.status === 404,
+          equal: left.status === right.status,
+          knownDivergence: left.status === 405 && right.status === 404,
           mihomo: { status: left.status },
           rust: { status: right.status },
           note: 'The Rust kernel returns an explicit 404 for a pinned endpoint it does not implement; recorded in evidence/t25-controller.md.',
@@ -964,6 +989,8 @@ async function main() {
     }
   } finally {
     await held.close()
+    await stalled.close()
+    await rejectingProxy.close()
     await delay.close()
     for (const engine of Object.values(engines)) {
       engine.child.kill('SIGTERM')
@@ -978,8 +1005,8 @@ async function main() {
   }
 
   const pass = results.filter((result) => result.equal).length
-  const differ = results.filter((result) => !result.equal && !result.note).length
-  const recorded = results.filter((result) => !result.equal && result.note).length
+  const differ = results.filter((result) => !result.equal && !result.knownDivergence).length
+  const recorded = results.filter((result) => result.knownDivergence).length
   const evidence = {
     format: 't25-differential',
     version: 1,

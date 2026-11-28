@@ -161,6 +161,7 @@ pub struct IpPacket<'a> {
     pub src: IpAddr,
     pub dst: IpAddr,
     pub protocol: u8,
+    pub dscp: u8,
     pub payload: &'a [u8],
 }
 
@@ -209,6 +210,7 @@ fn parse_ipv4(bytes: &[u8]) -> Result<IpPacket<'_>, IpError> {
         src: IpAddr::V4(Ipv4Addr::new(bytes[12], bytes[13], bytes[14], bytes[15])),
         dst: IpAddr::V4(Ipv4Addr::new(bytes[16], bytes[17], bytes[18], bytes[19])),
         protocol,
+        dscp: bytes[1] >> 2,
         payload: &bytes[header_len..total_len],
     })
 }
@@ -244,6 +246,7 @@ fn parse_ipv6(bytes: &[u8]) -> Result<IpPacket<'_>, IpError> {
         src: IpAddr::V6(Ipv6Addr::from(src)),
         dst: IpAddr::V6(Ipv6Addr::from(dst)),
         protocol: next_header,
+        dscp: ((bytes[0] & 0x0f) << 2) | (bytes[1] >> 6),
         payload: &bytes[40..end],
     })
 }

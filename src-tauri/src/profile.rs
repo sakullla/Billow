@@ -1807,8 +1807,10 @@ fn spawn_log_buffer(streams: Vec<LogReader>) -> CapturedLogs {
                     if !text.is_empty() {
                         let item = diagnostics::parse_log_line(text).unwrap_or_else(|| {
                             let (hint, hint_kind) = diagnostics::log_hint(text);
+                            let startup = text.starts_with("features: mixed-inbound(")
+                                || (text.starts_with("instance=") && parse_kernel_identity(text).is_some());
                             LogView {
-                                level: if stderr { "error" } else { "info" }.to_string(),
+                                level: if stderr && !startup { "error" } else { "info" }.to_string(),
                                 message: text.to_string(),
                                 time_ms: now_ms(),
                                 hint,
@@ -2014,7 +2016,12 @@ impl ProcessRuntime {
                 match live_tun_fd_argument(fd, descriptor_is_open) {
                     Some(value) => {
                         #[cfg(target_os = "android")]
-                        takeover::inherit_vpn_tunnel(&mut command, Some(i64::from(fd)))?;
+                        {
+                            takeover::inherit_vpn_tunnel(&mut command, Some(i64::from(fd)))?;
+                            if let Some(socket) = takeover::process_lookup_socket() {
+                                command.env("BILLOW_ANDROID_PROCESS_SOCKET", socket);
+                            }
+                        }
                         command.arg("--tun-fd").arg(value);
                     }
                     None => self.tun_fd = None,
@@ -3986,10 +3993,9 @@ impl ProfileBook {
                 // Desktop (Mihomo or the native kernel) follows the launcher's TUN
                 // switch; Android passes the VpnService fd as argv and iOS uses its
                 // Packet Tunnel, so their YAML is left untouched here.
-                if self.engine == Engine::Rust && !desktop {
-                    strip_tun(&yaml).map(|yaml| (yaml, port))
-                } else if desktop {
-                    force_tun(&yaml, self.takeover.tun, None).map(|yaml| (yaml, port))
+                if self.engine == Engine::Rust || desktop {
+                    self.stage_tun(self.engine, &yaml, self.takeover.tun, None)
+                        .map(|yaml| (yaml, port))
                 } else {
                     Ok((yaml, port))
                 }
@@ -4455,11 +4461,27 @@ impl ProfileBook {
     }
 
     fn stage_tun(&self, engine: Engine, yaml: &str, enabled: bool, fd: Option<i32>) -> Result<String, String> {
-        if engine == Engine::Rust && self.platform != ClientPlatform::Desktop {
-            strip_tun(yaml)
+        let staged = if engine == Engine::Rust && self.platform != ClientPlatform::Desktop {
+            strip_tun(yaml)?
         } else {
-            force_tun(yaml, enabled, fd)
+            force_tun(yaml, enabled, fd)?
+        };
+        let supports_process_lookup = match self.platform {
+            ClientPlatform::Desktop => cfg!(windows),
+            ClientPlatform::Android => true,
+            _ => false,
+        };
+        if engine != Engine::Rust || !supports_process_lookup {
+            return Ok(staged);
         }
+        let mut config: Value = serde_yaml::from_str(&staged).map_err(|_| content_error())?;
+        let map = config.as_mapping_mut().ok_or_else(content_error)?;
+        let key = Value::String("find-process-mode".to_string());
+        if map.contains_key(&key) {
+            return Ok(staged);
+        }
+        map.insert(key, Value::String("always".into()));
+        serde_yaml::to_string(&config).map_err(|_| content_error())
     }
 
     /// Supplies the local controller both engines use to publish provider
@@ -13261,6 +13283,33 @@ proxy-groups:
             Err(StartError::Idle(message) | StartError::Failed(message)) => panic!("{message}"),
         };
         assert!(!yaml.contains("tun:"), "{yaml}");
+        let value: Value = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(value["find-process-mode"].as_str(), Some("always"));
+    }
+
+    #[test]
+    fn rust_process_lookup_default_preserves_explicit_modes() {
+        let dir = temp_dir("engine-process-mode");
+        let mut book = ProfileBook::open(&dir.0);
+        for platform in [ClientPlatform::Desktop, ClientPlatform::Android] {
+            book.set_platform(platform);
+            for engine in [Engine::Rust, Engine::Mihomo] {
+                for mode in [None, Some("strict"), Some("off")] {
+                    let mut yaml = "mixed-port: 7890\n".to_string();
+                    if let Some(mode) = mode {
+                        yaml.push_str(&format!("find-process-mode: {mode}\n"));
+                    }
+                    let yaml = book.stage_tun(engine, &yaml, false, None).unwrap();
+                    let value: Value = serde_yaml::from_str(&yaml).unwrap();
+                    let default = engine == Engine::Rust
+                        && (platform == ClientPlatform::Android || cfg!(windows));
+                    assert_eq!(
+                        value["find-process-mode"].as_str(),
+                        mode.or(default.then_some("always"))
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -13863,6 +13912,19 @@ proxy-groups:
         assert_eq!(listen.port(), 7890);
         assert!(parse_kernel_identity("features: mixed").is_none());
         assert!(parse_kernel_identity("instance=- pid=1 listen=127.0.0.1:1").is_none());
+    }
+
+    #[test]
+    fn merged_kernel_output_preserves_the_native_startup_and_error_levels() {
+        let lines = concat!(
+            "features: mixed-inbound(tcp,http-connect,http-forward,socks5)\n",
+            "instance=6f1c pid=42 version=0.1.1 listen=127.0.0.1:7890\n",
+            "listen failed\n",
+        );
+        let captured = spawn_log_buffer(vec![(Box::new(std::io::Cursor::new(lines)), true)]);
+        let levels = captured.drain_after_exit().into_iter()
+            .map(|entry| entry.level).collect::<Vec<_>>();
+        assert_eq!(levels, ["info", "info", "error"]);
     }
 
     #[test]

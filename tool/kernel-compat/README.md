@@ -51,7 +51,9 @@ node tool/kernel-compat/runner.mjs \
 
 # T24 rules/providers/GEO differential: the same rule and provider files are
 # served from a loopback HTTP server and read from temp directories, then each
-# CONNECT is sent to the pinned Mihomo and the Rust kernel. GeoSite.dat/
+# CONNECT or forward request is sent to the pinned Mihomo and the Rust kernel.
+# On Windows the probe also checks PROCESS rules against its live socket owner.
+# GeoSite.dat/
 # GeoIP.dat are generated from the pinned protobuf shapes; MRS is the checked-in
 # Tauri fixture. Pass --mmdb-dir with decompressed Country.mmdb/ASN.mmdb to add
 # the MaxMind and IP-ASN cases (brotli -dk src-tauri/resources/runtime/geo/*.mmdb.br).
@@ -85,7 +87,7 @@ node tool/kernel-compat/t23-differential.mjs \
 # listeners through auth failures, routing/status mistakes, CORS preflight,
 # /configs GET/PATCH/PUT reload, selection/delay, providers (update success and
 # failure), connections (list + DELETE), /traffic and /logs first frames, the
-# Unix socket and the TLS listener. Both engines get a self-signed certificate
+# Unix socket (named pipe on Windows) and the TLS listener. Both engines get a self-signed certificate
 # generated with openssl inside each engine's home directory.
 node tool/kernel-compat/t25-differential.mjs \
   --mihomo <path-to-mihomo> --rust <path-to-billow-kernel> \
@@ -133,11 +135,10 @@ judgement for either:
 
 The Rust CLI rejects `mixed-port: 0`, so the runner always passes the allocated port with
 `--port` as well as writing it into the YAML. A Rust kernel start that fails before listening
-is recorded as `startup-failed` with the CLI's own stderr (for example
-`[unsupported] unsupported configuration: top-level key 'sniffer' with enable: true is not
-implemented (sniffing is T7)`); that is the remaining coverage gap, never a pass. The Rust CLI accepts only
-HTTP CONNECT (a forward GET is rejected with `405`/`unsupported_protocol`), so fixtures for it
-use `method: connect`.
+is recorded as `startup-failed` with the CLI's own stderr. The Rust mixed
+inbound accepts both HTTP CONNECT and absolute-form HTTP requests. Forward
+requests use one upstream connection per request and accept bodies with
+`Content-Length`.
 
 ## Rust coverage and real-peer evidence
 
@@ -407,20 +408,14 @@ and control-API cases are reported as `not-applicable` rather than as passes.
 Covered by the current fixtures: config acceptance/rejection, HTTP CONNECT and forward
 requests on the mixed inbound through a hosts-mapped DIRECT exit, an address-routed CONNECT
 accepted by both engines, REJECT, selector switching through the control API, and unknown
-proxy targets. A valid configuration using `hosts`, `proxies`/`proxy-groups`, `lan-allowed-ips`
-and a forward request (`fixtures/full-config.yaml`) is accepted by Mihomo and rejected by the
-Rust kernel with `[unsupported]` because `hosts` (T5) is still missing; the report keeps that
-difference as an open gap.
+proxy targets. The dedicated T22–T25 probes add DNS, selection, rule matching and the
+control API, with a report for each run.
 
 The fixtures are about the inbound/rules/config surface. Protocol outbounds are verified
 against the same pinned binary in `native-kernel/tests/mihomo_peers.rs` and summarised in
 `evidence/protocol-peers.json`, because a fixture would need a real proxy peer, not just the
 echo endpoint. Current gaps, recorded rather than hidden:
 
-- `hosts`, DNS answer contents, `proxy-groups`, providers, the full controller and rule
-  families beyond the fixtures are T5; the capability index lists every one of them as
-  `unimplemented` for the Rust kernel.
-- SOCKS5/HTTP inbound UDP (`UDP ASSOCIATE`), TUN/system-proxy takeover and every platform
-  other than macOS arm64 are not covered by these runs.
+- Device TUN takeover and mobile app attribution require separate platform tests.
 - The capability index keeps every free-form field and platform-only construct under
   `unmapped`; those entries are never reported as compatible.

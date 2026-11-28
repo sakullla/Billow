@@ -193,6 +193,7 @@ impl Drop for TcpFlowRegistration {
 struct UdpIn {
     src: SocketAddr,
     dst: SocketAddr,
+    dscp: u8,
     payload: Vec<u8>,
 }
 
@@ -613,7 +614,7 @@ impl Tunnel {
             key,
             id,
         };
-        self.inner.spawn(tcp_flow(registration, tcp, receiver));
+        self.inner.spawn(tcp_flow(registration, tcp, receiver, parsed.dscp));
         Ingest::Accepted
     }
 
@@ -677,6 +678,7 @@ impl Tunnel {
         let command = UdpCommand::Datagram(UdpIn {
             src,
             dst,
+            dscp: parsed.dscp,
             payload: datagram.payload.to_vec(),
         });
         let sender = self
@@ -1031,6 +1033,7 @@ async fn tcp_flow(
     registration: TcpFlowRegistration,
     mut tcp: ServerTcp,
     mut rx: mpsc::Receiver<Vec<u8>>,
+    dscp: u8,
 ) {
     let inner = registration.inner.as_ref();
     let key = registration.key;
@@ -1051,6 +1054,7 @@ async fn tcp_flow(
         key.dst.port(),
         NetworkKind::Tcp,
         key.src,
+        dscp,
     )
     .await
     {
@@ -1192,8 +1196,12 @@ async fn tcp_flow(
         source_port: key.src.port(),
         kind: "Tun",
         network: "tcp",
+        inbound_name: target.inbound_name().to_owned(),
+        inbound_user: None,
         process_name: target.process_name.clone(),
         process_path: target.process_path.clone(),
+        uid: target.uid,
+        dscp: target.dscp,
         inbound_port: session.listen_port(),
         chains: routed.chains.clone(),
         rule: routed.rule_kind.clone(),
@@ -1511,6 +1519,7 @@ async fn handle_datagram(
         datagram.dst.port(),
         NetworkKind::Udp,
         datagram.src,
+        datagram.dscp,
     )
     .await
     {

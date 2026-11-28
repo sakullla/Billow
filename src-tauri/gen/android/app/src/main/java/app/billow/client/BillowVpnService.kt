@@ -29,6 +29,7 @@ import android.os.SystemClock
  */
 class BillowVpnService : VpnService() {
     private var tunnel: ParcelFileDescriptor? = null
+    private var ownerLookup: ConnectionOwnerLookup? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var networkCallback: DefaultNetworkCallback? = null
     private var idleReceiver: BroadcastReceiver? = null
@@ -69,6 +70,16 @@ class BillowVpnService : VpnService() {
             BillowVpnBridge.reportServiceDestroyed()
         }
         super.onDestroy()
+    }
+
+    @Synchronized
+    internal fun processLookupSocket(): String? {
+        if (Build.VERSION.SDK_INT < 29 || tunnel == null) return null
+        return try {
+            (ownerLookup ?: ConnectionOwnerLookup(applicationContext).also { ownerLookup = it }).name
+        } catch (_: java.io.IOException) {
+            null
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -143,6 +154,8 @@ class BillowVpnService : VpnService() {
 
     @Synchronized
     fun closeTunnel(): Boolean {
+        ownerLookup?.close()
+        ownerLookup = null
         unregisterNetworkMonitors()
         val opened = tunnel ?: return false
         opened.close()
@@ -308,6 +321,9 @@ class BillowVpnService : VpnService() {
 class BillowVpnBridge {
     companion object {
         const val REQUEST_CONSENT = 44
+
+        @JvmStatic
+        fun processLookupSocket(): String? = BillowStatus.service?.processLookupSocket()
 
         private var activityRef = java.lang.ref.WeakReference<Activity>(null)
 

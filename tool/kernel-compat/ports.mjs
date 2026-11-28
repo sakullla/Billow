@@ -1,5 +1,5 @@
-// Loopback port allocation. A port is obtained from the OS on 127.0.0.1 and must also be free
-// on ::1 so a kernel binding either family cannot collide with a previous run.
+// Loopback port allocation for the address the fixture will bind.
+import dgram from 'node:dgram'
 import net from 'node:net'
 
 // Source address for harness connections. A fixture that expects traffic from loopback must
@@ -17,6 +17,26 @@ export function reservePort(host = '127.0.0.1') {
       server.close(() => resolvePort(port))
     })
   })
+}
+
+// Mihomo's mixed inbound binds TCP and UDP on the same port. On Windows,
+// availability in the TCP port pool does not imply availability in UDP.
+export async function reserveMixedPort() {
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    const port = await reservePort()
+    const available = await new Promise((done) => {
+      const udp = dgram.createSocket('udp4')
+      udp.once('error', (error) => {
+        udp.close()
+        if (['EACCES', 'EADDRINUSE'].includes(error.code)) done(false)
+        else done(error)
+      })
+      udp.bind(port, '127.0.0.1', () => udp.close(() => done(true)))
+    })
+    if (available instanceof Error) throw available
+    if (available) return port
+  }
+  throw new Error('could not allocate a loopback TCP and UDP port')
 }
 
 export async function allocatePorts({ mixed = true, controller = false } = {}) {

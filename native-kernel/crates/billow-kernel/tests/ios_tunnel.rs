@@ -368,6 +368,41 @@ async fn udp_datagrams_cross_the_tunnel_in_both_directions() {
     device.tunnel.stop();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn tun_udp_routes_ipv4_and_ipv6_using_dscp_without_ecn() {
+    for (source, bind) in [(DEVICE_IP, "127.0.0.1:0"), ("fd00::2".parse().unwrap(), "[::1]:0")] {
+        let peer = UdpSocket::bind(bind).await.unwrap();
+        let target = peer.local_addr().unwrap();
+        let yaml = direct_config().replace("MATCH,DIRECT", "DSCP,46/20-22,DIRECT\n  - MATCH,REJECT");
+        let device = Device::start(&yaml, TunnelOptions::default());
+        let port = device.next_port();
+        let make_packet = |data: &[u8]| {
+            ipstack::build_udp_packet(source, target.ip(), port, target.port(), data, 64).unwrap()
+        };
+        device.send(&make_packet(b"default"));
+        let mut marked = make_packet(b"marked");
+        let traffic_class = (46 << 2) | 3;
+        if source.is_ipv4() {
+            marked[1] = traffic_class;
+            // Only the IPv4 DS field changed, so update the one's-complement
+            // checksum using the previous header sum.
+            let previous = u16::from_be_bytes([marked[10], marked[11]]);
+            let sum = u32::from(!previous) + u32::from(traffic_class);
+            let checksum = !((sum as u16) + ((sum >> 16) as u16));
+            marked[10..12].copy_from_slice(&checksum.to_be_bytes());
+        } else {
+            marked[0] |= traffic_class >> 4;
+            marked[1] |= traffic_class << 4;
+        }
+        device.send(&marked);
+        let mut buffer = [0u8; 32];
+        let received = tokio::time::timeout(Duration::from_secs(2), peer.recv(&mut buffer))
+            .await.unwrap().unwrap();
+        assert_eq!(&buffer[..received], b"marked");
+        device.tunnel.stop();
+    }
+}
+
 /// A minimal SOCKS5 server with a UDP relay: RFC 1928 method negotiation,
 /// `UDP ASSOCIATE`, and one datagram round-trip per client packet. It proves
 /// the TUN data plane really uses `Socks5Udp`, not a DIRECT fallback.

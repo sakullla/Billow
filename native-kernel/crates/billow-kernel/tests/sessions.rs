@@ -289,15 +289,15 @@ async fn handshake_failures_are_reported_and_sessions_reclaimed() {
     assert_eq!(socks5_command(running.proxy, 0x02).await.unwrap(), 0x07);
     assert_eq!(socks5_command(running.proxy, 0x03).await.unwrap(), 0x00);
 
-    // HTTP proxy request without CONNECT is refused with 405.
+    // Origin-form requests have no explicit proxy destination.
     let mut raw = tokio::net::TcpStream::connect(running.proxy).await.unwrap();
-    raw.write_all(b"GET http://example/ HTTP/1.1\r\nHost: example\r\n\r\n")
+    raw.write_all(b"GET / HTTP/1.1\r\nHost: example\r\n\r\n")
         .await
         .unwrap();
     let mut reply = Vec::new();
     let _ = raw.read_to_end(&mut reply).await;
     assert!(
-        reply.starts_with(b"HTTP/1.1 405 Method Not Allowed"),
+        reply.starts_with(b"HTTP/1.1 400 Bad Request"),
         "{}",
         String::from_utf8_lossy(&reply)
     );
@@ -307,11 +307,49 @@ async fn handshake_failures_are_reported_and_sessions_reclaimed() {
     })
     .await;
     let stats = running.kernel().stats();
-    // unknown byte, BIND and the non-CONNECT HTTP request fail; the UDP
+    // Unknown byte, BIND and the malformed HTTP request fail; the UDP
     // association completes when its control connection closes.
     assert_eq!(stats.failed, 3, "{stats:?}");
     assert_eq!(stats.completed, 1, "{stats:?}");
     assert_eq!(stats.active, 0);
+}
+
+#[tokio::test]
+async fn http_forward_applies_rules_and_rewrites_the_request() {
+    let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = origin.local_addr().unwrap();
+    let yaml = format!(
+        "{}authentication: ['user:secret']\n",
+        config_for(&["AND,((IN-TYPE,HTTP),(IN-NAME,missing/DEFAULT-MIXED),(IN-USER,blocked/user)),DIRECT", "MATCH,REJECT"])
+    );
+    let (running, _) = Running::start(&yaml, standard_limits());
+    let mut denied = tokio::net::TcpStream::connect(running.proxy).await.unwrap();
+    denied.write_all(format!("GET http://{addr}/ HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+    let mut reply = Vec::new();
+    denied.read_to_end(&mut reply).await.unwrap();
+    assert!(reply.starts_with(b"HTTP/1.1 407"), "{reply:?}");
+
+    let mut client = tokio::net::TcpStream::connect(running.proxy).await.unwrap();
+    let head = format!(
+        "POST http://{addr}/submit?key=value HTTP/1.1\r\nHost: ignored.test\r\n\
+         Proxy-Authorization: Basic dXNlcjpzZWNyZXQ=\r\nProxy-Connection: X-Internal\r\n\
+         X-Internal: secret\r\nX-End-To-End: kept\r\nContent-Length: 5\r\n\r\n"
+    );
+    client.write_all(format!("{head}hello").as_bytes()).await.unwrap();
+    let (mut upstream, _) = tokio::time::timeout(Duration::from_secs(2), origin.accept())
+        .await.unwrap().unwrap();
+    let mut request = String::new();
+    tokio::time::timeout(Duration::from_secs(2), upstream.read_to_string(&mut request))
+        .await.unwrap().unwrap();
+    assert_eq!(
+        request,
+        format!("POST /submit?key=value HTTP/1.1\r\nHost: {addr}\r\nx-end-to-end: kept\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+    );
+    upstream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await.unwrap();
+    upstream.shutdown().await.unwrap();
+    reply.clear();
+    client.read_to_end(&mut reply).await.unwrap();
+    assert!(reply.ends_with(b"\r\n\r\nok"), "{reply:?}");
 }
 
 #[tokio::test]

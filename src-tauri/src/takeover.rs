@@ -1305,6 +1305,24 @@ fn vpn_bridge_class<'local>(env: &mut jni::JNIEnv<'local>, activity: &jni::objec
 }
 
 #[cfg(target_os = "android")]
+pub fn process_lookup_socket() -> Option<String> {
+    let context = ndk_context::android_context();
+    let vm = unsafe { jni::JavaVM::from_raw(context.vm().cast()) }.ok()?;
+    let mut env = vm.attach_current_thread().ok()?;
+    let activity = unsafe { jni::objects::JObject::from_raw(context.context().cast()) };
+    let answer = env.with_local_frame(8, |env| -> jni::errors::Result<_> {
+        let Ok(class) = vpn_bridge_class(env, &activity) else { return Ok(None); };
+        let value = env.call_static_method(class, "processLookupSocket", "()Ljava/lang/String;", &[])?.l()?;
+        if value.is_null() { return Ok(None); }
+        let value = jni::objects::JString::from(value);
+        let value: String = env.get_string(&value)?.into();
+        Ok(Some(value))
+    });
+    if answer.is_err() { let _ = env.exception_clear(); }
+    answer.ok().flatten()
+}
+
+#[cfg(target_os = "android")]
 fn android_prepare() -> Result<bool, String> {
     VPN_CONSENT.store(false, Ordering::SeqCst);
     VPN_CONSENT_READY.store(false, Ordering::SeqCst);

@@ -132,11 +132,11 @@ fn controller_listeners_secret_and_cors_are_parsed() {
 fn rejects_unimplemented_rule_types_and_outbounds() {
     for line in [
         "UID,1000,DIRECT",
-        "DSCP,4,DIRECT",
-        "IN-USER,alice,DIRECT",
-        "IN-NAME,DEFAULT-MIXED,DIRECT",
         "REMATCH-NAME,x,DIRECT",
     ] {
+        if cfg!(target_os = "android") && line.starts_with("UID,") {
+            continue;
+        }
         let yaml = format!("rules: ['{line}']\n");
         assert!(
             err_tag(&yaml).starts_with("unsupported"),
@@ -150,6 +150,20 @@ fn rejects_unimplemented_rule_types_and_outbounds() {
     assert!(err_tag("rules: ['MATCH,PASS']\n").starts_with("unsupported"));
     // Unknown parameters are named instead of silently ignored.
     assert!(err_tag("rules: ['DOMAIN,a.example,DIRECT,src']\n").starts_with("unsupported"));
+}
+
+#[test]
+fn dscp_rejects_values_outside_the_ip_header_field() {
+    assert!(load_config("rules: ['DSCP,0/46-41,DIRECT']\n", "test.yaml").is_ok());
+    assert!(err_tag("rules: ['DSCP,64,DIRECT']\n").starts_with("invalid_value"));
+}
+
+#[test]
+fn inbound_name_and_user_reject_empty_list_elements() {
+    for rule in ["IN-NAME,default/ ,DIRECT", "IN-USER,user//other,DIRECT"] {
+        let yaml = format!("rules: ['{rule}']\n");
+        assert!(err_tag(&yaml).starts_with("invalid_value"), "{rule}");
+    }
 }
 
 #[test]

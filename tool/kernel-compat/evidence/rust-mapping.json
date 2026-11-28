@@ -1918,14 +1918,15 @@
     },
     "PROCESS-NAME": {
       "status": "partial",
-      "reason": "process metadata is matched when the host supplies it; the mixed inbound has no process lookup (find-process-mode is T6/T22 scope)",
+      "reason": "Windows looks up process names on mixed and TUN inbounds. On Android 10+ the VPN host resolves the UID to a unique package. Other hosts lack native owner lookup.",
       "evidence": [
+        "tool/kernel-compat/t24-differential.mjs",
         "tests/resources.rs"
       ]
     },
     "PROCESS-PATH": {
       "status": "partial",
-      "reason": "process metadata is matched when the host supplies it; the mixed inbound has no process lookup",
+      "reason": "Windows resolves the executable path. Android VpnService resolves a package and UID, and other hosts lack native owner lookup.",
       "evidence": [
         "tests/config.rs",
         "tests/resources.rs"
@@ -1933,7 +1934,7 @@
     },
     "PROCESS-NAME-REGEX": {
       "status": "partial",
-      "reason": "regex form implemented with the Rust regex crate (look-around/backreferences rejected at load); process lookup is host-supplied",
+      "reason": "Windows process names and Android package names can be matched. The Rust regex engine rejects look-around and backreferences.",
       "evidence": [
         "tests/config.rs",
         "tests/resources.rs"
@@ -1941,7 +1942,7 @@
     },
     "PROCESS-PATH-REGEX": {
       "status": "partial",
-      "reason": "regex form implemented with the Rust regex crate (look-around/backreferences rejected at load); process lookup is host-supplied",
+      "reason": "Windows supplies executable paths. The Rust regex engine rejects look-around and backreferences.",
       "evidence": [
         "tests/resources.rs"
       ]
@@ -1990,36 +1991,45 @@
       ]
     },
     "UID": {
-      "status": "unimplemented",
-      "reason": "UID needs a platform process/uid lookup; rejected by name"
+      "status": "partial",
+      "reason": "Android 10+ VpnService supplies the flow UID. Linux owner lookup is pending, and Mihomo rejects UID rules on Windows.",
+      "evidence": [
+        "tests/config.rs",
+        "src/process.rs"
+      ]
     },
     "DSCP": {
-      "status": "unimplemented",
-      "reason": "DSCP metadata is not set by the mixed inbound; rejected by name"
+      "status": "implemented",
+      "evidence": [
+        "tests/ios_tunnel.rs::tun_udp_routes_ipv4_and_ipv6_using_dscp_without_ecn",
+        "tool/kernel-compat/t24-differential.mjs"
+      ]
     },
     "IN-USER": {
-      "status": "unimplemented",
-      "reason": "per-user inbound metadata is not exposed; rejected by name"
+      "status": "partial",
+      "reason": "Authenticated TCP HTTP and SOCKS5 users are available to the matcher and connection API. Unverified HTTP credentials do not supply metadata.",
+      "evidence": ["tool/kernel-compat/t24-differential.mjs", "tests/sessions.rs"]
     },
     "IN-NAME": {
-      "status": "unimplemented",
-      "reason": "named listeners are T6/T25; rejected by name"
+      "status": "partial",
+      "reason": "Matches the default mixed and TUN names and configured listener names. The legacy HTTP and SOCKS ports share the primary mixed listener.",
+      "evidence": ["tool/kernel-compat/t24-differential.mjs", "tests/sessions.rs"]
     },
     "REMATCH-NAME": {
       "status": "unimplemented",
       "reason": "rematch rules are not implemented; rejected by name"
     },
     "PROCESS-NAME-WILDCARD": {
-      "status": "implemented",
-      "reason": "pinned component/wildcard semantics, case-insensitive, over host-supplied process metadata",
+      "status": "partial",
+      "reason": "Windows and Android supply native process names and package names respectively. Other hosts lack native owner lookup.",
       "evidence": [
         "tests/resources.rs::every_rule_type_matches_with_the_pinned_metadata",
         "tests/resources.rs::rule_providers_cover_every_vehicle_and_format"
       ]
     },
     "PROCESS-PATH-WILDCARD": {
-      "status": "implemented",
-      "reason": "pinned component/wildcard semantics, case-insensitive, over host-supplied process metadata",
+      "status": "partial",
+      "reason": "The wildcard can match executable paths supplied by Windows. Other platforms lack native path lookup.",
       "evidence": [
         "tests/resources.rs::every_rule_type_matches_with_the_pinned_metadata"
       ]

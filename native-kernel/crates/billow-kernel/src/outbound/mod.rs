@@ -1111,7 +1111,11 @@ fn apply_tfo(_socket: &socket2::Socket, enabled: bool) -> io::Result<()> {
         // normal connect, the same fallback tfo-go uses.
         warn_once(
             "tfo",
-            "TCP fast open is not available on this platform; the connection uses a normal connect",
+            if cfg!(windows) {
+                "Windows TCP Fast Open requires sending initial data with ConnectEx; this dialer uses a regular TCP connection"
+            } else {
+                "TCP Fast Open is unavailable in the dialer on this platform; using a regular TCP connection"
+            },
         );
     }
     Ok(())

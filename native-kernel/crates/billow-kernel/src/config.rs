@@ -97,6 +97,8 @@ pub const SUPPORTED_RULE_TYPES: &[&str] = &[
     "SRC-PORT",
     "DST-PORT",
     "IN-PORT",
+    "DSCP",
+    "UID",
     "PROCESS-NAME",
     "PROCESS-PATH",
     "PROCESS-NAME-REGEX",
@@ -105,6 +107,8 @@ pub const SUPPORTED_RULE_TYPES: &[&str] = &[
     "PROCESS-PATH-WILDCARD",
     "NETWORK",
     "IN-TYPE",
+    "IN-NAME",
+    "IN-USER",
     "SUB-RULE",
     "AND",
     "OR",
@@ -251,8 +255,12 @@ pub enum Matcher {
         kind: PortKind,
         ranges: Vec<PortRange>,
     },
+    Dscp { payload: String, ranges: Vec<(u8, u8)> },
+    Uid { payload: String, ranges: Vec<(u32, u32)> },
     Network(NetworkKind),
     InType(Vec<InType>),
+    InName(String),
+    InUser(String),
     Process {
         kind: ProcessKind,
         pattern: String,
@@ -351,6 +359,10 @@ impl fmt::Display for Matcher {
                 };
                 write!(f, "{name},{list}")
             }
+            Matcher::InName(payload) => write!(f, "IN-NAME,{payload}"),
+            Matcher::InUser(payload) => write!(f, "IN-USER,{payload}"),
+            Matcher::Dscp { payload, .. } => write!(f, "DSCP,{payload}"),
+            Matcher::Uid { payload, .. } => write!(f, "UID,{payload}"),
             Matcher::Network(kind) => write!(f, "NETWORK,{}", kind.as_str().to_ascii_uppercase()),
             Matcher::InType(types) => write!(
                 f,
@@ -1199,7 +1211,7 @@ impl Config {
             "dns=off".to_string()
         };
         format!(
-            "mixed-inbound(tcp,http-connect,socks5); rules=inline({} entries); rule-providers={}; proxy-providers={}; proxy-groups={}; sub-rules={}; outbounds=DIRECT,REJECT; protocols={protocols}; hosts={}; {dns}",
+            "mixed-inbound(tcp,http-connect,http-forward,socks5); rules=inline({} entries); rule-providers={}; proxy-providers={}; proxy-groups={}; sub-rules={}; outbounds=DIRECT,REJECT; protocols={protocols}; hosts={}; {dns}",
             self.rules.len(),
             self.rule_providers.len(),
             self.proxy_providers.len(),
@@ -1687,8 +1699,8 @@ pub fn load_config(yaml: &str, path: &str) -> Result<LoadedConfig, ConfigError> 
                         "{path}: find-process-mode '{mode}' must be strict, always or off"
                     ))),
                 };
-                if !cfg!(windows) && find_process_mode != FindProcessMode::Off {
-                    warnings.push(format!("find-process-mode '{mode}': system process lookup is currently available only on Windows"));
+                if !cfg!(any(windows, target_os = "android")) && find_process_mode != FindProcessMode::Off {
+                    warnings.push(format!("find-process-mode '{mode}': system process lookup is currently available on Windows and the Android VPN host"));
                 }
             }
             "allow-lan" => allow_lan = Some(parse_bool(value, path, key)?),
@@ -2439,8 +2451,24 @@ fn parse_rule_line(
             };
             Matcher::Port {
                 kind,
-                ranges: parse_port_ranges(&payload)?,
+                ranges: parse_required_ranges(&payload, &rule_type)?,
             }
+        }
+        "DSCP" => {
+            let ranges = parse_unsigned_ranges::<u8>(&payload, "DSCP")?;
+            if payload.is_empty() || ranges.iter().any(|&(_, end)| end > 63) {
+                return Err(ConfigError::InvalidValue(format!(
+                    "DSCP '{payload}' needs a value or range within 0..=63"
+                )));
+            }
+            Matcher::Dscp { payload, ranges }
+        }
+        "UID" => {
+            if !cfg!(target_os = "android") {
+                return Err(ConfigError::Unsupported("UID lookup is available on Android".into()));
+            }
+            let ranges = parse_required_ranges(&payload, "UID")?;
+            Matcher::Uid { payload, ranges }
         }
         "NETWORK" => {
             let network = match payload.to_ascii_uppercase().as_str() {
@@ -2455,6 +2483,18 @@ fn parse_rule_line(
             Matcher::Network(network)
         }
         "IN-TYPE" => Matcher::InType(parse_in_types(&payload)?),
+        "IN-NAME" | "IN-USER" => {
+            if payload.split('/').any(|value| value.trim().is_empty()) {
+                return Err(ConfigError::InvalidValue(format!(
+                    "{rule_type} contains an empty value"
+                )));
+            }
+            if rule_type == "IN-NAME" {
+                Matcher::InName(payload)
+            } else {
+                Matcher::InUser(payload)
+            }
+        }
         "PROCESS-NAME" | "PROCESS-PATH" => Matcher::Process {
             kind: if rule_type == "PROCESS-NAME" {
                 ProcessKind::Name
@@ -2604,58 +2644,50 @@ fn validate_regex(pattern: &str) -> Result<(), ConfigError> {
         })
 }
 
-/// Port payloads accept `200`, `200-400`, `200/302`, comma lists and `*`.
-fn parse_port_ranges(payload: &str) -> Result<Vec<PortRange>, ConfigError> {
-    let text = payload.trim();
-    if text.is_empty() {
-        return Err(ConfigError::InvalidValue(
-            "port rule needs a port or range".to_string(),
-        ));
-    }
-    if text == "*" {
-        return Ok(Vec::new());
-    }
-    let normalized = text.replace(',', "/");
-    let mut ranges = Vec::new();
-    for part in normalized.split('/') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        let (start, end) = match part.split_once('-') {
-            Some((start, end)) => (
-                parse_port_number(start)?,
-                parse_port_number(end)?,
-            ),
-            None => {
-                let value = parse_port_number(part)?;
-                (value, value)
-            }
-        };
-        if start > end {
-            return Err(ConfigError::InvalidValue(format!(
-                "port range '{part}' starts after it ends"
-            )));
-        }
-        ranges.push((start, end));
-    }
+fn parse_required_ranges<T: FromStr + Ord + Copy>(
+    payload: &str,
+    kind: &str,
+) -> Result<Vec<(T, T)>, ConfigError> {
+    let ranges = parse_unsigned_ranges(payload, kind)?;
     if ranges.is_empty() {
         return Err(ConfigError::InvalidValue(format!(
-            "port rule '{payload}' has no range"
+            "{kind} needs a value or range"
         )));
-    }
-    if ranges.len() > 28 {
-        return Err(ConfigError::InvalidValue(
-            "port rule has more than 28 ranges".to_string(),
-        ));
     }
     Ok(ranges)
 }
 
-fn parse_port_number(text: &str) -> Result<u16, ConfigError> {
-    text.trim().parse::<u16>().map_err(|_| {
-        ConfigError::InvalidValue(format!("port '{text}' is not an integer 0..=65535"))
-    })
+fn parse_unsigned_ranges<T: FromStr + Ord + Copy>(
+    payload: &str,
+    kind: &str,
+) -> Result<Vec<(T, T)>, ConfigError> {
+    let text = payload.trim();
+    if text.is_empty() || text == "*" {
+        return Ok(Vec::new());
+    }
+    let parts = text.split([',', '/']);
+    if parts.clone().count() > 28 {
+        return Err(ConfigError::InvalidValue(format!(
+            "{kind} has more than 28 ranges"
+        )));
+    }
+    let mut ranges = Vec::new();
+    for part in parts.filter(|part| !part.is_empty()) {
+        let part = part.trim();
+        let parse = |value: &str| {
+            value.trim_matches(['[', ']', ' ']).parse::<T>().map_err(|_| {
+                ConfigError::InvalidValue(format!("{kind} has an invalid range '{part}'"))
+            })
+        };
+        let (start, end) = part.split_once('-').unwrap_or((part, part));
+        let (start, end) = if part.is_empty() {
+            (parse("0")?, parse("0")?)
+        } else {
+            (parse(start)?, parse(end)?)
+        };
+        ranges.push((start.min(end), start.max(end)));
+    }
+    Ok(ranges)
 }
 
 fn parse_in_types(payload: &str) -> Result<Vec<InType>, ConfigError> {

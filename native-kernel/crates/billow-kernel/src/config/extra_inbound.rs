@@ -1,4 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_yaml::Value;
@@ -18,6 +19,7 @@ pub(crate) enum InboundKind {
 pub(crate) struct ExtraInbound {
     pub addr: SocketAddr,
     pub name: String,
+    pub route_name: Option<Arc<str>>,
     pub kind: InboundKind,
     pub auth: Option<InboundAuth>,
     pub proxy: Option<Action>,
@@ -78,7 +80,7 @@ pub(super) fn parse(
                 let raw: RawListener = serde_yaml::from_value(value.clone())
                     .map_err(|error| invalid(error.to_string()))?;
                 if raw.kind == "tunnel" {
-                    let entry = forward(
+                    let mut entry = forward(
                         RawTunnel {
                             network: raw.network.unwrap_or_else(|| vec!["tcp".into()]),
                             address: SocketAddr::new(raw.listen, raw.port).to_string(),
@@ -91,6 +93,7 @@ pub(super) fn parse(
                         context,
                         &invalid,
                     )?;
+                    entry.route_name = Some(Arc::from(entry.name.as_str()));
                     if entries
                         .iter()
                         .any(|old: &ExtraInbound| old.name == entry.name)
@@ -118,6 +121,7 @@ pub(super) fn parse(
                 };
                 ExtraInbound {
                     addr: SocketAddr::new(raw.listen, raw.port),
+                    route_name: Some(Arc::from(raw.name.as_str())),
                     name: raw.name,
                     kind,
                     auth: raw.users.map(|users| InboundAuth {
@@ -201,6 +205,7 @@ fn forward(
             .parse()
             .map_err(|_| invalid(format!("invalid listen address {address}")))?,
         name,
+        route_name: None,
         kind: InboundKind::Forward { host, port },
         auth: None,
         proxy: parse_proxy(raw.proxy, context)?,

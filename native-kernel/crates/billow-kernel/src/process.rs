@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use crate::config::NetworkKind;
 
@@ -20,22 +20,133 @@ impl FindProcessMode {
     }
 }
 
-pub(crate) async fn find(network: Option<NetworkKind>, ip: Option<IpAddr>, port: u16) -> Option<String> {
-    #[cfg(windows)]
+#[derive(Clone)]
+pub(crate) struct Owner {
+    pub name: Option<String>,
+    pub path: Option<String>,
+    pub uid: Option<u32>,
+}
+
+pub(crate) fn available() -> bool {
+    #[cfg(target_os = "android")]
+    { return android::address().is_some(); }
+    #[cfg(not(target_os = "android"))]
+    { cfg!(windows) }
+}
+
+pub(crate) async fn find(network: Option<NetworkKind>, ip: Option<IpAddr>, port: u16, peer: Option<SocketAddr>) -> Option<Owner> {
+    #[cfg(any(windows, target_os = "android"))]
     {
         let (network, ip) = (network?, ip?.to_canonical());
         if port == 0 || ip.is_unspecified() { return None; }
+        let source = SocketAddr::new(ip, port);
+        #[cfg(target_os = "android")]
+        let peer = Some(peer?);
+        #[cfg(windows)]
+        let peer = {
+            let _ = peer;
+            None
+        };
+        let cache_key = (source, peer);
+        if network == NetworkKind::Udp {
+            if let Some(owner) = udp_cache::get(cache_key) {
+                return owner;
+            }
+        }
         static LOOKUPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
         let permit = LOOKUPS.acquire().await.ok()?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            windows::find(network, ip, port)
+            if network == NetworkKind::Udp {
+                if let Some(owner) = udp_cache::get(cache_key) {
+                    return owner;
+                }
+            }
+            let owner = find_blocking(network, source, peer);
+            if network == NetworkKind::Udp {
+                udp_cache::insert(cache_key, owner.clone());
+            }
+            owner
         }).await.ok().flatten()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "android")))]
     {
-        let _ = (network, ip, port);
+        let _ = (network, ip, port, peer);
         None
+    }
+}
+
+#[cfg(any(windows, target_os = "android"))]
+fn find_blocking(network: NetworkKind, source: SocketAddr, peer: Option<SocketAddr>) -> Option<Owner> {
+    #[cfg(windows)]
+    {
+        let _ = peer;
+        let path = windows::find(network, source.ip(), source.port())?;
+        let name = std::path::Path::new(&path).file_name().map(|name| name.to_string_lossy().into_owned());
+        Some(Owner { name, path: Some(path), uid: None })
+    }
+    #[cfg(target_os = "android")]
+    {
+        android::query(network, source, peer?)
+    }
+}
+
+#[cfg(any(windows, target_os = "android"))]
+mod udp_cache {
+    use super::*;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    type Key = (SocketAddr, Option<SocketAddr>);
+    type Cache = lru::LruCache<Key, (Instant, Option<Owner>)>;
+
+    fn cache() -> &'static Mutex<Cache> {
+        static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(Cache::sparse(std::num::NonZeroUsize::new(1024).unwrap())))
+    }
+
+    pub(super) fn get(key: Key) -> Option<Option<Owner>> {
+        let mut cache = cache().lock().ok()?;
+        let (timestamp, owner) = cache.get(&key)?;
+        (timestamp.elapsed() < Duration::from_secs(1)).then(|| owner.clone())
+    }
+
+    pub(super) fn insert(key: Key, owner: Option<Owner>) {
+        if let Ok(mut cache) = cache().lock() {
+            cache.put(key, (Instant::now(), owner));
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+mod android {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::android::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr as UnixAddr, UnixStream};
+    use std::sync::OnceLock;
+    use std::time::Duration;
+
+    pub(super) fn address() -> Option<&'static UnixAddr> {
+        static ADDRESS: OnceLock<Option<UnixAddr>> = OnceLock::new();
+        ADDRESS.get_or_init(|| {
+            let name = std::env::var("BILLOW_ANDROID_PROCESS_SOCKET").ok()?;
+            UnixAddr::from_abstract_name(name.as_bytes()).ok()
+        }).as_ref()
+    }
+
+    pub(super) fn query(network: NetworkKind, source: SocketAddr, peer: SocketAddr) -> Option<Owner> {
+        let mut socket = UnixStream::connect_addr(address()?).ok()?;
+        let timeout = Some(Duration::from_millis(100));
+        socket.set_read_timeout(timeout).ok()?;
+        socket.set_write_timeout(timeout).ok()?;
+        let protocol = if network == NetworkKind::Tcp { 6 } else { 17 };
+        writeln!(&mut socket, "{protocol} {} {} {} {}", source.ip(), source.port(), peer.ip().to_canonical(), peer.port()).ok()?;
+        let mut answer = String::new();
+        socket.take(512).read_to_string(&mut answer).ok()?;
+        let (uid, package) = answer.strip_suffix('\n')?.split_once('\t')?;
+        let uid = uid.parse::<u32>().ok()?;
+        Some(Owner { name: (!package.is_empty()).then(|| package.to_owned()), path: None, uid: Some(uid) })
     }
 }
 

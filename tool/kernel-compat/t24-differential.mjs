@@ -19,9 +19,9 @@ import { mkdtemp, copyFile, mkdir, rm, writeFile } from 'node:fs/promises'
 import http from 'node:http'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { reservePort } from './ports.mjs'
+import { reserveMixedPort, reservePort } from './ports.mjs'
 import { openTunnel } from './process.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -91,6 +91,7 @@ function startEchoServer() {
       if (body.length < length) return
       let marker = null
       try { marker = JSON.parse(body.slice(0, length).toString('utf8')).marker ?? null } catch { marker = null }
+      if (head.startsWith('GET /probe?forward=t24ok HTTP/')) marker = 't24ok'
       const reply = Buffer.from(JSON.stringify({ marker, receivedBytes: body.length }))
       socket.write(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${reply.length}\r\nConnection: close\r\n\r\n`)
       socket.write(reply)
@@ -204,6 +205,46 @@ async function attempt(mixedPort, host, targetPort) {
   }
 }
 
+async function waitForTraffic(mixedPort, readyPort, authorization) {
+  if (!(await waitPort(mixedPort))) return false
+  const deadline = performance.now() + 15000
+  do {
+    const probe = authorization ? attemptForward : attempt
+    if ((await probe(mixedPort, '127.0.0.1', readyPort, authorization)).category === 'echoed') return true
+    await new Promise((done) => setTimeout(done, 100))
+  } while (performance.now() < deadline)
+  return false
+}
+
+function attemptForward(mixedPort, host, targetPort, authorization) {
+  return new Promise((done) => {
+    const authority = `${host}:${targetPort}`
+    const request = http.request({
+      hostname: '127.0.0.1',
+      port: mixedPort,
+      path: `http://${authority}/probe?forward=t24ok`,
+      method: 'GET',
+      headers: {
+        Host: authority,
+        Connection: 'close',
+        ...(authorization ? { 'Proxy-Authorization': authorization } : {}),
+      },
+    }, (response) => {
+      let reply = ''
+      response.setEncoding('utf8')
+      response.on('data', (chunk) => { reply += chunk })
+      response.on('error', (error) => done({ category: 'closed', error: error.message }))
+      response.on('end', () => done({
+        category: response.statusCode >= 400 ? 'blocked' : reply.includes('t24ok') ? 'echoed' : 'empty',
+        status: response.statusCode,
+      }))
+    })
+    request.setTimeout(3000, () => request.destroy(new Error('HTTP forward timed out')))
+    request.on('error', (error) => done({ category: 'closed', error: error.message }))
+    request.end()
+  })
+}
+
 // ---------------------------------------------------------------------------
 // Cases
 // ---------------------------------------------------------------------------
@@ -211,6 +252,16 @@ async function attempt(mixedPort, host, targetPort) {
 const domainRules = (rule, target = 'localhost') => ({
   rules: [`${rule},REJECT`, 'MATCH,DIRECT'],
   target: { host: target, port: 'echo' },
+})
+
+const processName = basename(process.execPath)
+const processRegex = processName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const processCase = (id, rule, options = {}) => ({
+  id,
+  windowsOnly: true,
+  expect: 'blocked',
+  ...domainRules(rule, '127.0.0.1'),
+  ...options,
 })
 
 const cases = [
@@ -222,10 +273,24 @@ const cases = [
   { id: 'domain-exact-miss', expect: 'echoed', ...domainRules('DOMAIN,not-localhost', 'localhost') },
   { id: 'dst-port-hit', expect: 'blocked', rules: ['DST-PORT,{{echo}},REJECT', 'MATCH,DIRECT'], target: { host: '127.0.0.1', port: 'echo' } },
   { id: 'dst-port-miss', expect: 'echoed', rules: ['DST-PORT,{{echo+1}},REJECT', 'MATCH,DIRECT'], target: { host: '127.0.0.1', port: 'echo' } },
+  { id: 'dst-port-descending-range', expect: 'blocked', ...domainRules('DST-PORT,{{echo+1}}-{{echo}}', '127.0.0.1') },
+  { id: 'dscp-mixed-zero', expect: 'blocked', ...domainRules('DSCP,0', '127.0.0.1') },
+  { id: 'dscp-mixed-nonzero', expect: 'echoed', ...domainRules('DSCP,46', '127.0.0.1') },
   { id: 'network-tcp-hit', expect: 'blocked', rules: ['NETWORK,TCP,REJECT', 'MATCH,DIRECT'], target: { host: '127.0.0.1', port: 'echo' } },
   { id: 'in-type-https-hit', expect: 'blocked', rules: ['IN-TYPE,HTTPS,REJECT', 'MATCH,DIRECT'], target: { host: '127.0.0.1', port: 'echo' } },
   { id: 'in-type-socks-miss', expect: 'echoed', rules: ['IN-TYPE,SOCKS5,REJECT', 'MATCH,DIRECT'], target: { host: '127.0.0.1', port: 'echo' } },
   { id: 'in-type-http-miss', expect: 'echoed', rules: ['IN-TYPE,HTTP,REJECT', 'MATCH,DIRECT'], target: { host: '127.0.0.1', port: 'echo' } },
+  { id: 'in-type-http-forward', expect: 'echoed', forward: true, rules: ['IN-TYPE,HTTP,DIRECT', 'MATCH,REJECT'], target: { host: '127.0.0.1', port: 'echo' } },
+  { id: 'in-name-default-mixed-hit', expect: 'blocked', ...domainRules('IN-NAME,other/DEFAULT-MIXED', '127.0.0.1') },
+  { id: 'in-name-case-sensitive', expect: 'echoed', ...domainRules('IN-NAME,default-mixed', '127.0.0.1') },
+  {
+    id: 'in-user-authenticated',
+    expect: 'echoed',
+    forward: true,
+    credentials: 't24-user:t24-local-password',
+    rules: ['IN-USER,other/t24-user,DIRECT', 'MATCH,REJECT'],
+    target: { host: '127.0.0.1', port: 'echo' },
+  },
   { id: 'in-port-hit', expect: 'blocked', rules: ['IN-PORT,{{mixed}},REJECT', 'MATCH,DIRECT'], target: { host: '127.0.0.1', port: 'echo' } },
   { id: 'src-port-hit', expect: 'blocked', rules: ['SRC-PORT,1-65535,REJECT', 'MATCH,DIRECT'], target: { host: '127.0.0.1', port: 'echo' } },
   { id: 'src-ip-cidr-hit', expect: 'blocked', rules: ['SRC-IP-CIDR,127.0.0.0/8,REJECT', 'MATCH,DIRECT'], target: { host: '127.0.0.1', port: 'echo' } },
@@ -240,6 +305,17 @@ const cases = [
   { id: 'ip-suffix-hit', expect: 'blocked', rules: ['IP-SUFFIX,0.0.0.1/8,REJECT', 'MATCH,DIRECT'], target: { host: '127.0.0.1', port: 'echo' } },
   { id: 'ip-suffix-miss', expect: 'echoed', rules: ['IP-SUFFIX,0.0.0.2/8,REJECT', 'MATCH,DIRECT'], target: { host: '127.0.0.1', port: 'echo' } },
   { id: 'first-match-wins', expect: 'echoed', rules: ['DOMAIN,localhost,DIRECT', 'DOMAIN-SUFFIX,localhost,REJECT', 'MATCH,REJECT'], target: { host: 'localhost', port: 'echo' } },
+  processCase('process-name-hit', `PROCESS-NAME,${processName.toUpperCase()}`),
+  processCase('process-path-hit', `PROCESS-PATH,${process.execPath}`),
+  processCase('process-name-regex-hit', `PROCESS-NAME-REGEX,^${processRegex}$`),
+  processCase('process-name-wildcard-hit', `PROCESS-NAME-WILDCARD,*${processName.slice(-4)}`),
+  processCase('process-mode-off', `PROCESS-NAME,${processName}`, { findProcessMode: 'off', expect: 'echoed' }),
+  processCase('process-empty-value', 'PROCESS-NAME-REGEX,^$', { findProcessMode: 'off' }),
+  processCase('process-always', `PROCESS-NAME,${processName}`, { findProcessMode: 'always' }),
+  processCase('process-after-first-match', `PROCESS-NAME,${processName}`, {
+    rules: ['NETWORK,TCP,DIRECT', `PROCESS-NAME,${processName},REJECT`, 'MATCH,REJECT'],
+    expect: 'echoed',
+  }),
   {
     id: 'rule-set-inline',
     expect: 'blocked',
@@ -364,6 +440,8 @@ function buildConfig(item, context, extra = {}) {
     .replaceAll('{{mixed}}', String(context.mixedPort))
     .replaceAll('{{provider}}', String(context.providerPort))
   const lines = ['mixed-port: ' + context.mixedPort, 'mode: rule', 'log-level: info']
+  if (item.credentials) lines.push('authentication: [' + JSON.stringify(item.credentials) + ']')
+  if (item.findProcessMode) lines.push('find-process-mode: ' + item.findProcessMode)
   if (item.geodata === 'dat') lines.push('geodata-mode: true')
   if (item.geodata === 'mmdb') lines.push('geodata-mode: false')
   if (item.ruleProviders) {
@@ -372,7 +450,8 @@ function buildConfig(item, context, extra = {}) {
   }
   if (item.subRules) lines.push(format(item.subRules).trimEnd())
   lines.push('rules:')
-  for (const rule of item.rules) lines.push('  - ' + format(rule))
+  lines.push(`  - DST-PORT,${context.readyPort},DIRECT`)
+  for (const rule of item.rules) lines.push('  - ' + JSON.stringify(format(rule)))
   if (extra.controllerPort) lines.push(`external-controller: 127.0.0.1:${extra.controllerPort}`)
   return lines.join('\n') + '\n'
 }
@@ -427,13 +506,16 @@ async function runKernel(engine, binary, item, dir, context, controllerPort) {
     ? ['-d', dir, '-f', join(dir, 'config.yaml')]
     : [join(dir, 'config.yaml'), '--port', String(context.mixedPort), '--geosite-dir', dir]
   const handle = startProcess(binary, args, dir)
-  const ready = await waitPort(context.mixedPort)
+  // Mihomo binds the port before it finishes loading rules and accepts traffic.
+  const authorization = item.credentials ? `Basic ${Buffer.from(item.credentials).toString('base64')}` : undefined
+  const ready = await waitForTraffic(context.mixedPort, context.readyPort, authorization)
   const result = { engine, ready, config, logs: handle.logs }
   if (!ready) {
     await stopProcess(handle)
     return result
   }
-  result.observation = await attempt(context.mixedPort, item.target.host, context.echoPort)
+  const probe = item.forward ? attemptForward : attempt
+  result.observation = await probe(context.mixedPort, item.target.host, context.echoPort, authorization)
   await stopProcess(handle)
   return result
 }
@@ -441,11 +523,16 @@ async function runKernel(engine, binary, item, dir, context, controllerPort) {
 async function main() {
   const args = parseArgs(process.argv.slice(2))
   const echo = await startEchoServer()
+  const readiness = await startEchoServer()
   const server = await startProviderServer({})
   const sandbox = await mkdtemp(join(tmpdir(), 'billow-t24-diff-'))
   const results = []
   try {
     for (const item of cases) {
+      if (item.windowsOnly && process.platform !== 'win32') {
+        results.push({ id: item.id, status: 'skipped', reason: 'Windows TCP owner lookup' })
+        continue
+      }
       if (item.geodata === 'mmdb' && !args.mmdbDir) {
         results.push({ id: item.id, status: 'skipped', reason: 'pass --mmdb-dir with decompressed Country.mmdb/ASN.mmdb' })
         continue
@@ -463,7 +550,8 @@ async function main() {
       for (const engine of ['mihomo', 'rust']) {
         const context = {
           echoPort: echo.port,
-          mixedPort: await reservePort(),
+          readyPort: readiness.port,
+          mixedPort: await reserveMixedPort(),
           providerPort: server.port,
         }
         mixedByEngine[engine] = context.mixedPort
@@ -489,7 +577,8 @@ async function main() {
       const matchesExpect = (category) => item.expect === 'blocked'
         ? category === 'blocked'
         : category === item.expect
-      entry.status = normalized.mihomo === normalized.rust && matchesExpect(normalized.rust) ? 'pass'
+      entry.status = !mihomo.ready || !rust.ready ? 'startup-failed'
+        : normalized.mihomo === normalized.rust && matchesExpect(normalized.rust) ? 'pass'
         : normalized.mihomo !== normalized.rust ? 'differ'
           : 'unexpected'
       results.push(entry)
@@ -502,7 +591,7 @@ async function main() {
     server.set('/update.yaml', { status: 200, body: "payload:\n  - '+.localhost'\n" })
     const providerPort = server.port
     const controllerPort = await reservePort()
-    const context = { echoPort: echo.port, mixedPort: await reservePort(), providerPort }
+    const context = { echoPort: echo.port, readyPort: readiness.port, mixedPort: await reserveMixedPort(), providerPort }
     const updateItem = {
       rules: ['RULE-SET,remote,REJECT', 'MATCH,DIRECT'],
       ruleProviders: { remote: "  remote:\n    type: http\n    behavior: domain\n    format: yaml\n    url: http://127.0.0.1:{{provider}}/update.yaml\n" },
@@ -512,7 +601,7 @@ async function main() {
     const config = buildConfig(updateItem, context, { controllerPort })
     await writeFile(join(updateDir, 'config.yaml'), config)
     const handle = startProcess(binary, ['-d', updateDir, '-f', join(updateDir, 'config.yaml')], updateDir)
-    const ready = await waitPort(context.mixedPort)
+    const ready = await waitForTraffic(context.mixedPort, context.readyPort)
     const update = { id: 'mihomo-provider-update', ready, attempts: [] }
     if (ready) {
       update.attempts.push({ phase: 'initial', ...(await attempt(context.mixedPort, 'localhost', echo.port)) })
@@ -556,13 +645,14 @@ async function main() {
       echo: { host: echo.host, port: echo.port },
       summary,
       framingNote: 'Mihomo answers HTTP CONNECT with 200 before rule evaluation and then closes a REJECT tunnel; the Rust mixed inbound answers REJECT with 403/502. The normalized rule outcome is compared (blocked vs echoed); inbound reply framing is not a T24 claim.',
-      normalizationNote: 'Only `closed` is normalized to blocked for both engines. `timeout` is normalized to blocked for Mihomo (its 200-then-close rejection can leave the echo write waiting) but is kept as a real difference for Rust, whose inbound writes 403/502. Rule coverage that needs metadata the mixed inbound does not produce (PROCESS-*, DSCP/UID, SRC-IP-SUFFIX without a controllable source address) is exercised by tests/resources.rs, not this probe. `no-resolve` is compared with an IP target: over HTTP CONNECT the pinned hosts/DNS path can pre-resolve a hostname before rule matching, while this kernel leaves the domain unresolved until T22 DNS.',
+      normalizationNote: 'Only `closed` is normalized to blocked for both engines. `timeout` is normalized to blocked for Mihomo (its 200-then-close rejection can leave the echo write waiting) but is kept as a real difference for Rust, whose inbound writes 403/502. Windows process rules use the live TCP owner of this probe. Android UID and TUN packet metadata require separate platform tests. `no-resolve` is compared with an IP target: over HTTP CONNECT the pinned hosts/DNS path can pre-resolve a hostname before rule matching, while Rust can defer resolution.',
       results: results.map((entry) => ({
         ...entry,
         engines: entry.engines && Object.fromEntries(Object.entries(entry.engines).map(([engine, value]) => [engine, {
           ready: value.ready,
           observation: value.observation ?? null,
           config: value.config ?? null,
+          stdout: value.logs?.stdout?.slice(-1200) ?? null,
           stderr: value.logs?.stderr?.slice(-1200) ?? null,
         }])),
       })),
@@ -573,6 +663,7 @@ async function main() {
     process.exitCode = report.exitOk ? 0 : 1
   } finally {
     await echo.close()
+    await readiness.close()
     await server.close()
     await rm(sandbox, { recursive: true, force: true }).catch(() => null)
   }

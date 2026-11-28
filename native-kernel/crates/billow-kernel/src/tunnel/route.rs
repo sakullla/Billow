@@ -60,13 +60,17 @@ pub(crate) async fn destination(
     port: u16,
     network: NetworkKind,
     source: std::net::SocketAddr,
+    dscp: u8,
 ) -> Result<Target, String> {
     let (host, ip) = pre_handle_destination(session, "", Some(addr)).await?;
-    Ok(Target::new(&host, ip)
+    let mut target = Target::new(&host, ip)
         .with_port(port)
         .with_network(network)
         .with_source(source.ip(), source.port())
-        .with_inbound(session.listen_port(), InType::Tun))
+        .with_process_peer(Some(std::net::SocketAddr::new(addr, port)))
+        .with_inbound(session.listen_port(), InType::Tun);
+    target.dscp = dscp;
+    Ok(target)
 }
 
 /// Rule decision plus group resolution for `target`.

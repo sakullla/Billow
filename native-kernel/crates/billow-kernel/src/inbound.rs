@@ -1,5 +1,5 @@
 //! Mixed inbound: one TCP port that speaks SOCKS5 (RFC 1928, optional
-//! RFC 1929 username/password) and HTTP CONNECT on the same listener.
+//! RFC 1929 username/password), HTTP CONNECT and HTTP forwarding on one listener.
 //!
 //! Either way the handshake ends in a [`Request`] that the engine evaluates
 //! against the rule set before dialling (DIRECT) or refusing (REJECT). SOCKS5
@@ -22,8 +22,17 @@ pub struct Request {
     pub port: u16,
     pub protocol: Protocol,
     pub command: Command,
-    /// HTTP CONNECT headers (lowercased names), empty for SOCKS5.
+    /// HTTP request headers (lowercased names), empty for SOCKS5.
     pub headers: Vec<(String, String)>,
+    pub(crate) http_forward: Option<HttpForward>,
+    pub(crate) auth_user: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HttpForward {
+    pub head: String,
+    pub body_len: u64,
+    pub expect_continue: bool,
 }
 
 /// The inbound command of a request.
@@ -46,6 +55,7 @@ impl Request {
 pub enum Protocol {
     Socks5,
     HttpConnect,
+    HttpForward,
     Forward,
 }
 
@@ -54,6 +64,7 @@ impl Protocol {
         match self {
             Protocol::Socks5 => "socks5",
             Protocol::HttpConnect => "http-connect",
+            Protocol::HttpForward => "http-forward",
             Protocol::Forward => "tunnel",
         }
     }
@@ -188,12 +199,16 @@ where
         return socks5_request(stream, auth).await;
     }
     if http && first[0].is_ascii_uppercase() {
-        match http_connect_request(stream, first[0]).await {
+        match http_request(stream, first[0]).await {
             Err(HandshakeError::UnsupportedProtocol(method)) => {
                 stream
                     .write_all(http_error("405 Method Not Allowed").as_bytes())
                     .await?;
                 Err(HandshakeError::UnsupportedProtocol(method))
+            }
+            Err(error @ (HandshakeError::BadHttp(_) | HandshakeError::HostTooLong)) => {
+                let _ = stream.write_all(http_error("400 Bad Request").as_bytes()).await;
+                Err(error)
             }
             other => other,
         }
@@ -229,7 +244,7 @@ where
     S: AsyncWrite + Unpin,
 {
     match request.protocol {
-        Protocol::Forward => Ok(()),
+        Protocol::Forward | Protocol::HttpForward => Ok(()),
         Protocol::Socks5 => {
             stream
                 .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
@@ -243,38 +258,28 @@ where
     }
 }
 
-/// Reply failure and shut the write side down. Best effort: the client may be gone.
-/// HTTP CONNECT authentication check: no users -> allow; otherwise a
-/// `Proxy-Authorization: Basic base64(user:pass)` line matching one user.
-pub fn http_authorized(request: &Request, auth: &InboundAuth) -> bool {
+/// Extract a verified user for routing when the listener requires authentication.
+pub(crate) fn http_auth_user(request: &Request, auth: &InboundAuth) -> Result<Option<String>, ()> {
     if !auth.is_enabled() {
-        return true;
+        return Ok(None);
     }
-    let Some(value) = request
+    let value = request
         .headers
         .iter()
         .find(|(name, _)| name == "proxy-authorization")
         .map(|(_, value)| value)
-    else {
-        return false;
-    };
-    let Some(token) = value
+        .ok_or(())?;
+    let token = value
         .strip_prefix("Basic ")
         .or_else(|| value.strip_prefix("basic "))
-    else {
-        return false;
-    };
-    let Some(decoded) = base64_decode(token.trim()) else {
-        return false;
-    };
-    match decoded
-        .iter()
-        .position(|b| *b == b':')
-        .map(|at| (&decoded[..at], &decoded[at + 1..]))
-    {
-        Some((user, pass)) => auth.accepts(user, pass),
-        None => false,
+        .ok_or(())?;
+    let decoded = base64_decode(token.trim()).ok_or(())?;
+    let at = decoded.iter().position(|b| *b == b':').ok_or(())?;
+    let (user, pass) = (&decoded[..at], &decoded[at + 1..]);
+    if !auth.accepts(user, pass) {
+        return Err(());
     }
+    Ok(Some(String::from_utf8_lossy(user).into_owned()))
 }
 
 /// Reply `407 Proxy Authentication Required` for an unauthenticated CONNECT and close.
@@ -341,10 +346,11 @@ where
                 .write_all(&[0x05, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await;
         }
-        Protocol::HttpConnect => {
-            let status = match code {
-                0x07 => "403 Forbidden",
-                _ => "502 Bad Gateway",
+        Protocol::HttpConnect | Protocol::HttpForward => {
+            let status = if protocol == Protocol::HttpConnect && code == 0x07 {
+                "403 Forbidden"
+            } else {
+                "502 Bad Gateway"
             };
             let _ = stream.write_all(http_error(status).as_bytes()).await;
         }
@@ -369,13 +375,13 @@ where
     }
     let mut methods = vec![0u8; n_methods];
     stream.read_exact(&mut methods).await?;
-    if auth.is_enabled() {
+    let auth_user = if auth.is_enabled() {
         if !methods.contains(&0x02) {
             let _ = stream.write_all(&[0x05, 0xff]).await;
             return Err(HandshakeError::SocksAuthRequired);
         }
         stream.write_all(&[0x05, 0x02]).await?;
-        sock5_authenticate(stream, auth).await?;
+        Some(socks5_authenticate(stream, auth).await?)
     } else {
         if !methods.contains(&0x00) {
             // No-auth is the only method this listener offers.
@@ -383,7 +389,8 @@ where
             return Err(HandshakeError::SocksAuthRequired);
         }
         stream.write_all(&[0x05, 0x00]).await?;
-    }
+        None
+    };
 
     let mut request = [0u8; 4];
     stream.read_exact(&mut request).await?;
@@ -413,11 +420,13 @@ where
         protocol: Protocol::Socks5,
         command,
         headers: Vec::new(),
+        http_forward: None,
+        auth_user,
     })
 }
 
 /// RFC 1929 username/password sub-negotiation.
-async fn sock5_authenticate<S>(stream: &mut S, auth: &InboundAuth) -> Result<(), HandshakeError>
+async fn socks5_authenticate<S>(stream: &mut S, auth: &InboundAuth) -> Result<String, HandshakeError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -439,7 +448,7 @@ where
         .write_all(&[0x01, if ok { 0x00 } else { 0x01 }])
         .await;
     if ok {
-        Ok(())
+        Ok(String::from_utf8_lossy(&username).into_owned())
     } else {
         Err(HandshakeError::SocksAuthFailed)
     }
@@ -477,7 +486,7 @@ where
     }
 }
 
-async fn http_connect_request<S>(stream: &mut S, first: u8) -> Result<Request, HandshakeError>
+async fn http_request<S>(stream: &mut S, first: u8) -> Result<Request, HandshakeError>
 where
     S: AsyncRead + Unpin,
 {
@@ -522,14 +531,7 @@ where
     if !lines.all(|l| !l.contains('\0')) {
         return Err(HandshakeError::BadHttp("NUL byte in header"));
     }
-    if method != "CONNECT" {
-        return Err(HandshakeError::UnsupportedProtocol(format!(
-            "HTTP {method} (only CONNECT)"
-        )));
-    }
-    let (host, port) = parse_authority(target)?;
-    // Re-collect the header lines (the iterator above consumed nothing else).
-    let headers = text
+    let headers: Vec<_> = text
         .split('\n')
         .skip(1)
         .map(|l| l.trim_end_matches('\r'))
@@ -537,13 +539,102 @@ where
         .filter_map(|l| l.split_once(':'))
         .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
         .collect();
+    let (host, port, protocol, http_forward) = if method == "CONNECT" {
+        let (host, port) = parse_authority(target)?;
+        (host, port, Protocol::HttpConnect, None)
+    } else {
+        let (host, port, forward) = parse_http_forward(method, target, &headers)?;
+        (host, port, Protocol::HttpForward, Some(forward))
+    };
     Ok(Request {
         host,
         port,
-        protocol: Protocol::HttpConnect,
+        protocol,
         command: Command::Connect,
         headers,
+        http_forward,
+        auth_user: None,
     })
+}
+
+fn parse_http_forward(
+    method: &str,
+    target: &str,
+    headers: &[(String, String)],
+) -> Result<(String, u16, HttpForward), HandshakeError> {
+    use std::fmt::Write as _;
+
+    let method = http::Method::from_bytes(method.as_bytes())
+        .map_err(|_| HandshakeError::BadHttp("invalid method"))?;
+    let uri = target.parse::<http::Uri>()
+        .map_err(|_| HandshakeError::BadHttp("invalid request target"))?;
+    let Some(authority) = uri.authority().filter(|_| uri.scheme_str() == Some("http")) else {
+        return Err(HandshakeError::BadHttp("forward requests need an absolute http:// URI"));
+    };
+    if authority.as_str().contains('@') {
+        return Err(HandshakeError::BadHttp("userinfo in request target"));
+    }
+    let authority_host = authority.host();
+    let host = authority_host.trim_matches(['[', ']']);
+    if host.is_empty() || host.len() > MAX_HOST_BYTES {
+        return Err(HandshakeError::HostTooLong);
+    }
+    let port = if authority.as_str().len() == authority_host.len() {
+        80
+    } else {
+        authority.port_u16().filter(|&port| port != 0)
+            .ok_or(HandshakeError::BadHttp("port must be 1..=65535"))?
+    };
+    let connection_fields: Vec<_> = headers.iter()
+        .filter(|(name, _)| matches!(name.as_str(), "connection" | "proxy-connection"))
+        .flat_map(|(_, value)| value.split(',').map(str::trim))
+        .collect();
+    let mut body_len = None;
+    let mut expect_continue = false;
+    let path = uri.path_and_query().map_or("/", http::uri::PathAndQuery::as_str);
+    let path = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
+    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\n");
+    for (name, value) in headers {
+        if name == "transfer-encoding" {
+            return Err(HandshakeError::BadHttp("forward request body needs Content-Length"));
+        }
+        if name == "content-length" {
+            let size = (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+                .then(|| value.parse::<u64>().ok()).flatten()
+                .ok_or(HandshakeError::BadHttp("invalid Content-Length"))?;
+            if body_len.replace(size).is_some() {
+                return Err(HandshakeError::BadHttp("duplicate Content-Length"));
+            }
+            continue;
+        }
+        if name == "expect" {
+            if !value.eq_ignore_ascii_case("100-continue") {
+                return Err(HandshakeError::BadHttp("unsupported Expect value"));
+            }
+            expect_continue = true;
+            continue;
+        }
+        if matches!(name.as_str(), "host" | "connection" | "proxy-connection" |
+            "proxy-authorization" | "proxy-authenticate" | "keep-alive" | "te" | "trailer" | "upgrade")
+            || connection_fields.iter().any(|field| field.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+        http::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| HandshakeError::BadHttp("invalid header name"))?;
+        http::HeaderValue::from_str(value)
+            .map_err(|_| HandshakeError::BadHttp("invalid header value"))?;
+        write!(head, "{name}: {value}\r\n").expect("write to String");
+    }
+    if let Some(size) = body_len {
+        write!(head, "Content-Length: {size}\r\n").expect("write to String");
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    Ok((host.to_ascii_lowercase(), port, HttpForward {
+        head,
+        body_len: body_len.unwrap_or_default(),
+        expect_continue,
+    }))
 }
 
 pub(crate) fn parse_authority(target: &str) -> Result<(String, u16), HandshakeError> {
