@@ -1,15 +1,25 @@
 // The upstream cmfa build uses VpnService's fd instead of root-only Android routing.
 // Android also requires executable code to be installed inside the APK.
-import { readFile, writeFile, mkdir, copyFile, mkdtemp } from 'node:fs/promises'
+import { readFile, writeFile, mkdir, copyFile, mkdtemp, rm } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
+import { shipsMihomo, shipsRust } from './release_edition.mjs'
 
 if (['android', 'androideabi'].includes(process.env.TAURI_ENV_PLATFORM) || process.argv.includes('--force')) {
   await import('./prepare_android_geo.mjs')
-  await import('./prepare_android_rust_kernel.mjs')
+  if (shipsRust) await import('./prepare_android_rust_kernel.mjs')
   const root = fileURLToPath(new URL('../', import.meta.url))
+  const app = resolve(root, 'src-tauri/gen/android/app/src/main')
+  if (!shipsRust) {
+    await rm(resolve(app, 'jniLibs/arm64-v8a/libbillow_kernel.so'), { force: true })
+    await rm(resolve(app, 'assets/billow-kernel.json'), { force: true })
+  }
+  if (!shipsMihomo) {
+    await rm(resolve(app, 'jniLibs/arm64-v8a/libmihomo.so'), { force: true })
+    await rm(resolve(app, 'assets/mihomo-LICENSE'), { force: true })
+  } else {
   const manifest = JSON.parse(await readFile(resolve(root, 'src-tauri/android-kernel.json'), 'utf8'))
   const arch = process.env.TAURI_ENV_ARCH
   if (arch && arch !== 'aarch64' && arch !== 'arm64') throw new Error('Billow Android packages currently support ARM64')
@@ -54,5 +64,6 @@ if (['android', 'androideabi'].includes(process.env.TAURI_ENV_PLATFORM) || proce
     await mkdir(assets, { recursive: true })
     await copyFile(resolve(source, 'LICENSE'), resolve(assets, 'mihomo-LICENSE'))
     console.log(`Built Mihomo ${manifest.version} with Android VpnService integration`)
+  }
   }
 }

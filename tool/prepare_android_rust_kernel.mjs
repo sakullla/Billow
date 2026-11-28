@@ -10,8 +10,6 @@ import { resolve } from 'node:path'
 const triple = 'aarch64-linux-android'
 const root = fileURLToPath(new URL('../', import.meta.url))
 const target = resolve(root, 'src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a/libbillow_kernel.so')
-const cache = resolve(root, 'src-tauri/gen/android/.tauri/rust-kernel-cache')
-const stamp = resolve(cache, 'build.json')
 const sha = (bytes) => createHash('sha256').update(bytes).digest('hex')
 
 async function workspaceVersion() {
@@ -24,20 +22,15 @@ async function workspaceVersion() {
 
 export async function prepareAndroidRustKernel() {
   const version = await workspaceVersion()
-  const key = JSON.stringify({ version, triple, features: ['android-vpn'] })
-  const previous = JSON.parse(await readFile(stamp, 'utf8').catch(() => '{}'))
-  const existing = await readFile(target).catch(() => null)
-  if (previous.key === key && existing && sha(existing) === previous.sha256) {
-    console.log(`Using verified native Rust kernel ${version} (Android VpnService)`)
-    return
-  }
   const ndk = process.env.NDK_HOME || process.env.ANDROID_NDK_HOME || process.env.ANDROID_NDK_ROOT
   if (!ndk) throw new Error('Android NDK is required to build the native Rust kernel')
-  const host = process.platform === 'darwin' ? 'darwin-x86_64' : process.platform === 'win32' ? 'windows-x86_64' : 'linux-x86_64'
+  const windows = process.platform === 'win32'
+  const host = process.platform === 'darwin' ? 'darwin-x86_64' : windows ? 'windows-x86_64' : 'linux-x86_64'
   const toolchain = resolve(ndk, 'toolchains/llvm/prebuilt', host, 'bin')
-  const linker = resolve(toolchain, 'aarch64-linux-android21-clang')
-  const ar = resolve(toolchain, 'llvm-ar')
+  const linker = resolve(toolchain, windows ? 'aarch64-linux-android21-clang.cmd' : 'aarch64-linux-android21-clang')
+  const ar = resolve(toolchain, windows ? 'llvm-ar.exe' : 'llvm-ar')
   const targetDir = process.env.CARGO_TARGET_DIR ? resolve(process.env.CARGO_TARGET_DIR) : resolve(root, 'native-kernel/target')
+  // Let Cargo check the source and toolchain before reusing a build.
   execFileSync('cargo', [
     'build', '--release', '--locked',
     '--manifest-path', resolve(root, 'native-kernel/Cargo.toml'),
@@ -57,15 +50,19 @@ export async function prepareAndroidRustKernel() {
   const source = resolve(targetDir, triple, 'release', 'billow-kernel')
   const binary = await readFile(source)
   if (binary.subarray(0, 4).toString('hex') !== '7f454c46') throw new Error('Native Rust kernel is not ELF')
-  await mkdir(resolve(target, '..'), { recursive: true })
-  await copyFile(source, target)
-  await chmod(target, 0o755)
-  await mkdir(cache, { recursive: true })
-  await writeFile(stamp, JSON.stringify({ key, sha256: sha(binary) }))
-  const assets = resolve(root, 'src-tauri/gen/android/app/src/main/assets')
-  await mkdir(assets, { recursive: true })
-  await writeFile(resolve(assets, 'billow-kernel.json'), JSON.stringify({ version, triple, sha256: sha(binary) }, null, 2))
-  console.log(`Built native Rust kernel ${version} for Android (${triple})`)
+  const existing = await readFile(target).catch(() => null)
+  if (!existing?.equals(binary)) {
+    await mkdir(resolve(target, '..'), { recursive: true })
+    await copyFile(source, target)
+    await chmod(target, 0o755)
+  }
+  const metadataPath = resolve(root, 'src-tauri/gen/android/app/src/main/assets/billow-kernel.json')
+  const metadata = JSON.stringify({ version, triple, sha256: sha(binary) }, null, 2)
+  if (await readFile(metadataPath, 'utf8').catch(() => null) !== metadata) {
+    await mkdir(resolve(metadataPath, '..'), { recursive: true })
+    await writeFile(metadataPath, metadata)
+  }
+  console.log(`Prepared native Rust kernel ${version} for Android (${triple})`)
 }
 
 if (['android', 'androideabi'].includes(process.env.TAURI_ENV_PLATFORM) || process.argv.includes('--force')) {

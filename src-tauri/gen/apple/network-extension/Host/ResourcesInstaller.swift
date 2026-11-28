@@ -18,7 +18,7 @@ final class ResourcesInstaller {
     let store: AppGroupStore
     private let log = BillowLog("host-resources")
 
-    init(groupId: String = "group.app.billow.client") {
+    init(groupId: String = BillowEngineIdentity.defaultAppGroup) {
         guard let store = AppGroupStore(groupId: groupId) else {
             // Without the App Group entitlement (unsigned builds) resources
             // cannot be shared; fail on first use instead of crashing.

@@ -1,11 +1,11 @@
 {
   "$schema": "../gen/schemas/mobile-schema.json",
   "identifier": "updater-android",
-  "description": "Checks Billow releases and opens their Android installer",
+  "description": "Checks Billow releases and opens the matching mobile installer",
   "windows": ["main"],
-  "platforms": ["android"],
+  "platforms": ["android", "iOS"],
   "permissions": [
-    "allow-check-android-app-update",
+    "allow-check-mobile-app-update",
     { "identifier": "opener:allow-open-url", "allow": [{ "url": "https://github.com/sakullla/Billow/releases/download/*" }] }
   ]
 }

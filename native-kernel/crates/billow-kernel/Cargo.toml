@@ -28,6 +28,10 @@ android-vpn = ["device-vpn"]
 desktop-tun = ["device-vpn"]
 
 [dependencies]
+base64 = "0.22"
+flate2 = "1.1"
+tar = "0.4"
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
 aes.workspace = true
 aes-gcm.workspace = true
 anyhow.workspace = true
@@ -46,6 +50,7 @@ salsa20.workspace = true
 hkdf.workspace = true
 hmac.workspace = true
 libc.workspace = true
+lru = { version = "0.19", default-features = false }
 http.workspace = true
 quinn.workspace = true
 quinn-proto.workspace = true

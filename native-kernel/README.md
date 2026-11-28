@@ -319,7 +319,7 @@ it stripped and the Android fd arrives as `--tun-fd`; a `tun` block that reaches
 the loader is validated strictly, and only a launch with `--tun` (feature
 `desktop-tun`) creates a device, `geox-url` is
 recorded with a warning, `port: 0`/`socks-port: 0`/`redir-port: 0`/
-`tproxy-port: 0` are inert disabled listeners, `unified-delay`,
+`tproxy-port: 0` are inert disabled listeners,
 `tcp-concurrent`, `find-process-mode: off` and the global keep-alive keys are
 accepted with a warning that their tuning is not applied, the controller keys
 load (T25), and `hosts`/`dns` load through the T22 runtime (see
@@ -499,11 +499,17 @@ the file's mtime/size change). `hosts` is applied to rule matching even when
   `dnsFallbackFilter` inverts it again), so `!CN` falls back for a CN answer
   and `CN` for a non-CN one. All servers of one list race and the first
   non-SERVFAIL/REFUSED answer wins.
-- **Cache**: question-keyed, minimal TTL over the answer and authority
-  sections (so an NXDOMAIN/NODATA SOA caches the negative answer), SERVFAIL
-  cached for five seconds, bounded by `cache-max-size` (4096 default).
+- **Cache**: LRU keyed by normalized question and resolver (main, direct or
+  proxy-server). Concurrent misses for the same key share one upstream
+  exchange. Answer and authority records keep their remaining TTL. The cache
+  holds at most `cache-max-size` entries (4096 by default).
   `cache-algorithm: arc` is accepted but served by the same LRU (answers/TTLs
   unchanged).
+- **Connections**: direct TCP and DoT upstreams reuse at most 16 idle
+  connections across the configuration. They expire after ten seconds and a
+  closed connection is retried on a fresh socket. `#disable-reuse=true`
+  disables pooling for an upstream. Named and rule-routed upstreams use a
+  fresh route for each query.
 - **Fake-ip** allocates gateway+3 onward (`198.18.0.4` for the default range),
   wraps at the broadcast address and evicts a reused slot; the in-memory host
   store is bounded at 1000 entries (arbitrary eviction under pressure, unlike
@@ -675,10 +681,18 @@ Implemented endpoints (statuses and JSON shapes follow pinned v1.19.34):
 | --- | --- | --- |
 | `/` | GET | `{"hello":"mihomo"}` |
 | `/version` | GET | `{"meta":false,"version":"<crate version>"}` (the boolean shape is pinned; the string is this kernel's version, not an upstream claim) |
-| `/configs` | GET/PATCH/PUT | GET reports `mixed-port`, `tun.enable`, `mode`, `log-level`, `ipv6`, `authentication`, geodata fields; PATCH accepts `tun.enable:false` (and rejects real changes by name); PUT with `payload` reloads |
+| `/configs` | GET/PATCH/PUT | GET reports `mixed-port`, `tun.enable`, `mode`, `log-level`, `ipv6`, `authentication`, geodata fields; PATCH updates mode, unified delay, inbound auth exceptions, the mixed listener and desktop `tun.enable`; PUT with `payload` reloads the profile |
 | `/proxies` | GET | `proxies` map: `DIRECT`/`REJECT`/`REJECT-DROP`, inline proxies, groups; provider nodes stay under `/providers/proxies` |
 | `/proxies/:name` | GET/PUT/DELETE | detail, selector update, clear `url-test`/`fallback` fixed member (a Selector answers 400 like pinned) |
 | `/proxies/:name/delay` | GET | `timeout` required, `url`/`expected` parsed; 400/404/503/504 match pinned |
+| `/group`, `/group/:name` | GET | list or read the configured proxy groups |
+| `/group/:name/delay` | GET | probe group members under a shared timeout and return delays keyed by member |
+| `/storage/:key` | GET/PUT/DELETE | raw JSON per key, 1 MiB total storage, oldest writes evicted first, persisted when a cache directory is configured |
+| `/dns/query` | GET | query the configured resolver |
+| `/cache/dns/flush`, `/cache/fakeip/flush` | POST | clear the DNS or Fake-IP cache |
+| `external-doh-server` path | GET/POST | DNS wire messages over HTTP, served without bearer authentication as in Mihomo |
+| `/ui/` | GET | external dashboard assets from `external-ui` and `external-ui-name` |
+| `/upgrade/ui` | POST | install a ZIP or tar.gz dashboard from `external-ui-url` |
 | `/rules` | GET | index/type/payload/proxy/size; pinned `extra` hit counters are not tracked and omitted |
 | `/connections` | GET/DELETE | live routed tunnels with pinned metadata keys, byte counters, chains, rule; DELETE closes one/all; `connections: null` when empty |
 | `/providers/proxies` | GET | real proxy providers plus `Compatible` group/default providers |
@@ -708,12 +722,26 @@ I/O (`std::net::TcpStream` with 15s connect / 30s read); both run on a
 accepting and answering `/version`, `/traffic`, `/proxies` and `/connections`
 while a provider stalls. In-flight sessions keep the generation they started
 with, so a reload frees the previous rules/providers/DNS objects when their
-last session ends (R4). Pinned recreates the mixed listener/DNS server on
-reload while this kernel refuses a changed `mixed-port`/`bind-address`/
-`dns.listen` or controller listener/secret with a named 400 (restart
-required). `/configs/geo`, `/upgrade/geo`, `/group`, `/cache`, `/storage` and
-`/dns/query` are not implemented and return an explicit 404, recorded in
-`tool/kernel-compat/evidence/t25-controller.md`.
+last session ends. Full reloads pre-bind replacement mixed, named TCP/UDP,
+DNS and TCP/TLS controller sockets before committing the configuration.
+TCP connections accepted before the change can continue on the previous
+generation. A desktop build can also change `tun.enable` through PATCH or PUT;
+the packet pump and routes have their own lifecycle.
+
+Named `listeners` support mixed, HTTP CONNECT, SOCKS5 and fixed-target
+TCP/UDP tunnel entries. The top-level `tunnels` field accepts Mihomo's
+string and mapping forms. On Windows, `external-controller-pipe` starts
+a local named pipe under the process's Windows access controls. Address
+changes on that pipe and on Unix sockets require a restart. Addresses
+that overlap a live socket on the same port can fail pre-bind. Other
+inbound server protocols and the controller's GEO updater, core updater,
+restart and profiling handlers remain compatibility gaps.
+
+HTTP providers without a YAML `path` use a cache under the profile directory.
+A cached payload within its configured `interval` is loaded during startup.
+Manual provider updates fetch the latest payload. If an initial download
+fails, startup uses the cached data or the configured fallback when available. A provider
+without either stays registered with no entries, so a later update can load it.
 
 ## Protocol outbounds
 
@@ -778,22 +806,19 @@ connect on other platforms. The mesh adapters
 (wireguard/openvpn/masque/mieru/sudoku/shadowquic/easytier) still name forms
 they cannot apply. T27 evidence: `tool/kernel-compat/evidence/t27-option-parity.md`.
 
-`dialer-proxy` chains are supported when every hop before the exit is `socks5`
-(the hop is entered through the previous hop's SOCKS5 tunnel); any other chain
-is rejected at load time or at dial time with a `[unsupported]`/chain error,
-never silently bypassed. The exit itself must also be `socks5` or `sudoku`
-(the exits whose handshake can run over a stream a hop produced); any other
-exit is refused at dial time with a named chain error and is never replaced by
-a hop. UDP follows the same rule: a `udp: true` proxy with a
-`dialer-proxy` must name exactly one SOCKS5 hop, whose UDP relay carries the
-datagrams (TCP and UDP then take the same path, matching Mihomo's
-`proxydialer.ListenPacket`). Anything else - a hop without a UDP association,
-or a longer chain that would need nested associations - fails at load time with
-the hop named, instead of a UDP association dialling the server directly.
-Hysteria v1, Hysteria2 and TUIC are the exception: their association is a QUIC
-socket that cannot ride a hop, so the pinned client's configuration loads
-unchanged and only the association refuses the chain by name at dial time
-(`DialError::Chain`); the file is never rejected and TCP is not affected.
+`dialer-proxy` can name an inline proxy, a group or a built-in outbound.
+For a group, the kernel selects a member for the next proxy's server when
+establishing a connection. Selectors and provider-backed groups use their
+current members. A cycle or a rejected member fails the connection before
+opening the proxy socket. `DIRECT` ends the chain at the current proxy.
+
+The local hop can use any implemented TCP outbound. Stream layers above it
+can use SOCKS5, HTTP CONNECT or Shadowsocks, and the exit can also use Sudoku.
+For native datagrams, the implemented chained transports require a single
+SOCKS5 UDP relay. Some UDP-over-TCP transports have separate stream support.
+For a dynamically selected member, the transport checks the selected path
+before dialing. Hysteria v1, Hysteria2 and TUIC load their configured chain and
+currently fail a chained QUIC association at dial time.
 
 ### UDP
 
@@ -1017,6 +1042,7 @@ reported as compatible.
 Configuration-plane gaps not claimed by T24 (each is rejected with the key or
 value named): `find-process-mode` (T22/T6 process lookup),
 `external-controller-pipe`/`external-controller-routing-mark`, `external-ui*`,
+`listeners`/`tunnels`, the top-level `interface-name` and `routing-mark`,
 `geo-auto-update: true`,
 an HTTP provider fetched through a configured `proxy`, compressed provider
 responses, `path-in-bundle`, `age-secret-key`, unsupported `override.<field>`
@@ -1266,9 +1292,16 @@ exercise a real tunnel through a configured `socks5` proxy from each side.
 
 ## Resource and concurrency invariants
 
-- One fixed buffer per relay direction (`buffer_size`, default 16 KiB) and at
-  most `max_sessions` sessions (default 256). Further connections stay in the
-  listening backlog until a slot frees.
+- The mixed relay shares one read buffer per worker (`buffer_size`, 16 KiB by
+  default). A slow writer holds at most one chunk per direction. Windows and
+  Linux wait for I/O readiness during idle periods.
+- The desktop CLI defaults to 4096 mixed sessions and 4096 TCP flows in
+  `--tun` mode. `--max-sessions` sets both limits. The Android CLI and the
+  embeddable engine default to 256 mixed sessions. Further mixed connections
+  stay in the listening backlog until a slot frees. On Unix the CLI raises
+  its own open-file soft limit when the existing hard limit allows it.
+- Large top-level `DOMAIN`/`DOMAIN-SUFFIX` lists use an index to skip unrelated
+  entries. Complex rules and lazy DNS resolution keep their configured order.
 - Both relay directions run inside the session future (a `select` over two
   pinned copies); a stop request drops them with the session, so no task, buffer
   or socket outlives `stop()`.
@@ -1559,7 +1592,8 @@ tool/kernel-compat/family-peers.sh
   rustls changes the draw order the replay check aborts the connection with a
   named error instead of sending an unauthenticated request.
 - Outbound TLS uses `rustls` with the platform trust store plus configured
-  extra roots. `tls: {custom-cert}` roots are process-wide: a second kernel in
+  extra roots. Android reads the Conscrypt CA directory, with the system
+  certificate directory as a fallback. `tls: {custom-cert}` roots are process-wide: a second kernel in
   the same process with different roots is rejected instead of silently keeping
   the first anchors.
 - The crate builds `crate-type = ["rlib", "staticlib"]`; no Tauri, UIKit or

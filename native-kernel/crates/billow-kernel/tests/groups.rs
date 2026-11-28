@@ -322,7 +322,7 @@ fn unknown_rule_outbound_mentions_groups() {
 }
 
 #[test]
-fn provider_dialer_proxy_must_name_an_inline_proxy() {
+fn provider_dialer_proxy_cannot_name_a_provider_only_peer() {
     let dir = temp_dir("provider-dialer");
     let port = free_port();
     let yaml = format!(
@@ -340,7 +340,7 @@ fn provider_dialer_proxy_must_name_an_inline_proxy() {
     .expect("a provider-internal dialer target must not silently dial directly");
     let text = error.to_string();
     assert!(text.contains("dialer-proxy 'p2'"), "{text}");
-    assert!(text.contains("not an inline proxy"), "{text}");
+    assert!(text.contains("not found"), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -406,6 +406,48 @@ async fn rule_targeting_a_group_dials_the_selected_member_and_persists() {
 // ---------------------------------------------------------------------------
 // Runtime: health checks and failover
 // ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dialer_group_honors_selection_and_rejects_cycles() {
+    let echo = spawn_endpoint(EchoMode::Echo).await;
+    let exit = spawn_http_proxy_node(ProxyNodeMode::Forward);
+    let first = spawn_http_proxy_node(ProxyNodeMode::Forward);
+    let second = spawn_http_proxy_node(ProxyNodeMode::Forward);
+    let yaml = config_with(
+        free_port(),
+        &format!(
+            "  - {{name: exit, type: http, server: 127.0.0.1, port: {}, dialer-proxy: Dialer}}\n{}{}",
+            exit.port,
+            http_proxy_line("first", first.port),
+            http_proxy_line("second", second.port),
+        ),
+        "  - {name: Dialer, type: select, proxies: [first, second, exit, REJECT, DIRECT]}\n",
+        "  - MATCH,exit\n",
+    );
+    let dir = temp_dir("dialer-group");
+    let (mut kernel, _) = start(&yaml, &dir, None);
+    let target = SocketAddr::from(([127, 0, 0, 1], echo.port));
+    assert_eq!(connect_through(&kernel, target).await, "ping");
+    assert_eq!(first.connections.load(Ordering::Relaxed), 1);
+    assert_eq!(exit.connections.load(Ordering::Relaxed), 1);
+
+    assert!(kernel.select_group("Dialer", "second").unwrap());
+    assert_eq!(connect_through(&kernel, target).await, "ping");
+    assert_eq!(second.connections.load(Ordering::Relaxed), 1);
+    assert_eq!(exit.connections.load(Ordering::Relaxed), 2);
+
+    for member in ["exit", "REJECT"] {
+        assert!(kernel.select_group("Dialer", member).unwrap());
+        let (_, response) = http_connect(kernel.listen_addr(), &target.to_string()).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+        assert_eq!(exit.connections.load(Ordering::Relaxed), 2);
+    }
+    assert!(kernel.select_group("Dialer", "DIRECT").unwrap());
+    assert_eq!(connect_through(&kernel, target).await, "ping");
+    assert_eq!(exit.connections.load(Ordering::Relaxed), 3);
+    kernel.stop().expect("stop");
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn url_test_picks_the_lowest_delay_and_falls_back() {
@@ -592,13 +634,13 @@ async fn tolerance_keeps_or_switches_the_previous_fast_node() {
     async fn observe(tolerance: u16) -> String {
         let echo = spawn_endpoint(EchoMode::Echo).await;
         // First member: slow on its first probe, then within tolerance of the
-        // second member. Second member is constant at 100 ms.
+        // second member. Keep enough separation for the Windows timer tick.
         let changing = spawn_http_proxy_node(ProxyNodeMode::HealthSequence {
-            delays: vec![Duration::from_millis(200), Duration::from_millis(90)],
+            delays: vec![Duration::from_millis(260), Duration::from_millis(40)],
             status: 204,
         });
         let steady = spawn_http_proxy_node(ProxyNodeMode::Health {
-            delay: Duration::from_millis(100),
+            delay: Duration::from_millis(110),
             status: 204,
         });
         let port = free_port();
@@ -630,8 +672,8 @@ async fn tolerance_keeps_or_switches_the_previous_fast_node() {
                 })
                 .unwrap_or(false)
         })
-        .await, "the first resolution must pick the 100 ms member");
-        // The second health round changes the first member to 90 ms; wait for
+        .await, "the first resolution must pick the steady member");
+        // The second health round changes the first member to 40 ms; wait for
         // that record instead of racing a fixed sleep against the tick.
         assert!(
             wait_until(Duration::from_secs(6), || {
@@ -643,12 +685,12 @@ async fn tolerance_keeps_or_switches_the_previous_fast_node() {
                             .iter()
                             .find(|member| member.name == "changing")
                             .and_then(|member| member.delay)
-                            .is_some_and(|delay| delay < 150)
+                            .is_some_and(|delay| delay < 90)
                     })
                     .unwrap_or(false)
             })
             .await,
-            "the second health round must record 90 ms"
+            "the second health round must record the faster member"
         );
         let now = groups
             .group_status("AUTO")
@@ -658,7 +700,7 @@ async fn tolerance_keeps_or_switches_the_previous_fast_node() {
         let _ = std::fs::remove_dir_all(&dir);
         now
     }
-    assert_eq!(observe(50).await, "steady", "tolerance 50 keeps the previous node");
+    assert_eq!(observe(140).await, "steady", "tolerance 140 keeps the previous node");
     assert_eq!(observe(0).await, "changing", "tolerance 0 switches to the faster node");
 }
 

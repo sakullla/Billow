@@ -6,7 +6,7 @@
 //! target is the outbound, `SUB-RULE` lets the named list choose it, and a
 //! configuration without `MATCH` falls through to DIRECT.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
 
@@ -249,8 +249,54 @@ impl CompiledRuleSet {
 #[derive(Debug)]
 pub struct RuleSet {
     rules: Vec<CompiledRule>,
+    domains: Option<DomainRuleIndex>,
     sub_rules: BTreeMap<String, Vec<CompiledRule>>,
     pub providers: Arc<RuleProviders>,
+}
+
+/// Skip unrelated DOMAIN and DOMAIN-SUFFIX entries without reordering a
+/// complex rule that might match or require DNS before the first domain hit.
+#[derive(Debug, Default)]
+struct DomainRuleIndex {
+    exact: HashMap<String, Vec<usize>>,
+    suffix: HashMap<String, Vec<usize>>,
+    other: Vec<usize>,
+}
+
+impl DomainRuleIndex {
+    fn build(rules: &[CompiledRule]) -> Option<Self> {
+        const MIN_INDEXED_RULES: usize = 64;
+        if rules.iter().filter(|rule| matches!(
+            rule.matcher, CompiledMatcher::Domain(_) | CompiledMatcher::DomainSuffix(_)
+        )).take(MIN_INDEXED_RULES).count() < MIN_INDEXED_RULES {
+            return None;
+        }
+        let mut index = Self::default();
+        for (position, rule) in rules.iter().enumerate() {
+            match &rule.matcher {
+                CompiledMatcher::Domain(name) => {
+                    index.exact.entry(name.clone()).or_default().push(position);
+                }
+                CompiledMatcher::DomainSuffix(name) => {
+                    index.suffix.entry(name.clone()).or_default().push(position);
+                }
+                _ => index.other.push(position),
+            }
+        }
+        Some(index)
+    }
+
+    fn first_match(&self, host: &str, start: usize) -> Option<usize> {
+        let next = |positions: &Vec<usize>| {
+            positions.get(positions.partition_point(|position| *position < start)).copied()
+        };
+        let exact = self.exact.get(host).and_then(next);
+        let suffixes = std::iter::once(host)
+            .chain(host.match_indices('.').map(|(dot, _)| &host[dot + 1..]));
+        exact.into_iter()
+            .chain(suffixes.filter_map(|suffix| self.suffix.get(suffix).and_then(next)))
+            .min()
+    }
 }
 
 impl RuleSet {
@@ -279,6 +325,7 @@ impl RuleSet {
             rules.push(compile_rule(rule, &geodata, &slots)?);
         }
         Ok(Arc::new(RuleSet {
+            domains: DomainRuleIndex::build(&rules),
             rules,
             sub_rules,
             providers,
@@ -341,7 +388,22 @@ impl RuleSet {
             resolved: input.resolved,
             selected: None,
         };
-        for (index, rule) in self.rules.iter().enumerate().skip(start) {
+        let (domain_match, mut other) = match &self.domains {
+            Some(index) => (
+                index.first_match(&target.host, start),
+                Some(index.other[index.other.partition_point(|position| *position < start)..].iter().copied()),
+            ),
+            None => (None, None),
+        };
+        let mut sequential = start..self.rules.len();
+        let candidates = std::iter::from_fn(|| match &mut other {
+            Some(other) => other.next(),
+            None => sequential.next(),
+        })
+        .take_while(|position| domain_match.is_none_or(|domain| *position < domain))
+        .chain(domain_match);
+        for index in candidates {
+            let rule = &self.rules[index];
             match rule.matches_state(target, &mut state, self, true) {
                 Outcome::Resolve => return MatchStep::NeedResolve,
                 Outcome::Yes => {

@@ -41,11 +41,8 @@ fn defaults_to_mihomo_port_and_loopback() {
 #[test]
 fn rejects_every_unimplemented_top_level_key() {
     for key in [
-        "listeners",
-        "tunnels",
-        "external-controller-pipe",
+        "external-controller-routing-mark",
         "experimental",
-        "skip-auth-prefixes",
     ] {
         let yaml = format!("{key}: {{}}\nmixed-port: 1\n");
         assert!(
@@ -63,7 +60,7 @@ fn billow_launcher_keys_are_inert_or_named() {
     // the tuning they request is named as a gap; a value that would need the
     // missing implementation is still a named rejection.
     let loaded = load_config(
-        "mixed-port: 1\nredir-port: 0\ntproxy-port: 0\nunified-delay: true\ntcp-concurrent: true\nfind-process-mode: off\nkeep-alive-interval: 30\ndisable-keep-alive: false\n",
+        "mixed-port: 1\nredir-port: 0\ntproxy-port: 0\nunified-delay: true\ntcp-concurrent: true\nfind-process-mode: off\nkeep-alive-idle: 60\nkeep-alive-interval: 30\ndisable-keep-alive: false\n",
         "test.yaml",
     )
     .expect("Billow launcher keys load");
@@ -71,11 +68,8 @@ fn billow_launcher_keys_are_inert_or_named() {
     for needle in [
         "redir-port 0",
         "tproxy-port 0",
-        "unified-delay",
         "tcp-concurrent",
         "find-process-mode is off",
-        "keep-alive-interval 30s",
-        "disable-keep-alive",
     ] {
         assert!(warnings.contains(needle), "missing warning '{needle}': {warnings}");
     }
@@ -85,6 +79,18 @@ fn billow_launcher_keys_are_inert_or_named() {
         "mixed-port: 1\nfind-process-mode: always\n",
     ] {
         assert!(err_tag(yaml).starts_with("unsupported"), "{yaml}: {}", err_tag(yaml));
+    }
+}
+
+#[test]
+fn invalid_tcp_keepalive_settings_name_the_field() {
+    for (key, value) in [
+        ("keep-alive-idle", "-1"),
+        ("keep-alive-interval", "1.5"),
+        ("disable-keep-alive", "soon"),
+    ] {
+        let error = err_tag(&format!("{key}: {value}\n"));
+        assert!(error.starts_with("invalid") && error.contains(key), "{error}");
     }
 }
 
@@ -470,7 +476,7 @@ fn unknown_top_level_keys_are_ignored_like_mihomo() {
         loaded.warnings
     );
     // Known but unimplemented keys still fail with their name.
-    for key in ["listeners", "ntp"] {
+    for key in ["ntp", "external-controller-routing-mark"] {
         let yaml = format!("mixed-port: 1\n{key}: {{}}\n");
         let e = err_tag(&yaml);
         assert!(e.starts_with("unsupported"), "{key}: {e}");
@@ -1043,7 +1049,12 @@ fn dialer_proxy_references_are_validated() {
     let e = proxy_err("proxies:\n  - {name: a, type: socks5, server: x, port: 1, dialer-proxy: b}\n  - {name: b, type: socks5, server: y, port: 2, dialer-proxy: a}\nrules: ['MATCH,a']\n");
     assert!(e.contains("circular dialer-proxy dependency"), "{e}");
     let e = proxy_err("proxies:\n  - {name: a, type: socks5, server: x, port: 1, dialer-proxy: Group}\nrules: ['MATCH,a']\n");
-    assert!(e.contains("proxy groups are not implemented"), "{e}");
+    assert!(e.contains("dialer-proxy 'Group' not found"), "{e}");
+    let loaded = load_config(
+        "proxies:\n  - {name: a, type: socks5, server: x, port: 1, dialer-proxy: Group}\nproxy-groups:\n  - {name: Group, type: select, proxies: [DIRECT]}\nrules: ['MATCH,a']\n",
+        "t",
+    ).expect("valid dialer group");
+    assert_eq!(loaded.config.proxies[0].dialer_proxy(), Some("Group"));
 }
 
 #[test]
@@ -1952,8 +1963,14 @@ async fn wireguard_and_openvpn_dial_reasons_are_their_own() {
     };
     assert!(!error.to_string().contains("T6/T7"), "{error}");
 
+    let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = peer.local_addr().unwrap().port();
+    let close_peer = tokio::spawn(async move {
+        let (socket, _) = peer.accept().await.unwrap();
+        drop(socket);
+    });
     let openvpn = format!(
-        "mixed-port: 1\nproxies:\n  - {{name: ov, type: openvpn, server: 127.0.0.1, port: 9, proto: tcp, ca: \"{ca}\"}}\nrules: ['MATCH,ov']\n"
+        "mixed-port: 1\nproxies:\n  - {{name: ov, type: openvpn, server: 127.0.0.1, port: {port}, proto: tcp, ca: \"{ca}\"}}\nrules: ['MATCH,ov']\n"
     );
     let loaded = load_config(&openvpn, "ov-unreachable.yaml").expect("configuration loads");
     let error = match billow_kernel::outbound::dial(
@@ -1964,12 +1981,13 @@ async fn wireguard_and_openvpn_dial_reasons_are_their_own() {
     )
     .await
     {
-        Ok(_) => panic!("an unreachable OpenVPN server must not dial"),
+        Ok(_) => panic!("a peer closing before the OpenVPN handshake must not dial"),
         Err(error) => error,
     };
     let text = error.to_string();
     assert!(!text.contains("T6/T7"), "openvpn: {text}");
     assert!(text.contains("openvpn"), "openvpn: {text}");
+    close_peer.await.unwrap();
 }
 
 #[test]

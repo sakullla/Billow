@@ -311,11 +311,14 @@ fn rust_kernel_version(app: &AppHandle) -> Option<String> {
 /// Binary paths are read before the profile lock so the two stores are never
 /// locked in opposite orders by concurrent commands.
 fn engine_paths(app: &AppHandle) -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
-    let mihomo = {
+    let mihomo = if Engine::packaged() == Some(Engine::Rust) {
+        None
+    } else {
         let store = app.state::<KernelStore>();
         lock_kernel(&store.manager).installed_path()
     };
-    (mihomo, rust_kernel_path(app))
+    let rust = if Engine::packaged() == Some(Engine::Mihomo) { None } else { rust_kernel_path(app) };
+    (mihomo, rust)
 }
 
 fn prepare_runtime_paths(
@@ -550,7 +553,9 @@ fn prepare_kernel(app: &tauri::App) {
     {
         let initialized = (|| -> Result<(), String> {
             let resources = app.path().resource_dir().map_err(|error| error.to_string())?.join("runtime");
-            manager.seed_desktop(&resources)?;
+            if Engine::packaged() != Some(Engine::Rust) {
+                manager.seed_desktop(&resources)?;
+            }
             let home = kernel_home(app.handle()).ok_or("GEO 数据目录不可用")?;
             bundled_geo::seed_directory(&resources.join("geo"), &home)
         })();
@@ -699,6 +704,9 @@ fn kernel_engines(app: AppHandle) -> engine::EnginesState {
 /// profile-session lock, so connect/disconnect/restart/profile changes cannot
 /// interleave with it. A rejected target leaves the live session untouched.
 fn switch_engine_now(app: &AppHandle, target: Engine) -> Result<ProfileSnapshot, String> {
+    if Engine::packaged().is_some_and(|engine| engine != target) {
+        return Err("此版本未包含所选内核".into());
+    }
     let (mihomo, rust) = engine_paths(app);
     let store = app.state::<ProfileStore>();
     let mut session = lock_profiles(&store.session);
@@ -1663,17 +1671,17 @@ async fn match_rule(
     app: AppHandle,
     input: diagnostics::RuleMatchInput,
 ) -> Result<diagnostics::RuleMatchResult, String> {
-    let ctx = with_session_raw(&app, |session| {
+    let (ctx, (engine, home)) = with_session_raw(&app, |session| {
         let ProfileSession { book, runtime, .. } = session;
-        book.rule_match_context(runtime)
+        let ctx = book.rule_match_context(runtime)?;
+        Ok::<_, String>((ctx, runtime.rule_provider_home()))
     })?;
     // Validate input early before making a controller HTTP round-trip.
     diagnostics::parse_rule_target(&input)?;
-    let home = kernel_home(&app);
     tauri::async_runtime::spawn_blocking(move || {
         let kernel_rules = diagnostics::fetch_rules(&ctx.endpoint)?;
         let rows = diagnostics::rule_rows(&ctx.config_rules, &kernel_rules, &ctx.disabled_rules);
-        diagnostics::match_rules(&rows, &ctx.config_yaml, home.as_deref(), &input)
+        diagnostics::match_rules(&rows, &ctx.config_yaml, Some(&home), &input, engine)
     })
     .await
     .map_err(|err| err.to_string())?
@@ -1746,10 +1754,12 @@ async fn provider_detail(
     query: Option<String>,
 ) -> Result<resources::ProviderDetail, String> {
     if kind == "rule" {
-        let config = with_profile(&app, |session| session.book.effective_config())?;
-        let home = kernel_home(&app);
+        let (config, (engine, home)) = with_profile(&app, |session| {
+            (session.book.effective_config(), session.runtime.rule_provider_home())
+        });
+        let config = config?;
         return tauri::async_runtime::spawn_blocking(move || {
-            resources::rule_detail(&config, &name, home.as_deref(), query.as_deref().unwrap_or(""))
+            resources::rule_detail(&config, &name, Some(&home), query.as_deref().unwrap_or(""), engine)
         })
         .await
         .map_err(|err| err.to_string());
@@ -2118,6 +2128,7 @@ fn restore_remote_backup(app: AppHandle, name: String) -> Result<ProfileSnapshot
 #[derive(serde::Serialize)]
 struct AppInfo {
     version: String,
+    edition: Option<engine::Engine>,
     platform: String,
     autostart: Option<bool>,
     close_to_tray: bool,
@@ -2146,6 +2157,7 @@ fn app_info(app: AppHandle) -> AppInfo {
     };
     AppInfo {
         version: app.package_info().version.to_string(),
+        edition: engine::Engine::packaged(),
         platform: std::env::consts::OS.to_string(),
         autostart: autostart_enabled(&app),
         close_to_tray,
@@ -3286,7 +3298,7 @@ pub fn run() {
     ));
     builder
         .invoke_handler(tauri::generate_handler![
-            app_update::check_android_app_update,
+            app_update::check_mobile_app_update,
             prepare_app_update,
             ios_vpn::ios_vpn_engines,
             ios_vpn::ios_vpn_active_version,

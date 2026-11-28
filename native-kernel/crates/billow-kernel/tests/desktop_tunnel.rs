@@ -20,7 +20,9 @@ use billow_kernel::desktop_tun::apply_plan;
 use billow_kernel::desktop_tun::framing::{strip_utun_header, with_utun_header, UtunError};
 use billow_kernel::desktop_tun::pump::Pump;
 use billow_kernel::desktop_tun::route_plan::{self, DefaultRoute, DeviceAddresses, Platform};
-use billow_kernel::desktop_tun::{device::Framing, DesktopTun, DesktopTunOptions};
+#[cfg(unix)]
+use billow_kernel::desktop_tun::device::Framing;
+use billow_kernel::desktop_tun::{DesktopTun, DesktopTunOptions};
 use billow_kernel::outbound::ipstack;
 use billow_kernel::outbound::tcp::{parse_segment, FLAG_ACK, FLAG_PSH, FLAG_SYN};
 use billow_kernel::tunnel::{Tunnel, TunnelOptions};
@@ -182,6 +184,69 @@ fn utun_framing_matches_darwin_address_families() {
         strip_utun_header(&[0, 0, 0, 2, 0x60]),
         Err(UtunError::FamilyMismatch { af: 2, version: 6 })
     );
+}
+
+#[test]
+fn stopping_an_idle_pump_wakes_the_reader_and_releases_the_device() {
+    use std::io;
+    use std::sync::{mpsc, Arc, Condvar, Mutex};
+
+    struct IdleDevice {
+        parked: mpsc::SyncSender<()>,
+        interrupted: Mutex<bool>,
+        wake: Condvar,
+    }
+
+    impl billow_kernel::desktop_tun::device::TunDevice for IdleDevice {
+        fn name(&self) -> &str {
+            "idle-device"
+        }
+
+        fn read_packet(&self, _buf: &mut [u8]) -> io::Result<Option<usize>> {
+            Ok(None)
+        }
+
+        fn wait_readable(&self, _fallback_wait: Duration) -> io::Result<()> {
+            let state = self.interrupted.lock().unwrap();
+            let _ = self.parked.try_send(());
+            drop(self.wake.wait_while(state, |interrupted| !*interrupted).unwrap());
+            Ok(())
+        }
+
+        fn interrupt_read(&self) {
+            *self.interrupted.lock().unwrap() = true;
+            self.wake.notify_one();
+        }
+
+        fn write_packet(&self, _packet: &[u8]) -> io::Result<()> {
+            panic!("the idle pump should emit no packets")
+        }
+    }
+
+    let dir = test_dir("idle-pump");
+    let config = format!("mixed-port: {}\nrules: ['MATCH,DIRECT']\n", free_port());
+    let tunnel = Arc::new(Tunnel::start(&config, dir.clone(), TunnelOptions::default(), None).unwrap());
+    let (parked, waiting) = mpsc::sync_channel(1);
+    let device = Arc::new(IdleDevice {
+        parked,
+        interrupted: Mutex::new(false),
+        wake: Condvar::new(),
+    });
+    let reference = Arc::downgrade(&device);
+    let mut pump = Pump::start(tunnel.clone(), device, 1).unwrap();
+    waiting.recv_timeout(Duration::from_secs(2)).expect("reader waiting");
+    let (stopped, done) = mpsc::sync_channel(1);
+    let thread = std::thread::spawn(move || {
+        pump.stop();
+        stopped.send(()).unwrap();
+        pump
+    });
+    done.recv_timeout(Duration::from_secs(2)).expect("both pump threads stopped");
+    let pump = thread.join().unwrap();
+    assert!(!pump.running());
+    assert!(reference.upgrade().is_none());
+    tunnel.stop();
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[cfg(unix)]

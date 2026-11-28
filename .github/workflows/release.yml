@@ -2,7 +2,7 @@ name: Release
 
 on:
   push:
-    tags: ['v*']
+    tags: ['v*', 'rust-v*']
   workflow_dispatch:
     inputs:
       tag:
@@ -10,7 +10,7 @@ on:
         required: true
         type: string
       platforms:
-        description: Platforms to rebuild (all or comma-separated windows,macos,linux,android)
+        description: Platforms to rebuild (all or comma-separated windows,macos,linux,android,ios)
         default: all
         type: string
       appimage_compression:
@@ -47,6 +47,8 @@ jobs:
     outputs:
       sha: ${{ steps.commit.outputs.sha }}
       tag: ${{ steps.commit.outputs.tag }}
+      edition: ${{ steps.commit.outputs.edition }}
+      version: ${{ steps.commit.outputs.version }}
       matrix: ${{ steps.commit.outputs.matrix }}
     steps:
       - uses: actions/checkout@v7
@@ -66,9 +68,12 @@ jobs:
             const cp = require('node:child_process');
             const { releaseRequest } = require('./.github/scripts/release-request.cjs');
             const version = JSON.parse(fs.readFileSync('release-source/src-tauri/tauri.conf.json')).version;
-            const result = releaseRequest({eventName: context.eventName, ref: context.ref, inputs: context.payload.inputs, version});
+            const rustVersion = JSON.parse(fs.readFileSync('release-source/src-tauri/tauri.rust.mobile.conf.json')).version;
+            const result = releaseRequest({eventName: context.eventName, ref: context.ref, inputs: context.payload.inputs, version, rustVersion});
             core.setOutput('sha', cp.execFileSync('git', ['-C', 'release-source', 'rev-parse', 'HEAD'], {encoding: 'utf8'}).trim());
             core.setOutput('tag', result.tag);
+            core.setOutput('edition', result.edition);
+            core.setOutput('version', result.version);
             core.setOutput('matrix', JSON.stringify(result.matrix));
       - name: Wait for main CI
         uses: actions/github-script@v9
@@ -89,6 +94,8 @@ jobs:
       id: ${{ steps.release.outputs.id }}
       tag: ${{ steps.release.outputs.tag }}
       version: ${{ steps.release.outputs.version }}
+      edition: ${{ needs.gate.outputs.edition }}
+      alreadyPublished: ${{ steps.release.outputs.alreadyPublished }}
       sha: ${{ steps.release.outputs.sha }}
     steps:
       - uses: actions/checkout@v7
@@ -100,22 +107,25 @@ jobs:
         id: release
         env:
           RELEASE_TAG: ${{ needs.gate.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.gate.outputs.version }}
+          RELEASE_EDITION: ${{ needs.gate.outputs.edition }}
         with:
           script: |
             const fs = require('node:fs');
             const cp = require('node:child_process');
             const {pathToFileURL} = require('node:url');
             const {buildReleaseNotes} = await import(pathToFileURL(`${process.env.GITHUB_WORKSPACE}/.github/scripts/release-notes.mjs`));
-            const version = JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json')).version;
-            const tag = `v${version}`;
-            if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('Only stable SemVer releases are supported');
-            if (process.env.RELEASE_TAG !== tag) throw new Error('Release requires the validated matching version tag');
-            if (JSON.parse(fs.readFileSync('package.json')).version !== version) throw new Error('package.json version differs');
-            if (!fs.readFileSync('src-tauri/Cargo.toml', 'utf8').includes(`version = "${version}"`)) throw new Error('Cargo version differs');
+            const {RELEASE_EDITION: edition, RELEASE_TAG: tag, RELEASE_VERSION: version} = process.env;
+            if (edition === 'mihomo') {
+              if (JSON.parse(fs.readFileSync('package.json')).version !== version) throw new Error('package.json version differs');
+              if (!fs.readFileSync('src-tauri/Cargo.toml', 'utf8').includes(`version = "${version}"`)) throw new Error('Cargo version differs');
+            }
             const sha = cp.execFileSync('git', ['rev-parse', 'HEAD'], {encoding: 'utf8'}).trim();
             const all = await github.paginate(github.rest.repos.listReleases, {...context.repo, per_page: 100});
             let release = all.find((item) => item.tag_name === tag);
-            if (release && (!release.draft || release.target_commitish !== sha)) throw new Error('Release already published or draft belongs to another commit');
+            if (release?.target_commitish && release.target_commitish !== sha) throw new Error('Release belongs to another commit');
+            const alreadyPublished = release?.draft === false;
+            if (alreadyPublished && (edition !== 'rust' || context.eventName !== 'workflow_dispatch')) throw new Error('Release already published');
             const body = buildReleaseNotes({
               repoDir: process.env.GITHUB_WORKSPACE,
               repo: `${context.repo.owner}/${context.repo.repo}`,
@@ -124,19 +134,20 @@ jobs:
             });
             if (!release) {
               release = (await github.rest.repos.createRelease({
-                ...context.repo, tag_name: tag, target_commitish: sha, name: `Billow ${tag}`,
+                ...context.repo, tag_name: tag, target_commitish: sha, name: `Billow ${edition === 'rust' ? 'Rust' : 'Mihomo'} v${version}`,
                 draft: true, prerelease: false,
                 body,
               })).data;
-            } else if ((release.body ?? '') !== body) {
+            } else if (!alreadyPublished && (release.body ?? '') !== body) {
               release = (await github.rest.repos.updateRelease({
                 ...context.repo, release_id: release.id, body,
               })).data;
             }
-            for (const [key, value] of Object.entries({id: release.id, tag, version, sha})) core.setOutput(key, value);
+            for (const [key, value] of Object.entries({id: release.id, tag, version, sha, alreadyPublished})) core.setOutput(key, value);
 
   build:
     needs: [gate, prepare]
+    if: needs.prepare.outputs.alreadyPublished != 'true'
     permissions:
       contents: write
     strategy:
@@ -145,6 +156,8 @@ jobs:
         include: ${{ fromJSON(needs.gate.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
+    env:
+      BILLOW_EDITION: ${{ matrix.edition }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -229,7 +242,7 @@ jobs:
             printf 'storeFile=%s\n' "$RUNNER_TEMP/billow.p12"
           } > src-tauri/gen/android/keystore.properties
       - name: Build signed release artifacts
-        if: matrix.platform != 'android' && !matrix.prebuiltMacos
+        if: matrix.platform != 'android' && matrix.platform != 'ios' && !matrix.prebuiltMacos
         uses: tauri-apps/tauri-action@v1
         env:
           # Emit linuxdeploy diagnostics instead of hiding the actual AppImage error.
@@ -248,17 +261,15 @@ jobs:
           args: ${{ matrix.args }}
           retryAttempts: 1
       - name: Verify packaged desktop kernel and GEO work offline
-        if: matrix.platform != 'android' && !matrix.prebuiltMacos
+        if: matrix.edition == 'mihomo' && matrix.platform != 'android' && matrix.platform != 'ios' && !matrix.prebuiltMacos
         env:
           BILLOW_TEST_RESOURCES: ${{ github.workspace }}/src-tauri/resources/runtime
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked desktop_packaged_runtime_starts_offline -- --ignored --nocapture
-      - name: Verify both packaged engines switch with marked traffic
-        if: matrix.platform != 'android' && !matrix.prebuiltMacos
-        env:
-          BILLOW_TEST_RESOURCES: ${{ github.workspace }}/src-tauri/resources/runtime
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked packaged_engines_switch_both_ways_with_a_marked_request -- --ignored --nocapture
+      - name: Verify edition-specific desktop resources
+        if: matrix.platform != 'android' && matrix.platform != 'ios' && !matrix.prebuiltMacos
+        run: node tool/verify_release_runtime.mjs
       - uses: actions/setup-go@v7
-        if: matrix.platform == 'android'
+        if: (matrix.platform == 'android' || matrix.platform == 'ios') && matrix.edition == 'mihomo'
         with:
           go-version: '1.26.11'
           cache: false
@@ -266,7 +277,7 @@ jobs:
         if: matrix.platform == 'android'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npm run tauri -- android build --target aarch64 --apk --split-per-abi
+        run: npm run tauri -- android build ${{ matrix.args }}
       - name: Verify and upload Android installer
         if: matrix.platform == 'android'
         shell: bash
@@ -274,15 +285,35 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_PRODUCT: ${{ matrix.product }}
         run: |
           set -euo pipefail
           mapfile -t apks < <(find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' ! -name '*-unsigned.apk')
           test "${#apks[@]}" -eq 1
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "${apks[0]}"
+          package=app.billow.client
+          if [ "$BILLOW_EDITION" = rust ]; then package+=.rust; fi
+          badging=$("$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "${apks[0]}")
+          grep -F "package: name='$package'" <<< "$badging"
+          grep -F "versionName='$RELEASE_VERSION'" <<< "$badging"
           abis=$(unzip -Z1 "${apks[0]}" | sed -nE 's#^lib/([^/]+)/.*\.so$#\1#p' | sort -u)
           test "$abis" = 'arm64-v8a'
-          cp "${apks[0]}" "$RUNNER_TEMP/Billow_${RELEASE_VERSION}_arm64.apk"
-          gh release upload "$RELEASE_TAG" "$RUNNER_TEMP/Billow_${RELEASE_VERSION}_arm64.apk" --clobber
+          node tool/verify_release_runtime.mjs "${apks[0]}"
+          cp "${apks[0]}" "$RUNNER_TEMP/${RELEASE_PRODUCT}_${RELEASE_VERSION}_arm64.apk"
+          gh release upload "$RELEASE_TAG" "$RUNNER_TEMP/${RELEASE_PRODUCT}_${RELEASE_VERSION}_arm64.apk" --clobber
+
+      - name: Export and upload iOS IPA
+        if: matrix.platform == 'ios'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_PRODUCT: ${{ matrix.product }}
+        run: |
+          set -euo pipefail
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          bash tool/ios/release-ipa.sh "$RUNNER_TEMP/${RELEASE_PRODUCT}_${RELEASE_VERSION}_arm64.ipa"
+          gh release upload "$RELEASE_TAG" "$RUNNER_TEMP/${RELEASE_PRODUCT}_${RELEASE_VERSION}_arm64.ipa" --clobber
 
       - name: Save runtime compression cache even after a packaging failure
         if: ${{ always() && !matrix.prebuiltMacos && steps.runtime-cache.outputs.cache-hit != 'true' && steps.runtime-cache.outputs.cache-primary-key != '' }}
@@ -294,6 +325,10 @@ jobs:
 
   publish:
     needs: [prepare, build]
+    if: always() && needs.prepare.result == 'success' && (needs.build.result == 'success' || needs.prepare.outputs.alreadyPublished == 'true')
+    concurrency:
+      group: publish-billow-${{ needs.prepare.outputs.edition }}
+      cancel-in-progress: false
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     permissions:
@@ -309,11 +344,14 @@ jobs:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_EDITION: ${{ needs.prepare.outputs.edition }}
         with:
           script: |
             const {pathToFileURL} = require('node:url');
             const {createManifest} = await import(pathToFileURL(`${process.env.GITHUB_WORKSPACE}/.github/scripts/release-manifest.mjs`));
+            const {publishRustFeed} = await import(pathToFileURL(`${process.env.GITHUB_WORKSPACE}/.github/scripts/release-feed.mjs`));
             const release_id = Number(process.env.RELEASE_ID);
+            const edition = process.env.RELEASE_EDITION;
             const {data: release} = await github.rest.repos.getRelease({...context.repo, release_id});
             if (release.target_commitish !== process.env.RELEASE_SHA) throw new Error('Draft commit changed');
             const signatures = {};
@@ -323,15 +361,19 @@ jobs:
               });
               signatures[asset.name] = typeof data === 'string' ? data : Buffer.from(data).toString('utf8');
             }
-            const manifest = createManifest(release, signatures, `${context.repo.owner}/${context.repo.repo}`, process.env.RELEASE_VERSION);
-            const old = release.assets.find((asset) => asset.name === 'latest.json');
-            if (old) await github.rest.repos.deleteReleaseAsset({...context.repo, asset_id: old.id});
-            const data = Buffer.from(JSON.stringify(manifest, null, 2));
-            await github.rest.repos.uploadReleaseAsset({...context.repo, release_id, name: 'latest.json', data,
-              headers: {'content-type': 'application/json', 'content-length': data.length}});
+            const name = edition === 'rust' ? 'latest-rust.json' : 'latest.json';
+            const manifest = createManifest({ ...release, draft: true }, signatures, `${context.repo.owner}/${context.repo.repo}`, process.env.RELEASE_VERSION, edition);
+            if (release.draft) {
+              const old = release.assets.find((asset) => asset.name === name);
+              if (old) await github.rest.repos.deleteReleaseAsset({...context.repo, asset_id: old.id});
+              const data = Buffer.from(JSON.stringify(manifest, null, 2));
+              await github.rest.repos.uploadReleaseAsset({...context.repo, release_id, name, data,
+                headers: {'content-type': 'application/json', 'content-length': data.length}});
+            }
             const {data: commit} = await github.rest.repos.getCommit({
               ...context.repo, ref: `refs/tags/${process.env.RELEASE_TAG}`,
             });
             if (commit.sha !== process.env.RELEASE_SHA) throw new Error('Release tag moved after main CI verification');
-            await github.rest.repos.updateRelease({...context.repo, release_id, draft: false, make_latest: 'true'});
+            if (release.draft) await github.rest.repos.updateRelease({...context.repo, release_id, draft: false, make_latest: edition === 'rust' ? 'false' : 'true'});
+            if (edition === 'rust') await publishRustFeed(github, context.repo, commit.sha, manifest);
             core.info(`Published verified release: ${release.html_url}`);

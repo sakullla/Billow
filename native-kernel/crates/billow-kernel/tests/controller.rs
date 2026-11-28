@@ -343,7 +343,16 @@ fn auth_routes_and_config_shapes_match_the_pinned_api() {
 
 #[test]
 fn selection_delay_and_patch() {
-    let harness = Harness::start(&sample_yaml(free_port(), 0));
+    let rejected_proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = rejected_proxy.local_addr().unwrap().port();
+    let yaml = sample_yaml(free_port(), 0)
+        .replace(
+            "server: 127.0.0.1, port: 1}",
+            &format!("server: 127.0.0.1, port: {proxy_port}}}"),
+        )
+        // Keep the group's initial health check away from the one-shot peer.
+        .replace("proxies: [n1, n2], url:", "proxies: [n2], url:");
+    let harness = Harness::start(&yaml);
     let skill = SECRET;
 
     let response = harness.authed("PUT", "/proxies/Sel", r#"{"name":"n2"}"#, skill);
@@ -368,8 +377,12 @@ fn selection_delay_and_patch() {
     assert_eq!(response.status, 204);
     let response = harness.authed("PATCH", "/configs", r#"{"tun":{"enable":true}}"#, skill);
     assert_eq!(response.status, 400);
-    let response = harness.authed("PATCH", "/configs", r#"{"mixed-port":1}"#, skill);
-    assert_eq!(response.status, 400);
+    let port = free_port();
+    let payload = serde_json::json!({"mixed-port": port}).to_string();
+    let response = harness.authed("PATCH", "/configs", &payload, skill);
+    assert_eq!(response.status, 204, "{}", response.body);
+    assert_eq!(harness.kernel.listen_addr().port(), port);
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
     let response = harness.authed("PATCH", "/configs", r#"{"unknown":1}"#, skill);
     assert_eq!(response.status, 400);
 
@@ -382,7 +395,7 @@ fn selection_delay_and_patch() {
     let response = harness.authed("GET", "/proxies/DIRECT/delay?timeout=500&expected=bad&url=http://127.0.0.1:9/", "", skill);
     assert_eq!(response.status, 400);
 
-    // A live local target measures a delay; an unreachable one is 503.
+    // A live local target measures a delay.
     let target = TcpListener::bind("127.0.0.1:0").unwrap();
     let target_addr = target.local_addr().unwrap();
     let server = std::thread::spawn(move || {
@@ -419,9 +432,17 @@ fn selection_delay_and_patch() {
     );
     assert_eq!(response.status, 200, "{}", response.body);
     server.join().unwrap();
+    // A SOCKS peer rejecting authentication fails immediately on any host.
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = rejected_proxy.accept().unwrap();
+        let mut greeting = [0; 3];
+        stream.read_exact(&mut greeting).unwrap();
+        assert_eq!(greeting, [5, 1, 0]);
+        stream.write_all(&[5, 0xff]).unwrap();
+    });
     let response = harness.authed(
         "GET",
-        "/proxies/n1/delay?timeout=300&url=http://127.0.0.1:9/",
+        "/proxies/n1/delay?timeout=2000&url=http://127.0.0.1:9/",
         "",
         skill,
     );
@@ -430,6 +451,120 @@ fn selection_delay_and_patch() {
         response.json()["message"],
         "An error occurred in the delay test"
     );
+    server.join().unwrap();
+}
+
+#[test]
+fn group_routes_list_groups_and_measure_all_reachable_members() {
+    let harness = Harness::start(&sample_yaml(free_port(), 0));
+    assert_eq!(harness.request("GET", "/group", &[], "").status, 401);
+    let response = harness.authed("GET", "/group", "", SECRET);
+    assert_eq!(response.status, 200);
+    let json = response.json();
+    let groups = json["proxies"].as_array().unwrap();
+    assert!(groups.iter().any(|group| group["name"] == "Sel"));
+    assert!(groups.iter().all(|group| group["name"] != "DIRECT"));
+    let response = harness.authed("GET", "/group/Sel", "", SECRET);
+    assert_eq!(response.json()["all"], serde_json::json!(["n1", "n2", "DIRECT"]));
+    assert_eq!(harness.authed("GET", "/group/n1", "", SECRET).status, 404);
+    assert_eq!(harness.authed("GET", "/group/Sel/delay", "", SECRET).status, 400);
+    assert_eq!(
+        harness.authed("GET", "/group/Sel/delay?timeout=0&url=http://127.0.0.1:9/", "", SECRET).status,
+        504,
+    );
+
+    let target = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = target.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = target.accept().unwrap();
+        let mut buffer = [0u8; 1024];
+        stream.read(&mut buffer).unwrap();
+        stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").unwrap();
+    });
+    let response = harness.authed(
+        "GET",
+        &format!("/group/Sel/delay?timeout=2000&expected=204&url=http://{addr}/"),
+        "",
+        SECRET,
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    let json = response.json();
+    assert!(json["DIRECT"].as_u64().unwrap() >= 1);
+    assert_eq!(json.as_object().unwrap().len(), 1);
+    server.join().unwrap();
+}
+
+#[test]
+fn controller_storage_preserves_raw_json_and_requires_authentication() {
+    let harness = Harness::start(&sample_yaml(free_port(), 0));
+    let key = "/storage/dashboard%2Fsettings+theme";
+    assert_eq!(harness.request("PUT", key, &[], "null").status, 401);
+    assert_eq!(harness.authed("GET", key, "", SECRET).body, "null");
+    let raw = "{ \"theme\": \"dark\" }\n";
+    assert_eq!(harness.authed("PUT", key, raw, SECRET).status, 204);
+    assert_eq!(harness.authed("PUT", key, "{", SECRET).status, 400);
+    let response = harness.authed("GET", key, "", SECRET);
+    assert_eq!(response.status, 200);
+    assert_eq!(response.header("content-type"), Some("application/json"));
+    assert_eq!(response.body, raw);
+    assert_eq!(harness.authed("GET", "/storage/dashboard%2Fsettings%20theme", "", SECRET).body, "null");
+    assert_eq!(harness.authed("DELETE", key, "", SECRET).status, 204);
+    assert_eq!(harness.authed("GET", key, "", SECRET).body, "null");
+}
+
+#[test]
+fn external_doh_server_accepts_wire_queries_on_its_configured_path() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+    let mut yaml = sample_yaml(free_port(), 0);
+    yaml.push_str(concat!(
+        "external-doh-server: /dns-query\n",
+        "hosts: {example.test: 1.2.3.4}\n",
+        "dns: {enable: true, use-hosts: true, nameserver: ['127.0.0.1:9']}\n",
+    ));
+    let harness = Harness::start(&yaml);
+    let query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x04test\x00\x00\x01\x00\x01";
+    let get_path = format!("/dns-query?dns={}", URL_SAFE_NO_PAD.encode(query));
+    let get = harness.request("GET", &get_path, &[], "");
+    let post = harness.request(
+        "POST",
+        "/dns-query",
+        &[("Content-Type", "application/dns-message")],
+        std::str::from_utf8(query).unwrap(),
+    );
+    for response in [get, post] {
+        assert_eq!(response.status, 200, "{}", response.body);
+        assert_eq!(response.header("content-type"), Some("application/dns-message"));
+        assert!(response.body.as_bytes().ends_with(&[1, 2, 3, 4]));
+    }
+    assert_eq!(harness.request("POST", "/dns-query", &[], "").status, 500);
+    assert_eq!(harness.request("GET", "/dns-query?dns=!bad", &[], "").status, 500);
+    assert_eq!(harness.request("PUT", "/dns-query", &[], "").status, 405);
+    assert_eq!(harness.request("GET", "/version", &[], "").status, 401);
+}
+
+#[test]
+fn skip_auth_prefixes_apply_on_start_and_can_be_patched() {
+    let mut yaml = sample_yaml(free_port(), 0);
+    yaml.push_str("authentication: ['user:secret']\nskip-auth-prefixes: [127.0.0.0/8]\n");
+    let harness = Harness::start(&yaml);
+    let socks_method = || {
+        let mut stream = TcpStream::connect(harness.kernel.listen_addr()).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        stream.write_all(&[5, 1, 0]).unwrap();
+        let mut reply = [0; 2];
+        stream.read_exact(&mut reply).unwrap();
+        reply
+    };
+    assert_eq!(socks_method(), [5, 0]);
+    let response = harness.authed("GET", "/configs", "", SECRET);
+    assert_eq!(response.json()["skip-auth-prefixes"], serde_json::json!(["127.0.0.0/8"]));
+    let response = harness.authed("PATCH", "/configs", r#"{"skip-auth-prefixes":["127.0.0.1/99"]}"#, SECRET);
+    assert_eq!(response.status, 400);
+    assert_eq!(socks_method(), [5, 0]);
+    let response = harness.authed("PATCH", "/configs", r#"{"skip-auth-prefixes":[]}"#, SECRET);
+    assert_eq!(response.status, 204);
+    assert_eq!(socks_method(), [5, 255]);
 }
 
 #[test]
@@ -462,26 +597,91 @@ fn reload_swaps_generation_and_keeps_the_old_one_on_failure() {
     let rules = harness.authed("GET", "/rules", "", skill).json();
     assert_eq!(rules["rules"][1]["proxy"], "DIRECT");
 
-    // Moving the listener is refused by name instead of silently keeping a
-    // stale `mixed-port`.
-    let response = reload(&harness, &sample_yaml(mixed + 1, harness.addr.port()));
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let response = reload(&harness, &sample_yaml(occupied.local_addr().unwrap().port(), 0));
     assert_eq!(response.status, 400);
-    assert!(response.json()["message"]
-        .as_str()
-        .unwrap()
-        .contains("mixed-port"));
+    assert_eq!(harness.kernel.listen_addr().port(), mixed);
+    let moved = free_port();
+    let response = reload(&harness, &sample_yaml(moved, 0));
+    assert_eq!(response.status, 204, "{}", response.body);
+    let mut socket = TcpStream::connect(("127.0.0.1", moved)).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    socket.write_all(&[5, 1, 0]).unwrap();
+    let mut greeting = [0; 2];
+    socket.read_exact(&mut greeting).unwrap();
+    assert_eq!(greeting, [5, 0]);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while TcpStream::connect(("127.0.0.1", mixed)).is_ok() {
+        assert!(Instant::now() < deadline, "old mixed listener remains open");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
-    // Changing the controller listener/secret on reload is refused too.
-    let mut other = sample_yaml(mixed, 0);
-    other = other.replace(&format!("secret: {SECRET}"), "secret: different");
+    // A controller can move and rotate its secret in the same reload.
+    let next_ctl = free_port();
+    let other = sample_yaml(moved, next_ctl)
+        .replace(&format!("secret: {SECRET}"), "secret: different");
     let response = reload(&harness, &other);
-    assert_eq!(response.status, 400);
-    assert!(response.json()["message"].as_str().unwrap().contains("secret"));
+    assert_eq!(response.status, 204, "{}", response.body);
+    let addr = SocketAddr::from(([127, 0, 0, 1], next_ctl));
+    assert_eq!(request(addr, "GET", "/configs", &[("Authorization", "Bearer different")], "").status, 200);
+    assert_eq!(request(addr, "GET", "/configs", &[("Authorization", &format!("Bearer {SECRET}"))], "").status, 401);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while TcpStream::connect(harness.addr).is_ok() {
+        assert!(Instant::now() < deadline, "old control listener remains open");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 
-    // The old controller still accepts the old secret and the old config.
-    let response = harness.authed("GET", "/configs", "", skill);
-    assert_eq!(response.status, 200);
-    assert_eq!(response.json()["mixed-port"], mixed);
+#[test]
+fn local_external_ui_serves_static_assets_and_blocks_traversal() {
+    let dir = std::env::temp_dir().join(format!("billow-ui-{}", uuid::Uuid::new_v4()));
+    let ui = dir.join("ui/dashboard");
+    std::fs::create_dir_all(&ui).unwrap();
+    std::fs::write(ui.join("index.html"), "<main>dashboard</main>").unwrap();
+    let path = dir.join("config.yaml");
+    std::fs::write(&path, format!(
+        "mixed-port: {}\nexternal-controller: 127.0.0.1:0\nexternal-ui: ui\nexternal-ui-name: dashboard\nsecret: {SECRET}\n",
+        free_port()
+    )).unwrap();
+    let harness = Harness::start_file(path);
+    assert_eq!(harness.request("GET", "/ui", &[], "").header("location"), Some("/ui/"));
+    assert_eq!(harness.request("GET", "/ui/", &[], "").body, "<main>dashboard</main>");
+    assert_eq!(harness.request("GET", "/ui/%2e%2e/%2e%2e/config.yaml", &[], "").status, 404);
+    assert_eq!(harness.request("GET", "/ui/%2e%2e%5cconfig.yaml", &[], "").status, 404);
+    drop(harness);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_pipe_serves_local_http_and_closes_on_stop() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    let name = format!(r"\\.\pipe\billow-controller-{}", uuid::Uuid::new_v4());
+    let yaml = format!(
+        "mixed-port: {}\nexternal-controller-pipe: '{name}'\nsecret: {SECRET}\n",
+        free_port()
+    );
+    let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, Limits::default()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut pipe = loop {
+            match ClientOptions::new().open(&name) {
+                Ok(pipe) => break pipe,
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        };
+        pipe.write_all(b"GET /version HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+        let mut raw = Vec::new();
+        match pipe.read_to_end(&mut raw).await {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Err(error) => panic!("{error}"),
+        }
+        assert_eq!(parse_response(&raw).status, 200);
+    }).await.unwrap();
+    kernel.stop().unwrap();
+    assert!(ClientOptions::new().open(&name).is_err());
 }
 
 #[test]
@@ -540,6 +740,69 @@ fn provider_update_failure_keeps_the_old_snapshot() {
     let response = harness.authed("PUT", "/providers/proxies/pp", "", skill);
     assert_eq!(response.status, 204);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unavailable_http_providers_remain_registered_and_can_recover() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ready = Arc::new(AtomicBool::new(false));
+    let available = ready.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !stopped.load(Ordering::Relaxed) && Instant::now() < deadline {
+            let (mut stream, _) = match listener.accept() {
+                Ok(connection) => connection,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(error) => panic!("fixture accept: {error}"),
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut request = [0; 1024];
+            let size = stream.read(&mut request).unwrap();
+            let (status, body) = if !available.load(Ordering::Relaxed) {
+                ("404 Not Found", "")
+            } else if request[..size].starts_with(b"GET /rules ") {
+                ("200 OK", "payload: ['example.test']\n")
+            } else {
+                ("200 OK", "proxies: [{name: recovered, type: http, server: 127.0.0.1, port: 9}]\n")
+            };
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ).unwrap();
+        }
+    });
+    let yaml = format!(concat!(
+        "mixed-port: {}\n",
+        "external-controller: 127.0.0.1:0\nsecret: {}\n",
+        "rule-providers:\n  ruleset: {{type: http, behavior: domain, url: 'http://{}/rules'}}\n",
+        "proxy-providers:\n  nodeset: {{type: http, url: 'http://{}/proxies'}}\n",
+        "proxy-groups:\n  - {{name: Pick, type: select, use: [nodeset]}}\n",
+        "rules: ['RULE-SET,ruleset,REJECT', 'MATCH,DIRECT']\n",
+    ), free_port(), SECRET, addr, addr);
+    let harness = Harness::start(&yaml);
+    let rules = || harness.authed("GET", "/providers/rules", "", SECRET).json();
+    let nodes = || harness.authed("GET", "/providers/proxies/nodeset", "", SECRET).json();
+    assert_eq!(rules()["providers"]["ruleset"]["ruleCount"], 0);
+    assert_eq!(nodes()["proxies"], serde_json::json!([]));
+    assert_eq!(harness.authed("PUT", "/providers/rules/ruleset", "", SECRET).status, 503);
+    ready.store(true, Ordering::Relaxed);
+    assert_eq!(harness.authed("PUT", "/providers/rules/ruleset", "", SECRET).status, 204);
+    assert_eq!(harness.authed("PUT", "/providers/proxies/nodeset", "", SECRET).status, 204);
+    assert_eq!(rules()["providers"]["ruleset"]["ruleCount"], 1);
+    assert_eq!(nodes()["proxies"][0]["name"], "recovered");
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
 }
 
 #[test]
@@ -1009,7 +1272,10 @@ fn config_reload_stall_does_not_freeze_the_control_plane() {
         "control plane blocked for {elapsed:?} during the reload provider read"
     );
     let response = reload.join().unwrap();
-    assert_eq!(response.status, 400, "{}", response.body);
+    assert_eq!(response.status, 204, "{}", response.body);
+    let provider = harness.authed("GET", "/providers/proxies/hp", "", SECRET);
+    assert_eq!(provider.status, 200, "{}", provider.body);
+    assert_eq!(provider.json()["proxies"], serde_json::json!([]));
     server.join().unwrap();
 }
 
@@ -1117,4 +1383,79 @@ fn busy_controller_port_does_not_fail_kernel_start() {
     let _ = TcpStream::connect(kernel.listen_addr()).unwrap();
     kernel.stop().unwrap();
     drop(busy);
+}
+
+
+#[test]
+fn named_socks_and_tcp_udp_tunnels_rebind_without_interrupting_tcp() {
+    use std::net::UdpSocket;
+
+    let echo = TcpListener::bind("127.0.0.1:0").unwrap();
+    let destination = echo.local_addr().unwrap();
+    let udp_echo = UdpSocket::bind(destination).unwrap();
+    udp_echo.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+    let udp_worker = std::thread::spawn(move || {
+        let mut buffer = [0; 32];
+        for _ in 0..2 {
+            let (len, peer) = udp_echo.recv_from(&mut buffer).unwrap();
+            udp_echo.send_to(&buffer[..len], peer).unwrap();
+        }
+    });
+    let tcp_worker = std::thread::spawn(move || {
+        for stream in echo.incoming().take(2) {
+            let mut stream = stream.unwrap();
+            std::thread::spawn(move || {
+                let mut reader = stream.try_clone().unwrap();
+                let _ = std::io::copy(&mut reader, &mut stream);
+            });
+        }
+    });
+    let old = free_port();
+    let moved = free_port();
+    let socks = free_port();
+    let mixed = free_port();
+    let yaml = |port| format!(
+        "external-controller: 127.0.0.1:0\nsecret: {SECRET}\nmixed-port: {mixed}\n\
+         listeners:\n  - {{name: auth, type: socks, listen: 127.0.0.1, port: {socks}, users: [{{username: test, password: demo}}]}}\n\
+         tunnels:\n  - tcp/udp,127.0.0.1:{port},{destination},DIRECT\nrules: ['MATCH,REJECT']\n"
+    );
+    let harness = Harness::start(&yaml(old));
+    let mut named = TcpStream::connect(("127.0.0.1", socks)).unwrap();
+    named.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    named.write_all(&[5, 2, 0, 2]).unwrap();
+    let mut response = [0; 2];
+    named.read_exact(&mut response).unwrap();
+    assert_eq!(response, [5, 2]);
+    drop(named);
+
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+    let probe = |port| {
+        udp.send_to(b"udp", ("127.0.0.1", port)).unwrap();
+        let mut buf = [0; 16];
+        let (len, addr) = udp.recv_from(&mut buf).unwrap();
+        assert_eq!(addr.port(), port);
+        assert_eq!(&buf[..len], b"udp");
+    };
+    let round_trip = |stream: &mut TcpStream| {
+        stream.write_all(b"tcp").unwrap();
+        let mut received = [0; 3];
+        stream.read_exact(&mut received).unwrap();
+        assert_eq!(&received, b"tcp");
+    };
+
+    let mut existing = TcpStream::connect(("127.0.0.1", old)).unwrap();
+    existing.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+    round_trip(&mut existing);
+    probe(old);
+    let payload = serde_json::json!({"payload": yaml(moved)}).to_string();
+    let response = harness.authed("PUT", "/configs?force=true", &payload, SECRET);
+    assert_eq!(response.status, 204, "{}", response.body);
+    round_trip(&mut existing);
+    let mut new = TcpStream::connect(("127.0.0.1", moved)).unwrap();
+    new.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+    round_trip(&mut new);
+    probe(moved);
+    udp_worker.join().unwrap();
+    tcp_worker.join().unwrap();
 }

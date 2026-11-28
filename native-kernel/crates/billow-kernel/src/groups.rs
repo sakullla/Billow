@@ -349,6 +349,8 @@ pub struct GroupRegistry {
     providers: Arc<RuleProviders>,
     tls: Arc<ClientTls>,
     dial_timeout: Duration,
+    tcp_keepalive: Option<crate::config::TcpKeepalive>,
+    unified_delay: AtomicBool,
     /// DNS runtime for proxy server names and DIRECT probe targets (T22);
     /// `None` keeps the OS resolver, like a DNS-disabled pinned engine.
     dns: Option<Arc<crate::dns::DnsService>>,
@@ -405,11 +407,8 @@ impl GroupRegistry {
         for (position, group) in groups.iter().enumerate() {
             index.insert(group.def.name.clone(), position);
         }
-        // Every provider proxy reachable through `use` must have its
-        // `dialer-proxy` (set by the provider or its override) resolved here:
-        // the pinned engine accepts a group name there, which this kernel does
-        // not implement. Rejecting at load keeps it from silently dialing
-        // directly at runtime.
+        // A provider can name one of the configured proxies or groups, or a
+        // built-in outbound, as its dialer.
         for provider in &config.proxy_providers {
             let Some(slot) = providers.proxy_provider(&provider.name) else {
                 continue;
@@ -418,11 +417,13 @@ impl GroupRegistry {
                 let Some(target) = proxy.dialer_proxy() else {
                     continue;
                 };
-                if target.is_empty() || config.proxies.iter().any(|inline| inline.name == target) {
+                if target.is_empty() || inline_index.contains_key(target) || index.contains_key(target)
+                    || matches!(target, "DIRECT" | "REJECT" | "REJECT-DROP" | "COMPATIBLE")
+                {
                     continue;
                 }
                 return Err(ConfigError::Unsupported(format!(
-                    "proxy-provider '{}' proxy '{}': dialer-proxy '{target}' is not an inline proxy (a group or provider proxy as a dialer target is not implemented)",
+                    "proxy-provider '{}' proxy '{}': dialer-proxy '{target}' not found",
                     provider.name, proxy.name
                 )));
             }
@@ -440,6 +441,8 @@ impl GroupRegistry {
             providers,
             tls,
             dial_timeout,
+            tcp_keepalive: config.tcp_keepalive,
+            unified_delay: AtomicBool::new(config.unified_delay),
             dns,
             groups,
             index,
@@ -1129,23 +1132,53 @@ impl GroupRegistry {
         }
     }
 
-    /// The `dialer-proxy` chain of `proxy`, starting with the proxy itself.
-    /// The loader accepts only inline proxy names as a dialer target, so the
-    /// inline index is the complete graph (the engine's `chain_for` walks the
-    /// same list).
-    fn proxy_chain(&self, proxy: &Arc<Proxy>) -> Vec<Arc<Proxy>> {
+    /// Resolve a dialer group using the next proxy's server as the destination.
+    /// The returned chain owns provider members so a provider refresh cannot
+    /// change a connection's path while its handshakes are in progress.
+    pub(crate) fn proxy_chain(
+        &self,
+        proxy: &Arc<Proxy>,
+        network: crate::config::NetworkKind,
+    ) -> Result<Vec<Arc<Proxy>>, outbound::DialError> {
         let mut hops = vec![proxy.clone()];
-        let mut current = proxy.dialer_proxy().map(str::to_string);
-        while let Some(name) = current {
-            let Some(index) = self.inline_index.get(&name).copied() else {
-                break;
+        while let Some(current) = hops.last() {
+            let Some(name) = current.dialer_proxy().filter(|name| !name.is_empty()) else { break };
+            let next = if let Some(&index) = self.inline_index.get(name) {
+                self.inline[index].clone()
+            } else if let Some(&position) = self.index.get(name) {
+                let (host, port) = current.server();
+                let target = crate::rules::Target::new(host, host.parse().ok())
+                    .with_port(port)
+                    .with_network(network);
+                if network == crate::config::NetworkKind::Udp && self.groups[position].def.disable_udp {
+                    return Err(outbound::DialError::Chain(format!("dialer group '{name}' disables UDP")));
+                }
+                match self.resolve_action(Action::Group(position), &target, true)
+                    .map_err(|error| outbound::DialError::Chain(error.to_string()))? {
+                    Selected::Direct => break,
+                    Selected::Proxy { proxy, path } => {
+                        if network == crate::config::NetworkKind::Udp && self.path_disables_udp(&path) {
+                            return Err(outbound::DialError::Chain(format!("dialer group '{name}' disables UDP")));
+                        }
+                        proxy
+                    }
+                    Selected::Reject | Selected::RejectDrop => {
+                        return Err(outbound::DialError::Chain(format!("dialer group '{name}' selected REJECT")));
+                    }
+                }
+            } else {
+                match name {
+                    "DIRECT" | "COMPATIBLE" => break,
+                    "REJECT" | "REJECT-DROP" => return Err(outbound::DialError::Chain(format!("dialer '{name}' rejected the connection"))),
+                    _ => return Err(outbound::DialError::Chain(format!("dialer-proxy '{name}' not found"))),
+                }
             };
-            let next = self.inline[index].clone();
-            let following = next.dialer_proxy().map(str::to_string);
+            if hops.iter().any(|hop| Arc::ptr_eq(hop, &next) || hop == &next) {
+                return Err(outbound::DialError::Chain(format!("circular dialer-proxy dependency through '{name}'")));
+            }
             hops.push(next);
-            current = following;
         }
-        hops
+        Ok(hops)
     }
 
     /// Group status list for hosts (T25 builds `/proxies` from this).
@@ -1356,16 +1389,39 @@ impl GroupRegistry {
             runtime.def.timeout
         });
         let members = self.members(position);
-        let results = self
-            .probe_members(members.clone(), runtime.def.url.clone(), expected, timeout, Vec::new())
-            .await;
-        results
+        self.probe_members(members, runtime.def.url.clone(), expected, timeout, Vec::new(), None)
+            .await
+            .into_iter()
+            .map(|(health, _)| health)
+            .collect()
     }
 
     /// Probe one group by name (used by the CLI diagnostic and T25).
     pub async fn probe_group_named(self: &Arc<Self>, name: &str) -> Option<Vec<MemberHealth>> {
         let position = *self.index.get(name)?;
         Some(self.probe_group(position).await)
+    }
+
+    pub(crate) async fn test_group_url(
+        self: &Arc<Self>,
+        position: usize,
+        url: String,
+        expected: ExpectedStatus,
+        timeout: Duration,
+    ) -> BTreeMap<String, u16> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        self.probe_members(
+            self.members(position),
+            url,
+            expected,
+            timeout,
+            Vec::new(),
+            Some(deadline),
+        )
+        .await
+        .into_iter()
+        .filter_map(|(member, delay)| (delay != 0).then_some((member.name, delay)))
+        .collect()
     }
 
     /// Probe one proxy provider's nodes once (`/providers/proxies/:name/healthcheck`).
@@ -1419,8 +1475,11 @@ impl GroupRegistry {
                     probe.expected.clone(),
                     task.timeout,
                     probe.filter.clone(),
+                    None,
                 )
-                .await,
+                .await
+                .into_iter()
+                .map(|(health, _)| health),
             );
         }
         // One row per member: the last probe's record wins, like a member read
@@ -1439,18 +1498,21 @@ impl GroupRegistry {
         expected: ExpectedStatus,
         timeout: Duration,
         filter: Vec<Regex>,
-    ) -> Vec<MemberHealth> {
-        let mut results: Vec<(usize, MemberHealth)> = Vec::new();
+        deadline: Option<tokio::time::Instant>,
+    ) -> Vec<(MemberHealth, u16)> {
+        let mut results = Vec::new();
         let mut iter = members
             .into_iter()
             .enumerate()
             .filter(|(_, member)| {
                 filter.is_empty() || filter.iter().any(|regex| regex.is_match(&member.name))
             });
-        let mut set: tokio::task::JoinSet<(usize, MemberSource, String, bool)> =
-            tokio::task::JoinSet::new();
+        let mut set = tokio::task::JoinSet::new();
         loop {
             while set.len() < PROBE_LIMIT {
+                if deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
+                    break;
+                }
                 let Some((index, member)) = iter.next() else {
                     break;
                 };
@@ -1458,32 +1520,29 @@ impl GroupRegistry {
                 let url = url.clone();
                 let expected = expected.clone();
                 set.spawn(async move {
+                    let timeout = deadline.map_or(timeout, |deadline| {
+                        deadline.saturating_duration_since(tokio::time::Instant::now())
+                    });
                     let outcome = registry
                         .probe_one(&member, &url, &expected, timeout)
                         .await;
-                    (index, member.source.clone(), member.name.clone(), outcome.0)
+                    (index, member, outcome)
                 });
             }
             match set.join_next().await {
-                Some(Ok((index, source, name, alive))) => {
-                    let member = Member {
-                        name: name.clone(),
-                        source,
-                        reference: MemberRef::Builtin(Builtin::Direct),
-                    };
-                    // `probe_one` recorded the state on the real member; this
-                    // is only the display copy.
+                Some(Ok((index, member, (alive, elapsed)))) => {
                     let state = self.health_state(&member, &url);
                     results.push((
                         index,
                         MemberHealth {
-                            name,
+                            name: member.name,
                             alive: state.as_ref().map(|state| state.alive).unwrap_or(alive),
                             delay: state
                                 .as_ref()
                                 .filter(|state| state.alive && state.delay != 0)
                                 .map(|state| state.delay),
                         },
+                        elapsed,
                     ));
                 }
                 Some(Err(error)) => {
@@ -1492,8 +1551,8 @@ impl GroupRegistry {
                 None => break,
             }
         }
-        results.sort_by_key(|(index, _)| *index);
-        results.into_iter().map(|(_, health)| health).collect()
+        results.sort_by_key(|(index, _, _)| *index);
+        results.into_iter().map(|(_, health, elapsed)| (health, elapsed)).collect()
     }
 
     /// One probe: dial through `member` to `url` and issue `HEAD`.
@@ -1570,7 +1629,8 @@ impl GroupRegistry {
                     // whose `DialContext` applies the full `dialer-proxy`
                     // chain. Use the engine's chain resolution rather than a
                     // single hop so a probe is not bypassed around the hop.
-                    let chain = self.proxy_chain(&proxy);
+                    let chain = self.proxy_chain(&proxy, crate::config::NetworkKind::Tcp)
+                        .map_err(|error| error.to_string())?;
                     let hops = chain.iter().map(|hop| hop.as_ref()).collect::<Vec<_>>();
                     let dialed = outbound::dial_chain(
                         &hops,
@@ -1586,25 +1646,25 @@ impl GroupRegistry {
                     return Err("reject member".to_string())
                 }
             };
-            let request = if parsed.tls {
+            let stream = if parsed.tls {
                 let settings = TlsSettings {
                     sni: Some(parsed.host.clone()),
                     skip_cert_verify: false,
                     alpn: Vec::new(),
                     ..Default::default()
                 };
-                let mut stream = crate::outbound::tls::wrap_stream(stream, &parsed.host, &settings, &self.tls)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                write_head(&mut stream, &parsed).await?;
-                read_status(&mut stream).await?
+                Box::new(crate::outbound::tls::wrap_stream(stream, &parsed.host, &settings, &self.tls)
+                    .await.map_err(|error| error.to_string())?) as outbound::BoxStream
             } else {
-                let mut stream = stream;
-                write_head(&mut stream, &parsed).await?;
-                read_status(&mut stream).await?
+                stream
             };
-            Ok::<u16, String>(request)
+            let outcome = outbound::http_probe::measure(
+                stream, &parsed.host, parsed.port, parsed.tls, &parsed.path,
+                self.unified_delay(), started, timeout,
+            ).await.map_err(|error| error.to_string())?;
+            Ok::<_, String>(outcome)
         };
+        let probe = outbound::with_tcp_keepalive(self.tcp_keepalive, probe);
         let result = match &self.dns {
             Some(dns) => {
                 tokio::time::timeout(timeout, outbound::with_proxy_dns(dns.clone(), probe)).await
@@ -1612,10 +1672,7 @@ impl GroupRegistry {
             None => tokio::time::timeout(timeout, probe).await,
         };
         let (alive, delay) = match result {
-            Ok(Ok(status)) => {
-                let delay = started.elapsed().as_millis().min(u128::from(u16::MAX)) as u16;
-                (expected.check(status), delay.max(1))
-            }
+            Ok(Ok(result)) => (expected.check(result.status), result.delay),
             _ => (false, 0),
         };
         self.record_health(member, url, alive, if alive { delay } else { 0 });
@@ -1627,6 +1684,14 @@ impl GroupRegistry {
             "group health probe"
         );
         (alive, delay)
+    }
+
+    pub(crate) fn unified_delay(&self) -> bool {
+        self.unified_delay.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_unified_delay(&self, enabled: bool) {
+        self.unified_delay.store(enabled, Ordering::Relaxed);
     }
 
     fn build_tasks(&self) -> Result<Vec<HealthTask>, ConfigError> {
@@ -1963,6 +2028,7 @@ impl GroupRegistry {
                         probe.expected,
                         timeout,
                         probe.filter,
+                        None,
                     )
                     .await;
             });
@@ -2044,48 +2110,6 @@ impl ParsedUrl {
             path: path.to_string(),
         })
     }
-}
-
-async fn write_head<S: tokio::io::AsyncWrite + Unpin>(
-    stream: &mut S,
-    url: &ParsedUrl,
-) -> Result<(), String> {
-    let host = if url.port == 80 || url.port == 443 {
-        url.host.clone()
-    } else {
-        format!("{}:{}", url.host, url.port)
-    };
-    let request = format!(
-        "HEAD {} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: billow-kernel-health\r\n\r\n",
-        url.path
-    );
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
-    stream.flush().await.map_err(|e| e.to_string())
-}
-
-async fn read_status<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Result<u16, String> {
-    let mut head = Vec::new();
-    let mut byte = [0u8; 1];
-    while !head.ends_with(b"\r\n") {
-        if head.len() > 4096 {
-            return Err("status line too long".to_string());
-        }
-        match stream.read(&mut byte).await {
-            Ok(0) => break,
-            Ok(_) => head.push(byte[0]),
-            Err(error) => return Err(error.to_string()),
-        }
-    }
-    let text = String::from_utf8_lossy(&head);
-    let status = text
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| format!("malformed status line: {text:?}"))?;
-    Ok(status)
 }
 
 /// The `load-balance` key for consistent hashing: the destination host's

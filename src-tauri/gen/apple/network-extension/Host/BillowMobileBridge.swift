@@ -93,11 +93,15 @@ enum BillowMobileHost {
                                               "App Group unavailable (entitlement missing?)")
                 }
                 let installer = ResourcesInstaller()
+                let manager = BillowVPNManager.shared
                 let engines: [BillowVPNManager.Engine]
                 if let raw = object["engine"] as? String, let one = BillowVPNManager.Engine(rawValue: raw) {
                     engines = [one]
                 } else {
-                    engines = BillowVPNManager.Engine.allCases
+                    engines = BillowVPNManager.Engine.allCases.filter(manager.isInstalled)
+                }
+                guard !engines.isEmpty, engines.allSatisfy(manager.isInstalled) else {
+                    throw BillowVPNError.make(.engineNotAvailable, "The requested Packet Tunnel is unavailable")
                 }
                 let manifest = try installer.prepare(version: version,
                                                      engines: engines,
@@ -110,7 +114,11 @@ enum BillowMobileHost {
 
             case "select":
                 let engine = try engine(object)
-                BillowVPNManager.shared.setSelected(engine)
+                let manager = BillowVPNManager.shared
+                guard manager.isInstalled(engine) else {
+                    throw BillowVPNError.make(.engineNotAvailable, "The requested Packet Tunnel is unavailable")
+                }
+                manager.setSelected(engine)
                 return success(["selected": engine.rawValue])
 
             case "selected":

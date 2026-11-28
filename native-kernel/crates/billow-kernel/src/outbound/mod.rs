@@ -16,6 +16,7 @@ pub mod easytier;
 pub mod gost_relay;
 pub mod h3;
 pub mod http;
+pub(crate) mod http_probe;
 pub mod hysteria;
 pub mod hysteria2;
 pub mod hysteria2_realm;
@@ -65,6 +66,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
+use crate::config::TcpKeepalive;
 use crate::proxies::{DialerOptions, IpVersion, Protocol, Proxy};
 
 use self::tls::ClientTls;
@@ -188,8 +190,8 @@ pub async fn dial(
 }
 
 /// Dial `target` through the `dialer-proxy` chain that starts at `chain[0]`;
-/// `chain[i].dialer_proxy == chain[i+1].name` (validated at configuration
-/// load). `chain[0]` is the exit the rule selected; the exit is never dropped:
+/// Each subsequent entry is the concrete proxy selected for the previous hop.
+/// `chain[0]` is the exit the rule selected; the exit is never dropped:
 /// its server connection is tunnelled through `chain[1..]` (the last hop is
 /// dialled locally, every earlier hop is entered through the hop after it),
 /// then the exit protocol runs over that stream toward `target`. The total is
@@ -238,20 +240,20 @@ async fn dial_through(
         )
         .await;
     }
-    if !matches!(exit.protocol, Protocol::Socks5(_)) {
+    if !supports_stream_transport(exit) {
         return Err(exit_over_stream_error(exit));
     }
     // The exit's own server is the destination of its dialer hop.
     let exit_server = server_target(exit);
     let stream = connect_via_hops(hops, &exit_server, timeout, tls).await?;
-    dial_over(exit, stream, target).await
+    dial_over(exit, stream, target, tls).await
 }
 
 /// Only protocols whose handshake can run over a stream someone else produced
 /// can be an exit with a `dialer-proxy`; the exit is never dropped or bypassed.
 fn exit_over_stream_error(exit: &Proxy) -> DialError {
     DialError::Chain(format!(
-        "dialer-proxy exit {}({}) is not supported: its protocol cannot run over a connection established through a hop (only socks5 and sudoku exits can); the exit is never bypassed",
+        "dialer-proxy exit {}({}) is not supported: its protocol cannot run over a connection established through a hop",
         exit.name,
         exit.type_name()
     ))
@@ -266,45 +268,25 @@ pub(crate) async fn connect_via_hops(
     timeout: Duration,
     tls: &ClientTls,
 ) -> Result<BoxStream, DialError> {
-    if hops.is_empty() {
+    let Some((last, inner)) = hops.split_last() else {
         return Err(DialError::Chain("empty dialer-proxy hop list".to_string()));
-    }
-    // Only a SOCKS5 hop can be entered through the previous hop, so every hop
-    // must be SOCKS5 before any connection is made.
-    let mut layers = Vec::with_capacity(hops.len());
-    for hop in hops {
-        let Protocol::Socks5(option) = &hop.protocol else {
-            return Err(DialError::Chain(format!(
-                "dialer-proxy hop {}({}) cannot carry the next server connection: only a socks5 hop can be entered through a previous hop",
-                hop.name,
-                hop.type_name()
-            )));
-        };
-        layers.push((*hop, option));
-    }
-    let last = layers.len() - 1;
-    let (read, write) = if last == 0 {
-        // One hop: dial it locally and ask it for `destination`.
-        socks5::tunnel(layers[0].1, &destination.host, destination.port, &[], timeout, tls)
-            .await?
-    } else {
-        // The deepest hop is dialled locally and asked for the server of the
-        // hop above it; then each hop above is negotiated over that stream.
-        let below = server_target(layers[last - 1].0);
-        socks5::tunnel(layers[last].1, &below.host, below.port, &[], timeout, tls).await?
     };
-    let mut stream: BoxStream = Box::new(Joined { read, write });
-    if last > 0 {
-        for index in (0..last).rev() {
-            let target = if index == 0 {
-                destination.clone()
-            } else {
-                server_target(layers[index - 1].0)
-            };
-            stream = socks5::negotiate_stream(stream, layers[index].1, &target)
-                .await
-                .map_err(|e| handshake("socks5", e))?;
+    // Validate stream layers before opening the socket to the outermost hop.
+    for hop in inner {
+        if !supports_stream_transport(hop) {
+            return Err(exit_over_stream_error(hop));
         }
+    }
+    let target = inner.last().map(|hop| server_target(hop));
+    let mut stream = with_dialer(
+        last.dialer.clone(),
+        Box::pin(dial_inner(&last.protocol, target.as_ref().unwrap_or(destination), &[], timeout, tls)),
+    )
+    .await?
+    .stream;
+    for (index, hop) in inner.iter().enumerate().rev() {
+        let target = index.checked_sub(1).map(|previous| server_target(inner[previous]));
+        stream = dial_over(hop, stream, target.as_ref().unwrap_or(destination), tls).await?.stream;
     }
     Ok(stream)
 }
@@ -364,24 +346,30 @@ impl tokio::io::AsyncWrite for Joined {
     }
 }
 
-/// Run a SOCKS5 exit's negotiation over a stream its hop chain produced.
+fn supports_stream_transport(proxy: &Proxy) -> bool {
+    matches!(proxy.protocol, Protocol::Socks5(_) | Protocol::Http(_) | Protocol::Shadowsocks(_) | Protocol::Snell(_))
+}
+
+/// Run a proxy's handshake over the established tunnel to its server.
 async fn dial_over(
     proxy: &Proxy,
     stream: BoxStream,
     target: &Target,
+    tls: &ClientTls,
 ) -> Result<Dialed, DialError> {
-    match &proxy.protocol {
-        Protocol::Socks5(option) => {
-            let stream = socks5::negotiate_stream(stream, option, target)
-                .await
-                .map_err(|e| handshake("socks5", e))?;
-            Ok(Dialed {
-                stream,
-                server: super::outbound::peer_of(proxy),
-            })
-        }
-        _other => Err(exit_over_stream_error(proxy)),
-    }
+    let stream = match &proxy.protocol {
+        Protocol::Socks5(option) => socks5::connect_stream(stream, option, target, tls).await?,
+        Protocol::Http(option) => http::connect_stream(stream, option, target, tls).await?,
+        Protocol::Shadowsocks(option) => shadowsocks::connect_outbound(stream, option, target)
+            .await
+            .map_err(|error| handshake("ss", error))?,
+        Protocol::Snell(option) => snell::connect_stream(stream, peer_of(proxy), option, target).await?,
+        _ => return Err(exit_over_stream_error(proxy)),
+    };
+    Ok(Dialed {
+        stream,
+        server: peer_of(proxy),
+    })
 }
 
 /// Dispatch one hop's protocol over its server connection; `via` is that
@@ -547,6 +535,33 @@ pub(crate) async fn with_dialer<F: Future>(options: DialerOptions, future: F) ->
 }
 
 tokio::task_local! {
+    static TCP_KEEPALIVE: Option<TcpKeepalive>;
+}
+
+pub(crate) fn with_tcp_keepalive<F: Future>(
+    settings: Option<TcpKeepalive>,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    TCP_KEEPALIVE.scope(settings, future)
+}
+
+pub(crate) fn apply_tcp_keepalive(stream: &TcpStream, settings: Option<TcpKeepalive>) {
+    let Some(settings) = settings else { return };
+    let socket = socket2::SockRef::from(stream);
+    let result = if settings.disabled {
+        socket.set_keepalive(false)
+    } else {
+        let keepalive = socket2::TcpKeepalive::new()
+            .with_time(settings.idle)
+            .with_interval(settings.interval);
+        socket.set_tcp_keepalive(&keepalive)
+    };
+    if let Err(error) = result {
+        warn_once("tcp-keepalive", &format!("unable to set TCP keep-alive: {error}"));
+    }
+}
+
+tokio::task_local! {
     /// Proxy-server resolver installed for a session or health probe: the
     /// pinned engine resolves proxy `server` names through
     /// `proxy-server-nameserver` (`resolver.ProxyServerHostResolver`), not
@@ -700,11 +715,13 @@ async fn connect_resolved(
     options: &DialerOptions,
 ) -> io::Result<TcpStream> {
     let options = merge_default_interface(options);
-    if options == DialerOptions::default() {
-        return TcpStream::connect(addr).await;
-    }
-    let socket = dial_socket(addr, &options)?;
-    let stream = socket.connect(addr).await?;
+    let stream = if options == DialerOptions::default() {
+        TcpStream::connect(addr).await?
+    } else {
+        dial_socket(addr, &options)?.connect(addr).await?
+    };
+    let keepalive = TCP_KEEPALIVE.try_with(|settings| *settings).ok().flatten();
+    apply_tcp_keepalive(&stream, keepalive);
     Ok(stream)
 }
 
@@ -937,6 +954,8 @@ fn apply_interface(
     #[link(name = "iphlpapi")]
     unsafe extern "system" {
         fn if_nametoindex(name: *const i8) -> u32;
+        fn ConvertInterfaceAliasToLuid(name: *const u16, luid: *mut u64) -> u32;
+        fn ConvertInterfaceLuidToIndex(luid: *const u64, index: *mut u32) -> u32;
     }
     #[link(name = "ws2_32")]
     unsafe extern "system" {
@@ -951,9 +970,22 @@ fn apply_interface(
 
     let c_name = std::ffi::CString::new(name)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interface name has a NUL"))?;
-    let index = unsafe { if_nametoindex(c_name.as_ptr()) };
+    let mut index = unsafe { if_nametoindex(c_name.as_ptr()) };
     if index == 0 {
-        return Err(io::Error::last_os_error());
+        // Get-NetRoute and the user-facing interface list return Unicode
+        // aliases, while if_nametoindex accepts system interface names.
+        let alias: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut luid = 0;
+        let result = unsafe { ConvertInterfaceAliasToLuid(alias.as_ptr(), &mut luid) };
+        if result != 0 {
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!(
+                "interface-name {name:?}: {}", io::Error::from_raw_os_error(result as i32)
+            )));
+        }
+        let result = unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) };
+        if result != 0 {
+            return Err(io::Error::from_raw_os_error(result as i32));
+        }
     }
     let (level, option, value) = if addr.is_ipv4() {
         (IPPROTO_IP, IP_UNICAST_IF, index.to_be())
@@ -1136,6 +1168,33 @@ pub(crate) fn base64(input: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn tcp_keepalive_from_config_is_applied_only_to_its_dials() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let setting = |yaml| crate::load_config(yaml, "test").unwrap().config.tcp_keepalive;
+        for (keepalive, expected) in [
+            (setting("keep-alive-idle: 60\nkeep-alive-interval: 30\n"), Some((60, 30))),
+            (setting("keep-alive-idle: 0\n"), Some((15, 15))),
+            (setting("keep-alive-idle: 60\ndisable-keep-alive: true\n"), None),
+            (None, None),
+        ] {
+            let (result, peer) = tokio::join!(
+                with_tcp_keepalive(keepalive, connect_bound(address)),
+                listener.accept(),
+            );
+            let stream = result.unwrap();
+            let _peer = peer.unwrap();
+            let socket = socket2::SockRef::from(&stream);
+            assert_eq!(socket.keepalive().unwrap(), expected.is_some());
+            if let Some((idle, interval)) = expected {
+                assert_eq!(socket.tcp_keepalive_time().unwrap(), Duration::from_secs(idle));
+                assert_eq!(socket.tcp_keepalive_interval().unwrap(), Duration::from_secs(interval));
+            }
+        }
+    }
 
     #[test]
     fn base64_matches_rfc4648() {

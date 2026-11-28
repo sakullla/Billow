@@ -1,0 +1,210 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+use serde::Deserialize;
+use serde_yaml::Value;
+
+use super::{parse_action_with, Action, ConfigError, RuleContext};
+use crate::inbound::{parse_authority, InboundAuth};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InboundKind {
+    Mixed,
+    Http,
+    Socks,
+    Forward { host: String, port: u16 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExtraInbound {
+    pub addr: SocketAddr,
+    pub name: String,
+    pub kind: InboundKind,
+    pub auth: Option<InboundAuth>,
+    pub proxy: Option<Action>,
+    pub tcp: bool,
+    pub udp: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawListener {
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default = "all_addresses")]
+    listen: IpAddr,
+    port: u16,
+    proxy: Option<String>,
+    users: Option<Vec<User>>,
+    udp: Option<bool>,
+    target: Option<String>,
+    network: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct User {
+    username: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTunnel {
+    network: Vec<String>,
+    address: String,
+    target: String,
+    proxy: Option<String>,
+}
+
+fn all_addresses() -> IpAddr {
+    Ipv4Addr::UNSPECIFIED.into()
+}
+
+pub(super) fn parse(
+    listeners: Option<&Value>,
+    tunnels: Option<&Value>,
+    context: &RuleContext<'_>,
+) -> Result<Vec<ExtraInbound>, ConfigError> {
+    let mut entries = Vec::new();
+    for (key, list) in [("listeners", listeners), ("tunnels", tunnels)] {
+        let Some(list) = list else { continue };
+        let list = list
+            .as_sequence()
+            .ok_or_else(|| ConfigError::InvalidValue(format!("{key} must be a list")))?;
+        for (index, value) in list.iter().enumerate() {
+            let at = format!("{key}[{index}]");
+            let invalid = |reason: String| ConfigError::InvalidValue(format!("{at}: {reason}"));
+            let entry = if key == "listeners" {
+                let raw: RawListener = serde_yaml::from_value(value.clone())
+                    .map_err(|error| invalid(error.to_string()))?;
+                if raw.kind == "tunnel" {
+                    let entry = forward(
+                        RawTunnel {
+                            network: raw.network.unwrap_or_else(|| vec!["tcp".into()]),
+                            address: SocketAddr::new(raw.listen, raw.port).to_string(),
+                            target: raw
+                                .target
+                                .ok_or_else(|| invalid("target is required".into()))?,
+                            proxy: raw.proxy,
+                        },
+                        raw.name,
+                        context,
+                        &invalid,
+                    )?;
+                    if entries
+                        .iter()
+                        .any(|old: &ExtraInbound| old.name == entry.name)
+                        || entry.name.is_empty()
+                    {
+                        return Err(invalid("empty or duplicate listener name".into()));
+                    }
+                    entries.push(entry);
+                    continue;
+                }
+                if raw.network.is_some() || raw.target.is_some() {
+                    return Err(invalid(
+                        "target and network require a tunnel listener".into(),
+                    ));
+                }
+                let kind = match raw.kind.as_str() {
+                    "mixed" => InboundKind::Mixed,
+                    "http" => InboundKind::Http,
+                    "socks" => InboundKind::Socks,
+                    other => {
+                        return Err(ConfigError::Unsupported(format!(
+                            "{at}: listener type '{other}'"
+                        )))
+                    }
+                };
+                ExtraInbound {
+                    addr: SocketAddr::new(raw.listen, raw.port),
+                    name: raw.name,
+                    kind,
+                    auth: raw.users.map(|users| InboundAuth {
+                        users: users
+                            .into_iter()
+                            .map(|user| (user.username, user.password))
+                            .collect(),
+                    }),
+                    proxy: parse_proxy(raw.proxy, context)?,
+                    tcp: true,
+                    udp: raw.udp.unwrap_or(true),
+                }
+            } else {
+                let raw: RawTunnel = if let Some(spec) = value.as_str() {
+                    let fields: Vec<_> = spec.split(',').map(str::trim).collect();
+                    if !(3..=4).contains(&fields.len()) {
+                        return Err(invalid("expected network,address,target[,proxy]".into()));
+                    }
+                    RawTunnel {
+                        network: fields[0].split('/').map(str::to_string).collect(),
+                        address: fields[1].into(),
+                        target: fields[2].into(),
+                        proxy: fields.get(3).map(|proxy| proxy.to_string()),
+                    }
+                } else {
+                    serde_yaml::from_value(value.clone())
+                        .map_err(|error| invalid(error.to_string()))?
+                };
+                forward(raw, at.clone(), context, &invalid)?
+            };
+            if entry.name.is_empty()
+                || entries
+                    .iter()
+                    .any(|old: &ExtraInbound| old.name == entry.name)
+            {
+                return Err(invalid("empty or duplicate listener name".into()));
+            }
+            entries.push(entry);
+        }
+    }
+    if entries.len() > 64 {
+        return Err(ConfigError::InvalidValue(
+            "at most 64 additional listeners are supported".into(),
+        ));
+    }
+    Ok(entries)
+}
+
+fn parse_proxy(
+    proxy: Option<String>,
+    context: &RuleContext<'_>,
+) -> Result<Option<Action>, ConfigError> {
+    proxy
+        .filter(|name| !name.is_empty())
+        .map(|name| parse_action_with(&name, context))
+        .transpose()
+}
+
+fn forward(
+    raw: RawTunnel,
+    name: String,
+    context: &RuleContext<'_>,
+    invalid: &impl Fn(String) -> ConfigError,
+) -> Result<ExtraInbound, ConfigError> {
+    if raw.network.is_empty()
+        || raw
+            .network
+            .iter()
+            .any(|net| !matches!(net.as_str(), "tcp" | "udp"))
+    {
+        return Err(invalid("expected tcp or udp networks".into()));
+    }
+    let (host, port) = parse_authority(&raw.target).map_err(|error| invalid(error.to_string()))?;
+    let address = if raw.address.starts_with(':') {
+        format!("0.0.0.0{}", raw.address)
+    } else {
+        raw.address
+    };
+    Ok(ExtraInbound {
+        addr: address
+            .parse()
+            .map_err(|_| invalid(format!("invalid listen address {address}")))?,
+        name,
+        kind: InboundKind::Forward { host, port },
+        auth: None,
+        proxy: parse_proxy(raw.proxy, context)?,
+        tcp: raw.network.iter().any(|net| net == "tcp"),
+        udp: raw.network.iter().any(|net| net == "udp"),
+    })
+}

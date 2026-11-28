@@ -81,6 +81,16 @@ impl ClientTls {
         let mut store = RootCertStore::empty();
         let native = rustls_native_certs::load_native_certs();
         let _ = store.add_parsable_certificates(native.certs);
+        #[cfg(target_os = "android")]
+        if std::env::var_os("SSL_CERT_FILE").is_none() && std::env::var_os("SSL_CERT_DIR").is_none() {
+            // Conscrypt owns the system roots on recent Android releases.
+            // openssl-probe only looks in the Termux tree on Android.
+            for path in ["/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"] {
+                if add_pem_roots_from_dir(&mut store, std::path::Path::new(path)) != 0 {
+                    break;
+                }
+            }
+        }
         let before = store.len();
         let _ = store.add_parsable_certificates(extra.to_vec());
         let extra = store.len() - before;
@@ -98,6 +108,28 @@ impl ClientTls {
     pub fn roots(&self) -> &RootCertStore {
         &self.roots
     }
+}
+
+#[cfg(target_os = "android")]
+fn add_pem_roots_from_dir(store: &mut RootCertStore, path: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    let before = store.len();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(path) else {
+            continue;
+        };
+        let mut reader = std::io::BufReader::new(file);
+        if let Ok(certs) = rustls_pemfile::certs(&mut reader).collect::<Result<Vec<_>, _>>() {
+            let _ = store.add_parsable_certificates(certs);
+        }
+    }
+    store.len() - before
 }
 
 /// Parse a PEM bundle into DER certificates (config errors keep their tag).

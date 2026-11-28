@@ -8,7 +8,9 @@
 
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
+#[cfg(unix)]
 use super::framing::{strip_utun_header, UtunError};
 use crate::config::TunConfig;
 
@@ -20,8 +22,14 @@ pub trait TunDevice: Send + Sync {
     /// Interface/adapter name reported by the platform.
     fn name(&self) -> &str;
     /// One packet, stripped of device framing. `Ok(None)` means "nothing ready
-    /// right now" (the caller polls again).
+    /// right now" (the caller waits for readability).
     fn read_packet(&self, buf: &mut [u8]) -> io::Result<Option<usize>>;
+    /// Wait for an incoming packet or an interruption from the pump.
+    fn wait_readable(&self, fallback_wait: Duration) -> io::Result<()> {
+        std::thread::sleep(fallback_wait);
+        Ok(())
+    }
+    fn interrupt_read(&self) {}
     /// Write one whole packet, adding device framing as needed.
     fn write_packet(&self, packet: &[u8]) -> io::Result<()>;
 }
@@ -35,11 +43,12 @@ pub enum Framing {
     Utun,
 }
 
+#[cfg(unix)]
 impl Framing {
-    fn encode(&self, packet: &[u8]) -> Result<Vec<u8>, UtunError> {
+    fn encode<'a>(&self, packet: &'a [u8]) -> Result<std::borrow::Cow<'a, [u8]>, UtunError> {
         match self {
-            Framing::Raw => Ok(packet.to_vec()),
-            Framing::Utun => super::framing::with_utun_header(packet),
+            Framing::Raw => Ok(std::borrow::Cow::Borrowed(packet)),
+            Framing::Utun => super::framing::with_utun_header(packet).map(std::borrow::Cow::Owned),
         }
     }
 
@@ -81,31 +90,49 @@ pub struct FdDevice {
     fd: std::os::fd::RawFd,
     name: String,
     framing: Framing,
-    owns: bool,
+    _owned: Option<std::os::fd::OwnedFd>,
+    wake_read: std::os::unix::net::UnixStream,
+    wake_write: std::os::unix::net::UnixStream,
 }
 
 #[cfg(unix)]
 impl FdDevice {
     /// Take ownership of `fd`, set it non-blocking and use `framing`.
     pub fn from_owned(fd: std::os::fd::RawFd, name: impl Into<String>, framing: Framing) -> io::Result<Self> {
-        set_nonblocking(fd)?;
-        Ok(FdDevice {
-            fd,
-            name: name.into(),
-            framing,
-            owns: true,
-        })
+        use std::os::fd::FromRawFd;
+        if let Err(error) = set_nonblocking(fd) {
+            if error.raw_os_error() != Some(libc::EBADF) {
+                unsafe { libc::close(fd) };
+            }
+            return Err(error);
+        }
+        let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+        Self::new(fd, name.into(), framing, Some(owned))
     }
 
     /// Same as [`FdDevice::from_owned`] but does not close the descriptor.
     /// Tests use this with one end of a `UnixDatagram` pair.
     pub fn borrowed(fd: std::os::fd::RawFd, name: impl Into<String>, framing: Framing) -> io::Result<Self> {
         set_nonblocking(fd)?;
+        Self::new(fd, name.into(), framing, None)
+    }
+
+    fn new(
+        fd: std::os::fd::RawFd,
+        name: String,
+        framing: Framing,
+        owned: Option<std::os::fd::OwnedFd>,
+    ) -> io::Result<Self> {
+        let (wake_read, wake_write) = std::os::unix::net::UnixStream::pair()?;
+        wake_read.set_nonblocking(true)?;
+        wake_write.set_nonblocking(true)?;
         Ok(FdDevice {
             fd,
-            name: name.into(),
+            name,
             framing,
-            owns: false,
+            _owned: owned,
+            wake_read,
+            wake_write,
         })
     }
 
@@ -118,6 +145,34 @@ impl FdDevice {
 impl TunDevice for FdDevice {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn wait_readable(&self, _fallback_wait: Duration) -> io::Result<()> {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+
+        let mut fds = [
+            libc::pollfd { fd: self.wake_read.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: self.fd, events: libc::POLLIN, revents: 0 },
+        ];
+        loop {
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+            if ready > 0 {
+                if fds[0].revents & libc::POLLIN != 0 {
+                    let _ = (&self.wake_read).read(&mut [0u8; 32]);
+                }
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+
+    fn interrupt_read(&self) {
+        use std::io::Write;
+        let _ = (&self.wake_write).write(&[1]);
     }
 
     fn read_packet(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
@@ -195,15 +250,6 @@ impl TunDevice for FdDevice {
 }
 
 #[cfg(unix)]
-impl Drop for FdDevice {
-    fn drop(&mut self) {
-        if self.owns {
-            unsafe { libc::close(self.fd) };
-        }
-    }
-}
-
-#[cfg(unix)]
 fn set_nonblocking(fd: std::os::fd::RawFd) -> io::Result<()> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {
@@ -228,7 +274,7 @@ fn wait_writable(fd: std::os::fd::RawFd) -> io::Result<()> {
             return Ok(());
         }
         if ready == 0 {
-            return Ok(());
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "TUN write remained blocked"));
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
@@ -445,13 +491,16 @@ mod platform {
 mod platform {
     use std::ffi::c_void;
     use std::io;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::sync::Arc;
+    use std::time::Duration;
 
     use super::{TunDevice, MAX_PACKET};
     use crate::config::TunConfig;
 
-    const WINTUN_MAX_RING_CAPACITY: u32 = 0x400_0000;
+    const WINTUN_RING_CAPACITY: u32 = 4 * 1024 * 1024;
     const ERROR_NO_MORE_ITEMS: u32 = 259;
+    const INFINITE: u32 = u32::MAX;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -459,6 +508,9 @@ mod platform {
         fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
         fn FreeLibrary(module: *mut c_void) -> i32;
         fn GetLastError() -> u32;
+        fn CreateEventW(attributes: *const c_void, manual_reset: i32, initial_state: i32, name: *const u16) -> *mut c_void;
+        fn SetEvent(event: *mut c_void) -> i32;
+        fn WaitForMultipleObjects(count: u32, handles: *const *mut c_void, wait_all: i32, timeout: u32) -> u32;
     }
 
     type CreateAdapter = unsafe extern "system" fn(*const u16, *const u16, *const c_void) -> *mut c_void;
@@ -466,18 +518,20 @@ mod platform {
     type StartSession = unsafe extern "system" fn(*mut c_void, u32) -> *mut c_void;
     type EndSession = unsafe extern "system" fn(*mut c_void);
     type CloseAdapter = unsafe extern "system" fn(*mut c_void);
+    type GetReadWaitEvent = unsafe extern "system" fn(*mut c_void) -> *mut c_void;
     type ReceivePacket = unsafe extern "system" fn(*mut c_void, *mut u32) -> *mut u8;
     type ReleaseReceivePacket = unsafe extern "system" fn(*mut c_void, *const u8);
     type AllocateSendPacket = unsafe extern "system" fn(*mut c_void, u32) -> *mut u8;
     type SendPacket = unsafe extern "system" fn(*mut c_void, *const u8);
 
     struct Api {
-        module: *mut c_void,
+        _module: Library,
         create: CreateAdapter,
         open: OpenAdapter,
         start: StartSession,
         end: EndSession,
         close: CloseAdapter,
+        read_event: GetReadWaitEvent,
         receive: ReceivePacket,
         release: ReleaseReceivePacket,
         allocate: AllocateSendPacket,
@@ -487,9 +541,11 @@ mod platform {
     unsafe impl Send for Api {}
     unsafe impl Sync for Api {}
 
-    impl Drop for Api {
+    struct Library(*mut c_void);
+
+    impl Drop for Library {
         fn drop(&mut self) {
-            unsafe { FreeLibrary(self.module) };
+            unsafe { FreeLibrary(self.0) };
         }
     }
 
@@ -497,6 +553,8 @@ mod platform {
         api: Api,
         adapter: *mut c_void,
         session: *mut c_void,
+        read_event: *mut c_void,
+        interrupt: OwnedHandle,
         name: String,
     }
 
@@ -506,6 +564,19 @@ mod platform {
     impl TunDevice for WintunDevice {
         fn name(&self) -> &str {
             &self.name
+        }
+
+        fn wait_readable(&self, _fallback_wait: Duration) -> io::Result<()> {
+            let handles = [self.interrupt.as_raw_handle(), self.read_event];
+            let result = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+            match result {
+                0 | 1 => Ok(()),
+                _ => Err(io::Error::last_os_error()),
+            }
+        }
+
+        fn interrupt_read(&self) {
+            unsafe { SetEvent(self.interrupt.as_raw_handle()) };
         }
 
         fn read_packet(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
@@ -594,13 +665,15 @@ mod platform {
                 exe.display()
             ));
         }
+        let library = Library(module);
         let api = Api {
-            module,
+            _module: library,
             create: symbol(module, b"WintunCreateAdapter\0")?,
             open: symbol(module, b"WintunOpenAdapter\0")?,
             start: symbol(module, b"WintunStartSession\0")?,
             end: symbol(module, b"WintunEndSession\0")?,
             close: symbol(module, b"WintunCloseAdapter\0")?,
+            read_event: symbol(module, b"WintunGetReadWaitEvent\0")?,
             receive: symbol(module, b"WintunReceivePacket\0")?,
             release: symbol(module, b"WintunReleaseReceivePacket\0")?,
             allocate: symbol(module, b"WintunAllocateSendPacket\0")?,
@@ -627,6 +700,11 @@ mod platform {
         }
         let adapter_name = wide(&name);
         let tunnel_type = wide("Billow");
+        let interrupt = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        if interrupt.is_null() {
+            return Err(format!("desktop-tun: Wintun read interrupt: {}", io::Error::last_os_error()));
+        }
+        let interrupt = unsafe { OwnedHandle::from_raw_handle(interrupt) };
         // Reuse the adapter a previous run left behind (Created by us with the
         // same name); only create when it does not exist.
         let mut adapter = unsafe { (api.open)(adapter_name.as_ptr()) };
@@ -639,7 +717,7 @@ mod platform {
                 "desktop-tun: WintunCreateAdapter('{name}') failed (OS error {error}); run the kernel elevated and check the Wintun driver"
             ));
         }
-        let session = unsafe { (api.start)(adapter, WINTUN_MAX_RING_CAPACITY) };
+        let session = unsafe { (api.start)(adapter, WINTUN_RING_CAPACITY) };
         if session.is_null() {
             let error = unsafe { GetLastError() };
             unsafe { (api.close)(adapter) };
@@ -647,12 +725,18 @@ mod platform {
                 "desktop-tun: WintunStartSession failed (OS error {error})"
             ));
         }
+        let read_event = unsafe { (api.read_event)(session) };
         let device = WintunDevice {
             api,
             adapter,
             session,
+            read_event,
+            interrupt,
             name,
         };
+        if device.read_event.is_null() {
+            return Err("desktop-tun: WintunGetReadWaitEvent returned no handle".to_string());
+        }
         // A Wintun session packet is an IP packet; keep the buffer sizing
         // explicit so a caller cannot pass something smaller.
         let _ = MAX_PACKET;

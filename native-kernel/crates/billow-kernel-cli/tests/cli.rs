@@ -147,7 +147,14 @@ impl KernelProcess {
             format!("mixed-port: {port}\nlog-level: info\n{body}"),
         )
         .unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_billow-kernel"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_billow-kernel"));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        }
+        let mut child = command
             .arg(&config)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -166,13 +173,22 @@ impl KernelProcess {
                 }
                 assert_eq!(kill(self.child.id() as i32, 2), 0, "send SIGINT");
             }
-            wait_with_timeout(&mut self.child, Duration::from_secs(10))
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GenerateConsoleCtrlEvent(event: u32, group: u32) -> i32;
+            }
+            const CTRL_BREAK_EVENT: u32 = 1;
+            let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.child.id()) };
+            assert_ne!(sent, 0, "send Ctrl+Break: {}", std::io::Error::last_os_error());
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = self.child.kill();
-            wait_with_timeout(&mut self.child, Duration::from_secs(10))
         }
+        wait_with_timeout(&mut self.child, Duration::from_secs(10))
     }
 }
 
@@ -386,7 +402,7 @@ fn process_rejects_unimplemented_config_and_exits_non_zero() {
     // Windows named pipe remains an explicit named rejection.
     std::fs::write(
         &config,
-        "mixed-port: 1\nexternal-controller-pipe: '\\\\\\.\\pipe\\billow'\nrules:\n  - 'MATCH,DIRECT'\n",
+        "mixed-port: 1\nexternal-controller-routing-mark: 1\nrules:\n  - 'MATCH,DIRECT'\n",
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_billow-kernel"))
@@ -396,7 +412,7 @@ fn process_rejects_unimplemented_config_and_exits_non_zero() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("[unsupported]"), "{stderr}");
-    assert!(stderr.contains("'external-controller-pipe'"), "{stderr}");
+    assert!(stderr.contains("'external-controller-routing-mark'"), "{stderr}");
 
     // An implemented block still rejects an unimplemented shape by name.
     std::fs::write(

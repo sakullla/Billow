@@ -23,6 +23,20 @@ function setup() {
 }
 
 describe('application updates', () => {
+  it('remembers disabled startup checks and still allows a manual check', async () => {
+    const { update, driver } = setup()
+    try {
+      update.setAutomatic(false)
+      const reopened = createAppUpdater(driver)
+      expect(reopened.automatic.value).toBe(false)
+      await reopened.checkAutomatically()
+      expect(driver.check).not.toHaveBeenCalled()
+      await reopened.check()
+      expect(driver.check).toHaveBeenCalledTimes(1)
+    } finally {
+      localStorage.removeItem('billow.autoCheckAppUpdates')
+    }
+  })
   it('checks once without downloading or interrupting the connection', async () => {
     const { update, driver, offer } = setup()
     await Promise.all([update.check(true), update.check()])

@@ -12,7 +12,7 @@
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
-use std::os::fd::{IntoRawFd, RawFd};
+use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -120,14 +120,6 @@ impl Device {
 
     fn send(&self, packet: &[u8]) {
         self.peer.send(packet).expect("device packet written");
-    }
-
-    /// Closes the VpnService side of the descriptor, as a revoke does.
-    fn revoke(&mut self) {
-        // `Device` implements `Drop`, so the peer is swapped out instead of
-        // moved; the old socket closes when the replacement is dropped.
-        let (replacement, _) = std::os::unix::net::UnixDatagram::pair().expect("socketpair");
-        let _ = std::mem::replace(&mut self.peer, replacement);
     }
 
     fn send_tcp(
@@ -295,6 +287,51 @@ fn tcp_stream_crosses_the_fd_in_both_directions() {
 }
 
 #[test]
+fn tcp_fin_delivers_its_payload_before_upstream_eof() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let target = listener.local_addr().expect("addr");
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("accept");
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let mut request = Vec::new();
+        socket.read_to_end(&mut request).expect("read through EOF");
+        socket.write_all(b"received").expect("reply after EOF");
+        request
+    });
+
+    let device = Device::start(&direct_config(), TunnelOptions::default());
+    let port = device.next_port();
+    device.send_tcp(port, target, 1000, 0, FLAG_SYN, &[]);
+    let packets = device.wait_tcp(port, target, FLAG_SYN | FLAG_ACK);
+    let syn_ack = packet_for(&packets, port, target, FLAG_SYN | FLAG_ACK).expect("SYN-ACK");
+    device.send_tcp(
+        port,
+        target,
+        syn_ack.ack,
+        syn_ack.seq.wrapping_add(1),
+        FLAG_ACK,
+        &[],
+    );
+    device.send_tcp(
+        port,
+        target,
+        syn_ack.ack,
+        syn_ack.seq.wrapping_add(1),
+        FLAG_FIN | FLAG_ACK,
+        b"final data",
+    );
+
+    assert_eq!(server.join().expect("server finishes"), b"final data");
+    device.wait_for(|packets| {
+        packets.iter().any(|packet| {
+            parse_segment(packet).is_ok_and(|segment| segment.payload == b"received")
+        })
+    });
+}
+
+#[test]
 fn udp_datagrams_cross_the_fd_in_both_directions() {
     let server = UdpSocket::bind("127.0.0.1:0").expect("bind");
     let target = server.local_addr().expect("addr");
@@ -382,6 +419,38 @@ fn dns_queries_are_hijacked_and_answered_through_the_fd() {
     resolver.join().expect("resolver finishes");
     let stats = device.vpn.stats();
     assert_eq!(stats.tunnel.dns_queries, 1, "{stats:?}");
+}
+
+#[test]
+fn tcp_dns_answers_a_query_sent_with_fin() {
+    let config = format!(
+        "mixed-port: {}\nhosts:\n  test.example: 192.0.2.1\ndns:\n  enable: true\n  use-hosts: true\n  nameserver: ['127.0.0.1:9']\nrules:\n  - MATCH,DIRECT\n",
+        free_port(),
+    );
+    let device = Device::start(&config, TunnelOptions::default());
+    let port = device.next_port();
+    let target = "172.19.0.2:53".parse().expect("VPN DNS address");
+    device.send_tcp(port, target, 1000, 0, FLAG_SYN, &[]);
+    let packets = device.wait_tcp(port, target, FLAG_SYN | FLAG_ACK);
+    let syn_ack = packet_for(&packets, port, target, FLAG_SYN | FLAG_ACK).expect("SYN-ACK");
+
+    let query = b"\x00\x1e\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04test\x07example\x00\x00\x01\x00\x01";
+    device.send_tcp(
+        port,
+        target,
+        syn_ack.ack,
+        syn_ack.seq.wrapping_add(1),
+        FLAG_FIN | FLAG_ACK,
+        query,
+    );
+    let packets = device.wait_tcp(port, target, FLAG_FIN | FLAG_ACK);
+    let answer = packets
+        .iter()
+        .filter_map(|packet| parse_segment(packet).ok())
+        .find(|segment| !segment.payload.is_empty())
+        .expect("DNS answer before FIN");
+    assert_eq!(&answer.payload[2..4], &[0x12, 0x34]);
+    assert!(answer.payload.ends_with(&[192, 0, 2, 1]));
 }
 
 #[test]
@@ -503,19 +572,31 @@ fn an_invalid_fd_is_refused_before_anything_starts() {
 
 #[test]
 fn a_revoked_device_fd_stops_the_pump_and_is_visible_to_the_host() {
-    let mut device = Device::start(&direct_config(), TunnelOptions::default());
-    assert!(device.vpn.stats().running);
+    let dir = test_dir("revoked");
+    // A stream socket signals hangup on peer close, including on Linux.
+    let (host, peer) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+    let vpn = AndroidVpn::start(
+        host.as_raw_fd(),
+        &direct_config(),
+        dir.clone(),
+        AndroidVpnOptions::default(),
+    )
+    .expect("android tunnel starts");
+    let _fd = host.into_raw_fd();
+    assert!(vpn.stats().running);
     // The VpnService side closing the descriptor (a revoke) ends the pump; a
     // host that only samples process liveness must still be able to notice.
-    device.revoke();
+    drop(peer);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while device.vpn.stats().running && Instant::now() < deadline {
+    while vpn.stats().running && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(
-        !device.vpn.stats().running,
+        !vpn.stats().running,
         "a closed peer must stop the fd pump instead of polling forever"
     );
+    vpn.stop();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

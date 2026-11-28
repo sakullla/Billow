@@ -3,11 +3,15 @@ const targets = [
   { os: 'macos-15', platform: 'macos', target: 'aarch64-apple-darwin', mobile: '', args: '--target aarch64-apple-darwin --bundles app,dmg -- --locked' },
   { os: 'ubuntu-22.04', platform: 'linux', target: 'x86_64-unknown-linux-gnu', mobile: '', args: '--verbose --verbose --target x86_64-unknown-linux-gnu --bundles deb,appimage -- --locked' },
   { os: 'ubuntu-22.04', platform: 'android', target: 'aarch64-linux-android', mobile: 'android', args: '--target aarch64 --apk --split-per-abi' },
+  { os: 'macos-15', platform: 'ios', target: 'aarch64-apple-ios', mobile: 'ios', args: '' },
 ]
 
-function releaseRequest({ eventName, ref, inputs = {}, version }) {
+function releaseRequest({ eventName, ref, inputs = {}, version, rustVersion }) {
+  const requested = eventName === 'push' ? /^refs\/tags\/(.+)$/.exec(ref ?? '')?.[1] : inputs.tag
+  const edition = requested?.startsWith('rust-v') ? 'rust' : 'mihomo'
+  version = edition === 'rust' ? rustVersion : version
   if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('Only stable SemVer releases are supported')
-  const tag = `v${version}`
+  const tag = `${edition === 'rust' ? 'rust-v' : 'v'}${version}`
   if (eventName === 'push') {
     if (ref !== `refs/tags/${tag}`) throw new Error('Release requires the matching version tag')
   } else if (eventName === 'workflow_dispatch') {
@@ -22,15 +26,23 @@ function releaseRequest({ eventName, ref, inputs = {}, version }) {
   const macosRunner = inputs.macos_runner || 'macos-15'
   if (!['macos-15', 'macos-latest'].includes(macosRunner)) throw new Error('Unsupported macOS runner')
   const prebuilt = inputs.macos_manifest_sha256 || ''
-  if (prebuilt && (eventName !== 'workflow_dispatch' || !names.includes('macos') || !/^[a-f0-9]{64}$/.test(prebuilt))) throw new Error('Invalid macOS recovery manifest')
-  const matrix = targets.filter(target => names.includes(target.platform)).map(target => ({
-    ...target,
-    os: target.platform === 'macos' ? (prebuilt ? 'ubuntu-22.04' : macosRunner) : target.os,
-    prebuiltMacos: target.platform === 'macos' && Boolean(prebuilt),
-    macosManifestSha256: target.platform === 'macos' ? prebuilt : '',
-    appimageCompression: compression,
-  }))
-  return { tag, matrix }
+  if (prebuilt && (edition === 'rust' || eventName !== 'workflow_dispatch' || !names.includes('macos') || !/^[a-f0-9]{64}$/.test(prebuilt))) throw new Error('Invalid macOS recovery manifest')
+  const matrix = targets.filter(target => names.includes(target.platform)).map(target => {
+      const usePrebuilt = edition === 'mihomo' && target.platform === 'macos' && Boolean(prebuilt)
+      const config = target.platform === 'android' ? 'tauri.rust.mobile.conf.json' : 'tauri.rust.conf.json'
+      const rustConfig = edition === 'rust' && target.platform !== 'ios' ? `--config src-tauri/${config} ` : ''
+      return {
+        ...target,
+        edition,
+        product: edition === 'rust' ? 'Billow-Rust' : 'Billow',
+        args: rustConfig + target.args,
+        os: target.platform === 'macos' ? (usePrebuilt ? 'ubuntu-22.04' : macosRunner) : target.os,
+        prebuiltMacos: usePrebuilt,
+        macosManifestSha256: usePrebuilt ? prebuilt : '',
+        appimageCompression: compression,
+      }
+  })
+  return { tag, edition, version, matrix }
 }
 
 module.exports = { releaseRequest }

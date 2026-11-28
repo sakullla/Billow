@@ -17,16 +17,22 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::broadcast;
 
-use crate::config::{Action, Config, ControllerConfig, GroupKind, ProviderVehicle};
+use crate::config::{Action, ControllerConfig, GroupKind, NetworkKind, ProviderVehicle};
 use crate::engine::{
-    chain_for, rule_payload_text, rule_type_name, ControlCore, Kernel, OpenConnection, VERSION,
+    rule_payload_text, rule_type_name, ControlCore, Kernel, OpenConnection, VERSION,
 };
 use crate::proxies::Proxy;
 use crate::rules::Target;
+
+#[cfg(windows)]
+mod pipe;
+mod storage;
+mod ui;
 
 /// A log line published to `/logs` subscribers.
 #[derive(Debug, Clone)]
@@ -83,8 +89,6 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> ConnIo for T {}
 pub struct Controller {
     stops: Vec<tokio::sync::watch::Sender<bool>>,
     threads: Vec<std::thread::JoinHandle<()>>,
-    tcp_addr: Option<SocketAddr>,
-    tls_addr: Option<SocketAddr>,
     unix_path: Option<PathBuf>,
 }
 
@@ -93,98 +97,38 @@ impl Controller {
     /// and skipped (pinned `hub/route.start*` logs `External controller listen
     /// error` and returns without failing the process); the mixed inbound and
     /// the other listeners keep running.
-    pub(crate) fn start(kernel: &Kernel) -> Option<Controller> {
+    pub(crate) fn start(
+        kernel: &Kernel,
+        handle: &tokio::runtime::Handle,
+        updates: tokio::sync::watch::Receiver<TcpControllers>,
+    ) -> Option<Controller> {
         let core = kernel.control();
         let runtime = core.runtime.snapshot();
         let config = runtime.config.controller.clone();
-        if !config.enabled() {
-            return None;
-        }
         let state = Arc::new(ControlState {
             core: core.clone(),
-            secret: config.secret.clone(),
-            cors: config.cors.clone(),
-            tls_config: build_tls_config(&config, &core),
+            ui_update: std::sync::Mutex::new(()),
+            storage: Arc::new(storage::Storage::load(
+                core.options.cache_dir.as_ref().map(|dir| dir.join("controller-storage.json")),
+            )),
         });
         let mut controller = Controller {
             stops: Vec::new(),
             threads: Vec::new(),
-            tcp_addr: None,
-            tls_addr: None,
             unix_path: None,
         };
-        if let Some(spec) = &config.external_controller {
-            match bind_tcp(spec) {
-                Ok(listener) => {
-                    let addr = listener.local_addr().ok();
-                    let stop =
-                        spawn_plain(state.clone(), listener, None, &mut controller.threads);
-                    controller.stops.push(stop);
-                    controller.tcp_addr = addr;
-                    core.log_bus.publish(
-                        "info",
-                        format!(
-                            "RESTful API listening at: {}",
-                            addr.map(|addr| addr.to_string())
-                                .unwrap_or_else(|| spec.clone())
-                        ),
-                    );
-                }
-                Err(error) => {
-                    // The log bus is the control API's own log stream; a
-                    // failed bind must also reach the process logger so a
-                    // bare CLI run shows why no controller came up.
-                    tracing::error!(
-                        "External controller listen error at {spec}: {error}; the TCP control listener is skipped"
-                    );
-                    core.log_bus.publish(
-                        "error",
-                        format!(
-                            "External controller listen error at {spec}: {error}; the TCP control listener is skipped"
-                        ),
-                    );
-                }            }
+        let _runtime = handle.enter();
+        if let Ok(listeners) = TcpControllers::prepare(&config, &core, &TcpControllers::default(), true) {
+            core.controller_updates.send_replace(listeners);
         }
-        if let Some(spec) = &config.external_controller_tls {
-            match state.tls_config.clone() {
-                Some(tls) => match bind_tcp(spec) {
-                    Ok(listener) => {
-                        let addr = listener.local_addr().ok();
-                        let stop =
-                            spawn_plain(state.clone(), listener, Some(tls), &mut controller.threads);
-                        controller.stops.push(stop);
-                        controller.tls_addr = addr;
-                        core.log_bus.publish(
-                            "info",
-                            format!(
-                                "RESTful API tls listening at: {}",
-                                addr.map(|addr| addr.to_string())
-                                    .unwrap_or_else(|| spec.clone())
-                            ),
-                        );
-                    }
-                    Err(error) => {
-                        tracing::error!(
-                            "External controller tls listen error at {spec}: {error}; the TLS control listener is skipped"
-                        );
-                        core.log_bus.publish(
-                            "error",
-                            format!(
-                                "External controller tls listen error at {spec}: {error}; the TLS control listener is skipped"
-                            ),
-                        );
-                    }
-                },
-                None => {
-                    tracing::error!(
-                        "External controller tls listen error: tls.certificate/tls.private-key are missing or invalid; the TLS listener is skipped"
-                    );
-                    core.log_bus.publish(
-                        "error",
-                        "External controller tls listen error: tls.certificate/tls.private-key are missing or invalid; the TLS listener is skipped",
-                    );
+        handle.spawn(accept_tcp(updates, state.clone()));
+        if config.external_ui.is_some() && config.external_ui_url.is_some() {
+            let state = state.clone();
+            handle.spawn_blocking(move || {
+                if let Err(error) = ui::upgrade(&state, true) {
+                    tracing::warn!("external UI download failed: {error}");
                 }
-            }
+            });
         }
         #[cfg(unix)]
         if let Some(path) = &config.external_controller_unix {
@@ -219,17 +163,17 @@ impl Controller {
                 "external-controller-unix is configured but Unix sockets are not available on this platform; no unix listener is started"
             );
         }
+        #[cfg(windows)]
+        if let Some(name) = config.external_controller_pipe {
+            match pipe::spawn(name, state) {
+                Ok((stop, thread)) => {
+                    controller.stops.push(stop);
+                    controller.threads.push(thread);
+                }
+                Err(error) => tracing::error!("External controller pipe thread failed: {error}"),
+            }
+        }
         Some(controller)
-    }
-
-    /// Actual TCP controller address (`None` without `external-controller`).
-    pub(crate) fn tcp_addr(&self) -> Option<SocketAddr> {
-        self.tcp_addr
-    }
-
-    /// Actual TLS controller address.
-    pub(crate) fn tls_addr(&self) -> Option<SocketAddr> {
-        self.tls_addr
     }
 
     /// Configured Unix socket path.
@@ -256,9 +200,8 @@ impl Drop for Controller {
 
 struct ControlState {
     core: Arc<ControlCore>,
-    secret: String,
-    cors: crate::config::CorsConfig,
-    tls_config: Option<Arc<rustls::ServerConfig>>,
+    ui_update: std::sync::Mutex<()>,
+    storage: Arc<storage::Storage>,
 }
 
 fn bind_tcp(spec: &str) -> io::Result<std::net::TcpListener> {
@@ -364,42 +307,63 @@ fn build_tls_config(
     }
 }
 
-fn spawn_plain(
-    state: Arc<ControlState>,
-    listener: std::net::TcpListener,
+#[derive(Clone)]
+struct TcpController {
+    spec: String,
+    listener: Arc<tokio::net::TcpListener>,
     tls: Option<Arc<rustls::ServerConfig>>,
-    threads: &mut Vec<std::thread::JoinHandle<()>>,
-) -> tokio::sync::watch::Sender<bool> {
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    let handle = std::thread::Builder::new()
-        .name("billow-controller".to_string())
-        .spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    tracing::error!("controller runtime build failed: {error}");
-                    return;
-                }
-            };
-            runtime.block_on(async move {
-                let listener = match tokio::net::TcpListener::from_std(listener) {
-                    Ok(listener) => listener,
-                    Err(error) => {
-                        tracing::error!("controller listener adopt failed: {error}");
-                        return;
-                    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct TcpControllers {
+    plain: Option<TcpController>,
+    tls: Option<TcpController>,
+}
+
+impl TcpControllers {
+    pub(crate) fn prepare(
+        config: &crate::config::ControllerConfig,
+        core: &ControlCore,
+        previous: &Self,
+        startup: bool,
+    ) -> Result<Self, crate::StartError> {
+        let mut available = [previous.plain.as_ref(), previous.tls.as_ref()];
+        let mut bind = |spec: &Option<String>, tls: Option<Arc<rustls::ServerConfig>>, secure| {
+            let Some(spec) = spec else { return Ok(None) };
+            let result = if secure && tls.is_none() {
+                Err(io::Error::new(io::ErrorKind::InvalidInput, "missing or invalid controller TLS credentials"))
+            } else {
+                let existing = available.iter_mut().find(|entry| {
+                    entry.is_some_and(|old| old.spec == *spec)
+                }).and_then(Option::take);
+                let listener = if let Some(old) = existing {
+                    Ok(old.listener.clone())
+                } else {
+                    bind_tcp(spec).and_then(tokio::net::TcpListener::from_std).map(Arc::new)
                 };
-                accept_tcp(listener, state, tls, stop_rx).await;
-            });
-        });
-    match handle {
-        Ok(handle) => threads.push(handle),
-        Err(error) => tracing::error!("controller thread spawn failed: {error}"),
+                listener.map(|listener| Some(TcpController { spec: spec.clone(), listener, tls }))
+            };
+            match result {
+                Err(error) if startup => {
+                    let message = format!("External controller listen error at {spec}: {error}");
+                    tracing::error!("{message}");
+                    core.log_bus.publish("error", message);
+                    Ok(None)
+                }
+                Err(error) => Err(crate::StartError::Limits(format!("external controller at {spec}: {error}"))),
+                Ok(entry) => Ok(entry),
+            }
+        };
+        let plain = bind(&config.external_controller, None, false)?;
+        let tls_config = config.external_controller_tls.as_ref().and_then(|_| build_tls_config(config, core));
+        let tls = bind(&config.external_controller_tls, tls_config, true)?;
+        Ok(Self { plain, tls })
     }
-    stop_tx
+
+    pub(crate) fn addresses(&self) -> (Option<SocketAddr>, Option<SocketAddr>) {
+        let addr = |entry: &Option<TcpController>| entry.as_ref().and_then(|entry| entry.listener.local_addr().ok());
+        (addr(&self.plain), addr(&self.tls))
+    }
 }
 
 #[cfg(unix)]
@@ -440,38 +404,46 @@ fn spawn_unix(
     stop_tx
 }
 
+async fn accept_controller(
+    endpoint: Option<&TcpController>,
+) -> io::Result<(tokio::net::TcpStream, Option<Arc<rustls::ServerConfig>>)> {
+    let Some(endpoint) = endpoint else { return std::future::pending().await };
+    endpoint.listener.accept().await.map(|(stream, _)| (stream, endpoint.tls.clone()))
+}
+
 async fn accept_tcp(
-    listener: tokio::net::TcpListener,
+    mut updates: tokio::sync::watch::Receiver<TcpControllers>,
     state: Arc<ControlState>,
-    tls: Option<Arc<rustls::ServerConfig>>,
-    mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
+    let mut listeners = updates.borrow_and_update().clone();
+    let mut sessions = tokio::task::JoinSet::new();
     loop {
-        tokio::select! {
+        let accepted = tokio::select! {
             biased;
-            _ = stop.changed() => break,
-            accepted = listener.accept() => {
-                let Ok((stream, _peer)) = accepted else { continue };
-                let state = state.clone();
-                let tls = tls.clone();
-                tokio::spawn(async move {
-                    let conn: BoxConn = match tls {
-                        Some(config) => {
-                            let acceptor = tokio_rustls::TlsAcceptor::from(config);
-                            match acceptor.accept(stream).await {
-                                Ok(stream) => Box::new(stream),
-                                Err(error) => {
-                                    tracing::debug!("controller TLS handshake failed: {error}");
-                                    return;
-                                }
-                            }
-                        }
-                        None => Box::new(stream),
-                    };
-                    serve_connection(conn, state, true).await;
-                });
+            update = updates.changed() => {
+                if update.is_err() { break; }
+                listeners = updates.borrow_and_update().clone();
+                continue;
             }
-        }
+            _ = sessions.join_next(), if !sessions.is_empty() => continue,
+            accepted = accept_controller(listeners.plain.as_ref()), if sessions.len() < 256 => accepted,
+            accepted = accept_controller(listeners.tls.as_ref()), if sessions.len() < 256 => accepted,
+        };
+        let Ok((stream, tls)) = accepted else { continue };
+        let state = state.clone();
+        sessions.spawn(async move {
+            let conn: BoxConn = match tls {
+                Some(config) => {
+                    let acceptor = tokio_rustls::TlsAcceptor::from(config);
+                    match tokio::time::timeout(Duration::from_secs(15), acceptor.accept(stream)).await {
+                        Ok(Ok(stream)) => Box::new(stream),
+                        _ => return,
+                    }
+                }
+                None => Box::new(stream),
+            };
+            serve_connection(conn, state, true).await;
+        });
     }
 }
 
@@ -664,12 +636,12 @@ fn split_target(target: &str) -> (String, BTreeMap<String, String>) {
             continue;
         }
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        query.insert(percent_decode(key), percent_decode(value));
+        query.insert(percent_decode(key, true), percent_decode(value, true));
     }
     (raw_path.to_string(), query)
 }
 
-fn percent_decode(text: &str) -> String {
+fn percent_decode(text: &str, query: bool) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -688,7 +660,7 @@ fn percent_decode(text: &str) -> String {
                     }
                 }
             }
-            b'+' => {
+            b'+' if query => {
                 out.push(b' ');
                 index += 1;
             }
@@ -745,6 +717,14 @@ impl Response {
         Self::json(status, reason, json!({ "message": message.into() }))
     }
 
+    fn text(status: u16, reason: &'static str, message: &str) -> Self {
+        Self {
+            content_type: Some("text/plain; charset=utf-8"),
+            body: message.as_bytes().to_vec(),
+            ..Self::empty(status, reason)
+        }
+    }
+
     fn not_found() -> Self {
         Response {
             status: 404,
@@ -768,7 +748,7 @@ fn common_headers(request: &Request, state: &ControlState) -> Vec<(String, Strin
     let mut headers = vec![("Vary".to_string(), "Origin".to_string())];
     if let Some(origin) = request.header("origin") {
         if cors_allows(state, origin) {
-            let value = if state.cors.allow_origins.iter().any(|entry| entry == "*") {
+            let value = if state.core.runtime.snapshot().config.controller.cors.allow_origins.iter().any(|entry| entry == "*") {
                 "*".to_string()
             } else {
                 origin.to_string()
@@ -780,7 +760,7 @@ fn common_headers(request: &Request, state: &ControlState) -> Vec<(String, Strin
 }
 
 fn cors_allows(state: &ControlState, origin: &str) -> bool {
-    state
+    state.core.runtime.snapshot().config.controller
         .cors
         .allow_origins
         .iter()
@@ -807,7 +787,7 @@ fn preflight_response(request: &Request, state: &ControlState) -> Response {
         ));
     }
     headers.push(("Access-Control-Max-Age".to_string(), "300".to_string()));
-    if state.cors.allow_private_network
+    if state.core.runtime.snapshot().config.controller.cors.allow_private_network
         && request
             .header("access-control-request-private-network")
             .is_some_and(|value| value.eq_ignore_ascii_case("true"))
@@ -906,7 +886,7 @@ async fn write_chunk(conn: &mut BoxConn, bytes: &[u8]) -> io::Result<()> {
 fn segments(path: &str) -> Vec<String> {
     path.split('/')
         .filter(|segment| !segment.is_empty())
-        .map(percent_decode)
+        .map(|segment| percent_decode(segment, false))
         .collect()
 }
 
@@ -928,9 +908,31 @@ async fn handle_request(
         return;
     }
     let parts = segments(&request.path);
+    if parts.first().is_some_and(|path| path == "ui") {
+        let runtime = state.core.runtime.snapshot();
+        let config = &runtime.config.controller;
+        if config.external_ui.is_some() || config.external_ui_name.is_some() {
+            let dir = ui::directory(config);
+            let response = ui::serve(&request, state.core.base_dir.clone(), dir, &parts[1..]).await;
+            write_response(&mut conn, &request, &state, response).await;
+            return;
+        }
+    }
     let route = match resolve_route(&request, &parts) {
         Ok(route) => route,
         Err(response) => {
+            let runtime = state.core.runtime.snapshot();
+            if response.status == 404
+                && runtime.config.controller.external_doh_server.as_deref().is_some_and(|mount| {
+                    let mount = mount.trim_end_matches('/');
+                    request.path == mount || request.path.strip_prefix(mount)
+                        .is_some_and(|suffix| suffix.starts_with('/'))
+                })
+            {
+                let response = serve_doh(&request, runtime.dns.as_deref()).await;
+                write_response(&mut conn, &request, &state, response).await;
+                return;
+            }
             write_response(&mut conn, &request, &state, response).await;
             return;
         }
@@ -959,13 +961,44 @@ async fn handle_request(
     write_response(&mut conn, &request, &state, response).await;
 }
 
+async fn serve_doh(request: &Request, dns: Option<&crate::dns::DnsService>) -> Response {
+    let Some(dns) = dns else {
+        return Response::text(500, "Internal Server Error", "DNS section is disabled");
+    };
+    let decoded;
+    let raw = match request.method.as_str() {
+        "GET" => {
+            decoded = match URL_SAFE_NO_PAD.decode(request.query("dns").unwrap_or_default()) {
+                Ok(decoded) => decoded,
+                Err(error) => return Response::text(500, "Internal Server Error", &error.to_string()),
+            };
+            decoded.as_slice()
+        }
+        "POST" if request.header("content-type") == Some("application/dns-message") => {
+            &request.body[..request.body.len().min(65_535)]
+        }
+        "POST" => return Response::text(500, "Internal Server Error", "invalid content-type"),
+        _ => return Response::text(405, "Method Not Allowed", "method not allowed"),
+    };
+    match dns.answer_doh(raw).await {
+        Ok(body) => Response {
+            content_type: Some("application/dns-message"),
+            body,
+            ..Response::empty(200, "OK")
+        },
+        Err(error) => Response::text(500, "Internal Server Error", &error),
+    }
+}
+
 fn authenticated(request: &Request, state: &ControlState) -> bool {
-    if state.secret.is_empty() {
+    let runtime = state.core.runtime.snapshot();
+    let secret = &runtime.config.controller.secret;
+    if secret.is_empty() {
         return true;
     }
     if request.is_websocket() {
         if let Some(token) = request.query("token") {
-            if token == state.secret {
+            if token == secret {
                 return true;
             }
         }
@@ -973,7 +1006,7 @@ fn authenticated(request: &Request, state: &ControlState) -> bool {
     request
         .header("authorization")
         .and_then(|value| value.strip_prefix("Bearer "))
-        .is_some_and(|token| token == state.secret)
+        .is_some_and(|token| token == secret)
 }
 
 enum Route {
@@ -981,6 +1014,7 @@ enum Route {
     Version,
     ConfigsGet,
     ConfigsPut,
+    UpgradeUi,
     ConfigsPatch,
     DnsQuery,
     CacheFlush { fake_ip: bool },
@@ -990,6 +1024,12 @@ enum Route {
     ProxyDelay(String),
     ProxyPut(String),
     ProxyDelete(String),
+    Groups,
+    GroupGet(String),
+    GroupDelay(String),
+    StorageGet(String),
+    StoragePut(String),
+    StorageDelete(String),
     Rules,
     Connections,
     ConnectionDeleteAll,
@@ -1047,7 +1087,7 @@ impl Route {
         }
     }
 
-    async fn respond(&self, request: &Request, state: &ControlState) -> Response {
+    async fn respond(&self, request: &Request, state: &Arc<ControlState>) -> Response {
         let core = &state.core;
         match self {
             Route::Hello => Response::json(200, "OK", json!({"hello": "mihomo"})),
@@ -1058,10 +1098,18 @@ impl Route {
             ),
             Route::ConfigsGet => {
                 let runtime = core.runtime.snapshot();
-                Response::json(200, "OK", configs_json(&runtime.config, runtime.mode()))
+                Response::json(200, "OK", configs_json(&runtime, core.tun_enabled()))
             }
-            Route::ConfigsPatch => patch_configs(request, state),
+            Route::ConfigsPatch => patch_configs(request, state).await,
             Route::ConfigsPut => put_configs(request, state).await,
+            Route::UpgradeUi => {
+                let state = state.clone();
+                match tokio::task::spawn_blocking(move || ui::upgrade(&state, false)).await {
+                    Ok(Ok(())) => Response::json(200, "OK", json!({"status": "ok"})),
+                    Ok(Err(error)) => Response::message(500, "Internal Server Error", error.to_string()),
+                    Err(error) => Response::message(500, "Internal Server Error", error.to_string()),
+                }
+            }
             Route::DnsQuery => {
                 let runtime = core.runtime.snapshot();
                 let Some(dns) = &runtime.dns else {
@@ -1113,6 +1161,62 @@ impl Route {
             Route::ProxyPut(name) => put_selection(request, state, name),
             Route::ProxyDelete(name) => delete_selection(name, state),
             Route::ProxyDelay(name) => proxy_delay(request, state, name, None).await,
+            Route::Groups => {
+                let runtime = core.runtime.snapshot();
+                let groups: Vec<_> = runtime.groups.snapshot().iter()
+                    .map(|group| group_json(&runtime, group))
+                    .collect();
+                Response::json(200, "OK", json!({ "proxies": groups }))
+            }
+            Route::GroupGet(name) => {
+                let runtime = core.runtime.snapshot();
+                match runtime.groups.group_status(name) {
+                    Some(group) => Response::json(200, "OK", group_json(&runtime, &group)),
+                    None => Response::message(404, "Not Found", "Resource not found"),
+                }
+            }
+            Route::GroupDelay(name) => {
+                let runtime = core.runtime.snapshot();
+                let Some(position) = runtime.groups.group_index(name) else {
+                    return Response::message(404, "Not Found", "Resource not found");
+                };
+                let definition = &runtime.config.proxy_groups[position];
+                if matches!(definition.kind, GroupKind::UrlTest | GroupKind::Fallback) {
+                    let _ = runtime.groups.select(name, "");
+                }
+                let timeout = request.query("timeout").and_then(|text| text.parse::<i32>().ok());
+                let expected = crate::config::ExpectedStatus::parse(request.query("expected").unwrap_or_default());
+                let (Some(timeout), Ok(expected)) = (timeout, expected) else {
+                    return Response::message(400, "Bad Request", "Body invalid");
+                };
+                let url = request.query("url").unwrap_or_default().to_string();
+                let delays = runtime.groups.test_group_url(
+                    position, url, expected, Duration::from_millis(timeout.max(0) as u64),
+                ).await;
+                if delays.is_empty() {
+                    Response::message(504, "Gateway Timeout", "get delay: all proxies timeout")
+                } else {
+                    Response::json(200, "OK", json!(delays))
+                }
+            }
+            Route::StorageGet(key) => Response {
+                content_type: Some("application/json"),
+                body: state.storage.get(key),
+                ..Response::empty(200, "OK")
+            },
+            Route::StoragePut(key) => {
+                if serde_json::from_slice::<serde::de::IgnoredAny>(&request.body).is_err() {
+                    return Response::message(400, "Bad Request", "Body invalid");
+                }
+                if request.body.len() > storage::MAX_BYTES {
+                    return Response::message(413, "Payload Too Large", "payload exceeds 1MB limit");
+                }
+                let Ok(json) = std::str::from_utf8(&request.body) else {
+                    return Response::message(400, "Bad Request", "Body invalid");
+                };
+                update_storage(state, key, Some(json.to_string())).await
+            }
+            Route::StorageDelete(key) => update_storage(state, key, None).await,
             Route::Rules => {
                 let runtime = core.runtime.snapshot();
                 let mut rules = Vec::new();
@@ -1342,6 +1446,7 @@ fn resolve_route(request: &Request, parts: &[String]) -> Result<Route, Response>
             "DELETE" => Ok(Route::ConnectionDelete(id.clone())),
             _ => Err(allow(&["DELETE"])),
         },
+        [upgrade, ui] if upgrade == "upgrade" && ui == "ui" => matched(Route::UpgradeUi, &["POST"]),
         [one] if one == "proxies" => matched(Route::Proxies, &["GET"]),
         [proxies, name] if proxies == "proxies" => match method {
             "GET" => Ok(Route::ProxyGet(name.clone())),
@@ -1352,6 +1457,17 @@ fn resolve_route(request: &Request, parts: &[String]) -> Result<Route, Response>
         [proxies, name, delay] if proxies == "proxies" && delay == "delay" => {
             matched(Route::ProxyDelay(name.clone()), &["GET"])
         }
+        [one] if one == "group" => matched(Route::Groups, &["GET"]),
+        [group, name] if group == "group" => matched(Route::GroupGet(name.clone()), &["GET"]),
+        [group, name, delay] if group == "group" && delay == "delay" => {
+            matched(Route::GroupDelay(name.clone()), &["GET"])
+        }
+        [storage, key] if storage == "storage" => match method {
+            "GET" => Ok(Route::StorageGet(key.clone())),
+            "PUT" => Ok(Route::StoragePut(key.clone())),
+            "DELETE" => Ok(Route::StorageDelete(key.clone())),
+            _ => Err(allow(&["GET", "PUT", "DELETE"])),
+        },
         [providers, proxies] if providers == "providers" && proxies == "proxies" => {
             matched(Route::ProxyProviders, &["GET"])
         }
@@ -1393,11 +1509,28 @@ fn resolve_route(request: &Request, parts: &[String]) -> Result<Route, Response>
     }
 }
 
+async fn update_storage(state: &ControlState, key: &str, json: Option<String>) -> Response {
+    let storage = state.storage.clone();
+    let key = key.to_string();
+    match tokio::task::spawn_blocking(move || storage.update(&key, json)).await {
+        Ok(Ok(())) => Response::empty(204, "No Content"),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "controller storage update failed");
+            Response::message(500, "Internal Server Error", "Could not update storage")
+        }
+        Err(error) => {
+            tracing::warn!(%error, "controller storage task failed");
+            Response::message(500, "Internal Server Error", "Could not update storage")
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // /configs
 // ---------------------------------------------------------------------------
 
-fn configs_json(config: &Config, mode: crate::config::RoutingMode) -> Value {
+fn configs_json(runtime: &crate::engine::RuntimeSnapshot, tun_enabled: bool) -> Value {
+    let config = &runtime.config;
     let mut object = Map::new();
     object.insert("port".into(), json!(0));
     object.insert("socks-port".into(), json!(0));
@@ -1407,7 +1540,7 @@ fn configs_json(config: &Config, mode: crate::config::RoutingMode) -> Value {
     object.insert(
         "tun".into(),
         json!({
-            "enable": config.tun.enable,
+            "enable": tun_enabled,
             "device": config.tun.device,
             "stack": config.tun.stack,
             "mtu": config.tun.mtu,
@@ -1435,14 +1568,20 @@ fn configs_json(config: &Config, mode: crate::config::RoutingMode) -> Value {
                 .collect::<Vec<_>>())
         },
     );
-    object.insert("skip-auth-prefixes".into(), Value::Null);
+    let skip_auth_prefixes = runtime.skip_auth_prefixes
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .map(|prefixes| prefixes.iter().map(ToString::to_string).collect::<Vec<_>>());
+    object.insert("skip-auth-prefixes".into(), json!(skip_auth_prefixes));
     object.insert("lan-allowed-ips".into(), Value::Null);
     object.insert("lan-disallowed-ips".into(), Value::Null);
-    object.insert("allow-lan".into(), json!(!config.listen.ip().is_loopback()));
+    object.insert("allow-lan".into(), json!(config.allow_lan));
     object.insert("bind-address".into(), json!(config.listen.ip().to_string()));
     object.insert("inbound-tfo".into(), json!(false));
     object.insert("inbound-mptcp".into(), json!(false));
-    object.insert("mode".into(), json!(mode.as_str()));
+    object.insert("mode".into(), json!(runtime.mode().as_str()));
+    object.insert("unified-delay".into(), json!(runtime.groups.unified_delay()));
     object.insert("log-level".into(), json!(config.log_level.clone().unwrap_or_else(|| "info".to_string())));
     object.insert("ipv6".into(), json!(config.ipv6));
     object.insert("geodata-mode".into(), json!(config.geodata_mode));
@@ -1538,7 +1677,7 @@ async fn put_configs(request: &Request, state: &ControlState) -> Response {
     }
 }
 
-fn patch_configs(request: &Request, state: &ControlState) -> Response {
+async fn patch_configs(request: &Request, state: &ControlState) -> Response {
     let body = match serde_json::from_slice::<Value>(&request.body) {
         Ok(Value::Object(body)) => body,
         _ => return Response::message(400, "Bad Request", "Body invalid"),
@@ -1546,28 +1685,46 @@ fn patch_configs(request: &Request, state: &ControlState) -> Response {
     let runtime = state.core.runtime.snapshot();
     let config = &runtime.config;
     let mut changed = Vec::new();
-    let mut mode = None;
+    let mut patch = crate::engine::ConfigPatch::default();
     for (key, value) in &body {
         let unsupported = |detail: String| Response::message(400, "Bad Request", detail);
         match key.as_str() {
             "tun" => {
-                if let Some(enable) = value.get("enable") {
-                    match enable.as_bool() {
-                        Some(false) => {}
-                        Some(true) => {
-                            return unsupported(
-                                "tun.enable: true cannot be applied live; restart the kernel with --tun (feature desktop-tun)"
-                                    .to_string(),
-                            )
-                        }
-                        None => return unsupported("tun.enable must be a boolean".to_string()),
-                    }
+                let Some(tun) = value.as_object() else {
+                    return unsupported("tun must be a mapping".into());
+                };
+                if tun.keys().any(|key| key != "enable") {
+                    return unsupported("changing TUN device options requires PUT /configs".into());
+                }
+                if let Some(enable) = tun.get("enable") {
+                    let Some(enable) = enable.as_bool() else {
+                        return unsupported("tun.enable must be a boolean".into());
+                    };
+                    patch.tun = Some(enable);
                 }
             }
             "mode" => {
-                mode = value.as_str().and_then(crate::config::RoutingMode::parse);
-                if mode.is_none() {
+                patch.mode = value.as_str().and_then(crate::config::RoutingMode::parse);
+                if patch.mode.is_none() {
                     return unsupported(format!("invalid mode {value}"));
+                }
+            }
+            "unified-delay" => {
+                patch.unified_delay = value.as_bool();
+                if patch.unified_delay.is_none() {
+                    return unsupported("unified-delay must be a boolean".into());
+                }
+            }
+            "skip-auth-prefixes" => {
+                let Ok(prefixes) = serde_json::from_value::<Option<Vec<String>>>(value.clone()) else {
+                    return unsupported("skip-auth-prefixes must be a list of CIDRs".to_string());
+                };
+                if let Some(prefixes) = prefixes {
+                    let parsed = prefixes.iter().map(|prefix| prefix.parse()).collect::<Result<Vec<_>, _>>();
+                    match parsed {
+                        Ok(prefixes) => patch.skip_auth_prefixes = Some(prefixes),
+                        Err(error) => return unsupported(format!("skip-auth-prefixes: {error}")),
+                    }
                 }
             }
             "log-level" => {
@@ -1588,11 +1745,22 @@ fn patch_configs(request: &Request, state: &ControlState) -> Response {
                     );
                 }
             }
-            "mixed-port" | "port" | "socks-port" => {
-                return unsupported(format!(
-                    "{key} cannot change at runtime (listener is {}); restart the kernel",
-                    config.listen
-                ));
+            "mixed-port" => {
+                let port = value.as_u64().and_then(|port| u16::try_from(port).ok());
+                if port.is_none_or(|port| port == 0) {
+                    return unsupported("mixed-port must be between 1 and 65535".into());
+                }
+                patch.mixed_port = port;
+            }
+            "bind-address" => {
+                patch.bind_ip = match value.as_str() {
+                    Some("*") => Some(None),
+                    Some(addr) => match addr.parse() {
+                        Ok(addr) => Some(Some(addr)),
+                        Err(_) => return unsupported("bind-address must be an IP address or *".into()),
+                    },
+                    None => return unsupported("bind-address must be a string".into()),
+                };
             }
             "ipv6" => {
                 if value.as_bool() != Some(config.ipv6) {
@@ -1603,11 +1771,9 @@ fn patch_configs(request: &Request, state: &ControlState) -> Response {
                 }
             }
             "allow-lan" => {
-                let expected = !config.listen.ip().is_loopback();
-                if value.as_bool() != Some(expected) {
-                    return unsupported(
-                        "allow-lan cannot change at runtime; restart the kernel".to_string(),
-                    );
+                patch.allow_lan = value.as_bool();
+                if patch.allow_lan.is_none() {
+                    return unsupported("allow-lan must be a boolean".into());
                 }
             }
             other => changed.push(other.to_string()),
@@ -1620,8 +1786,11 @@ fn patch_configs(request: &Request, state: &ControlState) -> Response {
             format!("{key} cannot be applied by this kernel at runtime"),
         );
     }
-    if let Some(mode) = mode {
-        runtime.set_mode(mode);
+    let core = state.core.clone();
+    match tokio::task::spawn_blocking(move || core.patch(patch)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return Response::message(400, "Bad Request", error.to_string()),
+        Err(error) => return Response::message(500, "Internal Server Error", error.to_string()),
     }
     state.core.log_bus.publish("info", "configuration patched");
     Response::empty(204, "No Content")
@@ -2294,11 +2463,16 @@ async fn proxy_delay(
     let expected = request.query("expected").map(str::to_string);
     let tls = runtime.tls.clone();
     let counters = state.core.counters.clone();
-    let result = tokio::time::timeout(
-        timeout,
-        measure_delay(&runtime, node, &url, timeout, &tls, expected.as_deref(), &counters),
-    )
-    .await;
+    let measure = measure_delay(&runtime, node, &url, timeout, &tls, expected.as_deref(), &counters);
+    let result = tokio::time::timeout(timeout, crate::outbound::with_tcp_keepalive(
+        runtime.config.tcp_keepalive,
+        async {
+            match &runtime.dns {
+                Some(dns) => crate::outbound::with_proxy_dns(dns.clone(), measure).await,
+                None => measure.await,
+            }
+        },
+    )).await;
     match result {
         Err(_) => Response::message(504, "Gateway Timeout", "Timeout"),
         Ok(Ok(delay)) => Response::json(200, "OK", json!({ "delay": delay })),
@@ -2351,7 +2525,7 @@ async fn measure_delay(
     runtime: &Arc<crate::engine::RuntimeSnapshot>,
     node: DelayNode,
     url: &str,
-    _timeout: Duration,
+    timeout: Duration,
     tls: &Arc<crate::outbound::tls::ClientTls>,
     expected: Option<&str>,
     counters: &crate::engine::Counters,
@@ -2372,15 +2546,23 @@ async fn measure_delay(
             .map_err(|error| DelayError::Failed(error.to_string()))?,
     };
     let start = Instant::now();
-    let mut stream: Box<dyn crate::outbound::Stream> = match &selected {
+    let stream: crate::outbound::BoxStream = match &selected {
         crate::groups::Selected::Direct => {
-            let stream = crate::outbound::connect_bound_str(&host, port)
-                .await
-                .map_err(|error| DelayError::Failed(format!("connect: {error}")))?;
+            let stream = if let Some(dns) = &runtime.dns {
+                let addresses = dns.resolve_direct(&host).await
+                    .map_err(|error| DelayError::Failed(error.to_string()))?;
+                let addr = addresses.iter().find(|addr| addr.is_ipv4()).or_else(|| addresses.first())
+                    .ok_or_else(|| DelayError::Failed("DIRECT probe has no address".into()))?;
+                crate::outbound::connect_bound(SocketAddr::new(*addr, port)).await
+            } else {
+                crate::outbound::connect_bound_str(&host, port).await
+            }.map_err(|error| DelayError::Failed(format!("connect: {error}")))?;
             Box::new(stream)
         }
         crate::groups::Selected::Proxy { proxy, .. } => {
-            let hops = chain_for(&runtime.config, proxy);
+            let chain = runtime.groups.proxy_chain(proxy, NetworkKind::Tcp)
+                .map_err(|error| DelayError::Failed(error.to_string()))?;
+            let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
             let dialed = crate::outbound::dial_chain(
                 &hops,
                 &crate::outbound::Target {
@@ -2398,68 +2580,21 @@ async fn measure_delay(
             return Err(DelayError::Failed("rejected".to_string()))
         }
     };
-    let request = format!(
-        "HEAD {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: billow-kernel/{VERSION}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
-    );
-    let status = if https {
-        let settings = crate::proxies::TlsSettings {
-            sni: None,
-            skip_cert_verify: false,
-            alpn: Vec::new(),
-            ..Default::default()
-        };
-        let mut tls_stream = crate::outbound::tls::wrap_stream(stream, &host, &settings, tls)
-            .await
-            .map_err(|error| DelayError::Failed(format!("tls: {error}")))?;
-        tls_stream
-            .write_all(request.as_bytes())
-            .await
-            .map_err(|error| DelayError::Failed(format!("write: {error}")))?;
-        read_head_status(&mut tls_stream, counters).await?
+    let stream = if https {
+        let settings = crate::proxies::TlsSettings::default();
+        Box::new(crate::outbound::tls::wrap_stream(stream, &host, &settings, tls)
+            .await.map_err(|error| DelayError::Failed(format!("tls: {error}")))?) as crate::outbound::BoxStream
     } else {
         stream
-            .write_all(request.as_bytes())
-            .await
-            .map_err(|error| DelayError::Failed(format!("write: {error}")))?;
-        read_head_status(&mut stream, counters).await?
     };
-    // Pinned records an unsatisfied `expected` as a failed health sample but
-    // still reports the measured delay; the API response is the delay.
-    if !expected_matches(expected, status) {
-        tracing::debug!("delay status {status} does not match the requested expected ranges");
+    let result = crate::outbound::http_probe::measure(
+        stream, &host, port, https, &path, runtime.groups.unified_delay(), start, timeout,
+    ).await.map_err(|error| DelayError::Failed(error.to_string()))?;
+    counters.bytes_down.fetch_add(result.received, Ordering::Relaxed);
+    if !expected_matches(expected, result.status) {
+        tracing::debug!("delay status {} does not match the requested expected ranges", result.status);
     }
-    let elapsed = start.elapsed().as_millis().clamp(1, u16::MAX as u128) as u16;
-    Ok(elapsed)
-}
-
-async fn read_head_status<S>(stream: &mut S, counters: &crate::engine::Counters) -> Result<u16, DelayError>
-where
-    S: AsyncRead + Unpin,
-{
-    let mut head = Vec::with_capacity(256);
-    loop {
-        let mut byte = [0u8; 1];
-        let read = stream
-            .read(&mut byte)
-            .await
-            .map_err(|error| DelayError::Failed(format!("read: {error}")))?;
-        if read == 0 {
-            return Err(DelayError::Failed("closed before the head".to_string()));
-        }
-        head.push(byte[0]);
-        if head.ends_with(b"\r\n\r\n") || head.len() > 8192 {
-            break;
-        }
-    }
-    counters.bytes_down.fetch_add(head.len() as u64, Ordering::Relaxed);
-    let text = String::from_utf8_lossy(&head);
-    let status = text
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| DelayError::Failed("malformed response head".to_string()))?;
-    Ok(status)
+    Ok(result.delay)
 }
 
 // ---------------------------------------------------------------------------
@@ -2829,9 +2964,24 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 }
 
 fn rss_bytes() -> u64 {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        // `ru_maxrss` is bytes on macOS and kilobytes on Linux/Android.
+        // ru_maxrss can retain the launcher's peak across exec. statm reports
+        // this process's resident pages at the time of the request.
+        let Ok(statm) = std::fs::read_to_string("/proc/self/statm") else {
+            return 0;
+        };
+        let resident = statm
+            .split_whitespace()
+            .nth(1)
+            .and_then(|pages| pages.parse::<u64>().ok())
+            .unwrap_or(0);
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(0) as u64;
+        resident.saturating_mul(page_size)
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    {
+        // ru_maxrss is in bytes on macOS and kilobytes on the other Unix targets here.
         let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
         if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0 {
             let value = usage.ru_maxrss.max(0) as u64;

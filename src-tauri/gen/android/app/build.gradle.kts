@@ -19,12 +19,15 @@ val keystoreProperties = Properties().apply {
     if (source.exists()) source.inputStream().use { load(it) }
 }
 
+val rustEdition = providers.environmentVariable("BILLOW_EDITION").orNull == "rust"
+
 android {
     compileSdk = 36
     namespace = "app.billow.client"
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
-        applicationId = "app.billow.client"
+        applicationId = if (rustEdition) "app.billow.client.rust" else "app.billow.client"
+        manifestPlaceholders["billowEditionLabel"] = if (rustEdition) "Billow Rust" else "Billow"
         minSdk = 24
         targetSdk = 36
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()

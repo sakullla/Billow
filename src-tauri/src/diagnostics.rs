@@ -974,6 +974,7 @@ pub fn match_rules(
     config_yaml: &str,
     home: Option<&Path>,
     input: &RuleMatchInput,
+    engine: crate::engine::Engine,
 ) -> Result<RuleMatchResult, String> {
     let target = parse_rule_target(input)?;
     let mut config: serde_yaml::Value =
@@ -1000,6 +1001,7 @@ pub fn match_rules(
                 home,
                 &target,
                 modifiers,
+                engine,
             ) {
                 crate::resources::RuleProviderMatch::Matched(sub_rule) => {
                     RuleEval::Matched(Some(sub_rule))
@@ -2563,6 +2565,15 @@ fn loopback(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn match_rules(
+        rows: &[RuleRowView],
+        config_yaml: &str,
+        home: Option<&Path>,
+        input: &RuleMatchInput,
+    ) -> Result<RuleMatchResult, String> {
+        super::match_rules(rows, config_yaml, home, input, crate::engine::Engine::Mihomo)
+    }
 
     #[test]
     fn native_kernel_log_lines_keep_their_level() {

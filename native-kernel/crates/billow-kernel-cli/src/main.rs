@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use billow_kernel::{Kernel, Limits};
+
+const DEFAULT_MAX_SESSIONS: usize = if cfg!(target_os = "android") { 256 } else { 4096 };
 use clap::Parser;
 
 #[derive(Debug, Parser)]
@@ -29,7 +31,7 @@ struct Args {
     #[arg(long, default_value_t = 16 * 1024)]
     buffer_bytes: usize,
     /// Concurrent session cap.
-    #[arg(long, default_value_t = 256)]
+    #[arg(long, default_value_t = DEFAULT_MAX_SESSIONS)]
     max_sessions: usize,
     /// Directory for the selection cache (`profile.store-selected`).
     #[arg(long)]
@@ -91,6 +93,10 @@ fn real_main(args: Args) -> Result<ExitCode, String> {
         .filter(|parent| !parent.as_os_str().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
+    #[cfg(unix)]
+    if !args.check {
+        raise_open_file_limit(args.max_sessions);
+    }
     #[cfg(feature = "android-vpn")]
     if let Some(fd) = args.tun_fd {
         // The Android host hands the VpnService TUN fd to this process instead
@@ -106,11 +112,6 @@ fn real_main(args: Args) -> Result<ExitCode, String> {
         }
         install_line_logger(tracing::Level::INFO, billow_kernel::LogBus::new());
         return run_android_tunnel(&args, &yaml, &base_dir, fd);
-    }
-    #[cfg(feature = "desktop-tun")]
-    if args.tun && !args.check {
-        install_line_logger(tracing::Level::INFO, billow_kernel::LogBus::new());
-        return run_desktop_tunnel(&args, &yaml, &base_dir);
     }
     // Validate before starting threads so a rejected configuration exits non-zero with its explicit reason.
     let loaded = billow_kernel::load_config(&yaml, &args.config.display().to_string())
@@ -153,12 +154,17 @@ fn real_main(args: Args) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    // A `tun` block that asks for a device must not be silently ignored just
-    // because this launch only serves the mixed listener.
-    if config.tun.enable {
+    #[cfg(feature = "desktop-tun")]
+    if args.tun && !config.tun.enable {
+        return Err("desktop-tun: tun.enable is false; no device is created".to_string());
+    }
+    #[cfg(feature = "desktop-tun")]
+    let desktop_tun_requested = args.tun;
+    #[cfg(not(feature = "desktop-tun"))]
+    let desktop_tun_requested = false;
+    if config.tun.enable && !desktop_tun_requested {
         return Err(
-            "[unsupported] tun.enable is true but this launch does not create a desktop TUN \
-             (pass --tun on a desktop-tun build; Android uses --tun-fd and iOS uses the Packet Tunnel)"
+            "[unsupported] tun.enable is true but this launch does not create a desktop TUN              (pass --tun on a desktop-tun build; Android uses --tun-fd and iOS uses the Packet Tunnel)"
                 .to_string(),
         );
     }
@@ -181,6 +187,14 @@ fn real_main(args: Args) -> Result<ExitCode, String> {
         &base_dir,
         &options,
     )?;
+    #[cfg(feature = "desktop-tun")]
+    kernel.configure_desktop_tun(billow_kernel::desktop_tun::DesktopTunOptions {
+        tunnel: billow_kernel::tunnel::TunnelOptions {
+            max_tcp_flows: args.max_sessions,
+            ..billow_kernel::desktop_tun::DesktopTunOptions::default().tunnel
+        },
+        ..billow_kernel::desktop_tun::DesktopTunOptions::default()
+    }).map_err(|error| error.to_string())?;
     let identity = kernel.identity().clone();
     println!("{}", identity.to_line());
     println!("features: {}", identity.features);
@@ -196,6 +210,14 @@ fn real_main(args: Args) -> Result<ExitCode, String> {
         }
     }
 
+    #[cfg(feature = "desktop-tun")]
+    let reason = runtime.block_on(async {
+        tokio::select! {
+            reason = stop.wait() => reason,
+            _ = kernel.wait_for_desktop_tun_loss() => "tun device lost",
+        }
+    });
+    #[cfg(not(feature = "desktop-tun"))]
     let reason = runtime.block_on(stop.wait());
     tracing::info!(reason, "stop requested");
     kernel.stop().map_err(|e| e.to_string())?;
@@ -204,7 +226,31 @@ fn real_main(args: Args) -> Result<ExitCode, String> {
         "stopped instance={} accepted={} active={} completed={} rejected={} failed={} bytes_up={} bytes_down={}",
         identity.uuid, stats.accepted, stats.active, stats.completed, stats.rejected, stats.failed, stats.bytes_up, stats.bytes_down
     );
-    Ok(ExitCode::SUCCESS)
+    Ok(if reason == "tun device lost" { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+}
+
+#[cfg(unix)]
+fn raise_open_file_limit(max_sessions: usize) {
+    // A mixed session uses two sockets and a TUN flow can use another.
+    let needed = max_sessions.saturating_mul(3).saturating_add(128) as libc::rlim_t;
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return;
+    }
+    if limit.rlim_cur >= needed {
+        return;
+    }
+    let available = limit.rlim_max.min(needed);
+    if available > limit.rlim_cur {
+        limit.rlim_cur = available;
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+            eprintln!("Could not raise the open-file limit: {}", std::io::Error::last_os_error());
+            return;
+        }
+    }
+    if available < needed {
+        eprintln!("The open-file hard limit is {available}, below the {needed} needed for the configured session limit");
+    }
 }
 
 /// Runs the Android VpnService data plane on an inherited TUN fd.
@@ -304,93 +350,6 @@ async fn wait_for_android_stop(
 }
 
 /// Runs the desktop TUN data plane (`--tun`).
-#[cfg(feature = "desktop-tun")]
-fn run_desktop_tunnel(
-    args: &Args,
-    yaml: &str,
-    base_dir: &std::path::Path,
-) -> Result<ExitCode, String> {
-    use billow_kernel::desktop_tun::{DesktopTun, DesktopTunOptions};
-    use billow_kernel::tunnel::TunnelOptions;
-
-    let options = DesktopTunOptions {
-        tunnel: TunnelOptions {
-            geodata_dir: args.geosite_dir.clone(),
-            limits: Limits {
-                buffer_size: args.buffer_bytes,
-                max_sessions: args.max_sessions,
-                ..Limits::default()
-            },
-            ..TunnelOptions::default()
-        },
-        ..DesktopTunOptions::default()
-    };
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
-    let mut stop = runtime.block_on(StopSignals::install())?;
-    let tun = DesktopTun::start(yaml, base_dir.to_path_buf(), options)?;
-    let identity = tun
-        .identity()
-        .ok_or_else(|| "desktop-tun: the engine did not start".to_string())?;
-    println!("{}", identity.to_line());
-    println!("features: {}", identity.features);
-    println!("tun_device: {}", tun.device_name());
-    if let Some(interface) = tun.bound_interface() {
-        println!("tun_interface: {interface}");
-    }
-
-    let reason = runtime.block_on(wait_for_desktop_stop(&tun, &mut stop));
-    let lost = reason == TUN_LOST;
-    tracing::info!(reason, "stop requested");
-    tun.stop();
-    let (tunnel, pump) = tun.stats();
-    println!(
-        "stopped instance={} accepted={} active={} rejected={} failed={} inPackets={} outPackets={} tunReads={} tunWritten={}",
-        identity.uuid,
-        tunnel.tcp_opened,
-        tunnel.tcp_flows,
-        tunnel.tcp_rejected,
-        tunnel.invalid_packets,
-        tunnel.in_packets,
-        tunnel.out_packets,
-        pump.reads,
-        pump.written
-    );
-    if lost {
-        eprintln!(
-            "error: desktop-tun: the TUN device stopped carrying packets; \
-             exiting so the host can release TUN ownership"
-        );
-        return Ok(ExitCode::FAILURE);
-    }
-    Ok(ExitCode::SUCCESS)
-}
-
-/// The desktop pump ending on its own (a revoked authorization or a device
-/// failure) is a data-plane failure, not a stop request.
-#[cfg(feature = "desktop-tun")]
-const TUN_LOST: &str = "tun device lost";
-
-#[cfg(feature = "desktop-tun")]
-async fn wait_for_desktop_stop(
-    tun: &billow_kernel::desktop_tun::DesktopTun,
-    stop: &mut StopSignals,
-) -> &'static str {
-    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(250));
-    loop {
-        tokio::select! {
-            reason = stop.wait() => return reason,
-            _ = ticker.tick() => {
-                if !tun.running() {
-                    return TUN_LOST;
-                }
-            }
-        }
-    }
-}
-
 /// Apply scripted selections, wait for health checks, then print the group
 /// state. Used by hosts/tests and the T23 differential probe.
 fn run_diagnostics(kernel: &Kernel, args: &Args) -> Result<(), String> {
@@ -510,6 +469,10 @@ struct StopSignals {
     interrupt: tokio::signal::unix::Signal,
     #[cfg(unix)]
     terminate: tokio::signal::unix::Signal,
+    #[cfg(windows)]
+    interrupt: tokio::signal::windows::CtrlC,
+    #[cfg(windows)]
+    ctrl_break: tokio::signal::windows::CtrlBreak,
 }
 
 impl StopSignals {
@@ -524,7 +487,16 @@ impl StopSignals {
                     .map_err(|e| format!("SIGTERM handler: {e}"))?,
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                interrupt: tokio::signal::windows::ctrl_c()
+                    .map_err(|e| format!("Ctrl+C handler: {e}"))?,
+                ctrl_break: tokio::signal::windows::ctrl_break()
+                    .map_err(|e| format!("Ctrl+Break handler: {e}"))?,
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             Ok(Self {})
         }
@@ -538,10 +510,15 @@ impl StopSignals {
                 _ = self.terminate.recv() => "SIGTERM",
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            // Windows/Linux hosts drive lifecycle through the library API (T6);
-            // this fallback only covers Ctrl+C in a console.
+            tokio::select! {
+                _ = self.interrupt.recv() => "ctrl_c",
+                _ = self.ctrl_break.recv() => "ctrl_break",
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
             let _ = tokio::signal::ctrl_c().await;
             "ctrl_c"
         }

@@ -27,21 +27,7 @@ pub async fn dial(
         )));
     }
     let (tcp, server) = connect_hop(&option.server, option.port).await?;
-    let stream: BoxStream = if option.tls {
-        let mut stream = tls::wrap(tcp, &option.server, &option.tls_settings, tls)
-            .await
-            .map_err(|e| handshake("socks5 tls", e))?;
-        negotiate(&mut stream, option, target)
-            .await
-            .map_err(|e| handshake("socks5", e))?;
-        Box::new(stream)
-    } else {
-        let mut stream = tcp;
-        negotiate(&mut stream, option, target)
-            .await
-            .map_err(|e| handshake("socks5", e))?;
-        Box::new(stream)
-    };
+    let stream = connect_stream(Box::new(tcp), option, target, tls).await?;
     Ok(Dialed { stream, server })
 }
 
@@ -63,21 +49,23 @@ pub async fn tunnel(
     Ok(dialed.into_parts())
 }
 
-/// SOCKS5 negotiation over an existing stream (a hop reached through a
-/// `dialer-proxy`); TLS is not re-applied here because the transport already
-/// belongs to the previous hop.
-pub async fn negotiate_stream(
+/// Negotiate SOCKS5 over a locally connected or tunnelled server stream.
+pub(super) async fn connect_stream(
     mut stream: BoxStream,
     option: &Socks5Outbound,
     target: &Target,
-) -> std::io::Result<BoxStream> {
+    tls: &ClientTls,
+) -> Result<BoxStream, DialError> {
     if option.tls {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "a socks5 hop reached through a dialer-proxy cannot use tls: true (the transport is owned by the previous hop)",
-        ));
+        stream = Box::new(
+            tls::wrap_stream(stream, &option.server, &option.tls_settings, tls)
+                .await
+                .map_err(|e| handshake("socks5 tls", e))?,
+        );
     }
-    negotiate(&mut stream, option, target).await?;
+    negotiate(&mut stream, option, target)
+        .await
+        .map_err(|e| handshake("socks5", e))?;
     Ok(stream)
 }
 

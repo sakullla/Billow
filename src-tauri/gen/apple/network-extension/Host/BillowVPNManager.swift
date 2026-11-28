@@ -28,7 +28,7 @@ final class BillowVPNManager {
     private let groupId: String
     private let log = BillowLog("host")
 
-    init(groupId: String = "group.app.billow.client") {
+    init(groupId: String = BillowEngineIdentity.defaultAppGroup) {
         self.groupId = groupId
     }
 
@@ -164,8 +164,11 @@ final class BillowVPNManager {
     }
 
     func selected() -> Engine {
-        let raw = UserDefaults(suiteName: groupId)?.string(forKey: SelectedEngineKey.appGroup) ?? Engine.mihomo.rawValue
-        return Engine(rawValue: raw) ?? .mihomo
+        if let raw = UserDefaults(suiteName: groupId)?.string(forKey: SelectedEngineKey.appGroup),
+           let saved = Engine(rawValue: raw), isInstalled(saved) {
+            return saved
+        }
+        return Engine.allCases.first(where: isInstalled) ?? .mihomo
     }
 
     // MARK: - Sessions

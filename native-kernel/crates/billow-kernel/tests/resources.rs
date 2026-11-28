@@ -267,6 +267,43 @@ fn provider_paths_are_confined_to_the_configuration_root() {
 }
 
 #[test]
+fn indexed_top_level_domains_keep_rule_and_resolution_order() {
+    use billow_kernel::rules::{MatchInput, MatchStep, RuleSet};
+
+    let mut yaml = String::from("mixed-port: 7890\nrules:\n");
+    for index in 0..100 {
+        yaml.push_str(&format!("  - DOMAIN,miss-{index}.test,DIRECT\n"));
+    }
+    yaml.push_str(concat!(
+        "  - DOMAIN-SUFFIX,early.test,REJECT\n",
+        "  - IP-CIDR,192.0.2.0/24,DIRECT\n",
+        "  - DOMAIN,child.early.test,DIRECT\n",
+        "  - DOMAIN-SUFFIX,late.test,REJECT\n",
+        "  - DOMAIN-SUFFIX,late.test,DIRECT\n",
+        "  - MATCH,DIRECT\n",
+    ));
+    let loaded = billow_kernel::load_config(&yaml, "indexed-top-level.yaml").unwrap();
+    let dir = temp_dir("indexed-top-level");
+    let tls = Arc::new(billow_kernel::outbound::tls::ClientTls::new(&[]));
+    let prepared = billow_kernel::provider::prepare(&loaded.config, &dir, &tls).unwrap();
+    let providers = billow_kernel::provider::finish(
+        &loaded.config, prepared, Arc::new(billow_kernel::geodata::Geodata::default()), &dir, tls,
+    )
+    .unwrap();
+    let set = RuleSet::compile(&loaded.config, providers).unwrap();
+    let unresolved = MatchInput { ip: None, resolved: false };
+    let resolved = MatchInput { ip: None, resolved: true };
+    let early = Target::new("child.early.test", None);
+    let late = Target::new("child.late.test", None);
+    assert!(matches!(set.evaluate_step(&early, unresolved, 0), MatchStep::Matched(rule) if rule.index == 100));
+    assert_eq!(set.evaluate_step(&late, unresolved, 0), MatchStep::NeedResolve);
+    assert_eq!(set.evaluate(&late).index, 103);
+    assert!(matches!(set.evaluate_step(&late, resolved, 104), MatchStep::Matched(rule) if rule.index == 104));
+    assert_eq!(set.evaluate(&Target::new("notlate.test", None)).index, 105);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn indexed_classical_provider_keeps_resolve_order_and_switches_snapshots() {
     use billow_kernel::geodata::Geodata;
     use billow_kernel::outbound::tls::ClientTls;

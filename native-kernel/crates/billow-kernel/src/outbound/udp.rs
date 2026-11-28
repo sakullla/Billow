@@ -1875,7 +1875,7 @@ pub fn spawn_uot_reader(
     reader: UotReader,
     key: UotKey,
     id: u64,
-    events: tokio::sync::mpsc::UnboundedSender<UotEvent>,
+    events: tokio::sync::mpsc::Sender<UotEvent>,
 ) -> tokio::task::AbortHandle {
     let handle = tokio::spawn(async move {
         let mut reader = reader;
@@ -1884,14 +1884,14 @@ pub fn spawn_uot_reader(
             match reader.recv(&mut buffer).await {
                 Ok(Some((from, length))) => {
                     let payload = buffer[..length].to_vec();
-                    if events.send(UotEvent::Datagram { from, payload }).is_err() {
+                    if events.send(UotEvent::Datagram { from, payload }).await.is_err() {
                         break;
                     }
                 }
                 Ok(None) | Err(_) => break,
             }
         }
-        let _ = events.send(UotEvent::Closed { key, id });
+        let _ = events.send(UotEvent::Closed { key, id }).await;
     });
     handle.abort_handle()
 }

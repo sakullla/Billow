@@ -164,7 +164,7 @@ def main() -> int:
         # Second process: the device side disappears (a revoked VPN). The host
         # only samples process liveness for the Rust engine, so the CLI must
         # exit non-zero rather than keep polling a dead descriptor.
-        host2, peer2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        host2, peer2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         process2, collected2, identity2, ready2 = start_kernel(config, host2.fileno())
         host2.close()
         peer2.close()

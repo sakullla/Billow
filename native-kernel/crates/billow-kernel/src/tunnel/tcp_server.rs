@@ -123,6 +123,8 @@ pub struct ServerTcp {
     fin_acked: bool,
     fin_received: bool,
     rto: Duration,
+    window_probe: Option<Instant>,
+    window_probe_interval: Duration,
     dup_acks: u32,
     error: Option<io::Error>,
     outbox: VecDeque<Vec<u8>>,
@@ -156,6 +158,8 @@ impl ServerTcp {
             fin_acked: false,
             fin_received: false,
             rto: INITIAL_RTO,
+            window_probe: None,
+            window_probe_interval: INITIAL_RTO,
             dup_acks: 0,
             error: None,
             outbox: VecDeque::new(),
@@ -341,6 +345,9 @@ impl ServerTcp {
         self.rto = INITIAL_RTO;
         // The third ACK may carry data (the device sends immediately).
         self.on_payload(segment);
+        if segment.flags & FLAG_FIN != 0 {
+            self.on_fin(segment);
+        }
     }
 
     fn on_ack(&mut self, segment: &TcpSegment<'_>) {
@@ -376,6 +383,10 @@ impl ServerTcp {
             self.snd_wnd = segment.window;
             self.snd_wl1 = segment.seq;
             self.snd_wl2 = segment.ack;
+            if self.snd_wnd != 0 {
+                self.window_probe = None;
+                self.window_probe_interval = INITIAL_RTO;
+            }
         }
     }
 
@@ -459,6 +470,15 @@ impl ServerTcp {
         if self.error.is_some() || self.state == ServerState::Closed {
             return;
         }
+        if self.window_probe.is_some_and(|deadline| now >= deadline) {
+            // A sequence just behind SND.NXT asks the peer for a fresh ACK
+            // carrying its window without consuming any queued stream data.
+            let seq = self.snd_nxt.wrapping_sub(1);
+            let packet = self.packet(seq, self.rcv_nxt, FLAG_ACK, None, &[]);
+            self.outbox.push_back(packet);
+            self.window_probe_interval = (self.window_probe_interval * 2).min(MAX_RTO);
+            self.window_probe = Some(now + self.window_probe_interval);
+        }
         if let Some(front) = self.unacked.front() {
             let due = front.sent_at + self.rto;
             if now >= due {
@@ -518,7 +538,7 @@ impl ServerTcp {
             self.unacked.push_back(Sent {
                 seq,
                 flags: FLAG_SYN | FLAG_ACK,
-                len: 0,
+                len: 1,
                 payload: Vec::new(),
                 mss: Some(self.cfg.mss),
                 sent_at: now,
@@ -534,13 +554,13 @@ impl ServerTcp {
         if self.state == ServerState::Closed {
             return None;
         }
-        if matches!(
+        let can_send = matches!(
             self.state,
             ServerState::Established | ServerState::CloseWait
-        ) && self.error.is_none()
-        {
-            let inflight = self.snd_nxt.wrapping_sub(self.snd_una) as usize;
-            let allowed = usize::from(self.snd_wnd).saturating_sub(inflight);
+        ) && self.error.is_none();
+        let inflight = self.snd_nxt.wrapping_sub(self.snd_una) as usize;
+        let allowed = usize::from(self.snd_wnd).saturating_sub(inflight);
+        if can_send {
             let count = self
                 .send_queue
                 .len()
@@ -563,21 +583,15 @@ impl ServerTcp {
                 return Some(packet);
             }
         }
-        let fin_due = self.app_shutdown
-            && self.send_queue.is_empty()
-            && !self.fin_sent
-            && matches!(
-                self.state,
-                ServerState::Established | ServerState::CloseWait
-            );
-        if fin_due {
+        let fin_due = can_send && self.app_shutdown && self.send_queue.is_empty() && !self.fin_sent;
+        if fin_due && allowed > 0 {
             let seq = self.snd_nxt;
             let packet = self.packet(seq, self.rcv_nxt, FLAG_FIN | FLAG_ACK, None, &[]);
             self.fin_sent = true;
             self.unacked.push_back(Sent {
                 seq,
                 flags: FLAG_FIN | FLAG_ACK,
-                len: 0,
+                len: 1,
                 payload: Vec::new(),
                 mss: None,
                 sent_at: now,
@@ -591,6 +605,11 @@ impl ServerTcp {
             };
             return Some(packet);
         }
+        if can_send && self.snd_wnd == 0 && inflight == 0
+            && (!self.send_queue.is_empty() || fin_due)
+        {
+            self.window_probe.get_or_insert(now + self.window_probe_interval);
+        }
         None
     }
 
@@ -600,7 +619,7 @@ impl ServerTcp {
         if self.error.is_some() || self.state == ServerState::Closed {
             return None;
         }
-        self.unacked.front().map(|sent| sent.sent_at + self.rto)
+        self.unacked.front().map(|sent| sent.sent_at + self.rto).or(self.window_probe)
     }
 
     fn advertised_window(&self) -> u16 {
@@ -811,11 +830,49 @@ mod tests {
         connection.on_packet(&window_update(seq, 0), now);
         assert_eq!(connection.enqueue(b"resume"), 6);
         assert!(connection.poll_transmit(now).is_none());
+        let probe_at = connection.next_timer().expect("zero window probe timer");
+        assert_eq!(probe_at, now + INITIAL_RTO);
+        connection.on_timer(probe_at);
+        let probe = connection.poll_transmit(probe_at).expect("window probe");
+        let probe = parse_segment(&probe).unwrap();
+        assert_eq!(probe.seq, ack.wrapping_sub(1));
+        assert_eq!(probe.flags, FLAG_ACK);
+        assert!(probe.payload.is_empty());
+        assert_eq!(connection.next_timer(), Some(probe_at + INITIAL_RTO * 2));
 
-        connection.on_packet(&window_update(seq, 4096), now);
-        connection.on_packet(&window_update(seq.wrapping_sub(1), 0), now);
-        let packet = connection.poll_transmit(now).expect("the device reopened its window");
+        connection.on_packet(&window_update(seq, 4096), probe_at);
+        connection.on_packet(&window_update(seq.wrapping_sub(1), 0), probe_at);
+        assert!(connection.next_timer().is_none());
+        let packet = connection.poll_transmit(probe_at).expect("the device reopened its window");
         assert_eq!(parse_segment(&packet).unwrap().payload, b"resume");
+    }
+
+    #[test]
+    fn acknowledging_payload_alone_cannot_acknowledge_the_fin() {
+        let cfg = config();
+        let syn = syn_packet(1, Some(cfg.mss));
+        let mut connection = ServerTcp::accept(cfg, &parse_segment(&syn).unwrap());
+        let seq = permissive_peer(&mut connection);
+        let now = Instant::now();
+        assert_eq!(connection.enqueue(b"last"), 4);
+        connection.shutdown();
+        let data = connection.poll_transmit(now).unwrap();
+        assert_eq!(parse_segment(&data).unwrap().payload, b"last");
+        let fin = connection.poll_transmit(now).unwrap();
+        let fin = parse_segment(&fin).unwrap();
+        assert_ne!(fin.flags & FLAG_FIN, 0);
+        let ack_data = build_tcp_packet(
+            cfg.remote, cfg.local, cfg.remote_port, cfg.local_port, seq, fin.seq,
+            FLAG_ACK, u16::MAX, None, &[], cfg.hop_limit,
+        )
+        .unwrap();
+        connection.on_packet(&ack_data, now);
+        assert_eq!(connection.state(), ServerState::FinWait);
+        let deadline = connection.next_timer().expect("the FIN is still pending");
+        connection.on_timer(deadline);
+        let retry = connection.poll_transmit(deadline).unwrap();
+        let retry = parse_segment(&retry).unwrap();
+        assert_eq!((retry.seq, retry.flags), (fin.seq, fin.flags));
     }
 
     #[test]

@@ -27,6 +27,7 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
+use crate::config::NetworkKind;
 use crate::outbound::{
     self,
     l3::L3UdpSocket,
@@ -139,13 +140,12 @@ async fn connect_stream(
 async fn stream_association_task(
     inner: &Inner,
     session: &crate::engine::SessionContext,
-    proxy: &Proxy,
+    proxy: &Arc<Proxy>,
     flow: UdpFlowKey,
     mut commands: mpsc::Receiver<AssocCommand>,
     replies: mpsc::Sender<UdpReply>,
 ) {
     let mut association: Option<StreamAssociation> = None;
-    let hops = crate::engine::chain_for(&session.runtime.config, proxy);
     let timeout = session.limits.dial_timeout;
     let ip_only = match &proxy.protocol {
         Protocol::Vless(option) => option.packet_addr && !option.xudp,
@@ -175,6 +175,19 @@ async fn stream_association_task(
         }
         if association.as_ref().is_none_or(|stream| stream.target != target || stream.reader.is_finished()) {
             drop(association.take());
+            let network = if matches!(proxy.protocol, Protocol::Tuic(_)) {
+                NetworkKind::Udp
+            } else {
+                NetworkKind::Tcp
+            };
+            let chain = match session.runtime.groups.proxy_chain(proxy, network) {
+                Ok(chain) => chain,
+                Err(error) => {
+                    inner.note_udp_association_error(&proxy.name, &error.to_string());
+                    break;
+                }
+            };
+            let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
             let connect = outbound::with_dialer(
                 proxy.dialer.clone(),
                 connect_stream(proxy, &target, &hops, timeout, &session.runtime.tls),
@@ -417,7 +430,10 @@ pub(crate) async fn association_task(
         return;
     };
     if stream_udp(&proxy.protocol) {
-        stream_association_task(&inner, &session, &proxy, flow, commands, replies).await;
+        outbound::with_tcp_keepalive(
+            session.runtime.config.tcp_keepalive,
+            stream_association_task(&inner, &session, &proxy, flow, commands, replies),
+        ).await;
         return;
     }
     let timeout = session.limits.dial_timeout;
@@ -427,7 +443,6 @@ pub(crate) async fn association_task(
     // the scope is re-entered here. Without this an `ss`/`ssr`/`socks5` server
     // name would go to the OS resolver while DNS is configured.
     let proxy_dns = session.runtime.dns.clone();
-    let hops = crate::engine::chain_for(&session.runtime.config, &proxy);
     let family = proxy.type_name();
     let supported = match &proxy.protocol {
         Protocol::Socks5(option) => option.udp,
@@ -453,6 +468,22 @@ pub(crate) async fn association_task(
         inner.note_udp_unsupported(&name, family);
         return;
     }
+    let network = match &proxy.protocol {
+        Protocol::Trojan(_) | Protocol::TrustTunnel(_) | Protocol::Sudoku(_) => NetworkKind::Tcp,
+        _ => NetworkKind::Udp,
+    };
+    let chain = match session.runtime.groups.proxy_chain(&proxy, network) {
+        Ok(chain) => chain,
+        Err(error) => {
+            inner.note_udp_association_error(&name, &error.to_string());
+            return;
+        }
+    };
+    if chain.len() > 1 && matches!(proxy.protocol, Protocol::Socks5(_) | Protocol::Snell(_)) {
+        inner.note_udp_association_error(&name, "UDP transport cannot use a dialer-proxy hop");
+        return;
+    }
+    let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
     let connect = outbound::with_dialer(proxy.dialer.clone(), async {
         match &proxy.protocol {
             Protocol::Socks5(option) => {
@@ -541,6 +572,7 @@ pub(crate) async fn association_task(
             _ => unreachable!("supported was checked above"),
         }
     });
+    let connect = outbound::with_tcp_keepalive(session.runtime.config.tcp_keepalive, connect);
     let transport = match proxy_dns {
         Some(dns) => outbound::with_proxy_dns(dns, connect).await,
         None => connect.await,

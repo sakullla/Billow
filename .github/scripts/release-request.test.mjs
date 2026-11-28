@@ -6,7 +6,22 @@ const { releaseRequest } = request
 test('matching version tag builds every supported installer', () => {
   const result = releaseRequest({ eventName: 'push', ref: 'refs/tags/v0.1.16', version: '0.1.16' })
   assert.equal(result.tag, 'v0.1.16')
-  assert.deepEqual(result.matrix.map(target => target.platform), ['windows', 'macos', 'linux', 'android'])
+  assert.deepEqual([...new Set(result.matrix.map(target => target.platform))], ['windows', 'macos', 'linux', 'android', 'ios'])
+  assert.equal(result.matrix.length, 5)
+  assert.ok(result.matrix.every(target => target.edition === 'mihomo'))
+})
+
+test('Rust has its own version tag and all its installers use that edition', () => {
+  const options = { eventName: 'push', ref: 'refs/tags/rust-v0.1.0', version: '0.1.66', rustVersion: '0.1.0' }
+  const result = releaseRequest(options)
+  assert.equal(result.tag, 'rust-v0.1.0')
+  assert.equal(result.version, '0.1.0')
+  assert.equal(result.matrix.length, 5)
+  assert.ok(result.matrix.every(target => target.edition === 'rust'))
+  assert.match(result.matrix.find(target => target.platform === 'android').args, /tauri\.rust\.mobile\.conf\.json/)
+  assert.match(result.matrix.find(target => target.platform === 'windows').args, /tauri\.rust\.conf\.json/)
+  assert.throws(() => releaseRequest({ ...options, ref: 'refs/tags/rust-v0.1.66' }))
+  assert.throws(() => releaseRequest({ ...options, ref: 'refs/tags/v0.1.0' }))
 })
 
 test('recovery selects only failed platforms without changing the target version', () => {

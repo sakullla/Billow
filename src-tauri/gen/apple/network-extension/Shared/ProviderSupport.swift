@@ -29,7 +29,7 @@ enum BillowEngineIdentity {
     /// billow_iOS/BillowMihomo/BillowRust entitlements). Host fallback when
     /// NETunnelProviderProtocol carries no App Group.
     static var defaultAppGroup: String {
-        "group.app.billow.client"
+        (Bundle.main.object(forInfoDictionaryKey: "BillowAppGroup") as? String) ?? "group.app.billow.client"
     }
 
     static func appGroup(from protocolConfiguration: NETunnelProviderProtocol?) -> String {

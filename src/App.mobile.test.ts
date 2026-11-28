@@ -93,6 +93,24 @@ describe('phone layout', () => {
     expect(rust.attributes('aria-checked')).toBe('true')
   })
 
+  it('shows only the bundled engine and uses its version on the home page', async () => {
+    const { wrapper } = await mountPhone({ platform: 'android' })
+    const store = storeOf(wrapper)
+    store.app.value = { ...store.app.value!, edition: 'rust', version: '0.1.0' }
+    const switching = store.setEngine('rust')
+    await settle(500)
+    await switching
+    await connect(wrapper)
+
+    expect(wrapper.get('[data-testid="runtime-kernel"]').text()).toContain('Rust 0.1.0')
+    store.openSettings('kernel')
+    await flushPromises()
+    const card = wrapper.get('[data-testid="engine-card"]')
+    expect(card.text()).toContain('Rust 内核')
+    expect(card.text()).not.toContain('Mihomo')
+    expect(wrapper.find('[data-testid="kernel-check-update"]').exists()).toBe(false)
+  })
+
   it('lists categories with their state, and keeps each category in grouped list rows', async () => {
     const { wrapper, backend } = await mountPhone()
     storeOf(wrapper).go('settings')

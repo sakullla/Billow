@@ -1595,6 +1595,15 @@ impl ProcessRuntime {
         }
     }
 
+    pub(crate) fn rule_provider_home(&self) -> (Engine, PathBuf) {
+        let engine = self.launched_engine.unwrap_or(self.engine);
+        let home = match engine {
+            Engine::Mihomo => &self.home_dir,
+            Engine::Rust => &self.work_dir,
+        };
+        (engine, home.clone())
+    }
+
     pub(crate) fn invalidate_node_catalog(&mut self) {
         self.catalog_updated = None;
         self.provider_catalog = None;
@@ -1894,9 +1903,7 @@ impl ProcessRuntime {
                 }
             }
             #[cfg(not(target_os = "android"))]
-            if self.engine == Engine::Mihomo
-                && let Some(endpoint) = self.controller.clone()
-            {
+            if let Some(endpoint) = self.controller.clone() {
                 let _ = fs::create_dir_all(&self.work_dir);
                 let effective_yaml = nodes::rewrite_controller_endpoint(config_yaml, &endpoint);
                 let config: Value = serde_yaml::from_str(&effective_yaml).unwrap_or(Value::Null);
@@ -2383,19 +2390,20 @@ impl KernelLaunch for ProcessRuntime {
         nodes::fetch_provider_delays(&endpoint, names, &self.cached_catalog.providers, on_result)
     }
 
-    /// The native kernel restarts when its configuration changes.
     fn reload_config(&mut self, config_yaml: &str) -> Result<(), String> {
-        if self.engine == Engine::Rust {
-            return self.launch(config_yaml, true);
-        }
         if !self.running() {
             return Err(KERNEL_DOWN.to_string());
+        }
+        if self.last_requested_yaml.as_deref() == Some(config_yaml) {
+            return Ok(());
         }
         let Some(endpoint) = self.controller.clone() else {
             return Err(KERNEL_DOWN.to_string());
         };
         let effective_yaml = nodes::rewrite_controller_endpoint(config_yaml, &endpoint);
         nodes::put_config(&endpoint, &effective_yaml)?;
+        self.last_requested_yaml = Some(config_yaml.to_string());
+        self.cached_catalog = nodes::RuntimeCatalog::default();
         self.invalidate_node_catalog();
         Ok(())
     }
@@ -2800,6 +2808,9 @@ impl ProfileBook {
             persist_failures: AtomicUsize::new(0),
         };
         book.load();
+        if let Some(engine) = Engine::packaged() {
+            book.engine = engine;
+        }
         book
     }
 
@@ -6577,12 +6588,16 @@ impl ProfileBook {
             Some(std::mem::replace(&mut profile.content, fetched.content))
         };
         let active = self.active_id.as_deref() == Some(&request.id);
-        let live = active && self.platform == ClientPlatform::Desktop && kernel.running();
+        let live = active && kernel.running();
         if active {
             let disabled = std::mem::take(&mut self.disabled_rules);
             self.recompute_effective();
             if live {
-                let result = self.reload(kernel, self.takeover.tun, None);
+                let result = if self.platform == ClientPlatform::Android {
+                    self.reload_android_subscription(kernel)
+                } else {
+                    self.reload(kernel, self.takeover.tun, None)
+                };
                 if let Err(StartError::Failed(message) | StartError::Idle(message)) = result {
                     if let Some(previous) = previous_content {
                         self.profiles[index].content = previous;
@@ -6610,6 +6625,18 @@ impl ProfileBook {
         profile.failure = None;
         self.persist();
         live
+    }
+
+    fn reload_android_subscription(&mut self, kernel: &mut dyn KernelLaunch) -> Result<u16, StartError> {
+        let (tun, fd) = self.live_reload_tun_params(kernel, self.takeover, self.runtime_base.as_deref());
+        let (yaml, port) = self.kernel_yaml(tun, fd)?;
+        // Keep the live VpnService descriptor. Rust already owns it in the
+        // child; Mihomo receives the same descriptor number in the new YAML.
+        kernel.reload_config(&yaml).map_err(StartError::Failed)?;
+        self.runtime_base = Some(yaml);
+        self.mixed_port = Some(i64::from(port));
+        self.apply_live_selections(kernel);
+        Ok(port)
     }
 
     #[cfg(test)]
@@ -12794,6 +12821,89 @@ proxy-groups:
         reject.stop_on_reload = true;
         book.refresh_profile("p1", &source, &mut reject);
         assert!(book.pending_release.is_some(), "a dead listener must release its traffic takeover");
+    }
+
+    #[test]
+    fn android_active_subscription_refresh_reloads_rule_urls_with_the_live_vpn() {
+        #[derive(Default)]
+        struct RefreshKernel {
+            running: bool,
+            fd: Option<i32>,
+            launches: usize,
+            reloaded: Vec<String>,
+            reject_reload: bool,
+        }
+
+        impl KernelLaunch for RefreshKernel {
+            fn start_or_reload(&mut self, _: &str) -> Result<(), String> {
+                self.running = true;
+                self.launches += 1;
+                Ok(())
+            }
+
+            fn running(&mut self) -> bool { self.running }
+            fn set_tun_fd(&mut self, fd: Option<i32>) { self.fd = fd; }
+            fn tun_fd(&self) -> Option<i32> { self.fd }
+
+            fn reload_config(&mut self, yaml: &str) -> Result<(), String> {
+                if self.reject_reload {
+                    return Err("kernel rejected reload".into());
+                }
+                self.reloaded.push(yaml.to_string());
+                Ok(())
+            }
+        }
+
+        let source_url = "https://example.com/sub";
+        let old_url = "https://example.com/old.yaml";
+        let new_url = "https://example.com/new.mrs";
+        let subscription = |url, format| Ok(FetchedSubscription {
+            content: format!("mixed-port: 7890\nrule-providers:\n  media:\n    type: http\n    behavior: domain\n    format: {format}\n    url: {url}\nrules: [\"RULE-SET,media,DIRECT\"]\n"),
+            userinfo: None,
+        });
+
+        for engine in [Engine::Mihomo, Engine::Rust] {
+            let dir = temp_dir(engine.as_str());
+            let mut book = ProfileBook::open(&dir.0);
+            book.set_platform(ClientPlatform::Android);
+            book.engine = engine;
+            book.add_subscription(source_url);
+            let mut source = MapSource { items: HashMap::from([(source_url.into(), subscription(old_url, "yaml"))]) };
+            let mut kernel = RefreshKernel::default();
+            let mut proxy = MemoryProxy::default();
+            let mut tun = MemoryTun::default();
+            let mut vpn = MemoryVpn { grant: true, ..MemoryVpn::default() };
+            book.enable("p1", &source, &mut kernel);
+            assert!(book.connect(&mut kernel, &mut proxy, &mut tun, &mut vpn).vpn);
+            let launches = kernel.launches;
+            let establishes = vpn.establish_calls;
+
+            source.items.insert(source_url.into(), subscription(new_url, "mrs"));
+            let refreshed = book.refresh_profile("p1", &source, &mut kernel);
+            assert!(refreshed.connected && refreshed.vpn && vpn.open);
+            assert!(refreshed.profiles[0].failure.is_none());
+            assert_eq!(kernel.launches, launches);
+            assert_eq!(vpn.establish_calls, establishes);
+            assert_eq!(kernel.reloaded.len(), 1);
+            let yaml: Value = serde_yaml::from_str(&kernel.reloaded[0]).unwrap();
+            assert_eq!(yaml["rule-providers"]["media"]["url"].as_str(), Some(new_url));
+            assert_eq!(yaml["rule-providers"]["media"]["format"].as_str(), Some("mrs"));
+            if engine == Engine::Rust {
+                assert_eq!(kernel.fd, Some(1));
+                assert!(yaml.get("tun").is_none());
+            } else {
+                assert_eq!(yaml["tun"]["enable"].as_bool(), Some(true));
+                assert_eq!(yaml["tun"]["file-descriptor"].as_i64(), Some(1));
+            }
+
+            source.items.insert(source_url.into(), subscription(old_url, "yaml"));
+            kernel.reject_reload = true;
+            let failed = book.refresh_profile("p1", &source, &mut kernel);
+            assert!(failed.connected && failed.vpn);
+            assert!(failed.profiles[0].failure.is_some());
+            assert_eq!(book.effective_config().unwrap(), kernel.reloaded[0]);
+            assert!(ProfileBook::open(&dir.0).profile_content("p1").unwrap().contains(new_url));
+        }
     }
 
     #[test]

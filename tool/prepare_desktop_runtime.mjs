@@ -6,6 +6,7 @@ import { resolve } from 'node:path'
 import { prepareGeo } from './prepare_geo.mjs'
 import { downloadBytes } from './build_download.mjs'
 import { kernelBytes, packResource } from './pack_resource.mjs'
+import { shipsMihomo, shipsRust } from './release_edition.mjs'
 
 export function desktopTarget(platform, arch) {
   const os = { darwin: 'darwin', macos: 'darwin', win32: 'windows', windows: 'windows', linux: 'linux' }[platform]
@@ -96,6 +97,19 @@ export async function prepareDesktop({
   const bundle = resolve(root, 'src-tauri/resources/runtime')
   await mkdir(cache, { recursive: true })
   await mkdir(bundle, { recursive: true })
+  await prepareGeoImpl(resolve(bundle, 'geo'))
+  if (!shipsRust) {
+    for (const name of ['billow-kernel.exe', 'billow-kernel', 'rust-kernel.json', 'wintun.dll']) {
+      await rm(resolve(bundle, name), { force: true })
+    }
+  }
+  if (!shipsMihomo) {
+    for (const name of ['kernel.br', 'kernel.gz', 'kernel.zip', 'kernel.json', 'mihomo-LICENSE']) {
+      await rm(resolve(bundle, name), { force: true })
+    }
+    await prepareRustKernelImpl({ root, target, bundle })
+    return
+  }
   const archivePath = resolve(cache, entry.asset)
   let bytes = await readFile(archivePath).catch(() => null)
   if (!bytes || sha(bytes) !== entry.sha256) {
@@ -110,8 +124,7 @@ export async function prepareDesktop({
   await rm(resolve(bundle, 'kernel.gz'), { force: true })
   await rm(resolve(bundle, 'kernel.zip'), { force: true })
   await copyFile(resolve(root, 'assets/mihomo/LICENSE'), resolve(bundle, 'mihomo-LICENSE'))
-  await prepareGeoImpl(resolve(bundle, 'geo'))
   await writeFile(resolve(bundle, 'kernel.json'), JSON.stringify({ version: manifest.version, ...entry, packed }, null, 2))
   console.log(`Bundled verified Mihomo ${manifest.version} for ${target}`)
-  await prepareRustKernelImpl({ root, target, bundle })
+  if (shipsRust) await prepareRustKernelImpl({ root, target, bundle })
 }

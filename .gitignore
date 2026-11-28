@@ -14,3 +14,7 @@ src-tauri/icons/ios/
 /src-tauri/.runtime-cache/
 /src-tauri/resources/runtime/*
 !/src-tauri/resources/runtime/.gitkeep
+
+# Cached HTTP provider payloads
+.billow-provider-cache/
+/src-tauri/gen/android/app/src/main/assets/billow-kernel.json

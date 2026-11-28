@@ -42,7 +42,7 @@ use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc;
 
 use crate::config::NetworkKind;
-use crate::engine::{Kernel, KernelOptions, Limits, SessionContext};
+use crate::engine::{ControlCore, Kernel, KernelOptions, Limits, SessionContext};
 use crate::outbound::ipstack;
 #[cfg(test)]
 use crate::outbound::tcp::build_segment;
@@ -141,6 +141,11 @@ pub trait PacketSink: Send + Sync {
     /// Deliver one IP packet; the slice is only valid during the call.
     /// `false` means the host refused it (counted as a drop).
     fn emit(&self, packet: &[u8]) -> bool;
+
+    /// Queue-based sinks can take ownership of the packet without copying it.
+    fn emit_owned(&self, packet: Vec<u8>) -> bool {
+        self.emit(&packet)
+    }
 }
 
 /// Why an inbound packet did not start or continue a flow.
@@ -257,6 +262,7 @@ pub struct TunnelStats {
 
 pub(crate) struct Inner {
     kernel: Mutex<Option<Kernel>>,
+    core: std::sync::Weak<ControlCore>,
     config_path: PathBuf,
     options: TunnelOptions,
     /// Egress callback. A TUN pump installs the device sink after the engine
@@ -275,11 +281,10 @@ pub(crate) struct Inner {
 
 impl Inner {
     pub(crate) fn session(&self) -> Option<Arc<SessionContext>> {
-        self.kernel
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .map(|kernel| kernel.packet_session())
+        if self.closed.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.core.upgrade().map(|core| core.packet_session())
     }
 
     pub(crate) fn udp_idle(&self) -> Duration {
@@ -324,7 +329,7 @@ impl Inner {
             .clone();
         match sink {
             Some(sink) => {
-                if sink.emit(&packet) {
+                if sink.emit_owned(packet) {
                     self.stats.out_packets.fetch_add(1, Ordering::Relaxed);
                     self.stats.out_bytes.fetch_add(bytes, Ordering::Relaxed);
                 } else {
@@ -412,6 +417,25 @@ impl Tunnel {
         for warning in &warnings {
             tracing::warn!(warning, "kernel configuration warning");
         }
+        let core = Arc::downgrade(&kernel.control());
+        Self::start_data_plane(Some(kernel), core, config_path, options, sink)
+    }
+
+    #[cfg(feature = "desktop-tun")]
+    pub(crate) fn start_attached(
+        core: &Arc<ControlCore>,
+        options: TunnelOptions,
+    ) -> Result<Self, String> {
+        Self::start_data_plane(None, Arc::downgrade(core), core.base_dir.join("config.yaml"), options, None)
+    }
+
+    fn start_data_plane(
+        kernel: Option<Kernel>,
+        core: std::sync::Weak<ControlCore>,
+        config_path: PathBuf,
+        options: TunnelOptions,
+        sink: Option<Arc<dyn PacketSink>>,
+    ) -> Result<Self, String> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("billow-tunnel")
@@ -421,7 +445,8 @@ impl Tunnel {
         let mtu = options.mtu;
         let datagram_queue = options.datagram_queue;
         let inner = Arc::new(Inner {
-            kernel: Mutex::new(Some(kernel)),
+            kernel: Mutex::new(kernel),
+            core,
             config_path,
             options,
             sink: Mutex::new(sink),
@@ -778,12 +803,10 @@ impl Tunnel {
     /// hosts print it so a launch can be verified by instance, not just by a
     /// listening port.
     pub fn identity(&self) -> Option<crate::identity::Identity> {
-        self.inner
-            .kernel
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .map(|kernel| kernel.identity())
+        if self.inner.closed.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.inner.core.upgrade().map(|core| core.identity())
     }
 
     /// Live counters for the extension (`billow_ios_vpn_stats`).
@@ -1097,23 +1120,31 @@ async fn tcp_flow(
     let host = target.host.clone();
     let ip = target.ip;
 
-    // 2. Dial while the device packets keep arriving (they are buffered in the
-    //    connection's bounded send path and acknowledged).
+    // 2. Dial while acknowledging and buffering incoming device packets.
     let timeout = session.limits.dial_timeout;
-    let dial = route::dial_tcp(
-        &session,
-        route,
-        &decision,
-        &target,
-        host.clone(),
-        ip,
-        timeout,
+    let dial = crate::outbound::with_tcp_keepalive(
+        session.runtime.config.tcp_keepalive,
+        route::dial_tcp(&session, route, &decision, &target, host.clone(), ip, timeout),
     );
     tokio::pin!(dial);
     let routed = loop {
+        let deadline = tcp.next_timer().unwrap_or(idle).min(idle);
         tokio::select! {
             biased;
             result = &mut dial => break result,
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                let now = Instant::now();
+                if now >= idle {
+                    tcp.reset();
+                    flush(inner, &mut tcp);
+                    return;
+                }
+                tcp.on_timer(now);
+                flush(inner, &mut tcp);
+                if tcp.failure().is_some() {
+                    return;
+                }
+            },
             packet = rx.recv() => match packet {
                 Some(packet) => {
                     tcp.on_packet(&packet, Instant::now());
@@ -1123,15 +1154,6 @@ async fn tcp_flow(
                     }
                 }
                 None => {
-                    tcp.reset();
-                    flush(inner, &mut tcp);
-                    return;
-                }
-            },
-            _ = tokio::time::sleep(Duration::from_millis(250)) => {
-                tcp.on_timer(Instant::now());
-                flush(inner, &mut tcp);
-                if Instant::now() >= idle {
                     tcp.reset();
                     flush(inner, &mut tcp);
                     return;
@@ -1183,44 +1205,57 @@ async fn tcp_flow(
     // 4. Relay.
     let (mut read_half, mut write_half) = tokio::io::split(routed.stream);
     let buffer_size = inner.options.buffer_size.clamp(1, tcp_server::SEND_BUFFER);
+    // Hold at most one dequeued segment while the upstream write is blocked.
+    // Keep processing device packets, reads and deadlines during that wait.
+    let mut pending_write = None;
+    let mut write_offset = 0;
     let mut upstream_half_closed = false;
     loop {
-        flush(inner, &mut tcp);
-        if tcp.finished() {
-            break;
-        }
         if let Some(error) = tcp.failure() {
             tracing::debug!(dst = %key.dst, error = %error, "tunnel TCP flow failed");
             break;
         }
-        if tcp.write_side_closed() && !upstream_half_closed {
-            upstream_half_closed = true;
-            let _ = write_half.shutdown().await;
+        if pending_write.is_none() {
+            pending_write = tcp.take_received();
+            write_offset = 0;
         }
-        while let Some(data) = tcp.take_received() {
-            idle = Instant::now() + idle_limit;
-            if write_half.write_all(&data).await.is_err() {
-                tcp.reset();
-                flush(inner, &mut tcp);
-                break;
-            }
-            upload.fetch_add(data.len() as u64, Ordering::Relaxed);
-        }
-        if tcp.finished() {
+        flush(inner, &mut tcp);
+        let shutdown_due = tcp.peer_closed() && !upstream_half_closed;
+        if tcp.finished() && pending_write.is_none() && !shutdown_due {
             break;
         }
-        let timer = tcp
-            .next_timer()
-            .map(tokio::time::Instant::from_std)
-            .unwrap_or_else(|| tokio::time::Instant::now() + idle_limit);
+        let deadline = tcp.next_timer().unwrap_or(idle).min(idle);
         tokio::select! {
-            biased;
             packet = rx.recv() => match packet {
                 Some(packet) => {
                     idle = Instant::now() + idle_limit;
                     tcp.on_packet(&packet, Instant::now());
                 }
                 None => {
+                    tcp.reset();
+                    flush(inner, &mut tcp);
+                    break;
+                }
+            },
+            write = async {
+                if let Some(data) = &pending_write {
+                    // write is cancellation safe; retain the offset across polls.
+                    write_half.write(&data[write_offset..]).await.map(Some)
+                } else {
+                    write_half.shutdown().await.map(|()| None)
+                }
+            }, if pending_write.is_some() || shutdown_due => match write {
+                Ok(Some(written)) if written > 0 => {
+                    idle = Instant::now() + idle_limit;
+                    upload.fetch_add(written as u64, Ordering::Relaxed);
+                    write_offset += written;
+                    if pending_write.as_ref().is_some_and(|data| write_offset == data.len()) {
+                        pending_write = None;
+                    }
+                }
+                Ok(None) => upstream_half_closed = true,
+                _ if pending_write.is_none() => upstream_half_closed = true,
+                _ => {
                     tcp.reset();
                     flush(inner, &mut tcp);
                     break;
@@ -1236,17 +1271,20 @@ async fn tcp_flow(
                     tcp.shutdown();
                 }
             },
-            _ = tokio::time::sleep_until(timer) => tcp.on_timer(Instant::now()),
             _ = closed.notified() => {
                 tcp.reset();
                 flush(inner, &mut tcp);
                 break;
             },
-            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(idle)) => {
-                tracing::debug!(dst = %key.dst, "tunnel TCP flow idle timeout");
-                tcp.reset();
-                flush(inner, &mut tcp);
-                break;
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                let now = Instant::now();
+                if now >= idle {
+                    tracing::debug!(dst = %key.dst, "tunnel TCP flow idle timeout");
+                    tcp.reset();
+                    flush(inner, &mut tcp);
+                    break;
+                }
+                tcp.on_timer(now);
             },
         }
     }
@@ -1290,10 +1328,6 @@ async fn dns_tcp_flow(
         if tcp.finished() || tcp.failure().is_some() {
             break;
         }
-        if tcp.write_side_closed() {
-            // Queries already answered; nothing else arrives.
-            break;
-        }
         while let Some(data) = tcp.take_received() {
             pending.extend_from_slice(&data);
         }
@@ -1318,6 +1352,10 @@ async fn dns_tcp_flow(
                 inner.stats.dns_failures.fetch_add(1, Ordering::Relaxed);
                 break;
             }
+            flush(inner, &mut tcp);
+        }
+        if tcp.peer_closed() {
+            tcp.shutdown();
             flush(inner, &mut tcp);
         }
         let timer = tcp

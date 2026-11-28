@@ -43,6 +43,7 @@ pub mod groups;
 pub mod identity;
 pub mod inbound;
 pub mod provider;
+mod provider_cache;
 pub mod rules;
 mod sniff;
 

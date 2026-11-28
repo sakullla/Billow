@@ -17,14 +17,11 @@ use aes_gcm::{
     Aes128Gcm, Nonce,
 };
 use rand::RngCore;
-use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
-    net::TcpStream,
-};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::snell::{increment, read_reply, request_header, snell_key};
 use super::snell_v6_profile::Profile;
-use super::{connect_tcp, handshake, DialError, Dialed, SocksAddr, Target};
+use super::{connect_tcp, handshake, BoxStream, DialError, Dialed, SocksAddr, Target};
 use crate::{keys::Secret, proxies::SnellOutbound};
 
 const SALT_SIZE: usize = 16;
@@ -194,7 +191,7 @@ impl Reader {
 
     fn poll_record(
         &mut self,
-        tcp: &mut TcpStream,
+        tcp: &mut BoxStream,
         cx: &mut Context<'_>,
         psk: &Secret,
         mode: Mode,
@@ -359,7 +356,8 @@ impl Writer {
 }
 
 struct RecordStream {
-    tcp: TcpStream,
+    tcp: BoxStream,
+    server: SocketAddr,
     psk: Secret,
     mode: Mode,
     profile: Option<Arc<Profile>>,
@@ -375,10 +373,11 @@ struct RecordStream {
 }
 
 impl RecordStream {
-    fn new(tcp: TcpStream, psk: Secret, config: &Config) -> Self {
+    fn new(tcp: BoxStream, server: SocketAddr, psk: Secret, config: &Config) -> Self {
         let profile = config.profile.as_deref();
         Self {
             tcp,
+            server,
             mode: config.mode,
             reader: Reader::new(config.mode, profile),
             writer: Writer::new(&psk, config.mode, profile),
@@ -497,12 +496,65 @@ impl AsyncWrite for RecordStream {
 struct Connection {
     stream: Option<RecordStream>,
     pool: Option<Arc<Pool>>,
+    reply: Option<PendingReply>,
+}
+
+#[derive(Default)]
+struct PendingReply {
+    head: [u8; 3],
+    filled: usize,
+    message: Vec<u8>,
+}
+
+impl PendingReply {
+    fn poll(&mut self, stream: &mut RecordStream, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            if self.filled != 0 {
+                match self.head[0] {
+                    0 => return Poll::Ready(Ok(())),
+                    2 => {}
+                    cmd => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("unsupported Snell reply {cmd}"),
+                        )))
+                    }
+                }
+            }
+            let end = if self.filled == 0 { 1 } else { self.head.len() };
+            let buffer = if self.filled < end {
+                &mut self.head[self.filled..end]
+            } else {
+                let len = usize::from(self.head[2]);
+                self.message.resize(len, 0);
+                let read = self.filled - self.head.len();
+                if read == len {
+                    return Poll::Ready(Err(io::Error::other(format!(
+                        "Snell server error {}: {}",
+                        self.head[1],
+                        String::from_utf8_lossy(&self.message),
+                    ))));
+                }
+                &mut self.message[read..]
+            };
+            let mut read = ReadBuf::new(buffer);
+            ready!(Pin::new(&mut *stream).poll_read(cx, &mut read))?;
+            if read.filled().is_empty() {
+                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+            }
+            self.filled += read.filled().len();
+        }
+    }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
         if let (Some(pool), Some(mut stream)) = (&self.pool, self.stream.take()) {
-            if stream.sent_end && stream.peer_end && stream.output.is_empty() && !stream.peer_closed
+            if self.reply.is_none()
+                && stream.sent_end
+                && stream.peer_end
+                && stream.output.is_empty()
+                && !stream.peer_closed
             {
                 stream.sent_end = false;
                 stream.peer_end = false;
@@ -518,7 +570,13 @@ impl AsyncRead for Connection {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(self.stream.as_mut().expect("active Snell stream")).poll_read(cx, buf)
+        let connection = &mut *self;
+        let stream = connection.stream.as_mut().expect("active Snell stream");
+        if let Some(reply) = &mut connection.reply {
+            ready!(reply.poll(stream, cx))?;
+            connection.reply = None;
+        }
+        Pin::new(stream).poll_read(cx, buf)
     }
 }
 
@@ -553,15 +611,21 @@ impl AsyncWrite for Connection {
 
 async fn open(option: &SnellOutbound, config: &Config) -> Result<RecordStream, DialError> {
     let tcp = connect_tcp(&option.server, option.port).await?;
-    Ok(RecordStream::new(tcp, option.psk.clone(), config))
+    let server = tcp
+        .peer_addr()
+        .map_err(|error| handshake("Snell v6", error))?;
+    Ok(RecordStream::new(
+        Box::new(tcp),
+        server,
+        option.psk.clone(),
+        config,
+    ))
 }
 
-async fn establish(stream: &mut RecordStream, header: &[u8]) -> io::Result<SocketAddr> {
-    let server = stream.tcp.peer_addr()?;
+async fn send_header(stream: &mut RecordStream, header: &[u8]) -> io::Result<SocketAddr> {
     stream.write_all(header).await?;
     stream.flush().await?;
-    read_reply(stream).await?;
-    Ok(server)
+    Ok(stream.server)
 }
 
 pub(super) async fn dial(
@@ -577,28 +641,50 @@ pub(super) async fn dial(
         // A remotely closed or half-open idle socket may still accept a write.
         // Bound the reuse attempt so a fresh dial still has time to complete.
         if let Ok(Ok(server)) =
-            tokio::time::timeout(Duration::from_secs(2), establish(&mut stream, &header)).await
+            tokio::time::timeout(Duration::from_secs(2), send_header(&mut stream, &header)).await
         {
             return Ok(Dialed {
                 stream: Box::new(Connection {
                     stream: Some(stream),
                     pool: config.pool.clone(),
+                    reply: Some(PendingReply::default()),
                 }),
                 server,
             });
         }
     }
     let mut stream = open(option, config).await?;
-    let server = establish(&mut stream, &header)
+    let server = send_header(&mut stream, &header)
         .await
         .map_err(|error| handshake("Snell v6", error))?;
     Ok(Dialed {
         stream: Box::new(Connection {
             stream: Some(stream),
             pool: config.pool.clone(),
+            reply: Some(PendingReply::default()),
         }),
         server,
     })
+}
+
+pub(super) async fn connect_stream(
+    tcp: BoxStream,
+    server: SocketAddr,
+    option: &SnellOutbound,
+    config: &Config,
+    target: &Target,
+) -> Result<BoxStream, DialError> {
+    let mut stream = RecordStream::new(tcp, server, option.psk.clone(), config);
+    send_header(&mut stream, &request_header(6, target))
+        .await
+        .map_err(|error| handshake("Snell v6", error))?;
+    // A chained connection belongs to the currently selected hops. Keep only
+    // sockets dialled directly in this proxy's reusable connection pool.
+    Ok(Box::new(Connection {
+        stream: Some(stream),
+        pool: None,
+        reply: Some(PendingReply::default()),
+    }))
 }
 
 /// One TCP-backed Snell datagram association. A datagram occupies one record.
@@ -608,9 +694,12 @@ impl SnellUdp {
     pub async fn connect(option: &SnellOutbound) -> Result<Self, DialError> {
         let config = option.v6.as_ref().expect("Snell UDP is enabled for v6");
         let mut stream = open(option, config).await?;
-        establish(&mut stream, &[1, 6, 0])
-            .await
-            .map_err(|error| handshake("Snell v6 UDP", error))?;
+        async {
+            send_header(&mut stream, &[1, 6, 0]).await?;
+            read_reply(&mut stream).await
+        }
+        .await
+        .map_err(|error| handshake("Snell v6 UDP", error))?;
         Ok(Self(stream))
     }
 
@@ -698,16 +787,21 @@ mod tests {
         let server = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
             drop(listener); // A replacement physical connection would be refused.
-            let mut peer =
-                RecordStream::new(tcp, psk.clone(), &Config::new(Mode::Default, false, &psk));
+            let mut peer = RecordStream::new(
+                Box::new(tcp),
+                address,
+                psk.clone(),
+                &Config::new(Mode::Default, false, &psk),
+            );
             for marker in [b'a', b'b'] {
                 let mut header = vec![0; expected_header.len()];
                 peer.read_exact(&mut header).await.unwrap();
                 assert_eq!(header, expected_header);
+                // The server can wait for the first request payload before
+                // writing the tunnel reply, including on a reused connection.
+                assert_eq!(peer.read_u8().await.unwrap(), marker);
                 peer.write_all(&[0]).await.unwrap();
                 peer.flush().await.unwrap();
-
-                assert_eq!(peer.read_u8().await.unwrap(), marker);
                 assert!(matches!(
                     std::future::poll_fn(|cx| peer.poll_record(cx))
                         .await

@@ -14,7 +14,7 @@ use std::net::IpAddr;
 
 use crate::config::{Action, InType, NetworkKind};
 use crate::engine::{
-    chain_for, direct_stream, pre_handle_destination, rule_decision, rule_payload_text,
+    direct_stream, pre_handle_destination, rule_decision, rule_payload_text,
     rule_type_name, SessionContext,
 };
 use crate::groups::Selected;
@@ -26,7 +26,7 @@ pub(crate) enum Route {
     /// Dial locally (pinned `DIRECT`).
     Direct,
     /// Dial through the leaf outbound of the rule; `path` is the group chain
-    /// outward (`chain_for` turns it into a `dialer-proxy` chain).
+    /// outward.
     Proxy {
         proxy: std::sync::Arc<crate::proxies::Proxy>,
         path: Vec<String>,
@@ -132,7 +132,6 @@ pub(crate) async fn dial_tcp(
     ip: Option<IpAddr>,
     timeout: std::time::Duration,
 ) -> Result<RoutedTcp, RouteFailure> {
-    let config = session.runtime.config.clone();
     let rule = decision.to_string();
     let rule_kind = rule_type_name(&decision.rule.matcher);
     let rule_payload = rule_payload_text(&decision.rule.matcher);
@@ -169,7 +168,13 @@ pub(crate) async fn dial_tcp(
             )
         }
         Route::Proxy { proxy, path } => {
-            let hops = chain_for(&config, &proxy);
+            let chain = session.runtime.groups.proxy_chain(&proxy, NetworkKind::Tcp)
+                .map_err(|error| {
+                    let reason = error.to_string();
+                    session.runtime.groups.note_dial_failure(&path, &reason);
+                    RouteFailure { reason }
+                })?;
+            let hops: Vec<_> = chain.iter().map(std::sync::Arc::as_ref).collect();
             let dial_host = if host.is_empty() {
                 ip.map(|ip| ip.to_string()).unwrap_or_default()
             } else {

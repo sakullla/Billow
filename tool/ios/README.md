@@ -64,6 +64,20 @@ Android), and `current_desktop_os()` had no `ios` branch. The host also gets
 requires exactly one engine identity, and the App Intents are marked
 `@available(iOS 16.0, *)` while the deployment target stays 15.0.
 
+## GitHub release IPA
+
+Each release includes an ARM64 IPA with a local ad-hoc code signature. Download
+the installer for your edition and re-sign the application and its Packet
+Tunnel extension before installing on a device. Both signatures need the
+`packet-tunnel-provider` Network Extensions entitlement and the same App Group
+as their Apple provisioning profiles. GitHub Actions applies the local
+signature and verifies the bundle IDs, versions and embedded extension.
+
+| Edition | Host bundle ID | Packet Tunnel bundle ID | App Group |
+| --- | --- | --- | --- |
+| Mihomo | `app.billow.client` | `app.billow.client.mihomo` | `group.app.billow.client` |
+| Rust | `app.billow.client.rust` | `app.billow.client.rust.rust` | `group.app.billow.client.rust` |
+
 ## Engineers' notes (verified on macOS 27.2, Xcode 27.2, Go 1.26.2)
 
 - `GOOS=ios` exists from Go 1.26. `-buildmode=c-archive` requires a `main`

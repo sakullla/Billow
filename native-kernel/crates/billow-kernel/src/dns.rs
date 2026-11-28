@@ -47,6 +47,11 @@ use crate::config::ConfigError;
 use crate::geodata::{self, DomainSet, GeoIpMatcher};
 use crate::outbound::tls::ClientTls;
 
+mod cache;
+mod stream_pool;
+use cache::Resolver;
+use stream_pool::{StreamKey, StreamPool};
+
 /// Pinned `resolver.DefaultDNSTimeout`.
 pub const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 /// Largest DNS message this module builds or accepts.
@@ -2011,17 +2016,6 @@ pub trait DnsRoute: Send + Sync {
 // Resolver
 // ---------------------------------------------------------------------------
 
-struct CacheEntry {
-    answers: Vec<Record>,
-    rcode: u8,
-    expires: Instant,
-}
-
-struct Cached {
-    answers: Vec<Record>,
-    rcode: u8,
-}
-
 #[derive(Debug, Clone)]
 enum PolicyMatcher {
     Trie(DomainTrie<Vec<NameServer>>),
@@ -2065,8 +2059,8 @@ pub struct DnsService {
     fallback_lazy: bool,
     policies: Vec<PolicyGroup>,
     proxy_policies: Vec<PolicyGroup>,
-    cache: Mutex<HashMap<(String, u16), CacheEntry>>,
-    cache_max: usize,
+    cache: cache::Cache,
+    streams: Arc<StreamPool>,
     enhancer: Mutex<Enhancer>,
     fake_ip_path: Option<std::path::PathBuf>,
     hosts: Arc<HostsTable>,
@@ -2219,8 +2213,8 @@ impl DnsService {
             fallback_lazy: config.fallback_lazy_query,
             policies,
             proxy_policies,
-            cache: Mutex::new(HashMap::new()),
-            cache_max: config.cache_max_size.max(1),
+            cache: cache::Cache::new(config.cache_max_size),
+            streams: Arc::default(),
             enhancer: Mutex::new(enhancer),
             fake_ip_path,
             hosts,
@@ -2320,17 +2314,12 @@ impl DnsService {
     }
 
     pub(crate) fn reclaim_expired_cache(&self) {
-        let mut cache = self.cache.lock().unwrap_or_else(|error| error.into_inner());
-        let now = Instant::now();
-        cache.retain(|_, entry| entry.expires > now);
-        cache.shrink_to_fit();
+        self.cache.reclaim_expired();
+        self.streams.reclaim_expired();
     }
 
     pub fn clear_cache(&self) {
-        self.cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+        self.cache.clear();
     }
 
     /// Pinned `preHandleMetadata`: rebuild the destination from a mapped IP
@@ -2422,7 +2411,7 @@ impl DnsService {
         }
         if self.direct_follow_policy {
             if let Some(servers) = self.policy_for(&self.policies, host) {
-                return self.lookup_with(servers, host).await;
+                return self.lookup_with(servers, host, Resolver::Direct).await;
             }
         }
         let servers = if self.direct.is_empty() {
@@ -2430,7 +2419,7 @@ impl DnsService {
         } else {
             &self.direct
         };
-        self.lookup_with(servers, host).await
+        self.lookup_with(servers, host, Resolver::Direct).await
     }
 
     /// Proxy-server resolver (`proxy-server-nameserver` when configured).
@@ -2444,14 +2433,14 @@ impl DnsService {
             return Ok(vec![ip]);
         }
         if let Some(servers) = self.policy_for(&self.proxy_policies, host) {
-            return self.lookup_with(servers, host).await;
+            return self.lookup_with(servers, host, Resolver::Proxy).await;
         }
         let servers = if self.proxy_server.is_empty() {
             &self.main
         } else {
             &self.proxy_server
         };
-        self.lookup_with(servers, host).await
+        self.lookup_with(servers, host, Resolver::Proxy).await
     }
 
     /// Resolve `host` against an explicit server list (used by
@@ -2460,13 +2449,13 @@ impl DnsService {
         &self,
         servers: &[NameServer],
         host: &str,
+        resolver: Resolver,
     ) -> Result<Vec<IpAddr>, DnsError> {
-        let a = self.query_servers(servers, host, TYPE_A);
-        let qtype = if self.ipv6 { TYPE_AAAA } else { TYPE_A };
+        let a = self.exchange_cached(host, TYPE_A, resolver, Some(servers));
         if !self.ipv6 {
             return a.await.map(|message| message.ips());
         }
-        let aaaa = self.query_servers(servers, host, qtype);
+        let aaaa = self.exchange_cached(host, TYPE_AAAA, resolver, Some(servers));
         let (first, second) = tokio::join!(a, aaaa);
         let mut ips = first.map(|m| m.ips())?;
         if let Ok(message) = second {
@@ -2480,40 +2469,54 @@ impl DnsService {
         Ok(message.ips())
     }
 
-    /// Pinned `Resolver.exchangeWithoutCache` for one question: policies, then
-    /// the IP fallback logic, then the main servers.
     async fn exchange_question(&self, host: &str, qtype: u16) -> Result<Message, DnsError> {
+        self.exchange_cached(host, qtype, Resolver::Main, None).await
+    }
+
+    async fn exchange_cached(
+        &self,
+        host: &str,
+        qtype: u16,
+        resolver: Resolver,
+        servers: Option<&[NameServer]>,
+    ) -> Result<Message, DnsError> {
         let name = host.trim_end_matches('.').to_ascii_lowercase();
         if name.is_empty() {
             return Err(DnsError::InvalidName(host.to_string()));
         }
-        if let Some(cached) = self.cache_get(&name, qtype) {
-            return Ok(Message {
-                id: 0,
-                rcode: cached.rcode,
-                truncated: false,
-                question: Some(Question { name: name.clone(), qtype }),
-                answers: cached.answers,
-                authority: Vec::new(),
-            });
+        let key = (name, qtype, resolver);
+        if let Some(message) = self.cache.get(&key) {
+            return Ok(message);
         }
+        let query = self.cache.active_query(&key);
+        query.result.get_or_init(|| async {
+            // The previous query may have filled the cache just before we
+            // acquired the in-flight entry.
+            if let Some(message) = self.cache.get(&key) {
+                return Ok(message);
+            }
+            let name = &key.0;
+            let mut message = match servers {
+                Some(servers) => self.query_servers(servers, name, qtype).await?,
+                None => self.exchange_uncached(name, qtype).await?,
+            };
+            message.id = 0;
+            message.question = Some(Question { name: name.clone(), qtype });
+            self.cache.put(key.clone(), &message);
+            Ok(message)
+        }).await.clone()
+    }
+
+    /// Pinned `Resolver.exchangeWithoutCache`: policy, IP fallback, then main.
+    async fn exchange_uncached(&self, name: &str, qtype: u16) -> Result<Message, DnsError> {
         let is_ip_request = matches!(qtype, TYPE_A | TYPE_AAAA | TYPE_CNAME);
-        let message = if let Some(servers) = self.policy_for(&self.policies, &name) {
-            self.query_servers(servers, &name, qtype).await?
+        if let Some(servers) = self.policy_for(&self.policies, name) {
+            self.query_servers(servers, name, qtype).await
         } else if is_ip_request && !self.fallback.is_empty() {
-            self.ip_exchange(&name, qtype).await?
+            self.ip_exchange(name, qtype).await
         } else {
-            self.query_servers(&self.main, &name, qtype).await?
-        };
-        self.cache_put(&name, qtype, &message);
-        Ok(Message {
-            id: 0,
-            rcode: message.rcode,
-            truncated: message.truncated,
-            question: Some(Question { name, qtype }),
-            answers: message.answers,
-            authority: message.authority,
-        })
+            self.query_servers(&self.main, name, qtype).await
+        }
     }
 
     fn policy_for<'a>(&self, groups: &'a [PolicyGroup], host: &str) -> Option<&'a [NameServer]> {
@@ -2539,16 +2542,19 @@ impl DnsService {
             }
             return self.query_servers(&self.fallback, name, qtype).await;
         }
-        let (main_result, fallback_result) = tokio::join!(
-            self.query_servers(&self.main, name, qtype),
-            self.query_servers(&self.fallback, name, qtype)
-        );
-        if let Ok(message) = &main_result {
-            if !self.needs_fallback(message) {
-                return Ok(message.clone());
-            }
+        let main = self.query_servers(&self.main, name, qtype);
+        let fallback = self.query_servers(&self.fallback, name, qtype);
+        tokio::pin!(main, fallback);
+        tokio::select! {
+            main_result = &mut main => match main_result {
+                Ok(message) if !self.needs_fallback(&message) => Ok(message),
+                _ => fallback.await,
+            },
+            fallback_result = &mut fallback => match main.await {
+                Ok(message) if !self.needs_fallback(&message) => Ok(message),
+                _ => fallback_result,
+            },
         }
-        fallback_result
     }
 
     fn needs_fallback(&self, message: &Message) -> bool {
@@ -2573,68 +2579,6 @@ impl DnsService {
         self.fallback_geoip
             .as_ref()
             .is_some_and(|matcher| !matcher.matches(ip))
-    }
-
-    fn cache_get(&self, name: &str, qtype: u16) -> Option<Cached> {
-        let mut cache = self
-            .cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = cache.get(&(name.to_string(), qtype))?;
-        if entry.expires <= Instant::now() {
-            cache.remove(&(name.to_string(), qtype));
-            return None;
-        }
-        let remaining = entry.expires.duration_since(Instant::now()).as_secs() as u32;
-        let answers = entry
-            .answers
-            .iter()
-            .map(|record| Record {
-                ttl: record.ttl.min(remaining.max(1)),
-                ..record.clone()
-            })
-            .collect();
-        Some(Cached {
-            answers,
-            rcode: entry.rcode,
-        })
-    }
-
-    fn cache_put(&self, name: &str, qtype: u16, message: &Message) {
-        let ttl = if message.rcode == 2 {
-            SERVER_FAILURE_TTL
-        } else {
-            message
-                .answers
-                .iter()
-                .chain(message.authority.iter())
-                .map(|record| record.ttl)
-                .min()
-                .unwrap_or(0)
-        };
-        if ttl == 0 {
-            return;
-        }
-        let mut cache = self
-            .cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if cache.len() >= self.cache_max {
-            // Evict one arbitrary entry: the pinned LRU evicts the least
-            // recently used, which differs only under cache pressure.
-            if let Some(key) = cache.keys().next().cloned() {
-                cache.remove(&key);
-            }
-        }
-        let now = Instant::now();
-        cache.insert(
-            (name.to_string(), qtype),
-            CacheEntry {
-                answers: message.answers.clone(),
-                rcode: message.rcode,
-                expires: now + Duration::from_secs(u64::from(ttl)),
-            },
-        );
     }
 
     /// Pinned `batchExchange`: all servers race, the first successful message
@@ -2688,6 +2632,7 @@ impl DnsService {
         ExchangeContext {
             default: self.default.clone(),
             tls: self.tls.clone(),
+            streams: self.streams.clone(),
             route: self.route.read().ok().and_then(|slot| slot.clone()),
         }
     }
@@ -2771,6 +2716,15 @@ impl DnsService {
             // Pinned miekg/dns answers FORMERR for an unparsable query.
             return form_error(raw);
         };
+        self.answer_parsed_query(raw, query).await
+    }
+
+    pub(crate) async fn answer_doh(&self, raw: &[u8]) -> Result<Vec<u8>, String> {
+        let query = parse_query(raw)?;
+        Ok(self.answer_parsed_query(raw, query).await)
+    }
+
+    async fn answer_parsed_query(&self, raw: &[u8], query: Message) -> Vec<u8> {
         let q = match query.question.clone() {
             Some(q) => q,
             None => return form_error(raw),
@@ -3129,6 +3083,7 @@ fn form_error(raw: &[u8]) -> Vec<u8> {
 struct ExchangeContext {
     default: Vec<NameServer>,
     tls: Arc<ClientTls>,
+    streams: Arc<StreamPool>,
     route: Option<Arc<dyn DnsRoute>>,
 }
 
@@ -3333,9 +3288,7 @@ impl ExchangeContext {
         addr: SocketAddr,
         raw: &[u8],
     ) -> Result<Vec<u8>, String> {
-        let mut stream = self.stream_for(server, addr).await?;
-        write_dns_stream(&mut stream, raw).await?;
-        read_dns_stream(&mut stream).await
+        self.exchange_framed(server, addr, raw, false).await
     }
 
     async fn exchange_tls(
@@ -3344,14 +3297,49 @@ impl ExchangeContext {
         addr: SocketAddr,
         raw: &[u8],
     ) -> Result<Vec<u8>, String> {
-        let stream = self.stream_for(server, addr).await?;
+        self.exchange_framed(server, addr, raw, true).await
+    }
+
+    async fn exchange_framed(
+        &self,
+        server: &NameServer,
+        addr: SocketAddr,
+        raw: &[u8],
+        tls: bool,
+    ) -> Result<Vec<u8>, String> {
+        let key = StreamKey::for_server(server, addr, tls);
+        if let Some(mut stream) = key.as_ref().and_then(|key| self.streams.take(key)) {
+            // A peer may have closed a previously idle connection.
+            if let Ok(response) = framed_round_trip(&mut stream, raw).await {
+                if let Some(key) = key {
+                    self.streams.put(key, stream);
+                }
+                return Ok(response);
+            }
+        }
+        let mut stream = self.stream_for(server, addr).await?;
+        if tls {
+            stream = self.wrap_dns_tls(stream, server).await?;
+        }
+        let response = framed_round_trip(&mut stream, raw).await?;
+        if let Some(key) = key {
+            self.streams.put(key, stream);
+        }
+        Ok(response)
+    }
+
+    async fn wrap_dns_tls(
+        &self,
+        stream: RouteStreamBox,
+        server: &NameServer,
+    ) -> Result<RouteStreamBox, String> {
         let settings = crate::proxies::TlsSettings {
             sni: Some(server.host.clone()),
             skip_cert_verify: server.skip_cert_verify(),
             alpn: Vec::new(),
             ..Default::default()
         };
-        let mut stream = crate::outbound::tls::wrap_stream(
+        let stream = crate::outbound::tls::wrap_stream(
             WrapStream(stream),
             &server.host,
             &settings,
@@ -3359,8 +3347,7 @@ impl ExchangeContext {
         )
         .await
         .map_err(|e| format!("TLS to {}: {e}", server.address()))?;
-        write_dns_stream(&mut stream, raw).await?;
-        read_dns_stream(&mut stream).await
+        Ok(Box::new(stream))
     }
 
     async fn connect_quic(
@@ -3517,6 +3504,15 @@ impl ExchangeContext {
             .map_err(|e| format!("DoH response: {e}"))?;
         parse_http_body(&response)
     }
+}
+
+async fn framed_round_trip(stream: &mut RouteStreamBox, query: &[u8]) -> Result<Vec<u8>, String> {
+    write_dns_stream(stream, query).await?;
+    let response = read_dns_stream(stream).await?;
+    if response.get(..2) != query.get(..2) {
+        return Err("upstream DNS response ID does not match".to_string());
+    }
+    Ok(response)
 }
 
 /// Bootstrap UDP query to a `default-nameserver` (always a literal IP).
@@ -3741,7 +3737,7 @@ fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
 pub fn bind_dns_listeners(addr: SocketAddr) -> io::Result<(std::net::UdpSocket, std::net::TcpListener)> {
     let udp = std::net::UdpSocket::bind(addr)?;
     udp.set_nonblocking(true)?;
-    let tcp = std::net::TcpListener::bind(addr)?;
+    let tcp = std::net::TcpListener::bind(udp.local_addr()?)?;
     tcp.set_nonblocking(true)?;
     Ok((udp, tcp))
 }
@@ -3768,7 +3764,7 @@ pub async fn serve_dns_with(
     provider: DnsProvider,
     udp: std::net::UdpSocket,
     tcp: std::net::TcpListener,
-    mut stop: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
 ) {
     let udp = match UdpSocket::from_std(udp) {
         Ok(udp) => udp,
@@ -3784,6 +3780,15 @@ pub async fn serve_dns_with(
             return;
         }
     };
+    serve_bound_dns(provider, Arc::new(udp), Arc::new(tcp), stop).await;
+}
+
+pub(crate) async fn serve_bound_dns(
+    provider: DnsProvider,
+    udp: Arc<UdpSocket>,
+    tcp: Arc<tokio::net::TcpListener>,
+    mut stop: watch::Receiver<bool>,
+) {
     let udp_task = tokio::spawn(dns_udp_loop(provider.clone(), udp, stop.clone()));
     let tcp_task = tokio::spawn(dns_tcp_loop(provider, tcp, stop.clone()));
     let _ = stop.changed().await;
@@ -3793,43 +3798,51 @@ pub async fn serve_dns_with(
     let _ = tcp_task.await;
 }
 
-async fn dns_udp_loop(provider: DnsProvider, socket: UdpSocket, mut stop: watch::Receiver<bool>) {
+async fn dns_udp_loop(provider: DnsProvider, socket: Arc<UdpSocket>, mut stop: watch::Receiver<bool>) {
+    let mut pending = tokio::task::JoinSet::new();
     let mut buf = vec![0u8; DNS_MAX_MESSAGE];
     loop {
         tokio::select! {
+            biased;
             _ = stop.changed() => return,
-            read = socket.recv_from(&mut buf) => {
-                let (len, peer) = match read {
-                    Ok(pair) => pair,
-                    Err(error) => {
-                        tracing::debug!("DNS UDP read: {error}");
-                        continue;
-                    }
-                };
+            _ = pending.join_next(), if !pending.is_empty() => {}
+            read = socket.recv_from(&mut buf), if pending.len() < 64 => {
+                let Ok((len, peer)) = read else { continue };
                 let Some(service) = provider() else { continue };
-                let answer = service.answer_query(&buf[..len]).await;
-                let _ = socket.send_to(&answer, peer).await;
+                let query = buf[..len].to_vec();
+                let socket = socket.clone();
+                pending.spawn(async move {
+                    let answer = service.answer_query(&query).await;
+                    let _ = socket.send_to(&answer, peer).await;
+                });
             }
         }
     }
 }
 
-async fn dns_tcp_loop(provider: DnsProvider, listener: tokio::net::TcpListener, mut stop: watch::Receiver<bool>) {
+async fn dns_tcp_loop(provider: DnsProvider, listener: Arc<tokio::net::TcpListener>, mut stop: watch::Receiver<bool>) {
+    let mut clients = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
+            biased;
             _ = stop.changed() => return,
-            accepted = listener.accept() => {
+            _ = clients.join_next(), if !clients.is_empty() => {}
+            accepted = listener.accept(), if clients.len() < 128 => {
                 let Ok((mut stream, _)) = accepted else { continue };
                 let provider = provider.clone();
-                tokio::spawn(async move {
-                    loop {
-                        let Ok(raw) = read_dns_stream(&mut stream).await else { return };
+                clients.spawn(async move {
+                    let idle = Duration::from_secs(30);
+                    while let Ok(Ok(raw)) = tokio::time::timeout(idle, read_dns_stream(&mut stream)).await {
                         let Some(service) = provider() else { return };
                         let answer = service.answer_query(&raw).await;
                         let Ok(len) = u16::try_from(answer.len()) else { return };
-                        let _ = stream.write_all(&len.to_be_bytes()).await;
-                        let _ = stream.write_all(&answer).await;
-                        let _ = stream.flush().await;
+                        let write = async {
+                            stream.write_all(&len.to_be_bytes()).await?;
+                            stream.write_all(&answer).await
+                        };
+                        if !matches!(tokio::time::timeout(idle, write).await, Ok(Ok(()))) {
+                            return;
+                        }
                     }
                 });
             }

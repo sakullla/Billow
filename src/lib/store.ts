@@ -353,7 +353,7 @@ export function createStore(backend: Backend) {
   const connectStage = ref('')
   /** True while 重启内核 runs; the home status reads 重启中 instead of 断开中. */
   const restarting = ref(false)
-  const appUpdate = createAppUpdater(nativeUpdateDriver(() => isAndroid.value))
+  const appUpdate = createAppUpdater(nativeUpdateDriver(() => isAndroid.value ? 'android' : isIos.value ? 'ios' : null))
   /** Automatic exit IP queries, off by default (R40); the home card reads it too. */
   const autoExitIp = computed(() => app.value?.auto_exit_ip ?? false)
   /** Which exit the proxy currently uses: profile, outbound mode and node choices (R40). */
@@ -1135,7 +1135,6 @@ export function createStore(backend: Backend) {
     }
     if (!isCurrent(session)) return
     loaded.value = true
-    if (backend.live) void appUpdate.check(true)
     void backend.kernel().then((value) => {
       if (isCurrent(session)) kernel.value = value
     }).catch(console.error)
@@ -1143,7 +1142,10 @@ export function createStore(backend: Backend) {
       if (isCurrent(session)) engines.value = value
     }).catch(console.error)
     void backend.appInfo().then((value) => {
-      if (isCurrent(session)) app.value = value
+      if (isCurrent(session)) {
+        app.value = value
+        if (backend.live) void appUpdate.checkAutomatically()
+      }
     }).catch(console.error)
     try {
       const release = await backend.onChange((next) => {

@@ -16,6 +16,7 @@ const store = useStore()
 const { current, save } = useSettingsSave()
 const snap = computed(() => store.snapshot.value)
 const kernel = computed(() => store.kernel.value)
+const edition = computed(() => store.app.value?.edition ?? null)
 
 const engines = computed(() => store.engines.value)
 const engineName = (id: string | null) => (id === 'rust' ? 'Rust' : id === 'mihomo' ? 'Mihomo' : '—')
@@ -157,7 +158,7 @@ function resetOverrides() {
         {{ store.iosEngines.value.some((row) => row.connected) ? tr('已连接') : tr('未连接') }}
       </span>
     </header>
-    <div class="setting-row">
+    <div v-if="!edition" class="setting-row">
       <div class="grow">
         <strong>{{ tr('实际转发扩展') }}</strong>
         <p class="muted small">
@@ -173,7 +174,7 @@ function resetOverrides() {
         @update:model-value="store.selectIosEngine"
       />
     </div>
-    <div v-for="row in store.iosEngines.value" :key="row.engine" class="setting-row">
+    <div v-for="row in store.iosEngines.value.filter(row => !edition || row.engine === edition)" :key="row.engine" class="setting-row">
       <div class="grow">
         <strong>{{ engineName(row.engine) }}</strong>
         <p class="muted small">
@@ -197,7 +198,7 @@ function resetOverrides() {
     <div class="setting-row">
       <div class="grow">
         <strong>{{ tr('资源与连接') }}</strong>
-        <p class="muted small">{{ tr('准备当前配置（离线写入 App Group 并校验两个扩展）后即可连接。') }}</p>
+        <p class="muted small">{{ tr('准备当前配置后即可连接。') }}</p>
       </div>
       <div style="display: flex; gap: 8px; flex-wrap: wrap">
         <button type="button" class="btn ghost sm" :disabled="Boolean(store.busy.connect)" data-testid="ios-prepare" @click="store.prepareIosResources()">{{ tr('准备当前配置') }}</button>
@@ -213,7 +214,7 @@ function resetOverrides() {
       <h2>{{ tr('内核引擎') }}</h2>
       <span class="tag" :class="snap.kernel_running ? 'ok' : 'warn'">{{ runningEngineText }}</span>
     </header>
-    <div class="setting-row">
+    <div v-if="!edition" class="setting-row">
       <div class="grow">
         <strong>{{ tr('实际转发内核') }}</strong>
         <p class="muted small">
@@ -229,7 +230,7 @@ function resetOverrides() {
         @update:model-value="store.setEngine"
       />
     </div>
-    <div class="setting-row">
+    <div v-if="edition !== 'rust'" class="setting-row">
       <div class="grow">
         <strong>Mihomo</strong>
         <p class="muted small">
@@ -239,7 +240,7 @@ function resetOverrides() {
       </div>
       <span class="tag" :class="snap.engine === 'mihomo' ? 'accent' : ''">{{ snap.engine === 'mihomo' ? tr('已选择') : tr('未选择') }}</span>
     </div>
-    <div class="setting-row">
+    <div v-if="edition !== 'mihomo'" class="setting-row">
       <div class="grow">
         <strong>{{ tr('Rust 内核') }}</strong>
         <p class="muted small">
@@ -249,11 +250,11 @@ function resetOverrides() {
       </div>
       <span class="tag" :class="snap.engine === 'rust' ? 'accent' : ''">{{ snap.engine === 'rust' ? tr('已选择') : tr('未选择') }}</span>
     </div>
-    <p v-if="snap.engine_identity" class="muted small card-note mono" data-testid="engine-identity">{{ snap.engine_identity }}</p>
+    <p v-if="!edition && snap.engine_identity" class="muted small card-note mono" data-testid="engine-identity">{{ snap.engine_identity }}</p>
     <p v-else-if="snap.failure" class="muted small card-note">{{ tr(snap.failure) }}</p>
   </section>
 
-  <SettingsSection :title="tr('Mihomo 内核')">
+  <SettingsSection v-if="!store.isIos.value && edition !== 'rust'" :title="tr('Mihomo 内核')">
     <div class="srow kernel-hero" data-setting="kernel-version">
       <span class="kernel-mark" aria-hidden="true"><Icon name="cpu" :size="20" /></span>
       <div class="srow-main">

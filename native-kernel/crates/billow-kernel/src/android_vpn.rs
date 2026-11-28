@@ -95,10 +95,14 @@ struct FdSink {
 
 impl PacketSink for FdSink {
     fn emit(&self, packet: &[u8]) -> bool {
+        self.emit_owned(packet.to_vec())
+    }
+
+    fn emit_owned(&self, packet: Vec<u8>) -> bool {
         if packet.is_empty() {
             return false;
         }
-        match self.tx.try_send(packet.to_vec()) {
+        match self.tx.try_send(packet) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
                 self.counters.dropped.fetch_add(1, Ordering::Relaxed);

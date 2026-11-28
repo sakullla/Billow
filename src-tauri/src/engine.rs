@@ -22,6 +22,14 @@ pub enum Engine {
 }
 
 impl Engine {
+    pub fn packaged() -> Option<Self> {
+        match option_env!("BILLOW_EDITION") {
+            Some("mihomo") => Some(Self::Mihomo),
+            Some("rust") => Some(Self::Rust),
+            _ => None,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Mihomo => "mihomo",

@@ -76,8 +76,9 @@ test('prefers non-empty docs/releases/v<version>.md and flows into latest.json n
       'Billow_0.1.43_amd64.AppImage',
       'Billow_0.1.43_amd64.deb',
       'Billow_0.1.43_arm64.apk',
+      'Billow_0.1.43_arm64.ipa',
     ]
-    const signed = names.filter((name) => !/\.(dmg|apk)$/.test(name))
+    const signed = names.filter((name) => !/\.(dmg|apk|ipa)$/.test(name))
     const assets = [...names, ...signed.map((name) => `${name}.sig`)].map((name) => ({
       name,
       size: 100,

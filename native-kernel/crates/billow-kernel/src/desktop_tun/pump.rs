@@ -8,7 +8,7 @@
 
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -16,7 +16,7 @@ use std::time::Duration;
 use super::device::{TunDevice, MAX_PACKET};
 use crate::tunnel::{PacketSink, Tunnel};
 
-/// How long the reader/writer sleep between stop checks.
+/// Polling period for custom devices without a readiness event.
 pub const POLL_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Device-side counters in addition to the tunnel counters.
@@ -45,10 +45,14 @@ struct DeviceSink {
 
 impl PacketSink for DeviceSink {
     fn emit(&self, packet: &[u8]) -> bool {
+        self.emit_owned(packet.to_vec())
+    }
+
+    fn emit_owned(&self, packet: Vec<u8>) -> bool {
         if packet.is_empty() {
             return false;
         }
-        match self.tx.try_send(packet.to_vec()) {
+        match self.tx.try_send(packet) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
                 self.counters.dropped.fetch_add(1, Ordering::Relaxed);
@@ -60,10 +64,41 @@ impl PacketSink for DeviceSink {
 
 /// A running reader/writer pair.
 pub struct Pump {
-    stop: Arc<AtomicBool>,
+    stop: Option<Arc<Shutdown>>,
     counters: Arc<PumpCounters>,
     reader: Option<JoinHandle<()>>,
     writer: Option<JoinHandle<()>>,
+}
+
+struct Shutdown {
+    requested: AtomicBool,
+    wake_writer: SyncSender<Vec<u8>>,
+    device: Arc<dyn TunDevice>,
+    on_failure: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl Shutdown {
+    fn requested(&self) -> bool {
+        self.requested.load(Ordering::Acquire)
+    }
+
+    fn request(&self) {
+        self.signal(false);
+    }
+
+    fn signal(&self, failed: bool) {
+        if !self.requested.swap(true, Ordering::AcqRel) {
+            // An empty packet only wakes a blocked writer. If the queue is
+            // full, its existing packets already make the writer runnable.
+            let _ = self.wake_writer.try_send(Vec::new());
+            self.device.interrupt_read();
+            if failed {
+                if let Some(notify) = &self.on_failure {
+                    notify.notify_one();
+                }
+            }
+        }
+    }
 }
 
 impl Pump {
@@ -74,23 +109,36 @@ impl Pump {
         device: Arc<dyn TunDevice>,
         egress_queue: usize,
     ) -> Result<Pump, String> {
+        Self::start_with_notification(tunnel, device, egress_queue, None)
+    }
+
+    pub(super) fn start_with_notification(
+        tunnel: Arc<Tunnel>,
+        device: Arc<dyn TunDevice>,
+        egress_queue: usize,
+        on_failure: Option<Arc<tokio::sync::Notify>>,
+    ) -> Result<Pump, String> {
         let counters = Arc::new(PumpCounters::default());
-        let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = sync_channel::<Vec<u8>>(egress_queue.max(1));
-        let sink = Arc::new(DeviceSink {
-            tx,
-            counters: counters.clone(),
+        let stop = Arc::new(Shutdown {
+            requested: AtomicBool::new(false),
+            wake_writer: tx.clone(),
+            device,
+            on_failure,
         });
-        tunnel.set_sink(sink as Arc<dyn PacketSink>);
+        let (start_reader, ready) = sync_channel(0);
 
         let reader = {
             let stop = stop.clone();
             let counters = counters.clone();
             let tunnel = tunnel.clone();
-            let device = device.clone();
             std::thread::Builder::new()
                 .name("billow-tun-read".to_string())
-                .spawn(move || reader_loop(device, stop, counters, tunnel))
+                .spawn(move || {
+                    if ready.recv().is_ok() {
+                        reader_loop(stop, counters, tunnel);
+                    }
+                })
         };
         let reader = match reader {
             Ok(handle) => handle,
@@ -99,21 +147,25 @@ impl Pump {
         let writer = {
             let stop = stop.clone();
             let counters = counters.clone();
-            let device = device.clone();
             std::thread::Builder::new()
                 .name("billow-tun-write".to_string())
-                .spawn(move || writer_loop(device, stop, counters, rx))
+                .spawn(move || writer_loop(stop, counters, rx))
         };
         let writer = match writer {
             Ok(handle) => handle,
             Err(error) => {
-                stop.store(true, Ordering::SeqCst);
+                drop(start_reader);
                 let _ = reader.join();
                 return Err(format!("desktop-tun: writer thread: {error}"));
             }
         };
+        tunnel.set_sink(Arc::new(DeviceSink {
+            tx,
+            counters: counters.clone(),
+        }));
+        let _ = start_reader.send(());
         Ok(Pump {
-            stop,
+            stop: Some(stop),
             counters,
             reader: Some(reader),
             writer: Some(writer),
@@ -133,12 +185,14 @@ impl Pump {
 
     /// False when a device read/write failed and the pump stopped itself.
     pub fn running(&self) -> bool {
-        !self.stop.load(Ordering::SeqCst)
+        self.stop.as_ref().is_some_and(|stop| !stop.requested())
     }
 
     /// Join both threads. Idempotent; `Drop` calls it.
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        if let Some(stop) = self.stop.take() {
+            stop.request();
+        }
         if let Some(handle) = self.reader.take() {
             let _ = handle.join();
         }
@@ -155,66 +209,68 @@ impl Drop for Pump {
 }
 
 fn reader_loop(
-    device: Arc<dyn TunDevice>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Shutdown>,
     counters: Arc<PumpCounters>,
     tunnel: Arc<Tunnel>,
 ) {
     // Room for the utun header even on raw devices.
     let mut buffer = vec![0u8; MAX_PACKET + super::framing::UTUN_HEADER];
-    while !stop.load(Ordering::SeqCst) {
-        match device.read_packet(&mut buffer) {
+    while !stop.requested() {
+        let ready = match stop.device.read_packet(&mut buffer) {
             Ok(Some(read)) => {
                 counters.reads.fetch_add(1, Ordering::Relaxed);
                 let _ = tunnel.ingest(&buffer[..read]);
+                continue;
             }
-            Ok(None) => std::thread::sleep(POLL_TIMEOUT),
+            Ok(None) => stop.device.wait_readable(POLL_TIMEOUT),
             Err(error)
                 if error.kind() == io::ErrorKind::WouldBlock
                     || error.kind() == io::ErrorKind::TimedOut =>
             {
-                std::thread::sleep(POLL_TIMEOUT);
+                stop.device.wait_readable(POLL_TIMEOUT)
             }
-            Err(error) => {
-                counters.read_errors.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(%error, "desktop TUN read failed; stopping the pump");
-                break;
+            Err(error) => Err(error),
+        };
+        if let Err(error) = ready {
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
             }
+            counters.read_errors.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(%error, "desktop TUN read failed; stopping the pump");
+            break;
         }
     }
     // A hard read error means the device is gone; the writer must not keep
     // draining packets into it.
-    stop.store(true, Ordering::SeqCst);
+    stop.signal(true);
 }
 
 fn writer_loop(
-    device: Arc<dyn TunDevice>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Shutdown>,
     counters: Arc<PumpCounters>,
     rx: Receiver<Vec<u8>>,
 ) {
-    while !stop.load(Ordering::SeqCst) {
-        match rx.recv_timeout(POLL_TIMEOUT) {
-            Ok(packet) => match device.write_packet(&packet) {
-                Ok(()) => {
-                    counters.written.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(error)
-                    if error.kind() == io::ErrorKind::WouldBlock
-                        || error.kind() == io::ErrorKind::TimedOut =>
-                {
-                    // A full device ring is a counted drop, not a dead device.
-                    counters.dropped.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(error) => {
-                    counters.write_errors.fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!(%error, "desktop TUN write failed; stopping the pump");
-                    stop.store(true, Ordering::SeqCst);
-                    break;
-                }
-            },
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+    while let Ok(packet) = rx.recv() {
+        if stop.requested() {
+            break;
+        }
+        match stop.device.write_packet(&packet) {
+            Ok(()) => {
+                counters.written.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || error.kind() == io::ErrorKind::TimedOut =>
+            {
+                // A full device ring is a counted drop, not a dead device.
+                counters.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(error) => {
+                counters.write_errors.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(%error, "desktop TUN write failed; stopping the pump");
+                stop.signal(true);
+                break;
+            }
         }
     }
 }

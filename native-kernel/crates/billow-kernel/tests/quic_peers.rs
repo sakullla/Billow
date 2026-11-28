@@ -1283,8 +1283,14 @@ fn hysteria2_realm_rejects_port_hopping_and_keeps_its_tls_identity() {
         .expect_err("certificate without private-key is rejected")
         .to_string();
     assert!(error.contains("must be set together"), "{error}");
-    let missing = "mixed-port: 17890\nproxies:\n  - {name: h2, type: hysteria2, server: 127.0.0.1, port: 443, password: p, realm-opts: {enable: true, server-url: 'https://realm.example', certificate: /nonexistent/billow-cert.pem, private-key: /nonexistent/billow-key.pem}}\nrules:\n  - MATCH,h2\n";
-    let error = billow_kernel::load_config(missing, "hysteria2-realm-missing.yaml")
+    let missing_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let cert = missing_dir.join("cert.pem");
+    let key = missing_dir.join("key.pem");
+    let missing = format!(
+        "mixed-port: 17890\nproxies:\n  - {{name: h2, type: hysteria2, server: 127.0.0.1, port: 443, password: p, realm-opts: {{enable: true, server-url: 'https://realm.example', certificate: '{}', private-key: '{}'}}}}\nrules:\n  - MATCH,h2\n",
+        cert.display(), key.display()
+    );
+    let error = billow_kernel::load_config(&missing, "hysteria2-realm-missing.yaml")
         .expect_err("an unreadable client identity is rejected at load")
         .to_string();
     assert!(error.contains("does not exist"), "{error}");

@@ -5,8 +5,8 @@ import { createManifest } from './release-manifest.mjs'
 function fixture() {
   const names = ['Billow_0.1.0_x64-setup.exe', 'Billow_0.1.0_aarch64.dmg',
     'Billow_0.1.0_aarch64.app.tar.gz', 'Billow_0.1.0_amd64.AppImage',
-    'Billow_0.1.0_amd64.deb', 'Billow_0.1.0_arm64.apk']
-  const signed = names.filter((name) => !/\.(dmg|apk)$/.test(name))
+    'Billow_0.1.0_amd64.deb', 'Billow_0.1.0_arm64.apk', 'Billow_0.1.0_arm64.ipa']
+  const signed = names.filter((name) => !/\.(dmg|apk|ipa)$/.test(name))
   const assets = [...names, ...signed.map((name) => `${name}.sig`)].map((name) => ({
     name, size: 100, browser_download_url: `https://github.com/sakullla/Billow/releases/download/v0.1.0/${name}`,
   }))
@@ -22,6 +22,23 @@ test('all installer types map to their matching updater packages', () => {
   assert.equal(Object.keys(result.platforms).length, 7)
   assert.match(result.platforms['linux-x86_64-deb'].url, /\.deb$/)
   assert.match(result.platforms['darwin-aarch64'].url, /\.app\.tar\.gz$/)
+  assert.match(result.mobile.ios, /\/v0\.1\.0\/Billow_0\.1\.0_arm64\.ipa$/)
+})
+
+test('the two manifests point to independent versioned releases', () => {
+  const { release, signatures } = fixture()
+  assert.throws(() => createManifest(release, signatures, 'sakullla/Billow', '0.1.0', 'rust'))
+  const rustRelease = { ...release, tag_name: 'rust-v0.1.0', assets: release.assets.map(asset => ({
+    ...asset, name: asset.name.replace(/^Billow_/, 'Billow-Rust_'),
+    browser_download_url: asset.browser_download_url.replace('/v0.1.0/Billow_', '/rust-v0.1.0/Billow-Rust_'),
+  })) }
+  for (const [key, value] of Object.entries(signatures)) signatures[key.replace(/^Billow_/, 'Billow-Rust_')] = value
+  const rust = createManifest(rustRelease, signatures, 'sakullla/Billow', '0.1.0', 'rust')
+  const mihomo = createManifest(release, signatures, 'sakullla/Billow', '0.1.0', 'mihomo')
+  assert.ok(Object.values(rust.platforms).every(entry => entry.url.includes('/Billow-Rust_')))
+  assert.ok(Object.values(mihomo.platforms).every(entry => entry.url.includes('/Billow_')))
+  assert.match(rust.mobile.ios, /\/rust-v0\.1\.0\/Billow-Rust_0\.1\.0_arm64\.ipa$/)
+  assert.throws(() => createManifest(rustRelease, signatures, 'sakullla/Billow', '0.1.0'))
 })
 
 test('draft asset URLs become stable version URLs in the public manifest', () => {

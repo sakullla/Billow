@@ -4,7 +4,7 @@ import type { DownloadEvent } from '@tauri-apps/plugin-updater'
 export interface AppUpdate {
   version: string
   body?: string
-  kind: 'desktop' | 'android'
+  kind: 'desktop' | 'android' | 'ios'
   download(onEvent: (event: DownloadEvent) => void): Promise<void>
   install(): Promise<void>
   close(): Promise<void>
@@ -16,15 +16,16 @@ export interface UpdateDriver {
   restart(): Promise<void>
 }
 
-export function nativeUpdateDriver(isAndroid: () => boolean): UpdateDriver {
+export function nativeUpdateDriver(mobilePlatform: () => 'android' | 'ios' | null): UpdateDriver {
   return {
     async check() {
-      if (isAndroid()) {
+      const platform = mobilePlatform()
+      if (platform) {
         const { invoke } = await import('@tauri-apps/api/core')
-        const info = await invoke<{ version: string; body: string; url: string } | null>('check_android_app_update')
+        const info = await invoke<{ version: string; body: string; url: string } | null>('check_mobile_app_update')
         if (!info) return null
         return {
-          ...info, kind: 'android',
+          ...info, kind: platform,
           download: async () => {},
           async install() {
             const { openUrl } = await import('@tauri-apps/plugin-opener')
@@ -56,6 +57,9 @@ export function nativeUpdateDriver(isAndroid: () => boolean): UpdateDriver {
 
 /** One shared update offer; checks never install or interrupt a running connection. */
 export function createAppUpdater(driver: UpdateDriver) {
+  const preference = 'billow.autoCheckAppUpdates'
+  const automatic = ref(true)
+  try { automatic.value = localStorage.getItem(preference) !== 'false' } catch { /* storage unavailable */ }
   const status = ref<'idle' | 'checking' | 'current' | 'available' | 'downloading' | 'installing' | 'ready' | 'error'>('idle')
   const offer = shallowRef<AppUpdate | null>(null)
   const error = ref<string | null>(null)
@@ -98,6 +102,16 @@ export function createAppUpdater(driver: UpdateDriver) {
     return checking
   }
 
+  function setAutomatic(enabled: boolean) {
+    automatic.value = enabled
+    try { localStorage.setItem(preference, String(enabled)) } catch { /* storage unavailable */ }
+  }
+
+  function checkAutomatically() {
+    if (automatic.value) return check(true)
+    return Promise.resolve()
+  }
+
   async function install() {
     const update = offer.value
     if (!update || busy.value || installing) return
@@ -119,7 +133,7 @@ export function createAppUpdater(driver: UpdateDriver) {
       if (session !== generation) return
       await update.install()
       if (session !== generation) return
-      if (update.kind === 'android') {
+      if (update.kind !== 'desktop') {
         status.value = 'available'
       } else {
         offer.value = null
@@ -156,5 +170,5 @@ export function createAppUpdater(driver: UpdateDriver) {
     status.value = 'idle'
   }
 
-  return { status, offer, error, downloaded, total, busy, check, install, restart, stop }
+  return { status, offer, error, downloaded, total, busy, automatic, setAutomatic, checkAutomatically, check, install, restart, stop }
 }

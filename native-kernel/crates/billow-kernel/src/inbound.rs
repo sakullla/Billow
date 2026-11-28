@@ -46,6 +46,7 @@ impl Request {
 pub enum Protocol {
     Socks5,
     HttpConnect,
+    Forward,
 }
 
 impl Protocol {
@@ -53,6 +54,7 @@ impl Protocol {
         match self {
             Protocol::Socks5 => "socks5",
             Protocol::HttpConnect => "http-connect",
+            Protocol::Forward => "tunnel",
         }
     }
 }
@@ -166,14 +168,26 @@ pub async fn accept_request_with_auth<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    accept_filtered_request(stream, auth, true, true).await
+}
+
+pub(crate) async fn accept_filtered_request<S>(
+    stream: &mut S,
+    auth: &InboundAuth,
+    socks: bool,
+    http: bool,
+) -> Result<Request, HandshakeError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut first = [0u8; 1];
     if stream.read(&mut first).await? == 0 {
         return Err(HandshakeError::Closed);
     }
-    if first[0] == 0x05 {
+    if socks && first[0] == 0x05 {
         return socks5_request(stream, auth).await;
     }
-    if first[0].is_ascii_uppercase() {
+    if http && first[0].is_ascii_uppercase() {
         match http_connect_request(stream, first[0]).await {
             Err(HandshakeError::UnsupportedProtocol(method)) => {
                 stream
@@ -215,6 +229,7 @@ where
     S: AsyncWrite + Unpin,
 {
     match request.protocol {
+        Protocol::Forward => Ok(()),
         Protocol::Socks5 => {
             stream
                 .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
@@ -320,6 +335,7 @@ where
     S: AsyncWrite + Unpin,
 {
     match protocol {
+        Protocol::Forward => {}
         Protocol::Socks5 => {
             let _ = stream
                 .write_all(&[0x05, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
@@ -374,6 +390,11 @@ where
     if request[0] != 0x05 {
         return Err(HandshakeError::SocksUnsupported("version"));
     }
+    // Read the complete request before returning a refusal. Closing with
+    // unread request bytes can reset the socket and discard the reply.
+    let host = read_socks_address(stream, request[3]).await?;
+    let mut port = [0u8; 2];
+    stream.read_exact(&mut port).await?;
     let command = match request[1] {
         0x01 => Command::Connect,
         0x03 => Command::UdpAssociate,
@@ -386,9 +407,6 @@ where
             return Err(HandshakeError::SocksUnsupported("command"));
         }
     };
-    let host = read_socks_address(stream, request[3]).await?;
-    let mut port = [0u8; 2];
-    stream.read_exact(&mut port).await?;
     Ok(Request {
         host,
         port: u16::from_be_bytes(port),
@@ -528,7 +546,7 @@ where
     })
 }
 
-fn parse_authority(target: &str) -> Result<(String, u16), HandshakeError> {
+pub(crate) fn parse_authority(target: &str) -> Result<(String, u16), HandshakeError> {
     let (host, port) = if let Some(rest) = target.strip_prefix('[') {
         let (host, tail) = rest
             .split_once(']')

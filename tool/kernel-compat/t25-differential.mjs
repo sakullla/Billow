@@ -497,16 +497,7 @@ async function main() {
       const left = await engines.mihomo.authed('PATCH', '/configs', '{"tun":{"enable":false}}')
       const right = await engines.rust.authed('PATCH', '/configs', '{"tun":{"enable":false}}')
       results.push(compareStatus('configs-patch-tun-disable', left, right))
-      const leftBad = await engines.mihomo.authed('PATCH', '/configs', '{"tun":{"enable":true}}')
-      const rightBad = await engines.rust.authed('PATCH', '/configs', '{"tun":{"enable":true}}')
-      results.push({
-        id: 'configs-patch-tun-enable-missing',
-        equal: false,
-        mihomo: { status: leftBad.status },
-        rust: { status: rightBad.status },
-        note:
-          'Pinned answers 204 and tries to (re)create a TUN device; the Rust kernel has no device layer (T6/T7) and rejects `tun.enable: true` by name with 400.',
-      })
+
     }
 
     {
@@ -884,9 +875,56 @@ async function main() {
       })
     }
 
-    // Endpoints this kernel does not implement must be explicit 404s.
     {
-      const paths = ['/configs/geo', '/upgrade/geo', '/group', '/cache', '/storage', '/dns/query']
+      const pick = (group) => ({ name: group.name, type: group.type, all: group.all })
+      const left = await engines.mihomo.authed('GET', '/group')
+      const right = await engines.rust.authed('GET', '/group')
+      const groups = (response) =>
+        (jsonOf(response)?.proxies ?? [])
+          .filter(({ name }) => name === 'Sel' || name === 'Fast')
+          .map(pick)
+          .sort((a, b) => a.name.localeCompare(b.name))
+      results.push({
+        id: 'group-list',
+        equal: left.status === 200 && right.status === 200 && stable(groups(left)) === stable(groups(right)),
+        mihomo: { status: left.status, groups: groups(left) },
+        rust: { status: right.status, groups: groups(right) },
+      })
+      const leftGroup = await engines.mihomo.authed('GET', '/group/Sel')
+      const rightGroup = await engines.rust.authed('GET', '/group/Sel')
+      results.push({
+        id: 'group-detail',
+        equal: leftGroup.status === 200 && rightGroup.status === 200 &&
+          stable(pick(jsonOf(leftGroup))) === stable(pick(jsonOf(rightGroup))),
+        mihomo: { status: leftGroup.status },
+        rust: { status: rightGroup.status },
+      })
+    }
+
+    {
+      const run = async (engine) => {
+        const path = '/storage/t25%2Fpreferences'
+        const before = await engine.authed('GET', path)
+        const put = await engine.authed('PUT', path, '{ "theme": "dark" }')
+        const after = await engine.authed('GET', path)
+        const deleted = await engine.authed('DELETE', path)
+        const cleared = await engine.authed('GET', path)
+        return {
+          before: [before.status, before.body],
+          put: put.status,
+          after: [after.status, after.body],
+          deleted: deleted.status,
+          cleared: [cleared.status, cleared.body],
+        }
+      }
+      const left = await run(engines.mihomo)
+      const right = await run(engines.rust)
+      results.push({ id: 'storage-json', equal: stable(left) === stable(right), mihomo: left, rust: right })
+    }
+
+    // Endpoints without GEO downloads still fall through to 404.
+    {
+      const paths = ['/configs/geo', '/upgrade/geo']
       for (const path of paths) {
         const left = await engines.mihomo.request('GET', path, { headers: auth })
         const right = await engines.rust.request('GET', path, { headers: auth })
@@ -899,28 +937,29 @@ async function main() {
         })
       }
     }
-    // Known divergence: moving the mixed listener on reload. Pinned recreates
-    // the listener; the Rust kernel rejects it by name (restart required).
+    // Each kernel needs a different port while both are running.
     {
-      const body = (yaml) => JSON.stringify({ path: '', payload: yaml })
-      const nextPort = await freePort()
-      const leftPort = await engines.mihomo.authed(
-        'PUT',
-        '/configs?force=true',
-        body(engines.mihomo.reloadYaml.replace(/mixed-port: \d+/, `mixed-port: ${nextPort}`))
-      )
-      const rightPort = await engines.rust.authed(
-        'PUT',
-        '/configs?force=true',
-        body(engines.rust.reloadYaml.replace(/mixed-port: \d+/, `mixed-port: ${nextPort}`))
-      )
+      const run = async (engine) => {
+        const port = await freePort()
+        const payload = engine.reloadYaml.replace(/mixed-port: \d+/, `mixed-port: ${port}`)
+        const response = await engine.authed('PUT', '/configs?force=true', JSON.stringify({ payload }))
+        let listening = false
+        if (response.status === 204) {
+          try {
+            const connection = await openTunnel(port, held.port)
+            connection.destroy()
+            listening = true
+          } catch {}
+        }
+        return { status: response.status, listening }
+      }
+      const left = await run(engines.mihomo)
+      const right = await run(engines.rust)
       results.push({
         id: 'reload-listener-move',
-        equal: false,
-        mihomo: leftPort.status,
-        rust: rightPort.status,
-        note:
-          'Pinned recreates the mixed listener on PUT /configs; the Rust kernel rejects a listener move by name (restart required). Recorded as a known divergence, not a compatibility pass.',
+        equal: left.status === 204 && right.status === 204 && left.listening && right.listening,
+        mihomo: left,
+        rust: right,
       })
     }
   } finally {

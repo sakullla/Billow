@@ -1627,6 +1627,12 @@ fn is_tls_option(key: &str) -> bool {
 
 /// Parse the `proxies` value. Returns the proxies in file order.
 pub fn parse_proxies(value: &serde_yaml::Value) -> Result<Vec<Proxy>, ConfigError> {
+    let proxies = parse_proxy_entries(value)?;
+    validate_dialer_proxies(&proxies, &[])?;
+    Ok(proxies)
+}
+
+pub(crate) fn parse_proxy_entries(value: &serde_yaml::Value) -> Result<Vec<Proxy>, ConfigError> {
     let Some(seq) = value.as_sequence() else {
         if value.is_null() {
             return Ok(Vec::new());
@@ -1661,9 +1667,15 @@ pub fn parse_proxies(value: &serde_yaml::Value) -> Result<Vec<Proxy>, ConfigErro
         }
         proxies.push(proxy);
     }
-    validate_dialer_chain(&proxies)?;
-    validate_udp_chains(&proxies)?;
     Ok(proxies)
+}
+
+pub(crate) fn validate_dialer_proxies(
+    proxies: &[Proxy],
+    groups: &[crate::config::ProxyGroup],
+) -> Result<(), ConfigError> {
+    validate_dialer_chain(proxies, groups)?;
+    validate_udp_chains(proxies)
 }
 
 /// A `udp: true` proxy with a `dialer-proxy` needs one SOCKS5 hop: its UDP
@@ -1735,12 +1747,14 @@ fn validate_udp_chains(proxies: &[Proxy]) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// `dialer-proxy` must name a configured proxy (Mihomo also accepts group
-/// names; groups are T5, so a group name fails here explicitly) and the
-/// references must not form a cycle - the same rules as Mihomo's
-/// `validateDialerProxies` (`config/utils.go`).
-fn validate_dialer_chain(proxies: &[Proxy]) -> Result<(), ConfigError> {
-    let index = |name: &str| proxies.iter().position(|p| p.name == name);
+/// Group membership is selected at dial time. Validate the named references
+/// and cycles of fixed references here, and check the chosen path at runtime.
+fn validate_dialer_chain(proxies: &[Proxy], groups: &[crate::config::ProxyGroup]) -> Result<(), ConfigError> {
+    let indexes = proxies.iter().enumerate().map(|(i, p)| (p.name.as_str(), i))
+        .collect::<std::collections::HashMap<_, _>>();
+    let group_names = groups.iter().map(|group| group.name.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    let index = |name: &str| indexes.get(name).copied();
     for (i, proxy) in proxies.iter().enumerate() {
         match proxy.protocol.dialer_proxy() {
             None | Some("") => {}
@@ -1752,11 +1766,10 @@ fn validate_dialer_chain(proxies: &[Proxy]) -> Result<(), ConfigError> {
                             proxy.name
                         )));
                     }
-                } else {
+                } else if !group_names.contains(target) && !matches!(target, "DIRECT" | "REJECT" | "REJECT-DROP" | "COMPATIBLE") {
                     return Err(ConfigError::ConfigFailed(format!(
-                        "proxies[{i}] (name={}): dialer-proxy '{target}' not found (configured proxies: {}; proxy groups are not implemented)",
-                        proxy.name,
-                        proxies.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")
+                        "proxies[{i}] (name={}): dialer-proxy '{target}' not found",
+                        proxy.name
                     )));
                 }
             }

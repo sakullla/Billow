@@ -1,11 +1,8 @@
 //! Read-only details behind the Resources page: what a proxy provider holds,
 //! what a rule provider matches, and the state of the GEO databases.
 //!
-//! The kernel runs without `-d`, so Mihomo keeps provider caches and GEO files
-//! in its default home (`$CLASH_HOME_DIR` or `~/.config/mihomo`). Rule provider
-//! content is not exposed by the controller API, so it is read from the same
-//! file the kernel loads: inline payloads from the config, `path` when set, and
-//! `rules/<md5(url)>` for HTTP providers without one.
+//! Rule provider content comes from inline payloads or the same cached file the
+//! active engine loads. Relative paths follow that engine's provider directory.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -18,7 +15,12 @@ use serde::Serialize;
 use serde_yaml::Value;
 
 use crate::diagnostics;
+use crate::engine::Engine;
 use crate::nodes::ControllerEndpoint;
+
+// Both binaries must use the same implicit cache key, including repeated headers.
+#[path = "../../native-kernel/crates/billow-kernel/src/provider_cache.rs"]
+mod provider_cache;
 
 /// Rows sent to the page; the total still reports the full count.
 pub const MAX_RULE_ROWS: usize = 5000;
@@ -332,7 +334,7 @@ fn parse_rules(body: &str, format: &str, query: &str) -> RulePreview {
     scan_rules_into(body, format, RulePreview::new(query), || RulePreview::new(query))
 }
 
-fn resolve_provider_path(entry: &Value, kind: &str, home: Option<&Path>) -> Option<PathBuf> {
+fn resolve_provider_path(entry: &Value, kind: &str, home: Option<&Path>, engine: Engine) -> Option<PathBuf> {
     match (get_str(entry, "path"), get_str(entry, "url")) {
         (Some(path), _) if !path.is_empty() => {
             let path = PathBuf::from(path);
@@ -342,14 +344,23 @@ fn resolve_provider_path(entry: &Value, kind: &str, home: Option<&Path>) -> Opti
                 home.map(|home| home.join(path))
             }
         }
-        (_, Some(url)) if kind == "http" => home.map(|home| home.join("rules").join(md5_hex(url))),
+        (_, Some(url)) if kind == "http" => {
+            let home = home?;
+            match engine {
+                Engine::Mihomo => Some(home.join("rules").join(md5_hex(url))),
+                Engine::Rust => {
+                    let headers = provider_cache::header_pairs(get(entry, "header")).ok()?;
+                    Some(provider_cache::default_http_cache(home, url, headers))
+                }
+            }
+        }
         _ => None,
     }
 }
 
 /// Locate a rule provider's content from the effective config (`config_yaml`).
 /// A non-empty `query` filters the whole set; the result then lists matches only.
-pub fn rule_detail(config_yaml: &str, name: &str, home: Option<&Path>, query: &str) -> ProviderDetail {
+pub fn rule_detail(config_yaml: &str, name: &str, home: Option<&Path>, query: &str, engine: Engine) -> ProviderDetail {
     let mut detail = ProviderDetail { kind: "rule".to_string(), name: name.to_string(), ..ProviderDetail::default() };
     let mut config: Value = serde_yaml::from_str(config_yaml).unwrap_or(Value::Null);
     // Providers commonly share `<<: *anchor` defaults; `type` and `format` live there.
@@ -368,7 +379,7 @@ pub fn rule_detail(config_yaml: &str, name: &str, home: Option<&Path>, query: &s
         }
         preview
     } else {
-        let path = resolve_provider_path(entry, &kind, home);
+        let path = resolve_provider_path(entry, &kind, home, engine);
         detail.source = get_str(entry, "url").map(str::to_string).or_else(|| path.as_ref().map(|path| path.display().to_string()));
         // A preview must never allocate an unbounded provider file in the app process.
         let body = path.as_ref().and_then(|path| {
@@ -540,7 +551,7 @@ pub fn match_rule_provider(
     let target = diagnostics::parse_rule_target(input)?;
     let mut config: Value = serde_yaml::from_str(config_yaml).unwrap_or(Value::Null);
     let _ = config.apply_merge();
-    Ok(match_rule_provider_in_config(&config, name, home, &target, modifiers))
+    Ok(match_rule_provider_in_config(&config, name, home, &target, modifiers, Engine::Mihomo))
 }
 
 pub(crate) fn match_rule_provider_in_config(
@@ -549,6 +560,7 @@ pub(crate) fn match_rule_provider_in_config(
     home: Option<&Path>,
     target: &diagnostics::ParsedRuleTarget,
     modifiers: diagnostics::RuleModifiers,
+    engine: Engine,
 ) -> RuleProviderMatch {
     let Some(entry) = get(config, "rule-providers").and_then(|providers| get(providers, name)) else {
         return RuleProviderMatch::Uncertain {
@@ -596,7 +608,7 @@ pub(crate) fn match_rule_provider_in_config(
         return matcher.finish();
     }
 
-    let path = resolve_provider_path(entry, &kind, home);
+    let path = resolve_provider_path(entry, &kind, home, engine);
     let body = path.as_ref().and_then(|path| {
         let file = fs::File::open(path).ok()?;
         let stamp = file.metadata().ok().and_then(|metadata| RuleFileStamp::new(path, &metadata));
@@ -925,7 +937,7 @@ mod tests {
         let config = format!("rule-providers:\n  benchmark:\n    type: file\n    format: mrs\n    path: {}\n", serde_json::to_string(&path).unwrap());
         for query in ["", "d199999", "missing-rule"] {
             let start = std::time::Instant::now();
-            let result = rule_detail(&config, "benchmark", None, query);
+            let result = rule_detail(&config, "benchmark", None, query, Engine::Mihomo);
             assert!(result.notice.as_deref().is_none_or(|notice| notice.starts_with("共 ") || notice.starts_with("匹配 ")));
             if query.is_empty() { assert!(result.total > 0); }
             println!("query={query:?} total={} retained={} elapsed_ms={:.2}", result.total, result.rules.len(), start.elapsed().as_secs_f64() * 1000.0);
@@ -955,22 +967,22 @@ rule-providers:
   ip: { type: file, path: ./cn.mrs, behavior: ipcidr }
   missing: { type: http, url: "https://x/none.yaml" }
 "#;
-        let ads = rule_detail(config, "ads", Some(&home), "");
+        let ads = rule_detail(config, "ads", Some(&home), "", Engine::Mihomo);
         assert_eq!(ads.rules, ["DOMAIN-SUFFIX,ads.com", "+.track.io"]);
         assert_eq!(ads.source.as_deref(), Some("https://x/ads.yaml"));
-        assert_eq!(rule_detail(config, "cn", Some(&home), "").rules, ["IP-CIDR,1.0.0.0/8"]);
-        let inline = rule_detail(config, "mine", Some(&home), "");
+        assert_eq!(rule_detail(config, "cn", Some(&home), "", Engine::Mihomo).rules, ["IP-CIDR,1.0.0.0/8"]);
+        let inline = rule_detail(config, "mine", Some(&home), "", Engine::Mihomo);
         assert_eq!((inline.total, inline.source.as_deref()), (2, Some("inline")));
         // Binary MRS sets decode like `mihomo convert-ruleset`, by format or file extension.
-        let bin = rule_detail(config, "bin", Some(&home), "");
+        let bin = rule_detail(config, "bin", Some(&home), "", Engine::Mihomo);
         assert_eq!(bin.rules, ["*.wild.io", "+.google.com", ".only-sub.net", "a.b.c.d.e", "example.org"]);
         assert!(bin.notice.is_none());
-        assert_eq!(rule_detail(config, "ip", Some(&home), "").rules, ["1.0.0.0/23", "10.0.0.0/8", "192.168.1.0/30", "2001:db8::/32"]);
-        assert_eq!(rule_detail(config, "bin", Some(&home), "GOOGLE").rules, ["+.google.com"]);
+        assert_eq!(rule_detail(config, "ip", Some(&home), "", Engine::Mihomo).rules, ["1.0.0.0/23", "10.0.0.0/8", "192.168.1.0/30", "2001:db8::/32"]);
+        assert_eq!(rule_detail(config, "bin", Some(&home), "GOOGLE", Engine::Mihomo).rules, ["+.google.com"]);
         fs::write(home.join("rules").join(md5_hex("https://x/a.mrs")), b"MRS but damaged").unwrap();
-        assert!(rule_detail(config, "bin", Some(&home), "").notice.unwrap().contains("不影响内核"));
-        assert!(rule_detail(config, "missing", Some(&home), "").notice.unwrap().contains("还没有找到"));
-        assert!(rule_detail(config, "nope", Some(&home), "").notice.is_some());
+        assert!(rule_detail(config, "bin", Some(&home), "", Engine::Mihomo).notice.unwrap().contains("不影响内核"));
+        assert!(rule_detail(config, "missing", Some(&home), "", Engine::Mihomo).notice.unwrap().contains("还没有找到"));
+        assert!(rule_detail(config, "nope", Some(&home), "", Engine::Mihomo).notice.is_some());
         let _ = fs::remove_dir_all(home);
     }
 
@@ -994,11 +1006,54 @@ rule-providers:
     url: {url}
 ");
         for config in [anchored, literal] {
-            let detail = rule_detail(&config, "disney", Some(&home), "");
+            let detail = rule_detail(&config, "disney", Some(&home), "", Engine::Mihomo);
             assert_eq!(detail.rules, ["DOMAIN,disney.com"], "{config}");
             assert!(detail.notice.is_none());
         }
         let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn rust_rule_preview_and_matching_read_the_header_keyed_mrs_cache() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join(".billow-provider-cache");
+        fs::create_dir(&cache).unwrap();
+        fs::write(
+            cache.join("e70e74f3e71f6a2af54917e908361c2d808c7829dae12df924153c71ec09bb36"),
+            include_bytes!("../testdata/domain.mrs"),
+        ).unwrap();
+        let config = r#"
+defaults: &rules
+  type: http
+  behavior: domain
+  format: mrs
+  header:
+    User-Agent: Billow
+    X-Test: [first, second]
+rule-providers:
+  disney:
+    <<: *rules
+    url: https://example.test/disney.mrs
+  alternate:
+    <<: *rules
+    url: https://example.test/disney.mrs
+    header: {X-Test: other}
+"#;
+        let detail = rule_detail(config, "disney", Some(home.path()), "GOOGLE", Engine::Rust);
+        assert!(detail.notice.is_none());
+        assert_eq!(detail.rules, ["+.google.com"]);
+        assert!(rule_detail(config, "alternate", Some(home.path()), "", Engine::Rust).notice.is_some());
+
+        let mut config: Value = serde_yaml::from_str(config).unwrap();
+        config.apply_merge().unwrap();
+        let target = diagnostics::parse_rule_target(&diagnostics::RuleMatchInput {
+            target: "www.google.com".into(),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(
+            match_rule_provider_in_config(&config, "disney", Some(home.path()), &target, Default::default(), Engine::Rust),
+            RuleProviderMatch::Matched("+.google.com".to_string()),
+        );
     }
 
     #[test]

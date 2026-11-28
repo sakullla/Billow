@@ -1845,6 +1845,37 @@ async fn http_connect_outbound_with_basic_auth() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_connect_preserves_server_first_payload_after_response_head() {
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = proxy.local_addr().unwrap().port();
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = proxy.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(stream.read_u8().await.unwrap());
+        }
+        stream.write_all(b"HTTP/1.1 200 OK\r\n\r\nserver-first").await.unwrap();
+    });
+    let dir = scratch("http-server-first");
+    let (mut kernel, _) = start_kernel(
+        &dir,
+        &format!("  - {{name: hp, type: http, server: 127.0.0.1, port: {port}}}\n"),
+        "hp",
+        limits(),
+    ).unwrap();
+    let (mut stream, status) = http_connect(kernel.listen_addr(), "example.test:80").await.unwrap();
+    assert_eq!(status, "HTTP/1.1 200 Connection Established");
+    let mut payload = [0; 12];
+    tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut payload))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&payload, b"server-first");
+    peer.await.unwrap();
+    kernel.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_connect_outbound_wrong_password_is_refused() {
     let (peer_port, log) = http_peer(Some(("bob", "hunter2"))).await;
     let (target_port, received) = echo_target().await;
@@ -4508,7 +4539,13 @@ async fn ssh_outbound_basic_options_use_the_shared_dialer() {
     // socket that russh consumes. `russh::client::connect` would build its own
     // `TcpStream` and silently skip them; this dials through `connect_tcp` and
     // hands the stream to `connect_stream`.
-    let interface = if cfg!(target_os = "macos") { "lo0" } else { "lo" };
+    let interface = if cfg!(windows) {
+        "Loopback Pseudo-Interface 1"
+    } else if cfg!(target_os = "macos") {
+        "lo0"
+    } else {
+        "lo"
+    };
     let (peer_port, log, _host_key) = ssh_peer("tester", "secret", None).await;
     let (target_port, _received) = echo_target().await;
     let dir = scratch("ssh-basic-options");
@@ -5207,7 +5244,13 @@ fn sudoku_codec_matches_the_pinned_implementation() {
 async fn basic_dialer_options_are_applied_to_the_proxy_connection() {
     let (echo_port, _) = echo_target().await;
     let (peer_port, log) = socks5_peer("u", "p").await;
-    let interface = if cfg!(target_os = "macos") { "lo0" } else { "lo" };
+    let interface = if cfg!(windows) {
+        "Loopback Pseudo-Interface 1"
+    } else if cfg!(target_os = "macos") {
+        "lo0"
+    } else {
+        "lo"
+    };
     let dir = scratch("t27-basic");
     let proxies = format!(
         "  - {{name: p, type: socks5, server: 127.0.0.1, port: {peer_port}, username: u, password: p, tfo: true, mptcp: true, interface-name: {interface}, routing-mark: 100, ip-version: ipv4}}\n"

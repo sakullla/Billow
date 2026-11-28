@@ -187,17 +187,20 @@ fn spawn_negative_cache_dns() -> (u16, Arc<AtomicU64>) {
 }
 
 /// A TCP DNS fixture answering each length-prefixed query.
-fn spawn_tcp_dns(map: HashMap<(String, u16), (Vec<IpAddr>, u8, u32)>) -> u16 {
+fn spawn_tcp_dns(map: HashMap<(String, u16), (Vec<IpAddr>, u8, u32)>) -> (u16, Arc<AtomicU64>) {
     let std_listener = common::bind_loopback();
     let port = std_listener.local_addr().unwrap().port();
     std_listener.set_nonblocking(true).unwrap();
     let map: AnswerMap = Arc::new(map);
+    let accepts = Arc::new(AtomicU64::new(0));
+    let count = accepts.clone();
     std::mem::forget(tokio::spawn(async move {
         let listener = TcpListener::from_std(std_listener).unwrap();
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 continue;
             };
+            count.fetch_add(1, Ordering::Relaxed);
             let map = map.clone();
             tokio::spawn(async move {
                 loop {
@@ -219,7 +222,7 @@ fn spawn_tcp_dns(map: HashMap<(String, u16), (Vec<IpAddr>, u8, u32)>) -> u16 {
             });
         }
     }));
-    port
+    (port, accepts)
 }
 
 fn answer_map(entries: &[(&str, IpAddr)]) -> HashMap<(String, u16), (Vec<IpAddr>, u8, u32)> {
@@ -248,9 +251,11 @@ struct CertPair {
 
 fn make_cert() -> Option<CertPair> {
     use std::process::{Command, Stdio};
+    static NEXT_CERT: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "billow-dns-cert-{}-{}",
+        "billow-dns-cert-{}-{}-{}",
         std::process::id(),
+        NEXT_CERT.fetch_add(1, Ordering::Relaxed),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -711,6 +716,62 @@ async fn udp_resolution_and_cache_ttl() {
 }
 
 #[tokio::test]
+async fn concurrent_dns_misses_share_a_query_and_cache_keeps_recent_names() {
+    let ip = IpAddr::V4(Ipv4Addr::new(10, 9, 8, 7));
+    let upstream = spawn_udp_dns(answer_map(&[
+        ("hot.test", ip), ("old.test", ip), ("new.test", ip),
+    ]));
+    let yaml = format!(
+        "mixed-port: {}\n{}",
+        free_port(),
+        dns_block(&format!("udp://127.0.0.1:{}", upstream.port), "  cache-max-size: 2\n")
+    );
+    let mut kernel = start_kernel(&yaml);
+    let dns = kernel.dns().unwrap();
+    let mut requests = tokio::task::JoinSet::new();
+    for index in 0..128 {
+        let dns = dns.clone();
+        let name = if index % 2 == 0 { "hot.test" } else { "HOT.TEST." };
+        requests.spawn(async move { dns.resolve_one(name).await });
+    }
+    while let Some(answer) = requests.join_next().await {
+        assert_eq!(answer.unwrap(), Some(ip));
+    }
+    assert_eq!(upstream.queries.load(Ordering::Relaxed), 1);
+    for name in ["old.test", "hot.test", "new.test", "hot.test"] {
+        assert_eq!(dns.resolve_one(name).await, Some(ip));
+    }
+    assert_eq!(upstream.queries.load(Ordering::Relaxed), 3);
+    assert_eq!(dns.resolve_one("old.test").await, Some(ip));
+    assert_eq!(upstream.queries.load(Ordering::Relaxed), 4);
+    kernel.stop().unwrap();
+}
+
+#[tokio::test]
+async fn a_usable_primary_answer_does_not_wait_for_a_silent_fallback() {
+    let ip = IpAddr::V4(Ipv4Addr::new(10, 9, 8, 7));
+    let primary = spawn_udp_dns(answer_map(&[("primary.test", ip)]));
+    let fallback = spawn_silent_udp();
+    let yaml = format!(
+        "mixed-port: {}\n{}",
+        free_port(),
+        dns_block(
+            &format!("udp://127.0.0.1:{}", primary.port),
+            &format!(
+                "  fallback: [udp://127.0.0.1:{fallback}]\n  fallback-filter: {{geoip: false}}\n  fallback-lazy-query: false\n"
+            )
+        )
+    );
+    let mut kernel = start_kernel(&yaml);
+    let dns = kernel.dns().unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), dns.resolve_one("primary.test")).await.unwrap(),
+        Some(ip)
+    );
+    kernel.stop().unwrap();
+}
+
+#[tokio::test]
 async fn negative_answers_cache_through_the_authority_ttl() {
     let (port, queries) = spawn_negative_cache_dns();
     let yaml = format!(
@@ -735,7 +796,8 @@ async fn tcp_transport() {
     // Only the TCP server is configured: pinned `batchExchange` races every
     // main server and takes the first answer, so mixing in a UDP server with
     // no answer for this name would make the outcome a race.
-    let tcp_port = spawn_tcp_dns(answer_map(&[("tcp.test", IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)))]));
+    let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let (tcp_port, accepts) = spawn_tcp_dns(answer_map(&[("tcp.test", ip), ("reused.test", ip)]));
     let yaml = format!(
         "mixed-port: {}\n{}",
         free_port(),
@@ -747,6 +809,8 @@ async fn tcp_transport() {
         dns.resolve_one("tcp.test").await,
         Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)))
     );
+    assert_eq!(dns.resolve_one("reused.test").await, Some(ip));
+    assert_eq!(accepts.load(Ordering::Relaxed), 1);
     kernel.stop().ok();
 }
 
@@ -1572,7 +1636,7 @@ async fn doq_sends_a_zero_dns_id_and_masks_the_edns_subnet() {
 async fn named_dns_route_dials_the_selected_group_member() {
     let proxy = common::spawn_socks5_node();
     let record = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9));
-    let port = spawn_tcp_dns(answer_map(&[("named.test", record)]));
+    let (port, _) = spawn_tcp_dns(answer_map(&[("named.test", record)]));
     let yaml = format!(
         "mixed-port: {}\nproxies:\n  - {{name: hop, type: socks5, server: 127.0.0.1, port: {}}}\nproxy-groups:\n  - {{name: via, type: select, proxies: [hop]}}\n{}",
         free_port(), proxy.port, dns_block(&format!("'tcp://127.0.0.1:{port}#via'"), "")

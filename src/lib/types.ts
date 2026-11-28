@@ -751,6 +751,7 @@ export interface IosVpnError {
 
 export interface AppInfo {
   version: string
+  edition?: KernelEngine | null
   platform: string
   autostart: boolean | null
   close_to_tray: boolean
@@ -1696,7 +1697,7 @@ export function normalizeSnapshot(raw: unknown): Snapshot {
     kernel_running: Boolean(source.kernel_running),
     engine: normalizeEngine(source.engine) ?? 'mihomo',
     running_engine: normalizeEngine(source.running_engine),
-    engine_version: optStr(source.engine_version),
+    engine_version: optStr(source.engine_version)?.replace(/^"(.*)"$/, '$1') || null,
     engine_identity: optStr(source.engine_identity),
     kernel_memory: num(source.kernel_memory),
     kernel_uptime_secs: num(source.kernel_uptime_secs),

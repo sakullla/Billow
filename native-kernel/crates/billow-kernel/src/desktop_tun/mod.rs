@@ -25,7 +25,8 @@ use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::config::{load_config, TunConfig};
+use crate::config::{load_config, Config, TunConfig};
+use crate::engine::ControlCore;
 use crate::identity::Identity;
 use crate::tunnel::{Tunnel, TunnelOptions, TunnelStats};
 
@@ -45,7 +46,13 @@ pub struct DesktopTunOptions {
 impl Default for DesktopTunOptions {
     fn default() -> Self {
         DesktopTunOptions {
-            tunnel: TunnelOptions::default(),
+            tunnel: TunnelOptions {
+                // An unscaled receive window can hold 45 full-size TCP
+                // segments on a 1500-byte MTU.
+                inbound_queue: 64,
+                max_tcp_flows: 4096,
+                ..TunnelOptions::default()
+            },
             egress_queue: 256,
         }
     }
@@ -87,7 +94,28 @@ impl DesktopTun {
     ) -> Result<DesktopTun, String> {
         let loaded = load_config(config_yaml, &config_path.display().to_string())
             .map_err(|error| format!("desktop-tun: configuration: {error}"))?;
-        let tun = loaded.config.tun.clone();
+        Self::start_device(&loaded.config, options, None, |tunnel_options| {
+            Tunnel::start_at(config_yaml, config_path, base_dir, tunnel_options, None)
+        })
+    }
+
+    pub(crate) fn start_attached(
+        config: &Config,
+        core: &Arc<ControlCore>,
+        options: DesktopTunOptions,
+    ) -> Result<Self, String> {
+        Self::start_device(config, options, Some(core.tun_failure.clone()), |tunnel_options| {
+            Tunnel::start_attached(core, tunnel_options)
+        })
+    }
+
+    fn start_device(
+        config: &Config,
+        options: DesktopTunOptions,
+        on_failure: Option<Arc<tokio::sync::Notify>>,
+        start_tunnel: impl FnOnce(TunnelOptions) -> Result<Tunnel, String>,
+    ) -> Result<Self, String> {
+        let tun = &config.tun;
         if !tun.enable {
             return Err("desktop-tun: tun.enable is false; no device is created".to_string());
         }
@@ -105,20 +133,20 @@ impl DesktopTun {
                 "desktop-tun: auto-detect-interface did not find a physical default route; kernel-originated sockets are not interface-bound"
             );
         }
-        let addresses = route_plan::DeviceAddresses::from_config(&loaded.config);
+        let addresses = route_plan::DeviceAddresses::from_config(config);
         if platform == Platform::Linux && tun.auto_route {
-            check_linux_precheck(&tun, !addresses.v6.is_empty())?;
+            check_linux_precheck(tun, !addresses.v6.is_empty())?;
         }
-        let device = device::create(&tun)?;
+        let device = device::create(tun)?;
         let routes = route_plan::plan(
             platform,
             device.name(),
-            &tun,
+            tun,
             &addresses,
             physical.as_ref(),
             tun.effective_mtu(),
         )?;
-        let dns = plan_dns(platform, device.name(), &tun, &addresses)?;
+        let dns = plan_dns(platform, device.name(), tun, &addresses)?;
         let mut plan = routes;
         plan.up.extend(dns.up);
         let mut down = dns.down;
@@ -136,16 +164,10 @@ impl DesktopTun {
 
         let tunnel_options = TunnelOptions {
             mtu: tun.effective_mtu(),
-            dns_hijack: effective_dns_hijack(&tun, &addresses),
+            dns_hijack: effective_dns_hijack(tun, &addresses),
             ..options.tunnel
         };
-        let tunnel = match Tunnel::start_at(
-            config_yaml,
-            config_path,
-            base_dir,
-            tunnel_options,
-            None,
-        ) {
+        let tunnel = match start_tunnel(tunnel_options) {
             Ok(tunnel) => Arc::new(tunnel),
             Err(error) => {
                 rollback(&plan);
@@ -153,7 +175,7 @@ impl DesktopTun {
                 return Err(format!("desktop-tun: engine: {error}"));
             }
         };
-        let pump = match Pump::start(tunnel.clone(), device.clone(), options.egress_queue) {
+        let pump = match Pump::start_with_notification(tunnel.clone(), device.clone(), options.egress_queue, on_failure) {
             Ok(pump) => pump,
             Err(error) => {
                 tunnel.stop();

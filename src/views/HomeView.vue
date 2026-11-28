@@ -379,8 +379,10 @@ const runtime = computed(() => {
   if (snap.value.kernel_uptime_secs != null) {
     items.push({ key: 'uptime', get label() { return tr('运行时长') }, value: uptimeText(snap.value.kernel_uptime_secs) })
   }
-  const version = store.kernel.value.version
-  if (version) items.push({ key: 'kernel', get label() { return tr('内核版本') }, value: version })
+  const engine = snap.value.running_engine ?? snap.value.engine
+  const version = snap.value.engine_version ?? store.engines.value?.[engine].version
+    ?? (engine === 'mihomo' ? store.kernel.value.version : null)
+  if (version) items.push({ key: 'kernel', get label() { return tr('内核版本') }, value: `${engine === 'rust' ? 'Rust' : 'Mihomo'} ${version}` })
   return items
 })
 

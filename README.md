@@ -46,7 +46,7 @@
 
 ## 下载安装
 
-到 [Releases](https://github.com/sakullla/Billow/releases/latest) 下载对应平台的安装包：
+到 [Mihomo 版发布页](https://github.com/sakullla/Billow/releases/latest) 或 [发布列表](https://github.com/sakullla/Billow/releases) 下载。自研内核版的发布名为 **Billow Rust**，安装包以 `Billow-Rust_` 开头。
 
 | 平台 | 安装包 |
 |---|---|
@@ -54,8 +54,9 @@
 | macOS（Apple Silicon） | `Billow_x.y.z_aarch64.dmg` |
 | Linux（x64） | `.AppImage` 或 `.deb` |
 | Android 7.0+（arm64） | `Billow_x.y.z_arm64.apk` |
+| iOS（arm64） | `.ipa`，下载后自行重新签名安装 |
 
-桌面版会自动检查更新，在设置页就能升级。
+应用会检查当前版本所属的更新渠道，可在设置中关闭启动时检查。iOS 签名时，主应用和 Packet Tunnel 的描述文件都需要包含 Network Extensions 和匹配的 App Group。
 
 > **macOS 提示“已损坏，无法打开”？** 应用还没有经过 Apple 公证。把 Billow 拖进「应用程序」后，在终端执行一次：
 > ```bash

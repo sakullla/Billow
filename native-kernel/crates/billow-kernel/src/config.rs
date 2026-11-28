@@ -21,11 +21,16 @@ pub const SUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
     "socks-port",
     "port",
     "allow-lan",
+    "keep-alive-idle",
+    "keep-alive-interval",
+    "disable-keep-alive",
     "lan-allowed-ips",
     "lan-disallowed-ips",
+    "skip-auth-prefixes",
     "bind-address",
     "global-client-fingerprint",
     "mode",
+    "unified-delay",
     "log-level",
     "rules",
     "rule-providers",
@@ -43,8 +48,15 @@ pub const SUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
     "ipv6",
     "external-controller",
     "external-controller-unix",
+    "external-controller-pipe",
+    "external-ui",
+    "external-ui-name",
+    "external-ui-url",
+    "listeners",
+    "tunnels",
     "external-controller-tls",
     "external-controller-cors",
+    "external-doh-server",
     "secret",
     "tun",
 ];
@@ -54,12 +66,10 @@ pub const SUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
 /// a valid configuration must load).
 pub const KNOWN_UNSUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
     "ss-config", "vmess-config", "inbound-tfo", "inbound-mptcp",
-    "skip-auth-prefixes",
-    "external-controller-routing-mark", "external-controller-pipe",
-    "external-ui", "external-ui-url", "external-ui-name", "external-doh-server",
-    "interface-name", "routing-mark", "tunnels",
-    "global-ua", "etag-support", "keep-alive-idle",
-    "listeners", "ntp", "tuic-server",
+    "external-controller-routing-mark",
+    "interface-name", "routing-mark",
+    "global-ua", "etag-support",
+    "ntp", "tuic-server",
     "iptables", "experimental", "geox-url", "sniffer", "clash-for-android"
 ];
 
@@ -169,6 +179,7 @@ pub enum InType {
     /// HTTP CONNECT (`listener/http` reports `C.HTTPS` for it).
     Https,
     Socks5,
+    Tunnel,
     /// A device TUN / Packet Tunnel (the pinned `C.TUN`, matched by the
     /// `device-vpn` iOS Packet Tunnel and Android VpnService data planes;
     /// desktop TUN is T6).
@@ -181,6 +192,7 @@ impl InType {
             InType::Http => "HTTP",
             InType::Https => "HTTPS",
             InType::Socks5 => "SOCKS5",
+            InType::Tunnel => "TUNNEL",
             InType::Tun => "TUN",
         }
     }
@@ -738,7 +750,12 @@ impl Default for CorsConfig {
 pub struct ControllerConfig {
     pub external_controller: Option<String>,
     pub external_controller_unix: Option<std::path::PathBuf>,
+    pub external_controller_pipe: Option<String>,
     pub external_controller_tls: Option<String>,
+    pub external_doh_server: Option<String>,
+    pub external_ui: Option<std::path::PathBuf>,
+    pub external_ui_name: Option<String>,
+    pub external_ui_url: Option<String>,
     pub secret: String,
     pub cors: CorsConfig,
     pub certificate: Option<Vec<u8>>,
@@ -750,20 +767,13 @@ impl ControllerConfig {
     pub fn enabled(&self) -> bool {
         self.external_controller.is_some()
             || self.external_controller_unix.is_some()
+            || self.external_controller_pipe.is_some()
             || self.external_controller_tls.is_some()
     }
 
-    /// Fields that require the controller to be bound again. A reload that
-    /// changes them is rejected by name instead of silently keeping the old
-    /// listener (`Kernel::reload`).
-    pub fn same_listeners(&self, other: &Self) -> bool {
-        self.external_controller == other.external_controller
-            && self.external_controller_unix == other.external_controller_unix
-            && self.external_controller_tls == other.external_controller_tls
-            && self.secret == other.secret
-            && self.cors == other.cors
-            && self.certificate == other.certificate
-            && self.private_key == other.private_key
+    pub(crate) fn same_local_listeners(&self, other: &Self) -> bool {
+        self.external_controller_unix == other.external_controller_unix
+            && self.external_controller_pipe == other.external_controller_pipe
     }
 }
 
@@ -1000,17 +1010,41 @@ impl RoutingMode {
     }
 }
 
+/// Socket keep-alive settings shared by the TCP connections of one profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TcpKeepalive {
+    pub idle: Duration,
+    pub interval: Duration,
+    pub disabled: bool,
+}
+
+impl Default for TcpKeepalive {
+    fn default() -> Self {
+        Self {
+            idle: Duration::from_secs(15),
+            interval: Duration::from_secs(15),
+            disabled: false,
+        }
+    }
+}
+
 /// Parsed, validated configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub listen: SocketAddr,
+    pub(crate) allow_lan: bool,
+    pub(crate) bind_ip: Option<IpAddr>,
+    pub(crate) extra_inbounds: Vec<extra_inbound::ExtraInbound>,
     lan_allowed_ips: Option<Vec<ipnet_like::IpNet>>,
     lan_disallowed_ips: Vec<ipnet_like::IpNet>,
+    pub(crate) skip_auth_prefixes: Option<Vec<ipnet_like::IpNet>>,
     /// First port that asked to be rebound on a clash-style port key, if any.
     pub port_rebound_from: Option<u16>,
     pub mode: Option<String>,
+    pub unified_delay: bool,
     pub(crate) sniffer: crate::sniff::Sniffer,
     pub log_level: Option<String>,
+    pub(crate) tcp_keepalive: Option<TcpKeepalive>,
     pub rules: Vec<Rule>,
     /// Rule-less configuration goes straight to DIRECT like Mihomo does.
     pub empty_rules: bool,
@@ -1052,6 +1086,8 @@ pub struct Config {
     /// Kept so the identity survives a reload that is rejected.
     pub digest: String,
 }
+
+pub(crate) mod extra_inbound;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RulesSource {
@@ -1523,10 +1559,13 @@ pub fn load_config(yaml: &str, path: &str) -> Result<LoadedConfig, ConfigError> 
     let mut allow_lan: Option<bool> = None;
     let mut lan_allowed_ips = None;
     let mut lan_disallowed_ips = Vec::new();
+    let mut skip_auth_prefixes = None;
     let mut bind: Option<String> = None;
     let mut mode = None;
+    let mut unified_delay = false;
     let mut sniffer = crate::sniff::Sniffer::default();
     let mut log_level = None;
+    let mut tcp_keepalive: Option<TcpKeepalive> = None;
     let mut geodata_mode = false;
     let mut geodata_loader = "memconservative".to_string();
     let mut geosite_matcher = "succinct".to_string();
@@ -1536,6 +1575,8 @@ pub fn load_config(yaml: &str, path: &str) -> Result<LoadedConfig, ConfigError> 
     let mut general_ipv6 = true;
     let mut tun = TunConfig::default();
     let mut controller = ControllerConfig::default();
+    let mut listener_configs = None;
+    let mut tunnel_configs = None;
 
     for (key, value) in mapping.iter() {
         let key = key.as_str().ok_or_else(|| {
@@ -1544,6 +1585,8 @@ pub fn load_config(yaml: &str, path: &str) -> Result<LoadedConfig, ConfigError> 
             ))
         })?;
         match key {
+            "listeners" => listener_configs = Some(value),
+            "tunnels" => tunnel_configs = Some(value),
             "mixed-port" => {
                 let port = parse_port(value, path, key)?;
                 if port == 0 {
@@ -1594,33 +1637,30 @@ pub fn load_config(yaml: &str, path: &str) -> Result<LoadedConfig, ConfigError> 
                     )));
                 }
             }
-            "keep-alive-interval" => {
-                let secs = value.as_u64().ok_or_else(|| {
-                    ConfigError::InvalidValue(format!(
-                        "{path}: keep-alive-interval must be a non-negative integer"
-                    ))
-                })?;
-                warnings.push(format!(
-                    "keep-alive-interval {secs}s is recorded but each outbound keeps its own default (a global TCP keep-alive default is not threaded yet)"
-                ));
+            "keep-alive-idle" | "keep-alive-interval" => {
+                let secs = value
+                    .as_u64()
+                    .filter(|secs| *secs <= u64::from(u32::MAX / 1000))
+                    .ok_or_else(|| {
+                        ConfigError::InvalidValue(format!(
+                            "{path}: {key} must be a non-negative integer number of seconds within the TCP socket range"
+                        ))
+                    })?;
+                let keepalive = tcp_keepalive.get_or_insert_with(TcpKeepalive::default);
+                if secs != 0 {
+                    let field = if key == "keep-alive-idle" {
+                        &mut keepalive.idle
+                    } else {
+                        &mut keepalive.interval
+                    };
+                    *field = Duration::from_secs(secs);
+                }
             }
             "disable-keep-alive" => {
-                let _ = parse_bool(value, path, key)?;
-                warnings.push(
-                    "disable-keep-alive is recorded but outbounds keep their own keep-alive defaults"
-                        .to_string(),
-                );
+                tcp_keepalive.get_or_insert_with(TcpKeepalive::default).disabled =
+                    parse_bool(value, path, key)?;
             }
-            "unified-delay" => {
-                // Accepted because every Billow profile carries the user's
-                // toggle; the delay probes here report the full round trip, so
-                // the pinned handshake subtraction has no effect to apply.
-                let _ = parse_bool(value, path, key)?;
-                warnings.push(
-                    "unified-delay is recorded but delay probes report the full round trip (handshake subtraction is not implemented)"
-                        .to_string(),
-                );
-            }
+            "unified-delay" => unified_delay = parse_bool(value, path, key)?,
             "tcp-concurrent" => {
                 let _ = parse_bool(value, path, key)?;
                 warnings.push(
@@ -1640,6 +1680,7 @@ pub fn load_config(yaml: &str, path: &str) -> Result<LoadedConfig, ConfigError> 
             "allow-lan" => allow_lan = Some(parse_bool(value, path, key)?),
             "lan-allowed-ips" => lan_allowed_ips = Some(parse_prefix_list(value, path, key)?),
             "lan-disallowed-ips" => lan_disallowed_ips = parse_prefix_list(value, path, key)?,
+            "skip-auth-prefixes" => skip_auth_prefixes = Some(parse_prefix_list(value, path, key)?),
             "bind-address" => {
                 let s = parse_string(value, path, key)?;
                 bind = Some(s);
@@ -1740,8 +1781,53 @@ pub fn load_config(yaml: &str, path: &str) -> Result<LoadedConfig, ConfigError> 
             "external-controller-tls" => {
                 controller.external_controller_tls = Some(parse_controller_addr(value, path, key)?)
             }
+            "external-controller-pipe" => {
+                let name = parse_string(value, path, key)?;
+                if !name.is_empty() {
+                    let prefix = r"\\.\pipe\";
+                    if !name.strip_prefix(prefix).is_some_and(|suffix| !suffix.is_empty())
+                        || name.contains('\0')
+                    {
+                        return Err(ConfigError::InvalidValue(format!(
+                            "{path}: {key} must have a name starting with {prefix}"
+                        )));
+                    }
+                    controller.external_controller_pipe = Some(name);
+                }
+            }
             "external-controller-cors" => {
                 controller.cors = parse_cors(value, path, &mut warnings)?
+            }
+            "external-ui" => {
+                let dir = parse_string(value, path, key)?;
+                if !dir.is_empty() {
+                    controller.external_ui = Some(std::path::PathBuf::from(dir));
+                }
+            }
+            "external-ui-name" => {
+                let name = parse_string(value, path, key)?;
+                if !name.is_empty() {
+                    if name == "." || name == ".." || name.contains(['/', '\\', ':', '\0']) {
+                        return Err(ConfigError::InvalidValue(format!(
+                            "{path}: {key} must be a directory name"
+                        )));
+                    }
+                    controller.external_ui_name = Some(name);
+                }
+            }
+            "external-ui-url" => {
+                let raw = parse_string(value, path, key)?;
+                if !raw.is_empty() {
+                    crate::provider::validate_http_url(&raw)
+                        .map_err(|error| ConfigError::InvalidValue(format!("{path}: {key}: {error}")))?;
+                    controller.external_ui_url = Some(raw);
+                }
+            }
+            "external-doh-server" => {
+                let mount = parse_string(value, path, key)?;
+                if mount.starts_with('/') {
+                    controller.external_doh_server = Some(mount);
+                }
             }
             "secret" => controller.secret = parse_string(value, path, key)?,
             "hosts" => hosts = crate::dns::HostsConfig::parse(value, path)?,
@@ -1773,9 +1859,6 @@ pub fn load_config(yaml: &str, path: &str) -> Result<LoadedConfig, ConfigError> 
                 if KNOWN_UNSUPPORTED_TOP_LEVEL_KEYS.contains(&key) {
                     let boundary = match key {
                         "dns" | "hosts" => " (DNS/hosts are T22)",
-                        "external-controller-pipe" => {
-                            " (the control API is T25; a Windows named pipe is not implemented, use external-controller, external-controller-unix or external-controller-tls)"
-                        }
                         "find-process-mode" => " (process lookup is T22/T6)",
                         _ => "",
                     };
@@ -1802,7 +1885,8 @@ pub fn load_config(yaml: &str, path: &str) -> Result<LoadedConfig, ConfigError> 
         None => DEFAULT_PORT,
     };
     let host = match bind.as_deref() {
-        None | Some("") => IpAddr::from([127, 0, 0, 1]),
+        None | Some("*") if allow_lan == Some(true) => IpAddr::from([0, 0, 0, 0]),
+        None | Some("") | Some("*") => IpAddr::from([127, 0, 0, 1]),
         Some(s) => IpAddr::from_str(s).map_err(|_| {
             ConfigError::InvalidValue(format!("bind-address '{s}' is not an IP address"))
         })?,
@@ -1825,7 +1909,7 @@ pub fn load_config(yaml: &str, path: &str) -> Result<LoadedConfig, ConfigError> 
 
     let proxies = match proxies_value {
         None => Vec::new(),
-        Some(value) => crate::proxies::parse_proxies(value)?,
+        Some(value) => crate::proxies::parse_proxy_entries(value)?,
     };
     let proxy_providers = match proxy_providers_value {
         None => Vec::new(),
@@ -1882,6 +1966,8 @@ pub fn load_config(yaml: &str, path: &str) -> Result<LoadedConfig, ConfigError> 
             empty_fallback: EmptyFallback::Compatible,
         });
     }
+
+    crate::proxies::validate_dialer_proxies(&proxies, &proxy_groups)?;
 
     let sub_rule_names = match sub_rules_value {
         None => BTreeSet::new(),
@@ -1950,12 +2036,18 @@ pub fn load_config(yaml: &str, path: &str) -> Result<LoadedConfig, ConfigError> 
 
     let config = Config {
         listen: SocketAddr::new(host, port),
+        allow_lan: allow_lan.unwrap_or_default(),
+        bind_ip: bind.as_deref().and_then(|ip| ip.parse().ok()),
+        extra_inbounds: extra_inbound::parse(listener_configs, tunnel_configs, &context)?,
         lan_allowed_ips,
         lan_disallowed_ips,
+        skip_auth_prefixes,
         port_rebound_from: requested_port.filter(|p| Some(*p) != listen_port),
         mode,
+        unified_delay,
         sniffer,
         log_level,
+        tcp_keepalive,
         empty_rules: rules.is_empty() && rules_source == RulesSource::None,
         rules,
         rules_source,
@@ -2564,6 +2656,7 @@ fn parse_in_types(payload: &str) -> Result<Vec<InType>, ConfigError> {
                 types.push(InType::Socks5);
             }
             "TUN" => types.push(InType::Tun),
+            "TUNNEL" => types.push(InType::Tunnel),
             other => {
                 return Err(ConfigError::Unsupported(format!(
                     "IN-TYPE '{other}' (this kernel serves HTTP CONNECT and SOCKS5 on the mixed listener and TUN for the iOS packet tunnel; redir/tproxy and other listeners are T6/T25)"
@@ -3425,40 +3518,9 @@ fn parse_provider_header(
     fields: &serde_yaml::Mapping,
     location: &str,
 ) -> Result<Vec<(String, String)>, ConfigError> {
-    let Some(value) = optional_value(fields, "header")? else {
-        return Ok(Vec::new());
-    };
-    let mapping = value
-        .as_mapping()
-        .ok_or_else(|| ConfigError::InvalidValue(format!("{location}: header must be a mapping")))?;
-    let mut header = Vec::new();
-    for (name, value) in mapping {
-        let name = name.as_str().ok_or_else(|| {
-            ConfigError::InvalidValue(format!("{location}: header names must be strings"))
-        })?;
-        let values: Vec<String> = match value {
-            serde_yaml::Value::String(value) => vec![value.clone()],
-            serde_yaml::Value::Sequence(items) => items
-                .iter()
-                .map(|item| {
-                    item.as_str().map(str::to_string).ok_or_else(|| {
-                        ConfigError::InvalidValue(format!(
-                            "{location}: header '{name}' values must be strings"
-                        ))
-                    })
-                })
-                .collect::<Result<_, _>>()?,
-            _ => {
-                return Err(ConfigError::InvalidValue(format!(
-                    "{location}: header '{name}' must be a string or a list of strings"
-                )))
-            }
-        };
-        for value in values {
-            header.push((name.to_string(), value));
-        }
-    }
-    Ok(header)
+    let headers = crate::provider_cache::header_pairs(optional_value(fields, "header")?)
+        .map_err(|reason| ConfigError::InvalidValue(format!("{location}: {reason}")))?;
+    Ok(headers.into_iter().map(|(key, value)| (key.to_string(), value.to_string())).collect())
 }
 
 fn optional_value<'a>(

@@ -4,6 +4,7 @@ import cp from 'node:child_process'
 
 export const INSTALLER_NOTES = [
   'Windows x64: NSIS · macOS Apple Silicon: DMG · Linux x64: deb/AppImage · Android ARM64: APK。',
+  'iOS ARM64 提供本地自签的 IPA，下载后可自行重新签名安装。VPN 所用的签名描述文件需包含 Network Extensions 和 App Groups。',
   '',
   'macOS 使用 ad-hoc 签名，未经过 Apple 公证。',
 ].join('\n')
@@ -11,7 +12,7 @@ export const INSTALLER_NOTES = [
 function normalizeTag(tag) {
   const value = String(tag ?? '').trim()
   if (!value) throw new Error('Release tag is required')
-  return value.startsWith('v') ? value : `v${value}`
+  return value.startsWith('v') || value.startsWith('rust-v') ? value : `v${value}`
 }
 
 function runGit(repoDir, args) {
@@ -23,16 +24,17 @@ function runGit(repoDir, args) {
 
 export function findPreviousTag(repoDir, tag, sha = 'HEAD') {
   const currentTag = normalizeTag(tag)
+  const prefix = currentTag.startsWith('rust-v') ? 'rust-v' : 'v'
   let output = ''
   try {
-    output = runGit(repoDir, ['tag', '--merged', sha, '--list', 'v*', '--sort=-v:refname'])
+    output = runGit(repoDir, ['tag', '--merged', sha, '--list', `${prefix}*`, '--sort=-v:refname'])
   } catch {
     return null
   }
   const tags = output
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .filter((line) => /^v\d+\.\d+\.\d+$/.test(line) && line !== currentTag)
+    .filter((line) => line.startsWith(prefix) && /^\d+\.\d+\.\d+$/.test(line.slice(prefix.length)) && line !== currentTag)
   return tags[0] ?? null
 }
 

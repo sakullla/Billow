@@ -665,6 +665,19 @@ pub async fn dial(option: &SnellOutbound, target: &Target) -> Result<Dialed, Dia
     }
     let tcp = connect_tcp(&option.server, option.port).await?;
     let server = tcp.peer_addr().map_err(|e| handshake("snell", e))?;
+    let stream = connect_stream(Box::new(tcp), server, option, target).await?;
+    Ok(Dialed { stream, server })
+}
+
+pub(crate) async fn connect_stream(
+    tcp: BoxStream,
+    server: std::net::SocketAddr,
+    option: &SnellOutbound,
+    target: &Target,
+) -> Result<BoxStream, DialError> {
+    if let Some(config) = &option.v6 {
+        return super::snell_v6::connect_stream(tcp, server, option, config, target).await;
+    }
     let psk = option.psk.expose().as_bytes().to_vec();
 
     let mut stream: BoxStream = match &option.obfs {
@@ -685,7 +698,7 @@ pub async fn dial(option: &SnellOutbound, target: &Target) -> Result<Dialed, Dia
     read_reply(&mut stream)
         .await
         .map_err(|e| handshake("snell reply", e))?;
-    Ok(Dialed { stream, server })
+    Ok(stream)
 }
 
 #[cfg(test)]

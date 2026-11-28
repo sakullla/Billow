@@ -1,14 +1,17 @@
 // One writer assembles the updater manifest after every platform has uploaded.
 // Exported separately so release completeness and URL checks run in ordinary CI.
-export function createManifest(release, signatures, repo, version) {
-  if (!release.draft || release.tag_name !== `v${version}`) throw new Error('Expected this version’s draft release')
+export function createManifest(release, signatures, repo, version, edition = 'mihomo') {
+  const tag = `${edition === 'rust' ? 'rust-v' : 'v'}${version}`
+  if (!release.draft || release.tag_name !== tag) throw new Error('Expected this edition’s versioned draft release')
   const assets = release.assets
+  const product = { mihomo: 'Billow', rust: 'Billow-Rust' }[edition]
+  if (!product) throw new Error('Unknown release edition')
+  const prefixForEdition = `${product}_${version}_`
   const select = (pattern) => {
-    const found = assets.filter((asset) => pattern.test(asset.name))
+    const found = assets.filter((asset) => asset.name.startsWith(prefixForEdition) && pattern.test(asset.name))
     if (found.length !== 1 || found[0].size <= 0) throw new Error(`Expected one nonempty asset matching ${pattern}`)
     const asset = found[0]
-    if (!asset.name.startsWith(`Billow_${version}_`)) throw new Error(`Asset version differs: ${asset.name}`)
-    const expected = `https://github.com/${repo}/releases/download/v${version}/${asset.name}`
+    const expected = `https://github.com/${repo}/releases/download/${tag}/${asset.name}`
     // GitHub assigns untagged-* URLs to draft assets, even with tag_name set.
     // Publish-time URLs use the chosen version tag; never ship temporary URLs.
     const prefix = `https://github.com/${repo}/releases/download/`
@@ -20,7 +23,10 @@ export function createManifest(release, signatures, repo, version) {
   }
   select(/_aarch64\.dmg$/)
   select(/_amd64\.deb$/)
-  select(/_arm64\.apk$/)
+  const mobile = {
+    android: select(/_arm64\.apk$/).browser_download_url,
+    ios: select(/_arm64\.ipa$/).browser_download_url,
+  }
   const platforms = {}
   for (const [targets, pattern] of [
     [['windows-x86_64', 'windows-x86_64-nsis'], /_x64-setup\.exe$/],
@@ -36,5 +42,5 @@ export function createManifest(release, signatures, repo, version) {
     }
     for (const target of targets) platforms[target] = { url: asset.browser_download_url, signature }
   }
-  return { version, notes: release.body ?? '', pub_date: new Date().toISOString(), platforms }
+  return { version, notes: release.body ?? '', pub_date: new Date().toISOString(), platforms, mobile }
 }

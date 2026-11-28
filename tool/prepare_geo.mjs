@@ -13,8 +13,11 @@ export async function prepareGeo(target) {
   const headers = { 'User-Agent': 'Billow-build' }
   const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN
   if (token) headers.Authorization = `Bearer ${token}`
-  const revision = await downloadBytes(`https://api.github.com/repos/${manifest.repository}/commits/${manifest.ref}`, { headers, timeout: 30000 })
-  const commit = JSON.parse(revision).sha
+  let commit = process.env.BILLOW_GEO_REVISION
+  if (!commit) {
+    const revision = await downloadBytes(`https://api.github.com/repos/${manifest.repository}/commits/${manifest.ref}`, { headers, timeout: 30000 })
+    commit = JSON.parse(revision).sha
+  }
   if (!/^[a-f0-9]{40}$/.test(commit)) throw new Error('Invalid GEO revision')
   const provenance = { repository: manifest.repository, commit, fetchedAt: new Date().toISOString(), files: [] }
   await mkdir(target, { recursive: true })

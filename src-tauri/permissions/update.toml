@@ -4,6 +4,6 @@ description = "Disconnects the proxy before installing or restarting an app upda
 commands.allow = ["prepare_app_update"]
 
 [[permission]]
-identifier = "allow-check-android-app-update"
-description = "Reads stable Billow releases for Android update checks."
-commands.allow = ["check_android_app_update"]
+identifier = "allow-check-mobile-app-update"
+description = "Reads the installed Billow edition's stable updates on Android and iOS."
+commands.allow = ["check_mobile_app_update"]

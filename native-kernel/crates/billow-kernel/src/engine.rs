@@ -20,6 +20,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use crate::config::{Action, Config, ConfigError, InType, LoadedConfig, Matcher, NetworkKind, RoutingMode};
+use crate::config::extra_inbound::{ExtraInbound, InboundKind};
 use crate::dns::{DnsRoute, DnsService, HostValue, HostsTable, RouteStreamBox};
 use crate::groups::{GroupRegistry, Selected};
 use crate::identity::Identity;
@@ -28,6 +29,8 @@ use crate::outbound::tls::ClientTls;
 use crate::outbound;
 use crate::proxies::IpVersion;
 use crate::rules::{MatchInput, MatchStep, RuleMatch, RuleSet, Target};
+
+mod forward_udp;
 
 /// Version of this kernel (crate version).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -153,7 +156,7 @@ pub(crate) struct OpenConnection {
 
 impl OpenConnection {
     pub fn request_close(&self) {
-        self.close.notify_waiters();
+        self.close.notify_one();
     }
 }
 
@@ -253,9 +256,19 @@ pub(crate) struct RuntimeSnapshot {
     pub hosts: Arc<HostsTable>,
     /// `authentication` users for the mixed inbound (SOCKS5 RFC 1929 / HTTP 407).
     pub auth: InboundAuth,
+    pub(crate) skip_auth_prefixes: std::sync::RwLock<Option<Vec<crate::config::ipnet_like::IpNet>>>,
 }
 
 impl RuntimeSnapshot {
+    fn skip_inbound_auth(&self, address: IpAddr) -> bool {
+        let address = address.to_canonical();
+        self.skip_auth_prefixes
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|prefixes| prefixes.iter().any(|prefix| prefix.contains(address)))
+    }
+
     pub(crate) fn mode(&self) -> RoutingMode {
         match self.mode.load(Ordering::Relaxed) {
             mode if mode == RoutingMode::Direct as u8 => RoutingMode::Direct,
@@ -266,6 +279,23 @@ impl RuntimeSnapshot {
 
     pub(crate) fn set_mode(&self, mode: RoutingMode) {
         self.mode.store(mode as u8, Ordering::Relaxed);
+    }
+
+    fn with_config(&self, config: Config) -> Self {
+        Self {
+            config: Arc::new(config),
+            mode: AtomicU8::new(self.mode.load(Ordering::Relaxed)),
+            rules: self.rules.clone(),
+            providers: self.providers.clone(),
+            groups: self.groups.clone(),
+            tls: self.tls.clone(),
+            dns: self.dns.clone(),
+            hosts: self.hosts.clone(),
+            auth: self.auth.clone(),
+            skip_auth_prefixes: std::sync::RwLock::new(
+                self.skip_auth_prefixes.read().unwrap_or_else(|error| error.into_inner()).clone(),
+            ),
+        }
     }
 
     pub fn listen_port(&self) -> u16 {
@@ -338,7 +368,69 @@ pub(crate) struct ControlCore {
     pub counters: Arc<Counters>,
     pub connections: Arc<ConnectionRegistry>,
     runtime_handle: Mutex<Option<tokio::runtime::Handle>>,
+    listener_updates: watch::Sender<Option<Arc<InboundListeners>>>,
+    pub(crate) controller_updates: watch::Sender<crate::controller::TcpControllers>,
+    dns_updates: watch::Sender<Option<DnsListeners>>,
+    reload_lock: Mutex<()>,
+    #[cfg(feature = "desktop-tun")]
+    desktop_tun: Mutex<Option<DesktopTunControl>>,
+    #[cfg(feature = "desktop-tun")]
+    pub(crate) tun_failure: Arc<tokio::sync::Notify>,
     pub log_bus: crate::controller::LogBus,
+}
+
+#[cfg(feature = "desktop-tun")]
+struct DesktopTunControl {
+    options: crate::desktop_tun::DesktopTunOptions,
+    active: Option<crate::desktop_tun::DesktopTun>,
+    config: Option<Arc<Config>>,
+}
+
+#[cfg(feature = "desktop-tun")]
+impl DesktopTunControl {
+    fn apply(&mut self, core: &Arc<ControlCore>, next: Arc<Config>) -> Result<(), StartError> {
+        use crate::desktop_tun::route_plan::DeviceAddresses;
+        if self.active.is_some() && self.config.as_ref().is_some_and(|old| {
+            old.tun == next.tun && DeviceAddresses::from_config(old) == DeviceAddresses::from_config(&next)
+        }) {
+            return Ok(());
+        }
+        drop(self.active.take());
+        if !next.tun.enable {
+            self.config = None;
+            return Ok(());
+        }
+        match crate::desktop_tun::DesktopTun::start_attached(&next, core, self.options.clone()) {
+            Ok(device) => {
+                self.active = Some(device);
+                self.config = Some(next);
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(old) = self.config.take() {
+                    match crate::desktop_tun::DesktopTun::start_attached(&old, core, self.options.clone()) {
+                        Ok(device) => {
+                            self.active = Some(device);
+                            self.config = Some(old);
+                        }
+                        Err(rollback) => return Err(StartError::Limits(format!("{error}; TUN restore failed: {rollback}"))),
+                    }
+                }
+                Err(StartError::Limits(error))
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ConfigPatch {
+    pub mode: Option<RoutingMode>,
+    pub unified_delay: Option<bool>,
+    pub tun: Option<bool>,
+    pub mixed_port: Option<u16>,
+    pub allow_lan: Option<bool>,
+    pub bind_ip: Option<Option<IpAddr>>,
+    pub skip_auth_prefixes: Option<Vec<crate::config::ipnet_like::IpNet>>,
 }
 
 impl ControlCore {
@@ -357,24 +449,11 @@ impl ControlCore {
     }
 
     /// Validate `yaml` against the live generation and build a replacement.
-    pub fn build_reload(&self, yaml: &str) -> Result<Arc<RuntimeSnapshot>, StartError> {
-        let loaded = crate::config::load_config(yaml, "<reload>")?;
+    fn build_reload(&self, loaded: &LoadedConfig) -> Result<Arc<RuntimeSnapshot>, StartError> {
         let current = self.runtime.snapshot();
-        if loaded.config.listen != current.config.listen {
-            return Err(StartError::Config(ConfigError::Unsupported(format!(
-                "mixed-port/bind-address cannot change on reload (listener is {}); restart the kernel to move it",
-                current.config.listen
-            ))));
-        }
-        if loaded.config.dns.listen != current.config.dns.listen {
+        if !loaded.config.controller.same_local_listeners(&current.config.controller) {
             return Err(StartError::Config(ConfigError::Unsupported(
-                "dns.listen cannot change on reload; restart the kernel to move the DNS server"
-                    .to_string(),
-            )));
-        }
-        if !loaded.config.controller.same_listeners(&current.config.controller) {
-            return Err(StartError::Config(ConfigError::Unsupported(
-                "external-controller/external-controller-unix/external-controller-tls/secret/external-controller-cors cannot change on reload; restart the kernel"
+                "external-controller-unix and external-controller-pipe cannot change on reload; restart the kernel"
                     .to_string(),
             )));
         }
@@ -382,7 +461,7 @@ impl ControlCore {
             dns.persist_fake_ip();
         }
         let (next, _) = build_runtime(
-            &loaded,
+            loaded,
             &self.geodata_dir,
             &self.base_dir,
             self.limits,
@@ -392,7 +471,26 @@ impl ControlCore {
     }
 
     /// Swap the live generation; the old one is released by its last session.
-    pub fn install_reload(&self, next: Arc<RuntimeSnapshot>) -> Result<(), StartError> {
+    pub fn install_reload(self: &Arc<Self>, next: Arc<RuntimeSnapshot>) -> Result<(), StartError> {
+        let _guard = self.reload_lock.lock().unwrap_or_else(|error| error.into_inner());
+        let current = self.runtime.snapshot();
+        let handle = self.runtime_handle.lock()
+            .unwrap_or_else(|error| error.into_inner()).clone();
+        let handle = handle.ok_or_else(|| StartError::Limits("listener runtime has stopped".into()))?;
+        if self.listener_updates.is_closed() {
+            return Err(StartError::Limits("listener runtime has stopped".into()));
+        }
+        let _runtime = handle.enter();
+        let next_context = self.session_for(next.clone());
+        let next_listeners = InboundListeners::prepare(next_context, self.listener_updates.borrow().as_deref())?;
+        let next_addr = next_listeners.primary.local_addr().expect("bound listener");
+        let controllers = crate::controller::TcpControllers::prepare(
+            &next.config.controller, &self, &self.controller_updates.borrow(), false,
+        )?;
+        let dns_changed = dns_addr(&next) != dns_addr(&current);
+        let dns = if dns_changed { prepare_dns(&next)? } else { None };
+        drop(_runtime);
+        self.apply_tun(next.config.clone())?;
         if let Some(stop) = self
             .runtime
             .scheduler_stop
@@ -403,27 +501,24 @@ impl ControlCore {
             let _ = stop.send(true);
         }
         let old = self.runtime.replace(next.clone());
+        self.listener_updates.send_replace(Some(Arc::new(next_listeners)));
+        self.controller_updates.send_replace(controllers);
+        if dns_changed {
+            self.dns_updates.send_replace(dns);
+        }
         let (scheduler_stop, scheduler_rx) = watch::channel(false);
         *self
             .runtime
             .scheduler_stop
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(scheduler_stop);
-        let handle = self
-            .runtime_handle
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        if let Some(handle) = handle {
-            let groups = next.groups.clone();
-            handle.spawn(async move {
-                groups.spawn_scheduler(scheduler_rx);
-            });
-        } else {
-            tracing::warn!("reload without a supervisor runtime; interval health checks are not scheduled");
-        }
+        let groups = next.groups.clone();
+        handle.spawn(async move {
+            groups.spawn_scheduler(scheduler_rx);
+        });
         self.set_identity({
             let mut identity = self.identity();
+            identity.listen = next_addr;
             identity.config_digest = next.config.digest.clone();
             identity.rules = next.rules.rule_count();
             identity.features = next.config.feature_summary();
@@ -433,11 +528,97 @@ impl ControlCore {
         Ok(())
     }
 
+    fn session_for(&self, runtime: Arc<RuntimeSnapshot>) -> Arc<SessionContext> {
+        Arc::new(SessionContext {
+            runtime,
+            limits: self.limits,
+            counters: self.counters.clone(),
+            connections: self.connections.clone(),
+        })
+    }
+
+    #[cfg(feature = "device-vpn")]
+    pub(crate) fn packet_session(&self) -> Arc<SessionContext> {
+        self.session_for(self.runtime.snapshot())
+    }
+
+    pub(crate) fn tun_enabled(&self) -> bool {
+        #[cfg(feature = "desktop-tun")]
+        if let Some(tun) = self.desktop_tun.lock().unwrap_or_else(|error| error.into_inner()).as_ref() {
+            return tun.active.is_some();
+        }
+        self.runtime.snapshot().config.tun.enable
+    }
+
+    fn apply_tun(self: &Arc<Self>, config: Arc<Config>) -> Result<(), StartError> {
+        #[cfg(feature = "desktop-tun")]
+        if let Some(tun) = self.desktop_tun.lock().unwrap_or_else(|error| error.into_inner()).as_mut() {
+            return tun.apply(self, config);
+        }
+        if config.tun.enable != self.tun_enabled() {
+            return Err(StartError::Config(ConfigError::Unsupported(
+                "this host does not support changing tun.enable".into(),
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn patch(self: &Arc<Self>, patch: ConfigPatch) -> Result<(), StartError> {
+        let _guard = self.reload_lock.lock().unwrap_or_else(|error| error.into_inner());
+        let handle = self.runtime_handle.lock().unwrap_or_else(|error| error.into_inner()).clone()
+            .ok_or_else(|| StartError::Limits("listener runtime has stopped".into()))?;
+        let current = self.runtime.snapshot();
+        let move_listener = patch.mixed_port.is_some() || patch.allow_lan.is_some() || patch.bind_ip.is_some();
+        let config = &current.config;
+        let next = if move_listener {
+            let mut next = (**config).clone();
+            next.allow_lan = patch.allow_lan.unwrap_or(config.allow_lan);
+            next.bind_ip = patch.bind_ip.unwrap_or(config.bind_ip);
+            let ip = if next.allow_lan {
+                next.bind_ip.unwrap_or(IpAddr::from([0, 0, 0, 0]))
+            } else {
+                next.bind_ip.filter(|ip| ip.is_loopback()).unwrap_or(IpAddr::from([127, 0, 0, 1]))
+            };
+            next.listen = SocketAddr::new(ip, patch.mixed_port.unwrap_or(config.listen.port()));
+            let next = Arc::new(current.with_config(next));
+            let _runtime = handle.enter();
+            let listeners = InboundListeners::prepare(self.session_for(next.clone()), self.listener_updates.borrow().as_deref())?;
+            Some((next, listeners))
+        } else {
+            None
+        };
+        if let Some(enable) = patch.tun {
+            if enable != self.tun_enabled() {
+                let mut config = (**config).clone();
+                config.tun.enable = enable;
+                self.apply_tun(Arc::new(config))?;
+            }
+        }
+        let runtime = next.as_ref().map_or(&current, |(next, _)| next);
+        if let Some(unified) = patch.unified_delay {
+            runtime.groups.set_unified_delay(unified);
+        }
+        if let Some(mode) = patch.mode {
+            runtime.set_mode(mode);
+        }
+        if let Some(prefixes) = patch.skip_auth_prefixes {
+            *runtime.skip_auth_prefixes.write().unwrap_or_else(|error| error.into_inner()) = Some(prefixes);
+        }
+        if let Some((next, listeners)) = next {
+            let mut identity = self.identity();
+            identity.listen = listeners.primary.local_addr().expect("bound listener");
+            self.runtime.replace(next);
+            self.listener_updates.send_replace(Some(Arc::new(listeners)));
+            self.set_identity(identity);
+        }
+        Ok(())
+    }
+
     /// `PUT /configs` implementation: build first, then swap.
-    pub fn reload(&self, yaml: &str) -> Result<Vec<String>, StartError> {
+    pub fn reload(self: &Arc<Self>, yaml: &str) -> Result<Vec<String>, StartError> {
         let loaded = crate::config::load_config(yaml, "<reload>")?;
         let warnings = loaded.warnings.clone();
-        let next = self.build_reload(yaml)?;
+        let next = self.build_reload(&loaded)?;
         self.install_reload(next)?;
         Ok(warnings)
     }
@@ -505,38 +686,6 @@ impl Kernel {
         validate_limits(&limits)?;
         let (runtime, warnings) = build_runtime(loaded, &geodata_dir, &base_dir, limits, options)?;
         let config = runtime.config.clone();
-        let dns = runtime.dns.clone();
-
-        // Bind with a short-lived current-thread runtime on this thread; the
-        // caller may itself be inside a tokio runtime (tests, hosts), so the
-        // long-lived runtime must never block here.
-        let requested = config.listen;
-        let listener =
-            std::net::TcpListener::bind(requested).map_err(|source| StartError::Bind {
-                addr: requested,
-                source: Arc::new(source),
-            })?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|source| StartError::Bind {
-                addr: requested,
-                source: Arc::new(source),
-            })?;
-        let local = listener.local_addr().map_err(|source| StartError::Bind {
-            addr: requested,
-            source: Arc::new(source),
-        })?;
-        let dns_listeners = match dns.as_ref().and_then(|dns| dns.listen_addr()) {
-            Some(addr) => Some(
-                crate::dns::bind_dns_listeners(addr)
-                    .map_err(|source| StartError::Bind {
-                        addr,
-                        source: Arc::new(source),
-                    })?,
-            ),
-            None => None,
-        };
-
         let counters = Arc::new(Counters::default());
         let connections = Arc::new(ConnectionRegistry::default());
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -551,40 +700,46 @@ impl Kernel {
             current: std::sync::RwLock::new(runtime.clone()),
             scheduler_stop: Mutex::new(Some(scheduler_stop)),
         });
-        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let supervisor_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("billow-kernel")
+            .enable_all()
+            .build()
+            .map_err(|error| StartError::Limits(format!("supervisor runtime: {error}")))?;
+        let runtime_handle = supervisor_runtime.handle().clone();
+        let bound = {
+            let _runtime = runtime_handle.enter();
+            InboundListeners::prepare(context, None).and_then(|listeners| {
+                prepare_dns(&runtime).map(|dns| (listeners, dns))
+            })
+        };
+        let (listeners, dns_listeners) = match bound {
+            Ok(bound) => bound,
+            Err(error) => {
+                supervisor_runtime.shutdown_background();
+                return Err(error);
+            }
+        };
+        let local = listeners.primary.local_addr().expect("bound listener");
+        let (listener_updates, listener_rx) = watch::channel(Some(Arc::new(listeners)));
+        let (dns_updates, dns_rx) = watch::channel(dns_listeners);
         let shared_for_thread = shared.clone();
         let supervisor = std::thread::Builder::new()
             .name("billow-kernel-supervisor".to_string())
             .spawn(move || {
                 supervisor_thread(
-                    listener,
-                    context,
+                    supervisor_runtime,
                     shared_for_thread,
-                    dns_listeners,
                     scheduler_rx,
                     stop_rx,
-                    started_tx,
+                    listener_rx,
+                    dns_rx,
                 )
             })
             .map_err(|e| StartError::Limits(format!("spawn supervisor: {e}")))?;
-        let runtime_handle = match started_rx.recv() {
-            Ok(Some(handle)) => handle,
-            Ok(None) => {
-                let _ = supervisor;
-                return Err(StartError::Limits(
-                    "supervisor runtime could not be built".to_string(),
-                ));
-            }
-            Err(e) => {
-                let _ = supervisor;
-                return Err(StartError::Limits(format!(
-                    "supervisor failed to start: {e}"
-                )));
-            }
-        };
-
         let mut identity = Identity::new(VERSION, local, &config, &geodata_dir, runtime.rules.rule_count());
         identity.listen = local;
+        let (controller_updates, controller_rx) = watch::channel(Default::default());
         let control = Arc::new(ControlCore {
             runtime: shared,
             identity: std::sync::RwLock::new(identity),
@@ -594,7 +749,15 @@ impl Kernel {
             limits,
             counters,
             connections,
-            runtime_handle: Mutex::new(Some(runtime_handle)),
+            runtime_handle: Mutex::new(Some(runtime_handle.clone())),
+            controller_updates,
+            listener_updates,
+            dns_updates,
+            reload_lock: Mutex::new(()),
+            #[cfg(feature = "desktop-tun")]
+            desktop_tun: Mutex::new(None),
+            #[cfg(feature = "desktop-tun")]
+            tun_failure: Arc::default(),
             log_bus: options
                 .log_bus
                 .clone()
@@ -606,7 +769,7 @@ impl Kernel {
             stop_tx,
             supervisor: Mutex::new(Some(supervisor)),
         };
-        let controller = crate::controller::Controller::start(&kernel);
+        let controller = crate::controller::Controller::start(&kernel, &runtime_handle, controller_rx);
         kernel.controller = controller;
         let identity = kernel.identity();
         info!(
@@ -621,14 +784,28 @@ impl Kernel {
     /// `feature = "device-vpn"`, and, later, a desktop TUN). The snapshot is
     /// the current generation, so a reload affects the next flow and an
     /// in-flight flow keeps the generation it started with.
-    #[cfg(feature = "device-vpn")]
-    pub(crate) fn packet_session(&self) -> Arc<SessionContext> {
-        Arc::new(SessionContext {
-            runtime: self.control.runtime.snapshot(),
-            limits: self.control.limits,
-            counters: self.control.counters.clone(),
-            connections: self.control.connections.clone(),
-        })
+    #[cfg(feature = "desktop-tun")]
+    pub fn configure_desktop_tun(&self, options: crate::desktop_tun::DesktopTunOptions) -> Result<(), StartError> {
+        let _guard = self.control.reload_lock.lock().unwrap_or_else(|error| error.into_inner());
+        let mut tun = self.control.desktop_tun.lock().unwrap_or_else(|error| error.into_inner());
+        if tun.is_some() {
+            return Err(StartError::Limits("desktop TUN control already initialized".into()));
+        }
+        let mut lifecycle = DesktopTunControl { options, active: None, config: None };
+        lifecycle.apply(&self.control, self.config())?;
+        *tun = Some(lifecycle);
+        Ok(())
+    }
+
+    #[cfg(feature = "desktop-tun")]
+    pub async fn wait_for_desktop_tun_loss(&self) {
+        loop {
+            self.control.tun_failure.notified().await;
+            let tun = self.control.desktop_tun.lock().unwrap_or_else(|error| error.into_inner());
+            if tun.as_ref().and_then(|tun| tun.active.as_ref()).is_some_and(|tun| !tun.running()) {
+                return;
+            }
+        }
     }
 
     /// Correlatable instance identity (uuid, pid, version, listener, config digest).
@@ -660,14 +837,11 @@ impl Kernel {
     pub fn controller_addrs(
         &self,
     ) -> (Option<SocketAddr>, Option<SocketAddr>, Option<PathBuf>) {
-        match &self.controller {
-            Some(controller) => (
-                controller.tcp_addr(),
-                controller.tls_addr(),
-                controller.unix_path().map(std::path::Path::to_path_buf),
-            ),
-            None => (None, None, None),
-        }
+        let (tcp, tls) = self.control.controller_updates.borrow().addresses();
+        let unix = self.controller.as_ref().and_then(|controller| {
+            controller.unix_path().map(std::path::Path::to_path_buf)
+        });
+        (tcp, tls, unix)
     }
 
     pub(crate) fn control(&self) -> Arc<ControlCore> {
@@ -786,7 +960,16 @@ impl Kernel {
         {
             let _ = stop.send(true);
         }
-        let _ = self.stop_tx.send(true);
+        {
+            let _guard = self.control.reload_lock.lock().unwrap_or_else(|error| error.into_inner());
+            self.control.runtime_handle.lock().unwrap_or_else(|error| error.into_inner()).take();
+            #[cfg(feature = "desktop-tun")]
+            drop(self.control.desktop_tun.lock().unwrap_or_else(|error| error.into_inner()).take());
+            self.control.listener_updates.send_replace(None);
+            self.control.dns_updates.send_replace(None);
+            self.control.controller_updates.send_replace(Default::default());
+            let _ = self.stop_tx.send(true);
+        }
         let handle = self
             .supervisor
             .lock()
@@ -940,6 +1123,7 @@ fn build_runtime(
     }
     let mode = config.mode.as_deref().and_then(RoutingMode::parse).unwrap_or(RoutingMode::Rule);
     let snapshot = Arc::new(RuntimeSnapshot {
+        skip_auth_prefixes: std::sync::RwLock::new(config.skip_auth_prefixes.clone()),
         config,
         mode: AtomicU8::new(mode as u8),
         rules,
@@ -973,59 +1157,124 @@ fn validate_limits(limits: &Limits) -> Result<(), StartError> {
 
 /// Supervisor thread: owns the long-lived runtime (listener, accept loop,
 /// session tasks) and drops it only after every session has been joined.
-fn supervisor_thread(
-    listener: std::net::TcpListener,
+struct InboundListeners {
     context: Arc<SessionContext>,
+    requested: SocketAddr,
+    primary: Arc<TcpListener>,
+    extra: Vec<(Arc<TcpListener>, Arc<ExtraInbound>)>,
+    forward_udp: Vec<forward_udp::Listener>,
+}
+
+impl InboundListeners {
+    fn prepare(context: Arc<SessionContext>, previous: Option<&Self>) -> Result<Self, StartError> {
+        let config = &context.runtime.config;
+        let mut available = HashMap::new();
+        if let Some(previous) = previous {
+            available.insert(previous.requested, previous.primary.clone());
+            available.extend(previous.extra.iter().map(|(socket, entry)| (entry.addr, socket.clone())));
+        }
+        let mut bind = |addr| {
+            if let Some(listener) = available.remove(&addr) {
+                return Ok(listener);
+            }
+            std::net::TcpListener::bind(addr)
+                .and_then(|listener| {
+                    listener.set_nonblocking(true)?;
+                    TcpListener::from_std(listener)
+                })
+                .map(Arc::new)
+                .map_err(|source| StartError::Bind { addr, source: Arc::new(source) })
+        };
+        let primary = bind(config.listen)?;
+        let mut extra = Vec::with_capacity(config.extra_inbounds.len());
+        let mut udp = previous.into_iter().flat_map(|previous| &previous.forward_udp)
+            .map(|listener| (listener.entry.addr, listener.socket.clone()))
+            .collect::<HashMap<_, _>>();
+        let mut forward_udp = Vec::new();
+        for entry in &config.extra_inbounds {
+            let entry = Arc::new(entry.clone());
+            let tcp = if entry.tcp {
+                let socket = bind(entry.addr)?;
+                extra.push((socket.clone(), entry.clone()));
+                Some(socket)
+            } else {
+                None
+            };
+            if entry.udp && matches!(entry.kind, InboundKind::Forward { .. }) {
+                let addr = tcp.as_ref().and_then(|socket| socket.local_addr().ok()).unwrap_or(entry.addr);
+                let socket = match udp.remove(&entry.addr) {
+                    Some(socket) if socket.local_addr().is_ok_and(|old| addr.port() == 0 || old == addr) => socket,
+                    _ => Arc::new(forward_udp::bind(addr)?),
+                };
+                forward_udp.push(forward_udp::Listener { socket, entry });
+            }
+        }
+        Ok(Self { requested: config.listen, context, primary, extra, forward_udp })
+    }
+}
+
+type DnsListeners = (Arc<tokio::net::UdpSocket>, Arc<TcpListener>);
+
+fn dns_addr(runtime: &RuntimeSnapshot) -> Option<SocketAddr> {
+    runtime.dns.as_ref().and_then(|dns| dns.listen_addr())
+}
+
+fn prepare_dns(runtime: &RuntimeSnapshot) -> Result<Option<DnsListeners>, StartError> {
+    dns_addr(runtime).map(|addr| {
+        crate::dns::bind_dns_listeners(addr)
+            .and_then(|(udp, tcp)| Ok((
+                Arc::new(tokio::net::UdpSocket::from_std(udp)?),
+                Arc::new(TcpListener::from_std(tcp)?),
+            )))
+            .map_err(|source| StartError::Bind { addr, source: Arc::new(source) })
+    }).transpose()
+}
+
+async fn supervise_dns(
+    mut listeners: watch::Receiver<Option<DnsListeners>>,
+    provider: crate::dns::DnsProvider,
+) {
+    loop {
+        let bound = listeners.borrow_and_update().clone();
+        if let Some((udp, tcp)) = bound {
+            let (stop, signal) = watch::channel(false);
+            let mut task = Box::pin(crate::dns::serve_bound_dns(provider.clone(), udp, tcp, signal));
+            let changed = tokio::select! {
+                _ = &mut task => listeners.changed().await,
+                changed = listeners.changed() => {
+                    let _ = stop.send(true);
+                    task.await;
+                    changed
+                }
+            };
+            if changed.is_err() { break; }
+        } else if listeners.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
+fn supervisor_thread(
+    runtime: tokio::runtime::Runtime,
     shared: Arc<SharedRuntime>,
-    dns_listeners: Option<(std::net::UdpSocket, std::net::TcpListener)>,
     scheduler_stop: watch::Receiver<bool>,
     mut stop: watch::Receiver<bool>,
-    started: std::sync::mpsc::SyncSender<Option<tokio::runtime::Handle>>,
+    listener_updates: watch::Receiver<Option<Arc<InboundListeners>>>,
+    dns_updates: watch::Receiver<Option<DnsListeners>>,
 ) {
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .thread_name("billow-kernel")
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(e) => {
-            let _ = started.send(None);
-            warn!("runtime build failed: {e}");
-            return;
-        }
-    };
-    let handle = runtime.handle().clone();
-    let _ = started.send(Some(handle));
     let result = runtime.block_on(async {
-        let listener = match TcpListener::from_std(listener) {
-            Ok(listener) => listener,
-            Err(e) => return Err(io::Error::other(format!("adopt listener: {e}"))),
+        shared.snapshot().groups.clone().spawn_scheduler(scheduler_stop);
+        let provider: crate::dns::DnsProvider = {
+            let shared = shared.clone();
+            Arc::new(move || shared.snapshot().dns.clone())
         };
-        // Interval health checks run on this runtime and stop with their
-        // generation (a reload sends the old generation's stop signal).
-        {
-            let runtime = context.runtime.clone();
-            runtime.groups.clone().spawn_scheduler(scheduler_stop);
-        }
-        // The optional DNS server (`dns.listen`) shares the same stop signal
-        // and reads the current generation on every query, so a reload
-        // replaces the answering config without rebinding the socket.
-        if let Some((udp, tcp)) = dns_listeners {
-            let provider: crate::dns::DnsProvider = {
-                let shared = shared.clone();
-                Arc::new(move || shared.snapshot().dns.clone())
-            };
-            tokio::spawn(crate::dns::serve_dns_with(provider, udp, tcp, stop.clone()));
-        }
-        let r = listen_loop(&listener, &mut stop, &context, &shared).await;
-        r
+        tokio::spawn(supervise_dns(dns_updates, provider));
+        tokio::spawn(forward_udp::serve(listener_updates.clone(), stop.clone()));
+        listen_loop(&mut stop, listener_updates).await
     });
     if let Err(e) = &result {
         warn!("listener stopped with error: {e}");
     }
-    // Drops every remaining task, connection and buffer owned by the runtime.
-    drop(runtime);
 }
 
 fn has_session_slot(context: &SessionContext) -> bool {
@@ -1035,11 +1284,10 @@ fn has_session_slot(context: &SessionContext) -> bool {
 /// Accept loop: one accept at a time, sessions tracked in a join set that is
 /// drained on every iteration so finished tasks release buffers promptly.
 async fn listen_loop(
-    listener: &TcpListener,
     stop: &mut watch::Receiver<bool>,
-    context: &Arc<SessionContext>,
-    shared: &Arc<SharedRuntime>,
+    mut listener_updates: watch::Receiver<Option<Arc<InboundListeners>>>,
 ) -> io::Result<()> {
+    let Some(mut listeners) = listener_updates.borrow_and_update().clone() else { return Ok(()); };
     let mut set: JoinSet<()> = JoinSet::new();
     let mut session_id: u64 = 0;
     loop {
@@ -1051,31 +1299,31 @@ async fn listen_loop(
                 }
                 break;
             }
+            Ok(()) = listener_updates.changed() => {
+                let Some(next) = listener_updates.borrow_and_update().clone() else { break; };
+                listeners = next;
+            }
             done = set.join_next(), if !set.is_empty() => {
                 if let Some(Err(e)) = done {
                     warn!("session task panicked: {e}");
                 }
             }
-            accepted = listener.accept(), if has_session_slot(context) => {
-                let (stream, peer) = accepted?;
-                // Use the same generation for admission and the whole session.
-                let runtime = shared.snapshot();
-                if !runtime.config.allows_inbound(peer.ip()) {
+            accepted = accept_inbound(&listeners.primary, &listeners.extra), if has_session_slot(&listeners.context) => {
+                let (stream, peer, entry) = accepted?;
+                let session = listeners.context.clone();
+                if !session.runtime.config.allows_inbound(peer.ip()) {
                     continue;
                 }
                 session_id += 1;
-                context.counters.accepted.fetch_add(1, Ordering::Relaxed);
-                context.counters.active.fetch_add(1, Ordering::Relaxed);
+                session.counters.accepted.fetch_add(1, Ordering::Relaxed);
+                session.counters.active.fetch_add(1, Ordering::Relaxed);
                 let _ = stream.set_nodelay(true);
-                // Snapshot the generation at accept time: a concurrent reload
-                // affects the next connection, never one already in flight.
-                let session = Arc::new(SessionContext {
-                    runtime,
-                    limits: context.limits,
-                    counters: context.counters.clone(),
-                    connections: context.connections.clone(),
-                });
-                set.spawn(serve(stream, peer, session_id, session, stop.clone()));
+                let keepalive = session.runtime.config.tcp_keepalive;
+                outbound::apply_tcp_keepalive(&stream, keepalive);
+                set.spawn(outbound::with_tcp_keepalive(
+                    keepalive,
+                    serve(stream, peer, session_id, session, stop.clone(), entry),
+                ));
             }
         }
     }
@@ -1093,22 +1341,61 @@ async fn listen_loop(
     Ok(())
 }
 
+async fn accept_inbound(
+    primary: &TcpListener,
+    extra: &[(Arc<TcpListener>, Arc<ExtraInbound>)],
+) -> io::Result<(TcpStream, SocketAddr, Option<Arc<ExtraInbound>>)> {
+    if extra.is_empty() {
+        return primary.accept().await.map(|(stream, peer)| (stream, peer, None));
+    }
+    let accept_extra = std::future::poll_fn(|cx| {
+        for (listener, config) in extra {
+            if let std::task::Poll::Ready(result) = listener.poll_accept(cx) {
+                return std::task::Poll::Ready(result.map(|(stream, peer)| (stream, peer, Some(config.clone()))));
+            }
+        }
+        std::task::Poll::Pending
+    });
+    tokio::select! {
+        result = primary.accept() => result.map(|(stream, peer)| (stream, peer, None)),
+        result = accept_extra => result,
+    }
+}
+
 async fn serve(
     mut stream: TcpStream,
     peer: SocketAddr,
     id: u64,
     context: Arc<SessionContext>,
     mut stop: watch::Receiver<bool>,
+    entry: Option<Arc<ExtraInbound>>,
 ) {
     // The inbound request is read before the stop-aware select: the bytes
     // arrive with the accept, and reading them here keeps the relay framed by
     // the select below, where a stop request cuts live tunnels too.
-    let request = tokio::time::timeout(
-        context.limits.handshake_timeout,
-        inbound::accept_request_with_auth(&mut stream, &context.runtime.auth),
-    )
-    .await
-    .unwrap_or(Err(HandshakeError::TooLarge));
+    let no_auth = InboundAuth::none();
+    let configured_auth = entry.as_ref().and_then(|entry| entry.auth.as_ref()).unwrap_or(&context.runtime.auth);
+    let auth = if context.runtime.skip_inbound_auth(peer.ip()) {
+        &no_auth
+    } else {
+        configured_auth
+    };
+    let kind = entry.as_ref().map_or(&InboundKind::Mixed, |entry| &entry.kind);
+    let request = match kind {
+        InboundKind::Forward { host, port } => Ok(inbound::Request {
+            host: host.clone(),
+            port: *port,
+            protocol: inbound::Protocol::Forward,
+            command: inbound::Command::Connect,
+            headers: Vec::new(),
+        }),
+        _ => tokio::time::timeout(
+            context.limits.handshake_timeout,
+            inbound::accept_filtered_request(
+                &mut stream, auth, *kind != InboundKind::Http, *kind != InboundKind::Socks,
+            ),
+        ).await.unwrap_or(Err(HandshakeError::TooLarge)),
+    };
     // `DELETE /connections/:id` notifies this future, which drops the client
     // and upstream sockets exactly like a kernel stop does.
     let closed = Arc::new(tokio::sync::Notify::new());
@@ -1122,7 +1409,7 @@ async fn serve(
             debug!(session = id, "closed by the control API");
             None
         }
-        outcome = serve_request(stream, peer, id, request, &context, &closed) => Some(outcome),
+        outcome = serve_request(stream, peer, id, request, &context, &closed, auth, entry.as_deref()) => Some(outcome),
     };
     let Some(outcome) = outcome else {
         context.counters.active.fetch_sub(1, Ordering::Relaxed);
@@ -1202,6 +1489,7 @@ impl EngineRoute {
     }
 
     async fn connect_selected(&self, selected: Selected, host: &str, port: u16) -> io::Result<RouteStreamBox> {
+        outbound::with_tcp_keepalive(self.config.tcp_keepalive, async {
             match selected {
                 Selected::Direct => {
                     let stream = crate::outbound::connect_bound_str(&host, port).await?;
@@ -1210,7 +1498,8 @@ impl EngineRoute {
                     Ok(stream)
                 }
                 Selected::Proxy { proxy, .. } => {
-                    let hops = chain_for(&self.config, &proxy);
+                    let chain = self.groups()?.proxy_chain(&proxy, NetworkKind::Tcp).map_err(io::Error::other)?;
+                    let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                     let dialed = outbound::dial_chain(
                         &hops,
                         &outbound::Target {
@@ -1229,6 +1518,7 @@ impl EngineRoute {
                     format!("DNS upstream {host}:{port} rejected by group"),
                 )),
             }
+        }).await
     }
 }
 
@@ -1555,24 +1845,6 @@ pub(crate) fn rule_payload_text(matcher: &Matcher) -> String {
     payload.to_string()
 }
 
-pub(crate) fn chain_for<'a>(
-    config: &'a Config,
-    proxy: &'a crate::proxies::Proxy,
-) -> Vec<&'a crate::proxies::Proxy> {
-    let mut hops = vec![proxy];
-    let mut current = proxy.dialer_proxy();
-    while let Some(name) = current {
-        match config.proxies.iter().find(|candidate| candidate.name == name) {
-            Some(next) => {
-                hops.push(next);
-                current = next.dialer_proxy();
-            }
-            None => break,
-        }
-    }
-    hops
-}
-
 async fn serve_request(
     mut client: TcpStream,
     peer: SocketAddr,
@@ -1580,6 +1852,8 @@ async fn serve_request(
     request: Result<inbound::Request, HandshakeError>,
     context: &SessionContext,
     closed: &Arc<tokio::sync::Notify>,
+    auth: &InboundAuth,
+    entry: Option<&ExtraInbound>,
 ) -> Result<(), SessionOutcome> {
     let limits = context.limits;
     let counters = &context.counters;
@@ -1593,13 +1867,17 @@ async fn serve_request(
         }
     };
     let protocol = request.protocol;
-    if protocol == inbound::Protocol::HttpConnect && !inbound::http_authorized(&request, &context.runtime.auth) {
+    if protocol == inbound::Protocol::HttpConnect && !inbound::http_authorized(&request, auth) {
         info!(session = id, peer = %peer, "HTTP CONNECT without a valid Proxy-Authorization");
         inbound::reply_http_auth_required(&mut client).await;
         return Err(SessionOutcome::Failed);
     }
     if request.command == inbound::Command::UdpAssociate {
-        return serve_udp_associate(client, peer, id, context, config).await;
+        if entry.is_some_and(|entry| !entry.udp) {
+            inbound::reply_failure(&mut client, protocol, 0x07).await;
+            return Err(SessionOutcome::Rejected);
+        }
+        return serve_udp_associate(client, peer, id, context, config, entry.and_then(|entry| entry.proxy)).await;
     }
     let raw_ip: Option<IpAddr> = request.host.parse().ok();
     // Pinned `preHandleMetadata`: a fake-ip/redir-host mapped address becomes
@@ -1612,18 +1890,27 @@ async fn serve_request(
             return Err(SessionOutcome::Failed);
         }
     };
+    let inbound_port = client.local_addr().map(|address| address.port()).unwrap_or(context.listen_port());
     let mut target = Target::new(&host, ip)
         .with_port(request.port)
         .with_network(NetworkKind::Tcp)
         .with_source(peer.ip(), peer.port())
         .with_inbound(
-            context.listen_port(),
+            inbound_port,
             match protocol {
                 inbound::Protocol::Socks5 => InType::Socks5,
                 inbound::Protocol::HttpConnect => InType::Https,
+                inbound::Protocol::Forward => InType::Tunnel,
             },
         );
-    let decision = rule_decision(context, &mut target).await;
+    let decision = match entry.and_then(|entry| entry.proxy) {
+        Some(action) => RuleMatch {
+            rule: crate::config::Rule { matcher: Matcher::Match, action, no_resolve: false },
+            index: usize::MAX,
+            action,
+        },
+        None => rule_decision(context, &mut target).await,
+    };
     let display_host = if host.is_empty() {
         ip.map(|ip| ip.to_string()).unwrap_or_default()
     } else {
@@ -1719,7 +2006,16 @@ async fn serve_request(
             (Box::new(stream) as Box<dyn outbound::Stream>, peer, "DIRECT")
         }
         Selected::Proxy { proxy, .. } => {
-            let hops = chain_for(config, &proxy);
+            let chain = match context.runtime.groups.proxy_chain(&proxy, NetworkKind::Tcp) {
+                Ok(chain) => chain,
+                Err(error) => {
+                    warn!(session = id, proxy = %proxy.name, "outbound dial failed: {error}");
+                    context.runtime.groups.note_dial_failure(&group_path, &error.to_string());
+                    inbound::reply_failure(&mut client, protocol, 0x01).await;
+                    return Err(SessionOutcome::Failed);
+                }
+            };
+            let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
             let dial_host = if host.is_empty() {
                 ip.map(|ip| ip.to_string()).unwrap_or_default()
             } else {
@@ -1798,9 +2094,10 @@ async fn serve_request(
         kind: match protocol {
             inbound::Protocol::Socks5 => "Socks5",
             inbound::Protocol::HttpConnect => "HTTPS",
+            inbound::Protocol::Forward => "Tunnel",
         },
         network: "tcp",
-        inbound_port: context.listen_port(),
+        inbound_port,
         chains,
         rule: rule_kind,
         rule_payload,
@@ -1843,25 +2140,94 @@ async fn serve_request(
 /// time) plus one socket per transport actually used, so an association costs
 /// at most ~128 KiB regardless of how many destinations it talks to.
 async fn serve_udp_associate(
-    client: TcpStream,
+    mut client: TcpStream,
     peer: SocketAddr,
     id: u64,
     context: &SessionContext,
     config: &Config,
+    forced_proxy: Option<Action>,
 ) -> Result<(), SessionOutcome> {
-    // The association runs in its own session task, and a task-local scope is
-    // not inherited across `tokio::spawn`. Re-enter the engine's
-    // `proxy-server-nameserver` scope here so ss/ssr/socks5 server names are
-    // resolved the same way the TCP path resolves them.
-    match context.runtime.dns.clone() {
-        Some(dns) => {
-            outbound::with_proxy_dns(
-                dns,
-                serve_udp_associate_inner(client, peer, id, context, config),
-            )
-            .await
+    let local = client.local_addr().map_err(|_| SessionOutcome::Failed)?;
+    let relay = match tokio::net::UdpSocket::bind((local.ip(), 0)).await {
+        Ok(socket) => socket,
+        Err(error) => {
+            warn!(session = id, "UDP associate: cannot bind relay: {error}");
+            inbound::reply_failure(&mut client, inbound::Protocol::Socks5, 0x01).await;
+            return Err(SessionOutcome::Failed);
         }
-        None => serve_udp_associate_inner(client, peer, id, context, config).await,
+    };
+    let relay_addr = relay.local_addr().map_err(|_| SessionOutcome::Failed)?;
+    inbound::reply_udp_associate(&mut client, relay_addr).await.map_err(|_| SessionOutcome::Failed)?;
+    info!(session = id, peer = %peer, relay = %relay_addr, config = %config.digest, "UDP association established");
+    let mut source = UdpSource::Socks { relay, peer };
+    route_udp(Some(&mut client), &mut source, id, context, local.port(), forced_proxy).await
+}
+
+enum UdpSource {
+    Socks {
+        relay: tokio::net::UdpSocket,
+        peer: SocketAddr,
+    },
+    Forward {
+        relay: Arc<tokio::net::UdpSocket>,
+        peer: SocketAddr,
+        target: outbound::Target,
+        queue: tokio::sync::mpsc::Receiver<forward_udp::Packet>,
+    },
+}
+
+impl UdpSource {
+    async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        match self {
+            Self::Socks { relay, .. } => relay.recv_from(buffer).await,
+            Self::Forward { queue, peer, .. } => {
+                let packet = queue.recv().await.ok_or(io::ErrorKind::UnexpectedEof)?;
+                let len = packet.payload.len();
+                buffer[..len].copy_from_slice(&packet.payload);
+                Ok((len, *peer))
+            }
+        }
+    }
+
+    fn peer(&self) -> SocketAddr {
+        match self {
+            Self::Socks { peer, .. } | Self::Forward { peer, .. } => *peer,
+        }
+    }
+
+    fn datagram(&self, bytes: &[u8]) -> Option<outbound::udp::Datagram> {
+        match self {
+            Self::Socks { .. } => outbound::udp::parse_datagram(bytes),
+            Self::Forward { target, .. } => Some(outbound::udp::Datagram { target: target.clone(), offset: 0 }),
+        }
+    }
+
+    async fn send_reply(&self, from: &outbound::Target, payload: &[u8], peer: SocketAddr) {
+        match self {
+            Self::Socks { relay, .. } => {
+                let mut reply = outbound::udp::reply_header(from);
+                reply.extend_from_slice(payload);
+                let _ = relay.send_to(&reply, peer).await;
+            }
+            Self::Forward { relay, .. } => {
+                let _ = relay.send_to(payload, peer).await;
+            }
+        }
+    }
+}
+
+async fn route_udp(
+    client: Option<&mut TcpStream>,
+    source: &mut UdpSource,
+    id: u64,
+    context: &SessionContext,
+    inbound_port: u16,
+    forced_proxy: Option<Action>,
+) -> Result<(), SessionOutcome> {
+    let route = Box::pin(serve_udp_associate_inner(client, source, id, context, inbound_port, forced_proxy));
+    match context.runtime.dns.clone() {
+        Some(dns) => outbound::with_proxy_dns(dns, route).await,
+        None => route.await,
     }
 }
 
@@ -1874,10 +2240,23 @@ struct UotEntry {
     abort: tokio::task::AbortHandle,
 }
 
+impl Drop for UotEntry {
+    fn drop(&mut self) {
+        self.abort.abort();
+    }
+}
+
+fn forced_action(action: Action) -> RuleMatch {
+    let mut decision = RuleSet::fallthrough_match();
+    decision.action = action;
+    decision.rule.action = action;
+    decision
+}
+
 fn install_uot(
     map: &mut HashMap<outbound::udp::UotKey, UotEntry>,
     next_id: &mut u64,
-    events: &tokio::sync::mpsc::UnboundedSender<outbound::udp::UotEvent>,
+    events: &tokio::sync::mpsc::Sender<outbound::udp::UotEvent>,
     key: outbound::udp::UotKey,
     reader: outbound::udp::UotReader,
     writer: outbound::udp::UotWriter,
@@ -1918,44 +2297,30 @@ async fn send_on_uot(
 }
 
 async fn serve_udp_associate_inner(
-    mut client: TcpStream,
-    peer: SocketAddr,
+    mut client: Option<&mut TcpStream>,
+    udp: &mut UdpSource,
     id: u64,
     context: &SessionContext,
-    config: &Config,
+    inbound_port: u16,
+    forced_proxy: Option<Action>,
 ) -> Result<(), SessionOutcome> {
     let limits = context.limits;
     let counters = &context.counters;
-    let local = match client.local_addr() {
-        Ok(local) => local,
-        Err(e) => {
-            warn!(session = id, "UDP associate: no local address: {e}");
-            return Err(SessionOutcome::Failed);
-        }
-    };
-    let relay = match tokio::net::UdpSocket::bind((local.ip(), 0)).await {
-        Ok(socket) => socket,
-        Err(e) => {
-            warn!(session = id, "UDP associate: cannot bind relay: {e}");
-            inbound::reply_failure(&mut client, inbound::Protocol::Socks5, 0x01).await;
-            return Err(SessionOutcome::Failed);
-        }
-    };
-    let relay_addr = match relay.local_addr() {
-        Ok(addr) => addr,
-        Err(e) => {
-            warn!(session = id, "UDP associate: no relay address: {e}");
-            return Err(SessionOutcome::Failed);
-        }
-    };
-    if let Err(e) = inbound::reply_udp_associate(&mut client, relay_addr).await {
-        warn!(session = id, "UDP associate: reply failed: {e}");
-        return Err(SessionOutcome::Failed);
+    let peer = udp.peer();
+    let forwarding = matches!(udp, UdpSource::Forward { .. });
+    let in_type = if forwarding { InType::Tunnel } else { InType::Socks5 };
+    macro_rules! resolve_chain {
+        ($proxy:ident, $network:expr, $failed:ident) => {{
+            match context.runtime.groups.proxy_chain(&$proxy, $network) {
+                Ok(chain) => chain,
+                Err(error) => {
+                    warn!(session = id, proxy = %$proxy.name, "UDP dialer-proxy: {error}");
+                    $failed = true;
+                    continue;
+                }
+            }
+        }};
     }
-    info!(
-        session = id, peer = %peer, relay = %relay_addr, config = %config.digest,
-        "UDP association established"
-    );
 
     let mut client_udp: Option<SocketAddr> = None;
     let mut direct: Option<tokio::net::UdpSocket> = None;
@@ -1965,6 +2330,7 @@ async fn serve_udp_associate_inner(
     // it; in-flight replies of the previous family are dropped, which the log
     // records.
     let mut direct_v4 = true;
+    let mut direct_peer = None;
     let mut socks5: Option<outbound::socks5::Socks5Udp> = None;
     let mut ss: Option<outbound::udp::SsUdp> = None;
     let mut vless: Option<outbound::udp::VlessUdp> = None;
@@ -1992,7 +2358,7 @@ async fn serve_udp_associate_inner(
     // and reads every one of them concurrently; the relay mirrors that with a
     // writer map plus one reader task per association.
     let (uot_tx, mut uot_events) =
-        tokio::sync::mpsc::unbounded_channel::<outbound::udp::UotEvent>();
+        tokio::sync::mpsc::channel::<outbound::udp::UotEvent>(32);
     let mut uot_map: HashMap<outbound::udp::UotKey, UotEntry> = HashMap::new();
     let mut uot_next_id: u64 = 0;
     // One datagram buffer for the client, plus one reply buffer per transport
@@ -2131,7 +2497,12 @@ async fn serve_udp_associate_inner(
                 debug!(session = id, "UDP association idle timeout");
                 break 'associate;
             }
-            read = client.read(&mut control_probe) => {
+            read = async {
+                match &mut client {
+                    Some(client) => client.read(&mut control_probe).await,
+                    None => std::future::pending().await,
+                }
+            }, if client.is_some() => {
                 match read {
                     Ok(0) | Err(_) => break 'associate,
                     // Data on the control connection is not part of RFC 1928's
@@ -2143,9 +2514,7 @@ async fn serve_udp_associate_inner(
                 match event {
                     Some(outbound::udp::UotEvent::Datagram { from, payload }) => {
                         if let Some(client_udp) = client_udp {
-                            let mut reply = outbound::udp::reply_header(&from);
-                            reply.extend_from_slice(&payload);
-                            let _ = relay.send_to(&reply, client_udp).await;
+                            udp.send_reply(&from, &payload, client_udp).await;
                             counters
                                 .bytes_down
                                 .fetch_add(payload.len() as u64, Ordering::Relaxed);
@@ -2161,7 +2530,7 @@ async fn serve_udp_associate_inner(
                     None => {}
                 }
             }
-            received = relay.recv_from(&mut client_buf) => {
+            received = udp.recv(&mut client_buf) => {
                 let (read, source) = match received {
                     Ok(pair) => pair,
                     Err(e) => {
@@ -2179,7 +2548,7 @@ async fn serve_udp_associate_inner(
                     _ => {}
                 }
                 idle_deadline = tokio::time::Instant::now() + limits.udp_idle_timeout;
-                let Some(datagram) = outbound::udp::parse_datagram(&client_buf[..read]) else {
+                let Some(datagram) = udp.datagram(&client_buf[..read]) else {
                     debug!(session = id, "UDP datagram dropped: malformed or fragmented");
                     continue;
                 };
@@ -2202,9 +2571,12 @@ async fn serve_udp_associate_inner(
                 let mut udp_target = Target::new(&host, ip)
                     .with_port(datagram.target.port)
                     .with_network(NetworkKind::Udp)
-                    .with_source(peer.ip(), peer.port())
-                    .with_inbound(context.listen_port(), InType::Socks5);
-                let decision = rule_decision(context, &mut udp_target).await;
+                    .with_source(source.ip(), source.port())
+                    .with_inbound(inbound_port, in_type);
+                let decision = match forced_proxy {
+                    Some(action) => forced_action(action),
+                    None => rule_decision(context, &mut udp_target).await,
+                };
                 let action = decision.action;
                 if matches!(action, Action::Reject | Action::RejectDrop) {
                     debug!(session = id, target = %datagram.target.host, rule = %decision, "UDP REJECT");
@@ -2265,10 +2637,11 @@ async fn serve_udp_associate_inner(
                         let wants_v4 = destination.is_ipv4();
                         if direct.is_none() || wants_v4 != direct_v4 {
                             let bind = if wants_v4 { "0.0.0.0:0" } else { "[::]:0" };
-                            match tokio::net::UdpSocket::bind(bind).await {
+                            match outbound::bind_udp_str(bind).await {
                                 Ok(socket) => {
                                     direct = Some(socket);
                                     direct_v4 = wants_v4;
+                                    direct_peer = None;
                                     direct_buf = Some(vec![0u8; outbound::udp::MAX_DATAGRAM]);
                                     direct_eof = false;
                                 }
@@ -2280,11 +2653,28 @@ async fn serve_udp_associate_inner(
                             }
                         }
                         let socket = direct.as_ref().expect("bound above");
-                        socket.send_to(payload, destination).await.map(|_| ())
+                        if forwarding {
+                            if direct_peer != Some(destination) {
+                                if let Err(error) = socket.connect(destination).await {
+                                    debug!(session = id, "UDP tunnel connect: {error}");
+                                    failed = true;
+                                    continue;
+                                }
+                                direct_peer = Some(destination);
+                            }
+                            socket.send(payload).await.map(|_| ())
+                        } else {
+                            socket.send_to(payload, destination).await.map(|_| ())
+                        }
                     }
                     Some(proxy) => match &proxy.protocol {
                         crate::proxies::Protocol::Socks5(option) if option.udp => {
                             if socks5.is_none() {
+                                if resolve_chain!(proxy, NetworkKind::Udp, failed).len() > 1 {
+                                    warn!(session = id, proxy = %proxy.name, "UDP transport cannot use a dialer-proxy hop");
+                                    failed = true;
+                                    continue;
+                                }
                                 match outbound::with_dialer(
                                     proxy.dialer.clone(),
                                     outbound::socks5::Socks5Udp::connect(
@@ -2320,7 +2710,8 @@ async fn serve_udp_associate_inner(
                                 target: outgoing.clone(),
                             };
                             if !uot_map.contains_key(&key) {
-                                let hops = chain_for(config, &proxy);
+                                let chain = resolve_chain!(proxy, NetworkKind::Tcp, failed);
+                                let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                 match outbound::with_dialer(
                                     proxy.dialer.clone(),
                                     outbound::udp::SsUot::connect(
@@ -2355,7 +2746,8 @@ async fn serve_udp_associate_inner(
                         }
                         crate::proxies::Protocol::Vless(option) if option.udp => {
                             if vless.is_none() {
-                                let hops = chain_for(config, &proxy);
+                                let chain = resolve_chain!(proxy, NetworkKind::Tcp, failed);
+                                let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                 match outbound::udp::VlessUdp::connect(
                                     option,
                                     &hops,
@@ -2387,7 +2779,8 @@ async fn serve_udp_associate_inner(
                                 target: outgoing.clone(),
                             };
                             if !uot_map.contains_key(&key) {
-                                let hops = chain_for(config, &proxy);
+                                let chain = resolve_chain!(proxy, NetworkKind::Tcp, failed);
+                                let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                 match outbound::with_dialer(
                                     proxy.dialer.clone(),
                                     outbound::udp::AnytlsUot::connect(
@@ -2425,7 +2818,8 @@ async fn serve_udp_associate_inner(
                                 // XUDP and packet-addr carry the destination per
                                 // frame, so one association serves every target.
                                 if vmess.is_none() {
-                                    let hops = chain_for(config, &proxy);
+                                    let chain = resolve_chain!(proxy, NetworkKind::Tcp, failed);
+                                    let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                     match outbound::with_dialer(
                                         proxy.dialer.clone(),
                                         outbound::udp::VmessUdp::connect(
@@ -2463,7 +2857,8 @@ async fn serve_udp_associate_inner(
                                     target: outgoing.clone(),
                                 };
                                 if !uot_map.contains_key(&key) {
-                                    let hops = chain_for(config, &proxy);
+                                    let chain = resolve_chain!(proxy, NetworkKind::Tcp, failed);
+                                    let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                     match outbound::with_dialer(
                                         proxy.dialer.clone(),
                                         outbound::udp::VmessUdp::connect(
@@ -2502,7 +2897,8 @@ async fn serve_udp_associate_inner(
                         }
                         crate::proxies::Protocol::Shadowsocks(option) if option.udp => {
                             if ss.is_none() {
-                                let hops = chain_for(config, &proxy);
+                                let chain = resolve_chain!(proxy, NetworkKind::Udp, failed);
+                                let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                             match outbound::with_dialer(
                                 proxy.dialer.clone(),
                                 outbound::udp::SsUdp::connect(
@@ -2529,7 +2925,8 @@ async fn serve_udp_associate_inner(
                         }
                         crate::proxies::Protocol::Trojan(option) if option.udp => {
                             if trojan.is_none() {
-                                let hops = chain_for(config, &proxy);
+                                let chain = resolve_chain!(proxy, NetworkKind::Tcp, failed);
+                                let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                 match outbound::with_dialer(
                                     proxy.dialer.clone(),
                                     outbound::udp::TrojanUdp::connect(
@@ -2556,7 +2953,8 @@ async fn serve_udp_associate_inner(
                         }
                         crate::proxies::Protocol::Ssr(option) if option.udp => {
                             if ssr.is_none() {
-                                let hops = chain_for(config, &proxy);
+                                let chain = resolve_chain!(proxy, NetworkKind::Udp, failed);
+                                let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                 match outbound::with_dialer(
                                     proxy.dialer.clone(),
                                     outbound::udp::SsrUdp::connect(
@@ -2592,6 +2990,11 @@ async fn serve_udp_associate_inner(
                             if !reuse {
                                 gost = None;
                                 gost_target = None;
+                                if resolve_chain!(proxy, NetworkKind::Udp, failed).len() > 1 {
+                                    warn!(session = id, proxy = %proxy.name, "UDP transport cannot use a dialer-proxy hop");
+                                    failed = true;
+                                    continue;
+                                }
                                 match outbound::with_dialer(
                                     proxy.dialer.clone(),
                                     outbound::gost_relay::GostRelayUdp::connect(
@@ -2647,6 +3050,11 @@ async fn serve_udp_associate_inner(
                         }
                         crate::proxies::Protocol::Snell(option) if option.udp => {
                             if snell.as_ref().is_none_or(|(name, _)| name != &proxy.name) {
+                                if resolve_chain!(proxy, NetworkKind::Udp, failed).len() > 1 {
+                                    warn!(session = id, proxy = %proxy.name, "UDP transport cannot use a dialer-proxy hop");
+                                    failed = true;
+                                    continue;
+                                }
                                 let connect = outbound::with_dialer(
                                     proxy.dialer.clone(), outbound::snell_v6::SnellUdp::connect(option),
                                 );
@@ -2666,7 +3074,8 @@ async fn serve_udp_associate_inner(
                         }
                         crate::proxies::Protocol::Sudoku(option) if option.udp => {
                             if sudoku.is_none() {
-                                let hops = chain_for(config, &proxy);
+                                let chain = resolve_chain!(proxy, NetworkKind::Tcp, failed);
+                                let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                 match outbound::with_dialer(
                                     proxy.dialer.clone(),
                                     outbound::udp::SudokuUdp::connect(
@@ -2697,7 +3106,8 @@ async fn serve_udp_associate_inner(
                         }
                         crate::proxies::Protocol::TrustTunnel(option) if option.udp => {
                             if trusttunnel.is_none() {
-                                let hops = chain_for(config, &proxy);
+                                let chain = resolve_chain!(proxy, NetworkKind::Tcp, failed);
+                                let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                 match outbound::with_dialer(
                                     proxy.dialer.clone(),
                                     outbound::trusttunnel::TrustTunnelUdp::connect(
@@ -2783,7 +3193,8 @@ async fn serve_udp_associate_inner(
                             // outbound (`ProxyInfo.UDP: true`): one `udp=1`
                             // session carries every destination.
                             if hysteria.is_none() {
-                                let hops = chain_for(config, &proxy);
+                                let chain = resolve_chain!(proxy, NetworkKind::Udp, failed);
+                                let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                 match outbound::with_dialer(
                                     proxy.dialer.clone(),
                                     outbound::udp::HysteriaUdp::connect(
@@ -2817,7 +3228,8 @@ async fn serve_udp_associate_inner(
                             // outbound: one QUIC datagram session serves every
                             // destination, so the association is reused.
                             if hysteria2.is_none() {
-                                let hops = chain_for(config, &proxy);
+                                let chain = resolve_chain!(proxy, NetworkKind::Udp, failed);
+                                let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                 match outbound::with_dialer(
                                     proxy.dialer.clone(),
                                     outbound::udp::Hysteria2Udp::connect(
@@ -2853,12 +3265,14 @@ async fn serve_udp_associate_inner(
                                     target: outgoing.clone(),
                                 };
                                 if !uot_map.contains_key(&key) {
+                                    let chain = resolve_chain!(proxy, NetworkKind::Udp, failed);
+                                    let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                     match outbound::with_dialer(
                                         proxy.dialer.clone(),
                                         outbound::udp::TuicUot::connect(
                                             option,
                                             &outgoing,
-                                            &chain_for(config, &proxy),
+                                            &hops,
                                             limits.dial_timeout,
                                             &context.runtime.tls,
                                         ),
@@ -2886,7 +3300,8 @@ async fn serve_udp_associate_inner(
                                 send_on_uot(&mut uot_map, &key, payload).await
                             } else {
                                 if tuic.is_none() {
-                                    let hops = chain_for(config, &proxy);
+                                    let chain = resolve_chain!(proxy, NetworkKind::Udp, failed);
+                                    let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                     match outbound::with_dialer(
                                         proxy.dialer.clone(),
                                         outbound::tuic::TuicUdp::connect(
@@ -3055,9 +3470,7 @@ async fn serve_udp_associate_inner(
                             host: from.ip().to_string(),
                             port: from.port(),
                         };
-                        let mut reply = outbound::udp::reply_header(&target);
-                        reply.extend_from_slice(&buffer[..read]);
-                        let _ = relay.send_to(&reply, client_udp).await;
+                        udp.send_reply(&target, &buffer[..read], client_udp).await;
                         counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
                     }
                 }
@@ -3076,9 +3489,7 @@ async fn serve_udp_associate_inner(
                 }
                 if let (Ok(Some((from, read))), Some(buffer)) = (received, socks5_buf.as_ref()) {
                     if let Some(client_udp) = client_udp {
-                        let mut reply = outbound::udp::reply_header(&from);
-                        reply.extend_from_slice(&buffer[..read]);
-                        let _ = relay.send_to(&reply, client_udp).await;
+                        udp.send_reply(&from, &buffer[..read], client_udp).await;
                         counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
                     }
                 }
@@ -3100,9 +3511,7 @@ async fn serve_udp_associate_inner(
                 }
                 if let (Ok(Some((from, read))), Some(buffer)) = (received, ss_buf.as_ref()) {
                     if let Some(client_udp) = client_udp {
-                        let mut reply = outbound::udp::reply_header(&from);
-                        reply.extend_from_slice(&buffer[..read]);
-                        let _ = relay.send_to(&reply, client_udp).await;
+                        udp.send_reply(&from, &buffer[..read], client_udp).await;
                         counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
                     }
                 }
@@ -3124,9 +3533,7 @@ async fn serve_udp_associate_inner(
                 }
                 if let (Ok(Some((from, read))), Some(buffer)) = (received, vless_buf.as_ref()) {
                     if let Some(client_udp) = client_udp {
-                        let mut reply = outbound::udp::reply_header(&from);
-                        reply.extend_from_slice(&buffer[..read]);
-                        let _ = relay.send_to(&reply, client_udp).await;
+                        udp.send_reply(&from, &buffer[..read], client_udp).await;
                         counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
                     }
                 }
@@ -3148,9 +3555,7 @@ async fn serve_udp_associate_inner(
                 }
                 if let (Ok(Some((from, read))), Some(buffer)) = (received, vmess_buf.as_ref()) {
                     if let Some(client_udp) = client_udp {
-                        let mut reply = outbound::udp::reply_header(&from);
-                        reply.extend_from_slice(&buffer[..read]);
-                        let _ = relay.send_to(&reply, client_udp).await;
+                        udp.send_reply(&from, &buffer[..read], client_udp).await;
                         counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
                     }
                 }
@@ -3174,9 +3579,7 @@ async fn serve_udp_associate_inner(
                 }
                 if let (Ok(Some((from, read))), Some(buffer)) = (received, trojan_buf.as_ref()) {
                     if let Some(client_udp) = client_udp {
-                        let mut reply = outbound::udp::reply_header(&from);
-                        reply.extend_from_slice(&buffer[..read]);
-                        let _ = relay.send_to(&reply, client_udp).await;
+                        udp.send_reply(&from, &buffer[..read], client_udp).await;
                         counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
                     }
                 }
@@ -3195,9 +3598,7 @@ async fn serve_udp_associate_inner(
                 }
                 if let (Ok(Some((from, read))), Some(buffer)) = (received, ssr_buf.as_ref()) {
                     if let Some(client_udp) = client_udp {
-                        let mut reply = outbound::udp::reply_header(&from);
-                        reply.extend_from_slice(&buffer[..read]);
-                        let _ = relay.send_to(&reply, client_udp).await;
+                        udp.send_reply(&from, &buffer[..read], client_udp).await;
                         counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
                     }
                 }
@@ -3221,9 +3622,7 @@ async fn serve_udp_associate_inner(
                     (received, gost_buf.as_ref(), gost_target.as_ref())
                 {
                     if let Some(client_udp) = client_udp {
-                        let mut reply = outbound::udp::reply_header(bound);
-                        reply.extend_from_slice(&buffer[..read]);
-                        let _ = relay.send_to(&reply, client_udp).await;
+                        udp.send_reply(bound, &buffer[..read], client_udp).await;
                         counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
                     }
                 }
@@ -3242,9 +3641,7 @@ async fn serve_udp_associate_inner(
                 }
                 if let (Ok(Some((from, read))), Some(buffer)) = (received, masque_buf.as_ref()) {
                     if let Some(client_udp) = client_udp {
-                        let mut reply = outbound::udp::reply_header(&from);
-                        reply.extend_from_slice(&buffer[..read]);
-                        let _ = relay.send_to(&reply, client_udp).await;
+                        udp.send_reply(&from, &buffer[..read], client_udp).await;
                         counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
                     }
                 }
@@ -3260,9 +3657,7 @@ async fn serve_udp_associate_inner(
                     failed = true;
                 }
                 if let (Ok(Some((from, read))), Some(buffer), Some(client_udp)) = (received, snell_buf.as_ref(), client_udp) {
-                    let mut reply = outbound::udp::reply_header(&from);
-                    reply.extend_from_slice(&buffer[..read]);
-                    let _ = relay.send_to(&reply, client_udp).await;
+                    udp.send_reply(&from, &buffer[..read], client_udp).await;
                     counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
                 }
             }
@@ -3280,9 +3675,7 @@ async fn serve_udp_associate_inner(
                 }
                 if let (Ok(Some((from, read))), Some(buffer)) = (received, sudoku_buf.as_ref()) {
                     if let Some(client_udp) = client_udp {
-                        let mut reply = outbound::udp::reply_header(&from);
-                        reply.extend_from_slice(&buffer[..read]);
-                        let _ = relay.send_to(&reply, client_udp).await;
+                        udp.send_reply(&from, &buffer[..read], client_udp).await;
                         counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
                     }
                 }
@@ -3301,9 +3694,7 @@ async fn serve_udp_associate_inner(
                 }
                 if let (Ok(Some((from, read))), Some(buffer)) = (received, trusttunnel_buf.as_ref()) {
                     if let Some(client_udp) = client_udp {
-                        let mut reply = outbound::udp::reply_header(&from);
-                        reply.extend_from_slice(&buffer[..read]);
-                        let _ = relay.send_to(&reply, client_udp).await;
+                        udp.send_reply(&from, &buffer[..read], client_udp).await;
                         counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
                     }
                 }
@@ -3325,9 +3716,7 @@ async fn serve_udp_associate_inner(
                 }
                 if let (Ok(Some((from, read))), Some(buffer)) = (received, shadowquic_buf.as_ref()) {
                     if let Some(client_udp) = client_udp {
-                        let mut reply = outbound::udp::reply_header(&from);
-                        reply.extend_from_slice(&buffer[..read]);
-                        let _ = relay.send_to(&reply, client_udp).await;
+                        udp.send_reply(&from, &buffer[..read], client_udp).await;
                         counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
                     }
                 }
@@ -3346,9 +3735,7 @@ async fn serve_udp_associate_inner(
                 }
                 if let (Ok(Some((from, read))), Some(buffer)) = (received, hysteria_buf.as_ref()) {
                     if let Some(client_udp) = client_udp {
-                        let mut reply = outbound::udp::reply_header(&from);
-                        reply.extend_from_slice(&buffer[..read]);
-                        let _ = relay.send_to(&reply, client_udp).await;
+                        udp.send_reply(&from, &buffer[..read], client_udp).await;
                         counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
                     }
                 }
@@ -3369,9 +3756,7 @@ async fn serve_udp_associate_inner(
                 }
                 if let (Ok(Some((from, read))), Some(buffer)) = (received, hysteria2_buf.as_ref()) {
                     if let Some(client_udp) = client_udp {
-                        let mut reply = outbound::udp::reply_header(&from);
-                        reply.extend_from_slice(&buffer[..read]);
-                        let _ = relay.send_to(&reply, client_udp).await;
+                        udp.send_reply(&from, &buffer[..read], client_udp).await;
                         counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
                     }
                 }
@@ -3394,9 +3779,7 @@ async fn serve_udp_associate_inner(
                             host: from.ip().to_string(),
                             port: from.port(),
                         };
-                        let mut reply = outbound::udp::reply_header(&target);
-                        reply.extend_from_slice(&buffer[..read]);
-                        let _ = relay.send_to(&reply, client_udp).await;
+                        udp.send_reply(&target, &buffer[..read], client_udp).await;
                         counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
                     }
                 }
@@ -3415,19 +3798,12 @@ async fn serve_udp_associate_inner(
                 }
                 if let (Ok(Some((from, read))), Some(buffer)) = (received, tuic_buf.as_ref()) {
                     if let Some(client_udp) = client_udp {
-                        let mut reply = outbound::udp::reply_header(&from);
-                        reply.extend_from_slice(&buffer[..read]);
-                        let _ = relay.send_to(&reply, client_udp).await;
+                        udp.send_reply(&from, &buffer[..read], client_udp).await;
                         counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
                     }
                 }
             }
         }
-    }
-    // Retire every per-destination reader task with the association; a task
-    // must not outlive the client that owns the relay.
-    for (_, entry) in uot_map.drain() {
-        entry.abort.abort();
     }
     info!(session = id, "UDP association closed");
     if failed {
@@ -3484,8 +3860,7 @@ struct Relayed {
 /// Both directions run inside this one session future (a `select` over two
 /// pinned copies), so no extra task has to be scheduled, a stop request drops
 /// them with the session, and after the session ends nothing is left behind.
-/// Buffers are the same fixed size and a read stops while the writer is blocked
-/// (back-pressure).
+/// Each direction reads at most one chunk ahead of its writer.
 async fn relay(
     client: TcpStream,
     upstream: Box<dyn outbound::Stream>,
@@ -3548,23 +3923,22 @@ async fn relay(
 /// this host (darwin reactor) while the peer suite's extra processes run.
 /// `AsyncRead::read` is cancel-safe, so re-polling cannot lose bytes; the
 /// backoff keeps an idle tunnel at a few wake-ups per second.
-const READ_RETRY_MIN: Duration = Duration::from_millis(1);
-const READ_RETRY_MAX: Duration = Duration::from_millis(128);
-
-async fn read_with_retry<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    buffer: &mut [u8],
-    interval: &mut Duration,
-) -> io::Result<usize> {
+#[cfg(target_os = "macos")]
+async fn with_relay_read_retry<F: std::future::Future>(read: F) -> F::Output {
+    const MIN: Duration = Duration::from_millis(1);
+    const MAX: Duration = Duration::from_millis(128);
+    let mut interval = MIN;
+    tokio::pin!(read);
     loop {
-        match tokio::time::timeout(*interval, reader.read(buffer)).await {
-            Ok(result) => {
-                *interval = READ_RETRY_MIN;
-                return result;
-            }
-            Err(_) => *interval = (*interval * 2).min(READ_RETRY_MAX),
+        match tokio::time::timeout(interval, &mut read).await {
+            Ok(result) => return result,
+            Err(_) => interval = (interval * 2).min(MAX),
         }
     }
+}
+
+thread_local! {
+    static RELAY_BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 async fn copy_half<R, W>(
@@ -3578,21 +3952,52 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    // Fixed-size buffer per direction; reads stop while the writer is blocked,
-    // which is the back-pressure on the sender.
-    let mut buffer = vec![0u8; buffer_size];
-    let mut interval = READ_RETRY_MIN;
+    use std::future::poll_fn;
+    use std::pin::Pin;
+    use std::task::{ready, Poll};
+    use tokio::io::ReadBuf;
+
     loop {
-        let n = match read_with_retry(&mut reader, &mut buffer, &mut interval).await {
+        let mut pending = Vec::new();
+        // A pending read holds no flow buffer. Try the write in the same poll
+        // and retain only the bytes that cannot be handed to it immediately.
+        let transfer = poll_fn(|cx| {
+            RELAY_BUFFER.with_borrow_mut(|scratch| {
+                if scratch.len() < buffer_size {
+                    scratch.resize(buffer_size, 0);
+                }
+                let mut read = ReadBuf::new(&mut scratch[..buffer_size]);
+                match ready!(Pin::new(&mut reader).poll_read(cx, &mut read)) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {
+                        return Poll::Ready(Ok(0));
+                    }
+                    Err(error) => return Poll::Ready(Err(error)),
+                }
+                let data = read.filled();
+                if data.is_empty() {
+                    return Poll::Ready(Ok(0));
+                }
+                let written = match Pin::new(&mut writer).poll_write(cx, data) {
+                    Poll::Pending => 0,
+                    Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                    Poll::Ready(result) => result?,
+                };
+                pending.extend_from_slice(&data[written..]);
+                Poll::Ready(Ok(data.len()))
+            })
+        });
+        #[cfg(target_os = "macos")]
+        let transfer = with_relay_read_retry(transfer);
+        let n = match transfer.await {
             Ok(0) => break,
             Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => break,
-            Err(e) => {
-                debug!("read failed: {e}");
+            Err(error) => {
+                debug!("relay failed: {error}");
                 return true;
             }
         };
-        if let Err(e) = writer.write_all(&buffer[..n]).await {
+        if let Err(e) = writer.write_all(&pending).await {
             debug!("write failed: {e}");
             return true;
         }
