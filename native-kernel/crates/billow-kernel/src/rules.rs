@@ -32,6 +32,7 @@ pub struct Target {
     pub in_type: Option<InType>,
     pub process_name: Option<String>,
     pub process_path: Option<String>,
+    pub(crate) process_checked: bool,
 }
 
 impl Target {
@@ -52,6 +53,7 @@ impl Target {
             in_type: None,
             process_name: None,
             process_path: None,
+            process_checked: false,
         }
     }
 
@@ -80,6 +82,7 @@ impl Target {
     pub fn with_process(mut self, name: Option<&str>, path: Option<&str>) -> Self {
         self.process_name = name.map(str::to_string);
         self.process_path = path.map(str::to_string);
+        self.process_checked = true;
         self
     }
 }
@@ -132,6 +135,8 @@ pub enum MatchStep {
     /// engine resolves it, then calls [`RuleSet::evaluate_step`] again with the
     /// same start index.
     NeedResolve,
+    /// The matching process rule requires the OS socket owner.
+    NeedProcess,
     /// No rule matched; the built-in DIRECT fallthrough applies.
     Fallthrough,
 }
@@ -142,6 +147,7 @@ enum Outcome {
     No,
     /// An IP-based rule needs the destination resolved first.
     Resolve,
+    Process,
 }
 
 /// Per-pass resolution state: the address learned earlier (or supplied by the
@@ -149,6 +155,7 @@ enum Outcome {
 struct ResolveState {
     ip: Option<IpAddr>,
     resolved: bool,
+    find_process: bool,
     /// `SUB-RULE`'s selected action from the rule that just matched.
     selected: Option<Action>,
 }
@@ -235,7 +242,7 @@ impl CompiledRuleSet {
                     }
                     match rule.matches_state(target, state, set, allow_resolve) {
                         Outcome::Yes => return Outcome::Yes,
-                        Outcome::Resolve => return Outcome::Resolve,
+                        pending @ (Outcome::Resolve | Outcome::Process) => return pending,
                         Outcome::No => {}
                     }
                 }
@@ -366,7 +373,7 @@ impl RuleSet {
             0,
         ) {
             MatchStep::Matched(found) => found,
-            MatchStep::NeedResolve | MatchStep::Fallthrough => RuleMatch {
+            MatchStep::NeedResolve | MatchStep::NeedProcess | MatchStep::Fallthrough => RuleMatch {
                 rule: Rule {
                     matcher: Matcher::Match,
                     action: Action::Direct,
@@ -383,9 +390,14 @@ impl RuleSet {
     /// name and no address is known yet; the caller resolves and calls again
     /// with the same `start` and `resolved: true`.
     pub fn evaluate_step(&self, target: &Target, input: MatchInput, start: usize) -> MatchStep {
+        self.evaluate_with_process(target, input, start, false)
+    }
+
+    pub(crate) fn evaluate_with_process(&self, target: &Target, input: MatchInput, start: usize, find_process: bool) -> MatchStep {
         let mut state = ResolveState {
             ip: input.ip,
             resolved: input.resolved,
+            find_process,
             selected: None,
         };
         let (domain_match, mut other) = match &self.domains {
@@ -406,6 +418,7 @@ impl RuleSet {
             let rule = &self.rules[index];
             match rule.matches_state(target, &mut state, self, true) {
                 Outcome::Resolve => return MatchStep::NeedResolve,
+                Outcome::Process => return MatchStep::NeedProcess,
                 Outcome::Yes => {
                     // `SUB-RULE` may choose a different outbound than its own
                     // action; the matching pass records it in the state.
@@ -430,7 +443,7 @@ impl RuleSet {
         target: &Target,
         state: &mut ResolveState,
         depth: usize,
-    ) -> Result<Option<Action>, ()> {
+    ) -> Result<Option<Action>, Outcome> {
         if depth > 32 {
             // The loader rejects cycles; the bound only protects a bug.
             return Ok(None);
@@ -440,7 +453,7 @@ impl RuleSet {
         };
         for rule in rules {
             match rule.matches_state(target, state, self, true) {
-                Outcome::Resolve => return Err(()),
+                pending @ (Outcome::Resolve | Outcome::Process) => return Err(pending),
                 Outcome::Yes => {
                     return Ok(Some(state.selected.take().unwrap_or(rule.source.action)))
                 }
@@ -464,14 +477,14 @@ impl CompiledRule {
             CompiledMatcher::SubRule { gate, name } => {
                 match gate.matches_state(target, state, set, allow) {
                     Outcome::No => Outcome::No,
-                    Outcome::Resolve => Outcome::Resolve,
+                    pending @ (Outcome::Resolve | Outcome::Process) => pending,
                     Outcome::Yes => match set.match_sub_rules(name, target, state, 0) {
                         Ok(Some(action)) => {
                             state.selected = Some(action);
                             Outcome::Yes
                         }
                         Ok(None) => Outcome::No,
-                        Err(()) => Outcome::Resolve,
+                        Err(pending) => pending,
                     },
                 }
             }
@@ -591,6 +604,7 @@ impl CompiledMatcher {
                 pattern,
                 regex,
             } => {
+                if state.find_process { return Outcome::Process; }
                 let value = match kind {
                     ProcessKind::Name => target.process_name.as_deref(),
                     ProcessKind::Path => target.process_path.as_deref(),
@@ -604,6 +618,7 @@ impl CompiledMatcher {
                 }
             }
             CompiledMatcher::ProcessWildcard { kind, pattern } => {
+                if state.find_process { return Outcome::Process; }
                 let value = match kind {
                     ProcessKind::Name => target.process_name.as_deref(),
                     ProcessKind::Path => target.process_path.as_deref(),
@@ -655,7 +670,7 @@ impl CompiledMatcher {
                     match rule.matches_state(target, state, set, allow_resolve) {
                         Outcome::Yes => {}
                         Outcome::No => return Outcome::No,
-                        Outcome::Resolve => return Outcome::Resolve,
+                        pending @ (Outcome::Resolve | Outcome::Process) => return pending,
                     }
                 }
                 return Outcome::Yes;
@@ -665,7 +680,7 @@ impl CompiledMatcher {
                     match rule.matches_state(target, state, set, allow_resolve) {
                         Outcome::Yes => return Outcome::Yes,
                         Outcome::No => {}
-                        Outcome::Resolve => return Outcome::Resolve,
+                        pending @ (Outcome::Resolve | Outcome::Process) => return pending,
                     }
                 }
                 return Outcome::No;
@@ -674,7 +689,7 @@ impl CompiledMatcher {
                 return match rule.matches_state(target, state, set, allow_resolve) {
                     Outcome::Yes => Outcome::No,
                     Outcome::No => Outcome::Yes,
-                    Outcome::Resolve => Outcome::Resolve,
+                    pending @ (Outcome::Resolve | Outcome::Process) => pending,
                 };
             }
             CompiledMatcher::Match => true,

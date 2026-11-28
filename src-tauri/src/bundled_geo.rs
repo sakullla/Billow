@@ -1,18 +1,21 @@
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use crate::packed::{self, PackedResource};
 
 const FILES: [&str; 4] = ["ASN.mmdb", "Country.mmdb", "GeoIP.dat", "GeoSite.dat"];
+const COUNTRY_NAMES: [&str; 3] = ["Country.mmdb", "geoip.db", "geoip.metadb"];
 
 fn usable_cache(path: &Path) -> bool { usable_geo(path, path) }
 
 fn usable_geo(path: &Path, name: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else { return false; };
     if !meta.is_file() || meta.len() == 0 { return false; }
-    if !matches!(name.extension().and_then(|ext| ext.to_str()), Some("mmdb" | "metadb" | "db")) { return true; }
+    if !name.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+        ["mmdb", "metadb", "db"].iter().any(|candidate| ext.eq_ignore_ascii_case(candidate))
+    }) { return true; }
     // Interrupted upstream downloads can leave nonempty MMDB files. Their
     // required metadata footer is missing; do not mistake them for user updates.
     let read_footer = || -> io::Result<bool> {
@@ -24,6 +27,18 @@ fn usable_geo(path: &Path, name: &Path) -> bool {
         Ok(footer.windows(marker.len()).any(|part| part == marker))
     };
     read_footer().unwrap_or(false)
+}
+
+pub fn country_file(home: &Path) -> Option<PathBuf> {
+    let canonical = home.join(COUNTRY_NAMES[0]);
+    if usable_cache(&canonical) { return Some(canonical); }
+    let mut candidates: Vec<_> = fs::read_dir(home).ok()?.flatten().filter_map(|entry| {
+        let name = entry.file_name();
+        let priority = COUNTRY_NAMES.iter().position(|alias| name.to_string_lossy().eq_ignore_ascii_case(alias))?;
+        Some((priority, entry.path()))
+    }).collect();
+    candidates.sort_unstable();
+    candidates.into_iter().map(|(_, path)| path).find(|path| usable_cache(path))
 }
 
 #[derive(Deserialize)]
@@ -51,16 +66,16 @@ pub fn seed_directory(resources: &Path, home: &Path) -> Result<(), String> {
         if usable_cache(&home.join(name)) { continue; }
         // Mihomo also recognises lowercase files and the historic MMDB filenames.
         let aliases: &[&str] = match name {
-            "Country.mmdb" => &["country.mmdb", "geoip.metadb", "GeoIP.metadb", "geoip.db"],
             "ASN.mmdb" => &["asn.mmdb"],
             "GeoIP.dat" => &["geoip.dat"],
             "GeoSite.dat" => &["geosite.dat"],
             _ => &[],
         };
-        if aliases.iter().any(|alias| usable_cache(&home.join(alias))) {
+        if (name == "Country.mmdb" && country_file(home).is_some())
+            || aliases.iter().any(|alias| usable_cache(&home.join(alias))) {
             // A broken canonical file must not shadow a valid user-updated alias.
             let destination = home.join(name);
-            if destination.exists() {
+            if destination.is_file() {
                 fs::remove_file(&destination).map_err(|error| format!("无法清理损坏的 GEO 数据：{name}：{error}"))?;
             }
             continue;
@@ -234,12 +249,13 @@ mod tests {
         fs::write(home.join("GeoIP.dat"), b"").unwrap();
         fs::write(home.join("geosite.dat"), b"user-updated").unwrap();
         fs::write(home.join("Country.mmdb"), b"broken-mmdb").unwrap();
-        fs::write(home.join("geoip.metadb"), b"user-mmdb\xab\xcd\xefMaxMind.commetadata").unwrap();
+        fs::write(home.join("GeoIP.DB"), b"user-mmdb\xab\xcd\xefMaxMind.commetadata").unwrap();
         seed_directory(&resources, &home).unwrap();
         assert!(usable_cache(&home.join("ASN.mmdb")));
         assert_eq!(fs::read(home.join("GeoIP.dat")).unwrap(), b"GeoIP.dat");
         assert_eq!(fs::read(home.join("geosite.dat")).unwrap(), b"user-updated");
         assert!(!home.join("Country.mmdb").exists());
+        assert_eq!(country_file(&home), Some(home.join("GeoIP.DB")));
         fs::remove_dir_all(&resources).unwrap();
         seed_directory(&resources, &home).unwrap();
         fs::remove_file(home.join("ASN.mmdb")).unwrap();

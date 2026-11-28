@@ -1403,6 +1403,14 @@ async fn connect_with_socket(
     }
     if !options.mtu_discovery {
         transport.mtu_discovery_config(None);
+    } else if cfg!(windows) {
+        // A 1500-byte adapter MTU does not guarantee Quinn's default 1452-byte
+        // UDP probe fits the path. Leave room for Windows tunnels and avoid
+        // repeated WSAEMSGSIZE while retaining discovery below that ceiling.
+        let upper = options.udp_mtu.map_or(1350, |mtu| mtu.saturating_add(3).clamp(1350, 1452));
+        let mut discovery = quinn::MtuDiscoveryConfig::default();
+        discovery.upper_bound(upper);
+        transport.mtu_discovery_config(Some(discovery));
     }
     if let Some(idle) = options.max_idle_timeout {
         let idle = quinn::IdleTimeout::try_from(idle).map_err(|_| DialError::Handshake {

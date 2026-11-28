@@ -1312,8 +1312,13 @@ fn stage_ios_config(
     })?;
     stage_provider_files(&mut value, &home, &staging)?;
     for name in ["ASN.mmdb", "Country.mmdb", "GeoIP.dat", "GeoSite.dat"] {
-        let source = home.join(name);
-        if source.is_file() {
+        let source = if name == "Country.mmdb" {
+            bundled_geo::country_file(&home)
+        } else {
+            let path = home.join(name);
+            path.is_file().then_some(path)
+        };
+        if let Some(source) = source {
             std::fs::copy(&source, staging.join(name)).map_err(|error| {
                 ios_vpn::IosVpnError::host(format!(
                     "iOS staging: copy {}: {error}",
@@ -2185,20 +2190,26 @@ fn autostart_enabled(_app: &AppHandle) -> Option<bool> {
 }
 
 #[tauri::command]
-fn set_autostart(app: AppHandle, enabled: bool) -> AppInfo {
+fn set_autostart(app: AppHandle, enabled: bool) -> Result<AppInfo, String> {
     #[cfg(desktop)]
     {
         use tauri_plugin_autostart::ManagerExt;
         let manager = app.autolaunch();
-        let _ = if enabled {
+        let result = if enabled {
             manager.enable()
         } else {
             manager.disable()
         };
+        result.map_err(|error| error.to_string())?;
     }
     #[cfg(not(desktop))]
     let _ = enabled;
-    app_info(app)
+    let info = app_info(app);
+    #[cfg(desktop)]
+    if info.autostart != Some(enabled) {
+        return Err("系统没有应用开机自启设置".to_string());
+    }
+    Ok(info)
 }
 
 #[tauri::command]
@@ -3271,6 +3282,15 @@ pub fn run() {
     // launch hands its arguments over and exits, and the deep-link feature lets
     // the running instance stage a `billow://` link it was started with.
     #[cfg(desktop)]
+    let autostart = {
+        let builder = tauri_plugin_autostart::Builder::new().arg("--autostart");
+        if engine::Engine::packaged() == Some(engine::Engine::Rust) {
+            builder.app_name("Billow-Rust")
+        } else {
+            builder
+        }
+    };
+    #[cfg(desktop)]
     let builder = builder
         .plugin(
             tauri_plugin_single_instance::Builder::new()
@@ -3292,10 +3312,7 @@ pub fn run() {
         // Global shortcuts (R39) and the notification a failed action sends.
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_autostart::init(
-        tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-        Some(vec!["--autostart"]),
-    ));
+        .plugin(autostart.build());
     builder
         .invoke_handler(tauri::generate_handler![
             app_update::check_mobile_app_update,

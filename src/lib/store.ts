@@ -1413,7 +1413,7 @@ export function createStore(backend: Backend) {
     if (connecting.value || !snapshot.value.connected) return Promise.resolve(undefined)
     return act('connect', () => backend.disconnect(), tr('已断开'), {
       action: { kind: 'disconnect' },
-      done: (next) => !next.connected,
+      done: (next) => !next.connected && !next.kernel_running,
     })
   }
 
@@ -1931,7 +1931,15 @@ export function createStore(backend: Backend) {
       }
     },
     async setAutostart(enabled: boolean) {
-      app.value = await backend.setAutostart(enabled)
+      if (busy.autostart) return
+      busy.autostart = true
+      try {
+        app.value = await backend.setAutostart(enabled)
+      } catch (error) {
+        toast(tr('无法更改开机自启：{0}', { 0: String(error) }), 'error')
+      } finally {
+        busy.autostart = false
+      }
     },
     async setBehavior(closeToTray: boolean, silentStart: boolean, releaseUiOnClose: boolean) {
       app.value = await backend.setAppBehavior(closeToTray, silentStart, releaseUiOnClose)

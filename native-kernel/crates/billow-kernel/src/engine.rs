@@ -144,6 +144,8 @@ pub(crate) struct OpenConnection {
     /// Pinned metadata `type`: `HTTP` or `Socks5`.
     pub kind: &'static str,
     pub network: &'static str,
+    pub process_name: Option<String>,
+    pub process_path: Option<String>,
     pub inbound_port: u16,
     pub chains: Vec<String>,
     pub rule: String,
@@ -1583,6 +1585,11 @@ async fn resolve_for_rules(context: &SessionContext, host: &str) -> Option<IpAdd
 /// by [`RuleSet::evaluate_step`]). `target.ip` is updated when a resolution
 /// happens so group resolution sees the same address.
 pub(crate) async fn rule_decision(context: &SessionContext, target: &mut Target) -> RuleMatch {
+    use crate::config::FindProcessMode;
+    let process_mode = context.runtime.config.find_process_mode;
+    if cfg!(windows) && process_mode == FindProcessMode::Always && !target.process_checked {
+        lookup_process(target).await;
+    }
     let action = match context.runtime.mode() {
         RoutingMode::Rule => None,
         RoutingMode::Direct => Some(Action::Direct),
@@ -1606,9 +1613,11 @@ pub(crate) async fn rule_decision(context: &SessionContext, target: &mut Target)
     }
     let mut input = MatchInput::default();
     loop {
-        match context.runtime.rules.evaluate_step(target, input, 0) {
+        let find_process = cfg!(windows) && process_mode == FindProcessMode::Strict && !target.process_checked;
+        match context.runtime.rules.evaluate_with_process(target, input, 0, find_process) {
             MatchStep::Matched(found) => return found,
             MatchStep::Fallthrough => return RuleSet::fallthrough_match(),
+            MatchStep::NeedProcess => lookup_process(target).await,
             MatchStep::NeedResolve => {
                 let host = target.host.clone();
                 input.ip = resolve_for_rules(context, &host).await;
@@ -1618,6 +1627,15 @@ pub(crate) async fn rule_decision(context: &SessionContext, target: &mut Target)
                 }
             }
         }
+    }
+}
+
+async fn lookup_process(target: &mut Target) {
+    target.process_checked = true;
+    if let Some(path) = crate::process::find(target.network, target.source_ip, target.source_port).await {
+        target.process_name = std::path::Path::new(&path).file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        target.process_path = Some(path);
     }
 }
 
@@ -1904,11 +1922,12 @@ async fn serve_request(
             },
         );
     let decision = match entry.and_then(|entry| entry.proxy) {
-        Some(action) => RuleMatch {
-            rule: crate::config::Rule { matcher: Matcher::Match, action, no_resolve: false },
-            index: usize::MAX,
-            action,
-        },
+        Some(action) => {
+            if cfg!(windows) && config.find_process_mode == crate::config::FindProcessMode::Always {
+                lookup_process(&mut target).await;
+            }
+            forced_action(action)
+        }
         None => rule_decision(context, &mut target).await,
     };
     let display_host = if host.is_empty() {
@@ -2097,6 +2116,8 @@ async fn serve_request(
             inbound::Protocol::Forward => "Tunnel",
         },
         network: "tcp",
+        process_name: target.process_name,
+        process_path: target.process_path,
         inbound_port,
         chains,
         rule: rule_kind,
@@ -2404,6 +2425,7 @@ async fn serve_udp_associate_inner(
     let mut tuic_eof = false;
     let mut l3_eof = false;
 
+    let mut process_owner: Option<(SocketAddr, tokio::time::Instant, Option<String>, Option<String>)> = None;
     'associate: loop {
         if direct_eof {
             direct = None;
@@ -2573,10 +2595,19 @@ async fn serve_udp_associate_inner(
                     .with_network(NetworkKind::Udp)
                     .with_source(source.ip(), source.port())
                     .with_inbound(inbound_port, in_type);
+                if let Some((peer, checked, name, path)) = &process_owner {
+                    if *peer == source && checked.elapsed() < Duration::from_secs(2) {
+                        udp_target = udp_target.with_process(name.as_deref(), path.as_deref());
+                    }
+                }
+                let cached = udp_target.process_checked;
                 let decision = match forced_proxy {
                     Some(action) => forced_action(action),
                     None => rule_decision(context, &mut udp_target).await,
                 };
+                if !cached && udp_target.process_checked {
+                    process_owner = Some((source, tokio::time::Instant::now(), udp_target.process_name.clone(), udp_target.process_path.clone()));
+                }
                 let action = decision.action;
                 if matches!(action, Action::Reject | Action::RejectDrop) {
                     debug!(session = id, target = %datagram.target.host, rule = %decision, "UDP REJECT");
@@ -3941,6 +3972,26 @@ thread_local! {
     static RELAY_BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+struct RelayTotals {
+    counter: Arc<AtomicU64>,
+    pending: u64,
+}
+
+impl RelayTotals {
+    fn flush(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        if pending != 0 {
+            self.counter.fetch_add(pending, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for RelayTotals {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 async fn copy_half<R, W>(
     mut reader: R,
     mut writer: W,
@@ -3957,6 +4008,7 @@ where
     use std::task::{ready, Poll};
     use tokio::io::ReadBuf;
 
+    let mut totals = RelayTotals { counter: total, pending: 0 };
     loop {
         let mut pending = Vec::new();
         // A pending read holds no flow buffer. Try the write in the same poll
@@ -3967,7 +4019,11 @@ where
                     scratch.resize(buffer_size, 0);
                 }
                 let mut read = ReadBuf::new(&mut scratch[..buffer_size]);
-                match ready!(Pin::new(&mut reader).poll_read(cx, &mut read)) {
+                let result = Pin::new(&mut reader).poll_read(cx, &mut read);
+                if result.is_pending() {
+                    totals.flush();
+                }
+                match ready!(result) {
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {
                         return Poll::Ready(Ok(0));
@@ -3997,13 +4053,22 @@ where
                 return true;
             }
         };
-        if let Err(e) = writer.write_all(&pending).await {
-            debug!("write failed: {e}");
-            return true;
+        if !pending.is_empty() {
+            totals.flush();
+            if let Err(e) = writer.write_all(&pending).await {
+                debug!("write failed: {e}");
+                return true;
+            }
         }
         bytes.fetch_add(n as u64, Ordering::Relaxed);
-        total.fetch_add(n as u64, Ordering::Relaxed);
+        // The per-flow counter stays live. Batch writes to the shared counter
+        // while the socket is actively draining without waiting.
+        totals.pending += n as u64;
+        if totals.pending >= 64 * 1024 {
+            totals.flush();
+        }
     }
+    totals.flush();
     // Shuts the write side only; the peer observes a FIN (half-close).
     let _ = writer.shutdown().await;
     false

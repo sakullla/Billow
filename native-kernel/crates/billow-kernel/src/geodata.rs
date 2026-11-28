@@ -1771,10 +1771,10 @@ impl Geodata {
                     data.geoip_dat.merge_dat(&bytes)?;
                 }
                 GeoIpSource::Mmdb => {
-                    let path = find_case_insensitive(dir, &["Country.mmdb", "country.mmdb"])
+                    let path = find_case_insensitive(dir, &["Country.mmdb", "geoip.db", "geoip.metadb"])
                         .ok_or_else(|| {
                             ConfigError::Unsupported(format!(
-                                "geodata-mode: false needs Country.mmdb in {} (GEOIP rules are configured); set geodata-mode: true to use GeoIP.dat",
+                                "geodata-mode: false needs Country.mmdb, geoip.db or geoip.metadb in {} (GEOIP rules are configured)",
                                 dir.display()
                             ))
                         })?;
@@ -1854,7 +1854,7 @@ fn find_case_insensitive(dir: &Path, names: &[&str]) -> Option<std::path::PathBu
         files.sort();
         for name in names {
             if let Some(found) = files.iter().find(|path| {
-                path.file_name()
+                path.is_file() && path.file_name()
                     .is_some_and(|file| file.to_string_lossy().eq_ignore_ascii_case(name))
             }) {
                 return Some(found.clone());
@@ -2011,6 +2011,21 @@ mod tests {
         assert_eq!(db.database_type(), "GeoLite2-Country");
         assert_eq!(db.country_codes("1.2.3.4".parse().unwrap()), ["zz"]);
         assert!(db.country_codes("200.1.2.3".parse().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn geodata_loads_mihomo_country_database_aliases() {
+        let dir = std::env::temp_dir().join(format!("billow-mmdb-alias-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("Country.mmdb")).unwrap();
+        for alias in ["geoip.metadb", "GeoIP.DB"] {
+            let path = dir.join(alias);
+            std::fs::write(&path, minimal_country_mmdb("CN")).unwrap();
+            let db = Geodata::load(&dir, GeoIpSource::Mmdb, false, true, false, &Default::default()).unwrap();
+            assert!(db.geoip_matcher("CN").unwrap().matches("1.2.3.4".parse().unwrap()));
+            drop(db);
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

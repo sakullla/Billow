@@ -209,7 +209,7 @@ pub fn plan(
                 tun.iproute2_table_index,
                 tun.iproute2_rule_index,
             ),
-            Platform::Windows => plan_routes_windows(&mut plan, &mut down, device, &v4, &v6),
+            Platform::Windows => plan_routes_windows(&mut plan, &mut down, device, addresses, &v4, &v6),
         }
     }
     down.reverse();
@@ -354,13 +354,14 @@ fn plan_addresses_windows(
             "static",
             v4_addr.as_str(),
             v4_mask.as_str(),
+            "store=active",
         ],
     ));
     for v6 in &addresses.v6 {
         let prefix = v6.to_string();
         plan.address.push(Command::new(
             NETSH,
-            ["interface", "ipv6", "add", "address", device, prefix.as_str()],
+            ["interface", "ipv6", "add", "address", device, prefix.as_str(), "store=active"],
         ));
     }
     plan.address.push(Command::new(
@@ -395,7 +396,7 @@ fn plan_addresses_windows(
         let prefix = v6.to_string();
         down.push(Command::new(
             NETSH,
-            ["interface", "ipv6", "delete", "address", device, prefix.as_str()],
+            ["interface", "ipv6", "delete", "address", device, prefix.as_str(), "store=active"],
         ));
     }
     let delete_addr = format!("addr={v4_addr}");
@@ -408,6 +409,7 @@ fn plan_addresses_windows(
             "address",
             name_arg.as_str(),
             delete_addr.as_str(),
+            "store=active",
         ],
     ));
 }
@@ -500,10 +502,14 @@ fn plan_routes_windows(
     plan: &mut RoutePlan,
     down: &mut Vec<Command>,
     device: &str,
+    addresses: &DeviceAddresses,
     v4: &[String],
     v6: &[String],
 ) {
     const NETSH: &str = "netsh";
+    let (peer4, peer6) = addresses.dns_servers();
+    let gateway4 = format!("nexthop={}", peer4.unwrap_or_else(|| addresses.v4.network()));
+    let gateway6 = format!("nexthop={}", peer6.unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
     for prefix in v4 {
         let prefix_arg = format!("prefix={prefix}");
         let interface_arg = format!("interface={device}");
@@ -516,7 +522,9 @@ fn plan_routes_windows(
                 "route",
                 prefix_arg.as_str(),
                 interface_arg.as_str(),
+                gateway4.as_str(),
                 "metric=0",
+                "store=active",
             ],
         ));
         down.push(Command::new(
@@ -528,6 +536,8 @@ fn plan_routes_windows(
                 "route",
                 prefix_arg.as_str(),
                 interface_arg.as_str(),
+                gateway4.as_str(),
+                "store=active",
             ],
         ));
     }
@@ -543,7 +553,9 @@ fn plan_routes_windows(
                 "route",
                 prefix_arg.as_str(),
                 interface_arg.as_str(),
+                gateway6.as_str(),
                 "metric=0",
+                "store=active",
             ],
         ));
         down.push(Command::new(
@@ -555,6 +567,8 @@ fn plan_routes_windows(
                 "route",
                 prefix_arg.as_str(),
                 interface_arg.as_str(),
+                gateway6.as_str(),
+                "store=active",
             ],
         ));
     }
@@ -896,7 +910,8 @@ pub fn plan_dns_windows(
                 &format!("name={device}"),
                 "static",
                 &v4.to_string(),
-                "primary",
+                "register=none",
+                "validate=no",
             ],
         ));
         plan.down.push(restore_windows_dns(device, "ipv4", saved4));
@@ -912,7 +927,8 @@ pub fn plan_dns_windows(
                 &format!("name={device}"),
                 "static",
                 &v6.to_string(),
-                "primary",
+                "register=none",
+                "validate=no",
             ],
         ));
         plan.down.push(restore_windows_dns(device, "ipv6", saved6));
@@ -1250,7 +1266,7 @@ mod tests {
         assert!(address.contains(&"netsh interface ipv4 set interface Billow metric=0".to_string()), "{address:?}");
         let up: Vec<String> = plan.up.iter().map(Command::render).collect();
         assert!(up.contains(
-            &"netsh interface ipv4 add route prefix=0.0.0.0/0 interface=Billow metric=0"
+            &"netsh interface ipv4 add route prefix=0.0.0.0/0 interface=Billow nexthop=198.18.0.2 metric=0 store=active"
                 .to_string()
         ), "{up:?}");
         let down: Vec<String> = plan.down.iter().map(Command::render).collect();
@@ -1288,7 +1304,7 @@ mod tests {
             vec!["networksetup -setdnsservers Wi-Fi 1.1.1.1"]
         );
         let windows = plan_dns_windows("Billow", &[], &[], v4, v6);
-        assert!(rendered(&windows.up)[0].contains("name=Billow static 198.18.0.2 primary"));
+        assert!(rendered(&windows.up)[0].contains("name=Billow static 198.18.0.2 register=none validate=no"));
         assert!(rendered(&windows.down).iter().any(|line| line.contains("dhcp")));
     }
 

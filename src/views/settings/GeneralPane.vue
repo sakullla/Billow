@@ -128,7 +128,7 @@ const desktopWindow = computed(() => Boolean(app.value && app.value.autostart !=
     </SettingsRow>
     <template v-if="desktopWindow && app">
       <SettingsRow :title="tr('开机自启')" :description="tr('登录系统后自动运行 Billow')" setting="autostart">
-        <Toggle :model-value="Boolean(app.autostart)" :label="tr('开机自启')" @update:model-value="store.setAutostart" />
+        <Toggle :model-value="Boolean(app.autostart)" :busy="store.busy.autostart" :label="tr('开机自启')" @update:model-value="store.setAutostart" />
       </SettingsRow>
       <SettingsRow
         v-if="app.autostart"

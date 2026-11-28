@@ -116,9 +116,9 @@ fn tun_config_accepts_the_billow_desktop_shape_and_rejects_by_name() {
     // Empty hijack list is accepted and means "never hijack".
     let loaded = load_config("mixed-port: 1\ntun: {enable: true, dns-hijack: []}\n", "t").unwrap();
     assert!(loaded.config.tun.dns_hijack.is_empty());
-    // Pinned defaults: dns-mode disabled and the default IPv6 device address.
+    // Omitted dns-mode leaves the platform to choose, and IPv6 has a default device address.
     let loaded = load_config("mixed-port: 1\ntun: {enable: true}\n", "t").unwrap();
-    assert_eq!(loaded.config.tun.dns_mode, TunDnsMode::Disabled);
+    assert_eq!(loaded.config.tun.dns_mode, TunDnsMode::Auto);
     assert_eq!(loaded.config.tun.inet6_address, ["fdfe:dcba:9876::1/126"]);
     let loaded = load_config(
         "mixed-port: 1\ntun: {enable: true, strict-route: true}\n",

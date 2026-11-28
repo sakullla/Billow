@@ -1582,6 +1582,7 @@ fn configs_json(runtime: &crate::engine::RuntimeSnapshot, tun_enabled: bool) -> 
     object.insert("inbound-mptcp".into(), json!(false));
     object.insert("mode".into(), json!(runtime.mode().as_str()));
     object.insert("unified-delay".into(), json!(runtime.groups.unified_delay()));
+    object.insert("find-process-mode".into(), json!(config.find_process_mode.as_str()));
     object.insert("log-level".into(), json!(config.log_level.clone().unwrap_or_else(|| "info".to_string())));
     object.insert("ipv6".into(), json!(config.ipv6));
     object.insert("geodata-mode".into(), json!(config.geodata_mode));
@@ -2316,8 +2317,8 @@ fn connection_json(entry: &Arc<OpenConnection>, dns_mode: &str) -> Value {
             "host": entry.host,
             "dnsMode": dns_mode,
             "uid": 0,
-            "process": "",
-            "processPath": "",
+            "process": entry.process_name.as_deref().unwrap_or_default(),
+            "processPath": entry.process_path.as_deref().unwrap_or_default(),
             "specialProxy": "",
             "specialRules": "",
             "remoteDestination": if entry.host.is_empty() { destination_ip } else { entry.host.clone() },
@@ -2992,7 +2993,44 @@ fn rss_bytes() -> u64 {
         }
         0
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct ProcessMemoryCounters {
+            size: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            peak_paged_pool_usage: usize,
+            paged_pool_usage: usize,
+            peak_non_paged_pool_usage: usize,
+            non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn K32GetProcessMemoryInfo(
+                process: *mut c_void,
+                counters: *mut ProcessMemoryCounters,
+                size: u32,
+            ) -> i32;
+        }
+
+        let size = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+        let mut counters = ProcessMemoryCounters { size, ..Default::default() };
+        // GetCurrentProcess is a pseudo-handle and does not need to be closed.
+        if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) } != 0 {
+            return counters.working_set_size as u64;
+        }
+        0
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         0
     }

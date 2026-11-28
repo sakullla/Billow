@@ -52,11 +52,20 @@ struct PoolState {
     expiry_running: bool,
 }
 
+impl PoolState {
+    fn discard_expired(&mut self, now: Instant) {
+        // put() assigns each deadline under the lock, so the front is oldest.
+        while self.streams.front().is_some_and(|idle| idle.expires <= now) {
+            self.streams.pop_front();
+        }
+    }
+}
+
 impl StreamPool {
     pub fn take(&self, key: &StreamKey) -> Option<RouteStreamBox> {
         let now = Instant::now();
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        state.streams.retain(|idle| idle.expires > now);
+        state.discard_expired(now);
         let index = state.streams.iter().rposition(|idle| &idle.key == key)?;
         state.streams.remove(index).map(|idle| idle.stream)
     }
@@ -82,8 +91,7 @@ impl StreamPool {
         self.state
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .streams
-            .retain(|idle| idle.expires > now);
+            .discard_expired(now);
     }
 
     async fn expire(pool: Weak<Self>) {
@@ -92,7 +100,7 @@ impl StreamPool {
                 let Some(pool) = pool.upgrade() else { return };
                 let mut state = pool.state.lock().unwrap_or_else(|error| error.into_inner());
                 let now = Instant::now();
-                state.streams.retain(|idle| idle.expires > now);
+                state.discard_expired(now);
                 match state.streams.front() {
                     Some(idle) => idle.expires,
                     None => {

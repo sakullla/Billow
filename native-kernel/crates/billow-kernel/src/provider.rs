@@ -682,7 +682,7 @@ fn read_rule_payload(
             }
         }
     }
-    let bytes = match read_vehicle(
+    let download = match read_vehicle(
         &provider.vehicle,
         provider.header.as_slice(),
         provider.size_limit,
@@ -724,7 +724,7 @@ fn read_rule_payload(
             )));
         }
     };
-    let entries = parse_rule_payload_bytes(provider.behavior, provider.format, &bytes).map_err(|e| {
+    let entries = parse_rule_payload_bytes(provider.behavior, provider.format, &download.bytes).map_err(|e| {
         ConfigError::Unsupported(format!(
             "rule-provider '{}' ({} {}): {e}",
             provider.name,
@@ -732,6 +732,7 @@ fn read_rule_payload(
             provider.format.as_str()
         ))
     })?;
+    download.save().map_err(|error| ConfigError::Unsupported(format!("rule-provider '{}': {error}", provider.name)))?;
     Ok(ProviderPayload {
         entries,
         format: provider.format,
@@ -817,6 +818,7 @@ fn read_proxy_payload(
     let filter = compile_provider_filters(provider, provider.filter.as_deref(), "filter")?;
     let exclude_filter =
         compile_provider_filters(provider, provider.exclude_filter.as_deref(), "exclude-filter")?;
+    let mut download = None;
     let raw = if matches!(provider.vehicle, ProviderVehicle::Inline) {
         serde_yaml::Value::Sequence(provider.payload.clone())
     } else {
@@ -840,8 +842,8 @@ fn read_proxy_payload(
             allow_fallback,
             provider.interval,
         ) {
-            Ok(bytes) => {
-                let text = std::str::from_utf8(&bytes).map_err(|e| {
+            Ok(payload) => {
+                let text = std::str::from_utf8(&payload.bytes).map_err(|e| {
                     ConfigError::Unsupported(format!(
                         "proxy-provider '{}': payload is not UTF-8: {e}",
                         provider.name
@@ -856,6 +858,7 @@ fn read_proxy_payload(
                 value.apply_merge().map_err(|e| {
                     ConfigError::Invalid(format!("proxy-provider '{}': invalid YAML merge: {e}", provider.name))
                 })?;
+                download = Some(payload);
                 match value.as_mapping().and_then(|mapping| {
                     mapping.get(serde_yaml::Value::String("proxies".to_string()))
                 }) {
@@ -970,6 +973,9 @@ fn read_proxy_payload(
             }
         }
     }
+    if let Some(download) = download {
+        download.save().map_err(|error| ConfigError::Unsupported(format!("proxy-provider '{}': {error}", provider.name)))?;
+    }
     Ok(proxies)
 }
 
@@ -1034,6 +1040,29 @@ fn apply_proxy_override(
     Ok(())
 }
 
+struct VehiclePayload {
+    bytes: Vec<u8>,
+    cache: Option<(PathBuf, bool)>,
+}
+
+impl VehiclePayload {
+    fn saved(bytes: Vec<u8>) -> Self {
+        Self { bytes, cache: None }
+    }
+
+    fn save(self) -> Result<(), String> {
+        if let Some((cache, generated)) = self.cache {
+            if let Err(error) = write_http_cache(&cache, &self.bytes) {
+                if !generated {
+                    return Err(format!("cannot write provider cache {}: {error}", cache.display()));
+                }
+                tracing::debug!(%error, "could not save automatic provider cache");
+            }
+        }
+        Ok(())
+    }
+}
+
 fn read_vehicle(
     vehicle: &ProviderVehicle,
     headers: &[(String, String)],
@@ -1042,7 +1071,7 @@ fn read_vehicle(
     tls: &Arc<ClientTls>,
     allow_cache: bool,
     interval: Option<Duration>,
-) -> Result<Vec<u8>, String> {
+) -> Result<VehiclePayload, String> {
     match vehicle {
         ProviderVehicle::Inline => Err("inline providers carry their payload in the YAML".to_string()),
         ProviderVehicle::File { path } => {
@@ -1050,7 +1079,7 @@ fn read_vehicle(
             let bytes = std::fs::read(&path)
                 .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
             check_limit(bytes.len(), size_limit)?;
-            Ok(bytes)
+            Ok(VehiclePayload::saved(bytes))
         }
         ProviderVehicle::Http { url, path } => {
             // Validate before the fetch so an out-of-root cache path cannot be
@@ -1075,23 +1104,15 @@ fn read_vehicle(
                     .is_some_and(|age| age < ttl)
             }) {
                 if let Some(content) = read_cached() {
-                    return Ok(content);
+                    return Ok(VehiclePayload::saved(content));
                 }
             }
             match http_get(url, headers, tls, size_limit) {
-                Ok(bytes) => {
-                    if let Err(error) = write_http_cache(&cache, &bytes) {
-                        if !generated {
-                            return Err(format!("cannot write provider cache {}: {error}", cache.display()));
-                        }
-                        tracing::debug!(%error, "could not save automatic provider cache");
-                    }
-                    Ok(bytes)
-                }
+                Ok(bytes) => Ok(VehiclePayload { bytes, cache: Some((cache, generated)) }),
                 Err(error) => {
                     if allow_cache {
                         if let Some(content) = read_cached() {
-                            return Ok(content);
+                            return Ok(VehiclePayload::saved(content));
                         }
                     }
                     Err(error)
@@ -1446,10 +1467,40 @@ mod http_cache_tests {
         let tls = Arc::new(ClientTls::new(&[]));
         let interval = Some(Duration::from_secs(60));
         let payload = || read_vehicle(&vehicle, &[], None, &directory, &tls, true, interval);
-        assert_eq!(payload().unwrap(), b"cache");
+        let first = payload().unwrap();
+        assert_eq!(first.bytes, b"cache");
+        first.save().unwrap();
         server.join().unwrap();
-        assert_eq!(payload().unwrap(), b"cache");
+        assert_eq!(payload().unwrap().bytes, b"cache");
         assert!(read_vehicle(&vehicle, &[], None, &directory, &tls, false, interval).is_err());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn invalid_mrs_download_preserves_the_last_good_cache() {
+        let directory = std::env::temp_dir().join(format!("billow-provider-{}", uuid::Uuid::new_v4()));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mrs = include_bytes!("../../../../src-tauri/testdata/domain.mrs");
+            for body in [mrs.as_slice(), b"invalid database".as_slice()] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut request = [0; 2048];
+                assert!(stream.read(&mut request).unwrap() > 0);
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+                stream.write_all(body).unwrap();
+            }
+        });
+        let yaml = format!("rule-providers:\n  test: {{type: http, url: 'http://{addr}/fixture', behavior: domain, format: mrs, interval: 60}}\n");
+        let config = crate::config::load_config(&yaml, "test").unwrap().config;
+        let tls = Arc::new(ClientTls::new(&[]));
+        let read = |allow_cache| read_rule_payload(&config.rule_providers[0], &directory, &tls, &mut Vec::new(), allow_cache);
+        let original = read(false).unwrap();
+        assert!(!original.entries.is_empty());
+        assert!(read(false).is_err());
+        server.join().unwrap();
+        assert_eq!(read(true).unwrap().entries, original.entries);
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

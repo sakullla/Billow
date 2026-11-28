@@ -1192,6 +1192,8 @@ async fn tcp_flow(
         source_port: key.src.port(),
         kind: "Tun",
         network: "tcp",
+        process_name: target.process_name.clone(),
+        process_path: target.process_path.clone(),
         inbound_port: session.listen_port(),
         chains: routed.chains.clone(),
         rule: routed.rule_kind.clone(),

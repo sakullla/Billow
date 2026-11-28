@@ -27,7 +27,7 @@ type ActiveQueries = Mutex<HashMap<Key, Weak<Query>>>;
 pub(super) struct Query {
     key: Key,
     active: Weak<ActiveQueries>,
-    pub result: OnceCell<Result<Message, DnsError>>,
+    pub result: OnceCell<Result<Arc<Message>, DnsError>>,
 }
 
 impl Drop for Query {
@@ -83,7 +83,7 @@ impl Cache {
         Some(message)
     }
 
-    pub fn put(&self, key: Key, message: &Message) {
+    pub fn put(&self, key: Key, message: Arc<Message>) {
         let ttl = if message.rcode == 2 {
             SERVER_FAILURE_TTL
         } else {
@@ -97,7 +97,7 @@ impl Cache {
         };
         if ttl > 0 && !message.truncated {
             let entry = Entry {
-                message: Arc::new(message.clone()),
+                message,
                 expires: Instant::now() + Duration::from_secs(u64::from(ttl)),
             };
             self.entries

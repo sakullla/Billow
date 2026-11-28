@@ -129,6 +129,9 @@ impl DesktopTun {
             None
         };
         if tun.auto_detect_interface && physical.is_none() {
+            if tun.auto_route {
+                return Err("desktop-tun: auto-detect-interface could not find the outbound interface for auto-route".to_string());
+            }
             tracing::warn!(
                 "desktop-tun: auto-detect-interface did not find a physical default route; kernel-originated sockets are not interface-bound"
             );
@@ -146,19 +149,17 @@ impl DesktopTun {
             physical.as_ref(),
             tun.effective_mtu(),
         )?;
-        let dns = plan_dns(platform, device.name(), tun, &addresses)?;
+        let dns = plan_dns(platform, device.name(), config, &addresses)?;
         let mut plan = routes;
         plan.up.extend(dns.up);
         let mut down = dns.down;
         down.extend(plan.down);
         plan.down = down;
-        apply_plan(&plan, &mut |command| run_command(command))?;
-
         let bound_interface = physical.as_ref().map(|route| route.interface.clone());
         if let Some(interface) = &bound_interface {
             // Anti-loop: every kernel-originated socket (proxy server, DIRECT
             // TCP/UDP, DNS queries) leaves through the physical interface
-            // instead of the TUN that just captured the default route.
+            // before the TUN captures the default route.
             crate::outbound::set_default_interface(Some(interface.clone()));
         }
 
@@ -170,20 +171,24 @@ impl DesktopTun {
         let tunnel = match start_tunnel(tunnel_options) {
             Ok(tunnel) => Arc::new(tunnel),
             Err(error) => {
-                rollback(&plan);
                 crate::outbound::set_default_interface(None);
                 return Err(format!("desktop-tun: engine: {error}"));
             }
         };
-        let pump = match Pump::start_with_notification(tunnel.clone(), device.clone(), options.egress_queue, on_failure) {
+        let mut pump = match Pump::start_with_notification(tunnel.clone(), device.clone(), options.egress_queue, on_failure) {
             Ok(pump) => pump,
             Err(error) => {
                 tunnel.stop();
-                rollback(&plan);
                 crate::outbound::set_default_interface(None);
                 return Err(error);
             }
         };
+        if let Err(error) = apply_plan(&plan, &mut |command| run_command(command)) {
+            pump.stop();
+            tunnel.stop();
+            crate::outbound::set_default_interface(None);
+            return Err(error);
+        }
         tracing::info!(
             device = device.name(),
             mtu = tun.effective_mtu(),
@@ -270,6 +275,11 @@ impl DesktopTun {
         if self.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
+        for command in &self.teardown {
+            if let Err(error) = run_command(command) {
+                tracing::debug!(command = %command.render(), %error, "desktop TUN teardown command failed");
+            }
+        }
         if let Some(pump) = self
             .pump
             .lock()
@@ -279,11 +289,6 @@ impl DesktopTun {
             pump.stop();
         }
         self.tunnel.stop();
-        for command in &self.teardown {
-            if let Err(error) = run_command(command) {
-                tracing::debug!(command = %command.render(), %error, "desktop TUN teardown command failed");
-            }
-        }
         if self.bound_interface.is_some() {
             crate::outbound::set_default_interface(None);
         }
@@ -310,10 +315,6 @@ pub fn apply_plan(
         }
     }
     Ok(())
-}
-
-fn rollback(plan: &RoutePlan) {
-    rollback_with(plan, &mut |command| run_command(command));
 }
 
 fn rollback_with(plan: &RoutePlan, runner: &mut dyn FnMut(&Command) -> Result<(), String>) {
@@ -438,10 +439,13 @@ fn run_precheck_capture(command: &Command) -> Result<PrecheckCapture, String> {
 fn plan_dns(
     platform: Platform,
     device: &str,
-    tun: &TunConfig,
+    config: &Config,
     addresses: &route_plan::DeviceAddresses,
 ) -> Result<RoutePlan, String> {
-    if !tun.dns_mode.touches_system_resolver() {
+    let tun = &config.tun;
+    let windows_default = platform == Platform::Windows && tun.auto_route && config.dns.enable
+        && tun.dns_mode == crate::config::TunDnsMode::Auto;
+    if !windows_default && !tun.dns_mode.touches_system_resolver() {
         return Ok(RoutePlan::default());
     }
     let (v4, v6) = addresses.dns_servers();
@@ -506,7 +510,8 @@ fn plan_dns(
 }
 
 /// Detect the physical default interface/gateway for `auto-detect-interface`.
-pub fn detect_default_route(platform: Platform) -> Option<DefaultRoute> {    match platform {
+pub fn detect_default_route(platform: Platform) -> Option<DefaultRoute> {
+    match platform {
         Platform::Macos => command_output("/sbin/route", &["-n", "get", "default"])
             .and_then(|text| route_plan::parse_macos_default(&text)),
         Platform::Linux => ["ip", "/sbin/ip", "/usr/sbin/ip"]
@@ -516,8 +521,11 @@ pub fn detect_default_route(platform: Platform) -> Option<DefaultRoute> {    mat
                     .and_then(|text| route_plan::parse_linux_default(&text))
             }),
         Platform::Windows => {
-            let script = "$r=Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Select-Object -First 1; \
-                          Write-Output ($r.InterfaceAlias + '|' + $r.NextHop)";
+            let script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; \
+                          $routes=Get-NetRoute -DestinationPrefix '0.0.0.0/0','::/0' -PolicyStore ActiveStore -ErrorAction SilentlyContinue; \
+                          $r=$routes | Sort-Object @{Expression={ $_.AddressFamily -ne 'IPv4' }}, \
+                              @{Expression={ [int]$_.RouteMetric + [int]$_.InterfaceMetric }} | Select-Object -First 1; \
+                          if ($r) { Write-Output ($r.InterfaceAlias + '|' + $r.NextHop) }";
             command_output(
                 "powershell",
                 &["-NoProfile", "-NonInteractive", "-Command", script],

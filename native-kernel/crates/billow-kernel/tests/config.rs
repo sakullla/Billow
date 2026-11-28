@@ -69,17 +69,25 @@ fn billow_launcher_keys_are_inert_or_named() {
         "redir-port 0",
         "tproxy-port 0",
         "tcp-concurrent",
-        "find-process-mode is off",
     ] {
         assert!(warnings.contains(needle), "missing warning '{needle}': {warnings}");
     }
     for yaml in [
         "mixed-port: 1\nredir-port: 7892\n",
         "mixed-port: 1\ntproxy-port: 7893\n",
-        "mixed-port: 1\nfind-process-mode: always\n",
     ] {
         assert!(err_tag(yaml).starts_with("unsupported"), "{yaml}: {}", err_tag(yaml));
     }
+}
+
+#[test]
+fn process_lookup_modes_are_validated() {
+    use billow_kernel::config::FindProcessMode;
+    for mode in [FindProcessMode::Always, FindProcessMode::Strict, FindProcessMode::Off] {
+        let yaml = format!("mixed-port: 1\nfind-process-mode: {}\n", mode.as_str());
+        assert_eq!(load_config(&yaml, "test.yaml").unwrap().config.find_process_mode, mode);
+    }
+    assert!(err_tag("mixed-port: 1\nfind-process-mode: never\n").starts_with("invalid_value"));
 }
 
 #[test]

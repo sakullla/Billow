@@ -3109,18 +3109,18 @@ impl ProfileBook {
         self.clear_startup_guard();
         self.crash_recoveries = 0;
         self.last_crash_ms = None;
-        if self.takeover.tun || self.takeover.vpn {
-            if self.platform == ClientPlatform::Android && self.engine == Engine::Rust {
-                // The Rust child owns a copy of the VpnService fd through
-                // `--tun-fd`; a reload of the same stripped YAML is a no-op, so
-                // stop it explicitly before the host closes its descriptor.
-                self.stop_android_rust_kernel(kernel);
-            } else {
-                let _ = self.reload(kernel, false, None);
-            }
-        }
+        self.stop_android_rust_kernel(kernel);
         let mut model = self.link_model();
         takeover::disconnect(&mut model, proxy, tun, vpn);
+        if model.connected {
+            // Keep serving an OS proxy we could not clear. Remove TUN if it
+            // shared the same process, as its device is owned by the kernel.
+            if self.takeover.tun {
+                let _ = self.reload(kernel, false, None);
+            }
+        } else if kernel.running() {
+            kernel.stop_kernel();
+        }
         self.apply_model(model);
         self.connections.clear();
         self.publish(kernel)
@@ -10217,6 +10217,10 @@ rules:\n  - MATCH,pick\n",
             self.report_running
         }
 
+        fn stop_kernel(&mut self) {
+            self.report_running = false;
+        }
+
         fn select_proxy(&mut self, group: &str, node: &str) -> Result<(), String> {
             if !self.report_running || self.reject_select {
                 return Err("节点没有切换".to_string());
@@ -10497,7 +10501,7 @@ rules:\n  - MATCH,pick\n",
     }
 
     #[test]
-    fn disconnect_without_tun_does_not_restart_the_kernel() {
+    fn disconnect_stops_mihomo_without_restarting_and_can_reconnect() {
         let dir = temp_dir("warm-disconnect");
         let mut book = ProfileBook::open(&dir.0);
         book.add_local("local", "mixed-port: 7890\nmode: rule\n");
@@ -10510,7 +10514,11 @@ rules:\n  - MATCH,pick\n",
         let starts = kernel.calls;
         let next = book.disconnect(&mut kernel, &mut proxy, &mut tun, &mut vpn);
         assert!(!next.connected && !next.system_proxy);
+        assert!(!next.kernel_running);
+        assert!(proxy.http.is_none());
         assert_eq!(kernel.calls, starts);
+        let next = book.connect(&mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert!(next.kernel_running && next.system_proxy && next.connected);
     }
 
     fn grouped_config() -> String {
@@ -11615,6 +11623,10 @@ proxy-groups:
             self.alive
         }
 
+        fn stop_kernel(&mut self) {
+            self.alive = false;
+        }
+
         fn set_mode(&mut self, _mode: &str) -> Result<(), String> {
             Ok(())
         }
@@ -11658,9 +11670,10 @@ proxy-groups:
         assert!(tun.enabled);
         assert_eq!(proxy.http.as_ref().map(|endpoint| endpoint.port), Some(7890));
 
-        // The force flag is consumed by the restart alone.
-        book.disconnect(&mut kernel, &mut proxy, &mut tun, &mut vpn);
-        assert!(!kernel.launches.last().unwrap().1);
+        let launches = kernel.launches.len();
+        let disconnected = book.disconnect(&mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert_eq!(kernel.launches.len(), launches);
+        assert!(!disconnected.connected && !disconnected.kernel_running);
     }
 
     #[test]

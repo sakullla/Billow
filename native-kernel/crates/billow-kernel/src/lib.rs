@@ -34,6 +34,7 @@
 //! ```
 
 pub mod config;
+mod process;
 pub(crate) mod controller;
 pub mod dns;
 mod domain_index;

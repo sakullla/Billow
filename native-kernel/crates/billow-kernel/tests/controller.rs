@@ -807,8 +807,15 @@ fn unavailable_http_providers_remain_registered_and_can_recover() {
 
 #[test]
 fn connections_are_listed_with_metadata_and_can_be_closed() {
+    let image = std::env::current_exe().unwrap();
+    let image_name = image.file_name().unwrap().to_str().unwrap();
+    let rules = if cfg!(windows) {
+        format!("  - PROCESS-NAME,{image_name},DIRECT\n  - MATCH,REJECT\n")
+    } else {
+        "  - MATCH,DIRECT\n".into()
+    };
     let harness = Harness::start(&format!(
-        "mixed-port: {}\nexternal-controller: 127.0.0.1:0\nsecret: {SECRET}\nrules:\n  - MATCH,DIRECT\n",
+        "mixed-port: {}\nexternal-controller: 127.0.0.1:0\nsecret: {SECRET}\nfind-process-mode: strict\nrules:\n{rules}",
         free_port()
     ));
     let skill = SECRET;
@@ -859,8 +866,15 @@ fn connections_are_listed_with_metadata_and_can_be_closed() {
     );
     assert_eq!(row["metadata"]["inboundName"], "DEFAULT-MIXED");
     assert_eq!(row["chains"][0], "DIRECT");
-    assert_eq!(row["rule"], "Match");
-    assert_eq!(row["rulePayload"], "");
+    if cfg!(windows) {
+        assert_eq!(row["rule"], "ProcessName");
+        assert_eq!(row["rulePayload"], image_name);
+        assert_eq!(row["metadata"]["process"], image_name);
+        assert_eq!(row["metadata"]["processPath"], image.to_str().unwrap());
+    } else {
+        assert_eq!(row["rule"], "Match");
+        assert_eq!(row["rulePayload"], "");
+    }
     assert!(row["id"].as_str().unwrap().len() >= 32);
     let id = row["id"].as_str().unwrap().to_string();
 
@@ -935,6 +949,22 @@ fn traffic_and_logs_stream_frames() {
     let frame: serde_json::Value = serde_json::from_str(line.trim()).expect("log frame JSON");
     assert!(frame.get("type").unwrap().is_string());
     assert!(frame.get("payload").unwrap().is_string());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_memory_stream_reports_the_kernel_working_set() {
+    let harness = Harness::start(&sample_yaml(free_port(), 0));
+    let bearer = format!("Bearer {SECRET}");
+    let (mut stream, head) = open_stream(harness.addr, "/memory", &[("Authorization", &bearer)]);
+    assert_eq!(head.status, 200);
+    let frame = if head.body.is_empty() {
+        read_frame(&mut stream)
+    } else {
+        String::from_utf8(decode_chunked(head.body.as_bytes())).unwrap()
+    };
+    let memory: serde_json::Value = serde_json::from_str(frame.lines().next().unwrap()).unwrap();
+    assert!(memory["inuse"].as_u64().unwrap() > 0);
 }
 
 #[cfg(unix)]

@@ -82,8 +82,11 @@ async function onCheckUpdate() {
   else if (status.value === 'current') store.toast(tr('当前 Billow 与内核已是最新版本'), 'success')
 }
 
-/** mihomo mounts `/debug` only at log level debug, so 回收内存 shows only then (R35). */
+/** Both controllers currently expose `/debug/gc` at debug log level. */
 const debugLogging = computed(() => (snap.value.settings.log_level ?? snap.value.config_values.log_level ?? 'info') === 'debug')
+const reclaimDescription = computed(() => snap.value.running_engine === 'rust'
+  ? tr('清理 Rust 内核中已过期的 DNS 缓存，仅在日志级别为 debug 时可用')
+  : tr('让内核立即释放空闲内存，仅在日志级别为 debug 时可用'))
 
 /** 重启内核 drops live connections, so it runs only after the user confirms (R35). */
 const confirmRestart = ref(false)
@@ -328,7 +331,7 @@ function resetOverrides() {
     <SettingsRow
       v-if="debugLogging"
       :title="tr('回收内存')"
-      :description="tr('让内核立即释放空闲内存，仅在日志级别为 debug 时可用')"
+      :description="reclaimDescription"
       setting="kernel-gc"
       data-testid="kernel-gc-row"
     >

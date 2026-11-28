@@ -690,7 +690,7 @@ pub const GEO_SPECS: [(&str, &str, &str, &[&str]); 4] = [
         "mmdb",
         "MMDB",
         "Country.mmdb",
-        &["geoip.metadb", "GeoIP.metadb", "Country.mmdb", "country.mmdb"],
+        &["Country.mmdb", "geoip.db", "geoip.metadb"],
     ),
     (
         "asn",
@@ -729,7 +729,7 @@ pub fn geo_files(home: Option<&Path>) -> Vec<GeoFile> {
                 .filter_map(|&candidate| {
                     entries
                         .iter()
-                        .find(|(actual, _, _)| actual == candidate)
+                        .find(|(actual, _, _)| actual == candidate || key == "mmdb" && actual.eq_ignore_ascii_case(candidate))
                         .map(|(actual, size, modified_ms)| (actual.as_str(), *size, *modified_ms))
                 })
                 .max_by_key(|&(_, size, modified_ms)| (size > 0, modified_ms.unwrap_or(0)));
@@ -748,7 +748,9 @@ pub fn geo_files(home: Option<&Path>) -> Vec<GeoFile> {
 fn target_geo_path(home: &Path, canonical: &str, candidates: &[&str]) -> PathBuf {
     let entries = list_dir_files(home);
     for &candidate in candidates {
-        if let Some((actual, _, _)) = entries.iter().find(|(actual, _, _)| actual == candidate) {
+        if let Some((actual, _, _)) = entries.iter().find(|(actual, _, _)| {
+            actual == candidate || canonical == "Country.mmdb" && actual.eq_ignore_ascii_case(candidate)
+        }) {
             return home.join(actual);
         }
     }

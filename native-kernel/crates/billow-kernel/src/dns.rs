@@ -2493,7 +2493,7 @@ impl DnsService {
             // The previous query may have filled the cache just before we
             // acquired the in-flight entry.
             if let Some(message) = self.cache.get(&key) {
-                return Ok(message);
+                return Ok(Arc::new(message));
             }
             let name = &key.0;
             let mut message = match servers {
@@ -2502,9 +2502,10 @@ impl DnsService {
             };
             message.id = 0;
             message.question = Some(Question { name: name.clone(), qtype });
-            self.cache.put(key.clone(), &message);
+            let message = Arc::new(message);
+            self.cache.put(key.clone(), message.clone());
             Ok(message)
-        }).await.clone()
+        }).await.as_ref().map(|message| message.as_ref().clone()).map_err(Clone::clone)
     }
 
     /// Pinned `Resolver.exchangeWithoutCache`: policy, IP fallback, then main.

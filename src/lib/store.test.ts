@@ -41,6 +41,24 @@ afterEach(() => {
 })
 
 describe('store lifecycle', () => {
+  it('keeps the reported autostart state and shows a failed toggle', async () => {
+    const { store, backend } = setup()
+    const app = { ...await backend.appInfo(), autostart: true }
+    store.app.value = app
+    const save = vi.spyOn(backend, 'setAutostart').mockRejectedValueOnce('Access denied')
+    const disabling = store.setAutostart(false)
+    expect(store.busy.autostart).toBe(true)
+    await store.setAutostart(false)
+    await disabling
+    expect(save).toHaveBeenCalledTimes(1)
+    expect(store.app.value?.autostart).toBe(true)
+    expect(store.busy.autostart).toBe(false)
+    expect(store.toasts.value[0]).toMatchObject({ tone: 'error', text: expect.stringContaining('Access denied') })
+    save.mockResolvedValueOnce({ ...app, autostart: false })
+    await store.setAutostart(false)
+    expect(store.app.value?.autostart).toBe(false)
+  })
+
   it('navigates immediately and coalesces pending page writes in order', async () => {
     const { store, backend } = setup()
     const first = deferred<void>()

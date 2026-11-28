@@ -15,6 +15,8 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
+pub use crate::process::FindProcessMode;
+
 /// Top-level keys understood by the first slice. Everything else fails.
 pub const SUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
     "mixed-port",
@@ -31,6 +33,7 @@ pub const SUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
     "global-client-fingerprint",
     "mode",
     "unified-delay",
+    "find-process-mode",
     "log-level",
     "rules",
     "rule-providers",
@@ -899,7 +902,7 @@ pub struct TunConfig {
     /// only when it equals an entry, or when an entry is unspecified and the
     /// target port is 53 (pinned `ShouldHijackDns`).
     pub dns_hijack: Vec<SocketAddr>,
-    /// `dns-mode`; empty/disabled keeps the OS DNS untouched.
+    /// `dns-mode`; an empty value uses the platform default.
     pub dns_mode: TunDnsMode,
     /// `inet6-address` prefixes; pinned default `fdfe:dcba:9876::1/126`.
     pub inet6_address: Vec<String>,
@@ -914,7 +917,9 @@ pub struct TunConfig {
 /// Pinned `tun.dns-mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TunDnsMode {
-    /// `""` or `disabled`: never touch the system resolver.
+    /// An omitted or empty `dns-mode`.
+    Auto,
+    /// Keep the system resolver settings.
     Disabled,
     /// `native`: point the system resolver at the TUN DNS address.
     Native,
@@ -925,6 +930,7 @@ pub enum TunDnsMode {
 impl TunDnsMode {
     pub fn as_str(self) -> &'static str {
         match self {
+            TunDnsMode::Auto => "",
             TunDnsMode::Disabled => "disabled",
             TunDnsMode::Native => "native",
             TunDnsMode::Hijack => "hijack",
@@ -932,7 +938,7 @@ impl TunDnsMode {
     }
 
     pub fn touches_system_resolver(self) -> bool {
-        !matches!(self, TunDnsMode::Disabled)
+        matches!(self, TunDnsMode::Native | TunDnsMode::Hijack)
     }
 }
 
@@ -948,7 +954,7 @@ impl Default for TunConfig {
             auto_detect_interface: true,
             strict_route: false,
             dns_hijack: vec![SocketAddr::from(([0, 0, 0, 0], 53))],
-            dns_mode: TunDnsMode::Disabled,
+            dns_mode: TunDnsMode::Auto,
             inet6_address: vec!["fdfe:dcba:9876::1/126".to_string()],
             iproute2_table_index: 2022,
             iproute2_rule_index: 9000,
@@ -1042,6 +1048,7 @@ pub struct Config {
     pub port_rebound_from: Option<u16>,
     pub mode: Option<String>,
     pub unified_delay: bool,
+    pub find_process_mode: FindProcessMode,
     pub(crate) sniffer: crate::sniff::Sniffer,
     pub log_level: Option<String>,
     pub(crate) tcp_keepalive: Option<TcpKeepalive>,
@@ -1334,7 +1341,8 @@ fn parse_tun(
             "dns-mode" => {
                 let mode = parse_string(item, path, &label)?.to_ascii_lowercase();
                 tun.dns_mode = match mode.as_str() {
-                    "" | "disabled" => TunDnsMode::Disabled,
+                    "" => TunDnsMode::Auto,
+                    "disabled" => TunDnsMode::Disabled,
                     "native" => TunDnsMode::Native,
                     "hijack" => TunDnsMode::Hijack,
                     other => {
@@ -1563,6 +1571,7 @@ pub fn load_config(yaml: &str, path: &str) -> Result<LoadedConfig, ConfigError> 
     let mut bind: Option<String> = None;
     let mut mode = None;
     let mut unified_delay = false;
+    let mut find_process_mode = FindProcessMode::default();
     let mut sniffer = crate::sniff::Sniffer::default();
     let mut log_level = None;
     let mut tcp_keepalive: Option<TcpKeepalive> = None;
@@ -1670,12 +1679,17 @@ pub fn load_config(yaml: &str, path: &str) -> Result<LoadedConfig, ConfigError> 
             }
             "find-process-mode" => {
                 let mode = parse_string(value, path, key)?;
-                if mode != "off" {
-                    return Err(ConfigError::Unsupported(format!(
-                        "find-process-mode '{mode}' (process lookup is not implemented; 'off' is accepted as inert)"
-                    )));
+                find_process_mode = match mode.as_str() {
+                    "strict" => FindProcessMode::Strict,
+                    "always" => FindProcessMode::Always,
+                    "off" => FindProcessMode::Off,
+                    _ => return Err(ConfigError::InvalidValue(format!(
+                        "{path}: find-process-mode '{mode}' must be strict, always or off"
+                    ))),
+                };
+                if !cfg!(windows) && find_process_mode != FindProcessMode::Off {
+                    warnings.push(format!("find-process-mode '{mode}': system process lookup is currently available only on Windows"));
                 }
-                warnings.push("find-process-mode is off; process matching rules stay unsupported".to_string());
             }
             "allow-lan" => allow_lan = Some(parse_bool(value, path, key)?),
             "lan-allowed-ips" => lan_allowed_ips = Some(parse_prefix_list(value, path, key)?),
@@ -1859,7 +1873,6 @@ pub fn load_config(yaml: &str, path: &str) -> Result<LoadedConfig, ConfigError> 
                 if KNOWN_UNSUPPORTED_TOP_LEVEL_KEYS.contains(&key) {
                     let boundary = match key {
                         "dns" | "hosts" => " (DNS/hosts are T22)",
-                        "find-process-mode" => " (process lookup is T22/T6)",
                         _ => "",
                     };
                     return Err(ConfigError::Unsupported(format!(
@@ -2045,6 +2058,7 @@ pub fn load_config(yaml: &str, path: &str) -> Result<LoadedConfig, ConfigError> 
         port_rebound_from: requested_port.filter(|p| Some(*p) != listen_port),
         mode,
         unified_delay,
+        find_process_mode,
         sniffer,
         log_level,
         tcp_keepalive,
