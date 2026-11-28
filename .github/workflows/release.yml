@@ -27,6 +27,10 @@ on:
         default: macos-15
         type: choice
         options: [macos-15, macos-latest]
+      ios_packaging_recovery:
+        description: Rebuild iOS using the CI-verified IPA packer on main and app source from the tag
+        default: false
+        type: boolean
 
 
 permissions:
@@ -79,10 +83,17 @@ jobs:
         uses: actions/github-script@v9
         env:
           RELEASE_SHA: ${{ steps.commit.outputs.sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
         with:
           script: |
             const { waitForMainCi } = require('./.github/scripts/wait-for-main-ci.cjs');
             await waitForMainCi({ github, repo: context.repo, sha: process.env.RELEASE_SHA, log: core.info });
+            if (context.eventName === 'workflow_dispatch' && String(context.payload.inputs?.ios_packaging_recovery) === 'true') {
+              if (context.ref !== 'refs/heads/main' || context.payload.inputs.platforms !== 'ios') throw new Error('IPA packer recovery must select only iOS and run from main');
+              if (process.env.WORKFLOW_SHA !== process.env.RELEASE_SHA) {
+                await waitForMainCi({ github, repo: context.repo, sha: process.env.WORKFLOW_SHA, log: core.info });
+              }
+            }
 
   prepare:
     needs: gate
@@ -309,10 +320,17 @@ jobs:
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           RELEASE_PRODUCT: ${{ matrix.product }}
+          IOS_PACKAGING_RECOVERY: ${{ inputs.ios_packaging_recovery }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
           set -euo pipefail
           brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
-          bash tool/ios/release-ipa.sh "$RUNNER_TEMP/${RELEASE_PRODUCT}_${RELEASE_VERSION}_arm64.ipa"
+          packer=tool/ios/release-ipa.sh
+          if [ "$IOS_PACKAGING_RECOVERY" = true ]; then
+            packer="$RUNNER_TEMP/billow-release-ipa.sh"
+            gh api "repos/$GITHUB_REPOSITORY/contents/tool/ios/release-ipa.sh?ref=$WORKFLOW_SHA" -H 'Accept: application/vnd.github.raw+json' > "$packer"
+          fi
+          bash "$packer" "$RUNNER_TEMP/${RELEASE_PRODUCT}_${RELEASE_VERSION}_arm64.ipa"
           gh release upload "$RELEASE_TAG" "$RUNNER_TEMP/${RELEASE_PRODUCT}_${RELEASE_VERSION}_arm64.ipa" --clobber
 
       - name: Save runtime compression cache even after a packaging failure
