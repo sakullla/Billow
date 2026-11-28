@@ -1,0 +1,107 @@
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use tokio::time::Instant;
+
+use super::{NameServer, RouteStreamBox};
+
+const MAX_IDLE_STREAMS: usize = 16;
+const IDLE_LIMIT: Duration = Duration::from_secs(10);
+
+#[derive(PartialEq, Eq)]
+pub(super) struct StreamKey {
+    addr: SocketAddr,
+    tls_identity: Option<(String, bool)>,
+}
+
+impl StreamKey {
+    pub fn for_server(server: &NameServer, addr: SocketAddr, tls: bool) -> Option<Self> {
+        // A policy or selection may change the physical socket between queries.
+        if server.respect_rules
+            || server
+                .proxy
+                .as_deref()
+                .is_some_and(|proxy| proxy != "DIRECT")
+            || server.param("disable-reuse") == Some("true")
+        {
+            return None;
+        }
+        Some(Self {
+            addr,
+            tls_identity: tls.then(|| (server.host.clone(), server.skip_cert_verify())),
+        })
+    }
+}
+
+struct IdleStream {
+    key: StreamKey,
+    stream: RouteStreamBox,
+    expires: Instant,
+}
+
+#[derive(Default)]
+pub(super) struct StreamPool {
+    state: Mutex<PoolState>,
+}
+
+#[derive(Default)]
+struct PoolState {
+    streams: VecDeque<IdleStream>,
+    expiry_running: bool,
+}
+
+impl StreamPool {
+    pub fn take(&self, key: &StreamKey) -> Option<RouteStreamBox> {
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.streams.retain(|idle| idle.expires > now);
+        let index = state.streams.iter().rposition(|idle| &idle.key == key)?;
+        state.streams.remove(index).map(|idle| idle.stream)
+    }
+
+    pub fn put(self: &Arc<Self>, key: StreamKey, stream: RouteStreamBox) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.streams.len() == MAX_IDLE_STREAMS {
+            state.streams.pop_front();
+        }
+        state.streams.push_back(IdleStream {
+            key,
+            stream,
+            expires: Instant::now() + IDLE_LIMIT,
+        });
+        if !state.expiry_running {
+            state.expiry_running = true;
+            tokio::spawn(Self::expire(Arc::downgrade(self)));
+        }
+    }
+
+    pub fn reclaim_expired(&self) {
+        let now = Instant::now();
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .streams
+            .retain(|idle| idle.expires > now);
+    }
+
+    async fn expire(pool: Weak<Self>) {
+        loop {
+            let deadline = {
+                let Some(pool) = pool.upgrade() else { return };
+                let mut state = pool.state.lock().unwrap_or_else(|error| error.into_inner());
+                let now = Instant::now();
+                state.streams.retain(|idle| idle.expires > now);
+                match state.streams.front() {
+                    Some(idle) => idle.expires,
+                    None => {
+                        state.expiry_running = false;
+                        return;
+                    }
+                }
+            };
+            tokio::time::sleep_until(deadline).await;
+        }
+    }
+}
