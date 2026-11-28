@@ -1420,9 +1420,20 @@ fn busy_controller_port_does_not_fail_kernel_start() {
 fn named_socks_and_tcp_udp_tunnels_rebind_without_interrupting_tcp() {
     use std::net::UdpSocket;
 
-    let echo = TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind_both = || {
+        for _ in 0..50 {
+            let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = tcp.local_addr().unwrap();
+            match UdpSocket::bind(address) {
+                Ok(udp) => return (tcp, udp, address),
+                Err(error) if matches!(error.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AddrInUse) => continue,
+                Err(error) => panic!("cannot bind UDP at {address}: {error}"),
+            }
+        }
+        panic!("cannot allocate a shared TCP and UDP port");
+    };
+    let (echo, udp_echo, _) = bind_both();
     let destination = echo.local_addr().unwrap();
-    let udp_echo = UdpSocket::bind(destination).unwrap();
     udp_echo.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
     let udp_worker = std::thread::spawn(move || {
         let mut buffer = [0; 32];
@@ -1432,7 +1443,7 @@ fn named_socks_and_tcp_udp_tunnels_rebind_without_interrupting_tcp() {
         }
     });
     let tcp_worker = std::thread::spawn(move || {
-        for stream in echo.incoming().take(2) {
+        for stream in echo.incoming().take(3) {
             let mut stream = stream.unwrap();
             std::thread::spawn(move || {
                 let mut reader = stream.try_clone().unwrap();
@@ -1440,15 +1451,18 @@ fn named_socks_and_tcp_udp_tunnels_rebind_without_interrupting_tcp() {
             });
         }
     });
-    let old = free_port();
-    let moved = free_port();
+    let (old_tcp, old_udp, old) = bind_both();
+    let (moved_tcp, moved_udp, moved) = bind_both();
+    let (old, moved) = (old.port(), moved.port());
     let socks = free_port();
     let mixed = free_port();
     let yaml = |port| format!(
         "external-controller: 127.0.0.1:0\nsecret: {SECRET}\nmixed-port: {mixed}\n\
          listeners:\n  - {{name: auth, type: socks, listen: 127.0.0.1, port: {socks}, users: [{{username: test, password: demo}}]}}\n\
-         tunnels:\n  - tcp/udp,127.0.0.1:{port},{destination},DIRECT\nrules: ['MATCH,REJECT']\n"
+         tunnels:\n  - tcp/udp,127.0.0.1:{port},{destination},DIRECT\n\
+         rules: ['AND,((IN-NAME,auth),(IN-USER,test)),DIRECT', 'MATCH,REJECT']\n"
     );
+    drop((old_tcp, old_udp));
     let harness = Harness::start(&yaml(old));
     let mut named = TcpStream::connect(("127.0.0.1", socks)).unwrap();
     named.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -1456,7 +1470,14 @@ fn named_socks_and_tcp_udp_tunnels_rebind_without_interrupting_tcp() {
     let mut response = [0; 2];
     named.read_exact(&mut response).unwrap();
     assert_eq!(response, [5, 2]);
-    drop(named);
+    named.write_all(b"\x01\x04test\x04demo").unwrap();
+    named.read_exact(&mut response).unwrap();
+    assert_eq!(response, [1, 0]);
+    let [high, low] = destination.port().to_be_bytes();
+    named.write_all(&[5, 1, 0, 1, 127, 0, 0, 1, high, low]).unwrap();
+    let mut reply = [0; 10];
+    named.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply[..2], &[5, 0]);
 
     let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
     udp.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
@@ -1473,12 +1494,15 @@ fn named_socks_and_tcp_udp_tunnels_rebind_without_interrupting_tcp() {
         stream.read_exact(&mut received).unwrap();
         assert_eq!(&received, b"tcp");
     };
+    round_trip(&mut named);
+    drop(named);
 
     let mut existing = TcpStream::connect(("127.0.0.1", old)).unwrap();
     existing.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
     round_trip(&mut existing);
     probe(old);
     let payload = serde_json::json!({"payload": yaml(moved)}).to_string();
+    drop((moved_tcp, moved_udp));
     let response = harness.authed("PUT", "/configs?force=true", &payload, SECRET);
     assert_eq!(response.status, 204, "{}", response.body);
     round_trip(&mut existing);
