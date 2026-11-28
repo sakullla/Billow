@@ -402,7 +402,7 @@ async fn stop_releases_in_flight_sessions_and_restart_binds_again() {
         let identity = kernel.identity().clone();
         assert!(!identity.uuid.is_empty(), "instance uuid is exposed");
         assert_eq!(identity.pid, std::process::id());
-        assert!(identity.to_line().contains("version=0.1.0"));
+        assert!(identity.to_line().contains(concat!("version=", env!("CARGO_PKG_VERSION"))));
 
         let mut open = socks5_connect(proxy, "127.0.0.1", endpoint.port)
             .await
