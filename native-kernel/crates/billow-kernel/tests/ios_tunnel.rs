@@ -360,8 +360,18 @@ async fn udp_datagrams_cross_the_tunnel_in_both_directions() {
     assert_eq!(udp.payload, b"pong");
     assert_eq!(udp.dst_port, port);
     assert_eq!(udp.src_port, target.port());
-    // The high-water interface a host samples counts the live flow.
-    let stats = device.tunnel.stats();
+    // The sink can publish the reply before the sender updates its counters.
+    let stats = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let stats = device.tunnel.stats();
+            if stats.udp_replies != 0 {
+                break stats;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("UDP reply counter");
     assert_eq!(stats.udp_flows, 1, "{stats:?}");
     assert_eq!(stats.udp_flow_high, 1, "{stats:?}");
     assert_eq!(stats.udp_replies, 1, "{stats:?}");
