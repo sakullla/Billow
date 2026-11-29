@@ -925,6 +925,64 @@ fn late_provider_updates_cannot_overwrite_reloaded_caches() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn reload_rejects_automatic_and_explicit_cache_aliases_from_relative_config() {
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let switched = Arc::new(AtomicBool::new(false));
+    let provider = ReloadHttpFixture::start({
+        let switched = switched.clone();
+        move |path| {
+            let generation = if switched.load(Ordering::SeqCst) { "next" } else { "old" };
+            reload_resource_reply(path, generation)
+        }
+    });
+    let target = ReloadHttpFixture::start(|path| {
+        assert_eq!(path, "/marker");
+        "reload-route-marker".into()
+    });
+
+    // The CLI accepts relative configuration paths. Use one here without
+    // changing the process working directory used by the other tests.
+    let dir = PathBuf::from(".billow-provider-cache")
+        .join(format!("billow-relative-autocache-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("config.yaml");
+    let original = reload_resource_config(free_port(), free_port(), provider.addr, provider.addr)
+        .replace("    path: cache/rules.yaml\n", "");
+    std::fs::write(&file, &original).unwrap();
+    let harness = Harness::start_file(file);
+    let url = format!("http://{}/rules", provider.addr);
+    let hash = format!("{:x}", Sha256::digest(url.as_bytes()));
+    let automatic = format!(".billow-provider-cache/{hash}");
+    let check_unchanged = || {
+        assert_eq!(std::fs::read(dir.join(&automatic)).unwrap(), reload_resource_reply("/rules", "old").as_bytes());
+        assert_eq!(std::fs::read(dir.join("cache/nodes.yaml")).unwrap(), reload_resource_reply("/nodes", "old").as_bytes());
+        assert_resource_route(&harness, target.addr, "old", "next");
+    };
+    check_unchanged();
+    switched.store(true, Ordering::SeqCst);
+    let reject_conflict = |destination: &str| {
+        let candidate = original.replace("cache/nodes.yaml", destination);
+        let response = put_reload_resources(&harness, &candidate);
+        assert_eq!(response.status, 400, "{}", response.body);
+        assert!(response.body.contains("same cache path"), "{}", response.body);
+        check_unchanged();
+    };
+    reject_conflict(&automatic);
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(".billow-provider-cache", dir.join("provider-cache-alias")).unwrap();
+        reject_conflict(&format!("provider-cache-alias/{hash}"));
+    }
+
+    assert_eq!(std::fs::read_dir(dir.join(".billow-provider-cache")).unwrap().count(), 1);
+    drop(harness);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[cfg(windows)]
 #[test]
 fn reload_rejects_a_locked_existing_automatic_provider_cache() {
