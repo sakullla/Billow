@@ -12,10 +12,11 @@ use std::sync::{Arc, RwLock};
 
 use crate::config::{
     Action, Config, ConfigError, InType, Matcher, NetworkKind, PortKind, PortRange, ProcessKind,
-    Rule,
+    Rule, RuleBehavior,
 };
 use crate::geodata::{DomainPattern, DomainSet, GeoIpMatcher, Geodata};
 use crate::provider::{IndexedProvider, ProviderPayload, RuleProviders};
+use crate::sniff::DomainFilters;
 
 /// Destination and connection metadata available before dialling.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -286,6 +287,7 @@ pub struct RuleSet {
     domains: Option<DomainRuleIndex>,
     sub_rules: BTreeMap<String, Vec<CompiledRule>>,
     pub providers: Arc<RuleProviders>,
+    pub(crate) sniffer_filters: DomainFilters,
 }
 
 /// Skip unrelated DOMAIN and DOMAIN-SUFFIX entries without reordering a
@@ -336,13 +338,23 @@ impl DomainRuleIndex {
 impl RuleSet {
     /// Compile `config` against already-prepared providers.
     pub fn compile(config: &Config, providers: Arc<RuleProviders>) -> Result<Arc<Self>, ConfigError> {
-        Self::compile_rules(&config.rules, &config.sub_rules, providers)
+        let sniffer_filters = config.sniffer.compile_filters(&providers)?;
+        Self::compile_with_filters(&config.rules, &config.sub_rules, providers, sniffer_filters)
     }
 
     pub(crate) fn compile_rules(
         source: &[Rule],
         sub: &BTreeMap<String, Vec<Rule>>,
         providers: Arc<RuleProviders>,
+    ) -> Result<Arc<Self>, ConfigError> {
+        Self::compile_with_filters(source, sub, providers, DomainFilters::default())
+    }
+
+    fn compile_with_filters(
+        source: &[Rule],
+        sub: &BTreeMap<String, Vec<Rule>>,
+        providers: Arc<RuleProviders>,
+        sniffer_filters: DomainFilters,
     ) -> Result<Arc<Self>, ConfigError> {
         let geodata = providers.geodata();
         let slots = providers.slots();
@@ -363,7 +375,32 @@ impl RuleSet {
             rules,
             sub_rules,
             providers,
+            sniffer_filters,
         }))
+    }
+
+    pub(crate) fn matches_provider_domain(&self, slot: &RuleProviderSlot, host: &str) -> bool {
+        let snapshot = slot.snapshot();
+        match snapshot.compiled.behavior {
+            RuleBehavior::Domain => snapshot.compiled.domain.matches(host),
+            RuleBehavior::IpCidr => false,
+            RuleBehavior::Classical => {
+                // Pinned RuleSet.MatchDomain supplies only Host; the Go
+                // metadata defaults are TCP/HTTP and the helper cannot resolve IPs.
+                let mut target = Target::new("", None)
+                    .with_network(NetworkKind::Tcp)
+                    .with_inbound(0, InType::Http);
+                target.host = host.to_ascii_lowercase();
+                target.in_name = Some("".into());
+                let mut state = ResolveState {
+                    ip: None,
+                    resolved: true,
+                    find_process: false,
+                    selected: None,
+                };
+                matches!(snapshot.compiled.matches_state(&target, &mut state, self, false, false), Outcome::Yes)
+            }
+        }
     }
 
     pub fn rule_count(&self) -> usize {

@@ -166,10 +166,14 @@ struct Device {
 
 impl Device {
     fn start(config: &str, options: TunnelOptions) -> Device {
+        Self::start_in(config, PathBuf::from("."), options)
+    }
+
+    fn start_in(config: &str, base: PathBuf, options: TunnelOptions) -> Device {
         let sink = Collector::new();
         let tunnel = Tunnel::start(
             config,
-            PathBuf::from("."),
+            base,
             options,
             Some(sink.clone() as Arc<dyn PacketSink>),
         )
@@ -324,6 +328,111 @@ async fn tcp_stream_crosses_the_tunnel_in_both_directions() {
     assert_eq!(stats.tcp_opened, 1, "{stats:?}");
     assert!(stats.out_packets >= 3, "{stats:?}");
     device.tunnel.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sniffer_filters_control_http_and_tls_tunnel_routes() {
+    let root = std::env::temp_dir().join(format!("billow-sniffer-test-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    for (list, host) in [("forcegeo", "original.test"), ("skipgeo", "blocked-tls.test")] {
+        std::fs::write(
+            root.join(format!("{list}.yaml")),
+            format!("key: {list}\ntags:\n  - name: default\n    rules:\n      - domain: [{host}]\n"),
+        ).unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (dns, _) = spawn_a_record_dns();
+    let config = format!(
+        r#"
+mixed-port: {}
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.19.0.1/16
+  nameserver: ['127.0.0.1:{dns}']
+hosts:
+  allowed-http.test: 127.0.0.1
+  allowed-tls.test: 127.0.0.1
+  blocked-http.test: 127.0.0.1
+  blocked-tls.test: 127.0.0.1
+rule-providers:
+  Skip: {{type: inline, behavior: domain, payload: ['blocked-http.test']}}
+sniffer:
+  enable: true
+  parse-pure-ip: false
+  force-dns-mapping: false
+  sniff: {{HTTP: {{ports: [{port}]}}, TLS: {{ports: [{port}]}}}}
+  force-domain: ['GeoSite:forcegeo']
+  skip-domain: ['RULE-SET:Skip', 'geosite:skipgeo']
+# Refuse the domain restored from Fake-IP until a filter permits sniffing.
+rules: ['DOMAIN,original.test,REJECT', 'DOMAIN-SUFFIX,test,DIRECT', 'MATCH,REJECT']
+"#,
+        free_port(),
+    );
+    let device = Device::start_in(&config, root.clone(), TunnelOptions::default());
+    let dns_ip = "198.19.0.1".parse().unwrap();
+    let mut question = vec![0x13, 0x37, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    question.extend_from_slice(b"\x08original\x04test\0\0\x01\0\x01");
+    let dns_port = device.next_port();
+    device.send(&ipstack::build_udp_packet(DEVICE_IP, dns_ip, dns_port, 53, &question, 64).unwrap());
+    let reply = device.sink.wait_for(|packets| !packets.is_empty()).await;
+    let packet = ipstack::parse_ip_packet(&reply[0]).unwrap();
+    let answer = ipstack::parse_udp(&packet).unwrap().payload;
+    assert_eq!(&answer[6..8], &[0, 1]);
+    let address: [u8; 4] = answer[answer.len() - 4..].try_into().unwrap();
+    assert_eq!(&address[..2], &[198, 19]);
+    let target = SocketAddr::from((address, port));
+
+    let http = |host| format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").into_bytes();
+    let tls = |host: &'static str| {
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions().unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let mut connection = rustls::ClientConnection::new(
+            Arc::new(config), rustls::pki_types::ServerName::try_from(host).unwrap(),
+        ).unwrap();
+        let mut payload = Vec::new();
+        connection.write_tls(&mut payload).unwrap();
+        payload
+    };
+    let allowed_http = http("allowed-http.test");
+    let allowed_tls = tls("allowed-tls.test");
+    let expected = [allowed_http.clone(), allowed_tls.clone()];
+    let server = tokio::spawn(async move {
+        for payload in expected {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut received = vec![0; payload.len()];
+            socket.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, payload);
+            socket.write_all(b"accepted").await.unwrap();
+        }
+    });
+    for (payload, allowed) in [
+        (http("blocked-http.test"), false),
+        (allowed_http, true),
+        (tls("blocked-tls.test"), false),
+        (allowed_tls, true),
+    ] {
+        let source = device.next_port();
+        device.send_tcp(source, target, 1000, 0, FLAG_SYN, &[]);
+        let packets = device.wait_tcp(source, target, FLAG_SYN | FLAG_ACK).await;
+        let syn_ack = packet_for(&packets, source, target, FLAG_SYN | FLAG_ACK).unwrap();
+        device.send_tcp(source, target, 1001, syn_ack.seq.wrapping_add(1), FLAG_ACK | FLAG_PSH, &payload);
+        if allowed {
+            device.sink.wait_for(|packets| packets.iter().any(|packet| {
+                parse_segment(packet).is_ok_and(|segment| segment.dst_port == source && segment.payload == b"accepted")
+            })).await;
+        } else {
+            device.wait_tcp(source, target, FLAG_RST).await;
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(3), server).await.unwrap().unwrap();
+    assert_eq!(device.tunnel.stats().tcp_rejected, 2);
+    device.tunnel.stop();
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

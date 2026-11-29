@@ -85,7 +85,7 @@ impl Sniffer {
         if !enabled {
             return Ok(sniffer);
         }
-        let rewrite = flag(map, "override-destination")?.unwrap_or(false);
+        let rewrite = flag(map, "override-destination")?.unwrap_or(true);
         sniffer.pure_ip = flag(map, "parse-pure-ip")?.unwrap_or(false);
         sniffer.dns_mapping = flag(map, "force-dns-mapping")?.unwrap_or(false);
         sniffer.skip_src = prefixes(map.get("skip-src-address"))?;
@@ -242,9 +242,12 @@ fn compile_domain_filters(
     filters.iter().map(|filter| match filter {
         DomainFilter::Plain(pattern) => Ok(CompiledDomainFilter::Plain(DomainPattern::parse(pattern))),
         DomainFilter::GeoSite { index, key } => {
-            let (domains, negate) = geodata.geosite_matcher(key).map_err(|error| {
+            let (domains, negate) = geodata.geosite_sniffer_matcher(key).map_err(|error| {
                 ConfigError::InvalidValue(format!("sniffer.{field}[{index}] 'geosite:{key}': {error}"))
             })?;
+            if domains.is_empty() {
+                tracing::warn!(%key, "GEOSITE sniffer attribute selector matched no domains");
+            }
             Ok(CompiledDomainFilter::GeoSite(domains, negate))
         }
         DomainFilter::RuleSet { index, name } => providers.rule_provider(name).cloned()

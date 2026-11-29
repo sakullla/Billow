@@ -279,6 +279,70 @@ sniffer:
 }
 
 #[test]
+fn sniffer_filters_accept_empty_geosite_attribute_matches() {
+    let dir = test_dir();
+    std::fs::write(
+        dir.join("known.yaml"),
+        "key: known\ntags:\n  - name: existing\n    rules:\n      - domain: [known.test]\n",
+    ).unwrap();
+    let config = |filter| format!(
+        r#"
+mixed-port: {}
+sniffer:
+  enable: true
+  sniff: {{HTTP: {{ports: [80]}}}}
+  force-domain: ['geosite:{filter}']
+  skip-domain: ['geosite:{filter}']
+"#,
+        free_port(),
+    );
+    let source = "198.18.0.2".parse().unwrap();
+    let destination = "127.0.0.1".parse().unwrap();
+    let request = b"GET / HTTP/1.1\r\nHost: known.test\r\n\r\n";
+    for (filter, negated) in [("known@missing", false), ("!known@missing", true)] {
+        let tunnel = Tunnel::start(&config(filter), dir.clone(), TunnelOptions::default(), None).unwrap();
+        let session = tunnel.inner.session().unwrap();
+        let sniffer = &session.runtime.config.sniffer;
+        let rules = &session.runtime.rules;
+        assert_eq!(sniffer.wants_tcp("known.test", source, destination, 80, rules), negated);
+        let expected = if negated {
+            crate::sniff::Inspection::NoHost
+        } else {
+            crate::sniff::Inspection::Host("known.test".into(), true)
+        };
+        assert_eq!(sniffer.inspect_tcp(request, 80, rules), expected);
+        assert!(session.runtime.providers.geodata().geosite_matcher(filter).is_err());
+        tunnel.stop();
+    }
+    for filter in ["unknown@missing", "known/unknown@missing"] {
+        let result = Tunnel::start(&config(filter), dir.clone(), TunnelOptions::default(), None);
+        let error = result.err().expect("a missing GEOSITE category or tag rejects startup");
+        assert!(error.contains(filter), "{error}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn sniffer_filters_preserve_explicit_no_destination_override() {
+    let dir = test_dir();
+    for settings in [
+        "override-destination: false\n  sniff: {HTTP: {ports: [80]}}",
+        "sniff: {HTTP: {ports: [80], override-destination: false}}",
+    ] {
+        let yaml = format!("mixed-port: {}\nsniffer:\n  enable: true\n  {settings}\n", free_port());
+        let tunnel = Tunnel::start(&yaml, dir.clone(), TunnelOptions::default(), None).unwrap();
+        let session = tunnel.inner.session().unwrap();
+        let request = b"GET / HTTP/1.1\r\nHost: known.test\r\n\r\n";
+        assert_eq!(
+            session.runtime.config.sniffer.inspect_tcp(request, 80, &session.runtime.rules),
+            crate::sniff::Inspection::Host("known.test".into(), false),
+        );
+        tunnel.stop();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn stats_are_serialisable_and_count_the_basics() {
     let tunnel = test_tunnel(TunnelOptions::default());
     let packet = ipv4([198, 18, 0, 2], [93, 184, 216, 34], 47, &[0u8; 8]);
