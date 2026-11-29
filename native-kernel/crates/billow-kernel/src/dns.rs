@@ -23,7 +23,7 @@
 //!   pinned middleware order hosts → fake-ip → mapping → resolver.
 //!
 //! Everything a configuration asks for that this module does not implement is
-//! rejected by name at load time (DoQ, DHCP/Tailscale/EasyTier/rcode/system
+//! rejected by name at load time (DHCP/Tailscale/EasyTier/system
 //! upstreams, fake-ip-filter `rule` mode, a `#proxy` suffix, EDNS client
 //! subnet, `name-cert-verify`, `profile.store-fake-ip` persistence); see
 //! `native-kernel/README.md` and `tool/kernel-compat/evidence/rust-mapping.json`.
@@ -124,6 +124,7 @@ pub enum NameServerNet {
     Tls,
     Https,
     Quic,
+    Rcode(u8),
 }
 
 impl NameServerNet {
@@ -134,6 +135,7 @@ impl NameServerNet {
             NameServerNet::Tls => "tls",
             NameServerNet::Https => "https",
             NameServerNet::Quic => "quic",
+            NameServerNet::Rcode(_) => "rcode",
         }
     }
 }
@@ -164,6 +166,7 @@ impl NameServer {
     pub fn address(&self) -> String {
         match self.net {
             NameServerNet::Https => format!("https://{}:{}{}", self.host, self.port, self.path),
+            NameServerNet::Rcode(_) => format!("rcode://{}", self.host),
             other => format!("{}://{}:{}", other.scheme(), self.host, self.port),
         }
     }
@@ -195,6 +198,17 @@ impl NameServer {
             }
         }
         out
+    }
+
+    fn immediate_rcode(&self) -> Option<u8> {
+        match self.net {
+            // In the pinned resolver, ECS and type filters wrap the RCODE
+            // client and therefore make it participate in the ordinary race.
+            NameServerNet::Rcode(code)
+                if self.param("ecs").is_none_or(str::is_empty)
+                    && self.disabled_types().is_empty() => Some(code),
+            _ => None,
+        }
     }
 }
 
@@ -701,11 +715,17 @@ pub(crate) fn parse_nameserver(
                 "{at}: {scheme}:// overlay nameservers are not implemented"
             )))
         }
-        "rcode" => {
-            return Err(ConfigError::Unsupported(format!(
-                "{at}: rcode:// nameservers are not implemented"
-            )))
-        }
+        "rcode" => NameServerNet::Rcode(match rest.split(['/', '?']).next().unwrap_or_default() {
+            "success" => 0,
+            "format_error" => 1,
+            "server_failure" => 2,
+            "name_error" => 3,
+            "not_implemented" => 4,
+            "refused" => 5,
+            other => return Err(ConfigError::InvalidValue(format!(
+                "{at}: unsupported RCode type: {other}"
+            ))),
+        }),
         other => {
             return Err(ConfigError::Unsupported(format!(
                 "{at}: nameserver scheme '{other}' is not implemented"
@@ -716,9 +736,14 @@ pub(crate) fn parse_nameserver(
         Some((host, path)) => (host, format!("/{path}")),
         None => (rest, String::new()),
     };
-    let (host, port) = split_host_port(host_port).map_err(|e| {
-        ConfigError::InvalidValue(format!("{at}: nameserver '{raw}' has an invalid host: {e}"))
-    })?;
+    let (host, port) = if matches!(net, NameServerNet::Rcode(_)) {
+        // Pinned parseNameServer uses only the URL authority for an RCODE.
+        (host_port.split('?').next().unwrap_or_default().to_string(), None)
+    } else {
+        split_host_port(host_port).map_err(|e| {
+            ConfigError::InvalidValue(format!("{at}: nameserver '{raw}' has an invalid host: {e}"))
+        })?
+    };
     if host.is_empty() {
         return Err(ConfigError::InvalidValue(format!(
             "{at}: nameserver '{raw}' has no host"
@@ -729,6 +754,7 @@ pub(crate) fn parse_nameserver(
         NameServerNet::Tls | NameServerNet::Quic => 853,
         NameServerNet::Https if scheme == "http" => 80,
         NameServerNet::Https => 443,
+        NameServerNet::Rcode(_) => 0,
     };
     let port = port.unwrap_or(default_port);
     let path = if net == NameServerNet::Https {
@@ -780,7 +806,9 @@ pub(crate) fn parse_nameserver(
             "{at}: this DNS transport requires a packet-capable route through the named proxy"
         )));
     }
-    if let Some(value) = params.get("ecs") {
+    if let Some(value) = params.get("ecs").filter(|value| {
+        !matches!(net, NameServerNet::Rcode(_)) || !value.is_empty()
+    }) {
         ecs_option(value).map_err(|error| ConfigError::InvalidValue(format!("{at}: {error}")))?;
     }
     Ok(NameServer {
@@ -1360,6 +1388,10 @@ impl Message {
             answers: Vec::new(),
             authority: Vec::new(),
         }
+    }
+
+    fn rcode_answer(id: u16, question: &Question, rcode: u8) -> Self {
+        Self { rcode, ..Self::empty_answer(id, question) }
     }
 }
 
@@ -2500,20 +2532,23 @@ impl DnsService {
                 return Ok(Arc::new(message));
             }
             let name = &key.0;
-            let mut message = match servers {
+            let (mut message, cache) = match servers {
                 Some(servers) => self.query_servers(servers, name, qtype).await?,
                 None => self.exchange_uncached(name, qtype).await?,
             };
             message.id = 0;
             message.question = Some(Question { name: name.clone(), qtype });
             let message = Arc::new(message);
-            self.cache.put(key.clone(), message.clone());
+            // Pinned IP resolution caches independently of batchExchange.
+            if cache || matches!(qtype, TYPE_A | TYPE_AAAA | TYPE_CNAME) {
+                self.cache.put(key.clone(), message.clone());
+            }
             Ok(message)
         }).await.as_ref().map(|message| message.as_ref().clone()).map_err(Clone::clone)
     }
 
     /// Pinned `Resolver.exchangeWithoutCache`: policy, IP fallback, then main.
-    async fn exchange_uncached(&self, name: &str, qtype: u16) -> Result<Message, DnsError> {
+    async fn exchange_uncached(&self, name: &str, qtype: u16) -> Result<(Message, bool), DnsError> {
         let is_ip_request = matches!(qtype, TYPE_A | TYPE_AAAA | TYPE_CNAME);
         if let Some(servers) = self.policy_for(&self.policies, name) {
             self.query_servers(servers, name, qtype).await
@@ -2531,7 +2566,7 @@ impl DnsService {
     /// Pinned `Resolver.ipExchange`: a domain filter sends the query to the
     /// fallback only; otherwise main and fallback race, and an answer that is
     /// not in the fallback IP filters wins without waiting for the fallback.
-    async fn ip_exchange(&self, name: &str, qtype: u16) -> Result<Message, DnsError> {
+    async fn ip_exchange(&self, name: &str, qtype: u16) -> Result<(Message, bool), DnsError> {
         let only_fallback = !self.fallback_domain.is_empty() && self.fallback_domain.matches(name);
         if only_fallback {
             return self.query_servers(&self.fallback, name, qtype).await;
@@ -2540,9 +2575,9 @@ impl DnsService {
             // `fallback-lazy-query`: the fallback request starts only when the
             // main answer suggests it.
             let main_result = self.query_servers(&self.main, name, qtype).await;
-            if let Ok(message) = &main_result {
+            if let Ok((message, _)) = &main_result {
                 if !self.needs_fallback(message) {
-                    return Ok(message.clone());
+                    return main_result;
                 }
             }
             return self.query_servers(&self.fallback, name, qtype).await;
@@ -2552,11 +2587,11 @@ impl DnsService {
         tokio::pin!(main, fallback);
         tokio::select! {
             main_result = &mut main => match main_result {
-                Ok(message) if !self.needs_fallback(&message) => Ok(message),
+                Ok((message, cache)) if !self.needs_fallback(&message) => Ok((message, cache)),
                 _ => fallback.await,
             },
             fallback_result = &mut fallback => match main.await {
-                Ok(message) if !self.needs_fallback(&message) => Ok(message),
+                Ok((message, cache)) if !self.needs_fallback(&message) => Ok((message, cache)),
                 _ => fallback_result,
             },
         }
@@ -2586,19 +2621,22 @@ impl DnsService {
             .is_some_and(|matcher| !matcher.matches(ip))
     }
 
-    /// Pinned `batchExchange`: all servers race, the first successful message
-    /// wins; a server-failure/refused answer counts as a failed attempt.
+    /// Pinned `batchExchange`: an unwrapped RCODE server takes priority over
+    /// the upstream race. The flag indicates whether the batch allows caching.
     async fn query_servers(
         &self,
         servers: &[NameServer],
         name: &str,
         qtype: u16,
-    ) -> Result<Message, DnsError> {
+    ) -> Result<(Message, bool), DnsError> {
         let id: u16 = rand::random();
         let question = Question {
             name: name.to_string(),
             qtype,
         };
+        if let Some(rcode) = servers.iter().find_map(NameServer::immediate_rcode) {
+            return Ok((Message::rcode_answer(id, &question, rcode), false));
+        }
         let raw = build_query(id, &question);
         let owned_name = name.to_string();
         let mut set = tokio::task::JoinSet::new();
@@ -2613,9 +2651,15 @@ impl DnsService {
         let mut join_errors = 0usize;
         while let Some(joined) = set.join_next().await {
             match joined {
-                Ok(Ok(message)) => {
+                Ok(Ok(message)) if !matches!(message.rcode, 2 | 5) => {
                     set.abort_all();
-                    return Ok(message);
+                    return Ok((message, true));
+                }
+                Ok(Ok(message)) => {
+                    first_error.get_or_insert_with(|| DnsError::Query {
+                        name: name.to_string(),
+                        reason: format!("upstream returned RCODE {}", message.rcode),
+                    });
                 }
                 Ok(Err(error)) => {
                     if first_error.is_none() {
@@ -2648,42 +2692,31 @@ impl DnsService {
         &self,
         question: &Question,
         raw: &[u8],
-    ) -> Message {
+    ) -> Result<Message, DnsError> {
         let host = question.name.trim_end_matches('.').to_string();
         if question.qtype == TYPE_AAAA && !self.ipv6 {
-            return Message::empty_answer(0, question);
+            return Ok(Message::empty_answer(0, question));
         }
         let _ = raw;
-        match self.exchange_question(&host, question.qtype).await {
-            Ok(mut message) => {
-                message.question = Some(question.clone());
-                if self.mapping_enabled() {
-                    for record in &message.answers {
-                        let ip = match record.data {
-                            RrData::A(ip) => IpAddr::V4(ip),
-                            RrData::Aaaa(ip) => IpAddr::V6(ip),
-                            _ => continue,
-                        };
-                        if is_global_unicast(ip) {
-                            let mut enhancer = self
-                                .enhancer
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            enhancer.insert_mapping(ip, &host, Duration::from_secs(u64::from(record.ttl.max(1))));
-                        }
-                    }
+        let mut message = self.exchange_question(&host, question.qtype).await?;
+        message.question = Some(question.clone());
+        if self.mapping_enabled() {
+            for record in &message.answers {
+                let ip = match record.data {
+                    RrData::A(ip) => IpAddr::V4(ip),
+                    RrData::Aaaa(ip) => IpAddr::V6(ip),
+                    _ => continue,
+                };
+                if is_global_unicast(ip) {
+                    let mut enhancer = self
+                        .enhancer
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    enhancer.insert_mapping(ip, &host, Duration::from_secs(u64::from(record.ttl.max(1))));
                 }
-                message
             }
-            Err(_) => Message {
-                id: 0,
-                rcode: 2,
-                truncated: false,
-                question: Some(question.clone()),
-                answers: Vec::new(),
-                authority: Vec::new(),
-            },
         }
+        Ok(message)
     }
 
     fn mapping_enabled(&self) -> bool {
@@ -2744,16 +2777,17 @@ impl DnsService {
             if fake_mode && matches!(q.qtype, TYPE_HTTPS | TYPE_SVCB) {
                 return encode_message(&Message::empty_answer(query.id, &q), &q);
             }
-            let result = if matches!(q.qtype, 2 | 12 | 15 | 16 | 33 | TYPE_HTTPS | TYPE_SVCB) {
-                self.exchange_question(&q.name, q.qtype).await.ok()
+            let supports_type = matches!(q.qtype, 2 | 12 | 15 | 16 | 33 | TYPE_HTTPS | TYPE_SVCB)
+                || self.policy_for(&self.policies, &q.name)
+                    .unwrap_or(&self.main)
+                    .iter()
+                    .any(|server| matches!(server.net, NameServerNet::Rcode(_)));
+            let mut message = if supports_type {
+                self.exchange_question(&q.name, q.qtype).await
+                    .unwrap_or_else(|_| Message::rcode_answer(query.id, &q, 2))
             } else {
-                None
+                Message::rcode_answer(query.id, &q, 4)
             };
-            let mut message = result.unwrap_or_else(|| {
-                let mut response = Message::empty_answer(query.id, &q);
-                response.rcode = 4;
-                response
-            });
             message.id = query.id;
             return encode_message(&message, &q);
         }
@@ -2832,35 +2866,30 @@ impl DnsService {
                         name: domain.clone(),
                         qtype: q.qtype,
                     };
-                    let mut resolved = self.resolve_question_pipeline(&target, raw).await;
-                    resolved.id = query.id;
-                    resolved.question = Some(q.clone());
-                    // Pinned `withHosts` prepends the CNAME only when the
-                    // inner exchange returned no error; a failed exchange
-                    // becomes an empty SERVFAIL reply (server.go). This kernel
-                    // marks a failed exchange with rcode 2 (SERVFAIL), so that
-                    // reply must not gain a synthesized CNAME. A real NXDOMAIN
-                    // from an upstream is still an answer message in pinned and
-                    // keeps the CNAME.
-                    if resolved.rcode != 2 {
-                        resolved.answers.insert(
-                            0,
-                            Record {
+                    message = Some(match self.resolve_question_pipeline(&target, raw).await {
+                        Ok(mut resolved) => {
+                            // The RCODE of an actual response, including a
+                            // synthetic SERVFAIL, is separate from an exchange
+                            // error, which returns no CNAME.
+                            resolved.answers.insert(0, Record {
                                 name: q.name.clone(),
                                 rtype: TYPE_CNAME,
                                 ttl: 10,
                                 data: RrData::Cname(domain),
-                            },
-                        );
-                    }
-                    message = Some(resolved);
+                            });
+                            resolved.question = Some(q.clone());
+                            resolved
+                        }
+                        Err(_) => Message::rcode_answer(query.id, &q, 2),
+                    });
                 }
                 _ => {}
             }
         }
         let mut message = match message {
             Some(message) => message,
-            None => self.resolve_question_pipeline(&q, raw).await,
+            None => self.resolve_question_pipeline(&q, raw).await
+                .unwrap_or_else(|_| Message::rcode_answer(query.id, &q, 2)),
         };
         message.id = query.id;
         encode_message(&message, &q)
@@ -2869,7 +2898,7 @@ impl DnsService {
     /// Pinned `withFakeIP` + `withMapping` + `withResolver`: the middleware
     /// after `withHosts`. It never consults hosts, so a domain replacement
     /// does not recurse into another replacement.
-    async fn resolve_question_pipeline(&self, q: &Question, raw: &[u8]) -> Message {
+    async fn resolve_question_pipeline(&self, q: &Question, raw: &[u8]) -> Result<Message, DnsError> {
         let host = q.name.trim_end_matches('.').to_ascii_lowercase();
         let mut message: Option<Message> = None;
         {
@@ -2905,7 +2934,7 @@ impl DnsService {
             }
         }
         match message {
-            Some(message) => message,
+            Some(message) => Ok(message),
             None => self.exchange_question_via_middleware(q, raw).await,
         }
     }
@@ -3100,19 +3129,14 @@ impl ExchangeContext {
         name: &str,
         qtype: u16,
     ) -> Result<Message, DnsError> {
-        let disabled = server.disabled_types();
-        if disabled.contains(&qtype) {
-            return Ok(Message {
-                id: 0,
-                rcode: 0,
-                truncated: false,
-                question: Some(Question {
-                    name: name.to_string(),
-                    qtype,
-                }),
-                answers: Vec::new(),
-                authority: Vec::new(),
-            });
+        let disabled = server.disabled_types().contains(&qtype);
+        if disabled || matches!(server.net, NameServerNet::Rcode(_)) {
+            let question = Question { name: name.to_string(), qtype };
+            let rcode = match server.net {
+                NameServerNet::Rcode(rcode) if !disabled => rcode,
+                _ => 0,
+            };
+            return Ok(Message::rcode_answer(0, &question, rcode));
         }
         let query = server.param("ecs").map(|subnet| {
             let mut edited = raw.to_vec();
@@ -3193,6 +3217,7 @@ impl ExchangeContext {
                 }
             }
             NameServerNet::Https => self.exchange_doh(server, addr, raw).await,
+            NameServerNet::Rcode(_) => unreachable!("RCODE exchange does not open a socket"),
         }
     }
 

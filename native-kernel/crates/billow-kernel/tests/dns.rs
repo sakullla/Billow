@@ -620,6 +620,28 @@ fn rejects_unimplemented_dns_shapes_by_name() {
     );
 }
 
+#[test]
+fn rcode_config_matches_the_pinned_authority_validation() {
+    for (server, description) in [
+        ("rcode://unexpected", "unsupported RCode type: unexpected"),
+        ("rcode://SUCCESS", "unsupported RCode type: SUCCESS"),
+        ("rcode://success:53", "unsupported RCode type: success:53"),
+    ] {
+        let yaml = format!("mixed-port: 18990\ndns:\n  enable: true\n  nameserver: ['{server}']\n");
+        let error = load_config(&yaml, "rcode config").expect_err(server);
+        assert_eq!(error.tag(), "invalid_value");
+        assert!(error.to_string().contains(description), "{error}");
+    }
+    let bootstrap = "mixed-port: 18990\ndns:\n  enable: true\n  nameserver: [rcode://success]\n  default-nameserver: [rcode://success]\n";
+    let error = load_config(bootstrap, "rcode bootstrap").expect_err("pure IP bootstrap");
+    assert!(error.to_string().contains("must be a pure IP address"));
+
+    let yaml = "mixed-port: 18990\ndns:\n  enable: true\n  nameserver: ['rcode://name_error/path?unused=value']\n  nameserver-policy: { policy.test: ['rcode://refused?unused=value'] }\n";
+    let config = load_config(yaml, "rcode config").unwrap().config;
+    assert_eq!(config.dns.nameserver[0].address(), "rcode://name_error");
+    assert_eq!(config.dns.nameserver_policy[0].servers[0].address(), "rcode://refused");
+}
+
 // ---------------------------------------------------------------------------
 // hosts trie
 // ---------------------------------------------------------------------------
@@ -688,6 +710,73 @@ fn dns_block(nameservers: &str, extra: &str) -> String {
     format!(
         "dns:\n  enable: true\n  ipv6: false\n  use-hosts: true\n  nameserver: [{nameservers}]\n{extra}"
     )
+}
+
+#[tokio::test]
+async fn rcode_listener_preserves_request_and_selects_policy() {
+    let listen = free_port();
+    let yaml = format!(
+        "mixed-port: {}\nhosts:\n  alias.test: servfail.test\ndns:\n  enable: true\n  listen: 127.0.0.1:{listen}\n  nameserver: [rcode://refused]\n  nameserver-policy:\n    success.test: [rcode://success]\n    formerr.test: [rcode://format_error]\n    servfail.test: [rcode://server_failure]\n    nxdomain.test: [rcode://name_error]\n    notimp.test: [rcode://not_implemented]\n",
+        free_port(),
+    );
+    let kernel = start_kernel(&yaml);
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, listen));
+    for (name, qtype, expected) in [
+        ("success.test", TYPE_A, 0),
+        ("formerr.test", TYPE_A, 1),
+        ("servfail.test", TYPE_A, 2),
+        ("nxdomain.test", TYPE_A, 3),
+        ("notimp.test", TYPE_A, 4),
+        ("outside.test", TYPE_A, 5),
+        ("outside.test", 16, 5),
+        ("outside.test", 6, 5),
+    ] {
+        let answer = listener_query(addr, name, qtype).await.expect("DNS reply");
+        assert_eq!(&answer[..2], &[0x12, 0x34], "{name}/{qtype}");
+        assert_ne!(answer[2] & 0x80, 0, "response bit for {name}/{qtype}");
+        assert_eq!(answer[3] & 0x0f, expected, "{name}/{qtype}");
+        let question = parse_question(&answer).expect("response question");
+        assert_eq!((question.0.as_str(), question.1), (name, qtype));
+        assert!(parse_answers(&answer).is_empty(), "{name}/{qtype}");
+    }
+    let answer = listener_query(addr, "alias.test", TYPE_A).await.expect("alias reply");
+    assert_eq!(answer[3] & 0x0f, 2);
+    assert_eq!(
+        parse_answers(&answer),
+        vec![("alias.test".into(), 5, 10, "servfail.test".into())],
+        "a synthesized SERVFAIL is a real response to the hosts target",
+    );
+    drop(kernel);
+}
+
+#[tokio::test]
+async fn rcode_upstream_race_and_fallback_follow_pinned_selection() {
+    let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42));
+    let upstream = spawn_udp_dns(answer_map(&[("a.test", ip)]));
+    let udp = format!("udp://127.0.0.1:{}", upstream.port);
+    for (servers, extra, qtype, expected_rcode, expected_ip) in [
+        (format!("'{udp}', 'rcode://refused', 'rcode://success'"), String::new(), TYPE_A, 5, None),
+        (format!("'{udp}', 'rcode://refused#disable-ipv6=true'"), String::new(), TYPE_A, 0, Some(ip)),
+        ("'rcode://refused#disable-ipv6=true'".into(), String::new(), TYPE_A, 2, None),
+        ("'rcode://refused#disable-ipv6=true'".into(), String::new(), 16, 2, None),
+        ("'rcode://refused#disable-ipv4=true'".into(), String::new(), TYPE_A, 0, None),
+        ("'rcode://refused'".into(), format!("  fallback: ['{udp}']\n  fallback-filter: {{geoip: false}}\n"), TYPE_A, 0, Some(ip)),
+        (format!("'{udp}'"), "  fallback: [rcode://name_error]\n  fallback-filter: {geoip: false, domain: ['+.test']}\n".into(), TYPE_A, 3, None),
+    ] {
+        let listen = free_port();
+        let yaml = format!(
+            "mixed-port: {}\ndns:\n  enable: true\n  listen: 127.0.0.1:{listen}\n  nameserver: [{servers}]\n{extra}",
+            free_port(),
+        );
+        let kernel = start_kernel(&yaml);
+        let answer = listener_query(SocketAddr::from((Ipv4Addr::LOCALHOST, listen)), "a.test", qtype)
+            .await
+            .expect("DNS reply");
+        assert_eq!(&answer[..2], &[0x12, 0x34], "{servers}/{qtype}");
+        assert_eq!(answer[3] & 0x0f, expected_rcode, "{servers}/{qtype}");
+        assert_eq!(first_answer_ip(&answer), expected_ip, "{servers}/{qtype}");
+        drop(kernel);
+    }
 }
 
 #[tokio::test]

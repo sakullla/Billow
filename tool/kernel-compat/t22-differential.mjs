@@ -32,7 +32,8 @@ const here = dirname(fileURLToPath(import.meta.url))
 // DNS wire format
 // ---------------------------------------------------------------------------
 
-const TYPE = { A: 1, CNAME: 5, AAAA: 28 }
+const TYPE = { A: 1, CNAME: 5, SOA: 6, TXT: 16, AAAA: 28 }
+const QUERY_ID = 0x2222
 
 function encodeName(name) {
   const parts = []
@@ -44,7 +45,7 @@ function encodeName(name) {
   return Buffer.concat(parts)
 }
 
-function buildQuery(name, qtype, id = 0x2222) {
+function buildQuery(name, qtype, id = QUERY_ID) {
   const header = Buffer.alloc(12)
   header.writeUInt16BE(id, 0)
   header.writeUInt16BE(0x0100, 2)
@@ -109,7 +110,14 @@ function parseMessage(message) {
       answers.push({ type: 'CNAME', ip: readName(message, rdataStart).name, ttl })
     }
   }
-  return { rcode: flags & 0x000f, truncated: (flags & 0x0200) !== 0, answers }
+  return {
+    id: message.readUInt16BE(0),
+    response: (flags & 0x8000) !== 0,
+    questionCount: qd,
+    rcode: flags & 0x000f,
+    truncated: (flags & 0x0200) !== 0,
+    answers,
+  }
 }
 
 /** Build an answer for `query`; `spec.ips` are strings. */
@@ -627,6 +635,8 @@ function formatDns(caseDef, fixtures) {
 
 const tcpNameserver = (fixtures) => [`tcp://127.0.0.1:${fixtures.tcp.port}`]
 const udpNameserver = (fixtures) => [`udp://127.0.0.1:${fixtures.main.port}`]
+const rcodeAnswer = (answer, code) => answer?.id === QUERY_ID
+  && answer.response && answer.questionCount === 1 && answer.rcode === code && !answer.truncated
 
 const cases = [
   {
@@ -655,6 +665,67 @@ const cases = [
     expect: (answers) => answers[0]?.answers?.[0]?.ip === '10.0.0.3'
       && answers[1]?.answers?.[0]?.ip === '10.0.0.3'
       && answers[2]?.answers?.[0]?.ip === '1.2.3.4',
+  },
+  {
+    id: 'rcode-nameserver-policy',
+    nameservers: () => ['rcode://refused'],
+    policy: () => ({
+      'success.test': ['rcode://success'],
+      'formerr.test': ['rcode://format_error'],
+      'servfail.test': ['rcode://server_failure'],
+      'nxdomain.test': ['rcode://name_error'],
+      'notimp.test': ['rcode://not_implemented'],
+    }),
+    hosts: { 'alias.test': 'servfail.test' },
+    queries: ['success.test', 'formerr.test', 'servfail.test', 'nxdomain.test', 'notimp.test', 'outside.test',
+      { name: 'outside.test', type: TYPE.TXT }, { name: 'outside.test', type: TYPE.SOA }, 'alias.test'],
+    expect: (answers) => [0, 1, 2, 3, 4, 5, 5, 5].every((code, index) => rcodeAnswer(answers[index], code)
+      && answers[index].answers.length === 0)
+      && rcodeAnswer(answers[8], 2)
+      && answers[8].answers.length === 1
+      && answers[8].answers[0]?.type === 'CNAME'
+      && answers[8].answers[0]?.ip === 'servfail.test',
+  },
+  {
+    id: 'rcode-first-bare-upstream',
+    nameservers: (fixtures) => [...udpNameserver(fixtures), 'rcode://refused', 'rcode://success'],
+    queries: ['a.test'],
+    expect: ([answer]) => rcodeAnswer(answer, 5) && answer.answers.length === 0,
+  },
+  {
+    id: 'rcode-wrapped-refused-race',
+    nameservers: (fixtures) => [...udpNameserver(fixtures), 'rcode://refused#disable-ipv6=true'],
+    queries: ['a.test'],
+    expect: ([answer]) => rcodeAnswer(answer, 0) && answer.answers[0]?.ip === '1.2.3.4',
+  },
+  {
+    id: 'rcode-wrapped-refused-sole',
+    nameservers: () => ['rcode://refused#disable-ipv6=true'],
+    policy: () => ({ 'filtered.test': ['rcode://refused#disable-ipv4=true'] }),
+    queries: ['a.test', { name: 'a.test', type: TYPE.TXT }, 'filtered.test'],
+    expect: (answers) => [2, 2, 0].every((code, index) => rcodeAnswer(answers[index], code)
+      && answers[index].answers.length === 0),
+  },
+  {
+    id: 'rcode-fallback-from-empty-main',
+    nameservers: () => ['rcode://refused'],
+    fallback: udpNameserver,
+    fallbackFilter: { geoip: false },
+    queries: ['a.test'],
+    expect: ([answer]) => rcodeAnswer(answer, 0) && answer.answers[0]?.ip === '1.2.3.4',
+  },
+  {
+    id: 'rcode-fallback-domain',
+    nameservers: udpNameserver,
+    fallback: () => ['rcode://name_error'],
+    fallbackFilter: { geoip: false, domain: ['a.test'] },
+    queries: ['a.test'],
+    expect: ([answer]) => rcodeAnswer(answer, 3) && answer.answers.length === 0,
+  },
+  {
+    id: 'rcode-invalid-config',
+    nameservers: () => ['rcode://unexpected'],
+    rejectConfig: 'unsupported RCode type: unexpected',
   },
   {
     id: 'fallback-ipcidr',
@@ -898,6 +969,17 @@ async function runEngine(engine, binary, item, fixtures, dir, context) {
     : item.geodata || item.mmdb
       ? [join(dir, 'config.yaml'), '--geosite-dir', dir]
       : [join(dir, 'config.yaml')]
+  if (item.rejectConfig) {
+    try {
+      const output = execFileSync(binary, [...args, engine === 'mihomo' ? '-t' : '--check'], {
+        cwd: dir, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      return { engine, config, accepted: true, output }
+    } catch (error) {
+      if (!Number.isInteger(error.status)) throw error
+      return { engine, config, accepted: false, output: `${error.stdout}\n${error.stderr}` }
+    }
+  }
   const handle = startProcess(binary, args, dir)
   // Readiness is a TCP/port check: a query-based probe would wait for the
   // 5s resolver timeout in the silent-upstream case.
@@ -1025,7 +1107,7 @@ async function main() {
           }
           run = await runEngine(engine, binary, item, fixtures, dir, context)
           run.context = context
-          if (run.ready) break
+          if (item.rejectConfig || run.ready) break
           const stderr = run.logs?.stderr ?? ''
           const startupLogs = run.logs?.stdout ?? ''
           if (!/Address already in use|address already in use/.test(stderr + startupLogs)) break
@@ -1035,7 +1117,10 @@ async function main() {
       const mihomo = entry.engines.mihomo
       const rust = entry.engines.rust
       let status
-      if (!mihomo.ready || !rust.ready) {
+      if (item.rejectConfig) {
+        const rejectedAsExpected = (engine) => !engine.accepted && engine.output.includes(item.rejectConfig)
+        status = rejectedAsExpected(mihomo) && rejectedAsExpected(rust) ? 'pass' : 'unexpected'
+      } else if (!mihomo.ready || !rust.ready) {
         status = 'startup-failed'
       } else if (item.connect || item.fakeConnect) {
         const normalized = {
@@ -1055,7 +1140,7 @@ async function main() {
         const right = normalizedDns(rust.dns)
         entry.observed = { mihomo: left, rust: right }
         const same = JSON.stringify(left) === JSON.stringify(right)
-        const expectation = item.expect(rust.dns)
+        const expectation = item.expect(mihomo.dns) && item.expect(rust.dns)
         status = same && expectation ? 'pass' : !same ? 'differ' : 'unexpected'
         if (item.knownDifference) {
           // Registered divergence: the exact observed pair is checked so a
@@ -1095,11 +1180,12 @@ async function main() {
       summary,
       notes: [
         'Both engines answer on their own dns.listen with the same effective configuration; answers are compared as rcode + A/AAAA address + TTL.',
+        'The rcode cases also validate the query ID, response bit, question count, first bare rcode priority and wrapped refusal fallback.',
         'DoT/DoH use self-signed certificates with skip-cert-verify, as the pinned `#skip-cert-verify=true` parameter allows.',
         'The timeout case compares the failure rcode, not elapsed time: both resolvers use the pinned 5s timeout.',
         'respect-rules is compared through a loopback SOCKS5 hop: the rule IP-CIDR,127.0.0.1/32,RULES must route the TCP DNS upstream through it for both engines.',
         'CONNECT cases normalize Mihomo\'s 200-then-close rejection to `blocked`; the Rust inbound answers 403.',
-        'Not covered here (named gaps, see evidence): DoQ, DHCP/system/Tailscale/EasyTier/rcode upstreams, fake-ip-filter rule mode, profile.store-fake-ip persistence, nameserver #proxy names, EDNS client subnet, name-cert-verify, and HTTP/3 DoH.',
+        'Not covered here (named gaps, see evidence): DoQ, DHCP/system/Tailscale/EasyTier upstreams, fake-ip-filter rule mode, profile.store-fake-ip persistence, nameserver #proxy names, EDNS client subnet, name-cert-verify, and HTTP/3 DoH.',
       ],
       results,
       exitOk: summary.differ === 0 && summary.unexpected === 0 && summary.startupFailed === 0,
