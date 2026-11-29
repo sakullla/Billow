@@ -182,8 +182,9 @@ fn rejects_unimplemented_rule_types_and_outbounds() {
     }
     // A rule naming a proxy that `proxies` does not define is not a group support claim.
     assert!(err_tag("rules: ['DOMAIN,a.example,Proxy']\n").starts_with("unsupported"));
-    // PASS markers are a sub-rule concern this slice does not implement.
+    // PASS and top-level PASS-RULE remain unsupported.
     assert!(err_tag("rules: ['MATCH,PASS']\n").starts_with("unsupported"));
+    assert!(err_tag("rules: ['MATCH,PASS-RULE']\n").starts_with("unsupported"));
     // Unknown parameters are named instead of silently ignored.
     assert!(err_tag("rules: ['DOMAIN,a.example,DIRECT,src']\n").starts_with("unsupported"));
 }
@@ -359,6 +360,33 @@ rules:
     .starts_with("invalid_value"));
     // NOT must contain one rule.
     assert!(err_tag("rules: ['NOT,((DOMAIN,a),(DOMAIN,b)),DIRECT']\n").starts_with("invalid_value"));
+}
+
+#[test]
+fn pass_rule_is_scoped_to_sub_rules_and_does_not_end_the_list() {
+    let yaml = r#"
+sub-rules:
+  branch:
+    - DOMAIN,inside.example,PASS-RULE
+    - MATCH,PASS-RULE
+    - MATCH,DIRECT
+rules:
+  - SUB-RULE,(NETWORK,TCP),branch
+  - MATCH,REJECT
+"#;
+    let loaded = load_config(yaml, "test.yaml").unwrap();
+    let branch = &loaded.config.sub_rules["branch"];
+    assert_eq!(branch[0].action, Action::PassRule);
+    assert_eq!(branch[1].action, Action::PassRule);
+    assert_eq!(branch[2].action, Action::Direct);
+    assert_eq!(loaded.config.action_name(branch[1].action), "PASS-RULE");
+
+    let premature_match = yaml.replace("MATCH,PASS-RULE", "MATCH,REJECT");
+    assert!(err_tag(&premature_match).contains("MATCH must be the last rule"));
+    let pass = yaml.replace("PASS-RULE", "PASS");
+    assert!(err_tag(&pass).starts_with("unsupported"));
+    assert!(err_tag("proxy-groups: [{name: G, type: select, proxies: [PASS-RULE]}]\n")
+        .starts_with("unsupported"));
 }
 
 #[test]

@@ -1083,6 +1083,11 @@ impl GroupRegistry {
             Action::Direct => Ok(Selected::Direct),
             Action::Reject => Ok(Selected::Reject),
             Action::RejectDrop => Ok(Selected::RejectDrop),
+            Action::PassRule => Err(GroupError::NotDialable(
+                "<rule>".to_string(),
+                action.as_str().to_string(),
+                "PASS-RULE is a sub-rule continuation".to_string(),
+            )),
             Action::Proxy(index) => {
                 let proxy = self.inline.get(index).ok_or_else(|| {
                     GroupError::NotDialable(

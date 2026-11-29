@@ -436,6 +436,8 @@ pub enum Action {
     Reject,
     /// `REJECT-DROP`: close without sending an inbound failure reply.
     RejectDrop,
+    /// `PASS-RULE`: continue matching the current sub-rule list.
+    PassRule,
     /// Index into [`Config::proxies`].
     Proxy(usize),
     /// Index into [`Config::proxy_groups`] (T23). The group decides the actual
@@ -449,6 +451,7 @@ impl Action {
             Action::Direct => "DIRECT",
             Action::Reject => "REJECT",
             Action::RejectDrop => "REJECT-DROP",
+            Action::PassRule => "PASS-RULE",
             // The name is not known here; callers with a Config use `Proxy::name`.
             Action::Proxy(_) => "PROXY",
             Action::Group(_) => "GROUP",
@@ -1225,7 +1228,9 @@ impl Config {
     /// Display name of a rule action (proxy names come from the list).
     pub fn action_name(&self, action: Action) -> String {
         match action {
-            Action::Direct | Action::Reject | Action::RejectDrop => action.as_str().to_string(),
+            Action::Direct | Action::Reject | Action::RejectDrop | Action::PassRule => {
+                action.as_str().to_string()
+            }
             Action::Proxy(index) => self
                 .proxies
                 .get(index)
@@ -2021,6 +2026,7 @@ pub fn load_config(yaml: &str, path: &str) -> Result<LoadedConfig, ConfigError> 
         groups: &proxy_groups,
         providers: &provider_names,
         sub_rules: &sub_rule_names,
+        allow_pass_rule: false,
     };
     if dns.fake_ip_filter_mode == crate::dns::FakeIpFilterMode::Rule {
         for text in &dns.fake_ip_filter {
@@ -2106,6 +2112,7 @@ struct RuleContext<'a> {
     groups: &'a [ProxyGroup],
     providers: &'a BTreeSet<String>,
     sub_rules: &'a BTreeSet<String>,
+    allow_pass_rule: bool,
 }
 
 impl RuleContext<'_> {
@@ -2118,6 +2125,7 @@ impl RuleContext<'_> {
             groups: &[],
             providers,
             sub_rules,
+            allow_pass_rule: false,
         }
     }
 }
@@ -2146,7 +2154,7 @@ fn parse_rules(
     }
     if let Some(match_index) = rules
         .iter()
-        .position(|rule| rule.matcher == Matcher::Match)
+        .position(|rule| rule.matcher == Matcher::Match && rule.action != Action::PassRule)
     {
         if match_index != rules.len() - 1 {
             return Err(ConfigError::InvalidValue(format!(
@@ -2166,6 +2174,10 @@ fn parse_sub_rules(
     let mapping = value
         .as_mapping()
         .ok_or_else(|| ConfigError::InvalidValue(format!("{path}: sub-rules must be a mapping")))?;
+    let context = RuleContext {
+        allow_pass_rule: true,
+        ..*context
+    };
     let mut out = BTreeMap::new();
     for (key, rules) in mapping {
         let name = key.as_str().ok_or_else(|| {
@@ -2173,7 +2185,7 @@ fn parse_sub_rules(
         })?;
         out.insert(
             name.to_string(),
-            parse_rules(rules, path, context, &format!("sub-rules[{name}]"))?,
+            parse_rules(rules, path, &context, &format!("sub-rules[{name}]"))?,
         );
     }
     Ok(out)
@@ -2769,11 +2781,12 @@ fn parse_action_with(raw: &str, context: &RuleContext<'_>) -> Result<Action, Con
         // Mihomo closes a REJECT-DROP connection without an inbound failure
         // reply; the engine maps this variant accordingly.
         "REJECT-DROP" => Ok(Action::RejectDrop),
+        "PASS-RULE" if context.allow_pass_rule => Ok(Action::PassRule),
         "" => Err(ConfigError::InvalidValue(
             "missing outbound in rule".to_string(),
         )),
         "PASS" | "PASS-RULE" => Err(ConfigError::Unsupported(format!(
-            "outbound '{raw}' (PASS markers are not implemented)"
+            "outbound '{raw}' (only PASS-RULE in sub-rules is supported)"
         ))),
         other => match context.proxies.iter().position(|p| p.name == other) {
             Some(index) => Ok(Action::Proxy(index)),

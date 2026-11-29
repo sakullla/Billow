@@ -531,7 +531,10 @@ impl RuleSet {
             match rule.matches_state(target, state, self, true) {
                 pending @ (Outcome::Resolve | Outcome::Process) => return Err(pending),
                 Outcome::Yes => {
-                    return Ok(Some(state.selected.take().unwrap_or(rule.source.action)))
+                    let action = state.selected.take().unwrap_or(rule.source.action);
+                    if action != Action::PassRule {
+                        return Ok(Some(action));
+                    }
                 }
                 Outcome::No => {}
             }

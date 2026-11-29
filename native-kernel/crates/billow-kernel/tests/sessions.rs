@@ -8,7 +8,9 @@ use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use billow_kernel::{Config, Kernel, Limits};
+use billow_kernel::config::{Action, NetworkKind};
+use billow_kernel::rules::{MatchInput, MatchStep};
+use billow_kernel::{Config, Kernel, Limits, RuleSet, Target};
 use common::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -71,6 +73,101 @@ fn standard_limits() -> Limits {
         half_close_timeout: Duration::from_secs(3),
         ..Limits::default()
     }
+}
+
+#[tokio::test]
+async fn pass_rule_continues_the_current_sub_rule_list() {
+    let endpoint = spawn_endpoint(EchoMode::Echo).await;
+    let cases = [
+        (
+            "  branch: ['MATCH,PASS-RULE', 'MATCH,DIRECT']\n",
+            ["SUB-RULE,(NETWORK,TCP),branch", "MATCH,REJECT"],
+            "SUB-RULE,(NETWORK,TCP),branch -> DIRECT",
+            Action::Direct,
+        ),
+        (
+            "  branch: ['DOMAIN,localhost,PASS-RULE']\n",
+            ["SUB-RULE,(NETWORK,TCP),branch", "MATCH,DIRECT"],
+            "MATCH -> DIRECT",
+            Action::Direct,
+        ),
+        (
+            "  branch: ['SUB-RULE,(NETWORK,TCP),inner', 'MATCH,DIRECT']\n  inner: ['MATCH,PASS-RULE']\n",
+            ["SUB-RULE,(NETWORK,TCP),branch", "MATCH,REJECT"],
+            "SUB-RULE,(NETWORK,TCP),branch -> DIRECT",
+            Action::Direct,
+        ),
+        (
+            "  branch: ['SUB-RULE,(NETWORK,TCP),inner', 'MATCH,DIRECT']\n  inner: ['DOMAIN,miss.test,PASS-RULE', 'MATCH,REJECT']\n",
+            ["SUB-RULE,(NETWORK,TCP),branch", "MATCH,DIRECT"],
+            "SUB-RULE,(NETWORK,TCP),branch -> REJECT",
+            Action::Reject,
+        ),
+    ];
+    for (branches, entries, expected_label, expected_action) in cases {
+        let document = format!("{}sub-rules:\n{branches}", config_for(&entries));
+        let (running, _) = Running::start(&document, standard_limits());
+        let target = Target::new("localhost", None).with_network(NetworkKind::Tcp);
+        assert_eq!(
+            running.kernel().evaluate_target(&target),
+            (expected_action, expected_label.to_string()),
+        );
+        let before = endpoint.connections.load(Ordering::Relaxed);
+        let (mut stream, status) = http_connect(
+            running.proxy,
+            &format!("localhost:{}", endpoint.port),
+        )
+        .await
+        .unwrap();
+        if expected_action == Action::Direct {
+            assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+            assert_eq!(echo_roundtrip_on(&mut stream, b"pass-rule").await, b"pass-rule");
+            assert_eq!(endpoint.connections.load(Ordering::Relaxed), before + 1);
+        } else {
+            assert_eq!(status, "HTTP/1.1 403 Forbidden");
+            assert_eq!(endpoint.connections.load(Ordering::Relaxed), before);
+        }
+    }
+}
+
+#[tokio::test]
+async fn pass_rule_keeps_lazy_resolution_for_later_sub_rules() {
+    let endpoint = spawn_endpoint(EchoMode::Echo).await;
+    let dns_socket = bind_loopback_udp();
+    let dns_port = dns_socket.local_addr().unwrap().port();
+    dns_socket.set_nonblocking(true).unwrap();
+    let dns_socket = tokio::net::UdpSocket::from_std(dns_socket).unwrap();
+    let dns = tokio::spawn(async move {
+        let mut packet = [0; 512];
+        loop {
+            let (len, peer) = dns_socket.recv_from(&mut packet).await.unwrap();
+            assert_eq!(&packet[12..len], b"\x08resolved\x04test\0\0\x01\0\x01");
+            packet[2..4].copy_from_slice(&0x8180_u16.to_be_bytes());
+            packet[6..8].copy_from_slice(&1_u16.to_be_bytes());
+            let mut response = packet[..len].to_vec();
+            // A record for the question name, TTL 60, pointing at the echo listener.
+            response.extend_from_slice(&[
+                0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1,
+            ]);
+            dns_socket.send_to(&response, peer).await.unwrap();
+        }
+    });
+
+    let document = format!(
+        "{}ipv6: false\ndns: {{enable: true, use-system-hosts: false, nameserver: ['udp://127.0.0.1:{dns_port}']}}\nsub-rules:\n  branch:\n    - IP-CIDR,127.0.0.1/32,PASS-RULE\n    - IP-CIDR,127.0.0.1/32,DIRECT,no-resolve\n",
+        config_for(&["SUB-RULE,(NETWORK,TCP),branch", "MATCH,REJECT"]),
+    );
+    let (running, _) = Running::start(&document, standard_limits());
+    let rules = RuleSet::compile(&running.kernel().config(), running.kernel().providers())
+        .expect("compile the live rule configuration");
+    let target = Target::new("resolved.test", None).with_network(NetworkKind::Tcp);
+    assert_eq!(rules.evaluate_step(&target, MatchInput::default(), 0), MatchStep::NeedResolve);
+    let mut stream = socks5_connect(running.proxy, "resolved.test", endpoint.port)
+        .await
+        .expect("later no-resolve rule can use the address resolved for PASS-RULE");
+    assert_eq!(echo_roundtrip_on(&mut stream, b"resolved").await, b"resolved");
+    dns.abort();
+    assert!(dns.await.unwrap_err().is_cancelled());
 }
 
 async fn echo_roundtrip_on(stream: &mut tokio::net::TcpStream, payload: &[u8]) -> Vec<u8> {
