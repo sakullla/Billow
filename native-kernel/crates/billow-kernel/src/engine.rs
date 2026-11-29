@@ -1712,37 +1712,27 @@ pub(crate) async fn direct_stream(
             .map_err(|e| format!("connect {ip}:{port}: {e}"));
     }
     let hosted = context.runtime.hosts.lookup_ips(host);
-    if let Some(ip) = hosted.iter().find(|ip| ip.is_ipv4()).or_else(|| hosted.first()) {
-        return crate::outbound::connect_bound(SocketAddr::new(*ip, port))
+    let candidates: Vec<_> = if !hosted.is_empty() {
+        hosted.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()
+    } else if let Some(dns) = &context.runtime.dns {
+        dns.resolve_direct(host)
             .await
-            .map_err(|e| format!("connect {ip}:{port}: {e}"));
-    }
-    if let Some(dns) = &context.runtime.dns {
-        let mut ips = dns
-            .resolve_direct(host)
+            .map_err(|e| format!("resolve {host}: {e}"))?
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect()
+    } else {
+        tokio::net::lookup_host((host, port))
             .await
-            .map_err(|e| format!("resolve {host}: {e}"))?;
-        ips.sort_by_key(|ip| if ip.is_ipv4() { 0 } else { 1 });
-        let mut last = format!("resolve {host}: no address");
-        for ip in ips {
-            match crate::outbound::connect_bound(SocketAddr::new(ip, port)).await {
-                Ok(stream) => return Ok(stream),
-                Err(e) => last = format!("connect {ip}:{port}: {e}"),
-            }
-        }
-        return Err(last);
+            .map_err(|e| format!("resolve {host}: {e}"))?
+            .collect()
+    };
+    if candidates.is_empty() {
+        return Err(format!("resolve {host}: no address"));
     }
-    let mut addrs = tokio::net::lookup_host((host, port))
+    outbound::connect_bound_candidates(candidates)
         .await
-        .map_err(|e| format!("resolve {host}: {e}"))?;
-    let mut last = format!("resolve {host}: no address");
-    for addr in addrs.by_ref() {
-        match crate::outbound::connect_bound(addr).await {
-            Ok(stream) => return Ok(stream),
-            Err(error) => last = format!("connect {host}:{port}: {error}"),
-        }
-    }
-    Err(last)
+        .map_err(|error| error.to_string())
 }
 
 /// DIRECT UDP destination (pinned `Direct.ResolveUDP`).

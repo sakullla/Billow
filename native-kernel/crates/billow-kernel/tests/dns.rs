@@ -791,6 +791,48 @@ dns:
 }
 
 #[tokio::test]
+async fn built_in_direct_tries_other_hosts_addresses_and_preserves_ip_literals() {
+    let config = format!(
+        r#"mixed-port: {}
+ipv6: true
+hosts:
+  multi-v4.test: [127.0.0.2, 127.0.0.1]
+  dual.test: [127.0.0.2, '::1']
+rules: ['MATCH,DIRECT']
+"#,
+        free_port()
+    );
+    let mut kernel = start_kernel(&config);
+    assert!(kernel.dns().is_none());
+    let inbound = kernel.listen_addr();
+
+    for (host, expected_ip) in [
+        ("multi-v4.test", IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        ("dual.test", IpAddr::V6(Ipv6Addr::LOCALHOST)),
+    ] {
+        let listener = TcpListener::bind((expected_ip, 0)).await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        for authority in [format!("{host}:{}", endpoint.port()), endpoint.to_string()] {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let (mut client, status) = http_connect(inbound, &authority).await.unwrap();
+                assert!(status.starts_with("HTTP/1.1 200 "), "{authority}: {status}");
+                let (mut peer, _) = listener.accept().await.unwrap();
+                client.write_all(b"ping").await.unwrap();
+                let mut body = [0; 4];
+                peer.read_exact(&mut body).await.unwrap();
+                assert_eq!(&body, b"ping");
+                peer.write_all(b"pong").await.unwrap();
+                client.read_exact(&mut body).await.unwrap();
+                assert_eq!(&body, b"pong");
+            })
+            .await
+            .unwrap_or_else(|_| panic!("CONNECT to {authority} timed out"));
+        }
+    }
+    kernel.stop().unwrap();
+}
+
+#[tokio::test]
 async fn direct_and_proxy_dns_keep_results_and_errors_through_policy() {
     let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);

@@ -743,41 +743,71 @@ async fn resolve_addresses(
 async fn dial_direct(target: &Target) -> Result<Dialed, DialError> {
     let options = current_dialer().unwrap_or_default();
     let addrs = resolve_addresses(&target.host, target.port, true).await?;
+    let prefer_primary = matches!(options.ip_version, IpVersion::V4Prefer | IpVersion::V6Prefer);
+    dial_direct_candidates(&addrs, prefer_primary, |addr| dial_named_direct_address(addr, &options))
+        .await
+}
+
+/// Try candidates within each address family in order, with both families
+/// sharing the caller's dial deadline. Callers pass a nonempty list grouped
+/// by address family, with the preferred family first.
+async fn dial_direct_candidates<T, F, Fut>(
+    addrs: &[SocketAddr],
+    prefer_primary: bool,
+    connect: F,
+) -> Result<T, DialError>
+where
+    F: Fn(SocketAddr) -> Fut,
+    Fut: Future<Output = Result<T, DialError>>,
+{
     let first_family = addrs[0].is_ipv4();
     let Some(split) = addrs.iter().position(|addr| addr.is_ipv4() != first_family) else {
-        return dial_direct_family(&addrs, &options).await;
+        return dial_direct_family(addrs, &connect).await;
     };
     let (primary, secondary) = addrs.split_at(split);
-    let prefer_primary = matches!(options.ip_version, IpVersion::V4Prefer | IpVersion::V6Prefer);
     race_direct_families(
-        dial_direct_family(primary, &options),
-        dial_direct_family(secondary, &options),
+        dial_direct_family(primary, &connect),
+        dial_direct_family(secondary, &connect),
         prefer_primary,
     )
     .await
 }
 
-async fn dial_direct_family(addrs: &[SocketAddr], options: &DialerOptions) -> Result<Dialed, DialError> {
+async fn dial_direct_family<T, Fut>(
+    addrs: &[SocketAddr],
+    connect: &impl Fn(SocketAddr) -> Fut,
+) -> Result<T, DialError>
+where
+    Fut: Future<Output = Result<T, DialError>>,
+{
     let mut last = None;
     for &addr in addrs {
-        let options = merge_default_interface(options, addr.ip());
-        // Mihomo's Linux bind and mark controls skip non-global-unicast
-        // destinations, including loopback. Private unicast still uses them.
-        #[cfg(target_os = "linux")]
-        let options = if is_global_unicast(addr.ip()) {
-            options
-        } else {
-            DialerOptions { interface_name: None, routing_mark: 0, ..options }
-        };
-        match connect_socket(addr, &options).await {
-            Ok(stream) => {
-                let _ = stream.set_nodelay(true);
-                return Ok(Dialed { stream: Box::new(stream), server: addr });
-            }
-            Err(source) => last = Some(DialError::Connect { addr: addr.to_string(), source }),
+        match connect(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last = Some(error),
         }
     }
     Err(last.expect("resolver returns at least one address"))
+}
+
+async fn dial_named_direct_address(
+    addr: SocketAddr,
+    options: &DialerOptions,
+) -> Result<Dialed, DialError> {
+    let options = merge_default_interface(options, addr.ip());
+    // Mihomo's Linux bind and mark controls skip non-global-unicast
+    // destinations, including loopback. Private unicast still uses them.
+    #[cfg(target_os = "linux")]
+    let options = if is_global_unicast(addr.ip()) {
+        options
+    } else {
+        DialerOptions { interface_name: None, routing_mark: 0, ..options }
+    };
+    let stream = connect_socket(addr, &options)
+        .await
+        .map_err(|source| DialError::Connect { addr: addr.to_string(), source })?;
+    let _ = stream.set_nodelay(true);
+    Ok(Dialed { stream: Box::new(stream), server: addr })
 }
 
 /// Each address family dials independently. When a family is preferred,
@@ -876,6 +906,27 @@ async fn connect_socket(addr: SocketAddr, options: &DialerOptions) -> io::Result
 /// (the TUN anti-loop path).
 pub(crate) async fn connect_bound(addr: SocketAddr) -> io::Result<TcpStream> {
     connect_resolved(addr, &DialerOptions::default()).await
+}
+
+/// Dial a nonempty set of built-in DIRECT targets with the same socket
+/// controls as a single bound connection.
+pub(crate) async fn connect_bound_candidates(
+    mut addrs: Vec<SocketAddr>,
+) -> Result<TcpStream, DialError> {
+    for addr in &mut addrs {
+        let ip = addr.ip().to_canonical();
+        if ip != addr.ip() {
+            addr.set_ip(ip);
+        }
+    }
+    order_addresses(&mut addrs, IpVersion::Dual);
+    addrs.dedup();
+    dial_direct_candidates(&addrs, false, |addr| async move {
+        connect_bound(addr)
+            .await
+            .map_err(|source| DialError::Connect { addr: addr.to_string(), source })
+    })
+    .await
 }
 
 /// [`connect_bound`] for a name or literal address.
@@ -1400,6 +1451,64 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn direct_candidates_try_the_other_family_within_the_caller_deadline() {
+        let ipv4: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        let ipv6: SocketAddr = "[::1]:80".parse().unwrap();
+        let addrs = [ipv4, ipv6];
+        let deadline = Duration::from_millis(100);
+        let started = tokio::time::Instant::now();
+        let selected = tokio::time::timeout(
+            deadline,
+            dial_direct_candidates(&addrs, false, |addr| async move {
+                if addr == ipv4 {
+                    return std::future::pending().await;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                Ok(addr)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(selected, ipv6);
+        assert_eq!(started.elapsed(), Duration::from_millis(25));
+
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            deadline,
+            dial_direct_candidates(&addrs, false, |_| {
+                std::future::pending::<Result<(), DialError>>()
+            }),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(started.elapsed(), deadline);
+    }
+
+    #[tokio::test]
+    async fn direct_candidates_exhaust_both_families_before_failing() {
+        let addrs: Vec<SocketAddr> = ["127.0.0.2:80", "127.0.0.1:80", "[::1]:80"]
+            .into_iter()
+            .map(|addr| addr.parse().unwrap())
+            .collect();
+        let attempted = std::cell::RefCell::new(Vec::new());
+        let result = dial_direct_candidates(&addrs, false, |addr| {
+            attempted.borrow_mut().push(addr);
+            std::future::ready(Err::<(), _>(DialError::Connect {
+                addr: addr.to_string(),
+                source: io::ErrorKind::ConnectionRefused.into(),
+            }))
+        })
+        .await;
+        let attempted = attempted.into_inner();
+        let ipv4: Vec<_> = attempted.iter().copied().filter(SocketAddr::is_ipv4).collect();
+        let ipv6: Vec<_> = attempted.iter().copied().filter(SocketAddr::is_ipv6).collect();
+        assert_eq!(ipv4, addrs[..2]);
+        assert_eq!(ipv6, addrs[2..]);
+        assert!(matches!(result, Err(DialError::Connect { addr, .. }) if addr == addrs[1].to_string()));
+    }
+
     #[test]
     fn named_direct_classifies_addresses_for_linux_socket_controls() {
         for ip in ["0.0.0.0", "127.0.0.1", "::1", "::ffff:127.0.0.1", "255.255.255.255",
@@ -1422,7 +1531,7 @@ mod tests {
             routing_mark: 32,
             ..Default::default()
         };
-        let dialed = dial_direct_family(&[target], &options).await.unwrap();
+        let dialed = dial_named_direct_address(target, &options).await.unwrap();
         assert_eq!(dialed.server, target);
     }
 
