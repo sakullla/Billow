@@ -26,7 +26,7 @@ use crate::groups::{GroupRegistry, Selected};
 use crate::identity::Identity;
 use crate::inbound::{self, HandshakeError, InboundAuth};
 use crate::outbound::tls::ClientTls;
-use crate::outbound;
+use crate::outbound::{self, DialError, DirectStage};
 use crate::proxies::{IpVersion, Proxy};
 use crate::rules::{MatchInput, MatchStep, RuleMatch, RuleSet, Target};
 
@@ -1692,38 +1692,37 @@ pub(crate) async fn direct_stream(
     host: &str,
     ip: Option<IpAddr>,
     port: u16,
-) -> Result<TcpStream, String> {
-    if let Some(ip) = ip {
-        return crate::outbound::connect_bound(SocketAddr::new(ip, port))
+) -> Result<TcpStream, DialError> {
+    if let Some(ip) = ip.or_else(|| host.parse::<IpAddr>().ok()) {
+        let addr = SocketAddr::new(ip, port);
+        return outbound::with_direct_stage(DirectStage::Connect, outbound::connect_bound(addr))
             .await
-            .map_err(|e| format!("connect {ip}:{port}: {e}"));
+            .map_err(|source| DialError::Connect { addr: addr.to_string(), source });
     }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return crate::outbound::connect_bound(SocketAddr::new(ip, port))
-            .await
-            .map_err(|e| format!("connect {ip}:{port}: {e}"));
-    }
-    let hosted = context.runtime.hosts.lookup_ips(host);
-    let candidates: Vec<_> = if !hosted.is_empty() {
-        hosted.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()
-    } else if let Some(dns) = &context.runtime.dns {
-        dns.resolve_direct(host)
-            .await
-            .map_err(|e| format!("resolve {host}: {e}"))?
-            .into_iter()
-            .map(|ip| SocketAddr::new(ip, port))
-            .collect()
-    } else {
-        outbound::lookup_direct_system(host, port, context.runtime.config.ipv6)
-            .await
-            .map_err(|e| format!("resolve {host}: {e}"))?
-    };
-    if candidates.is_empty() {
-        return Err(format!("resolve {host}: no address"));
-    }
-    outbound::connect_bound_candidates(candidates)
+    let candidates = outbound::with_direct_stage(DirectStage::Resolve, async {
+        let resolve_error = |source| DialError::Resolve { host: host.to_string(), source };
+        let hosted = context.runtime.hosts.lookup_ips(host);
+        let candidates: Vec<_> = if !hosted.is_empty() {
+            hosted.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()
+        } else if let Some(dns) = &context.runtime.dns {
+            dns.resolve_direct(host)
+                .await
+                .map_err(|error| resolve_error(io::Error::other(error)))?
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect()
+        } else {
+            outbound::lookup_direct_system(host, port, context.runtime.config.ipv6)
+                .await
+                .map_err(resolve_error)?
+        };
+        if candidates.is_empty() {
+            return Err(resolve_error(io::Error::new(io::ErrorKind::NotFound, "no address")));
+        }
+        Ok(candidates)
+    }).await?;
+    outbound::with_direct_stage(DirectStage::Connect, outbound::connect_bound_candidates(candidates))
         .await
-        .map_err(|error| error.to_string())
 }
 
 /// DIRECT UDP destination (pinned `Direct.ResolveUDP`).
@@ -2041,20 +2040,15 @@ async fn serve_request(
     let rule_payload = rule_payload_text(&decision.rule.matcher);
     let (mut upstream, outbound, outbound_kind): (Box<dyn outbound::Stream>, String, &str) = match selected {
         Selected::Direct => {
-            let stream = match tokio::time::timeout(
+            let stream = match outbound::with_dial_timeout(
                 limits.dial_timeout,
                 direct_stream(context, &host, ip, request.port),
             )
             .await
             {
                 Ok(Ok(stream)) => stream,
-                Ok(Err(e)) => {
+                Ok(Err(e)) | Err(e) => {
                     warn!(session = id, target = %authority, rule = %decision, "direct dial failed: {e}");
-                    inbound::reply_failure(&mut client, protocol, 0x01).await;
-                    return Err(SessionOutcome::Failed);
-                }
-                Err(_) => {
-                    warn!(session = id, target = %authority, "direct dial timed out after {:?}", limits.dial_timeout);
                     inbound::reply_failure(&mut client, protocol, 0x01).await;
                     return Err(SessionOutcome::Failed);
                 }
@@ -2103,15 +2097,15 @@ async fn serve_request(
                     }
                 }
             };
-            match tokio::time::timeout(limits.dial_timeout, dial).await
+            match outbound::with_dial_timeout(limits.dial_timeout, dial).await
             {
-                Err(_) => {
+                Err(DialError::Timeout(_)) => {
                     warn!(session = id, target = %authority, rule = %decision, proxy = %proxy.name, "outbound dial timed out after {:?}", limits.dial_timeout);
                     context.runtime.groups.note_dial_failure(&group_path, "timeout");
                     inbound::reply_failure(&mut client, protocol, 0x01).await;
                     return Err(SessionOutcome::Failed);
                 }
-                Ok(Err(e)) => {
+                Ok(Err(e)) | Err(e) => {
                     warn!(session = id, target = %authority, rule = %decision, proxy = %proxy.name, "outbound dial failed: {e}");
                     context.runtime.groups.note_dial_failure(&group_path, &e.to_string());
                     inbound::reply_failure(&mut client, protocol, 0x01).await;

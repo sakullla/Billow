@@ -58,6 +58,7 @@ pub mod warp;
 pub mod wireguard;
 pub mod ws;
 
+use std::cell::Cell;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -141,6 +142,10 @@ pub enum DialError {
     },
     #[error("timed out after {0:?}")]
     Timeout(Duration),
+    #[error("DIRECT DNS resolution timed out after {0:?}")]
+    DirectResolveTimeout(Duration),
+    #[error("DIRECT TCP connect timed out after {0:?}")]
+    DirectConnectTimeout(Duration),
     #[error("dialer-proxy chain: {0}")]
     Chain(String),
 }
@@ -180,14 +185,9 @@ pub async fn dial(
     timeout: Duration,
     tls: &ClientTls,
 ) -> Result<Dialed, DialError> {
-    let inner = tokio::time::timeout(
-        timeout,
-        dial_inner(&proxy.protocol, target, &[], timeout, tls),
-    );
-    match with_dialer(proxy.dialer.clone(), inner).await {
-        Ok(result) => result,
-        Err(_) => Err(DialError::Timeout(timeout)),
-    }
+    let transport = Box::pin(dial_inner(&proxy.protocol, target, &[], timeout, tls));
+    let inner = with_dial_timeout(timeout, transport);
+    with_dialer(proxy.dialer.clone(), inner).await?
 }
 
 /// Dial `target` through the `dialer-proxy` chain that starts at `chain[0]`;
@@ -206,14 +206,70 @@ pub async fn dial_chain(
     let Some((exit, hops)) = chain.split_first() else {
         return Err(DialError::Chain("empty dialer-proxy chain".to_string()));
     };
-    let inner = dial_through(exit, hops, target, timeout, tls);
+    // The transport holds the state of every supported protocol. Keep it
+    // out of the enclosing timeout and task-local scope's inline state.
+    let inner = Box::pin(dial_through(exit, hops, target, timeout, tls));
     // The last hop is the only one dialled locally; its BasicOption knobs own
     // the socket. A chain with no hops is the exit itself.
     let local = chain.last().copied().unwrap_or(exit);
-    match with_dialer(local.dialer.clone(), tokio::time::timeout(timeout, inner)).await {
-        Ok(result) => result,
-        Err(_) => Err(DialError::Timeout(timeout)),
+    with_dialer(local.dialer.clone(), with_dial_timeout(timeout, inner)).await?
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DirectStage {
+    Resolve,
+    Connect,
+}
+
+tokio::task_local! {
+    static DIRECT_STAGE: Cell<Option<DirectStage>>;
+}
+
+/// Preserve the active DIRECT stage at any enclosing dial deadline.
+pub(crate) fn with_dial_timeout<F: Future>(
+    timeout: Duration,
+    future: F,
+) -> impl Future<Output = Result<F::Output, DialError>> {
+    let timer = tokio::time::timeout(timeout, future);
+    async move {
+        let dial = async move {
+            tokio::pin!(timer);
+            // Inspect the stage before dropping the timed-out dial and its guard.
+            timer.as_mut().await.map_err(|_| match DIRECT_STAGE.with(Cell::get) {
+                Some(DirectStage::Resolve) => DialError::DirectResolveTimeout(timeout),
+                Some(DirectStage::Connect) => DialError::DirectConnectTimeout(timeout),
+                None => DialError::Timeout(timeout),
+            })
+        };
+        if DIRECT_STAGE.try_with(|_| ()).is_ok() {
+            dial.await
+        } else {
+            DIRECT_STAGE.scope(Cell::new(None), dial).await
+        }
     }
+}
+
+pub(crate) async fn with_direct_stage<F: Future>(stage: DirectStage, future: F) -> F::Output {
+    struct ResetStage;
+    impl Drop for ResetStage {
+        fn drop(&mut self) {
+            let _ = DIRECT_STAGE.try_with(|active| active.set(None));
+        }
+    }
+
+    // A resolver may need to dial a DNS server through DIRECT. Keep the
+    // enclosing resolution stage until that resolver returns to its caller.
+    let _reset = DIRECT_STAGE
+        .try_with(|active| {
+            if active.get().is_some() {
+                return None;
+            }
+            active.set(Some(stage));
+            Some(ResetStage)
+        })
+        .ok()
+        .flatten();
+    future.await
 }
 
 /// Establish `exit` over `hops`, then run the exit protocol toward `target`.
@@ -806,17 +862,22 @@ async fn dial_direct(target: &Target) -> Result<Dialed, DialError> {
     let dns = PROXY_DNS.try_with(Arc::clone).ok();
     let ipv6 = DIRECT_IPV6.try_with(|enabled| *enabled)
         .unwrap_or_else(|_| dns.as_ref().is_none_or(|dns| dns.general_ipv6()));
-    let addrs = resolve_direct_addresses(
-        &target.host,
-        target.port,
-        options.ip_version,
-        hosts.as_deref(),
-        dns.as_deref(),
-        ipv6,
+    let addrs = with_direct_stage(
+        DirectStage::Resolve,
+        resolve_direct_addresses(
+            &target.host,
+            target.port,
+            options.ip_version,
+            hosts.as_deref(),
+            dns.as_deref(),
+            ipv6,
+        ),
     ).await?;
     let prefer_primary = matches!(options.ip_version, IpVersion::V4Prefer | IpVersion::V6Prefer);
-    dial_direct_candidates(&addrs, prefer_primary, |addr| dial_named_direct_address(addr, &options))
-        .await
+    with_direct_stage(
+        DirectStage::Connect,
+        dial_direct_candidates(&addrs, prefer_primary, |addr| dial_named_direct_address(addr, &options)),
+    ).await
 }
 
 /// Try candidates within each address family in order, with both families
@@ -1464,6 +1525,55 @@ pub(crate) fn base64(input: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_resolution_timeout_survives_an_enclosing_deadline() {
+        let timeout = Duration::from_secs(1);
+        let result = with_dial_timeout(timeout, async {
+            with_dial_timeout(
+                timeout * 2,
+                with_direct_stage(DirectStage::Resolve, async {
+                    with_direct_stage(DirectStage::Connect, std::future::pending::<()>()).await;
+                }),
+            ).await
+        }).await;
+
+        assert!(matches!(result, Err(DialError::DirectResolveTimeout(limit)) if limit == timeout));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_connect_timeout_uses_the_budget_remaining_after_resolution() {
+        let timeout = Duration::from_secs(1);
+        let start = tokio::time::Instant::now();
+        let result = with_dial_timeout(timeout, async {
+            let address = with_direct_stage(DirectStage::Resolve, async {
+                tokio::time::sleep(Duration::from_millis(750)).await;
+                SocketAddr::from(([127, 0, 0, 1], 443))
+            }).await;
+            assert_eq!(address.port(), 443);
+            with_direct_stage(DirectStage::Connect, std::future::pending::<()>()).await;
+        }).await;
+
+        assert!(matches!(result, Err(DialError::DirectConnectTimeout(limit)) if limit == timeout));
+        assert_eq!(start.elapsed(), timeout);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_stage_clears_after_success_or_a_nested_timeout() {
+        let timeout = Duration::from_secs(3);
+        let result = with_dial_timeout(timeout, async {
+            with_direct_stage(DirectStage::Connect, async {}).await;
+            let inner = with_dial_timeout(
+                Duration::from_secs(1),
+                with_direct_stage(DirectStage::Resolve, std::future::pending::<()>()),
+            ).await;
+            assert!(matches!(inner, Err(DialError::DirectResolveTimeout(_))));
+            // A later proxy handshake has its own generic failure.
+            std::future::pending::<()>().await;
+        }).await;
+
+        assert!(matches!(result, Err(DialError::Timeout(limit)) if limit == timeout));
+    }
 
     #[tokio::test]
     async fn named_direct_does_not_resolve_past_a_hosts_family_mismatch() {

@@ -157,21 +157,16 @@ pub(crate) async fn dial_tcp(
     let port = target.port;
     let (stream, outbound, chains): (BoxStream, String, Vec<String>) = match route {
         Route::Direct => {
-            let stream = match tokio::time::timeout(
+            let stream = match outbound::with_dial_timeout(
                 timeout,
                 direct_stream(session, &host, ip, port),
             )
             .await
             {
                 Ok(Ok(stream)) => stream,
-                Ok(Err(error)) => {
+                Ok(Err(error)) | Err(error) => {
                     return Err(RouteFailure {
                         reason: format!("DIRECT {host}:{port}: {error}"),
-                    })
-                }
-                Err(_) => {
-                    return Err(RouteFailure {
-                        reason: format!("DIRECT {host}:{port}: timed out after {timeout:?}"),
                     })
                 }
             };
@@ -223,24 +218,20 @@ pub(crate) async fn dial_tcp(
                     }
                 }
             };
-            match tokio::time::timeout(timeout, dial).await {
-                Err(_) => {
+            match outbound::with_dial_timeout(timeout, dial).await {
+                Err(DialError::Timeout(_)) => {
                     session.runtime.groups.note_dial_failure(&path, "timeout");
                     return Err(RouteFailure {
                         reason: format!("{}: dial timed out after {timeout:?}", proxy.name),
                     });
                 }
-                Ok(Err(error)) => {
+                Ok(Err(error)) | Err(error) => {
                     session
                         .runtime
                         .groups
                         .note_dial_failure(&path, &error.to_string());
-                    let detail = match &error {
-                        DialError::Timeout(limit) => format!("timed out after {limit:?}"),
-                        other => other.to_string(),
-                    };
                     return Err(RouteFailure {
-                        reason: format!("{}: {detail}", proxy.name),
+                        reason: format!("{}: {error}", proxy.name),
                     });
                 }
                 Ok(Ok(dialed)) => {
