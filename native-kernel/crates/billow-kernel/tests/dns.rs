@@ -800,7 +800,7 @@ async fn rcode_upstream_race_and_fallback_follow_pinned_selection() {
 async fn rcode_url_parameters_wrap_only_when_the_reference_would() {
     let listen = free_dns_listener_port();
     let yaml = format!(
-        "mixed-port: {}\ndns:\n  enable: true\n  listen: 127.0.0.1:{listen}\n  nameserver: ['RCODE://user:p%40ss@refused']\n  nameserver-policy:\n    unknown.test: ['rcode://refused#disable-qtype-65530=true']\n    known.test: ['rcode://refused#disable-qtype-6=true']\n    encoded-type.test: ['rcode://refused#%64isable-ipv4%3Dtrue']\n    invalid-ecs.test: ['rcode://refused#ecs=invalid']\n    encoded-ecs.test: ['rcode://refused#ecs=1.2.3.4%2F24']\n",
+        "mixed-port: {}\ndns:\n  enable: true\n  listen: 127.0.0.1:{listen}\n  nameserver: ['RCODE://user:p%40ss@refused']\n  nameserver-policy:\n    unknown.test: ['rcode://refused#disable-qtype-65530=true']\n    known.test: ['rcode://refused#disable-qtype-6=true']\n    zonemd.test: ['rcode://refused#disable-qtype-63=true']\n    encoded-type.test: ['rcode://refused#%64isable-ipv4%3Dtrue']\n    invalid-ecs.test: ['rcode://refused#ecs=invalid']\n    encoded-ecs.test: ['rcode://refused#ecs=1.2.3.4%2F24']\n",
         free_port(),
     );
     let kernel = start_kernel(&yaml);
@@ -810,6 +810,8 @@ async fn rcode_url_parameters_wrap_only_when_the_reference_would() {
         ("unknown.test", TYPE_A, 5),
         ("known.test", TYPE_A, 2),
         ("known.test", 6, 0),
+        ("zonemd.test", TYPE_A, 2),
+        ("zonemd.test", 63, 0),
         ("encoded-type.test", TYPE_A, 0),
         ("invalid-ecs.test", TYPE_A, 5),
         ("encoded-ecs.test", TYPE_A, 2),

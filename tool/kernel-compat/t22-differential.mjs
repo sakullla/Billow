@@ -32,7 +32,7 @@ const here = dirname(fileURLToPath(import.meta.url))
 // DNS wire format
 // ---------------------------------------------------------------------------
 
-const TYPE = { A: 1, CNAME: 5, SOA: 6, TXT: 16, AAAA: 28 }
+const TYPE = { A: 1, CNAME: 5, SOA: 6, TXT: 16, AAAA: 28, ZONEMD: 63 }
 const QUERY_ID = 0x2222
 
 function encodeName(name) {
@@ -733,13 +733,14 @@ const cases = [
     policy: () => ({
       'unknown.test': ['rcode://refused#disable-qtype-65530=true'],
       'known.test': ['rcode://refused#disable-qtype-6=true'],
+      'zonemd.test': ['rcode://refused#disable-qtype-63=true'],
       'encoded-type.test': ['rcode://refused#%64isable-ipv4%3Dtrue'],
       'invalid-ecs.test': ['rcode://refused#ecs=invalid'],
       'encoded-ecs.test': ['rcode://refused#ecs=1.2.3.4%2F24'],
     }),
     queries: ['outside.test', 'unknown.test', 'known.test', { name: 'known.test', type: TYPE.SOA },
-      'encoded-type.test', 'invalid-ecs.test', 'encoded-ecs.test'],
-    expect: (answers) => [5, 5, 2, 0, 0, 5, 2].every((code, index) => rcodeAnswer(answers[index], code)
+      'zonemd.test', { name: 'zonemd.test', type: TYPE.ZONEMD }, 'encoded-type.test', 'invalid-ecs.test', 'encoded-ecs.test'],
+    expect: (answers) => [5, 5, 2, 0, 2, 0, 0, 5, 2].every((code, index) => rcodeAnswer(answers[index], code)
       && answers[index].answers.length === 0),
   },
   {
