@@ -991,10 +991,8 @@ pub(crate) fn tcp_stream_std_blocking(
     Ok(socket.into())
 }
 
-/// Create a non-blocking TCP socket and apply tfo/mptcp/interface-name/
-/// routing-mark before connecting.
+/// Create a non-blocking TCP socket using the caller's effective options.
 fn dial_socket(addr: SocketAddr, options: &DialerOptions) -> io::Result<tokio::net::TcpSocket> {
-    let options = merge_default_interface(options, addr.ip());
     let domain = if addr.is_ipv4() {
         socket2::Domain::IPV4
     } else {
@@ -1492,16 +1490,17 @@ mod tests {
         assert_eq!(v6.len(), 19);
     }
 
-    #[test]
-    fn default_interface_can_be_installed_and_cleared() {
-        set_default_interface(Some("lo0".to_string()));
-        assert_eq!(default_interface().as_deref(), Some("lo0"));
+    #[tokio::test]
+    async fn default_interface_can_be_installed_and_cleared() {
+        let interface = "billow-missing";
+        set_default_interface(Some(interface.to_string()));
+        assert_eq!(default_interface().as_deref(), Some(interface));
         let remote = "192.0.2.1".parse().unwrap();
         let merged = merge_default_interface(&DialerOptions::default(), remote);
         for ip in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
             assert!(merge_default_interface(&DialerOptions::default(), ip.parse().unwrap()).interface_name.is_none());
         }
-        assert_eq!(merged.interface_name.as_deref(), Some("lo0"));
+        assert_eq!(merged.interface_name.as_deref(), Some(interface));
         // A per-proxy value wins over the process default.
         let configured = DialerOptions {
             interface_name: Some("en0".to_string()),
@@ -1511,7 +1510,13 @@ mod tests {
             merge_default_interface(&configured, remote).interface_name.as_deref(),
             Some("en0")
         );
+        // For a named direct link-local dial, the caller clears the
+        // interface before entering this socket constructor.
+        let link_local = "169.254.10.1:80".parse().unwrap();
+        let options = DialerOptions { ip_version: IpVersion::V4Only, ..Default::default() };
+        let socket = dial_socket(link_local, &options);
         set_default_interface(None);
+        assert!(socket.is_ok(), "{socket:?}");
         assert!(default_interface().is_none());
     }
 
