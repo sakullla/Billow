@@ -7,7 +7,9 @@ use hkdf::Hkdf;
 use ring::aead::quic;
 use sha2::Sha256;
 
-use super::{client_hello_host, read_length, take};
+use super::{read_length, take};
+
+mod hello;
 
 const MAX_CRYPTO_BYTES: usize = 64 * 1024;
 const MAX_DATAGRAM_BYTES: usize = u16::MAX as usize;
@@ -426,24 +428,7 @@ impl CryptoStream {
     }
 
     fn inspect(&self) -> InitialInspection {
-        let mut data = &self.data[..self.contiguous];
-        let Some(&kind) = data.first() else {
-            return InitialInspection::Pending;
-        };
-        if kind != 1 {
-            return InitialInspection::Stop;
-        }
-        data = &data[1..];
-        let Some(length) = read_length(&mut data, 3) else {
-            return InitialInspection::Pending;
-        };
-        if length > MAX_CRYPTO_BYTES - 4 {
-            return InitialInspection::Stop;
-        }
-        let Some(body) = take(&mut data, length) else {
-            return InitialInspection::Pending;
-        };
-        client_hello_host(body).map_or(InitialInspection::Stop, InitialInspection::Host)
+        hello::inspect_prefix(&self.data[..self.contiguous])
     }
 }
 

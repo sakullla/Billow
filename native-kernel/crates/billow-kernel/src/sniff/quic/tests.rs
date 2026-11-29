@@ -64,6 +64,81 @@ fn wire(fixture: &str) -> Vec<u8> {
     hex::decode(fixture).unwrap()
 }
 
+// Encrypted ClientHello prefixes using the published RFC 9001 A.1 keys.
+// Their declared 20 KiB padding remains off the wire.
+const V1_EARLY_NAME_HEAD: &str = concat!(
+    "c100000001088394c8f03e515708000040589f3346b451989b7cf36dc0a54f94c48b73c6241718f7a15b1b16bf79af7f",
+    "883514a11a62fc775e106b44620827fb13e5e574e95277d71ae3b974a7d9d08b3179143daa50509d81623fa88751d0a2",
+    "77d7377677d046a40dff",
+);
+const V1_EARLY_NAME_TAIL: &str = concat!(
+    "c700000001088394c8f03e51570800001e78276c7ae9b46af7aeabcfbef3c9807b5233337753f074c574d2bd72e1a5",
+);
+const V1_LONG_SESSION_ID: &str = concat!(
+    "cc00000001088394c8f03e51570800003c007446b436db9a2ce924c0a64e97c58c72c5251819f4a05c1a15be66ae7c89",
+    "3215a21b6dfd745f176a4763367dfdd0bab16248b816c328be7243f9bd",
+);
+const V1_ODD_CIPHERS: &str = concat!(
+    "c100000001088394c8f03e51570800003e355946b438db9a2ce924c0a64e97c58c72c5251819f4a05c1a15be66ae7c89",
+    "3215a21b6dfd745f176a47631727f82aa0aa4ee5683e1833f4fab2a034b689",
+);
+const V1_BAD_EXTENSIONS_LENGTH: &str = concat!(
+    "c100000001088394c8f03e51570800004044008546b43edb9a2ce924c0a64e97c58c72c5251819f4a05c1a15be66ae7c",
+    "893215a21b6dfd745f176a47631727f902f7e575e9120153d9beaf7900f9bba92c8f7b7af64d",
+);
+const V1_SNI_VECTOR_MISMATCH: &str = concat!(
+    "c000000001088394c8f03e515708000040511bac46b42ddb9a2ce924c0a64e97c58c72c5251819f4a05c1a15be66ae7c",
+    "893215a21b6dfd745f176a47631727f902f7e575b91d68fc31e0b875a0ddd08b216915473796612b5870642f7bd5befe",
+    "1e3a16",
+);
+const V1_SNI_NAME_OVERFLOW: &str = concat!(
+    "cb00000001088394c8f03e51570800004054051346b42edb9a2ce924c0a64e97c58c72c5251819f4a05c1a15be66ae7c",
+    "893215a21b6dfd745f176a47631727f902f7e575b91d68fc31e0b875a0ddd08b21691a3355afcd74ea2b3f353b62832e",
+    "4291a01fc0f5",
+);
+const V1_DOTTED_SNI: &str = concat!(
+    "ce00000001088394c8f03e5157080000406169ce46b451919b7cf36cc0a54f94c48b73c6241718f7a15b1b16bf79af7f",
+    "883514a11a62fc775e106b44620827fb13e5e574e95248d71ae3b974a7d9d08b3178143caa50579d8162e3cd0224a31f",
+    "b55190ed03ceeda3e2d2b0b54d6f52123fa60a",
+);
+const V1_LAST_EXTENSION_WITHOUT_SNI: &str = concat!(
+    "c800000001088394c8f03e5157080000404f2bde46b42bdb9a2c9524c0a64e97c58c72c5251819f4a05c1a15be66ae7c",
+    "893215a21b6dfd745f176a47631727f902f7e575b90968fc31e0b875a0ddc5db31383bd356167db6e34c51c10ec09d11",
+    "92",
+);
+
+#[test]
+fn returns_a_complete_server_name_before_client_hello_padding_arrives() {
+    let mut sniffer = InitialSniffer::default();
+    assert_eq!(
+        sniffer.inspect(&wire(V1_EARLY_NAME_HEAD)),
+        InitialInspection::Pending
+    );
+    assert_eq!(
+        sniffer.inspect(&wire(V1_EARLY_NAME_TAIL)),
+        InitialInspection::Host("example.com".into())
+    );
+}
+
+#[test]
+fn stops_on_malformed_authenticated_client_hello_prefixes() {
+    for (field, packet) in [
+        ("session ID", V1_LONG_SESSION_ID),
+        ("cipher list", V1_ODD_CIPHERS),
+        ("extensions vector", V1_BAD_EXTENSIONS_LENGTH),
+        ("SNI vector", V1_SNI_VECTOR_MISMATCH),
+        ("SNI entry", V1_SNI_NAME_OVERFLOW),
+        ("terminal dot", V1_DOTTED_SNI),
+        ("missing SNI", V1_LAST_EXTENSION_WITHOUT_SNI),
+    ] {
+        assert_eq!(
+            InitialSniffer::default().inspect(&wire(packet)),
+            InitialInspection::Stop,
+            "{field}"
+        );
+    }
+}
+
 fn host() -> InitialInspection {
     InitialInspection::Host("quic.example".into())
 }
