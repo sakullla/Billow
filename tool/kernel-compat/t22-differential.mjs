@@ -167,7 +167,7 @@ function resolver(answers) {
 
 function startUdpDns(handler) {
   const socket = dgram.createSocket('udp4')
-  const counters = { queries: 0 }
+  const counters = { queries: 0, aQueries: 0, aaaaQueries: 0 }
   socket.on('message', (message, peer) => {
     counters.queries += 1
     let name = ''
@@ -179,6 +179,8 @@ function startUdpDns(handler) {
     } catch {
       return
     }
+    if (qtype === TYPE.A) counters.aQueries += 1
+    if (qtype === TYPE.AAAA) counters.aaaaQueries += 1
     const spec = handler(name, qtype)
     if (spec.silent) return
     const reply = buildAnswer(message, spec)
@@ -980,12 +982,15 @@ const cases = [
   {
     ...routedConfig,
     id: 'respect-rules-bootstrap-ipv6-cidr',
+    defaultNameservers: (fixtures) => [
+      ...localBootstrap(fixtures),
+      `udp://127.0.0.1:${fixtures.bootstrapEmptyV4.port}`,
+    ],
     nameservers: (fixtures) => [`tcp://${routedHostV6}:${fixtures.tcpV6.port}`],
-    proxies: [socksProxy],
-    rules: ['IP-CIDR6,::1/128,RULES,no-resolve', 'MATCH,REJECT'],
+    rules: ['IP-CIDR6,::1/128,DIRECT,no-resolve', 'MATCH,REJECT'],
+    queryTimeoutMs: 3000,
     expect: ([answer], counters) => routedTcpAnswer(answer)
-      && counters.bootstrap > 0 && counters.tcpV6 > 0
-      && counters.socks > 0 && counters.socksTarget === routedHostV6,
+      && counters.bootstrapAaaa > 0 && counters.bootstrapEmptyV4A > 0 && counters.tcpV6 > 0,
   },
   {
     ...routedConfig,
@@ -1123,6 +1128,9 @@ async function runEngine(engine, binary, item, fixtures, dir, context) {
     }
     result.counters = {
       bootstrap: fixtures.bootstrap.counters.queries,
+      bootstrapA: fixtures.bootstrap.counters.aQueries,
+      bootstrapAaaa: fixtures.bootstrap.counters.aaaaQueries,
+      bootstrapEmptyV4A: fixtures.bootstrapEmptyV4.counters.aQueries,
       main: fixtures.main.counters.queries,
       policy: fixtures.policy.counters.queries,
       fallback: fixtures.fallback.counters.queries,
@@ -1190,7 +1198,12 @@ async function main() {
   const fixtures = {
     bootstrap: await startUdpDns(resolver({
       [`${routedHost}/A`]: A('127.0.0.1'),
+      [`${routedHostV6}/A`]: { silent: true },
       [`${routedHostV6}/AAAA`]: A('0:0:0:0:0:0:0:1'),
+    })),
+    bootstrapEmptyV4: await startUdpDns(resolver({
+      [`${routedHostV6}/A`]: { ips: [] },
+      [`${routedHostV6}/AAAA`]: { silent: true },
     })),
     main: await startUdpDns(resolver(upstreamAnswers)),
     policy: await startUdpDns(resolver(policyAnswers)),

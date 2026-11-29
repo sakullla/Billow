@@ -97,14 +97,24 @@ type AnswerMap = Arc<HashMap<(String, u16), (Vec<IpAddr>, u8, u32)>>;
 struct UdpDns {
     port: u16,
     queries: Arc<AtomicU64>,
+    a_queries: Arc<AtomicU64>,
 }
 
 fn spawn_udp_dns(map: HashMap<(String, u16), (Vec<IpAddr>, u8, u32)>) -> UdpDns {
+    spawn_udp_dns_with_silent_type(map, None)
+}
+
+fn spawn_udp_dns_with_silent_type(
+    map: HashMap<(String, u16), (Vec<IpAddr>, u8, u32)>,
+    silent_type: Option<u16>,
+) -> UdpDns {
     let socket = common::bind_loopback_udp();
     socket.set_nonblocking(true).expect("nonblocking");
     let port = socket.local_addr().unwrap().port();
     let queries = Arc::new(AtomicU64::new(0));
     let counter = queries.clone();
+    let a_queries = Arc::new(AtomicU64::new(0));
+    let a_counter = a_queries.clone();
     let map: AnswerMap = Arc::new(map);
     std::mem::forget(tokio::spawn(async move {
         let socket = UdpSocket::from_std(socket).unwrap();
@@ -117,6 +127,12 @@ fn spawn_udp_dns(map: HashMap<(String, u16), (Vec<IpAddr>, u8, u32)>) -> UdpDns 
             let Some((name, qtype, _)) = parse_question(&buf[..len]) else {
                 continue;
             };
+            if qtype == TYPE_A {
+                a_counter.fetch_add(1, Ordering::Relaxed);
+            }
+            if silent_type == Some(qtype) {
+                continue;
+            }
             let (ips, rcode, ttl) = map
                 .get(&(name, qtype))
                 .cloned()
@@ -125,7 +141,7 @@ fn spawn_udp_dns(map: HashMap<(String, u16), (Vec<IpAddr>, u8, u32)>) -> UdpDns 
             let _ = socket.send_to(&answer, peer).await;
         }
     }));
-    UdpDns { port, queries }
+    UdpDns { port, queries, a_queries }
 }
 
 /// A UDP DNS fixture that accepts queries and never answers (timeout case).
@@ -1009,7 +1025,10 @@ dns:
 async fn routed_dns_uses_domain_for_rules_and_bootstrap_address_for_direct() {
     let host = "route-upstream.test";
     let answer_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42));
-    let bootstrap = spawn_udp_dns(answer_map(&[(host, IpAddr::V4(Ipv4Addr::LOCALHOST))]));
+    let bootstrap = spawn_udp_dns(answer_map(&[
+        (host, IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        (host, IpAddr::V6(Ipv6Addr::LOCALHOST)),
+    ]));
     let (upstream, accepts) = spawn_tcp_dns(answer_map(&[("routed.test", answer_ip)]));
     for (action, fallback, expected_rcode, expected_ip) in [
         ("DIRECT", "REJECT", 0, Some(answer_ip)),
@@ -1040,16 +1059,29 @@ dns:
 }
 
 #[tokio::test]
-async fn routed_dns_matches_bootstrapped_ipv6_cidr_only_when_ipv6_is_allowed() {
-    let host = "route-upstream-v6.test";
+async fn routed_dns_races_bootstrap_servers_before_matching_ipv6_cidr() {
+    let nodata_host = "route-upstream-v6-nodata.test";
+    let nxdomain_host = "route-upstream-v6-nxdomain.test";
     let answer_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42));
-    let bootstrap = spawn_udp_dns(HashMap::from([
-        ((host.to_owned(), TYPE_A), (Vec::new(), 0, 0)),
-        ((host.to_owned(), TYPE_AAAA), (vec![IpAddr::V6(Ipv6Addr::LOCALHOST)], 0, 60)),
-    ]));
+    let loopback_v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let first = spawn_udp_dns_with_silent_type(
+        answer_map(&[(nodata_host, loopback_v6), (nxdomain_host, loopback_v6)]),
+        Some(TYPE_A),
+    );
+    let second = spawn_udp_dns_with_silent_type(
+        HashMap::from([
+            ((nodata_host.to_owned(), TYPE_A), (Vec::new(), 0, 0)),
+            ((nxdomain_host.to_owned(), TYPE_A), (Vec::new(), 3, 0)),
+        ]),
+        Some(TYPE_AAAA),
+    );
     let listener = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
     let (upstream, accepts) = spawn_tcp_dns_on(listener, answer_map(&[("routed.test", answer_ip)]));
-    for (ipv6, expected_rcode, expected_ip) in [(false, 2, None), (true, 0, Some(answer_ip))] {
+    for (index, (host, ipv6, expected_rcode, expected_connections)) in [
+        (nodata_host, false, 2, 0),
+        (nodata_host, true, 0, 1),
+        (nxdomain_host, true, 0, 2),
+    ].into_iter().enumerate() {
         let listen = free_dns_listener_port();
         let yaml = format!(
             r#"mixed-port: {}
@@ -1059,22 +1091,23 @@ dns:
   enable: true
   ipv6: false
   listen: 127.0.0.1:{listen}
-  default-nameserver: ['udp://127.0.0.1:{}']
+  default-nameserver: ['udp://127.0.0.1:{}', 'udp://127.0.0.1:{}']
   proxy-server-nameserver: ['udp://127.0.0.1:{}']
   respect-rules: true
   nameserver: ['tcp://{host}:{upstream}']
 "#,
-            free_port(), bootstrap.port, bootstrap.port,
+            free_port(), first.port, second.port, second.port,
         );
         let mut kernel = start_kernel(&yaml);
         let reply = listener_query(SocketAddr::from((Ipv4Addr::LOCALHOST, listen)), "routed.test", TYPE_A)
             .await
             .expect("listener reply");
-        assert_eq!(reply[3] & 0x0f, expected_rcode, "ipv6: {ipv6}");
-        assert_eq!(first_answer_ip(&reply), expected_ip, "ipv6: {ipv6}");
-        assert_eq!(accepts.load(Ordering::Relaxed), u64::from(ipv6));
+        assert_eq!(reply[3] & 0x0f, expected_rcode, "{host}, ipv6: {ipv6}");
+        assert_eq!(first_answer_ip(&reply), ipv6.then_some(answer_ip));
+        assert_eq!(accepts.load(Ordering::Relaxed), expected_connections);
+        assert_eq!(second.a_queries.load(Ordering::Relaxed), index as u64 + 1);
         if !ipv6 {
-            assert_eq!(bootstrap.queries.load(Ordering::Relaxed), 1, "only queried A");
+            assert_eq!(second.queries.load(Ordering::Relaxed), 1, "only queried A");
         }
         kernel.stop().unwrap();
     }

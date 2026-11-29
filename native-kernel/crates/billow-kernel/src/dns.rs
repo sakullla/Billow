@@ -1474,6 +1474,10 @@ impl Message {
             .collect()
     }
 
+    fn completes_upstream_race(&self) -> bool {
+        !matches!(self.rcode, 2 | 5)
+    }
+
     fn empty_answer(id: u16, question: &Question) -> Message {
         Message {
             id,
@@ -3076,7 +3080,7 @@ impl DnsService {
         let mut join_errors = 0usize;
         while let Some(joined) = set.join_next().await {
             match joined {
-                Ok(Ok(message)) if !matches!(message.rcode, 2 | 5) => {
+                Ok(Ok(message)) if message.completes_upstream_race() => {
                     set.abort_all();
                     return Ok((message, true));
                 }
@@ -3643,28 +3647,65 @@ impl ExchangeContext {
         if let Ok(ip) = server.host.parse::<IpAddr>() {
             return Ok(SocketAddr::new(ip, server.port));
         }
-        let a = self.bootstrap_address(&server.host, TYPE_A);
-        // The rules dialer resolves before evaluating the target. Its IPv6
-        // gate follows the global setting, independently of client AAAA replies.
-        let ip = if self.general_ipv6
-            && server.respect_rules
+        let ip = if server.respect_rules
             && server.proxy.is_none()
             && matches!(server.net, NameServerNet::Tcp | NameServerNet::Tls | NameServerNet::Https)
         {
-            let aaaa = self.bootstrap_address(&server.host, TYPE_AAAA);
-            tokio::pin!(a, aaaa);
-            tokio::select! {
-                ip = &mut a => match ip {
-                    Some(ip) => Some(ip),
-                    None => tokio::time::timeout(self.ipv6_timeout, aaaa).await.ok().flatten(),
-                },
-                ip = &mut aaaa => a.await.or(ip),
-            }
+            self.resolve_routed_server(&server.host).await
         } else {
-            a.await
+            self.bootstrap_address(&server.host, TYPE_A).await
         };
         ip.map(|ip| SocketAddr::new(ip, server.port))
             .ok_or_else(|| "default-nameserver returned no address".to_string())
+    }
+
+    async fn resolve_routed_server(&self, host: &str) -> Option<IpAddr> {
+        let a = self.race_bootstrap_servers(host, TYPE_A);
+        // The rules dialer uses global IPv6 independently of client AAAA replies.
+        if !self.general_ipv6 {
+            return a.await;
+        }
+        let aaaa = self.race_bootstrap_servers(host, TYPE_AAAA);
+        tokio::pin!(a, aaaa);
+        tokio::select! {
+            ip = &mut a => match ip {
+                Some(ip) => Some(ip),
+                None => tokio::time::timeout(self.ipv6_timeout, aaaa).await.ok().flatten(),
+            },
+            ip = &mut aaaa => a.await.or(ip),
+        }
+    }
+
+    async fn race_bootstrap_servers(&self, host: &str, qtype: u16) -> Option<IpAddr> {
+        let id = rand::random();
+        let raw: Arc<[u8]> = build_query(id, &Question { name: host.to_owned(), qtype }).into();
+        // One exchange per configured endpoint, all under the outer DNS
+        // deadline. Dropping the set cancels slow exchanges, including on timeout.
+        let mut pending = tokio::task::JoinSet::new();
+        for server in &self.default {
+            let Ok(ip) = server.host.parse() else { continue };
+            let addr = SocketAddr::new(ip, server.port);
+            let net = server.net;
+            let raw = raw.clone();
+            pending.spawn(async move {
+                let bytes = bootstrap_exchange(net, addr, &raw).await.ok()?;
+                let message = parse_message(&bytes).ok()?;
+                (message.id == id).then_some(message)
+            });
+        }
+        while let Some(joined) = pending.join_next().await {
+            let Ok(Some(message)) = joined else { continue };
+            if message.completes_upstream_race() {
+                // NOERROR without an address and NXDOMAIN complete the family.
+                // SERVFAIL and REFUSED wait for another bootstrap endpoint.
+                return if message.rcode == 0 {
+                    message.ips().into_iter().find(|ip| ip.is_ipv4() == (qtype == TYPE_A))
+                } else {
+                    None
+                };
+            }
+        }
+        None
     }
 
     async fn bootstrap_address(&self, host: &str, qtype: u16) -> Option<IpAddr> {
@@ -3683,7 +3724,7 @@ impl ExchangeContext {
             let addr = SocketAddr::new(ip, default.port);
             let result = tokio::time::timeout(
                 DNS_TIMEOUT,
-                bootstrap_exchange(default, addr, &raw),
+                bootstrap_exchange(default.net, addr, &raw),
             )
             .await;
             let Ok(Ok(bytes)) = result else { continue };
@@ -3992,11 +4033,11 @@ async fn framed_round_trip(stream: &mut RouteStreamBox, query: &[u8]) -> Result<
 
 /// Bootstrap UDP query to a `default-nameserver` (always a literal IP).
 async fn bootstrap_exchange(
-    server: &NameServer,
+    net: NameServerNet,
     addr: SocketAddr,
     raw: &[u8],
 ) -> Result<Vec<u8>, String> {
-    if server.net == NameServerNet::Tcp {
+    if net == NameServerNet::Tcp {
         let mut stream = crate::outbound::connect_bound(addr)
             .await
             .map_err(|e| format!("connect {addr}: {e}"))?;
