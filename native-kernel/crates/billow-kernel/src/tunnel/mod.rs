@@ -1107,7 +1107,7 @@ async fn tcp_flow(
             }
         }
     }
-    let (route, decision) = match route::decide(&session, &mut target, false).await {
+    let (route, decision) = match route::decide(&session, &mut target).await {
         Ok(pair) => pair,
         Err(failure) => {
             tracing::info!(dst = %key.dst, reason = %failure.reason, "tunnel TCP flow refused");
@@ -1215,7 +1215,7 @@ async fn tcp_flow(
     // 4. Relay.
     let (mut read_half, mut write_half) = tokio::io::split(routed.stream);
     let buffer_size = inner.options.buffer_size.clamp(1, tcp_server::SEND_BUFFER);
-    // Hold at most one dequeued segment while the upstream write is blocked.
+    // Hold at most one bounded upload batch while the upstream write is blocked.
     // Keep processing device packets, reads and deadlines during that wait.
     let mut pending_write = None;
     let mut write_offset = 0;
@@ -1226,7 +1226,7 @@ async fn tcp_flow(
             break;
         }
         if pending_write.is_none() {
-            pending_write = tcp.take_received();
+            pending_write = tcp.take_received_batch(buffer_size);
             write_offset = 0;
         }
         flush(inner, &mut tcp);
@@ -1239,7 +1239,14 @@ async fn tcp_flow(
             packet = rx.recv() => match packet {
                 Some(packet) => {
                     idle = Instant::now() + idle_limit;
-                    tcp.on_packet(&packet, Instant::now());
+                    let now = Instant::now();
+                    tcp.on_packet(&packet, now);
+                    // Coalesce already queued ACKs and small uploads. Bound
+                    // each batch so upstream I/O and other flows keep running.
+                    for _ in 0..3 {
+                        let Ok(packet) = rx.try_recv() else { break };
+                        tcp.on_packet(&packet, now);
+                    }
                 }
                 None => {
                     tcp.reset();
@@ -1395,8 +1402,14 @@ async fn dns_tcp_flow(
     }
 }
 
-/// The UDP data plane: one task owns the DIRECT sockets, the associations and
-/// the flow index, so replies map back to device flows without locks.
+struct ProxyUdpAssociation {
+    name: String,
+    fake_host: Option<Arc<str>>,
+    commands: mpsc::Sender<AssocCommand>,
+}
+
+/// The UDP data plane owns the sockets and associations. The flow index is
+/// shared with the statistics sampler.
 async fn udp_task(
     inner: Arc<Inner>,
     mut rx: mpsc::Receiver<UdpCommand>,
@@ -1417,18 +1430,16 @@ async fn udp_task(
         HashMap::new();
     // One association per device flow, so every reply carries the exact
     // `(device src, device dst)` key.
-    let mut associations: HashMap<UdpFlowKey, (String, mpsc::Sender<AssocCommand>)> = HashMap::new();
+    let mut associations = HashMap::new();
+    let mut next_expiry = None;
     loop {
-        let next_expiry = {
-            let guard = flows
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.values().copied().min()
-        };
         tokio::select! {
-            biased;
             command = rx.recv() => match command {
                 Some(UdpCommand::Datagram(datagram)) => {
+                    let expiry = tokio::time::Instant::now() + inner.udp_idle();
+                    // A refreshed flow may leave an earlier timer armed.
+                    // Recompute the earliest deadline when that timer fires.
+                    next_expiry.get_or_insert(expiry);
                     handle_datagram(
                         &inner,
                         &session,
@@ -1437,6 +1448,7 @@ async fn udp_task(
                         &mut direct,
                         &mut associations,
                         &reply_tx,
+                        expiry,
                     ).await;
                 }
                 Some(UdpCommand::Reload) => {
@@ -1448,6 +1460,7 @@ async fn udp_task(
                     flows.lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .clear();
+                    next_expiry = None;
                     if let Some(refreshed) = inner.session() {
                         session = refreshed;
                     }
@@ -1469,6 +1482,7 @@ async fn udp_task(
                 let now = tokio::time::Instant::now();
                 let mut live = flows.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 live.retain(|_, deadline| *deadline > now);
+                next_expiry = live.values().copied().min();
                 // Release expired per-flow sockets and associations with the
                 // flow entry: a later flow to the same destination starts a
                 // fresh transport instead of inheriting a stale generation.
@@ -1493,11 +1507,11 @@ async fn handle_datagram(
     datagram: UdpIn,
     flows: &Arc<Mutex<HashMap<UdpFlowKey, tokio::time::Instant>>>,
     direct: &mut HashMap<UdpFlowKey, (Arc<tokio::net::UdpSocket>, tokio::task::JoinHandle<()>)>,
-    associations: &mut HashMap<UdpFlowKey, (String, mpsc::Sender<AssocCommand>)>,
+    associations: &mut HashMap<UdpFlowKey, ProxyUdpAssociation>,
     reply_tx: &mpsc::Sender<UdpReply>,
+    deadline: tokio::time::Instant,
 ) {
     let key = (datagram.src, datagram.dst);
-    let deadline = tokio::time::Instant::now() + inner.udp_idle();
     {
         let mut guard = flows
             .lock()
@@ -1531,7 +1545,10 @@ async fn handle_datagram(
         }
     };
     let mut target = target;
-    let (route, _decision) = match route::decide(session, &mut target, true).await {
+    // A device destination is always an IP. Preprocessing clears it when
+    // recovering the domain from a Fake-IP, before rule-time DNS can fill it in.
+    let fake_ip = target.ip.is_none() && !target.host.is_empty();
+    let (route, _decision) = match route::decide(session, &mut target).await {
         Ok(pair) => pair,
         Err(failure) => {
             tracing::info!(dst = %datagram.dst, reason = %failure.reason, "tunnel UDP refused");
@@ -1586,33 +1603,44 @@ async fn handle_datagram(
             if let Some((_, reader)) = direct.remove(&key) {
                 reader.abort();
             }
-            let name = proxy.name.clone();
-            if associations.get(&key).is_some_and(|(active, sender)| active != &name || sender.is_closed()) {
+            let fake_host = fake_ip.then_some(target.host.as_str());
+            if associations.get(&key).is_some_and(|active| {
+                active.name != proxy.name
+                    || active.fake_host.as_deref() != fake_host
+                    || active.commands.is_closed()
+            }) {
                 associations.remove(&key);
             }
             let sender = match associations.get(&key) {
-                Some((_, sender)) => sender.clone(),
+                Some(association) => association.commands.clone(),
                 None => {
+                    if associations.len() >= MAX_ASSOCIATIONS {
+                        associations.retain(|_, active| !active.commands.is_closed());
+                    }
                     if associations.len() >= MAX_ASSOCIATIONS {
                         inner
                             .stats
-                            .unsupported_protocols
+                            .dropped_inbound
                             .fetch_add(1, Ordering::Relaxed);
-                        tracing::debug!(proxy = %name, "UDP association limit reached");
+                        tracing::debug!(proxy = %proxy.name, "UDP association limit reached");
                         return;
                     }
                     let (sender, receiver) = mpsc::channel::<AssocCommand>(32);
-                    let task_inner = inner.clone();
-                    let task_name = name.clone();
+                    let fake_host: Option<Arc<str>> = fake_host.map(Arc::from);
                     tokio::spawn(udp::association_task(
-                        task_inner,
-                        task_name,
+                        inner.clone(),
+                        proxy.name.clone(),
                         proxy.clone(),
                         key,
+                        fake_host.clone(),
                         receiver,
                         reply_tx.clone(),
                     ));
-                    associations.insert(key, (name.clone(), sender.clone()));
+                    associations.insert(key, ProxyUdpAssociation {
+                        name: proxy.name.clone(),
+                        fake_host,
+                        commands: sender.clone(),
+                    });
                     sender
                 }
             };
@@ -1646,16 +1674,20 @@ fn emit_udp_reply(
     reply: &UdpReply,
 ) {
     let (src, _dst) = reply.flow;
-    let mut dropped = false;
-    {
-        let guard = flows
+    let active = {
+        let mut guard = flows
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !guard.contains_key(&reply.flow) {
-            dropped = true;
-        }
-    }
-    if dropped {
+        guard.get_mut(&reply.flow).is_some_and(|deadline| {
+            let now = tokio::time::Instant::now();
+            if *deadline <= now {
+                return false;
+            }
+            *deadline = now + inner.udp_idle();
+            true
+        })
+    };
+    if !active {
         tracing::debug!(
             from = %reply.from,
             src = %src,

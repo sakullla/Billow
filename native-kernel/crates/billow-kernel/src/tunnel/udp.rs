@@ -145,6 +145,7 @@ async fn stream_association_task(
     session: &crate::engine::SessionContext,
     proxy: &Arc<Proxy>,
     flow: UdpFlowKey,
+    fake_host: Option<Arc<str>>,
     mut commands: mpsc::Receiver<AssocCommand>,
     replies: mpsc::Sender<UdpReply>,
 ) {
@@ -214,6 +215,7 @@ async fn stream_association_task(
             };
             let reply_tx = replies.clone();
             let destination = target.clone();
+            let fake_host = fake_host.clone();
             let reader = tokio::spawn(async move {
                 let mut buffer = vec![0; MAX_DATAGRAM];
                 while let Ok(Some((from, length))) = reader.recv(&mut buffer).await {
@@ -223,8 +225,8 @@ async fn stream_association_task(
                         // A destination-bound stream may report a hostname
                         // or a resolved IP behind the app's Fake-IP address.
                         flow.1
-                    } else if let Ok(ip) = from.host.parse() {
-                        SocketAddr::new(ip, from.port)
+                    } else if let Some(source) = reply_source(flow.1, fake_host.as_deref(), &from) {
+                        source
                     } else {
                         continue;
                     };
@@ -296,6 +298,22 @@ pub(crate) const MAX_ASSOCIATIONS: usize = 32;
 /// Device 4-tuple of one UDP flow.
 pub(crate) type UdpFlowKey = (SocketAddr, SocketAddr);
 
+fn reply_source(
+    destination: SocketAddr,
+    fake_host: Option<&str>,
+    from: &outbound::Target,
+) -> Option<SocketAddr> {
+    let source = from.host.parse::<IpAddr>().ok();
+    if from.port == destination.port()
+        && fake_host.is_some_and(|host| source.is_some() || host.eq_ignore_ascii_case(&from.host))
+    {
+        // A connected device UDP socket accepts replies from the Fake-IP it
+        // dialled. The proxy can return either the real IP or the original name.
+        return Some(destination);
+    }
+    source.map(|ip| SocketAddr::new(ip, from.port))
+}
+
 /// A datagram that a transport received. `flow` is the device 4-tuple the
 /// reply belongs to, so two device sockets that reach the same remote never
 /// receive each other's datagrams (the direct reader and the proxied
@@ -350,45 +368,48 @@ impl Transport {
     }
 
     /// One reply, already mapped to the remote address. `None` on EOF.
-    async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(SocketAddr, usize)>> {
-        let result = match self {
-            // A SOCKS5 relay datagram that is not from the relay or is
-            // malformed is ignored (the mixed inbound does the same); only a
-            // real transport error ends the association.
-            Transport::Socks5(transport) => loop {
-                match transport.recv(buffer).await {
-                    Ok(Some(reply)) => break Ok(Some(reply)),
-                    Ok(None) => continue,
-                    Err(error) => break Err(error),
+    async fn recv(
+        &mut self,
+        buffer: &mut [u8],
+        destination: SocketAddr,
+        fake_host: Option<&str>,
+    ) -> io::Result<Option<(SocketAddr, usize)>> {
+        loop {
+            let result = match self {
+                // SOCKS5 uses None for an unrelated or malformed packet.
+                Transport::Socks5(transport) => {
+                    let Some(reply) = transport.recv(buffer).await? else { continue };
+                    Ok(Some(reply))
                 }
-            },
-            Transport::Ss(transport) => transport.recv(buffer).await,
-            Transport::Trojan(transport) => transport.recv(buffer).await,
-            Transport::Sudoku(transport) => transport.recv(buffer).await,
-            Transport::Snell(transport) => transport.recv(buffer).await,
-            Transport::TrustTunnel(transport) => transport.recv(buffer).await,
-            Transport::Ssr(transport) => transport.recv(buffer).await,
-            Transport::Masque(transport) => transport.recv(buffer).await,
-            Transport::ShadowQuic(transport) => transport.recv(buffer).await,
-            Transport::Hysteria(transport) => transport.recv(buffer).await,
-            Transport::Hysteria2(transport) => transport.recv(buffer).await,
-            Transport::Tuic(transport) => transport.recv(buffer).await,
-            // The smoltcp socket reports the remote of every datagram, the
-            // same shape the UoT reader uses.
-            Transport::L3(transport) => return transport.recv(buffer).await,
-        };
-        match result? {
-            Some((target, read)) => match target.host.parse::<IpAddr>() {
-                Ok(ip) => Ok(Some((SocketAddr::new(ip, target.port), read))),
-                Err(_) => Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "UDP reply from '{}' is not an IP address; the tunnel cannot map it to a device flow",
-                        target.host
-                    ),
-                )),
-            },
-            None => Ok(None),
+                Transport::Ss(transport) => transport.recv(buffer).await,
+                Transport::Trojan(transport) => transport.recv(buffer).await,
+                Transport::Sudoku(transport) => transport.recv(buffer).await,
+                Transport::Snell(transport) => transport.recv(buffer).await,
+                Transport::TrustTunnel(transport) => transport.recv(buffer).await,
+                Transport::Ssr(transport) => transport.recv(buffer).await,
+                Transport::Masque(transport) => transport.recv(buffer).await,
+                Transport::ShadowQuic(transport) => transport.recv(buffer).await,
+                Transport::Hysteria(transport) => transport.recv(buffer).await,
+                Transport::Hysteria2(transport) => transport.recv(buffer).await,
+                Transport::Tuic(transport) => transport.recv(buffer).await,
+                // The smoltcp socket already supplies a parsed address.
+                Transport::L3(transport) => {
+                    return transport.recv(buffer).await.map(|received| received.map(|(from, read)| {
+                        let from = if fake_host.is_some() && from.port() == destination.port() {
+                            destination
+                        } else {
+                            from
+                        };
+                        (from, read)
+                    }));
+                }
+            };
+            let Some((target, read)) = result? else { return Ok(None) };
+            if let Some(source) = reply_source(destination, fake_host, &target) {
+                return Ok(Some((source, read)));
+            }
+            // An unrelated domain cannot be returned in an IP packet. Keep
+            // the association available for subsequent valid replies.
         }
     }
 }
@@ -426,6 +447,7 @@ pub(crate) async fn association_task(
     name: String,
     proxy: std::sync::Arc<Proxy>,
     flow: UdpFlowKey,
+    fake_host: Option<Arc<str>>,
     mut commands: mpsc::Receiver<AssocCommand>,
     replies: mpsc::Sender<UdpReply>,
 ) {
@@ -435,7 +457,7 @@ pub(crate) async fn association_task(
     if stream_udp(&proxy.protocol) {
         outbound::with_tcp_keepalive(
             session.runtime.config.tcp_keepalive,
-            stream_association_task(&inner, &session, &proxy, flow, commands, replies),
+            stream_association_task(&inner, &session, &proxy, flow, fake_host, commands, replies),
         ).await;
         return;
     }
@@ -594,14 +616,14 @@ pub(crate) async fn association_task(
     loop {
         tokio::select! {
             biased;
-            reply = transport.recv(&mut buffer) => match reply {
+            reply = transport.recv(&mut buffer, flow.1, fake_host.as_deref()) => match reply {
                 Ok(Some((from, read))) => {
                     idle = tokio::time::Instant::now() + idle_limit;
-                    let _ = replies.try_send(UdpReply {
-                        flow,
-                        from,
-                        payload: buffer[..read].to_vec(),
-                    });
+                    match replies.try_reserve() {
+                        Ok(slot) => slot.send(UdpReply { flow, from, payload: buffer[..read].to_vec() }),
+                        Err(mpsc::error::TrySendError::Full(())) => {}
+                        Err(mpsc::error::TrySendError::Closed(())) => break,
+                    }
                 }
                 Ok(None) => break,
                 Err(error) => {

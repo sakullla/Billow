@@ -1461,13 +1461,15 @@ impl Proxy {
         }
     }
 
-    /// ShadowTLS (the SS/structure listener) is exposed as `type: ss` with a
-    /// `plugin`; that combination is reported unsupported, never accepted silently.
+    /// Whether the configured outbound advertises UDP support.
     pub fn udp_enabled(&self) -> bool {
         match &self.protocol {
             Protocol::Socks5(p) => p.udp,
             Protocol::Shadowsocks(p) => p.udp,
             Protocol::Trojan(p) => p.udp,
+            Protocol::Vless(p) => p.udp,
+            Protocol::Vmess(p) => p.udp,
+            Protocol::Anytls(p) => p.udp,
             Protocol::Ssr(p) => p.udp,
             Protocol::GostRelay(p) => p.udp,
             Protocol::TrustTunnel(p) => p.udp,
@@ -1691,6 +1693,7 @@ pub(crate) fn validate_dialer_proxies(
 /// reject the whole file (every unrelated proxy, and TCP) even when the
 /// chained proxy is never used, so the limitation stays a per-association
 /// error instead of a load-time one.
+/// AnyTLS, VLESS and VMess carry their UDP frames over the stream dialer.
 fn validate_udp_chains(proxies: &[Proxy]) -> Result<(), ConfigError> {
     let index = |name: &str| proxies.iter().position(|proxy| proxy.name == name);
     for (i, proxy) in proxies.iter().enumerate() {
@@ -1698,6 +1701,7 @@ fn validate_udp_chains(proxies: &[Proxy]) -> Result<(), ConfigError> {
             || matches!(
                 proxy.protocol,
                 Protocol::Hysteria2(_) | Protocol::Hysteria(_) | Protocol::Tuic(_) | Protocol::TrustTunnel(_)
+                    | Protocol::Vless(_) | Protocol::Vmess(_) | Protocol::Anytls(_)
             )
         {
             continue;

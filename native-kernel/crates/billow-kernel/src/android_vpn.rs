@@ -297,35 +297,40 @@ fn validate_fd(fd: RawFd) -> Result<(), String> {
 
 fn reader_loop(fd: RawFd, stop: Arc<AtomicBool>, counters: Arc<FdCounters>, tunnel: Arc<Tunnel>) {
     let mut buffer = vec![0u8; MAX_PACKET];
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    let nonblocking = flags >= 0 && flags & libc::O_NONBLOCK != 0;
+    let mut read_ready = false;
     while !stop.load(Ordering::SeqCst) {
-        let mut poll = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let ready = unsafe { libc::poll(&mut poll, 1, POLL_TIMEOUT.as_millis() as i32) };
-        if ready < 0 {
-            if interrupted() {
+        if !read_ready {
+            let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            let ready = unsafe { libc::poll(&mut poll, 1, POLL_TIMEOUT.as_millis() as i32) };
+            if ready < 0 {
+                if interrupted() {
+                    continue;
+                }
+                counters.read_errors.fetch_add(1, Ordering::Relaxed);
+                break;
+            }
+            if ready == 0 {
                 continue;
             }
-            counters.read_errors.fetch_add(1, Ordering::Relaxed);
-            break;
-        }
-        if ready == 0 {
-            continue;
-        }
-        if poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-            // A revoked VPN or a closed fd: stop reading and let `stop` close.
-            break;
+            if poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                break;
+            }
         }
         let read = unsafe { libc::read(fd, buffer.as_mut_ptr() as *mut c_void, buffer.len()) };
         if read > 0 {
             counters.reads.fetch_add(1, Ordering::Relaxed);
             let _ = tunnel.ingest(&buffer[..read as usize]);
+            // The VpnService fd is normally nonblocking. Drain a burst with
+            // reads only, then poll when the receive queue empties.
+            read_ready = nonblocking;
         } else if read == 0 {
             // The peer (the VpnService side) closed the descriptor.
             break;
-        } else if !interrupted() && !would_block() {
+        } else if would_block() {
+            read_ready = false;
+        } else if !interrupted() {
             counters.read_errors.fetch_add(1, Ordering::Relaxed);
             break;
         }
@@ -338,32 +343,42 @@ fn reader_loop(fd: RawFd, stop: Arc<AtomicBool>, counters: Arc<FdCounters>, tunn
 fn writer_loop(fd: RawFd, stop: Arc<AtomicBool>, counters: Arc<FdCounters>, rx: Receiver<Vec<u8>>) {
     while !stop.load(Ordering::SeqCst) {
         match rx.recv_timeout(POLL_TIMEOUT) {
-            Ok(packet) => {
-                if write_packet(fd, &packet, &stop, &counters) {
+            Ok(packet) => match write_packet(fd, &packet, &stop, &counters) {
+                PacketWrite::Written => {
                     counters.written.fetch_add(1, Ordering::Relaxed);
-                } else {
+                }
+                PacketWrite::Dropped => {
+                    counters.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+                PacketWrite::Stopped => {
                     // `stop` was requested or the descriptor failed; either way
                     // the writer must not keep draining the queue.
                     stop.store(true, Ordering::SeqCst);
                     break;
                 }
-            }
+            },
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 }
 
-/// Writes one whole packet. Retries `EINTR`/`EAGAIN`; a short write of a
-/// packet-oriented fd is a counted failure instead of a silently split packet.
-fn write_packet(fd: RawFd, packet: &[u8], stop: &AtomicBool, counters: &FdCounters) -> bool {
+enum PacketWrite {
+    Written,
+    Dropped,
+    Stopped,
+}
+
+/// Writes one whole packet. Retries `EINTR`/`EAGAIN` and leaves the VPN
+/// running after a packet-specific error.
+fn write_packet(fd: RawFd, packet: &[u8], stop: &AtomicBool, counters: &FdCounters) -> PacketWrite {
     loop {
         if stop.load(Ordering::SeqCst) {
-            return false;
+            return PacketWrite::Stopped;
         }
         let written = unsafe { libc::write(fd, packet.as_ptr() as *const c_void, packet.len()) };
         if written == packet.len() as isize {
-            return true;
+            return PacketWrite::Written;
         }
         if written < 0 && interrupted() {
             continue;
@@ -377,8 +392,13 @@ fn write_packet(fd: RawFd, packet: &[u8], stop: &AtomicBool, counters: &FdCounte
             let _ = unsafe { libc::poll(&mut poll, 1, POLL_TIMEOUT.as_millis() as i32) };
             continue;
         }
+        let too_big = written < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EMSGSIZE);
         counters.write_errors.fetch_add(1, Ordering::Relaxed);
-        return false;
+        return if written >= 0 || too_big {
+            PacketWrite::Dropped
+        } else {
+            PacketWrite::Stopped
+        };
     }
 }
 

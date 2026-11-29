@@ -3034,7 +3034,9 @@ async fn socks5_udp_associate_forwards_datagrams_and_honours_reject() {
     std::fs::write(
         &path,
         format!(
-            "mixed-port: {}\nlog-level: warn\nrules:\n  - 'IP-CIDR,127.0.0.1/32,DIRECT'\n  - 'MATCH,REJECT'\n",
+            "mixed-port: {}\nlog-level: warn\n\
+             proxies: [{{name: tcp-only, type: socks5, server: 127.0.0.1, port: 9, udp: false}}]\n\
+             rules: ['IP-CIDR,127.0.0.0/8,tcp-only', 'IP-CIDR,127.0.0.1/32,DIRECT', 'MATCH,REJECT']\n",
             free_port()
         ),
     )
@@ -3042,8 +3044,9 @@ async fn socks5_udp_associate_forwards_datagrams_and_honours_reject() {
     let (mut kernel, _) = Kernel::start(&path, None, limits()).unwrap();
     let (control, relay) = udp_associate(kernel.listen_addr());
     let target: SocketAddr = format!("127.0.0.1:{echo_port}").parse().unwrap();
+    let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
 
-    let reply = udp_roundtrip(relay, target, b"udp-tagged", Duration::from_secs(3))
+    let reply = udp_exchange(&client, relay, target, b"udp-tagged", Duration::from_secs(3))
         .expect("a DIRECT datagram must come back through the relay");
     assert_eq!(reply, b"udp-tagged");
     wait_for(&received, b"udp-tagged".len() as u64).await;
@@ -3051,7 +3054,7 @@ async fn socks5_udp_associate_forwards_datagrams_and_honours_reject() {
     // A destination the rules REJECT is dropped before it reaches the echo.
     let blocked: SocketAddr = format!("127.0.0.2:{echo_port}").parse().unwrap();
     assert!(
-        udp_roundtrip(relay, blocked, b"udp-blocked", Duration::from_millis(600)).is_none(),
+        udp_exchange(&client, relay, blocked, b"udp-blocked", Duration::from_millis(600)).is_none(),
         "REJECT must not produce a reply"
     );
     let seen = received.load(Ordering::Relaxed);

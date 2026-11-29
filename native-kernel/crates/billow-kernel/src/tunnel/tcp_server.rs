@@ -263,6 +263,14 @@ impl ServerTcp {
         Some(data)
     }
 
+    pub(crate) fn take_received_batch(&mut self, limit: usize) -> Option<Vec<u8>> {
+        let mut batch = self.take_received()?;
+        while self.received.front().is_some_and(|next| batch.len() + next.len() <= limit) {
+            batch.extend_from_slice(&self.take_received().expect("front exists"));
+        }
+        Some(batch)
+    }
+
     pub(crate) fn append_received_prefix(&self, out: &mut Vec<u8>, limit: usize) {
         let mut copied = out.len();
         for data in &self.received {
@@ -282,7 +290,7 @@ impl ServerTcp {
     }
 
     /// Feed one inbound IP packet; segments of another connection are ignored.
-    pub fn on_packet(&mut self, packet: &[u8], _now: Instant) {
+    pub fn on_packet(&mut self, packet: &[u8], now: Instant) {
         if self.state == ServerState::Closed {
             // A closed connection ignores everything: a late retransmission
             // must not reopen it.
@@ -313,7 +321,7 @@ impl ServerTcp {
         if segment.flags & FLAG_ACK == 0 {
             return;
         }
-        self.on_ack(&segment);
+        self.on_ack(&segment, now);
         self.on_payload(&segment);
         if self.error.is_some() {
             return;
@@ -350,7 +358,7 @@ impl ServerTcp {
         }
     }
 
-    fn on_ack(&mut self, segment: &TcpSegment<'_>) {
+    fn on_ack(&mut self, segment: &TcpSegment<'_>, now: Instant) {
         if seq_after(segment.ack, self.snd_nxt) {
             return;
         }
@@ -372,8 +380,17 @@ impl ServerTcp {
             for sent in self.unacked.iter_mut() {
                 sent.retransmits = 0;
             }
-        } else if segment.payload.is_empty() && segment.window == self.snd_wnd {
+        } else if segment.ack == self.snd_una
+            && segment.flags & (FLAG_SYN | FLAG_FIN) == 0
+            && segment.payload.is_empty()
+            && segment.window != 0
+            && segment.window == self.snd_wnd
+            && self.unacked.len() > 1
+        {
             self.dup_acks = self.dup_acks.saturating_add(1);
+            if self.dup_acks == 3 && self.unacked.front().is_some_and(|sent| sent.retransmits == 0) {
+                self.retransmit_front(now, 1);
+            }
         }
         // RFC 9293 allows a pure window update with unchanged SEQ and ACK.
         if !seq_before(segment.ack, self.snd_una)
@@ -494,10 +511,6 @@ impl ServerTcp {
                 self.retransmit_front(now, retransmits);
                 return;
             }
-        }
-        if self.dup_acks >= 3 && self.unacked.len() > 1 {
-            self.dup_acks = 0;
-            self.retransmit_front(now, 1);
         }
     }
 
@@ -980,6 +993,37 @@ mod tests {
             parse_segment(&again).unwrap(),
         );
         assert_eq!((a.seq, a.ack, a.flags), (b.seq, b.ack, b.flags));
+    }
+
+    #[test]
+    fn three_duplicate_acks_retransmit_without_waiting_for_the_timer() {
+        let syn_bytes = syn_packet(1, Some(1200));
+        let syn = parse_segment(&syn_bytes).unwrap();
+        let mut connection = ServerTcp::accept(config(), &syn);
+        let device_seq = permissive_peer(&mut connection);
+        let now = Instant::now();
+        assert_eq!(connection.enqueue(&[42; 4800]), 4800);
+        let missing = connection.poll_transmit(now).unwrap();
+        for _ in 0..3 {
+            assert!(connection.poll_transmit(now).is_some());
+        }
+        let missing = parse_segment(&missing).unwrap();
+        let ack = build_tcp_packet(
+            config().remote, config().local, config().remote_port, config().local_port,
+            device_seq, missing.seq, FLAG_ACK, 65_535, None, &[], 64,
+        ).unwrap();
+        let soon = now + Duration::from_millis(20);
+        for _ in 0..2 {
+            connection.on_packet(&ack, soon);
+            assert!(connection.poll_transmit(soon).is_none());
+        }
+        connection.on_packet(&ack, soon);
+        let retransmission = connection.poll_transmit(soon).expect("fast retransmit");
+        let retransmission = parse_segment(&retransmission).unwrap();
+        assert_eq!(retransmission.seq, missing.seq);
+        assert_eq!(retransmission.payload, missing.payload);
+        connection.on_packet(&ack, soon);
+        assert!(connection.poll_transmit(soon).is_none(), "one retransmit per gap");
     }
 
     #[test]

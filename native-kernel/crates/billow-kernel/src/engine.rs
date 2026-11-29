@@ -1587,13 +1587,16 @@ async fn resolve_for_rules(context: &SessionContext, host: &str) -> Option<IpAdd
     }
 }
 
-/// First-match evaluation with lazy IP resolution (`no-resolve` is honoured
-/// by [`RuleSet::evaluate_step`]). `target.ip` is updated when a resolution
-/// happens so group resolution sees the same address.
-pub(crate) async fn rule_decision(context: &SessionContext, target: &mut Target) -> RuleMatch {
+/// Resolve the first eligible rule and its outbound, with lazy IP resolution.
+/// `target.ip` is updated so a group sees the address resolved for matching.
+pub(crate) async fn rule_decision(
+    context: &SessionContext,
+    target: &mut Target,
+) -> (RuleMatch, Result<Selected, crate::groups::GroupError>) {
     use crate::config::FindProcessMode;
     let process_mode = context.runtime.config.find_process_mode;
     let process_available = crate::process::available();
+    let groups = &context.runtime.groups;
     if process_available && process_mode == FindProcessMode::Always && !target.process_checked {
         lookup_process(target).await;
     }
@@ -1607,7 +1610,7 @@ pub(crate) async fn rule_decision(context: &SessionContext, target: &mut Target)
         let mut decision = RuleSet::fallthrough_match();
         decision.action = action;
         decision.rule.action = action;
-        return decision;
+        return (decision, groups.resolve_action(action, target, true));
     }
 
     // Pinned `resolveMetadata` applies a hosts entry to `DstIP` before the
@@ -1619,11 +1622,26 @@ pub(crate) async fn rule_decision(context: &SessionContext, target: &mut Target)
         }
     }
     let mut input = MatchInput::default();
+    let mut start = 0;
+    let udp = target.network == Some(NetworkKind::Udp);
     loop {
         let find_process = process_available && process_mode == FindProcessMode::Strict && !target.process_checked;
-        match context.runtime.rules.evaluate_with_process(target, input, 0, find_process) {
-            MatchStep::Matched(found) => return found,
-            MatchStep::Fallthrough => return RuleSet::fallthrough_match(),
+        match context.runtime.rules.evaluate_with_process(target, input, start, find_process) {
+            MatchStep::Matched(found) => {
+                let selected = if udp {
+                    groups.resolve_udp_action(found.action, target)
+                } else {
+                    groups.resolve_action(found.action, target, true)
+                };
+                if !matches!(selected, Err(crate::groups::GroupError::UdpDisabled)) {
+                    return (found, selected);
+                }
+                // A TCP-only outbound leaves the remaining rules eligible for UDP.
+                start = found.index + 1;
+            }
+            MatchStep::Fallthrough => {
+                return (RuleSet::fallthrough_match(), Ok(Selected::Direct));
+            }
             MatchStep::NeedProcess => lookup_process(target).await,
             MatchStep::NeedResolve => {
                 let host = target.host.clone();
@@ -1940,12 +1958,12 @@ async fn serve_request(
         );
     target.in_name = entry.and_then(|entry| entry.route_name.clone());
     target.in_user = request.auth_user.take();
-    let decision = match entry.and_then(|entry| entry.proxy) {
+    let (decision, selected) = match entry.and_then(|entry| entry.proxy) {
         Some(action) => {
             if crate::process::available() && config.find_process_mode == crate::config::FindProcessMode::Always {
                 lookup_process(&mut target).await;
             }
-            forced_action(action)
+            (forced_action(action), context.runtime.groups.resolve_action(action, &target, true))
         }
         None => rule_decision(context, &mut target).await,
     };
@@ -1979,11 +1997,7 @@ async fn serve_request(
 
     // Group selection decides the leaf outbound (T23). REJECT was handled
     // above; a group may still choose REJECT/REJECT-DROP/DIRECT.
-    let selected = match context
-        .runtime
-        .groups
-        .resolve_action(decision.rule.action, &target, true)
-    {
+    let selected = match selected {
         Ok(selected) => selected,
         Err(error) => {
             warn!(session = id, target = %authority, rule = %decision, "group resolution failed: {error}");
@@ -2645,8 +2659,11 @@ async fn serve_udp_associate_inner(
                     }
                 }
                 let cached = udp_target.process_checked;
-                let decision = match forced_proxy {
-                    Some(action) => forced_action(action),
+                let (decision, selected) = match forced_proxy {
+                    Some(action) => (
+                        forced_action(action),
+                        context.runtime.groups.resolve_action(action, &udp_target, true),
+                    ),
                     None => rule_decision(context, &mut udp_target).await,
                 };
                 if !cached && udp_target.process_checked {
@@ -2657,7 +2674,7 @@ async fn serve_udp_associate_inner(
                     debug!(session = id, target = %datagram.target.host, rule = %decision, "UDP REJECT");
                     continue;
                 }
-                let selected = match context.runtime.groups.resolve_action(action, &udp_target, true) {
+                let selected = match selected {
                     Ok(selected) => selected,
                     Err(error) => {
                         debug!(session = id, target = %datagram.target.host, "UDP group resolution failed: {error}");

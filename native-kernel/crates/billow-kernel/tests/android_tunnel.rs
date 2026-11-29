@@ -89,9 +89,30 @@ struct Device {
 
 impl Device {
     fn start(config: &str, options: TunnelOptions) -> Device {
+        Self::start_with_send_buffer(config, options, None)
+    }
+
+    fn start_with_send_buffer(
+        config: &str,
+        options: TunnelOptions,
+        send_buffer: Option<libc::c_int>,
+    ) -> Device {
         let dir = test_dir("tunnel");
         std::fs::write(dir.join("config.yaml"), config).expect("config.yaml");
         let (host, peer) = std::os::unix::net::UnixDatagram::pair().expect("socketpair");
+        host.set_nonblocking(true).expect("VpnService nonblocking fd");
+        if let Some(size) = send_buffer {
+            assert_eq!(
+                unsafe { libc::setsockopt(
+                    host.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&size as *const libc::c_int).cast(),
+                    std::mem::size_of_val(&size) as libc::socklen_t,
+                ) },
+                0
+            );
+        }
         peer.set_read_timeout(Some(Duration::from_millis(200)))
             .expect("read timeout");
         let fd = host.into_raw_fd();
@@ -370,6 +391,44 @@ fn udp_datagrams_cross_the_fd_in_both_directions() {
     assert_eq!(stats.tunnel.udp_flows, 1, "{stats:?}");
     assert_eq!(stats.tunnel.udp_replies, 1, "{stats:?}");
     assert_eq!(stats.fd.dropped, 0, "{stats:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_packet_exceeding_the_fd_send_limit_does_not_stop_the_vpn() {
+    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    server.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let target = server.local_addr().unwrap();
+    let echo = std::thread::spawn(move || {
+        let mut buffer = [0u8; 16];
+        let (_, from) = server.recv_from(&mut buffer).unwrap();
+        server.send_to(&[7; 8192], from).unwrap();
+        let (read, from) = server.recv_from(&mut buffer).unwrap();
+        server.send_to(&buffer[..read], from).unwrap();
+    });
+    let device = Device::start_with_send_buffer(&direct_config(), TunnelOptions::default(), Some(2048));
+    let port = device.next_port();
+    let query = ipstack::build_udp_packet(DEVICE_IP, target.ip(), port, target.port(), b"ping", 64).unwrap();
+    device.send(&query);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while device.vpn.stats().fd.write_errors == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while device.vpn.stats().fd.dropped == 0 && device.vpn.stats().running
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let stats = device.vpn.stats();
+    assert_eq!(stats.fd.write_errors, 1, "{stats:?}");
+    assert!(stats.running, "{stats:?}");
+    assert_eq!(stats.fd.dropped, 1, "{stats:?}");
+    device.send(&query);
+    let packets = device.wait_for(|packets| !packets.is_empty());
+    let packet = ipstack::parse_ip_packet(&packets[0]).unwrap();
+    assert_eq!(ipstack::parse_udp(&packet).unwrap().payload, b"ping");
+    echo.join().unwrap();
 }
 
 #[test]

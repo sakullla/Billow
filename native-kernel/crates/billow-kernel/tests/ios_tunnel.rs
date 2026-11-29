@@ -433,7 +433,11 @@ async fn socks5_udp_peer() -> u16 {
                 continue;
             };
             let payload = buffer[datagram.offset..read].to_vec();
-            let Ok(ip) = datagram.target.host.parse::<IpAddr>() else {
+            let host = match datagram.target.host.as_str() {
+                "udp-probe.test" => "127.0.0.1",
+                host => host,
+            };
+            let Ok(ip) = host.parse::<IpAddr>() else {
                 continue;
             };
             let target = SocketAddr::new(ip, datagram.target.port);
@@ -955,7 +959,10 @@ async fn socks5_udp_datagrams_cross_the_tunnel_in_both_directions() {
     });
     let peer = socks5_udp_peer().await;
     let config = format!(
-        "mixed-port: {}\nlog-level: warn\nproxies:\n  - {{name: s5, type: socks5, server: 127.0.0.1, port: {peer}, udp: true}}\nrules:\n  - 'MATCH,s5'\n",
+        "mixed-port: {}\nlog-level: warn\n\
+         proxies:\n  - {{name: s5, type: socks5, server: 127.0.0.1, port: {peer}, udp: true}}\n\
+         proxy-groups:\n  - {{name: outer, type: select, proxies: [tcp-only]}}\n  - {{name: tcp-only, type: select, proxies: [REJECT], disable-udp: true}}\n\
+         rules: ['IP-CIDR,127.0.0.1/32,outer', 'IP-CIDR,127.0.0.1/32,s5', 'MATCH,REJECT']\n",
         free_port()
     );
     let device = Device::start(&config, TunnelOptions::default());
@@ -1045,6 +1052,49 @@ async fn spawned_tun_udp_association_uses_proxy_server_nameserver() {
         queries.load(Ordering::Relaxed) > 0,
         "the spawned association must query proxy-server-nameserver"
     );
+    device.tunnel.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn proxied_udp_replies_preserve_the_device_fake_ip() {
+    let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo.local_addr().unwrap().port();
+    let (seen, request) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let mut buffer = [0u8; 128];
+        let (read, source) = echo.recv_from(&mut buffer).await.unwrap();
+        echo.send_to(&buffer[..read], source).await.unwrap();
+        let _ = seen.send(buffer[..read].to_vec());
+    });
+    let peer = socks5_udp_peer().await;
+    let (dns, _) = spawn_a_record_dns();
+    let config = format!(
+        "mixed-port: {}\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.19.0.1/16\n  nameserver: ['udp://127.0.0.1:{dns}']\nproxies:\n  - {{name: s5, type: socks5, server: 127.0.0.1, port: {peer}, udp: true}}\nrules: ['DOMAIN,udp-probe.test,s5', 'MATCH,REJECT']\n",
+        free_port()
+    );
+    let device = Device::start(&config, TunnelOptions::default());
+    let dns_ip = "198.19.0.1".parse().unwrap();
+    let mut question = vec![0x13, 0x37, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    question.extend_from_slice(b"\x09udp-probe\x04test\0\0\x01\0\x01");
+    let dns_port = device.next_port();
+    device.send(&ipstack::build_udp_packet(DEVICE_IP, dns_ip, dns_port, 53, &question, 64).unwrap());
+    let packets = device.sink.wait_for(|packets| !packets.is_empty()).await;
+    let packet = ipstack::parse_ip_packet(&packets[0]).unwrap();
+    let answer = ipstack::parse_udp(&packet).unwrap().payload;
+    assert_eq!(&answer[6..8], &[0, 1]);
+    let address: [u8; 4] = answer[answer.len() - 4..].try_into().unwrap();
+    assert_eq!(&address[..2], &[198, 19]);
+    let fake_ip = IpAddr::from(address);
+    let source = device.next_port();
+    device.send(&ipstack::build_udp_packet(DEVICE_IP, fake_ip, source, echo_port, b"turn-probe", 64).unwrap());
+    let received = tokio::time::timeout(Duration::from_secs(3), request).await
+        .expect("proxy delivered the datagram to the peer").unwrap();
+    assert_eq!(received, b"turn-probe");
+    let packets = device.sink.wait_for(|packets| !packets.is_empty()).await;
+    let packet = ipstack::parse_ip_packet(&packets[0]).unwrap();
+    let reply = ipstack::parse_udp(&packet).unwrap();
+    assert_eq!((reply.src, reply.src_port, reply.dst_port), (fake_ip, echo_port, source));
+    assert_eq!(reply.payload, b"turn-probe");
     device.tunnel.stop();
 }
 

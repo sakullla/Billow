@@ -77,9 +77,8 @@ pub(crate) async fn destination(
 pub(crate) async fn decide(
     session: &SessionContext,
     target: &mut Target,
-    udp: bool,
 ) -> Result<(Route, RuleMatch), RouteFailure> {
-    let decision = rule_decision(session, target).await;
+    let (decision, selected) = rule_decision(session, target).await;
     let rule = decision.to_string();
     match decision.action {
         Action::Reject | Action::RejectDrop => {
@@ -89,11 +88,7 @@ pub(crate) async fn decide(
         }
         _ => {}
     }
-    let selected = match session
-        .runtime
-        .groups
-        .resolve_action(decision.action, target, true)
-    {
+    let selected = match selected {
         Ok(selected) => selected,
         Err(error) => {
             return Err(RouteFailure {
@@ -114,7 +109,7 @@ pub(crate) async fn decide(
             })
         }
         Selected::Proxy { proxy, path } => {
-            if udp && session.runtime.groups.path_disables_udp(&path) {
+            if target.network == Some(NetworkKind::Udp) && session.runtime.groups.path_disables_udp(&path) {
                 return Err(RouteFailure {
                     reason: format!("{rule} (group {} sets disable-udp)", path.join("->")),
                 });

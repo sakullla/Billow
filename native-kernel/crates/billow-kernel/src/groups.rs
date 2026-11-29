@@ -67,6 +67,8 @@ pub enum GroupError {
     Empty(String),
     #[error("proxy group '{0}' resolves to '{1}', which cannot be dialed: {2}")]
     NotDialable(String, String, String),
+    #[error("outbound does not support UDP")]
+    UdpDisabled,
 }
 
 /// A member of a group after name resolution.
@@ -1038,29 +1040,50 @@ impl GroupRegistry {
         target: &crate::rules::Target,
         touch: bool,
     ) -> Result<Selected, GroupError> {
+        self.resolve_action_inner(action, target, touch, false)
+    }
+
+    pub(crate) fn resolve_udp_action(
+        &self,
+        action: Action,
+        target: &crate::rules::Target,
+    ) -> Result<Selected, GroupError> {
+        self.resolve_action_inner(action, target, true, true)
+    }
+
+    fn resolve_action_inner(
+        &self,
+        action: Action,
+        target: &crate::rules::Target,
+        touch: bool,
+        require_udp: bool,
+    ) -> Result<Selected, GroupError> {
         match action {
             Action::Direct => Ok(Selected::Direct),
             Action::Reject => Ok(Selected::Reject),
             Action::RejectDrop => Ok(Selected::RejectDrop),
-            Action::Proxy(index) => self
-                .inline
-                .get(index)
-                .map(|proxy| Selected::Proxy {
-                    proxy: proxy.clone(),
-                    path: Vec::new(),
-                })
-                .ok_or_else(|| {
+            Action::Proxy(index) => {
+                let proxy = self.inline.get(index).ok_or_else(|| {
                     GroupError::NotDialable(
                         "<rule>".to_string(),
                         format!("proxies[{index}]"),
                         "the configured proxy index is stale".to_string(),
                     )
-                }),
+                })?;
+                if require_udp && !proxy.udp_enabled() {
+                    return Err(GroupError::UdpDisabled);
+                }
+                Ok(Selected::Proxy {
+                    proxy: proxy.clone(),
+                    path: Vec::new(),
+                })
+            }
             Action::Group(index) => {
-                if touch {
+                let selected = self.resolve_group(index, target, &mut Vec::new(), touch, require_udp);
+                if touch && (!require_udp || selected.is_ok()) {
                     self.dials.fetch_add(1, Ordering::Relaxed);
                 }
-                self.resolve_group(index, target, &mut Vec::new(), touch)
+                selected
             }
         }
     }
@@ -1071,6 +1094,7 @@ impl GroupRegistry {
         target: &crate::rules::Target,
         visiting: &mut Vec<usize>,
         touch: bool,
+        require_udp: bool,
     ) -> Result<Selected, GroupError> {
         if visiting.contains(&position) {
             return Err(GroupError::UnknownGroup(format!(
@@ -1078,14 +1102,17 @@ impl GroupRegistry {
                 self.groups[position].def.name
             )));
         }
+        let def = &self.groups[position];
+        if require_udp && def.def.disable_udp {
+            return Err(GroupError::UdpDisabled);
+        }
         // Pinned `GetProxies(true)` touches every provider of the group on a
         // real dial; a nested group is reached through its own `DialContext`,
         // which touches the nested group's providers as well.
-        if touch {
+        if touch && !require_udp {
             self.touch_group(position);
         }
         visiting.push(position);
-        let def = &self.groups[position];
         let members = self.members(position);
         let member = match def.def.kind {
             GroupKind::Select => self.select_member(def, &members),
@@ -1096,22 +1123,31 @@ impl GroupRegistry {
         let Some(member) = member else {
             return Err(GroupError::Empty(def.def.name.clone()));
         };
-        match &member.reference {
-            MemberRef::Builtin(Builtin::Direct) => Ok(Selected::Direct),
-            MemberRef::Builtin(Builtin::Reject) => Ok(Selected::Reject),
-            MemberRef::Builtin(Builtin::RejectDrop) => Ok(Selected::RejectDrop),
+        // Mihomo's load-balance SupportUDP checks the group switch alone.
+        let check_member_udp = require_udp && def.def.kind != GroupKind::LoadBalance;
+        let selected = match &member.reference {
+            MemberRef::Builtin(Builtin::Direct) => Selected::Direct,
+            MemberRef::Builtin(Builtin::Reject) => Selected::Reject,
+            MemberRef::Builtin(Builtin::RejectDrop) => Selected::RejectDrop,
             MemberRef::Group(inner) => {
-                let mut selected = self.resolve_group(*inner, target, visiting, touch)?;
+                let mut selected = self.resolve_group(*inner, target, visiting, touch, check_member_udp)?;
                 if let Selected::Proxy { path, .. } = &mut selected {
                     path.insert(0, def.def.name.clone());
                 }
-                Ok(selected)
+                selected
             }
-            MemberRef::Proxy(proxy) => Ok(Selected::Proxy {
+            MemberRef::Proxy(proxy) if check_member_udp && !proxy.udp_enabled() => {
+                return Err(GroupError::UdpDisabled);
+            }
+            MemberRef::Proxy(proxy) => Selected::Proxy {
                 proxy: proxy.clone(),
                 path: vec![def.def.name.clone()],
-            }),
+            },
+        };
+        if touch && require_udp {
+            self.touch_group(position);
         }
+        Ok(selected)
     }
 
     /// Pinned `GroupBase.Touch()`: touch every provider attached to the group.
@@ -1589,7 +1625,7 @@ impl GroupRegistry {
                 // dial; the touched nested group's lazy tick then runs on its
                 // own interval.
                 MemberRef::Group(position) => self
-                    .resolve_group(*position, &target, &mut Vec::new(), true)
+                    .resolve_group(*position, &target, &mut Vec::new(), true, false)
                     .map_err(|error| error.to_string())?,
                 MemberRef::Proxy(proxy) => Selected::Proxy {
                     proxy: proxy.clone(),
@@ -2037,8 +2073,7 @@ impl GroupRegistry {
         task.running.store(false, Ordering::SeqCst);
     }
 
-    /// Whether any group on `path` sets `disable-udp` (pinned `SupportUDP()`
-    /// returns false for the group and the datagram is dropped).
+    /// Whether any group on the selected dial path sets `disable-udp`.
     pub fn path_disables_udp(&self, path: &[String]) -> bool {
         path.iter().any(|name| {
             self.index
