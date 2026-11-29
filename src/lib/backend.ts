@@ -5,6 +5,7 @@ import {
   normalizeEngines,
   normalizeExitIp,
   normalizeKernel,
+  normalizeIosEngines,
   normalizePalette,
   normalizeParseNodesResult,
   normalizeRuleMatchResult,
@@ -365,22 +366,7 @@ function createTauriBackend(): Backend {
     engines: async () => normalizeEngines(await call<unknown>('kernel_engines')),
     setEngine: (engine) => snap('set_kernel_engine', { engine }),
 
-    iosEngines: async () => {
-      const raw = await call<unknown>('ios_vpn_engines')
-      if (!Array.isArray(raw)) return []
-      return raw.flatMap((row) => {
-        const value = row && typeof row === 'object' ? (row as Record<string, unknown>) : {}
-        if (value.engine !== 'mihomo' && value.engine !== 'rust') return []
-        return [{
-          engine: value.engine,
-          installed: Boolean(value.installed),
-          connected: Boolean(value.connected),
-          version: typeof value.version === 'string' ? value.version : null,
-          engineVersion: typeof value.engineVersion === 'string' ? value.engineVersion : null,
-          lastError: typeof value.lastError === 'string' ? value.lastError : null,
-        } satisfies IosEngineState]
-      })
-    },
+    iosEngines: async () => normalizeIosEngines(await call<unknown>('ios_vpn_engines')),
     iosActiveVersion: async () => {
       const raw = await call<string | null>('ios_vpn_active_version')
       return typeof raw === 'string' && raw ? raw : null

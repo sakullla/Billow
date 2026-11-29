@@ -422,7 +422,7 @@ enum BillowMobileHost {
             case "engines":
                 let states = try await BillowMobileEntry.engineStates()
                 return success(states.map { state in
-                    [
+                    var row: [String: Any] = [
                         "engine": state.engine,
                         "installed": state.installed,
                         "connected": state.connected,
@@ -436,6 +436,10 @@ enum BillowMobileHost {
                         "engineVersion": state.engineVersion.map { $0 as Any } ?? NSNull(),
                         "lastError": state.lastError.map { $0 as Any } ?? NSNull(),
                     ]
+                    #if os(iOS)
+                    row["detailsAvailable"] = state.detailsAvailable
+                    #endif
+                    return row
                 })
 
             case "activeVersion":

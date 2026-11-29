@@ -8,6 +8,7 @@ enum BillowMobileEntry {
         var engine: String
         var installed: Bool
         var connected: Bool
+        var detailsAvailable: Bool
         var version: String?
         var engineVersion: String?
         var resourceDir: String?
@@ -17,6 +18,29 @@ enum BillowMobileEntry {
         var inBytes: UInt64?
         var outBytes: UInt64?
         var lastError: String?
+    }
+
+    struct ConnectionObservation {
+        var connected: Bool
+        var details: ProviderStatus?
+        var warning: String?
+
+        func engineState(engine: BillowVPNManager.Engine, installed: Bool, packagedVersion: String?,
+                         store: AppGroupStore?, lastFailure: @autoclosure () -> String?) -> EngineState {
+            let active = connected ? details?.version : (installed ? try? store?.activeVersion() : nil)
+            let directory = active.flatMap { store?.versionURL($0) }
+            let reportedVersion = details?.embeddedVersion?.replacingOccurrences(of: "^billow-rust +", with: "", options: .regularExpression)
+            return EngineState(
+                engine: engine.rawValue, installed: installed, connected: connected,
+                detailsAvailable: details != nil, version: active,
+                engineVersion: reportedVersion ?? (connected && details == nil ? nil : packagedVersion),
+                resourceDir: directory?.path,
+                startedAtMs: details?.startedAt.map { UInt64($0.timeIntervalSince1970 * 1000) },
+                residentBytes: details?.stats?.residentBytes, controllerPort: details?.stats?.controllerPort,
+                inBytes: details?.stats?.inBytes, outBytes: details?.stats?.outBytes,
+                lastError: connected ? (warning ?? details?.lastError) : (installed ? lastFailure() : nil)
+            )
+        }
     }
 
     static func activeVersion(groupId: String = BillowVPNManager.shared.appGroupId) -> String? {
@@ -35,24 +59,41 @@ enum BillowMobileEntry {
             let bundle = manager.extensionBundle(engine)
             let installed = bundle != nil
             let connection = installed ? sessions[engine] : nil
+            #if os(iOS)
+            let observation = try await observeIOSConnection(
+                systemStatus: { connection?.status ?? .disconnected },
+                details: { try await manager.status(connection: connection) }
+            )
+            #else
             let status = try await manager.status(connection: connection)
-            let connected = status != nil
-            let active = connected ? status?.version : (installed ? try? store?.activeVersion() : nil)
-            let directory = active.flatMap { store?.versionURL($0) }
-            let reportedVersion = status?.embeddedVersion?.replacingOccurrences(of: "^billow-rust +", with: "", options: .regularExpression)
-            states.append(EngineState(
-                engine: engine.rawValue,
-                installed: installed,
-                connected: connected,
-                version: installed ? active : nil,
-                engineVersion: reportedVersion ?? (bundle?.object(forInfoDictionaryKey: "BillowKernelVersion") as? String),
-                resourceDir: installed ? directory?.path : nil,
-                startedAtMs: status?.startedAt.map { UInt64($0.timeIntervalSince1970 * 1000) },
-                residentBytes: status?.stats?.residentBytes, controllerPort: status?.stats?.controllerPort,
-                inBytes: status?.stats?.inBytes, outBytes: status?.stats?.outBytes,
-                lastError: status != nil ? status?.lastError : (installed ? manager.describeLastError(engine: engine) : nil)
+            let observation = ConnectionObservation(connected: status != nil, details: status)
+            #endif
+            states.append(observation.engineState(
+                engine: engine, installed: installed,
+                packagedVersion: bundle?.object(forInfoDictionaryKey: "BillowKernelVersion") as? String,
+                store: store, lastFailure: manager.describeLastError(engine: engine)
             ))
         }
         return states
+    }
+
+    /// A running iOS VPN can predate the host process. Its IPC endpoint may
+    /// take longer to answer than the system takes to restore its connection.
+    static func observeIOSConnection(systemStatus: () -> NEVPNStatus,
+                                     details: () async throws -> ProviderStatus?) async throws
+        -> ConnectionObservation {
+        guard try BillowVPNManager.isIOSConnected(systemStatus()) else { return ConnectionObservation(connected: false) }
+        let live: ProviderStatus?
+        do {
+            live = try await details()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            live = nil
+        }
+        // The user can stop the system VPN while the provider reply is in flight.
+        guard try BillowVPNManager.isIOSConnected(systemStatus()) else { return ConnectionObservation(connected: false) }
+        return ConnectionObservation(connected: true, details: live,
+                                     warning: live == nil ? "VPN connected; provider details temporarily unavailable" : nil)
     }
 }

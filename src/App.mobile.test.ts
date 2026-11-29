@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import App from './App.vue'
 import { createDemoBackend } from './lib/demo'
 import type { Store } from './lib/store'
+import { emptySnapshot, type Snapshot } from './lib/types'
 
 // Phone layout regressions: grouped settings, one-row tool headers and readable fact lines.
 
@@ -450,6 +451,30 @@ describe('phone layout', () => {
     await activeHidePill.trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="active-hide-failed-pill"]').exists()).toBe(false)
+  })
+
+  it('opens an existing iOS VPN session and reloads rules when its controller becomes ready', async () => {
+    vi.useFakeTimers()
+    const backend = createDemoBackend({ os: 'ios' })
+    let packet: Snapshot = { ...emptySnapshot(), platform: 'ios', connected: true, kernel_running: true, vpn: true,
+      engine: 'rust', running_engine: 'rust', packet_session_state: 'connected', packet_controller_ready: false, ios_engines: [] }
+    vi.spyOn(backend, 'state').mockImplementation(async () => packet)
+    const rules = vi.spyOn(backend, 'rules').mockResolvedValue({ rules: [], error: null, disabled: [] })
+    const connect = vi.spyOn(backend, 'iosConnect')
+    const wrapper = mount(App, { props: { backend, width: 390 }, attachTo: document.body })
+    mounted.push(wrapper)
+    await settle(50)
+    const store = storeOf(wrapper)
+    expect(store.connected.value).toBe(true)
+    store.go('rules')
+    await flushPromises()
+    expect(rules).not.toHaveBeenCalled()
+    packet = { ...packet, packet_controller_ready: true }
+    window.dispatchEvent(new Event('billow-ios-vpn-status'))
+    await settle(10)
+    expect(rules).toHaveBeenCalledTimes(1)
+    expect(connect).not.toHaveBeenCalled()
+    expect(wrapper.text()).not.toContain('内核没有运行')
   })
 
   it('syncs iOS VPN state immediately on native VPN status and foreground events', async () => {

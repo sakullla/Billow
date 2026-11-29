@@ -76,6 +76,58 @@ enum VPNManagerSmoke {
         let live = try BillowVPNManager.confirmedStatus(Data(#"{"extensionId":"rust","engine":"rust","running":true,"version":"live"}"#.utf8))
         precondition(live.version == "live")
 
+        for duplicates: [NEVPNStatus] in [
+            [.disconnected, .connecting, .connected], [.connected, .invalid, .disconnecting],
+        ] {
+            precondition(BillowVPNManager.preferredIOSSession(duplicates) { $0 } == .connected)
+        }
+        let changing: [NEVPNStatus] = [.invalid, .reasserting, .disconnected]
+        precondition(BillowVPNManager.preferredIOSSession(changing) { $0 } == .reasserting)
+
+        var system: NEVPNStatus = .connected
+        let cold = try await BillowMobileEntry.observeIOSConnection(systemStatus: { system }) {
+            throw BillowVPNError.make(.providerFailed, "No status reply yet")
+        }
+        precondition(cold.connected && cold.details == nil && cold.warning != nil)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let staged = AppGroupStore(rootURL: root, groupId: "test")
+        try FileManager.default.createDirectory(at: staged.versionURL("staged"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data(#"{"active":"staged"}"#.utf8).write(to: staged.currentURL)
+        let coldRow = cold.engineState(engine: .rust, installed: true, packagedVersion: "bundled",
+                                       store: staged, lastFailure: "stale failure")
+        precondition(coldRow.connected && !coldRow.detailsAvailable && coldRow.lastError == cold.warning)
+        precondition(coldRow.version == nil && coldRow.engineVersion == nil && coldRow.resourceDir == nil && coldRow.controllerPort == nil)
+        let ready = try await BillowMobileEntry.observeIOSConnection(systemStatus: { system }) { live }
+        precondition(ready.connected && ready.details?.version == "live" && ready.warning == nil)
+        let readyRow = ready.engineState(engine: .rust, installed: true, packagedVersion: "bundled",
+                                         store: staged, lastFailure: "stale failure")
+        precondition(readyRow.connected && readyRow.detailsAvailable && readyRow.version == "live")
+        let stopped = try await BillowMobileEntry.observeIOSConnection(systemStatus: { system }) {
+            system = .disconnected
+            return live
+        }
+        precondition(!stopped.connected && stopped.details == nil && stopped.warning == nil)
+        let offline = try await BillowMobileEntry.observeIOSConnection(systemStatus: { system }) {
+            preconditionFailure("A disconnected VPN should not receive provider messages")
+        }
+        precondition(!offline.connected && offline.details == nil)
+        let offlineRow = offline.engineState(engine: .rust, installed: true, packagedVersion: "bundled",
+                                             store: staged, lastFailure: nil)
+        precondition(!offlineRow.connected && !offlineRow.detailsAvailable && offlineRow.controllerPort == nil)
+        precondition(offlineRow.version == "staged" && offlineRow.startedAtMs == nil)
+        for state: NEVPNStatus in [.connecting, .reasserting, .disconnecting] {
+            do {
+                _ = try await BillowMobileEntry.observeIOSConnection(systemStatus: { state }) {
+                    preconditionFailure("A transitional VPN should not receive provider messages")
+                }
+                preconditionFailure("A changing connection was reported as disconnected")
+            } catch let error as NSError {
+                precondition(error.domain == BillowVPNError.domain)
+            }
+        }
+        print("ok: iOS cold launch, duplicate managers, transitional states and disconnect during IPC")
+
         let dualStack = ProviderSupport.networkSettings(ipv6Enabled: true)
         let ipv6 = dualStack.ipv6Settings!
         precondition(ipv6.addresses == [ProviderSupport.tunnelIPv6])

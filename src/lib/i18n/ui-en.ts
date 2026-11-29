@@ -945,6 +945,8 @@ export const UI_EN: Record<string, string> = {
   '已复制生效配置': 'Active config copied',
   '已复制目标 IP': 'Destination IP copied',
   '已复制目标主机': 'Destination host copied',
+  '此连接未提供进程信息': 'Process information unavailable for this connection',
+  '正在确认 VPN 状态': 'Checking VPN status',
   '已复制目标地址': 'Destination copied',
   '已复制终端代理环境变量 ({0}:{1})': 'Copied terminal proxy variables ({0}:{1})',
   '已复制节点名称：{0}': 'Node name copied: {0}',

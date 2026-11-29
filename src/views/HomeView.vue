@@ -50,9 +50,11 @@ const MODES: { id: Mode; label: string; hint: string; icon: string }[] = [
 const MIN_CHART_SAMPLES = 5
 const MODE_OPTIONS = MODES.map(({ id, label, icon }) => ({ id, label, icon }))
 
+const checkingVpn = computed(() => snap.value.packet_session_state === 'unknown' && !connected.value)
 const status = computed(() => {
   if (store.restarting.value) return { word: tr('重启中'), tone: 'pending' }
   if (store.connecting.value) return { word: connected.value ? tr('断开中') : tr('连接中'), tone: 'pending' }
+  if (checkingVpn.value) return { word: tr('正在确认 VPN 状态'), tone: 'pending' }
   if (connected.value) return { word: tr('已连接'), tone: 'on' }
   return { word: tr('未连接'), tone: 'off' }
 })
@@ -60,6 +62,7 @@ const status = computed(() => {
 /** One control owns connect, disconnect and the empty-state add action (R24). */
 const connectLabel = computed(() => {
   if (!store.hasProfiles.value) return tr('添加配置')
+  if (checkingVpn.value) return tr('正在确认 VPN 状态')
   if (store.restarting.value) return tr('重启中')
   if (store.connecting.value) return connected.value ? tr('断开中') : tr('连接中')
   return connected.value ? tr('断开') : tr('连接')
@@ -677,8 +680,8 @@ onBeforeUnmount(() => {
               type="button"
               class="connect-control"
               :class="status.tone"
-              :disabled="store.connecting.value"
-              :aria-busy="store.connecting.value || undefined"
+              :disabled="store.connecting.value || checkingVpn"
+              :aria-busy="store.connecting.value || checkingVpn || undefined"
               data-testid="power"
               @click="onPrimary"
             >

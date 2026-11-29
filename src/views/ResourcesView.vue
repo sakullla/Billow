@@ -187,6 +187,11 @@ let disposed = false
 
 async function load(quiet = false) {
   if (disposed) return
+  if (snap.value.connected && snap.value.packet_controller_ready === false) {
+    error.value = null
+    loading.value = true
+    return
+  }
   const version = ++loadVersion
   if (!quiet) loading.value = true
   try {
@@ -643,9 +648,9 @@ const successText = (row: ProviderRow) => (stateOf(row)?.action === 'healthcheck
 // A stopped kernel drops the rows instead of showing the previous session (R31),
 // while hot-reloads that keep kernel_running=true preserve the existing provider list.
 watch(
-  [() => snap.value.kernel_running, () => snap.value.active_id],
-  ([running, activeId], [prevRunning, prevActiveId]) => {
-    if (running && prevRunning && activeId === prevActiveId) return
+  [() => snap.value.kernel_running, () => snap.value.active_id, () => snap.value.packet_controller_ready],
+  ([running, activeId, ready], [prevRunning, prevActiveId, prevReady]) => {
+    if (running && prevRunning && activeId === prevActiveId && ready === prevReady) return
     loadVersion++
     detailVersion++
     batchEpoch++

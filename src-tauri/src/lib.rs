@@ -856,29 +856,40 @@ fn connect_kernel(app: AppHandle) -> ConnectStatus {
     manager.connect().into()
 }
 
-#[cfg(any(target_os = "ios", target_os = "macos"))]
-fn sync_packet_session(session: &mut ProfileSession) {
-    match ios_vpn::engine_states() {
+#[cfg(any(target_os = "ios", target_os = "macos", test))]
+fn observe_packet_session(
+    book: &mut ProfileBook,
+    runtime: &mut ProcessRuntime,
+    reading: Result<Vec<ios_vpn::IosEngineState>, ios_vpn::IosVpnError>,
+) -> Option<Vec<ios_vpn::IosEngineState>> {
+    match reading {
         Ok(rows) => {
             let live = rows.iter().find(|row| row.connected);
-            let installed = live.or_else(|| rows.iter().find(|row| row.installed && row.engine == session.book.engine().as_str()));
-            session.runtime.ios_resource_dir = installed.and_then(|row| row.resource_dir.clone());
-            session.book.sync_packet_tunnel(&mut session.runtime, live);
+            let installed = live.or_else(|| rows.iter().find(|row| row.installed && row.engine == book.engine().as_str()));
+            runtime.ios_resource_dir = installed.and_then(|row| row.resource_dir.clone());
+            book.sync_packet_tunnel(runtime, live);
+            Some(rows)
         }
         Err(error) => {
             // A failed preference read conveys no transition. Preserve the last
             // observed session and controller until the next successful read.
-            session.book.packet_status_unavailable(error.to_string());
+            book.packet_status_unavailable(error.to_string());
+            None
         }
     }
+}
+
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+fn sync_packet_session(session: &mut ProfileSession) -> Option<Vec<ios_vpn::IosEngineState>> {
+    observe_packet_session(&mut session.book, &mut session.runtime, ios_vpn::engine_states())
 }
 
 fn profile_snapshot(app: &AppHandle) -> ProfileSnapshot {
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     if cfg!(target_os = "ios") || ios_vpn::mac_packet_tunnel() {
-        return with_profile(app, |session| {
-            sync_packet_session(session);
-            session.book.snapshot()
+        return with_profile(app, |session| ProfileSnapshot {
+            ios_engines: sync_packet_session(session),
+            ..session.book.snapshot()
         });
     }
     let (mihomo, rust) = engine_paths(app);
@@ -1513,7 +1524,7 @@ fn stage_provider_files(
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(ios_vpn::IosVpnError::host(format!("Read provider {}: {error}", source.display()))),
             }
-            *slot = serde_yaml::Value::String(relative.to_string_lossy().into_owned());
+            *slot = serde_yaml::Value::String(format!("providers/{group}/{index}/{}", name.to_string_lossy()));
         }
     }
     Ok(())
@@ -2537,11 +2548,38 @@ fn spawn_auto_update(app: &AppHandle) {
     });
 }
 
+#[cfg(any(target_os = "ios", test))]
+fn ios_startup_snapshot(
+    book: &mut ProfileBook,
+    runtime: &mut ProcessRuntime,
+    mut read: impl FnMut() -> Result<Vec<ios_vpn::IosEngineState>, ios_vpn::IosVpnError>,
+    connect: impl FnOnce(&ProfileBook) -> Result<(), String>,
+) -> ProfileSnapshot {
+    let mut rows = observe_packet_session(book, runtime, read());
+    if book.ios_launch_auto_connect(connect) {
+        rows = observe_packet_session(book, runtime, read());
+    }
+    ProfileSnapshot { ios_engines: rows, ..book.snapshot() }
+}
+
 /// Runs optional launch auto-connect off the UI setup thread, clears the startup
 /// crash guard once the kernel has stayed up, and watches for unexpected exits
 /// even while the window is hidden in the system tray.
 fn spawn_kernel_guardian(app: &AppHandle) {
     let handle = app.clone();
+    #[cfg(target_os = "ios")]
+    std::thread::spawn(move || {
+        let snapshot = with_profile(&handle, |session| {
+            ios_startup_snapshot(&mut session.book, &mut session.runtime, ios_vpn::engine_states, |book| {
+                let yaml = book.effective_config()?;
+                ios_vpn::launch_ios_tunnel(&ios_vpn::PlatformTransport, |engine| {
+                    PacketStaging::new(&handle)?.stage(&yaml, None, engine == "rust")
+                }).map_err(|error| error.to_string())
+            })
+        });
+        let _ = handle.emit("profile-changed", snapshot);
+    });
+    #[cfg(not(target_os = "ios"))]
     std::thread::spawn(move || {
         let auto = with_session_raw(&handle, |session| {
             let ProfileSession {

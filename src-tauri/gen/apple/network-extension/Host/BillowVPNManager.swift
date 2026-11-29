@@ -151,16 +151,48 @@ final class BillowVPNManager {
         let managers = try await loadManagers()
         var connections: [Engine: NEVPNConnection] = [:]
         for engine in Engine.allCases {
+            #if os(iOS)
+            let matches = managers.filter { Engine.matching($0.protocolConfiguration) == engine }
+            connections[engine] = Self.preferredIOSSession(matches) { $0.connection.status }?.connection
+            #else
             connections[engine] = managers.first {
                 Engine.matching($0.protocolConfiguration) == engine
             }?.connection
+            #endif
         }
         return connections
     }
 
+    /// Preferences can contain older managers for the same provider bundle.
+    /// Prefer a connected session, then a changing session, over an idle one.
+    static func preferredIOSSession<Session>(_ sessions: [Session],
+                                             status: (Session) -> NEVPNStatus) -> Session? {
+        var selected: Session?
+        var highest = -1
+        for session in sessions {
+            let priority: Int
+            switch status(session) {
+            case .connected: priority = 3
+            case .disconnected: priority = 1
+            case .invalid: priority = 0
+            default: priority = 2
+            }
+            if priority > highest {
+                selected = session
+                highest = priority
+            }
+        }
+        return selected
+    }
+
     func status(of engine: Engine) async throws -> ProviderStatus? {
+        #if os(iOS)
+        let sessions = try await providerSessionSnapshot()
+        return try await status(connection: sessions[engine])
+        #else
         let manager = try await existingManager(for: engine)
         return try await status(connection: manager?.connection)
+        #endif
     }
 
     func status(connection: NEVPNConnection?) async throws -> ProviderStatus? {
@@ -225,8 +257,21 @@ final class BillowVPNManager {
     // MARK: - Selection
 
     func isConnected(engine: Engine) async throws -> Bool {
+        #if os(iOS)
+        let sessions = try await providerSessionSnapshot()
+        return try Self.isIOSConnected(sessions[engine]?.status ?? .disconnected)
+        #else
         guard let manager = try await existingManager(for: engine) else { return false }
         return manager.connection.status == .connected
+        #endif
+    }
+
+    static func isIOSConnected(_ status: NEVPNStatus) throws -> Bool {
+        switch status {
+        case .connected: return true
+        case .disconnected, .invalid: return false
+        default: throw BillowVPNError.make(.providerFailed, "VPN state is changing")
+        }
     }
 
     func setSelected(_ engine: Engine) {

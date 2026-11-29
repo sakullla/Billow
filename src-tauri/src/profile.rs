@@ -860,6 +860,10 @@ pub enum FailureHint {
     Tun,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PacketSessionState { Unknown, Connected, Disconnected }
+
 #[derive(Debug, Clone, PartialEq, Serialize, Default)]
 pub struct ProfileSnapshot {
     pub profiles: Vec<ProfileView>,
@@ -877,6 +881,9 @@ pub struct ProfileSnapshot {
     pub connected: bool,
     pub platform: String,
     pub packet_tunnel: bool,
+    pub ios_engines: Option<Vec<crate::ios_vpn::IosEngineState>>,
+    pub packet_session_state: Option<PacketSessionState>,
+    pub packet_controller_ready: Option<bool>,
     pub tun_wanted: bool,
     pub excluded: Vec<String>,
     /// Apps that use the VPN when `app_mode` is `include`.
@@ -1682,12 +1689,16 @@ impl ProcessRuntime {
     }
 
     #[cfg(any(target_os = "ios", target_os = "macos", test))]
-    fn attach_packet_tunnel(&mut self, live: Option<&crate::ios_vpn::IosEngineState>, fallback_yaml: impl FnOnce() -> Option<String>) {
+    fn attach_packet_tunnel(&mut self, live: Option<&crate::ios_vpn::IosEngineState>) {
         let engine = live.and_then(|row| Engine::parse(&row.engine).ok());
         let session = live.and_then(|row| Some((row.resource_dir.clone()?, row.started_at_ms)));
         let changed = self.launched_engine != engine || self.packet_session != session;
         let reported_port = live.and_then(|row| row.controller_port).filter(|p| *p != 0);
-        let endpoint = if !changed && self.controller.as_ref().is_some_and(|e| reported_port.is_none_or(|p| p == e.port)) {
+        let endpoint = if live.is_some_and(|row| !row.details_available) {
+            // System ownership is authoritative even before a provider reply.
+            // A previous session may already have released its loopback port.
+            None
+        } else if !changed && self.controller.as_ref().is_some_and(|e| reported_port.is_none_or(|p| p == e.port)) {
             self.controller.clone()
         } else {
             // NetworkExtension can still be running a previously prepared version.
@@ -1697,7 +1708,8 @@ impl ProcessRuntime {
                     let file = if engine == Engine::Rust { "config.rust.yaml" } else { "config.yaml" };
                     fs::read_to_string(dir.join(file)).or_else(|_| fs::read_to_string(dir.join("config.yaml"))).ok()
                 });
-                let yaml = staged.or_else(fallback_yaml)?;
+                let yaml = staged?;
+                if engine == Engine::Rust && reported_port.is_none() { return None; }
                 if let Some(port) = reported_port {
                     let config: Value = serde_yaml::from_str(&yaml).ok()?;
                     return Some(ControllerEndpoint {
@@ -1731,7 +1743,7 @@ impl ProcessRuntime {
         });
         self.controller = endpoint;
         self.launched_engine = engine;
-        self.launched_version = live.and_then(|row| row.engine_version.clone());
+        self.launched_version = live.filter(|row| row.details_available).and_then(|row| row.engine_version.clone());
         if let Some(row) = live {
             if let Some((upload, download)) = row.in_bytes.zip(row.out_bytes) {
                 self.packet_traffic.sample(Instant::now(), row.started_at_ms, TrafficTotals { upload, download });
@@ -2060,7 +2072,7 @@ impl ProcessRuntime {
         let rows = crate::ios_vpn::engine_states().map_err(|error| error.to_string())?;
         let installed = rows.iter().find(|row| row.engine == "rust" && row.installed);
         self.ios_resource_dir = installed.and_then(|row| row.resource_dir.clone());
-        self.attach_packet_tunnel(installed.filter(|row| row.connected), || None);
+        self.attach_packet_tunnel(installed.filter(|row| row.connected));
         Ok(())
     }
 
@@ -2892,6 +2904,8 @@ pub struct ProfileBook {
     takeover: Takeover,
     pending_url: Option<String>,
     packet_status_error: Option<String>,
+    packet_session_state: PacketSessionState,
+    packet_controller_ready: bool,
     home_failure: Option<String>,
     /// Structured kind of the current home failure; cleared with it (T8).
     home_failure_hint: Option<FailureHint>,
@@ -3005,6 +3019,8 @@ impl ProfileBook {
             takeover: Takeover::default(),
             pending_url: None,
             packet_status_error: None,
+            packet_session_state: PacketSessionState::Unknown,
+            packet_controller_ready: false,
             home_failure: None,
             home_failure_hint: None,
             pending_failure_hint: None,
@@ -3115,6 +3131,11 @@ impl ProfileBook {
             connected: self.connected,
             platform: self.platform.as_str().to_string(),
             packet_tunnel: self.platform == ClientPlatform::MacPacketTunnel,
+            ios_engines: None,
+            packet_session_state: matches!(self.platform, ClientPlatform::Ios | ClientPlatform::MacPacketTunnel)
+                .then_some(self.packet_session_state),
+            packet_controller_ready: matches!(self.platform, ClientPlatform::Ios | ClientPlatform::MacPacketTunnel)
+                .then_some(self.packet_controller_ready),
             tun_wanted: self.tun_wanted,
             excluded: self.excluded.clone(),
             included: self.included.clone(),
@@ -3197,7 +3218,7 @@ impl ProfileBook {
 
     /// On exit and the next launch, clear a system proxy that still points at our last port.
     pub fn release_lingering_proxy(&mut self, proxy: &mut dyn SystemProxy) {
-        if self.platform == ClientPlatform::MacPacketTunnel { return; }
+        if matches!(self.platform, ClientPlatform::MacPacketTunnel | ClientPlatform::Ios) { return; }
         let Some(endpoint) = self.our_endpoint.clone() else {
             return;
         };
@@ -3347,6 +3368,7 @@ impl ProfileBook {
         tun: &mut dyn TunGrant,
         vpn: &mut dyn VpnGrant,
     ) -> ProfileSnapshot {
+        if self.platform == ClientPlatform::Ios { return self.snapshot(); }
         // A new connection attempt retires the previous home failure and crash counter. Switches do not.
         self.home_failure = None;
         self.crash_recoveries = 0;
@@ -3489,19 +3511,7 @@ impl ProfileBook {
             && self.active_id.is_some()
     }
 
-    /// Runs at most once on app launch when `settings.auto_connect` is enabled.
-    /// A leftover guard file from an earlier aborted startup pauses auto-connect
-    /// instead of re-entering a crash loop.
-    pub fn auto_connect_on_launch(
-        &mut self,
-        kernel: &mut dyn KernelLaunch,
-        proxy: &mut dyn SystemProxy,
-        tun: &mut dyn TunGrant,
-        vpn: &mut dyn VpnGrant,
-    ) -> Option<ProfileSnapshot> {
-        if !self.should_auto_connect() {
-            return None;
-        }
+    fn begin_startup_guard(&mut self) -> Result<(), String> {
         let guard = self.startup_guard_path();
         let create_guard = || -> std::io::Result<()> {
             if let Some(parent) = guard.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -3517,13 +3527,56 @@ impl ProfileBook {
             } else {
                 format!("无法创建自动启动保护文件，已暂停自动连接：{error}")
             };
+            return Err(message);
+        }
+        self.startup_guard_active = true;
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) fn ios_launch_auto_connect(&mut self, connect: impl FnOnce(&Self) -> Result<(), String>) -> bool {
+        if self.packet_session_state == PacketSessionState::Connected {
+            self.clear_startup_guard();
+            return false;
+        }
+        if self.packet_session_state != PacketSessionState::Disconnected || !self.should_auto_connect() {
+            return false;
+        }
+        if let Err(message) = self.begin_startup_guard() {
+            self.report_failure(message);
+            self.persist();
+            return false;
+        }
+        let result = connect(self);
+        // The native bridge confirms the connection or cleans up the attempted
+        // session. A crash before it returns leaves the launch guard in place.
+        self.clear_startup_guard();
+        if let Err(message) = result {
+            self.report_failure(message);
+            self.persist();
+        }
+        true
+    }
+
+    /// Runs at most once on app launch when `settings.auto_connect` is enabled.
+    /// A leftover guard file from an earlier aborted startup pauses auto-connect
+    /// instead of re-entering a crash loop.
+    pub fn auto_connect_on_launch(
+        &mut self,
+        kernel: &mut dyn KernelLaunch,
+        proxy: &mut dyn SystemProxy,
+        tun: &mut dyn TunGrant,
+        vpn: &mut dyn VpnGrant,
+    ) -> Option<ProfileSnapshot> {
+        if self.platform == ClientPlatform::Ios || !self.should_auto_connect() {
+            return None;
+        }
+        if let Err(message) = self.begin_startup_guard() {
             self.release_lingering_proxy(proxy);
-            self.home_failure = Some(message);
-            self.remember_current_failure();
+            self.report_failure(message);
             self.persist();
             return Some(self.snapshot());
         }
-        self.startup_guard_active = true;
         let snapshot = self.connect(kernel, proxy, tun, vpn);
         if !self.connected {
             // A configuration, listener or permission error was handled cleanly; do not
@@ -3543,7 +3596,7 @@ impl ProfileBook {
         tun: &mut dyn TunGrant,
         vpn: &mut dyn VpnGrant,
     ) -> Option<ProfileSnapshot> {
-        if self.shutting_down || crate::shutdown::suppress_background_work() {
+        if self.platform == ClientPlatform::Ios || self.shutting_down || crate::shutdown::suppress_background_work() {
             return None;
         }
         let exit_status = kernel.take_exit_detail()?;
@@ -4743,7 +4796,7 @@ impl ProfileBook {
         };
         let supports_process_lookup = match self.platform {
             ClientPlatform::Desktop => cfg!(any(windows, target_os = "macos")),
-            ClientPlatform::Android => true,
+            ClientPlatform::Android | ClientPlatform::MacPacketTunnel => true,
             _ => false,
         };
         if engine != Engine::Rust || !supports_process_lookup {
@@ -5339,13 +5392,31 @@ impl ProfileBook {
     #[cfg(any(target_os = "ios", target_os = "macos", test))]
     pub(crate) fn packet_status_unavailable(&mut self, error: String) {
         self.packet_status_error = Some(error);
+        self.packet_session_state = PacketSessionState::Unknown;
     }
 
     #[cfg(any(target_os = "ios", target_os = "macos", test))]
     pub(crate) fn sync_packet_tunnel(&mut self, runtime: &mut ProcessRuntime, live: Option<&crate::ios_vpn::IosEngineState>) {
         self.packet_status_error = None;
-        runtime.attach_packet_tunnel(live, || self.effective_config().ok());
+        runtime.attach_packet_tunnel(live);
         self.connected = runtime.packet_tunnel_attached;
+        self.packet_session_state = if self.connected { PacketSessionState::Connected } else { PacketSessionState::Disconnected };
+        self.packet_controller_ready = runtime.controller.is_some();
+        if self.platform == ClientPlatform::Ios && self.connected {
+            let mut cleared = false;
+            if self.home_failure.as_deref() == Some(KERNEL_DOWN) {
+                self.home_failure = None;
+                self.home_failure_hint = None;
+                cleared = true;
+            }
+            if let Some(profile) = self.profiles.iter_mut().find(|row| Some(&row.id) == self.active_id.as_ref()) {
+                if profile.failure.as_deref() == Some(KERNEL_DOWN) {
+                    profile.failure = None;
+                    cleared = true;
+                }
+            }
+            if cleared { self.persist(); }
+        }
         self.takeover.vpn = self.connected;
         self.sync_runtime(runtime);
     }
@@ -9001,6 +9072,113 @@ proxy-groups:
     }
 
     #[test]
+    fn ios_cold_reopen_reattaches_without_connecting_and_retires_only_obsolete_kernel_down() {
+        use crate::ios_vpn::{IosEngineState, IosVpnError};
+        let root = temp_dir("ios-cold-reattach");
+        let create_host = || {
+            let mut book = ProfileBook::open(&root.0);
+            book.set_platform(ClientPlatform::Ios);
+            (book, ProcessRuntime::new(&root.0))
+        };
+        {
+            let (mut book, _) = create_host();
+            let active = book.add_local("active.yaml", &config(7890)).profiles[0].id.clone();
+            book.add_local("other.yaml", &config(7891));
+            book.active_id = Some(active);
+            book.settings.auto_connect = true;
+            book.home_failure = Some(KERNEL_DOWN.into());
+            book.profiles[0].failure = Some(KERNEL_DOWN.into());
+            book.profiles[1].failure = Some("other profile error".into());
+            book.persist();
+        }
+
+        // The extension remains connected after all host memory is discarded.
+        let os_only: IosEngineState = serde_json::from_value(serde_json::json!({
+            "engine":"rust","installed":true,"connected":true,"detailsAvailable":false
+        })).unwrap();
+        for _ in 0..2 {
+            let (mut book, mut runtime) = create_host();
+            let snap = crate::ios_startup_snapshot(&mut book, &mut runtime,
+                || Ok(vec![os_only.clone()]), |_| panic!("reattach must not start a tunnel"));
+            assert_eq!(snap.packet_session_state, Some(PacketSessionState::Connected));
+            assert_eq!(snap.ios_engines.as_deref(), Some(std::slice::from_ref(&os_only)));
+            assert!(snap.connected && snap.vpn && snap.kernel_running);
+            assert_eq!(snap.running_engine.as_deref(), Some("rust"));
+            assert!(snap.engine_version.is_none() && runtime.controller().is_none());
+            assert_eq!(snap.packet_controller_ready, Some(false));
+            assert!(snap.failure.is_none() && snap.profiles[0].failure.is_none());
+            assert_eq!(snap.profiles[1].failure.as_deref(), Some("other profile error"));
+        }
+
+        let (mut book, mut runtime) = create_host();
+        assert!(book.home_failure.is_none());
+        assert!(book.profiles[0].failure.is_none());
+        book.home_failure = Some("keep this failure".into());
+        let mut details = os_only.clone();
+        details.details_available = true;
+        details.version = Some("active-version".into());
+        details.engine_version = Some("1.2.3".into());
+        details.resource_dir = Some(root.0.join("active-version"));
+        details.started_at_ms = Some(now_ms());
+        let free_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        details.controller_port = Some(free_port);
+        let resources = details.resource_dir.as_ref().unwrap();
+        fs::create_dir(resources).unwrap();
+        fs::write(resources.join("config.rust.yaml"), "external-controller: 127.0.0.1:0\nsecret: from-provider\n").unwrap();
+        let recovered = crate::ios_startup_snapshot(&mut book, &mut runtime,
+            || Ok(vec![details.clone()]), |_| panic!("attached provider must not restart"));
+        assert_eq!(recovered.packet_controller_ready, Some(true));
+        assert_eq!(recovered.engine_version.as_deref(), Some("1.2.3"));
+        let endpoint = runtime.controller().unwrap();
+        assert_eq!((endpoint.port, endpoint.secret.as_str()), (free_port, "from-provider"));
+        assert_eq!(recovered.failure.as_deref(), Some("keep this failure"));
+
+        let unknown = crate::ios_startup_snapshot(&mut book, &mut runtime,
+            || Err(IosVpnError::host("preferences unavailable")), |_| panic!("system state is unknown"));
+        assert_eq!(unknown.packet_session_state, Some(PacketSessionState::Unknown));
+        assert!(unknown.ios_engines.is_none() && unknown.connected);
+        assert_eq!(runtime.controller().unwrap().port, free_port);
+
+        book.settings.auto_connect = false;
+        let down = IosEngineState { connected: false, ..os_only };
+        let stopped = crate::ios_startup_snapshot(&mut book, &mut runtime,
+            || Ok(vec![down.clone()]), |_| panic!("auto-connect disabled"));
+        assert_eq!(stopped.packet_session_state, Some(PacketSessionState::Disconnected));
+        assert_eq!(stopped.packet_controller_ready, Some(false));
+        assert!(!stopped.connected && !stopped.vpn && stopped.running_engine.is_none());
+        assert!(runtime.controller().is_none());
+        assert_eq!(stopped.failure.as_deref(), Some("keep this failure"));
+    }
+
+    #[test]
+    fn ios_cold_launch_only_starts_native_vpn_for_a_confirmed_disconnect_and_respects_guard() {
+        use std::cell::Cell;
+        use crate::ios_vpn::{IosEngineState, IosVpnError};
+        let root = temp_dir("ios-native-auto");
+        let mut book = ProfileBook::open(&root.0);
+        book.set_platform(ClientPlatform::Ios);
+        book.active_id = Some(book.add_local("a", &config(7890)).profiles[0].id.clone());
+        book.settings.auto_connect = true;
+        let mut runtime = ProcessRuntime::new(&root.0);
+        let calls = Cell::new(0);
+        let row: IosEngineState = serde_json::from_value(serde_json::json!({
+            "engine":"rust","installed":true,"connected":false,"detailsAvailable":false
+        })).unwrap();
+        let unknown = crate::ios_startup_snapshot(&mut book, &mut runtime, || Err(IosVpnError::host("read failed")),
+            |_| panic!("unknown first preference read must not connect"));
+        assert_eq!(unknown.packet_session_state, Some(PacketSessionState::Unknown));
+        fs::File::create(book.startup_guard_path()).unwrap();
+        let guarded = crate::ios_startup_snapshot(&mut book, &mut runtime, || Ok(vec![row.clone()]),
+            |_| panic!("aborted launch guard must suppress this attempt"));
+        assert!(guarded.failure.unwrap().contains("暂停自动连接"));
+        let started = crate::ios_startup_snapshot(&mut book, &mut runtime,
+            || Ok(vec![IosEngineState { connected: calls.get() == 1, ..row.clone() }]),
+            |_| { calls.set(calls.get() + 1); Ok(()) });
+        assert_eq!(calls.get(), 1);
+        assert!(started.connected && !book.startup_guard_path().exists());
+    }
+
+    #[test]
     fn packet_tunnel_rates_track_actual_bytes_and_reset_on_reconnect() {
         let at = Instant::now();
         let mut sample = PacketTraffic::default();
@@ -9030,7 +9208,7 @@ proxy-groups:
         }})).unwrap();
         let mut runtime = ProcessRuntime::new(&dir.0);
         let live = crate::ios_vpn::IosEngineState { engine: "rust".into(), installed: true,
-            connected: true, version: None, engine_version: Some("0.1.3".into()), resource_dir: None, started_at_ms: Some(now_ms()-5000), resident_bytes: Some(24000000), controller_port: None, in_bytes: None, out_bytes: None, last_error: None };
+            connected: true, details_available: true, version: None, engine_version: Some("0.1.3".into()), resource_dir: None, started_at_ms: Some(now_ms()-5000), resident_bytes: Some(24000000), controller_port: None, in_bytes: None, out_bytes: None, last_error: None };
         // Seed the controller response without starting a child or talking to a real socket.
         runtime.controller = book.effective_config().ok().and_then(|yaml| nodes::controller_from_yaml(&yaml));
         runtime.launched_engine = Some(Engine::Rust);
@@ -13760,7 +13938,7 @@ proxy-groups:
     fn rust_process_lookup_default_preserves_explicit_modes() {
         let dir = temp_dir("engine-process-mode");
         let mut book = ProfileBook::open(&dir.0);
-        for platform in [ClientPlatform::Desktop, ClientPlatform::Android] {
+        for platform in [ClientPlatform::Desktop, ClientPlatform::Android, ClientPlatform::MacPacketTunnel] {
             book.set_platform(platform);
             for engine in [Engine::Rust, Engine::Mihomo] {
                 for mode in [None, Some("strict"), Some("off")] {
@@ -13771,7 +13949,7 @@ proxy-groups:
                     let yaml = book.stage_tun(engine, &yaml, false, None).unwrap();
                     let value: Value = serde_yaml::from_str(&yaml).unwrap();
                     let default = engine == Engine::Rust
-                        && (platform == ClientPlatform::Android || cfg!(any(windows, target_os = "macos")));
+                        && (platform != ClientPlatform::Desktop || cfg!(any(windows, target_os = "macos")));
                     assert_eq!(
                         value["find-process-mode"].as_str(),
                         mode.or(default.then_some("always"))

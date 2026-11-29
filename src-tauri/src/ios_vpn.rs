@@ -68,6 +68,9 @@ pub struct IosEngineState {
     pub engine: String,
     pub installed: bool,
     pub connected: bool,
+    /// Older bridges returned only confirmed provider replies for connected sessions.
+    #[serde(default = "details_available")]
+    pub details_available: bool,
     pub version: Option<String>,
     pub engine_version: Option<String>,
     pub resource_dir: Option<std::path::PathBuf>,
@@ -78,6 +81,8 @@ pub struct IosEngineState {
     pub out_bytes: Option<u64>,
     pub last_error: Option<String>,
 }
+
+fn details_available() -> bool { true }
 
 /// `ProviderStatus` written by either extension; used when a session replies
 /// to the host `status` message. Mirrors `Shared/ProviderSupport.swift`.
@@ -356,6 +361,27 @@ pub(crate) fn engine_states() -> Result<Vec<IosEngineState>, IosVpnError> {
     decode(dispatch(&PlatformTransport, &HostRequest::new("engines"))?)
 }
 
+#[cfg(any(target_os = "ios", test))]
+pub(crate) fn launch_ios_tunnel(
+    transport: &impl HostTransport,
+    stage: impl FnOnce(&str) -> Result<(String, String), IosVpnError>,
+) -> Result<(), IosVpnError> {
+    let selected: IosSelected = decode(dispatch(transport, &HostRequest::new("selected"))?)?;
+    let engine = selected.selected;
+    let (version, directory) = stage(&engine)?;
+    // Staging GEO and providers can take seconds. System Settings or another
+    // host surface may have connected while we were copying those files.
+    let rows: Vec<IosEngineState> = decode(dispatch(transport, &HostRequest::new("engines"))?)?;
+    if rows.iter().any(|row| row.connected) { return Ok(()); }
+    if !rows.iter().any(|row| row.engine == engine && row.installed) {
+        return Err(IosVpnError::host("Selected Packet Tunnel is unavailable"));
+    }
+    dispatch(transport, &HostRequest::new("prepare").engine(&engine).version(&version).staged_dir(&directory))?;
+    dispatch(transport, &HostRequest::new("select").engine(&engine))?;
+    dispatch(transport, &HostRequest::new("connect").engine(&engine).version(&version))?;
+    Ok(())
+}
+
 /// Each version is a separate App Group directory. A running Rust engine
 /// retains its original directory, so cross-version changes need a new session.
 #[cfg(any(target_os = "macos", test))]
@@ -571,6 +597,39 @@ mod tests {
         let refused = Mock::new(r#"{"ok":false,"error":{"code":4,"message":"denied"}}"#);
         assert_eq!(apply_rust_tunnel(&refused, "new", "/stage", Some("old"), false).unwrap_err().message, "denied");
         assert_eq!(refused.seen.borrow().len(), 1);
+    }
+
+    #[test]
+    fn ios_native_auto_connect_stages_and_selects_the_persisted_extension() {
+        struct LaunchHost { connected: bool, commands: RefCell<Vec<HostRequest>> }
+        impl HostTransport for LaunchHost {
+            fn request(&self, payload: &str) -> Result<String, IosVpnError> {
+                let request: HostRequest = serde_json::from_str(payload).unwrap();
+                let data = match request.command.as_str() {
+                    "selected" => serde_json::json!({"selected": "mihomo"}),
+                    "engines" => serde_json::json!([{"engine":"mihomo","installed":true,"connected":self.connected}]),
+                    _ => serde_json::Value::Null,
+                };
+                self.commands.borrow_mut().push(request);
+                Ok(serde_json::json!({"ok": true, "data": data}).to_string())
+            }
+        }
+        for connected in [false, true] {
+            let host = LaunchHost { connected, commands: RefCell::default() };
+            launch_ios_tunnel(&host, |engine| {
+                assert_eq!(engine, "mihomo");
+                Ok(("v3".into(), "/cache/staged".into()))
+            }).unwrap();
+            let seen = host.commands.into_inner();
+            let commands = seen.iter().map(|r| r.command.as_str()).collect::<Vec<_>>();
+            if connected {
+                assert_eq!(commands, ["selected", "engines"]);
+            } else {
+                assert_eq!(commands, ["selected", "engines", "prepare", "select", "connect"]);
+                assert!(seen[2..].iter().all(|r| r.engine.as_deref() == Some("mihomo")));
+                assert_eq!(seen[4].version.as_deref(), Some("v3"));
+            }
+        }
     }
 
     #[test]
