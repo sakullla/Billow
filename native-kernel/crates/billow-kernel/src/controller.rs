@@ -2477,7 +2477,10 @@ async fn proxy_delay(
     let expected = request.query("expected").map(str::to_string);
     let tls = runtime.tls.clone();
     let counters = state.core.counters.clone();
-    let measure = measure_delay(&runtime, node, &url, timeout, &tls, expected.as_deref(), &counters);
+    let measure = crate::outbound::with_direct_hosts(
+        runtime.hosts.clone(),
+        measure_delay(&runtime, node, &url, timeout, &tls, expected.as_deref(), &counters),
+    );
     let result = tokio::time::timeout(timeout, crate::outbound::with_tcp_keepalive(
         runtime.config.tcp_keepalive,
         async {

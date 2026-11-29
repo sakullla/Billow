@@ -2422,6 +2422,10 @@ impl DnsService {
         self.lookup_with(servers, host, Resolver::Direct).await
     }
 
+    pub(crate) fn has_direct_resolver(&self) -> bool {
+        !self.direct.is_empty()
+    }
+
     /// Proxy-server resolver (`proxy-server-nameserver` when configured).
     pub async fn resolve_proxy_server(&self, host: &str) -> Result<Vec<IpAddr>, DnsError> {
         if let Some((HostValue::Ips(ips), true)) = self.hosts.search(host, false) {

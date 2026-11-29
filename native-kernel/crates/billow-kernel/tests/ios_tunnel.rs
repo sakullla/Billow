@@ -328,6 +328,19 @@ async fn tcp_stream_crosses_the_tunnel_in_both_directions() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn udp_datagrams_cross_the_tunnel_in_both_directions() {
+    udp_datagrams_cross_the_tunnel(&direct_config()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn named_direct_udp_crosses_the_tunnel() {
+    let config = format!(
+        "mixed-port: {}\nproxies: [{{name: local, type: direct}}]\nrules: ['MATCH,local']\n",
+        free_port()
+    );
+    udp_datagrams_cross_the_tunnel(&config).await;
+}
+
+async fn udp_datagrams_cross_the_tunnel(config: &str) {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let target = server.local_addr().unwrap();
     tokio::spawn(async move {
@@ -336,7 +349,7 @@ async fn udp_datagrams_cross_the_tunnel_in_both_directions() {
         server.send_to(&buffer[..read], from).await.unwrap();
     });
 
-    let device = Device::start(&direct_config(), TunnelOptions::default());
+    let device = Device::start(config, TunnelOptions::default());
     let port = device.next_port();
     let query = ipstack::build_udp_packet(DEVICE_IP, target.ip(), port, target.port(), b"pong", 64)
         .unwrap();

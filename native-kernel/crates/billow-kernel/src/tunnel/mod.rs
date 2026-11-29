@@ -1152,7 +1152,10 @@ async fn tcp_flow(
     let timeout = session.limits.dial_timeout;
     let dial = crate::outbound::with_tcp_keepalive(
         session.runtime.config.tcp_keepalive,
-        route::dial_tcp(&session, route, &decision, &target, host.clone(), ip, timeout),
+        crate::outbound::with_direct_hosts(
+            session.runtime.hosts.clone(),
+            route::dial_tcp(&session, route, &decision, &target, host.clone(), ip, timeout),
+        ),
     );
     tokio::pin!(dial);
     let routed = loop {
@@ -1432,6 +1435,18 @@ struct ProxyUdpAssociation {
     commands: mpsc::Sender<AssocCommand>,
 }
 
+struct DirectUdpAssociation {
+    proxy: Option<Arc<crate::proxies::Proxy>>,
+    socket: Arc<tokio::net::UdpSocket>,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for DirectUdpAssociation {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
 /// The UDP data plane owns the sockets and associations. The flow index is
 /// shared with the statistics sampler.
 async fn udp_task(
@@ -1450,8 +1465,7 @@ async fn udp_task(
     // device 4-tuples that reach the same remote apart. The task handle lets
     // an expired flow release the socket immediately (R4) instead of leaving
     // a reader blocked on a socket the map has already forgotten.
-    let mut direct: HashMap<UdpFlowKey, (Arc<tokio::net::UdpSocket>, tokio::task::JoinHandle<()>)> =
-        HashMap::new();
+    let mut direct = HashMap::new();
     // One association per device flow, so every reply carries the exact
     // `(device src, device dst)` key.
     let mut associations = HashMap::new();
@@ -1478,9 +1492,7 @@ async fn udp_task(
                 Some(UdpCommand::Reload) => {
                     // Release the previous generation's transports and flows.
                     associations.clear();
-                    for (_key, (_socket, task)) in direct.drain() {
-                        task.abort();
-                    }
+                    direct.clear();
                     flows.lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .clear();
@@ -1510,14 +1522,7 @@ async fn udp_task(
                 // Release expired per-flow sockets and associations with the
                 // flow entry: a later flow to the same destination starts a
                 // fresh transport instead of inheriting a stale generation.
-                direct.retain(|key, entry| {
-                    if live.contains_key(key) {
-                        true
-                    } else {
-                        entry.1.abort();
-                        false
-                    }
-                });
+                direct.retain(|key, _| live.contains_key(key));
                 associations.retain(|key, _| live.contains_key(key));
             },
         }
@@ -1530,7 +1535,7 @@ async fn handle_datagram(
     session: &SessionContext,
     datagram: UdpIn,
     flows: &Arc<Mutex<HashMap<UdpFlowKey, tokio::time::Instant>>>,
-    direct: &mut HashMap<UdpFlowKey, (Arc<tokio::net::UdpSocket>, tokio::task::JoinHandle<()>)>,
+    direct: &mut HashMap<UdpFlowKey, DirectUdpAssociation>,
     associations: &mut HashMap<UdpFlowKey, ProxyUdpAssociation>,
     reply_tx: &mpsc::Sender<UdpReply>,
     deadline: tokio::time::Instant,
@@ -1580,12 +1585,20 @@ async fn handle_datagram(
             return;
         }
     };
-    match route {
-        route::Route::Direct => {
+    let proxy = match route {
+        route::Route::Direct => None,
+        route::Route::Proxy { proxy, .. } => Some(proxy),
+    };
+    match proxy {
+        proxy if proxy.as_ref().is_none_or(|proxy| matches!(proxy.protocol, crate::proxies::Protocol::Direct)) => {
             associations.remove(&key);
+            if direct.get(&key).is_some_and(|active| active.proxy != proxy) {
+                direct.remove(&key);
+            }
             if !direct.contains_key(&key) {
+                let ip = if proxy.is_some() && fake_ip { None } else { target.ip };
                 let address = match crate::engine::direct_udp_destination(
-                    session, &target.host, target.ip, datagram.dst.port(),
+                    session, &target.host, ip, datagram.dst.port(), proxy.as_deref(),
                 ).await {
                     Ok(address) => address,
                     Err(error) => {
@@ -1594,9 +1607,7 @@ async fn handle_datagram(
                         return;
                     }
                 };
-                let ipv4 = address.is_ipv4();
-                let bind = if ipv4 { "0.0.0.0:0" } else { "[::]:0" };
-                match crate::outbound::bind_udp_str(bind).await {
+                match crate::outbound::bind_direct_udp(address, proxy.as_deref()).await {
                     Ok(socket) => {
                         // Connect the socket to the flow's remote: the kernel
                         // then only delivers packets from that remote, and the
@@ -1607,8 +1618,8 @@ async fn handle_datagram(
                             return;
                         }
                         let socket = Arc::new(socket);
-                        let task = tokio::spawn(direct_reader(socket.clone(), key, reply_tx.clone()));
-                        direct.insert(key, (socket, task));
+                        let reader = tokio::spawn(direct_reader(socket.clone(), key, reply_tx.clone()));
+                        direct.insert(key, DirectUdpAssociation { proxy, socket, reader });
                     }
                     Err(error) => {
                         tracing::warn!(%error, "UDP DIRECT bind failed");
@@ -1617,16 +1628,14 @@ async fn handle_datagram(
                     }
                 }
             }
-            let socket = &direct.get(&key).expect("bound above").0;
+            let socket = &direct.get(&key).expect("bound above").socket;
             if let Err(error) = socket.send(&datagram.payload).await {
                 tracing::debug!(dst = %datagram.dst, %error, "UDP DIRECT send failed");
                 inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
             }
         }
-        route::Route::Proxy { proxy, .. } => {
-            if let Some((_, reader)) = direct.remove(&key) {
-                reader.abort();
-            }
+        Some(proxy) => {
+            direct.remove(&key);
             let fake_host = fake_ip.then_some(target.host.as_str());
             if associations.get(&key).is_some_and(|active| {
                 active.name != proxy.name
@@ -1689,6 +1698,7 @@ async fn handle_datagram(
                 inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
             }
         }
+        None => unreachable!("the direct branch handles the built-in route"),
     }
 }
 

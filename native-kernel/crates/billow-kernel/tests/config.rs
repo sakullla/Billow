@@ -662,6 +662,40 @@ fn proxy_err(yaml: &str) -> String {
     }
 }
 
+#[test]
+fn named_direct_options_follow_mihomo() {
+    use billow_kernel::proxies::IpVersion;
+
+    let loaded = load_config(
+        "proxies: [{name: local, type: direct, ip-version: ipv6-prefer, interface-name: en0, routing-mark: -1, tfo: true, mptcp: 1, udp: false, dialer-proxy: unused}]\nrules: ['MATCH,local']\n",
+        "named-direct.yaml",
+    )
+    .unwrap();
+    let proxy = &loaded.config.proxies[0];
+    assert_eq!(proxy.name, "local");
+    assert_eq!(proxy.type_name(), "direct");
+    assert_eq!(proxy.adapter_type_name(), "Direct");
+    assert_eq!(proxy.server(), ("", 0));
+    assert!(proxy.udp_enabled());
+    assert_eq!(proxy.dialer_proxy(), None);
+    assert_eq!(proxy.dialer.ip_version, IpVersion::V6Prefer);
+    assert_eq!(proxy.dialer.interface_name.as_deref(), Some("en0"));
+    assert_eq!(proxy.dialer.routing_mark, u32::MAX);
+    assert!(proxy.dialer.tfo);
+    assert!(proxy.dialer.mptcp);
+
+    let defaults = load_config("proxies: [{name: 42, type: direct}]", "named-direct.yaml").unwrap();
+    assert_eq!(defaults.config.proxies[0].name, "42");
+    assert_eq!(defaults.config.proxies[0].dialer, Default::default());
+
+    let yaml = "proxies: [{name: local, type: direct, routing-mark: malformed}]";
+    assert!(proxy_err(yaml).contains("routing-mark"));
+    let yaml = "proxies: [{name: local, type: direct, tfo: 'true'}]";
+    assert!(proxy_err(yaml).contains("tfo"));
+    let yaml = "proxies: [{name: DIRECT, type: direct}]";
+    assert!(proxy_err(yaml).contains("reserved by Mihomo"));
+}
+
 
 #[test]
 fn parses_each_implemented_protocol_and_rule_targets_by_name() {

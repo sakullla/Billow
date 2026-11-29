@@ -356,6 +356,7 @@ pub struct GroupRegistry {
     /// DNS runtime for proxy server names and DIRECT probe targets (T22);
     /// `None` keeps the OS resolver, like a DNS-disabled pinned engine.
     dns: Option<Arc<crate::dns::DnsService>>,
+    hosts: Arc<crate::dns::HostsTable>,
     groups: Vec<GroupRuntime>,
     index: BTreeMap<String, usize>,
     health: Mutex<BTreeMap<(MemberSource, String, String), HealthState>>,
@@ -393,6 +394,23 @@ impl GroupRegistry {
         base_dir: PathBuf,
         cache_path: Option<PathBuf>,
         dns: Option<Arc<crate::dns::DnsService>>,
+    ) -> Result<Arc<Self>, ConfigError> {
+        let hosts = Arc::new(crate::dns::HostsTable::build(
+            &config.hosts,
+            config.dns.enable && config.dns.use_system_hosts,
+        )?);
+        Self::new_with_hosts(config, providers, tls, dial_timeout, base_dir, cache_path, dns, hosts)
+    }
+
+    pub(crate) fn new_with_hosts(
+        config: &Config,
+        providers: Arc<RuleProviders>,
+        tls: Arc<ClientTls>,
+        dial_timeout: Duration,
+        base_dir: PathBuf,
+        cache_path: Option<PathBuf>,
+        dns: Option<Arc<crate::dns::DnsService>>,
+        hosts: Arc<crate::dns::HostsTable>,
     ) -> Result<Arc<Self>, ConfigError> {
         let inline = config.proxies.iter().cloned().map(Arc::new).collect::<Vec<_>>();
         let mut inline_index = BTreeMap::new();
@@ -446,6 +464,7 @@ impl GroupRegistry {
             tcp_keepalive: config.tcp_keepalive,
             unified_delay: AtomicBool::new(config.unified_delay),
             dns,
+            hosts,
             groups,
             index,
             health: Mutex::new(BTreeMap::new()),
@@ -1700,7 +1719,10 @@ impl GroupRegistry {
             ).await.map_err(|error| error.to_string())?;
             Ok::<_, String>(outcome)
         };
-        let probe = outbound::with_tcp_keepalive(self.tcp_keepalive, probe);
+        let probe = outbound::with_tcp_keepalive(
+            self.tcp_keepalive,
+            outbound::with_direct_hosts(self.hosts.clone(), probe),
+        );
         let result = match &self.dns {
             Some(dns) => {
                 tokio::time::timeout(timeout, outbound::with_proxy_dns(dns.clone(), probe)).await

@@ -158,8 +158,8 @@ impl IpVersion {
 }
 
 /// Socket-shaping options every outbound embeds through Mihomo's
-/// `BasicOption`: they apply to the connection to the proxy server, not to the
-/// target stream.
+/// `BasicOption`: they apply to the locally created socket, including the
+/// target socket of a named `direct` outbound.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DialerOptions {
     /// TCP Fast Open on the proxy-server connection.
@@ -1274,6 +1274,7 @@ pub struct Proxy {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Protocol {
+    Direct,
     Socks5(Socks5Outbound),
     Http(HttpOutbound),
     Shadowsocks(ShadowsocksOutbound),
@@ -1304,6 +1305,9 @@ impl Protocol {
     /// Override the `dialer-proxy` chain target (proxy providers).
     fn set_dialer_proxy(&mut self, value: Option<String>) -> bool {
         match self {
+            // Pinned DirectOption decodes dialer-proxy but NewDirectWithOption
+            // creates its own dialer, including for provider overrides.
+            Protocol::Direct => {}
             Protocol::Socks5(p) => p.dialer_proxy = value,
             Protocol::Http(p) => p.dialer_proxy = value,
             Protocol::Shadowsocks(p) => p.dialer_proxy = value,
@@ -1334,6 +1338,7 @@ impl Protocol {
 
     fn dialer_proxy(&self) -> Option<&str> {
         match self {
+            Protocol::Direct => None,
             Protocol::Socks5(p) => p.dialer_proxy.as_deref(),
             Protocol::Http(p) => p.dialer_proxy.as_deref(),
             Protocol::Shadowsocks(p) => p.dialer_proxy.as_deref(),
@@ -1365,6 +1370,7 @@ impl Protocol {
 impl Proxy {
     pub fn type_name(&self) -> &'static str {
         match self.protocol {
+            Protocol::Direct => "direct",
             Protocol::Socks5(_) => "socks5",
             Protocol::Http(_) => "http",
             Protocol::Shadowsocks(_) => "ss",
@@ -1396,6 +1402,7 @@ impl Proxy {
     /// `exclude-type` is compared against (`"Shadowsocks"`, `"Socks5"`, ...).
     pub fn adapter_type_name(&self) -> &'static str {
         match self.protocol {
+            Protocol::Direct => "Direct",
             Protocol::Socks5(_) => "Socks5",
             Protocol::Http(_) => "Http",
             Protocol::Shadowsocks(_) => "Shadowsocks",
@@ -1425,6 +1432,7 @@ impl Proxy {
 
     pub fn server(&self) -> (&str, u16) {
         match &self.protocol {
+            Protocol::Direct => ("", 0),
             Protocol::Socks5(p) => (&p.server, p.port),
             Protocol::Http(p) => (&p.server, p.port),
             Protocol::Shadowsocks(p) => (&p.server, p.port),
@@ -1464,6 +1472,7 @@ impl Proxy {
     /// Whether the configured outbound advertises UDP support.
     pub fn udp_enabled(&self) -> bool {
         match &self.protocol {
+            Protocol::Direct => true,
             Protocol::Socks5(p) => p.udp,
             Protocol::Shadowsocks(p) => p.udp,
             Protocol::Trojan(p) => p.udp,
@@ -2041,12 +2050,18 @@ impl<'a> Entry<'a> {
     /// marked used here so a protocol parser does not have to know about them;
     /// mesh adapters still reject the forms they cannot apply.
     fn dialer_options(&mut self) -> Result<DialerOptions, ConfigError> {
-        let tfo = self.bool("tfo")?.unwrap_or(false);
-        let mptcp = self.bool("mptcp")?.unwrap_or(false);
+        let (tfo, mptcp) = if self.kind == "direct" {
+            (self.direct_flag("tfo")?, self.direct_flag("mptcp")?)
+        } else {
+            (self.bool("tfo")?.unwrap_or(false), self.bool("mptcp")?.unwrap_or(false))
+        };
         let interface_name = self
             .string("interface-name")?
             .filter(|value| !value.is_empty());
         let routing_mark = match self.int("routing-mark")? {
+            // Mihomo's direct dialer passes its signed int to SO_MARK, whose
+            // argument is a 32-bit bitset, on Linux.
+            Some(value) if self.kind == "direct" => value as u32,
             Some(value) if value < 0 => {
                 return Err(self.invalid("option 'routing-mark' must not be negative"))
             }
@@ -2065,6 +2080,17 @@ impl<'a> Entry<'a> {
             routing_mark,
             ip_version,
         })
+    }
+
+    fn direct_flag(&mut self, key: &str) -> Result<bool, ConfigError> {
+        match self.get(key) {
+            None | Some(serde_yaml::Value::Null) => Ok(false),
+            Some(serde_yaml::Value::Bool(value)) => Ok(*value),
+            Some(serde_yaml::Value::Number(value)) if value.is_i64() || value.is_u64() => {
+                Ok(value.as_i64() != Some(0))
+            }
+            _ => Err(self.invalid(format!("option '{key}' must be a boolean or an integer"))),
+        }
     }
 
     fn string_list(&mut self, key: &str) -> Result<Vec<String>, ConfigError> {
@@ -2349,10 +2375,22 @@ fn parse_proxy(mapping: &serde_yaml::Mapping, index: usize) -> Result<Proxy, Con
         kind,
         used: ["name", "type"].into_iter().map(str::to_string).collect(),
     };
+    if entry.kind == "direct" {
+        entry.name = match mapping.get(&key_name) {
+            Some(serde_yaml::Value::String(name)) => name.clone(),
+            Some(serde_yaml::Value::Number(number)) => number.to_string(),
+            Some(serde_yaml::Value::Null) => String::new(),
+            _ => return Err(entry.invalid("option 'name' must be a string or a number")),
+        };
+    }
     let name = entry.name.clone();
     let kind = entry.kind.clone();
     let dialer = entry.dialer_options()?;
     let protocol = match kind.as_str() {
+        "direct" => {
+            entry.string("dialer-proxy")?;
+            Protocol::Direct
+        }
         "socks5" => Protocol::Socks5(parse_socks5(&mut entry)?),
         "http" => Protocol::Http(parse_http(&mut entry)?),
         "ss" => Protocol::Shadowsocks(parse_shadowsocks(&mut entry)?),
@@ -2380,7 +2418,7 @@ fn parse_proxy(mapping: &serde_yaml::Mapping, index: usize) -> Result<Proxy, Con
 
         other => {
             return Err(ConfigError::Unsupported(format!(
-                "{}: protocol type '{other}' is not implemented (implemented: socks5, http, ss, trojan, vless, anytls, vmess, snell, trusttunnel, gost-relay, ssh, ssr, tuic, hysteria, hysteria2, mieru, sudoku, masque, shadowquic, wireguard, openvpn, tailscale, zerotier)",
+                "{}: protocol type '{other}' is not implemented (implemented: direct, socks5, http, ss, trojan, vless, anytls, vmess, snell, trusttunnel, gost-relay, ssh, ssr, tuic, hysteria, hysteria2, mieru, sudoku, masque, shadowquic, wireguard, openvpn, tailscale, zerotier)",
                 entry.prefix()
             )))
         }

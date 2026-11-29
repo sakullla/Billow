@@ -3027,6 +3027,42 @@ fn udp_exchange(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn named_direct_forwards_tcp_and_udp_through_rule_and_selector() {
+    let (tcp_port, tcp_received) = echo_target().await;
+    let (udp_port, udp_received) = udp_echo().await;
+    let yaml = format!(
+        "mixed-port: {}\n\
+         hosts: {{echo.test: 127.0.0.1}}\n\
+         proxies:\n  - {{name: local, type: direct, ip-version: ipv4}}\n  - {{name: v6-only, type: direct, ip-version: ipv6}}\n  - {{name: udp-local, type: direct, udp: false, interface-name: billow-test-unknown}}\n\
+         proxy-groups: [{{name: Choice, type: select, proxies: [REJECT, local, v6-only, udp-local]}}]\n\
+         rules: ['DOMAIN,echo.test,local', 'MATCH,Choice']\n",
+        free_port()
+    );
+    let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, limits()).unwrap();
+    let inbound = kernel.listen_addr();
+    let payload = b"named-direct";
+    assert_eq!(roundtrip(inbound, "echo.test", tcp_port, payload).await.unwrap(), payload);
+    assert!(roundtrip(inbound, "127.0.0.1", tcp_port, payload).await.is_err());
+    assert!(kernel.select_group("Choice", "v6-only").unwrap());
+    assert!(roundtrip(inbound, "127.0.0.1", tcp_port, payload).await.is_err());
+    assert!(kernel.select_group("Choice", "local").unwrap());
+    assert_eq!(kernel.groups().group_status("Choice").unwrap().now, "local");
+    assert_eq!(roundtrip(inbound, "127.0.0.1", tcp_port, payload).await.unwrap(), payload);
+    wait_for(&tcp_received, 2 * payload.len() as u64).await;
+    assert_eq!(tcp_received.load(Ordering::Relaxed), 2 * payload.len() as u64);
+
+    let (_control, relay) = udp_associate(inbound);
+    let addr = SocketAddr::from(([127, 0, 0, 1], udp_port));
+    let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    assert!(kernel.select_group("Choice", "udp-local").unwrap());
+    assert_eq!(udp_exchange(&client, relay, addr, payload, Duration::from_secs(3)).unwrap(), payload);
+    assert!(kernel.select_group("Choice", "REJECT").unwrap());
+    assert!(udp_exchange(&client, relay, addr, payload, Duration::from_millis(300)).is_none());
+    assert_eq!(udp_received.load(Ordering::Relaxed), payload.len() as u64);
+    kernel.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn socks5_udp_associate_forwards_datagrams_and_honours_reject() {
     let (echo_port, received) = udp_echo().await;
     let dir = scratch("udp-direct");

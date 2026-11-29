@@ -27,7 +27,7 @@ use crate::identity::Identity;
 use crate::inbound::{self, HandshakeError, InboundAuth};
 use crate::outbound::tls::ClientTls;
 use crate::outbound;
-use crate::proxies::IpVersion;
+use crate::proxies::{IpVersion, Proxy};
 use crate::rules::{MatchInput, MatchStep, RuleMatch, RuleSet, Target};
 
 mod forward_udp;
@@ -1106,7 +1106,7 @@ fn build_runtime(
                 .to_string(),
         );
     }
-    let groups = GroupRegistry::new(
+    let groups = GroupRegistry::new_with_hosts(
         &config,
         providers.clone(),
         tls.clone(),
@@ -1114,6 +1114,7 @@ fn build_runtime(
         base_dir.clone(),
         cache_path,
         dns.clone(),
+        hosts.clone(),
     )?;
     let rules = RuleSet::compile(&config, providers.clone())?;
     if let Some(dns) = &dns {
@@ -1328,7 +1329,10 @@ async fn listen_loop(
                 outbound::apply_tcp_keepalive(&stream, keepalive);
                 set.spawn(outbound::with_tcp_keepalive(
                     keepalive,
-                    serve(stream, peer, session_id, session, stop.clone(), entry),
+                    outbound::with_direct_hosts(
+                        session.runtime.hosts.clone(),
+                        serve(stream, peer, session_id, session, stop.clone(), entry),
+                    ),
                 ));
             }
         }
@@ -1722,7 +1726,20 @@ pub(crate) async fn direct_udp_destination(
     host: &str,
     ip: Option<IpAddr>,
     port: u16,
+    proxy: Option<&Proxy>,
 ) -> io::Result<SocketAddr> {
+    if let Some(proxy) = proxy {
+        // A distinct direct resolver looks up the domain again even when
+        // the main resolver has already supplied a destination address.
+        let ip = if !host.is_empty()
+            && context.runtime.dns.as_ref().is_some_and(|dns| dns.has_direct_resolver())
+        {
+            None
+        } else {
+            ip
+        };
+        return proxy_udp_destination(context, proxy.dialer.ip_version, host, ip, port).await;
+    }
     if let Some(ip) = ip {
         return Ok(SocketAddr::new(ip, port));
     }
@@ -2408,6 +2425,7 @@ async fn serve_udp_associate_inner(
     // it; in-flight replies of the previous family are dropped, which the log
     // records.
     let mut direct_v4 = true;
+    let mut direct_proxy = None;
     let mut direct_peer = None;
     let mut socks5: Option<outbound::socks5::Socks5Udp> = None;
     let mut ss: Option<outbound::udp::SsUdp> = None;
@@ -2710,12 +2728,13 @@ async fn serve_udp_associate_inner(
                     port: datagram.target.port,
                 };
                 let sent = match proxy {
-                    None => {
+                    proxy if proxy.as_ref().is_none_or(|proxy| matches!(proxy.protocol, crate::proxies::Protocol::Direct)) => {
                         let destination = match direct_udp_destination(
                             context,
                             &outgoing.host,
                             ip,
                             outgoing.port,
+                            proxy.as_deref(),
                         )
                         .await
                         {
@@ -2727,12 +2746,12 @@ async fn serve_udp_associate_inner(
                             }
                         };
                         let wants_v4 = destination.is_ipv4();
-                        if direct.is_none() || wants_v4 != direct_v4 {
-                            let bind = if wants_v4 { "0.0.0.0:0" } else { "[::]:0" };
-                            match outbound::bind_udp_str(bind).await {
+                        if direct.is_none() || wants_v4 != direct_v4 || proxy != direct_proxy {
+                            match outbound::bind_direct_udp(destination, proxy.as_deref()).await {
                                 Ok(socket) => {
                                     direct = Some(socket);
                                     direct_v4 = wants_v4;
+                                    direct_proxy = proxy;
                                     direct_peer = None;
                                     direct_buf = Some(vec![0u8; outbound::udp::MAX_DATAGRAM]);
                                     direct_eof = false;
@@ -3458,6 +3477,7 @@ async fn serve_udp_associate_inner(
                                 &outgoing.host,
                                 ip,
                                 outgoing.port,
+                                None,
                             )
                             .await
                             {
@@ -3508,6 +3528,7 @@ async fn serve_udp_associate_inner(
                                 &outgoing.host,
                                 ip,
                                 outgoing.port,
+                                None,
                             )
                             .await
                             {
@@ -3535,6 +3556,7 @@ async fn serve_udp_associate_inner(
                             continue;
                         }
                     },
+                    None => unreachable!("the direct branch handles the built-in route"),
                 };
                 match sent {
                     Ok(()) => {
@@ -3907,6 +3929,7 @@ async fn serve_udp_associate_inner(
 
 fn other_type(protocol: &crate::proxies::Protocol) -> &'static str {
     match protocol {
+        crate::proxies::Protocol::Direct => "direct",
         crate::proxies::Protocol::Socks5(_) => "socks5",
         crate::proxies::Protocol::Http(_) => "http",
         crate::proxies::Protocol::Shadowsocks(_) => "ss (udp: false)",

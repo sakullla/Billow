@@ -610,6 +610,7 @@ impl SsrUdp {
 }
 
 fn other_type(protocol: &crate::proxies::Protocol) -> &'static str {    match protocol {
+        crate::proxies::Protocol::Direct => "direct",
         crate::proxies::Protocol::Socks5(_) => "socks5",
         crate::proxies::Protocol::Http(_) => "http",
         crate::proxies::Protocol::Shadowsocks(_) => "ss",

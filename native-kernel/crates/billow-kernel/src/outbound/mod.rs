@@ -382,6 +382,10 @@ async fn dial_inner(
     tls: &ClientTls,
 ) -> Result<Dialed, DialError> {
     match protocol {
+        Protocol::Direct => {
+            refuse_chain(via, "direct")?;
+            dial_direct(target).await
+        }
         Protocol::Socks5(p) => socks5::dial(p, target, via, timeout, tls).await,
         Protocol::Http(p) => {
             refuse_chain(via, "http")?;
@@ -574,6 +578,17 @@ pub(crate) async fn with_proxy_dns<F: Future>(dns: Arc<crate::dns::DnsService>, 
     PROXY_DNS.scope(dns, future).await
 }
 
+tokio::task_local! {
+    static DIRECT_HOSTS: Arc<crate::dns::HostsTable>;
+}
+
+pub(crate) fn with_direct_hosts<F: Future>(
+    hosts: Arc<crate::dns::HostsTable>,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    DIRECT_HOSTS.scope(hosts, future)
+}
+
 /// The `ip-version` of the dial currently in progress (`dual` when none is
 /// scoped, e.g. a direct/health path).
 fn current_dialer() -> Option<DialerOptions> {
@@ -636,8 +651,17 @@ pub(crate) async fn resolve_all(
     server: &str,
     port: u16,
 ) -> Result<Vec<SocketAddr>, DialError> {
+    resolve_addresses(server, port, false).await
+}
+
+async fn resolve_addresses(
+    server: &str,
+    port: u16,
+    direct: bool,
+) -> Result<Vec<SocketAddr>, DialError> {
     let ip_version = current_dialer().map(|options| options.ip_version).unwrap_or_default();
     if let Ok(ip) = server.parse::<IpAddr>() {
+        let ip = if direct { ip.to_canonical() } else { ip };
         if ip_version == IpVersion::V4Only && !ip.is_ipv4()
             || ip_version == IpVersion::V6Only && !ip.is_ipv6()
         {
@@ -651,10 +675,27 @@ pub(crate) async fn resolve_all(
         }
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
+    if direct {
+        let mut addrs = DIRECT_HOSTS
+            .try_with(|hosts| hosts.lookup_ips(server))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip.to_canonical(), port))
+            .collect::<Vec<_>>();
+        order_addresses(&mut addrs, ip_version);
+        if !addrs.is_empty() {
+            addrs.dedup();
+            return Ok(addrs);
+        }
+    }
     let dns = PROXY_DNS.try_with(|dns| dns.clone()).ok();
     let mut addrs = if let Some(dns) = dns {
-        dns.resolve_proxy_server(server)
-            .await
+        let resolved = if direct {
+            dns.resolve_direct(server).await
+        } else {
+            dns.resolve_proxy_server(server).await
+        };
+        resolved
             .map_err(|error| DialError::Resolve {
                 host: server.to_string(),
                 source: io::Error::other(error.to_string()),
@@ -680,6 +721,22 @@ pub(crate) async fn resolve_all(
         });
     }
     Ok(addrs)
+}
+
+async fn dial_direct(target: &Target) -> Result<Dialed, DialError> {
+    let options = current_dialer().unwrap_or_default();
+    let addrs = resolve_addresses(&target.host, target.port, true).await?;
+    let mut last = None;
+    for addr in addrs {
+        match connect_resolved(addr, &options).await {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(Dialed { stream: Box::new(stream), server: addr });
+            }
+            Err(source) => last = Some(DialError::Connect { addr: addr.to_string(), source }),
+        }
+    }
+    Err(last.expect("resolver returns at least one address"))
 }
 
 /// Resolve the server name once, applying the in-scope `ip-version`.
@@ -769,6 +826,27 @@ pub(crate) async fn bind_udp_str(bind: &str) -> io::Result<tokio::net::UdpSocket
     bind_udp(addr).await
 }
 
+/// Bind a local UDP socket for a direct route. Mihomo chooses the interface
+/// using the remote address and leaves loopback datagrams unbound to an interface.
+pub(crate) async fn bind_direct_udp(
+    destination: SocketAddr,
+    proxy: Option<&Proxy>,
+) -> io::Result<tokio::net::UdpSocket> {
+    let bind = if destination.is_ipv4() {
+        SocketAddr::from(([0; 4], 0))
+    } else {
+        SocketAddr::from(([0; 8], 0))
+    };
+    let Some(proxy) = proxy else { return bind_udp(bind).await };
+    let mut options = merge_default_interface(&proxy.dialer, destination.ip());
+    if destination.ip().to_canonical().is_loopback() {
+        options.interface_name = None;
+    }
+    let socket = udp_socket_with_options(bind, &options)?;
+    socket.set_nonblocking(true)?;
+    tokio::net::UdpSocket::from_std(socket.into())
+}
+
 /// The raw bound socket for QUIC endpoints, which need to own the socket.
 pub(crate) fn udp_socket_std(addr: SocketAddr, options: &DialerOptions) -> io::Result<std::net::UdpSocket> {
     let socket = build_udp_socket(addr, options)?;
@@ -788,6 +866,10 @@ pub(crate) fn udp_socket_std_blocking(
 
 fn build_udp_socket(addr: SocketAddr, options: &DialerOptions) -> io::Result<socket2::Socket> {
     let options = merge_default_interface(options, addr.ip());
+    udp_socket_with_options(addr, &options)
+}
+
+fn udp_socket_with_options(addr: SocketAddr, options: &DialerOptions) -> io::Result<socket2::Socket> {
     let domain = if addr.is_ipv4() {
         socket2::Domain::IPV4
     } else {
