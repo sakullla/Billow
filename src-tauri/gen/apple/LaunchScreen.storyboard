@@ -23,11 +23,7 @@
                                     <constraint firstAttribute="width" constant="72" id="B1L-W-72"/>
                                     <constraint firstAttribute="height" constant="72" id="B1L-H-72"/>
                                 </constraints>
-                                <userDefinedRuntimeAttributes>
-                                    <userDefinedRuntimeAttribute type="number" keyPath="layer.cornerRadius">
-                                        <integer key="value" value="18"/>
-                                    </userDefinedRuntimeAttribute>
-                                </userDefinedRuntimeAttributes>
+
                             </imageView>
                         </subviews>
                         <viewLayoutGuide key="safeArea" id="vDu-zF-Fre"/>

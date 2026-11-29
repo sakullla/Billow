@@ -20,7 +20,7 @@ common=(-typecheck -swift-version 5 -target "$target" -sdk "$sdk")
 
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-xcrun ibtool --compile "$out/LaunchScreen.storyboardc" --minimum-deployment-target 15.0 \
+xcrun ibtool --errors --warnings --notices --platform iphoneos --compilation-directory "$out" --minimum-deployment-target 15.0 \
   --target-device iphone --target-device ipad src-tauri/gen/apple/LaunchScreen.storyboard
 
 echo "== host (BILLOW_ENGINE_HOST): billed target Sources = Shared + Host"
