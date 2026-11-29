@@ -728,6 +728,26 @@ const cases = [
     rejectConfig: 'unsupported RCode type: unexpected',
   },
   {
+    id: 'rcode-url-parameters',
+    nameservers: () => ['RCODE://user:p%40ss@refused/path%20part?ignored=%zz'],
+    policy: () => ({
+      'unknown.test': ['rcode://refused#disable-qtype-65530=true'],
+      'known.test': ['rcode://refused#disable-qtype-6=true'],
+      'encoded-type.test': ['rcode://refused#%64isable-ipv4%3Dtrue'],
+      'invalid-ecs.test': ['rcode://refused#ecs=invalid'],
+      'encoded-ecs.test': ['rcode://refused#ecs=1.2.3.4%2F24'],
+    }),
+    queries: ['outside.test', 'unknown.test', 'known.test', { name: 'known.test', type: TYPE.SOA },
+      'encoded-type.test', 'invalid-ecs.test', 'encoded-ecs.test'],
+    expect: (answers) => [5, 5, 2, 0, 0, 5, 2].every((code, index) => rcodeAnswer(answers[index], code)
+      && answers[index].answers.length === 0),
+  },
+  {
+    id: 'rcode-invalid-url-escape',
+    nameservers: () => ['rcode://refused/%zz'],
+    rejectConfig: 'URL escape',
+  },
+  {
     id: 'fallback-ipcidr',
     nameservers: udpNameserver,
     fallback: (fixtures) => [`udp://127.0.0.1:${fixtures.fallback.port}`],

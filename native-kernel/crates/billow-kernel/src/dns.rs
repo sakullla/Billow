@@ -193,7 +193,11 @@ impl NameServer {
             }
             if let Some(raw) = key.strip_prefix("disable-qtype-") {
                 if let Ok(qtype) = raw.parse::<u16>() {
-                    out.push(qtype);
+                    if !matches!(self.net, NameServerNet::Rcode(_))
+                        || raw.bytes().all(|byte| byte.is_ascii_digit()) && is_reference_rr_type(qtype)
+                    {
+                        out.push(qtype);
+                    }
                 }
             }
         }
@@ -205,11 +209,20 @@ impl NameServer {
             // In the pinned resolver, ECS and type filters wrap the RCODE
             // client and therefore make it participate in the ordinary race.
             NameServerNet::Rcode(code)
-                if self.param("ecs").is_none_or(str::is_empty)
-                    && self.disabled_types().is_empty() => Some(code),
+                if self.param("ecs").is_none() && self.disabled_types().is_empty() => Some(code),
             _ => None,
         }
     }
+}
+
+// The pinned miekg/dns v1.1.63 TypeToRR table, which the wrapper checks before
+// treating a configured numeric QTYPE as a response filter.
+fn is_reference_rr_type(qtype: u16) -> bool {
+    matches!(
+        qtype,
+        1..=10 | 12..=21 | 23..=33 | 35..=37 | 39 | 41..=53 | 55..=62 | 64..=65
+            | 99..=102 | 104..=109 | 128 | 249..=250 | 255..=258 | 260 | 32768..=32769
+    )
 }
 
 /// `154.1.2.3` (pinned `RawFallbackFilter`).
@@ -682,18 +695,11 @@ pub(crate) fn parse_nameserver(
     let (scheme, rest) = with_scheme
         .split_once("://")
         .expect("scheme inserted above");
-    let rest = rest.split('#').next().unwrap_or(rest);
-    let fragment = with_scheme.split_once('#').map(|(_, f)| f).unwrap_or("");
-    let mut params = BTreeMap::new();
-    let mut proxy = None;
-    for part in fragment.split('&').filter(|part| !part.is_empty()) {
-        match part.split_once('=') {
-            Some((key, value)) => {
-                params.insert(key.to_string(), value.to_string());
-            }
-            None => proxy = Some(part.to_string()),
-        }
+    let (rest, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+    if scheme.eq_ignore_ascii_case("rcode") {
+        return parse_rcode_nameserver(rest, fragment, respect_rules, prefer_h3, at);
     }
+    let (params, proxy) = parse_nameserver_fragment(fragment);
     let net = match scheme {
         "udp" => NameServerNet::Udp,
         "tcp" => NameServerNet::Tcp,
@@ -715,17 +721,6 @@ pub(crate) fn parse_nameserver(
                 "{at}: {scheme}:// overlay nameservers are not implemented"
             )))
         }
-        "rcode" => NameServerNet::Rcode(match rest.split(['/', '?']).next().unwrap_or_default() {
-            "success" => 0,
-            "format_error" => 1,
-            "server_failure" => 2,
-            "name_error" => 3,
-            "not_implemented" => 4,
-            "refused" => 5,
-            other => return Err(ConfigError::InvalidValue(format!(
-                "{at}: unsupported RCode type: {other}"
-            ))),
-        }),
         other => {
             return Err(ConfigError::Unsupported(format!(
                 "{at}: nameserver scheme '{other}' is not implemented"
@@ -736,14 +731,9 @@ pub(crate) fn parse_nameserver(
         Some((host, path)) => (host, format!("/{path}")),
         None => (rest, String::new()),
     };
-    let (host, port) = if matches!(net, NameServerNet::Rcode(_)) {
-        // Pinned parseNameServer uses only the URL authority for an RCODE.
-        (host_port.split('?').next().unwrap_or_default().to_string(), None)
-    } else {
-        split_host_port(host_port).map_err(|e| {
-            ConfigError::InvalidValue(format!("{at}: nameserver '{raw}' has an invalid host: {e}"))
-        })?
-    };
+    let (host, port) = split_host_port(host_port).map_err(|e| {
+        ConfigError::InvalidValue(format!("{at}: nameserver '{raw}' has an invalid host: {e}"))
+    })?;
     if host.is_empty() {
         return Err(ConfigError::InvalidValue(format!(
             "{at}: nameserver '{raw}' has no host"
@@ -754,7 +744,7 @@ pub(crate) fn parse_nameserver(
         NameServerNet::Tls | NameServerNet::Quic => 853,
         NameServerNet::Https if scheme == "http" => 80,
         NameServerNet::Https => 443,
-        NameServerNet::Rcode(_) => 0,
+        NameServerNet::Rcode(_) => unreachable!("RCODE has no transport port"),
     };
     let port = port.unwrap_or(default_port);
     let path = if net == NameServerNet::Https {
@@ -806,9 +796,7 @@ pub(crate) fn parse_nameserver(
             "{at}: this DNS transport requires a packet-capable route through the named proxy"
         )));
     }
-    if let Some(value) = params.get("ecs").filter(|value| {
-        !matches!(net, NameServerNet::Rcode(_)) || !value.is_empty()
-    }) {
+    if let Some(value) = params.get("ecs") {
         ecs_option(value).map_err(|error| ConfigError::InvalidValue(format!("{at}: {error}")))?;
     }
     Ok(NameServer {
@@ -822,6 +810,98 @@ pub(crate) fn parse_nameserver(
         respect_rules: respect_rules,
         prefer_h3,
     })
+}
+
+fn parse_nameserver_fragment(fragment: &str) -> (BTreeMap<String, String>, Option<String>) {
+    let mut params = BTreeMap::new();
+    let mut proxy = None;
+    for part in fragment.split('&').filter(|part| !part.is_empty()) {
+        match part.split_once('=') {
+            Some((key, value)) => {
+                params.insert(key.to_string(), value.to_string());
+            }
+            None => proxy = Some(part.to_string()),
+        }
+    }
+    (params, proxy)
+}
+
+fn parse_rcode_nameserver(
+    url: &str,
+    fragment: &str,
+    respect_rules: bool,
+    prefer_h3: bool,
+    at: &str,
+) -> Result<NameServer, ConfigError> {
+    let error = |reason: &str| ConfigError::InvalidValue(format!("{at}: {reason}"));
+    if url.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err(error("RCODE URL contains a control character"));
+    }
+    // Go's net/url leaves the raw query untouched and decodes the path,
+    // userinfo and fragment. RCODE uses only the host, including any port.
+    let without_query = url.split_once('?').map_or(url, |(base, _)| base);
+    let (authority, path) = without_query.split_once('/').unwrap_or((without_query, ""));
+    let host = if let Some((userinfo, host)) = authority.rsplit_once('@') {
+        if !userinfo.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || b"-._:~!$&'()*+,;=%@".contains(&byte)
+        }) {
+            return Err(error("invalid RCODE URL userinfo"));
+        }
+        unescape_url_component(userinfo).map_err(error)?;
+        host
+    } else {
+        authority
+    };
+    let host: http::uri::Authority = host.parse().map_err(|_| error("invalid RCODE URL authority"))?;
+    unescape_url_component(path).map_err(error)?;
+    let fragment = unescape_url_component(fragment).map_err(error)?;
+    let code = match host.as_str() {
+        "success" => 0,
+        "format_error" => 1,
+        "server_failure" => 2,
+        "name_error" => 3,
+        "not_implemented" => 4,
+        "refused" => 5,
+        other => return Err(error(&format!("unsupported RCode type: {other}"))),
+    };
+    let (mut params, proxy) = parse_nameserver_fragment(&fragment);
+    // A syntactically valid URL may contain an invalid ECS value. Pinned
+    // wrapClientWithEdns0Subnet keeps the original RCODE client in that case.
+    if params.get("ecs").is_some_and(|value| ecs_option(value).is_err()) {
+        params.remove("ecs");
+    }
+    Ok(NameServer {
+        net: NameServerNet::Rcode(code),
+        host: host.as_str().to_string(),
+        port: 0,
+        path: String::new(),
+        params,
+        proxy,
+        plain_http: false,
+        respect_rules,
+        prefer_h3,
+    })
+}
+
+fn unescape_url_component(value: &str) -> Result<std::borrow::Cow<'_, str>, &'static str> {
+    if !value.contains('%') {
+        return Ok(std::borrow::Cow::Borrowed(value));
+    }
+    let mut bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    while let Some((&byte, rest)) = bytes.split_first() {
+        bytes = rest;
+        if byte == b'%' {
+            let mut unescaped = [0];
+            let digits = bytes.get(..2).ok_or("invalid RCODE URL escape")?;
+            hex::decode_to_slice(digits, &mut unescaped).map_err(|_| "invalid RCODE URL escape")?;
+            decoded.push(unescaped[0]);
+            bytes = &bytes[2..];
+        } else {
+            decoded.push(byte);
+        }
+    }
+    Ok(std::borrow::Cow::Owned(String::from_utf8_lossy(&decoded).into_owned()))
 }
 
 /// `host[:port]` with `[v6]` support; the pinned `hostWithDefaultPort`.
