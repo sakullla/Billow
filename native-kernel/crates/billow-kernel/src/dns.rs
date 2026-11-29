@@ -2384,6 +2384,16 @@ pub type RouteStreamBox = crate::outbound::BoxStream;
 pub trait DnsRoute: Send + Sync {
     fn connect<'a>(&'a self, host: &'a str, port: u16) -> BoxFuture<'a, io::Result<RouteStreamBox>>;
 
+    /// Route a configured upstream name using its independently resolved address.
+    /// Existing routes without separate rule metadata keep their IP-only dial.
+    fn connect_resolved<'a>(
+        &'a self,
+        _host: &'a str,
+        addr: SocketAddr,
+    ) -> BoxFuture<'a, io::Result<RouteStreamBox>> {
+        Box::pin(async move { self.connect(&addr.ip().to_string(), addr.port()).await })
+    }
+
     fn connect_named<'a>(&'a self, name: &'a str, host: &'a str, port: u16) -> BoxFuture<'a, io::Result<RouteStreamBox>>;
 }
 
@@ -3095,6 +3105,8 @@ impl DnsService {
     fn exchange_context(&self) -> ExchangeContext {
         ExchangeContext {
             default: self.default.clone(),
+            general_ipv6: self.general_ipv6,
+            ipv6_timeout: self.ipv6_timeout,
             tls: self.tls.clone(),
             streams: self.streams.clone(),
             route: self.route.read().ok().and_then(|slot| slot.clone()),
@@ -3520,6 +3532,8 @@ fn form_error(raw: &[u8]) -> Vec<u8> {
 
 struct ExchangeContext {
     default: Vec<NameServer>,
+    general_ipv6: bool,
+    ipv6_timeout: Duration,
     tls: Arc<ClientTls>,
     streams: Arc<StreamPool>,
     route: Option<Arc<dyn DnsRoute>>,
@@ -3629,12 +3643,37 @@ impl ExchangeContext {
         if let Ok(ip) = server.host.parse::<IpAddr>() {
             return Ok(SocketAddr::new(ip, server.port));
         }
+        let a = self.bootstrap_address(&server.host, TYPE_A);
+        // The rules dialer resolves before evaluating the target. Its IPv6
+        // gate follows the global setting, independently of client AAAA replies.
+        let ip = if self.general_ipv6
+            && server.respect_rules
+            && server.proxy.is_none()
+            && matches!(server.net, NameServerNet::Tcp | NameServerNet::Tls | NameServerNet::Https)
+        {
+            let aaaa = self.bootstrap_address(&server.host, TYPE_AAAA);
+            tokio::pin!(a, aaaa);
+            tokio::select! {
+                ip = &mut a => match ip {
+                    Some(ip) => Some(ip),
+                    None => tokio::time::timeout(self.ipv6_timeout, aaaa).await.ok().flatten(),
+                },
+                ip = &mut aaaa => a.await.or(ip),
+            }
+        } else {
+            a.await
+        };
+        ip.map(|ip| SocketAddr::new(ip, server.port))
+            .ok_or_else(|| "default-nameserver returned no address".to_string())
+    }
+
+    async fn bootstrap_address(&self, host: &str, qtype: u16) -> Option<IpAddr> {
         // Pinned dials a nameserver hostname through `default-nameserver`;
         // those entries are pure IPs, so the bootstrap query is a plain
         // UDP/TCP exchange and cannot recurse.
         let question = Question {
-            name: server.host.clone(),
-            qtype: TYPE_A,
+            name: host.to_owned(),
+            qtype,
         };
         let raw = build_query(rand::random(), &question);
         for default in &self.default {
@@ -3651,11 +3690,13 @@ impl ExchangeContext {
             let Ok(message) = parse_message(&bytes) else {
                 continue;
             };
-            if let Some(ip) = message.ips().into_iter().next() {
-                return Ok(SocketAddr::new(ip, server.port));
+            if message.rcode == 0 {
+                if let Some(ip) = message.ips().into_iter().find(|ip| ip.is_ipv4() == (qtype == TYPE_A)) {
+                    return Some(ip);
+                }
             }
         }
-        Err("default-nameserver returned no address".to_string())
+        None
     }
 
     async fn stream_for(
@@ -3674,7 +3715,7 @@ impl ExchangeContext {
                 .as_ref()
                 .ok_or_else(|| "respect-rules has no rule route".to_string())?;
             return route
-                .connect(&addr.ip().to_string(), addr.port())
+                .connect_resolved(&server.host, addr)
                 .await
                 .map_err(|e| format!("route upstream: {e}"));
         }

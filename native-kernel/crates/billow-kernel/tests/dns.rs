@@ -184,7 +184,13 @@ fn spawn_negative_cache_dns() -> (u16, Arc<AtomicU64>) {
 
 /// A TCP DNS fixture answering each length-prefixed query.
 fn spawn_tcp_dns(map: HashMap<(String, u16), (Vec<IpAddr>, u8, u32)>) -> (u16, Arc<AtomicU64>) {
-    let std_listener = common::bind_loopback();
+    spawn_tcp_dns_on(common::bind_loopback(), map)
+}
+
+fn spawn_tcp_dns_on(
+    std_listener: std::net::TcpListener,
+    map: HashMap<(String, u16), (Vec<IpAddr>, u8, u32)>,
+) -> (u16, Arc<AtomicU64>) {
     let port = std_listener.local_addr().unwrap().port();
     std_listener.set_nonblocking(true).unwrap();
     let map: AnswerMap = Arc::new(map);
@@ -738,16 +744,16 @@ fn dns_block(nameservers: &str, extra: &str) -> String {
 }
 
 fn free_dns_listener_port() -> u16 {
-    for _ in 0..64 {
-        // bind_loopback also reserves the port among this process's tests.
-        // Windows may exclude a port from UDP while keeping TCP available.
-        let tcp = bind_loopback();
-        let addr = tcp.local_addr().expect("local DNS address");
-        if std::net::UdpSocket::bind(addr).is_ok() {
+    for _ in 0..512 {
+        // Windows may allocate TCP-only ports from ranges excluded for UDP.
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("ephemeral DNS UDP port");
+        let addr = udp.local_addr().expect("local DNS address");
+        let Ok(_tcp) = std::net::TcpListener::bind(addr) else { continue };
+        if reserve_port(addr.port()) {
             return addr.port();
         }
     }
-    panic!("no unused TCP and UDP loopback port in 64 attempts");
+    panic!("no unused TCP and UDP loopback port in 512 attempts");
 }
 
 #[tokio::test]
@@ -997,6 +1003,81 @@ dns:
     );
     assert_eq!(upstream.queries.load(Ordering::Relaxed), 2);
     kernel.stop().unwrap();
+}
+
+#[tokio::test]
+async fn routed_dns_uses_domain_for_rules_and_bootstrap_address_for_direct() {
+    let host = "route-upstream.test";
+    let answer_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42));
+    let bootstrap = spawn_udp_dns(answer_map(&[(host, IpAddr::V4(Ipv4Addr::LOCALHOST))]));
+    let (upstream, accepts) = spawn_tcp_dns(answer_map(&[("routed.test", answer_ip)]));
+    for (action, fallback, expected_rcode, expected_ip) in [
+        ("DIRECT", "REJECT", 0, Some(answer_ip)),
+        ("REJECT", "DIRECT", 2, None),
+    ] {
+        let listen = free_dns_listener_port();
+        let yaml = format!(
+            r#"mixed-port: {}
+rules: ['DOMAIN,{host},{action}', 'MATCH,{fallback}']
+dns:
+  enable: true
+  listen: 127.0.0.1:{listen}
+  default-nameserver: ['udp://127.0.0.1:{}']
+  proxy-server-nameserver: ['udp://127.0.0.1:{}']
+  respect-rules: true
+  nameserver: ['tcp://{host}:{upstream}']
+"#,
+            free_port(), bootstrap.port, bootstrap.port,
+        );
+        let mut kernel = start_kernel(&yaml);
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, listen));
+        let reply = listener_query(addr, "routed.test", TYPE_A).await.expect("listener reply");
+        assert_eq!(reply[3] & 0x0f, expected_rcode, "{action}");
+        assert_eq!(first_answer_ip(&reply), expected_ip, "{action}");
+        assert_eq!(accepts.load(Ordering::Relaxed), 1, "{action}");
+        kernel.stop().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn routed_dns_matches_bootstrapped_ipv6_cidr_only_when_ipv6_is_allowed() {
+    let host = "route-upstream-v6.test";
+    let answer_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42));
+    let bootstrap = spawn_udp_dns(HashMap::from([
+        ((host.to_owned(), TYPE_A), (Vec::new(), 0, 0)),
+        ((host.to_owned(), TYPE_AAAA), (vec![IpAddr::V6(Ipv6Addr::LOCALHOST)], 0, 60)),
+    ]));
+    let listener = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+    let (upstream, accepts) = spawn_tcp_dns_on(listener, answer_map(&[("routed.test", answer_ip)]));
+    for (ipv6, expected_rcode, expected_ip) in [(false, 2, None), (true, 0, Some(answer_ip))] {
+        let listen = free_dns_listener_port();
+        let yaml = format!(
+            r#"mixed-port: {}
+ipv6: {ipv6}
+rules: ['IP-CIDR6,::1/128,DIRECT,no-resolve', 'MATCH,REJECT']
+dns:
+  enable: true
+  ipv6: false
+  listen: 127.0.0.1:{listen}
+  default-nameserver: ['udp://127.0.0.1:{}']
+  proxy-server-nameserver: ['udp://127.0.0.1:{}']
+  respect-rules: true
+  nameserver: ['tcp://{host}:{upstream}']
+"#,
+            free_port(), bootstrap.port, bootstrap.port,
+        );
+        let mut kernel = start_kernel(&yaml);
+        let reply = listener_query(SocketAddr::from((Ipv4Addr::LOCALHOST, listen)), "routed.test", TYPE_A)
+            .await
+            .expect("listener reply");
+        assert_eq!(reply[3] & 0x0f, expected_rcode, "ipv6: {ipv6}");
+        assert_eq!(first_answer_ip(&reply), expected_ip, "ipv6: {ipv6}");
+        assert_eq!(accepts.load(Ordering::Relaxed), u64::from(ipv6));
+        if !ipv6 {
+            assert_eq!(bootstrap.queries.load(Ordering::Relaxed), 1, "only queried A");
+        }
+        kernel.stop().unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1591,7 +1672,7 @@ async fn fake_ip_pool_ttl_filter_and_dns_server() {
         ("fake.test", IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
         ("real.test", IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
     ]));
-    let listen = free_port();
+    let listen = free_dns_listener_port();
     let yaml = format!(
         "mixed-port: {}\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  listen: 127.0.0.1:{listen}\n  fake-ip-range: 198.18.0.1/16\n  fake-ip-ttl: 3\n  fake-ip-filter: ['real.test']\n  nameserver: ['udp://127.0.0.1:{}']\n",
         free_port(),
@@ -1718,7 +1799,7 @@ async fn fake_ip_destination_is_rebuilt_to_its_host() {
         "fake-host.test",
         IpAddr::V4(Ipv4Addr::LOCALHOST),
     )]));
-    let listen = free_port();
+    let listen = free_dns_listener_port();
     let mixed = free_port();
     let yaml = format!(
         "mixed-port: {mixed}\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  listen: 127.0.0.1:{listen}\n  fake-ip-range: 198.18.0.1/16\n  nameserver: ['udp://127.0.0.1:{}']\nrules:\n  - 'MATCH,DIRECT'\n",
@@ -2274,7 +2355,7 @@ async fn hosts_answers_on_the_listener_in_every_enhanced_mode() {
         IpAddr::V4(Ipv4Addr::new(5, 5, 5, 5)),
     )]));
     for mode in ["normal", "redir-host", "fake-ip"] {
-        let listen = free_port();
+        let listen = free_dns_listener_port();
         let mut yaml = format!(
             "mixed-port: {}\nhosts:\n  host-only.test: 1.2.3.4\ndns:\n  enable: true\n  enhanced-mode: {mode}\n  listen: 127.0.0.1:{listen}\n  nameserver: ['udp://127.0.0.1:{}']\n",
             free_port(),
@@ -2321,7 +2402,7 @@ async fn listener_follows_a_domain_valued_hosts_entry() {
         "alias-target.test",
         IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)),
     )]));
-    let listen = free_port();
+    let listen = free_dns_listener_port();
     let yaml = format!(
         "mixed-port: {}\nhosts:\n  alias.test: alias-target.test\ndns:\n  enable: true\n  listen: 127.0.0.1:{listen}\n  nameserver: ['udp://127.0.0.1:{}']\n",
         free_port(),
@@ -2371,7 +2452,7 @@ async fn failed_domain_hosts_alias_reports_servfail_without_a_cname() {
     // returned `err == nil`; a transport failure is written as an empty
     // SERVFAIL (`dns/server.go`). Rule-time resolution keeps the failure.
     let port = spawn_silent_udp();
-    let listen = free_port();
+    let listen = free_dns_listener_port();
     let yaml = format!(
         "mixed-port: {}\nhosts:\n  alias.test: dead-target.test\ndns:\n  enable: true\n  listen: 127.0.0.1:{listen}\n  nameserver: ['udp://127.0.0.1:{port}']\n",
         free_port()

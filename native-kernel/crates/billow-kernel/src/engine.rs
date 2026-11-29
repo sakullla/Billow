@@ -27,7 +27,7 @@ use crate::identity::Identity;
 use crate::inbound::{self, HandshakeError, InboundAuth};
 use crate::outbound::tls::ClientTls;
 use crate::outbound::{self, DialError, DirectStage};
-use crate::proxies::{IpVersion, Proxy};
+use crate::proxies::{IpVersion, Protocol, Proxy};
 use crate::rules::{MatchInput, MatchStep, RuleMatch, RuleSet, Target};
 
 mod forward_udp;
@@ -1493,15 +1493,15 @@ impl DnsRoute for EngineRoute {
         host: &'a str,
         port: u16,
     ) -> crate::dns::BoxFuture<'a, io::Result<RouteStreamBox>> {
-        Box::pin(async move {
-            let ip = host.parse::<IpAddr>().ok();
-            let target = Target::new(host, ip)
-                .with_port(port)
-                .with_network(NetworkKind::Tcp);
-            let decision = self.rules.evaluate(&target);
-            let selected = self.groups()?.resolve_action(decision.action, &target, true).map_err(io::Error::other)?;
-            self.connect_selected(selected, host, port).await
-        })
+        Box::pin(self.connect_via_rules(host, port, None))
+    }
+
+    fn connect_resolved<'a>(
+        &'a self,
+        host: &'a str,
+        addr: SocketAddr,
+    ) -> crate::dns::BoxFuture<'a, io::Result<RouteStreamBox>> {
+        Box::pin(self.connect_via_rules(host, addr.port(), Some(addr)))
     }
 
     fn connect_named<'a>(
@@ -1518,7 +1518,7 @@ impl DnsRoute for EngineRoute {
                 return Err(io::Error::new(io::ErrorKind::NotFound, format!("DNS proxy or group '{name}' does not exist")));
             };
             let selected = self.groups()?.resolve_action(action, &target, true).map_err(io::Error::other)?;
-            self.connect_selected(selected, host, port).await
+            self.connect_selected(selected, host, port, None).await
         })
     }
 }
@@ -1528,11 +1528,34 @@ impl EngineRoute {
         self.groups.upgrade().ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "DNS route generation expired"))
     }
 
-    async fn connect_selected(&self, selected: Selected, host: &str, port: u16) -> io::Result<RouteStreamBox> {
+    async fn connect_via_rules(
+        &self,
+        host: &str,
+        port: u16,
+        addr: Option<SocketAddr>,
+    ) -> io::Result<RouteStreamBox> {
+        let target = Target::new(host, addr.map(|addr| addr.ip()))
+            .with_port(port)
+            .with_network(NetworkKind::Tcp);
+        let decision = self.rules.evaluate(&target);
+        let selected = self.groups()?.resolve_action(decision.action, &target, true).map_err(io::Error::other)?;
+        self.connect_selected(selected, host, port, addr).await
+    }
+
+    async fn connect_selected(
+        &self,
+        selected: Selected,
+        host: &str,
+        port: u16,
+        addr: Option<SocketAddr>,
+    ) -> io::Result<RouteStreamBox> {
         outbound::with_tcp_keepalive(self.config.tcp_keepalive, async {
             match selected {
                 Selected::Direct => {
-                    let stream = crate::outbound::connect_bound_str(&host, port).await?;
+                    let stream = match addr {
+                        Some(addr) => outbound::connect_bound(addr).await?,
+                        None => outbound::connect_bound_str(host, port).await?,
+                    };
                     let _ = stream.set_nodelay(true);
                     let stream: RouteStreamBox = Box::new(stream);
                     Ok(stream)
@@ -1540,12 +1563,21 @@ impl EngineRoute {
                 Selected::Proxy { proxy, .. } => {
                     let chain = self.groups()?.proxy_chain(&proxy, NetworkKind::Tcp).map_err(io::Error::other)?;
                     let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
+                    // Mihomo's DNSDialer clears the hostname for L3 outbounds
+                    // so their local resolver cannot re-enter the main DNS path.
+                    let host = match (addr, &proxy.protocol) {
+                        (Some(addr), Protocol::Direct
+                            | Protocol::Masque(_)
+                            | Protocol::Wireguard(_)
+                            | Protocol::OpenVpn(_)
+                            | Protocol::Tailscale(_)
+                            | Protocol::Zerotier(_)
+                            | Protocol::Easytier(_)) => addr.ip().to_string(),
+                        _ => host.to_owned(),
+                    };
                     let dialed = outbound::dial_chain(
                         &hops,
-                        &outbound::Target {
-                            host: host.to_string(),
-                            port,
-                        },
+                        &outbound::Target { host, port },
                         self.timeout,
                         &self.tls,
                     )

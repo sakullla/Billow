@@ -197,7 +197,7 @@ function startUdpDns(handler) {
   })
 }
 
-function startTcpDns(handler) {
+function startTcpDns(handler, host = '127.0.0.1') {
   const counters = { queries: 0 }
   const server = net.createServer((socket) => {
     let buffered = Buffer.alloc(0)
@@ -220,7 +220,7 @@ function startTcpDns(handler) {
     socket.on('error', () => socket.destroy())
   })
   return new Promise((resolveServer) => {
-    server.listen(0, '127.0.0.1', () => {
+    server.listen(0, host, () => {
       resolveServer({
         port: server.address().port,
         counters,
@@ -231,8 +231,9 @@ function startTcpDns(handler) {
 }
 
 function startTlsDns(handler, tlsOptions) {
-  const counters = { queries: 0 }
+  const counters = { queries: 0, servername: '' }
   const server = tls.createServer(tlsOptions, (socket) => {
+    counters.servername = socket.servername
     let buffered = Buffer.alloc(0)
     socket.on('data', (chunk) => {
       buffered = Buffer.concat([buffered, chunk])
@@ -265,8 +266,9 @@ function startTlsDns(handler, tlsOptions) {
 
 /** DoH over HTTP/1.1 + TLS (the pinned `DefaultHTTPVersions` starts with 1.1). */
 function startDohDns(handler, tlsOptions) {
-  const counters = { queries: 0 }
+  const counters = { queries: 0, servername: '', authority: '' }
   const server = tls.createServer(tlsOptions, (socket) => {
+    counters.servername = socket.servername
     let buffered = Buffer.alloc(0)
     const onData = (chunk) => {
       buffered = Buffer.concat([buffered, chunk])
@@ -274,6 +276,7 @@ function startDohDns(handler, tlsOptions) {
       if (headEnd < 0) return
       socket.off('data', onData)
       const head = buffered.subarray(0, headEnd).toString('latin1')
+      counters.authority = /^host: *([^\r\n]+)/im.exec(head)?.[1] ?? ''
       const path = head.split('\r\n')[0].split(/\s+/)[1] ?? ''
       const encoded = new URL(path, 'https://example.invalid').searchParams.get('dns') ?? ''
       const query = Buffer.from(encoded.replace(/-/g, '+').replace(/_/g, '/'), 'base64')
@@ -319,9 +322,12 @@ function startSilentUdp() {
   })
 }
 
-/** Minimal SOCKS5 CONNECT server used by the `respect-rules` case. */
+const routedHost = 'upstream.probe.invalid'
+const routedHostV6 = 'upstream-v6.probe.invalid'
+
+/** Local SOCKS5 CONNECT peer that records the target before resolving it. */
 function startSocks5() {
-  const counters = { connects: 0 }
+  const counters = { connects: 0, target: '' }
   const server = net.createServer((socket) => {
     let stage = 'greeting'
     let buffered = Buffer.alloc(0)
@@ -339,24 +345,33 @@ function startSocks5() {
         let target = null
         let offset = 4
         if (atyp === 1) {
+          if (buffered.length < 10) return
           target = `${buffered[4]}.${buffered[5]}.${buffered[6]}.${buffered[7]}`
           offset = 8
         } else if (atyp === 4) {
+          if (buffered.length < 22) return
           const groups = []
           for (let i = 0; i < 8; i += 1) groups.push(buffered.readUInt16BE(4 + i * 2).toString(16))
           target = groups.join(':')
           offset = 20
         } else if (atyp === 3) {
-          target = buffered.subarray(5, 5 + buffered[4]).toString('latin1')
           offset = 5 + buffered[4]
+          if (buffered.length < offset + 2) return
+          target = buffered.subarray(5, offset).toString('latin1')
         }
         if (!target) return
         const targetPort = buffered.readUInt16BE(offset)
         const rest = buffered.subarray(offset + 2)
+        const address = target === routedHost ? '127.0.0.1' : target === routedHostV6 ? '::1' : target
+        if (!['127.0.0.1', '::1', '0:0:0:0:0:0:0:1'].includes(address)) {
+          socket.destroy()
+          return
+        }
         stage = 'tunnel'
         socket.off('data', onData)
         counters.connects += 1
-        const upstream = net.connect(targetPort, target, () => {
+        counters.target = target
+        const upstream = net.connect(targetPort, address, () => {
           socket.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]))
           if (rest.length) upstream.write(rest)
           upstream.pipe(socket)
@@ -611,6 +626,9 @@ function formatDns(caseDef, fixtures) {
   if (caseDef.ipv6 !== undefined) lines.push(`  ipv6: ${caseDef.ipv6}`)
   if (caseDef.useHosts !== undefined) lines.push(`  use-hosts: ${caseDef.useHosts}`)
   if (caseDef.nameservers) lines.push(`  nameserver: ${nameserver(caseDef.nameservers(fixtures))}`)
+  if (caseDef.defaultNameservers) {
+    lines.push(`  default-nameserver: ${nameserver(caseDef.defaultNameservers(fixtures))}`)
+  }
   if (caseDef.fallback) lines.push(`  fallback: ${nameserver(caseDef.fallback(fixtures))}`)
   if (caseDef.fallbackFilter) {
     lines.push('  fallback-filter:')
@@ -637,6 +655,16 @@ const tcpNameserver = (fixtures) => [`tcp://127.0.0.1:${fixtures.tcp.port}`]
 const udpNameserver = (fixtures) => [`udp://127.0.0.1:${fixtures.main.port}`]
 const rcodeAnswer = (answer, code) => answer?.id === QUERY_ID
   && answer.response && answer.questionCount === 1 && answer.rcode === code && !answer.truncated
+const socksProxy = '{name: RULES, type: socks5, server: 127.0.0.1, port: {{socks}}}'
+const localBootstrap = (fixtures) => [`udp://127.0.0.1:${fixtures.bootstrap.port}`]
+const routedConfig = {
+  respectRules: true,
+  defaultNameservers: localBootstrap,
+  proxyServerNameservers: localBootstrap,
+  nameservers: (fixtures) => [`tcp://${routedHost}:${fixtures.tcp.port}`],
+  queries: ['tcp.test'],
+}
+const routedTcpAnswer = (answer) => rcodeAnswer(answer, 0) && answer.answers[0]?.ip === '10.0.0.2'
 
 const cases = [
   {
@@ -933,12 +961,65 @@ const cases = [
     id: 'respect-rules',
     nameservers: tcpNameserver,
     respectRules: true,
-    proxyServerNameservers: () => ['223.5.5.5'],
-    proxies: null,
+    proxyServerNameservers: localBootstrap,
+    proxies: [socksProxy],
     rules: ['IP-CIDR,127.0.0.1/32,RULES', 'MATCH,DIRECT'],
-    socksTarget: '127.0.0.1',
     queries: ['tcp.test'],
-    expect: (answers) => answers[0]?.answers?.[0]?.ip === '10.0.0.2',
+    expect: ([answer], counters) => routedTcpAnswer(answer)
+      && counters.socks > 0 && counters.socksTarget === '127.0.0.1',
+  },
+  {
+    ...routedConfig,
+    id: 'respect-rules-domain-socks',
+    proxies: [socksProxy],
+    rules: [`DOMAIN,${routedHost},RULES`, 'MATCH,REJECT'],
+    expect: ([answer], counters) => routedTcpAnswer(answer)
+      && counters.bootstrap > 0 && counters.tcp > 0
+      && counters.socks > 0 && counters.socksTarget === routedHost,
+  },
+  {
+    ...routedConfig,
+    id: 'respect-rules-bootstrap-ipv6-cidr',
+    nameservers: (fixtures) => [`tcp://${routedHostV6}:${fixtures.tcpV6.port}`],
+    proxies: [socksProxy],
+    rules: ['IP-CIDR6,::1/128,RULES,no-resolve', 'MATCH,REJECT'],
+    expect: ([answer], counters) => routedTcpAnswer(answer)
+      && counters.bootstrap > 0 && counters.tcpV6 > 0
+      && counters.socks > 0 && counters.socksTarget === routedHostV6,
+  },
+  {
+    ...routedConfig,
+    id: 'respect-rules-domain-reject',
+    rules: [`DOMAIN,${routedHost},REJECT`, 'MATCH,DIRECT'],
+    expect: ([answer], counters) => rcodeAnswer(answer, 2)
+      && answer.answers.length === 0 && counters.bootstrap > 0 && counters.tcp === 0,
+  },
+  {
+    ...routedConfig,
+    id: 'respect-rules-domain-named-direct',
+    proxies: ['{name: local, type: direct}'],
+    rules: [`DOMAIN,${routedHost},local`, 'MATCH,REJECT'],
+    expect: ([answer], counters) => routedTcpAnswer(answer)
+      && counters.bootstrap > 0 && counters.tcp > 0,
+  },
+  {
+    ...routedConfig,
+    id: 'respect-rules-dot-identity',
+    nameservers: (fixtures) => [`tls://${routedHost}:${fixtures.dot.port}#skip-cert-verify=true`],
+    rules: [`DOMAIN,${routedHost},DIRECT`, 'MATCH,REJECT'],
+    queries: ['dot.test'],
+    expect: ([answer], counters) => rcodeAnswer(answer, 0) && answer.answers[0]?.ip === '10.2.0.1'
+      && counters.bootstrap > 0 && counters.dotServername === routedHost,
+  },
+  {
+    ...routedConfig,
+    id: 'respect-rules-doh-identity',
+    nameservers: (fixtures) => [`https://${routedHost}:${fixtures.doh.port}/dns-query#skip-cert-verify=true`],
+    rules: [`DOMAIN,${routedHost},DIRECT`, 'MATCH,REJECT'],
+    queries: ['doh.test'],
+    expect: ([answer], counters) => rcodeAnswer(answer, 0) && answer.answers[0]?.ip === '10.2.0.2'
+      && counters.bootstrap > 0 && counters.dohServername === routedHost
+      && counters.dohAuthority.startsWith(`${routedHost}:`),
   },
   {
     id: 'engine-ip-rule',
@@ -978,15 +1059,7 @@ function rewriteProxies(line, context) {
 }
 
 async function runEngine(engine, binary, item, fixtures, dir, context) {
-  let caseDef = item
-  if (item.id === 'respect-rules') {
-    // The upstream is reached through a SOCKS5 hop declared as the rule target.
-    caseDef = {
-      ...item,
-      proxies: [`{name: RULES, type: socks5, server: 127.0.0.1, port: {{socks}}}`],
-    }
-  }
-  const template = formatDns(caseDef, fixtures)
+  const template = formatDns(item, fixtures)
   const config = template
     .split('\n')
     .map((line) => fill(rewriteProxies(line, context), context))
@@ -1049,13 +1122,19 @@ async function runEngine(engine, binary, item, fixtures, dir, context) {
       }
     }
     result.counters = {
+      bootstrap: fixtures.bootstrap.counters.queries,
       main: fixtures.main.counters.queries,
       policy: fixtures.policy.counters.queries,
       fallback: fixtures.fallback.counters.queries,
       tcp: fixtures.tcp.counters.queries,
+      tcpV6: fixtures.tcpV6.counters.queries,
       dot: fixtures.dot.counters.queries,
+      dotServername: fixtures.dot.counters.servername,
       doh: fixtures.doh.counters.queries,
+      dohServername: fixtures.doh.counters.servername,
+      dohAuthority: fixtures.doh.counters.authority,
       socks: fixtures.socks.counters.connects,
+      socksTarget: fixtures.socks.counters.target,
     }
   } finally {
     await stopProcess(handle)
@@ -1109,10 +1188,15 @@ async function main() {
   }
 
   const fixtures = {
+    bootstrap: await startUdpDns(resolver({
+      [`${routedHost}/A`]: A('127.0.0.1'),
+      [`${routedHostV6}/AAAA`]: A('0:0:0:0:0:0:0:1'),
+    })),
     main: await startUdpDns(resolver(upstreamAnswers)),
     policy: await startUdpDns(resolver(policyAnswers)),
     fallback: await startUdpDns(resolver(fallbackAnswers)),
     tcp: await startTcpDns(resolver(upstreamAnswers)),
+    tcpV6: await startTcpDns(resolver(upstreamAnswers), '::1'),
     dot: await startTlsDns(resolver(upstreamAnswers), tlsOptions),
     doh: await startDohDns(resolver(upstreamAnswers), tlsOptions),
     silent: await startSilentUdp(),
@@ -1143,7 +1227,7 @@ async function main() {
             mmdbDir: args.mmdbDir,
           }
           // Counters are per-run for the cases that depend on them.
-          for (const fixture of [fixtures.main, fixtures.policy, fixtures.fallback, fixtures.tcp, fixtures.dot, fixtures.doh, fixtures.socks]) {
+          for (const fixture of Object.values(fixtures).filter((fixture) => fixture.counters)) {
             for (const key of Object.keys(fixture.counters)) fixture.counters[key] = 0
           }
           run = await runEngine(engine, binary, item, fixtures, dir, context)
@@ -1181,7 +1265,7 @@ async function main() {
         const right = normalizedDns(rust.dns)
         entry.observed = { mihomo: left, rust: right }
         const same = JSON.stringify(left) === JSON.stringify(right)
-        const expectation = item.expect(mihomo.dns) && item.expect(rust.dns)
+        const expectation = item.expect(mihomo.dns, mihomo.counters) && item.expect(rust.dns, rust.counters)
         status = same && expectation ? 'pass' : !same ? 'differ' : 'unexpected'
         if (item.knownDifference) {
           // Registered divergence: the exact observed pair is checked so a
@@ -1195,7 +1279,6 @@ async function main() {
         }
         if (item.id === 'respect-rules') {
           entry.socksConnects = { mihomo: mihomo.counters?.socks ?? 0, rust: rust.counters?.socks ?? 0 }
-          if ((mihomo.counters?.socks ?? 0) < 1 || (rust.counters?.socks ?? 0) < 1) status = 'unexpected'
         }
       }
       entry.status = status
@@ -1224,7 +1307,7 @@ async function main() {
         'The rcode cases also validate the query ID, response bit, question count, first bare rcode priority and wrapped refusal fallback.',
         'DoT/DoH use self-signed certificates with skip-cert-verify, as the pinned `#skip-cert-verify=true` parameter allows.',
         'The timeout case compares the failure rcode, not elapsed time: both resolvers use the pinned 5s timeout.',
-        'respect-rules is compared through a loopback SOCKS5 hop: the rule IP-CIDR,127.0.0.1/32,RULES must route the TCP DNS upstream through it for both engines.',
+        'Routed DNS cases record bootstrap, DNS traffic, SOCKS destination and TLS/HTTPS identity through local fixtures.',
         'CONNECT cases normalize Mihomo\'s 200-then-close rejection to `blocked`; the Rust inbound answers 403.',
         'Not covered here (named gaps, see evidence): DoQ, DHCP/system/Tailscale/EasyTier upstreams, fake-ip-filter rule mode, profile.store-fake-ip persistence, nameserver #proxy names, EDNS client subnet, name-cert-verify, and HTTP/3 DoH.',
       ],
