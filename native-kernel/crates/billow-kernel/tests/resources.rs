@@ -2,11 +2,13 @@
 //! vehicles and formats, proxy-provider filters, GEO/MRS reads, atomic updates
 //! and the shape of Billow's effective (override-merged) configuration.
 
-use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use billow_kernel::{Action, InType, Kernel, Limits, NetworkKind, Target};
 
@@ -558,6 +560,166 @@ rules:
     assert_eq!(kernel.providers().rule_provider("remote").unwrap().snapshot().generation, 2);
     assert_eq!(domain_eval(&kernel, "a.second.example"), Action::Reject);
     assert_eq!(domain_eval(&kernel, "a.third.example"), Action::Direct);
+}
+
+fn classical_provider_responses(responses: Vec<String>) -> (SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        for body in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request = BufReader::new(&mut stream);
+            loop {
+                let mut line = String::new();
+                assert!(request.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    (addr, worker)
+}
+
+fn cached_classical_provider(addr: SocketAddr, extra: &str) -> String {
+    format!(
+        "mixed-port: {}\n{extra}rule-providers:\n  remote:\n    type: http\n    behavior: classical\n    format: yaml\n    url: http://{addr}/rules.yaml\n    path: rules.yaml\n    interval: 3600\nrules: ['RULE-SET,remote,DIRECT', 'MATCH,REJECT']\n",
+        free_port()
+    )
+}
+
+#[test]
+fn http_classical_provider_rejects_bad_update_without_losing_the_offline_route() {
+    fn update(kernel: &Kernel) -> String {
+        let addr = kernel.controller_addrs().0.expect("controller listener");
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(
+            stream,
+            "PUT /providers/rules/remote HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    fn verify_route(kernel: &Kernel, echo: &TcpListener, host: &str, permitted: bool) {
+        let port = echo.local_addr().unwrap().port();
+        let mut stream = TcpStream::connect(kernel.listen_addr()).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(stream, "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n").unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut status = String::new();
+        assert!(reader.read_line(&mut status).unwrap() > 0);
+        if !permitted {
+            assert!(status.starts_with("HTTP/1.1 403 "), "{status}");
+            return;
+        }
+        assert!(status.starts_with("HTTP/1.1 200 "), "{status}");
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+
+        let (mut peer, _) = echo.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        reader.get_mut().write_all(b"ping").unwrap();
+        let mut payload = [0; 4];
+        peer.read_exact(&mut payload).unwrap();
+        assert_eq!(&payload, b"ping");
+        peer.write_all(b"pong").unwrap();
+        reader.read_exact(&mut payload).unwrap();
+        assert_eq!(&payload, b"pong");
+    }
+
+    const FIRST: &str = "payload:\n  - DOMAIN,first.probe.invalid\n";
+    const SECOND: &str = "payload:\n  - DOMAIN,second.probe.invalid\n";
+    const INVALID: &str = "payload:\n  - MATCH\n";
+    let (upstream, upstream_thread) = classical_provider_responses(
+        [FIRST, INVALID, SECOND, INVALID].map(str::to_owned).to_vec(),
+    );
+    let dir = temp_dir("classical-update");
+    let cache = dir.join("rules.yaml");
+    let echo = TcpListener::bind("127.0.0.1:0").unwrap();
+    let extra = "hosts: {first.probe.invalid: 127.0.0.1, second.probe.invalid: 127.0.0.1}\n";
+    let with_controller = format!("{extra}external-controller: 127.0.0.1:{}\n", free_port());
+    let mut kernel = start_with_base(&cached_classical_provider(upstream, &with_controller), None, dir.clone());
+
+    assert_eq!(std::fs::read_to_string(&cache).unwrap(), FIRST);
+    verify_route(&kernel, &echo, "first.probe.invalid", true);
+    verify_route(&kernel, &echo, "second.probe.invalid", false);
+
+    let failed = update(&kernel);
+    assert!(failed.starts_with("HTTP/1.1 503 "), "{failed}");
+    assert!(failed.contains("MATCH"), "{failed}");
+    assert_eq!(std::fs::read_to_string(&cache).unwrap(), FIRST);
+    verify_route(&kernel, &echo, "first.probe.invalid", true);
+
+    let succeeded = update(&kernel);
+    assert!(succeeded.starts_with("HTTP/1.1 204 "), "{succeeded}");
+    assert_eq!(std::fs::read_to_string(&cache).unwrap(), SECOND);
+    verify_route(&kernel, &echo, "first.probe.invalid", false);
+    verify_route(&kernel, &echo, "second.probe.invalid", true);
+
+    let failed_again = update(&kernel);
+    assert!(failed_again.starts_with("HTTP/1.1 503 "), "{failed_again}");
+    assert_eq!(std::fs::read_to_string(&cache).unwrap(), SECOND);
+    kernel.stop().unwrap();
+    upstream_thread.join().unwrap();
+    let mut restarted = start_with_base(&cached_classical_provider(upstream, extra), None, dir.clone());
+    verify_route(&restarted, &echo, "first.probe.invalid", false);
+    verify_route(&restarted, &echo, "second.probe.invalid", true);
+    restarted.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn http_classical_provider_concurrent_updates_publish_the_same_cache_and_route() {
+    let responses = (0..=8)
+        .map(|index| format!("payload:\n  - DOMAIN,rule-{index}.probe.invalid\n"))
+        .collect();
+    let (upstream, upstream_thread) = classical_provider_responses(responses);
+    let dir = temp_dir("classical-update-race");
+    let cache = dir.join("rules.yaml");
+    let mut kernel = start_with_base(&cached_classical_provider(upstream, ""), None, dir.clone());
+    let mut generations = std::thread::scope(|scope| {
+        let kernel = &kernel;
+        let updates = (0..8)
+            .map(|_| scope.spawn(|| kernel.update_rule_provider("remote").unwrap().generation))
+            .collect::<Vec<_>>();
+        updates.into_iter().map(|update| update.join().unwrap()).collect::<Vec<_>>()
+    });
+    generations.sort_unstable();
+    assert_eq!(generations, (2..=9).collect::<Vec<_>>());
+    upstream_thread.join().unwrap();
+
+    let providers = kernel.providers();
+    let snapshot = providers.rule_provider("remote").unwrap().snapshot();
+    assert_eq!(snapshot.generation, 9);
+    let entry = snapshot.payload.entries.first().unwrap();
+    assert_eq!(std::fs::read_to_string(&cache).unwrap(), format!("payload:\n  - {entry}\n"));
+    let (_, host) = entry.split_once(',').unwrap();
+    for index in 0..=8 {
+        let candidate = format!("rule-{index}.probe.invalid");
+        let expected = if candidate == host { Action::Direct } else { Action::Reject };
+        assert_eq!(domain_eval(&kernel, &candidate), expected);
+    }
+    kernel.stop().unwrap();
+    let mut restarted = start_with_base(&cached_classical_provider(upstream, ""), None, dir.clone());
+    assert_eq!(domain_eval(&restarted, host), Action::Direct);
+    restarted.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

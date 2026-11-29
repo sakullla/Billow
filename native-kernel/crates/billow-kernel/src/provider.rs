@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
 use flate2::read::MultiGzDecoder;
@@ -106,6 +106,7 @@ pub struct RuleProviders {
     base_dir: PathBuf,
     tls: Arc<ClientTls>,
     slots: BTreeMap<String, Arc<RuleProviderSlot>>,
+    rule_updates: BTreeMap<String, Mutex<()>>,
     proxy_slots: BTreeMap<String, Arc<ProxyProviderSlot>>,
     proxy_changes: tokio::sync::watch::Sender<()>,
 }
@@ -160,7 +161,7 @@ impl RuleProviders {
                 updated_at: SystemTime::now(),
             });
         }
-        let payload = read_rule_payload(
+        let downloaded = read_rule_payload(
             &slot.config,
             &self.base_dir,
             &self.tls,
@@ -170,10 +171,17 @@ impl RuleProviders {
         let compiled = compile_provider_payload(
             name,
             slot.config.behavior,
-            &payload,
+            &downloaded.payload,
             &self.geodata,
             &self.slots,
         )?;
+        // Keep the order of cache replacement and snapshot publication the
+        // same across updates of this provider. Fetching and compiling can
+        // overlap, and traffic can keep using the previous snapshot.
+        let _commit = self.rule_updates[name]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let payload = downloaded.save_cache(name)?;
         let entries = payload.indexed.as_ref().map_or(payload.entries.len(), |index| index.count);
         let vehicle = payload.vehicle;
         let updated_at = SystemTime::now();
@@ -342,7 +350,10 @@ impl ProviderInput<'_> {
     fn read(self, base_dir: &Path, tls: &Arc<ClientTls>) -> Result<(ProviderData, Vec<String>), ConfigError> {
         let mut warnings = Vec::new();
         let payload = match self {
-            Self::Rule(provider) => ProviderData::Rule(read_rule_payload(provider, base_dir, tls, &mut warnings, true)?),
+            Self::Rule(provider) => {
+                let downloaded = read_rule_payload(provider, base_dir, tls, &mut warnings, true)?;
+                ProviderData::Rule(downloaded.save_cache(&provider.name)?)
+            }
             Self::Proxy(provider) => ProviderData::Proxy(read_proxy_payload(provider, base_dir, tls, true, &mut warnings)?),
         };
         Ok((payload, warnings))
@@ -447,6 +458,7 @@ pub fn finish(
         geodata,
         base_dir: base_dir.to_path_buf(),
         tls,
+        rule_updates: slots.keys().map(|name| (name.clone(), Mutex::new(()))).collect(),
         slots,
         proxy_slots,
         proxy_changes: tokio::sync::watch::channel(()).0,
@@ -632,13 +644,33 @@ fn resolve_provider_path(base_dir: &Path, path: &Path) -> Result<PathBuf, String
     ))
 }
 
+struct RulePayloadRead {
+    payload: ProviderPayload,
+    pending_cache: Option<VehiclePayload>,
+}
+
+impl RulePayloadRead {
+    fn without_cache(payload: ProviderPayload) -> Self {
+        Self { payload, pending_cache: None }
+    }
+
+    fn save_cache(self, name: &str) -> Result<ProviderPayload, ConfigError> {
+        if let Some(download) = self.pending_cache {
+            download.save().map_err(|error| {
+                ConfigError::Unsupported(format!("rule-provider '{name}': {error}"))
+            })?;
+        }
+        Ok(self.payload)
+    }
+}
+
 fn read_rule_payload(
     provider: &RuleProviderConfig,
     base_dir: &Path,
     tls: &Arc<ClientTls>,
     warnings: &mut Vec<String>,
     allow_fallback: bool,
-) -> Result<ProviderPayload, ConfigError> {
+) -> Result<RulePayloadRead, ConfigError> {
     if matches!(provider.vehicle, ProviderVehicle::Inline) {
         let payload = ProviderPayload {
             entries: provider.payload.clone(),
@@ -646,7 +678,7 @@ fn read_rule_payload(
             vehicle: "inline",
             indexed: None,
         };
-        return Ok(payload);
+        return Ok(RulePayloadRead::without_cache(payload));
     }
     // A path outside the root is a configuration error, not a reason to use
     // the payload fallback: pinned `ParseRuleProvider` rejects it up front.
@@ -668,7 +700,7 @@ fn read_rule_payload(
                         ))
                     })?;
                     if let Some(indexed) = indexed {
-                        return Ok(ProviderPayload {
+                        return Ok(RulePayloadRead::without_cache(ProviderPayload {
                             entries: indexed.other_rules,
                             format: provider.format,
                             vehicle: provider.vehicle.as_str(),
@@ -677,7 +709,7 @@ fn read_rule_payload(
                                 other_positions: indexed.other_positions.into(),
                                 count: indexed.count,
                             }),
-                        });
+                        }));
                     }
                 }
             }
@@ -709,12 +741,12 @@ fn read_rule_payload(
                     "rule-provider '{}' could not be read ({error}); using its payload fallback",
                     provider.name
                 ));
-                return Ok(ProviderPayload {
+                return Ok(RulePayloadRead::without_cache(ProviderPayload {
                     entries: provider.payload.clone(),
                     format: RuleFormat::Yaml,
                     vehicle: provider.vehicle.as_str(),
                     indexed: None,
-                });
+                }));
             }
             if allow_fallback && matches!(provider.vehicle, ProviderVehicle::Http { .. }) {
                 // Mihomo keeps the provider registered when its initial fetch fails.
@@ -722,12 +754,12 @@ fn read_rule_payload(
                     "rule-provider '{}' could not be read ({error}); no rules are available yet",
                     provider.name
                 ));
-                return Ok(ProviderPayload {
+                return Ok(RulePayloadRead::without_cache(ProviderPayload {
                     entries: Vec::new(),
                     format: provider.format,
                     vehicle: provider.vehicle.as_str(),
                     indexed: None,
-                });
+                }));
             }
             return Err(ConfigError::Unsupported(format!(
                 "rule-provider '{}': {error}",
@@ -743,12 +775,14 @@ fn read_rule_payload(
             provider.format.as_str()
         ))
     })?;
-    download.save().map_err(|error| ConfigError::Unsupported(format!("rule-provider '{}': {error}", provider.name)))?;
-    Ok(ProviderPayload {
-        entries,
-        format: provider.format,
-        vehicle: provider.vehicle.as_str(),
-        indexed: None,
+    Ok(RulePayloadRead {
+        payload: ProviderPayload {
+            entries,
+            format: provider.format,
+            vehicle: provider.vehicle.as_str(),
+            indexed: None,
+        },
+        pending_cache: download.cache.is_some().then_some(download),
     })
 }
 
@@ -1632,7 +1666,10 @@ mod http_cache_tests {
         let yaml = format!("rule-providers:\n  test: {{type: http, url: 'http://{addr}/fixture', behavior: domain, format: mrs, interval: 60}}\n");
         let config = crate::config::load_config(&yaml, "test").unwrap().config;
         let tls = Arc::new(ClientTls::new(&[]));
-        let read = |allow_cache| read_rule_payload(&config.rule_providers[0], &directory, &tls, &mut Vec::new(), allow_cache);
+        let read = |allow_cache| {
+            read_rule_payload(&config.rule_providers[0], &directory, &tls, &mut Vec::new(), allow_cache)?
+                .save_cache("test")
+        };
         let original = read(false).unwrap();
         assert!(!original.entries.is_empty());
         assert!(read(false).is_err());
