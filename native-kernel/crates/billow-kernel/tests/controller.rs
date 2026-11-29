@@ -1434,7 +1434,15 @@ fn busy_controller_port_does_not_fail_kernel_start() {
     let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, Limits::default())
         .expect("kernel starts even when the controller port is busy");
     assert_eq!(kernel.listen_addr().port(), mixed);
-    assert!(kernel.controller_addrs().0.is_none());
+    let controller = kernel.controller_addrs().0;
+    if cfg!(any(target_os = "ios", all(target_os = "macos", feature = "ios-vpn"))) {
+        let controller = controller.expect("the Apple Packet Tunnel chooses a free control port");
+        assert!(controller.ip().is_loopback());
+        assert_ne!(controller.port(), busy_port);
+        assert!(TcpStream::connect(controller).is_ok());
+    } else {
+        assert!(controller.is_none());
+    }
     let _ = TcpStream::connect(kernel.listen_addr()).unwrap();
     kernel.stop().unwrap();
     drop(busy);

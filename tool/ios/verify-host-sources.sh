@@ -44,6 +44,11 @@ echo "== ProviderStatus codec (reply + stats + status file keys)"
 # Runs the real Shared model on the macOS host; no simulator/device needed.
 cat "$root"/Shared/BillowVPNError.swift tool/ios/status-codec-smoke.swift | xcrun swift -
 
+echo "== VPN manager ownership"
+xcrun --sdk macosx swiftc -D BILLOW_ENGINE_HOST "${shared[@]}" \
+  "$root/Host/BillowVPNManager.swift" tool/ios/vpn-manager-smoke.swift -o "$out/manager-smoke"
+"$out/manager-smoke"
+
 echo "== host non-Swift entry (Sources/billow/main.mm)"
 xcrun clang++ -fsyntax-only -std=c++17 -target "$target" -isysroot "$sdk" \
   -I src-tauri/gen/apple/Sources/billow src-tauri/gen/apple/Sources/billow/main.mm

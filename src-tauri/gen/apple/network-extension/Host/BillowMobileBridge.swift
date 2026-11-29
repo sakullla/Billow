@@ -1,5 +1,6 @@
 import Foundation
 import NetworkExtension
+#if os(iOS)
 import UIKit
 import WebKit
 
@@ -309,6 +310,7 @@ public func billowConfigureIOSGestures(_ webview: UnsafeMutableRawPointer) {
     let view = Unmanaged<WKWebView>.fromOpaque(webview).takeUnretainedValue()
     BillowIOSWebShell.shared.attach(to: view)
 }
+#endif
 
 /// Reads a UTF-8 file from a `file://` URL using iOS security-scoped access
 /// when required (e.g. YAML configs opened via Files / Share Sheet).

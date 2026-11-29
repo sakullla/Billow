@@ -63,6 +63,25 @@ enum ProviderCommand: String {
     case loopback
 }
 
+/// A provider may reject a command even though NetworkExtension delivered it.
+struct ProviderCommandReply: Decodable {
+    let ok: Bool
+    let error: String?
+    let code: Int?
+    let domain: String?
+
+    static func check(_ data: Data?) throws {
+        guard let data, let reply = try? JSONDecoder().decode(Self.self, from: data) else {
+            throw BillowVPNError.make(.providerFailed, "Invalid reply from Packet Tunnel")
+        }
+        guard reply.ok else {
+            throw NSError(domain: reply.domain ?? BillowVPNError.domain,
+                          code: reply.code ?? BillowVPNError.Code.providerFailed.rawValue,
+                          userInfo: [NSLocalizedDescriptionKey: reply.error ?? "Packet Tunnel command failed"])
+        }
+    }
+}
+
 enum ProviderMessageKey {
     static let command = "command"
     static let mode = "mode"

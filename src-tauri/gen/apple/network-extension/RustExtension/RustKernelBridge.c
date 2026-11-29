@@ -11,11 +11,15 @@
 // BILLOW_RUST_KERNEL_LINKED=1 in this file and in Swift; without the archive
 // the unlinked branch reports the kernel as absent (code 4 at start).
 #include <stdio.h>
+#include <TargetConditionals.h>
 
 #include "include/billow_rust_bridge.h"
 #include "include/billow_ios_vpn.h"
 
 #ifndef BILLOW_RUST_KERNEL_LINKED
+#if TARGET_OS_OSX
+#error "The macOS Packet Tunnel requires a linked Billow Rust kernel"
+#endif
 
 int billow_rust_kernel_image_present(void) { return 0; }
 int32_t billow_rust_kernel_selected(void) { return -1; }

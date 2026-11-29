@@ -19,6 +19,13 @@ final class BillowVPNManager {
         /// Directory name under the host's PlugIns (xcodegen PRODUCT_NAME).
         var bundleName: String { self == .mihomo ? "BillowMihomo" : "BillowRust" }
         var displayName: String { self == .mihomo ? "Mihomo" : "Rust" }
+
+        static func matching(_ configuration: NEVPNProtocol?) -> Engine? {
+            guard let identifier = (configuration as? NETunnelProviderProtocol)?.providerBundleIdentifier else {
+                return nil
+            }
+            return allCases.first { $0.bundleId == identifier }
+        }
     }
 
     enum SelectedEngineKey {
@@ -52,7 +59,7 @@ final class BillowVPNManager {
 
     private func existingManager(for engine: Engine) async throws -> NETunnelProviderManager? {
         let managers = try await NETunnelProviderManager.loadAllFromPreferences()
-        return managers.first { ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == engine.bundleId }
+        return managers.first { Engine.matching($0.protocolConfiguration) == engine }
     }
 
     func manager(for engine: Engine) async throws -> NETunnelProviderManager {
@@ -87,13 +94,14 @@ final class BillowVPNManager {
         manager.isEnabled = true
         try await manager.saveToPreferences()
         try await manager.loadFromPreferences()
-        try manager.connection.startVPNTunnel()
         setSelected(engine)
+        try manager.connection.startVPNTunnel()
     }
 
     func disconnect() async throws {
         let managers = try await NETunnelProviderManager.loadAllFromPreferences()
         for manager in managers where manager.connection.status != .invalid && manager.connection.status != .disconnected {
+            guard Engine.matching(manager.protocolConfiguration) != nil else { continue }
             manager.connection.stopVPNTunnel()
             let state = try await waitForState(.disconnected, connection: manager.connection, timeout: 5)
             guard state == .disconnected || state == .invalid else {
@@ -102,10 +110,27 @@ final class BillowVPNManager {
         }
     }
 
+    /// One preferences read supplies the system connection and live provider
+    /// for all engines in this UI sample.
+    func providerSessionSnapshot() async throws -> [Engine: NEVPNConnection] {
+        let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+        var connections: [Engine: NEVPNConnection] = [:]
+        for engine in Engine.allCases {
+            connections[engine] = managers.first {
+                Engine.matching($0.protocolConfiguration) == engine
+            }?.connection
+        }
+        return connections
+    }
+
     func status(of engine: Engine) async throws -> ProviderStatus? {
-        guard let manager = try await existingManager(for: engine),
-              manager.connection.status == .connected,
-              let session = manager.connection as? NETunnelProviderSession else {
+        let manager = try await existingManager(for: engine)
+        return try await status(connection: manager?.connection)
+    }
+
+    func status(connection: NEVPNConnection?) async throws -> ProviderStatus? {
+        guard connection?.status == .connected,
+              let session = connection as? NETunnelProviderSession else {
             return nil
         }
         let data = try await send(.status, to: session)
@@ -117,7 +142,7 @@ final class BillowVPNManager {
         guard let session = manager.connection as? NETunnelProviderSession else {
             throw BillowVPNError.make(.configurationMissing, "no session for \(engine.bundleId)")
         }
-        _ = try await send(.reload, to: session)
+        try ProviderCommandReply.check(try await send(.reload, to: session))
     }
 
     /// Polls the connection until it reaches `target` or 30 s pass; returns

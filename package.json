@@ -12,6 +12,7 @@
     "test": "vitest run",
     "tauri": "tauri",
     "build:macos": "tauri build",
+    "macos:packet-tunnel": "bash tool/ios/build-macos-packet-tunnel.sh",
     "build:windows": "tauri build --target x86_64-pc-windows-msvc",
     "build:linux": "tauri build --target x86_64-unknown-linux-gnu",
     "build:android": "tauri android build",

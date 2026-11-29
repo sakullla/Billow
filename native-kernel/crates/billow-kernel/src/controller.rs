@@ -335,7 +335,7 @@ impl TcpControllers {
             } else {
                 let existing = available.iter_mut().find(|entry| {
                     entry.is_some_and(|old| old.spec == *spec || (
-                        cfg!(target_os = "ios") && old.listener.local_addr().ok()
+                        cfg!(any(target_os = "ios", all(target_os = "macos", feature = "ios-vpn"))) && old.listener.local_addr().ok()
                             .is_some_and(|addr| spec.parse::<SocketAddr>().ok() == Some(addr))
                     ))
                 }).and_then(Option::take);
@@ -343,7 +343,7 @@ impl TcpControllers {
                     Ok(old.listener.clone())
                 } else {
                     let listener = bind_tcp(spec);
-                    #[cfg(target_os = "ios")]
+                    #[cfg(any(target_os = "ios", all(target_os = "macos", feature = "ios-vpn")))]
                     let listener = listener.or_else(|error| {
                         if startup && !secure && error.kind() == io::ErrorKind::AddrInUse
                             && spec.parse::<SocketAddr>().is_ok_and(|addr| addr.ip().is_loopback())

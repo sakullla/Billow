@@ -1,4 +1,5 @@
 import Foundation
+import NetworkExtension
 
 /// Compiled into billow_iOS and called by the Tauri commands in
 /// `src-tauri/src/ios_vpn.rs` through `BillowMobileBridge.swift`.
@@ -24,17 +25,19 @@ enum BillowMobileEntry {
 
     static func engineStates() async -> [EngineState] {
         let manager = BillowVPNManager.shared
-        let version = activeVersion()
+        let store = AppGroupStore(groupId: manager.appGroupId)
+        let sessions = (try? await manager.providerSessionSnapshot()) ?? [:]
         var states: [EngineState] = []
         for engine in BillowVPNManager.Engine.allCases {
             // Packaging presence and runtime state are different facts: an
             // extension that is installed but not started answers no status.
             let bundle = manager.extensionBundle(engine)
             let installed = bundle != nil
-            let status = installed ? try? await manager.status(of: engine) : nil
-            let connected = installed ? await manager.isConnected(engine: engine) : false
-            let active = status?.version ?? version
-            let directory = active.flatMap { AppGroupStore(groupId: manager.appGroupId)?.versionURL($0) }
+            let connection = installed ? sessions[engine] : nil
+            let connected = connection?.status == .connected
+            let status = connected ? try? await manager.status(connection: connection) : nil
+            let active = installed ? (status?.version ?? (try? store?.activeVersion())) : nil
+            let directory = active.flatMap { store?.versionURL($0) }
             let reportedVersion = status?.embeddedVersion?.replacingOccurrences(of: "^billow-rust +", with: "", options: .regularExpression)
             states.append(EngineState(
                 engine: engine.rawValue,
@@ -46,7 +49,7 @@ enum BillowMobileEntry {
                 startedAtMs: status?.startedAt.map { UInt64($0.timeIntervalSince1970 * 1000) },
                 residentBytes: status?.stats?.residentBytes, controllerPort: status?.stats?.controllerPort,
                 inBytes: status?.stats?.inBytes, outBytes: status?.stats?.outBytes,
-                lastError: installed ? (status?.lastError ?? manager.describeLastError(engine: engine)) : nil
+                lastError: status != nil ? status?.lastError : (installed ? manager.describeLastError(engine: engine) : nil)
             ))
         }
         return states
