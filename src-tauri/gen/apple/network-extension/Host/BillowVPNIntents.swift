@@ -32,7 +32,7 @@ struct ToggleBillowVPNIntent: AppIntent {
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let manager = BillowVPNManager.shared
         let engine = manager.selected()
-        if await manager.isConnected(engine: engine) {
+        if try await manager.isConnected(engine: engine) {
             try await manager.disconnect()
             return .result(dialog: "Billow VPN disconnected.")
         } else {
@@ -53,7 +53,7 @@ struct ConnectBillowVPNIntent: AppIntent {
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let manager = BillowVPNManager.shared
         let engine = manager.selected()
-        if await manager.isConnected(engine: engine) {
+        if try await manager.isConnected(engine: engine) {
             return .result(dialog: "Billow VPN is already connected.")
         }
         let installer = ResourcesInstaller()
@@ -84,7 +84,7 @@ struct BillowVPNStatusIntent: AppIntent {
     func perform() async throws -> some IntentResult & ReturnsValue<Bool> & ProvidesDialog {
         let manager = BillowVPNManager.shared
         let engine = manager.selected()
-        let connected = await manager.isConnected(engine: engine)
+        let connected = try await manager.isConnected(engine: engine)
         let message = connected
             ? IntentDialog("Billow VPN is connected (\(engine.displayName)).")
             : IntentDialog("Billow VPN is disconnected.")

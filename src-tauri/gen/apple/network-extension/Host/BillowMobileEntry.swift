@@ -23,10 +23,11 @@ enum BillowMobileEntry {
         (try? AppGroupStore(groupId: groupId)?.activeVersion()) ?? nil
     }
 
-    static func engineStates() async -> [EngineState] {
+    static func engineStates(loadSessions: () async throws -> [BillowVPNManager.Engine: NEVPNConnection]
+                             = BillowVPNManager.shared.providerSessionSnapshot) async throws -> [EngineState] {
         let manager = BillowVPNManager.shared
+        let sessions = try await loadSessions()
         let store = AppGroupStore(groupId: manager.appGroupId)
-        let sessions = (try? await manager.providerSessionSnapshot()) ?? [:]
         var states: [EngineState] = []
         for engine in BillowVPNManager.Engine.allCases {
             // Packaging presence and runtime state are different facts: an
@@ -34,9 +35,9 @@ enum BillowMobileEntry {
             let bundle = manager.extensionBundle(engine)
             let installed = bundle != nil
             let connection = installed ? sessions[engine] : nil
-            let connected = connection?.status == .connected
-            let status = connected ? try? await manager.status(connection: connection) : nil
-            let active = installed ? (status?.version ?? (try? store?.activeVersion())) : nil
+            let status = try await manager.status(connection: connection)
+            let connected = status != nil
+            let active = connected ? status?.version : (installed ? try? store?.activeVersion() : nil)
             let directory = active.flatMap { store?.versionURL($0) }
             let reportedVersion = status?.embeddedVersion?.replacingOccurrences(of: "^billow-rust +", with: "", options: .regularExpression)
             states.append(EngineState(

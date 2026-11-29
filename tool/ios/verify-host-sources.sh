@@ -46,7 +46,8 @@ cat "$root"/Shared/BillowVPNError.swift tool/ios/status-codec-smoke.swift | xcru
 
 echo "== VPN manager ownership"
 xcrun --sdk macosx swiftc -D BILLOW_ENGINE_HOST "${shared[@]}" \
-  "$root/Host/BillowVPNManager.swift" tool/ios/vpn-manager-smoke.swift -o "$out/manager-smoke"
+  "$root/Host"/{BillowVPNManager,BillowMobileEntry,BillowMobileBridge,ResourcesInstaller}.swift \
+  tool/ios/vpn-manager-smoke.swift -o "$out/manager-smoke"
 "$out/manager-smoke"
 
 echo "== host non-Swift entry (Sources/billow/main.mm)"

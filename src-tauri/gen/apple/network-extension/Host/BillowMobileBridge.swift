@@ -395,11 +395,24 @@ enum BillowMobileHost {
             response = await perform(command: command, object: object)
             semaphore.signal()
         }
-        if semaphore.wait(timeout: .now() + timeout) == .timedOut {
+        if waitForReply(command: command, semaphore: semaphore, timeout: timeout) == .timedOut {
             return encode(errorResponse(BillowVPNError.make(.providerFailed,
                                                             "\(command) timed out after \(Int(timeout)) s")))
         }
         return encode(response)
+    }
+
+    static func waitForReply(command: String, semaphore: DispatchSemaphore,
+                             timeout: TimeInterval) -> DispatchTimeoutResult {
+        switch command {
+        case "engines", "status", "activeVersion", "selected":
+            return semaphore.wait(timeout: .now() + timeout)
+        default:
+            // Saving a VPN configuration can wait for a system permission dialog.
+            // Return to Rust only after a mutating request has actually finished.
+            semaphore.wait()
+            return .success
+        }
     }
 
     private static func perform(command: String,
@@ -407,7 +420,7 @@ enum BillowMobileHost {
         do {
             switch command {
             case "engines":
-                let states = await BillowMobileEntry.engineStates()
+                let states = try await BillowMobileEntry.engineStates()
                 return success(states.map { state in
                     [
                         "engine": state.engine,
@@ -474,12 +487,6 @@ enum BillowMobileHost {
                 let version = try string(object, "version")
                 let manager = BillowVPNManager.shared
                 try await manager.connect(engine: engine, requestedVersion: version)
-                let state = try await manager.waitForState(.connected, engine: engine)
-                guard state == .connected else {
-                    let detail = manager.describeLastError(engine: engine)
-                        ?? "\(engine.rawValue) did not reach connected (status \(state.rawValue))"
-                    throw BillowVPNError.make(.engineStartFailed, detail)
-                }
                 return success(["engine": engine.rawValue, "version": version, "connected": true])
 
             case "disconnect":

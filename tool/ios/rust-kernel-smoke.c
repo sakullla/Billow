@@ -192,6 +192,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    CHECK(billow_ios_vpn_ipv6_enabled() == 1, "IPv6 is enabled by default");
     uint16_t echo_port = argc > 1 ? (uint16_t)atoi(argv[1]) : 0;
     if (echo_port != 0) {
         uint8_t packet[256];
@@ -229,9 +230,17 @@ int main(int argc, char **argv) {
         free(stats);
     }
 
-    // A reload of the same file keeps the tunnel running.
+    char config_path[1024];
+    snprintf(config_path, sizeof(config_path), "%s/config.yaml", dir);
+    FILE *config = fopen(config_path, "a");
+    CHECK(config != NULL, "can update the IPv6 setting");
+    if (config != NULL) {
+        fputs("ipv6: false\n", config);
+        fclose(config);
+    }
     rc = billow_ios_vpn_reload(&error);
     CHECK(rc == 0, "reload succeeds");
+    CHECK(billow_ios_vpn_ipv6_enabled() == 0, "the provider sees the reloaded IPv6 setting");
     if (rc != 0 && error != NULL) {
         printf("reload error: %s\n", error);
         billow_ios_vpn_free_error(error);

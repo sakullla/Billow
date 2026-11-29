@@ -23,6 +23,7 @@
 
 int billow_rust_kernel_image_present(void) { return 0; }
 int32_t billow_rust_kernel_selected(void) { return -1; }
+int32_t billow_rust_kernel_ipv6_enabled(void) { return 0; }
 int32_t billow_rust_kernel_version(char *buf, int size) {
     if (buf != NULL && size > 0) {
         buf[0] = 0;
@@ -77,6 +78,7 @@ void billow_rust_kernel_stop(void) {}
 // model.
 int billow_rust_kernel_image_present(void) { return 1; }
 int32_t billow_rust_kernel_selected(void) { return billow_ios_vpn_selected(); }
+int32_t billow_rust_kernel_ipv6_enabled(void) { return billow_ios_vpn_ipv6_enabled(); }
 
 int32_t billow_rust_kernel_version(char *buf, int size) {
     return billow_ios_vpn_version(buf, size);

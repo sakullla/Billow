@@ -22,6 +22,7 @@ typedef int64_t (*billow_rust_write_fn)(void *ctx, void *packet, uint32_t length
 // them through the bridging header as ordinary C functions.
 int billow_rust_kernel_image_present(void);
 int32_t billow_rust_kernel_selected(void);
+int32_t billow_rust_kernel_ipv6_enabled(void);
 int32_t billow_rust_kernel_version(char *buf, int size);
 // Records the App Group version directory for billow_rust_kernel_selected.
 void billow_rust_kernel_set_home(const char *home);

@@ -836,6 +836,11 @@ impl Tunnel {
         (address.ip().is_loopback() || address.ip().is_unspecified()).then_some(address.port())
     }
 
+    #[cfg(feature = "ios-vpn")]
+    pub(crate) fn ipv6_enabled(&self) -> bool {
+        self.inner.core.upgrade().is_some_and(|core| core.runtime.snapshot().config.ipv6)
+    }
+
     pub fn stats(&self) -> TunnelStats {
         let stats = &self.inner.stats;
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);

@@ -87,17 +87,7 @@ final class MihomoTunnelProvider: NEPacketTunnelProvider {
     // MARK: - Network settings and path
 
     private func configureNetwork(completion: @escaping (Error?) -> Void) {
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
-        settings.mtu = NSNumber(value: ProviderSupport.mtu)
-        let ipv4 = NEIPv4Settings(addresses: [ProviderSupport.tunnelIPv4], subnetMasks: ["255.255.0.0"])
-        ipv4.includedRoutes = [NEIPv4Route.default()]
-        settings.ipv4Settings = ipv4
-        let ipv6 = NEIPv6Settings(addresses: [ProviderSupport.tunnelIPv6],
-                                  networkPrefixLengths: [NSNumber(value: ProviderSupport.tunnelIPv6Prefix)])
-        ipv6.includedRoutes = [NEIPv6Route.default()]
-        settings.ipv6Settings = ipv6
-        // The stack answers DNS on the tunnel address; queries never leak.
-        settings.dnsSettings = NEDNSSettings(servers: [ProviderSupport.tunnelIPv4])
+        let settings = ProviderSupport.networkSettings(ipv6Enabled: true)
         setTunnelNetworkSettings(settings, completionHandler: completion)
     }
 

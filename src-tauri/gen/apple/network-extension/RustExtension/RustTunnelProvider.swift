@@ -16,6 +16,7 @@ final class RustTunnelProvider: NEPacketTunnelProvider {
     private var pathMonitor: NWPathMonitor?
     private var stopping = false
     private var startCompleted = false
+    private var updatingRoutes = false
     private let commandQueue = DispatchQueue(label: "billow.rust.commands")
 
     override func startTunnel(options: [String: NSObject]?,
@@ -49,12 +50,7 @@ final class RustTunnelProvider: NEPacketTunnelProvider {
             completeStart(error: mapped, completionHandler: completionHandler)
             return
         }
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
-        settings.mtu = NSNumber(value: ProviderSupport.mtu)
-        let ipv4 = NEIPv4Settings(addresses: [ProviderSupport.tunnelIPv4], subnetMasks: ["255.255.0.0"])
-        ipv4.includedRoutes = [NEIPv4Route.default()]
-        settings.ipv4Settings = ipv4
-        settings.dnsSettings = NEDNSSettings(servers: [ProviderSupport.tunnelIPv4])
+        let settings = ProviderSupport.networkSettings(ipv6Enabled: billow_rust_kernel_ipv6_enabled() != 0)
         setTunnelNetworkSettings(settings) { [weak self] error in
             guard let self else {
                 completionHandler(BillowVPNError.make(.tunnelSetupFailed, "provider deallocated"))
@@ -112,10 +108,37 @@ final class RustTunnelProvider: NEPacketTunnelProvider {
                                                                              "no running engine")))
                     return
                 }
+                guard !updatingRoutes else {
+                    completionHandler?(reply(error: BillowVPNError.make(.providerFailed, "Updating tunnel routes")))
+                    return
+                }
+                let hadIPv6 = billow_rust_kernel_ipv6_enabled() != 0
                 do {
                     try engine.reload()
-                    self.publishStatus(running: true)
-                    completionHandler?(self.reply(error: nil))
+                    let needsIPv6 = billow_rust_kernel_ipv6_enabled() != 0
+                    guard needsIPv6 != hadIPv6 else {
+                        publishStatus(running: true)
+                        completionHandler?(reply(error: nil))
+                        return
+                    }
+                    updatingRoutes = true
+                    setTunnelNetworkSettings(ProviderSupport.networkSettings(ipv6Enabled: needsIPv6)) { error in
+                        self.commandQueue.async {
+                            self.updatingRoutes = false
+                            guard self.engine === engine && !self.stopping else {
+                                completionHandler?(self.reply(error: BillowVPNError.make(.engineStopped, "Tunnel stopped during reload")))
+                                return
+                            }
+                            if let error {
+                                let failure = BillowVPNError.make(.tunnelSetupFailed, error.localizedDescription, underlying: error)
+                                self.handleRuntimeFailure(failure)
+                                completionHandler?(self.reply(error: failure))
+                            } else {
+                                self.publishStatus(running: true)
+                                completionHandler?(self.reply(error: nil))
+                            }
+                        }
+                    }
                 } catch let error as NSError {
                     completionHandler?(self.reply(error: error))
                 }

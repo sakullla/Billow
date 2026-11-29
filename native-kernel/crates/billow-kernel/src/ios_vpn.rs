@@ -350,6 +350,12 @@ pub extern "C" fn billow_ios_vpn_selected() -> i32 {
     }
 }
 
+/// The active configuration controls the IPv6 route installed by NetworkExtension.
+#[no_mangle]
+pub extern "C" fn billow_ios_vpn_ipv6_enabled() -> i32 {
+    i32::from(lock().tunnel.as_ref().is_some_and(|tunnel| tunnel.ipv6_enabled()))
+}
+
 /// Records the App Group version directory before `selected` runs (the
 /// extension calls this with the validated `<AppGroup>/versions/<version>`
 /// path). Safe to call repeatedly.
