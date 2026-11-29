@@ -69,6 +69,7 @@ const SERVER_FAILURE_TTL: u32 = 5;
 const MAPPING_SIZE: usize = 4096;
 /// Pinned `fakeip.New(Options{Size: 1000})` in-memory store bound.
 const FAKE_IP_STORE_SIZE: usize = 1000;
+const FAKE_IP_RETIRED_SPANS: usize = 8;
 
 const TYPE_A: u16 = 1;
 const TYPE_CNAME: u16 = 5;
@@ -1845,6 +1846,12 @@ impl PoolRange {
             .map(|net| net.contains(ip))
             .unwrap_or(false)
     }
+
+    fn allocates(&self, ip: IpAddr) -> bool {
+        ip.is_ipv4() == self.first.is_ipv4()
+            && !ip_less(ip, self.first)
+            && ip_less(ip, self.last)
+    }
 }
 
 fn masked(prefix: &IpNet) -> IpAddr {
@@ -1865,16 +1872,40 @@ fn masked(prefix: &IpNet) -> IpAddr {
 /// network+4 and wraps at the broadcast address, evicting the reused slot.
 #[derive(Debug)]
 pub(crate) struct FakeIpPool {
-    range: PoolRange,
     state: Arc<Mutex<FakeIpState>>,
 }
 
 #[derive(Debug)]
 struct FakeIpState {
+    range: PoolRange,
     offset: IpAddr,
     cycle: bool,
+    leased_until: Instant,
     by_host: LruCache<String, IpAddr>,
     by_ip: HashMap<IpAddr, String>,
+    retired: std::collections::VecDeque<RetiredFakeIpSpan>,
+}
+
+#[derive(Debug)]
+struct RetiredFakeIpSpan {
+    first: IpAddr,
+    end: IpAddr,
+    leased_until: Instant,
+}
+
+impl RetiredFakeIpSpan {
+    fn contains(&self, ip: IpAddr) -> bool {
+        ip.is_ipv4() == self.first.is_ipv4()
+            && !ip_less(ip, self.first)
+            && ip_less(ip, self.end)
+    }
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct SavedFakeIpSpan {
+    first: IpAddr,
+    end: IpAddr,
+    leased_seconds: u32,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -1884,6 +1915,10 @@ struct SavedFakeIpPool {
     offset: IpAddr,
     cycle: bool,
     entries: Vec<(IpAddr, String)>,
+    #[serde(default)]
+    leased_seconds: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retired: Vec<SavedFakeIpSpan>,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -1931,12 +1966,14 @@ impl FakeIpPool {
     fn new(prefix: &IpNet) -> Result<FakeIpPool, DnsError> {
         let range = PoolRange::new(prefix)?;
         Ok(FakeIpPool {
-            range,
             state: Arc::new(Mutex::new(FakeIpState {
+                range,
                 offset: add_offset(range.first, u128::MAX), // first - 1
                 cycle: false,
+                leased_until: Instant::now(),
                 by_host: LruCache::sparse(NonZeroUsize::new(FAKE_IP_STORE_SIZE).unwrap()),
                 by_ip: HashMap::new(),
+                retired: Default::default(),
             })),
         })
     }
@@ -1947,27 +1984,50 @@ impl FakeIpPool {
 
     fn save(&self) -> SavedFakeIpPool {
         let state = self.state();
+        let now = Instant::now();
+        let remaining = |until: Instant| {
+            let duration = until.saturating_duration_since(now);
+            u32::try_from(duration.as_secs() + u64::from(duration.subsec_nanos() != 0))
+                .unwrap_or(u32::MAX)
+        };
         SavedFakeIpPool {
-            first: self.range.first,
-            last: self.range.last,
+            first: state.range.first,
+            last: state.range.last,
             offset: state.offset,
             cycle: state.cycle,
             entries: state.by_host.iter().rev().map(|(host, ip)| (*ip, host.clone())).collect(),
+            leased_seconds: remaining(state.leased_until),
+            retired: state.retired.iter().map(|span| SavedFakeIpSpan {
+                first: span.first,
+                end: span.end,
+                leased_seconds: remaining(span.leased_until),
+            }).collect(),
         }
     }
 
     fn restore(&self, saved: SavedFakeIpPool) {
-        if saved.first != self.range.first || saved.last != self.range.last
-            || !self.range.contains(saved.offset) || !ip_less(saved.offset, self.range.last)
+        let mut state = self.state();
+        let range = state.range;
+        if saved.first != range.first || saved.last != range.last
+            || !range.contains(saved.offset) || !ip_less(saved.offset, range.last)
         {
             return;
         }
-        let mut state = self.state();
+        let now = Instant::now();
         state.offset = saved.offset;
         state.cycle = saved.cycle;
+        state.leased_until = now + Duration::from_secs(u64::from(saved.leased_seconds));
+        state.retired.extend(saved.retired.into_iter().take(FAKE_IP_RETIRED_SPANS).filter_map(|span| {
+            (span.first.is_ipv4() == range.first.is_ipv4() && ip_less(span.first, span.end))
+                .then(|| RetiredFakeIpSpan {
+                    first: span.first,
+                    end: span.end,
+                    leased_until: now + Duration::from_secs(u64::from(span.leased_seconds)),
+                })
+        }));
         for (ip, host) in saved.entries.into_iter().take(FAKE_IP_STORE_SIZE) {
-            if ip_less(ip, self.range.first) || !ip_less(ip, self.range.last)
-                || ip.is_ipv4() != self.range.first.is_ipv4() || host.is_empty() || host.len() > 253
+            if (!range.allocates(ip) && !state.retired.iter().any(|span| span.contains(ip)))
+                || host.is_empty() || host.len() > 253
                 || state.by_host.contains(&host) || state.by_ip.contains_key(&ip)
             {
                 continue;
@@ -1977,35 +2037,75 @@ impl FakeIpPool {
         }
     }
 
-    fn lookup(&self, host: &str) -> IpAddr {
-        let mut state = self.state();
-        if let Some(ip) = state.by_host.get(host) {
-            return *ip;
+    // Keep the store across a range change, as Mihomo does, but restart the
+    // allocator in the new range. Every DNS generation sees the same cursor.
+    fn inherit(&mut self, old: &Self) {
+        let range = self.state().range;
+        let mut state = old.state();
+        if state.range != range {
+            let end = if state.cycle { state.range.last } else { add_offset(state.offset, 1) };
+            if ip_less(state.range.first, end) {
+                let first = state.range.first;
+                let leased_until = state.leased_until;
+                state.record_retired(RetiredFakeIpSpan { first, end, leased_until });
+            }
+            state.range = range;
+            state.offset = add_offset(range.first, u128::MAX);
+            state.cycle = false;
+            state.leased_until = Instant::now();
         }
+        self.state = old.state.clone();
+    }
+
+    fn lookup(&self, host: &str, ttl: u32) -> Option<IpAddr> {
+        let mut state = self.state();
+        let now = Instant::now();
+        let leased_until = now + Duration::from_secs(u64::from(ttl));
+        if let Some(&ip) = state.by_host.get(host) {
+            if state.range.allocates(ip) {
+                state.leased_until = state.leased_until.max(leased_until);
+            }
+            for span in state.retired.iter_mut().filter(|span| span.contains(ip)) {
+                span.leased_until = span.leased_until.max(leased_until);
+            }
+            return Some(ip);
+        }
+        let range = state.range;
         let next = add_offset(state.offset, 1);
-        let (offset, cycle) = if !ip_less(next, self.range.last) {
-            (self.range.first, true)
-        } else {
-            (next, state.cycle)
+        let (offset, cycle) = match state.available(next, range.last, now) {
+            Some(ip) => (ip, state.cycle),
+            // While old overlapping slots are reserved, the remaining
+            // capacity may be much smaller than the configured range. Do
+            // not immediately wrap onto a live lease in that smaller space.
+            None if state.leased_until > now && state.has_live_overlap(now) => return None,
+            None => (state.available(range.first, next.min(range.last), now)?, true),
         };
         if let Some(previous) = state.by_ip.remove(&offset) {
             state.by_host.pop(&previous);
         }
         state.offset = offset;
         state.cycle = cycle;
+        state.leased_until = state.leased_until.max(leased_until);
         if let Some((_, evicted_ip)) = state.by_host.push(host.to_owned(), offset) {
             state.by_ip.remove(&evicted_ip);
         }
         state.by_ip.insert(offset, host.to_owned());
-        offset
+        Some(offset)
     }
 
     fn look_back(&self, ip: IpAddr) -> Option<String> {
+        self.reverse(ip).0
+    }
+
+    fn reverse(&self, ip: IpAddr) -> (Option<String>, bool) {
         let mut state = self.state();
+        let classified = state.is_synthetic(ip);
         let FakeIpState { by_host, by_ip, .. } = &mut *state;
-        let host = by_ip.get(&ip)?;
-        by_host.get(host);
-        Some(host.clone())
+        let host = by_ip.get(&ip).cloned();
+        if let Some(host) = &host {
+            by_host.get(host);
+        }
+        (host, classified)
     }
 
     fn exists(&self, ip: IpAddr) -> bool {
@@ -2014,10 +2114,68 @@ impl FakeIpPool {
 
     fn clear(&self) {
         let mut state = self.state();
+        // A flush invalidates mappings, but clients can still use addresses
+        // that DNS has already issued. Retain their synthetic identity.
+        let end = if state.cycle { state.range.last } else { add_offset(state.offset, 1) };
+        if ip_less(state.range.first, end) {
+            let first = state.range.first;
+            let leased_until = Instant::now();
+            state.record_retired(RetiredFakeIpSpan { first, end, leased_until });
+        }
         state.by_host.clear();
         state.by_ip.clear();
         state.cycle = false;
-        state.offset = add_offset(self.range.first, u128::MAX);
+        state.offset = add_offset(state.range.first, u128::MAX);
+        state.leased_until = Instant::now();
+    }
+}
+
+impl FakeIpState {
+    fn is_synthetic(&self, ip: IpAddr) -> bool {
+        let range = self.range;
+        (range.contains(ip) && ip != range.gateway && ip != range.last)
+            || self.by_ip.contains_key(&ip)
+            || self.retired.iter().any(|span| span.contains(ip))
+    }
+
+    fn record_retired(&mut self, mut newest: RetiredFakeIpSpan) {
+        self.retired.retain(|span| {
+            if newest.end < span.first || span.end < newest.first {
+                return true;
+            }
+            newest.first = newest.first.min(span.first);
+            newest.end = newest.end.max(span.end);
+            newest.leased_until = newest.leased_until.max(span.leased_until);
+            false
+        });
+        if self.retired.len() == FAKE_IP_RETIRED_SPANS {
+            // Prefer retaining recent, still-advertised identities.
+            let now = Instant::now();
+            let expired = self.retired.iter().position(|span| span.leased_until <= now);
+            self.retired.remove(expired.unwrap_or(0));
+        }
+        self.retired.push_back(newest);
+    }
+
+    fn available(&self, mut ip: IpAddr, end: IpAddr, now: Instant) -> Option<IpAddr> {
+        while ip_less(ip, end) {
+            match self.retired.iter()
+                .filter(|span| span.leased_until > now && span.contains(ip))
+                .map(|span| span.end).max()
+            {
+                Some(next) => ip = next,
+                None => return Some(ip),
+            }
+        }
+        None
+    }
+
+    fn has_live_overlap(&self, now: Instant) -> bool {
+        self.retired.iter().any(|span| {
+            span.leased_until > now
+                && ip_less(span.first, self.range.last)
+                && ip_less(self.range.first, span.end)
+        })
     }
 }
 
@@ -2059,8 +2217,7 @@ impl Enhancer {
         let Some(pool) = self.pool_for(ip) else {
             return false;
         };
-        let range = pool.range;
-        range.contains(ip) && ip != range.gateway && ip != range.last
+        pool.state().is_synthetic(ip)
     }
 
     fn is_fake_broadcast(&self, ip: IpAddr) -> bool {
@@ -2068,7 +2225,7 @@ impl Enhancer {
             return false;
         }
         self.pool_for(ip)
-            .is_some_and(|pool| pool.range.last == ip)
+            .is_some_and(|pool| pool.state().range.last == ip)
     }
 
     fn is_exist_fake_ip(&self, ip: IpAddr) -> bool {
@@ -2084,6 +2241,10 @@ impl Enhancer {
                 return Some(host);
             }
         }
+        self.find_redirect_host(ip)
+    }
+
+    fn find_redirect_host(&self, ip: IpAddr) -> Option<String> {
         let now = Instant::now();
         self.mapping
             .iter()
@@ -2422,24 +2583,23 @@ impl DnsService {
     /// Share the live allocator by address family. An in-flight DNS query can
     /// still finish on the old runtime once its replacement is visible.
     pub(crate) fn install_fake_ip(&self, previous: Option<&DnsService>, path: Option<PathBuf>) {
-        let path = {
-            let mut enhancer = self.enhancer.lock().unwrap_or_else(|error| error.into_inner());
-            if let Some(previous) = previous {
+        let mut enhancer = self.enhancer.lock().unwrap_or_else(|error| error.into_inner());
+        let path = if enhancer.fake_enabled() { path } else { None };
+        if let Some(previous) = previous {
+            // If the replacement disables storage, the last on-disk
+            // snapshot must describe the previous configured range.
+            previous.retire_fake_ip(path.as_deref());
+            if enhancer.fake_enabled() {
                 let old = previous.enhancer.lock().unwrap_or_else(|error| error.into_inner());
                 let Enhancer { pool4, pool6, .. } = &mut *enhancer;
                 for (pool, old_pool) in [(pool4, &old.pool4), (pool6, &old.pool6)] {
                     if let (Some(pool), Some(old_pool)) = (pool, old_pool) {
-                        if pool.range == old_pool.range {
-                            pool.state = old_pool.state.clone();
-                        }
+                        pool.inherit(old_pool);
                     }
                 }
             }
-            if enhancer.fake_enabled() { path } else { None }
-        };
-        if let Some(previous) = previous {
-            previous.retire_fake_ip(path.as_deref());
         }
+        drop(enhancer);
         *self.fake_ip_path.lock().unwrap_or_else(|error| error.into_inner()) = path;
         self.persist_fake_ip();
     }
@@ -2501,22 +2661,26 @@ impl DnsService {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if enhancer.mapping_enabled() && host.is_empty() {
             let current_ip = ip;
-            let mapped = current_ip.and_then(|ip| enhancer.find_host_by_ip(ip));
+            if let Some(ip) = current_ip {
+                if let Some(pool) = enhancer.pool_for(ip) {
+                    let (mapped, synthetic) = pool.reverse(ip);
+                    if let Some(mapped) = mapped {
+                        return Ok((mapped, None));
+                    }
+                    if synthetic {
+                        return Err(format!("fake DNS record {ip} missing"));
+                    }
+                }
+            }
+            let mapped = current_ip.and_then(|ip| enhancer.find_redirect_host(ip));
             if let Some(mapped) = mapped {
                 host = mapped;
-                let is_fake = current_ip.is_some_and(|ip| enhancer.is_fake_ip(ip));
-                if is_fake {
-                    ip = None;
-                } else if let Some((HostValue::Ips(ips), true)) = self.hosts.search(&host, false) {
+                if let Some((HostValue::Ips(ips), true)) = self.hosts.search(&host, false) {
                     if let Some(chosen) = ips.first() {
                         ip = Some(*chosen);
                     }
                 } else if let Some((HostValue::Domain(domain), _)) = self.hosts.search(&host, true) {
                     host = domain;
-                }
-            } else if let Some(ip_value) = current_ip {
-                if enhancer.is_fake_ip(ip_value) {
-                    return Err(format!("fake DNS record {ip_value} missing"));
                 }
             }
         } else if let Some((HostValue::Domain(domain), _)) = self.hosts.search(&host, true) {
@@ -3040,21 +3204,13 @@ impl DnsService {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if enhancer.fake_enabled() && !enhancer.should_skip(&host) {
                 match q.qtype {
-                    TYPE_A => {
-                        message = Some(match &enhancer.pool4 {
-                            Some(pool) => {
-                                let ip = pool.lookup(&host);
-                                fake_answer(0, q, ip, enhancer.ttl)
-                            }
-                            None => Message::empty_answer(0, q),
-                        });
-                    }
-                    TYPE_AAAA => {
-                        message = Some(match &enhancer.pool6 {
-                            Some(pool) => {
-                                let ip = pool.lookup(&host);
-                                fake_answer(0, q, ip, enhancer.ttl)
-                            }
+                    TYPE_A | TYPE_AAAA => {
+                        let pool = if q.qtype == TYPE_A { &enhancer.pool4 } else { &enhancer.pool6 };
+                        message = Some(match pool {
+                            Some(pool) => match pool.lookup(&host, enhancer.ttl) {
+                                Some(ip) => fake_answer(0, q, ip, enhancer.ttl),
+                                None => Message::rcode_answer(0, q, 2),
+                            },
                             None => Message::empty_answer(0, q),
                         });
                     }

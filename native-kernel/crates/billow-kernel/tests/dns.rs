@@ -1613,7 +1613,9 @@ dns:
     kernel.reload(&changed).unwrap();
     let dns = kernel.dns().unwrap();
     assert_eq!(dns.find_host_by_ip(retained).as_deref(), Some("hot.test"));
-    assert_eq!(dns.find_host_by_ip(old_v6), None);
+    assert_eq!(dns.find_host_by_ip(old_v6).as_deref(), Some("old.test"));
+    assert_eq!(dns.pre_handle("", Some(old_v6)), Ok(("old.test".into(), None)));
+    assert_eq!(issue_fake_ip(&dns, "old.test", TYPE_AAAA).await, old_v6);
     let new_v6 = issue_fake_ip(&dns, "current.test", TYPE_AAAA).await;
     assert_eq!(new_v6, "fd00:cafe::4".parse::<IpAddr>().unwrap());
     kernel.stop().unwrap();
@@ -1622,10 +1624,99 @@ dns:
     let dns = kernel.dns().unwrap();
     assert_eq!(dns.find_host_by_ip(retained).as_deref(), Some("hot.test"));
     assert_eq!(dns.find_host_by_ip(evicted), None);
-    assert_eq!(dns.find_host_by_ip(old_v6), None);
+    assert_eq!(dns.pre_handle("", Some(old_v6)), Ok(("old.test".into(), None)));
     assert_eq!(dns.find_host_by_ip(new_v6).as_deref(), Some("current.test"));
+    let last_saved = issue_fake_ip(&dns, "last-saved.test", TYPE_AAAA).await;
+    let disable_during_change = changed
+        .replace("store-fake-ip: true", "store-fake-ip: false")
+        .replace("fd00:cafe::1/96", "fd00:d00d::1/96");
+    kernel.reload(&disable_during_change).unwrap();
+    let dns = kernel.dns().unwrap();
+    let unsaved = issue_fake_ip(&dns, "memory-only.test", TYPE_AAAA).await;
+    assert_eq!(unsaved, "fd00:d00d::4".parse::<IpAddr>().unwrap());
+    kernel.stop().unwrap();
+
+    let mut kernel = start(&changed);
+    let dns = kernel.dns().unwrap();
+    assert_eq!(dns.find_host_by_ip(new_v6).as_deref(), Some("current.test"));
+    assert_eq!(dns.find_host_by_ip(last_saved).as_deref(), Some("last-saved.test"));
+    assert_eq!(dns.find_host_by_ip(unsaved), None);
     kernel.stop().unwrap();
     let _ = std::fs::remove_dir_all(cache);
+}
+
+#[tokio::test]
+async fn fake_ip_reload_drops_evicted_old_range_targets_before_dialing() {
+    let upstream = spawn_udp_dns(HashMap::new());
+    let config = format!(
+        r#"mixed-port: {}
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 127.0.0.1/24
+  nameserver: ['udp://127.0.0.1:{}']
+rules: ['MATCH,DIRECT']
+"#,
+        free_port(), upstream.port,
+    );
+    let mut kernel = start_kernel(&config);
+    let previous = kernel.dns().unwrap();
+    let old = issue_fake_ip(&previous, "stale.test", TYPE_A).await;
+    assert_eq!(old, "127.0.0.4".parse::<IpAddr>().unwrap());
+    let changed = config.replace("127.0.0.1/24", "127.1.0.1/16");
+    kernel.reload(&changed).unwrap();
+    let current = kernel.dns().unwrap();
+    assert_eq!(current.pre_handle("", Some(old)), Ok(("stale.test".into(), None)));
+    assert_eq!(issue_fake_ip(&current, "stale.test", TYPE_A).await, old);
+    for index in 0..1000 {
+        issue_fake_ip(&current, &format!("new-{index}.test"), TYPE_A).await;
+    }
+    assert!(current.find_host_by_ip(old).is_none());
+    assert!(current.pre_handle("", Some(old)).is_err());
+
+    let sentinel = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
+    let target = SocketAddr::new(old, sentinel.local_addr().unwrap().port());
+    let (_stream, status) = http_connect(kernel.listen_addr(), &target.to_string()).await.unwrap();
+    assert!(status.contains("502"), "{status}");
+    assert!(tokio::time::timeout(Duration::from_millis(100), sentinel.accept()).await.is_err());
+    kernel.stop().unwrap();
+}
+
+#[tokio::test]
+async fn fake_ip_reload_skips_still_advertised_overlapping_slots() {
+    let upstream = spawn_udp_dns(HashMap::new());
+    let config = format!(
+        r#"mixed-port: {}
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-ttl: 60
+  nameserver: ['udp://127.0.0.1:{}']
+"#,
+        free_port(), upstream.port,
+    );
+    let mut kernel = start_kernel(&config);
+    let previous = kernel.dns().unwrap();
+    let first = issue_fake_ip(&previous, "first.test", TYPE_A).await;
+    let second = issue_fake_ip(&previous, "second.test", TYPE_A).await;
+    let replaced = config.replace("198.18.0.1/16", "198.18.0.1/29");
+    kernel.reload(&replaced).unwrap();
+    let current = kernel.dns().unwrap();
+
+    // The old runtime may answer an in-flight query after the new one
+    // publishes. It must skip the same still-live old slots.
+    let third = issue_fake_ip(&previous, "third.test", TYPE_A).await;
+    assert_eq!([first, second, third], ["198.18.0.4", "198.18.0.5", "198.18.0.6"].map(|s| s.parse::<IpAddr>().unwrap()));
+    let exhausted = current.answer_query(&dns_query_packet("fourth.test", TYPE_A)).await;
+    assert_eq!(exhausted[3] & 0x0f, 2);
+    assert!(first_answer_ip(&exhausted).is_none());
+    for (ip, name) in [(first, "first.test"), (second, "second.test"), (third, "third.test")] {
+        assert_eq!(current.pre_handle("", Some(ip)), Ok((name.into(), None)));
+    }
+    let unissued = "198.18.0.31".parse::<IpAddr>().unwrap();
+    assert_eq!(current.pre_handle("", Some(unissued)), Ok((String::new(), Some(unissued))));
+    kernel.stop().unwrap();
 }
 
 // ---------------------------------------------------------------------------

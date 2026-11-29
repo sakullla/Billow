@@ -1443,6 +1443,7 @@ struct ProxyUdpAssociation {
 
 struct DirectUdpAssociation {
     proxy: Option<Arc<crate::proxies::Proxy>>,
+    fake_host: Option<Arc<str>>,
     socket: Arc<tokio::net::UdpSocket>,
     reader: tokio::task::JoinHandle<()>,
 }
@@ -1574,6 +1575,9 @@ async fn handle_datagram(
     {
         Ok(target) => target,
         Err(reason) => {
+            direct.remove(&key);
+            associations.remove(&key);
+            flows.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&key);
             tracing::warn!(dst = %datagram.dst, reason, "tunnel UDP destination mapping failed");
             inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
             return;
@@ -1595,10 +1599,13 @@ async fn handle_datagram(
         route::Route::Direct => None,
         route::Route::Proxy { proxy, .. } => Some(proxy),
     };
+    let fake_host = fake_ip.then_some(target.host.as_str());
     match proxy {
         proxy if proxy.as_ref().is_none_or(|proxy| matches!(proxy.protocol, crate::proxies::Protocol::Direct)) => {
             associations.remove(&key);
-            if direct.get(&key).is_some_and(|active| active.proxy != proxy) {
+            if direct.get(&key).is_some_and(|active| {
+                active.proxy != proxy || active.fake_host.as_deref() != fake_host
+            }) {
                 direct.remove(&key);
             }
             if !direct.contains_key(&key) {
@@ -1625,7 +1632,12 @@ async fn handle_datagram(
                         }
                         let socket = Arc::new(socket);
                         let reader = tokio::spawn(direct_reader(socket.clone(), key, reply_tx.clone()));
-                        direct.insert(key, DirectUdpAssociation { proxy, socket, reader });
+                        direct.insert(key, DirectUdpAssociation {
+                            proxy,
+                            fake_host: fake_host.map(Arc::from),
+                            socket,
+                            reader,
+                        });
                     }
                     Err(error) => {
                         tracing::warn!(%error, "UDP DIRECT bind failed");
@@ -1642,7 +1654,6 @@ async fn handle_datagram(
         }
         Some(proxy) => {
             direct.remove(&key);
-            let fake_host = fake_ip.then_some(target.host.as_str());
             if associations.get(&key).is_some_and(|active| {
                 active.name != proxy.name
                     || active.fake_host.as_deref() != fake_host

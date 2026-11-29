@@ -1332,7 +1332,8 @@ rules: ['DOMAIN,udp-v4.test,DIRECT', 'DOMAIN,udp-v6.test,DIRECT', 'MATCH,REJECT'
         question.extend_from_slice(b"\x04test\0");
         question.extend_from_slice(&[0, qtype, 0, 1]);
         let dns_target = "198.19.0.1:53".parse().unwrap();
-        let answer = tunnel_udp_exchange(&device, DEVICE_IP, dns_target, &question).await;
+        let source = SocketAddr::new(DEVICE_IP, device.next_port());
+        let answer = tunnel_udp_exchange(&device, source, dns_target, &question).await;
         assert_eq!(&answer[6..8], &[0, 1]);
         fake.push(if qtype == 1 {
             IpAddr::from(<[u8; 4]>::try_from(&answer[answer.len() - 4..]).unwrap())
@@ -1363,7 +1364,8 @@ rules: ['DOMAIN,udp-v4.test,DIRECT', 'DOMAIN,udp-v6.test,DIRECT', 'MATCH,REJECT'
         }
         for (index, src) in [DEVICE_IP, "fd00:beef::2".parse().unwrap()].into_iter().enumerate() {
             let target = SocketAddr::new(fake[index], peers[index].0);
-            let reply = tunnel_udp_exchange(&device, src, target, payload).await;
+            let source = SocketAddr::new(src, device.next_port());
+            let reply = tunnel_udp_exchange(&device, source, target, payload).await;
             assert_eq!(&reply, payload);
         }
     }
@@ -1376,23 +1378,83 @@ rules: ['DOMAIN,udp-v4.test,DIRECT', 'DOMAIN,udp-v6.test,DIRECT', 'MATCH,REJECT'
 
 async fn tunnel_udp_exchange(
     device: &Device,
-    source: IpAddr,
+    source: SocketAddr,
     target: SocketAddr,
     data: &[u8],
 ) -> Vec<u8> {
-    let port = device.next_port();
-    let packet = ipstack::build_udp_packet(source, target.ip(), port, target.port(), data, 64).unwrap();
+    let packet = ipstack::build_udp_packet(
+        source.ip(), target.ip(), source.port(), target.port(), data, 64,
+    ).unwrap();
     device.send(&packet);
     let reply = |packet: &[u8]| {
         let ip = ipstack::parse_ip_packet(packet).ok()?;
-        if (ip.src, ip.dst) != (target.ip(), source) {
+        if (ip.src, ip.dst) != (target.ip(), source.ip()) {
             return None;
         }
         let udp = ipstack::parse_udp(&ip).ok()?;
-        ((udp.src_port, udp.dst_port) == (target.port(), port)).then(|| udp.payload.to_vec())
+        ((udp.src_port, udp.dst_port) == (target.port(), source.port())).then(|| udp.payload.to_vec())
     };
     let packets = device.sink.wait_for(|packets| packets.iter().any(|packet| reply(packet).is_some())).await;
     packets.iter().find_map(|packet| reply(packet)).expect("UDP reply")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fake_ip_udp_reuse_switches_the_direct_peer_for_the_same_device_socket() {
+    let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = first.local_addr().unwrap().port();
+    let second = UdpSocket::bind(("::1", port)).await.unwrap();
+    let (dns, _) = spawn_a_record_dns();
+    let config = format!(
+        r#"mixed-port: {}
+ipv6: true
+hosts: {{'first.test': 127.0.0.1, 'second.test': '::1'}}
+dns:
+  enable: true
+  use-hosts: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.19.0.1/29
+  nameserver: ['udp://127.0.0.1:{dns}']
+rules: ['DOMAIN,first.test,DIRECT', 'DOMAIN,second.test,DIRECT', 'MATCH,REJECT']
+"#,
+        free_port(),
+    );
+    let device = Device::start(&config, TunnelOptions::default());
+    let mut fake = Vec::new();
+    let source = SocketAddr::new(DEVICE_IP, device.next_port());
+    for (lookup, label) in [b"first".as_slice(), b"pad-a", b"pad-b", b"second"].into_iter().enumerate() {
+        let mut question = vec![0x17, 0x03, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        question.push(label.len() as u8);
+        question.extend_from_slice(label);
+        question.extend_from_slice(b"\x04test\0\0\x01\0\x01");
+        let dns_source = SocketAddr::new(DEVICE_IP, device.next_port());
+        let answer = tunnel_udp_exchange(&device, dns_source, "198.19.0.1:53".parse().unwrap(), &question).await;
+        assert_eq!(&answer[6..8], &[0, 1]);
+        let ip = IpAddr::from(<[u8; 4]>::try_from(&answer[answer.len() - 4..]).unwrap());
+        fake.push(ip);
+        if lookup == 0 {
+            let toward_first = tunnel_udp_exchange(&device, source, SocketAddr::new(ip, port), b"old peer");
+            let peer = echo_tunnel_datagram(&first, b"old peer");
+            let (reply, ()) = tokio::join!(toward_first, peer);
+            assert_eq!(reply, b"old peer");
+        }
+    }
+    assert_eq!(fake, ["198.19.0.4", "198.19.0.5", "198.19.0.6", "198.19.0.4"].map(|s| s.parse::<IpAddr>().unwrap()));
+
+    let toward_second = tunnel_udp_exchange(&device, source, SocketAddr::new(fake[3], port), b"new peer");
+    let peer = echo_tunnel_datagram(&second, b"new peer");
+    let (reply, ()) = tokio::join!(toward_second, peer);
+    assert_eq!(reply, b"new peer");
+    let mut unexpected = [0; 32];
+    assert!(tokio::time::timeout(Duration::from_millis(100), first.recv_from(&mut unexpected)).await.is_err());
+    device.tunnel.stop();
+}
+
+async fn echo_tunnel_datagram(socket: &UdpSocket, expected: &[u8]) {
+    let mut payload = [0; 32];
+    let (len, source) = tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut payload))
+        .await.expect("direct UDP reached the selected peer").unwrap();
+    assert_eq!(&payload[..len], expected);
+    socket.send_to(expected, source).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
