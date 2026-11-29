@@ -274,6 +274,13 @@ pub(crate) struct RuntimeSnapshot {
     pub(crate) skip_auth_prefixes: std::sync::RwLock<Option<Vec<crate::config::ipnet_like::IpNet>>>,
 }
 
+struct PreparedReload {
+    next: Arc<RuntimeSnapshot>,
+    caches: crate::provider::ReloadCaches,
+    base_providers: Arc<crate::provider::RuleProviders>,
+    base_cache_revision: u64,
+}
+
 impl RuntimeSnapshot {
     fn skip_inbound_auth(&self, address: IpAddr) -> bool {
         let address = address.to_canonical();
@@ -464,7 +471,7 @@ impl ControlCore {
     }
 
     /// Validate `yaml` against the live generation and build a replacement.
-    fn build_reload(&self, loaded: &LoadedConfig) -> Result<Arc<RuntimeSnapshot>, StartError> {
+    fn build_reload(&self, loaded: &LoadedConfig) -> Result<PreparedReload, StartError> {
         let current = self.runtime.snapshot();
         if !loaded.config.controller.same_local_listeners(&current.config.controller) {
             return Err(StartError::Config(ConfigError::Unsupported(
@@ -474,6 +481,9 @@ impl ControlCore {
         }
         // Reload takes its compatible Fake-IP state from the actual live
         // generation at install time. A disk snapshot is only for cold start.
+        let base_providers = current.providers.clone();
+        let base_cache_revision = base_providers.lock_commits().revision;
+        let mut caches = crate::provider::ReloadCaches::default();
         let (next, _) = build_runtime(
             loaded,
             &self.geodata_dir,
@@ -481,12 +491,14 @@ impl ControlCore {
             self.limits,
             &self.options,
             None,
+            Some(&mut caches),
         )?;
-        Ok(next)
+        Ok(PreparedReload { next, caches, base_providers, base_cache_revision })
     }
 
     /// Swap the live generation; the old one is released by its last session.
-    pub fn install_reload(self: &Arc<Self>, next: Arc<RuntimeSnapshot>) -> Result<(), StartError> {
+    fn install_reload(self: &Arc<Self>, prepared: PreparedReload) -> Result<(), StartError> {
+        let PreparedReload { next, caches, base_providers, base_cache_revision } = prepared;
         let _guard = self.reload_lock.lock().unwrap_or_else(|error| error.into_inner());
         let current = self.runtime.snapshot();
         let handle = self.runtime_handle.lock()
@@ -505,6 +517,16 @@ impl ControlCore {
         let dns_changed = dns_addr(&next) != dns_addr(&current);
         let dns = if dns_changed { prepare_dns(&next)? } else { None };
         drop(_runtime);
+        let mut provider_commit = current.providers.lock_commits();
+        if caches.uses_cache
+            && (!Arc::ptr_eq(&base_providers, &current.providers)
+                || base_cache_revision != provider_commit.revision)
+        {
+            return Err(StartError::Config(ConfigError::InvalidValue(
+                "provider caches changed while building the replacement configuration".into(),
+            )));
+        }
+        let installed_caches = caches.install()?;
         self.apply_tun(next.config.clone())?;
         if let Some(dns) = &next.dns {
             dns.install_fake_ip(
@@ -523,7 +545,10 @@ impl ControlCore {
         {
             let _ = stop.send(true);
         }
+        provider_commit.retired = true;
         let old = self.runtime.replace(next.clone());
+        installed_caches.commit();
+        drop(provider_commit);
         self.listener_updates.send_replace(Some(Arc::new(next_listeners)));
         self.controller_updates.send_replace(controllers);
         if dns_changed {
@@ -714,6 +739,7 @@ impl Kernel {
             limits,
             options,
             options.fake_ip_cache_path(&loaded.config),
+            None,
         )?;
         let config = runtime.config.clone();
         let counters = Arc::new(Counters::default());
@@ -1053,6 +1079,7 @@ fn build_runtime(
     limits: Limits,
     options: &KernelOptions,
     fake_ip_cache_path: Option<PathBuf>,
+    reload_caches: Option<&mut crate::provider::ReloadCaches>,
 ) -> Result<(Arc<RuntimeSnapshot>, Vec<String>), StartError> {
     let config = Arc::new(loaded.config.clone());
     let mut warnings = loaded.warnings.clone();
@@ -1064,7 +1091,13 @@ fn build_runtime(
 
     // 1. Read every provider vehicle. The payloads decide which geodata files
     //    are needed (a classical provider may use GEOSITE/GEOIP).
-    let prepared = crate::provider::prepare(&config, base_dir, &tls)?;
+    let prepared = if let Some(caches) = reload_caches {
+        let (prepared, staged) = crate::provider::prepare_reload(&config, base_dir, &tls)?;
+        *caches = staged;
+        prepared
+    } else {
+        crate::provider::prepare(&config, base_dir, &tls)?
+    };
     warnings.extend(prepared.warnings.iter().cloned());
     let requirements = prepared.requirements.clone();
     // 2. Load only the referenced geodata. A missing file is a named error.

@@ -632,6 +632,357 @@ fn reload_swaps_generation_and_keeps_the_old_one_on_failure() {
     }
 }
 
+struct ReloadHttpFixture {
+    addr: SocketAddr,
+    stop: std::sync::mpsc::Sender<()>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ReloadHttpFixture {
+    fn start(mut reply: impl FnMut(&str) -> String + Send + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || loop {
+            let (mut stream, _) = match listener.accept() {
+                Ok(connection) => connection,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    match stopped.recv_timeout(Duration::from_millis(5)) {
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        _ => break,
+                    }
+                }
+                Err(error) => panic!("accept reload fixture: {error}"),
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+                assert!(head.len() < 8192, "oversized fixture request");
+            }
+            let head = std::str::from_utf8(&head).unwrap();
+            let path = head.split_whitespace().nth(1).unwrap();
+            let body = reply(path);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            ).unwrap();
+        });
+        Self { addr, stop, worker: Some(worker) }
+    }
+}
+
+impl Drop for ReloadHttpFixture {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        let result = self.worker.take().unwrap().join();
+        if !std::thread::panicking() {
+            result.unwrap();
+        }
+    }
+}
+
+fn reload_resource_config(
+    mixed: u16,
+    controller: u16,
+    rules: SocketAddr,
+    nodes: SocketAddr,
+) -> String {
+    format!(r#"mixed-port: {mixed}
+external-controller: 127.0.0.1:{controller}
+secret: {SECRET}
+hosts:
+  old.probe.invalid: 127.0.0.1
+  next.probe.invalid: 127.0.0.1
+rule-providers:
+  sample:
+    type: http
+    behavior: classical
+    format: yaml
+    url: http://{rules}/rules
+    path: cache/rules.yaml
+proxy-providers:
+  sample:
+    type: http
+    url: http://{nodes}/nodes
+    path: cache/nodes.yaml
+rules: [ 'RULE-SET,sample,DIRECT', 'MATCH,REJECT' ]
+"#)
+}
+
+fn reload_resource_reply(path: &str, generation: &str) -> String {
+    match path {
+        "/rules" if generation == "invalid" => "payload:\n  - MATCH\n".into(),
+        "/rules" => format!("payload:\n  - DOMAIN,{generation}.probe.invalid\n"),
+        "/nodes" => format!(
+            "proxies:\n  - {{name: {generation}-node, type: socks5, server: 127.0.0.1, port: 1}}\n"
+        ),
+        _ => panic!("unexpected provider request {path}"),
+    }
+}
+
+fn put_reload_resources(harness: &Harness, yaml: &str) -> HttpResponse {
+    let body = serde_json::json!({ "payload": yaml }).to_string();
+    harness.authed("PUT", "/configs?force=true", &body, SECRET)
+}
+
+fn assert_resource_route(harness: &Harness, target: SocketAddr, accepted: &str, blocked: &str) {
+    let mixed = harness.kernel.listen_addr();
+    let send = |name| request(
+        mixed,
+        "GET",
+        &format!("http://{name}.probe.invalid:{}/marker", target.port()),
+        &[],
+        "",
+    );
+    let response = send(accepted);
+    assert_eq!(response.status, 200, "{}: {}", accepted, response.body);
+    assert_eq!(response.body, "reload-route-marker");
+    let response = send(blocked);
+    assert_eq!(response.status, 502, "{}: {}", blocked, response.body);
+    let response = harness.authed("GET", "/providers/proxies/sample", "", SECRET);
+    assert_eq!(response.json()["proxies"][0]["name"], format!("{accepted}-node"));
+}
+
+fn assert_resource_caches(base: &std::path::Path, generation: &str) {
+    for (cache, endpoint) in [("rules", "/rules"), ("nodes", "/nodes")] {
+        let actual = std::fs::read(base.join("cache").join(format!("{cache}.yaml"))).unwrap();
+        assert_eq!(actual, reload_resource_reply(endpoint, generation).as_bytes(), "{cache}");
+    }
+}
+
+#[test]
+fn rejected_config_reload_preserves_provider_caches_and_offline_routing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let phase = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let provider = ReloadHttpFixture::start({
+        let phase = phase.clone();
+        let hits = hits.clone();
+        move |path| {
+            hits.fetch_add(1, Ordering::SeqCst);
+            reload_resource_reply(path, ["old", "invalid", "next"][phase.load(Ordering::SeqCst)])
+        }
+    });
+    let target = ReloadHttpFixture::start(|path| {
+        assert_eq!(path, "/marker");
+        "reload-route-marker".into()
+    });
+    let dir = std::env::temp_dir().join(format!("billow-reload-cache-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("config.yaml");
+    let mixed = free_port();
+    let controller = free_port();
+    let original = reload_resource_config(mixed, controller, provider.addr, provider.addr);
+    std::fs::write(&file, &original).unwrap();
+    let harness = Harness::start_file(file.clone());
+    assert_resource_caches(&dir, "old");
+    assert_resource_route(&harness, target.addr, "old", "next");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    phase.store(1, Ordering::SeqCst);
+    let response = put_reload_resources(&harness, &original);
+    assert_eq!(response.status, 400, "{}", response.body);
+    assert!(response.body.contains("MATCH"), "{}", response.body);
+    assert_resource_caches(&dir, "old");
+    assert_resource_route(&harness, target.addr, "old", "next");
+    assert_eq!(hits.load(Ordering::SeqCst), 4);
+
+    phase.store(2, Ordering::SeqCst);
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let moved = occupied.local_addr().unwrap().port();
+    let candidate = reload_resource_config(moved, controller, provider.addr, provider.addr);
+    let response = put_reload_resources(&harness, &candidate);
+    assert_eq!(response.status, 400, "{}", response.body);
+    assert!(response.body.contains("bind"), "{}", response.body);
+    assert_resource_caches(&dir, "old");
+    assert_resource_route(&harness, target.addr, "old", "next");
+    assert_eq!(hits.load(Ordering::SeqCst), 6);
+
+    let candidate = format!("{original}tun: {{enable: true, stack: gvisor}}\n");
+    let response = put_reload_resources(&harness, &candidate);
+    assert_eq!(response.status, 400, "{}", response.body);
+    assert!(response.body.contains("changing tun.enable"), "{}", response.body);
+    assert_resource_caches(&dir, "old");
+    assert_resource_route(&harness, target.addr, "old", "next");
+    assert_eq!(hits.load(Ordering::SeqCst), 8);
+
+    let candidate = original.replace("cache/nodes.yaml", "cache/rules.yaml");
+    let response = put_reload_resources(&harness, &candidate);
+    assert_eq!(response.status, 400, "{}", response.body);
+    assert!(response.body.contains("same cache path"), "{}", response.body);
+    assert_resource_caches(&dir, "old");
+    assert_resource_route(&harness, target.addr, "old", "next");
+    assert_eq!(hits.load(Ordering::SeqCst), 10);
+
+    // Cache replacement fails after an earlier resource is ready to publish.
+    std::fs::create_dir(dir.join("cache/blocked.yaml")).unwrap();
+    let candidate = original.replace("cache/nodes.yaml", "cache/blocked.yaml");
+    let response = put_reload_resources(&harness, &candidate);
+    assert_eq!(response.status, 400, "{}", response.body);
+    assert!(response.body.contains("blocked.yaml"), "{}", response.body);
+    assert_resource_caches(&dir, "old");
+    assert_resource_route(&harness, target.addr, "old", "next");
+    assert_eq!(hits.load(Ordering::SeqCst), 12);
+    let cache_files: Vec<_> = std::fs::read_dir(dir.join("cache"))
+        .unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(cache_files.len(), 3, "leaked staged or backup files: {cache_files:?}");
+
+    drop(harness);
+    drop(provider);
+    let offline = Harness::start_file(file.clone());
+    assert_resource_caches(&dir, "old");
+    assert_resource_route(&offline, target.addr, "old", "next");
+
+    let provider = ReloadHttpFixture::start(|path| reload_resource_reply(path, "next"));
+    let replacement = reload_resource_config(moved, controller, provider.addr, provider.addr);
+    drop(occupied);
+    let response = put_reload_resources(&offline, &replacement);
+    assert_eq!(response.status, 204, "{}", response.body);
+    assert_eq!(offline.kernel.listen_addr().port(), moved);
+    assert_resource_caches(&dir, "next");
+    assert_resource_route(&offline, target.addr, "next", "old");
+    drop(offline);
+    drop(provider);
+
+    std::fs::write(&file, replacement).unwrap();
+    let restarted = Harness::start_file(file);
+    assert_resource_caches(&dir, "next");
+    assert_resource_route(&restarted, target.addr, "next", "old");
+    drop(restarted);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn late_provider_updates_cannot_overwrite_reloaded_caches() {
+    let slow = |endpoint: &'static str| {
+        let (started, waiting) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let mut loaded = false;
+        let fixture = ReloadHttpFixture::start(move |path| {
+            assert_eq!(path, endpoint);
+            let generation = if std::mem::replace(&mut loaded, true) {
+                started.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(5)).unwrap();
+                "stale"
+            } else {
+                "old"
+            };
+            reload_resource_reply(path, generation)
+        });
+        (fixture, waiting, release)
+    };
+    let (rules, waiting_rules, release_rules) = slow("/rules");
+    let (nodes, waiting_nodes, release_nodes) = slow("/nodes");
+    let replacement = ReloadHttpFixture::start(|path| reload_resource_reply(path, "next"));
+    let target = ReloadHttpFixture::start(|path| {
+        assert_eq!(path, "/marker");
+        "reload-route-marker".into()
+    });
+    let dir = std::env::temp_dir().join(format!("billow-late-provider-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("config.yaml");
+    let mixed = free_port();
+    let controller = free_port();
+    let original = reload_resource_config(mixed, controller, rules.addr, nodes.addr);
+    std::fs::write(&file, &original).unwrap();
+    let harness = Harness::start_file(file);
+    assert_resource_caches(&dir, "old");
+    std::thread::scope(|scope| {
+        let addr = harness.addr;
+        let update = move |path: &str| {
+            request(
+                addr,
+                "PUT",
+                path,
+                &[("Authorization", &format!("Bearer {SECRET}"))],
+                "",
+            )
+        };
+        let rule_update = scope.spawn(move || update("/providers/rules/sample"));
+        let proxy_update = scope.spawn(move || update("/providers/proxies/sample"));
+        waiting_rules.recv_timeout(Duration::from_secs(4)).unwrap();
+        waiting_nodes.recv_timeout(Duration::from_secs(4)).unwrap();
+        let candidate = reload_resource_config(mixed, controller, replacement.addr, replacement.addr);
+        let response = put_reload_resources(&harness, &candidate);
+        assert_eq!(response.status, 204, "{}", response.body);
+        release_rules.send(()).unwrap();
+        release_nodes.send(()).unwrap();
+        for response in [rule_update.join().unwrap(), proxy_update.join().unwrap()] {
+            assert_eq!(response.status, 503, "{}", response.body);
+            assert!(response.body.contains("provider generation changed"), "{}", response.body);
+        }
+    });
+    assert_resource_caches(&dir, "next");
+    assert_resource_route(&harness, target.addr, "next", "old");
+    drop(harness);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn reload_rejects_a_locked_existing_automatic_provider_cache() {
+    use sha2::{Digest, Sha256};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let switched = Arc::new(AtomicBool::new(false));
+    let provider = ReloadHttpFixture::start({
+        let switched = switched.clone();
+        move |path| {
+            let generation = if switched.load(Ordering::SeqCst) { "next" } else { "old" };
+            reload_resource_reply(path, generation)
+        }
+    });
+    let target = ReloadHttpFixture::start(|path| {
+        assert_eq!(path, "/marker");
+        "reload-route-marker".into()
+    });
+    let dir = std::env::temp_dir().join(format!("billow-locked-autocache-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("config.yaml");
+    let original = reload_resource_config(free_port(), free_port(), provider.addr, provider.addr)
+        .replace("    path: cache/rules.yaml\n", "")
+        .replace("    path: cache/nodes.yaml\n", "");
+    std::fs::write(&file, &original).unwrap();
+    let harness = Harness::start_file(file);
+    let cache_dir = dir.join(".billow-provider-cache");
+    let path_for = |endpoint| {
+        let url = format!("http://{}{endpoint}", provider.addr);
+        cache_dir.join(format!("{:x}", Sha256::digest(url.as_bytes())))
+    };
+    let rule_cache = path_for("/rules");
+    let proxy_cache = path_for("/nodes");
+    let check_caches = |generation| {
+        for (cache, endpoint) in [(&rule_cache, "/rules"), (&proxy_cache, "/nodes")] {
+            assert_eq!(std::fs::read(cache).unwrap(), reload_resource_reply(endpoint, generation).as_bytes());
+        }
+        assert_eq!(std::fs::read_dir(&cache_dir).unwrap().count(), 2);
+    };
+    check_caches("old");
+    let locked = std::fs::OpenOptions::new().read(true).share_mode(1).open(&proxy_cache).unwrap();
+    switched.store(true, Ordering::SeqCst);
+    let response = put_reload_resources(&harness, &original);
+    assert_eq!(response.status, 400, "{}", response.body);
+    assert!(response.body.contains("cannot write provider cache"), "{}", response.body);
+    check_caches("old");
+    assert_resource_route(&harness, target.addr, "old", "next");
+
+    drop(locked);
+    let response = put_reload_resources(&harness, &original);
+    assert_eq!(response.status, 204, "{}", response.body);
+    check_caches("next");
+    assert_resource_route(&harness, target.addr, "next", "old");
+    drop(harness);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn local_external_ui_serves_static_assets_and_blocks_traversal() {
     let dir = std::env::temp_dir().join(format!("billow-ui-{}", uuid::Uuid::new_v4()));

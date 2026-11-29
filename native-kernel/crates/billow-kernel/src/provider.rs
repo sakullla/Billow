@@ -15,6 +15,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
+use crate::provider_cache::{InstalledCaches, StagedCache, write_http_cache};
 use flate2::read::MultiGzDecoder;
 
 use crate::config::{
@@ -106,12 +107,31 @@ pub struct RuleProviders {
     base_dir: PathBuf,
     tls: Arc<ClientTls>,
     slots: BTreeMap<String, Arc<RuleProviderSlot>>,
-    rule_updates: BTreeMap<String, Mutex<()>>,
+    commits: Mutex<ProviderCommits>,
     proxy_slots: BTreeMap<String, Arc<ProxyProviderSlot>>,
     proxy_changes: tokio::sync::watch::Sender<()>,
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct ProviderCommits {
+    pub(crate) revision: u64,
+    pub(crate) retired: bool,
+}
+
+impl ProviderCommits {
+    fn check_active(&self) -> Result<(), ConfigError> {
+        if self.retired {
+            return Err(ConfigError::InvalidValue("provider generation changed while updating".into()));
+        }
+        Ok(())
+    }
+}
+
 impl RuleProviders {
+    pub(crate) fn lock_commits(&self) -> std::sync::MutexGuard<'_, ProviderCommits> {
+        self.commits.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub(crate) fn proxy_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.proxy_changes.subscribe()
     }
@@ -175,12 +195,10 @@ impl RuleProviders {
             &self.geodata,
             &self.slots,
         )?;
-        // Keep the order of cache replacement and snapshot publication the
-        // same across updates of this provider. Fetching and compiling can
-        // overlap, and traffic can keep using the previous snapshot.
-        let _commit = self.rule_updates[name]
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Fetching and compiling may overlap. Cache replacement and snapshot
+        // publication share the lock with configuration reload.
+        let mut commit = self.lock_commits();
+        commit.check_active()?;
         let payload = downloaded.save_cache(name, GeneratedCachePolicy::Required)?;
         let entries = payload.indexed.as_ref().map_or(payload.entries.len(), |index| index.count);
         let vehicle = payload.vehicle;
@@ -191,6 +209,7 @@ impl RuleProviders {
             compiled: Arc::new(compiled),
             updated_at,
         });
+        commit.revision += 1;
         Ok(ProviderUpdate {
             name: name.to_string(),
             generation,
@@ -228,13 +247,22 @@ impl RuleProviders {
                 updated_at: SystemTime::now(),
             });
         }
-        let proxies = read_proxy_payload(&slot.config, &self.base_dir, &self.tls, false, &mut Vec::new())?;
+        let (proxies, download) =
+            read_proxy_payload(&slot.config, &self.base_dir, &self.tls, false, &mut Vec::new())?;
+        let mut commit = self.lock_commits();
+        commit.check_active()?;
+        if let Some(download) = download {
+            download.save(GeneratedCachePolicy::BestEffort).map_err(|error| {
+                ConfigError::Unsupported(format!("proxy-provider '{name}': {error}"))
+            })?;
+        }
         let entries = proxies.len();
         let generation = slot.replace_next(ProxyProviderSnapshot {
             generation: 0,
             proxies,
             updated_at: SystemTime::now(),
         });
+        commit.revision += 1;
         self.proxy_changes.send_replace(());
         Ok(ProviderUpdate {
             name: name.to_string(),
@@ -263,6 +291,35 @@ pub fn prepare(
     base_dir: &Path,
     tls: &Arc<ClientTls>,
 ) -> Result<PreparedProviders, ConfigError> {
+    prepare_with_cache_mode(config, base_dir, tls, false).map(|(prepared, _)| prepared)
+}
+
+#[derive(Default)]
+pub(crate) struct ReloadCaches {
+    writes: Vec<StagedCache>,
+    pub(crate) uses_cache: bool,
+}
+
+impl ReloadCaches {
+    pub(crate) fn install(self) -> Result<InstalledCaches, ConfigError> {
+        InstalledCaches::install(self.writes).map_err(ConfigError::Unsupported)
+    }
+}
+
+pub(crate) fn prepare_reload(
+    config: &Config,
+    base_dir: &Path,
+    tls: &Arc<ClientTls>,
+) -> Result<(PreparedProviders, ReloadCaches), ConfigError> {
+    prepare_with_cache_mode(config, base_dir, tls, true)
+}
+
+fn prepare_with_cache_mode(
+    config: &Config,
+    base_dir: &Path,
+    tls: &Arc<ClientTls>,
+    stage_caches: bool,
+) -> Result<(PreparedProviders, ReloadCaches), ConfigError> {
     let mut prepared = PreparedProviders {
         rule: BTreeMap::new(),
         proxy: BTreeMap::new(),
@@ -281,6 +338,7 @@ pub fn prepare(
         .filter_map(|(index, input)| input.implicit_http().then_some(index))
         .collect();
     let mut completed = BTreeMap::new();
+    let mut caches = ReloadCaches::default();
     // Packet Tunnel has a separate memory budget. Bound simultaneous MRS
     // decompression and YAML parsing buffers during extension startup.
     if parallel.len() > 1 {
@@ -291,7 +349,7 @@ pub fn prepare(
                 scope.spawn(|| {
                     let mut results = Vec::new();
                     while let Some(index) = parallel.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                        results.push((*index, inputs[*index].read(base_dir, tls)));
+                        results.push((*index, inputs[*index].read(base_dir, tls, stage_caches)));
                     }
                     results
                 })
@@ -305,7 +363,12 @@ pub fn prepare(
         })?;
     }
     for (index, input) in inputs.into_iter().enumerate() {
-        let (payload, warnings) = completed.remove(&index).unwrap_or_else(|| input.read(base_dir, tls))?;
+        let (payload, warnings, cache) = completed.remove(&index)
+            .unwrap_or_else(|| input.read(base_dir, tls, stage_caches))?;
+        if let Some(cache) = cache {
+            caches.uses_cache |= cache.uses_existing_file();
+            caches.writes.push(cache);
+        }
         prepared.warnings.extend(warnings);
         match (input, payload) {
             (ProviderInput::Rule(provider), ProviderData::Rule(payload)) => {
@@ -324,7 +387,7 @@ pub fn prepare(
             _ => unreachable!("provider loader returned a different vehicle"),
         }
     }
-    Ok(prepared)
+    Ok((prepared, caches))
 }
 
 #[derive(Clone, Copy)]
@@ -347,19 +410,29 @@ impl ProviderInput<'_> {
         matches!(vehicle, ProviderVehicle::Http { path: None, .. })
     }
 
-    fn read(self, base_dir: &Path, tls: &Arc<ClientTls>) -> Result<(ProviderData, Vec<String>), ConfigError> {
+    fn read(
+        self,
+        base_dir: &Path,
+        tls: &Arc<ClientTls>,
+        stage_caches: bool,
+    ) -> Result<(ProviderData, Vec<String>, Option<StagedCache>), ConfigError> {
         let mut warnings = Vec::new();
-        let payload = match self {
+        let (payload, download, kind, name) = match self {
             Self::Rule(provider) => {
                 let downloaded = read_rule_payload(provider, base_dir, tls, &mut warnings, true)?;
-                ProviderData::Rule(downloaded.save_cache(
-                    &provider.name,
-                    GeneratedCachePolicy::BestEffort,
-                )?)
+                (ProviderData::Rule(downloaded.payload), downloaded.pending_cache, "rule-provider", &provider.name)
             }
-            Self::Proxy(provider) => ProviderData::Proxy(read_proxy_payload(provider, base_dir, tls, true, &mut warnings)?),
+            Self::Proxy(provider) => {
+                let (proxies, downloaded) = read_proxy_payload(provider, base_dir, tls, true, &mut warnings)?;
+                (ProviderData::Proxy(proxies), downloaded, "proxy-provider", &provider.name)
+            }
         };
-        Ok((payload, warnings))
+        let cache = match download {
+            Some(download) if stage_caches => download.stage(),
+            Some(download) => download.save(GeneratedCachePolicy::BestEffort).map(|()| None),
+            None => Ok(None),
+        }.map_err(|error| ConfigError::Unsupported(format!("{kind} '{name}': {error}")))?;
+        Ok((payload, warnings, cache))
     }
 }
 
@@ -461,7 +534,7 @@ pub fn finish(
         geodata,
         base_dir: base_dir.to_path_buf(),
         tls,
-        rule_updates: slots.keys().map(|name| (name.clone(), Mutex::new(()))).collect(),
+        commits: Mutex::default(),
         slots,
         proxy_slots,
         proxy_changes: tokio::sync::watch::channel(()).0,
@@ -789,7 +862,7 @@ fn read_rule_payload(
             vehicle: provider.vehicle.as_str(),
             indexed: None,
         },
-        pending_cache: download.cache.is_some().then_some(download),
+        pending_cache: (!matches!(download.cache, VehicleCache::None)).then_some(download),
     })
 }
 
@@ -866,7 +939,7 @@ fn read_proxy_payload(
     tls: &Arc<ClientTls>,
     allow_fallback: bool,
     warnings: &mut Vec<String>,
-) -> Result<Vec<Proxy>, ConfigError> {
+) -> Result<(Vec<Proxy>, Option<VehiclePayload>), ConfigError> {
     let filter = compile_provider_filters(provider, provider.filter.as_deref(), "filter")?;
     let exclude_filter =
         compile_provider_filters(provider, provider.exclude_filter.as_deref(), "exclude-filter")?;
@@ -910,7 +983,7 @@ fn read_proxy_payload(
                 value.apply_merge().map_err(|e| {
                     ConfigError::Invalid(format!("proxy-provider '{}': invalid YAML merge: {e}", provider.name))
                 })?;
-                download = Some(payload);
+                download = (!matches!(payload.cache, VehicleCache::None)).then_some(payload);
                 match value.as_mapping_mut().and_then(|mapping| {
                     mapping.remove(serde_yaml::Value::String("proxies".to_string()))
                 }) {
@@ -935,7 +1008,7 @@ fn read_proxy_payload(
                     "proxy-provider '{}' could not be read ({error}); no proxies are available yet",
                     provider.name
                 ));
-                return Ok(Vec::new());
+                return Ok((Vec::new(), None));
             }
             Err(error) => {
                 return Err(ConfigError::Unsupported(format!(
@@ -1022,10 +1095,7 @@ fn read_proxy_payload(
             }
         }
     }
-    if let Some(download) = download {
-        download.save(GeneratedCachePolicy::BestEffort).map_err(|error| ConfigError::Unsupported(format!("proxy-provider '{}': {error}", provider.name)))?;
-    }
-    Ok(proxies)
+    Ok((proxies, download))
 }
 
 fn compile_provider_filters(
@@ -1091,7 +1161,13 @@ fn apply_proxy_override(
 
 struct VehiclePayload {
     bytes: Vec<u8>,
-    cache: Option<(PathBuf, bool)>,
+    cache: VehicleCache,
+}
+
+enum VehicleCache {
+    None,
+    Reused(PathBuf),
+    Download { path: PathBuf, generated: bool },
 }
 
 enum GeneratedCachePolicy {
@@ -1101,19 +1177,33 @@ enum GeneratedCachePolicy {
 
 impl VehiclePayload {
     fn saved(bytes: Vec<u8>) -> Self {
-        Self { bytes, cache: None }
+        Self { bytes, cache: VehicleCache::None }
+    }
+
+    fn cached(bytes: Vec<u8>, path: PathBuf) -> Self {
+        Self { bytes, cache: VehicleCache::Reused(path) }
     }
 
     fn save(self, generated_policy: GeneratedCachePolicy) -> Result<(), String> {
-        if let Some((cache, generated)) = self.cache {
-            if let Err(error) = write_http_cache(&cache, &self.bytes) {
+        if let VehicleCache::Download { path, generated } = self.cache {
+            if let Err(error) = write_http_cache(&path, &self.bytes) {
                 if !generated || matches!(generated_policy, GeneratedCachePolicy::Required) {
-                    return Err(format!("cannot write provider cache {}: {error}", cache.display()));
+                    return Err(format!("cannot write provider cache {}: {error}", path.display()));
                 }
                 tracing::debug!(%error, "could not save automatic provider cache");
             }
         }
         Ok(())
+    }
+
+    fn stage(self) -> Result<Option<StagedCache>, String> {
+        match self.cache {
+            VehicleCache::None => Ok(None),
+            VehicleCache::Reused(path) => Ok(Some(StagedCache::reused(path, &self.bytes))),
+            VehicleCache::Download { path, generated } => StagedCache::new(path.clone(), &self.bytes, !generated)
+                .map(Some)
+                .map_err(|error| format!("cannot stage provider cache {}: {error}", path.display())),
+        }
     }
 }
 
@@ -1158,15 +1248,18 @@ fn read_vehicle(
                     .is_some_and(|age| age < ttl)
             }) {
                 if let Some(content) = read_cached() {
-                    return Ok(VehiclePayload::saved(content));
+                    return Ok(VehiclePayload::cached(content, cache));
                 }
             }
             match http_get(url, headers, tls, size_limit) {
-                Ok(bytes) => Ok(VehiclePayload { bytes, cache: Some((cache, generated)) }),
+                Ok(bytes) => Ok(VehiclePayload {
+                    bytes,
+                    cache: VehicleCache::Download { path: cache, generated },
+                }),
                 Err(error) => {
                     if allow_cache {
                         if let Some(content) = read_cached() {
-                            return Ok(VehiclePayload::saved(content));
+                            return Ok(VehiclePayload::cached(content, cache));
                         }
                     }
                     Err(error)
@@ -1174,30 +1267,6 @@ fn read_vehicle(
             }
         }
     }
-}
-
-fn write_http_cache(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let temporary = path.with_extension(uuid::Uuid::new_v4().to_string());
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let result = (|| {
-        let mut file = options.open(&temporary)?;
-        file.write_all(bytes)?;
-        drop(file);
-        std::fs::rename(&temporary, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
 }
 
 fn check_limit(len: usize, limit: Option<u64>) -> Result<(), String> {
