@@ -14,6 +14,7 @@ export type CategoryTone = 'slate' | 'blue' | 'indigo' | 'teal' | 'amber' | 'vio
 export interface PlatformContext {
   android: boolean
   ios?: boolean
+  packetTunnel?: boolean
   windows: boolean
   linux: boolean
   mac: boolean
@@ -23,7 +24,7 @@ export interface PlatformContext {
 export interface SettingsCategory {
   id: CategoryId
   label: () => string
-  description: () => string
+  description: (ctx?: PlatformContext) => string
   icon: string
   tone: CategoryTone
   /** Panes shown on this page, in order. */
@@ -45,11 +46,12 @@ export interface SettingsPane {
 }
 
 const desktop = (ctx: PlatformContext) => !ctx.android && !ctx.ios
+const desktopTakeover = (ctx: PlatformContext) => desktop(ctx) && !ctx.packetTunnel
 
 export const SETTINGS_PANES: readonly SettingsPane[] = [
   { id: 'general', label: () => tr('通用'), description: () => tr('外观、启动、统计与快捷键') },
-  { id: 'proxy', label: () => tr('系统代理'), description: () => tr('代理主机、PAC 与绕过列表'), when: desktop },
-  { id: 'tun', label: () => tr('TUN 模式'), description: () => tr('用虚拟网卡接管全部流量'), when: desktop },
+  { id: 'proxy', label: () => tr('系统代理'), description: () => tr('代理主机、PAC 与绕过列表'), when: desktopTakeover },
+  { id: 'tun', label: () => tr('TUN 模式'), description: () => tr('用虚拟网卡接管全部流量'), when: desktopTakeover },
   { id: 'network', label: () => tr('端口与网络'), description: () => tr('代理端口、局域网共享与 IPv6') },
   { id: 'behavior', label: () => tr('代理与测速'), description: () => tr('节点切换、延迟测试、嗅探与订阅') },
   { id: 'dns', label: () => 'DNS', description: () => tr('上游服务器、解析策略与 Hosts') },
@@ -59,8 +61,16 @@ export const SETTINGS_PANES: readonly SettingsPane[] = [
 ]
 
 export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
-  { id: 'general', label: () => tr('通用'), description: () => tr('外观、启动、统计与快捷键'), icon: 'sliders', tone: 'gray', panes: ['general'], group: 'app' },
-  { id: 'proxy', label: () => tr('系统与 TUN'), description: () => tr('系统代理与 TUN 虚拟网卡'), icon: 'shield', tone: 'indigo', panes: ['proxy', 'tun'], layout: 'tabs', when: desktop, group: 'network' },
+  {
+    id: 'general',
+    label: () => tr('通用'),
+    description: (ctx) => (ctx?.android || ctx?.ios ? tr('外观、语言、启动与统计') : tr('外观、启动、统计与快捷键')),
+    icon: 'sliders',
+    tone: 'gray',
+    panes: ['general'],
+    group: 'app',
+  },
+  { id: 'proxy', label: () => tr('系统与 TUN'), description: () => tr('系统代理与 TUN 虚拟网卡'), icon: 'shield', tone: 'indigo', panes: ['proxy', 'tun'], layout: 'tabs', when: desktopTakeover, group: 'network' },
   { id: 'network', label: () => tr('端口与网络'), description: () => tr('代理端口、局域网共享与 IPv6'), icon: 'network', tone: 'blue', panes: ['network'], group: 'network' },
   { id: 'behavior', label: () => tr('代理与测速'), description: () => tr('节点切换、延迟测试、嗅探与订阅'), icon: 'zap', tone: 'amber', panes: ['behavior'], group: 'network' },
   { id: 'dns', label: () => 'DNS', description: () => tr('上游服务器、解析策略与 Hosts'), icon: 'globe', tone: 'teal', panes: ['dns'], group: 'network' },
@@ -114,23 +124,23 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   { id: 'release-ui', tab: 'general', title: () => tr('关闭窗口时释放界面'), keywords: 'lightweight memory 轻量 内存', when: desktop },
   { id: 'custom-nodes', tab: 'general', title: () => tr('自建节点与落地'), description: () => tr('在配置页管理独立自建节点、链式代理与落地分流规则；关闭后隐藏入口并停止注入'), keywords: 'custom node chain landing 自建 节点 链式 落地 分流' },
   // 系统代理
-  { id: 'system-proxy', tab: 'proxy', title: () => tr('启用系统代理'), keywords: 'system proxy 系统代理', when: desktop },
-  { id: 'proxy-mode', tab: 'proxy', title: () => tr('代理模式'), description: () => tr('手动或 PAC'), keywords: 'pac manual mode', when: desktop },
-  { id: 'pac-script', tab: 'proxy', title: () => tr('PAC 脚本'), keywords: 'pac script', when: desktop },
-  { id: 'proxy-host', tab: 'proxy', title: () => tr('代理主机'), keywords: 'host 127.0.0.1', when: desktop },
-  { id: 'proxy-bypass', tab: 'proxy', title: () => tr('代理绕过列表'), keywords: 'bypass exclude 绕过 直连 局域网', when: desktop },
+  { id: 'system-proxy', tab: 'proxy', title: () => tr('启用系统代理'), keywords: 'system proxy 系统代理', when: desktopTakeover },
+  { id: 'proxy-mode', tab: 'proxy', title: () => tr('代理模式'), description: () => tr('手动或 PAC'), keywords: 'pac manual mode', when: desktopTakeover },
+  { id: 'pac-script', tab: 'proxy', title: () => tr('PAC 脚本'), keywords: 'pac script', when: desktopTakeover },
+  { id: 'proxy-host', tab: 'proxy', title: () => tr('代理主机'), keywords: 'host 127.0.0.1', when: desktopTakeover },
+  { id: 'proxy-bypass', tab: 'proxy', title: () => tr('代理绕过列表'), keywords: 'bypass exclude 绕过 直连 局域网', when: desktopTakeover },
   { id: 'uwp', tab: 'proxy', title: () => tr('UWP 工具'), keywords: 'uwp loopback windows store 回环', when: windows },
   // TUN
-  { id: 'tun', tab: 'tun', title: () => tr('启用 TUN'), keywords: 'tun vpn 虚拟网卡', when: desktop },
-  { id: 'tun-stack', tab: 'tun', title: () => tr('协议栈'), keywords: 'stack gvisor system mixed mips', when: desktop },
-  { id: 'tun-auto-route', tab: 'tun', title: () => tr('自动设置路由'), keywords: 'auto-route route 路由', when: desktop },
-  { id: 'tun-strict-route', tab: 'tun', title: () => tr('严格路由'), keywords: 'strict-route dns leak 泄漏', when: desktop },
-  { id: 'tun-auto-detect', tab: 'tun', title: () => tr('自动选择出口网卡'), keywords: 'auto-detect-interface', when: desktop },
-  { id: 'tun-dns-hijack', tab: 'tun', title: () => tr('DNS 劫持'), keywords: 'dns-hijack', when: desktop },
-  { id: 'tun-mtu', tab: 'tun', title: () => 'MTU', keywords: 'mtu', when: desktop },
-  { id: 'tun-device', tab: 'tun', title: () => tr('网卡名称'), keywords: 'device utun', when: desktop },
-  { id: 'tun-route-exclude', tab: 'tun', title: () => tr('不走 TUN 的地址'), keywords: 'route-exclude-address 排除', when: desktop },
-  { id: 'tun-route-include', tab: 'tun', title: () => tr('只让这些地址走 TUN'), keywords: 'route-address', when: desktop },
+  { id: 'tun', tab: 'tun', title: () => tr('启用 TUN'), keywords: 'tun vpn 虚拟网卡', when: desktopTakeover },
+  { id: 'tun-stack', tab: 'tun', title: () => tr('协议栈'), keywords: 'stack gvisor system mixed mips', when: desktopTakeover },
+  { id: 'tun-auto-route', tab: 'tun', title: () => tr('自动设置路由'), keywords: 'auto-route route 路由', when: desktopTakeover },
+  { id: 'tun-strict-route', tab: 'tun', title: () => tr('严格路由'), keywords: 'strict-route dns leak 泄漏', when: desktopTakeover },
+  { id: 'tun-auto-detect', tab: 'tun', title: () => tr('自动选择出口网卡'), keywords: 'auto-detect-interface', when: desktopTakeover },
+  { id: 'tun-dns-hijack', tab: 'tun', title: () => tr('DNS 劫持'), keywords: 'dns-hijack', when: desktopTakeover },
+  { id: 'tun-mtu', tab: 'tun', title: () => 'MTU', keywords: 'mtu', when: desktopTakeover },
+  { id: 'tun-device', tab: 'tun', title: () => tr('网卡名称'), keywords: 'device utun', when: desktopTakeover },
+  { id: 'tun-route-exclude', tab: 'tun', title: () => tr('不走 TUN 的地址'), keywords: 'route-exclude-address 排除', when: desktopTakeover },
+  { id: 'tun-route-include', tab: 'tun', title: () => tr('只让这些地址走 TUN'), keywords: 'route-address', when: desktopTakeover },
   // 网络与端口
   { id: 'mixed-port', tab: 'network', title: () => tr('混合代理端口'), keywords: 'mixed-port port 端口 7890' },
   { id: 'extra-ports', tab: 'network', title: () => tr('更多端口与出口'), description: () => tr('SOCKS / HTTP 端口、出口网卡与路由标记'), keywords: 'socks-port port redir tproxy interface-name routing-mark 网卡 端口' },

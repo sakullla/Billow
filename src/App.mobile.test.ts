@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import App from './App.vue'
 import { createDemoBackend } from './lib/demo'
 import type { Store } from './lib/store'
+import { emptySnapshot, type Snapshot } from './lib/types'
 
 // Phone layout regressions: grouped settings, one-row tool headers and readable fact lines.
 
@@ -388,9 +389,9 @@ describe('phone layout', () => {
     // Mobile fastest pill shows text ("最快") and hides the duplicate zap icon next to group-test
     expect(redesignCss).toMatch(/\.compact\s+\.group-fastest\s+\.icon\s*\{\s*display:\s*none;/)
     expect(redesignCss).toMatch(/\.compact\s+\.group-fastest\s+\.group-fastest-label\s*\{\s*display:\s*inline;/)
-    // Group title line never wraps into uneven 3-line cards, and dock bottom scrim blocks text bleed
+    // Group title line never wraps into uneven 3-line cards, and the tabbar sits flush at the bottom absorbing the home-indicator safe area
     expect(redesignCss).toMatch(/\.group-name\s*\{\s*flex-wrap:\s*nowrap;/)
-    expect(redesignCss).toMatch(/\.shell\.compact::after\s*\{/)
+    expect(redesignCss).toMatch(/\.compact\s+\.tabbar\s*\{[^}]*bottom:\s*0;[^}]*var\(--safe-bottom\)/)
     // Mobile group-now strips leading airport 【PREFIX】 tags so server names stay readable
     expect(stylesCss).toMatch(/\.compact\s+\.group-now\s+\.chain-exit-prefix\s*\{\s*display:\s*none;/)
     // Mobile shell & main container clamp horizontal width so wide filter/group strips never scroll the whole page sideways
@@ -450,6 +451,30 @@ describe('phone layout', () => {
     await activeHidePill.trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="active-hide-failed-pill"]').exists()).toBe(false)
+  })
+
+  it('opens an existing iOS VPN session and reloads rules when its controller becomes ready', async () => {
+    vi.useFakeTimers()
+    const backend = createDemoBackend({ os: 'ios' })
+    let packet: Snapshot = { ...emptySnapshot(), platform: 'ios', connected: true, kernel_running: true, vpn: true,
+      engine: 'rust', running_engine: 'rust', packet_session_state: 'connected', packet_controller_ready: false, ios_engines: [] }
+    vi.spyOn(backend, 'state').mockImplementation(async () => packet)
+    const rules = vi.spyOn(backend, 'rules').mockResolvedValue({ rules: [], error: null, disabled: [] })
+    const connect = vi.spyOn(backend, 'iosConnect')
+    const wrapper = mount(App, { props: { backend, width: 390 }, attachTo: document.body })
+    mounted.push(wrapper)
+    await settle(50)
+    const store = storeOf(wrapper)
+    expect(store.connected.value).toBe(true)
+    store.go('rules')
+    await flushPromises()
+    expect(rules).not.toHaveBeenCalled()
+    packet = { ...packet, packet_controller_ready: true }
+    window.dispatchEvent(new Event('billow-ios-vpn-status'))
+    await settle(10)
+    expect(rules).toHaveBeenCalledTimes(1)
+    expect(connect).not.toHaveBeenCalled()
+    expect(wrapper.text()).not.toContain('内核没有运行')
   })
 
   it('syncs iOS VPN state immediately on native VPN status and foreground events', async () => {
@@ -554,5 +579,91 @@ describe('phone layout', () => {
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalWidth })
       delete window.webkit
     }
+  })
+
+  it('pops back to Settings root or scrolls to top when re-tapping the active mobile tab', async () => {
+    const { wrapper } = await mountPhone({ os: 'ios' })
+    const store = storeOf(wrapper)
+
+    // From a Settings sub-page, re-tapping the active Settings tab pops back to Settings root
+    store.go('settings')
+    await flushPromises()
+    await wrapper.get('[data-testid="open-network"]').trigger('click')
+    await flushPromises()
+    expect(store.settingsTab.value).toBe('network')
+
+    await wrapper.get('.tab[data-page="settings"]').trigger('click')
+    await flushPromises()
+    expect(store.page.value).toBe('settings')
+    expect(store.settingsTab.value).toBe('home')
+
+    // From a tool page owned by the Settings tab, re-tapping Settings returns to Settings root
+    store.go('logs')
+    await flushPromises()
+    await wrapper.get('.tab[data-page="settings"]').trigger('click')
+    await flushPromises()
+    expect(store.page.value).toBe('settings')
+    expect(store.settingsTab.value).toBe('home')
+
+    // Re-tapping an already-scrolled active tab scrolls .main back to top
+    const main = wrapper.get('.main').element as HTMLElement
+    main.scrollTop = 320
+    const scrollToSpy = vi.fn(({ top }: { top?: number }) => {
+      main.scrollTop = top ?? 0
+    })
+    main.scrollTo = scrollToSpy as unknown as HTMLElement['scrollTo']
+    await wrapper.get('.tab[data-page="settings"]').trigger('click')
+    await flushPromises()
+    expect(scrollToSpy).toHaveBeenCalledWith({ top: 0, behavior: 'smooth' })
+    expect(main.scrollTop).toBe(0)
+  })
+
+  it('shows and clears the iOS left-edge swipe-back indicator only when a back destination exists', async () => {
+    const { wrapper } = await mountPhone({ os: 'ios' })
+    const store = storeOf(wrapper)
+
+    // At root with no history, progress events stay hidden
+    window.dispatchEvent(new CustomEvent('billow-ios-back-progress', { detail: { progress: 0.8, x: 58 } }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="ios-edge-back"]').exists()).toBe(false)
+
+    // Inside a Settings sub-page, dragging reveals the indicator and marks it ready past threshold
+    store.go('settings')
+    await flushPromises()
+    await wrapper.get('[data-testid="open-dns"]').trigger('click')
+    await flushPromises()
+
+    window.dispatchEvent(new CustomEvent('billow-ios-back-progress', { detail: { progress: 0.8, x: 58 } }))
+    await flushPromises()
+    const pill = wrapper.get('[data-testid="ios-edge-back"]')
+    expect(pill.classes()).toContain('ready')
+
+    window.dispatchEvent(new Event('billow-ios-back-cancel'))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="ios-edge-back"]').exists()).toBe(false)
+  })
+
+  it('hides desktop-only network/behavior controls and uses iOS-accurate copy on iOS settings', async () => {
+    const { wrapper } = await mountPhone({ os: 'ios' })
+    const store = storeOf(wrapper)
+    store.go('settings')
+    await flushPromises()
+
+    // Mobile general category description omits desktop keyboard shortcuts
+    expect(wrapper.get('[data-testid="open-general"]').text()).not.toContain('快捷键')
+
+    // Network pane omits desktop-only extra ports and TCP keep-alive on iOS
+    await wrapper.get('[data-testid="open-network"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="open-extra-ports"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="keep-alive-select"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="mixed-port-effective"]').text()).not.toContain('系统代理')
+
+    // Behavior pane omits desktop-only process matching on iOS
+    await wrapper.get('[data-testid="settings-back"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="open-behavior"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="process-mode-select"]').exists()).toBe(false)
   })
 })

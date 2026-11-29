@@ -51,6 +51,7 @@ const props = withDefaults(
     mode?: string | null
     sidebarCollapsed?: boolean
     /** Android hides the TUN category in settings, so the palette must skip it too. */
+    packetTunnel?: boolean
     platform?: 'desktop' | 'android' | 'ios'
   }>(),
   {
@@ -112,7 +113,7 @@ const active = ref(0)
 const paletteKey = shortcutKeyLabel(getShortcut('palette').combo)
 const settings = computed(() => [
   ...props.settings.filter(
-    (item) => !(props.platform !== 'desktop' && (item.id === 'tun' || item.id === 'proxy')),
+    (item) => !((props.platform !== 'desktop' || props.packetTunnel) && (item.id === 'tun' || item.id === 'proxy')),
   ),
   // Traffic stats live on the general settings page, where the switch and the
   // stats button are; the palette jumps there so the entry always has a target (R43).
@@ -172,7 +173,7 @@ const defaultActions = computed<PaletteAction[]>(() => [
     icon: 'zap',
     hint: props.mode === 'direct' ? tr('当前') : 'Direct',
   },
-  ...(props.platform !== 'desktop'
+  ...(props.platform !== 'desktop' || props.packetTunnel
     ? []
     : [
         {
@@ -187,6 +188,10 @@ const defaultActions = computed<PaletteAction[]>(() => [
           icon: 'shield',
           hint: props.tun ? tr('已开启') : tr('虚拟网卡'),
         },
+      ]),
+  ...(props.platform !== 'desktop'
+    ? []
+    : [
         {
           id: 'toggle-sidebar',
           label: props.sidebarCollapsed ? tr('展开侧边栏') : tr('收起侧边栏'),

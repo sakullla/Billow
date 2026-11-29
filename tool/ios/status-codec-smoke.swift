@@ -105,3 +105,20 @@ guard legacyStatus.stats == nil else {
 }
 
 print("ok: ProviderStatus decodes/re-encodes stats (bridge dictionary carries counters)")
+
+try ProviderCommandReply.check(Data(#"{"ok":true,"running":true}"#.utf8))
+let failedReplies: [(Data?, Int, String)] = [
+    (nil, 0, "Invalid reply from Packet Tunnel"),
+    (Data("{}".utf8), 0, "Invalid reply from Packet Tunnel"),
+    (Data(#"{"ok":false,"error":"bad config","code":2}"#.utf8), 2, "bad config"),
+]
+for (data, code, message) in failedReplies {
+    do {
+        try ProviderCommandReply.check(data)
+        fail("a failed or missing provider reply was accepted")
+    } catch let error as NSError {
+        if error.code != code || error.localizedDescription != message {
+            fail("provider error detail was lost")
+        }
+    }
+}

@@ -59,6 +59,7 @@ pub fn mode_label(mode: &str, locale: Locale) -> Option<&'static str> {
 }
 
 fn current_profile(snapshot: &ProfileSnapshot) -> Option<&str> {
+    if snapshot.custom_profile_active { return Some(crate::custom_nodes::CUSTOM_PROFILE_NAME); }
     snapshot.profiles.iter().find(|profile| profile.current).map(|profile| profile.name.as_str())
 }
 
@@ -68,7 +69,7 @@ fn message(locale: Locale, key: Key, args: &[(&str, &str)]) -> String {
 
 /// One line that answers "is Billow on, with what?".
 pub fn status_line(snapshot: &ProfileSnapshot, locale: Locale) -> String {
-    if snapshot.profiles.is_empty() {
+    if snapshot.profiles.is_empty() && snapshot.active_id.is_none() && !snapshot.connected {
         return i18n::tr_at(locale, Key::TrayEmpty).to_string();
     }
     let profile = current_profile(snapshot).unwrap_or(i18n::tr_at(locale, Key::TrayNoProfile));
@@ -196,7 +197,7 @@ fn groups_menu(snapshot: &ProfileSnapshot, locale: Locale) -> Option<TrayEntry> 
 }
 
 fn profiles_menu(snapshot: &ProfileSnapshot, locale: Locale) -> Option<TrayEntry> {
-    if snapshot.profiles.is_empty() {
+    if snapshot.profiles.is_empty() && snapshot.active_id.is_none() && !snapshot.connected {
         return None;
     }
     let mut items: Vec<TrayEntry> = snapshot
@@ -222,11 +223,11 @@ pub fn model(snapshot: &ProfileSnapshot, locale: Locale) -> Vec<TrayEntry> {
         TrayEntry::Separator,
     ];
 
-    if snapshot.profiles.is_empty() {
+    if snapshot.profiles.is_empty() && snapshot.active_id.is_none() && !snapshot.connected {
         entries.push(action(format!("nav{SEP}add-profile"), i18n::tr_at(locale, Key::TrayAddProfile), true));
     } else {
         let label = if snapshot.connected { Key::TrayDisconnect } else { Key::TrayConnect };
-        entries.push(action("connect", i18n::tr_at(locale, label), snapshot.active_id.is_some()));
+        entries.push(action("connect", i18n::tr_at(locale, label), snapshot.connected || snapshot.active_id.is_some()));
     }
     entries.push(TrayEntry::Separator);
 
@@ -252,7 +253,7 @@ pub fn model(snapshot: &ProfileSnapshot, locale: Locale) -> Vec<TrayEntry> {
     if let Some(profiles) = profiles_menu(snapshot, locale) {
         entries.push(profiles);
     }
-    if !snapshot.profiles.is_empty() {
+    if !snapshot.packet_tunnel && !snapshot.profiles.is_empty() {
         entries.push(TrayEntry::Separator);
         entries.push(check("proxy", i18n::tr_at(locale, Key::TraySystemProxy), snapshot.system_proxy, true));
         entries.push(check("tun", i18n::tr_at(locale, Key::TrayTun), snapshot.tun, true));
@@ -342,6 +343,26 @@ mod tests {
         assert!(find(&entries, "系统代理").is_none());
         assert!(find(&entries, "出站模式").is_none());
         assert!(matches!(entries.last(), Some(TrayEntry::Action { id, .. }) if id == "quit"));
+    }
+
+    #[test]
+    fn custom_only_tray_keeps_the_connection_action() {
+        let mut snapshot = ProfileSnapshot { active_id: Some(crate::custom_nodes::CUSTOM_PROFILE_ID.into()),
+            custom_profile_active: true, packet_tunnel: true, ..ProfileSnapshot::default() };
+        for (connected, label) in [(false, "连接"), (true, "断开连接")] {
+            snapshot.connected = connected;
+            let entries = model(&snapshot, Locale::ZhCn);
+            assert!(matches!(find(&entries, label), Some(TrayEntry::Action { id, enabled: true, .. }) if id == "connect"));
+            assert!(status_line(&snapshot, Locale::ZhCn).contains(crate::custom_nodes::CUSTOM_PROFILE_NAME));
+        }
+    }
+
+    #[test]
+    fn mac_packet_tunnel_tray_keeps_disconnect_and_hides_sidecar_controls() {
+        let entries = model(&ProfileSnapshot { packet_tunnel: true, ..connected() }, Locale::ZhCn);
+        assert!(find(&entries, "断开连接").is_some());
+        assert!(find(&entries, "系统代理").is_none());
+        assert!(find(&entries, "TUN").is_none());
     }
 
     #[test]

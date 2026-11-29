@@ -768,6 +768,9 @@ body {
 }
 
 /* ───────────── 10. Mobile & iOS Native Polish ───────────── */
+:root[data-ios] {
+  --font: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Hiragino Sans GB', system-ui, sans-serif;
+}
 :root[data-ios],
 :root[data-ios] body {
   overscroll-behavior: none;
@@ -814,8 +817,9 @@ body {
 [data-ios] :where(.btn:active:not(:disabled), .icon-btn:active:not(:disabled), .connect-control:active:not(:disabled)) {
   transform: scale(0.97);
 }
-[data-ios] :where(.srow:active, .node:active, .palette-option:active) {
-  transform: scale(0.985);
+/* Native iOS table cells highlight their fill on press rather than shrinking horizontally. */
+[data-ios] :where(.srow-nav:active:not(:disabled), .node:active:not(.locked), .palette-option:active) {
+  background: var(--hover);
 }
 /* iPad & landscape iOS sidebar safe-area support. */
 [data-ios] .sidebar {
@@ -844,43 +848,40 @@ html[data-ios][data-keyboard] .toasts {
   }
 }
 
+/* Native iOS typography & touch target rhythm (Apple HIG) */
 :root[data-ios-compact] {
-  --text-xs: 12px;
+  --text-xs: 11.5px;
   --text-sm: 13px;
   --text-md: 14px;
-  --text-base: 16px;
-  --text-lg: 18px;
-  --text-xl: 28px;
-  --text-2xl: 32px;
-  --text-3xl: 34px;
-  --tabbar-h: 66px;
+  --text-base: 15.5px;
+  --text-lg: 17px;
+  --text-xl: 22px;
+  --text-2xl: 28px;
+  --text-3xl: 32px;
+  --tabbar-h: 50px;
 }
 [data-ios-compact] .shell.compact {
-  --card-pad: 18px;
+  --card-pad: 16px;
 }
 [data-ios-compact] .compact .page-head h1 {
   font-size: var(--text-2xl);
+  font-weight: 760;
+  letter-spacing: -0.03em;
 }
 [data-ios-compact] .btn:not(.icon-only):not(.sm),
 [data-ios-compact] :is(.field input, .field select, .input, .input-group input) {
   min-height: 44px;
 }
 [data-ios-compact] :is(.field input, .field textarea, .field select, .input, .input-group input) {
-  font-size: var(--text-base);
+  font-size: max(16px, var(--text-base));
 }
 [data-ios-compact] .btn.sm:not(.icon-only),
 [data-ios-compact] .segment {
-  min-height: 36px;
-}
-[data-ios-compact] .settings-phone .srow {
-  min-height: 60px;
-}
-[data-ios-compact] .compact .tab {
-  min-height: 52px;
+  min-height: 34px;
 }
 [data-ios-compact] .compact .hero .connect-glyph {
-  width: 82px;
-  height: 82px;
+  width: 78px;
+  height: 78px;
 }
 [data-ios-compact] .compact .banner .grow {
   min-width: 0;
@@ -888,23 +889,21 @@ html[data-ios][data-keyboard] .toasts {
 }
 [data-ios-compact] .settings-phone .about-hero > .btn {
   flex-basis: 100%;
-  justify-content: flex-start;
+  justify-content: center;
 }
 @media (max-height: 500px) and (orientation: landscape) {
   :root[data-ios-compact] {
-    --tabbar-h: 54px;
-  }
-  [data-ios-compact] .compact .tabbar {
-    max-width: 440px;
-    margin-inline: auto;
-    bottom: calc(6px + var(--safe-bottom));
+    --tabbar-h: 44px;
   }
   [data-ios-compact] .compact .tab {
-    min-height: 42px;
+    flex-direction: row;
+    gap: 6px;
+    min-height: 40px;
+    font-size: 12px;
   }
   [data-ios-compact] .compact .hero .connect-glyph {
-    width: 66px;
-    height: 66px;
+    width: 64px;
+    height: 64px;
   }
 }
 
@@ -912,59 +911,106 @@ html[data-ios][data-keyboard] .toasts {
   --page-pad: 14px;
   --page-pad-x: 16px;
   --row-gap: 14px;
+  --tabbar-h: 50px;
 }
 .compact .page-head h1 {
   font-size: 28px;
-  font-weight: 790;
-  letter-spacing: -0.04em;
+  font-weight: 760;
+  letter-spacing: -0.03em;
 }
 .compact .card {
-  border-radius: var(--radius-card);
+  border-radius: 16px;
+  box-shadow: none;
+}
+.compact .page.proxies .group {
+  border-radius: 14px;
+  box-shadow: none;
 }
 
-/* Dock: opaque enough that scrolled content never reads through the labels, with a bottom scrim so nothing peeks below the floating bar. */
-.shell.compact::after {
-  content: '';
-  position: fixed;
+/* Native iOS UISwitch proportions on phones & iOS */
+.compact .toggle,
+[data-ios] .toggle {
+  width: 50px;
+  height: 30px;
+}
+.compact .toggle-knob,
+[data-ios] .toggle-knob {
+  width: 26px;
+  height: 26px;
+  top: 2px;
+  left: 2px;
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.18), 0 0 1px rgba(0, 0, 0, 0.08);
+  transition: transform 220ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+.compact .toggle.on .toggle-knob,
+[data-ios] .toggle.on .toggle-knob {
+  transform: translateX(20px);
+}
+
+/* Native iOS UISegmentedControl & recessed UISearchBar on phones */
+.compact .segmented {
+  padding: 2px;
+  border-radius: 10px;
+  border-color: transparent;
+  background: color-mix(in srgb, var(--text) 7.5%, transparent);
+}
+.compact .segment {
+  height: 32px;
+  border-radius: 8px;
+  font-weight: 560;
+}
+.compact .segment.active {
+  border-color: transparent;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12), 0 0.5px 1px rgba(0, 0, 0, 0.06);
+}
+.compact .search {
+  height: 38px;
+  border-radius: 11px;
+  border-color: transparent;
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  box-shadow: none;
+}
+.compact .search:hover {
+  border-color: transparent;
+}
+.compact .search:focus-within {
+  background: var(--surface);
+  border-color: color-mix(in srgb, var(--accent) 48%, transparent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+/* Flush native edge-to-edge translucent tab bar: zero dead gap above the home indicator. */
+.compact .page {
+  padding-bottom: calc(var(--tabbar-h) + var(--safe-bottom) + 24px);
+}
+.compact .tabbar {
   left: 0;
   right: 0;
   bottom: 0;
-  height: calc(var(--tabbar-h) + var(--safe-bottom) + 28px);
-  z-index: 29;
-  pointer-events: none;
-  background: linear-gradient(
-    to bottom,
-    transparent 0%,
-    color-mix(in srgb, var(--bg) 88%, transparent) 44%,
-    var(--bg) 72%
-  );
+  padding: 4px calc(8px + var(--safe-right)) calc(2px + var(--safe-bottom)) calc(8px + var(--safe-left));
+  border-radius: 0;
+  background: color-mix(in srgb, var(--surface) 84%, transparent);
+  backdrop-filter: saturate(190%) blur(24px);
+  -webkit-backdrop-filter: saturate(190%) blur(24px);
+  border: 0;
+  border-top: 1px solid var(--border);
+  box-shadow: none;
 }
-html[data-keyboard] .shell.compact::after {
-  display: none;
-}
-.compact .page {
-  padding-bottom: calc(var(--tabbar-h) + var(--safe-bottom) + 52px);
-}
-.compact .tabbar {
-  left: calc(14px + var(--safe-left));
-  right: calc(14px + var(--safe-right));
-  bottom: calc(12px + var(--safe-bottom));
-  padding: 6px;
-  border-radius: var(--radius-dock);
-  background: color-mix(in srgb, var(--surface) 95%, transparent);
-  backdrop-filter: saturate(1.2) blur(24px);
-  -webkit-backdrop-filter: saturate(1.2) blur(24px);
-  border-color: var(--border);
-  box-shadow: 0 14px 34px -10px rgba(0, 0, 0, 0.36), 0 2px 6px rgba(0, 0, 0, 0.10), var(--card-highlight);
+@media (-webkit-min-device-pixel-ratio: 2), (min-resolution: 2dppx) {
+  .compact .tabbar {
+    border-top-width: 0.5px;
+  }
 }
 .compact .tab {
-  min-height: 50px;
-  border-radius: 22px;
+  min-height: 44px;
+  border-radius: 10px;
   gap: 2px;
+  background: transparent;
+  box-shadow: none;
 }
 .compact .tab.active {
-  background: var(--accent-soft);
-  color: var(--accent-ink);
+  background: transparent;
+  color: var(--accent);
   box-shadow: none;
 }
 

@@ -41,6 +41,78 @@ afterEach(() => {
 })
 
 describe('store lifecycle', () => {
+  it('reattaches a fresh iOS host to an existing tunnel and retires only the obsolete kernel error', async () => {
+    const { store, backend, state } = setup()
+    const engine = { engine: 'rust' as const, connected: true, installed: true, detailsAvailable: true,
+      version: 'active-config', engineVersion: '0.1.5', lastError: null }
+    const live: Snapshot = { ...emptySnapshot(), platform: 'ios', connected: true, vpn: true, kernel_running: true,
+      running_engine: 'rust', engine_version: '0.1.5', kernel_uptime_secs: 185, packet_controller_ready: true,
+      packet_session_state: 'connected', ios_engines: [engine] }
+    const stale: Snapshot = { ...live, packet_session_state: 'unknown', packet_controller_ready: false, failure: '内核没有运行' }
+    state.mockResolvedValueOnce(stale).mockResolvedValue(live)
+    const extraQuery = vi.spyOn(backend, 'iosEngines')
+    await store.start()
+    await flushPromises()
+    expect(store.lastActionError.value).toBe('内核没有运行')
+    window.dispatchEvent(new Event('billow-ios-foreground'))
+    await flushPromises()
+    expect(store.lastActionError.value).toBeNull()
+    expect(store.snapshot.value).toMatchObject({ connected: true, kernel_running: true, kernel_uptime_secs: 185 })
+    expect(extraQuery).not.toHaveBeenCalled()
+    state.mockResolvedValue({ ...live, failure: '订阅更新失败' })
+    window.dispatchEvent(new Event('billow-ios-foreground'))
+    await flushPromises()
+    expect(store.lastActionError.value).toBe('订阅更新失败')
+  })
+
+  it('coalesces native status notifications and ignores a stale offline poll before reconnecting the UI', async () => {
+    const { store, backend, state } = setup()
+    const live: Snapshot = { ...emptySnapshot(), platform: 'ios', connected: true, kernel_running: true,
+      vpn: true, running_engine: 'rust', packet_session_state: 'connected', packet_controller_ready: false, ios_engines: [] }
+    const offline: Snapshot = { ...live, connected: false, vpn: false, kernel_running: false, running_engine: null, packet_session_state: 'disconnected' }
+    state.mockResolvedValue(live)
+    const extraQuery = vi.spyOn(backend, 'iosEngines')
+    await store.start()
+    await flushPromises()
+    const delayed = deferred<Snapshot>()
+    state.mockClear().mockReturnValueOnce(delayed.promise)
+    window.dispatchEvent(new Event('billow-ios-foreground'))
+    window.dispatchEvent(new Event('billow-ios-vpn-status'))
+    window.dispatchEvent(new Event('billow-ios-vpn-status'))
+    expect(state).toHaveBeenCalledTimes(1)
+    delayed.resolve(offline)
+    await vi.advanceTimersByTimeAsync(0)
+    await flushPromises()
+    expect(state).toHaveBeenCalledTimes(2)
+    expect(store.connected.value).toBe(true)
+    expect(extraQuery).not.toHaveBeenCalled()
+    visibility('hidden')
+    window.dispatchEvent(new Event('billow-ios-vpn-status'))
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(state).toHaveBeenCalledTimes(2)
+    state.mockResolvedValue(offline)
+    visibility('visible')
+    await flushPromises()
+    expect(store.connected.value).toBe(false)
+  })
+
+  it('samples a connected iOS settings page less often and refreshes the live home view on return', async () => {
+    const { store, state } = setup()
+    state.mockResolvedValue({ ...emptySnapshot(), platform: 'ios', connected: true, kernel_running: true,
+      vpn: true, running_engine: 'rust', packet_session_state: 'connected', packet_controller_ready: true, ios_engines: [] })
+    await store.start()
+    await flushPromises()
+    store.go('settings')
+    state.mockClear()
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(state).toHaveBeenCalledTimes(2)
+    store.go('home')
+    await flushPromises()
+    expect(state).toHaveBeenCalledTimes(3)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(state).toHaveBeenCalledTimes(4)
+  })
+
   it('keeps the reported autostart state and shows a failed toggle', async () => {
     const { store, backend } = setup()
     const app = { ...await backend.appInfo(), autostart: true }

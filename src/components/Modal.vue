@@ -60,6 +60,11 @@ watch(() => props.open, (open) => {
 const sheetStyle = computed(() =>
   dragY.value > 0 ? { transform: `translateY(${dragY.value}px)`, transition: 'none' } : undefined,
 )
+const overlayStyle = computed(() => {
+  if (dragY.value <= 0) return undefined
+  const alpha = Math.max(0.08, 0.46 * (1 - dragY.value / 340))
+  return { background: `rgba(6, 11, 22, ${alpha.toFixed(3)})`, transition: 'none' }
+})
 
 function isSheetViewport(): boolean {
   return typeof window !== 'undefined' && window.innerWidth <= 560
@@ -165,7 +170,7 @@ function resolveInitialFocus(): HTMLElement | null | undefined {
 <template>
   <Teleport to="body">
     <Transition name="overlay-fade" appear>
-      <div v-if="open" class="overlay" @mousedown.self="onBackdrop">
+      <div v-if="open" class="overlay" :style="overlayStyle" @mousedown.self="onBackdrop">
         <section
           ref="panel"
           class="modal"

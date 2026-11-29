@@ -19,6 +19,13 @@ final class BillowVPNManager {
         /// Directory name under the host's PlugIns (xcodegen PRODUCT_NAME).
         var bundleName: String { self == .mihomo ? "BillowMihomo" : "BillowRust" }
         var displayName: String { self == .mihomo ? "Mihomo" : "Rust" }
+
+        static func matching(_ configuration: NEVPNProtocol?) -> Engine? {
+            guard let identifier = (configuration as? NETunnelProviderProtocol)?.providerBundleIdentifier else {
+                return nil
+            }
+            return allCases.first { $0.bundleId == identifier }
+        }
     }
 
     enum SelectedEngineKey {
@@ -50,9 +57,23 @@ final class BillowVPNManager {
 
     // MARK: - Configuration management
 
+    private func loadManagers() async throws -> [NETunnelProviderManager] {
+        try await Self.awaitResponse("VPN preferences", timeout: .seconds(10)) { reply in
+            NETunnelProviderManager.loadAllFromPreferences { managers, error in
+                if let error {
+                    reply(.failure(error))
+                } else if let managers {
+                    reply(.success(managers))
+                } else {
+                    reply(.failure(BillowVPNError.make(.providerFailed, "VPN preferences returned no response")))
+                }
+            }
+        }
+    }
+
     private func existingManager(for engine: Engine) async throws -> NETunnelProviderManager? {
-        let managers = try await NETunnelProviderManager.loadAllFromPreferences()
-        return managers.first { ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == engine.bundleId }
+        let managers = try await loadManagers()
+        return managers.first { Engine.matching($0.protocolConfiguration) == engine }
     }
 
     func manager(for engine: Engine) async throws -> NETunnelProviderManager {
@@ -87,57 +108,141 @@ final class BillowVPNManager {
         manager.isEnabled = true
         try await manager.saveToPreferences()
         try await manager.loadFromPreferences()
-        try manager.connection.startVPNTunnel()
+        try Task.checkCancellation()
         setSelected(engine)
+        try manager.connection.startVPNTunnel()
+        let connection = manager.connection
+        do {
+            let deadline = DispatchTime.now() + 30
+            var sawActivity = false
+            while DispatchTime.now() < deadline {
+                let state = connection.status
+                if state == .connected {
+                    guard let live = try await status(connection: connection), live.version == requestedVersion else {
+                        throw BillowVPNError.make(.engineStartFailed, "The provider did not activate \(requestedVersion)")
+                    }
+                    return
+                }
+                if state == .invalid || (state == .disconnected && sawActivity) { break }
+                if state != .disconnected { sawActivity = true }
+                try await Task.sleep(nanoseconds: 250_000_000)
+            }
+            let detail = describeLastError(engine: engine) ?? "VPN did not connect (status \(connection.status.rawValue))"
+            throw BillowVPNError.make(.engineStartFailed, detail)
+        } catch {
+            // A start accepted by the OS can complete after a failed check. Stop
+            // that same session before reporting the failure to any caller.
+            try await stop(connection)
+            throw error
+        }
     }
 
     func disconnect() async throws {
-        let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+        let managers = try await loadManagers()
         for manager in managers where manager.connection.status != .invalid && manager.connection.status != .disconnected {
-            manager.connection.stopVPNTunnel()
-            let state = try await waitForState(.disconnected, connection: manager.connection, timeout: 5)
-            guard state == .disconnected || state == .invalid else {
-                throw BillowVPNError.make(.providerFailed, "VPN did not disconnect (status \(state.rawValue))")
+            guard Engine.matching(manager.protocolConfiguration) != nil else { continue }
+            try await stop(manager.connection)
+        }
+    }
+
+    /// One preferences read supplies the system connection and live provider
+    /// for all engines in this UI sample.
+    func providerSessionSnapshot() async throws -> [Engine: NEVPNConnection] {
+        let managers = try await loadManagers()
+        var connections: [Engine: NEVPNConnection] = [:]
+        for engine in Engine.allCases {
+            #if os(iOS)
+            let matches = managers.filter { Engine.matching($0.protocolConfiguration) == engine }
+            connections[engine] = Self.preferredIOSSession(matches) { $0.connection.status }?.connection
+            #else
+            connections[engine] = managers.first {
+                Engine.matching($0.protocolConfiguration) == engine
+            }?.connection
+            #endif
+        }
+        return connections
+    }
+
+    /// Preferences can contain older managers for the same provider bundle.
+    /// Prefer a connected session, then a changing session, over an idle one.
+    static func preferredIOSSession<Session>(_ sessions: [Session],
+                                             status: (Session) -> NEVPNStatus) -> Session? {
+        var selected: Session?
+        var highest = -1
+        for session in sessions {
+            let priority: Int
+            switch status(session) {
+            case .connected: priority = 3
+            case .disconnected: priority = 1
+            case .invalid: priority = 0
+            default: priority = 2
+            }
+            if priority > highest {
+                selected = session
+                highest = priority
             }
         }
+        return selected
     }
 
     func status(of engine: Engine) async throws -> ProviderStatus? {
-        guard let manager = try await existingManager(for: engine),
-              manager.connection.status == .connected,
-              let session = manager.connection as? NETunnelProviderSession else {
-            return nil
+        #if os(iOS)
+        let sessions = try await providerSessionSnapshot()
+        return try await status(connection: sessions[engine])
+        #else
+        let manager = try await existingManager(for: engine)
+        return try await status(connection: manager?.connection)
+        #endif
+    }
+
+    func status(connection: NEVPNConnection?) async throws -> ProviderStatus? {
+        guard let connection else { return nil }
+        switch connection.status {
+        case .invalid, .disconnected: return nil
+        case .connected: break
+        default:
+            throw BillowVPNError.make(.providerFailed, "VPN state is changing (\(connection.status.rawValue))")
         }
-        let data = try await send(.status, to: session)
-        return ProviderSupport.decodeStatus(data)
+        guard let session = connection as? NETunnelProviderSession else {
+            throw BillowVPNError.make(.providerFailed, "Missing provider session for connected VPN")
+        }
+        return try Self.confirmedStatus(try await send(.status, to: session))
+    }
+
+    static func confirmedStatus(_ data: Data?) throws -> ProviderStatus {
+        guard let live = ProviderSupport.decodeStatus(data), live.running,
+              let version = live.version, !version.isEmpty else {
+            throw BillowVPNError.make(.providerFailed, "Connected VPN did not confirm its running configuration")
+        }
+        return live
     }
 
     func reload(engine: Engine) async throws {
-        let manager = try await manager(for: engine)
-        guard let session = manager.connection as? NETunnelProviderSession else {
+        guard let manager = try await existingManager(for: engine), manager.connection.status == .connected,
+              let session = manager.connection as? NETunnelProviderSession else {
             throw BillowVPNError.make(.configurationMissing, "no session for \(engine.bundleId)")
         }
-        _ = try await send(.reload, to: session)
+        try ProviderCommandReply.check(try await send(.reload, to: session))
     }
 
-    /// Polls the connection until it reaches `target` or 30 s pass; returns
-    /// the last observed state so callers can tell "timed out" apart.
-    func waitForState(_ target: NEVPNStatus, engine: Engine, timeout: TimeInterval = 30) async throws -> NEVPNStatus {
-        let manager = try await manager(for: engine)
-        return try await waitForState(target, connection: manager.connection, timeout: timeout)
+    private func stop(_ connection: NEVPNConnection) async throws {
+        connection.stopVPNTunnel()
+        try await Self.waitForDisconnect { connection.status }
     }
 
-    private func waitForState(_ target: NEVPNStatus, connection: NEVPNConnection, timeout: TimeInterval) async throws -> NEVPNStatus {
-        let deadline = Date().addingTimeInterval(timeout)
-        var state = connection.status
-        while state != target && Date() < deadline {
-            if state == .disconnected, target != .disconnected {
-                break
+    static func waitForDisconnect(timeout: DispatchTimeInterval = .seconds(5),
+                                  status: () -> NEVPNStatus) async throws {
+        let deadline = DispatchTime.now() + timeout
+        while true {
+            try Task.checkCancellation()
+            let state = status()
+            if state == .disconnected || state == .invalid { return }
+            let now = DispatchTime.now()
+            guard now < deadline else {
+                throw BillowVPNError.make(.providerFailed, "VPN stop timed out (last status \(state.rawValue)); check the current VPN status")
             }
-            try await Task.sleep(nanoseconds: 250_000_000)
-            state = connection.status
+            try await Task.sleep(nanoseconds: min(250_000_000, deadline.uptimeNanoseconds - now.uptimeNanoseconds))
         }
-        return state
     }
 
     /// Explains the last start failure using the provider's own status file.
@@ -151,9 +256,22 @@ final class BillowVPNManager {
 
     // MARK: - Selection
 
-    func isConnected(engine: Engine) async -> Bool {
-        guard let manager = try? await existingManager(for: engine) else { return false }
+    func isConnected(engine: Engine) async throws -> Bool {
+        #if os(iOS)
+        let sessions = try await providerSessionSnapshot()
+        return try Self.isIOSConnected(sessions[engine]?.status ?? .disconnected)
+        #else
+        guard let manager = try await existingManager(for: engine) else { return false }
         return manager.connection.status == .connected
+        #endif
+    }
+
+    static func isIOSConnected(_ status: NEVPNStatus) throws -> Bool {
+        switch status {
+        case .connected: return true
+        case .disconnected, .invalid: return false
+        default: throw BillowVPNError.make(.providerFailed, "VPN state is changing")
+        }
     }
 
     func setSelected(_ engine: Engine) {
@@ -186,15 +304,45 @@ final class BillowVPNManager {
 
     private func send(_ command: ProviderCommand, to session: NETunnelProviderSession) async throws -> Data? {
         let message = try JSONSerialization.data(withJSONObject: [ProviderMessageKey.command: command.rawValue])
-        return try await withCheckedThrowingContinuation { continuation in
+        let timeout: DispatchTimeInterval = command == .status ? .seconds(5) : .seconds(30)
+        return try await Self.awaitResponse("Provider \(command.rawValue)", timeout: timeout) { reply in
             do {
-                try session.sendProviderMessage(message) { response in
-                    continuation.resume(returning: response)
-                }
+                try session.sendProviderMessage(message) { response in reply(.success(response)) }
             } catch {
-                continuation.resume(throwing: BillowVPNError.make(.providerFailed, "sendProviderMessage: \(error)", underlying: error))
+                throw BillowVPNError.make(.providerFailed, "sendProviderMessage: \(error)", underlying: error)
             }
         }
+    }
+
+    /// Accept the first reply, deadline or cancellation. A late Apple callback
+    /// can finish an already closed stream safely.
+    static func awaitResponse<Value>(_ operation: String, timeout: DispatchTimeInterval,
+                                     request: (@escaping (Result<Value, Error>) -> Void) throws -> Void) async throws -> Value {
+        try Task.checkCancellation()
+        let replies = AsyncThrowingStream<Value, Error> { continuation in
+            let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+            timer.schedule(deadline: .now() + timeout)
+            timer.setEventHandler {
+                continuation.finish(throwing: BillowVPNError.make(.providerFailed, "\(operation) timed out; check the current VPN status"))
+            }
+            continuation.onTermination = { _ in timer.cancel() }
+            timer.resume()
+            do {
+                try request { result in
+                    switch result {
+                    case .success(let value):
+                        continuation.yield(value)
+                        continuation.finish()
+                    case .failure(let error):
+                        continuation.finish(throwing: error)
+                    }
+                }
+            } catch {
+                continuation.finish(throwing: error)
+            }
+        }
+        for try await reply in replies { return reply }
+        throw CancellationError()
     }
 }
 

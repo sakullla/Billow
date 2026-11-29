@@ -108,9 +108,10 @@ watch(
   { immediate: true },
 )
 const lanPort = computed(() => snap.value.mixed_port ?? settings.value.mixed_port ?? config.value.mixed_port ?? 7890)
+const isMobile = computed(() => store.isAndroid.value || store.isIos.value)
 /** SOCKS / HTTP listeners other devices can also use, with the value the kernel would bind (R34). */
 const lanExtraPorts = computed(() => {
-  if (store.isAndroid.value) return []
+  if (isMobile.value) return []
   const s = settings.value
   const follow = (value: number | null) => (s.mixed_port || value === effectiveMixedPort.value ? null : value)
   const extra = [
@@ -214,11 +215,11 @@ const visiblePorts = computed(() =>
   PORT_FIELDS.filter((field) => {
     if (field.key === 'redir_port') return store.isLinux.value || store.isMac.value
     if (field.key === 'tproxy_port') return store.isLinux.value
-    return !store.isAndroid.value
+    return !isMobile.value
   }),
 )
 const showRoutingMark = computed(() => store.isLinux.value)
-const showNetBlock = computed(() => !store.isAndroid.value)
+const showNetBlock = computed(() => !isMobile.value)
 
 type IfaceChoice = 'follow' | 'off' | 'custom'
 const IFACE_CHOICES = computed<{ id: IfaceChoice; label: string }[]>(() => [
@@ -341,7 +342,7 @@ void props
       :class="{ 'has-error': Boolean(portError) }"
     >
       <template #description>
-        <span data-testid="mixed-port-effective">{{ tr('HTTP 与 SOCKS5 共用，系统代理指向它 · 当前生效') }} {{ effectiveMixedPort }}</span>
+        <span data-testid="mixed-port-effective">{{ isMobile ? tr('HTTP 与 SOCKS5 共用 · 当前生效') : tr('HTTP 与 SOCKS5 共用，系统代理指向它 · 当前生效') }} {{ effectiveMixedPort }}</span>
       </template>
       <template #below>
         <span v-if="portError" id="mixed-port-error" class="field-error small" role="alert" data-testid="mixed-port-error">
@@ -436,7 +437,11 @@ void props
               <li>{{ tr('在其他设备的 Wi-Fi / 网络代理设置中选择“手动代理（HTTP / SOCKS5）”，服务器填 {0}，端口填 {1}；若开启了访问认证，一并填写用户名和密码。', { 0: lanAddress ?? tr('上方局域网 IP'), 1: lanPort }) }}</li>
             </ol>
             <p class="lan-guide-note">
-              {{ tr('关于手机热点自动走代理：受 Android 系统限制，未 Root 设备开启的热点流量默认绕过系统 VPN，无法自动透明代理；连入热点的设备需按上述步骤填写代理地址。') }}
+              {{
+                store.isIos.value
+                  ? tr('关于个人热点共享：受 iOS 系统限制，热点流量默认不经过本机 VPN 扩展；连入热点的设备需按上述步骤填写代理地址。')
+                  : tr('关于手机热点自动走代理：受 Android 系统限制，未 Root 设备开启的热点流量默认绕过系统 VPN，无法自动透明代理；连入热点的设备需按上述步骤填写代理地址。')
+              }}
             </p>
           </details>
         </div>
@@ -467,9 +472,9 @@ void props
     >
       <Toggle :model-value="effective('tcp_concurrent')" :busy="busy" :label="tr('TCP 并发')" @update:model-value="(on) => save({ tcp_concurrent: on })" />
     </SettingsRow>
-    <!-- mihomo always disables TCP keep-alive on Android, so the choice would do nothing there. -->
+    <!-- mihomo always disables TCP keep-alive on mobile platforms, so the choice would do nothing there. -->
     <SettingsRow
-      v-if="!store.isAndroid.value"
+      v-if="!isMobile"
       :title="tr('TCP 保活')"
       :badge="settings.keep_alive_interval != null ? overridden : undefined"
       setting="keep-alive"

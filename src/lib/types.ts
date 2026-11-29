@@ -613,6 +613,10 @@ export interface Snapshot {
   input_error: string | null
   connected: boolean
   platform: Platform
+  packet_tunnel: boolean
+  ios_engines: IosEngineState[] | null
+  packet_session_state: 'unknown' | 'connected' | 'disconnected' | null
+  packet_controller_ready: boolean | null
   tun_wanted: boolean
   excluded: string[]
   /** Allowlist used in `include` mode. */
@@ -681,12 +685,25 @@ export interface EnginesState {
 
 /** One row from the iOS host (`ios_vpn_engines`). */
 export interface IosEngineState {
+  detailsAvailable?: boolean
   engine: KernelEngine
   installed: boolean
   connected: boolean
   version: string | null
   engineVersion: string | null
   lastError: string | null
+}
+
+export function normalizeIosEngines(raw: unknown): IosEngineState[] {
+  return list(raw).flatMap((row) => {
+    const value = obj(row)
+    if (value.engine !== 'mihomo' && value.engine !== 'rust') return []
+    return [{
+      engine: value.engine, installed: Boolean(value.installed), connected: Boolean(value.connected),
+      detailsAvailable: value.detailsAvailable !== false,
+      version: optStr(value.version), engineVersion: optStr(value.engineVersion), lastError: optStr(value.lastError),
+    } satisfies IosEngineState]
+  })
 }
 
 /** Live counters + peak RSS from the Rust extension (`billow_ios_vpn_stats`). */
@@ -1192,6 +1209,10 @@ export function emptySnapshot(): Snapshot {
     input_error: null,
     connected: false,
     platform: 'desktop',
+    packet_tunnel: false,
+    ios_engines: null,
+    packet_session_state: null,
+    packet_controller_ready: null,
     tun_wanted: false,
     excluded: [],
     included: [],
@@ -1686,6 +1707,11 @@ export function normalizeSnapshot(raw: unknown): Snapshot {
     input_error: optStr(source.input_error),
     connected: Boolean(source.connected),
     platform: source.platform === 'android' || source.platform === 'ios' ? source.platform : 'desktop',
+    packet_tunnel: Boolean(source.packet_tunnel),
+    ios_engines: Array.isArray(source.ios_engines) ? normalizeIosEngines(source.ios_engines) : null,
+    packet_session_state: source.packet_session_state === 'connected' || source.packet_session_state === 'disconnected' ||
+      source.packet_session_state === 'unknown' ? source.packet_session_state : null,
+    packet_controller_ready: typeof source.packet_controller_ready === 'boolean' ? source.packet_controller_ready : null,
     tun_wanted: Boolean(source.tun_wanted),
     excluded: list(source.excluded).filter((item): item is string => typeof item === 'string'),
     included: list(source.included).filter((item): item is string => typeof item === 'string'),

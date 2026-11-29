@@ -78,6 +78,23 @@ enum ProviderSupport {
     static let tunnelIPv4Prefix = 16
     static let tunnelIPv6Prefix = 126
     static let mtu = 9000
+
+    static func networkSettings(ipv6Enabled: Bool) -> NEPacketTunnelNetworkSettings {
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
+        settings.mtu = NSNumber(value: ProviderSupport.mtu)
+        let ipv4 = NEIPv4Settings(addresses: [ProviderSupport.tunnelIPv4], subnetMasks: ["255.255.0.0"])
+        ipv4.includedRoutes = [NEIPv4Route.default()]
+        settings.ipv4Settings = ipv4
+        if ipv6Enabled {
+            let ipv6 = NEIPv6Settings(addresses: [ProviderSupport.tunnelIPv6],
+                                      networkPrefixLengths: [NSNumber(value: ProviderSupport.tunnelIPv6Prefix)])
+            ipv6.includedRoutes = [NEIPv6Route.default()]
+            settings.ipv6Settings = ipv6
+        }
+        // The stack answers DNS on the tunnel address; queries never leak.
+        settings.dnsSettings = NEDNSSettings(servers: [ProviderSupport.tunnelIPv4])
+        return settings
+    }
 }
 
 extension NETunnelProviderProtocol {

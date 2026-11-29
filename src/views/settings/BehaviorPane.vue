@@ -230,7 +230,7 @@ function commitUa() {
       @open="openSniff"
     />
     <SettingsRow
-      v-if="!store.isAndroid.value"
+      v-if="!store.isAndroid.value && !store.isIos.value"
       :title="tr('进程匹配')"
       :description="tr('识别连接来自哪个应用，用于连接页与进程规则')"
       :badge="settings.find_process_mode ? overridden : undefined"

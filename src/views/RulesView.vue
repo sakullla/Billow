@@ -58,6 +58,11 @@ let loadId = 0
 
 async function load(quiet = false) {
   const request = ++loadId
+  if (snap.value.connected && snap.value.packet_controller_ready === false) {
+    error.value = null
+    loading.value = true
+    return
+  }
   if (!quiet) loading.value = true
   try {
     const result = await store.backend.rules()
@@ -546,7 +551,7 @@ watch(
 
 // A stopped kernel drops every row instead of keeping the previous session (R31).
 watch(
-  [() => snap.value.kernel_running, () => snap.value.active_id, () => store.current.value?.updated_ms],
+  [() => snap.value.kernel_running, () => snap.value.active_id, () => store.current.value?.updated_ms, () => snap.value.packet_controller_ready],
   ([running]) => {
     ++loadId
     ++matchGen

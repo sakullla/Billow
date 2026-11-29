@@ -692,24 +692,100 @@ button.copy-chip:hover {
   }
 }
 
-/* ── Phone ── */
+/* ── Phone (Native Inset Grouped Lists) ── */
 .settings-phone {
-  gap: 18px;
+  gap: 16px;
+}
+.settings-phone-head h1 {
+  margin-bottom: 2px;
 }
 .settings-phone .settings-search {
-  height: 40px;
+  height: 38px;
+  border-radius: 11px;
+  border-color: transparent;
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  box-shadow: none;
+}
+.settings-phone .settings-search:hover {
+  border-color: transparent;
+}
+.settings-phone .settings-search:focus-within {
+  background: var(--surface);
+  border-color: color-mix(in srgb, var(--accent) 48%, transparent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 .settings-phone .settings-pane {
-  gap: 20px;
+  gap: 18px;
+}
+.settings-phone .sgroup {
+  gap: 6px;
+}
+.settings-phone .sgroup-head {
+  padding: 0 12px;
+}
+.settings-phone .sgroup-head h3 {
+  font-size: 13px;
+  font-weight: 560;
+  color: var(--text-3);
+  letter-spacing: 0;
+}
+.settings-phone .sgroup-card {
+  border-radius: 14px;
+  box-shadow: none;
+}
+/* Native iOS inset dividers inside grouped lists instead of edge-to-edge rules crossing icons. */
+.settings-phone .sgroup-card > * + * {
+  border-top: 0;
+}
+.settings-phone .sgroup-card > * + *::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 16px;
+  right: 0;
+  height: 1px;
+  background: var(--border);
+  pointer-events: none;
+}
+.settings-phone .sgroup-card > .srow-cat + .srow-cat::before {
+  left: 56px;
+}
+@media (-webkit-min-device-pixel-ratio: 2), (min-resolution: 2dppx) {
+  .settings-phone .sgroup-card > * + *::before {
+    height: 0.5px;
+  }
 }
 .settings-phone .srow {
-  padding: 11px 14px;
+  min-height: 52px;
+  padding: 10px 14px;
+  gap: 12px;
+}
+.settings-phone .srow-cat {
+  min-height: 54px;
+  padding: 10px 12px 10px 14px;
+}
+.settings-phone .srow-nav:active:not(:disabled) {
+  background: var(--hover);
+}
+.settings-phone .srow-title {
+  font-size: 15.5px;
+  font-weight: 540;
+}
+.settings-phone .srow-desc {
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+.settings-phone .srow-value {
+  font-size: 14px;
+}
+.settings-phone .srow-chevron {
+  opacity: 0.42;
 }
 .settings-phone .srow.nested {
-  padding-left: 32px;
+  padding-left: 30px;
 }
 .settings-phone .srow-control {
-  max-width: 55%;
+  max-width: 56%;
 }
 .settings-phone .srow-input,
 .settings-phone .srow-input.wide {
@@ -735,8 +811,21 @@ button.copy-chip:hover {
 }
 .settings-phone .about-hero {
   flex-wrap: wrap;
+  border-radius: 14px;
+  box-shadow: none;
+  padding: 16px;
 }
 .settings-phone .settings-pane-foot {
+  justify-content: center;
+}
+.ios-vpn-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+}
+.ios-vpn-actions .btn {
+  flex: 1 1 auto;
   justify-content: center;
 }
 

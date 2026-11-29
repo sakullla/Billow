@@ -139,6 +139,7 @@ const backLabel = computed(() => {
   if (hasRuleReturn.value) return tr('返回规则')
   return PAGES.find((page) => page.id === backTo.value)?.label ?? tr('设置')
 })
+const backTitle = computed(() => PAGES.find((page) => page.id === store.page.value)?.label ?? '')
 
 function goBack() {
   const previous = hasConnectionReturn.value ? 'connections' : hasRuleReturn.value ? 'rules' : backTo.value
@@ -511,7 +512,22 @@ useHotkeys(
 
 // ── Scroll memory (R25) ──
 const mainEl = ref<HTMLElement | null>(null)
+const mainScrolled = ref(false)
 const scrollPositions = new Map<PageId, number>()
+
+function onMainScroll() {
+  mainScrolled.value = (mainEl.value?.scrollTop ?? 0) > 8
+}
+
+function scrollMainToTop(smooth = true) {
+  const main = mainEl.value
+  if (!main || main.scrollTop <= 0) return
+  if (smooth && typeof main.scrollTo === 'function') {
+    main.scrollTo({ top: 0, behavior: 'smooth' })
+  } else {
+    main.scrollTop = 0
+  }
+}
 
 async function restorePageScroll(page: PageId) {
   await nextTick()
@@ -522,11 +538,16 @@ async function restorePageScroll(page: PageId) {
   // requested group does not exist, fall back to the top instead of the old offset.
   if (page === 'proxies' && store.focusGroup.value) {
     const target = document.querySelector(`[data-group-card="${CSS.escape(store.focusGroup.value)}"]`)
-    if (target) return
+    if (target) {
+      mainScrolled.value = main.scrollTop > 8
+      return
+    }
     main.scrollTop = 0
+    mainScrolled.value = false
     return
   }
   main.scrollTop = scrollPositions.get(page) ?? 0
+  mainScrolled.value = main.scrollTop > 8
 }
 
 watch(
@@ -645,7 +666,30 @@ function settingsBack() {
 }
 provide('settingsBack', settingsBack)
 
+const iosSwipeProgress = ref(0)
+
+function hasIosBackDestination(): boolean {
+  if (layerDepth() > 0) return true
+  if (store.page.value === 'settings' && store.settingsTab.value !== 'home') return true
+  return hasConnectionReturn.value || hasRuleReturn.value || backTo.value !== null || showBack.value
+}
+
+function onIosBackProgress(event: Event) {
+  if (!historyReady || !store.isIos.value || !hasIosBackDestination()) {
+    iosSwipeProgress.value = 0
+    return
+  }
+  const detail = (event as CustomEvent<{ progress?: number }>).detail
+  const progress = Number(detail?.progress ?? 0)
+  iosSwipeProgress.value = Number.isFinite(progress) ? Math.max(0, Math.min(1, progress)) : 0
+}
+
+function onIosBackCancel() {
+  iosSwipeProgress.value = 0
+}
+
 function onIosBack() {
+  iosSwipeProgress.value = 0
   if (!historyReady || !store.isIos.value) return
   if (layerDepth() > 0) {
     haptic('light')
@@ -661,7 +705,22 @@ function onIosBack() {
 }
 
 function selectMobileTab(id: PageId) {
-  if (store.isIos.value && !isTabCurrent(id)) haptic('selection')
+  if (isTabCurrent(id)) {
+    // Native UITabBarController convention: tapping the active tab pops to its root or scrolls to top.
+    if (id === 'settings' && (TOOL_PAGES.includes(store.page.value) || store.settingsTab.value !== 'home')) {
+      if (store.isIos.value) haptic('light')
+      store.settingsTab.value = 'home'
+      if (store.page.value !== 'settings') store.go('settings')
+      else scrollMainToTop(true)
+      return
+    }
+    if ((mainEl.value?.scrollTop ?? 0) > 0) {
+      if (store.isIos.value) haptic('light')
+      scrollMainToTop(true)
+    }
+    return
+  }
+  if (store.isIos.value) haptic('selection')
   store.go(id)
 }
 
@@ -739,6 +798,8 @@ onMounted(async () => {
   document.addEventListener('contextmenu', onGlobalContextMenu)
   for (const event of zoomEvents) document.addEventListener(event, preventMobileZoom, { capture: true, passive: false })
   window.addEventListener('billow-ios-back', onIosBack)
+  window.addEventListener('billow-ios-back-progress', onIosBackProgress)
+  window.addEventListener('billow-ios-back-cancel', onIosBackCancel)
   releaseLayerWatch = onLayerChange(handleLayerDepth)
   await store.start()
   if (!unmounted) initHistory()
@@ -749,6 +810,8 @@ onBeforeUnmount(() => {
   document.removeEventListener('contextmenu', onGlobalContextMenu)
   for (const event of zoomEvents) document.removeEventListener(event, preventMobileZoom, true)
   window.removeEventListener('billow-ios-back', onIosBack)
+  window.removeEventListener('billow-ios-back-progress', onIosBackProgress)
+  window.removeEventListener('billow-ios-back-cancel', onIosBackCancel)
   document.documentElement.removeAttribute('data-mobile-gestures')
   document.documentElement.removeAttribute('data-ios')
   document.documentElement.removeAttribute('data-ios-compact')
@@ -767,7 +830,24 @@ defineExpose({ store })
 </script>
 
 <template>
-  <div class="shell" :class="[{ compact, 'sidebar-collapsed': !compact && sidebarCollapsed }, chrome ? `chrome chrome-${chrome}` : null]">
+  <div
+    class="shell"
+    :class="[
+      { compact, 'is-scrolled': compact && mainScrolled, 'sidebar-collapsed': !compact && sidebarCollapsed },
+      chrome ? `chrome chrome-${chrome}` : null,
+    ]"
+  >
+    <div v-if="compact" class="mobile-status-veil" aria-hidden="true" />
+    <div
+      v-if="compact && iosSwipeProgress > 0"
+      class="ios-edge-back"
+      :class="{ ready: iosSwipeProgress >= 0.66 }"
+      :style="{ '--swipe-p': String(iosSwipeProgress) }"
+      data-testid="ios-edge-back"
+      aria-hidden="true"
+    >
+      <Icon name="chevron-left" :size="18" :stroke="2.4" />
+    </div>
     <aside v-if="!compact" class="sidebar" :class="{ collapsed: sidebarCollapsed }">
       <!-- macOS: the traffic lights sit here; the strip still moves the window. -->
       <div v-if="chrome === 'macos'" class="sidebar-drag" data-tauri-drag-region />
@@ -913,7 +993,7 @@ defineExpose({ store })
 
     <TitleBar v-if="chrome" :chrome="chrome" :brand="compact" />
 
-    <main ref="mainEl" class="main" :data-page="store.page.value">
+    <main ref="mainEl" class="main" :data-page="store.page.value" @scroll.passive="onMainScroll">
       <div v-if="showBack" class="back-bar">
         <button
           type="button"
@@ -923,9 +1003,11 @@ defineExpose({ store })
           :data-rule-return="hasRuleReturn ? 'true' : undefined"
           @click="goBack"
         >
-          <Icon name="chevron-left" :size="18" />
+          <Icon name="chevron-left" :size="19" :stroke="2.2" />
           <span>{{ backLabel }}</span>
         </button>
+        <span v-if="backTitle" class="back-bar-title ellipsis" aria-hidden="true">{{ backTitle }}</span>
+        <span class="back-bar-spacer" aria-hidden="true" />
       </div>
       <div v-else-if="showDesktopConnectionReturn" class="back-bar context-return-bar">
         <button type="button" class="back-btn" data-testid="connection-return" @click="goBack">
@@ -993,7 +1075,7 @@ defineExpose({ store })
         @click="selectMobileTab(item.id)"
       >
         <span class="tab-icon-wrap">
-          <Icon :name="item.icon" :size="21" />
+          <Icon :name="item.icon" :size="22" :stroke="isTabCurrent(item.id) ? 2.15 : 1.75" />
         </span>
         <span class="tab-label">{{ item.label }}</span>
       </button>
@@ -1001,6 +1083,7 @@ defineExpose({ store })
 
     <CommandPalette
       :open="paletteOpen"
+      :packet-tunnel="store.snapshot.value.packet_tunnel"
       :platform="store.isIos.value ? 'ios' : isAndroid ? 'android' : 'desktop'"
       :connected="store.connected.value"
       :kernel-running="snap.kernel_running"
@@ -1032,7 +1115,7 @@ defineExpose({ store })
     />
 
     <Modal :open="helpOpen" :title="tr('快捷键')" @close="helpOpen = false">
-      <div class="shortcut-sheet" :class="{ 'has-global': !isAndroid }">
+      <div class="shortcut-sheet" :class="{ 'has-global': !isAndroid && !store.isIos.value }">
         <section class="shortcut-group">
           <header class="shortcut-group-head">
             <h3>{{ tr('应用内') }}</h3>
@@ -1107,7 +1190,7 @@ defineExpose({ store })
             </button>
           </template>
           <template v-else>
-            <p class="muted small">{{ tr('添加后会下载订阅内容，并读取流量与到期信息；也可直接拖入 YAML 文件。') }}</p>
+            <p class="muted small">{{ compact ? tr('添加后会下载订阅内容，并读取流量与到期信息。') : tr('添加后会下载订阅内容，并读取流量与到期信息；也可直接拖入 YAML 文件。') }}</p>
             <button type="submit" class="btn primary block" :disabled="!url.trim() || store.busy.add">
               <span v-if="store.busy.add" class="spinner sm" /> {{ tr('添加订阅') }} </button>
           </template>
@@ -1121,8 +1204,8 @@ defineExpose({ store })
             @drop.prevent="onDrop"
           >
             <Icon name="download" :size="28" />
-            <strong>{{ tr('拖入 YAML 配置文件') }}</strong>
-            <span class="muted small">{{ tr('或点击选择文件') }}</span>
+            <strong>{{ compact ? tr('选择 YAML 配置文件') : tr('拖入 YAML 配置文件') }}</strong>
+            <span class="muted small">{{ compact ? tr('支持 .yaml / .yml / .txt 文件') : tr('或点击选择文件') }}</span>
             <input type="file" accept=".yaml,.yml,.txt,text/yaml" hidden @change="onFile" />
           </label>
           <p v-if="snap.input_error && !addErrorCleared" class="field-error" role="alert">{{ snap.input_error }}</p>

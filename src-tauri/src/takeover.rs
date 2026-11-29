@@ -131,6 +131,7 @@ impl SystemProxySettings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientPlatform {
     Desktop,
+    MacPacketTunnel,
     Android,
     Ios,
 }
@@ -147,13 +148,13 @@ impl ClientPlatform {
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
-            Self::Desktop
+            if crate::ios_vpn::mac_packet_tunnel() { Self::MacPacketTunnel } else { Self::Desktop }
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Desktop => "desktop",
+            Self::Desktop | Self::MacPacketTunnel => "desktop",
             Self::Android => "android",
             Self::Ios => "ios",
         }

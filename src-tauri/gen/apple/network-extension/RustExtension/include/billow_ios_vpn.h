@@ -65,6 +65,8 @@ int32_t billow_ios_vpn_version(char *buf, int32_t size);
 // Mihomo, -1 when no profile state is loaded yet (BillowRust reports
 // hostNotReady, code 10).
 int32_t billow_ios_vpn_selected(void);
+// Top-level IPv6 switch of the running kernel. Zero when the tunnel is stopped.
+int32_t billow_ios_vpn_ipv6_enabled(void);
 
 // Releases an error string returned by billow_ios_vpn_start/_reload.
 void billow_ios_vpn_free_error(char *error);

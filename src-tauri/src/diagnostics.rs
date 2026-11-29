@@ -1336,11 +1336,11 @@ pub fn read_connections(text: &str) -> ConnectionsReading {
         row.network = clean_token(text_field(metadata, "network").unwrap_or(""), 20);
         row.conn_type = clean_token(text_field(metadata, "type").unwrap_or(""), 40);
         row.destination = clean_token(
-            &if port.is_empty() { dest_ip.to_string() } else { format!("{dest_ip}:{port}") },
+            &display_endpoint(if dest_ip.is_empty() { host } else { dest_ip }, port),
             120,
         );
         row.source = clean_token(
-            &if src_port.is_empty() { src_ip.to_string() } else { format!("{src_ip}:{src_port}") },
+            &display_endpoint(src_ip, src_port),
             120,
         );
         let process = text_field(metadata, "process")
@@ -2381,7 +2381,7 @@ fn watch_metric<T>(
     });
 }
 
-#[cfg(any(target_os = "ios", test))]
+#[cfg(any(target_os = "ios", target_os = "macos", test))]
 pub fn watch_controller_logs(endpoint: ControllerEndpoint, lines: Arc<Mutex<Option<Vec<LogView>>>>, stop: Arc<AtomicBool>) {
     watch_controller_stream(endpoint, "/logs?level=debug", stop, Duration::from_secs(10), |line| {
         if let Some(log) = parse_log_json(line) {
@@ -2406,6 +2406,8 @@ fn watch_controller_stream(
         .redirects(0)
         .try_proxy_from_env(false)
         .build();
+    let first_retry = Duration::from_millis(200);
+    let mut retry = first_retry;
     while !stop.load(Ordering::Relaxed) {
         let url = format!("http://{}:{}{path}", endpoint.host, endpoint.port);
         let request = agent.get(&url).set("User-Agent", "Billow");
@@ -2418,9 +2420,11 @@ fn watch_controller_stream(
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(retry);
+            retry = (retry * 2).min(Duration::from_secs(5));
             continue;
         };
+        let mut received_data = false;
         let mut reader = response.into_reader();
         let mut buf = Vec::new();
         let mut tmp = [0u8; 512];
@@ -2431,6 +2435,7 @@ fn watch_controller_stream(
             match reader.read(&mut tmp) {
                 Ok(0) => break,
                 Ok(count) => {
+                    received_data = true;
                     buf.extend_from_slice(&tmp[..count]);
                     consume_stream_lines(&mut buf, &consume);
                     // A malformed stream without delimiters cannot grow the buffer indefinitely.
@@ -2445,7 +2450,9 @@ fn watch_controller_stream(
         if !stop.load(Ordering::Relaxed) {
             // Avoid spinning if an older controller returns a finite response,
             // immediately closes the stream, or repeatedly sends malformed data.
-            std::thread::sleep(Duration::from_millis(200));
+            if received_data { retry = first_retry; }
+            std::thread::sleep(retry);
+            if !received_data { retry = (retry * 2).min(Duration::from_secs(5)); }
         }
     }
 }
@@ -2463,6 +2470,12 @@ fn json_u64(value: Option<&serde_json::Value>) -> Option<u64> {
     value
         .as_u64()
         .or_else(|| value.as_i64().and_then(|number| u64::try_from(number).ok()))
+}
+
+fn display_endpoint(host: &str, port: &str) -> String {
+    if host.is_empty() || port.is_empty() { return host.to_owned(); }
+    if host.parse::<std::net::Ipv6Addr>().is_ok() { format!("[{host}]:{port}") }
+    else { format!("{host}:{port}") }
 }
 
 fn sanitize_connection(host: String, outbound: String) -> Option<ConnectionView> {
@@ -2926,6 +2939,15 @@ mod tests {
         assert_eq!(rules[1].hit_count, None);
         assert_eq!(rules[2].hit_count, None, "a string count is not a hit number");
         assert_eq!(rules[2].last_hit, None);
+    }
+
+    #[test]
+    fn connection_details_use_the_original_domain_when_the_proxy_resolves_it_remotely() {
+        let json = r#"{"connections":[{"id":"test","chains":["DIRECT"],"metadata":{"host":"example.com","destinationIP":"","destinationPort":"443","sourceIP":"::1","sourcePort":"50001","process":"","processPath":"/Applications/Demo.app/Contents/MacOS/Demo"}}]}"#;
+        let rows = connections_from_body(json);
+        assert_eq!(rows[0].destination, "example.com:443");
+        assert_eq!(rows[0].source, "[::1]:50001");
+        assert_eq!(rows[0].process, "Demo");
     }
 
     #[test]

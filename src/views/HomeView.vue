@@ -50,9 +50,11 @@ const MODES: { id: Mode; label: string; hint: string; icon: string }[] = [
 const MIN_CHART_SAMPLES = 5
 const MODE_OPTIONS = MODES.map(({ id, label, icon }) => ({ id, label, icon }))
 
+const checkingVpn = computed(() => snap.value.packet_session_state === 'unknown' && !connected.value)
 const status = computed(() => {
   if (store.restarting.value) return { word: tr('重启中'), tone: 'pending' }
   if (store.connecting.value) return { word: connected.value ? tr('断开中') : tr('连接中'), tone: 'pending' }
+  if (checkingVpn.value) return { word: tr('正在确认 VPN 状态'), tone: 'pending' }
   if (connected.value) return { word: tr('已连接'), tone: 'on' }
   return { word: tr('未连接'), tone: 'off' }
 })
@@ -60,6 +62,7 @@ const status = computed(() => {
 /** One control owns connect, disconnect and the empty-state add action (R24). */
 const connectLabel = computed(() => {
   if (!store.hasProfiles.value) return tr('添加配置')
+  if (checkingVpn.value) return tr('正在确认 VPN 状态')
   if (store.restarting.value) return tr('重启中')
   if (store.connecting.value) return connected.value ? tr('断开中') : tr('连接中')
   return connected.value ? tr('断开') : tr('连接')
@@ -387,14 +390,14 @@ const runtime = computed(() => {
 })
 
 const takeoverSummary = computed(() => {
-  if (store.isAndroid.value) return snap.value.vpn ? tr('VPN 已接管设备流量') : tr('VPN 未开启')
+  if (store.isAndroid.value || snap.value.packet_tunnel) return snap.value.vpn ? tr('VPN 已接管设备流量') : tr('VPN 未开启')
   const on: string[] = []
   if (snap.value.system_proxy) on.push(tr('系统代理'))
   if (snap.value.tun) on.push('TUN')
   return on.length ? tr('{0} 已开启', { 0: on.join(' · ') }) : tr('未接管系统流量')
 })
 
-const takeoverOn = computed(() => store.isIos.value ? connected.value
+const takeoverOn = computed(() => store.isIos.value || snap.value.packet_tunnel ? connected.value
   : store.isAndroid.value ? snap.value.vpn : snap.value.system_proxy || snap.value.tun)
 const showBareTakeoverActions = computed(() => snap.value.kernel_running && !takeoverOn.value && !store.connecting.value)
 
@@ -419,7 +422,7 @@ const tunSubtitle = computed(() => {
 /** The hero's first line answers "is my traffic going through Billow?", not just "is the kernel up?". */
 const heroEyebrow = computed(() => {
   if (store.connecting.value) return tr('请稍候')
-  if (store.isIos.value) return connected.value ? tr('VPN 已接管设备流量') : tr('VPN 未开启')
+  if (store.isIos.value || snap.value.packet_tunnel) return connected.value ? tr('VPN 已接管设备流量') : tr('VPN 未开启')
   if (!snap.value.kernel_running) return tr('代理未运行')
   if (store.isAndroid.value) {
     return snap.value.vpn ? tr('VPN 已接管设备流量') : tr('VPN 未开启 · 未接管设备流量')
@@ -677,8 +680,8 @@ onBeforeUnmount(() => {
               type="button"
               class="connect-control"
               :class="status.tone"
-              :disabled="store.connecting.value"
-              :aria-busy="store.connecting.value || undefined"
+              :disabled="store.connecting.value || checkingVpn"
+              :aria-busy="store.connecting.value || checkingVpn || undefined"
               data-testid="power"
               @click="onPrimary"
             >
@@ -786,7 +789,7 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <div v-if="desktop" class="control-block takeover" data-testid="takeover-card">
+            <div v-if="desktop && !snap.packet_tunnel" class="control-block takeover" data-testid="takeover-card">
               <header class="control-head">
                 <h2>{{ tr('流量接管') }}</h2>
                 <p

@@ -244,6 +244,7 @@ export function createStore(backend: Backend) {
   const snapshot = computed<Snapshot>({
     get() {
       const state = nativeSnapshot.value
+      if (state.packet_session_state != null) return state
       if ((state.platform !== 'ios' && app.value?.platform !== 'ios') || !iosEngines.value.length) return state
       const engine = iosEngines.value.find((row) => row.connected)
       return {
@@ -329,7 +330,7 @@ export function createStore(backend: Backend) {
   const refreshProgress = ref<ProfileRefreshProgress>({ done: 0, total: 0, failed: 0 })
   let toastId = 0
   let pollTimer: ReturnType<typeof setTimeout> | null = null
-  let polling = false
+  let pollingSession: number | null = null
   let stopped = false
   let generation = 0
   let starting: Promise<void> | null = null
@@ -680,6 +681,10 @@ export function createStore(backend: Backend) {
 
   function apply(incoming: Snapshot) {
     const next = { ...incoming, node_catalog: shareCatalog(snapshot.value.node_catalog, incoming.node_catalog) }
+    // Older persisted snapshots may include a sidecar error even after this
+    // host has confirmed the live system tunnel and reached its controller.
+    if (next.platform === 'ios' && next.packet_session_state === 'connected'
+      && next.packet_controller_ready && next.failure === '内核没有运行') next.failure = null
     const logs = snapshot.value.logs
     if (logs.length === next.logs.length && logs.every((line, index) => {
       const other = next.logs[index]!
@@ -773,6 +778,12 @@ export function createStore(backend: Backend) {
       prevActiveConnections = currentMap
     }
     snapshot.value = next
+    if (next.ios_engines) iosEngines.value = next.ios_engines
+    if (next.platform === 'ios' && next.packet_session_state === 'connected'
+      && !next.failure && lastActionError.value === '内核没有运行') {
+      lastActionError.value = null
+      lastFailedAction.value = null
+    }
   }
 
   /** Runs mutating calls one at a time so snapshots arrive in order. */
@@ -1113,50 +1124,37 @@ export function createStore(backend: Backend) {
     }, delay)
   }
 
-  function onVisibilityChange() {
+  let pollAgain = false
+  function requestVisiblePoll(recheck = false) {
     cancelPoll()
-    if (isVisible()) void poll(generation)
+    if (!isCurrent(generation) || !isVisible()) return
+    if (pollingSession === generation) {
+      pollAgain ||= recheck
+      return
+    }
+    void poll(generation, true)
   }
 
-  let iosSyncing = false
-  function onIosNativeSync() {
-    const session = generation
-    if (!isCurrent(session) || !isIos.value || iosSyncing || connecting.value) return
-    iosSyncing = true
-    cancelPoll()
-    void Promise.all([
-      backend.iosEngines().catch(() => null),
-      backend.state().catch(() => null),
-    ]).then(([rows, next]) => {
-      if (!isCurrent(session)) return
-      if (rows) iosEngines.value = rows
-      if (next && Object.keys(busy).length === 0) {
-        apply(next)
-        pushTraffic(snapshot.value)
-      }
-    }).finally(() => {
-      iosSyncing = false
-      if (isCurrent(session) && isVisible()) {
-        const fast = snapshot.value.kernel_running || connected.value
-        schedulePoll(session, fast ? 1000 : 3000)
-      }
-    })
+  function onVisibilityChange() { requestVisiblePoll(true) }
+
+  function onIosNativeSync(event: Event) {
+    if (isIos.value && !connecting.value) requestVisiblePoll(event.type === 'billow-ios-vpn-status')
   }
 
-  async function poll(session: number) {
+  async function poll(session: number, nativeEvent = false) {
     if (!isCurrent(session) || !isVisible()) return
     const watchConnections = page.value === 'connections' && snapshot.value.connected
     const connectionSession = connectionSessionId.value
-    if (!polling && (watchConnections || Object.keys(busy).length === 0)) {
-      polling = true
+    if (pollingSession !== session && (watchConnections || Object.keys(busy).length === 0)) {
+      pollingSession = session
       try {
         const next = await backend.state()
         const previousEngine = iosEngines.value.find((row) => row.connected)
-        const needsIosRows = isIos.value && (next.platform !== 'ios' || !iosEngines.value.length
+        const needsIosRows = isIos.value && next.packet_session_state == null && (nativeEvent || next.platform !== 'ios' || !iosEngines.value.length
           || (previousEngine?.engine ?? null) !== next.running_engine
           || (previousEngine?.engineVersion ?? null) !== next.engine_version)
         const iosRows = needsIosRows ? await backend.iosEngines().catch(() => null) : null
-        if (!isCurrent(session)) return
+        if (!isCurrent(session) || !isVisible() || pollAgain) return
         if (Object.keys(busy).length === 0) {
           apply(next)
           if (iosRows) iosEngines.value = iosRows
@@ -1177,13 +1175,18 @@ export function createStore(backend: Backend) {
       } catch (error) {
         console.error(error)
       } finally {
-        polling = false
+        if (pollingSession === session) pollingSession = null
+        if (pollAgain && isCurrent(session)) {
+          pollAgain = false
+          if (isVisible()) queueMicrotask(requestVisiblePoll)
+        }
       }
     } else {
       pushTraffic(snapshot.value)
     }
     const fast = snapshot.value.kernel_running || connected.value
-    schedulePoll(session, fast ? 1000 : 3000)
+    const liveView = page.value === 'home' || page.value === 'connections' || page.value === 'logs'
+    schedulePoll(session, isIos.value && !liveView && fast ? 5000 : fast ? 1000 : 3000)
   }
 
   async function initialize(session: number) {
@@ -1220,19 +1223,21 @@ export function createStore(backend: Backend) {
       if (isCurrent(session)) {
         app.value = value
         if (value.platform === 'ios') {
-          void Promise.all([backend.iosEngines(), backend.iosSelected()]).then(([rows, selected]) => {
-            if (isCurrent(session) && !connecting.value) {
-              iosEngines.value = rows
-              iosSelected.value = selected
-            }
+          void backend.iosSelected().then((selected) => {
+            if (isCurrent(session) && !connecting.value) iosSelected.value = selected
           }).catch(console.error)
+          if (snapshot.value.packet_session_state == null && !iosEngines.value.length) requestVisiblePoll()
         }
         if (backend.live) void appUpdate.checkAutomatically()
       }
     }).catch(console.error)
     try {
       const release = await backend.onChange((next) => {
-        if (isCurrent(session)) apply(next)
+        if (!isCurrent(session)) return
+        // A subscription/guardian event can have been produced before a new
+        // VPN session. Consult the system again instead of replaying that state.
+        if (isIos.value && snapshot.value.packet_session_state != null) requestVisiblePoll(true)
+        else apply(next)
       })
       if (!isCurrent(session)) {
         release()
@@ -1277,6 +1282,7 @@ export function createStore(backend: Backend) {
     appUpdate.stop()
     releaseTrafficStats()
     stopped = true
+    pollAgain = false
     generation += 1
     starting = null
     cancelPoll()
@@ -1391,7 +1397,10 @@ export function createStore(backend: Backend) {
     focusGroup.value = group ?? null
     // Native writes run off the UI thread. Serialize/coalesce them so rapid
     // navigation cannot save an older page after the latest one.
-    if (changed) void saveEntry(next)
+    if (changed) {
+      void saveEntry(next)
+      if (isIos.value && loaded.value && (next === 'home' || next === 'connections' || next === 'logs')) requestVisiblePoll()
+    }
   }
 
   function setTheme(next: ThemePreference) {
@@ -1464,9 +1473,19 @@ export function createStore(backend: Backend) {
     return result
   }
 
+  async function readIosAfterAction() {
+    const next = await backend.state()
+    if (!next.ios_engines && next.packet_session_state == null) iosEngines.value = await backend.iosEngines()
+    return next
+  }
+
   /** Explicit connect used by the command palette; no implicit add-profile dialog. */
   function connect() {
     if (connecting.value || connected.value) return Promise.resolve(undefined)
+    if (isIos.value && snapshot.value.packet_session_state === 'unknown') {
+      requestVisiblePoll()
+      return Promise.resolve(undefined)
+    }
     if (!hasProfiles.value) {
       adding.value = true
       return Promise.resolve(undefined)
@@ -1497,11 +1516,11 @@ export function createStore(backend: Backend) {
           const prepared = await backend.iosPrepareActive(undefined, engine)
           connectStage.value = tr('正在建立 VPN，请留意系统授权提示…')
           await backend.iosConnect(engine, prepared.version)
-          iosEngines.value = await backend.iosEngines()
+          const next = await readIosAfterAction()
           haptic('success')
-          return await backend.state()
+          return next
         }
-        connectStage.value = isAndroid.value ? tr('正在建立 VPN，请留意系统授权提示…') : tr('正在建立代理连接…')
+        connectStage.value = isAndroid.value || snapshot.value.packet_tunnel ? tr('正在建立 VPN，请留意系统授权提示…') : tr('正在建立代理连接…')
         return await backend.connect()
       } catch (error) {
         if (isIos.value) haptic('error')
@@ -1522,9 +1541,9 @@ export function createStore(backend: Backend) {
       haptic('light')
       await backend.iosDisconnect()
       iosStatus.value = {}
-      iosEngines.value = await backend.iosEngines()
+      const next = await readIosAfterAction()
       haptic('success')
-      return backend.state()
+      return next
     }, tr('已断开'), {
       action: { kind: 'disconnect' },
       done: (next) => isIos.value ? !connected.value : !next.connected && !next.kernel_running,

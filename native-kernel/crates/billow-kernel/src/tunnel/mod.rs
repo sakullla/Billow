@@ -404,7 +404,7 @@ impl Tunnel {
     ) -> Result<Tunnel, String> {
         let loaded = crate::config::load_config(config_yaml, &config_path.display().to_string())
             .map_err(|error| format!("configuration: {error}"))?;
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", all(target_os = "macos", feature = "ios-vpn")))]
         let log_bus = {
             static BUS: std::sync::OnceLock<crate::LogBus> = std::sync::OnceLock::new();
             Some(BUS.get_or_init(|| {
@@ -419,7 +419,7 @@ impl Tunnel {
                 bus
             }).clone())
         };
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", all(target_os = "macos", feature = "ios-vpn"))))]
         let log_bus = None;
         let (kernel, warnings) = Kernel::start_with_options(
             &loaded,
@@ -834,6 +834,11 @@ impl Tunnel {
         let core = self.inner.core.upgrade()?;
         let address = core.controller_updates.borrow().addresses().0?;
         (address.ip().is_loopback() || address.ip().is_unspecified()).then_some(address.port())
+    }
+
+    #[cfg(feature = "ios-vpn")]
+    pub(crate) fn ipv6_enabled(&self) -> bool {
+        self.inner.core.upgrade().is_some_and(|core| core.runtime.snapshot().config.ipv6)
     }
 
     pub fn stats(&self) -> TunnelStats {

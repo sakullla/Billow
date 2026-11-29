@@ -266,6 +266,7 @@ fn profiles_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
 
 /// Path of the packaged native Rust kernel, if this installation ships one.
 fn rust_kernel_path(app: &AppHandle) -> Option<std::path::PathBuf> {
+    if ios_vpn::mac_packet_tunnel() { return None; }
     #[cfg(target_os = "android")]
     {
         let _ = app;
@@ -326,6 +327,11 @@ fn prepare_runtime_paths(
     mihomo: Option<std::path::PathBuf>,
     rust: Option<std::path::PathBuf>,
 ) {
+    #[cfg(target_os = "macos")]
+    if ios_vpn::mac_packet_tunnel() {
+        sync_packet_session(session);
+        return;
+    }
     session.runtime.set_kernel_path(mihomo.clone());
     session.runtime.set_rust_kernel_path(rust);
     session.tun.set_kernel_path(mihomo);
@@ -345,6 +351,10 @@ fn prepare_profiles(app: &tauri::App) {
     #[cfg(not(target_os = "android"))]
     if let Ok(resources) = app.path().resource_dir() {
         runtime.set_bundled_resources(resources.join("runtime"));
+    }
+    #[cfg(target_os = "macos")]
+    if ios_vpn::mac_packet_tunnel() {
+        runtime.mac_staging = Some(PacketStaging::new(app.handle()));
     }
     runtime.set_rust_kernel_path(rust_kernel_path(app.handle()));
     runtime.set_engine(book.engine());
@@ -614,9 +624,9 @@ fn prepare_kernel(app: &tauri::App) {
             return;
         }
     };
-    // iOS prepares resources when a VPN configuration is staged.
+    // Packet Tunnel prepares resources when a VPN configuration is staged.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
+    if !ios_vpn::mac_packet_tunnel() {
         let initialized = (|| -> Result<(), String> {
             let resources = app.path().resource_dir().map_err(|error| error.to_string())?.join("runtime");
             if Engine::packaged() != Some(Engine::Rust) {
@@ -734,6 +744,9 @@ fn kernel_state(app: AppHandle) -> KernelStatus {
 #[tauri::command(async)]
 fn kernel_engines(app: AppHandle) -> engine::EnginesState {
     let (mihomo_path, rust_path) = engine_paths(&app);
+    let extension = if ios_vpn::mac_packet_tunnel() {
+        ios_vpn::engine_states().ok().and_then(|rows| rows.into_iter().find(|row| row.engine == "rust"))
+    } else { None };
     let mihomo = {
         let store = app.state::<KernelStore>();
         lock_kernel(&store.manager).status()
@@ -758,8 +771,8 @@ fn kernel_engines(app: AppHandle) -> engine::EnginesState {
         rust: engine::EngineInfo {
             id: Engine::Rust.as_str().to_string(),
             label: Engine::Rust.label().to_string(),
-            available: rust_path.is_some(),
-            version: rust_kernel_version(&app),
+            available: extension.as_ref().is_some_and(|row| row.installed) || rust_path.is_some(),
+            version: extension.and_then(|row| row.engine_version).or_else(|| rust_kernel_version(&app)),
             running: running.as_deref() == Some(Engine::Rust.as_str()),
             instance: instance(Engine::Rust.as_str()),
         },
@@ -843,22 +856,42 @@ fn connect_kernel(app: AppHandle) -> ConnectStatus {
     manager.connect().into()
 }
 
-#[cfg(target_os = "ios")]
-fn profile_snapshot(app: &AppHandle) -> ProfileSnapshot {
-    let states = ios_vpn::engine_states();
-    with_profile(app, |session| {
-        if let Ok(rows) = &states {
+#[cfg(any(target_os = "ios", target_os = "macos", test))]
+fn observe_packet_session(
+    book: &mut ProfileBook,
+    runtime: &mut ProcessRuntime,
+    reading: Result<Vec<ios_vpn::IosEngineState>, ios_vpn::IosVpnError>,
+) -> Option<Vec<ios_vpn::IosEngineState>> {
+    match reading {
+        Ok(rows) => {
             let live = rows.iter().find(|row| row.connected);
-            let installed = live.or_else(|| rows.iter().find(|row| row.installed && row.engine == session.book.engine().as_str()));
-            session.runtime.ios_resource_dir = installed.and_then(|row| row.resource_dir.clone());
-            session.book.sync_packet_tunnel(&mut session.runtime, live);
+            let installed = live.or_else(|| rows.iter().find(|row| row.installed && row.engine == book.engine().as_str()));
+            runtime.ios_resource_dir = installed.and_then(|row| row.resource_dir.clone());
+            book.sync_packet_tunnel(runtime, live);
+            Some(rows)
         }
-        session.book.snapshot()
-    })
+        Err(error) => {
+            // A failed preference read conveys no transition. Preserve the last
+            // observed session and controller until the next successful read.
+            book.packet_status_unavailable(error.to_string());
+            None
+        }
+    }
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+fn sync_packet_session(session: &mut ProfileSession) -> Option<Vec<ios_vpn::IosEngineState>> {
+    observe_packet_session(&mut session.book, &mut session.runtime, ios_vpn::engine_states())
+}
+
 fn profile_snapshot(app: &AppHandle) -> ProfileSnapshot {
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    if cfg!(target_os = "ios") || ios_vpn::mac_packet_tunnel() {
+        return with_profile(app, |session| ProfileSnapshot {
+            ios_engines: sync_packet_session(session),
+            ..session.book.snapshot()
+        });
+    }
     let (mihomo, rust) = engine_paths(app);
     let store = app.state::<ProfileStore>();
     let mut session = lock_profiles(&store.session);
@@ -1128,6 +1161,14 @@ fn disconnect_session(app: AppHandle) -> ProfileSnapshot {
 /// The tray, a global shortcut and the Android tile all toggle the same way
 /// (R39, R41): connect when disconnected, disconnect when connected.
 fn toggle_connection(app: &AppHandle) -> Result<ProfileSnapshot, String> {
+    #[cfg(target_os = "macos")]
+    if ios_vpn::mac_packet_tunnel() {
+        return Ok(with_session(app, |session| {
+            let ProfileSession { book, runtime, proxy, tun, vpn } = session;
+            if book.is_connected() { book.disconnect(runtime, proxy, tun, vpn) }
+            else { book.connect(runtime, proxy, tun, vpn) }
+        }));
+    }
     let connected = with_profile(app, |session| session.book.is_connected());
     if connected {
         Ok(disconnect_session(app.clone()))
@@ -1334,7 +1375,7 @@ fn effective_config(app: AppHandle) -> Result<String, String> {
 /// The extension cannot read the app's private sandbox, so referenced
 /// rule-provider/proxy-provider files and the standard geo assets are copied
 /// into the staging directory and the YAML paths are rewritten to their
-/// basenames. `ios_vpn_prepare` then moves the staging tree into the App Group
+/// corresponding bundle-relative paths. `ios_vpn_prepare` then moves the staging tree into the App Group
 /// and validates the manifest for both engines.
 #[tauri::command]
 async fn ios_vpn_prepare_active(
@@ -1361,57 +1402,80 @@ fn stage_ios_config(
     version: Option<&str>,
     rust_tunnel: bool,
 ) -> Result<(String, String), ios_vpn::IosVpnError> {
-    use sha2::{Digest, Sha256};
-
     let yaml = with_profile(app, |session| session.book.effective_config())
         .map_err(ios_vpn::IosVpnError::host)?;
-    let home = kernel_home(app).ok_or_else(|| {
-        ios_vpn::IosVpnError::host("iOS staging: kernel home directory is unavailable")
-    })?;
-    let geo_resources = app.path().resource_dir()
-        .map_err(|error| ios_vpn::IosVpnError::host(format!("iOS GEO 资源目录不可用：{error}")))?
-        .join("runtime")
-        .join("geo");
-    let mut value: serde_yaml::Value = serde_yaml::from_str(&yaml).map_err(|error| {
-        ios_vpn::IosVpnError::host(format!("iOS staging: effective config is not YAML: {error}"))
-    })?;
-    // The Rust extension binds the port and reports it over the VPN session.
-    // A host-process port must not change the resource version on every launch.
-    if rust_tunnel {
-        value["external-controller"] = serde_yaml::Value::String("127.0.0.1:0".into());
+    PacketStaging::new(app)?.stage(&yaml, version, rust_tunnel)
+}
+
+struct PacketStaging {
+    home: std::path::PathBuf,
+    geo: std::path::PathBuf,
+    cache: std::path::PathBuf,
+}
+
+impl PacketStaging {
+    fn new(app: &AppHandle) -> Result<Self, ios_vpn::IosVpnError> {
+        Ok(Self {
+            home: kernel_home(app).ok_or_else(|| ios_vpn::IosVpnError::host("Packet Tunnel 资源目录不可用"))?,
+            geo: app.path().resource_dir().map_err(|error| ios_vpn::IosVpnError::host(error.to_string()))?.join("runtime/geo"),
+            cache: app.path().app_cache_dir().map_err(|error| ios_vpn::IosVpnError::host(error.to_string()))?,
+        })
     }
-    let resource_yaml = serde_yaml::to_string(&value).map_err(|error| ios_vpn::IosVpnError::host(error.to_string()))?;
-    let version = match version.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(value) => value.to_string(),
-        None => Sha256::digest(resource_yaml.as_bytes())
-            .iter()
-            .take(6)
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
-    };
-    let cache = app
-        .path()
-        .app_cache_dir()
-        .map_err(|error| ios_vpn::IosVpnError::host(format!("iOS staging: cache dir: {error}")))?;
-    let staging = cache.join("ios-staging")
-        .join(&version);
-    if staging.exists() {
-        std::fs::remove_dir_all(&staging).map_err(|error| {
-            ios_vpn::IosVpnError::host(format!("iOS staging: clear {}: {error}", staging.display()))
+
+    #[cfg(target_os = "macos")]
+    fn with_staged_rust_resources(&self, yaml: &str, perform: impl FnOnce(&str, &str) -> Result<(), ios_vpn::IosVpnError>)
+        -> Result<(), ios_vpn::IosVpnError> {
+        let (version, directory) = self.stage(yaml, None, true)?;
+        let result = perform(&version, &directory);
+        if let Err(error) = std::fs::remove_dir_all(&directory) {
+            eprintln!("Packet Tunnel staging cleanup: {error}");
+        }
+        result
+    }
+
+    fn stage(&self, yaml: &str, version: Option<&str>, rust_tunnel: bool)
+        -> Result<(String, String), ios_vpn::IosVpnError> {
+        use sha2::{Digest, Sha256};
+        let mut value: serde_yaml::Value = serde_yaml::from_str(yaml).map_err(|error| {
+            ios_vpn::IosVpnError::host(format!("Packet Tunnel staging: effective config is not YAML: {error}"))
         })?;
+        // The Rust extension binds the port and reports it over the VPN session.
+        // A host-process port must not change the resource version on every launch.
+        if rust_tunnel {
+            value["external-controller"] = serde_yaml::Value::String("127.0.0.1:0".into());
+        }
+        let resource_yaml = serde_yaml::to_string(&value).map_err(|error| ios_vpn::IosVpnError::host(error.to_string()))?;
+        let version = match version.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(value) => value.to_string(),
+            None => Sha256::digest(resource_yaml.as_bytes())
+                .iter()
+                .take(6)
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        };
+        if std::path::Path::new(&version).file_name().and_then(|name| name.to_str()) != Some(&version)
+            || version.contains("..") {
+            return Err(ios_vpn::IosVpnError::host("Invalid Packet Tunnel resource version"));
+        }
+        let staging = self.cache.join("ios-staging").join(&version);
+        if staging.exists() {
+            std::fs::remove_dir_all(&staging).map_err(|error| {
+                ios_vpn::IosVpnError::host(format!("Packet Tunnel staging: clear {}: {error}", staging.display()))
+            })?;
+        }
+        std::fs::create_dir_all(&staging).map_err(|error| {
+            ios_vpn::IosVpnError::host(format!("Packet Tunnel staging: create {}: {error}", staging.display()))
+        })?;
+        stage_provider_files(&mut value, &self.home, &staging)?;
+        bundled_geo::stage_ios(&self.geo, &self.home, &self.cache.join("bundled-geo"), &staging).map_err(ios_vpn::IosVpnError::host)?;
+        let staged_yaml = serde_yaml::to_string(&value).map_err(|error| {
+            ios_vpn::IosVpnError::host(format!("Packet Tunnel staging: serialize config: {error}"))
+        })?;
+        std::fs::write(staging.join("config.yaml"), staged_yaml).map_err(|error| {
+            ios_vpn::IosVpnError::host(format!("Packet Tunnel staging: write config.yaml: {error}"))
+        })?;
+        Ok((version, staging.to_string_lossy().to_string()))
     }
-    std::fs::create_dir_all(&staging).map_err(|error| {
-        ios_vpn::IosVpnError::host(format!("iOS staging: create {}: {error}", staging.display()))
-    })?;
-    stage_provider_files(&mut value, &home, &staging)?;
-    bundled_geo::stage_ios(&geo_resources, &home, &cache.join("bundled-geo"), &staging).map_err(ios_vpn::IosVpnError::host)?;
-    let staged_yaml = serde_yaml::to_string(&value).map_err(|error| {
-        ios_vpn::IosVpnError::host(format!("iOS staging: serialize config: {error}"))
-    })?;
-    std::fs::write(staging.join("config.yaml"), staged_yaml).map_err(|error| {
-        ios_vpn::IosVpnError::host(format!("iOS staging: write config.yaml: {error}"))
-    })?;
-    Ok((version, staging.to_string_lossy().to_string()))
 }
 
 fn stage_provider_files(
@@ -1419,42 +1483,65 @@ fn stage_provider_files(
     home: &std::path::Path,
     staging: &std::path::Path,
 ) -> Result<(), ios_vpn::IosVpnError> {
+    use std::path::PathBuf;
+
+    // Use the same provider roots as the kernel, including explicit SAFE_PATHS.
+    let mut roots = vec![home.to_path_buf()];
+    if let Some(extra) = std::env::var_os("SAFE_PATHS") {
+        roots.extend(std::env::split_paths(&extra).filter(|path| !path.as_os_str().is_empty()));
+    }
+    let roots = roots.iter().map(|root| provider_absolute_path(root)).collect::<Result<Vec<_>, _>>()?;
+    let resolved_roots: Vec<_> = roots.iter().filter_map(|root| root.canonicalize().ok()).collect();
+
     for group in ["rule-providers", "proxy-providers"] {
         let Some(providers) = value.get_mut(group).and_then(|value| value.as_mapping_mut()) else {
             continue;
         };
-        for (_, provider) in providers.iter_mut() {
-            let Some(path) = provider
-                .as_mapping_mut()
-                .and_then(|mapping| mapping.get_mut(serde_yaml::Value::String("path".into())))
-                .and_then(|value| value.as_str().map(str::to_string))
-            else {
-                continue;
-            };
-            let source = if std::path::Path::new(&path).is_absolute() {
-                std::path::PathBuf::from(&path)
-            } else {
-                home.join(&path)
-            };
-            let Some(name) = source.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            if source.is_file() {
-                std::fs::copy(&source, staging.join(name)).map_err(|error| {
-                    ios_vpn::IosVpnError::host(format!(
-                        "iOS staging: copy {}: {error}",
-                        source.display()
-                    ))
-                })?;
-                *provider
-                    .as_mapping_mut()
-                    .unwrap()
-                    .get_mut(serde_yaml::Value::String("path".into()))
-                    .unwrap() = serde_yaml::Value::String(name.to_string());
+        for (index, provider) in providers.values_mut().enumerate() {
+            let Some(slot) = provider.get_mut("path") else { continue };
+            let Some(path) = slot.as_str().filter(|path| !path.is_empty()) else { continue };
+            let source = provider_absolute_path(&home.join(path))?;
+            if !roots.iter().any(|root| source.starts_with(root)) {
+                return Err(ios_vpn::IosVpnError::host(format!("Provider path outside allowed roots: {path}")));
             }
+            let Some(name) = source.file_name() else {
+                return Err(ios_vpn::IosVpnError::host(format!("Invalid provider file path: {path}")));
+            };
+            // Provider names and source directory components never become output
+            // paths. A private subdirectory preserves the basename and its format
+            // extension without aliasing another provider or a bundle resource.
+            let directory = PathBuf::from("providers").join(group).join(index.to_string());
+            let relative = directory.join(name);
+            std::fs::create_dir_all(staging.join(directory))
+                .map_err(|e| ios_vpn::IosVpnError::host(format!("Create provider staging directory: {e}")))?;
+            match source.canonicalize() {
+                Ok(file) if resolved_roots.iter().any(|root| file.starts_with(root)) => {
+                    std::fs::copy(&file, staging.join(&relative))
+                        .map_err(|e| ios_vpn::IosVpnError::host(format!("Copy provider {}: {e}", file.display())))?;
+                }
+                Ok(_) => return Err(ios_vpn::IosVpnError::host(format!("Provider link outside allowed roots: {path}"))),
+                // HTTP caches need the safe relative path even before the first download.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(ios_vpn::IosVpnError::host(format!("Read provider {}: {error}", source.display()))),
+            }
+            *slot = serde_yaml::Value::String(format!("providers/{group}/{index}/{}", name.to_string_lossy()));
         }
     }
     Ok(())
+}
+
+fn provider_absolute_path(path: &std::path::Path) -> Result<std::path::PathBuf, ios_vpn::IosVpnError> {
+    use std::path::{Component, PathBuf};
+    let absolute = std::path::absolute(path).map_err(|e| ios_vpn::IosVpnError::host(e.to_string()))?;
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::ParentDir => { normalized.pop(); }
+            Component::CurDir => {}
+            _ => normalized.push(component.as_os_str()),
+        }
+    }
+    Ok(normalized)
 }
 
 #[tauri::command(async)]
@@ -1832,7 +1919,7 @@ async fn provider_action(app: AppHandle, kind: String, name: String, action: Str
 }
 
 fn ios_provider_yaml(home: &std::path::Path, engine: Engine) -> Option<String> {
-    if !cfg!(target_os = "ios") { return None; }
+    if !cfg!(target_os = "ios") && !ios_vpn::mac_packet_tunnel() { return None; }
     let name = if engine == Engine::Rust { "config.rust.yaml" } else { "config.yaml" };
     std::fs::read_to_string(home.join(name)).ok()
 }
@@ -1866,7 +1953,7 @@ async fn provider_detail(
 #[tauri::command(async)]
 fn geo_files(app: AppHandle) -> Vec<resources::GeoFile> {
     let home = kernel_home(&app);
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
     let home = with_profile(&app, |session| session.runtime.ios_resource_dir.clone()).or(home);
     #[cfg(target_os = "android")]
     if let (Some(apk), Some(dir)) = (kernel::android_app_dir("sourceDir"), home.as_deref()) {
@@ -1894,6 +1981,28 @@ async fn upgrade_geo(app: AppHandle, key: Option<String>) -> Result<Vec<resource
             target.as_deref(),
             local_proxy.as_deref(),
         )?;
+        #[cfg(target_os = "macos")]
+        if ios_vpn::mac_packet_tunnel() {
+            return with_profile(&app, |session| {
+                // Downloads run without the lock. Re-read the current profile
+                // and OS state before updating the extension's resource tree.
+                session.runtime.refresh_mac_tunnel()?;
+                if let Ok(yaml) = session.book.effective_config() {
+                    if session.runtime.running() {
+                        session.runtime.reload_config(&yaml)?;
+                    } else {
+                        PacketStaging::new(&app).and_then(|staging| {
+                            staging.with_staged_rust_resources(&yaml, |version, directory| {
+                                ios_vpn::prepare_rust_resources(&ios_vpn::PlatformTransport, version, directory)
+                            })
+                        }).map_err(|error| error.to_string())?;
+                        session.runtime.refresh_mac_tunnel()?;
+                    }
+                    return Ok(resources::geo_files(session.runtime.ios_resource_dir.as_deref()));
+                }
+                Ok(files)
+            });
+        }
         if let (Some(endpoint), Some(yaml)) = (controller, effective_yaml) {
             let rewritten = nodes::rewrite_controller_endpoint(&yaml, &endpoint);
             let _ = nodes::put_config(&endpoint, &rewritten);
@@ -2439,11 +2548,38 @@ fn spawn_auto_update(app: &AppHandle) {
     });
 }
 
+#[cfg(any(target_os = "ios", test))]
+fn ios_startup_snapshot(
+    book: &mut ProfileBook,
+    runtime: &mut ProcessRuntime,
+    mut read: impl FnMut() -> Result<Vec<ios_vpn::IosEngineState>, ios_vpn::IosVpnError>,
+    connect: impl FnOnce(&ProfileBook) -> Result<(), String>,
+) -> ProfileSnapshot {
+    let mut rows = observe_packet_session(book, runtime, read());
+    if book.ios_launch_auto_connect(connect) {
+        rows = observe_packet_session(book, runtime, read());
+    }
+    ProfileSnapshot { ios_engines: rows, ..book.snapshot() }
+}
+
 /// Runs optional launch auto-connect off the UI setup thread, clears the startup
 /// crash guard once the kernel has stayed up, and watches for unexpected exits
 /// even while the window is hidden in the system tray.
 fn spawn_kernel_guardian(app: &AppHandle) {
     let handle = app.clone();
+    #[cfg(target_os = "ios")]
+    std::thread::spawn(move || {
+        let snapshot = with_profile(&handle, |session| {
+            ios_startup_snapshot(&mut session.book, &mut session.runtime, ios_vpn::engine_states, |book| {
+                let yaml = book.effective_config()?;
+                ios_vpn::launch_ios_tunnel(&ios_vpn::PlatformTransport, |engine| {
+                    PacketStaging::new(&handle)?.stage(&yaml, None, engine == "rust")
+                }).map_err(|error| error.to_string())
+            })
+        });
+        let _ = handle.emit("profile-changed", snapshot);
+    });
+    #[cfg(not(target_os = "ios"))]
     std::thread::spawn(move || {
         let auto = with_session_raw(&handle, |session| {
             let ProfileSession {
@@ -2460,6 +2596,23 @@ fn spawn_kernel_guardian(app: &AppHandle) {
                 refresh_tray(&handle, &snapshot);
                 let _ = handle.emit("profile-changed", snapshot);
             }
+        }
+        #[cfg(target_os = "macos")]
+        if ios_vpn::mac_packet_tunnel() {
+            // A user can stop or start the VPN in System Settings while the
+            // webview is closed. Never run the sidecar crash recovery here.
+            let mut last = None;
+            while !shutdown::is_system_shutting_down() && !PACKET_TUNNEL_EXITING.load(Ordering::Acquire) {
+                let snapshot = profile_snapshot(&handle);
+                let state = (snapshot.connected, snapshot.active_id.clone(), snapshot.failure.clone());
+                if last.as_ref() != Some(&state) {
+                    last = Some(state);
+                    refresh_tray(&handle, &snapshot);
+                    let _ = handle.emit("profile-changed", snapshot);
+                }
+                std::thread::sleep(std::time::Duration::from_secs(10));
+            }
+            return;
         }
         let mut next_sleep = std::time::Duration::from_secs(3);
         loop {
@@ -2957,7 +3110,15 @@ fn set_hotkey(app: AppHandle, action: String, combo: String) -> Result<hotkeys::
     hotkeys::set(&app, &action, &combo)
 }
 
+#[cfg(target_os = "macos")]
+static PACKET_TUNNEL_EXITING: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static PACKET_TUNNEL_EXIT_READY: AtomicBool = AtomicBool::new(false);
+
 fn release_proxy_on_exit(app: &AppHandle) {
+    // The macOS bridge waits for NetworkExtension callbacks on the main run
+    // loop. ExitRequested performs this package's cleanup on a worker.
+    if ios_vpn::mac_packet_tunnel() { return; }
     let store = app.state::<ProfileStore>();
     let mut session = lock_profiles(&store.session);
     let ProfileSession { book, runtime, proxy, .. } = &mut *session;
@@ -3573,6 +3734,24 @@ pub fn run() {
             tauri::RunEvent::ExitRequested { api, code, .. } => {
                 if code.is_none() && RELEASING_UI.swap(false, Ordering::SeqCst) {
                     api.prevent_exit();
+                    return;
+                }
+                #[cfg(target_os = "macos")]
+                if ios_vpn::mac_packet_tunnel() && !PACKET_TUNNEL_EXIT_READY.load(Ordering::Acquire) {
+                    api.prevent_exit();
+                    if !PACKET_TUNNEL_EXITING.swap(true, Ordering::AcqRel) {
+                        let app = app.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            with_profile(&app, |session| {
+                                session.book.prepare_exit();
+                                if let Err(error) = session.runtime.disconnect_packet_tunnel() {
+                                    eprintln!("Packet Tunnel disconnect on quit: {error}");
+                                }
+                            });
+                            PACKET_TUNNEL_EXIT_READY.store(true, Ordering::Release);
+                            app.exit(code.unwrap_or(0));
+                        });
+                    }
                 }
             }
             // Clicking the Dock icon (or relaunching from Finder/Launchpad) while the
@@ -3597,6 +3776,53 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packet_staging_keeps_same_named_providers_distinct_and_confines_paths() {
+        let root = std::env::temp_dir().join(format!("billow-stage-providers-{}", std::process::id()));
+        let home = root.join("home");
+        let staging = root.join("stage");
+        for directory in ["a", "b"] {
+            let dir = home.join(directory);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("list.yaml"), directory).unwrap();
+        }
+        let mut config = serde_yaml::Value::Null;
+        config["rule-providers"]["a"]["path"] = "b/../a/list.yaml".into();
+        config["rule-providers"]["b"]["path"] = home.join("b/list.yaml").to_str().unwrap().into();
+        config["proxy-providers"]["../name"]["path"] = "a/list.yaml".into();
+        config["proxy-providers"]["pending"]["path"] = "downloads/config.yaml".into();
+        stage_provider_files(&mut config, &home, &staging).unwrap();
+        let first = config["rule-providers"]["a"]["path"].as_str().unwrap();
+        let second = config["rule-providers"]["b"]["path"].as_str().unwrap();
+        let proxy = config["proxy-providers"]["../name"]["path"].as_str().unwrap();
+        assert_ne!(first, second);
+        assert_ne!(first, proxy);
+        for (path, content) in [(first, "a"), (second, "b"), (proxy, "a")] {
+            assert!(path.starts_with("providers/") && path.ends_with("/list.yaml"));
+            assert_eq!(std::fs::read_to_string(staging.join(path)).unwrap(), content);
+        }
+        let pending = staging.join(config["proxy-providers"]["pending"]["path"].as_str().unwrap());
+        assert_ne!(pending, staging.join("config.yaml"));
+        assert!(pending.parent().unwrap().is_dir() && !pending.exists());
+        let generated = config.clone();
+        stage_provider_files(&mut config, &staging, &root.join("restaged")).unwrap();
+        assert_eq!(config, generated);
+
+        let outside = root.join("outside.yaml");
+        std::fs::write(&outside, "private").unwrap();
+        for path in ["../outside.yaml", outside.to_str().unwrap()] {
+            config["rule-providers"]["a"]["path"] = path.into();
+            assert!(stage_provider_files(&mut config, &home, &staging).is_err());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, home.join("linked.yaml")).unwrap();
+            config["rule-providers"]["a"]["path"] = "linked.yaml".into();
+            assert!(stage_provider_files(&mut config, &home, &staging).is_err());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn failed(reason: &str) -> ProfileSnapshot {
         ProfileSnapshot {

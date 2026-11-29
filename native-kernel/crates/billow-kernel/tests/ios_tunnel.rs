@@ -503,7 +503,17 @@ rules: ['DOMAIN,sniffed.test,DIRECT', 'MATCH,REJECT']
 
 #[tokio::test(flavor = "multi_thread")]
 async fn udp_datagrams_cross_the_tunnel_in_both_directions() {
-    udp_datagrams_cross_the_tunnel(&direct_config()).await;
+    verify_udp_echo(&direct_config(), DEVICE_IP, "127.0.0.1:0").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ipv6_udp_datagrams_cross_the_tunnel_in_both_directions() {
+    verify_udp_echo(
+        &direct_config(),
+        "fdfe:dcba:9876::1".parse().unwrap(),
+        "[::1]:0",
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -512,11 +522,11 @@ async fn named_direct_udp_crosses_the_tunnel() {
         "mixed-port: {}\nproxies: [{{name: local, type: direct}}]\nrules: ['MATCH,local']\n",
         free_port()
     );
-    udp_datagrams_cross_the_tunnel(&config).await;
+    verify_udp_echo(&config, DEVICE_IP, "127.0.0.1:0").await;
 }
 
-async fn udp_datagrams_cross_the_tunnel(config: &str) {
-    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+async fn verify_udp_echo(config: &str, device_ip: IpAddr, bind: &str) {
+    let server = UdpSocket::bind(bind).await.unwrap();
     let target = server.local_addr().unwrap();
     tokio::spawn(async move {
         let mut buffer = [0u8; 128];
@@ -526,7 +536,7 @@ async fn udp_datagrams_cross_the_tunnel(config: &str) {
 
     let device = Device::start(config, TunnelOptions::default());
     let port = device.next_port();
-    let query = ipstack::build_udp_packet(DEVICE_IP, target.ip(), port, target.port(), b"pong", 64)
+    let query = ipstack::build_udp_packet(device_ip, target.ip(), port, target.port(), b"pong", 64)
         .unwrap();
     device.send(&query);
     let packets = device
@@ -543,7 +553,7 @@ async fn udp_datagrams_cross_the_tunnel(config: &str) {
         .expect("UDP reply");
     assert_eq!(reply.protocol, ipstack::IPPROTO_UDP);
     assert_eq!(reply.src, target.ip());
-    assert_eq!(reply.dst, DEVICE_IP);
+    assert_eq!(reply.dst, device_ip);
     let udp = ipstack::parse_udp(&reply).expect("UDP datagram");
     assert_eq!(udp.payload, b"pong");
     assert_eq!(udp.dst_port, port);

@@ -896,7 +896,7 @@ const detail = computed<DetailEntry[]>(() => {
       badge: detailIsFakeIp.value ? 'Fake-IP' : undefined,
     },
     { get label() { return tr('来源') }, value: row.source, copyValue: row.source, copyToast: tr('已复制来源地址') },
-    { get label() { return tr('进程') }, value: row.process, copyValue: row.process, copyToast: tr('已复制进程名') },
+    { get label() { return tr('进程') }, value: row.process || tr('此连接未提供进程信息'), copyValue: row.process || undefined, copyToast: tr('已复制进程名') },
     { get label() { return tr('规则') }, value: row.rule ? `${row.rule}${row.rule_payload ? ` (${row.rule_payload})` : ''}` : '' },
     { get label() { return tr('代理链') }, value: hopsOf(row).join(' → ') },
   ]

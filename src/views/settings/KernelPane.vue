@@ -18,6 +18,11 @@ const { current, save } = useSettingsSave()
 const snap = computed(() => store.snapshot.value)
 const kernel = computed(() => store.kernel.value)
 const edition = computed(() => store.app.value?.edition ?? null)
+const isMobile = computed(() => store.isAndroid.value || store.isIos.value)
+const iosAnyConnected = computed(() => store.iosEngines.value.some((row) => row.connected))
+const visibleIosEngines = computed(() =>
+  store.iosEngines.value.filter((row) => !edition.value || row.engine === edition.value),
+)
 
 const engines = computed(() => store.engines.value)
 const engineName = (id: string | null) => (id === 'rust' ? 'Rust' : id === 'mihomo' ? 'Mihomo' : '—')
@@ -155,20 +160,18 @@ function resetOverrides() {
 </script>
 
 <template>
-  <section v-if="store.isIos.value" class="card" data-testid="ios-vpn-card">
-    <header class="card-head">
-      <h2>{{ tr('iOS 扩展') }}</h2>
-      <span class="tag" :class="store.iosEngines.value.some((row) => row.connected) ? 'ok' : 'warn'">
-        {{ store.iosEngines.value.some((row) => row.connected) ? tr('已连接') : tr('未连接') }}
+  <SettingsSection v-if="store.isIos.value" :title="tr('iOS 扩展')" data-testid="ios-vpn-card">
+    <template #action>
+      <span class="tag" :class="iosAnyConnected ? 'ok' : 'warn'">
+        {{ iosAnyConnected ? tr('已连接') : tr('未连接') }}
       </span>
-    </header>
-    <div v-if="!edition" class="setting-row">
-      <div class="grow">
-        <strong>{{ tr('实际转发扩展') }}</strong>
-        <p class="muted small">
-          {{ tr('两个网络扩展随应用安装。选择后首次连接会启动对应扩展；启动失败时错误码与最后错误会显示在下方。') }}
-        </p>
-      </div>
+    </template>
+    <SettingsRow
+      v-if="!edition"
+      :title="tr('实际转发扩展')"
+      :description="tr('两个网络扩展随应用安装。选择后首次连接会启动对应扩展；启动失败时错误码与最后错误会显示在下方。')"
+      :stacked="compact"
+    >
       <Segmented
         :model-value="store.iosSelected.value"
         :options="ENGINES"
@@ -177,11 +180,11 @@ function resetOverrides() {
         :disabled="Boolean(store.busy.engine)"
         @update:model-value="store.selectIosEngine"
       />
-    </div>
-    <div v-for="row in store.iosEngines.value.filter(row => !edition || row.engine === edition)" :key="row.engine" class="setting-row">
-      <div class="grow">
-        <strong>{{ engineName(row.engine) }}</strong>
-        <p class="muted small">
+    </SettingsRow>
+    <div v-for="row in visibleIosEngines" :key="row.engine" class="srow">
+      <div class="srow-main">
+        <span class="srow-title">{{ engineName(row.engine) }}</span>
+        <span class="srow-desc">
           <template v-if="row.installed">
             <template v-if="row.connected">
               {{ formatKernelVersion(row.engineVersion) ?? tr('已启动') }} · {{ tr('正在承载流量') }}
@@ -192,26 +195,30 @@ function resetOverrides() {
           </template>
           <template v-else>{{ tr('当前安装包未找到该扩展') }}</template>
           <template v-if="row.lastError"> · {{ tr('最后错误：{0}', { 0: row.lastError }) }}</template>
-        </p>
+        </span>
       </div>
-      <span class="tag" :class="row.connected ? 'ok' : ''">{{ row.connected ? tr('已连接') : tr('未连接') }}</span>
+      <div class="srow-control">
+        <span class="tag" :class="row.connected ? 'ok' : ''">{{ row.connected ? tr('已连接') : tr('未连接') }}</span>
+      </div>
     </div>
-    <p v-if="!store.iosEngines.value.length" class="muted small card-note" data-testid="ios-vpn-empty">
-      {{ tr('未读取到扩展状态。请确认 App Group 与 Network Extension 权限已配置。') }}
-    </p>
-    <div class="setting-row">
-      <div class="grow">
-        <strong>{{ tr('资源与连接') }}</strong>
-        <p class="muted small">{{ tr('准备当前配置后即可连接。') }}</p>
+    <div v-if="!store.iosEngines.value.length" class="srow srow-info" data-testid="ios-vpn-empty">
+      <div class="srow-main">
+        <span class="srow-desc">{{ tr('未读取到扩展状态。请确认 App Group 与 Network Extension 权限已配置。') }}</span>
       </div>
-      <div style="display: flex; gap: 8px; flex-wrap: wrap">
-        <button type="button" class="btn ghost sm" :disabled="Boolean(store.busy.connect)" data-testid="ios-prepare" @click="store.prepareIosResources()">{{ tr('准备当前配置') }}</button>
+    </div>
+    <SettingsRow
+      :title="tr('资源与连接')"
+      :description="tr('准备当前配置后即可连接。')"
+      stacked
+    >
+      <div class="ios-vpn-actions">
         <button type="button" class="btn primary sm" :disabled="Boolean(store.busy.connect)" data-testid="ios-connect" @click="store.connect()">{{ tr('连接') }}</button>
         <button type="button" class="btn ghost sm" :disabled="Boolean(store.busy.connect)" data-testid="ios-disconnect" @click="store.disconnect()">{{ tr('断开') }}</button>
         <button type="button" class="btn ghost sm" :disabled="Boolean(store.busy.connect)" data-testid="ios-reload" @click="store.reloadIos()">{{ tr('重载') }}</button>
+        <button type="button" class="btn ghost sm" :disabled="Boolean(store.busy.connect)" data-testid="ios-prepare" @click="store.prepareIosResources()">{{ tr('准备当前配置') }}</button>
       </div>
-    </div>
-  </section>
+    </SettingsRow>
+  </SettingsSection>
 
   <section v-if="!store.isIos.value" class="card" data-testid="engine-card">
     <header class="card-head">
@@ -316,7 +323,7 @@ function resetOverrides() {
     />
     <SettingsRow
       :title="tr('重启内核')"
-      :description="snap.connected ? tr('以当前配置重新启动内核，代理、TUN 与出站模式保持不变') : tr('连接后可用')"
+      :description="snap.connected ? (isMobile ? tr('以当前配置重新启动内核，VPN 与出站模式保持不变') : tr('以当前配置重新启动内核，代理、TUN 与出站模式保持不变')) : tr('连接后可用')"
       setting="kernel-restart"
     >
       <button
@@ -362,7 +369,7 @@ function resetOverrides() {
   </SettingsSection>
 
   <Modal v-if="confirmRestart" :title="tr('重启内核')" @close="confirmRestart = false">
-    <p class="small" data-testid="restart-kernel-note">{{ tr('内核会以当前生效配置重新启动，已建立的连接会中断；代理、TUN 与出站模式保持不变。') }}</p>
+    <p class="small" data-testid="restart-kernel-note">{{ isMobile ? tr('内核会以当前生效配置重新启动，已建立的连接会中断；VPN 与出站模式保持不变。') : tr('内核会以当前生效配置重新启动，已建立的连接会中断；代理、TUN 与出站模式保持不变。') }}</p>
     <template #footer>
       <button type="button" class="btn ghost" data-testid="cancel-restart-kernel" @click="confirmRestart = false">{{ tr('取消') }}</button>
       <button type="button" class="btn danger" data-testid="confirm-restart-kernel" @click="restartConfirmed">{{ tr('重启') }}</button>

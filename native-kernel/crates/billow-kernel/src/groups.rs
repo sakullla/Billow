@@ -364,6 +364,7 @@ pub struct GroupRegistry {
     /// health check). Only provider-targeted lazy tasks consult them.
     provider_touched: Mutex<BTreeMap<String, Instant>>,
     tasks: Vec<HealthTask>,
+    reschedule: tokio::sync::Notify,
     cache: Option<SelectionCache>,
     dials: AtomicU64,
     /// Time source of the url-test computation cache (see [`FAST_CACHE_WINDOW`]).
@@ -470,6 +471,7 @@ impl GroupRegistry {
             health: Mutex::new(BTreeMap::new()),
             provider_touched: Mutex::new(BTreeMap::new()),
             tasks: Vec::new(),
+            reschedule: tokio::sync::Notify::new(),
             cache,
             dials: AtomicU64::new(0),
             clock: RwLock::new(Arc::new(Instant::now)),
@@ -1925,22 +1927,18 @@ impl GroupRegistry {
     }
 
     /// Pinned `baseProvider.setProxies`: a snapshot swap triggers one check
-    /// immediately, regardless of `lazy`. The scheduler wakes on its next tick
-    /// (at most one second, and the initial probes are already spawned).
+    /// immediately, regardless of `lazy`.
     pub fn note_provider_update(&self, provider: &str) {
-        let generation = self
-            .providers
-            .proxy_provider(provider)
-            .map(|slot| slot.snapshot().generation)
-            .unwrap_or(0);
+        // File/HTTP swaps already wake the scheduler through the generation
+        // watch, including callers updating RuleProviders directly.
+        if !self.providers.proxy_provider(provider)
+            .is_some_and(|slot| matches!(slot.config.vehicle, crate::config::ProviderVehicle::Inline)) {
+            return;
+        }
         for task in &self.tasks {
             if matches!(&task.targets, HealthTarget::Provider(name) if name == provider) {
-                task.generation.store(generation, Ordering::Relaxed);
                 task.initial.store(true, Ordering::SeqCst);
-                *task
-                    .next_due
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now();
+                self.reschedule.notify_one();
             }
         }
     }
@@ -1953,13 +1951,19 @@ impl GroupRegistry {
         }
         let registry = self.clone();
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            let mut changes = registry.providers.proxy_changes();
             loop {
+                if *stop.borrow() { break; }
+                registry.scheduler_tick().await;
+                let deadline = registry.tasks.iter().map(|task| {
+                    *task.next_due.lock().unwrap_or_else(|p| p.into_inner())
+                }).min().expect("scheduler has health tasks");
                 tokio::select! {
                     _ = stop.changed() => break,
-                    _ = ticker.tick() => {}
+                    _ = changes.changed() => {},
+                    _ = registry.reschedule.notified() => {},
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {},
                 }
-                registry.scheduler_tick().await;
             }
         });
     }
@@ -2036,7 +2040,7 @@ impl GroupRegistry {
         }
         // Pinned runs each `HealthCheck.check()` as its own goroutine and
         // `setProxies` starts one per swap; do not serialise slow probes or
-        // stall the one-second scheduler tick on a distant timeout.
+        // stall the scheduler on a distant timeout.
         for index in due {
             let registry = self.clone();
             tokio::spawn(async move {
@@ -2093,6 +2097,9 @@ impl GroupRegistry {
         }
         while running.join_next().await.is_some() {}
         task.running.store(false, Ordering::SeqCst);
+        if task.initial.load(Ordering::SeqCst) {
+            self.reschedule.notify_one();
+        }
     }
 
     /// Whether any group on the selected dial path sets `disable-udp`.

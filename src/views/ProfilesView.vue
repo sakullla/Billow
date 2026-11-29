@@ -844,6 +844,7 @@ function openProfileContextMenu(event: MouseEvent, profile: ProfileItem) {
   if (
     props.compact ||
     store.isAndroid.value ||
+    store.isIos.value ||
     (typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches === true)
   ) {
     return

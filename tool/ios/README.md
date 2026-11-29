@@ -78,6 +78,28 @@ signature and verifies the bundle IDs, versions and embedded extension.
 | Mihomo | `app.billow.client` | `app.billow.client.mihomo` | `group.app.billow.client` |
 | Rust | `app.billow.client.rust` | `app.billow.client.rust.rust` | `group.app.billow.client` |
 
+## macOS Rust Packet Tunnel
+
+On an Apple Silicon build machine with Xcode, XcodeGen, Python 3, Node and the
+`aarch64-apple-darwin` Rust target, build both macOS 12+ components from the
+repository root. Set the extension build number to the host's build number.
+
+```sh
+BILLOW_BUILD_NUMBER=2 npm run macos:packet-tunnel
+```
+
+The build uses the Rust edition version from `tauri.rust.mobile.conf.json`.
+`BILLOW_APP_VERSION` and `BILLOW_APP_GROUP` can override the marketing version
+and the default group `group.app.billow.client`. The host's `BillowAppGroup`
+Info.plist key and the App Group entitlement on both bundles must match.
+
+The command prints the two verified products under
+`src-tauri/target/mac-packet-tunnel/products/`. Embed `BillowRust.appex` in
+`Contents/PlugIns/` and `libBillowVPN.dylib` in `Contents/Frameworks/` of
+the `app.billow.client.rust` host before signing. The build checks Mach-O
+architecture and deployment target, extension metadata, linked kernel symbols
+and a request through the host bridge C ABI.
+
 ## Engineers' notes (verified on macOS 27.2, Xcode 27.2, Go 1.26.2)
 
 - `GOOS=ios` exists from Go 1.26. `-buildmode=c-archive` requires a `main`

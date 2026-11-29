@@ -153,12 +153,17 @@ final class BillowRustEngine {
     /// R3/R4 can sample a running extension without Instruments.
     static func statsJSON() -> String? {
         guard kernelLinked else { return nil }
-        var size = billow_rust_kernel_stats(nil, 0)
-        guard size > 0 else { return nil }
-        var buffer = [CChar](repeating: 0, count: Int(size) + 1)
-        size = billow_rust_kernel_stats(&buffer, Int32(buffer.count))
-        guard size > 0 else { return nil }
-        return String(cString: buffer)
+        // The usual JSON fits in one call, so the kernel samples memory and
+        // packet counters only once. A larger payload returns the capacity it needs.
+        var buffer = [CChar](repeating: 0, count: 1024)
+        for _ in 0..<3 {
+            let length = Int(billow_rust_kernel_stats(&buffer, Int32(buffer.count)))
+            guard length > 0 else { return nil }
+            if length < buffer.count { return String(cString: buffer) }
+            guard length <= Int(Int32.max) - 64 else { return nil }
+            buffer = [CChar](repeating: 0, count: length + 64)
+        }
+        return nil
     }
 
     /// `statsJSON()` decoded into the shared status model so the provider

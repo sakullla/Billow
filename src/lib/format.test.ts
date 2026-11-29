@@ -8,6 +8,7 @@ import {
   delayText,
   delayTone,
   effectiveGroupDelay,
+  extractEndpointIp,
   formatBytes,
   formatDate,
   formatNumber,
@@ -24,6 +25,15 @@ import {
   splitNodePrefix,
   usagePercent,
 } from './format'
+
+describe('connection destination addresses', () => {
+  it('only offers copy IP for an actual IPv4 or IPv6 address', () => {
+    expect(extractEndpointIp(':443')).toBeNull()
+    expect(extractEndpointIp('example.com:443')).toBeNull()
+    expect(extractEndpointIp('300.0.0.1:443')).toBeNull()
+    expect(extractEndpointIp('[2001:db8::1]:443')).toEqual({ ip: '2001:db8::1', v6: true })
+  })
+})
 
 describe('node and group labels', () => {
   it('badges only automatic strategies, never plain select groups', () => {

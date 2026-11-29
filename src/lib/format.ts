@@ -329,9 +329,13 @@ export function isFakeIp(ip: string): boolean {
 export function extractEndpointIp(raw: string): { ip: string; v6: boolean } | null {
   const host = stripEndpointPort(raw)
   if (!host) return null
-  if (IPV4_RE.test(host)) return { ip: host, v6: false }
-  if (host.includes(':') && /^[0-9a-fA-F:.]+$/.test(host)) return { ip: host, v6: true }
-  return null
+  if (IPV4_RE.test(host)) return host.split('.').every(part => Number(part) <= 255) ? { ip: host, v6: false } : null
+  if (!host.includes(':') || !/^[0-9a-fA-F:.]+$/.test(host)) return null
+  try {
+    // URL validates the bracketed IPv6 syntax without performing a lookup.
+    new URL(`http://[${host}]/`)
+    return { ip: host, v6: true }
+  } catch { return null }
 }
 
 export function extractCleanDomain(raw: string): string {
