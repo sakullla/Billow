@@ -328,7 +328,16 @@ async fn tcp_stream_crosses_the_tunnel_in_both_directions() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn udp_datagrams_cross_the_tunnel_in_both_directions() {
-    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    verify_udp_echo(DEVICE_IP, "127.0.0.1:0").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ipv6_udp_datagrams_cross_the_tunnel_in_both_directions() {
+    verify_udp_echo("fdfe:dcba:9876::1".parse().unwrap(), "[::1]:0").await;
+}
+
+async fn verify_udp_echo(device_ip: IpAddr, bind: &str) {
+    let server = UdpSocket::bind(bind).await.unwrap();
     let target = server.local_addr().unwrap();
     tokio::spawn(async move {
         let mut buffer = [0u8; 128];
@@ -338,7 +347,7 @@ async fn udp_datagrams_cross_the_tunnel_in_both_directions() {
 
     let device = Device::start(&direct_config(), TunnelOptions::default());
     let port = device.next_port();
-    let query = ipstack::build_udp_packet(DEVICE_IP, target.ip(), port, target.port(), b"pong", 64)
+    let query = ipstack::build_udp_packet(device_ip, target.ip(), port, target.port(), b"pong", 64)
         .unwrap();
     device.send(&query);
     let packets = device
@@ -355,7 +364,7 @@ async fn udp_datagrams_cross_the_tunnel_in_both_directions() {
         .expect("UDP reply");
     assert_eq!(reply.protocol, ipstack::IPPROTO_UDP);
     assert_eq!(reply.src, target.ip());
-    assert_eq!(reply.dst, DEVICE_IP);
+    assert_eq!(reply.dst, device_ip);
     let udp = ipstack::parse_udp(&reply).expect("UDP datagram");
     assert_eq!(udp.payload, b"pong");
     assert_eq!(udp.dst_port, port);
