@@ -1,4 +1,7 @@
-//! Bounded HTTP Host and TLS ClientHello inspection for transparent TCP flows.
+//! Bounded domain sniffing for transparent flows.
+
+#[cfg(any(feature = "device-vpn", test))]
+pub(crate) mod quic;
 
 use std::net::IpAddr;
 use std::ops::RangeInclusive;
