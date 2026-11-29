@@ -181,7 +181,7 @@ impl RuleProviders {
         let _commit = self.rule_updates[name]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let payload = downloaded.save_cache(name)?;
+        let payload = downloaded.save_cache(name, GeneratedCachePolicy::Required)?;
         let entries = payload.indexed.as_ref().map_or(payload.entries.len(), |index| index.count);
         let vehicle = payload.vehicle;
         let updated_at = SystemTime::now();
@@ -352,7 +352,10 @@ impl ProviderInput<'_> {
         let payload = match self {
             Self::Rule(provider) => {
                 let downloaded = read_rule_payload(provider, base_dir, tls, &mut warnings, true)?;
-                ProviderData::Rule(downloaded.save_cache(&provider.name)?)
+                ProviderData::Rule(downloaded.save_cache(
+                    &provider.name,
+                    GeneratedCachePolicy::BestEffort,
+                )?)
             }
             Self::Proxy(provider) => ProviderData::Proxy(read_proxy_payload(provider, base_dir, tls, true, &mut warnings)?),
         };
@@ -654,9 +657,13 @@ impl RulePayloadRead {
         Self { payload, pending_cache: None }
     }
 
-    fn save_cache(self, name: &str) -> Result<ProviderPayload, ConfigError> {
+    fn save_cache(
+        self,
+        name: &str,
+        generated_policy: GeneratedCachePolicy,
+    ) -> Result<ProviderPayload, ConfigError> {
         if let Some(download) = self.pending_cache {
-            download.save().map_err(|error| {
+            download.save(generated_policy).map_err(|error| {
                 ConfigError::Unsupported(format!("rule-provider '{name}': {error}"))
             })?;
         }
@@ -1016,7 +1023,7 @@ fn read_proxy_payload(
         }
     }
     if let Some(download) = download {
-        download.save().map_err(|error| ConfigError::Unsupported(format!("proxy-provider '{}': {error}", provider.name)))?;
+        download.save(GeneratedCachePolicy::BestEffort).map_err(|error| ConfigError::Unsupported(format!("proxy-provider '{}': {error}", provider.name)))?;
     }
     Ok(proxies)
 }
@@ -1087,15 +1094,20 @@ struct VehiclePayload {
     cache: Option<(PathBuf, bool)>,
 }
 
+enum GeneratedCachePolicy {
+    BestEffort,
+    Required,
+}
+
 impl VehiclePayload {
     fn saved(bytes: Vec<u8>) -> Self {
         Self { bytes, cache: None }
     }
 
-    fn save(self) -> Result<(), String> {
+    fn save(self, generated_policy: GeneratedCachePolicy) -> Result<(), String> {
         if let Some((cache, generated)) = self.cache {
             if let Err(error) = write_http_cache(&cache, &self.bytes) {
-                if !generated {
+                if !generated || matches!(generated_policy, GeneratedCachePolicy::Required) {
                     return Err(format!("cannot write provider cache {}: {error}", cache.display()));
                 }
                 tracing::debug!(%error, "could not save automatic provider cache");
@@ -1640,7 +1652,7 @@ mod http_cache_tests {
         let payload = || read_vehicle(&vehicle, &[], None, &directory, &tls, true, interval);
         let first = payload().unwrap();
         assert_eq!(first.bytes, b"cache");
-        first.save().unwrap();
+        first.save(GeneratedCachePolicy::BestEffort).unwrap();
         server.join().unwrap();
         assert_eq!(payload().unwrap().bytes, b"cache");
         assert!(read_vehicle(&vehicle, &[], None, &directory, &tls, false, interval).is_err());
@@ -1668,7 +1680,7 @@ mod http_cache_tests {
         let tls = Arc::new(ClientTls::new(&[]));
         let read = |allow_cache| {
             read_rule_payload(&config.rule_providers[0], &directory, &tls, &mut Vec::new(), allow_cache)?
-                .save_cache("test")
+                .save_cache("test", GeneratedCachePolicy::BestEffort)
         };
         let original = read(false).unwrap();
         assert!(!original.entries.is_empty());

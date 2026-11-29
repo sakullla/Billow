@@ -588,61 +588,62 @@ fn classical_provider_responses(responses: Vec<String>) -> (SocketAddr, JoinHand
     (addr, worker)
 }
 
-fn cached_classical_provider(addr: SocketAddr, extra: &str) -> String {
+fn cached_classical_provider(addr: SocketAddr, extra: &str, cache: Option<&str>) -> String {
+    let path = cache.map_or_else(String::new, |path| format!("    path: {path}\n"));
     format!(
-        "mixed-port: {}\n{extra}rule-providers:\n  remote:\n    type: http\n    behavior: classical\n    format: yaml\n    url: http://{addr}/rules.yaml\n    path: rules.yaml\n    interval: 3600\nrules: ['RULE-SET,remote,DIRECT', 'MATCH,REJECT']\n",
+        "mixed-port: {}\n{extra}rule-providers:\n  remote:\n    type: http\n    behavior: classical\n    format: yaml\n    url: http://{addr}/rules.yaml\n{path}    interval: 3600\nrules: ['RULE-SET,remote,DIRECT', 'MATCH,REJECT']\n",
         free_port()
     )
 }
 
+fn update_classical_provider(kernel: &Kernel) -> String {
+    let addr = kernel.controller_addrs().0.expect("controller listener");
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    write!(
+        stream,
+        "PUT /providers/rules/remote HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response
+}
+
+fn verify_classical_route(kernel: &Kernel, echo: &TcpListener, host: &str, permitted: bool) {
+    let port = echo.local_addr().unwrap().port();
+    let mut stream = TcpStream::connect(kernel.listen_addr()).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    write!(stream, "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n").unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut status = String::new();
+    assert!(reader.read_line(&mut status).unwrap() > 0);
+    if !permitted {
+        assert!(status.starts_with("HTTP/1.1 403 "), "{status}");
+        return;
+    }
+    assert!(status.starts_with("HTTP/1.1 200 "), "{status}");
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        if line == "\r\n" {
+            break;
+        }
+    }
+
+    let (mut peer, _) = echo.accept().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    reader.get_mut().write_all(b"ping").unwrap();
+    let mut payload = [0; 4];
+    peer.read_exact(&mut payload).unwrap();
+    assert_eq!(&payload, b"ping");
+    peer.write_all(b"pong").unwrap();
+    reader.read_exact(&mut payload).unwrap();
+    assert_eq!(&payload, b"pong");
+}
+
 #[test]
 fn http_classical_provider_rejects_bad_update_without_losing_the_offline_route() {
-    fn update(kernel: &Kernel) -> String {
-        let addr = kernel.controller_addrs().0.expect("controller listener");
-        let mut stream = TcpStream::connect(addr).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        write!(
-            stream,
-            "PUT /providers/rules/remote HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        )
-        .unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        response
-    }
-
-    fn verify_route(kernel: &Kernel, echo: &TcpListener, host: &str, permitted: bool) {
-        let port = echo.local_addr().unwrap().port();
-        let mut stream = TcpStream::connect(kernel.listen_addr()).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        write!(stream, "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n").unwrap();
-        let mut reader = BufReader::new(stream);
-        let mut status = String::new();
-        assert!(reader.read_line(&mut status).unwrap() > 0);
-        if !permitted {
-            assert!(status.starts_with("HTTP/1.1 403 "), "{status}");
-            return;
-        }
-        assert!(status.starts_with("HTTP/1.1 200 "), "{status}");
-        loop {
-            let mut line = String::new();
-            assert!(reader.read_line(&mut line).unwrap() > 0);
-            if line == "\r\n" {
-                break;
-            }
-        }
-
-        let (mut peer, _) = echo.accept().unwrap();
-        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        reader.get_mut().write_all(b"ping").unwrap();
-        let mut payload = [0; 4];
-        peer.read_exact(&mut payload).unwrap();
-        assert_eq!(&payload, b"ping");
-        peer.write_all(b"pong").unwrap();
-        reader.read_exact(&mut payload).unwrap();
-        assert_eq!(&payload, b"pong");
-    }
-
     const FIRST: &str = "payload:\n  - DOMAIN,first.probe.invalid\n";
     const SECOND: &str = "payload:\n  - DOMAIN,second.probe.invalid\n";
     const INVALID: &str = "payload:\n  - MATCH\n";
@@ -654,33 +655,99 @@ fn http_classical_provider_rejects_bad_update_without_losing_the_offline_route()
     let echo = TcpListener::bind("127.0.0.1:0").unwrap();
     let extra = "hosts: {first.probe.invalid: 127.0.0.1, second.probe.invalid: 127.0.0.1}\n";
     let with_controller = format!("{extra}external-controller: 127.0.0.1:{}\n", free_port());
-    let mut kernel = start_with_base(&cached_classical_provider(upstream, &with_controller), None, dir.clone());
+    let mut kernel = start_with_base(
+        &cached_classical_provider(upstream, &with_controller, Some("rules.yaml")),
+        None,
+        dir.clone(),
+    );
 
     assert_eq!(std::fs::read_to_string(&cache).unwrap(), FIRST);
-    verify_route(&kernel, &echo, "first.probe.invalid", true);
-    verify_route(&kernel, &echo, "second.probe.invalid", false);
+    verify_classical_route(&kernel, &echo, "first.probe.invalid", true);
+    verify_classical_route(&kernel, &echo, "second.probe.invalid", false);
 
-    let failed = update(&kernel);
+    let failed = update_classical_provider(&kernel);
     assert!(failed.starts_with("HTTP/1.1 503 "), "{failed}");
     assert!(failed.contains("MATCH"), "{failed}");
     assert_eq!(std::fs::read_to_string(&cache).unwrap(), FIRST);
-    verify_route(&kernel, &echo, "first.probe.invalid", true);
+    verify_classical_route(&kernel, &echo, "first.probe.invalid", true);
 
-    let succeeded = update(&kernel);
+    let succeeded = update_classical_provider(&kernel);
     assert!(succeeded.starts_with("HTTP/1.1 204 "), "{succeeded}");
     assert_eq!(std::fs::read_to_string(&cache).unwrap(), SECOND);
-    verify_route(&kernel, &echo, "first.probe.invalid", false);
-    verify_route(&kernel, &echo, "second.probe.invalid", true);
+    verify_classical_route(&kernel, &echo, "first.probe.invalid", false);
+    verify_classical_route(&kernel, &echo, "second.probe.invalid", true);
 
-    let failed_again = update(&kernel);
+    let failed_again = update_classical_provider(&kernel);
     assert!(failed_again.starts_with("HTTP/1.1 503 "), "{failed_again}");
     assert_eq!(std::fs::read_to_string(&cache).unwrap(), SECOND);
     kernel.stop().unwrap();
     upstream_thread.join().unwrap();
-    let mut restarted = start_with_base(&cached_classical_provider(upstream, extra), None, dir.clone());
-    verify_route(&restarted, &echo, "first.probe.invalid", false);
-    verify_route(&restarted, &echo, "second.probe.invalid", true);
+    let mut restarted = start_with_base(
+        &cached_classical_provider(upstream, extra, Some("rules.yaml")),
+        None,
+        dir.clone(),
+    );
+    verify_classical_route(&restarted, &echo, "first.probe.invalid", false);
+    verify_classical_route(&restarted, &echo, "second.probe.invalid", true);
     restarted.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn http_classical_provider_rejects_an_unwritable_generated_cache_during_update() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FIRST: &str = "payload:\n  - DOMAIN,first.probe.invalid\n";
+    const SECOND: &str = "payload:\n  - DOMAIN,second.probe.invalid\n";
+    let (upstream, upstream_thread) =
+        classical_provider_responses([FIRST, FIRST, SECOND, SECOND].map(str::to_owned).to_vec());
+    let dir = temp_dir("classical-generated-cache");
+    let cache_dir = dir.join(".billow-provider-cache");
+    let echo = TcpListener::bind("127.0.0.1:0").unwrap();
+    let hosts = "hosts: {first.probe.invalid: 127.0.0.1, second.probe.invalid: 127.0.0.1}\n";
+
+    // A file in place of the automatic cache directory prevents creating it.
+    // Startup can still use the downloaded rules.
+    std::fs::write(&cache_dir, b"fixture blocks cache directory").unwrap();
+    let mut startup = start_with_base(&cached_classical_provider(upstream, hosts, None), None, dir.clone());
+    verify_classical_route(&startup, &echo, "first.probe.invalid", true);
+    startup.stop().unwrap();
+    std::fs::remove_file(&cache_dir).unwrap();
+
+    let with_controller = format!("{hosts}external-controller: 127.0.0.1:{}\n", free_port());
+    let mut kernel = start_with_base(
+        &cached_classical_provider(upstream, &with_controller, None),
+        None,
+        dir.clone(),
+    );
+    let mut files = std::fs::read_dir(cache_dir).unwrap();
+    let cache = files.next().unwrap().unwrap().path();
+    assert!(files.next().is_none());
+    assert_eq!(std::fs::read(&cache).unwrap(), FIRST.as_bytes());
+
+    // Deny rename/delete while letting readers verify the original bytes.
+    const FILE_SHARE_READ: u32 = 0x1;
+    let cache_reader = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&cache)
+        .unwrap();
+    let failed = update_classical_provider(&kernel);
+    assert!(failed.starts_with("HTTP/1.1 503 "), "{failed}");
+    assert!(failed.contains("cannot write provider cache"), "{failed}");
+    assert_eq!(std::fs::read(&cache).unwrap(), FIRST.as_bytes());
+    verify_classical_route(&kernel, &echo, "second.probe.invalid", false);
+    verify_classical_route(&kernel, &echo, "first.probe.invalid", true);
+    drop(cache_reader);
+
+    let succeeded = update_classical_provider(&kernel);
+    assert!(succeeded.starts_with("HTTP/1.1 204 "), "{succeeded}");
+    assert_eq!(std::fs::read(&cache).unwrap(), SECOND.as_bytes());
+    verify_classical_route(&kernel, &echo, "first.probe.invalid", false);
+    verify_classical_route(&kernel, &echo, "second.probe.invalid", true);
+    kernel.stop().unwrap();
+    upstream_thread.join().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -692,7 +759,11 @@ fn http_classical_provider_concurrent_updates_publish_the_same_cache_and_route()
     let (upstream, upstream_thread) = classical_provider_responses(responses);
     let dir = temp_dir("classical-update-race");
     let cache = dir.join("rules.yaml");
-    let mut kernel = start_with_base(&cached_classical_provider(upstream, ""), None, dir.clone());
+    let mut kernel = start_with_base(
+        &cached_classical_provider(upstream, "", Some("rules.yaml")),
+        None,
+        dir.clone(),
+    );
     let mut generations = std::thread::scope(|scope| {
         let kernel = &kernel;
         let updates = (0..8)
@@ -716,7 +787,11 @@ fn http_classical_provider_concurrent_updates_publish_the_same_cache_and_route()
         assert_eq!(domain_eval(&kernel, &candidate), expected);
     }
     kernel.stop().unwrap();
-    let mut restarted = start_with_base(&cached_classical_provider(upstream, ""), None, dir.clone());
+    let mut restarted = start_with_base(
+        &cached_classical_provider(upstream, "", Some("rules.yaml")),
+        None,
+        dir.clone(),
+    );
     assert_eq!(domain_eval(&restarted, host), Action::Direct);
     restarted.stop().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
