@@ -15,6 +15,7 @@ import { looksLikeCustomNodeInput } from './lib/links'
 import { getPaletteMeta } from './lib/palettes'
 import { createStore, PAGES, resolvePage, STORE, type PageId, type SettingsTab, type Toast } from './lib/store'
 import { closeTopLayer as dismissTopLayer, layerDepth, onLayerChange } from './lib/ui/focus'
+import { haptic } from './lib/ui/haptics'
 import { useHotkeys } from './lib/ui/hotkeys'
 import { installInsets, syncSystemBars } from './lib/ui/insets'
 import { detectChrome, isWindowDecorated, type WindowChrome } from './lib/ui/windowChrome'
@@ -168,12 +169,12 @@ provide('ruleBack', goBack)
 // ── System bars & theme-color meta follow the effective theme & palette ──
 const prefersDark = ref(typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches === true)
 const darkTheme = computed(() => store.theme.value === 'dark' || (store.theme.value === 'system' && prefersDark.value))
-watch(darkTheme, (dark) => syncSystemBars(dark), { immediate: true })
 watch(
   [darkTheme, store.palette],
   ([dark, palette]) => {
     const meta = getPaletteMeta(palette)
     const content = dark ? meta.dark.bg : meta.light.bg
+    syncSystemBars(dark, content)
     document.querySelectorAll('meta[name="theme-color"]').forEach((metaEl) => {
       metaEl.setAttribute('content', content)
     })
@@ -329,6 +330,7 @@ const isAndroid = computed(() => store.isAndroid.value)
 watch(
   [compact, store.isIos, store.isAndroid],
   ([small, ios, android]) => {
+    document.documentElement.toggleAttribute('data-ios', ios)
     document.documentElement.toggleAttribute('data-ios-compact', small && ios)
     document.documentElement.toggleAttribute('data-mobile-gestures', small || ios || android)
   },
@@ -645,9 +647,22 @@ provide('settingsBack', settingsBack)
 
 function onIosBack() {
   if (!historyReady || !store.isIos.value) return
-  if (layerDepth() > 0) dismissTopLayer()
-  else if (store.page.value === 'settings' && store.settingsTab.value !== 'home') settingsBack()
-  else goBack()
+  if (layerDepth() > 0) {
+    haptic('light')
+    dismissTopLayer()
+  } else if (store.page.value === 'settings' && store.settingsTab.value !== 'home') {
+    haptic('light')
+    settingsBack()
+  } else {
+    const hasDestination = hasConnectionReturn.value || hasRuleReturn.value || backTo.value !== null || showBack.value
+    if (hasDestination) haptic('light')
+    goBack()
+  }
+}
+
+function selectMobileTab(id: PageId) {
+  if (store.isIos.value && !isTabCurrent(id)) haptic('selection')
+  store.go(id)
 }
 
 /** Layer depth is the single source of truth; never infer it from popstate state. */
@@ -735,6 +750,7 @@ onBeforeUnmount(() => {
   for (const event of zoomEvents) document.removeEventListener(event, preventMobileZoom, true)
   window.removeEventListener('billow-ios-back', onIosBack)
   document.documentElement.removeAttribute('data-mobile-gestures')
+  document.documentElement.removeAttribute('data-ios')
   document.documentElement.removeAttribute('data-ios-compact')
   releaseLayerWatch?.()
   releaseLayerWatch = null
@@ -974,7 +990,7 @@ defineExpose({ store })
         :class="{ active: isTabCurrent(item.id) }"
         :aria-current="isTabCurrent(item.id) ? 'page' : undefined"
         :data-page="item.id"
-        @click="store.go(item.id)"
+        @click="selectMobileTab(item.id)"
       >
         <span class="tab-icon-wrap">
           <Icon :name="item.icon" :size="21" />

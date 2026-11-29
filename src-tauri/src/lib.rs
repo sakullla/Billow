@@ -505,8 +505,73 @@ fn spawn_traffic_recorder(app: &AppHandle) {
     });
 }
 
+#[cfg(target_os = "ios")]
+fn read_opened_yaml_file(url: &tauri::Url) -> Result<String, String> {
+    use std::ffi::{CStr, CString};
+    use std::os::raw::c_char;
+
+    unsafe extern "C" {
+        fn billow_read_scoped_file(url: *const c_char) -> *mut c_char;
+        fn billow_mobile_free(ptr: *mut c_char);
+    }
+
+    let c_url = CString::new(url.as_str()).map_err(|_| "无效的文件路径".to_string())?;
+    let raw = unsafe { billow_read_scoped_file(c_url.as_ptr()) };
+    if raw.is_null() {
+        return Err("无法读取所选配置文件（仅支持不超过 16 MB 的 UTF-8 YAML 文件）".to_string());
+    }
+    let text = unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned();
+    unsafe { billow_mobile_free(raw) };
+    Ok(text)
+}
+
+#[cfg(not(target_os = "ios"))]
+fn read_opened_yaml_file(url: &tauri::Url) -> Result<String, String> {
+    const MAX_OPEN_YAML_BYTES: usize = 16 * 1024 * 1024;
+    let path = url.to_file_path().map_err(|_| "无效的文件路径".to_string())?;
+    let meta = std::fs::metadata(&path).map_err(|error| format!("无法读取文件：{error}"))?;
+    if meta.len() as usize > MAX_OPEN_YAML_BYTES {
+        return Err("配置文件过大（超过 16 MB 上限）".to_string());
+    }
+    let bytes = std::fs::read(&path).map_err(|error| format!("无法读取文件：{error}"))?;
+    if bytes.len() > MAX_OPEN_YAML_BYTES {
+        return Err("配置文件过大（超过 16 MB 上限）".to_string());
+    }
+    String::from_utf8(bytes).map_err(|_| "配置文件不是有效的 UTF-8 文本".to_string())
+}
+
+fn parse_yaml_file_stem(url: &tauri::Url) -> Option<String> {
+    if !url.scheme().eq_ignore_ascii_case("file") {
+        return None;
+    }
+    let path = url.to_file_path().ok()?;
+    let ext = path.extension()?.to_str()?;
+    if !(ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml")) {
+        return None;
+    }
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("本地配置");
+    Some(stem.to_string())
+}
+
 fn accept_install_link(app: &AppHandle, link: &str) {
     let store = app.state::<ProfileStore>();
+    if let Ok(parsed) = tauri::Url::parse(link) {
+        if let Some(stem) = parse_yaml_file_stem(&parsed) {
+            if let Ok(content) = read_opened_yaml_file(&parsed) {
+                let snapshot = {
+                    let mut session = lock_profiles(&store.session);
+                    session.book.add_local(&stem, &content)
+                };
+                let _ = app.emit("profile-changed", snapshot);
+                return;
+            }
+        }
+    }
     let snapshot = {
         let mut session = lock_profiles(&store.session);
         session.book.stage_install_link(link)
@@ -3612,5 +3677,50 @@ mod tests {
             ("wlan0".to_string(), ipv4(100, 64, 1, 2)),
         ];
         assert_eq!(pick_lan_address(&no_lan), None);
+    }
+
+    #[test]
+    fn yaml_open_url_parser_and_reader_accept_local_yaml_and_reject_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml_path = dir.path().join("my-airport.yaml");
+        std::fs::write(&yaml_path, "mixed-port: 7890\nmode: rule\n").unwrap();
+        let yaml_url = tauri::Url::from_file_path(&yaml_path).unwrap();
+        assert_eq!(parse_yaml_file_stem(&yaml_url).as_deref(), Some("my-airport"));
+        assert_eq!(
+            read_opened_yaml_file(&yaml_url).unwrap(),
+            "mixed-port: 7890\nmode: rule\n"
+        );
+
+        let yml_path = dir.path().join("backup.YML");
+        std::fs::write(&yml_path, "port: 7890\n").unwrap();
+        let yml_url = tauri::Url::from_file_path(&yml_path).unwrap();
+        assert_eq!(parse_yaml_file_stem(&yml_url).as_deref(), Some("backup"));
+
+        let txt_path = dir.path().join("notes.txt");
+        let txt_url = tauri::Url::from_file_path(&txt_path).unwrap();
+        assert_eq!(parse_yaml_file_stem(&txt_url), None);
+
+        let billow_url = tauri::Url::parse("billow://install-config?url=https://example.com/sub").unwrap();
+        assert_eq!(parse_yaml_file_stem(&billow_url), None);
+    }
+
+    #[test]
+    fn ios_bundle_metadata_registers_billow_scheme_yaml_types_and_launch_assets() {
+        let info_plist = include_str!("../gen/apple/billow_iOS/Info.plist");
+        let project_yml = include_str!("../gen/apple/project.yml");
+        let launch_storyboard = include_str!("../gen/apple/LaunchScreen.storyboard");
+        let launch_bg = include_str!("../gen/apple/Assets.xcassets/LaunchBackground.colorset/Contents.json");
+        let launch_mark = include_str!("../gen/apple/Assets.xcassets/LaunchMark.imageset/Contents.json");
+
+        assert!(info_plist.contains("<string>billow</string>"));
+        assert!(info_plist.contains("<string>public.yaml</string>"));
+        assert!(!info_plist.to_ascii_lowercase().contains("clash"));
+        assert!(project_yml.contains("CFBundleURLSchemes:"));
+        assert!(project_yml.contains("CFBundleDocumentTypes:"));
+        assert!(project_yml.contains("UTImportedTypeDeclarations:"));
+        assert!(launch_storyboard.contains("LaunchBackground"));
+        assert!(launch_storyboard.contains("LaunchMark"));
+        assert!(serde_json::from_str::<serde_json::Value>(launch_bg).is_ok());
+        assert!(serde_json::from_str::<serde_json::Value>(launch_mark).is_ok());
     }
 }
