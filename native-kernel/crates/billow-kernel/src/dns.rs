@@ -3066,7 +3066,15 @@ impl DnsService {
         }
         self.fallback_geoip
             .as_ref()
-            .is_some_and(|matcher| !matcher.matches(ip))
+            .is_some_and(|matcher| {
+                // Mihomo unmaps DNS answer addresses before applying the
+                // GEOIP filter, which also exempts IPv4 unspecified and multicast.
+                match ip.to_canonical() {
+                    IpAddr::V4(ip) if ip.is_unspecified() || ip.is_multicast() => false,
+                    canonical if canonical != ip && geodata::is_lan(canonical) => false,
+                    canonical => !matcher.matches(canonical),
+                }
+            })
     }
 
     /// Pinned `batchExchange`: an unwrapped RCODE server takes priority over

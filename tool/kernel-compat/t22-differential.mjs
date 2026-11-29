@@ -556,6 +556,9 @@ const upstreamAnswers = {
   'mmdb-au.test/A': A('1.1.1.1'),
   'mmdb-foreign.test/A': A('8.8.8.8'),
   'mmdb-lan.test/A': A('192.168.1.10'),
+  'mmdb-unspecified.test/A': A('0.0.0.0'),
+  'mmdb-multicast.test/A': A('224.0.0.1'),
+  'mmdb-mapped-lan.test/AAAA': A('0:0:0:0:0:ffff:c0a8:10a'),
 }
 
 const policyAnswers = {
@@ -571,6 +574,9 @@ const fallbackAnswers = {
   'mmdb-au.test/A': A('192.0.2.20'),
   'mmdb-foreign.test/A': A('192.0.2.21'),
   'mmdb-lan.test/A': A('192.0.2.22'),
+  'mmdb-unspecified.test/A': A('192.0.2.23'),
+  'mmdb-multicast.test/A': A('192.0.2.24'),
+  'mmdb-mapped-lan.test/AAAA': A('2001:db8:0:0:0:0:0:21'),
 }
 
 // Minimal protobuf geodata fixture: `GeoIPList { entry: GeoIP { country_code,
@@ -690,15 +696,17 @@ const routedTcpAnswer = (answer) => rcodeAnswer(answer, 0) && answer.answers[0]?
 const delayedIpv6Nameserver = (fixtures) => [`tcp://${delayedRoutedHostV6}:${fixtures.tcpV6.port}`]
 
 function mmdbFallbackCase(id, code, au, fallbackQueries, rules) {
-  const expected = [au, '192.0.2.21', '192.168.1.10']
+  const expected = [au, '192.0.2.21', '192.168.1.10', '0.0.0.0', '224.0.0.1', '0:0:0:0:0:ffff:c0a8:10a']
   return {
     id,
     mmdb: true,
+    ipv6: true,
     nameservers: udpNameserver,
     fallback: (fixtures) => [`udp://127.0.0.1:${fixtures.fallback.port}`],
     fallbackLazy: true,
     fallbackFilter: { geoip: true, 'geoip-code': code },
-    queries: ['mmdb-au.test', 'mmdb-foreign.test', 'mmdb-lan.test'],
+    queries: ['mmdb-au.test', 'mmdb-foreign.test', 'mmdb-lan.test',
+      'mmdb-unspecified.test', 'mmdb-multicast.test', { name: 'mmdb-mapped-lan.test', type: TYPE.AAAA }],
     rules,
     expect: (answers, counters) => answers.length === expected.length
       && expected.every((ip, index) => rcodeAnswer(answers[index], 0)

@@ -2655,15 +2655,29 @@ async fn fallback_geoip_mmdb_uses_literal_codes_and_keeps_lan_answers() {
     let au = IpAddr::from([1, 1, 1, 1]);
     let foreign = IpAddr::from([203, 0, 113, 6]);
     let lan = IpAddr::from([192, 168, 1, 10]);
+    let unspecified = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    let multicast = IpAddr::from([224, 0, 0, 1]);
+    let mapped_lan = IpAddr::V6(Ipv4Addr::new(192, 168, 1, 10).to_ipv6_mapped());
     let backup = IpAddr::from([192, 0, 2, 21]);
-    let queries = ["au.test", "foreign.test", "lan.test"];
-    let main = spawn_udp_dns(answer_map(&[(queries[0], au), (queries[1], foreign), (queries[2], lan)]));
-    let fallback = spawn_udp_dns(answer_map(&[(queries[0], backup), (queries[1], backup), (queries[2], backup)]));
-    for (code, expected, fallback_packets) in [
-        ("AU", [au, backup, lan], 1),
-        ("!aU", [backup, backup, lan], 2),
-        ("lan", [backup, backup, lan], 2),
-        ("!lan", [backup, backup, lan], 2),
+    let backup_v6 = "2001:db8::21".parse().unwrap();
+    let primary_answers = [
+        ("au.test", au),
+        ("foreign.test", foreign),
+        ("lan.test", lan),
+        ("unspecified.test", unspecified),
+        ("multicast.test", multicast),
+        ("mapped-lan.test", mapped_lan),
+    ];
+    let backup_answers = primary_answers.map(|(name, ip)| {
+        (name, if ip.is_ipv4() { backup } else { backup_v6 })
+    });
+    let main = spawn_udp_dns(answer_map(&primary_answers));
+    let fallback = spawn_udp_dns(answer_map(&backup_answers));
+    for (code, expected_au, fallback_packets) in [
+        ("AU", au, 1),
+        ("!aU", backup, 2),
+        ("lan", backup, 2),
+        ("!lan", backup, 2),
     ] {
         let listen = free_dns_listener_port();
         // The regular GEOIP rule also loads MMDB for the !lan case.
@@ -2673,6 +2687,7 @@ geodata-mode: false
 rules: ['GEOIP,AU,DIRECT,no-resolve', 'MATCH,DIRECT']
 dns:
   enable: true
+  ipv6: true
   listen: 127.0.0.1:{listen}
   nameserver: ['udp://127.0.0.1:{}']
   fallback: ['udp://127.0.0.1:{}']
@@ -2685,8 +2700,10 @@ dns:
             .expect("kernel with Country.mmdb starts");
         let prior_packets = fallback.queries.load(Ordering::Relaxed);
         let dns = SocketAddr::from((Ipv4Addr::LOCALHOST, listen));
-        for (query, ip) in queries.into_iter().zip(expected) {
-            let answer = listener_query(dns, query, TYPE_A).await.expect("DNS reply");
+        let expected = [expected_au, backup, lan, unspecified, multicast, mapped_lan];
+        for ((query, primary), ip) in primary_answers.into_iter().zip(expected) {
+            let qtype = if primary.is_ipv4() { TYPE_A } else { TYPE_AAAA };
+            let answer = listener_query(dns, query, qtype).await.expect("DNS reply");
             assert_eq!(answer[3] & 0x0f, 0, "geoip-code {code}, query {query}");
             assert_eq!(first_answer_ip(&answer), Some(ip), "geoip-code {code}, query {query}");
         }
