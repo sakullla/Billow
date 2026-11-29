@@ -193,10 +193,11 @@ targets:
     sources:
       - path: network-extension/Shared
       - path: network-extension/RustExtension
-        excludes: ["Info.plist"]
+        excludes: ["Info.plist", "*.sh"]
     info:
       path: network-extension/RustExtension/Info.plist
       properties:
+        CFBundleDisplayName: Billow Rust VPN
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:

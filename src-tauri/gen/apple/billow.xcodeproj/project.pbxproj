@@ -9,7 +9,6 @@
 /* Begin PBXBuildFile section */
 		02CA7F321EF0B10D992F6547 /* PacketPump.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50313A98AB45C858B7B91678 /* PacketPump.swift */; };
 		058B27BDE1928E2A5F8DCC63 /* UIKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 289E477ADF17F5E0868EB4F5 /* UIKit.framework */; };
-		107D9089A45C0D746B6925B1 /* resolve-mihomo.sh in Resources */ = {isa = PBXBuildFile; fileRef = 69D577D91D9BBE1D96553549 /* resolve-mihomo.sh */; };
 		1577CA80C3498A042EFF5DA8 /* AppGroupStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6DC6FE73D4535D2EA6EAFECF /* AppGroupStore.swift */; };
 		168103DE99FC07FB825E5F93 /* ResourcesInstaller.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE5FE030EDBD91E9DFC9AC53 /* ResourcesInstaller.swift */; };
 		1E29C5FC06320A50EDD7BE6B /* NetworkExtension.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 417BBE9F22947E6DAC93B7D4 /* NetworkExtension.framework */; };
@@ -20,7 +19,6 @@
 		3C3F28AE8DD64FE65CC3CE45 /* ProviderSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4824EF26364F70FAB695957E /* ProviderSupport.swift */; };
 		4573809226047AF3265B0855 /* ProviderSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4824EF26364F70FAB695957E /* ProviderSupport.swift */; };
 		4F0F3D3A38EB18422799220F /* mihomo-resolv-stub.c in Sources */ = {isa = PBXBuildFile; fileRef = B6D19D472E649C28F80EE767 /* mihomo-resolv-stub.c */; };
-		54E9381C592E546A0D54B97F /* resolve-symbol.sh in Resources */ = {isa = PBXBuildFile; fileRef = FCFDCB61E30DDC05DB041E0C /* resolve-symbol.sh */; };
 		59020AAE53C8C0AB6B35347B /* BillowRustEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8EFF7C2A9E6DF22C5B277AE /* BillowRustEngine.swift */; };
 		62AA82DA55ECB6D3AF40528B /* WebKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 639101A03E95773B7355CC12 /* WebKit.framework */; };
 		6481506E20C0292992EB6C73 /* assets in Resources */ = {isa = PBXBuildFile; fileRef = 647120AC6A2A119565922910 /* assets */; };
@@ -92,7 +90,6 @@
 		639101A03E95773B7355CC12 /* WebKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WebKit.framework; path = System/Library/Frameworks/WebKit.framework; sourceTree = SDKROOT; };
 		647120AC6A2A119565922910 /* assets */ = {isa = PBXFileReference; lastKnownFileType = folder; path = assets; sourceTree = SOURCE_ROOT; };
 		670F461C1558B3CA640322D9 /* LaunchScreen.storyboard */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; path = LaunchScreen.storyboard; sourceTree = "<group>"; };
-		69D577D91D9BBE1D96553549 /* resolve-mihomo.sh */ = {isa = PBXFileReference; lastKnownFileType = text.script.sh; path = "resolve-mihomo.sh"; sourceTree = "<group>"; };
 		6DC6FE73D4535D2EA6EAFECF /* AppGroupStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppGroupStore.swift; sourceTree = "<group>"; };
 		729D19EAF483E61ADA7A42F2 /* BillowMihomo.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = BillowMihomo.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		77B07DA60E8D223EBA57FD4E /* BillowRust-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "BillowRust-Bridging-Header.h"; sourceTree = "<group>"; };
@@ -124,7 +121,6 @@
 		F63B47331183E04EA3534A6F /* override_engine.rs */ = {isa = PBXFileReference; path = override_engine.rs; sourceTree = "<group>"; };
 		F6D5653DA66F6412EA7E9D2A /* lib.rs */ = {isa = PBXFileReference; path = lib.rs; sourceTree = "<group>"; };
 		FA9CC54DC0B8CB653577E9D6 /* Logger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Logger.swift; sourceTree = "<group>"; };
-		FCFDCB61E30DDC05DB041E0C /* resolve-symbol.sh */ = {isa = PBXFileReference; lastKnownFileType = text.script.sh; path = "resolve-symbol.sh"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -304,8 +300,6 @@
 				08A184FFDC6E9A40EAF14FF2 /* BillowRust.entitlements */,
 				ABC676E6E962B4231DD248D5 /* BillowRustBridge.c */,
 				A8EFF7C2A9E6DF22C5B277AE /* BillowRustEngine.swift */,
-				69D577D91D9BBE1D96553549 /* resolve-mihomo.sh */,
-				FCFDCB61E30DDC05DB041E0C /* resolve-symbol.sh */,
 				883516AF7E4D968491715EDE /* RustKernelBridge.c */,
 				2437F30E22B856AD38E168B5 /* RustTunnelProvider.swift */,
 				FB2A4EFF04F536D4F8949A47 /* include */,
@@ -529,8 +523,6 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				107D9089A45C0D746B6925B1 /* resolve-mihomo.sh in Resources */,
-				54E9381C592E546A0D54B97F /* resolve-symbol.sh in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
