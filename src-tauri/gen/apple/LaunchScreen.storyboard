@@ -45,7 +45,7 @@
     <resources>
         <image name="LaunchMark" width="60" height="60"/>
         <namedColor name="LaunchBackground">
-            <color red="0.96100002527236938" green="0.9649999737739563" blue="0.97299998998641968" alpha="1" colorSpace="custom" customColorSpace="srgb"/>
+            <color red="0.96100002527236938" green="0.9649999737739563" blue="0.97299998998641968" alpha="1" colorSpace="custom" customColorSpace="sRGB"/>
         </namedColor>
     </resources>
 </document>
