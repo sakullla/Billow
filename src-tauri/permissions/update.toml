@@ -1,0 +1,9 @@
+[[permission]]
+identifier = "allow-prepare-app-update"
+description = "Disconnects the proxy before installing or restarting an app update."
+commands.allow = ["prepare_app_update"]
+
+[[permission]]
+identifier = "allow-check-mobile-app-update"
+description = "Reads the installed Billow edition's stable updates on Android and iOS."
+commands.allow = ["check_mobile_app_update"]
