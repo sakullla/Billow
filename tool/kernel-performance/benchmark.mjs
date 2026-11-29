@@ -12,7 +12,8 @@ import { CLI_PROFILES, describeKernel, identifyKernel } from '../kernel-compat/r
 import { resolveBaseline } from '../kernel-compat/baseline.mjs'
 import { writeAtomic } from '../kernel-compat/manifest.mjs'
 import { host, requestThrough, startFixture } from './loopback.mjs'
-import { baselineBuilds, candidateHead, candidateKernelVersion, summariseBaseline, verifyDelivery } from './evidence.mjs'
+import { candidateBuildsPath, candidateHead, candidateKernelVersion, desktopBuildTarget, loadCandidateBuilds, snapshotCandidate } from './candidate-build.mjs'
+import { baselineBuilds, summariseBaseline, verifyDelivery } from './evidence.mjs'
 
 const run = promisify(execFile)
 const seconds = 1000
@@ -359,12 +360,29 @@ async function collect(values) {
   }
   if (!values['rust-013'] || !values['rust-014']) throw new Error('collection needs --rust-013 and --rust-014 release executables')
   if (Boolean(values.candidate) !== Boolean(values.commit)) throw new Error('--candidate and --commit must be provided together')
-  if (values.commit && !/^[0-9a-f]{40}$/.test(values.commit)) throw new Error('--commit must be a full Git commit SHA')
-  if (values.commit && values.commit !== await candidateHead()) throw new Error('--commit must match the measured candidate checkout')
   const releaseOrigin = values.origin?.trim()
   if (!releaseOrigin) throw new Error('--origin must identify how the Rust release executables were obtained')
-  const candidateVersion = values.commit ? await candidateKernelVersion(values.commit) : null
-  const engines = await identifyInputs({ rust013: values['rust-013'], rust014: values['rust-014'], mihomo: values.mihomo, candidate: values.candidate, candidateVersion })
+  let candidate
+  if (values.candidate) {
+    const commit = await candidateHead()
+    if (values.commit !== commit) throw new Error('--commit must match the measured candidate checkout')
+    const version = await candidateKernelVersion(commit)
+    const { platform, target, executable } = desktopBuildTarget()
+    const builds = await loadCandidateBuilds(candidateBuildsPath(values['candidate-builds']), { commit, version, platforms: [platform] })
+    const build = builds[platform]
+    if (build.target !== target) throw new Error(`candidate build target ${build.target} does not match this runner (${target})`)
+    const snapshot = await snapshotCandidate(values.candidate, build, executable)
+    candidate = { ...snapshot, version, commit, target, source: build.source }
+  }
+  try {
+    await collectLoopback(values, workload, releaseOrigin, candidate)
+  } finally {
+    await candidate?.close()
+  }
+}
+
+async function collectLoopback(values, workload, releaseOrigin, candidate) {
+  const engines = await identifyInputs({ rust013: values['rust-013'], rust014: values['rust-014'], mihomo: values.mihomo, candidate: candidate?.path, candidateVersion: candidate?.version })
   const fixture = await startFixture(workload.payloadBytes)
   workload.payloadSha256 = fixture.payloadSha256
   workload.rulesSha256 = digest(configText({ mixed: 0, controller: 0, upstream: 0, alternate: 0, secret: '', rules: workload.rules }))
@@ -377,8 +395,9 @@ async function collect(values) {
     workload,
     engines: engines.map(({ path, status, ...engine }) => ({
       ...engine,
-      sourceRef: baselineBuilds[engine.id]?.sourceRef ?? values.commit,
-      ...(engine.engine === 'rust' && { profile: 'release', origin: releaseOrigin }),
+      sourceRef: baselineBuilds[engine.id]?.sourceRef ?? candidate.commit,
+      ...(engine.engine === 'rust' && { profile: 'release', origin: engine.id === 'candidate' ? candidate.source : releaseOrigin }),
+      ...(engine.id === 'candidate' && { target: candidate.target }),
     })),
     samples: [],
     pending: [
@@ -390,10 +409,10 @@ async function collect(values) {
     ],
   }
   try {
-    for (let round = 0; round < rounds; round += 1) {
+    for (let round = 0; round < workload.rounds; round += 1) {
       for (let index = 0; index < engines.length; index += 1) {
         const engine = engines[(index + round) % engines.length]
-        console.error(`round ${round + 1}/${rounds} ${engine.id}`)
+        console.error(`round ${round + 1}/${workload.rounds} ${engine.id}`)
         report.samples.push(await measureSample(engine, fixture, workload, round + 1))
       }
     }
@@ -408,11 +427,11 @@ async function collect(values) {
 }
 
 async function main(args) {
-  const flags = Object.fromEntries(['rust-013', 'rust-014', 'mihomo', 'candidate', 'commit', 'origin', 'out', 'rounds', 'rules', 'payload-mib', 'delay-ms', 'jitter-ms', 'idle-ms', 'activity-ms', 'resource-interval-ms', 'outage-ms', 'cycles', 'evidence'].map((key) => [key, { type: 'string' }]))
+  const flags = Object.fromEntries(['rust-013', 'rust-014', 'mihomo', 'candidate', 'candidate-builds', 'commit', 'origin', 'out', 'rounds', 'rules', 'payload-mib', 'delay-ms', 'jitter-ms', 'idle-ms', 'activity-ms', 'resource-interval-ms', 'outage-ms', 'cycles', 'evidence'].map((key) => [key, { type: 'string' }]))
   const { values } = parseArgs({ args, options: { collect: { type: 'boolean' }, verify: { type: 'boolean' }, ...flags } })
   if (values.collect === values.verify) throw new Error('choose --collect or --verify')
   if (values.verify) {
-    const result = await verifyDelivery(resolve(values.evidence ?? process.env.BILLOW_PERFORMANCE_EVIDENCE ?? defaultDelivery))
+    const result = await verifyDelivery(resolve(values.evidence ?? process.env.BILLOW_PERFORMANCE_EVIDENCE ?? defaultDelivery), { buildsPath: candidateBuildsPath(values['candidate-builds']) })
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
     if (!result.ok) process.exitCode = 1
     return

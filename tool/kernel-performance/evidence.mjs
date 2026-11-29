@@ -1,13 +1,9 @@
-import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFile, realpath } from 'node:fs/promises'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { promisify } from 'node:util'
+import { candidateBuildsPath, candidateHead, candidateKernelVersion, loadCandidateBuilds } from './candidate-build.mjs'
 
 const sha256 = (value) => createHash('sha256').update(value).digest('hex')
-const run = promisify(execFile)
-const repo = fileURLToPath(new URL('../../', import.meta.url))
 const fullCommit = /^[0-9a-f]{40}$/
 const fullSha256 = /^[0-9a-f]{64}$/
 export const baselineBuilds = {
@@ -17,21 +13,6 @@ export const baselineBuilds = {
 }
 const mihomoMobileRef = '0455d0d28c4526937380505153e65a843d8612e8'
 const engineIds = [...Object.keys(baselineBuilds), 'candidate']
-
-export async function candidateHead() {
-  const { stdout } = await run('git', ['-C', repo, 'rev-parse', '--verify', 'HEAD^{commit}'], { timeout: 5000, windowsHide: true })
-  const commit = stdout.trim()
-  if (!fullCommit.test(commit)) throw new Error('Git checkout did not identify a candidate commit')
-  return commit
-}
-
-export async function candidateKernelVersion(commit) {
-  const { stdout } = await run('git', ['-C', repo, 'show', `${commit}:native-kernel/Cargo.toml`], { timeout: 5000, windowsHide: true })
-  const workspacePackage = stdout.split(/^\s*\[/m).find((section) => section.startsWith('workspace.package]'))
-  const version = /^version\s*=\s*"([^"]+)"\s*$/m.exec(workspacePackage ?? '')?.[1]
-  if (!version) throw new Error('candidate Git commit does not identify its native kernel version')
-  return version
-}
 
 export function statistics(values) {
   const sorted = values.filter(Number.isFinite).sort((a, b) => a - b)
@@ -174,7 +155,7 @@ async function readObservationFile(root, ref) {
   return raw
 }
 
-function readEngineObservations(raw, { platform, commit, kernelVersion, required, footprints, captureIds }) {
+function readEngineObservations(raw, { platform, commit, kernelVersion, build, required, footprints, captureIds }) {
   if (raw.platform !== platform) throw new Error(`raw platform ${raw.platform ?? '(missing)'} does not match ${platform}`)
   if (!isText(raw.environment)) throw new Error('raw device and environment identity is required')
   const engine = raw.engine
@@ -184,6 +165,9 @@ function readEngineObservations(raw, { platform, commit, kernelVersion, required
   const expected = id === 'candidate' ? { version: kernelVersion, sourceRef: commit } : baselineBuilds[id]
   const sourceRef = id === 'mihomo' && mobile ? mihomoMobileRef : expected.sourceRef
   if (engine.sourceRef !== sourceRef || engine.version !== expected.version) throw new Error(`${id}: raw engine version or source ref differs from the required build`)
+  if (id === 'candidate' && (engine.sha256 !== build.sha256 || engine.target !== build.target)) {
+    throw new Error('candidate: raw artifact SHA-256 or target differs from the independently supplied current build')
+  }
   if (!Array.isArray(raw.observations) || !raw.observations.length) throw new Error('missing raw observations')
 
   const scopes = new Map()
@@ -247,7 +231,7 @@ function verifyFootprint(candidate, errors) {
   if (devices.size !== 1) errors.push('ios: use the same physical device for all footprint scenarios')
 }
 
-export async function verifyDelivery(path) {
+export async function verifyDelivery(path, { buildsPath = candidateBuildsPath() } = {}) {
   const errors = []
   let report
   try {
@@ -259,10 +243,12 @@ export async function verifyDelivery(path) {
     return { ok: false, errors: ['delivery evidence format and full candidate commit are required'] }
   }
   let kernelVersion
+  let builds
   try {
     const head = await candidateHead()
     if (report.commit !== head) return { ok: false, errors: [`delivery evidence is for ${report.commit}, checked-out candidate is ${head}`] }
     kernelVersion = await candidateKernelVersion(head)
+    builds = await loadCandidateBuilds(buildsPath, { commit: head, version: kernelVersion, platforms: Object.keys(platformEntries) })
   } catch (error) {
     return { ok: false, errors: [`cannot verify the checked-out candidate: ${error.message}`] }
   }
@@ -283,7 +269,7 @@ export async function verifyDelivery(path) {
     for (const ref of evidence.sources) {
       try {
         const raw = await readObservationFile(root, ref)
-        loaded.push(readEngineObservations(raw, { platform, commit: report.commit, kernelVersion, required, footprints: footprintScenarios, captureIds }))
+        loaded.push(readEngineObservations(raw, { platform, commit: report.commit, kernelVersion, build: builds[platform], required, footprints: footprintScenarios, captureIds }))
       } catch (error) {
         errors.push(`${platform}: ${ref?.path ?? 'reference'}: ${error.message}`)
       }

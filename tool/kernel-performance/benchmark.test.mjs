@@ -1,12 +1,23 @@
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import { configText, measureDirection, overlapsPayload } from './benchmark.mjs'
-import { baselineBuilds, candidateHead, candidateKernelVersion, requiredChecks, statistics, verifyDelivery } from './evidence.mjs'
+import { candidateHead, candidateKernelVersion, desktopBuildTarget, loadCandidateBuilds, snapshotCandidate } from './candidate-build.mjs'
+import { baselineBuilds, requiredChecks, statistics, verifyDelivery } from './evidence.mjs'
 import { requestThrough, startFixture } from './loopback.mjs'
+
+const run = promisify(execFile)
+const hash = (value) => createHash('sha256').update(value).digest('hex')
+const fixtureTargets = {
+  windows: 'x86_64-pc-windows-msvc', macos: 'aarch64-apple-darwin', linux: 'x86_64-unknown-linux-gnu',
+  android: 'aarch64-linux-android', ios: 'aarch64-apple-ios',
+}
 
 test('verifies upload and download payloads and the selected exit', async (t) => {
   const fixture = await startFixture(1024 * 1024)
@@ -88,10 +99,13 @@ test('statistics leave missing values out and retain measured zero', () => {
 async function deliveryFixture(t) {
   const directory = await mkdtemp(join(tmpdir(), 'billow-performance-test-'))
   t.after(() => rm(directory, { recursive: true, force: true }))
-  const hash = (value) => createHash('sha256').update(value).digest('hex')
+  const buildDirectory = await mkdtemp(join(tmpdir(), 'billow-performance-build-test-'))
+  t.after(() => rm(buildDirectory, { recursive: true, force: true }))
   const commit = await candidateHead()
   const kernelVersion = await candidateKernelVersion(commit)
   const path = join(directory, 'delivery.json')
+  const buildsPath = join(buildDirectory, 'candidate-builds.json')
+  const catalog = { format: 'billow-performance-candidate-builds-v1', commit, version: kernelVersion, platforms: {} }
   const manifest = { format: 'billow-performance-delivery-v2', commit, platforms: {} }
   const rawFiles = {}
   async function saveRaw(platform, id, raw) {
@@ -103,6 +117,10 @@ async function deliveryFixture(t) {
   for (const platform of ['windows', 'macos', 'linux', 'android', 'ios']) {
     const checks = requiredChecks(platform)
     rawFiles[platform] = {}
+    const artifact = `${platform}.build`
+    const bytes = `${platform}-candidate`
+    await writeFile(join(buildDirectory, artifact), bytes)
+    catalog.platforms[platform] = { target: fixtureTargets[platform], artifact, source: 'independent build test fixture', sha256: hash(bytes) }
     const sources = []
     for (const id of [...Object.keys(baselineBuilds), 'candidate']) {
       const scopes = {}
@@ -136,6 +154,7 @@ async function deliveryFixture(t) {
           id,
           sourceRef: id === 'mihomo' && mobile ? '0455d0d28c4526937380505153e65a843d8612e8' : expected.sourceRef,
           sha256: hash(`${platform}-${id}`),
+          ...(id === 'candidate' && { target: fixtureTargets[platform] }),
         },
         observations: Object.entries(scopes).flatMap(([scenario, rounds]) => rounds.map((metrics, index) => ({
           scenario,
@@ -150,8 +169,9 @@ async function deliveryFixture(t) {
     }
     manifest.platforms[platform] = { goals: Object.fromEntries(Object.keys(checks).map((metric) => [metric, 'improve'])), sources }
   }
+  await writeFile(buildsPath, JSON.stringify(catalog))
   function verify() {
-    return writeFile(path, JSON.stringify(manifest)).then(() => verifyDelivery(path))
+    return writeFile(path, JSON.stringify(manifest)).then(() => verifyDelivery(path, { buildsPath }))
   }
   async function edit(platform, id, change) {
     const { raw, index } = rawFiles[platform][id]
@@ -159,7 +179,7 @@ async function deliveryFixture(t) {
     const content = change(edited) ?? edited
     manifest.platforms[platform].sources[index] = await saveRaw(platform, id, content)
   }
-  return { manifest, verify, edit, rawFiles, commit }
+  return { manifest, verify, edit, rawFiles, commit, catalog, buildsPath, buildDirectory }
 }
 
 test('derives comparisons, recovery and footprint from hashed per-engine raw observations', async (t) => {
@@ -209,7 +229,7 @@ test('rejects stale candidate identities, cross-platform sources, mismatched wor
   const invalid = await fixture.verify()
   assert.equal(invalid.ok, false)
   assert.match(invalid.errors.join('\n'), /windows: .* candidate: raw engine version or source ref/)
-  assert.match(invalid.errors.join('\n'), /macos: need four distinct engine identities and binary hashes/)
+  assert.match(invalid.errors.join('\n'), /macos: .*raw artifact SHA-256 or target differs/)
   assert.match(invalid.errors.join('\n'), /linux: tun\.high-rtt\.download-mbps: raw workloads differ/)
   assert.match(invalid.errors.join('\n'), /android: .* duplicate raw vpn\.high-rtt round or capture/)
   assert.match(invalid.errors.join('\n'), /ios: .* raw platform android does not match ios/)
@@ -227,4 +247,47 @@ test('valid source hashes cannot make placeholders or unpaired rounds count as e
   assert.match(invalid.errors.join('\n'), /windows: windows-candidate\.json:/)
   assert.match(invalid.errors.join('\n'), /linux: tun\.high-rtt\.download-mbps: requires at least three matching, distinct rounds/)
   assert.match(invalid.errors.join('\n'), /android: .* candidate: raw engine version or source ref/)
+})
+
+test('rejects same-version stale candidate bytes before collection and snapshots only the current build', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'billow-candidate-test-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const catalogPath = join(directory, 'candidate-builds.json')
+  const { platform, target, executable } = desktopBuildTarget()
+  const commit = await candidateHead()
+  const version = await candidateKernelVersion(commit)
+  const artifact = 'current-kernel.build'
+  const current = `billow-kernel ${version}\nfrom current commit ${commit}`
+  const stale = `billow-kernel ${version}\nfrom an older commit`
+  const stalePath = join(directory, 'same-version-old-kernel.build')
+  const build = { target, artifact, sha256: hash(current), source: 'independent current build fixture' }
+  await writeFile(join(directory, artifact), current)
+  await writeFile(stalePath, stale)
+  await writeFile(catalogPath, JSON.stringify({ format: 'billow-performance-candidate-builds-v1', commit, version, platforms: { [platform]: build } }))
+  const script = fileURLToPath(new URL('./benchmark.mjs', import.meta.url))
+  const args = [script, '--collect', '--rust-013', 'unused', '--rust-014', 'unused', '--origin', 'test', '--candidate', stalePath, '--commit', commit, '--candidate-builds', catalogPath]
+  await assert.rejects(run(process.execPath, args), (error) => {
+    assert.equal(error.code, 1)
+    assert.match(error.stderr, /candidate executable differs from the current build artifact SHA-256/)
+    return true
+  })
+  const records = await loadCandidateBuilds(catalogPath, { commit, version, platforms: [platform] })
+  const snapshot = await snapshotCandidate(records[platform].artifact, records[platform], executable)
+  t.after(snapshot.close)
+  assert.equal(await readFile(snapshot.path, 'utf8'), current)
+})
+
+test('delivery rejects old candidate observations and a replaced or stale independently supplied build', async (t) => {
+  const fixture = await deliveryFixture(t)
+  await fixture.edit('windows', 'candidate', (raw) => {
+    raw.engine.sha256 = hash('another build of the same Rust version, from a previous commit')
+  })
+  assert.match((await fixture.verify()).errors.join('\n'), /windows: .*raw artifact SHA-256 or target differs/)
+  await fixture.edit('windows', 'candidate', () => {})
+  await writeFile(join(fixture.buildDirectory, 'windows.build'), 'same version but different release bytes')
+  assert.match((await fixture.verify()).errors.join('\n'), /windows: candidate build artifact differs from the recorded SHA-256/)
+  await writeFile(join(fixture.buildDirectory, 'windows.build'), 'windows-candidate')
+  fixture.catalog.commit = (fixture.commit[0] === '1' ? '2' : '1').repeat(40)
+  await writeFile(fixture.buildsPath, JSON.stringify(fixture.catalog))
+  assert.match((await fixture.verify()).errors.join('\n'), /build catalog does not match checked-out commit/)
 })
