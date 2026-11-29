@@ -1027,7 +1027,7 @@ async fn connect_socket(addr: SocketAddr, options: &DialerOptions) -> io::Result
     let stream = if options == &DialerOptions::default() {
         TcpStream::connect(addr).await?
     } else {
-        dial_socket(addr, options)?.connect(addr).await?
+        dial_socket(addr, options, apply_tfo)?.connect(addr).await?
     };
     let keepalive = TCP_KEEPALIVE.try_with(|settings| *settings).ok().flatten();
     apply_tcp_keepalive(&stream, keepalive);
@@ -1175,7 +1175,11 @@ pub(crate) fn tcp_stream_std_blocking(
 }
 
 /// Create a non-blocking TCP socket using the caller's effective options.
-fn dial_socket(addr: SocketAddr, options: &DialerOptions) -> io::Result<tokio::net::TcpSocket> {
+fn dial_socket(
+    addr: SocketAddr,
+    options: &DialerOptions,
+    configure_tfo: impl FnOnce(&socket2::Socket, bool),
+) -> io::Result<tokio::net::TcpSocket> {
     let domain = if addr.is_ipv4() {
         socket2::Domain::IPV4
     } else {
@@ -1194,7 +1198,7 @@ fn dial_socket(addr: SocketAddr, options: &DialerOptions) -> io::Result<tokio::n
     };
     apply_interface(&socket, addr, options.interface_name.as_deref())?;
     apply_routing_mark(&socket, options.routing_mark)?;
-    apply_tfo(&socket, options.tfo)?;
+    configure_tfo(&socket, options.tfo);
     socket.set_nonblocking(true)?;
     let std_stream: std::net::TcpStream = socket.into();
     Ok(tokio::net::TcpSocket::from_std_stream(std_stream))
@@ -1409,55 +1413,55 @@ fn apply_routing_mark(_socket: &socket2::Socket, mark: u32) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn apply_tfo(socket: &socket2::Socket, enabled: bool) -> io::Result<()> {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn apply_tfo(socket: &socket2::Socket, enabled: bool) {
     use std::os::fd::AsRawFd;
-    if !enabled {
-        return Ok(());
-    }
-    const TCP_FASTOPEN_CONNECT: libc::c_int = 30;
-    let enabled: libc::c_int = 1;
-    let result = unsafe {
-        libc::setsockopt(
-            socket.as_raw_fd(),
-            libc::IPPROTO_TCP,
-            TCP_FASTOPEN_CONNECT,
-            (&enabled as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    if result != 0 {
-        // tfo-go falls back to a normal connect when the option is rejected.
-        tracing::debug!("tfo: TCP_FASTOPEN_CONNECT rejected: {}", io::Error::last_os_error());
-    }
-    Ok(())
+    #[cfg(target_os = "linux")]
+    const OPTION: (libc::c_int, &str) = (30, "TCP_FASTOPEN_CONNECT");
+    #[cfg(target_os = "macos")]
+    const OPTION: (libc::c_int, &str) = (0x105, "TCP_FASTOPEN");
+    static REJECTION_REPORTED: std::sync::Once = std::sync::Once::new();
+    configure_tfo_option(enabled, OPTION.1, &REJECTION_REPORTED, || {
+        let enabled: libc::c_int = 1;
+        let result = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                OPTION.0,
+                (&enabled as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    });
 }
 
-#[cfg(target_os = "macos")]
-fn apply_tfo(socket: &socket2::Socket, enabled: bool) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn configure_tfo_option(
+    enabled: bool,
+    option: &str,
+    rejection_reported: &std::sync::Once,
+    set_option: impl FnOnce() -> io::Result<()>,
+) {
     if !enabled {
-        return Ok(());
+        return;
     }
-    const TCP_FASTOPEN: libc::c_int = 0x105;
-    let enabled: libc::c_int = 1;
-    let result = unsafe {
-        libc::setsockopt(
-            socket.as_raw_fd(),
-            libc::IPPROTO_TCP,
-            TCP_FASTOPEN,
-            (&enabled as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    if result != 0 {
-        tracing::debug!("tfo: TCP_FASTOPEN rejected: {}", io::Error::last_os_error());
+    if let Err(error) = set_option() {
+        // tfo-go falls back to a normal connect when the option is rejected.
+        rejection_reported.call_once(|| tracing::warn!(
+            option,
+            reason = %error,
+            "TCP Fast Open socket option rejected; using a regular TCP connection"
+        ));
     }
-    Ok(())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn apply_tfo(_socket: &socket2::Socket, enabled: bool) -> io::Result<()> {
+fn apply_tfo(_socket: &socket2::Socket, enabled: bool) {
     if enabled {
         // Never a silent success: a configuration that asks for TFO on a
         // platform this dialer cannot express it on is logged once and uses a
@@ -1471,7 +1475,6 @@ fn apply_tfo(_socket: &socket2::Socket, enabled: bool) -> io::Result<()> {
             },
         );
     }
-    Ok(())
 }
 
 /// Upstream logs an unsupported platform knob once; do the same instead of
@@ -1525,6 +1528,76 @@ pub(crate) fn base64(input: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn tfo_rejection_warns_once_and_the_socket_transfers_both_ways() {
+        use std::fmt::Write as _;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Level, Metadata, Subscriber};
+
+        #[derive(Default)]
+        struct Fields(String);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                write!(self.0, " {}={value:?}", field.name()).unwrap();
+            }
+        }
+
+        struct Diagnostics(Arc<Mutex<Vec<(Level, String)>>>);
+        impl Subscriber for Diagnostics {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                *metadata.level() <= Level::INFO
+            }
+            fn new_span(&self, _span: &Attributes<'_>) -> Id { Id::from_u64(1) }
+            fn record(&self, _span: &Id, _values: &Record<'_>) {}
+            fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+            fn enter(&self, _span: &Id) {}
+            fn exit(&self, _span: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut fields = Fields::default();
+                event.record(&mut fields);
+                self.0.lock().unwrap().push((*event.metadata().level(), fields.0));
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let options = DialerOptions { tfo: true, ..DialerOptions::default() };
+        let diagnostics = Arc::new(Mutex::new(Vec::new()));
+        let rejection_reported = std::sync::Once::new();
+        let socket = tracing::subscriber::with_default(Diagnostics(diagnostics.clone()), || {
+            let make_socket = || dial_socket(addr, &options, |_socket, enabled| {
+                configure_tfo_option(enabled, "TCP_FASTOPEN_CONNECT", &rejection_reported, || {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "fixture rejected option"))
+                });
+            }).unwrap();
+            let socket = make_socket();
+            drop(make_socket());
+            socket
+        });
+        {
+            let events = diagnostics.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            let (level, message) = &events[0];
+            assert_eq!(*level, Level::WARN);
+            assert!(message.contains("TCP_FASTOPEN_CONNECT"));
+            assert!(message.contains("fixture rejected option"));
+            assert!(message.contains("using a regular TCP connection"));
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut client = socket.connect(addr).await.unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut payload = [0u8; 4];
+            client.write_all(b"ping").await.unwrap();
+            peer.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"ping");
+            peer.write_all(b"pong").await.unwrap();
+            client.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"pong");
+        }).await.unwrap();
+    }
 
     #[tokio::test(start_paused = true)]
     async fn direct_resolution_timeout_survives_an_enclosing_deadline() {
@@ -1834,7 +1907,7 @@ mod tests {
         // interface before entering this socket constructor.
         let link_local = "169.254.10.1:80".parse().unwrap();
         let options = DialerOptions { ip_version: IpVersion::V4Only, ..Default::default() };
-        let socket = dial_socket(link_local, &options);
+        let socket = dial_socket(link_local, &options, apply_tfo);
         set_default_interface(None);
         assert!(socket.is_ok(), "{socket:?}");
         assert!(default_interface().is_none());

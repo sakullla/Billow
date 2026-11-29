@@ -1056,14 +1056,7 @@ rules:
     for host in ["builtin-direct-timeout.test", "named-direct-timeout.test"] {
         let target = format!("{host}:443");
         assert_eq!(request(mixed, "CONNECT", &target, &[], "").status, 502);
-        let label = host.split('.').next().unwrap().as_bytes();
-        let mut query = [0u8; 512];
-        loop {
-            let size = dns.recv(&mut query).expect("actual DIRECT DNS query");
-            if query[..size].windows(label.len()).any(|part| part.eq_ignore_ascii_case(label)) {
-                break;
-            }
-        }
+        receive_direct_dns_query(&dns, host, &mut [0; 512]);
         expect_warning(&[host, "DIRECT DNS resolution timed out"]);
     }
 
@@ -1123,12 +1116,39 @@ rules:
     expect_warning(&["TCP Fast Open", "regular TCP connection"]);
 }
 
+fn receive_direct_dns_query(dns: &UdpSocket, host: &str, query: &mut [u8]) -> (usize, SocketAddr) {
+    let label = host.split('.').next().unwrap().as_bytes();
+    loop {
+        let (size, peer) = dns.recv_from(query).expect("actual DIRECT DNS query");
+        if query[..size].windows(label.len()).any(|part| part.eq_ignore_ascii_case(label)) {
+            return (size, peer);
+        }
+    }
+}
+
 #[cfg(windows)]
 fn direct_connect_timeout_after_dns_answer(
     mixed: SocketAddr,
     dns: &UdpSocket,
     expect_warning: &mut impl FnMut(&[&str]),
 ) {
+    let (listener, _queued) = saturated_loopback_listener();
+    let address = listener.local_addr().unwrap().as_socket().unwrap();
+    for host in ["resolved-builtin.test", "resolved-named.test"] {
+        let target = format!("{host}:{}", address.port());
+        std::thread::scope(|scope| {
+            scope.spawn(move || answer_direct_a_query(dns, host));
+            assert_eq!(request(mixed, "CONNECT", &target, &[], "").status, 502);
+        });
+        expect_warning(&[host, "DIRECT TCP connect timed out"]);
+    }
+
+    #[cfg(feature = "device-vpn")]
+    tunnel_direct_timeout_diagnostics(dns, address.port(), expect_warning);
+}
+
+#[cfg(windows)]
+fn saturated_loopback_listener() -> (socket2::Socket, Vec<TcpStream>) {
     let listener = socket2::Socket::new(
         socket2::Domain::IPV4,
         socket2::Type::STREAM,
@@ -1141,59 +1161,35 @@ fn direct_connect_timeout_after_dns_answer(
     // get no response from this listener before using it as a dial target.
     let probe_timeout = Duration::from_millis(100);
     let mut queued = vec![TcpStream::connect_timeout(&address, probe_timeout).unwrap()];
-    let mut saturated = false;
     for _ in 0..8 {
         match TcpStream::connect_timeout(&address, probe_timeout) {
             Ok(stream) => queued.push(stream),
             Err(error) => {
                 assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-                saturated = true;
-                break;
+                return (listener, queued);
             }
         }
     }
-    assert!(saturated, "loopback listener never stopped accepting SYNs");
+    panic!("loopback listener never stopped accepting SYNs");
+}
 
-    for host in ["resolved-builtin.test", "resolved-named.test"] {
-        let target = format!("{host}:{}", address.port());
-        std::thread::scope(|scope| {
-            scope.spawn(move || {
-                let label = host.split('.').next().unwrap().as_bytes();
-                let mut query = [0u8; 512];
-                loop {
-                    let (size, peer) = dns.recv_from(&mut query).expect("DIRECT A question");
-                    if !query[..size].windows(label.len()).any(|part| part.eq_ignore_ascii_case(label)) {
-                        continue;
-                    }
-                    let question_end = 12 + query[12..size].iter().position(|&byte| byte == 0).unwrap() + 5;
-                    assert_eq!(&query[question_end - 4..question_end], &[0, 1, 0, 1]);
-                    let mut reply = query[..2].to_vec();
-                    reply.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
-                    reply.extend_from_slice(&query[12..question_end]);
-                    reply.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
-                    dns.send_to(&reply, peer).unwrap();
-                    break;
-                }
-            });
-            assert_eq!(request(mixed, "CONNECT", &target, &[], "").status, 502);
-        });
-        expect_warning(&[host, "DIRECT TCP connect timed out"]);
-    }
+#[cfg(windows)]
+fn answer_direct_a_query(dns: &UdpSocket, host: &str) {
+    let mut query = [0u8; 512];
+    let (size, peer) = receive_direct_dns_query(dns, host, &mut query);
+    let question_end = 12 + query[12..size].iter().position(|&byte| byte == 0).unwrap() + 5;
+    assert_eq!(&query[question_end - 4..question_end], &[0, 1, 0, 1]);
+    let mut reply = query[..2].to_vec();
+    reply.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+    reply.extend_from_slice(&query[12..question_end]);
+    reply.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+    dns.send_to(&reply, peer).unwrap();
 }
 
 #[cfg(feature = "device-vpn")]
 fn tunnel_mapping_and_sniff_diagnostics(expect_warning: &mut impl FnMut(&[&str])) {
     use billow_kernel::outbound::ipstack;
-    use billow_kernel::outbound::tcp::{parse_segment, FLAG_ACK, FLAG_PSH, FLAG_RST, FLAG_SYN};
-    use billow_kernel::tunnel::{Ingest, PacketSink, Tunnel, TunnelOptions};
-    use std::sync::mpsc;
-
-    struct PacketCapture(mpsc::Sender<Vec<u8>>);
-    impl PacketSink for PacketCapture {
-        fn emit(&self, packet: &[u8]) -> bool {
-            self.0.send(packet.to_vec()).is_ok()
-        }
-    }
+    use billow_kernel::tunnel::Ingest;
 
     let config = format!(
         "mixed-port: {}
@@ -1213,45 +1209,14 @@ rules: ['MATCH,DIRECT']
 ",
         free_port(),
     );
-    let (sink, replies) = mpsc::channel();
-    let tunnel = Tunnel::start(
-        &config, PathBuf::from("."), TunnelOptions::default(), Some(Arc::new(PacketCapture(sink))),
-    ).unwrap();
+    let (tunnel, replies) = start_diagnostics_tunnel(&config, Limits::default());
 
     for (src, dst) in [("198.18.0.2", "198.19.0.17"), ("fd00:beef::2", "fd00:beef::17")] {
         let (src, dst): (IpAddr, IpAddr) = (src.parse().unwrap(), dst.parse().unwrap());
         let source_port = 50_000u16;
+        let source = SocketAddr::new(src, source_port);
         let destination = SocketAddr::new(dst, 443);
-        let send_tcp = |seq: u32, ack: u32, flags, payload: &[u8]| {
-            let mut segment = [0u8; 20].to_vec();
-            segment[0..2].copy_from_slice(&source_port.to_be_bytes());
-            segment[2..4].copy_from_slice(&destination.port().to_be_bytes());
-            segment[4..8].copy_from_slice(&seq.to_be_bytes());
-            segment[8..12].copy_from_slice(&ack.to_be_bytes());
-            segment[12] = 5 << 4;
-            segment[13] = flags;
-            segment[14..16].copy_from_slice(&u16::MAX.to_be_bytes());
-            segment.extend_from_slice(payload);
-            let checksum = ipstack::transport_checksum(src, dst, ipstack::IPPROTO_TCP, &segment);
-            segment[16..18].copy_from_slice(&checksum.to_be_bytes());
-            let packet = ipstack::build_packet(src, dst, ipstack::IPPROTO_TCP, &segment, 64).unwrap();
-            assert_eq!(tunnel.ingest(&packet), Ingest::Accepted);
-        };
-        let wait_tcp = |flags| {
-            let deadline = Instant::now() + Duration::from_secs(3);
-            loop {
-                let reply = replies.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .unwrap_or_else(|error| panic!("TCP flags {flags:#x} for {destination}: {error}"));
-                let segment = parse_segment(&reply).unwrap();
-                if segment.src == dst && segment.flags & flags == flags {
-                    return segment.seq;
-                }
-            }
-        };
-        send_tcp(100, 0, FLAG_SYN, &[]);
-        let seq = wait_tcp(FLAG_SYN | FLAG_ACK);
-        send_tcp(101, seq.wrapping_add(1), FLAG_ACK | FLAG_PSH, b"not an HTTP request");
-        wait_tcp(FLAG_RST);
+        assert_tunnel_tcp_reset(&tunnel, &replies, source, destination, b"not an HTTP request");
         let destination = destination.to_string();
         let missing = format!("fake DNS record {dst} missing");
         expect_warning(&["tunnel destination mapping failed", &destination, &missing, "no usable sniffed hostname"]);
@@ -1260,10 +1225,139 @@ rules: ['MATCH,DIRECT']
         assert_eq!(tunnel.ingest(&udp), Ingest::Accepted);
         expect_warning(&["tunnel UDP destination mapping failed", &destination, &missing]);
     }
-    assert!(matches!(replies.recv_timeout(Duration::from_millis(100)), Err(mpsc::RecvTimeoutError::Timeout)));
+    assert!(matches!(
+        replies.recv_timeout(Duration::from_millis(100)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
     assert_eq!(tunnel.stats().dropped_inbound, 2);
     assert_eq!(tunnel.stats().tcp_rejected, 2);
     tunnel.stop();
+}
+
+#[cfg(all(windows, feature = "device-vpn"))]
+fn tunnel_direct_timeout_diagnostics(
+    dns: &UdpSocket,
+    port: u16,
+    expect_warning: &mut impl FnMut(&[&str]),
+) {
+    let mixed = free_port();
+    let dns_port = dns.local_addr().unwrap().port();
+    let config = format!(
+        "mixed-port: {mixed}
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.19.0.1/16
+  nameserver: ['udp://127.0.0.1:{dns_port}']
+sniffer:
+  enable: true
+  parse-pure-ip: true
+  sniff: {{HTTP: {{ports: [{port}]}}}}
+rules: ['MATCH,DIRECT']
+"
+    );
+    let limits = Limits { dial_timeout: Duration::from_secs(1), ..Limits::default() };
+    let (tunnel, replies) = start_diagnostics_tunnel(&config, limits);
+    let destination = SocketAddr::new("198.19.0.18".parse().unwrap(), port);
+    let authority = destination.to_string();
+    let run_flow = |host, source_port| {
+        let source = SocketAddr::new("198.18.0.2".parse().unwrap(), source_port);
+        let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        assert_tunnel_tcp_reset(&tunnel, &replies, source, destination, request.as_bytes());
+    };
+
+    let unresolved = "tunnel-dns-timeout.test";
+    run_flow(unresolved, 50_000);
+    receive_direct_dns_query(dns, unresolved, &mut [0; 512]);
+    expect_warning(&[
+        "tunnel TCP dial failed", &authority, unresolved, "DIRECT DNS resolution timed out",
+    ]);
+
+    let resolved = "tunnel-connect-timeout.test";
+    std::thread::scope(|scope| {
+        scope.spawn(move || answer_direct_a_query(dns, resolved));
+        run_flow(resolved, 50_001);
+    });
+    expect_warning(&[
+        "tunnel TCP dial failed", &authority, resolved, "DIRECT TCP connect timed out",
+    ]);
+    tunnel.stop();
+}
+
+#[cfg(feature = "device-vpn")]
+fn start_diagnostics_tunnel(
+    config: &str,
+    limits: Limits,
+) -> (billow_kernel::tunnel::Tunnel, std::sync::mpsc::Receiver<Vec<u8>>) {
+    use billow_kernel::tunnel::{PacketSink, Tunnel, TunnelOptions};
+    use std::sync::mpsc;
+
+    struct PacketCapture(mpsc::Sender<Vec<u8>>);
+    impl PacketSink for PacketCapture {
+        fn emit(&self, packet: &[u8]) -> bool {
+            self.0.send(packet.to_vec()).is_ok()
+        }
+    }
+    let (sink, replies) = mpsc::channel();
+    let tunnel = Tunnel::start(
+        config,
+        PathBuf::from("."),
+        TunnelOptions { limits, ..TunnelOptions::default() },
+        Some(Arc::new(PacketCapture(sink))),
+    ).unwrap();
+    (tunnel, replies)
+}
+
+#[cfg(feature = "device-vpn")]
+fn assert_tunnel_tcp_reset(
+    tunnel: &billow_kernel::tunnel::Tunnel,
+    replies: &std::sync::mpsc::Receiver<Vec<u8>>,
+    source: SocketAddr,
+    destination: SocketAddr,
+    payload: &[u8],
+) {
+    use billow_kernel::outbound::ipstack;
+    use billow_kernel::outbound::tcp::{parse_segment, FLAG_ACK, FLAG_PSH, FLAG_RST, FLAG_SYN};
+    use billow_kernel::tunnel::Ingest;
+
+    let send_tcp = |seq: u32, ack: u32, flags, payload: &[u8]| {
+        let mut segment = [0u8; 20].to_vec();
+        segment[0..2].copy_from_slice(&source.port().to_be_bytes());
+        segment[2..4].copy_from_slice(&destination.port().to_be_bytes());
+        segment[4..8].copy_from_slice(&seq.to_be_bytes());
+        segment[8..12].copy_from_slice(&ack.to_be_bytes());
+        segment[12] = 5 << 4;
+        segment[13] = flags;
+        segment[14..16].copy_from_slice(&u16::MAX.to_be_bytes());
+        segment.extend_from_slice(payload);
+        let src = source.ip();
+        let dst = destination.ip();
+        let checksum = ipstack::transport_checksum(src, dst, ipstack::IPPROTO_TCP, &segment);
+        segment[16..18].copy_from_slice(&checksum.to_be_bytes());
+        let packet = ipstack::build_packet(src, dst, ipstack::IPPROTO_TCP, &segment, 64).unwrap();
+        assert_eq!(tunnel.ingest(&packet), Ingest::Accepted);
+    };
+    let wait_tcp = |flags| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let reply = replies.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| panic!("TCP flags {flags:#x} for {destination}: {error}"));
+            let segment = parse_segment(&reply).unwrap();
+            if segment.src == destination.ip()
+                && segment.src_port == destination.port()
+                && segment.dst == source.ip()
+                && segment.dst_port == source.port()
+                && segment.flags & flags == flags
+            {
+                return segment.seq;
+            }
+        }
+    };
+    send_tcp(100, 0, FLAG_SYN, &[]);
+    let seq = wait_tcp(FLAG_SYN | FLAG_ACK);
+    send_tcp(101, seq.wrapping_add(1), FLAG_ACK | FLAG_PSH, payload);
+    wait_tcp(FLAG_RST);
 }
 
 #[cfg(windows)]
