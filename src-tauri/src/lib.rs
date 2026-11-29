@@ -553,6 +553,8 @@ fn prepare_kernel(app: &tauri::App) {
     {
         let initialized = (|| -> Result<(), String> {
             let resources = app.path().resource_dir().map_err(|error| error.to_string())?.join("runtime");
+            // iOS embeds its kernel in the Packet Tunnel extension.
+            #[cfg(not(target_os = "ios"))]
             if Engine::packaged() != Some(Engine::Rust) {
                 manager.seed_desktop(&resources)?;
             }

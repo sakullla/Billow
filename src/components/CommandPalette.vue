@@ -64,7 +64,7 @@ const props = withDefaults(
       { id: 'network', get label() { return tr('端口与网络') }, get description() { return tr('代理端口、局域网共享与 IPv6') }, icon: 'network' },
       { id: 'behavior', get label() { return tr('代理与测速') }, get description() { return tr('节点切换、延迟测试与嗅探') }, icon: 'zap' },
       { id: 'dns', get label() { return tr('DNS 设置') }, get description() { return tr('Fake-IP、解析策略与 Hosts') }, icon: 'globe' },
-      { id: 'kernel', get label() { return tr('内核设置') }, get description() { return tr('Mihomo 版本、日志与运行维护') }, icon: 'cpu' },
+      { id: 'kernel', get label() { return tr('内核设置') }, get description() { return tr('内核版本、日志与运行维护') }, icon: 'cpu' },
       { id: 'backup', get label() { return tr('备份与关于') }, get description() { return tr('备份恢复、版本与更新') }, icon: 'database' },
     ],
     profiles: () => [],

@@ -69,6 +69,14 @@ fi
   -c "Add :NSExtension:NSExtensionPrincipalClass string $principal" \
   "$tunnel/Info.plist"
 
+# Tauri resolves the iOS resource directory to .app/assets. Stage the same
+# checksummed snapshot as Android and desktop before sealing the app bundle.
+geo_path=assets/runtime/geo
+node --input-type=module - "$app/$geo_path" <<'JS'
+import { prepareGeo } from './tool/prepare_geo.mjs'
+await prepareGeo(process.argv[2])
+JS
+
 # Preserve the signed entitlement metadata for tools that re-sign the app.
 codesign --force --sign - --entitlements "$root/network-extension/${tunnel_name#Billow}Extension/$tunnel_name.entitlements" "$tunnel"
 codesign --force --sign - --entitlements "$root/billow_iOS/billow_iOS.entitlements" "$app"
@@ -81,5 +89,6 @@ checked_tunnel="$checked_app/PlugIns/$tunnel_name.appex/Info.plist"
 [[ $(/usr/bin/plutil -extract CFBundleVersion raw -o - "$checked_tunnel") == "$build" ]]
 [[ $(/usr/bin/plutil -extract NSExtension.NSExtensionPointIdentifier raw -o - "$checked_tunnel") == "$point" ]]
 [[ $(/usr/bin/plutil -extract NSExtension.NSExtensionPrincipalClass raw -o - "$checked_tunnel") == "$principal" ]]
+diff -qr "$app/$geo_path" "$checked_app/$geo_path"
 codesign --verify --deep --strict "$checked_app"
 cp "$scratch/Billow.ipa" "$output"

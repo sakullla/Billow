@@ -349,6 +349,17 @@ export function createStore(backend: Backend) {
   const isLinux = computed(() => !isAndroid.value && app.value?.platform === 'linux')
   const isMac = computed(() => !isAndroid.value && app.value?.platform === 'macos')
   const isIos = computed(() => app.value?.platform === 'ios')
+  const displayedKernel = computed(() => {
+    const current = snapshot.value
+    const id = app.value?.edition ?? current.running_engine ?? current.engine
+    const info = engines.value?.[id]
+    const ios = iosEngines.value.find((row) => row.engine === id)
+    const running = current.running_engine === id && current.kernel_running
+    const installed = isIos.value ? ios?.installed : info?.available ?? (id === 'mihomo' ? kernel.value.ready : null)
+    const version = (running ? current.engine_version : null) ?? (isIos.value ? ios?.engineVersion : info?.version)
+      ?? (id === 'mihomo' && !isIos.value ? kernel.value.version : null)
+    return { label: id === 'rust' ? 'Rust' : 'Mihomo', ready: running || (installed ?? null), version }
+  })
   const connecting = computed(() => Boolean(busy.connect))
   const connectStage = ref('')
   /** True while 重启内核 runs; the home status reads 重启中 instead of 断开中. */
@@ -1144,6 +1155,11 @@ export function createStore(backend: Backend) {
     void backend.appInfo().then((value) => {
       if (isCurrent(session)) {
         app.value = value
+        if (value.platform === 'ios') {
+          void backend.iosEngines().then((rows) => {
+            if (isCurrent(session)) iosEngines.value = rows
+          }).catch(console.error)
+        }
         if (backend.live) void appUpdate.checkAutomatically()
       }
     }).catch(console.error)
@@ -1483,6 +1499,7 @@ export function createStore(backend: Backend) {
     snapshot,
     kernel,
     engines,
+    displayedKernel,
     app,
     theme,
     palette,

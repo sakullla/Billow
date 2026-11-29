@@ -27,6 +27,8 @@ import PaneStack from './settings/PaneStack.vue'
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
+const kernel = store.displayedKernel
+const product = computed(() => store.app.value?.edition === 'rust' ? 'Billow Rust' : 'Billow')
 
 const platform = computed(() => ({
   android: store.isAndroid.value,
@@ -83,8 +85,12 @@ function summary(id: CategoryId): string {
       return `:${s.mixed_port ?? s.settings.mixed_port ?? s.config_values.mixed_port ?? 7890}`
     case 'dns':
       return s.settings.dns_override ? tr('已覆写') : tr('跟随配置')
-    case 'kernel':
-      return store.kernel.value.ready ? (store.kernel.value.version ?? tr('已安装')) : tr('未安装')
+    case 'kernel': {
+      const { label, ready, version } = kernel.value
+      if (ready === null) return tr('正在读取…')
+      if (!ready) return tr('未安装')
+      return version ? `${label} ${version}` : tr('已安装')
+    }
     case 'backup':
       return store.app.value?.version ? `v${store.app.value.version}` : ''
     default:
@@ -245,7 +251,7 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
       <header class="page-head settings-phone-head">
         <div>
           <h1>{{ tr('设置') }}</h1>
-          <p class="muted small">Billow {{ store.app.value?.version ?? '' }}<template v-if="store.kernel.value.version"> · Mihomo {{ store.kernel.value.version }}</template></p>
+          <p class="muted small">{{ product }} {{ store.app.value?.version ?? '' }}<template v-if="kernel.version"> · {{ kernel.label }} {{ kernel.version }}</template></p>
         </div>
       </header>
       <label class="settings-search">
@@ -365,7 +371,7 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
             </template>
           </div>
         </section>
-        <p class="settings-foot">{{ tr('基于 Mihomo 内核的跨平台代理客户端 · GPL-3.0') }}</p>
+        <p class="settings-foot">{{ tr('跨平台代理客户端 · GPL-3.0') }}</p>
       </template>
     </template>
 

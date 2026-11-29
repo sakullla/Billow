@@ -52,7 +52,7 @@ export const SETTINGS_PANES: readonly SettingsPane[] = [
   { id: 'network', label: () => tr('端口与网络'), description: () => tr('代理端口、局域网共享与 IPv6') },
   { id: 'behavior', label: () => tr('代理与测速'), description: () => tr('节点切换、延迟测试、嗅探与订阅') },
   { id: 'dns', label: () => 'DNS', description: () => tr('上游服务器、解析策略与 Hosts') },
-  { id: 'kernel', label: () => tr('内核'), description: () => tr('Mihomo 版本、日志与运行维护') },
+  { id: 'kernel', label: () => tr('内核'), description: () => tr('内核版本、日志与运行维护') },
   { id: 'backup', label: () => tr('备份与同步'), description: () => tr('本地备份与 WebDAV 云端同步') },
   { id: 'about', label: () => tr('关于'), description: () => tr('版本与应用更新') },
 ]
@@ -63,7 +63,7 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
   { id: 'network', label: () => tr('端口与网络'), description: () => tr('代理端口、局域网共享与 IPv6'), icon: 'network', tone: 'blue', panes: ['network'], group: 'network' },
   { id: 'behavior', label: () => tr('代理与测速'), description: () => tr('节点切换、延迟测试、嗅探与订阅'), icon: 'zap', tone: 'amber', panes: ['behavior'], group: 'network' },
   { id: 'dns', label: () => 'DNS', description: () => tr('上游服务器、解析策略与 Hosts'), icon: 'globe', tone: 'teal', panes: ['dns'], group: 'network' },
-  { id: 'kernel', label: () => tr('内核'), description: () => tr('Mihomo 版本、日志与运行维护'), icon: 'cpu', tone: 'orange', panes: ['kernel'], group: 'app' },
+  { id: 'kernel', label: () => tr('内核'), description: () => tr('内核版本、日志与运行维护'), icon: 'cpu', tone: 'orange', panes: ['kernel'], group: 'app' },
   { id: 'backup', label: () => tr('备份与关于'), description: () => tr('备份恢复、版本与更新'), icon: 'database', tone: 'green', panes: ['backup', 'about'], layout: 'stack', group: 'app' },
 ]
 
