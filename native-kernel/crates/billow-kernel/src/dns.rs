@@ -1878,6 +1878,7 @@ pub(crate) struct FakeIpPool {
 #[derive(Debug)]
 struct FakeIpState {
     range: PoolRange,
+    parked: bool,
     offset: IpAddr,
     cycle: bool,
     leased_until: Instant,
@@ -1916,7 +1917,9 @@ struct SavedFakeIpPool {
     cycle: bool,
     entries: Vec<(IpAddr, String)>,
     #[serde(default)]
-    leased_seconds: u32,
+    leased_seconds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parked_prefix: Option<u8>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     retired: Vec<SavedFakeIpSpan>,
 }
@@ -1968,6 +1971,7 @@ impl FakeIpPool {
         Ok(FakeIpPool {
             state: Arc::new(Mutex::new(FakeIpState {
                 range,
+                parked: false,
                 offset: add_offset(range.first, u128::MAX), // first - 1
                 cycle: false,
                 leased_until: Instant::now(),
@@ -1996,7 +2000,8 @@ impl FakeIpPool {
             offset: state.offset,
             cycle: state.cycle,
             entries: state.by_host.iter().rev().map(|(host, ip)| (*ip, host.clone())).collect(),
-            leased_seconds: remaining(state.leased_until),
+            leased_seconds: Some(remaining(state.leased_until)),
+            parked_prefix: state.parked.then_some(state.range.prefix),
             retired: state.retired.iter().map(|span| SavedFakeIpSpan {
                 first: span.first,
                 end: span.end,
@@ -2005,7 +2010,7 @@ impl FakeIpPool {
         }
     }
 
-    fn restore(&self, saved: SavedFakeIpPool) {
+    fn restore(&self, saved: SavedFakeIpPool, ttl: u32) {
         let mut state = self.state();
         let range = state.range;
         if saved.first != range.first || saved.last != range.last
@@ -2016,7 +2021,10 @@ impl FakeIpPool {
         let now = Instant::now();
         state.offset = saved.offset;
         state.cycle = saved.cycle;
-        state.leased_until = now + Duration::from_secs(u64::from(saved.leased_seconds));
+        // Older files record the last allocated slot but carry no lease
+        // deadline. Clients may still hold the corresponding DNS answer.
+        let lease = saved.leased_seconds.unwrap_or(ttl);
+        state.leased_until = now + Duration::from_secs(u64::from(lease));
         state.retired.extend(saved.retired.into_iter().take(FAKE_IP_RETIRED_SPANS).filter_map(|span| {
             (span.first.is_ipv4() == range.first.is_ipv4() && ip_less(span.first, span.end))
                 .then(|| RetiredFakeIpSpan {
@@ -2037,69 +2045,79 @@ impl FakeIpPool {
         }
     }
 
+    fn restore_family(family: &mut Option<Self>, saved: SavedFakeIpPool, ttl: u32, ipv4: bool) {
+        if let Some(prefix) = saved.parked_prefix {
+            if saved.first.is_ipv4() != ipv4 {
+                return;
+            }
+            let Ok(prefix) = IpNet::new(add_offset(saved.first, u128::MAX - 3), prefix) else {
+                return;
+            };
+            let Ok(previous) = Self::new(&prefix) else {
+                return;
+            };
+            let range = previous.state().range;
+            if range.first != saved.first || range.last != saved.last {
+                return;
+            }
+            previous.restore(saved, ttl);
+            Self::carry_family(family, &previous.park());
+        } else if let Some(pool) = family {
+            pool.restore(saved, ttl);
+        }
+    }
+
+    fn carry_family(family: &mut Option<Self>, old: &Self) {
+        match family {
+            Some(pool) => pool.inherit(old),
+            None => *family = Some(old.park()),
+        }
+    }
+
+    fn park(&self) -> Self {
+        let mut state = self.state();
+        if !state.parked {
+            let leased_until = state.leased_until;
+            state.record_active_span(leased_until);
+            state.parked = true;
+        }
+        Self { state: self.state.clone() }
+    }
+
     // Keep the store across a range change, as Mihomo does, but restart the
     // allocator in the new range. Every DNS generation sees the same cursor.
     fn inherit(&mut self, old: &Self) {
         let range = self.state().range;
         let mut state = old.state();
         if state.range != range {
-            let end = if state.cycle { state.range.last } else { add_offset(state.offset, 1) };
-            if ip_less(state.range.first, end) {
-                let first = state.range.first;
-                let leased_until = state.leased_until;
-                state.record_retired(RetiredFakeIpSpan { first, end, leased_until });
-            }
+            let leased_until = state.leased_until;
+            state.record_active_span(leased_until);
             state.range = range;
             state.offset = add_offset(range.first, u128::MAX);
             state.cycle = false;
             state.leased_until = Instant::now();
         }
+        state.parked = false;
         self.state = old.state.clone();
     }
 
-    fn lookup(&self, host: &str, ttl: u32) -> Option<IpAddr> {
+    fn answer(&self, host: &str, question: &Question, ttl: u32) -> Message {
         let mut state = self.state();
-        let now = Instant::now();
-        let leased_until = now + Duration::from_secs(u64::from(ttl));
-        if let Some(&ip) = state.by_host.get(host) {
-            if state.range.allocates(ip) {
-                state.leased_until = state.leased_until.max(leased_until);
-            }
-            for span in state.retired.iter_mut().filter(|span| span.contains(ip)) {
-                span.leased_until = span.leased_until.max(leased_until);
-            }
-            return Some(ip);
+        if state.parked {
+            return Message::empty_answer(0, question);
         }
-        let range = state.range;
-        let next = add_offset(state.offset, 1);
-        let (offset, cycle) = match state.available(next, range.last, now) {
-            Some(ip) => (ip, state.cycle),
-            // While old overlapping slots are reserved, the remaining
-            // capacity may be much smaller than the configured range. Do
-            // not immediately wrap onto a live lease in that smaller space.
-            None if state.leased_until > now && state.has_live_overlap(now) => return None,
-            None => (state.available(range.first, next.min(range.last), now)?, true),
-        };
-        if let Some(previous) = state.by_ip.remove(&offset) {
-            state.by_host.pop(&previous);
+        match state.lookup(host, ttl) {
+            Some(ip) => fake_answer(0, question, ip, ttl),
+            None => Message::rcode_answer(0, question, 2),
         }
-        state.offset = offset;
-        state.cycle = cycle;
-        state.leased_until = state.leased_until.max(leased_until);
-        if let Some((_, evicted_ip)) = state.by_host.push(host.to_owned(), offset) {
-            state.by_ip.remove(&evicted_ip);
-        }
-        state.by_ip.insert(offset, host.to_owned());
-        Some(offset)
-    }
-
-    fn look_back(&self, ip: IpAddr) -> Option<String> {
-        self.reverse(ip).0
     }
 
     fn reverse(&self, ip: IpAddr) -> (Option<String>, bool) {
         let mut state = self.state();
         let classified = state.is_synthetic(ip);
+        if state.parked {
+            return (None, classified);
+        }
         let FakeIpState { by_host, by_ip, .. } = &mut *state;
         let host = by_ip.get(&ip).cloned();
         if let Some(host) = &host {
@@ -2109,19 +2127,15 @@ impl FakeIpPool {
     }
 
     fn exists(&self, ip: IpAddr) -> bool {
-        self.state().by_ip.contains_key(&ip)
+        let state = self.state();
+        !state.parked && state.by_ip.contains_key(&ip)
     }
 
     fn clear(&self) {
         let mut state = self.state();
         // A flush invalidates mappings, but clients can still use addresses
         // that DNS has already issued. Retain their synthetic identity.
-        let end = if state.cycle { state.range.last } else { add_offset(state.offset, 1) };
-        if ip_less(state.range.first, end) {
-            let first = state.range.first;
-            let leased_until = Instant::now();
-            state.record_retired(RetiredFakeIpSpan { first, end, leased_until });
-        }
+        state.record_active_span(Instant::now());
         state.by_host.clear();
         state.by_ip.clear();
         state.cycle = false;
@@ -2131,9 +2145,52 @@ impl FakeIpPool {
 }
 
 impl FakeIpState {
+    fn lookup(&mut self, host: &str, ttl: u32) -> Option<IpAddr> {
+        let now = Instant::now();
+        let leased_until = now + Duration::from_secs(u64::from(ttl));
+        if let Some(&ip) = self.by_host.get(host) {
+            if self.range.allocates(ip) {
+                self.leased_until = self.leased_until.max(leased_until);
+            }
+            for span in self.retired.iter_mut().filter(|span| span.contains(ip)) {
+                span.leased_until = span.leased_until.max(leased_until);
+            }
+            return Some(ip);
+        }
+        let range = self.range;
+        let next = add_offset(self.offset, 1);
+        let (offset, cycle) = match self.available(next, range.last, now) {
+            Some(ip) => (ip, self.cycle),
+            // While old overlapping slots are reserved, the remaining
+            // capacity may be much smaller than the configured range. Do
+            // not immediately wrap onto a live lease in that smaller space.
+            None if self.leased_until > now && self.has_live_overlap(now) => return None,
+            None => (self.available(range.first, next.min(range.last), now)?, true),
+        };
+        if let Some(previous) = self.by_ip.remove(&offset) {
+            self.by_host.pop(&previous);
+        }
+        self.offset = offset;
+        self.cycle = cycle;
+        self.leased_until = self.leased_until.max(leased_until);
+        if let Some((_, evicted_ip)) = self.by_host.push(host.to_owned(), offset) {
+            self.by_ip.remove(&evicted_ip);
+        }
+        self.by_ip.insert(offset, host.to_owned());
+        Some(offset)
+    }
+
+    fn record_active_span(&mut self, leased_until: Instant) {
+        let end = if self.cycle { self.range.last } else { add_offset(self.offset, 1) };
+        let first = self.range.first;
+        if ip_less(first, end) {
+            self.record_retired(RetiredFakeIpSpan { first, end, leased_until });
+        }
+    }
+
     fn is_synthetic(&self, ip: IpAddr) -> bool {
         let range = self.range;
-        (range.contains(ip) && ip != range.gateway && ip != range.last)
+        (!self.parked && range.contains(ip) && ip != range.gateway && ip != range.last)
             || self.by_ip.contains_key(&ip)
             || self.retired.iter().any(|span| span.contains(ip))
     }
@@ -2224,8 +2281,10 @@ impl Enhancer {
         if !self.fake_enabled() {
             return false;
         }
-        self.pool_for(ip)
-            .is_some_and(|pool| pool.state().range.last == ip)
+        self.pool_for(ip).is_some_and(|pool| {
+            let state = pool.state();
+            !state.parked && state.range.last == ip
+        })
     }
 
     fn is_exist_fake_ip(&self, ip: IpAddr) -> bool {
@@ -2237,8 +2296,9 @@ impl Enhancer {
 
     fn find_host_by_ip(&self, ip: IpAddr) -> Option<String> {
         if let Some(pool) = self.pool_for(ip) {
-            if let Some(host) = pool.look_back(ip) {
-                return Some(host);
+            let (host, synthetic) = pool.reverse(ip);
+            if synthetic {
+                return host;
             }
         }
         self.find_redirect_host(ip)
@@ -2448,13 +2508,13 @@ impl DnsService {
         } else {
             None
         };
-        let pool4 = match config.fake_ip_range {
+        let mut pool4 = match config.fake_ip_range {
             Some(range) if config.enhanced_mode == EnhancedMode::FakeIp => {
                 Some(FakeIpPool::new(&range).map_err(|e| ConfigError::InvalidValue(e.to_string()))?)
             }
             _ => None,
         };
-        let pool6 = match config.fake_ip_range6 {
+        let mut pool6 = match config.fake_ip_range6 {
             Some(range) if config.enhanced_mode == EnhancedMode::FakeIp => {
                 Some(FakeIpPool::new(&range).map_err(|e| ConfigError::InvalidValue(e.to_string()))?)
             }
@@ -2467,11 +2527,16 @@ impl DnsService {
                     .to_string(),
             );
         }
-        if let Some(path) = &fake_ip_path {
+        let ttl = config.fake_ip_ttl.max(FAKE_IP_MIN_TTL);
+        if let Some(path) = fake_ip_path.as_ref().filter(|_| config.enhanced_mode == EnhancedMode::FakeIp) {
             match read_fake_ip_state(path) {
                 Ok(state) => {
-                    if let (Some(pool), Some(saved)) = (&pool4, state.v4) { pool.restore(saved); }
-                    if let (Some(pool), Some(saved)) = (&pool6, state.v6) { pool.restore(saved); }
+                    if let Some(saved) = state.v4 {
+                        FakeIpPool::restore_family(&mut pool4, saved, ttl, true);
+                    }
+                    if let Some(saved) = state.v6 {
+                        FakeIpPool::restore_family(&mut pool6, saved, ttl, false);
+                    }
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => warnings.push(format!("could not restore the Fake-IP cache: {error}")),
@@ -2484,7 +2549,7 @@ impl DnsService {
             filter,
             filter_mode: config.fake_ip_filter_mode,
             filter_rules,
-            ttl: config.fake_ip_ttl.max(FAKE_IP_MIN_TTL),
+            ttl,
             mapping: std::collections::VecDeque::new(),
             use_hosts: config.use_hosts,
         };
@@ -2593,8 +2658,8 @@ impl DnsService {
                 let old = previous.enhancer.lock().unwrap_or_else(|error| error.into_inner());
                 let Enhancer { pool4, pool6, .. } = &mut *enhancer;
                 for (pool, old_pool) in [(pool4, &old.pool4), (pool6, &old.pool6)] {
-                    if let (Some(pool), Some(old_pool)) = (pool, old_pool) {
-                        pool.inherit(old_pool);
+                    if let Some(old_pool) = old_pool {
+                        FakeIpPool::carry_family(pool, old_pool);
                     }
                 }
             }
@@ -3207,10 +3272,7 @@ impl DnsService {
                     TYPE_A | TYPE_AAAA => {
                         let pool = if q.qtype == TYPE_A { &enhancer.pool4 } else { &enhancer.pool6 };
                         message = Some(match pool {
-                            Some(pool) => match pool.lookup(&host, enhancer.ttl) {
-                                Some(ip) => fake_answer(0, q, ip, enhancer.ttl),
-                                None => Message::rcode_answer(0, q, 2),
-                            },
+                            Some(pool) => pool.answer(&host, q, enhancer.ttl),
                             None => Message::empty_answer(0, q),
                         });
                     }
