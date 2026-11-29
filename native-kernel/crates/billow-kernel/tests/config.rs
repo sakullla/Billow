@@ -696,6 +696,30 @@ fn named_direct_options_follow_mihomo() {
     assert!(proxy_err(yaml).contains("reserved by Mihomo"));
 }
 
+#[test]
+fn named_direct_routing_mark_accepts_signed_base_zero_strings() {
+    for (raw, expected) in [
+        ("0x20", 32),
+        ("0X_20", 32),
+        ("-0b10", u32::MAX - 1),
+        ("+040", 32),
+        ("0o40", 32),
+        ("1_024", 1024),
+    ] {
+        let yaml = format!("proxies: [{{name: local, type: direct, routing-mark: '{raw}'}}]");
+        let loaded = load_config(&yaml, "named-direct.yaml").unwrap();
+        assert_eq!(loaded.config.proxies[0].dialer.routing_mark, expected, "{raw}");
+    }
+    let overflow = (isize::MAX as u128 + 1).to_string();
+    for raw in ["08", "0x", "0x__20", "0x20_", "++20", " 32", overflow.as_str()] {
+        let yaml = format!("proxies: [{{name: local, type: direct, routing-mark: '{raw}'}}]");
+        assert!(proxy_err(&yaml).contains("routing-mark"), "{raw}");
+    }
+
+    let yaml = "proxies: [{name: other, type: socks5, server: 127.0.0.1, port: 1, routing-mark: '0x20'}]";
+    assert!(proxy_err(yaml).contains("routing-mark"));
+}
+
 
 #[test]
 fn parses_each_implemented_protocol_and_rule_targets_by_name() {

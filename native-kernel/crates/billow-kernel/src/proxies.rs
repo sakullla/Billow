@@ -1818,6 +1818,41 @@ impl Proxy {
     }
 }
 
+/// Mihomo decodes quoted marks as Go `strconv.ParseInt(text, 0, intBits)`.
+fn parse_direct_routing_mark(text: &str) -> Option<isize> {
+    let negative = text.starts_with('-');
+    let digits = match text.as_bytes().first() {
+        Some(b'+' | b'-') => &text[1..],
+        _ => text,
+    };
+    let (radix, digits, has_prefix) = match digits.as_bytes() {
+        [b'0', b'x' | b'X', ..] => (16, &digits[2..], true),
+        [b'0', b'b' | b'B', ..] => (2, &digits[2..], true),
+        [b'0', b'o' | b'O', ..] => (8, &digits[2..], true),
+        [b'0', _, ..] => (8, &digits[1..], true),
+        _ => (10, digits, false),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut previous_digit = has_prefix;
+    let mut magnitude = 0u64;
+    for byte in digits.bytes() {
+        if byte == b'_' && previous_digit {
+            previous_digit = false;
+            continue;
+        }
+        let digit = char::from(byte).to_digit(radix)?;
+        magnitude = magnitude.checked_mul(u64::from(radix))?.checked_add(u64::from(digit))?;
+        previous_digit = true;
+    }
+    if !previous_digit {
+        return None;
+    }
+    let magnitude = i128::from(magnitude);
+    isize::try_from(if negative { -magnitude } else { magnitude }).ok()
+}
+
 /// Field access for one mapping with error text naming the proxy.
 struct Entry<'a> {
     mapping: &'a serde_yaml::Mapping,
@@ -2058,16 +2093,17 @@ impl<'a> Entry<'a> {
         let interface_name = self
             .string("interface-name")?
             .filter(|value| !value.is_empty());
-        let routing_mark = match self.int("routing-mark")? {
-            // Mihomo's direct dialer passes its signed int to SO_MARK, whose
-            // argument is a 32-bit bitset, on Linux.
-            Some(value) if self.kind == "direct" => value as u32,
-            Some(value) if value < 0 => {
-                return Err(self.invalid("option 'routing-mark' must not be negative"))
+        let routing_mark = if self.kind == "direct" {
+            self.direct_routing_mark()?
+        } else {
+            match self.int("routing-mark")? {
+                Some(value) if value < 0 => {
+                    return Err(self.invalid("option 'routing-mark' must not be negative"))
+                }
+                Some(0) | None => 0,
+                Some(value) => u32::try_from(value)
+                    .map_err(|_| self.invalid("option 'routing-mark' is out of range"))?,
             }
-            Some(0) | None => 0,
-            Some(value) => u32::try_from(value)
-                .map_err(|_| self.invalid("option 'routing-mark' is out of range"))?,
         };
         let ip_version = match self.string("ip-version")? {
             Some(value) => IpVersion::parse(&value),
@@ -2091,6 +2127,18 @@ impl<'a> Entry<'a> {
             }
             _ => Err(self.invalid(format!("option '{key}' must be a boolean or an integer"))),
         }
+    }
+
+    fn direct_routing_mark(&mut self) -> Result<u32, ConfigError> {
+        let mark = match self.get("routing-mark") {
+            None | Some(serde_yaml::Value::Null) => return Ok(0),
+            Some(serde_yaml::Value::Number(value)) => value.as_i64().map(|mark| mark as isize),
+            Some(serde_yaml::Value::String(value)) => parse_direct_routing_mark(value),
+            _ => None,
+        };
+        // Mihomo passes its signed int to Linux SO_MARK as a 32-bit bitset.
+        mark.map(|mark| mark as u32)
+            .ok_or_else(|| self.invalid("option 'routing-mark' must be an in-range integer"))
     }
 
     fn string_list(&mut self, key: &str) -> Result<Vec<String>, ConfigError> {
