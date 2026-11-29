@@ -224,7 +224,12 @@ use tauri::AppHandle;
 #[cfg(desktop)]
 fn bindings_of(app: &AppHandle) -> BTreeMap<String, String> {
     let store = app.state::<crate::Store>();
-    crate::lock(&store.state).hotkeys.clone()
+    let mut bindings = crate::lock(&store.state).hotkeys.clone();
+    if crate::ios_vpn::mac_packet_tunnel() {
+        bindings.remove(Action::SystemProxy.id());
+        bindings.remove(Action::Tun.id());
+    }
+    bindings
 }
 
 /// The reason global shortcuts are unavailable here, in the current language.
@@ -324,6 +329,9 @@ pub fn set(app: &AppHandle, action_id: &str, combo: &str) -> Result<Settings, St
     let Some(action) = Action::parse(action_id) else {
         return Err(i18n::tr(Key::HotkeyUnknownAction).to_string());
     };
+    if crate::ios_vpn::mac_packet_tunnel() && matches!(action, Action::SystemProxy | Action::Tun) {
+        return Err(i18n::tr(Key::HotkeyUnsupported).to_string());
+    }
     if let Some(reason) = unavailable(app) {
         return Err(reason);
     }

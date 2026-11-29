@@ -53,6 +53,9 @@ jni = "0.21"
 ndk-context = "0.1"
 libc = "0.2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libloading = "0.8"
+
 [target.'cfg(target_os = "ios")'.dependencies]
 # rquickjs 0.14 ships no iOS bindings either. The host target (T7) must compile
 # for the NetworkExtension bridge, so generate them from the iOS SDK like the

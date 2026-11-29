@@ -876,6 +876,7 @@ pub struct ProfileSnapshot {
     pub input_error: Option<String>,
     pub connected: bool,
     pub platform: String,
+    pub packet_tunnel: bool,
     pub tun_wanted: bool,
     pub excluded: Vec<String>,
     /// Apps that use the VPN when `app_mode` is `include`.
@@ -1067,6 +1068,9 @@ pub trait KernelLaunch {
     /// Stops the running process without touching OS takeover (the caller
     /// releases that separately so the failure path stays ordered).
     fn stop_kernel(&mut self) {}
+    fn disconnect_packet_tunnel(&mut self) -> Result<(), String> {
+        Err("Packet Tunnel unavailable".into())
+    }
 
     /// Validates the YAML with the selected engine before any live session is
     /// torn down. `Ok(())` means the target engine accepted it.
@@ -1488,7 +1492,7 @@ fn live_tun_fd_argument(fd: i32, is_open: impl Fn(i32) -> bool) -> Option<String
     None
 }
 
-#[cfg(any(target_os = "ios", test))]
+#[cfg(any(target_os = "ios", target_os = "macos", test))]
 #[derive(Default)]
 struct PacketTraffic {
     baseline: Option<(Instant, Option<u64>, TrafficTotals)>,
@@ -1496,7 +1500,7 @@ struct PacketTraffic {
     rate: Option<(u64, u64)>,
 }
 
-#[cfg(any(target_os = "ios", test))]
+#[cfg(any(target_os = "ios", target_os = "macos", test))]
 impl PacketTraffic {
     fn sample(&mut self, now: Instant, start: Option<u64>, totals: TrafficTotals) {
         self.totals = Some(totals);
@@ -1516,17 +1520,19 @@ impl PacketTraffic {
 
 /// Spawns the already installed kernel. Tests inject [`KernelLaunch`] instead.
 pub struct ProcessRuntime {
-    #[cfg(any(target_os = "ios", test))]
+    #[cfg(target_os = "macos")]
+    pub(crate) mac_staging: Option<Result<crate::PacketStaging, crate::ios_vpn::IosVpnError>>,
+    #[cfg(any(target_os = "ios", target_os = "macos", test))]
     packet_tunnel_attached: bool,
-    #[cfg(any(target_os = "ios", test))]
+    #[cfg(any(target_os = "ios", target_os = "macos", test))]
     pub(crate) ios_resource_dir: Option<PathBuf>,
-    #[cfg(any(target_os = "ios", test))]
+    #[cfg(any(target_os = "ios", target_os = "macos", test))]
     packet_traffic: PacketTraffic,
-    #[cfg(any(target_os = "ios", test))]
+    #[cfg(any(target_os = "ios", target_os = "macos", test))]
     packet_session: Option<(PathBuf, Option<u64>)>,
-    #[cfg(any(target_os = "ios", test))]
+    #[cfg(any(target_os = "ios", target_os = "macos", test))]
     packet_memory: Option<u64>,
-    #[cfg(any(target_os = "ios", test))]
+    #[cfg(any(target_os = "ios", target_os = "macos", test))]
     controller_logs: Option<MetricWatch<Vec<LogView>>>,
     /// Engine the next launch uses; kept in sync with the profile book selection.
     engine: Engine,
@@ -1610,17 +1616,19 @@ impl ProcessRuntime {
         #[cfg(not(target_os = "android"))]
         let home_dir = crate::resources::kernel_home().unwrap_or_else(|| work_dir.clone());
         Self {
-            #[cfg(any(target_os = "ios", test))]
+            #[cfg(target_os = "macos")]
+            mac_staging: None,
+            #[cfg(any(target_os = "ios", target_os = "macos", test))]
             packet_tunnel_attached: false,
-            #[cfg(any(target_os = "ios", test))]
+            #[cfg(any(target_os = "ios", target_os = "macos", test))]
             ios_resource_dir: None,
-            #[cfg(any(target_os = "ios", test))]
+            #[cfg(any(target_os = "ios", target_os = "macos", test))]
             packet_traffic: PacketTraffic::default(),
-            #[cfg(any(target_os = "ios", test))]
+            #[cfg(any(target_os = "ios", target_os = "macos", test))]
             packet_session: None,
-            #[cfg(any(target_os = "ios", test))]
+            #[cfg(any(target_os = "ios", target_os = "macos", test))]
             packet_memory: None,
-            #[cfg(any(target_os = "ios", test))]
+            #[cfg(any(target_os = "ios", target_os = "macos", test))]
             controller_logs: None,
             engine: Engine::Mihomo,
             kernel_path: None,
@@ -1657,9 +1665,68 @@ impl ProcessRuntime {
         }
     }
 
+    #[cfg(any(target_os = "ios", target_os = "macos", test))]
+    fn attach_packet_tunnel(&mut self, live: Option<&crate::ios_vpn::IosEngineState>, fallback_yaml: impl FnOnce() -> Option<String>) {
+        let engine = live.and_then(|row| Engine::parse(&row.engine).ok());
+        let session = live.and_then(|row| Some((row.resource_dir.clone()?, row.started_at_ms)));
+        let changed = self.launched_engine != engine || self.packet_session != session;
+        let reported_port = live.and_then(|row| row.controller_port).filter(|p| *p != 0);
+        let endpoint = if !changed && self.controller.as_ref().is_some_and(|e| reported_port.is_none_or(|p| p == e.port)) {
+            self.controller.clone()
+        } else {
+            // NetworkExtension can still be running a previously prepared version.
+            // Authenticate against the configuration in that extension's own directory.
+            engine.and_then(|engine| {
+                let staged = session.as_ref().and_then(|(dir, _)| {
+                    let file = if engine == Engine::Rust { "config.rust.yaml" } else { "config.yaml" };
+                    fs::read_to_string(dir.join(file)).or_else(|_| fs::read_to_string(dir.join("config.yaml"))).ok()
+                });
+                let yaml = staged.or_else(fallback_yaml)?;
+                if let Some(port) = reported_port {
+                    let config: Value = serde_yaml::from_str(&yaml).ok()?;
+                    return Some(ControllerEndpoint {
+                        host: "127.0.0.1".into(), port, secret: read_string(&config, "secret").unwrap_or_default(),
+                    });
+                }
+                nodes::controller_from_yaml(&yaml)
+            })
+        };
+        if changed || self.controller != endpoint {
+            self.halt_metrics();
+            self.packet_traffic = PacketTraffic::default();
+            self.cached_catalog = nodes::RuntimeCatalog::default();
+            self.invalidate_node_catalog();
+            self.last_requested_yaml = None;
+            self.started = None;
+            if let Some(endpoint) = &endpoint {
+                if live.and_then(|row| row.in_bytes.zip(row.out_bytes)).is_none() {
+                    self.traffic_watch = Some(MetricWatch::spawn(endpoint.clone(), diagnostics::watch_traffic));
+                }
+                if live.and_then(|row| row.resident_bytes).is_none() {
+                    self.memory_watch = Some(MetricWatch::spawn(endpoint.clone(), diagnostics::watch_memory));
+                }
+                self.controller_logs = Some(MetricWatch::spawn(endpoint.clone(), diagnostics::watch_controller_logs));
+            }
+        }
+        self.packet_session = session;
+        self.packet_memory = live.and_then(|row| row.resident_bytes).filter(|bytes| *bytes > 0);
+        self.started = live.and_then(|row| row.started_at_ms).and_then(|start| {
+            Instant::now().checked_sub(Duration::from_millis(now_ms().saturating_sub(start)))
+        });
+        self.controller = endpoint;
+        self.launched_engine = engine;
+        self.launched_version = live.and_then(|row| row.engine_version.clone());
+        if let Some(row) = live {
+            if let Some((upload, download)) = row.in_bytes.zip(row.out_bytes) {
+                self.packet_traffic.sample(Instant::now(), row.started_at_ms, TrafficTotals { upload, download });
+            }
+        }
+        self.packet_tunnel_attached = engine.is_some();
+    }
+
     pub(crate) fn rule_provider_home(&self) -> (Engine, PathBuf) {
         let engine = self.launched_engine.unwrap_or(self.engine);
-        #[cfg(any(target_os = "ios", test))]
+        #[cfg(any(target_os = "ios", target_os = "macos", test))]
         if let Some(home) = &self.ios_resource_dir { return (engine, home.clone()); }
         let home = match engine {
             Engine::Mihomo => &self.home_dir,
@@ -1817,7 +1884,7 @@ impl ProcessRuntime {
     }
 
     fn halt_metrics(&mut self) {
-        #[cfg(any(target_os = "ios", test))]
+        #[cfg(any(target_os = "ios", target_os = "macos", test))]
         if let Some(watch) = self.controller_logs.take() {
             watch.halt();
             if let Some(lines) = watch.latest.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -1941,7 +2008,37 @@ impl ProcessRuntime {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    fn apply_mac_tunnel(&mut self, yaml: &str, force: bool) -> Result<(), String> {
+        use crate::ios_vpn::{apply_rust_tunnel, PlatformTransport};
+        let staging = self.mac_staging.as_ref().ok_or("Packet Tunnel 资源目录不可用")?
+            .as_ref().map_err(ToString::to_string)?;
+        let live = crate::ios_vpn::engine_states().map_err(|e| e.to_string())?
+            .into_iter().find(|row| row.engine == "rust" && row.connected);
+        let active_version = live.as_ref().map(|row| row.version.as_deref().unwrap_or(""));
+        let applied = staging.with_staged_rust_resources(yaml, |version, directory| {
+            apply_rust_tunnel(&PlatformTransport, version, directory, active_version, force)
+        });
+        let refreshed = self.refresh_mac_tunnel();
+        applied.map_err(|e| e.to_string())?;
+        refreshed?;
+        if !self.packet_tunnel_attached { return Err("Packet Tunnel 已断开".into()); }
+        self.last_requested_yaml = Some(yaml.to_string());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn refresh_mac_tunnel(&mut self) -> Result<(), String> {
+        let rows = crate::ios_vpn::engine_states();
+        let installed = rows.as_ref().ok().and_then(|rows| rows.iter().find(|row| row.engine == "rust" && row.installed));
+        self.ios_resource_dir = installed.and_then(|row| row.resource_dir.clone());
+        self.attach_packet_tunnel(installed.filter(|row| row.connected), || None);
+        rows.map(|_| ()).map_err(|e| e.to_string())
+    }
+
     fn launch(&mut self, config_yaml: &str, force: bool) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        if crate::ios_vpn::mac_packet_tunnel() { return self.apply_mac_tunnel(config_yaml, force); }
         if cfg!(target_os = "ios") {
             return self.reload_config(config_yaml);
         }
@@ -2321,6 +2418,16 @@ impl KernelLaunch for ProcessRuntime {
         })
     }
 
+    fn disconnect_packet_tunnel(&mut self) -> Result<(), String> {
+        let result = crate::ios_vpn::disconnect_tunnel(&crate::ios_vpn::PlatformTransport);
+        #[cfg(target_os = "macos")]
+        let refreshed = self.refresh_mac_tunnel();
+        result.map_err(|error| error.to_string())?;
+        #[cfg(target_os = "macos")]
+        refreshed?;
+        Ok(())
+    }
+
     fn stop_kernel(&mut self) {
         self.stop();
     }
@@ -2328,6 +2435,9 @@ impl KernelLaunch for ProcessRuntime {
     /// Runs the target binary in its own validation mode before the caller
     /// releases a live session. Mihomo uses `-t`; the native kernel `--check`.
     fn validate_config(&mut self, config_yaml: &str) -> Result<(), String> {
+        if crate::ios_vpn::mac_packet_tunnel() {
+            return Err("此版本仅支持 Rust Packet Tunnel".into());
+        }
         let Some(path) = self.engine_path() else {
             return Err(missing_kernel());
         };
@@ -2382,7 +2492,7 @@ impl KernelLaunch for ProcessRuntime {
     }
 
     fn running(&mut self) -> bool {
-        #[cfg(any(target_os = "ios", test))]
+        #[cfg(any(target_os = "ios", target_os = "macos", test))]
         if self.packet_tunnel_attached { return true; }
         let alive = match self.child.as_mut() {
             Some(child) => match child.try_wait() {
@@ -2474,6 +2584,11 @@ impl KernelLaunch for ProcessRuntime {
     }
 
     fn reload_config(&mut self, config_yaml: &str) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        if crate::ios_vpn::mac_packet_tunnel() {
+            if !self.packet_tunnel_attached { return Err(KERNEL_DOWN.to_string()); }
+            return self.apply_mac_tunnel(config_yaml, false);
+        }
         if !self.running() {
             return Err(KERNEL_DOWN.to_string());
         }
@@ -2527,7 +2642,7 @@ impl KernelLaunch for ProcessRuntime {
         if !self.running() {
             return None;
         }
-        #[cfg(any(target_os = "ios", test))]
+        #[cfg(any(target_os = "ios", target_os = "macos", test))]
         if self.packet_tunnel_attached && self.packet_memory.is_some() { return self.packet_memory; }
         self.memory_watch.as_ref().and_then(MetricWatch::latest)
     }
@@ -2540,7 +2655,7 @@ impl KernelLaunch for ProcessRuntime {
     }
 
     fn connection_totals(&mut self) -> Option<TrafficTotals> {
-        #[cfg(any(target_os = "ios", test))]
+        #[cfg(any(target_os = "ios", target_os = "macos", test))]
         if let Some(totals) = self.packet_traffic.totals { return Some(totals); }
         self.totals
     }
@@ -2562,7 +2677,7 @@ impl KernelLaunch for ProcessRuntime {
 
     fn pull_logs(&mut self) -> Vec<LogView> {
         let mut lines = std::mem::take(&mut self.pending_logs);
-        #[cfg(any(target_os = "ios", test))]
+        #[cfg(any(target_os = "ios", target_os = "macos", test))]
         if let Some(watch) = &self.controller_logs {
             if let Some(pending) = watch.latest.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 diagnostics::push_logs(&mut lines, pending);
@@ -2589,7 +2704,7 @@ impl KernelLaunch for ProcessRuntime {
         if !self.running() {
             return None;
         }
-        #[cfg(any(target_os = "ios", test))]
+        #[cfg(any(target_os = "ios", target_os = "macos", test))]
         if self.packet_traffic.totals.is_some() { return self.packet_traffic.rate; }
         let Some(watch) = self.traffic_watch.as_mut() else {
             return None;
@@ -2903,7 +3018,11 @@ impl ProfileBook {
             persist_failures: AtomicUsize::new(0),
         };
         book.load();
-        if let Some(engine) = Engine::packaged() {
+        if book.platform == ClientPlatform::MacPacketTunnel {
+            book.engine = Engine::Rust;
+            book.our_endpoint = None;
+            book.tun_wanted = false;
+        } else if let Some(engine) = Engine::packaged() {
             book.engine = engine;
         }
         book
@@ -2953,6 +3072,7 @@ impl ProfileBook {
             input_error: self.input_error.clone(),
             connected: self.connected,
             platform: self.platform.as_str().to_string(),
+            packet_tunnel: self.platform == ClientPlatform::MacPacketTunnel,
             tun_wanted: self.tun_wanted,
             excluded: self.excluded.clone(),
             included: self.included.clone(),
@@ -3035,6 +3155,7 @@ impl ProfileBook {
 
     /// On exit and the next launch, clear a system proxy that still points at our last port.
     pub fn release_lingering_proxy(&mut self, proxy: &mut dyn SystemProxy) {
+        if self.platform == ClientPlatform::MacPacketTunnel { return; }
         let Some(endpoint) = self.our_endpoint.clone() else {
             return;
         };
@@ -3188,6 +3309,14 @@ impl ProfileBook {
         self.home_failure = None;
         self.crash_recoveries = 0;
         self.last_crash_ms = None;
+        if self.platform == ClientPlatform::MacPacketTunnel {
+            if !kernel.running() {
+                if let Err(StartError::Idle(reason) | StartError::Failed(reason)) = self.reload(kernel, false, None) {
+                    self.report_failure(reason);
+                }
+            }
+            return self.publish(kernel);
+        }
         if self.platform == ClientPlatform::Android {
             return self.connect_android(kernel, vpn);
         }
@@ -3204,6 +3333,10 @@ impl ProfileBook {
         self.clear_startup_guard();
         self.crash_recoveries = 0;
         self.last_crash_ms = None;
+        if self.platform == ClientPlatform::MacPacketTunnel {
+            if let Err(reason) = kernel.disconnect_packet_tunnel() { self.report_failure(reason); }
+            return self.publish(kernel);
+        }
         self.stop_android_rust_kernel(kernel);
         let mut model = self.link_model();
         takeover::disconnect(&mut model, proxy, tun, vpn);
@@ -3472,7 +3605,12 @@ impl ProfileBook {
         self.crash_recoveries = 0;
         self.last_crash_ms = None;
         self.force_launch = true;
-        let snapshot = if self.platform == ClientPlatform::Android {
+        let snapshot = if self.platform == ClientPlatform::MacPacketTunnel {
+            if let Err(StartError::Idle(reason) | StartError::Failed(reason)) = self.reload(kernel, false, None) {
+                self.report_failure(reason);
+            }
+            self.publish(kernel)
+        } else if self.platform == ClientPlatform::Android {
             self.restart_android(kernel, vpn)
         } else {
             self.restart_desktop(kernel, proxy, tun, vpn)
@@ -3565,6 +3703,9 @@ impl ProfileBook {
         tun: &mut dyn TunGrant,
         vpn: &mut dyn VpnGrant,
     ) -> Result<ProfileSnapshot, String> {
+        if self.platform == ClientPlatform::MacPacketTunnel && target != Engine::Rust {
+            return Err("此版本仅支持 Rust Packet Tunnel".into());
+        }
         let previous = self.engine;
         if target == previous {
             if kernel.engine() != target {
@@ -4099,7 +4240,7 @@ impl ProfileBook {
         self.runtime_catalog = nodes::RuntimeCatalog::default();
         self.auto_now.clear();
         kernel.set_engine(self.engine);
-        let launch = if self.platform == ClientPlatform::Ios && !kernel.running() {
+        let launch = if matches!(self.platform, ClientPlatform::Ios | ClientPlatform::MacPacketTunnel) && !kernel.running() {
             // The host stores the selected profile. Packet Tunnel starts the engine.
             Ok(())
         } else {
@@ -4158,6 +4299,11 @@ impl ProfileBook {
 
     fn fail_activation_standalone(&mut self, message: String) {
         self.home_failure = Some(message);
+        if self.platform == ClientPlatform::MacPacketTunnel {
+            self.persist();
+            self.remember_current_failure();
+            return;
+        }
         let endpoint = self.our_endpoint.clone();
         self.pending_release = Some(PlatformRelease {
             endpoint: endpoint.clone(),
@@ -4214,7 +4360,7 @@ impl ProfileBook {
         self.runtime_catalog = nodes::RuntimeCatalog::default();
         self.auto_now.clear();
         kernel.set_engine(self.engine);
-        let launch = if self.platform == ClientPlatform::Ios && !kernel.running() {
+        let launch = if matches!(self.platform, ClientPlatform::Ios | ClientPlatform::MacPacketTunnel) && !kernel.running() {
             Ok(())
         } else {
             kernel.start_or_reload(&yaml)
@@ -4256,21 +4402,7 @@ impl ProfileBook {
 
     fn fail_activation(&mut self, index: usize, message: String) {
         self.profiles[index].failure = Some(message.clone());
-        self.home_failure = Some(message);
-        let endpoint = self.our_endpoint.clone();
-        self.pending_release = Some(PlatformRelease {
-            endpoint: endpoint.clone(),
-            close_tun: self.takeover.tun,
-            close_vpn: self.takeover.vpn,
-        });
-        self.takeover.tun = false;
-        self.takeover.vpn = false;
-        self.connected = false;
-        if endpoint.is_none() {
-            self.takeover.system_proxy = false;
-        }
-        self.persist();
-        self.remember_current_failure();
+        self.fail_activation_standalone(message);
     }
 
     fn publish(&mut self, kernel: &mut dyn KernelLaunch) -> ProfileSnapshot {
@@ -5068,7 +5200,7 @@ impl ProfileBook {
                 .as_deref()
                 .is_some_and(|id| self.profiles.iter().any(|profile| profile.id == id));
         self.active_id = if known { state.active_id } else { None };
-        self.tun_wanted = state.tun_wanted;
+        self.tun_wanted = self.platform != ClientPlatform::MacPacketTunnel && state.tun_wanted;
         self.excluded = state
             .excluded_packages
             .into_iter()
@@ -5105,6 +5237,10 @@ impl ProfileBook {
     pub fn sync_runtime(&mut self, kernel: &mut dyn KernelLaunch) {
         let running = kernel.running();
         self.kernel_running = running;
+        if self.platform == ClientPlatform::MacPacketTunnel {
+            self.connected = running;
+            self.takeover.vpn = running;
+        }
         self.append_logs(kernel.pull_logs());
         self.engine_runtime = if running { kernel.identity() } else { None };
         if running {
@@ -5155,63 +5291,9 @@ impl ProfileBook {
         }
     }
 
-    #[cfg(any(target_os = "ios", test))]
+    #[cfg(any(target_os = "ios", target_os = "macos", test))]
     pub(crate) fn sync_packet_tunnel(&mut self, runtime: &mut ProcessRuntime, live: Option<&crate::ios_vpn::IosEngineState>) {
-        let engine = live.and_then(|row| Engine::parse(&row.engine).ok());
-        let session = live.and_then(|row| Some((row.resource_dir.clone()?, row.started_at_ms)));
-        let changed = runtime.launched_engine != engine || runtime.packet_session != session;
-        let reported_port = live.and_then(|row| row.controller_port).filter(|p| *p != 0);
-        let endpoint = if !changed && runtime.controller.as_ref().is_some_and(|e| reported_port.is_none_or(|p| p == e.port)) {
-            runtime.controller.clone()
-        } else {
-            // NetworkExtension can still be running a previously prepared version.
-            // Authenticate against the configuration in that extension's own directory.
-            engine.and_then(|engine| {
-                let staged = session.as_ref().and_then(|(dir, _)| {
-                    let file = if engine == Engine::Rust { "config.rust.yaml" } else { "config.yaml" };
-                    fs::read_to_string(dir.join(file)).or_else(|_| fs::read_to_string(dir.join("config.yaml"))).ok()
-                });
-                let yaml = staged.or_else(|| self.effective_config().ok())?;
-                if let Some(port) = reported_port {
-                    let config: Value = serde_yaml::from_str(&yaml).ok()?;
-                    return Some(ControllerEndpoint {
-                        host: "127.0.0.1".into(), port, secret: read_string(&config, "secret").unwrap_or_default(),
-                    });
-                }
-                nodes::controller_from_yaml(&yaml)
-            })
-        };
-        if changed || runtime.controller != endpoint {
-            runtime.halt_metrics();
-            runtime.packet_traffic = PacketTraffic::default();
-            runtime.cached_catalog = nodes::RuntimeCatalog::default();
-            runtime.invalidate_node_catalog();
-            runtime.last_requested_yaml = None;
-            runtime.started = None;
-            if let Some(endpoint) = &endpoint {
-                if live.and_then(|row| row.in_bytes.zip(row.out_bytes)).is_none() {
-                    runtime.traffic_watch = Some(MetricWatch::spawn(endpoint.clone(), diagnostics::watch_traffic));
-                }
-                if live.and_then(|row| row.resident_bytes).is_none() {
-                    runtime.memory_watch = Some(MetricWatch::spawn(endpoint.clone(), diagnostics::watch_memory));
-                }
-                runtime.controller_logs = Some(MetricWatch::spawn(endpoint.clone(), diagnostics::watch_controller_logs));
-            }
-        }
-        runtime.packet_session = session;
-        runtime.packet_memory = live.and_then(|row| row.resident_bytes).filter(|bytes| *bytes > 0);
-        runtime.started = live.and_then(|row| row.started_at_ms).and_then(|start| {
-            Instant::now().checked_sub(Duration::from_millis(now_ms().saturating_sub(start)))
-        });
-        runtime.controller = endpoint;
-        runtime.launched_engine = engine;
-        runtime.launched_version = live.and_then(|row| row.engine_version.clone());
-        if let Some(row) = live {
-            if let Some((upload, download)) = row.in_bytes.zip(row.out_bytes) {
-                runtime.packet_traffic.sample(Instant::now(), row.started_at_ms, TrafficTotals { upload, download });
-            }
-        }
-        runtime.packet_tunnel_attached = engine.is_some();
+        runtime.attach_packet_tunnel(live, || self.effective_config().ok());
         self.connected = runtime.packet_tunnel_attached;
         self.takeover.vpn = self.connected;
         self.sync_runtime(runtime);
@@ -6703,7 +6785,7 @@ impl ProfileBook {
         if active {
             self.disabled_rules.clear();
             self.recompute_effective();
-            if kernel.running() && self.platform == ClientPlatform::Desktop {
+            if kernel.running() && matches!(self.platform, ClientPlatform::Desktop | ClientPlatform::MacPacketTunnel) {
                 let tun = self.takeover.tun;
                 if let Err(StartError::Failed(message)) | Err(StartError::Idle(message)) =
                     self.reload(kernel, tun, None)
@@ -8767,6 +8849,31 @@ proxy-groups:
         assert!(selected.failure.is_none());
         assert_eq!(kernel.calls, 0);
         assert!(book.effective_config().is_ok());
+    }
+
+    #[test]
+    fn mac_packet_tunnel_selects_offline_and_never_requests_desktop_takeover_on_denial() {
+        let dir = temp_dir("mac-packet-tunnel");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::MacPacketTunnel);
+        book.engine = Engine::Rust;
+        book.tun_wanted = true;
+        let id = book.add_local("one.yaml", &config(7890)).profiles[0].id.clone();
+        let mut kernel = FakeKernel { running: None, fail: true, calls: 0 };
+        let mut proxy = takeover::MemoryProxy::default();
+        let mut tun = takeover::MemoryTun::default();
+        let mut vpn = takeover::MemoryVpn::default();
+        let selected = book.enable(&id, &RejectSource, &mut kernel);
+        assert!(selected.packet_tunnel && !selected.connected && selected.failure.is_none());
+        assert_eq!(selected.platform, "desktop");
+        assert_eq!(kernel.calls, 0);
+        book.settings.auto_connect = true;
+        let denied = book.auto_connect_on_launch(&mut kernel, &mut proxy, &mut tun, &mut vpn).unwrap();
+        assert!(denied.failure.is_some() && !denied.connected && !denied.vpn);
+        assert_eq!(kernel.calls, 1);
+        book.set_tun(true, &mut kernel, &mut proxy, &mut tun, &mut vpn);
+        book.set_system_proxy(true, &mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert_eq!((tun.authorize_calls, proxy.sets, vpn.establish_calls), (0, 0, 0));
     }
 
     #[test]

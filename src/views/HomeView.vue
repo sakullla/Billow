@@ -387,14 +387,14 @@ const runtime = computed(() => {
 })
 
 const takeoverSummary = computed(() => {
-  if (store.isAndroid.value) return snap.value.vpn ? tr('VPN 已接管设备流量') : tr('VPN 未开启')
+  if (store.isAndroid.value || snap.value.packet_tunnel) return snap.value.vpn ? tr('VPN 已接管设备流量') : tr('VPN 未开启')
   const on: string[] = []
   if (snap.value.system_proxy) on.push(tr('系统代理'))
   if (snap.value.tun) on.push('TUN')
   return on.length ? tr('{0} 已开启', { 0: on.join(' · ') }) : tr('未接管系统流量')
 })
 
-const takeoverOn = computed(() => store.isIos.value ? connected.value
+const takeoverOn = computed(() => store.isIos.value || snap.value.packet_tunnel ? connected.value
   : store.isAndroid.value ? snap.value.vpn : snap.value.system_proxy || snap.value.tun)
 const showBareTakeoverActions = computed(() => snap.value.kernel_running && !takeoverOn.value && !store.connecting.value)
 
@@ -419,7 +419,7 @@ const tunSubtitle = computed(() => {
 /** The hero's first line answers "is my traffic going through Billow?", not just "is the kernel up?". */
 const heroEyebrow = computed(() => {
   if (store.connecting.value) return tr('请稍候')
-  if (store.isIos.value) return connected.value ? tr('VPN 已接管设备流量') : tr('VPN 未开启')
+  if (store.isIos.value || snap.value.packet_tunnel) return connected.value ? tr('VPN 已接管设备流量') : tr('VPN 未开启')
   if (!snap.value.kernel_running) return tr('代理未运行')
   if (store.isAndroid.value) {
     return snap.value.vpn ? tr('VPN 已接管设备流量') : tr('VPN 未开启 · 未接管设备流量')
@@ -786,7 +786,7 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <div v-if="desktop" class="control-block takeover" data-testid="takeover-card">
+            <div v-if="desktop && !snap.packet_tunnel" class="control-block takeover" data-testid="takeover-card">
               <header class="control-head">
                 <h2>{{ tr('流量接管') }}</h2>
                 <p

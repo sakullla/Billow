@@ -2381,7 +2381,7 @@ fn watch_metric<T>(
     });
 }
 
-#[cfg(any(target_os = "ios", test))]
+#[cfg(any(target_os = "ios", target_os = "macos", test))]
 pub fn watch_controller_logs(endpoint: ControllerEndpoint, lines: Arc<Mutex<Option<Vec<LogView>>>>, stop: Arc<AtomicBool>) {
     watch_controller_stream(endpoint, "/logs?level=debug", stop, Duration::from_secs(10), |line| {
         if let Some(log) = parse_log_json(line) {

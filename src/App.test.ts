@@ -323,6 +323,20 @@ describe('App', () => {
     expect(document.body.textContent).toContain('内核已重启')
   })
 
+  it('keeps desktop navigation and shows native VPN status for a Mac Packet Tunnel', async () => {
+    const backend = createDemoBackend()
+    const state = backend.state.bind(backend)
+    backend.state = async () => ({ ...await state(), packet_tunnel: true, system_proxy: false, tun: false, vpn: true, connected: true, kernel_running: true })
+    const wrapper = await mountWith(backend)
+    expect(wrapper.find('.sidebar [data-page="connections"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="hero-eyebrow"]').text()).toBe('VPN 已接管设备流量')
+    expect(wrapper.find('[data-testid="takeover-card"]').exists()).toBe(false)
+    await openPalette()
+    expect(paletteOption('action:toggle-sidebar')).not.toBeNull()
+    expect(paletteOption('setting:tun')).toBeNull()
+    expect(paletteOption('action:toggle-system-proxy')).toBeNull()
+  })
+
   it('says in the hero whether traffic is taken over, not only that the kernel runs', async () => {
     const { wrapper } = await mountApp()
     expect(wrapper.find('[data-testid="hero-eyebrow"]').text()).toBe('代理未运行')

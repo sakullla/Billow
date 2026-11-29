@@ -1501,7 +1501,7 @@ export function createStore(backend: Backend) {
           haptic('success')
           return await backend.state()
         }
-        connectStage.value = isAndroid.value ? tr('正在建立 VPN，请留意系统授权提示…') : tr('正在建立代理连接…')
+        connectStage.value = isAndroid.value || snapshot.value.packet_tunnel ? tr('正在建立 VPN，请留意系统授权提示…') : tr('正在建立代理连接…')
         return await backend.connect()
       } catch (error) {
         if (isIos.value) haptic('error')

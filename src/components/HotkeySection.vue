@@ -30,6 +30,9 @@ const ACTIONS: { id: HotkeyAction; label: () => string }[] = [
   { id: 'window', label: () => t('hotkey.window') },
 ]
 
+const visibleActions = computed(() => ACTIONS.filter((action) =>
+  !store.snapshot.value.packet_tunnel || (action.id !== 'tun' && action.id !== 'proxy'),
+))
 const unavailable = computed(() => settings.value !== null && !settings.value.available)
 
 function bindingFor(action: HotkeyAction) {
@@ -147,7 +150,7 @@ onBeforeUnmount(() => {
     </p>
 
     <ul class="hotkey-list" :class="{ disabled: unavailable }">
-      <li v-for="action in ACTIONS" :key="action.id" class="hotkey-row" :data-testid="`hotkey-row-${action.id}`">
+      <li v-for="action in visibleActions" :key="action.id" class="hotkey-row" :data-testid="`hotkey-row-${action.id}`">
         <div class="grow min0">
           <span class="hotkey-label">{{ action.label() }}</span>
           <p v-if="inactiveReason(action.id)" class="field-error small" :data-testid="`hotkey-inactive-${action.id}`">

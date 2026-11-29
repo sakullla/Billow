@@ -613,6 +613,7 @@ export interface Snapshot {
   input_error: string | null
   connected: boolean
   platform: Platform
+  packet_tunnel: boolean
   tun_wanted: boolean
   excluded: string[]
   /** Allowlist used in `include` mode. */
@@ -1192,6 +1193,7 @@ export function emptySnapshot(): Snapshot {
     input_error: null,
     connected: false,
     platform: 'desktop',
+    packet_tunnel: false,
     tun_wanted: false,
     excluded: [],
     included: [],
@@ -1686,6 +1688,7 @@ export function normalizeSnapshot(raw: unknown): Snapshot {
     input_error: optStr(source.input_error),
     connected: Boolean(source.connected),
     platform: source.platform === 'android' || source.platform === 'ios' ? source.platform : 'desktop',
+    packet_tunnel: Boolean(source.packet_tunnel),
     tun_wanted: Boolean(source.tun_wanted),
     excluded: list(source.excluded).filter((item): item is string => typeof item === 'string'),
     included: list(source.included).filter((item): item is string => typeof item === 'string'),

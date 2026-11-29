@@ -1001,6 +1001,7 @@ defineExpose({ store })
 
     <CommandPalette
       :open="paletteOpen"
+      :packet-tunnel="store.snapshot.value.packet_tunnel"
       :platform="store.isIos.value ? 'ios' : isAndroid ? 'android' : 'desktop'"
       :connected="store.connected.value"
       :kernel-running="snap.kernel_running"

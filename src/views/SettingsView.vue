@@ -33,6 +33,7 @@ const product = computed(() => store.app.value?.edition === 'rust' ? 'Billow Rus
 const platform = computed(() => ({
   android: store.isAndroid.value,
   ios: store.isIos.value,
+  packetTunnel: store.snapshot.value.packet_tunnel,
   windows:
     store.app.value?.platform === 'windows' || (typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent)),
   linux: store.isLinux.value,

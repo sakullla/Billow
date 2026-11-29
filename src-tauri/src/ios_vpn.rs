@@ -1,14 +1,6 @@
-//! iOS Packet Tunnel host commands.
-//!
-//! The Tauri app on iOS cannot start the two extensions itself: Network
-//! Extension management lives in the host target's Swift code
-//! (`network-extension/Host/BillowMobileBridge.swift`). This module is the
-//! Rust side of that bridge. It keeps the command and error shape stable on
-//! every platform:
-//!
-//! * iOS calls the C ABI exported by `BillowMobileBridge.swift`;
-//! * desktop and Android compile the same commands and answer the stable
-//!   `notIos` code (11) instead of failing to build or silently doing nothing.
+//! NetworkExtension host commands. iOS links the Swift bridge into the host;
+//! macOS loads it from Frameworks only in bundles shipping the Rust tunnel.
+//! Other packages return the stable unsupported-platform error.
 //!
 //! Error codes are the `BillowVPNError.Code` values used by the extensions
 //! (0 providerFailed … 10 hostNotReady) plus the local `notIos`/`badResponse`
@@ -51,7 +43,7 @@ impl IosVpnError {
     fn not_ios() -> Self {
         Self::new(
             CODE_NOT_IOS,
-            "iOS NetworkExtension commands are only available in the iOS app",
+            "This app does not include a NetworkExtension bridge",
         )
     }
 
@@ -235,34 +227,71 @@ pub(crate) trait HostTransport {
 
 pub(crate) struct PlatformTransport;
 
+#[cfg(any(target_os = "macos", test))]
+fn embedded_mac_bridge(executable: &std::path::Path) -> Option<std::path::PathBuf> {
+    let bin = executable.parent()?;
+    let contents = bin.parent()?;
+    (bin.ends_with("MacOS") && contents.ends_with("Contents")
+        && contents.join("PlugIns/BillowRust.appex").is_dir())
+        .then(|| contents.join("Frameworks/libBillowVPN.dylib"))
+}
+
+#[cfg(target_os = "macos")]
+fn mac_bridge_path() -> Option<&'static std::path::Path> {
+    static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| embedded_mac_bridge(&std::env::current_exe().ok()?)).as_deref()
+}
+
+pub(crate) fn mac_packet_tunnel() -> bool {
+    #[cfg(target_os = "macos")]
+    { mac_bridge_path().is_some() }
+    #[cfg(not(target_os = "macos"))]
+    { false }
+}
+
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+type RequestFn = unsafe extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_char;
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+type FreeFn = unsafe extern "C" fn(*mut std::ffi::c_char);
+
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+fn bridge_request(payload: &str, request: RequestFn, free: FreeFn) -> Result<String, IosVpnError> {
+    let input = std::ffi::CString::new(payload)
+        .map_err(|_| IosVpnError::bad_response("request contained a NUL byte"))?;
+    let pointer = unsafe { request(input.as_ptr()) };
+    if pointer.is_null() { return Err(IosVpnError::bad_response("host bridge returned no response")); }
+    let text = unsafe { std::ffi::CStr::from_ptr(pointer) }.to_string_lossy().into_owned();
+    unsafe { free(pointer) };
+    Ok(text)
+}
+
 impl HostTransport for PlatformTransport {
     fn request(&self, payload: &str) -> Result<String, IosVpnError> {
         #[cfg(target_os = "ios")]
         {
-            use std::ffi::{CStr, CString};
-
             unsafe extern "C" {
-                fn billow_mobile_request(request: *const std::ffi::c_char)
-                    -> *mut std::ffi::c_char;
+                fn billow_mobile_request(request: *const std::ffi::c_char) -> *mut std::ffi::c_char;
                 fn billow_mobile_free(pointer: *mut std::ffi::c_char);
             }
-
-            let request = CString::new(payload).map_err(|_| {
-                IosVpnError::bad_response("request contained a NUL byte")
-            })?;
-            let pointer = unsafe { billow_mobile_request(request.as_ptr()) };
-            if pointer.is_null() {
-                return Err(IosVpnError::bad_response(
-                    "host bridge returned no response (BillowMobileBridge.swift missing?)",
-                ));
-            }
-            let text = unsafe { CStr::from_ptr(pointer) }
-                .to_string_lossy()
-                .into_owned();
-            unsafe { billow_mobile_free(pointer) };
-            Ok(text)
+            bridge_request(payload, billow_mobile_request, billow_mobile_free)
         }
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(target_os = "macos")]
+        {
+            let path = mac_bridge_path().ok_or_else(IosVpnError::not_ios)?;
+            // The Swift singleton and its async callbacks must outlive individual requests.
+            static LIB: std::sync::OnceLock<Result<libloading::Library, String>> = std::sync::OnceLock::new();
+            let library = LIB.get_or_init(|| unsafe { libloading::Library::new(path) }
+                .map_err(|error| format!("load {}: {error}", path.display())))
+                .as_ref().map_err(|error| IosVpnError::host(error.clone()))?;
+            unsafe {
+                let request = library.get::<RequestFn>(b"billow_mobile_request")
+                    .map_err(|error| IosVpnError::host(error.to_string()))?;
+                let free = library.get::<FreeFn>(b"billow_mobile_free")
+                    .map_err(|error| IosVpnError::host(error.to_string()))?;
+                bridge_request(payload, *request, *free)
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         {
             let _ = payload;
             Err(IosVpnError::not_ios())
@@ -325,6 +354,59 @@ pub async fn ios_vpn_engines() -> Result<Vec<IosEngineState>, IosVpnError> {
 
 pub(crate) fn engine_states() -> Result<Vec<IosEngineState>, IosVpnError> {
     decode(dispatch(&PlatformTransport, &HostRequest::new("engines"))?)
+}
+
+/// Each version is a separate App Group directory. A running Rust engine
+/// retains its original directory, so cross-version changes need a new session.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn apply_rust_tunnel(
+    transport: &impl HostTransport,
+    version: &str,
+    staged: &str,
+    live_version: Option<&str>,
+    force: bool,
+) -> Result<(), IosVpnError> {
+    let reconnect = live_version.is_some_and(|live| live != version || force);
+    if reconnect { disconnect_tunnel(transport)?; }
+    prepare_rust_resources(transport, version, staged)?;
+    let start = live_version.is_none() || reconnect;
+    let command = if start {
+        HostRequest::new("connect").engine("rust").version(version)
+    } else {
+        HostRequest::new("reload").engine("rust")
+    };
+    let result = dispatch(transport, &command).and_then(|_| {
+        let active = status(transport, "rust")?;
+        if active.is_some_and(|row| row.running && row.version.as_deref() == Some(version)) {
+            Ok(())
+        } else {
+            Err(IosVpnError::host(format!("Rust Packet Tunnel did not activate resources {version}")))
+        }
+    });
+    if let Err(error) = result {
+        // startVPNTunnel may already have succeeded when verification fails.
+        if start {
+            if let Err(cleanup) = disconnect_tunnel(transport) {
+                return Err(IosVpnError::new(error.code, format!("{error}. VPN disconnect: {cleanup}")));
+            }
+        }
+        return Err(error);
+    }
+    // The active version and any other running session are also protected by Swift.
+    let keeping = live_version.into_iter().map(str::to_string).collect();
+    let _ = dispatch(transport, &HostRequest::new("prune").keeping(keeping));
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn prepare_rust_resources(transport: &impl HostTransport, version: &str, staged: &str) -> Result<(), IosVpnError> {
+    dispatch(transport, &HostRequest::new("prepare").engine("rust").version(version).staged_dir(staged))?;
+    Ok(())
+}
+
+pub(crate) fn disconnect_tunnel(transport: &impl HostTransport) -> Result<(), IosVpnError> {
+    dispatch(transport, &HostRequest::new("disconnect"))?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -457,6 +539,38 @@ mod tests {
             self.seen.borrow_mut().push(payload.to_string());
             Ok(self.reply.clone())
         }
+    }
+
+    #[test]
+    fn mac_packet_tunnel_requires_an_embedded_extension_and_never_falls_back_for_a_missing_bridge() {
+        let root = std::env::temp_dir().join(format!("billow-channel-{}", std::process::id()));
+        let contents = root.join("Contents");
+        let executable = contents.join("MacOS/Billow");
+        assert_eq!(embedded_mac_bridge(&executable), None);
+        std::fs::create_dir_all(contents.join("PlugIns/BillowRust.appex")).unwrap();
+        assert_eq!(embedded_mac_bridge(&executable), Some(contents.join("Frameworks/libBillowVPN.dylib")));
+        assert_eq!(embedded_mac_bridge(&contents.join("Resources/Billow")), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mac_packet_tunnel_switches_resource_directories_and_confirms_the_provider_version() {
+        let mock = Mock::new(r#"{"ok":true,"data":{"engine":"rust","extensionId":"app.rust","running":true,"version":"new"}}"#);
+        for (live, force, commands) in [
+            (None, false, vec!["prepare", "connect", "status", "prune"]),
+            (Some("old"), false, vec!["disconnect", "prepare", "connect", "status", "prune"]),
+            (Some("new"), false, vec!["prepare", "reload", "status", "prune"]),
+            (Some("new"), true, vec!["disconnect", "prepare", "connect", "status", "prune"]),
+        ] {
+            mock.seen.borrow_mut().clear();
+            apply_rust_tunnel(&mock, "new", "/stage", live, force).unwrap();
+            let seen: Vec<HostRequest> = mock.seen.borrow().iter().map(|payload| serde_json::from_str(payload).unwrap()).collect();
+            assert_eq!(seen.iter().map(|r| r.command.as_str()).collect::<Vec<_>>(), commands);
+        }
+        assert!(apply_rust_tunnel(&mock, "other", "/stage", None, false).is_err());
+        let refused = Mock::new(r#"{"ok":false,"error":{"code":4,"message":"denied"}}"#);
+        assert_eq!(apply_rust_tunnel(&refused, "new", "/stage", Some("old"), false).unwrap_err().message, "denied");
+        assert_eq!(refused.seen.borrow().len(), 1);
     }
 
     #[test]

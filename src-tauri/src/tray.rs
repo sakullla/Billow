@@ -252,7 +252,7 @@ pub fn model(snapshot: &ProfileSnapshot, locale: Locale) -> Vec<TrayEntry> {
     if let Some(profiles) = profiles_menu(snapshot, locale) {
         entries.push(profiles);
     }
-    if !snapshot.profiles.is_empty() {
+    if !snapshot.packet_tunnel && !snapshot.profiles.is_empty() {
         entries.push(TrayEntry::Separator);
         entries.push(check("proxy", i18n::tr_at(locale, Key::TraySystemProxy), snapshot.system_proxy, true));
         entries.push(check("tun", i18n::tr_at(locale, Key::TrayTun), snapshot.tun, true));
@@ -342,6 +342,14 @@ mod tests {
         assert!(find(&entries, "系统代理").is_none());
         assert!(find(&entries, "出站模式").is_none());
         assert!(matches!(entries.last(), Some(TrayEntry::Action { id, .. }) if id == "quit"));
+    }
+
+    #[test]
+    fn mac_packet_tunnel_tray_keeps_disconnect_and_hides_sidecar_controls() {
+        let entries = model(&ProfileSnapshot { packet_tunnel: true, ..connected() }, Locale::ZhCn);
+        assert!(find(&entries, "断开连接").is_some());
+        assert!(find(&entries, "系统代理").is_none());
+        assert!(find(&entries, "TUN").is_none());
     }
 
     #[test]
