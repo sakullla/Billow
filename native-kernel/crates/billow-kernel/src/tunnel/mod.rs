@@ -1208,16 +1208,17 @@ async fn tcp_flow(
             }
         },
     };
-    let original_dial_ip = sniffed.and_then(|(host, rewrite)| {
+    if let Some((host, rewrite)) = sniffed {
         if rewrite {
             target.host = host;
             target.ip = None;
-            None
         } else {
             target.set_sniffed_host(host);
-            Some(target.ip)
         }
-    });
+    }
+    // Preserve the destination from pre-handle and sniffing. Rule-time
+    // resolution can supply one candidate for matching but must not pin a dial.
+    let ip = target.ip;
     let (route, decision) = match route::decide(&session, &mut target).await {
         Ok(pair) => pair,
         Err(failure) => {
@@ -1229,16 +1230,17 @@ async fn tcp_flow(
         }
     };
     let host = target.host.clone();
-    // An address found for an IP rule must not narrow the original dial target.
-    let ip = original_dial_ip.unwrap_or(target.ip);
 
     // 2. Dial while acknowledging and buffering incoming device packets.
     let timeout = session.limits.dial_timeout;
     let dial = crate::outbound::with_tcp_keepalive(
         session.runtime.config.tcp_keepalive,
-        crate::outbound::with_direct_hosts(
-            session.runtime.hosts.clone(),
-            route::dial_tcp(&session, route, &decision, &target, host.clone(), ip, timeout),
+        crate::outbound::with_direct_ipv6(
+            session.runtime.config.ipv6,
+            crate::outbound::with_direct_hosts(
+                session.runtime.hosts.clone(),
+                route::dial_tcp(&session, route, &decision, &target, host.clone(), ip, timeout),
+            ),
         ),
     );
     tokio::pin!(dial);
@@ -1869,7 +1871,6 @@ async fn forward_datagram(
     // A device destination is always an IP. Preprocessing clears it when
     // recovering the domain from a Fake-IP, before rule-time DNS can fill it in.
     let fake_ip = target.ip.is_none() && !target.host.is_empty();
-    let mut original_dial_ip = None;
     if let Some(sniffed) = sniffed {
         if sniffed.rewrite {
             let (host, ip) = match crate::engine::pre_handle_destination(session, &sniffed.host, None).await {
@@ -1882,11 +1883,10 @@ async fn forward_datagram(
             };
             target.host = host;
             target.ip = ip;
-        } else {
-            original_dial_ip = Some(target.ip);
         }
         target.set_sniffed_host(sniffed.host.clone());
     }
+    let original_dial_ip = target.ip;
     let (route, _decision) = match route::decide(session, &mut target).await {
         Ok(pair) => pair,
         Err(failure) => {
@@ -1914,9 +1914,15 @@ async fn forward_datagram(
                 relay.direct = None;
             }
             if relay.direct.is_none() {
-                let ip = if proxy.is_some() && fake_ip { None } else { original_dial_ip.unwrap_or(target.ip) };
+                // Metadata that already names a real IP is authoritative.
+                // A hostname resolved by a rule may still use DIRECT DNS.
+                let (host, ip) = if let Some(ip) = original_dial_ip {
+                    ("", Some(ip))
+                } else {
+                    (&target.host[..], target.ip)
+                };
                 let address = match crate::engine::direct_udp_destination(
-                    session, &target.host, ip, datagram.dst.port(), proxy.as_deref(),
+                    session, host, ip, datagram.dst.port(), proxy.as_deref(),
                 ).await {
                     Ok(address) => address,
                     Err(error) => {

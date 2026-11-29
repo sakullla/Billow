@@ -49,6 +49,7 @@ use crate::config::ipnet_like::IpNet;
 use crate::config::ConfigError;
 use crate::geodata::{self, DomainSet, GeoIpMatcher};
 use crate::outbound::tls::ClientTls;
+use crate::proxies::IpVersion;
 
 mod cache;
 mod stream_pool;
@@ -2409,6 +2410,7 @@ impl PolicyGroup {
 
 /// The DNS runtime. Constructed only when `dns.enable` is true.
 pub struct DnsService {
+    general_ipv6: bool,
     ipv6: bool,
     ipv6_timeout: Duration,
     main: Vec<NameServer>,
@@ -2568,6 +2570,7 @@ impl DnsService {
             use_hosts: config.use_hosts,
         };
         Ok(DnsService {
+            general_ipv6,
             ipv6,
             ipv6_timeout: config.ipv6_timeout,
             main: config.nameserver.clone(),
@@ -2816,17 +2819,38 @@ impl DnsService {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(vec![ip]);
         }
-        if self.direct_follow_policy {
-            if let Some(servers) = self.policy_for(&self.policies, host) {
-                return self.lookup_with(servers, host, Resolver::Direct).await;
-            }
-        }
+        self.lookup_direct_name(host, IpVersion::Dual).await
+    }
+
+    /// Resolve an ordinary DIRECT hostname after the caller has applied any
+    /// explicit hosts entry and IP-family restrictions.
+    pub(crate) async fn lookup_direct_name(
+        &self,
+        host: &str,
+        ip_version: IpVersion,
+    ) -> Result<Vec<IpAddr>, DnsError> {
         let servers = if self.direct.is_empty() {
-            &self.main
+            // With no dedicated resolver Mihomo uses the main resolver's policy
+            // and fallback. Keep the DIRECT cache namespace for those lookups.
+            None
         } else {
-            &self.direct
+            let policy = self.direct_follow_policy
+                .then(|| self.policy_for(&self.policies, host))
+                .flatten();
+            Some(policy.unwrap_or(&self.direct))
         };
-        self.lookup_with(servers, host, Resolver::Direct).await
+        let qtype = match ip_version {
+            IpVersion::V4Only => TYPE_A,
+            IpVersion::V6Only => TYPE_AAAA,
+            _ => return self.lookup_with(servers, host, Resolver::Direct).await,
+        };
+        self.exchange_cached(host, qtype, Resolver::Direct, servers)
+            .await
+            .map(|message| message.ips())
+    }
+
+    pub(crate) fn general_ipv6(&self) -> bool {
+        self.general_ipv6
     }
 
     pub(crate) fn has_direct_resolver(&self) -> bool {
@@ -2844,29 +2868,29 @@ impl DnsService {
             return Ok(vec![ip]);
         }
         if let Some(servers) = self.policy_for(&self.proxy_policies, host) {
-            return self.lookup_with(servers, host, Resolver::Proxy).await;
+            return self.lookup_with(Some(servers), host, Resolver::Proxy).await;
         }
         let servers = if self.proxy_server.is_empty() {
             &self.main
         } else {
             &self.proxy_server
         };
-        self.lookup_with(servers, host, Resolver::Proxy).await
+        self.lookup_with(Some(servers), host, Resolver::Proxy).await
     }
 
     /// Resolve `host` against an explicit server list (used by
     /// `proxy-server-nameserver-policy` too).
     async fn lookup_with(
         &self,
-        servers: &[NameServer],
+        servers: Option<&[NameServer]>,
         host: &str,
         resolver: Resolver,
     ) -> Result<Vec<IpAddr>, DnsError> {
-        let a = self.exchange_cached(host, TYPE_A, resolver, Some(servers));
+        let a = self.exchange_cached(host, TYPE_A, resolver, servers);
         if !self.ipv6 {
             return a.await.map(|message| message.ips());
         }
-        let aaaa = self.exchange_cached(host, TYPE_AAAA, resolver, Some(servers));
+        let aaaa = self.exchange_cached(host, TYPE_AAAA, resolver, servers);
         let (a, aaaa) = tokio::join!(a, aaaa);
         let aaaa_ips = aaaa.map(|message| message.ips()).unwrap_or_default();
         // An A error only prevents resolution if AAAA offers no usable address.

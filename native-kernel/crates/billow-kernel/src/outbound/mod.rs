@@ -580,6 +580,7 @@ pub(crate) async fn with_proxy_dns<F: Future>(dns: Arc<crate::dns::DnsService>, 
 
 tokio::task_local! {
     static DIRECT_HOSTS: Arc<crate::dns::HostsTable>;
+    static DIRECT_IPV6: bool;
 }
 
 pub(crate) fn with_direct_hosts<F: Future>(
@@ -587,6 +588,14 @@ pub(crate) fn with_direct_hosts<F: Future>(
     future: F,
 ) -> impl Future<Output = F::Output> {
     DIRECT_HOSTS.scope(hosts, future)
+}
+
+/// Scope the session's top-level IPv6 setting even when DNS is disabled.
+pub(crate) fn with_direct_ipv6<F: Future>(
+    enabled: bool,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    DIRECT_IPV6.scope(enabled, future)
 }
 
 /// The `ip-version` of the dial currently in progress (`dual` when none is
@@ -651,17 +660,8 @@ pub(crate) async fn resolve_all(
     server: &str,
     port: u16,
 ) -> Result<Vec<SocketAddr>, DialError> {
-    resolve_addresses(server, port, false).await
-}
-
-async fn resolve_addresses(
-    server: &str,
-    port: u16,
-    direct: bool,
-) -> Result<Vec<SocketAddr>, DialError> {
     let ip_version = current_dialer().map(|options| options.ip_version).unwrap_or_default();
     if let Ok(ip) = server.parse::<IpAddr>() {
-        let ip = if direct { ip.to_canonical() } else { ip };
         if ip_version == IpVersion::V4Only && !ip.is_ipv4()
             || ip_version == IpVersion::V6Only && !ip.is_ipv6()
         {
@@ -675,36 +675,10 @@ async fn resolve_addresses(
         }
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    if direct {
-        let mut addrs = DIRECT_HOSTS
-            .try_with(|hosts| hosts.lookup_ips(server))
-            .unwrap_or_default()
-            .into_iter()
-            .map(|ip| SocketAddr::new(ip.to_canonical(), port))
-            .collect::<Vec<_>>();
-        if !addrs.is_empty() {
-            order_addresses(&mut addrs, ip_version);
-            if addrs.is_empty() {
-                return Err(DialError::Resolve {
-                    host: server.to_string(),
-                    source: io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("hosts addresses do not match ip-version {}", ip_version.as_str()),
-                    ),
-                });
-            }
-            addrs.dedup();
-            return Ok(addrs);
-        }
-    }
     let dns = PROXY_DNS.try_with(|dns| dns.clone()).ok();
     let mut addrs = if let Some(dns) = dns {
-        let resolved = if direct {
-            dns.resolve_direct(server).await
-        } else {
-            dns.resolve_proxy_server(server).await
-        };
-        resolved
+        dns.resolve_proxy_server(server)
+            .await
             .map_err(|error| DialError::Resolve {
                 host: server.to_string(),
                 source: io::Error::other(error.to_string()),
@@ -721,14 +695,6 @@ async fn resolve_addresses(
             })?
             .collect::<Vec<_>>()
     };
-    if direct {
-        for addr in &mut addrs {
-            let ip = addr.ip().to_canonical();
-            if ip != addr.ip() {
-                addr.set_ip(ip);
-            }
-        }
-    }
     order_addresses(&mut addrs, ip_version);
     addrs.dedup();
     if addrs.is_empty() {
@@ -740,9 +706,98 @@ async fn resolve_addresses(
     Ok(addrs)
 }
 
+fn direct_system_candidates(
+    addresses: impl IntoIterator<Item = SocketAddr>,
+    ipv6: bool,
+) -> Vec<SocketAddr> {
+    addresses
+        .into_iter()
+        .filter(|addr| ipv6 || addr.ip().to_canonical().is_ipv4())
+        .collect()
+}
+
+pub(crate) async fn lookup_direct_system(
+    host: &str,
+    port: u16,
+    ipv6: bool,
+) -> io::Result<Vec<SocketAddr>> {
+    let addrs = tokio::net::lookup_host((host, port)).await?;
+    Ok(direct_system_candidates(addrs, ipv6))
+}
+
+/// Resolve a DIRECT endpoint using its own resolver and address-family policy.
+/// Explicit hosts remain authoritative, even if none match the chosen family.
+pub(crate) async fn resolve_direct_addresses(
+    host: &str,
+    port: u16,
+    ip_version: IpVersion,
+    hosts: Option<&crate::dns::HostsTable>,
+    dns: Option<&crate::dns::DnsService>,
+    ipv6: bool,
+) -> Result<Vec<SocketAddr>, DialError> {
+    let resolve_error = |source| DialError::Resolve { host: host.to_string(), source };
+    if !ipv6 && ip_version == IpVersion::V6Only {
+        return Err(resolve_error(io::Error::new(io::ErrorKind::NotFound, "IPv6 is disabled")));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        let ip = ip.to_canonical();
+        if ip_version == IpVersion::V4Only && !ip.is_ipv4()
+            || ip_version == IpVersion::V6Only && !ip.is_ipv6()
+        {
+            return Err(resolve_error(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("address does not match ip-version {}", ip_version.as_str()),
+            )));
+        }
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let hosted = hosts.map(|hosts| hosts.lookup_ips(host)).unwrap_or_default();
+    let from_hosts = !hosted.is_empty();
+    let mut addrs: Vec<_> = if from_hosts {
+        hosted.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()
+    } else if let Some(dns) = dns {
+        dns.lookup_direct_name(host, ip_version)
+            .await
+            .map_err(|error| resolve_error(io::Error::other(error.to_string())))?
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect()
+    } else {
+        lookup_direct_system(host, port, ipv6).await.map_err(&resolve_error)?
+    };
+    for addr in &mut addrs {
+        let ip = addr.ip().to_canonical();
+        if ip != addr.ip() {
+            addr.set_ip(ip);
+        }
+    }
+    order_addresses(&mut addrs, ip_version);
+    addrs.dedup();
+    if addrs.is_empty() {
+        let reason = if from_hosts {
+            format!("hosts addresses do not match ip-version {}", ip_version.as_str())
+        } else {
+            "resolved to no address".to_string()
+        };
+        return Err(resolve_error(io::Error::new(io::ErrorKind::NotFound, reason)));
+    }
+    Ok(addrs)
+}
+
 async fn dial_direct(target: &Target) -> Result<Dialed, DialError> {
     let options = current_dialer().unwrap_or_default();
-    let addrs = resolve_addresses(&target.host, target.port, true).await?;
+    let hosts = DIRECT_HOSTS.try_with(Arc::clone).ok();
+    let dns = PROXY_DNS.try_with(Arc::clone).ok();
+    let ipv6 = DIRECT_IPV6.try_with(|enabled| *enabled)
+        .unwrap_or_else(|_| dns.as_ref().is_none_or(|dns| dns.general_ipv6()));
+    let addrs = resolve_direct_addresses(
+        &target.host,
+        target.port,
+        options.ip_version,
+        hosts.as_deref(),
+        dns.as_deref(),
+        ipv6,
+    ).await?;
     let prefer_primary = matches!(options.ip_version, IpVersion::V4Prefer | IpVersion::V6Prefer);
     dial_direct_candidates(&addrs, prefer_primary, |addr| dial_named_direct_address(addr, &options))
         .await
@@ -1399,12 +1454,9 @@ mod tests {
         let yaml = "hosts: {localhost: 127.0.0.1}";
         let config = crate::load_config(yaml, "test").unwrap().config;
         let hosts = Arc::new(crate::dns::HostsTable::build(&config.hosts, false).unwrap());
-        let options = DialerOptions { ip_version: IpVersion::V6Only, ..Default::default() };
-        let result = with_direct_hosts(
-            hosts,
-            with_dialer(options, resolve_addresses("localhost", 80, true)),
-        )
-        .await;
+        let result = resolve_direct_addresses(
+            "localhost", 80, IpVersion::V6Only, Some(&hosts), None, true,
+        ).await;
         let error = result.expect_err("the configured IPv4 address rules out an IPv6 dial");
         assert!(error.to_string().contains("hosts addresses do not match ip-version ipv6"));
     }
@@ -1449,6 +1501,25 @@ mod tests {
         .await;
         assert_eq!(chosen, Ok("secondary"));
         assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn system_direct_respects_disabled_ipv6_even_if_ipv6_would_dial_faster() {
+        let a: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        let aaaa: SocketAddr = "[::1]:80".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:127.0.0.2]:80".parse().unwrap();
+        assert_eq!(direct_system_candidates([aaaa, mapped, a], false), [mapped, a]);
+
+        for (ipv6_enabled, expected) in [(false, a), (true, aaaa)] {
+            let candidates = direct_system_candidates([aaaa, a], ipv6_enabled);
+            let selected = dial_direct_candidates(&candidates, false, |addr| async move {
+                if addr == a {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Ok(addr)
+            }).await.unwrap();
+            assert_eq!(selected, expected);
+        }
     }
 
     #[tokio::test(start_paused = true)]

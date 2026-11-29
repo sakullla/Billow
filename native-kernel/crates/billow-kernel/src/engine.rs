@@ -1354,9 +1354,12 @@ async fn listen_loop(
                 outbound::apply_tcp_keepalive(&stream, keepalive);
                 set.spawn(outbound::with_tcp_keepalive(
                     keepalive,
-                    outbound::with_direct_hosts(
-                        session.runtime.hosts.clone(),
-                        serve(stream, peer, session_id, session, stop.clone(), entry),
+                    outbound::with_direct_ipv6(
+                        session.runtime.config.ipv6,
+                        outbound::with_direct_hosts(
+                            session.runtime.hosts.clone(),
+                            serve(stream, peer, session_id, session, stop.clone(), entry),
+                        ),
                     ),
                 ));
             }
@@ -1599,21 +1602,10 @@ async fn resolve_for_rules(context: &SessionContext, host: &str) -> Option<IpAdd
     if let Some(dns) = &context.runtime.dns {
         return dns.resolve_one(host).await;
     }
-    match tokio::net::lookup_host((host, 0)).await {
-        Ok(addrs) => {
-            let mut ipv4 = None;
-            let mut any = None;
-            for addr in addrs {
-                any.get_or_insert(addr.ip());
-                if addr.is_ipv4() {
-                    ipv4 = Some(addr.ip());
-                    break;
-                }
-            }
-            ipv4.or(any)
-        }
-        Err(_) => None,
-    }
+    let addrs = outbound::lookup_direct_system(host, 0, context.runtime.config.ipv6)
+        .await
+        .ok()?;
+    addrs.iter().find(|addr| addr.is_ipv4()).or_else(|| addrs.first()).map(SocketAddr::ip)
 }
 
 /// Resolve the first eligible rule and its outbound, with lazy IP resolution.
@@ -1722,10 +1714,9 @@ pub(crate) async fn direct_stream(
             .map(|ip| SocketAddr::new(ip, port))
             .collect()
     } else {
-        tokio::net::lookup_host((host, port))
+        outbound::lookup_direct_system(host, port, context.runtime.config.ipv6)
             .await
             .map_err(|e| format!("resolve {host}: {e}"))?
-            .collect()
     };
     if candidates.is_empty() {
         return Err(format!("resolve {host}: no address"));
@@ -1743,43 +1734,29 @@ pub(crate) async fn direct_udp_destination(
     port: u16,
     proxy: Option<&Proxy>,
 ) -> io::Result<SocketAddr> {
-    if let Some(proxy) = proxy {
-        // A distinct direct resolver looks up the domain again even when
-        // the main resolver has already supplied a destination address.
-        let ip = if !host.is_empty()
-            && context.runtime.dns.as_ref().is_some_and(|dns| dns.has_direct_resolver())
-        {
-            None
-        } else {
-            ip
-        };
-        return proxy_udp_destination(context, proxy.dialer.ip_version, host, ip, port).await;
-    }
+    let ip_version = proxy.map_or(IpVersion::Dual, |proxy| proxy.dialer.ip_version);
+    let dns = context.runtime.dns.as_deref();
+    let ipv6 = context.runtime.config.ipv6;
     if let Some(ip) = ip {
-        return Ok(SocketAddr::new(ip, port));
+        // A literal has no hostname to re-resolve. A domain address from
+        // matching may be reused if it meets the configured family and
+        // DIRECT does not use a different nameserver from the rule engine.
+        let allowed_family = match ip_version {
+            IpVersion::V4Only => ip.to_canonical().is_ipv4(),
+            IpVersion::V6Only => ipv6 && ip.to_canonical().is_ipv6(),
+            _ => true,
+        };
+        if host.is_empty() || (allowed_family && dns.is_none_or(|dns| !dns.has_direct_resolver())) {
+            return Ok(SocketAddr::new(ip, port));
+        }
     }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, port));
-    }
-    let hosted = context.runtime.hosts.lookup_ips(host);
-    if let Some(ip) = hosted.iter().find(|ip| ip.is_ipv4()).or_else(|| hosted.first()) {
-        return Ok(SocketAddr::new(*ip, port));
-    }
-    if let Some(dns) = &context.runtime.dns {
-        let mut ips = dns
-            .resolve_direct(host)
-            .await
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        ips.sort_by_key(|ip| if ip.is_ipv4() { 0 } else { 1 });
-        return ips.into_iter().next().map(|ip| SocketAddr::new(ip, port)).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "resolved to no address")
-        });
-    }
-    let mut addrs = tokio::net::lookup_host((host, port)).await?;
-    addrs
-        .find(|addr| addr.is_ipv4())
-        .or_else(|| addrs.next())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "resolved to no address"))
+    let addrs = outbound::resolve_direct_addresses(
+        host, port, ip_version, Some(&context.runtime.hosts), dns, ipv6,
+    )
+    .await
+    .map_err(|error| io::Error::other(error.to_string()))?;
+    // UDP chooses a single peer. TCP's family race is not a packet retry.
+    Ok(addrs[0])
 }
 
 /// The preferred address from a resolved set according to `ip-version`
@@ -2747,11 +2724,12 @@ async fn serve_udp_associate_inner(
                     host: dial_host,
                     port: datagram.target.port,
                 };
+                let direct_host = if ip.is_some() { "" } else { &host };
                 let sent = match proxy {
                     proxy if proxy.as_ref().is_none_or(|proxy| matches!(proxy.protocol, crate::proxies::Protocol::Direct)) => {
                         let destination = match direct_udp_destination(
                             context,
-                            &outgoing.host,
+                            direct_host,
                             ip,
                             outgoing.port,
                             proxy.as_deref(),
@@ -3494,7 +3472,7 @@ async fn serve_udp_associate_inner(
                             }
                             let destination = match direct_udp_destination(
                                 context,
-                                &outgoing.host,
+                                direct_host,
                                 ip,
                                 outgoing.port,
                                 None,
@@ -3545,7 +3523,7 @@ async fn serve_udp_associate_inner(
                             }
                             let destination = match direct_udp_destination(
                                 context,
-                                &outgoing.host,
+                                direct_host,
                                 ip,
                                 outgoing.port,
                                 None,

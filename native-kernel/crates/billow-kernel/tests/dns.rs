@@ -794,7 +794,7 @@ dns:
 async fn built_in_direct_tries_other_hosts_addresses_and_preserves_ip_literals() {
     let config = format!(
         r#"mixed-port: {}
-ipv6: true
+ipv6: false
 hosts:
   multi-v4.test: [127.0.0.2, 127.0.0.1]
   dual.test: [127.0.0.2, '::1']
@@ -830,6 +830,60 @@ rules: ['MATCH,DIRECT']
         }
     }
     kernel.stop().unwrap();
+}
+
+#[tokio::test]
+async fn named_direct_requests_only_the_configured_dns_family() {
+    let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    for (family, global_ipv6, dns_ipv6, expected_ip, succeeds) in [
+        ("ipv4", true, true, v4, true),
+        ("ipv6", true, true, v6, true),
+        ("ipv6", true, false, v6, true),
+        ("ipv6", false, true, v6, false),
+    ] {
+        let upstream = spawn_udp_dns(HashMap::from([
+            (("single.test".to_owned(), TYPE_A), (vec![v4], 0, 60)),
+            (("single.test".to_owned(), TYPE_AAAA), (vec![v6], 0, 60)),
+        ]));
+        let config = format!(
+            r#"mixed-port: {}
+ipv6: {global_ipv6}
+proxies: [{{name: local, type: direct, ip-version: {family}}}]
+rules: ['MATCH,local']
+dns:
+  enable: true
+  ipv6: {dns_ipv6}
+  nameserver: [rcode://refused]
+  direct-nameserver: ['udp://127.0.0.1:{}']
+"#,
+            free_port(),
+            upstream.port,
+        );
+        let mut kernel = start_kernel(&config);
+        let listener = TcpListener::bind((expected_ip, 0)).await.unwrap();
+        let authority = format!("single.test:{}", listener.local_addr().unwrap().port());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (mut client, status) = http_connect(kernel.listen_addr(), &authority).await.unwrap();
+            if succeeds {
+                assert!(status.starts_with("HTTP/1.1 200 "), "{family}: {status}");
+                let (mut peer, _) = listener.accept().await.unwrap();
+                client.write_all(b"query").await.unwrap();
+                let mut body = [0; 5];
+                peer.read_exact(&mut body).await.unwrap();
+                assert_eq!(&body, b"query");
+                peer.write_all(b"reply").await.unwrap();
+                client.read_exact(&mut body).await.unwrap();
+                assert_eq!(&body, b"reply");
+            } else {
+                assert!(status.starts_with("HTTP/1.1 502 "), "{family}: {status}");
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("named {family} CONNECT timed out"));
+        assert_eq!(upstream.queries.load(Ordering::Relaxed), u64::from(succeeds));
+        kernel.stop().unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1184,6 +1238,10 @@ async fn nameserver_policy_selects_the_configured_server() {
         Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)))
     );
     assert_eq!(
+        dns.resolve_direct("deep.policy.test").await,
+        Ok(vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3))])
+    );
+    assert_eq!(
         dns.resolve_one("default.test").await,
         Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))
     );
@@ -1232,6 +1290,10 @@ async fn fallback_ip_and_domain_filters() {
     assert_eq!(
         dns.resolve_one("filtered.test").await,
         Some(IpAddr::V4(Ipv4Addr::new(7, 7, 7, 7)))
+    );
+    assert_eq!(
+        dns.resolve_direct("filtered.test").await,
+        Ok(vec![IpAddr::V4(Ipv4Addr::new(7, 7, 7, 7))])
     );
     // A public main answer wins without the fallback answer.
     assert_eq!(

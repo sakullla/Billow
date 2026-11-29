@@ -116,6 +116,13 @@ impl PacketSink for Collector {
 /// association task is spawned, so this proves the task-local
 /// `proxy-server-nameserver` scope is re-entered inside the spawned task.
 fn spawn_a_record_dns() -> (u16, Arc<std::sync::atomic::AtomicU64>) {
+    spawn_record_dns(Some(Ipv4Addr::LOCALHOST), None)
+}
+
+fn spawn_record_dns(
+    a: Option<Ipv4Addr>,
+    aaaa: Option<Ipv6Addr>,
+) -> (u16, Arc<std::sync::atomic::AtomicU64>) {
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("dns bind");
     socket.set_nonblocking(true).expect("nonblocking dns");
     let port = socket.local_addr().unwrap().port();
@@ -142,23 +149,36 @@ fn spawn_a_record_dns() -> (u16, Arc<std::sync::atomic::AtomicU64>) {
                 continue;
             }
             let qtype = u16::from_be_bytes([query[offset], query[offset + 1]]);
+            let addr = match qtype {
+                1 => a.map(IpAddr::V4),
+                28 => aaaa.map(IpAddr::V6),
+                _ => None,
+            };
             let question_end = offset + 4;
             let mut reply = Vec::new();
             reply.extend_from_slice(&query[..2]);
             reply.extend_from_slice(&[0x81, 0x80]);
             reply.extend_from_slice(&1u16.to_be_bytes());
-            let answers = if qtype == 1 { 1u16 } else { 0 };
+            let answers = u16::from(addr.is_some());
             reply.extend_from_slice(&answers.to_be_bytes());
             reply.extend_from_slice(&0u16.to_be_bytes());
             reply.extend_from_slice(&0u16.to_be_bytes());
             reply.extend_from_slice(&query[12..question_end]);
-            if answers == 1 {
+            if let Some(addr) = addr {
                 reply.extend_from_slice(&[0xc0, 0x0c]);
-                reply.extend_from_slice(&1u16.to_be_bytes());
+                reply.extend_from_slice(&qtype.to_be_bytes());
                 reply.extend_from_slice(&1u16.to_be_bytes());
                 reply.extend_from_slice(&60u32.to_be_bytes());
-                reply.extend_from_slice(&4u16.to_be_bytes());
-                reply.extend_from_slice(&[127, 0, 0, 1]);
+                match addr {
+                    IpAddr::V4(ip) => {
+                        reply.extend_from_slice(&4u16.to_be_bytes());
+                        reply.extend_from_slice(&ip.octets());
+                    }
+                    IpAddr::V6(ip) => {
+                        reply.extend_from_slice(&16u16.to_be_bytes());
+                        reply.extend_from_slice(&ip.octets());
+                    }
+                }
             }
             let _ = socket.send_to(&reply, peer).await;
         }
@@ -621,6 +641,75 @@ async fn sniffer_no_rewrite_keeps_original_dial_candidates_after_ip_rule() {
         "IP-CIDR,127.0.0.3/32,DIRECT,no-resolve",
     )
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tcp_direct_uses_dedicated_dns_after_the_ip_rule_resolves_a_domain() {
+    let (main_dns, main_queries) = spawn_record_dns(Some(Ipv4Addr::new(127, 0, 0, 2)), None);
+    let (direct_dns, direct_queries) = spawn_record_dns(None, Some(Ipv6Addr::LOCALHOST));
+    let listener = TcpListener::bind("[::1]:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = format!(
+        r#"mixed-port: {}
+ipv6: true
+dns:
+  enable: true
+  ipv6: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.19.0.1/16
+  fake-ip-range6: 'fd00:beef::1/96'
+  nameserver: ['udp://127.0.0.1:{main_dns}']
+  direct-nameserver: ['udp://127.0.0.1:{direct_dns}']
+sniffer:
+  enable: true
+  parse-pure-ip: true
+  force-dns-mapping: false
+  override-destination: true
+  sniff: {{HTTP: {{ports: [{port}]}}}}
+rules: ['IP-CIDR,127.0.0.2/32,DIRECT', 'IP-CIDR6,::1/128,DIRECT,no-resolve', 'MATCH,REJECT']
+"#,
+        free_port(),
+    );
+    let device = Device::start(&config, TunnelOptions::default());
+    let mut question = vec![0x13, 0x37, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    question.extend_from_slice(b"\x06mapped\x04test\0\0\x1c\0\x01");
+    let dns_source = SocketAddr::new(DEVICE_IP, device.next_port());
+    let reply = tunnel_udp_exchange(&device, dns_source, "198.19.0.1:53".parse().unwrap(), &question).await;
+    assert_eq!(&reply[6..8], &[0, 1]);
+    let fake = IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&reply[reply.len() - 16..]).unwrap()));
+    assert_eq!(fake, "fd00:beef::4".parse::<IpAddr>().unwrap());
+
+    for (ip, payload, expects_dns) in [
+        (fake, b"mapped flow".as_slice(), true),
+        (IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), b"GET / HTTP/1.1\r\nHost: rewrite.test\r\n\r\n", true),
+        (IpAddr::V6(Ipv6Addr::LOCALHOST), b"literal flow", false),
+    ] {
+        let main_before = main_queries.load(Ordering::Relaxed);
+        let direct_before = direct_queries.load(Ordering::Relaxed);
+        let target = SocketAddr::new(ip, port);
+        let source = device.next_port();
+        device.send_tcp(source, target, 1000, 0, FLAG_SYN, &[]);
+        let packets = device.wait_tcp(source, target, FLAG_SYN | FLAG_ACK).await;
+        let ack = packet_for(&packets, source, target, FLAG_SYN | FLAG_ACK).unwrap().seq;
+        device.send_tcp(source, target, 1001, ack.wrapping_add(1), FLAG_ACK | FLAG_PSH, payload);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut received = vec![0; payload.len()];
+            socket.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, payload);
+            socket.write_all(b"pong").await.unwrap();
+        }).await.expect("DIRECT reaches the real IPv6 endpoint");
+        device.sink.wait_for(|packets| {
+            packets.iter().any(|packet| {
+                parse_segment(packet).is_ok_and(|segment| {
+                    segment.src == target.ip() && segment.dst_port == source && segment.payload == b"pong"
+                })
+            })
+        }).await;
+        assert_eq!(main_queries.load(Ordering::Relaxed) > main_before, expects_dns);
+        assert_eq!(direct_queries.load(Ordering::Relaxed) > direct_before, expects_dns);
+    }
+    device.tunnel.stop();
 }
 
 async fn verify_fake_ip_http_without_rewriting(original_hosts: &str, rule: &str) {
@@ -1651,6 +1740,73 @@ rules: ['DOMAIN,first.test,DIRECT', 'DOMAIN,second.test,DIRECT', 'MATCH,REJECT']
     let mut unexpected = [0; 32];
     assert!(tokio::time::timeout(Duration::from_millis(100), first.recv_from(&mut unexpected)).await.is_err());
     device.tunnel.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn udp_direct_selects_one_peer_from_dedicated_dns_or_the_rule_address() {
+    let ipv4 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = ipv4.local_addr().unwrap().port();
+    let ipv6 = UdpSocket::bind(("::1", port)).await.unwrap();
+    let (main_dns, _) = spawn_record_dns(Some(Ipv4Addr::LOCALHOST), Some(Ipv6Addr::LOCALHOST));
+    let (direct_dns, direct_queries) = spawn_record_dns(None, Some(Ipv6Addr::LOCALHOST));
+
+    for (outbound, dedicated, enable_ipv6, expected_v6) in [
+        ("DIRECT", true, true, Some(true)),
+        ("local", true, true, Some(true)),
+        ("DIRECT", false, true, Some(false)),
+        ("local", false, true, Some(true)),
+        ("DIRECT", false, false, Some(false)),
+        ("local", false, false, None),
+    ] {
+        let direct_before = direct_queries.load(Ordering::Relaxed);
+        let direct_config = if dedicated {
+            format!("  direct-nameserver: ['udp://127.0.0.1:{direct_dns}']\n")
+        } else {
+            String::new()
+        };
+        let config = format!(
+            r#"mixed-port: {}
+ipv6: {enable_ipv6}
+dns:
+  enable: true
+  ipv6: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.19.0.1/16
+  nameserver: ['udp://127.0.0.1:{main_dns}']
+{direct_config}proxies: [{{name: local, type: direct, ip-version: ipv6}}]
+rules: ['IP-CIDR,127.0.0.1/32,{outbound}', 'MATCH,REJECT']
+"#,
+            free_port(),
+        );
+        let device = Device::start(&config, TunnelOptions::default());
+        let mut question = vec![0x13, 0x37, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        question.extend_from_slice(b"\x03udp\x04test\0\0\x01\0\x01");
+        let dns_source = SocketAddr::new(DEVICE_IP, device.next_port());
+        let reply = tunnel_udp_exchange(&device, dns_source, "198.19.0.1:53".parse().unwrap(), &question).await;
+        assert_eq!(&reply[6..8], &[0, 1]);
+        let fake = IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&reply[reply.len() - 4..]).unwrap()));
+        let source = SocketAddr::new(DEVICE_IP, device.next_port());
+        let target = SocketAddr::new(fake, port);
+        let payload = b"one peer only";
+        let mut unexpected = [0; 32];
+        if let Some(expected_v6) = expected_v6 {
+            let (selected, other) = if expected_v6 { (&ipv6, &ipv4) } else { (&ipv4, &ipv6) };
+            let (reply, ()) = tokio::join!(
+                tunnel_udp_exchange(&device, source, target, payload),
+                echo_tunnel_datagram(selected, payload),
+            );
+            assert_eq!(reply, payload);
+            assert!(tokio::time::timeout(Duration::from_millis(50), other.recv_from(&mut unexpected)).await.is_err());
+        } else {
+            let dropped_before = device.tunnel.stats().dropped_inbound;
+            send_tunnel_udp(&device, source, target, payload);
+            wait_dropped_udp(&device, dropped_before + 1).await;
+            assert!(ipv4.try_recv_from(&mut unexpected).is_err());
+            assert!(ipv6.try_recv_from(&mut unexpected).is_err());
+        }
+        assert_eq!(direct_queries.load(Ordering::Relaxed) > direct_before, dedicated);
+        device.tunnel.stop();
+    }
 }
 
 async fn echo_tunnel_datagram(socket: &UdpSocket, expected: &[u8]) {
