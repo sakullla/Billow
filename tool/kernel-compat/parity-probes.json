@@ -1,0 +1,18 @@
+[
+  {
+    "entries": ["behavior/mixed-http-connect"],
+    "case": "behavior",
+    "kind": "runtime",
+    "collector": "kernel-compat-report",
+    "fixture": "tool/kernel-compat/fixtures/direct-echo.yaml",
+    "platforms": ["windows", "macos", "linux"]
+  },
+  {
+    "entries": ["behavior/mixed-http-forward"],
+    "case": "behavior",
+    "kind": "runtime",
+    "collector": "kernel-compat-report",
+    "fixture": "tool/kernel-compat/fixtures/forward-echo.yaml",
+    "platforms": ["windows", "macos", "linux"]
+  }
+]
