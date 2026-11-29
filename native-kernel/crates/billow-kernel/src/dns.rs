@@ -1967,8 +1967,11 @@ fn write_fake_ip_state(path: &std::path::Path, state: &SavedFakeIp) -> io::Resul
 
 impl FakeIpPool {
     fn new(prefix: &IpNet) -> Result<FakeIpPool, DnsError> {
-        let range = PoolRange::new(prefix)?;
-        Ok(FakeIpPool {
+        Ok(Self::from_range(PoolRange::new(prefix)?))
+    }
+
+    fn from_range(range: PoolRange) -> Self {
+        Self {
             state: Arc::new(Mutex::new(FakeIpState {
                 range,
                 parked: false,
@@ -1979,7 +1982,7 @@ impl FakeIpPool {
                 by_ip: HashMap::new(),
                 retired: Default::default(),
             })),
-        })
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, FakeIpState> {
@@ -2046,25 +2049,36 @@ impl FakeIpPool {
     }
 
     fn restore_family(family: &mut Option<Self>, saved: SavedFakeIpPool, ttl: u32, ipv4: bool) {
-        if let Some(prefix) = saved.parked_prefix {
-            if saved.first.is_ipv4() != ipv4 {
-                return;
-            }
-            let Ok(prefix) = IpNet::new(add_offset(saved.first, u128::MAX - 3), prefix) else {
-                return;
-            };
-            let Ok(previous) = Self::new(&prefix) else {
-                return;
-            };
-            let range = previous.state().range;
-            if range.first != saved.first || range.last != saved.last {
-                return;
-            }
-            previous.restore(saved, ttl);
-            Self::carry_family(family, &previous.park());
-        } else if let Some(pool) = family {
-            pool.restore(saved, ttl);
+        // Configuration can remove or replace a pool while the kernel is
+        // stopped. Active and legacy snapshots record bounds without a prefix.
+        if saved.first.is_ipv4() != ipv4 {
+            return;
         }
+        let network = add_offset(saved.first, u128::MAX - 3);
+        let inferred_prefix = match (network, saved.last) {
+            (IpAddr::V4(start), IpAddr::V4(end)) => (u32::from(start) ^ u32::from(end)).leading_zeros(),
+            (IpAddr::V6(start), IpAddr::V6(end)) => (u128::from(start) ^ u128::from(end)).leading_zeros(),
+            _ => return,
+        };
+        let bits = saved.parked_prefix.unwrap_or(inferred_prefix as u8);
+        let Ok(prefix) = IpNet::new(network, bits) else {
+            return;
+        };
+        let Ok(range) = PoolRange::new(&prefix) else {
+            return;
+        };
+        if range.first != saved.first || range.last != saved.last {
+            return;
+        }
+        if let Some(pool) = family {
+            if pool.state().range == range {
+                pool.restore(saved, ttl);
+                return;
+            }
+        }
+        let previous = Self::from_range(range);
+        previous.restore(saved, ttl);
+        Self::carry_family(family, &previous);
     }
 
     fn carry_family(family: &mut Option<Self>, old: &Self) {

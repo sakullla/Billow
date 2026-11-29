@@ -1786,6 +1786,135 @@ rules: ['MATCH,DIRECT']
 }
 
 #[tokio::test]
+async fn fake_ip_cold_start_parks_omitted_family_from_active_cache() {
+    let upstream = spawn_udp_dns(HashMap::new());
+    let config = format!(
+        r#"mixed-port: {}
+ipv6: true
+profile: {{store-fake-ip: true}}
+hosts: {{'native.test': '::1'}}
+dns:
+  enable: true
+  ipv6: true
+  enhanced-mode: fake-ip
+  fake-ip-ttl: 60
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-range6: 'fd00:beef::1/96'
+  nameserver: ['udp://127.0.0.1:{}']
+rules: ['MATCH,DIRECT']
+"#,
+        free_port(),
+        upstream.port,
+    );
+    for legacy in [false, true] {
+        let cache = std::env::temp_dir().join(format!("billow-fake-ip-cold-remove-{}", free_port()));
+        let start = |yaml: &str| {
+            let loaded = load_config(yaml, "dns-cold-remove-family.yaml").unwrap();
+            let options = billow_kernel::KernelOptions {
+                cache_dir: Some(cache.clone()),
+                ..Default::default()
+            };
+            Kernel::start_with_options(&loaded, None, cache.clone(), Limits::default(), &options)
+                .unwrap().0
+        };
+        let mut kernel = start(&config);
+        let dns = kernel.dns().unwrap();
+        let active_v4 = issue_fake_ip(&dns, "cached.test", TYPE_A).await;
+        let old_v6 = issue_fake_ip(&dns, "cached.test", TYPE_AAAA).await;
+        drop(dns);
+        kernel.stop().unwrap();
+        drop(kernel);
+
+        let path = cache.join("fake-ip.json");
+        let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(saved["v6"].get("parked_prefix").is_none());
+        if legacy {
+            for family in ["v4", "v6"] {
+                saved[family].as_object_mut().unwrap().remove("leased_seconds");
+            }
+            std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        }
+
+        // Change the configuration while stopped, so no live reload can
+        // supply an already parked copy of the old IPv6 pool.
+        let without_v6 = config.replace("  fake-ip-range6: 'fd00:beef::1/96'\n", "");
+        let mut restarted = start(&without_v6);
+        let dns = restarted.dns().unwrap();
+        assert!(dns.is_fake_ip(old_v6), "legacy cache: {legacy}");
+        assert!(dns.pre_handle("", Some(old_v6)).is_err());
+        let authority = SocketAddr::new(old_v6, 443);
+        let (_stream, status) = http_connect(restarted.listen_addr(), &authority.to_string()).await.unwrap();
+        assert!(status.contains("502"), "{status}");
+        let answer = dns.answer_query(&dns_query_packet("cached.test", TYPE_AAAA)).await;
+        assert_eq!(answer[3] & 0x0f, 0);
+        assert_eq!(&answer[6..8], &[0, 0]);
+        assert_eq!(issue_fake_ip(&dns, "native.test", TYPE_AAAA).await, IpAddr::V6(Ipv6Addr::LOCALHOST));
+        assert_eq!(issue_fake_ip(&dns, "cached.test", TYPE_A).await, active_v4);
+        restarted.stop().unwrap();
+        let _ = std::fs::remove_dir_all(cache);
+    }
+}
+
+#[tokio::test]
+async fn fake_ip_cold_start_carries_valid_replaced_ranges_from_active_cache() {
+    let upstream = spawn_udp_dns(HashMap::new());
+    let config = format!(
+        r#"mixed-port: {}
+profile: {{store-fake-ip: true}}
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-ttl: 60
+  fake-ip-range: 198.18.0.1/16
+  nameserver: ['udp://127.0.0.1:{}']
+"#,
+        free_port(),
+        upstream.port,
+    );
+    let cache = std::env::temp_dir().join(format!("billow-fake-ip-cold-replace-{}", free_port()));
+    let start = |yaml: &str| {
+        let loaded = load_config(yaml, "dns-cold-replace-family.yaml").unwrap();
+        let options = billow_kernel::KernelOptions {
+            cache_dir: Some(cache.clone()),
+            ..Default::default()
+        };
+        Kernel::start_with_options(&loaded, None, cache.clone(), Limits::default(), &options)
+            .unwrap().0
+    };
+    let mut kernel = start(&config);
+    let old = issue_fake_ip(&kernel.dns().unwrap(), "old.test", TYPE_A).await;
+    kernel.stop().unwrap();
+    drop(kernel);
+    let path = cache.join("fake-ip.json");
+    let active = std::fs::read(&path).unwrap();
+
+    for (replacement, expected) in [
+        ("198.19.0.1/16", "198.19.0.4"),
+        ("198.18.0.1/29", "198.18.0.5"),
+    ] {
+        std::fs::write(&path, &active).unwrap();
+        let mut restarted = start(&config.replace("198.18.0.1/16", replacement));
+        let dns = restarted.dns().unwrap();
+        assert_eq!(dns.pre_handle("", Some(old)), Ok(("old.test".into(), None)));
+        // Issue a different name first to verify the overlap is protected by
+        // the restored lease itself, without a fresh query for the old name.
+        assert_eq!(issue_fake_ip(&dns, "new.test", TYPE_A).await, expected.parse::<IpAddr>().unwrap());
+        assert_eq!(issue_fake_ip(&dns, "old.test", TYPE_A).await, old);
+        restarted.stop().unwrap();
+    }
+
+    let mut malformed: serde_json::Value = serde_json::from_slice(&active).unwrap();
+    malformed["v4"]["last"] = serde_json::Value::String("198.18.255.254".into());
+    std::fs::write(&path, serde_json::to_vec(&malformed).unwrap()).unwrap();
+    let mut restarted = start(&config.replace("198.18.0.1/16", "198.19.0.1/16"));
+    let dns = restarted.dns().unwrap();
+    assert!(dns.find_host_by_ip(old).is_none());
+    assert!(!dns.is_fake_ip(old));
+    restarted.stop().unwrap();
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+#[tokio::test]
 async fn fake_ip_legacy_persistence_protects_a_still_advertised_slot_after_reload() {
     let upstream = spawn_udp_dns(HashMap::new());
     let config = format!(
