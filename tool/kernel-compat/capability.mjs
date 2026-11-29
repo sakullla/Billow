@@ -35,10 +35,9 @@ function lineOf(text, index) {
   return text.slice(0, index).split('\n').length
 }
 
-// Reads a Go struct block by name and returns its fields with tags.
-export function goStructFields(source, structName) {
+function goStructBody(source, structName) {
   const start = source.search(new RegExp(`type ${structName} struct \\{`))
-  if (start < 0) return []
+  if (start < 0) return null
   const open = source.indexOf('{', start)
   let depth = 0
   let end = open
@@ -52,9 +51,16 @@ export function goStructFields(source, structName) {
       }
     }
   }
-  const body = source.slice(open + 1, end)
+  return { body: source.slice(open + 1, end), offset: open + 1 }
+}
+
+// Reads a Go struct block by name and returns its fields with tags.
+export function goStructFields(source, structName) {
+  const block = goStructBody(source, structName)
+  if (!block) return []
   const fields = []
-  let offset = open + 1
+  const { body } = block
+  let offset = block.offset
   for (const line of body.split('\n')) {
     const parsed = /^\s*([A-Z]\w*)\s+([^\s`]+)(?:\s+`([^`]*)`)?/.exec(line)
     if (parsed) {
@@ -80,11 +86,148 @@ export function goSwitchCases(source, switchPattern) {
   for (const match of chunk.matchAll(pattern)) {
     const labels = [...match[1].matchAll(/"([^"]+)"/g)].map((label) => label[1])
     const constructor = /(?:outbound|outboundgroup|IN|inbound|RC)\.[A-Z]\w+\(/.exec(match[2])?.[0]?.replace('(', '') ?? null
+    const optionType = /&(?:outbound|IN)\.(\w+)\{/.exec(match[2])?.[1] ?? null
     for (const label of labels) {
-      cases.push({ value: label, constructor, line: lineOf(source, start + match.index) })
+      cases.push({ value: label, constructor, optionType, line: lineOf(source, start + match.index) })
     }
   }
   return cases
+}
+
+// Capture explicit values from the gofmt-formatted pinned default constructor. Values are
+// Go expressions, not evaluated assumptions about what each shipped binary does.
+function configDefaults(source) {
+  const defaults = new Map()
+  const start = source.indexOf('return &RawConfig{', source.indexOf('func DefaultRawConfig('))
+  if (start === -1) return defaults
+  const sections = []
+  const lines = source.slice(start).split('\n')
+  const firstLine = lineOf(source, start)
+  for (let index = 1; index < lines.length; index += 1) {
+    const line = lines[index]
+    if (/^\t\}/.test(line)) break
+    const field = /^(\t{2,})(\w+):\s+(.+)$/.exec(line)
+    if (!field) continue
+    const [, indent, name, body] = field
+    const level = indent.length - 2
+    while (sections.length > level) sections.pop()
+    if (sections.length !== level) continue
+    if (/^Raw\w+\{$/.test(body)) {
+      sections.push(name)
+      continue
+    }
+    const sourceRef = `config/config.go:${firstLine + index}`
+    const withoutComment = (value) => value.replace(/("(?:[^"\\]|\\.)*")|\/\/.*$/g, '$1').trim()
+    let value = withoutComment(body).replace(/,$/, '')
+    if (value.endsWith('{')) {
+      while (index + 1 < lines.length && lines[index + 1].startsWith(`${indent}\t`)) {
+        value += ` ${withoutComment(lines[++index])}`
+      }
+      if (lines[index + 1] !== `${indent}},`) continue
+      index += 1
+      value += ' }'
+    }
+    defaults.set([...sections, name].join('.'), { expression: value, source: sourceRef })
+  }
+  return defaults
+}
+
+async function taggedOptionTypes(tree, files) {
+  const structs = new Map()
+  for (const file of files) {
+    const source = await readFile(file, 'utf8')
+    const ref = relative(tree, file).replaceAll('\\', '/')
+    for (const match of source.matchAll(/^type (\w+) struct \{/gm)) {
+      const block = goStructBody(source, match[1])
+      if (!block) continue
+      const fields = []
+      let offset = block.offset
+      for (const line of block.body.split('\n')) {
+        const tagged = /^\s*\w+\s+(\S+)\s+`[^`]*?\b(proxy|inbound|group|provider):"([^",]*)(?:,[^"]*)?"/.exec(line)
+        const embedded = /^\s*(\w+(?:\.\w+)?)\s*(?:\/\/.*)?$/.exec(line)
+        if (tagged?.[3] && tagged[3] !== '-') {
+          fields.push({ name: tagged[3], goType: tagged[1], source: `${ref}:${lineOf(source, offset)}` })
+        } else if (embedded) {
+          fields.push({ embedded: embedded[1].split('.').at(-1) })
+        }
+        offset += line.length + 1
+      }
+      if (fields.length) structs.set(match[1], fields)
+    }
+  }
+  return structs
+}
+
+function resolveOptions(structs, type, prefix = '', ancestors = new Set()) {
+  const name = type?.replace(/^\[\]|^\*/, '').split('.').at(-1)
+  const fields = structs.get(name)
+  if (!fields || ancestors.has(name)) return []
+  const seen = new Set([...ancestors, name])
+  const options = new Map()
+  for (const field of fields) {
+    if (field.embedded) {
+      for (const option of resolveOptions(structs, field.embedded, prefix, seen)) options.set(option.name, option)
+    } else {
+      const key = `${prefix}${field.name}`
+      options.set(key, { name: key, source: field.source })
+      for (const option of resolveOptions(structs, field.goType, `${key}.`, seen)) options.set(option.name, option)
+    }
+  }
+  return [...options.values()]
+}
+
+async function controllerRoutes(tree, files) {
+  const handlers = new Map()
+  for (const file of files) {
+    const source = await readFile(file, 'utf8')
+    const ref = relative(tree, file).replaceAll('\\', '/')
+    let statements = null
+    const scopes = []
+    for (const [index, line] of source.split('\n').entries()) {
+      const handler = /^func (\w+)\(/.exec(line)?.[1]
+      if (handler && (handler === 'router' || handler.endsWith('Router'))) {
+        statements = []
+        scopes.length = 0
+        handlers.set(handler, statements)
+      } else if (line === '}') {
+        statements = null
+      }
+      if (!statements) continue
+      const match = /^(\t+)r\.(Get|Post|Put|Delete|Patch|Route|Mount)\("([^"]*)",\s*(.*)/.exec(line)
+      if (!match) continue
+      const [, indent, method, path, target] = match
+      while (scopes.length && scopes.at(-1).depth >= indent.length) scopes.pop()
+      if (method === 'Route' || (method === 'Mount' && target.startsWith('func('))) {
+        scopes.push({ depth: indent.length, path })
+        continue
+      }
+      statements.push({ method, path: [...scopes.map((scope) => scope.path), path].join('').replace(/\/$/, ''),
+        target: /^(\w+)\(\)/.exec(target)?.[1], source: `${ref}:${index + 1}` })
+    }
+  }
+
+  const routes = new Map()
+  function visit(handler, prefix, ancestors) {
+    if (ancestors.includes(handler)) return
+    for (const route of handlers.get(handler) ?? []) {
+      const path = `${prefix}${route.path}`
+      if (route.method === 'Mount') visit(route.target, path, [...ancestors, handler])
+      else {
+        const method = route.method.toUpperCase()
+        routes.set(`${method} ${path || '/'}`, { method, path: path || '/', source: route.source })
+      }
+    }
+  }
+  visit('router', '', [])
+  return [...routes.values()]
+}
+
+function rawConfigFields(source, defaults, struct, ancestry) {
+  return goStructFields(source, struct).map((field) => {
+    const path = [...ancestry, field.name]
+    return { ...field, referenceDefault: defaults.get(path.join('.')),
+      nested: /^Raw\w+$/.test(field.goType) ? rawConfigFields(source, defaults, field.goType, path) : undefined }
+  })
 }
 
 async function walk(root, filter = () => true) {
@@ -107,7 +250,7 @@ export function platformEvidence(files, root) {
   const tags = new Map()
   const suffixes = new Map()
   for (const file of files) {
-    const name = relative(root, file)
+    const name = relative(root, file).replaceAll('\\', '/')
     const match = /_(windows|darwin|linux|android|ios|freebsd|openbsd|netbsd|unix|other|posix|mips|arm64|amd64|386)\.go$/.exec(name)
     if (match) {
       const list = suffixes.get(match[1]) ?? []
@@ -129,7 +272,7 @@ export function buildTags(files, root) {
       if (match) {
         const value = match[1].trim()
         const list = found.get(value) ?? []
-        list.push(relative(root, file))
+        list.push(relative(root, file).replaceAll('\\', '/'))
         found.set(value, list)
       }
     }
@@ -153,10 +296,15 @@ export async function generateCapabilities(tree, { version, commit, archiveSha25
   const rules = await read(tree, 'rules/parser.go')
   const goMod = await read(tree, 'go.mod')
   const files = await walk(tree, (path) => path.endsWith('.go'))
+  const defaults = configDefaults(config)
+  const outboundTypes = await taggedOptionTypes(tree, files.filter((file) => relative(tree, file).replaceAll('\\', '/').startsWith('adapter/outbound/')))
+  const listenerTypes = await taggedOptionTypes(tree, files.filter((file) => relative(tree, file).replaceAll('\\', '/').startsWith('listener/inbound/')))
+  const providerTypes = await taggedOptionTypes(tree, [
+    join(tree, 'adapter/provider/parser.go'), join(tree, 'rules/provider/parse.go'),
+  ])
+  const sharedGroupTypes = await taggedOptionTypes(tree, [join(tree, 'adapter/outboundgroup/parser.go')])
   const rawConfig = goStructFields(config, 'RawConfig')
-  const nestedStructs = [...new Set(rawConfig.map((field) => field.goType).filter((type) => /^Raw\w+$/.test(type)))]
-  const nested = {}
-  for (const name of nestedStructs) nested[name] = goStructFields(config, name)
+  const routes = await controllerRoutes(tree, files.filter((file) => relative(tree, file).replaceAll('\\', '/').startsWith('hub/route/')))
   const freeFormTypes = new Set(['map[string]map[string]any', '[]map[string]any', 'map[string]any', '[]LC.Tunnel'])
   const unmapped = []
   for (const field of rawConfig) {
@@ -172,8 +320,9 @@ export async function generateCapabilities(tree, { version, commit, archiveSha25
   // A handler that is only constructed under a build tag (for example gvisor-backed TUN) is
   // reported with that tag instead of being assumed available everywhere.
   const gated = []
+  const tags = buildTags(files, tree)
   for (const protocol of protocols) {
-    const hit = buildTags(files, tree).find((tag) => tag.locations.some((path) => path.includes(protocol.value)))
+    const hit = tags.find((tag) => tag.locations.some((path) => path.includes(protocol.value)))
     if (hit) gated.push({ kind: 'protocol', name: protocol.value, tag: hit.expression })
   }
   const rustMapping = loadRustMapping()
@@ -207,17 +356,26 @@ export async function generateCapabilities(tree, { version, commit, archiveSha25
       goName: field.name,
       goType: field.goType,
       source: `config/config.go:${field.line}`,
-      nested: /^Raw\w+$/.test(field.goType) ? { struct: field.goType, fields: nested[field.goType] } : null,
+      referenceDefault: defaults.get(field.name),
+      referenceOptions: field.yaml === 'proxy-providers' ? resolveOptions(providerTypes, 'proxyProviderSchema')
+        : field.yaml === 'rule-providers' ? resolveOptions(providerTypes, 'ruleProviderSchema') : undefined,
+      nested: /^Raw\w+$/.test(field.goType) ? { struct: field.goType,
+        fields: rawConfigFields(config, defaults, field.goType, [field.name]) } : null,
       rustMapping: mapEntry('configFields', field.yaml ?? field.name, rustMapping),
     })),
-    proxies: protocols.map((entry) => ({ type: entry.value, constructor: entry.constructor, source: `adapter/parser.go:${entry.line}`, rustMapping: mapEntry('proxies', entry.value, rustMapping) })),
-    listeners: inboundTypes.map((entry) => ({ type: entry.value, constructor: entry.constructor, source: `listener/parse.go:${entry.line}`, rustMapping: mapEntry('listeners', entry.value, rustMapping) })),
-    groups: groupTypes.map((entry) => ({ type: entry.value, constructor: entry.constructor, source: `adapter/outboundgroup/parser.go:${entry.line}`, rustMapping: mapEntry('groups', entry.value, rustMapping) })),
+    proxies: protocols.map((entry) => ({ type: entry.value, constructor: entry.constructor, source: `adapter/parser.go:${entry.line}`,
+      referenceOptions: [...resolveOptions(outboundTypes, entry.optionType), ...resolveOptions(outboundTypes, 'SingMuxOption', 'smux.')],
+      rustMapping: mapEntry('proxies', entry.value, rustMapping) })),
+    listeners: inboundTypes.map((entry) => ({ type: entry.value, constructor: entry.constructor, source: `listener/parse.go:${entry.line}`,
+      referenceOptions: resolveOptions(listenerTypes, entry.optionType), rustMapping: mapEntry('listeners', entry.value, rustMapping) })),
+    groups: groupTypes.map((entry) => ({ type: entry.value, constructor: entry.constructor, source: `adapter/outboundgroup/parser.go:${entry.line}`,
+      referenceOptions: entry.value === 'relay' ? [] : resolveOptions(sharedGroupTypes, 'GroupCommonOption'), rustMapping: mapEntry('groups', entry.value, rustMapping) })),
     rules: ruleTypes.map((entry) => ({ type: entry.value, source: `rules/parser.go:${entry.line}`, rustMapping: mapEntry('rules', entry.value, rustMapping) })),
+    controllerRoutes: routes,
     platforms: {
       desktopTargets: [],
       androidBuildTags: androidTags,
-      buildTags: buildTags(files, tree),
+      buildTags: tags,
       byFileSuffix: platformEvidence(files, tree).byFileSuffix,
       gated,
     },

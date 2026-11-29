@@ -41,7 +41,7 @@ test('manifests agree and keep undeclared facts as notes', async () => {
   assert.equal(check.desktopSourceCommit, null)
   assert.ok(check.notes.some((note) => note.includes('undeclared')))
   assert.equal(checkManifests(desktop, { ...android, version: 'v0.0.0' }).ok, false)
-  assert.equal(currentTarget(), 'darwin-aarch64')
+  assert.ok(check.targets.some(({ target }) => target === currentTarget()), 'the host baseline is named in the manifest')
 })
 
 test('baseline is selected by manifest and refuses unpackaged targets', async () => {
@@ -362,7 +362,6 @@ test('a kernel that never answers is reported as a timeout, not a pass', async (
       "net.createServer(() => {}).listen(port, '127.0.0.1')",
       '',
     ].join('\n'))
-    await (await import('node:fs/promises')).chmod(stub, 0o755)
     const fixturePath = resolve(output, 'timeout.yaml')
     await (await import('node:fs/promises')).writeFile(fixturePath, [
       'mixed-port: 0',
@@ -382,7 +381,7 @@ test('a kernel that never answers is reported as a timeout, not a pass', async (
       '',
     ].join('\n'))
     const { report } = await runDifferential({
-      kernels: [{ engine: 'mihomo', path: stub }],
+      kernels: [{ engine: 'mihomo', path: process.execPath, prefixArgs: [stub] }],
       fixtures: [fixturePath],
       reportDir: output,
       probe: { probe: { status: 'built', binary: probe.probe.binary }, source: null },

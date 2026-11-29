@@ -5,7 +5,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { createHash } from 'node:crypto'
 import { cp, mkdtemp, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
-import { resolve, join } from 'node:path'
+import { resolve, join, relative } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { defaultCacheDir, ensureDir, fetchVerified, readManifests, sha256 } from './manifest.mjs'
 
@@ -16,22 +16,26 @@ const probeDir = fileURLToPath(new URL('./probe/', import.meta.url))
 // without trusting the archive alone. The tarball's embedded commit is not preserved by
 // codeload, so the pinned revision is written as .git-commit by the lock step.
 async function treeDigest(root) {
+  const digest = createHash('sha256')
+  for (const path of await treeFiles(root)) {
+    if (path === '.git-commit') continue
+    digest.update(`/${path}`)
+    digest.update(await readFile(join(root, path)))
+  }
+  return digest.digest('hex')
+}
+
+async function treeFiles(root) {
   const files = []
   async function walk(directory) {
     for (const entry of await readdir(directory, { withFileTypes: true })) {
       const path = join(directory, entry.name)
       if (entry.isDirectory()) await walk(path)
-      else if (entry.isFile() && entry.name !== '.git-commit') files.push(path)
+      else if (entry.isFile()) files.push(relative(root, path).replaceAll('\\', '/'))
     }
   }
   await walk(root)
-  files.sort()
-  const digest = createHash('sha256')
-  for (const path of files) {
-    digest.update(path.slice(root.length))
-    digest.update(await readFile(path))
-  }
-  return digest.digest('hex')
+  return files.sort()
 }
 
 function readPinnedCommit(goMod) {
@@ -59,16 +63,21 @@ export async function verifySource(tree, { ref, archiveSha256, declared, goVersi
   checks.push({ name: 'manifest-toolchain', expected: goVersion, observed: goVersion, ok: true })
   const selfVersion = readPinnedCommit(goMod)
   checks.push({ name: 'module-pin', expected: null, observed: selfVersion, ok: true })
-  for (const tag of tags) {
-    const hits = await grepTree(tree, `//go:build ${tag}`).catch(() => [])
-    checks.push({ name: `build-tag:${tag}`, expected: 'present', observed: hits.length, ok: hits.length > 0 })
+  const tagUsages = []
+  const tagCounts = new Map(tags.map((tag) => [tag, 0]))
+  for (const path of await treeFiles(tree)) {
+    if (!path.endsWith('.go')) continue
+    const source = await readFile(join(tree, path), 'utf8')
+    if (!source.includes('//go:build')) continue
+    tagUsages.push(`/${path}`)
+    for (const tag of tags) {
+      if (source.includes(`//go:build ${tag}`)) tagCounts.set(tag, tagCounts.get(tag) + 1)
+    }
   }
-  return { checks, problems, goDirective: directive, modulePin: selfVersion, tagUsages: await grepTree(tree, '//go:build').catch(() => []) }
-}
-
-async function grepTree(tree, pattern) {
-  const { stdout } = await run('grep', ['-rlF', '--include=*.go', pattern, tree], { maxBuffer: 32 * 1024 * 1024 })
-  return stdout.split('\n').filter(Boolean).map((path) => path.slice(tree.length))
+  for (const [tag, hits] of tagCounts) {
+    checks.push({ name: `build-tag:${tag}`, expected: 'present', observed: hits, ok: hits > 0 })
+  }
+  return { checks, problems, goDirective: directive, modulePin: selfVersion, tagUsages }
 }
 
 export async function lockSource({ cacheDir = defaultCacheDir, version, commit = null, archiveSha256 = null, goVersion, tags = [] } = {}) {
@@ -79,7 +88,8 @@ export async function lockSource({ cacheDir = defaultCacheDir, version, commit =
   const lockPath = `${sourceRoot}.json`
   let lock = JSON.parse(await readFile(lockPath, 'utf8').catch(() => 'null'))
   const treeExists = await stat(sourceRoot).catch(() => null)
-  if (!lock || !treeExists) {
+  if (lock?.digestFormat !== 'portable-paths-v1' || !treeExists?.isDirectory() || await treeDigest(sourceRoot) !== lock.treeSha256
+    || (archiveSha256 && lock.archiveSha256 !== archiveSha256)) {
     const archivePath = resolve(cacheDir, 'source', `mihomo-${ref}.tar.gz`)
     const cachedArchive = await readFile(archivePath).catch(() => null)
     // A declared checksum is verified; an undeclared one is observed and recorded.
@@ -90,7 +100,6 @@ export async function lockSource({ cacheDir = defaultCacheDir, version, commit =
     }
     const archive = await readFile(archivePath)
     const observedArchiveSha256 = sha256(archive)
-    const sourceName = `mihomo-${ref}`
     const staging = await mkdtemp(resolve(cacheDir, 'source', 'extract-'))
     await run('tar', ['-xzf', archivePath, '-C', staging, '--no-same-owner'], { timeout: 120000 })
     const entries = await readdir(staging)
@@ -104,6 +113,7 @@ export async function lockSource({ cacheDir = defaultCacheDir, version, commit =
       archiveSha256: observedArchiveSha256,
       archiveSha256Declared: declaredSha256 ?? null,
       treeSha256: digest,
+      digestFormat: 'portable-paths-v1',
       notes: declaredSha256
         ? []
         : ['desktop manifest pins only binary checksums; the source release is identified by tag and the observed archive sha256 is recorded here'],
@@ -135,7 +145,7 @@ export async function buildProbe(source, { cacheDir = defaultCacheDir, version, 
   cacheDir = resolve(cacheDir)
   const tree = source.tree
   const outputDir = resolve(cacheDir, 'source', `probe-${source.ref}`)
-  const binary = resolve(outputDir, 'mihomo-probe')
+  const binary = resolve(outputDir, process.platform === 'win32' ? 'mihomo-probe.exe' : 'mihomo-probe')
   await ensureDir(outputDir)
   const stampPath = `${binary}.json`
   const probeSources = await readdir(join(probeDir, 'src'))
@@ -155,7 +165,7 @@ export async function buildProbe(source, { cacheDir = defaultCacheDir, version, 
   await mkdir(moduleDir, { recursive: true })
   for (const name of probeSources) await cp(join(probeDir, 'src', name), join(moduleDir, name))
   await cp(join(tree, 'go.sum'), join(work, 'go.sum'))
-  const goMod = template.replace('./mihomo', tree)
+  const goMod = template.replace('./mihomo', () => JSON.stringify(tree.replaceAll('\\', '/')))
     + `\n// Pinned by tool/kernel-compat/source.mjs from the locked Mihomo source.\n` + readRequireBlock(await readFile(join(tree, 'go.mod'), 'utf8'))
   await writeFile(join(work, 'go.mod'), goMod)
   try {

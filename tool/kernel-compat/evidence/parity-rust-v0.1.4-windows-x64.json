@@ -1,0 +1,3543 @@
+{
+  "format": "kernel-parity-baseline",
+  "version": 1,
+  "candidateCommit": "196ebc789e3960993abca243dbc94d1dfd8961cb",
+  "platform": "windows",
+  "target": "x86_64-pc-windows-msvc",
+  "runtime": {
+    "rust": {
+      "version": "0.1.4",
+      "sha256": "d8a11bff70e9f42c1a7b2bee6ca3523d473f92b821799ab8d2eece5d0d7fa218",
+      "provenance": "GitHub release installer, runtime package manifest"
+    },
+    "mihomo": {
+      "version": "v1.19.34",
+      "sha256": "3252ed9449c0e904fd07452b18366b90da77e14a5696e567de11d7839d6cf4b6",
+      "archiveSha256": "f6b855de8722781caea62686f0301f89625fc558d48c1103ffdd98dad7f7f488",
+      "provenance": "src-tauri/desktop-kernel.json"
+    }
+  },
+  "coverage": {
+    "windows": "Controlled release CLI differential; client integration and actual system proxy and TUN behavior still need package testing.",
+    "macos": "Current packaged runtime not exercised from the Windows host.",
+    "linux": "Current packaged runtime not exercised from the Windows host.",
+    "android": "Only generated Android configuration tested with desktop CLI; Android APK and system VPN need a device.",
+    "ios": "Current signed app, Packet Tunnel and physical device evidence not obtained."
+  },
+  "cases": {
+    "runner": {
+      "script": "tool/kernel-compat/runner.mjs",
+      "rawReportSha256": "83cac2b90681546859de8bbdfe63eb7228680430df8f99563ba3e25ebe6db217",
+      "summary": {
+        "cases": 7,
+        "kernelPass": 12,
+        "kernelFail": 2,
+        "kernelMissing": 0,
+        "referencePass": 7,
+        "referenceNotApplicable": 0,
+        "referenceUnavailable": false
+      },
+      "cases": [
+        {
+          "case": "fixtures/control-switch.yaml",
+          "input": {
+            "accept": true,
+            "flow": {
+              "proxyAccepted": true,
+              "echoSawMarkers": 2,
+              "markersSent": 2
+            },
+            "control": {
+              "p": "tagged-parent",
+              "c": "tagged-child",
+              "selector": "tagged-parent"
+            }
+          },
+          "observed": {
+            "mihomo": {
+              "status": "pass",
+              "category": "observed"
+            },
+            "rust": {
+              "status": "fail",
+              "category": "startup-failed"
+            },
+            "mihomo-probe": {
+              "status": "pass",
+              "category": "observed"
+            }
+          },
+          "endpointMarkers": {
+            "mihomo": 2,
+            "rust": null,
+            "mihomo-probe": 2
+          }
+        },
+        {
+          "case": "fixtures/direct-echo.yaml",
+          "input": {
+            "accept": true,
+            "flow": {
+              "proxyAccepted": true,
+              "echoSawMarkers": 1,
+              "markersSent": 1
+            },
+            "control": {}
+          },
+          "observed": {
+            "mihomo": {
+              "status": "pass",
+              "category": "observed"
+            },
+            "rust": {
+              "status": "pass",
+              "category": "observed"
+            },
+            "mihomo-probe": {
+              "status": "pass",
+              "category": "observed"
+            }
+          },
+          "endpointMarkers": {
+            "mihomo": 1,
+            "rust": 1,
+            "mihomo-probe": 1
+          }
+        },
+        {
+          "case": "fixtures/direct-ip.yaml",
+          "input": {
+            "accept": true,
+            "flow": {
+              "proxyAccepted": true,
+              "echoSawMarkers": 1,
+              "markersSent": 1
+            },
+            "control": {}
+          },
+          "observed": {
+            "mihomo": {
+              "status": "pass",
+              "category": "observed"
+            },
+            "rust": {
+              "status": "pass",
+              "category": "observed"
+            },
+            "mihomo-probe": {
+              "status": "pass",
+              "category": "observed"
+            }
+          },
+          "endpointMarkers": {
+            "mihomo": 1,
+            "rust": 1,
+            "mihomo-probe": 2
+          }
+        },
+        {
+          "case": "fixtures/forward-echo.yaml",
+          "input": {
+            "accept": true,
+            "flow": {
+              "proxyAccepted": true,
+              "echoSawMarkers": 1,
+              "markersSent": 1
+            },
+            "control": {}
+          },
+          "observed": {
+            "mihomo": {
+              "status": "pass",
+              "category": "observed"
+            },
+            "rust": {
+              "status": "pass",
+              "category": "observed"
+            },
+            "mihomo-probe": {
+              "status": "pass",
+              "category": "observed"
+            }
+          },
+          "endpointMarkers": {
+            "mihomo": 1,
+            "rust": 1,
+            "mihomo-probe": 1
+          }
+        },
+        {
+          "case": "fixtures/full-config.yaml",
+          "input": {
+            "accept": true,
+            "flow": {
+              "proxyAccepted": true,
+              "echoSawMarkers": 1,
+              "markersSent": 1
+            },
+            "control": {}
+          },
+          "observed": {
+            "mihomo": {
+              "status": "pass",
+              "category": "observed"
+            },
+            "rust": {
+              "status": "fail",
+              "category": "startup-failed"
+            },
+            "mihomo-probe": {
+              "status": "pass",
+              "category": "observed"
+            }
+          },
+          "endpointMarkers": {
+            "mihomo": 1,
+            "rust": null,
+            "mihomo-probe": 1
+          }
+        },
+        {
+          "case": "fixtures/invalid-rule-target.yaml",
+          "input": {
+            "accept": false,
+            "flow": {},
+            "control": {}
+          },
+          "observed": {
+            "mihomo": {
+              "status": "pass",
+              "category": "config-rejected-as-expected"
+            },
+            "rust": {
+              "status": "pass",
+              "category": "config-rejected-as-expected"
+            },
+            "mihomo-probe": {
+              "status": "pass",
+              "category": "config-rejected-as-expected"
+            }
+          },
+          "endpointMarkers": {
+            "mihomo": null,
+            "rust": null,
+            "mihomo-probe": null
+          }
+        },
+        {
+          "case": "fixtures/reject-fault.yaml",
+          "input": {
+            "accept": true,
+            "flow": {
+              "proxyAccepted": false,
+              "echoSawMarkers": 0,
+              "markersSent": 1
+            },
+            "control": {}
+          },
+          "observed": {
+            "mihomo": {
+              "status": "pass",
+              "category": "observed"
+            },
+            "rust": {
+              "status": "pass",
+              "category": "observed"
+            },
+            "mihomo-probe": {
+              "status": "pass",
+              "category": "observed"
+            }
+          },
+          "endpointMarkers": {
+            "mihomo": 0,
+            "rust": 0,
+            "mihomo-probe": 1
+          }
+        }
+      ]
+    },
+    "dns": {
+      "script": "tool/kernel-compat/t22-differential.mjs",
+      "rawReportSha256": "aed520ed8038ad944d6225483de765de73c718325b035244c8d3cbe7f9cb57c1",
+      "summary": {
+        "cases": 23,
+        "pass": 22,
+        "differ": 0,
+        "knownDifference": 0,
+        "unexpected": 0,
+        "startupFailed": 0,
+        "skipped": 1
+      },
+      "cases": [
+        {
+          "case": "a-record-udp",
+          "status": "pass",
+          "observed": {
+            "mihomo": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:1.2.3.4:60"
+                ]
+              }
+            ],
+            "rust": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:1.2.3.4:60"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "case": "nxdomain",
+          "status": "pass",
+          "observed": {
+            "mihomo": [
+              {
+                "rcode": 3,
+                "timeout": false,
+                "answers": []
+              }
+            ],
+            "rust": [
+              {
+                "rcode": 3,
+                "timeout": false,
+                "answers": []
+              }
+            ]
+          }
+        },
+        {
+          "case": "tcp-upstream",
+          "status": "pass",
+          "observed": {
+            "mihomo": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:10.0.0.2:60"
+                ]
+              }
+            ],
+            "rust": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:10.0.0.2:60"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "case": "nameserver-policy",
+          "status": "pass",
+          "observed": {
+            "mihomo": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:10.0.0.3:60"
+                ]
+              },
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:10.0.0.3:60"
+                ]
+              },
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:1.2.3.4:60"
+                ]
+              }
+            ],
+            "rust": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:10.0.0.3:60"
+                ]
+              },
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:10.0.0.3:60"
+                ]
+              },
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:1.2.3.4:60"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "case": "fallback-ipcidr",
+          "status": "pass",
+          "observed": {
+            "mihomo": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:7.7.7.7:60"
+                ]
+              },
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:8.8.8.8:60"
+                ]
+              },
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:6.6.6.6:60"
+                ]
+              }
+            ],
+            "rust": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:7.7.7.7:60"
+                ]
+              },
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:8.8.8.8:60"
+                ]
+              },
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:6.6.6.6:60"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "case": "fallback-geoip-code",
+          "status": "pass",
+          "observed": {
+            "mihomo": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:1.2.3.4:60"
+                ]
+              },
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:6.6.6.6:60"
+                ]
+              }
+            ],
+            "rust": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:1.2.3.4:60"
+                ]
+              },
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:6.6.6.6:60"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "case": "fallback-geoip-code-negated",
+          "status": "pass",
+          "observed": {
+            "mihomo": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:7.7.7.7:60"
+                ]
+              },
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:8.8.8.8:60"
+                ]
+              }
+            ],
+            "rust": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:7.7.7.7:60"
+                ]
+              },
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:8.8.8.8:60"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "case": "hosts-answer",
+          "status": "pass",
+          "observed": {
+            "mihomo": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:1.2.3.4:10"
+                ]
+              }
+            ],
+            "rust": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:1.2.3.4:10"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "case": "use-hosts-false",
+          "status": "pass",
+          "observed": {
+            "mihomo": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:5.5.5.5:60"
+                ]
+              }
+            ],
+            "rust": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:5.5.5.5:60"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "case": "hosts-redir-host",
+          "status": "pass",
+          "observed": {
+            "mihomo": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:127.0.0.1:10"
+                ]
+              },
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:1.2.3.4:10"
+                ]
+              },
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:1.2.3.4:60"
+                ]
+              }
+            ],
+            "rust": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:127.0.0.1:10"
+                ]
+              },
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:1.2.3.4:10"
+                ]
+              },
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:1.2.3.4:60"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "case": "hosts-fake-ip",
+          "status": "pass",
+          "observed": {
+            "mihomo": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:127.0.0.1:10"
+                ]
+              },
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:1.2.3.4:10"
+                ]
+              },
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:198.18.0.4:3"
+                ]
+              }
+            ],
+            "rust": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:127.0.0.1:10"
+                ]
+              },
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:1.2.3.4:10"
+                ]
+              },
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:198.18.0.4:3"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "case": "hosts-domain-alias",
+          "status": "pass",
+          "observed": {
+            "mihomo": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "CNAME:alias-target.test:10",
+                  "A:9.9.9.9:60"
+                ]
+              }
+            ],
+            "rust": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "CNAME:alias-target.test:10",
+                  "A:9.9.9.9:60"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "case": "hosts-domain-servfail-no-cname",
+          "status": "pass",
+          "observed": {
+            "mihomo": [
+              {
+                "rcode": 2,
+                "timeout": false,
+                "answers": []
+              }
+            ],
+            "rust": [
+              {
+                "rcode": 2,
+                "timeout": false,
+                "answers": []
+              }
+            ]
+          }
+        },
+        {
+          "case": "fallback-geoip-code-mmdb-negated",
+          "status": "skipped",
+          "reason": "pass --mmdb-dir with decompressed Country.mmdb (brotli -dk on src-tauri/resources/runtime/geo/Country.mmdb.br)"
+        },
+        {
+          "case": "fake-ip",
+          "status": "pass",
+          "observed": {
+            "mihomo": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:198.18.0.4:3"
+                ]
+              },
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:198.18.0.4:3"
+                ]
+              },
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:198.18.0.5:3"
+                ]
+              },
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:127.0.0.1:60"
+                ]
+              }
+            ],
+            "rust": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:198.18.0.4:3"
+                ]
+              },
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:198.18.0.4:3"
+                ]
+              },
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:198.18.0.5:3"
+                ]
+              },
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:127.0.0.1:60"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "case": "ipv6-disabled-aaaa",
+          "status": "pass",
+          "observed": {
+            "mihomo": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": []
+              }
+            ],
+            "rust": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": []
+              }
+            ]
+          }
+        },
+        {
+          "case": "dot-upstream",
+          "status": "pass",
+          "observed": {
+            "mihomo": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:10.2.0.1:60"
+                ]
+              }
+            ],
+            "rust": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:10.2.0.1:60"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "case": "doh-upstream",
+          "status": "pass",
+          "observed": {
+            "mihomo": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:10.2.0.2:60"
+                ]
+              }
+            ],
+            "rust": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:10.2.0.2:60"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "case": "timeout-is-servfail",
+          "status": "pass",
+          "observed": {
+            "mihomo": [
+              {
+                "rcode": 2,
+                "timeout": false,
+                "answers": []
+              }
+            ],
+            "rust": [
+              {
+                "rcode": 2,
+                "timeout": false,
+                "answers": []
+              }
+            ]
+          }
+        },
+        {
+          "case": "respect-rules",
+          "status": "pass",
+          "observed": {
+            "mihomo": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:10.0.0.2:60"
+                ]
+              }
+            ],
+            "rust": [
+              {
+                "rcode": 0,
+                "timeout": false,
+                "answers": [
+                  "A:10.0.0.2:60"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "case": "engine-ip-rule",
+          "status": "pass",
+          "observed": {
+            "mihomo": "blocked",
+            "rust": "blocked"
+          }
+        },
+        {
+          "case": "engine-no-resolve",
+          "status": "pass",
+          "observed": {
+            "mihomo": "echoed",
+            "rust": "echoed"
+          }
+        },
+        {
+          "case": "engine-fake-ip",
+          "status": "pass",
+          "observed": {
+            "mihomo": "echoed",
+            "rust": "echoed"
+          }
+        }
+      ]
+    },
+    "groups": {
+      "script": "tool/kernel-compat/t23-differential.mjs",
+      "rawReportSha256": "2cde213ce0f8ec4eafe133174961a4f607623894ce180a9eda5cabfcc68199c7",
+      "summary": {
+        "cases": 27,
+        "persistence": 1,
+        "pass": 27,
+        "differ": 1,
+        "unexpected": 0
+      },
+      "cases": [
+        {
+          "case": "select-default-first",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "select",
+              "now": "A",
+              "all": [
+                "A",
+                "B"
+              ]
+            },
+            "rust": {
+              "type": "select",
+              "now": "A",
+              "all": [
+                "A",
+                "B"
+              ],
+              "members": [
+                {
+                  "name": "A",
+                  "alive": true,
+                  "delay": null
+                },
+                {
+                  "name": "B",
+                  "alive": true,
+                  "delay": null
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "select-default-selected",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "select",
+              "now": "B",
+              "all": [
+                "A",
+                "B"
+              ]
+            },
+            "rust": {
+              "type": "select",
+              "now": "B",
+              "all": [
+                "A",
+                "B"
+              ],
+              "members": [
+                {
+                  "name": "A",
+                  "alive": true,
+                  "delay": null
+                },
+                {
+                  "name": "B",
+                  "alive": true,
+                  "delay": null
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "select-after-put",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "select",
+              "now": "B",
+              "all": [
+                "A",
+                "B"
+              ]
+            },
+            "rust": {
+              "type": "select",
+              "now": "B",
+              "all": [
+                "A",
+                "B"
+              ],
+              "members": [
+                {
+                  "name": "A",
+                  "alive": true,
+                  "delay": null
+                },
+                {
+                  "name": "B",
+                  "alive": true,
+                  "delay": null
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "url-test-picks-fastest",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "url-test",
+              "now": "fast",
+              "all": [
+                "slow",
+                "fast"
+              ]
+            },
+            "rust": {
+              "type": "url-test",
+              "now": "fast",
+              "all": [
+                "slow",
+                "fast"
+              ],
+              "members": [
+                {
+                  "name": "slow",
+                  "alive": true,
+                  "delay": 309
+                },
+                {
+                  "name": "fast",
+                  "alive": true,
+                  "delay": 15
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "fallback-moves-off-dead",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "fallback",
+              "now": "backup",
+              "all": [
+                "dead",
+                "backup"
+              ]
+            },
+            "rust": {
+              "type": "fallback",
+              "now": "backup",
+              "all": [
+                "dead",
+                "backup"
+              ],
+              "members": [
+                {
+                  "name": "dead",
+                  "alive": false,
+                  "delay": null
+                },
+                {
+                  "name": "backup",
+                  "alive": true,
+                  "delay": 14
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "expected-status-excludes-code",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "url-test",
+              "now": "ok",
+              "all": [
+                "err",
+                "ok"
+              ]
+            },
+            "rust": {
+              "type": "url-test",
+              "now": "ok",
+              "all": [
+                "err",
+                "ok"
+              ],
+              "members": [
+                {
+                  "name": "err",
+                  "alive": false,
+                  "delay": null
+                },
+                {
+                  "name": "ok",
+                  "alive": true,
+                  "delay": 107
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "expected-status-default-accepts-any-code",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "url-test",
+              "now": "err",
+              "all": [
+                "err",
+                "ok"
+              ]
+            },
+            "rust": {
+              "type": "url-test",
+              "now": "err",
+              "all": [
+                "err",
+                "ok"
+              ],
+              "members": [
+                {
+                  "name": "err",
+                  "alive": true,
+                  "delay": 14
+                },
+                {
+                  "name": "ok",
+                  "alive": true,
+                  "delay": 107
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "url-test-probes-with-default-lazy",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "url-test",
+              "now": "fast",
+              "all": [
+                "slow",
+                "fast"
+              ]
+            },
+            "rust": {
+              "type": "url-test",
+              "now": "fast",
+              "all": [
+                "slow",
+                "fast"
+              ],
+              "members": [
+                {
+                  "name": "slow",
+                  "alive": true,
+                  "delay": 313
+                },
+                {
+                  "name": "fast",
+                  "alive": true,
+                  "delay": 23
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "provider-health-check-default-lazy",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "url-test",
+              "now": "fast",
+              "all": [
+                "slow",
+                "fast"
+              ]
+            },
+            "rust": {
+              "type": "url-test",
+              "now": "fast",
+              "all": [
+                "slow",
+                "fast"
+              ],
+              "members": [
+                {
+                  "name": "slow",
+                  "alive": true,
+                  "delay": 337
+                },
+                {
+                  "name": "fast",
+                  "alive": true,
+                  "delay": 45
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "nested-auto-driven-by-outer-traffic",
+          "status": "pass",
+          "observed": {
+            "mihomo": "fast",
+            "rust": "fast"
+          }
+        },
+        {
+          "case": "provider-registration-probes-own-url",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "url-test",
+              "now": "fast",
+              "all": [
+                "dead",
+                "fast"
+              ]
+            },
+            "rust": {
+              "type": "url-test",
+              "now": "fast",
+              "all": [
+                "dead",
+                "fast"
+              ],
+              "members": [
+                {
+                  "name": "dead",
+                  "alive": false,
+                  "delay": null
+                },
+                {
+                  "name": "fast",
+                  "alive": true,
+                  "delay": 40
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "nested-lazy-tick-runs-after-outer-touch",
+          "status": "pass",
+          "observed": {
+            "mihomo": "leaf|now=n2",
+            "rust": "leaf|now=n2"
+          }
+        },
+        {
+          "case": "tolerance-keeps-previous-fast",
+          "status": "pass",
+          "observed": {
+            "mihomo": "steady,steady",
+            "rust": "steady,steady"
+          }
+        },
+        {
+          "case": "tolerance-zero-switches",
+          "status": "pass",
+          "observed": {
+            "mihomo": "steady,changing",
+            "rust": "steady,changing"
+          }
+        },
+        {
+          "case": "url-test-cache-window",
+          "status": "differ",
+          "observed": {
+            "mihomo": "steady,steady,steady",
+            "rust": "steady,steady,changing"
+          }
+        },
+        {
+          "case": "nested-group-inner-selection",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "select",
+              "now": "INNER",
+              "all": [
+                "INNER"
+              ]
+            },
+            "rust": {
+              "type": "select",
+              "now": "INNER",
+              "all": [
+                "INNER"
+              ],
+              "members": [
+                {
+                  "name": "INNER",
+                  "alive": true,
+                  "delay": null
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "nested-group-dials-inner-selection",
+          "status": "pass",
+          "observed": {
+            "mihomo": "backup",
+            "rust": "backup"
+          }
+        },
+        {
+          "case": "include-all-proxies-filter",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "select",
+              "now": "Alpha",
+              "all": [
+                "Alpha"
+              ]
+            },
+            "rust": {
+              "type": "select",
+              "now": "Alpha",
+              "all": [
+                "Alpha"
+              ],
+              "members": [
+                {
+                  "name": "Alpha",
+                  "alive": true,
+                  "delay": null
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "include-all-proxies-empty-fallback-reject",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "select",
+              "now": "REJECT",
+              "all": [
+                "REJECT"
+              ]
+            },
+            "rust": {
+              "type": "select",
+              "now": "REJECT",
+              "all": [
+                "REJECT"
+              ],
+              "members": [
+                {
+                  "name": "REJECT",
+                  "alive": true,
+                  "delay": null
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "include-all-proxies-empty-fallback-direct",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "select",
+              "now": "DIRECT",
+              "all": [
+                "DIRECT"
+              ]
+            },
+            "rust": {
+              "type": "select",
+              "now": "DIRECT",
+              "all": [
+                "DIRECT"
+              ],
+              "members": [
+                {
+                  "name": "DIRECT",
+                  "alive": true,
+                  "delay": null
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "include-all-proxies-empty-fallback-reject-blocked",
+          "status": "pass",
+          "observed": {
+            "mihomo": "closed",
+            "rust": "closed"
+          }
+        },
+        {
+          "case": "include-all-expands-everything",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "select",
+              "now": "Alpha",
+              "all": [
+                "Alpha",
+                "Zebra"
+              ]
+            },
+            "rust": {
+              "type": "select",
+              "now": "Alpha",
+              "all": [
+                "Alpha",
+                "Zebra"
+              ],
+              "members": [
+                {
+                  "name": "Alpha",
+                  "alive": true,
+                  "delay": null
+                },
+                {
+                  "name": "Zebra",
+                  "alive": true,
+                  "delay": null
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "exclude-type-uses-adapter-name",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "select",
+              "now": "S",
+              "all": [
+                "S"
+              ]
+            },
+            "rust": {
+              "type": "select",
+              "now": "S",
+              "all": [
+                "S"
+              ],
+              "members": [
+                {
+                  "name": "S",
+                  "alive": true,
+                  "delay": null
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "provider-use-filter",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "select",
+              "now": "Node-B",
+              "all": [
+                "Node-B"
+              ]
+            },
+            "rust": {
+              "type": "select",
+              "now": "Node-B",
+              "all": [
+                "Node-B"
+              ],
+              "members": [
+                {
+                  "name": "Node-B",
+                  "alive": true,
+                  "delay": null
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "load-balance-round-robin",
+          "status": "pass",
+          "observed": {
+            "mihomo": "A,B,A,B",
+            "rust": "A,B,A,B"
+          }
+        },
+        {
+          "case": "select-rule-target-traffic",
+          "status": "pass",
+          "observed": {
+            "mihomo": "A,A",
+            "rust": "A,A"
+          }
+        },
+        {
+          "case": "relay-rejected",
+          "status": "pass",
+          "observed": {
+            "mihomoRejected": true,
+            "rustRejected": true
+          }
+        },
+        {
+          "case": "selection-persisted-across-restart",
+          "status": "pass",
+          "observed": {
+            "mihomo": "B->B",
+            "rust": "B->B"
+          }
+        }
+      ]
+    },
+    "groups-repeat": {
+      "script": "tool/kernel-compat/t23-differential.mjs",
+      "rawReportSha256": "2c3a25b72479492fe975f57231b94faaf5c91f1c7a6fd70b3eceb6a3396cb733",
+      "summary": {
+        "cases": 27,
+        "persistence": 1,
+        "pass": 26,
+        "differ": 2,
+        "unexpected": 0
+      },
+      "cases": [
+        {
+          "case": "select-default-first",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "select",
+              "now": "A",
+              "all": [
+                "A",
+                "B"
+              ]
+            },
+            "rust": {
+              "type": "select",
+              "now": "A",
+              "all": [
+                "A",
+                "B"
+              ],
+              "members": [
+                {
+                  "name": "A",
+                  "alive": true,
+                  "delay": null
+                },
+                {
+                  "name": "B",
+                  "alive": true,
+                  "delay": null
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "select-default-selected",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "select",
+              "now": "B",
+              "all": [
+                "A",
+                "B"
+              ]
+            },
+            "rust": {
+              "type": "select",
+              "now": "B",
+              "all": [
+                "A",
+                "B"
+              ],
+              "members": [
+                {
+                  "name": "A",
+                  "alive": true,
+                  "delay": null
+                },
+                {
+                  "name": "B",
+                  "alive": true,
+                  "delay": null
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "select-after-put",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "select",
+              "now": "B",
+              "all": [
+                "A",
+                "B"
+              ]
+            },
+            "rust": {
+              "type": "select",
+              "now": "B",
+              "all": [
+                "A",
+                "B"
+              ],
+              "members": [
+                {
+                  "name": "A",
+                  "alive": true,
+                  "delay": null
+                },
+                {
+                  "name": "B",
+                  "alive": true,
+                  "delay": null
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "url-test-picks-fastest",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "url-test",
+              "now": "fast",
+              "all": [
+                "slow",
+                "fast"
+              ]
+            },
+            "rust": {
+              "type": "url-test",
+              "now": "fast",
+              "all": [
+                "slow",
+                "fast"
+              ],
+              "members": [
+                {
+                  "name": "slow",
+                  "alive": true,
+                  "delay": 312
+                },
+                {
+                  "name": "fast",
+                  "alive": true,
+                  "delay": 31
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "fallback-moves-off-dead",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "fallback",
+              "now": "backup",
+              "all": [
+                "dead",
+                "backup"
+              ]
+            },
+            "rust": {
+              "type": "fallback",
+              "now": "backup",
+              "all": [
+                "dead",
+                "backup"
+              ],
+              "members": [
+                {
+                  "name": "dead",
+                  "alive": false,
+                  "delay": null
+                },
+                {
+                  "name": "backup",
+                  "alive": true,
+                  "delay": 46
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "expected-status-excludes-code",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "url-test",
+              "now": "ok",
+              "all": [
+                "err",
+                "ok"
+              ]
+            },
+            "rust": {
+              "type": "url-test",
+              "now": "ok",
+              "all": [
+                "err",
+                "ok"
+              ],
+              "members": [
+                {
+                  "name": "err",
+                  "alive": false,
+                  "delay": null
+                },
+                {
+                  "name": "ok",
+                  "alive": true,
+                  "delay": 139
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "expected-status-default-accepts-any-code",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "url-test",
+              "now": "err",
+              "all": [
+                "err",
+                "ok"
+              ]
+            },
+            "rust": {
+              "type": "url-test",
+              "now": "err",
+              "all": [
+                "err",
+                "ok"
+              ],
+              "members": [
+                {
+                  "name": "err",
+                  "alive": true,
+                  "delay": 15
+                },
+                {
+                  "name": "ok",
+                  "alive": true,
+                  "delay": 109
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "url-test-probes-with-default-lazy",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "url-test",
+              "now": "fast",
+              "all": [
+                "slow",
+                "fast"
+              ]
+            },
+            "rust": {
+              "type": "url-test",
+              "now": "fast",
+              "all": [
+                "slow",
+                "fast"
+              ],
+              "members": [
+                {
+                  "name": "slow",
+                  "alive": true,
+                  "delay": 311
+                },
+                {
+                  "name": "fast",
+                  "alive": true,
+                  "delay": 18
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "provider-health-check-default-lazy",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "url-test",
+              "now": "fast",
+              "all": [
+                "slow",
+                "fast"
+              ]
+            },
+            "rust": {
+              "type": "url-test",
+              "now": "fast",
+              "all": [
+                "slow",
+                "fast"
+              ],
+              "members": [
+                {
+                  "name": "slow",
+                  "alive": true,
+                  "delay": 321
+                },
+                {
+                  "name": "fast",
+                  "alive": true,
+                  "delay": 40
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "nested-auto-driven-by-outer-traffic",
+          "status": "pass",
+          "observed": {
+            "mihomo": "fast",
+            "rust": "fast"
+          }
+        },
+        {
+          "case": "provider-registration-probes-own-url",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "url-test",
+              "now": "fast",
+              "all": [
+                "dead",
+                "fast"
+              ]
+            },
+            "rust": {
+              "type": "url-test",
+              "now": "fast",
+              "all": [
+                "dead",
+                "fast"
+              ],
+              "members": [
+                {
+                  "name": "dead",
+                  "alive": false,
+                  "delay": null
+                },
+                {
+                  "name": "fast",
+                  "alive": true,
+                  "delay": 22
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "nested-lazy-tick-runs-after-outer-touch",
+          "status": "pass",
+          "observed": {
+            "mihomo": "leaf|now=n2",
+            "rust": "leaf|now=n2"
+          }
+        },
+        {
+          "case": "tolerance-keeps-previous-fast",
+          "status": "pass",
+          "observed": {
+            "mihomo": "steady,steady",
+            "rust": "steady,steady"
+          }
+        },
+        {
+          "case": "tolerance-zero-switches",
+          "status": "differ",
+          "observed": {
+            "mihomo": "steady,steady",
+            "rust": "steady,changing"
+          }
+        },
+        {
+          "case": "url-test-cache-window",
+          "status": "differ",
+          "observed": {
+            "mihomo": "steady,steady,changing",
+            "rust": "steady,steady,steady"
+          }
+        },
+        {
+          "case": "nested-group-inner-selection",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "select",
+              "now": "INNER",
+              "all": [
+                "INNER"
+              ]
+            },
+            "rust": {
+              "type": "select",
+              "now": "INNER",
+              "all": [
+                "INNER"
+              ],
+              "members": [
+                {
+                  "name": "INNER",
+                  "alive": true,
+                  "delay": null
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "nested-group-dials-inner-selection",
+          "status": "pass",
+          "observed": {
+            "mihomo": "backup",
+            "rust": "backup"
+          }
+        },
+        {
+          "case": "include-all-proxies-filter",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "select",
+              "now": "Alpha",
+              "all": [
+                "Alpha"
+              ]
+            },
+            "rust": {
+              "type": "select",
+              "now": "Alpha",
+              "all": [
+                "Alpha"
+              ],
+              "members": [
+                {
+                  "name": "Alpha",
+                  "alive": true,
+                  "delay": null
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "include-all-proxies-empty-fallback-reject",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "select",
+              "now": "REJECT",
+              "all": [
+                "REJECT"
+              ]
+            },
+            "rust": {
+              "type": "select",
+              "now": "REJECT",
+              "all": [
+                "REJECT"
+              ],
+              "members": [
+                {
+                  "name": "REJECT",
+                  "alive": true,
+                  "delay": null
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "include-all-proxies-empty-fallback-direct",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "select",
+              "now": "DIRECT",
+              "all": [
+                "DIRECT"
+              ]
+            },
+            "rust": {
+              "type": "select",
+              "now": "DIRECT",
+              "all": [
+                "DIRECT"
+              ],
+              "members": [
+                {
+                  "name": "DIRECT",
+                  "alive": true,
+                  "delay": null
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "include-all-proxies-empty-fallback-reject-blocked",
+          "status": "pass",
+          "observed": {
+            "mihomo": "timeout",
+            "rust": "closed"
+          }
+        },
+        {
+          "case": "include-all-expands-everything",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "select",
+              "now": "Alpha",
+              "all": [
+                "Alpha",
+                "Zebra"
+              ]
+            },
+            "rust": {
+              "type": "select",
+              "now": "Alpha",
+              "all": [
+                "Alpha",
+                "Zebra"
+              ],
+              "members": [
+                {
+                  "name": "Alpha",
+                  "alive": true,
+                  "delay": null
+                },
+                {
+                  "name": "Zebra",
+                  "alive": true,
+                  "delay": null
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "exclude-type-uses-adapter-name",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "select",
+              "now": "S",
+              "all": [
+                "S"
+              ]
+            },
+            "rust": {
+              "type": "select",
+              "now": "S",
+              "all": [
+                "S"
+              ],
+              "members": [
+                {
+                  "name": "S",
+                  "alive": true,
+                  "delay": null
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "provider-use-filter",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "type": "select",
+              "now": "Node-B",
+              "all": [
+                "Node-B"
+              ]
+            },
+            "rust": {
+              "type": "select",
+              "now": "Node-B",
+              "all": [
+                "Node-B"
+              ],
+              "members": [
+                {
+                  "name": "Node-B",
+                  "alive": true,
+                  "delay": null
+                }
+              ]
+            },
+            "sameNow": true,
+            "sameAll": true
+          }
+        },
+        {
+          "case": "load-balance-round-robin",
+          "status": "pass",
+          "observed": {
+            "mihomo": "A,B,A,B",
+            "rust": "A,B,A,B"
+          }
+        },
+        {
+          "case": "select-rule-target-traffic",
+          "status": "pass",
+          "observed": {
+            "mihomo": "A,A",
+            "rust": "A,A"
+          }
+        },
+        {
+          "case": "relay-rejected",
+          "status": "pass",
+          "observed": {
+            "mihomoRejected": true,
+            "rustRejected": true
+          }
+        },
+        {
+          "case": "selection-persisted-across-restart",
+          "status": "pass",
+          "observed": {
+            "mihomo": "B->B",
+            "rust": "B->B"
+          }
+        }
+      ]
+    },
+    "rules": {
+      "script": "tool/kernel-compat/t24-differential.mjs",
+      "rawReportSha256": "8c8157a8f48a49f3131bd44e40089919cb62fac4a0108f9b5445223fab385e8b",
+      "summary": {
+        "cases": 53,
+        "framingDifferences": 10,
+        "pass": 51,
+        "differ": 0,
+        "unexpected": 0,
+        "skipped": 2,
+        "startupFailed": 0
+      },
+      "cases": [
+        {
+          "case": "domain-exact-hit",
+          "status": "pass",
+          "observed": {
+            "mihomo": "closed",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "domain-suffix-hit",
+          "status": "pass",
+          "observed": {
+            "mihomo": "closed",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "domain-keyword-hit",
+          "status": "pass",
+          "observed": {
+            "mihomo": "closed",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "domain-wildcard-hit",
+          "status": "pass",
+          "observed": {
+            "mihomo": "closed",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "domain-regex-hit",
+          "status": "pass",
+          "observed": {
+            "mihomo": "timeout",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "domain-exact-miss",
+          "status": "pass",
+          "observed": {
+            "mihomo": "echoed",
+            "rust": "echoed",
+            "normalized": {
+              "mihomo": "echoed",
+              "rust": "echoed"
+            }
+          }
+        },
+        {
+          "case": "dst-port-hit",
+          "status": "pass",
+          "observed": {
+            "mihomo": "closed",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "dst-port-miss",
+          "status": "pass",
+          "observed": {
+            "mihomo": "echoed",
+            "rust": "echoed",
+            "normalized": {
+              "mihomo": "echoed",
+              "rust": "echoed"
+            }
+          }
+        },
+        {
+          "case": "dst-port-descending-range",
+          "status": "pass",
+          "observed": {
+            "mihomo": "timeout",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "dscp-mixed-zero",
+          "status": "pass",
+          "observed": {
+            "mihomo": "closed",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "dscp-mixed-nonzero",
+          "status": "pass",
+          "observed": {
+            "mihomo": "echoed",
+            "rust": "echoed",
+            "normalized": {
+              "mihomo": "echoed",
+              "rust": "echoed"
+            }
+          }
+        },
+        {
+          "case": "network-tcp-hit",
+          "status": "pass",
+          "observed": {
+            "mihomo": "closed",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "in-type-https-hit",
+          "status": "pass",
+          "observed": {
+            "mihomo": "closed",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "in-type-socks-miss",
+          "status": "pass",
+          "observed": {
+            "mihomo": "echoed",
+            "rust": "echoed",
+            "normalized": {
+              "mihomo": "echoed",
+              "rust": "echoed"
+            }
+          }
+        },
+        {
+          "case": "in-type-http-miss",
+          "status": "pass",
+          "observed": {
+            "mihomo": "echoed",
+            "rust": "echoed",
+            "normalized": {
+              "mihomo": "echoed",
+              "rust": "echoed"
+            }
+          }
+        },
+        {
+          "case": "in-type-http-forward",
+          "status": "pass",
+          "observed": {
+            "mihomo": "echoed",
+            "rust": "echoed",
+            "normalized": {
+              "mihomo": "echoed",
+              "rust": "echoed"
+            }
+          }
+        },
+        {
+          "case": "in-name-default-mixed-hit",
+          "status": "pass",
+          "observed": {
+            "mihomo": "closed",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "in-name-case-sensitive",
+          "status": "pass",
+          "observed": {
+            "mihomo": "echoed",
+            "rust": "echoed",
+            "normalized": {
+              "mihomo": "echoed",
+              "rust": "echoed"
+            }
+          }
+        },
+        {
+          "case": "in-user-authenticated",
+          "status": "pass",
+          "observed": {
+            "mihomo": "echoed",
+            "rust": "echoed",
+            "normalized": {
+              "mihomo": "echoed",
+              "rust": "echoed"
+            }
+          }
+        },
+        {
+          "case": "in-port-hit",
+          "status": "pass",
+          "observed": {
+            "mihomo": "timeout",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "src-port-hit",
+          "status": "pass",
+          "observed": {
+            "mihomo": "closed",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "src-ip-cidr-hit",
+          "status": "pass",
+          "observed": {
+            "mihomo": "closed",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "ip-cidr-hit",
+          "status": "pass",
+          "observed": {
+            "mihomo": "closed",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "ip-cidr-miss",
+          "status": "pass",
+          "observed": {
+            "mihomo": "echoed",
+            "rust": "echoed",
+            "normalized": {
+              "mihomo": "echoed",
+              "rust": "echoed"
+            }
+          }
+        },
+        {
+          "case": "ip-cidr-no-resolve-hit",
+          "status": "pass",
+          "observed": {
+            "mihomo": "closed",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "ip-cidr6-hit",
+          "status": "pass",
+          "observed": {
+            "mihomo": "timeout",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "ip-suffix-hit",
+          "status": "pass",
+          "observed": {
+            "mihomo": "timeout",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "ip-suffix-miss",
+          "status": "pass",
+          "observed": {
+            "mihomo": "echoed",
+            "rust": "echoed",
+            "normalized": {
+              "mihomo": "echoed",
+              "rust": "echoed"
+            }
+          }
+        },
+        {
+          "case": "first-match-wins",
+          "status": "pass",
+          "observed": {
+            "mihomo": "echoed",
+            "rust": "echoed",
+            "normalized": {
+              "mihomo": "echoed",
+              "rust": "echoed"
+            }
+          }
+        },
+        {
+          "case": "process-name-hit",
+          "status": "pass",
+          "observed": {
+            "mihomo": "closed",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "process-path-hit",
+          "status": "pass",
+          "observed": {
+            "mihomo": "closed",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "process-name-regex-hit",
+          "status": "pass",
+          "observed": {
+            "mihomo": "closed",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "process-name-wildcard-hit",
+          "status": "pass",
+          "observed": {
+            "mihomo": "timeout",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "process-mode-off",
+          "status": "pass",
+          "observed": {
+            "mihomo": "echoed",
+            "rust": "echoed",
+            "normalized": {
+              "mihomo": "echoed",
+              "rust": "echoed"
+            }
+          }
+        },
+        {
+          "case": "process-empty-value",
+          "status": "pass",
+          "observed": {
+            "mihomo": "closed",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "process-always",
+          "status": "pass",
+          "observed": {
+            "mihomo": "closed",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "process-after-first-match",
+          "status": "pass",
+          "observed": {
+            "mihomo": "echoed",
+            "rust": "echoed",
+            "normalized": {
+              "mihomo": "echoed",
+              "rust": "echoed"
+            }
+          }
+        },
+        {
+          "case": "rule-set-inline",
+          "status": "pass",
+          "observed": {
+            "mihomo": "timeout",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "rule-set-domain-middle-wildcard",
+          "status": "pass",
+          "observed": {
+            "mihomo": "timeout",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "rule-set-file-text",
+          "status": "pass",
+          "observed": {
+            "mihomo": "timeout",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "rule-set-file-yaml-ip",
+          "status": "pass",
+          "observed": {
+            "mihomo": "closed",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "rule-set-file-mrs",
+          "status": "pass",
+          "observed": {
+            "mihomo": "closed",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "rule-set-http",
+          "status": "pass",
+          "observed": {
+            "mihomo": "closed",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "logic-and-hit",
+          "status": "pass",
+          "observed": {
+            "mihomo": "closed",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "logic-not-miss",
+          "status": "pass",
+          "observed": {
+            "mihomo": "echoed",
+            "rust": "echoed",
+            "normalized": {
+              "mihomo": "echoed",
+              "rust": "echoed"
+            }
+          }
+        },
+        {
+          "case": "sub-rule-hit",
+          "status": "pass",
+          "observed": {
+            "mihomo": "closed",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "geosite-dat-hit",
+          "status": "pass",
+          "observed": {
+            "mihomo": "closed",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "geosite-dat-uppercase-hit",
+          "status": "pass",
+          "observed": {
+            "mihomo": "timeout",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "geoip-dat-hit",
+          "status": "pass",
+          "observed": {
+            "mihomo": "closed",
+            "rust": "closed",
+            "normalized": {
+              "mihomo": "blocked",
+              "rust": "blocked"
+            }
+          }
+        },
+        {
+          "case": "geoip-lan-direct",
+          "status": "pass",
+          "observed": {
+            "mihomo": "echoed",
+            "rust": "echoed",
+            "normalized": {
+              "mihomo": "echoed",
+              "rust": "echoed"
+            }
+          }
+        },
+        {
+          "case": "geoip-mmdb-hit",
+          "status": "skipped",
+          "reason": "pass --mmdb-dir with decompressed Country.mmdb/ASN.mmdb"
+        },
+        {
+          "case": "ip-asn-mmdb-hit",
+          "status": "skipped",
+          "reason": "pass --mmdb-dir with decompressed Country.mmdb/ASN.mmdb"
+        },
+        {
+          "case": "mihomo-provider-update",
+          "status": "pass"
+        }
+      ]
+    },
+    "controller": {
+      "script": "tool/kernel-compat/t25-differential.mjs",
+      "rawReportSha256": "f686e018823c344f830b1015819a1c3f5b6a14c630e3870d18ada7946195e573",
+      "summary": {
+        "cases": 48,
+        "pass": 46,
+        "differ": 0,
+        "recordedDivergences": 2
+      },
+      "cases": [
+        {
+          "case": "auth-missing",
+          "status": "equal",
+          "observed": {
+            "mihomo": 401,
+            "rust": 401
+          }
+        },
+        {
+          "case": "auth-query-token-non-ws",
+          "status": "equal"
+        },
+        {
+          "case": "auth-wrong-bearer-case",
+          "status": "equal"
+        },
+        {
+          "case": "version-authorized",
+          "status": "equal"
+        },
+        {
+          "case": "unknown-path",
+          "status": "equal"
+        },
+        {
+          "case": "wrong-method",
+          "status": "equal"
+        },
+        {
+          "case": "cors-preflight",
+          "status": "equal"
+        },
+        {
+          "case": "cors-preflight-vary",
+          "status": "equal"
+        },
+        {
+          "case": "cors-unauthorized-get",
+          "status": "equal"
+        },
+        {
+          "case": "configs-get",
+          "status": "equal",
+          "observed": {
+            "mihomo": 200,
+            "rust": 200
+          }
+        },
+        {
+          "case": "configs-patch-tun-disable",
+          "status": "equal"
+        },
+        {
+          "case": "proxies-groups",
+          "status": "equal",
+          "observed": {
+            "mihomo": 200,
+            "rust": 200
+          }
+        },
+        {
+          "case": "proxies-nodes",
+          "status": "equal"
+        },
+        {
+          "case": "rules-shape",
+          "status": "equal"
+        },
+        {
+          "case": "selection-put",
+          "status": "equal"
+        },
+        {
+          "case": "selection-now",
+          "status": "equal"
+        },
+        {
+          "case": "selection-missing-member",
+          "status": "equal",
+          "observed": {
+            "mihomo": 400,
+            "rust": 400
+          }
+        },
+        {
+          "case": "selection-delete-selector",
+          "status": "equal"
+        },
+        {
+          "case": "delay-direct",
+          "status": "equal",
+          "observed": {
+            "mihomo": 200,
+            "rust": 200
+          }
+        },
+        {
+          "case": "delay-timeout-missing",
+          "status": "equal"
+        },
+        {
+          "case": "delay-unknown-proxy",
+          "status": "equal"
+        },
+        {
+          "case": "delay-rejected",
+          "status": "equal",
+          "observed": {
+            "mihomo": 503,
+            "rust": 503
+          }
+        },
+        {
+          "case": "delay-timeout",
+          "status": "equal",
+          "observed": {
+            "mihomo": 504,
+            "rust": 504
+          }
+        },
+        {
+          "case": "providers-proxies",
+          "status": "equal"
+        },
+        {
+          "case": "providers-rules",
+          "status": "equal"
+        },
+        {
+          "case": "provider-rule-update-ok",
+          "status": "equal"
+        },
+        {
+          "case": "provider-proxy-update-ok",
+          "status": "equal"
+        },
+        {
+          "case": "provider-rule-update-failure",
+          "status": "equal"
+        },
+        {
+          "case": "provider-proxy-update-failure",
+          "status": "equal"
+        },
+        {
+          "case": "provider-failure-keeps-snapshot",
+          "status": "equal"
+        },
+        {
+          "case": "reload-success",
+          "status": "equal"
+        },
+        {
+          "case": "reload-rule-effect",
+          "status": "equal"
+        },
+        {
+          "case": "reload-invalid-yaml",
+          "status": "equal"
+        },
+        {
+          "case": "reload-failure-keeps-config",
+          "status": "equal"
+        },
+        {
+          "case": "connections-list-close",
+          "status": "equal"
+        },
+        {
+          "case": "connections-delete-unknown",
+          "status": "equal"
+        },
+        {
+          "case": "traffic-first-frame",
+          "status": "equal",
+          "observed": {
+            "mihomo": 200,
+            "rust": 200
+          }
+        },
+        {
+          "case": "logs-first-frame",
+          "status": "equal",
+          "observed": {
+            "mihomo": 200,
+            "rust": 200
+          }
+        },
+        {
+          "case": "named-pipe-version",
+          "status": "equal",
+          "observed": {
+            "mihomo": 200,
+            "rust": 200
+          }
+        },
+        {
+          "case": "named-pipe-configs",
+          "status": "equal",
+          "observed": {
+            "mihomo": 200,
+            "rust": 200
+          }
+        },
+        {
+          "case": "tls-controller-version",
+          "status": "equal",
+          "observed": {
+            "mihomo": 200,
+            "rust": 200
+          }
+        },
+        {
+          "case": "tls-controller-unauthorized",
+          "status": "equal",
+          "observed": {
+            "mihomo": 401,
+            "rust": 401
+          }
+        },
+        {
+          "case": "group-list",
+          "status": "equal",
+          "observed": {
+            "mihomo": 200,
+            "rust": 200
+          }
+        },
+        {
+          "case": "group-detail",
+          "status": "equal",
+          "observed": {
+            "mihomo": 200,
+            "rust": 200
+          }
+        },
+        {
+          "case": "storage-json",
+          "status": "equal"
+        },
+        {
+          "case": "unimplemented-configs-geo",
+          "status": "known-difference",
+          "observed": {
+            "mihomo": 405,
+            "rust": 404
+          }
+        },
+        {
+          "case": "unimplemented-upgrade-geo",
+          "status": "known-difference",
+          "observed": {
+            "mihomo": 405,
+            "rust": 404
+          }
+        },
+        {
+          "case": "reload-listener-move",
+          "status": "equal",
+          "observed": {
+            "mihomo": 204,
+            "rust": 204
+          }
+        }
+      ]
+    },
+    "combined": {
+      "script": "tool/kernel-compat/t5-differential.mjs",
+      "rawReportSha256": "922cf277e5e492eae965405b010aa9b0330f533a304188c15757e879cb4d8961",
+      "summary": {
+        "scenarios": 12,
+        "pass": 12,
+        "differ": 0,
+        "startupFailed": 0
+      },
+      "cases": [
+        {
+          "case": "startup-mihomo",
+          "status": "pass"
+        },
+        {
+          "case": "startup-rust",
+          "status": "pass"
+        },
+        {
+          "case": "dns-fake-ip-hosts-alias",
+          "status": "pass"
+        },
+        {
+          "case": "groups-initial",
+          "status": "pass"
+        },
+        {
+          "case": "proxy-provider-registered",
+          "status": "pass"
+        },
+        {
+          "case": "group-select",
+          "status": "pass"
+        },
+        {
+          "case": "group-select-switch",
+          "status": "pass"
+        },
+        {
+          "case": "combined-egress-and-rules",
+          "status": "pass"
+        },
+        {
+          "case": "provider-update-failure-keeps-old",
+          "status": "pass"
+        },
+        {
+          "case": "reload-success-and-failure",
+          "status": "pass"
+        },
+        {
+          "case": "reject-out-of-range-provider-path",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "exit": 1,
+              "accepted": false
+            },
+            "rust": {
+              "exit": 1,
+              "accepted": false
+            }
+          }
+        },
+        {
+          "case": "config-accepts-tun",
+          "status": "pass",
+          "observed": {
+            "mihomo": {
+              "exit": 0,
+              "accepted": true
+            },
+            "rust": {
+              "exit": 0,
+              "accepted": true
+            }
+          }
+        }
+      ],
+      "effective": {
+        "accepted": true,
+        "conclusion": "both generated configs load and Rust lists the configured groups",
+        "groupNames": {
+          "desktop": [
+            "PROXY",
+            "AUTO",
+            "FALLBACK",
+            "GLOBAL"
+          ],
+          "android": [
+            "PROXY",
+            "AUTO",
+            "FALLBACK",
+            "GLOBAL"
+          ]
+        },
+        "scope": "Desktop CLI validation of generated configs. This does not launch the Android host or a real TUN interface."
+      }
+    },
+    "options": {
+      "script": "tool/kernel-compat/option-probe.mjs",
+      "rawReportSha256": "b8ee12c9d0c2f6e010a3f41feba4fc86b39145e8a2514ca89a0dbd286b068eab",
+      "summary": "no-op cases: 291, implemented cases: 119, enabled cases: 87, problems: 0",
+      "rustRejectsMihomoAccepts": [
+        {
+          "family": "mieru",
+          "option": "udp"
+        },
+        {
+          "family": "mieru",
+          "option": "udp"
+        },
+        {
+          "family": "mieru",
+          "option": "multiplexing"
+        },
+        {
+          "family": "sudoku",
+          "option": "http-mask-mode"
+        },
+        {
+          "family": "shadowquic",
+          "option": "zero-rtt"
+        },
+        {
+          "family": "shadowquic",
+          "option": "quic-versions"
+        },
+        {
+          "family": "wireguard",
+          "option": "amnezia-wg-option"
+        },
+        {
+          "family": "wireguard",
+          "option": "ip-stack.mode"
+        },
+        {
+          "family": "wireguard",
+          "option": "ip-stack.congestion-controller"
+        },
+        {
+          "family": "wireguard",
+          "option": "remote-dns-resolve"
+        },
+        {
+          "family": "wireguard",
+          "option": "dns"
+        },
+        {
+          "family": "wireguard",
+          "option": "refresh-server-ip-interval"
+        },
+        {
+          "family": "wireguard",
+          "option": "tfo"
+        },
+        {
+          "family": "wireguard",
+          "option": "mptcp"
+        },
+        {
+          "family": "wireguard",
+          "option": "interface-name"
+        },
+        {
+          "family": "wireguard",
+          "option": "routing-mark"
+        },
+        {
+          "family": "wireguard",
+          "option": "ip-version"
+        },
+        {
+          "family": "openvpn",
+          "option": "comp-lzo"
+        },
+        {
+          "family": "openvpn",
+          "option": "cipher"
+        },
+        {
+          "family": "openvpn",
+          "option": "data-ciphers"
+        },
+        {
+          "family": "openvpn",
+          "option": "ip-stack.mode"
+        },
+        {
+          "family": "openvpn",
+          "option": "ip-stack.congestion-controller"
+        },
+        {
+          "family": "openvpn",
+          "option": "remote-dns-resolve"
+        },
+        {
+          "family": "openvpn",
+          "option": "dns"
+        },
+        {
+          "family": "masque",
+          "option": "network"
+        },
+        {
+          "family": "masque",
+          "option": "network"
+        },
+        {
+          "family": "masque",
+          "option": "ip-stack.mode"
+        },
+        {
+          "family": "easytier",
+          "option": "hostname"
+        },
+        {
+          "family": "easytier",
+          "option": "ipv4"
+        },
+        {
+          "family": "easytier",
+          "option": "dhcp"
+        },
+        {
+          "family": "easytier",
+          "option": "mapped-listeners"
+        },
+        {
+          "family": "easytier",
+          "option": "exit-nodes"
+        },
+        {
+          "family": "easytier",
+          "option": "proxy-networks"
+        },
+        {
+          "family": "easytier",
+          "option": "accept-dns"
+        },
+        {
+          "family": "easytier",
+          "option": "enable-exit-node"
+        },
+        {
+          "family": "easytier",
+          "option": "private-mode"
+        },
+        {
+          "family": "easytier",
+          "option": "latency-first"
+        },
+        {
+          "family": "easytier",
+          "option": "enable-kcp-proxy"
+        },
+        {
+          "family": "easytier",
+          "option": "enable-quic-proxy"
+        },
+        {
+          "family": "easytier",
+          "option": "tld-dns-zone"
+        },
+        {
+          "family": "easytier",
+          "option": "tfo"
+        },
+        {
+          "family": "easytier",
+          "option": "mptcp"
+        },
+        {
+          "family": "easytier",
+          "option": "interface-name"
+        },
+        {
+          "family": "easytier",
+          "option": "routing-mark"
+        },
+        {
+          "family": "easytier",
+          "option": "ip-version"
+        },
+        {
+          "family": "easytier",
+          "option": "enable-encryption"
+        },
+        {
+          "family": "easytier",
+          "option": "local-private-key"
+        }
+      ],
+      "scope": "Configuration checks only. The historical assertion accepts named Rust rejections; that test outcome gives no runtime coverage."
+    }
+  },
+  "notes": [
+    "Per-suite reports record actual scoped observations. Headline passing cases may include preflight acceptance or normalized blocking and are not final inventory passes.",
+    "Initial DNS run hit a Windows UDP port exclusion (63608–63707). Reserving ports for both TCP and UDP removed that startup error. MMDB-specific cases are still skipped because the run did not supply Country.mmdb and ASN.mmdb.",
+    "The first T5 run did not start its SSR peer because its Windows executable lacked the .exe suffix. A later run showed that the old TUN and sniffer rejection expectations were stale on this release. They were replaced with configuration-level checks and explicit scope.",
+    "The repeated URL-test cache-window observation changed direction. The isolated repeat also exposed a tolerance-zero difference. The group timing checks need follow-up before attributing a stable engine policy difference."
+  ],
+  "inventoryObservations": [
+    {
+      "id": "proxies/direct",
+      "platform": "windows",
+      "suite": "runner",
+      "case": "fixtures/control-switch.yaml",
+      "status": "different",
+      "scope": "Mihomo started and served the tagged request; the Rust kernel failed startup naming unsupported type direct."
+    },
+    {
+      "id": "configFields/mixed-port",
+      "platform": "windows",
+      "suite": "runner",
+      "case": "fixtures/direct-echo.yaml",
+      "status": "observed-equal",
+      "scope": "Both mixed listeners forwarded the fixture HTTP CONNECT payload to the echo."
+    },
+    {
+      "id": "listeners/http",
+      "platform": "windows",
+      "suite": "runner",
+      "case": "fixtures/forward-echo.yaml",
+      "status": "observed-equal",
+      "scope": "Both mixed listeners forwarded ordinary HTTP requests; named HTTP listener options remain separate."
+    },
+    {
+      "id": "dns/transports/udp",
+      "platform": "windows",
+      "suite": "dns",
+      "case": "a-record-udp",
+      "status": "observed-equal",
+      "scope": "The controlled UDP A answer, rcode and TTL compare equal."
+    },
+    {
+      "id": "groups/url-test",
+      "platform": "windows",
+      "suite": "groups-repeat",
+      "case": "url-test-cache-window",
+      "status": "needs-review",
+      "scope": "Compare the actual node sequences and timing across the initial and isolated runs before generalizing."
+    },
+    {
+      "id": "behavior/http-connect-reject-framing",
+      "platform": "windows",
+      "suite": "rules",
+      "case": "domain-exact-hit",
+      "status": "different",
+      "scope": "Both rules block the flow, but the runtime probe records differing HTTP CONNECT response framing."
+    },
+    {
+      "id": "controller//configs/geo",
+      "platform": "windows",
+      "suite": "controller",
+      "case": "unimplemented-configs-geo",
+      "status": "different",
+      "scope": "GET returned 405 in Mihomo and 404 in Rust; the POST endpoint action remains unverified."
+    },
+    {
+      "id": "controller//upgrade/geo",
+      "platform": "windows",
+      "suite": "controller",
+      "case": "unimplemented-upgrade-geo",
+      "status": "different",
+      "scope": "GET returned 405 in Mihomo and 404 in Rust; the POST endpoint action remains unverified."
+    }
+  ]
+}

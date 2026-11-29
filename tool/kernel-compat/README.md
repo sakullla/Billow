@@ -118,6 +118,45 @@ guesses: pass the built path with `--rust`.
 plan. It downloads the pinned baseline and source on first use and caches them under
 `tool/kernel-compat/.cache/` (gitignored); no source tree or binary is committed.
 
+## Release compatibility inventory
+
+`node tool/kernel-compat/parity-matrix.mjs --inventory` emits the reviewable release inventory.
+Each entry names its upstream source, test entry point, applicable platforms and required
+observations. The inventory uses the release matrix and all three Mihomo manifests. Declared
+configuration defaults, tagged protocol, listener and provider options, and literal control
+routes come from `evidence/source-capabilities.json`. Refresh that index with the `capability.mjs`
+command above when the pin changes. Dynamic configuration shapes and platform restrictions
+still require review of the pinned source and actual package behavior. `parity-cases.json`
+adds cases for these areas and for common Billow client actions.
+
+The [Windows x64 baseline from Rust 0.1.4](evidence/parity-rust-v0.1.4-windows-x64.json)
+records the shipped binary identities, case-level differences, scoped equivalent observations
+and skipped cases. The observations are associated with that release and host.
+
+`node tool/kernel-compat/parity-matrix.mjs --verify` checks `evidence/parity-final.json`.
+Use `--records <json>` to select a different record index for the same candidate. The index
+uses `format: "kernel-parity-records"`, `version: 1`, `candidateCommit`, and `runs`. An element
+of `runs` is a repository-relative observation file `path` and its `sha256` over UTF-8 with LF
+line endings. Each observation file uses `format: "kernel-parity-observations"`, `version: 1`
+and records the following fields.
+
+- The platform, release target and `kind` (`runtime`, `package`, or `device`).
+- The candidate commit, candidate and reference artifact SHA-256 digests, and the version
+  and archive checksum of the pinned Mihomo. Mobile runs also carry its source commit.
+- The actual command or device procedure and the `cases` from that run. A case identifies the
+  inventory `id` and the scenario `case`. A pass carries the `input`, `expected` observable
+  value, and `actual` observations for `mihomo` and `rust`. Keep raw logs and captures with
+  the report for review. For platform exclusions, record the `basis` and `upstreamSource`
+  for a `not-applicable` result against the pinned reference.
+
+The verifier checks the measured candidate against the product in the checkout, matches
+both observations to the expected behavior, and requires a result for every applicable
+platform and scenario. Existing parser checks, differential summaries and historical reports
+remain inputs to the inventory and comparison work. Final evidence must directly record the
+specific behaviors from the candidate, including real package or device observations where
+the inventory requires them. `node --test tool/kernel-compat/parity-matrix.test.mjs` exercises
+the inventory and evidence format locally.
+
 Exit status: 0 only when every provided engine passes every fixture and the locked-source
 reference either passes or is not applicable. A missing engine (for example before T2 ships a
 Rust executable) is recorded as `missing`, makes the run exit 2, and is never reported as

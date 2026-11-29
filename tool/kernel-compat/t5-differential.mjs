@@ -40,7 +40,7 @@ import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { reservePort } from './ports.mjs'
+import { reserveMixedPort, reservePort } from './ports.mjs'
 import { openTunnel } from './process.mjs'
 import { effectiveConfig, emitYaml, T5_SETTINGS } from './t5-effective.mjs'
 
@@ -365,7 +365,7 @@ function resolveBinary(path, flag) {
 
 async function startMihomoListenerPeer(mihomo, dir, kind) {
   const port = await reservePort()
-  const reservedPort = await reservePort()
+  const reservedPort = await reserveMixedPort()
   const lines = [
     `mixed-port: ${reservedPort}`,
     'mode: rule',
@@ -400,8 +400,8 @@ async function startMihomoListenerPeer(mihomo, dir, kind) {
 }
 
 async function startShadowQuicPeer(mihomo, dir, upstreamPort) {
-  const port = await reservePort()
-  const reservedPort = await reservePort()
+  const port = await reserveMixedPort()
+  const reservedPort = await reserveMixedPort()
   const lines = [
     `mixed-port: ${reservedPort}`,
     'mode: rule',
@@ -434,10 +434,10 @@ async function startShadowQuicPeer(mihomo, dir, upstreamPort) {
   return { kind: 'shadowquic', port, ready, handle, dir }
 }
 
-async function buildSsrPeer(sandbox) {
+async function buildSsrPeer() {
   if (process.env.KC_SSR_PEER_BIN) return resolve(process.env.KC_SSR_PEER_BIN)
   const cacheDir = join(here, '.cache', 'peers')
-  const binary = join(cacheDir, 'ssr-server')
+  const binary = join(cacheDir, process.platform === 'win32' ? 'ssr-server.exe' : 'ssr-server')
   try {
     await readFile(binary)
     return binary
@@ -811,8 +811,8 @@ async function runEngine(engine, binary, sandbox, fixtures) {
   const dir = join(sandbox, engine)
   await mkdir(dir, { recursive: true })
   await writeProviderFiles(dir)
-  const mixed = await reservePort()
-  const dns = await reservePort()
+  const mixed = await reserveMixedPort()
+  const dns = await reserveMixedPort()
   const controller = await reservePort()
   const config = combinedConfig({
     mixed,
@@ -1020,7 +1020,7 @@ async function runEffective(args, sandbox, report) {
     { code: 'CN', domains: [domainPattern(3, 'localhost')] },
   ]))
 
-  const effective = { artifacts: {}, checks: {}, reduced: {} }
+  const effective = { artifacts: {}, checks: {}, groups: {} }
   for (const platform of ['desktop', 'android']) {
     const built = effectiveConfig(profileText, T5_SETTINGS, platform)
     const path = join(args.effectiveDir, `billow-${platform}.yaml`)
@@ -1042,33 +1042,20 @@ async function runEffective(args, sandbox, report) {
       mihomo: await checkConfig('mihomo', args.mihomo, yaml, sandbox, `effective-${platform}`, args.effectiveDir),
     }
 
-    // The only key the kernel still rejects by name in this artifact is the
-    // enabled sniffer (T7). Remove it and prove the rest loads and its groups
-    // are registered; the launcher `tun` block was already stripped above.
-    const reduced = effectiveConfig(profileText, { ...T5_SETTINGS, sniffer: false }, platform).config
-    const reducedYaml = emitYaml(reduced)
-    const reducedPath = join(args.effectiveDir, `billow-${platform}-reduced.yaml`)
-    await writeFile(reducedPath, reducedYaml)
-    const check = await checkConfig('rust', args.rust, reducedYaml, sandbox, `effective-${platform}-reduced`, args.effectiveDir)
-    const groups = await runToExit(args.rust, [reducedPath, '--port', String(await reservePort()), '--geosite-dir', args.effectiveDir, '--print-groups'], args.effectiveDir, 20000)
-    effective.reduced[platform] = {
-      path: reducedPath,
-      check,
-      groups: parseGroups(groups.stdout + groups.stderr),
+    const groups = await runToExit(args.rust, [path, '--port', String(await reserveMixedPort()), '--geosite-dir', args.effectiveDir, '--print-groups'], args.effectiveDir, 20000)
+    const observed = parseGroups(groups.stdout + groups.stderr)
+    const expectedNames = [...new Set(['GLOBAL', ...(built.config['proxy-groups'] ?? []).map((group) => group.name)])].sort()
+    effective.groups[platform] = {
+      exit: groups.code,
+      observed,
+      expectedNames,
+      equal: groups.code === 0 && JSON.stringify(observed.map(({ name }) => name).sort()) === JSON.stringify(expectedNames),
       stderr: groups.stderr.slice(-600),
     }
   }
-  // Named-rejection list derived from the artifacts, not hand-maintained.
-  const rejected = []
-  for (const platform of ['desktop', 'android']) {
-    const check = effective.checks[platform].rust
-    if (!check.accepted) rejected.push({ platform, stderr: check.stderr })
-  }
-  effective.namedRejections = rejected
-  effective.conclusion = rejected.length === 2
-    && rejected.every((entry) => /sniffer/.test(entry.stderr))
-    ? 'sniffer (T7) is the only top-level key rejected by name; removing it makes both desktop and Android artifacts load'
-    : 'unexpected rejection shape; see stderr'
+  effective.accepted = Object.values(effective.checks).every(({ rust, mihomo }) => rust.accepted && mihomo.accepted)
+    && Object.values(effective.groups).every(({ equal }) => equal)
+  effective.conclusion = effective.accepted ? 'both generated configs load and Rust lists the configured groups' : 'configuration or group check failed'
   report.effective = effective
 }
 
@@ -1127,7 +1114,7 @@ async function main() {
     const squicDir = join(sandbox, 'peers-squic')
     await mkdir(squicDir, { recursive: true })
     fixtures.squic = await startShadowQuicPeer(args.mihomo, squicDir, fixtures.camouflage.port)
-    const ssrBinary = await buildSsrPeer(sandbox)
+    const ssrBinary = await buildSsrPeer()
     fixtures.ssr = await startSsrPeer(ssrBinary)
     report.peers = {
       ss: { port: fixtures.ss.port, ready: fixtures.ss.ready },
@@ -1315,16 +1302,15 @@ async function main() {
     const rejection = report.configAcceptance
     scenarios.push(mark(
       { id: 'reject-out-of-range-provider-path' },
-      rejection.outOfRangeProviderPath.rust.accepted === false
+      rejection.outOfRangeProviderPath.mihomo.accepted === false
+        && rejection.outOfRangeProviderPath.rust.accepted === false
         && /escape|outside|parent|invalid/i.test(rejection.outOfRangeProviderPath.rust.stderr),
       rejection.outOfRangeProviderPath,
     ))
     scenarios.push(mark(
-      { id: 'reject-unimplemented-option-tun' },
-      rejection.tunEnabled.rust.accepted === false
-        && /tun/.test(rejection.tunEnabled.rust.stderr)
-        && rejection.tunEnabled.mihomo.accepted === true,
-      { note: 'pinned accepts the TUN block at config-test time; the Rust kernel names the TUN gap (T6/T7)', ...rejection.tunEnabled },
+      { id: 'config-accepts-tun' },
+      rejection.tunEnabled.rust.accepted && rejection.tunEnabled.mihomo.accepted,
+      { note: 'config-test acceptance only; run the installed desktop packages to verify the TUN device', ...rejection.tunEnabled },
     ))
 
     await runEffective(args, sandbox, report)
@@ -1370,15 +1356,12 @@ async function main() {
       'Every probe target is ordered so the intended rule is the first match; the Rust log line (`rule=... outbound=...`) for that exact target is parsed and compared with the expected rule/outbound, so a shadowing earlier rule fails the scenario instead of passing on reachability alone.',
       'Rule outcome is compared after normalizing `closed` to `blocked` for both and Mihomo 200-then-close (`timeout`) to `blocked`; the Rust inbound answers 403/502 itself (T24 framing note).',
       'Group comparison uses the member name set and whether `now` is a member; AUTO/FALLBACK `now` itself is url-test ranked, and liveness is not asserted because neither payload exposes a stable health array.',
-      'The effective desktop/Android YAML is generated by t5-effective.mjs (a mirror of profile.rs::kernel_yaml_for for Engine::Rust) and loaded with --check/-t; the remaining named rejection is the enabled sniffer (T7).',
+      'The effective desktop/Android YAML is generated by t5-effective.mjs, loaded with --check/-t and checked for group registration. Test the installed Android package and actual sniffer traffic separately.',
       'Old provider generations are reclaimed by Arc drop; unique generation stamping under the write lock is covered by tests/resources.rs::concurrent_provider_updates_stamp_unique_generations and the reload/provider-update scenarios here.',
       'T15 shadowquic is part of this combined config. T16 wireguard/openvpn and the T19 mesh families are not CONNECT-capable without the T6/T7 device layer; their per-family results and that boundary are recorded under `families` and in t5-integration.md.',
       'R2 compatibility is determined by T8/Delivery on the complete candidate; this report only records the combined differential.',
     ]
-    report.exitOk = summary.differ === 0 && summary.startupFailed === 0
-      && report.effective.namedRejections.length === 2
-      && report.effective.reduced.desktop.check.accepted
-      && report.effective.reduced.android.check.accepted
+    report.exitOk = summary.differ === 0 && summary.startupFailed === 0 && report.effective.accepted
     await mkdir(dirname(args.out), { recursive: true })
     await writeFile(args.out, JSON.stringify(report, null, 2))
     console.log(JSON.stringify({ summary, effective: report.effective.conclusion, exitOk: report.exitOk }))

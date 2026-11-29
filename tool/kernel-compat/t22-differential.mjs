@@ -23,7 +23,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import tls from 'node:tls'
 import { fileURLToPath } from 'node:url'
-import { reservePort } from './ports.mjs'
+import { reserveMixedPort } from './ports.mjs'
 import { openTunnel } from './process.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -1014,8 +1014,8 @@ async function main() {
           const dir = join(sandbox, `${item.id}-${engine}-${attempt}`)
           await mkdir(dir, { recursive: true })
           const context = {
-            mixedPort: await reservePort(),
-            dnsPort: await reservePort(),
+            mixedPort: await reserveMixedPort(),
+            dnsPort: await reserveMixedPort(),
             socksPort: fixtures.socks.port,
             mmdbDir: args.mmdbDir,
           }

@@ -11,7 +11,7 @@ import { constants as fsConstants } from 'node:fs'
 import { createHash, randomBytes } from 'node:crypto'
 import { resolve, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { clientHost, reservePort } from './ports.mjs'
+import { clientHost, reserveMixedPort, reservePort } from './ports.mjs'
 import { startEcho } from './endpoint.mjs'
 import { killProcess, openTunnel, runJson, runOnce, waitConnectable, waitPortFree } from './process.mjs'
 import { loadFixture, withHosts, withPorts, tagHost } from './fixture.mjs'
@@ -58,12 +58,13 @@ export const CLI_PROFILES = {
 }
 
 const profileFor = (engine) => CLI_PROFILES[engine] ?? CLI_PROFILES.mihomo
+const kernelArgs = (kernel, args) => [...(kernel.prefixArgs ?? []), ...args]
 
 export async function identifyKernel(kernel, { timeoutMs = 10000 } = {}) {
   const profile = profileFor(kernel.engine)
   const identityArgs = profile.identityArgs
   if (kernel.status !== 'present') return { ...kernel, status: kernel.status === 'present' ? 'built' : kernel.status }
-  const run = await runOnce(kernel.path, identityArgs, timeoutMs)
+  const run = await runOnce(kernel.path, kernelArgs(kernel, identityArgs), timeoutMs)
   const match = profile.identityPattern.exec(`${run.stdout}\n${run.stderr}`)?.[1] ?? null
   // The release banner has no "v" prefix, the Rust CLI prints its package version verbatim.
   const version = match && !profile.identityIsVersion && !match.startsWith('v') ? `v${match}` : match
@@ -123,7 +124,7 @@ async function observe(endpoint, { fixture, sandbox, nonce, probe, echo, mixedPo
       // for the reference the locked parser on the exact bytes.
       const profile = profileFor(endpoint.engine)
       const test = kind === 'kernel'
-        ? await runOnce(endpoint.path, profile.checkArgs(dir, configPath, ports.mixed), fixture.timeouts.config)
+        ? await runOnce(endpoint.path, kernelArgs(endpoint, profile.checkArgs(dir, configPath, ports.mixed)), fixture.timeouts.config)
         : await runJson(endpoint.path, ['validate', configPath], fixture.timeouts.config)
       observation.preflight.check = kind === 'kernel'
         ? { exit: test.exit, timedOut: test.timedOut, stderr: test.stderr.slice(-600) }
@@ -135,7 +136,7 @@ async function observe(endpoint, { fixture, sandbox, nonce, probe, echo, mixedPo
     let main
     if (kind === 'kernel') {
       const profile = profileFor(endpoint.engine)
-      main = start(endpoint.path, profile.runArgs(dir, configPath, ports.mixed))
+      main = start(endpoint.path, kernelArgs(endpoint, profile.runArgs(dir, configPath, ports.mixed)))
       const ready = await waitConnectable({ host: clientHost, port: ports.mixed, timeoutMs: fixture.timeouts.ready }, main.exited)
       if (!ready.ok) {
         run.readyError = ready.reason
@@ -490,7 +491,10 @@ export async function runDifferential({
   const echo = await startEcho({ port: preferredPort }).catch(() => startEcho())
   const baseline = probe ?? (cacheDir ? await probeSource({ cacheDir }).catch((error) => ({ error: error.message })) : null)
   const descriptions = []
-  for (const kernel of kernels) descriptions.push({ role: 'kernel', ...(await identifyKernel(await describeKernel(kernel.path, kernel.engine))) })
+  for (const kernel of kernels) {
+    const description = await describeKernel(kernel.path, kernel.engine)
+    descriptions.push({ role: 'kernel', ...(await identifyKernel({ ...description, prefixArgs: kernel.prefixArgs })) })
+  }
   // Both engines are expected. A kernel that was not provided is recorded as missing so the
   // run cannot report success while one side is unverified.
   for (const engine of requiredEngines) {
@@ -504,7 +508,7 @@ export async function runDifferential({
   try {
     for (const fixture of fixtureFiles) {
       const entry = {
-        id: fixture.path.split('/').slice(-2).join('/'),
+        id: fixture.path.replaceAll('\\', '/').split('/').slice(-2).join('/'),
         fixture: { path: fixture.path, sha256: fixture.sha256, expect: fixture.expect, requests: fixture.flow.map(({ id, method, protocol }) => ({ id, method, protocol })) },
         endpoints: [],
         results: [],
@@ -512,7 +516,7 @@ export async function runDifferential({
       for (const endpoint of descriptions) {
         log(`case ${entry.id} ${endpoint.role}=${endpoint.engine} status=${endpoint.status}`)
         // Every endpoint is observed on its own port, so one side can never answer for another.
-        const mixedPort = await reservePort()
+        const mixedPort = await reserveMixedPort()
         const observation = await observe(endpoint, { fixture, sandbox, nonce, probe: baseline?.probe ? baseline : null, echo, mixedPort })
         const result = endpoint.role === 'reference' ? classifyReference(endpoint, observation, fixture.expect) : classify(endpoint, observation, fixture.expect)
         entry.endpoints.push(observation)
