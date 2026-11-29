@@ -4565,7 +4565,7 @@ impl ProfileBook {
             force_tun(yaml, enabled, fd)?
         };
         let supports_process_lookup = match self.platform {
-            ClientPlatform::Desktop => cfg!(windows),
+            ClientPlatform::Desktop => cfg!(any(windows, target_os = "macos")),
             ClientPlatform::Android => true,
             _ => false,
         };
@@ -13534,7 +13534,7 @@ proxy-groups:
                     let yaml = book.stage_tun(engine, &yaml, false, None).unwrap();
                     let value: Value = serde_yaml::from_str(&yaml).unwrap();
                     let default = engine == Engine::Rust
-                        && (platform == ClientPlatform::Android || cfg!(windows));
+                        && (platform == ClientPlatform::Android || cfg!(any(windows, target_os = "macos")));
                     assert_eq!(
                         value["find-process-mode"].as_str(),
                         mode.or(default.then_some("always"))

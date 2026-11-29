@@ -31,11 +31,11 @@ pub(crate) fn available() -> bool {
     #[cfg(target_os = "android")]
     { return android::address().is_some(); }
     #[cfg(not(target_os = "android"))]
-    { cfg!(windows) }
+    { cfg!(any(windows, target_os = "macos")) }
 }
 
 pub(crate) async fn find(network: Option<NetworkKind>, ip: Option<IpAddr>, port: u16, peer: Option<SocketAddr>) -> Option<Owner> {
-    #[cfg(any(windows, target_os = "android"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
     {
         let (network, ip) = (network?, ip?.to_canonical());
         if port == 0 || ip.is_unspecified() { return None; }
@@ -69,15 +69,19 @@ pub(crate) async fn find(network: Option<NetworkKind>, ip: Option<IpAddr>, port:
             owner
         }).await.ok().flatten()
     }
-    #[cfg(not(any(windows, target_os = "android")))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
     {
         let _ = (network, ip, port, peer);
         None
     }
 }
 
-#[cfg(any(windows, target_os = "android"))]
+#[cfg(any(windows, target_os = "macos", target_os = "android"))]
 fn find_blocking(network: NetworkKind, source: SocketAddr, peer: Option<SocketAddr>) -> Option<Owner> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::find(network, source, peer)
+    }
     #[cfg(windows)]
     {
         let _ = peer;
@@ -91,7 +95,7 @@ fn find_blocking(network: NetworkKind, source: SocketAddr, peer: Option<SocketAd
     }
 }
 
-#[cfg(any(windows, target_os = "android"))]
+#[cfg(any(windows, target_os = "macos", target_os = "android"))]
 mod udp_cache {
     use super::*;
     use std::sync::{Mutex, OnceLock};
@@ -245,3 +249,6 @@ mod windows {
         (ok != 0).then(|| String::from_utf16_lossy(&path[..length as usize]))
     }
 }
+
+#[cfg(target_os = "macos")]
+mod macos;
