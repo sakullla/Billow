@@ -493,6 +493,16 @@ impl DnsConfig {
             }
         }
         if cfg.enable {
+            if !mapping.contains_key("nameserver") {
+                // The pinned raw config supplies the main resolvers before
+                // decoding. An explicit empty list still fails validation.
+                cfg.nameserver = ["https://doh.pub/dns-query", "tls://223.5.5.5:853"]
+                    .into_iter()
+                    .map(|raw| {
+                        parse_nameserver(raw, cfg.respect_rules, cfg.prefer_h3, "dns.nameserver")
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
             if cfg.nameserver.is_empty() {
                 return Err(ConfigError::InvalidValue(
                     "dns.nameserver cannot be empty while dns.enable is true".to_string(),

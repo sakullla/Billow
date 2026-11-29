@@ -555,6 +555,31 @@ fn parses_dns_and_hosts_like_the_pinned_defaults() {
 }
 
 #[test]
+fn omitted_main_nameservers_use_pinned_defaults_when_dns_is_enabled() {
+    let yaml = "mixed-port: 18990\ndns:\n  enable: true\n  respect-rules: true\n  prefer-h3: true\n  proxy-server-nameserver: [127.0.0.1]\n";
+    let dns = load_config(yaml, "t.yaml").unwrap().config.dns;
+    let servers = dns.nameserver.iter().map(|server| server.address()).collect::<Vec<_>>();
+    assert_eq!(servers, ["https://doh.pub:443/dns-query", "tls://223.5.5.5:853"]);
+    assert!(dns.nameserver.iter().all(|server| server.respect_rules && server.prefer_h3));
+
+    let explicit = "mixed-port: 18990\ndns: { enable: true, nameserver: [127.0.0.1] }\n";
+    let dns = load_config(explicit, "t.yaml").unwrap().config.dns;
+    assert_eq!(dns.nameserver.len(), 1);
+    assert_eq!(dns.nameserver[0].address(), "udp://127.0.0.1:53");
+
+    for explicit_empty in ["[]", "null"] {
+        let enabled = format!("mixed-port: 18990\ndns: {{ enable: true, nameserver: {explicit_empty} }}\n");
+        let error = load_config(&enabled, "t.yaml").expect_err("empty enabled main nameserver");
+        assert!(error.to_string().contains("dns.nameserver cannot be empty"), "{error}");
+
+        let disabled = format!("mixed-port: 18990\ndns: {{ enable: false, nameserver: {explicit_empty} }}\n");
+        let dns = load_config(&disabled, "t.yaml").unwrap().config.dns;
+        assert!(!dns.enable);
+        assert!(dns.nameserver.is_empty());
+    }
+}
+
+#[test]
 fn rejects_unimplemented_dns_shapes_by_name() {
     let cases = [
         (

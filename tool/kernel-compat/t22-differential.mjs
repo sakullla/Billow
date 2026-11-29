@@ -600,7 +600,7 @@ function formatDns(caseDef, fixtures) {
     for (const line of caseDef.proxies) lines.push(`  - ${line}`)
   }
   lines.push('dns:')
-  lines.push('  enable: true')
+  lines.push(`  enable: ${caseDef.dnsEnabled ?? true}`)
   lines.push(`  listen: 127.0.0.1:{{dns}}`)
   lines.push(`  enhanced-mode: ${caseDef.enhancedMode ?? 'normal'}`)
   if ((caseDef.enhancedMode ?? 'normal') === 'fake-ip') {
@@ -610,7 +610,7 @@ function formatDns(caseDef, fixtures) {
   }
   if (caseDef.ipv6 !== undefined) lines.push(`  ipv6: ${caseDef.ipv6}`)
   if (caseDef.useHosts !== undefined) lines.push(`  use-hosts: ${caseDef.useHosts}`)
-  lines.push(`  nameserver: ${nameserver(caseDef.nameservers(fixtures))}`)
+  if (caseDef.nameservers) lines.push(`  nameserver: ${nameserver(caseDef.nameservers(fixtures))}`)
   if (caseDef.fallback) lines.push(`  fallback: ${nameserver(caseDef.fallback(fixtures))}`)
   if (caseDef.fallbackFilter) {
     lines.push('  fallback-filter:')
@@ -656,6 +656,24 @@ const cases = [
     nameservers: tcpNameserver,
     queries: ['tcp.test'],
     expect: (answers) => answers[0]?.answers?.[0]?.ip === '10.0.0.2',
+  },
+  {
+    id: 'main-nameserver-omitted',
+    // Exercise startup with the pinned defaults without contacting them.
+    policy: () => ({ 'default-check.probe.invalid': ['rcode://name_error'] }),
+    queries: ['default-check.probe.invalid'],
+    expect: ([answer]) => rcodeAnswer(answer, 3) && answer.answers.length === 0,
+  },
+  {
+    id: 'main-nameserver-empty-enabled',
+    nameservers: () => [],
+    rejectConfig: /nameserver cannot be empty/i,
+  },
+  {
+    id: 'main-nameserver-empty-disabled',
+    dnsEnabled: false,
+    nameservers: () => [],
+    connect: '127.0.0.1',
   },
   {
     id: 'nameserver-policy',
@@ -725,7 +743,7 @@ const cases = [
   {
     id: 'rcode-invalid-config',
     nameservers: () => ['rcode://unexpected'],
-    rejectConfig: 'unsupported RCode type: unexpected',
+    rejectConfig: /unsupported RCode type: unexpected/,
   },
   {
     id: 'rcode-url-parameters',
@@ -746,7 +764,7 @@ const cases = [
   {
     id: 'rcode-invalid-url-escape',
     nameservers: () => ['rcode://refused/%zz'],
-    rejectConfig: 'URL escape',
+    rejectConfig: /URL escape/,
   },
   {
     id: 'fallback-ipcidr',
@@ -1004,9 +1022,11 @@ async function runEngine(engine, binary, item, fixtures, dir, context) {
   const handle = startProcess(binary, args, dir)
   // Readiness is a TCP/port check: a query-based probe would wait for the
   // 5s resolver timeout in the silent-upstream case.
-  const readyDns = await waitPort(context.dnsPort)
+  const dnsEnabled = item.dnsEnabled ?? true
   const readyMixed = await waitPort(context.mixedPort)
-  const result = { engine, ready: readyDns && readyMixed, config, logs: handle.logs, dns: [], connect: null }
+  const dnsListening = readyMixed && await waitPort(context.dnsPort, dnsEnabled ? 12000 : 250)
+  const ready = readyMixed && dnsListening === dnsEnabled
+  const result = { engine, ready, dnsListening, config, logs: handle.logs, dns: [], connect: null }
   if (!result.ready) {
     await stopProcess(handle)
     return result
@@ -1139,7 +1159,7 @@ async function main() {
       const rust = entry.engines.rust
       let status
       if (item.rejectConfig) {
-        const rejectedAsExpected = (engine) => !engine.accepted && engine.output.includes(item.rejectConfig)
+        const rejectedAsExpected = (engine) => !engine.accepted && item.rejectConfig.test(engine.output)
         status = rejectedAsExpected(mihomo) && rejectedAsExpected(rust) ? 'pass' : 'unexpected'
       } else if (!mihomo.ready || !rust.ready) {
         status = 'startup-failed'
