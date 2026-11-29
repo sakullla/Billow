@@ -370,6 +370,7 @@ sub-rules:
     - DOMAIN,inside.example,PASS-RULE
     - MATCH,PASS-RULE
     - MATCH,DIRECT
+    - DOMAIN,inside.example,REJECT
 rules:
   - SUB-RULE,(NETWORK,TCP),branch
   - MATCH,REJECT
@@ -379,10 +380,13 @@ rules:
     assert_eq!(branch[0].action, Action::PassRule);
     assert_eq!(branch[1].action, Action::PassRule);
     assert_eq!(branch[2].action, Action::Direct);
+    assert_eq!(branch[3].action, Action::Reject);
     assert_eq!(loaded.config.action_name(branch[1].action), "PASS-RULE");
 
-    let premature_match = yaml.replace("MATCH,PASS-RULE", "MATCH,REJECT");
-    assert!(err_tag(&premature_match).contains("MATCH must be the last rule"));
+    assert!(err_tag("rules: ['MATCH,DIRECT', 'DOMAIN,inside.example,REJECT']\n")
+        .contains("MATCH must be the last rule"));
+    let invalid_trailing = yaml.replace("DOMAIN,inside.example,REJECT", "DOMAIN,inside.example,missing");
+    assert!(err_tag(&invalid_trailing).starts_with("unsupported"));
     let pass = yaml.replace("PASS-RULE", "PASS");
     assert!(err_tag(&pass).starts_with("unsupported"));
     assert!(err_tag("proxy-groups: [{name: G, type: select, proxies: [PASS-RULE]}]\n")

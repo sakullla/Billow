@@ -429,6 +429,13 @@ const cases = [
     target: { host: 'localhost', port: 'echo' },
   },
   {
+    id: 'sub-rule-pass-rule-terminal-match-with-trailing-rule',
+    expect: 'echoed',
+    subRules: "sub-rules:\n  branch: ['DOMAIN,localhost,PASS-RULE', 'MATCH,DIRECT', 'DOMAIN,localhost,REJECT']\n",
+    rules: ['SUB-RULE,(NETWORK,TCP),branch', 'MATCH,REJECT'],
+    target: { host: 'localhost', port: 'echo' },
+  },
+  {
     id: 'sub-rule-pass-rule-exhausted',
     expect: 'blocked',
     subRules: "sub-rules:\n  branch: ['MATCH,PASS-RULE']\n",

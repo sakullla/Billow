@@ -2026,7 +2026,7 @@ pub fn load_config(yaml: &str, path: &str) -> Result<LoadedConfig, ConfigError> 
         groups: &proxy_groups,
         providers: &provider_names,
         sub_rules: &sub_rule_names,
-        allow_pass_rule: false,
+        in_sub_rule: false,
     };
     if dns.fake_ip_filter_mode == crate::dns::FakeIpFilterMode::Rule {
         for text in &dns.fake_ip_filter {
@@ -2112,7 +2112,7 @@ struct RuleContext<'a> {
     groups: &'a [ProxyGroup],
     providers: &'a BTreeSet<String>,
     sub_rules: &'a BTreeSet<String>,
-    allow_pass_rule: bool,
+    in_sub_rule: bool,
 }
 
 impl RuleContext<'_> {
@@ -2125,7 +2125,7 @@ impl RuleContext<'_> {
             groups: &[],
             providers,
             sub_rules,
-            allow_pass_rule: false,
+            in_sub_rule: false,
         }
     }
 }
@@ -2152,9 +2152,13 @@ fn parse_rules(
             config_error_with_prefix(e, &prefix)
         })?);
     }
+    // Sub-rule lists permit trailing entries after a terminal match.
+    if context.in_sub_rule {
+        return Ok(rules);
+    }
     if let Some(match_index) = rules
         .iter()
-        .position(|rule| rule.matcher == Matcher::Match && rule.action != Action::PassRule)
+        .position(|rule| rule.matcher == Matcher::Match)
     {
         if match_index != rules.len() - 1 {
             return Err(ConfigError::InvalidValue(format!(
@@ -2175,7 +2179,7 @@ fn parse_sub_rules(
         .as_mapping()
         .ok_or_else(|| ConfigError::InvalidValue(format!("{path}: sub-rules must be a mapping")))?;
     let context = RuleContext {
-        allow_pass_rule: true,
+        in_sub_rule: true,
         ..*context
     };
     let mut out = BTreeMap::new();
@@ -2781,7 +2785,7 @@ fn parse_action_with(raw: &str, context: &RuleContext<'_>) -> Result<Action, Con
         // Mihomo closes a REJECT-DROP connection without an inbound failure
         // reply; the engine maps this variant accordingly.
         "REJECT-DROP" => Ok(Action::RejectDrop),
-        "PASS-RULE" if context.allow_pass_rule => Ok(Action::PassRule),
+        "PASS-RULE" if context.in_sub_rule => Ok(Action::PassRule),
         "" => Err(ConfigError::InvalidValue(
             "missing outbound in rule".to_string(),
         )),

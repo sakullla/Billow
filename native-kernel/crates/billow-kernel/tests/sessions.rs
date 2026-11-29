@@ -86,6 +86,12 @@ async fn pass_rule_continues_the_current_sub_rule_list() {
             Action::Direct,
         ),
         (
+            "  branch: ['DOMAIN,localhost,PASS-RULE', 'MATCH,DIRECT', 'DOMAIN,localhost,REJECT']\n",
+            ["SUB-RULE,(NETWORK,TCP),branch", "MATCH,REJECT"],
+            "SUB-RULE,(NETWORK,TCP),branch -> DIRECT",
+            Action::Direct,
+        ),
+        (
             "  branch: ['DOMAIN,localhost,PASS-RULE']\n",
             ["SUB-RULE,(NETWORK,TCP),branch", "MATCH,DIRECT"],
             "MATCH -> DIRECT",
