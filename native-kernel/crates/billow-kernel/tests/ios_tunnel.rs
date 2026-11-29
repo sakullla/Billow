@@ -22,7 +22,7 @@ use billow_kernel::outbound::tcp::{
 };
 use billow_kernel::tunnel::{Ingest, PacketSink, Tunnel, TunnelOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 const DEVICE_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2));
 const DEVICE_IPV6: IpAddr = IpAddr::V6(Ipv6Addr::new(0xfd00, 0xbeef, 0, 0, 0, 0, 0, 2));
@@ -1881,6 +1881,183 @@ rules: ['DOMAIN,quic.example,DIRECT', 'MATCH,REJECT']
     assert_eq!((reply.src, reply.src_port, reply.dst_port), (target.ip(), port, source.port()));
     assert_eq!(reply.payload, initial);
     assert!(tokio::time::timeout(Duration::from_millis(100), rewritten.recv_from(&mut payload)).await.is_err());
+    device.tunnel.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quic_rewrite_uses_sni_for_rules_and_the_hosts_alias_on_the_wire() {
+    let (peer, relay) = socks5_udp_relay().await;
+    let config = format!(
+        r#"mixed-port: {}
+hosts: {{'example.com': canonical.invalid}}
+sniffer:
+  enable: true
+  parse-pure-ip: true
+  sniff: {{QUIC: {{ports: [443], override-destination: true}}}}
+proxies:
+  - {{name: s5, type: socks5, server: 127.0.0.1, port: {peer}, udp: true}}
+rules: ['DOMAIN,example.com,s5', 'MATCH,REJECT']
+"#,
+        free_port(),
+    );
+    let device = Device::start(&config, TunnelOptions::default());
+    let source = SocketAddr::new(DEVICE_IP, device.next_port());
+    let target: SocketAddr = "198.51.100.17:443".parse().unwrap();
+    let head = hex::decode(TUN_QUIC_HEAD).unwrap();
+    let tail = hex::decode(TUN_QUIC_TAIL).unwrap();
+    for payload in [&head, &tail] {
+        send_tunnel_udp(&device, source, target, payload);
+    }
+    for payload in [&head, &tail] {
+        observe_socks_udp(&relay, "canonical.invalid", 443, payload, Ipv4Addr::LOCALHOST.into())
+            .await;
+    }
+    device.tunnel.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quic_replay_waiting_on_direct_dns_does_not_block_another_udp_flow() {
+    let silent_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream = silent_dns.local_addr().unwrap();
+    let side = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let side_target = side.local_addr().unwrap();
+    let config = format!(
+        r#"mixed-port: {}
+dns:
+  enable: true
+  nameserver: ['rcode://name_error']
+  direct-nameserver: ['udp://{upstream}']
+sniffer:
+  enable: true
+  parse-pure-ip: true
+  sniff: {{QUIC: {{ports: [443], override-destination: true}}}}
+rules: ['DOMAIN,example.com,DIRECT', 'IP-CIDR,127.0.0.1/32,DIRECT,no-resolve', 'MATCH,REJECT']
+"#,
+        free_port(),
+    );
+    let device = Device::start(&config, TunnelOptions::default());
+    let side_source = SocketAddr::new(DEVICE_IP, device.next_port());
+    let (reply, ()) = tokio::join!(
+        tunnel_udp_exchange(&device, side_source, side_target, b"before DNS"),
+        echo_tunnel_datagram(&side, b"before DNS"),
+    );
+    assert_eq!(reply, b"before DNS");
+
+    let source = SocketAddr::new(DEVICE_IP, device.next_port());
+    let target = "198.51.100.17:443".parse().unwrap();
+    let head = hex::decode(TUN_QUIC_HEAD).unwrap();
+    let tail = hex::decode(TUN_QUIC_TAIL).unwrap();
+    let dropped_before = device.tunnel.stats().dropped_inbound;
+    for payload in [&head, &head, &tail] {
+        send_tunnel_udp(&device, source, target, payload);
+    }
+    let mut query = [0; 512];
+    let (read, _) = tokio::time::timeout(Duration::from_secs(2), silent_dns.recv_from(&mut query))
+        .await
+        .expect("QUIC replay starts the configured DIRECT DNS query")
+        .unwrap();
+    assert!(query[..read].get(12..).is_some_and(|question| {
+        question.starts_with(b"\x07example\x03com\0\0\x01\0\x01")
+    }));
+
+    let (reply, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(
+            tunnel_udp_exchange(&device, side_source, side_target, b"during DNS"),
+            echo_tunnel_datagram(&side, b"during DNS"),
+        )
+    })
+    .await
+    .expect("the established DIRECT flow keeps forwarding while the DNS server is silent");
+    assert_eq!(reply, b"during DNS");
+
+    // The DNS server has one IPv4 upstream and never answers. One timeout
+    // should dispose of the replay batch, even though it contains three packets.
+    tokio::select! {
+        result = silent_dns.recv_from(&mut query) => panic!("replay repeated its DNS query: {result:?}"),
+        result = tokio::time::timeout(billow_kernel::dns::DNS_TIMEOUT + Duration::from_secs(2), async {
+            while device.tunnel.stats().dropped_inbound < dropped_before + 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }) => result.expect("a single DNS failure discards the three replayed packets"),
+    }
+    assert!(tokio::time::timeout(Duration::from_millis(100), silent_dns.recv_from(&mut query))
+        .await
+        .is_err());
+    device.tunnel.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quic_controller_reload_discards_old_prefix_and_switches_udp_policy() {
+    let (old_peer, old_relay) = socks5_udp_relay().await;
+    let (new_peer, new_relay) = socks5_udp_relay().await;
+    let mixed_reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let controller_reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mixed = mixed_reservation.local_addr().unwrap().port();
+    let controller = controller_reservation.local_addr().unwrap();
+    let config = |sniff: bool, outbound: &str| {
+        format!(
+            r#"mixed-port: {mixed}
+external-controller: {controller}
+secret: quic-reload-test
+sniffer:
+  enable: {sniff}
+  parse-pure-ip: true
+  sniff: {{QUIC: {{ports: [443]}}}}
+proxies:
+  - {{name: old, type: socks5, server: 127.0.0.1, port: {old_peer}, udp: true}}
+  - {{name: new, type: socks5, server: 127.0.0.1, port: {new_peer}, udp: true}}
+rules: ['MATCH,{outbound}']
+"#,
+        )
+    };
+    drop(controller_reservation);
+    drop(mixed_reservation);
+    let device = Device::start(&config(true, "old"), TunnelOptions::default());
+    let head = hex::decode(TUN_QUIC_HEAD).unwrap();
+    let tail = hex::decode(TUN_QUIC_TAIL).unwrap();
+    let initial = hex::decode(TUN_QUIC_INITIAL).unwrap();
+    let source = SocketAddr::new(DEVICE_IP, device.next_port());
+    let marker_source = SocketAddr::new(DEVICE_IP, device.next_port());
+    let target: SocketAddr = "198.51.100.17:443".parse().unwrap();
+
+    send_tunnel_udp(&device, source, target, &head);
+    send_tunnel_udp(&device, marker_source, target, b"before controller reload");
+    // The old relay sees the later marker while the first flow is waiting for a tail.
+    tokio::time::timeout(Duration::from_secs(1), observe_socks_udp(
+        &old_relay, "198.51.100.17", 443, b"before controller reload", target.ip(),
+    )).await.expect("the old generation processed the prefix and subsequent marker");
+
+    let body = serde_json::json!({"payload": config(false, "new")}).to_string();
+    let response = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut stream = TcpStream::connect(controller).await.unwrap();
+        let request = format!(
+            "PUT /configs?force=true HTTP/1.1\r\nHost: {controller}\r\n\
+             Authorization: Bearer quic-reload-test\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        response
+    })
+    .await
+    .expect("loopback controller completed config reload");
+    assert!(response.starts_with(b"HTTP/1.1 204 "), "{}", String::from_utf8_lossy(&response));
+
+    send_tunnel_udp(&device, source, target, &tail);
+    observe_socks_udp(&new_relay, "198.51.100.17", 443, &tail, target.ip()).await;
+    send_tunnel_udp(&device, marker_source, target, &initial);
+    observe_socks_udp(&new_relay, "198.51.100.17", 443, &initial, target.ip()).await;
+    let mut unexpected = [0; 2048];
+    // Only the two post-reload inputs may reach a relay. Neither the held
+    // head nor any input sent after the PUT may use the original relay.
+    assert!(tokio::time::timeout(Duration::from_millis(100), old_relay.recv_from(&mut unexpected))
+        .await
+        .is_err());
+    assert!(tokio::time::timeout(Duration::from_millis(100), new_relay.recv_from(&mut unexpected))
+        .await
+        .is_err());
     device.tunnel.stop();
 }
 

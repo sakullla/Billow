@@ -25,7 +25,6 @@ use std::cell::RefCell;
 use std::future::poll_fn;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use tokio::io::ReadBuf;
@@ -48,7 +47,7 @@ use crate::outbound::{
 };
 use crate::proxies::{Protocol, Proxy};
 
-use crate::tunnel::Inner;
+use crate::tunnel::{udp_sniff::QueueReservation, Inner, UdpEpoch};
 
 /// A framed UDP stream cannot cancel a partial read when another datagram
 /// arrives. Keep one reader per device flow and send replies straight to the
@@ -146,7 +145,7 @@ async fn stream_association_task(
     session: &crate::engine::SessionContext,
     proxy: &Arc<Proxy>,
     flow: UdpFlowKey,
-    generation: u64,
+    epoch: UdpEpoch,
     fake_host: Option<Arc<str>>,
     mut commands: mpsc::Receiver<AssocCommand>,
     replies: mpsc::Sender<UdpReply>,
@@ -159,8 +158,8 @@ async fn stream_association_task(
         _ => false,
     };
     let mut resolved = None;
-    while let Some(AssocCommand::Send { mut target, payload }) = commands.recv().await {
-        if inner.udp_generation.load(Ordering::Acquire) != generation {
+    while let Some(AssocCommand::Send { mut target, payload, reservation: _reservation }) = commands.recv().await {
+        if !inner.udp_epoch_current(&epoch) {
             break;
         }
         if ip_only && target.host.parse::<IpAddr>().is_err() {
@@ -219,6 +218,7 @@ async fn stream_association_task(
                 }
             };
             let reply_tx = replies.clone();
+            let reply_epoch = epoch.clone();
             let destination = target.clone();
             let fake_host = fake_host.clone();
             let reader = tokio::spawn(async move {
@@ -238,7 +238,7 @@ async fn stream_association_task(
                     // Reserve before copying. A saturated device queue drops
                     // a UDP reply without allocating or waking another task.
                     match reply_tx.try_reserve() {
-                        Ok(slot) => slot.send(UdpReply { flow, generation, from, payload: buffer[..length].to_vec() }),
+                        Ok(slot) => slot.send(UdpReply { flow, epoch: reply_epoch.clone(), from, payload: buffer[..length].to_vec() }),
                         Err(mpsc::error::TrySendError::Full(())) => {}
                         Err(mpsc::error::TrySendError::Closed(())) => break,
                     }
@@ -247,7 +247,7 @@ async fn stream_association_task(
             association = Some(StreamAssociation { target: target.clone(), writer, reader });
             inner.note_udp_association_ready(&proxy.name);
         }
-        if inner.udp_generation.load(Ordering::Acquire) != generation {
+        if !inner.udp_epoch_current(&epoch) {
             break;
         }
         let Some(stream) = &mut association else { continue };
@@ -328,7 +328,7 @@ fn reply_source(
 /// association both tag every reply with their own flow).
 pub(crate) struct UdpReply {
     pub flow: UdpFlowKey,
-    pub generation: u64,
+    pub epoch: UdpEpoch,
     pub from: SocketAddr,
     pub payload: Vec<u8>,
 }
@@ -338,6 +338,7 @@ pub(crate) enum AssocCommand {
     Send {
         target: outbound::Target,
         payload: Vec<u8>,
+        reservation: Option<QueueReservation>,
     },
 }
 
@@ -453,24 +454,22 @@ async fn resolve_ip_only_target(
 /// of that proxy over it (the pinned association is destination-agnostic).
 pub(crate) async fn association_task(
     inner: Arc<Inner>,
+    session: Arc<crate::engine::SessionContext>,
     name: String,
     proxy: std::sync::Arc<Proxy>,
     flow: UdpFlowKey,
-    generation: u64,
+    epoch: UdpEpoch,
     fake_host: Option<Arc<str>>,
     mut commands: mpsc::Receiver<AssocCommand>,
     replies: mpsc::Sender<UdpReply>,
 ) {
-    if inner.udp_generation.load(Ordering::Acquire) != generation {
+    if !inner.udp_epoch_current(&epoch) {
         return;
     }
-    let Some(session) = inner.session() else {
-        return;
-    };
     if stream_udp(&proxy.protocol) {
         outbound::with_tcp_keepalive(
             session.runtime.config.tcp_keepalive,
-            stream_association_task(&inner, &session, &proxy, flow, generation, fake_host, commands, replies),
+            stream_association_task(&inner, &session, &proxy, flow, epoch, fake_host, commands, replies),
         ).await;
         return;
     }
@@ -633,7 +632,7 @@ pub(crate) async fn association_task(
                 Ok(Some((from, read))) => {
                     idle = tokio::time::Instant::now() + idle_limit;
                     match replies.try_reserve() {
-                        Ok(slot) => slot.send(UdpReply { flow, generation, from, payload: buffer[..read].to_vec() }),
+                        Ok(slot) => slot.send(UdpReply { flow, epoch: epoch.clone(), from, payload: buffer[..read].to_vec() }),
                         Err(mpsc::error::TrySendError::Full(())) => {}
                         Err(mpsc::error::TrySendError::Closed(())) => break,
                     }
@@ -645,8 +644,8 @@ pub(crate) async fn association_task(
                 }
             },
             command = commands.recv() => match command {
-                Some(AssocCommand::Send { target, payload }) => {
-                    if inner.udp_generation.load(Ordering::Acquire) != generation {
+                Some(AssocCommand::Send { target, payload, reservation: _reservation }) => {
+                    if !inner.udp_epoch_current(&epoch) {
                         break;
                     }
                     idle = tokio::time::Instant::now() + idle_limit;
@@ -662,7 +661,7 @@ pub(crate) async fn association_task(
                         }
                         _ => target,
                     };
-                    if inner.udp_generation.load(Ordering::Acquire) != generation {
+                    if !inner.udp_epoch_current(&epoch) {
                         break;
                     }
                     if let Err(error) = transport.send(&target, &payload).await {
@@ -684,7 +683,7 @@ pub(crate) async fn association_task(
 pub(crate) async fn direct_reader(
     socket: std::sync::Arc<tokio::net::UdpSocket>,
     flow: UdpFlowKey,
-    generation: u64,
+    epoch: UdpEpoch,
     replies: mpsc::Sender<UdpReply>,
 ) {
     thread_local! {
@@ -704,7 +703,7 @@ pub(crate) async fn direct_reader(
                         Ok(slot) => {
                             slot.send(UdpReply {
                                 flow,
-                                generation,
+                                epoch: epoch.clone(),
                                 from: flow.1,
                                 payload: buffer.filled().to_vec(),
                             });

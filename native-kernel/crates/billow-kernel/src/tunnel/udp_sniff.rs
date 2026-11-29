@@ -2,8 +2,10 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 use crate::engine::SessionContext;
@@ -16,7 +18,7 @@ const WAIT: Duration = Duration::from_secs(3);
 const MAX_PENDING_FLOWS: usize = 8;
 const MAX_PENDING_BYTES: usize = 256 * 1024;
 const MAX_FLOW_BYTES: usize = 96 * 1024;
-const MAX_FLOW_DATAGRAMS: usize = 64;
+pub(super) const MAX_FLOW_DATAGRAMS: usize = 64;
 
 #[derive(Clone)]
 pub(super) struct SniffedName {
@@ -36,45 +38,104 @@ impl OriginalTarget {
     }
 }
 
+/// Queue permits stay with the payload through sniffing, activation and replay.
+pub(crate) struct QueueReservation {
+    _global_bytes: OwnedSemaphorePermit,
+    _global_datagrams: OwnedSemaphorePermit,
+    _flow_bytes: OwnedSemaphorePermit,
+    _flow_datagrams: OwnedSemaphorePermit,
+}
+
+pub(super) struct QueueBudget {
+    global_bytes: Arc<Semaphore>,
+    global_datagrams: Arc<Semaphore>,
+    flow_bytes: Arc<Semaphore>,
+    flow_datagrams: Arc<Semaphore>,
+}
+
+impl QueueBudget {
+    fn new(global_bytes: Arc<Semaphore>, global_datagrams: Arc<Semaphore>) -> Self {
+        Self {
+            global_bytes,
+            global_datagrams,
+            flow_bytes: Arc::new(Semaphore::new(MAX_FLOW_BYTES)),
+            flow_datagrams: Arc::new(Semaphore::new(MAX_FLOW_DATAGRAMS)),
+        }
+    }
+
+    pub(super) fn buffer(&self, mut datagram: UdpIn) -> Option<UdpIn> {
+        let count = datagram.payload.capacity() as u32;
+        let global_bytes = self
+            .global_bytes
+            .clone()
+            .try_acquire_many_owned(count)
+            .ok()?;
+        let global_datagrams = self.global_datagrams.clone().try_acquire_owned().ok()?;
+        let flow_bytes = self.flow_bytes.clone().try_acquire_many_owned(count).ok()?;
+        let flow_datagrams = self.flow_datagrams.clone().try_acquire_owned().ok()?;
+        datagram.reservation = Some(QueueReservation {
+            _global_bytes: global_bytes,
+            _global_datagrams: global_datagrams,
+            _flow_bytes: flow_bytes,
+            _flow_datagrams: flow_datagrams,
+        });
+        Some(datagram)
+    }
+}
+
 struct Pending {
     deadline: Instant,
     decoder: InitialSniffer,
-    datagrams: Vec<UdpIn>,
-    bytes: usize,
-}
-
-enum State {
-    Pending(Box<Pending>),
-    Ready(Option<SniffedName>),
+    activation: Activation,
 }
 
 struct Flow {
     original: OriginalTarget,
-    state: State,
+    pending: Option<Box<Pending>>,
 }
 
-pub(super) struct Ready {
-    pub buffered: Vec<UdpIn>,
-    pub current: UdpIn,
+pub(super) struct Activation {
+    pub budget: QueueBudget,
+    pub slot: OwnedSemaphorePermit,
+    pub datagrams: Vec<UdpIn>,
     pub sniffed: Option<SniffedName>,
+    pub dropped: usize,
 }
 
 pub(super) struct TimedOut {
     pub original: OriginalTarget,
-    pub datagrams: Vec<UdpIn>,
+    pub activation: Activation,
 }
 
-#[derive(Default)]
+pub(super) enum Receive {
+    Pending,
+    Plain(UdpIn),
+    Activate(Activation),
+}
+
 pub(super) struct UdpSniffs {
     flows: HashMap<UdpFlowKey, Flow>,
-    pending_flows: usize,
-    pending_bytes: usize,
+    slots: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
+    datagrams: Arc<Semaphore>,
     next: Option<Instant>,
+}
+
+impl Default for UdpSniffs {
+    fn default() -> Self {
+        Self {
+            flows: HashMap::new(),
+            slots: Arc::new(Semaphore::new(MAX_PENDING_FLOWS)),
+            bytes: Arc::new(Semaphore::new(MAX_PENDING_BYTES)),
+            datagrams: Arc::new(Semaphore::new(MAX_PENDING_FLOWS * MAX_FLOW_DATAGRAMS)),
+            next: None,
+        }
+    }
 }
 
 impl UdpSniffs {
     pub(super) fn next_deadline(&self) -> Option<Instant> {
-        self.next.filter(|_| self.pending_flows != 0)
+        self.next
     }
 
     pub(super) fn mapping_changed(&self, key: UdpFlowKey, target: &Target) -> bool {
@@ -90,101 +151,84 @@ impl UdpSniffs {
         datagram: UdpIn,
         new_flow: bool,
         now: Instant,
-    ) -> Option<Ready> {
+    ) -> Receive {
         let sniffer = &session.runtime.config.sniffer;
         let flow = match self.flows.entry(datagram.key()) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry)
                 if new_flow
-                    && self.pending_flows < MAX_PENDING_FLOWS
                     && datagram
                         .payload
                         .first()
                         .is_some_and(|flags| flags & 0xc0 == 0xc0)
                     && sniffer.wants_tun_quic(datagram.src, datagram.dst) =>
             {
+                let Ok(slot) = self.slots.clone().try_acquire_owned() else {
+                    return Receive::Plain(datagram);
+                };
                 let deadline = now + WAIT;
                 self.next = Some(self.next.map_or(deadline, |next| next.min(deadline)));
-                self.pending_flows += 1;
                 entry.insert(Flow {
                     original: OriginalTarget {
                         host: target.host.clone(),
                         ip: target.ip,
                     },
-                    state: State::Pending(Box::new(Pending {
+                    pending: Some(Box::new(Pending {
                         deadline,
                         decoder: InitialSniffer::default(),
-                        datagrams: Vec::new(),
-                        bytes: 0,
+                        activation: Activation {
+                            budget: QueueBudget::new(self.bytes.clone(), self.datagrams.clone()),
+                            slot,
+                            datagrams: Vec::new(),
+                            sniffed: None,
+                            dropped: 0,
+                        },
                     })),
                 })
             }
-            _ => {
-                return Some(Ready {
-                    buffered: Vec::new(),
-                    current: datagram,
-                    sniffed: None,
-                })
-            }
+            _ => return Receive::Plain(datagram),
         };
-        let pending = match &mut flow.state {
-            State::Ready(sniffed) => {
-                return Some(Ready {
-                    buffered: Vec::new(),
-                    current: datagram,
-                    sniffed: sniffed.clone(),
-                })
-            }
-            State::Pending(pending) => pending,
+        let Some(pending) = &mut flow.pending else {
+            return Receive::Plain(datagram);
         };
-
         let inspection = if now < pending.deadline {
             pending.decoder.inspect(&datagram.payload)
         } else {
             InitialInspection::Stop
         };
+        let need_more = matches!(inspection, InitialInspection::Pending);
         let sniffed = match inspection {
-            InitialInspection::Pending => {
-                let bytes = datagram.payload.capacity();
-                if pending.bytes + bytes <= MAX_FLOW_BYTES
-                    && self.pending_bytes + bytes <= MAX_PENDING_BYTES
-                    && pending.datagrams.len() < MAX_FLOW_DATAGRAMS
-                {
-                    pending.bytes += bytes;
-                    self.pending_bytes += bytes;
-                    pending.datagrams.push(datagram);
-                    return None;
-                }
-                None // Fall back to the original route when read-ahead is full.
-            }
             InitialInspection::Host(host) => sniffer
                 .quic_rewrite(&host, &session.runtime.rules)
                 .map(|rewrite| SniffedName { host, rewrite }),
-            InitialInspection::Stop => None,
+            _ => None,
         };
-
-        self.pending_flows -= 1;
-        self.pending_bytes -= pending.bytes;
-        if self.pending_flows == 0 {
-            self.next = None;
+        if !need_more && pending.activation.datagrams.is_empty() && sniffed.is_none() {
+            flow.pending = None;
+            return Receive::Plain(datagram);
         }
-        let buffered = std::mem::take(&mut pending.datagrams);
-        flow.state = State::Ready(sniffed.clone());
-        Some(Ready {
-            buffered,
-            current: datagram,
-            sniffed,
-        })
+        let buffered = pending.activation.budget.buffer(datagram);
+        if let Some(buffered) = buffered {
+            pending.activation.datagrams.push(buffered);
+            if need_more {
+                return Receive::Pending;
+            }
+        } else {
+            pending.activation.dropped += 1;
+        }
+        let Pending { mut activation, .. } = *flow.pending.take().expect("pending above");
+        activation.sniffed = sniffed;
+        Receive::Activate(activation)
     }
 
     pub(super) fn expired(&mut self, now: Instant) -> Vec<TimedOut> {
-        if self.next_deadline().is_none_or(|deadline| deadline > now) {
+        if self.next.is_none_or(|deadline| deadline > now) {
             return Vec::new();
         }
         let mut expired = Vec::new();
         self.next = None;
         for flow in self.flows.values_mut() {
-            let State::Pending(pending) = &mut flow.state else {
+            let Some(pending) = &flow.pending else {
                 continue;
             };
             if pending.deadline > now {
@@ -194,45 +238,35 @@ impl UdpSniffs {
                 );
                 continue;
             }
-            self.pending_flows -= 1;
-            self.pending_bytes -= pending.bytes;
-            if self.pending_flows == 0 {
-                self.next = None;
-            }
+            let Pending { activation, .. } = *flow.pending.take().expect("pending above");
             expired.push(TimedOut {
                 original: flow.original.clone(),
-                datagrams: std::mem::take(&mut pending.datagrams),
+                activation,
             });
-            flow.state = State::Ready(None);
         }
         expired
     }
 
     pub(super) fn discard(&mut self, key: UdpFlowKey) -> usize {
-        if let Some(Flow {
-            state: State::Pending(pending),
-            ..
-        }) = self.flows.remove(&key)
-        {
-            self.pending_flows -= 1;
-            self.pending_bytes -= pending.bytes;
-            return pending.datagrams.len();
-        }
-        0
+        self.flows
+            .remove(&key)
+            .and_then(|flow| flow.pending)
+            .map_or(0, |pending| pending.activation.datagrams.len())
     }
 
     pub(super) fn retain(&mut self, mut is_live: impl FnMut(&UdpFlowKey) -> bool) -> usize {
         let mut dropped = 0;
         self.flows.retain(|key, flow| {
             let keep = is_live(key);
-            if let (false, State::Pending(pending)) = (keep, &flow.state) {
-                self.pending_flows -= 1;
-                self.pending_bytes -= pending.bytes;
-                dropped += pending.datagrams.len();
+            if !keep {
+                dropped += flow
+                    .pending
+                    .as_ref()
+                    .map_or(0, |pending| pending.activation.datagrams.len());
             }
             keep
         });
-        if self.pending_flows == 0 {
+        if self.flows.is_empty() {
             self.next = None;
         }
         dropped
