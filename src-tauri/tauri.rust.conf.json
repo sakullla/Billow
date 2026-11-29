@@ -1,0 +1,13 @@
+{
+  "productName": "Billow-Rust",
+  "mainBinaryName": "billow-rust",
+  "identifier": "app.billow.client.rust",
+  "version": "tauri.rust.mobile.conf.json",
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://raw.githubusercontent.com/sakullla/Billow/release-feeds/latest-rust.json"
+      ]
+    }
+  }
+}
