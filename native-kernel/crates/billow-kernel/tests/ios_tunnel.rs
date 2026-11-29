@@ -436,6 +436,72 @@ rules: ['DOMAIN,original.test,REJECT', 'DOMAIN-SUFFIX,test,DIRECT', 'MATCH,REJEC
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn sniffer_routes_fake_ip_by_http_host_without_rewriting_destination() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (dns, _) = spawn_a_record_dns();
+    let config = format!(
+        r#"
+mixed-port: {}
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.19.0.1/16
+  use-hosts: false
+  nameserver: ['udp://127.0.0.1:{dns}']
+hosts:
+  original.test: 127.0.0.1
+  sniffed.test: 127.0.0.2
+rule-providers:
+  Force: {{type: inline, behavior: domain, payload: ['original.test']}}
+sniffer:
+  enable: true
+  override-destination: false
+  parse-pure-ip: false
+  force-dns-mapping: false
+  sniff: {{HTTP: {{ports: [{port}]}}}}
+  force-domain: ['RULE-SET:Force']
+rules: ['DOMAIN,sniffed.test,DIRECT', 'MATCH,REJECT']
+"#,
+        free_port(),
+    );
+    let device = Device::start(&config, TunnelOptions::default());
+    let dns_ip = "198.19.0.1".parse().unwrap();
+    let dns_port = device.next_port();
+    let mut question = vec![0x13, 0x37, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    question.extend_from_slice(b"\x08original\x04test\0\0\x01\0\x01");
+    device.send(&ipstack::build_udp_packet(DEVICE_IP, dns_ip, dns_port, 53, &question, 64).unwrap());
+    let replies = device.sink.wait_for(|packets| !packets.is_empty()).await;
+    let reply = ipstack::parse_ip_packet(&replies[0]).unwrap();
+    let answer = ipstack::parse_udp(&reply).unwrap().payload;
+    assert_eq!(&answer[6..8], &[0, 1]);
+    let address: [u8; 4] = answer[answer.len() - 4..].try_into().unwrap();
+    assert_eq!(&address[..2], &[198, 19]);
+    let target = SocketAddr::from((address, port));
+
+    let source = device.next_port();
+    device.send_tcp(source, target, 1000, 0, FLAG_SYN, &[]);
+    let packets = device.wait_tcp(source, target, FLAG_SYN | FLAG_ACK).await;
+    let syn_ack = packet_for(&packets, source, target, FLAG_SYN | FLAG_ACK).unwrap();
+    let request = b"GET / HTTP/1.1\r\nHost: sniffed.test\r\n\r\n";
+    device.send_tcp(
+        source, target, 1001, syn_ack.seq.wrapping_add(1), FLAG_ACK | FLAG_PSH, request,
+    );
+
+    // Only the sniffed hostname selects DIRECT. Only the original hostname
+    // resolves to this listener.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (mut connection, _) = listener.accept().await.unwrap();
+        let mut received = vec![0; request.len()];
+        connection.read_exact(&mut received).await.unwrap();
+        assert_eq!(received.as_slice(), request);
+    })
+    .await
+    .expect("original hostname receives the HTTP request");
+    device.tunnel.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn udp_datagrams_cross_the_tunnel_in_both_directions() {
     udp_datagrams_cross_the_tunnel(&direct_config()).await;
 }

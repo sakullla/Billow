@@ -1124,7 +1124,7 @@ async fn tcp_flow(
         };
         if let Some((host, rewrite)) = sniffed {
             if !rewrite {
-                original_destination = Some((target.host.clone(), target.ip.or(Some(key.dst.ip()))));
+                original_destination = Some((target.host.clone(), target.ip));
             }
             target.host = host;
             if rewrite {
