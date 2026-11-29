@@ -914,7 +914,16 @@ async fn provider_health_check_probes_at_startup_with_default_lazy() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn provider_snapshot_update_triggers_a_health_check() {
-    let dir = temp_dir("provider-update-health");
+    check_provider_update(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_provider_update_wakes_a_sleeping_health_scheduler() {
+    check_provider_update(false).await;
+}
+
+async fn check_provider_update(through_kernel: bool) {
+    let dir = temp_dir(if through_kernel { "provider-update-health" } else { "provider-update-direct" });
     let echo = spawn_endpoint(EchoMode::Echo).await;
     let slow = spawn_http_proxy_node(ProxyNodeMode::Health {
         delay: Duration::from_millis(200),
@@ -954,9 +963,11 @@ async fn provider_snapshot_update_triggers_a_health_check() {
         ),
     )
     .expect("provider file update");
-    kernel
-        .update_proxy_provider("remote")
-        .expect("provider update");
+    if through_kernel {
+        kernel.update_proxy_provider("remote")
+    } else {
+        kernel.providers().update_proxy_provider("remote")
+    }.expect("provider update");
     let picked = wait_until(Duration::from_secs(5), || {
         groups
             .group_status("AUTO")

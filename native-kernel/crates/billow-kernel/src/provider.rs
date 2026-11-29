@@ -106,9 +106,14 @@ pub struct RuleProviders {
     tls: Arc<ClientTls>,
     slots: BTreeMap<String, Arc<RuleProviderSlot>>,
     proxy_slots: BTreeMap<String, Arc<ProxyProviderSlot>>,
+    proxy_changes: tokio::sync::watch::Sender<()>,
 }
 
 impl RuleProviders {
+    pub(crate) fn proxy_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.proxy_changes.subscribe()
+    }
+
     pub fn geodata(&self) -> Arc<Geodata> {
         self.geodata.clone()
     }
@@ -221,6 +226,7 @@ impl RuleProviders {
             proxies,
             updated_at: SystemTime::now(),
         });
+        self.proxy_changes.send_replace(());
         Ok(ProviderUpdate {
             name: name.to_string(),
             generation,
@@ -442,6 +448,7 @@ pub fn finish(
         tls,
         slots,
         proxy_slots,
+        proxy_changes: tokio::sync::watch::channel(()).0,
     }))
 }
 
