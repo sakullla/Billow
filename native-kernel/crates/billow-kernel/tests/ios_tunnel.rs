@@ -814,10 +814,7 @@ async fn tun_udp_routes_ipv4_and_ipv6_using_dscp_without_ecn() {
 /// `UDP ASSOCIATE`, and one datagram round-trip per client packet. It proves
 /// the TUN data plane really uses `Socks5Udp`, not a DIRECT fallback.
 async fn socks5_udp_peer() -> u16 {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let relay_addr = relay.local_addr().unwrap();
+    let (port, relay) = socks5_udp_relay().await;
 
     tokio::spawn(async move {
         let mut buffer = vec![0u8; 65_535];
@@ -857,6 +854,14 @@ async fn socks5_udp_peer() -> u16 {
         }
     });
 
+    port
+}
+
+async fn socks5_udp_relay() -> (u16, UdpSocket) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             let relay_addr = relay_addr;
@@ -905,7 +910,7 @@ async fn socks5_udp_peer() -> u16 {
             });
         }
     });
-    port
+    (port, relay)
 }
 
 // ---------------------------------------------------------------------------
@@ -1654,6 +1659,316 @@ async fn echo_tunnel_datagram(socket: &UdpSocket, expected: &[u8]) {
         .await.expect("direct UDP reached the selected peer").unwrap();
     assert_eq!(&payload[..len], expected);
     socket.send_to(expected, source).await.unwrap();
+}
+
+
+// RFC-keyed client Initials used by the parser regressions. The fragmented
+// ClientHello advertises padding that is intentionally withheld.
+const TUN_QUIC_INITIAL: &str = concat!(
+    "c100000001088394c8f03e51570800004060bc46b451919b7ca360c0a54f94c48b73c6241718f7a15b1b16bf79af7f88",
+    "3514a11a62fc775e106b44620827fb13e5e574e90274d71ae3b974a7d9d08b3178143caa5057898c6aed930b39ec11aa",
+    "50dbb0e140b5f4112f27d5c980503dc328f2",
+);
+const TUN_QUIC_HEAD: &str = concat!(
+    "c100000001088394c8f03e515708000040589f3346b451989b7cf36dc0a54f94c48b73c6241718f7a15b1b16bf79af7f",
+    "883514a11a62fc775e106b44620827fb13e5e574e95277d71ae3b974a7d9d08b3179143daa50509d81623fa88751d0a2",
+    "77d7377677d046a40dff",
+);
+const TUN_QUIC_TAIL: &str = concat!(
+    "c700000001088394c8f03e51570800001e78276c7ae9b46af7aeabcfbef3c9807b5233337753f074c574d2bd72e1a5",
+);
+
+fn send_tunnel_udp(device: &Device, source: SocketAddr, target: SocketAddr, data: &[u8]) {
+    device.send(&ipstack::build_udp_packet(
+        source.ip(), target.ip(), source.port(), target.port(), data, 64,
+    ).unwrap());
+}
+
+async fn observe_socks_udp(
+    relay: &UdpSocket,
+    host: &str,
+    port: u16,
+    expected: &[u8],
+    reply_from: IpAddr,
+) {
+    let mut packet = [0; 2048];
+    let (read, peer) = tokio::time::timeout(Duration::from_secs(5), relay.recv_from(&mut packet))
+        .await.expect("SOCKS UDP relay received data").unwrap();
+    let datagram = billow_kernel::outbound::udp::parse_datagram(&packet[..read]).unwrap();
+    assert_eq!(datagram.target.host, host);
+    assert_eq!(datagram.target.port, port);
+    assert_eq!(&packet[datagram.offset..read], expected);
+
+    let mut reply = vec![0, 0, 0];
+    reply.extend_from_slice(&billow_kernel::outbound::udp::address_header(
+        &billow_kernel::outbound::Target { host: reply_from.to_string(), port },
+    ));
+    reply.extend_from_slice(expected);
+    relay.send_to(&reply, peer).await.unwrap();
+}
+
+async fn wait_dropped_udp(device: &Device, at_least: u64) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while device.tunnel.stats().dropped_inbound < at_least {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("tunnel counted the discarded datagrams");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quic_missing_fake_ip_is_discarded_and_recovers_after_dns() {
+    let (peer, relay) = socks5_udp_relay().await;
+    let (dns, _) = spawn_a_record_dns();
+    let config = format!(
+        r#"mixed-port: {}
+ipv6: true
+dns:
+  enable: true
+  use-hosts: false
+  ipv6: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.19.0.1/16
+  fake-ip-range6: 'fd00:beef::1/96'
+  nameserver: ['udp://127.0.0.1:{dns}']
+sniffer:
+  enable: true
+  parse-pure-ip: true
+  sniff: {{QUIC: {{}}}}
+proxies:
+  - {{name: s5, type: socks5, server: 127.0.0.1, port: {peer}, udp: true}}
+rules: ['MATCH,s5']
+"#,
+        free_port(),
+    );
+    let device = Device::start(&config, TunnelOptions::default());
+    let initial = hex::decode(TUN_QUIC_INITIAL).unwrap();
+    let head = hex::decode(TUN_QUIC_HEAD).unwrap();
+    let tail = hex::decode(TUN_QUIC_TAIL).unwrap();
+    let targets: [SocketAddr; 2] = ["198.19.0.4:443", "[fd00:beef::4]:443"].map(|addr| addr.parse().unwrap());
+    let sources = [DEVICE_IP, DEVICE_IPV6].map(|ip| SocketAddr::new(ip, device.next_port()));
+    for (source, target) in sources.into_iter().zip(targets) {
+        send_tunnel_udp(&device, source, target, &initial);
+        send_tunnel_udp(&device, source, target, b"ordinary");
+    }
+    wait_dropped_udp(&device, 4).await;
+    assert!(tokio::time::timeout(Duration::from_millis(100), relay.recv_from(&mut [0u8; 2048]))
+        .await.is_err());
+
+    for (index, qtype) in [1, 28].into_iter().enumerate() {
+        let label = [b"udp-v4", b"udp-v6"][index];
+        let mut question = vec![0x13, 0x37, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        question.push(label.len() as u8);
+        question.extend_from_slice(label);
+        question.extend_from_slice(b"\x04test\0");
+        question.extend_from_slice(&[0, qtype, 0, 1]);
+        let dns_source = SocketAddr::new(DEVICE_IP, device.next_port());
+        let answer = tunnel_udp_exchange(&device, dns_source, "198.19.0.1:53".parse().unwrap(), &question).await;
+        assert_eq!(&answer[6..8], &[0, 1]);
+        let packed = match targets[index].ip() {
+            IpAddr::V4(ip) => ip.octets().to_vec(),
+            IpAddr::V6(ip) => ip.octets().to_vec(),
+        };
+        assert!(answer.ends_with(&packed));
+        send_tunnel_udp(&device, sources[index], targets[index], &head);
+    }
+
+    // The unrelated plain datagram must pass while both Initials are pending.
+    let side_source = SocketAddr::new(DEVICE_IP, device.next_port());
+    let side_target = "198.51.100.17:443".parse::<SocketAddr>().unwrap();
+    send_tunnel_udp(&device, side_source, side_target, b"ordinary");
+    tokio::time::timeout(Duration::from_secs(1), observe_socks_udp(
+        &relay, "198.51.100.17", 443, b"ordinary", side_target.ip(),
+    )).await.expect("unrelated UDP bypasses QUIC read-ahead");
+
+    for (source, target) in sources.into_iter().zip(targets) {
+        send_tunnel_udp(&device, source, target, &tail);
+        for payload in [&head, &tail] {
+            observe_socks_udp(&relay, "example.com", 443, payload, Ipv4Addr::LOCALHOST.into()).await;
+        }
+    }
+
+    let packets = device.sink.wait_for(|packets| packets.len() >= 5).await;
+    for (source, target) in sources.into_iter().zip(targets) {
+        let replies: Vec<_> = packets.iter().filter_map(|bytes| {
+            let ip = ipstack::parse_ip_packet(bytes).ok()?;
+            let udp = ipstack::parse_udp(&ip).ok()?;
+            ((SocketAddr::new(udp.src, udp.src_port), SocketAddr::new(udp.dst, udp.dst_port)) == (target, source))
+                .then(|| udp.payload.to_vec())
+        }).collect();
+        assert_eq!(replies, [head.clone(), tail.clone()]);
+    }
+    device.tunnel.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quic_tun_obeys_filters_and_override_controls() {
+    let (peer, relay) = socks5_udp_relay().await;
+    let initial = hex::decode(TUN_QUIC_INITIAL).unwrap();
+    for (parse_ip, policy, filters, port, rule, expected) in [
+        (true, true, "", 443, "DOMAIN,quic.example,s5", "quic.example"),
+        (true, false, "", 443, "DOMAIN,quic.example,s5", "198.51.100.17"),
+        (true, true, "", 8443, "MATCH,s5", "198.51.100.17"),
+        (true, true, "  skip-src-address: ['198.18.0.0/24']\n", 443, "MATCH,s5", "198.51.100.17"),
+        (true, true, "  skip-dst-address: ['198.51.100.0/24']\n", 443, "MATCH,s5", "198.51.100.17"),
+        (true, true, "  skip-domain: ['quic.example']\n", 443, "MATCH,s5", "198.51.100.17"),
+        (false, true, "  force-dns-mapping: true\n  force-domain: ['quic.example']\n", 443, "MATCH,s5", "198.51.100.17"),
+    ] {
+        let rules = if rule == "MATCH,s5" {
+            "['MATCH,s5']".to_owned()
+        } else {
+            format!("['{rule}', 'MATCH,REJECT']")
+        };
+        let config = format!(
+            r#"mixed-port: {}
+sniffer:
+  enable: true
+  parse-pure-ip: {parse_ip}
+  override-destination: true
+{filters}  sniff:
+    QUIC: {{override-destination: {policy}}}
+proxies:
+  - {{name: s5, type: socks5, server: 127.0.0.1, port: {peer}, udp: true}}
+rules: {rules}
+"#,
+            free_port(),
+        );
+        let device = Device::start(&config, TunnelOptions::default());
+        let source = SocketAddr::new(DEVICE_IP, device.next_port());
+        let target = SocketAddr::new("198.51.100.17".parse().unwrap(), port);
+        send_tunnel_udp(&device, source, target, &initial);
+        let reply_from = if expected == "quic.example" { Ipv4Addr::LOCALHOST.into() } else { target.ip() };
+        observe_socks_udp(&relay, expected, port, &initial, reply_from).await;
+        let packets = device.sink.wait_for(|packets| !packets.is_empty()).await;
+        let ip = ipstack::parse_ip_packet(&packets[0]).unwrap();
+        let reply = ipstack::parse_udp(&ip).unwrap();
+        assert_eq!((reply.src, reply.src_port, reply.dst_port), (target.ip(), port, source.port()));
+        assert_eq!(reply.payload, initial);
+        device.tunnel.stop();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quic_no_rewrite_selects_the_rule_and_keeps_the_original_direct_peer() {
+    let original = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target = original.local_addr().unwrap();
+    let port = target.port();
+    let rewritten = UdpSocket::bind((Ipv6Addr::LOCALHOST, port)).await.unwrap();
+    let config = format!(
+        r#"mixed-port: {}
+ipv6: true
+hosts: {{'quic.example': '::1'}}
+sniffer:
+  enable: true
+  parse-pure-ip: true
+  sniff: {{QUIC: {{ports: [{port}], override-destination: false}}}}
+rules: ['DOMAIN,quic.example,DIRECT', 'MATCH,REJECT']
+"#,
+        free_port(),
+    );
+    let device = Device::start(&config, TunnelOptions::default());
+    let initial = hex::decode(TUN_QUIC_INITIAL).unwrap();
+    let source = SocketAddr::new(DEVICE_IP, device.next_port());
+    send_tunnel_udp(&device, source, target, &initial);
+
+    let mut payload = [0; 512];
+    let (read, peer) = tokio::time::timeout(Duration::from_secs(2), original.recv_from(&mut payload))
+        .await.expect("sniffed rule kept the original address").unwrap();
+    assert_eq!(&payload[..read], initial);
+    original.send_to(&payload[..read], peer).await.unwrap();
+    let packets = device.sink.wait_for(|packets| !packets.is_empty()).await;
+    let ip = ipstack::parse_ip_packet(&packets[0]).unwrap();
+    let reply = ipstack::parse_udp(&ip).unwrap();
+    assert_eq!((reply.src, reply.src_port, reply.dst_port), (target.ip(), port, source.port()));
+    assert_eq!(reply.payload, initial);
+    assert!(tokio::time::timeout(Duration::from_millis(100), rewritten.recv_from(&mut payload)).await.is_err());
+    device.tunnel.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quic_reload_discards_prefix_and_timeout_replays_to_original_peer() {
+    let (peer, relay) = socks5_udp_relay().await;
+    let mixed = free_port();
+    let config = format!(
+        r#"mixed-port: {mixed}
+sniffer:
+  enable: true
+  parse-pure-ip: true
+  sniff: {{QUIC: {{ports: [443]}}}}
+proxies:
+  - {{name: s5, type: socks5, server: 127.0.0.1, port: {peer}, udp: true}}
+rules: ['MATCH,s5']
+"#,
+    );
+    let root = std::env::temp_dir().join(format!("billow-quic-reload-{}-{mixed}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("config.yaml"), &config).unwrap();
+    let device = Device::start_in(&config, root.clone(), TunnelOptions::default());
+    let head = hex::decode(TUN_QUIC_HEAD).unwrap();
+    let tail = hex::decode(TUN_QUIC_TAIL).unwrap();
+    let source = SocketAddr::new(DEVICE_IP, device.next_port());
+    let target = "198.51.100.17:443".parse::<SocketAddr>().unwrap();
+
+    send_tunnel_udp(&device, source, target, &head);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while device.tunnel.stats().udp_flows != 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    device.tunnel.reload().unwrap();
+    wait_dropped_udp(&device, 1).await;
+
+    send_tunnel_udp(&device, source, target, &tail);
+    observe_socks_udp(&relay, "198.51.100.17", 443, &tail, target.ip()).await;
+    let packets = device.sink.wait_for(|packets| !packets.is_empty()).await;
+    let ip = ipstack::parse_ip_packet(&packets[0]).unwrap();
+    assert_eq!(ipstack::parse_udp(&ip).unwrap().payload, tail);
+    let mut unexpected = [0; 2048];
+    assert!(tokio::time::timeout(Duration::from_millis(100), relay.recv_from(&mut unexpected)).await.is_err());
+    device.tunnel.stop();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quic_pending_flow_cap_bypasses_and_idle_expiry_releases_the_slots() {
+    let (peer, relay) = socks5_udp_relay().await;
+    let config = format!(
+        r#"mixed-port: {}
+sniffer:
+  enable: true
+  parse-pure-ip: true
+  sniff: {{QUIC: {{}}}}
+proxies:
+  - {{name: s5, type: socks5, server: 127.0.0.1, port: {peer}, udp: true}}
+rules: ['MATCH,s5']
+"#,
+        free_port(),
+    );
+    let device = Device::start(&config, TunnelOptions {
+        udp_idle: Duration::from_secs(1),
+        ..TunnelOptions::default()
+    });
+    let head = hex::decode(TUN_QUIC_HEAD).unwrap();
+    let tail = hex::decode(TUN_QUIC_TAIL).unwrap();
+    for last in 1..=9 {
+        let source = SocketAddr::new(DEVICE_IP, device.next_port());
+        let target = SocketAddr::new(Ipv4Addr::new(198, 51, 100, last).into(), 443);
+        send_tunnel_udp(&device, source, target, &head);
+    }
+    // The ninth candidate takes its original path immediately. The first
+    // eight retain their datagrams and then release them at UDP idle expiry.
+    tokio::time::timeout(Duration::from_secs(1), observe_socks_udp(
+        &relay, "198.51.100.9", 443, &head, Ipv4Addr::new(198, 51, 100, 9).into(),
+    )).await.expect("read-ahead flow cap leaves later traffic usable");
+    wait_dropped_udp(&device, 8).await;
+
+    let source = SocketAddr::new(DEVICE_IP, device.next_port());
+    let target = "198.51.100.10:443".parse().unwrap();
+    send_tunnel_udp(&device, source, target, &head);
+    send_tunnel_udp(&device, source, target, &tail);
+    for payload in [&head, &tail] {
+        observe_socks_udp(&relay, "example.com", 443, payload, Ipv4Addr::LOCALHOST.into()).await;
+    }
+    device.tunnel.stop();
 }
 
 #[tokio::test(flavor = "multi_thread")]

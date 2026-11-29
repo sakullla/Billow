@@ -25,6 +25,7 @@ use std::cell::RefCell;
 use std::future::poll_fn;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use tokio::io::ReadBuf;
@@ -145,6 +146,7 @@ async fn stream_association_task(
     session: &crate::engine::SessionContext,
     proxy: &Arc<Proxy>,
     flow: UdpFlowKey,
+    generation: u64,
     fake_host: Option<Arc<str>>,
     mut commands: mpsc::Receiver<AssocCommand>,
     replies: mpsc::Sender<UdpReply>,
@@ -158,6 +160,9 @@ async fn stream_association_task(
     };
     let mut resolved = None;
     while let Some(AssocCommand::Send { mut target, payload }) = commands.recv().await {
+        if inner.udp_generation.load(Ordering::Acquire) != generation {
+            break;
+        }
         if ip_only && target.host.parse::<IpAddr>().is_err() {
             // All datagrams from this device flow target the same destination.
             // Reuse its resolved address for the lifetime of the association.
@@ -233,7 +238,7 @@ async fn stream_association_task(
                     // Reserve before copying. A saturated device queue drops
                     // a UDP reply without allocating or waking another task.
                     match reply_tx.try_reserve() {
-                        Ok(slot) => slot.send(UdpReply { flow, from, payload: buffer[..length].to_vec() }),
+                        Ok(slot) => slot.send(UdpReply { flow, generation, from, payload: buffer[..length].to_vec() }),
                         Err(mpsc::error::TrySendError::Full(())) => {}
                         Err(mpsc::error::TrySendError::Closed(())) => break,
                     }
@@ -241,6 +246,9 @@ async fn stream_association_task(
             });
             association = Some(StreamAssociation { target: target.clone(), writer, reader });
             inner.note_udp_association_ready(&proxy.name);
+        }
+        if inner.udp_generation.load(Ordering::Acquire) != generation {
+            break;
         }
         let Some(stream) = &mut association else { continue };
         match tokio::time::timeout(timeout, stream.writer.send(&target, &payload)).await {
@@ -320,6 +328,7 @@ fn reply_source(
 /// association both tag every reply with their own flow).
 pub(crate) struct UdpReply {
     pub flow: UdpFlowKey,
+    pub generation: u64,
     pub from: SocketAddr,
     pub payload: Vec<u8>,
 }
@@ -447,17 +456,21 @@ pub(crate) async fn association_task(
     name: String,
     proxy: std::sync::Arc<Proxy>,
     flow: UdpFlowKey,
+    generation: u64,
     fake_host: Option<Arc<str>>,
     mut commands: mpsc::Receiver<AssocCommand>,
     replies: mpsc::Sender<UdpReply>,
 ) {
+    if inner.udp_generation.load(Ordering::Acquire) != generation {
+        return;
+    }
     let Some(session) = inner.session() else {
         return;
     };
     if stream_udp(&proxy.protocol) {
         outbound::with_tcp_keepalive(
             session.runtime.config.tcp_keepalive,
-            stream_association_task(&inner, &session, &proxy, flow, fake_host, commands, replies),
+            stream_association_task(&inner, &session, &proxy, flow, generation, fake_host, commands, replies),
         ).await;
         return;
     }
@@ -620,7 +633,7 @@ pub(crate) async fn association_task(
                 Ok(Some((from, read))) => {
                     idle = tokio::time::Instant::now() + idle_limit;
                     match replies.try_reserve() {
-                        Ok(slot) => slot.send(UdpReply { flow, from, payload: buffer[..read].to_vec() }),
+                        Ok(slot) => slot.send(UdpReply { flow, generation, from, payload: buffer[..read].to_vec() }),
                         Err(mpsc::error::TrySendError::Full(())) => {}
                         Err(mpsc::error::TrySendError::Closed(())) => break,
                     }
@@ -633,6 +646,9 @@ pub(crate) async fn association_task(
             },
             command = commands.recv() => match command {
                 Some(AssocCommand::Send { target, payload }) => {
+                    if inner.udp_generation.load(Ordering::Acquire) != generation {
+                        break;
+                    }
                     idle = tokio::time::Instant::now() + idle_limit;
                     let target = match &transport {
                         Transport::TrustTunnel(_) | Transport::L3(_) => {
@@ -646,6 +662,9 @@ pub(crate) async fn association_task(
                         }
                         _ => target,
                     };
+                    if inner.udp_generation.load(Ordering::Acquire) != generation {
+                        break;
+                    }
                     if let Err(error) = transport.send(&target, &payload).await {
                         inner.note_udp_association_error(&name, &error.to_string());
                         break;
@@ -665,6 +684,7 @@ pub(crate) async fn association_task(
 pub(crate) async fn direct_reader(
     socket: std::sync::Arc<tokio::net::UdpSocket>,
     flow: UdpFlowKey,
+    generation: u64,
     replies: mpsc::Sender<UdpReply>,
 ) {
     thread_local! {
@@ -684,6 +704,7 @@ pub(crate) async fn direct_reader(
                         Ok(slot) => {
                             slot.send(UdpReply {
                                 flow,
+                                generation,
                                 from: flow.1,
                                 payload: buffer.filled().to_vec(),
                             });

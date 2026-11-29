@@ -4,6 +4,8 @@
 pub(crate) mod quic;
 
 use std::net::IpAddr;
+#[cfg(feature = "device-vpn")]
+use std::net::SocketAddr;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
@@ -24,6 +26,7 @@ pub(crate) struct Sniffer {
     dns_mapping: bool,
     http: Option<Protocol>,
     tls: Option<Protocol>,
+    quic: Option<Protocol>,
     force: Vec<DomainFilter>,
     skip: Vec<DomainFilter>,
     skip_src: Vec<IpNet>,
@@ -155,11 +158,19 @@ impl Sniffer {
         })
     }
 
-    fn set_protocol(&mut self, name: &str, protocol: Protocol, warnings: &mut Vec<String>) -> Result<(), ConfigError> {
+    fn set_protocol(&mut self, name: &str, mut protocol: Protocol, warnings: &mut Vec<String>) -> Result<(), ConfigError> {
         match name.to_ascii_uppercase().as_str() {
             "HTTP" => self.http = Some(protocol),
             "TLS" => self.tls = Some(protocol),
-            "QUIC" => warnings.push("sniffer: QUIC inspection is unavailable in this kernel".to_string()),
+            "QUIC" => {
+                if protocol.ports.is_empty() {
+                    protocol.ports.push(443..=443);
+                }
+                self.quic = Some(protocol);
+                if !cfg!(feature = "device-vpn") {
+                    warnings.push("sniffer: QUIC inspection is unavailable in this kernel".to_string());
+                }
+            }
             _ => return Err(ConfigError::InvalidValue(format!("unknown sniffer protocol '{name}'"))),
         }
         Ok(())
@@ -193,6 +204,22 @@ impl Sniffer {
             Inspection::NeedMore if data.len() >= MAX_PREFIX => Inspection::NoHost,
             other => other,
         }
+    }
+
+    #[cfg(feature = "device-vpn")]
+    pub fn wants_tun_quic(&self, source: SocketAddr, destination: SocketAddr) -> bool {
+        // Like Mihomo, apply UDP eligibility to the original TUN metadata.
+        // The DNS mapping precheck is a separate gate for a raw IP packet.
+        self.enabled && self.pure_ip && matches_port(&self.quic, destination.port())
+            && !self.skip_src.iter().any(|net| net.contains(source.ip()))
+            && !self.skip_dst.iter().any(|net| net.contains(destination.ip()))
+    }
+
+    #[cfg(feature = "device-vpn")]
+    pub fn quic_rewrite(&self, host: &str, rules: &RuleSet) -> Option<bool> {
+        let protocol = self.quic.as_ref()?;
+        (!rules.sniffer_filters.skip.iter().any(|filter| filter.matches(host, rules)))
+            .then_some(protocol.rewrite)
     }
 }
 
