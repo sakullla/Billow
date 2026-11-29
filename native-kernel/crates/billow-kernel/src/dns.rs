@@ -47,7 +47,7 @@ use tokio::sync::watch;
 
 use crate::config::ipnet_like::IpNet;
 use crate::config::ConfigError;
-use crate::geodata::{self, DomainSet, GeoIpMatcher};
+use crate::geodata::{self, DomainSet, GeoIpMatcher, GeoIpSource};
 use crate::outbound::tls::ClientTls;
 use crate::proxies::IpVersion;
 
@@ -2489,12 +2489,26 @@ impl DnsService {
         let fallback_geoip = if config.fallback.is_empty() || !config.fallback_filter.geoip {
             None
         } else {
-            // Pinned passes the raw code to `NewGEOIP`, whose `LoadGeoIPMatcher`
-            // turns `!xx` into a *not* matcher, and `dnsFallbackFilter.MatchIp`
-            // then negates it again. Keeping the `!` here makes `ip_falls_back`
-            // (`!matcher.matches`) equal to the pinned filter: `!xx` falls back
-            // for an `xx` address, `xx` falls back for any other address.
-            let matcher = geodata.geoip_matcher(&config.fallback_filter.geoip_code)?;
+            let code = &config.fallback_filter.geoip_code;
+            let matcher = match (geodata.mode, &geodata.mmdb) {
+                (Some(GeoIpSource::Mmdb), Some(db)) if !code.eq_ignore_ascii_case("lan") => {
+                    if !db.supports_country() {
+                        return Err(ConfigError::Unsupported(format!(
+                            "GEOIP,{code}: Country.mmdb database type '{}' is not a country database",
+                            db.database_type()
+                        )));
+                    }
+                    // Mihomo's DNS filter compares the lowercased code literally
+                    // with MMDB codes, including any leading '!'.
+                    GeoIpMatcher::Mmdb {
+                        code: code.to_ascii_lowercase(),
+                        negate: false,
+                        db: db.clone(),
+                    }
+                }
+                // DAT keeps its ordinary matcher, including negation.
+                _ => geodata.geoip_matcher(code)?,
+            };
             Some(matcher)
         };
         let mut fallback_domain = DomainSet::default();

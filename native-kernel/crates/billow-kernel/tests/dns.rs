@@ -2615,6 +2615,88 @@ fn geoip_dat_zz() -> Vec<u8> {
     field_bytes(1, &entry)
 }
 
+/// A one-node MMDB classifying the lower half of IPv4 as AU.
+fn geoip_country_mmdb() -> Vec<u8> {
+    fn append_string(bytes: &mut Vec<u8>, value: &str) {
+        const STRING: u8 = 2 << 5;
+        bytes.push(STRING | value.len() as u8);
+        bytes.extend_from_slice(value.as_bytes());
+    }
+
+    const MAP: u8 = 7 << 5;
+    const UINT: u8 = 5 << 5;
+    const NODE_COUNT: u8 = 1;
+    const SEPARATOR_LEN: u8 = 16;
+    // A 24-bit record per child. Left points to the only country record;
+    // right equals node count and therefore has no matching country.
+    let mut bytes = vec![0, 0, NODE_COUNT + SEPARATOR_LEN, 0, 0, NODE_COUNT];
+    bytes.extend([0; SEPARATOR_LEN as usize]);
+    bytes.push(MAP | 1);
+    append_string(&mut bytes, "country");
+    bytes.push(MAP | 1);
+    append_string(&mut bytes, "iso_code");
+    append_string(&mut bytes, "AU");
+    bytes.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
+    bytes.push(MAP | 4);
+    for (key, value) in [("node_count", NODE_COUNT), ("record_size", 24), ("ip_version", 4)] {
+        append_string(&mut bytes, key);
+        bytes.extend([UINT | 1, value]);
+    }
+    append_string(&mut bytes, "database_type");
+    append_string(&mut bytes, "GeoLite2-Country");
+    bytes
+}
+
+#[tokio::test]
+async fn fallback_geoip_mmdb_uses_literal_codes_and_keeps_lan_answers() {
+    let dir = std::env::temp_dir().join(format!("billow-dns-mmdb-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("Country.mmdb"), geoip_country_mmdb()).unwrap();
+    let au = IpAddr::from([1, 1, 1, 1]);
+    let foreign = IpAddr::from([203, 0, 113, 6]);
+    let lan = IpAddr::from([192, 168, 1, 10]);
+    let backup = IpAddr::from([192, 0, 2, 21]);
+    let queries = ["au.test", "foreign.test", "lan.test"];
+    let main = spawn_udp_dns(answer_map(&[(queries[0], au), (queries[1], foreign), (queries[2], lan)]));
+    let fallback = spawn_udp_dns(answer_map(&[(queries[0], backup), (queries[1], backup), (queries[2], backup)]));
+    for (code, expected, fallback_packets) in [
+        ("AU", [au, backup, lan], 1),
+        ("!aU", [backup, backup, lan], 2),
+        ("lan", [backup, backup, lan], 2),
+        ("!lan", [backup, backup, lan], 2),
+    ] {
+        let listen = free_dns_listener_port();
+        // The regular GEOIP rule also loads MMDB for the !lan case.
+        let yaml = format!(
+            r#"mixed-port: {}
+geodata-mode: false
+rules: ['GEOIP,AU,DIRECT,no-resolve', 'MATCH,DIRECT']
+dns:
+  enable: true
+  listen: 127.0.0.1:{listen}
+  nameserver: ['udp://127.0.0.1:{}']
+  fallback: ['udp://127.0.0.1:{}']
+  fallback-lazy-query: true
+  fallback-filter: {{geoip: true, geoip-code: '{code}'}}
+"#,
+            free_port(), main.port, fallback.port,
+        );
+        let (mut kernel, _) = Kernel::start_from_yaml(&yaml, Some(dir.clone()), Limits::default())
+            .expect("kernel with Country.mmdb starts");
+        let prior_packets = fallback.queries.load(Ordering::Relaxed);
+        let dns = SocketAddr::from((Ipv4Addr::LOCALHOST, listen));
+        for (query, ip) in queries.into_iter().zip(expected) {
+            let answer = listener_query(dns, query, TYPE_A).await.expect("DNS reply");
+            assert_eq!(answer[3] & 0x0f, 0, "geoip-code {code}, query {query}");
+            assert_eq!(first_answer_ip(&answer), Some(ip), "geoip-code {code}, query {query}");
+        }
+        let packets = fallback.queries.load(Ordering::Relaxed) - prior_packets;
+        assert_eq!(packets, fallback_packets, "geoip-code {code}");
+        kernel.stop().unwrap();
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[tokio::test]
 async fn fallback_geoip_code_negation_matches_the_pinned_filter() {
     let dir = std::env::temp_dir().join(format!(

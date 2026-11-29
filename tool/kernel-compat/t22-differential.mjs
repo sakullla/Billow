@@ -553,6 +553,9 @@ const upstreamAnswers = {
   'alias-target.test/A': A('9.9.9.9'),
   'geoip-zz.test/A': A('1.2.3.4'),
   'geoip-other.test/A': A('8.8.8.8'),
+  'mmdb-au.test/A': A('1.1.1.1'),
+  'mmdb-foreign.test/A': A('8.8.8.8'),
+  'mmdb-lan.test/A': A('192.168.1.10'),
 }
 
 const policyAnswers = {
@@ -565,6 +568,9 @@ const fallbackAnswers = {
   'only.test/A': A('6.6.6.6'),
   'geoip-zz.test/A': A('7.7.7.7'),
   'geoip-other.test/A': A('6.6.6.6'),
+  'mmdb-au.test/A': A('192.0.2.20'),
+  'mmdb-foreign.test/A': A('192.0.2.21'),
+  'mmdb-lan.test/A': A('192.0.2.22'),
 }
 
 // Minimal protobuf geodata fixture: `GeoIPList { entry: GeoIP { country_code,
@@ -635,6 +641,7 @@ function formatDns(caseDef, fixtures) {
     lines.push(`  default-nameserver: ${nameserver(caseDef.defaultNameservers(fixtures))}`)
   }
   if (caseDef.fallback) lines.push(`  fallback: ${nameserver(caseDef.fallback(fixtures))}`)
+  if (caseDef.fallbackLazy) lines.push('  fallback-lazy-query: true')
   if (caseDef.fallbackFilter) {
     lines.push('  fallback-filter:')
     for (const [key, value] of Object.entries(caseDef.fallbackFilter)) {
@@ -681,6 +688,24 @@ const routedIpv6Config = {
 }
 const routedTcpAnswer = (answer) => rcodeAnswer(answer, 0) && answer.answers[0]?.ip === '10.0.0.2'
 const delayedIpv6Nameserver = (fixtures) => [`tcp://${delayedRoutedHostV6}:${fixtures.tcpV6.port}`]
+
+function mmdbFallbackCase(id, code, au, fallbackQueries, rules) {
+  const expected = [au, '192.0.2.21', '192.168.1.10']
+  return {
+    id,
+    mmdb: true,
+    nameservers: udpNameserver,
+    fallback: (fixtures) => [`udp://127.0.0.1:${fixtures.fallback.port}`],
+    fallbackLazy: true,
+    fallbackFilter: { geoip: true, 'geoip-code': code },
+    queries: ['mmdb-au.test', 'mmdb-foreign.test', 'mmdb-lan.test'],
+    rules,
+    expect: (answers, counters) => answers.length === expected.length
+      && expected.every((ip, index) => rcodeAnswer(answers[index], 0)
+        && answers[index].answers[0]?.ip === ip)
+      && counters.main === expected.length && counters.fallback === fallbackQueries,
+  }
+}
 
 const cases = [
   {
@@ -910,31 +935,12 @@ const cases = [
     queryTimeoutMs: 12000,
     expect: (answers) => answers[0]?.rcode === 2 && (answers[0]?.answers?.length ?? 0) === 0,
   },
-  {
-    // MaxMind path (`geodata-mode: false`). Pinned hands the raw `!au`
-    // string to `LookupCode` and negates the result again, so `!au` falls
-    // back for every non-LAN answer. The candidate applies the documented
-    // negation (`!au` falls back for an AU answer only). The pinned behaviour
-    // is itself anomalous; record the observed split instead of pretending
-    // the engines agree.
-    id: 'fallback-geoip-code-mmdb-negated',
-    mmdb: true,
-    nameservers: udpNameserver,
-    fallback: (fixtures) => [`udp://127.0.0.1:${fixtures.fallback.port}`],
-    fallbackFilter: { geoip: true, 'geoip-code': '!au' },
-    queries: ['public.test'],
-    knownDifference: {
-      reason: 'pinned mmdb LoadGeoIPMatcher keeps the leading `!` and dnsFallbackFilter.MatchIp negates it again; `!au` therefore falls back for any non-LAN address, while both engines use the same AU-only fallback in GeoIP.dat mode',
-      // Recorded on the pinned v1.19.34 binary with the bundled Country.mmdb:
-      // the pinned answer is an empty NXDOMAIN for the non-AU 8.8.8.8, the
-      // kernel keeps the main answer. A change on either side is reported.
-      observed: {
-        mihomo: [{ rcode: 3, timeout: false, answers: [] }],
-        rust: [{ rcode: 0, timeout: false, answers: ['A:8.8.8.8:60'] }],
-      },
-    },
-    expect: () => true,
-  },
+  mmdbFallbackCase('fallback-geoip-code-mmdb-positive', 'AU', '1.1.1.1', 1),
+  mmdbFallbackCase('fallback-geoip-code-mmdb-negated', '!aU', '192.0.2.20', 2),
+  mmdbFallbackCase('fallback-geoip-code-mmdb-lan', 'lan', '192.0.2.20', 2),
+  // The route's GEOIP rule also loads Country.mmdb before evaluating !lan.
+  mmdbFallbackCase('fallback-geoip-code-mmdb-negated-lan', '!lan', '192.0.2.20', 2,
+    ['GEOIP,AU,DIRECT,no-resolve', 'MATCH,DIRECT']),
   {
     id: 'fake-ip',
     enhancedMode: 'fake-ip',
