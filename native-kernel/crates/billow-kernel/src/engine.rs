@@ -49,6 +49,15 @@ pub struct KernelOptions {
     pub log_bus: Option<crate::controller::LogBus>,
 }
 
+impl KernelOptions {
+    fn fake_ip_cache_path(&self, config: &Config) -> Option<PathBuf> {
+        self.cache_dir
+            .as_ref()
+            .filter(|_| config.profile.store_fake_ip)
+            .map(|dir| dir.join("fake-ip.json"))
+    }
+}
+
 /// Tunables. Defaults keep memory bounded (R3/R4); T7 can shrink buffers for the extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -463,15 +472,15 @@ impl ControlCore {
                     .to_string(),
             )));
         }
-        if let Some(dns) = &current.dns {
-            dns.persist_fake_ip();
-        }
+        // Reload takes its compatible Fake-IP state from the actual live
+        // generation at install time. A disk snapshot is only for cold start.
         let (next, _) = build_runtime(
             loaded,
             &self.geodata_dir,
             &self.base_dir,
             self.limits,
             &self.options,
+            None,
         )?;
         Ok(next)
     }
@@ -497,6 +506,14 @@ impl ControlCore {
         let dns = if dns_changed { prepare_dns(&next)? } else { None };
         drop(_runtime);
         self.apply_tun(next.config.clone())?;
+        if let Some(dns) = &next.dns {
+            dns.install_fake_ip(
+                current.dns.as_deref(),
+                self.options.fake_ip_cache_path(&next.config),
+            );
+        } else if let Some(dns) = &current.dns {
+            dns.retire_fake_ip(None);
+        }
         if let Some(stop) = self
             .runtime
             .scheduler_stop
@@ -690,7 +707,14 @@ impl Kernel {
         options: &KernelOptions,
     ) -> Result<(Kernel, Vec<String>), StartError> {
         validate_limits(&limits)?;
-        let (runtime, warnings) = build_runtime(loaded, &geodata_dir, &base_dir, limits, options)?;
+        let (runtime, warnings) = build_runtime(
+            loaded,
+            &geodata_dir,
+            &base_dir,
+            limits,
+            options,
+            options.fake_ip_cache_path(&loaded.config),
+        )?;
         let config = runtime.config.clone();
         let counters = Arc::new(Counters::default());
         let connections = Arc::new(ConnectionRegistry::default());
@@ -1028,6 +1052,7 @@ fn build_runtime(
     base_dir: &PathBuf,
     limits: Limits,
     options: &KernelOptions,
+    fake_ip_cache_path: Option<PathBuf>,
 ) -> Result<(Arc<RuntimeSnapshot>, Vec<String>), StartError> {
     let config = Arc::new(loaded.config.clone());
     let mut warnings = loaded.warnings.clone();
@@ -1086,7 +1111,7 @@ fn build_runtime(
             tls.clone(),
             &providers,
             &mut warnings,
-            if config.profile.store_fake_ip { options.cache_dir.as_ref().map(|dir| dir.join("fake-ip.json")) } else { None },
+            fake_ip_cache_path,
         )?))
     } else {
         if config.dns.listen.is_some() {

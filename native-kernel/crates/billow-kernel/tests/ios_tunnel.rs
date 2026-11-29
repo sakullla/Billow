@@ -1297,6 +1297,105 @@ async fn proxied_udp_replies_preserve_the_device_fake_ip() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn dual_stack_fake_ip_udp_flows_survive_tunnel_reload() {
+    let (dns, _) = spawn_a_record_dns();
+    let mixed = free_port();
+    let config = format!(
+        r#"mixed-port: {mixed}
+ipv6: true
+hosts: {{'udp-v4.test': 127.0.0.1, 'udp-v6.test': '::1'}}
+dns:
+  enable: true
+  use-hosts: false
+  ipv6: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.19.0.1/16
+  fake-ip-range6: 'fd00:beef::1/96'
+  nameserver: ['udp://127.0.0.1:{dns}']
+rules: ['DOMAIN,udp-v4.test,DIRECT', 'DOMAIN,udp-v6.test,DIRECT', 'MATCH,REJECT']
+"#,
+    );
+    let root = std::env::temp_dir().join(format!(
+        "billow-fake-ip-udp-reload-{}-{mixed}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("config.yaml");
+    std::fs::write(&path, &config).unwrap();
+    let device = Device::start_in(&config, root.clone(), TunnelOptions::default());
+
+    let mut fake = Vec::new();
+    for (label, qtype) in [(b"udp-v4", 1), (b"udp-v6", 28)] {
+        let mut question = vec![0x13, 0x37, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        question.push(label.len() as u8);
+        question.extend_from_slice(label);
+        question.extend_from_slice(b"\x04test\0");
+        question.extend_from_slice(&[0, qtype, 0, 1]);
+        let dns_target = "198.19.0.1:53".parse().unwrap();
+        let answer = tunnel_udp_exchange(&device, DEVICE_IP, dns_target, &question).await;
+        assert_eq!(&answer[6..8], &[0, 1]);
+        fake.push(if qtype == 1 {
+            IpAddr::from(<[u8; 4]>::try_from(&answer[answer.len() - 4..]).unwrap())
+        } else {
+            IpAddr::from(<[u8; 16]>::try_from(&answer[answer.len() - 16..]).unwrap())
+        });
+    }
+    assert_eq!(fake, ["198.19.0.4".parse::<IpAddr>().unwrap(), "fd00:beef::4".parse().unwrap()]);
+
+    let mut peers = Vec::new();
+    for bind in ["127.0.0.1:0", "[::1]:0"] {
+        let socket = UdpSocket::bind(bind).await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let peer = tokio::spawn(async move {
+            let mut buffer = [0u8; 32];
+            for expected in [b"before".as_slice(), b"after".as_slice()] {
+                let (n, source) = socket.recv_from(&mut buffer).await.unwrap();
+                assert_eq!(&buffer[..n], expected);
+                socket.send_to(&buffer[..n], source).await.unwrap();
+            }
+        });
+        peers.push((port, peer));
+    }
+    for payload in [b"before".as_slice(), b"after".as_slice()] {
+        if payload == b"after" {
+            std::fs::write(&path, format!("{config}# same pools after reload\n")).unwrap();
+            device.tunnel.reload().unwrap();
+        }
+        for (index, src) in [DEVICE_IP, "fd00:beef::2".parse().unwrap()].into_iter().enumerate() {
+            let target = SocketAddr::new(fake[index], peers[index].0);
+            let reply = tunnel_udp_exchange(&device, src, target, payload).await;
+            assert_eq!(&reply, payload);
+        }
+    }
+    for (_, peer) in peers {
+        peer.await.unwrap();
+    }
+    device.tunnel.stop();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+async fn tunnel_udp_exchange(
+    device: &Device,
+    source: IpAddr,
+    target: SocketAddr,
+    data: &[u8],
+) -> Vec<u8> {
+    let port = device.next_port();
+    let packet = ipstack::build_udp_packet(source, target.ip(), port, target.port(), data, 64).unwrap();
+    device.send(&packet);
+    let reply = |packet: &[u8]| {
+        let ip = ipstack::parse_ip_packet(packet).ok()?;
+        if (ip.src, ip.dst) != (target.ip(), source) {
+            return None;
+        }
+        let udp = ipstack::parse_udp(&ip).ok()?;
+        ((udp.src_port, udp.dst_port) == (target.port(), port)).then(|| udp.payload.to_vec())
+    };
+    let packets = device.sink.wait_for(|packets| packets.iter().any(|packet| reply(packet).is_some())).await;
+    packets.iter().find_map(|packet| reply(packet)).expect("UDP reply")
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn concurrent_device_sockets_to_one_remote_keep_their_replies() {
     // Two device sockets (different source ports) reach the same remote at
     // the same time. The shared-socket design would broadcast each reply to

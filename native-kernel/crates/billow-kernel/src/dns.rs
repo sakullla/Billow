@@ -33,10 +33,13 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
+use lru::LruCache;
 use serde_yaml::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
@@ -1863,9 +1866,14 @@ fn masked(prefix: &IpNet) -> IpAddr {
 #[derive(Debug)]
 pub(crate) struct FakeIpPool {
     range: PoolRange,
+    state: Arc<Mutex<FakeIpState>>,
+}
+
+#[derive(Debug)]
+struct FakeIpState {
     offset: IpAddr,
     cycle: bool,
-    by_host: HashMap<String, IpAddr>,
+    by_host: LruCache<String, IpAddr>,
     by_ip: HashMap<IpAddr, String>,
 }
 
@@ -1923,84 +1931,93 @@ impl FakeIpPool {
     fn new(prefix: &IpNet) -> Result<FakeIpPool, DnsError> {
         let range = PoolRange::new(prefix)?;
         Ok(FakeIpPool {
-            offset: add_offset(range.first, u128::MAX), // first - 1
-            cycle: false,
-            by_host: HashMap::new(),
-            by_ip: HashMap::new(),
             range,
+            state: Arc::new(Mutex::new(FakeIpState {
+                offset: add_offset(range.first, u128::MAX), // first - 1
+                cycle: false,
+                by_host: LruCache::sparse(NonZeroUsize::new(FAKE_IP_STORE_SIZE).unwrap()),
+                by_ip: HashMap::new(),
+            })),
         })
     }
 
+    fn state(&self) -> MutexGuard<'_, FakeIpState> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
     fn save(&self) -> SavedFakeIpPool {
+        let state = self.state();
         SavedFakeIpPool {
-            first: self.range.first, last: self.range.last, offset: self.offset, cycle: self.cycle,
-            entries: self.by_ip.iter().map(|(ip, host)| (*ip, host.clone())).collect(),
+            first: self.range.first,
+            last: self.range.last,
+            offset: state.offset,
+            cycle: state.cycle,
+            entries: state.by_host.iter().rev().map(|(host, ip)| (*ip, host.clone())).collect(),
         }
     }
 
-    fn restore(&mut self, state: SavedFakeIpPool) {
-        if state.first != self.range.first || state.last != self.range.last
-            || !self.range.contains(state.offset) || !ip_less(state.offset, self.range.last)
+    fn restore(&self, saved: SavedFakeIpPool) {
+        if saved.first != self.range.first || saved.last != self.range.last
+            || !self.range.contains(saved.offset) || !ip_less(saved.offset, self.range.last)
         {
             return;
         }
-        self.offset = state.offset;
-        self.cycle = state.cycle;
-        for (ip, host) in state.entries.into_iter().take(FAKE_IP_STORE_SIZE) {
+        let mut state = self.state();
+        state.offset = saved.offset;
+        state.cycle = saved.cycle;
+        for (ip, host) in saved.entries.into_iter().take(FAKE_IP_STORE_SIZE) {
             if ip_less(ip, self.range.first) || !ip_less(ip, self.range.last)
                 || ip.is_ipv4() != self.range.first.is_ipv4() || host.is_empty() || host.len() > 253
-                || self.by_host.contains_key(&host) || self.by_ip.contains_key(&ip)
+                || state.by_host.contains(&host) || state.by_ip.contains_key(&ip)
             {
                 continue;
             }
-            self.by_host.insert(host.clone(), ip);
-            self.by_ip.insert(ip, host);
+            state.by_host.put(host.clone(), ip);
+            state.by_ip.insert(ip, host);
         }
     }
 
-    fn lookup(&mut self, host: &str) -> IpAddr {
-        let host = host.to_ascii_lowercase();
-        if let Some(ip) = self.by_host.get(&host) {
+    fn lookup(&self, host: &str) -> IpAddr {
+        let mut state = self.state();
+        if let Some(ip) = state.by_host.get(host) {
             return *ip;
         }
-        // Pinned memory store: at most 1000 host entries. Under pressure an
-        // arbitrary entry is dropped instead of the LRU tail; the bound (and
-        // therefore memory) is the same, only the eviction order differs.
-        if self.by_host.len() >= FAKE_IP_STORE_SIZE {
-            if let Some(oldest) = self.by_host.keys().next().cloned() {
-                if let Some(ip) = self.by_host.remove(&oldest) {
-                    self.by_ip.remove(&ip);
-                }
-            }
-        }
-        let next = add_offset(self.offset, 1);
+        let next = add_offset(state.offset, 1);
         let (offset, cycle) = if !ip_less(next, self.range.last) {
             (self.range.first, true)
         } else {
-            (next, self.cycle)
+            (next, state.cycle)
         };
-        if cycle || self.by_ip.contains_key(&offset) {
-            if let Some(previous) = self.by_ip.remove(&offset) {
-                self.by_host.remove(&previous);
-            }
+        if let Some(previous) = state.by_ip.remove(&offset) {
+            state.by_host.pop(&previous);
         }
-        self.offset = offset;
-        self.cycle = cycle;
-        self.by_host.insert(host.clone(), offset);
-        self.by_ip.insert(offset, host);
+        state.offset = offset;
+        state.cycle = cycle;
+        if let Some((_, evicted_ip)) = state.by_host.push(host.to_owned(), offset) {
+            state.by_ip.remove(&evicted_ip);
+        }
+        state.by_ip.insert(offset, host.to_owned());
         offset
     }
 
-    fn look_back(&self, ip: IpAddr) -> Option<&str> {
-        self.by_ip.get(&ip).map(String::as_str)
+    fn look_back(&self, ip: IpAddr) -> Option<String> {
+        let mut state = self.state();
+        let FakeIpState { by_host, by_ip, .. } = &mut *state;
+        let host = by_ip.get(&ip)?;
+        by_host.get(host);
+        Some(host.clone())
     }
 
     fn exists(&self, ip: IpAddr) -> bool {
-        self.by_ip.contains_key(&ip)
+        self.state().by_ip.contains_key(&ip)
     }
 
-    fn ranges(&self) -> PoolRange {
-        self.range
+    fn clear(&self) {
+        let mut state = self.state();
+        state.by_host.clear();
+        state.by_ip.clear();
+        state.cycle = false;
+        state.offset = add_offset(self.range.first, u128::MAX);
     }
 }
 
@@ -2042,7 +2059,7 @@ impl Enhancer {
         let Some(pool) = self.pool_for(ip) else {
             return false;
         };
-        let range = pool.ranges();
+        let range = pool.range;
         range.contains(ip) && ip != range.gateway && ip != range.last
     }
 
@@ -2051,7 +2068,7 @@ impl Enhancer {
             return false;
         }
         self.pool_for(ip)
-            .is_some_and(|pool| pool.ranges().last == ip)
+            .is_some_and(|pool| pool.range.last == ip)
     }
 
     fn is_exist_fake_ip(&self, ip: IpAddr) -> bool {
@@ -2064,7 +2081,7 @@ impl Enhancer {
     fn find_host_by_ip(&self, ip: IpAddr) -> Option<String> {
         if let Some(pool) = self.pool_for(ip) {
             if let Some(host) = pool.look_back(ip) {
-                return Some(host.to_string());
+                return Some(host);
             }
         }
         let now = Instant::now();
@@ -2174,7 +2191,7 @@ pub struct DnsService {
     cache: cache::Cache,
     streams: Arc<StreamPool>,
     enhancer: Mutex<Enhancer>,
-    fake_ip_path: Option<std::path::PathBuf>,
+    fake_ip_path: Mutex<Option<PathBuf>>,
     hosts: Arc<HostsTable>,
     tls: Arc<ClientTls>,
     route: RwLock<Option<Arc<dyn DnsRoute>>>,
@@ -2203,7 +2220,7 @@ impl DnsService {
         tls: Arc<ClientTls>,
         providers: &Arc<crate::provider::RuleProviders>,
         warnings: &mut Vec<String>,
-        fake_ip_path: Option<std::path::PathBuf>,
+        fake_ip_path: Option<PathBuf>,
     ) -> Result<DnsService, ConfigError> {
         let ipv6 = config.effective_ipv6(general_ipv6);
         let geodata = providers.geodata();
@@ -2270,13 +2287,13 @@ impl DnsService {
         } else {
             None
         };
-        let mut pool4 = match config.fake_ip_range {
+        let pool4 = match config.fake_ip_range {
             Some(range) if config.enhanced_mode == EnhancedMode::FakeIp => {
                 Some(FakeIpPool::new(&range).map_err(|e| ConfigError::InvalidValue(e.to_string()))?)
             }
             _ => None,
         };
-        let mut pool6 = match config.fake_ip_range6 {
+        let pool6 = match config.fake_ip_range6 {
             Some(range) if config.enhanced_mode == EnhancedMode::FakeIp => {
                 Some(FakeIpPool::new(&range).map_err(|e| ConfigError::InvalidValue(e.to_string()))?)
             }
@@ -2292,8 +2309,8 @@ impl DnsService {
         if let Some(path) = &fake_ip_path {
             match read_fake_ip_state(path) {
                 Ok(state) => {
-                    if let (Some(pool), Some(saved)) = (&mut pool4, state.v4) { pool.restore(saved); }
-                    if let (Some(pool), Some(saved)) = (&mut pool6, state.v6) { pool.restore(saved); }
+                    if let (Some(pool), Some(saved)) = (&pool4, state.v4) { pool.restore(saved); }
+                    if let (Some(pool), Some(saved)) = (&pool6, state.v6) { pool.restore(saved); }
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => warnings.push(format!("could not restore the Fake-IP cache: {error}")),
@@ -2328,7 +2345,7 @@ impl DnsService {
             cache: cache::Cache::new(config.cache_max_size),
             streams: Arc::default(),
             enhancer: Mutex::new(enhancer),
-            fake_ip_path,
+            fake_ip_path: Mutex::new(fake_ip_path),
             hosts,
             tls,
             route: RwLock::new(None),
@@ -2391,27 +2408,62 @@ impl DnsService {
             .enhancer
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(pool) = enhancer.pool4.as_mut() {
-            pool.by_host.clear();
-            pool.by_ip.clear();
-            pool.cycle = false;
-            pool.offset = add_offset(pool.range.first, u128::MAX);
+        if let Some(pool) = &enhancer.pool4 {
+            pool.clear();
         }
-        if let Some(pool) = enhancer.pool6.as_mut() {
-            pool.by_host.clear();
-            pool.by_ip.clear();
-            pool.cycle = false;
-            pool.offset = add_offset(pool.range.first, u128::MAX);
+        if let Some(pool) = &enhancer.pool6 {
+            pool.clear();
         }
         enhancer.mapping.clear();
         drop(enhancer);
         self.persist_fake_ip();
     }
 
+    /// Share the live allocator by address family. An in-flight DNS query can
+    /// still finish on the old runtime once its replacement is visible.
+    pub(crate) fn install_fake_ip(&self, previous: Option<&DnsService>, path: Option<PathBuf>) {
+        let path = {
+            let mut enhancer = self.enhancer.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(previous) = previous {
+                let old = previous.enhancer.lock().unwrap_or_else(|error| error.into_inner());
+                let Enhancer { pool4, pool6, .. } = &mut *enhancer;
+                for (pool, old_pool) in [(pool4, &old.pool4), (pool6, &old.pool6)] {
+                    if let (Some(pool), Some(old_pool)) = (pool, old_pool) {
+                        if pool.range == old_pool.range {
+                            pool.state = old_pool.state.clone();
+                        }
+                    }
+                }
+            }
+            if enhancer.fake_enabled() { path } else { None }
+        };
+        if let Some(previous) = previous {
+            previous.retire_fake_ip(path.as_deref());
+        }
+        *self.fake_ip_path.lock().unwrap_or_else(|error| error.into_inner()) = path;
+        self.persist_fake_ip();
+    }
+
+    /// Stop the old generation writing to disk before the next owns the cache.
+    pub(crate) fn retire_fake_ip(&self, replacement_path: Option<&Path>) {
+        let mut storage = self.fake_ip_path.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(path) = storage.take() {
+            if Some(path.as_path()) != replacement_path {
+                self.write_fake_ip(&path);
+            }
+        }
+    }
+
     /// Save only at a lifecycle boundary or explicit flush, so regular DNS
     /// traffic does not keep the filesystem active.
     pub(crate) fn persist_fake_ip(&self) {
-        let Some(path) = &self.fake_ip_path else { return };
+        let storage = self.fake_ip_path.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(path) = storage.as_deref() {
+            self.write_fake_ip(path);
+        }
+    }
+
+    fn write_fake_ip(&self, path: &Path) {
         let state = {
             let enhancer = self.enhancer.lock().unwrap_or_else(|error| error.into_inner());
             if !enhancer.fake_enabled() { return; }
@@ -2982,14 +3034,14 @@ impl DnsService {
         let host = q.name.trim_end_matches('.').to_ascii_lowercase();
         let mut message: Option<Message> = None;
         {
-            let mut enhancer = self
+            let enhancer = self
                 .enhancer
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if enhancer.fake_enabled() && !enhancer.should_skip(&host) {
                 match q.qtype {
                     TYPE_A => {
-                        message = Some(match enhancer.pool4.as_mut() {
+                        message = Some(match &enhancer.pool4 {
                             Some(pool) => {
                                 let ip = pool.lookup(&host);
                                 fake_answer(0, q, ip, enhancer.ttl)
@@ -2998,7 +3050,7 @@ impl DnsService {
                         });
                     }
                     TYPE_AAAA => {
-                        message = Some(match enhancer.pool6.as_mut() {
+                        message = Some(match &enhancer.pool6 {
                             Some(pool) => {
                                 let ip = pool.lookup(&host);
                                 fake_answer(0, q, ip, enhancer.ttl)

@@ -6,12 +6,12 @@
 mod common;
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use billow_kernel::dns::{EnhancedMode, HostValue, HostsConfig, HostsTable};
+use billow_kernel::dns::{DnsService, EnhancedMode, HostValue, HostsConfig, HostsTable};
 use billow_kernel::{load_config, Kernel, Limits};
 use common::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1169,8 +1169,7 @@ async fn timeout_is_reported_and_the_call_returns() {
 // fake-ip and the DNS server
 // ---------------------------------------------------------------------------
 
-async fn dns_query_tcp(addr: SocketAddr, name: &str, qtype: u16) -> Vec<u8> {
-    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect dns tcp");
+fn dns_query_packet(name: &str, qtype: u16) -> Vec<u8> {
     let mut query = Vec::new();
     query.extend_from_slice(&0x1234u16.to_be_bytes());
     query.extend_from_slice(&0x0100u16.to_be_bytes());
@@ -1181,6 +1180,12 @@ async fn dns_query_tcp(addr: SocketAddr, name: &str, qtype: u16) -> Vec<u8> {
     encode_name(&mut query, name);
     query.extend_from_slice(&qtype.to_be_bytes());
     query.extend_from_slice(&1u16.to_be_bytes());
+    query
+}
+
+async fn dns_query_tcp(addr: SocketAddr, name: &str, qtype: u16) -> Vec<u8> {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect dns tcp");
+    let query = dns_query_packet(name, qtype);
     stream.write_all(&(query.len() as u16).to_be_bytes()).await.unwrap();
     stream.write_all(&query).await.unwrap();
     let mut len = [0u8; 2];
@@ -1467,6 +1472,160 @@ async fn fake_ip_destination_is_rebuilt_to_its_host() {
     stream.read_exact(&mut reply).await.unwrap();
     assert_eq!(&reply, b"fake");
     kernel.stop().ok();
+}
+
+async fn issue_fake_ip(dns: &DnsService, name: &str, qtype: u16) -> IpAddr {
+    first_answer_ip(&dns.answer_query(&dns_query_packet(name, qtype)).await)
+        .expect("Fake-IP answer")
+}
+
+#[tokio::test]
+async fn fake_ip_reload_shares_live_dual_stack_state() {
+    let mixed = free_port();
+    let dns_port = free_dns_listener_port();
+    let upstream = spawn_udp_dns(HashMap::new());
+    let config = format!(
+        r#"mixed-port: {mixed}
+ipv6: true
+hosts: {{'v4.test': 127.0.0.1, 'v6.test': '::1'}}
+dns:
+  enable: true
+  use-hosts: false
+  ipv6: true
+  listen: 127.0.0.1:{dns_port}
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-range6: 'fd00:beef::1/96'
+  nameserver: ['udp://127.0.0.1:{}']
+rules: ['DOMAIN,v4.test,DIRECT', 'DOMAIN,v6.test,DIRECT', 'MATCH,REJECT']
+"#,
+        upstream.port,
+    );
+    let mut kernel = start_kernel(&config);
+    let dns_listen = SocketAddr::from((Ipv4Addr::LOCALHOST, dns_port));
+    let v4 = first_answer_ip(&dns_query_tcp(dns_listen, "v4.test", TYPE_A).await).unwrap();
+    let v6 = first_answer_ip(&dns_query_tcp(dns_listen, "v6.test", TYPE_AAAA).await).unwrap();
+    let previous = kernel.dns().unwrap();
+
+    // Listener preparation can fail after the candidate DNS service has been built.
+    let occupied = bind_loopback();
+    let bad = config.replace(
+        &format!("mixed-port: {mixed}"),
+        &format!("mixed-port: {}", occupied.local_addr().unwrap().port()),
+    );
+    assert!(kernel.reload(&bad).is_err());
+    assert!(Arc::ptr_eq(&previous, &kernel.dns().unwrap()));
+
+    let reload1 = format!("{config}# first concurrent reload\n");
+    let reload2 = format!("{config}# second concurrent reload\n");
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            barrier.wait();
+            kernel.reload(&reload1).unwrap();
+        });
+        barrier.wait();
+        kernel.reload(&reload2).unwrap();
+        first.join().unwrap();
+    });
+    let current = kernel.dns().unwrap();
+    assert!(!Arc::ptr_eq(&previous, &current));
+    for (name, qtype, original) in [("v4.test", TYPE_A, v4), ("v6.test", TYPE_AAAA, v6)] {
+        // The old Arc can still serve in-flight queries after publication. Its
+        // allocations must remain visible and advance the current allocator.
+        let old_generation = issue_fake_ip(&previous, "late.test", qtype).await;
+        let new_generation = issue_fake_ip(&current, "new.test", qtype).await;
+        assert_ne!(old_generation, new_generation);
+        assert_ne!(original, old_generation);
+        assert_eq!(current.find_host_by_ip(old_generation).as_deref(), Some("late.test"));
+        assert_eq!(previous.find_host_by_ip(new_generation).as_deref(), Some("new.test"));
+        assert_eq!(current.find_host_by_ip(original).as_deref(), Some(name));
+    }
+
+    let proxy = kernel.listen_addr();
+    for (fake, target) in [(v4, IpAddr::V4(Ipv4Addr::LOCALHOST)), (v6, IpAddr::V6(Ipv6Addr::LOCALHOST))] {
+        let listener = TcpListener::bind((target, 0)).await.unwrap();
+        let authority = SocketAddr::new(fake, listener.local_addr().unwrap().port());
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut body = [0; 4];
+            stream.read_exact(&mut body).await.unwrap();
+            assert_eq!(&body, b"ping");
+            stream.write_all(b"pong").await.unwrap();
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (mut stream, status) = http_connect(proxy, &authority.to_string()).await.unwrap();
+            assert!(status.contains("200"), "{authority}: {status}");
+            stream.write_all(b"ping").await.unwrap();
+            let mut body = [0; 4];
+            stream.read_exact(&mut body).await.unwrap();
+            assert_eq!(&body, b"pong");
+            peer.await.unwrap();
+        }).await.expect("cached Fake-IP connects after reload");
+    }
+    kernel.stop().unwrap();
+}
+
+#[tokio::test]
+async fn fake_ip_reload_keeps_lru_and_persists_the_installed_ranges() {
+    let upstream = spawn_udp_dns(HashMap::new());
+    let config = format!(
+        r#"mixed-port: {}
+ipv6: true
+profile: {{store-fake-ip: true}}
+dns:
+  enable: true
+  ipv6: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-range6: 'fd00:beef::1/96'
+  nameserver: ['udp://127.0.0.1:{}']
+"#,
+        free_port(),
+        upstream.port,
+    );
+    let cache = std::env::temp_dir().join(format!("billow-fake-ip-reload-{}", free_port()));
+    let start = |yaml: &str| {
+        let loaded = load_config(yaml, "dns-reload.yaml").unwrap();
+        let options = billow_kernel::KernelOptions { cache_dir: Some(cache.clone()), ..Default::default() };
+        Kernel::start_with_options(&loaded, None, cache.clone(), Limits::default(), &options).unwrap().0
+    };
+    let mut kernel = start(&config);
+    let dns = kernel.dns().unwrap();
+    let retained = issue_fake_ip(&dns, "hot.test", TYPE_A).await;
+    let evicted = issue_fake_ip(&dns, "cold.test", TYPE_A).await;
+    let old_v6 = issue_fake_ip(&dns, "old.test", TYPE_AAAA).await;
+    for index in 0..998 {
+        issue_fake_ip(&dns, &format!("filler-{index}.test"), TYPE_A).await;
+    }
+    assert_eq!(dns.find_host_by_ip(retained).as_deref(), Some("hot.test"));
+
+    let no_store = config.replace("store-fake-ip: true", "store-fake-ip: false");
+    kernel.reload(&no_store).unwrap();
+    let dns = kernel.dns().unwrap();
+    issue_fake_ip(&dns, "new.test", TYPE_A).await;
+    assert_eq!(dns.find_host_by_ip(retained).as_deref(), Some("hot.test"));
+    assert_eq!(dns.find_host_by_ip(evicted), None);
+    assert!(dns.pre_handle("", Some(evicted)).is_err());
+    assert_eq!(dns.find_host_by_ip(old_v6).as_deref(), Some("old.test"));
+
+    let changed = config.replace("fd00:beef::1/96", "fd00:cafe::1/96");
+    kernel.reload(&changed).unwrap();
+    let dns = kernel.dns().unwrap();
+    assert_eq!(dns.find_host_by_ip(retained).as_deref(), Some("hot.test"));
+    assert_eq!(dns.find_host_by_ip(old_v6), None);
+    let new_v6 = issue_fake_ip(&dns, "current.test", TYPE_AAAA).await;
+    assert_eq!(new_v6, "fd00:cafe::4".parse::<IpAddr>().unwrap());
+    kernel.stop().unwrap();
+
+    let mut kernel = start(&changed);
+    let dns = kernel.dns().unwrap();
+    assert_eq!(dns.find_host_by_ip(retained).as_deref(), Some("hot.test"));
+    assert_eq!(dns.find_host_by_ip(evicted), None);
+    assert_eq!(dns.find_host_by_ip(old_v6), None);
+    assert_eq!(dns.find_host_by_ip(new_v6).as_deref(), Some("current.test"));
+    kernel.stop().unwrap();
+    let _ = std::fs::remove_dir_all(cache);
 }
 
 // ---------------------------------------------------------------------------
