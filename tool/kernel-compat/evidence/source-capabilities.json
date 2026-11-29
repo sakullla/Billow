@@ -12881,7 +12881,11 @@
         },
         {
           "name": "strategy",
-          "source": "adapter/outboundgroup/loadbalance.go:23"
+          "source": "adapter/outboundgroup/loadbalance.go:23",
+          "referenceDefault": {
+            "expression": "\"consistent-hashing\"",
+            "source": "adapter/outboundgroup/loadbalance.go:295"
+          }
         },
         {
           "name": "hash-key",
@@ -13996,7 +14000,10 @@
       "dialSocketHook": "component/dialer/dialer.go:160",
       "listen": "adapter/inbound/listen.go:57",
       "socketLinux": "common/sockopt/mark_linux.go:6",
-      "socketOther": "common/sockopt/mark_other.go:5"
+      "socketOther": "common/sockopt/mark_other.go:5",
+      "rejectDial": "adapter/outbound/reject.go:25",
+      "rejectPacket": "adapter/outbound/reject.go:33",
+      "rejectConstructor": "adapter/outbound/reject.go:47"
     }
   },
   "unmapped": [

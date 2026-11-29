@@ -126,7 +126,8 @@ observations. The inventory uses the release matrix and all three Mihomo manifes
 configuration defaults, tagged protocol, listener, provider and group options, and literal
 control routes come from `evidence/source-capabilities.json`. Refresh that index with the
 `capability.mjs` command above when the pin changes. Group defaults, fallback and rejection
-are separate observations. Routing-mark scenarios distinguish applied marks, permission
+are separate observations. A default observation omits the relevant field, such as `strategy`
+on a load-balance group, and exercises the resulting behavior. Routing-mark scenarios distinguish applied marks, permission
 errors, and settings accepted without setting a socket mark. `parity-cases.json` adds cases
 for dynamic configuration shapes and common Billow client actions. Platform applicability
 comes from the reviewed inventory and its upstream or host source references.
@@ -152,8 +153,9 @@ For desktop runtime evidence, the verifier checks the candidate binary, the buil
 and the fresh Cargo artifact in its transcript. It extracts the reference executable from
 the archive pinned in the manifest and checks that both binaries match the raw process
 report. Inputs and expectations come from the fixtures registered in `parity-probes.json`.
-For a tagged request, both raw results have to carry the expected echo observations. Report
-summaries, free-form pass claims and platform exclusions supplied by runs cannot cover rows.
+For a tagged request, both raw results must show the echo receipt and the client's HTTP 200
+response with the same tag, path and payload length. Report summaries, free-form pass claims
+and platform exclusions supplied by runs cannot cover rows.
 Real package and device rows require collectors tied to those fixed cases and artifacts.
 Rows without such a collector and scenario evidence remain pending. Run the inventory and
 verifier regressions with `node --test tool/kernel-compat/parity-matrix.test.mjs`.

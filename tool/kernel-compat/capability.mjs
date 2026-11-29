@@ -230,18 +230,22 @@ function rawConfigFields(source, defaults, struct, ancestry) {
   })
 }
 
-function groupOptions(types, parser, type) {
+function groupOptions(types, parser, type, loadBalance) {
   const defaults = [
-    ['lazy', /^\s*Lazy:\s*(true|false),/m],
-    ['empty-fallback', /^\s*groupOption\.EmptyFallback = ("[^"]+")/m],
+    ['lazy', parser, 'parser.go', /^\s*Lazy:\s*(true|false),/m],
+    ['empty-fallback', parser, 'parser.go', /^\s*groupOption\.EmptyFallback = ("[^"]+")/m],
+    ['strategy', loadBalance, 'loadbalance.go', /^\s*case "", ("[^"]+"):/m],
   ]
   const options = [...resolveOptions(types, 'GroupCommonOption'), ...resolveOptions(types, type)]
   return options.map((option) => {
-    const match = defaults.find(([key]) => key === option.name)?.[1].exec(parser)
-    if (!match) return option
+    const entry = defaults.find(([key]) => key === option.name)
+    if (!entry) return option
+    const [, source, path, pattern] = entry
+    const match = pattern.exec(source)
+    if (!match) throw new Error(`Review the default for ${option.name} in adapter/outboundgroup/${path}`)
     // Whitespace at the start of a source match can contain a preceding newline.
     const index = match.index + match[0].search(/\S/)
-    return { ...option, referenceDefault: { expression: match[1], source: `adapter/outboundgroup/parser.go:${lineOf(parser, index)}` } }
+    return { ...option, referenceDefault: { expression: match[1], source: `adapter/outboundgroup/${path}:${lineOf(source, index)}` } }
   })
 }
 
@@ -254,6 +258,9 @@ async function routingMarkSemantics(tree) {
     ['listen', 'adapter/inbound/listen.go', 'err := sockopt.RawConnMark(c, l.routeMark)'],
     ['socketLinux', 'common/sockopt/mark_linux.go', 'syscall.SO_MARK'],
     ['socketOther', 'common/sockopt/mark_other.go', 'func markControl(fd uintptr, mark int) error { return nil }'],
+    ['rejectDial', 'adapter/outbound/reject.go', 'func (r *Reject) DialContext'],
+    ['rejectPacket', 'adapter/outbound/reject.go', 'func (r *Reject) ListenPacketContext'],
+    ['rejectConstructor', 'adapter/outbound/reject.go', 'func NewRejectWithOption'],
   ]
   const result = {}
   for (const [key, path, marker] of refs) {
@@ -328,6 +335,7 @@ export async function generateCapabilities(tree, { version, commit, archiveSha25
   const parser = await read(tree, 'adapter/parser.go')
   const listeners = await read(tree, 'listener/parse.go')
   const groups = await read(tree, 'adapter/outboundgroup/parser.go')
+  const loadBalance = await read(tree, 'adapter/outboundgroup/loadbalance.go')
   const rules = await read(tree, 'rules/parser.go')
   const goMod = await read(tree, 'go.mod')
   const files = await walk(tree, (path) => path.endsWith('.go'))
@@ -397,7 +405,7 @@ export async function generateCapabilities(tree, { version, commit, archiveSha25
     listeners: inboundTypes.map((entry) => ({ type: entry.value, constructor: entry.constructor, source: `listener/parse.go:${entry.line}`,
       referenceOptions: resolveOptions(listenerTypes, entry.optionType), rustMapping: mapEntry('listeners', entry.value, rustMapping) })),
     groups: groupTypes.map((entry) => ({ type: entry.value, constructor: entry.constructor, source: `adapter/outboundgroup/parser.go:${entry.line}`,
-      referenceOptions: entry.value === 'relay' ? [] : groupOptions(groupTypesByName, groups, entry.optionType), rustMapping: mapEntry('groups', entry.value, rustMapping) })),
+      referenceOptions: entry.value === 'relay' ? [] : groupOptions(groupTypesByName, groups, entry.optionType, loadBalance), rustMapping: mapEntry('groups', entry.value, rustMapping) })),
     rules: ruleTypes.map((entry) => ({ type: entry.value, source: `rules/parser.go:${entry.line}`, rustMapping: mapEntry('rules', entry.value, rustMapping) })),
     controllerRoutes: routes,
     platforms: {

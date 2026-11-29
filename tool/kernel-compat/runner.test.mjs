@@ -246,10 +246,15 @@ test('real Mihomo passes the tagged exit fixtures while the Rust side stays miss
     const kernel = direct.endpoints.find((endpoint) => endpoint.role === 'kernel')
     const receipt = kernel.run.flow.steps[0].receipt
     assert.equal(receipt.value, kernel.markers.a)
+    assert.equal(kernel.run.flow.steps[0].responseStatus, 200)
+    assert.equal(kernel.run.flow.steps[0].responseBody.marker, kernel.markers.a)
     assert.equal(kernel.run.flow.echoSawMarkers, 1)
     assert.equal(kernel.run.cleanup.mixedPortFree, true)
     const forward = report.cases.find((entry) => entry.id.endsWith('forward-echo.yaml'))
     assert.equal(forward.results.find((result) => result.engine === 'mihomo').status, 'pass')
+    const forwarded = forward.endpoints.find((endpoint) => endpoint.role === 'kernel').run.flow.steps[0]
+    assert.equal(forwarded.responseStatus, 200)
+    assert.deepEqual(forwarded.responseBody, { marker: forwarded.receipt.value, receivedBytes: forwarded.receipt.bodyBytes, path: forwarded.receipt.path })
     const reject = report.cases.find((entry) => entry.id.endsWith('reject-fault.yaml'))
     const rejectKernel = reject.endpoints.find((endpoint) => endpoint.role === 'kernel')
     assert.equal(rejectKernel.run.flow.echoSawMarkers, 0, 'REJECT must not reach the echo')
@@ -262,6 +267,45 @@ test('real Mihomo passes the tagged exit fixtures while the Rust side stays miss
     for (const entry of report.cases) for (const endpoint of entry.endpoints) {
       if (endpoint.run?.cleanup) assert.equal(endpoint.run.cleanup.mixedPortFree, true)
     }
+  } finally {
+    await rm(output, { recursive: true, force: true })
+  }
+})
+
+test('a forward proxy returning HTTP 502 fails even when it forwards the tagged body', async () => {
+  const output = await mkdtemp(join(tmpdir(), 'kernel-compat-forward-'))
+  try {
+    const stub = resolve(output, 'forward-502.mjs')
+    await (await import('node:fs/promises')).writeFile(stub, [
+      "import http from 'node:http'",
+      "import { readFileSync } from 'node:fs'",
+      "if (process.argv.includes('-v')) { console.log('Mihomo Meta v9.9.9 stub'); process.exit(0) }",
+      "const config = readFileSync(process.argv[process.argv.indexOf('-f') + 1], 'utf8')",
+      "const port = Number(/^mixed-port:\\s*(\\d+)/m.exec(config)[1])",
+      "http.createServer((incoming, response) => {",
+      "  const target = new URL(incoming.url)",
+      "  const upstream = http.request({ host: '127.0.0.1', port: target.port, path: target.pathname, method: incoming.method, headers: incoming.headers }, (echo) => {",
+      "    response.writeHead(502, echo.headers)",
+      "    echo.pipe(response)",
+      "  })",
+      "  upstream.on('error', () => response.destroy())",
+      "  incoming.pipe(upstream)",
+      "}).listen(port, '127.0.0.1')",
+    ].join('\n'))
+    const { report } = await runDifferential({
+      kernels: [{ engine: 'mihomo', path: process.execPath, prefixArgs: [stub] }],
+      fixtures: [fixture('forward-echo')],
+      reportDir: output,
+      requiredEngines: ['mihomo'],
+    })
+    const entry = report.cases[0]
+    const flow = entry.endpoints[0].run.flow
+    assert.equal(flow.echoSawMarkers, 1)
+    assert.equal(flow.steps[0].responseBody.marker, flow.steps[0].receipt.value)
+    assert.equal(flow.steps[0].responseStatus, 502)
+    assert.equal(flow.steps[0].category, 'forward-error')
+    assert.equal(flow.proxyAccepted, false)
+    assert.equal(entry.results[0].status, 'fail')
   } finally {
     await rm(output, { recursive: true, force: true })
   }

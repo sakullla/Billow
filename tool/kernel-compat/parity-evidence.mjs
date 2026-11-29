@@ -109,8 +109,8 @@ async function verifyFixture(report, root, path) {
     const observations = raw.endpoints?.filter((endpoint) => endpoint.engine === engine && endpoint.role === 'kernel') ?? []
     if (observations.length !== 1) throw new Error(`missing unique ${engine} fixture observation`)
     const observation = observations[0]
-    const { status } = classify(observation, observation, fixture.expect)
-    if (status !== 'pass') throw new Error(`${engine} raw result failed the checked-in fixture`)
+    const { status, category } = classify(observation, observation, fixture.expect)
+    if (status !== 'pass') throw new Error(`${engine} raw result failed the checked-in fixture (${category})`)
     if (!fixture.expect.accept) {
       const exit = observation.preflight?.check?.exit
       if (!Number.isInteger(exit) || exit === 0 || observation.preflight.check.timedOut) throw new Error(`${engine} did not reject the fixture during its config check`)

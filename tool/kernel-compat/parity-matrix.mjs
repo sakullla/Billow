@@ -66,8 +66,15 @@ export function buildInventory(index, mapping, platforms, supplement) {
     }
   }
 
-  function markSemantics(dial) {
+  function markSemantics(dial, proxy) {
     const sources = index.platforms.routingMark
+    if (proxy === 'reject') {
+      // The named REJECT constructor drops BasicOption's mark and never opens an outbound socket.
+      return {
+        cases: ['accepted-no-effect'],
+        referencePlatformBehavior: { noOutboundSocket: [sources.rejectConstructor, sources.rejectDial, sources.rejectPacket] },
+      }
+    }
     return {
       platformCases: {
         windows: ['accepted-no-effect'], macos: ['accepted-no-effect'], ios: ['accepted-no-effect'],
@@ -113,7 +120,8 @@ export function buildInventory(index, mapping, platforms, supplement) {
       for (const option of options) {
         const optionCases = option.referenceDefault ? ['default', 'behavior'] : ['behavior']
         if (category === 'groups' && ['strategy', 'hash-key', 'empty-fallback'].includes(option.name)) optionCases.push('invalid-value-rejection')
-        const markingOption = option.name === 'routing-mark' && ['proxies', 'listeners'].includes(category) ? markSemantics(category === 'proxies') : {}
+        const markingOption = option.name === 'routing-mark' && ['proxies', 'listeners'].includes(category)
+          ? markSemantics(category === 'proxies', category === 'proxies' ? key : undefined) : {}
         add(`${id}/${option.name}`, option.source, verification, { evidenceType, cases: optionCases, referenceDefault: option.referenceDefault, ...markingOption })
       }
       for (const gap of new Set([...(previous?.notImplemented ?? []), ...(previous?.rejectedAtLoad ?? [])])) {
@@ -159,7 +167,7 @@ export async function readInventory() {
   const mobile = platforms.android
   if (index.upstream.version !== mobile.version || index.upstream.commit !== mobile.sourceCommit
     || index.upstream.archiveSha256 !== mobile.archiveSha256 || !index.controllerRoutes?.length
-    || !index.proxies.some((entry) => entry.referenceOptions?.length) || !index.platforms.routingMark) {
+    || !index.proxies.some((entry) => entry.referenceOptions?.length) || !index.platforms.routingMark?.rejectConstructor) {
     throw new Error('The capability index does not match the pinned Mihomo source; regenerate source-capabilities.json')
   }
   const inventory = buildInventory(index, loadRustMapping(), platforms, supplement)

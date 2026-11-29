@@ -26,8 +26,9 @@ export async function startEcho({ host = '127.0.0.1', port = 0 } = {}) {
         at: new Date().toISOString(),
       }
       requests.push(receipt)
-      response.writeHead(200, { 'Content-Type': 'application/json', Connection: 'close' })
-      response.end(JSON.stringify({ marker: value, receivedBytes: body.length, path: request.url }))
+      const payload = JSON.stringify({ marker: value, receivedBytes: body.length, path: request.url })
+      response.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload), Connection: 'close' })
+      response.end(payload)
     })
   })
   server.keepAliveTimeout = 1000

@@ -23,7 +23,10 @@ test('inventory includes group-specific options, defaults and failure boundaries
   assert.equal(rows.get('configFields/dns/fallback-filter/geoip-code').referenceDefault.expression, '"CN"')
   assert.match(rows.get('groups/url-test/tolerance').source, /outboundgroup\/urltest\.go:/)
   assert.match(rows.get('groups/select/default-selected').source, /outboundgroup\/selector\.go:/)
-  assert.match(rows.get('groups/load-balance/strategy').source, /outboundgroup\/loadbalance\.go:/)
+  const strategy = rows.get('groups/load-balance/strategy')
+  assert.match(strategy.source, /outboundgroup\/loadbalance\.go:/)
+  assert.deepEqual(strategy.referenceDefault, { expression: '"consistent-hashing"', source: 'adapter/outboundgroup/loadbalance.go:295' })
+  assert.deepEqual(strategy.cases, ['default', 'behavior', 'invalid-value-rejection'])
   assert.ok(rows.get('groups/load-balance/hash-key').cases.includes('invalid-value-rejection'))
   assert.deepEqual(rows.get('groups/url-test/lazy').cases, ['default', 'behavior'])
   assert.equal(rows.get('groups/url-test/lazy').referenceDefault.expression, 'true')
@@ -50,6 +53,10 @@ test('direct is attributed to the real constructor and routing marks have platfo
     assert.match(row.referencePlatformBehavior.nonLinuxNoEffect[0], /^component\/dialer\/mark_nonlinux\.go:/)
   }
   assert.match(rows.get('listeners/mixed/routing-mark').referencePlatformBehavior.nonLinuxNoEffect[1], /^common\/sockopt\/mark_other\.go:5$/)
+  const reject = rows.get('proxies/reject/routing-mark')
+  assert.deepEqual(reject.cases, ['accepted-no-effect'])
+  assert.equal(reject.platformCases, undefined)
+  assert.deepEqual(reject.referencePlatformBehavior.noOutboundSocket, ['adapter/outbound/reject.go:47', 'adapter/outbound/reject.go:25', 'adapter/outbound/reject.go:33'])
 })
 
 function elfImage(marker) {
@@ -93,7 +100,8 @@ async function fixtureEvidence(t) {
   const observation = (engine) => ({
     role: 'kernel', engine, status: 'built', markers: { a: marker },
     run: { configAccepted: true, flow: { ...fixture.expect.flow,
-      steps: [{ step: 'a', category: 'reached-echo', marker, receipt: { value: marker, path: '/probe', method: 'GET', bodyBytes: 92 } }] } },
+      steps: [{ step: 'a', category: 'reached-echo', marker, responseStatus: 200,
+        responseBody: { marker, receivedBytes: 92, path: '/probe' }, receipt: { value: marker, path: '/probe', method: 'GET', bodyBytes: 92 } }] } },
   })
   const report = {
     format: 'kernel-compat-report', version: 1, host: { platform: 'linux', arch: 'x64' },
@@ -160,10 +168,24 @@ test('blocks tampered artifact bytes, parse-only claims and requests lacking ech
   await store(run.candidate.binary.path, elfImage(2))
   report.cases[0].endpoints[1].run.flow.steps = []
   await save()
-  assert.match((await verify()).issues.join('\n'), /lacks independently observed echo receipts/)
+  assert.match((await verify()).issues.join('\n'), /flow:client-response/)
   report.format = 'kernel-parity-observations'
   await save()
   assert.match((await verify()).issues.join('\n'), /unexpected raw process differential report/)
+})
+
+test('an echo receipt cannot cover an error, timeout or wrong client payload', async (t) => {
+  const { verify, report, save } = await fixtureEvidence(t)
+  const observed = report.cases[0].endpoints[1].run.flow.steps
+  const step = observed[0]
+  for (const invalid of [{ responseStatus: 502 }, { category: 'timeout' }, { error: 'incomplete response' }, { responseBody: null },
+    { responseBody: { ...step.responseBody, marker: 'unrelated' } }, { responseBody: { ...step.responseBody, receivedBytes: 1 } }]) {
+    observed[0] = { ...step, ...invalid }
+    await save()
+    const result = await verify()
+    assert.match(result.issues.join('\n'), /flow:client-response/)
+    assert.equal(result.passed, 0)
+  }
 })
 
 test('fabricated applicability and pass assertions cannot close the real inventory', async (t) => {

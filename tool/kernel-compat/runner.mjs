@@ -5,7 +5,7 @@
 // kernel whose path is missing or not executable is recorded as missing; it is never counted
 // as a pass. The exit status is 0 only when every case passed for both kernels.
 import { spawn } from 'node:child_process'
-import net from 'node:net'
+import http from 'node:http'
 import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { constants as fsConstants } from 'node:fs'
 import { createHash, randomBytes } from 'node:crypto'
@@ -235,7 +235,9 @@ async function flowPhase(fixture, markers, ports, echo, echoPort) {
     }
     if (receipt) {
       entry.receipt = { method: receipt.method, path: receipt.path, bodyBytes: receipt.bodyBytes, value: receipt.value }
-      entry.category = 'reached-echo'
+      if (entry.category === 'forwarded' || entry.category === 'tunnel-response') {
+        entry.category = echoesBack(entry) ? 'reached-echo' : 'invalid-echo-response'
+      }
     }
     flow.steps.push({ ...entry, durationMs: Math.round(performance.now() - stepStart) })
     if (receipt) flow.echoSawMarkers += 1
@@ -253,6 +255,20 @@ async function flowPhase(fixture, markers, ports, echo, echoPort) {
 
 function requestBody(step, marker, valueOf) {
   return JSON.stringify({ marker, valueOf })
+}
+
+function responseObservation(status, body, head) {
+  let responseBody = null
+  try { responseBody = JSON.parse(body) } catch { /* a non-JSON response is not an echo */ }
+  return { responseStatus: status, responseBytes: Buffer.byteLength(body), responseHead: head, responseBody }
+}
+
+function echoesBack(step) {
+  const { responseBody, receipt, marker } = step
+  return !step.error && step.responseStatus === 200 && typeof marker === 'string' && marker.length > 0
+    && marker === receipt?.value && marker === responseBody?.marker
+    && Number.isInteger(receipt.bodyBytes) && receipt.bodyBytes > 0 && responseBody.receivedBytes === receipt.bodyBytes
+    && typeof receipt.path === 'string' && responseBody.path === receipt.path
 }
 
 async function sendTagged({ step, marker, valueOf, fixture, port, echoPort }) {
@@ -284,48 +300,44 @@ async function sendTagged({ step, marker, valueOf, fixture, port, echoPort }) {
     return { ...tag, category: 'connect-refused', connectStatus: tunnel.response.status, connectHead: head.split('\r\n')[0] }
   }
   try {
-    await tunnel.write(
+    const response = await tunnel.write(
       `GET ${fixture.requestTarget.path} HTTP/1.1\r\nHost: ${fixture.requestTarget.host}:${fixture.requestTarget.port}\r\n`
       + `Content-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
       fixture.timeouts.request,
     )
+    const boundary = response.indexOf('\r\n\r\n')
+    const statusLine = response.split('\r\n')[0]
+    const status = Number(/^HTTP\/\S+\s+(\d+)/.exec(statusLine)?.[1] ?? 0)
+    return { ...tag, category: 'tunnel-response', connectStatus: 200, connectHead: head.split('\r\n')[0],
+      ...responseObservation(status, response.slice(boundary + 4), statusLine) }
   } catch (error) {
     // A tunnel that returns nothing is still recorded with its status below.
     return { ...tag, category: 'tunnel-closed', connectStatus: 200, connectHead: head.split('\r\n')[0], error: `${error.name ?? 'Error'}: ${error.message}` }
   } finally {
     await tunnel.close()
   }
-  return { ...tag, category: 'tunnel-opened', connectStatus: 200, connectHead: head.split('\r\n')[0] }
 }
 
 // Plain forward request through an HTTP proxy: the request line carries the absolute-form
 // URL, so the authority is the tagged host and its port only has to be syntactically valid.
 function sendForward({ fixture, port, host, echoPort, body }) {
   return new Promise((resolveForward) => {
-    const socket = net.connect({ host: clientHost, port })
-    let buffered = ''
-    const finish = (value) => {
-      clearTimeout(timer)
-      socket.destroy()
-      resolveForward(value)
-    }
-    const timer = setTimeout(() => {
-      const error = new Error(`no response within ${fixture.timeouts.request} ms`)
-      error.name = 'TimeoutError'
-      finish({ category: 'timeout', error: `${error.name}: ${error.message}` })
-    }, fixture.timeouts.request)
-    socket.setEncoding('utf8')
-    socket.on('data', (chunk) => { buffered += chunk })
-    socket.on('error', (error) => finish({ category: 'connect-error', error: `${error.name}: ${error.message}` }))
-    socket.on('close', () => {
-      const status = Number(/^HTTP\/\S+\s+(\d+)/.exec(buffered)?.[1] ?? 0)
-      finish(status ? { category: status >= 200 && status < 300 ? 'forwarded' : 'forward-error', responseStatus: status, responseBytes: buffered.length, responseHead: buffered.split('\r\n')[0] } : { category: 'closed-without-response' })
+    const signal = AbortSignal.timeout(fixture.timeouts.request)
+    const request = http.request({ host: clientHost, port, method: 'GET', agent: false, signal,
+      path: `http://${host}:${echoPort}${fixture.requestTarget.path}`,
+      headers: { Host: `${host}:${echoPort}`, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body), Connection: 'close' },
+    }, (response) => {
+      const status = response.statusCode ?? 0
+      const head = `HTTP/${response.httpVersion} ${status} ${response.statusMessage ?? ''}`
+      let text = ''
+      response.setEncoding('utf8').on('data', (chunk) => { text += chunk })
+      response.once('error', (error) => resolveForward({ category: signal.aborted ? 'timeout' : 'incomplete-response',
+        responseStatus: status, responseHead: head, error: `${error.name}: ${error.message}` }))
+      response.once('end', () => resolveForward({ category: status === 200 ? 'forwarded' : 'forward-error',
+        ...responseObservation(status, text, head) }))
     })
-    socket.once('connect', () => {
-      socket.write(`GET http://${host}:${echoPort}${fixture.requestTarget.path} HTTP/1.1\r\n`
-        + `Host: ${host}:${echoPort}\r\n`
-        + `Content-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`)
-    })
+    request.once('error', (error) => resolveForward({ category: signal.aborted ? 'timeout' : 'connect-error', error: `${error.name}: ${error.message}` }))
+    request.end(body)
   })
 }
 
@@ -396,6 +408,10 @@ export function classify(kernel, observation, expect) {
   for (const [key, value] of Object.entries(expect.flow)) {
     if (run.flow?.[key] !== value) return { status: 'fail', category: `flow:${key}`, detail: { expected: value, observed: run.flow?.[key] } }
   }
+  if (expect.flow.proxyAccepted === true && (!run.flow.steps?.length
+    || run.flow.steps.some((step) => step.category !== 'reached-echo' || !echoesBack(step)))) {
+    return { status: 'fail', category: 'flow:client-response' }
+  }
   if (run.control) {
     const failures = run.control.results.filter((result) => result.status !== result.expectStatus)
     if (failures.length > 0) return { status: 'fail', category: 'control:status', detail: failures.map(({ path, status, expectStatus, error }) => ({ path, status, expectStatus, error })) }
@@ -458,7 +474,7 @@ function stripFlow(flow) {
   return {
     proxyAccepted: flow.proxyAccepted,
     echoSawMarkers: flow.echoSawMarkers,
-    steps: flow.steps.map(({ step, category, connectStatus, responseStatus, error, receipt }) => ({ step, category, connectStatus, responseStatus, error, receipt }))
+    steps: flow.steps.map(({ step, category, connectStatus, responseStatus, responseBody, error, receipt }) => ({ step, category, connectStatus, responseStatus, responseBody, error, receipt }))
   }
 }
 
