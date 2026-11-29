@@ -1,20 +1,18 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process'
-import { readFile } from 'node:fs/promises'
-import { isAbsolute, resolve, sep } from 'node:path'
+import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { isDeepStrictEqual } from 'node:util'
 import { RUST_TARGETS } from '../prepare_desktop_runtime.mjs'
 import release from '../../.github/scripts/release-request.cjs'
 import { loadRustMapping } from './capability.mjs'
-import { readJson, readManifests, repoRoot, sha256, writeAtomic } from './manifest.mjs'
+import { readJson, readManifests, repoRoot, writeAtomic } from './manifest.mjs'
+import { collectRuntime, verifyRuntimeRun } from './parity-evidence.mjs'
 
 const evidencePath = (name) => resolve(repoRoot, 'tool/kernel-compat/evidence', name)
 const baselineReport = 'parity-rust-v0.1.4-windows-x64.json'
 const commitPattern = /^[0-9a-f]{40}$/
-const shaPattern = /^[0-9a-f]{64}$/
 const text = (value) => typeof value === 'string' && value.trim().length > 0
-const runtimeKinds = new Set(['runtime', 'package', 'device'])
+const casesFor = (row, platform) => row.platformCases?.[platform] ?? row.cases
 
 async function platformReferences() {
   const [{ desktop, android, check }, ios, rust] = await Promise.all([
@@ -59,10 +57,26 @@ export function buildInventory(index, mapping, platforms, supplement) {
 
   function addNested(id, fields, verification, evidenceType) {
     for (const field of fields) {
-      const key = `${id}/${field.yaml ?? field.name}`
+      const name = field.yaml ?? field.name
+      const key = `${id}/${name}`
       const override = field.referenceDefault ? { referenceDefault: field.referenceDefault, cases: ['default', 'behavior'] } : {}
-      add(key, `config/config.go:${field.line}`, verification, { evidenceType, ...override })
+      const platform = name === 'listen-routing-mark' ? markSemantics(false) : {}
+      add(key, `config/config.go:${field.line}`, verification, { evidenceType, ...override, ...platform })
       if (field.nested) addNested(key, field.nested, verification, evidenceType)
+    }
+  }
+
+  function markSemantics(dial) {
+    const sources = index.platforms.routingMark
+    return {
+      platformCases: {
+        windows: ['accepted-no-effect'], macos: ['accepted-no-effect'], ios: ['accepted-no-effect'],
+        linux: dial ? ['applies-socket-mark', 'rejected-without-permission', 'loopback-no-effect'] : ['applies-socket-mark', 'rejected-without-permission'],
+        android: dial ? ['rejected-without-permission', 'loopback-no-effect'] : ['rejected-without-permission'],
+      },
+      referencePlatformBehavior: dial
+        ? { nonLinuxNoEffect: [sources.dialOther], linuxMarkAndPermission: [sources.dialLinux, sources.socketLinux], linuxLoopbackNoEffect: [sources.dialLoopback], socketHookNoEffect: [sources.dialSocketHook] }
+        : { nonLinuxNoEffect: [sources.listen, sources.socketOther], linuxMarkAndPermission: [sources.listen, sources.socketLinux] },
     }
   }
 
@@ -84,11 +98,23 @@ export function buildInventory(index, mapping, platforms, supplement) {
       const id = `${category}/${key}`
       const options = entry.referenceOptions ?? []
       const evidenceType = key === 'tun' ? 'package' : 'runtime'
-      add(id, entry.source, verification, { history, evidenceType, ...(entry.referenceDefault && { referenceDefault: entry.referenceDefault }),
-        ...(entry.referenceDefault && { cases: ['default', 'behavior'] }) })
+      const cases = entry.referenceDefault ? ['default', 'behavior'] : ['behavior']
+      if (category === 'groups') {
+        if (key === 'relay') cases.splice(0, cases.length, 'removed-type-rejection')
+        else cases.push('invalid-member-rejection', 'filtered-empty-fallback')
+      }
+      if (category === 'proxies') cases.push('outbound-failure')
+      if (category === 'listeners') cases.push('listener-failure')
+      if (category === 'rules' && key !== 'MATCH') cases.push('nonmatch-fallback')
+      if (category === 'configFields' && ['rule-providers', 'proxy-providers'].includes(key)) cases.push('failed-update-keeps-active')
+      const marking = category === 'configFields' && key.endsWith('routing-mark') ? markSemantics(key === 'routing-mark') : {}
+      add(id, entry.source, verification, { history, evidenceType, cases, referenceDefault: entry.referenceDefault, ...marking })
       addNested(id, entry.nested?.fields ?? [], verification, evidenceType)
       for (const option of options) {
-        add(`${id}/${option.name}`, option.source, verification, { evidenceType })
+        const optionCases = option.referenceDefault ? ['default', 'behavior'] : ['behavior']
+        if (category === 'groups' && ['strategy', 'hash-key', 'empty-fallback'].includes(option.name)) optionCases.push('invalid-value-rejection')
+        const markingOption = option.name === 'routing-mark' && ['proxies', 'listeners'].includes(category) ? markSemantics(category === 'proxies') : {}
+        add(`${id}/${option.name}`, option.source, verification, { evidenceType, cases: optionCases, referenceDefault: option.referenceDefault, ...markingOption })
       }
       for (const gap of new Set([...(previous?.notImplemented ?? []), ...(previous?.rejectedAtLoad ?? [])])) {
         add(`${id}/prior-gap/${gap}`, entry.source, verification, { evidenceType,
@@ -119,20 +145,21 @@ export function buildInventory(index, mapping, platforms, supplement) {
     add(`unmapped/${entry.kind}/${entry.name}`, entry.source, 'Review the pinned parser and exercise its behavior', { note: entry.reason })
   }
   for (const { id, source, verification, ...options } of supplement) add(id, source, verification, options)
-  return { format: 'kernel-parity-inventory', version: 1, platforms, buildConstraints: index.platforms.gated, entries: [...rows.values()] }
+  return { format: 'kernel-parity-inventory', version: 1, platforms, entries: [...rows.values()] }
 }
 
 export async function readInventory() {
-  const [index, platforms, supplement, baseline] = await Promise.all([
+  const [index, platforms, supplement, baseline, probes] = await Promise.all([
     readJson(evidencePath('source-capabilities.json')),
     platformReferences(),
     readJson(new URL('./parity-cases.json', import.meta.url)),
     readJson(evidencePath(baselineReport)),
+    readJson(new URL('./parity-probes.json', import.meta.url)),
   ])
   const mobile = platforms.android
   if (index.upstream.version !== mobile.version || index.upstream.commit !== mobile.sourceCommit
     || index.upstream.archiveSha256 !== mobile.archiveSha256 || !index.controllerRoutes?.length
-    || !index.proxies.some((entry) => entry.referenceOptions?.length)) {
+    || !index.proxies.some((entry) => entry.referenceOptions?.length) || !index.platforms.routingMark) {
     throw new Error('The capability index does not match the pinned Mihomo source; regenerate source-capabilities.json')
   }
   const inventory = buildInventory(index, loadRustMapping(), platforms, supplement)
@@ -143,110 +170,107 @@ export async function readInventory() {
     row.baselineObservations ??= []
     row.baselineObservations.push(observation)
   }
-  return { ...inventory, baselineReport: `tool/kernel-compat/evidence/${baselineReport}` }
-}
-
-function localArtifact(root, path) {
-  if (!text(path) || isAbsolute(path)) throw new Error('evidence must be a repository-relative path')
-  const full = resolve(root, path)
-  if (!full.startsWith(`${resolve(root)}${sep}`)) throw new Error('evidence path leaves the repository')
-  return full
+  for (const probe of probes) {
+    for (const id of probe.entries) {
+      const row = byId.get(id)
+      if (!row || probe.platforms.some((platform) => !row.applicability.platforms.includes(platform) || !casesFor(row, platform).includes(probe.case))) {
+        throw new Error(`probe ${probe.fixture}: unknown or out-of-scope case ${id}/${probe.case}`)
+      }
+      row.probes ??= []
+      row.probes.push(probe.fixture)
+    }
+  }
+  return { ...inventory, probes, baselineReport: `tool/kernel-compat/evidence/${baselineReport}` }
 }
 
 const evidenceKey = (id, platform, scenario) => JSON.stringify([id, platform, scenario])
 
-export async function verifyRecords(inventory, records, { root = repoRoot, candidateMatches = matchesCheckout } = {}) {
-  if (records?.format !== 'kernel-parity-records' || records.version !== 1 || !Array.isArray(records.runs)) {
-    throw new Error('Expected kernel-parity-records version 1 and a runs list')
+export async function verifyRecords(inventory, records, { root = repoRoot, candidateInfo = checkoutCandidate } = {}) {
+  if (records?.format !== 'kernel-parity-records' || records.version !== 2 || !Array.isArray(records.runs)) {
+    throw new Error('Expected kernel-parity-records version 2 with raw runs and build artifacts')
   }
   const commit = records.candidateCommit
-  if (!commitPattern.test(commit) || !candidateMatches(commit, root)) throw new Error('the evidence candidate does not match the product under verification')
+  const candidate = commitPattern.test(commit) && candidateInfo(commit, root)
+  if (!candidate) throw new Error('the evidence candidate does not match the product under verification')
   const covered = new Set()
-  const inapplicable = new Set()
   const issues = []
   const rows = new Map(inventory.entries.map((row) => [row.id, row]))
 
-  for (const descriptor of records.runs) {
-    let run
+  for (const run of records.runs) {
+    let proved
     try {
-      const artifact = (await readFile(localArtifact(root, descriptor?.path), 'utf8')).replaceAll('\r\n', '\n')
-      if (!artifact.length || sha256(artifact) !== descriptor.sha256) throw new Error('raw evidence is empty or its digest has changed')
-      run = JSON.parse(artifact)
-      if (run?.format !== 'kernel-parity-observations' || run.version !== 1) throw new Error('expected bound runtime observations, not a legacy differential or parse-only report')
-      const reference = inventory.platforms[run.platform]
-      if (!reference || run.target !== reference.target || run.referenceVersion !== reference.version
-        || run.referenceArchiveSha256 !== reference.archiveSha256 || (reference.sourceCommit && run.referenceSourceCommit !== reference.sourceCommit)) {
-        throw new Error('platform or reference does not match the shipped Mihomo pin')
-      }
-      if (run.candidateCommit !== commit || !shaPattern.test(run.candidateSha256) || !shaPattern.test(run.referenceSha256)) {
-        throw new Error('candidate commit and both runtime artifact hashes are required')
-      }
-      if (!runtimeKinds.has(run.kind) || !text(run.command) || !Array.isArray(run.cases) || !run.cases.length) {
-        throw new Error('a runtime procedure and its case observations are required')
-      }
+      const platform = inventory.platforms[run?.platform]
+      if (!platform) throw new Error('run does not name a supported platform')
+      proved = await verifyRuntimeRun(root, run, platform, candidate, inventory.probes)
     } catch (error) {
-      issues.push(`${descriptor?.path ?? 'missing artifact'}: ${error.message}`)
+      issues.push(`${run?.platform ?? 'unknown platform'}/${run?.rawReport?.path ?? 'missing artifact'}: ${error.message}`)
       continue
     }
 
-    for (const observation of run.cases) {
-      const row = rows.get(observation?.id)
-      if (!row || !row.applicability.platforms.includes(run.platform) || !row.cases.includes(observation.case)) {
-        issues.push(`${run.platform}/${observation?.id}/${observation?.case}: unknown or out-of-scope observation`)
-        continue
-      }
-      const key = evidenceKey(row.id, run.platform, observation.case)
-      if (observation.status === 'not-applicable') {
-        if (!row.applicability.basis && text(observation.basis) && text(observation.upstreamSource)) inapplicable.add(key)
-        else issues.push(`${run.platform}/${row.id}/${observation.case}: missing pinned platform basis or conflicts with known applicability`)
-      } else if (observation.status === 'pass') {
-        const adequate = row.evidenceType === 'runtime' || run.kind === row.evidenceType || (row.evidenceType === 'package' && run.kind === 'device')
-        const actual = observation.actual
-        if (adequate && observation.input != null && observation.expected != null
-          && actual && Object.hasOwn(actual, 'mihomo') && Object.hasOwn(actual, 'rust')
-          && isDeepStrictEqual(actual.mihomo, observation.expected) && isDeepStrictEqual(actual.rust, observation.expected)) covered.add(key)
-        else issues.push(`${run.platform}/${row.id}/${observation.case}: missing equivalent runtime observations or wrong evidence type`)
-      } else {
-        issues.push(`${run.platform}/${row.id}/${observation.case}: ${observation.status ?? 'unknown status'}`)
-      }
+    for (const observation of proved) {
+      const row = rows.get(observation.id)
+      if (!row || !row.applicability.platforms.includes(run.platform) || !casesFor(row, run.platform).includes(observation.case)
+        || row.evidenceType !== run.kind) {
+        issues.push(`${run.platform}/${observation.id}/${observation.case}: collector cannot prove this case`)
+      } else covered.add(evidenceKey(row.id, run.platform, observation.case))
     }
   }
 
   let required = 0
+  let notApplicable = 0
+  const platforms = Object.keys(inventory.platforms)
   for (const row of inventory.entries) {
+    notApplicable += platforms.length - row.applicability.platforms.length
     for (const platform of row.applicability.platforms) {
-      for (const scenario of row.cases) {
+      for (const scenario of casesFor(row, platform)) {
         required += 1
         const key = evidenceKey(row.id, platform, scenario)
-        if (covered.has(key) && inapplicable.has(key)) issues.push(`${platform}/${row.id}/${scenario}: conflicting pass and not-applicable observations`)
-        if (!covered.has(key) && !inapplicable.has(key)) issues.push(`${platform}/${row.id}/${scenario}: evidence missing`)
+        if (!covered.has(key)) issues.push(`${platform}/${row.id}/${scenario}: evidence missing`)
       }
     }
   }
-  return { ok: issues.length === 0, required, passed: covered.size, notApplicable: inapplicable.size, issues }
+  return { ok: issues.length === 0, required, passed: covered.size, notApplicable, issues }
 }
 
-function matchesCheckout(commit, root) {
+function checkoutCandidate(commit, root) {
   const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim()
   // The evidence is committed after measuring the candidate. Evidence-only commits keep the measured product tree intact.
   const allowed = ['docs/testing/', 'tool/kernel-compat/evidence/', 'tool/kernel-performance/evidence/']
+  const inventoryInputs = new Set(['tool/kernel-compat/evidence/source-capabilities.json', 'tool/kernel-compat/evidence/rust-mapping.json'])
+  const reportOnly = (path) => !inventoryInputs.has(path) && allowed.some((prefix) => path.startsWith(prefix))
   try {
-    if (git('rev-parse', '--verify', `${commit}^{commit}`) !== commit) return false
+    if (git('rev-parse', '--verify', `${commit}^{commit}`) !== commit) return null
     const paths = git('diff', '--name-only', '--no-renames', '-z', commit, '--').split('\0').filter(Boolean)
-    return paths.every((path) => allowed.some((prefix) => path.startsWith(prefix)))
+    const untracked = git('ls-files', '--others', '--exclude-standard', '-z', '--', 'src', 'src-tauri', 'native-kernel', 'tool/kernel-compat').split('\0').filter(Boolean)
+    if ([...paths, ...untracked].some((path) => !reportOnly(path))) return null
+    const sourceTree = git('rev-parse', `${commit}^{tree}`)
+    const section = git('show', `${commit}:native-kernel/Cargo.toml`).split(/^\[/m).find((value) => value.startsWith('workspace.package]'))
+    const kernelVersion = /^version\s*=\s*"([^"]+)"/m.exec(section ?? '')?.[1]
+    return kernelVersion ? { commit, sourceTree, kernelVersion } : null
   } catch {
-    return false
+    return null
   }
 }
 
 async function main(args) {
   const [command, file, path] = args
-  if (!['--inventory', '--verify'].includes(command) || (file && (file !== (command === '--verify' ? '--records' : '--out') || !path)) || args.length > 3) {
-    throw new Error('Usage: parity-matrix.mjs --inventory [--out <json>] | --verify [--records <json>]')
+  if (!['--inventory', '--verify', '--collect-runtime'].includes(command) || (file && (file !== (command === '--verify' ? '--records' : '--out') || !path)) || args.length > 3) {
+    throw new Error('Usage: parity-matrix.mjs --inventory [--out <json>] | --collect-runtime [--out <json>] | --verify [--records <json>]')
   }
   const inventory = await readInventory()
   if (command === '--inventory') {
     const json = `${JSON.stringify(inventory, null, 2)}\n`
+    if (path) await writeAtomic(resolve(path), json)
+    else process.stdout.write(json)
+    return
+  }
+  if (command === '--collect-runtime') {
+    const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8' }).trim()
+    const candidate = checkoutCandidate(commit, repoRoot)
+    if (!candidate) throw new Error('runtime collection requires a clean candidate checkout')
+    const records = await collectRuntime(repoRoot, candidate, inventory)
+    if (!checkoutCandidate(commit, repoRoot)) throw new Error('the checkout changed during runtime collection')
+    const json = `${JSON.stringify(records, null, 2)}\n`
     if (path) await writeAtomic(resolve(path), json)
     else process.stdout.write(json)
     return

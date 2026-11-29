@@ -3484,7 +3484,7 @@
       "scope": "Mihomo started and served the tagged request; the Rust kernel failed startup naming unsupported type direct."
     },
     {
-      "id": "configFields/mixed-port",
+      "id": "behavior/mixed-http-connect",
       "platform": "windows",
       "suite": "runner",
       "case": "fixtures/direct-echo.yaml",
@@ -3492,7 +3492,7 @@
       "scope": "Both mixed listeners forwarded the fixture HTTP CONNECT payload to the echo."
     },
     {
-      "id": "listeners/http",
+      "id": "behavior/mixed-http-forward",
       "platform": "windows",
       "suite": "runner",
       "case": "fixtures/forward-echo.yaml",

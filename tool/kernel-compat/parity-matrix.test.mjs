@@ -1,111 +1,189 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, rmdir, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, rmdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { gzipSync } from 'node:zlib'
 import { readInventory, verifyRecords } from './parity-matrix.mjs'
+import { cargoBuildArgs } from './parity-evidence.mjs'
 import { sha256 } from './manifest.mjs'
+import { loadFixture } from './fixture.mjs'
 
-const candidateCommit = 'a'.repeat(40)
-const archiveHash = 'b'.repeat(64)
-const referenceHash = 'c'.repeat(64)
-const candidateHash = 'd'.repeat(64)
+const commit = 'a'.repeat(40)
+const sourceTree = 'b'.repeat(40)
+const kernelVersion = '0.1.4'
+const candidate = { commit, sourceTree, kernelVersion }
 
-test('inventory links shipped platform pins, nested options, defaults and device cases', async () => {
+test('inventory includes group-specific options, defaults and failure boundaries', async () => {
   const inventory = await readInventory()
   assert.deepEqual(Object.keys(inventory.platforms).sort(), ['android', 'ios', 'linux', 'macos', 'windows'])
   const rows = new Map(inventory.entries.map((item) => [item.id, item]))
   assert.equal(rows.size, inventory.entries.length)
   assert.equal(rows.get('configFields/mode').referenceDefault.expression, 'T.Rule')
-  assert.deepEqual(rows.get('configFields/dns/enable').cases, ['default', 'behavior'])
-  assert.match(rows.get('configFields/dns/default-nameserver').referenceDefault.expression, /114\.114\.114\.114/)
   assert.equal(rows.get('configFields/dns/fallback-filter/geoip-code').referenceDefault.expression, '"CN"')
-  assert.ok(rows.has('proxies/socks5/routing-mark'))
-  assert.ok(rows.has('proxies/hysteria2/realm-opts.realm-id'))
-  assert.ok(rows.has('listeners/mixed/udp'))
-  assert.ok(rows.has('configFields/rule-providers/behavior'))
+  assert.match(rows.get('groups/url-test/tolerance').source, /outboundgroup\/urltest\.go:/)
+  assert.match(rows.get('groups/select/default-selected').source, /outboundgroup\/selector\.go:/)
+  assert.match(rows.get('groups/load-balance/strategy').source, /outboundgroup\/loadbalance\.go:/)
+  assert.ok(rows.get('groups/load-balance/hash-key').cases.includes('invalid-value-rejection'))
+  assert.deepEqual(rows.get('groups/url-test/lazy').cases, ['default', 'behavior'])
+  assert.equal(rows.get('groups/url-test/lazy').referenceDefault.expression, 'true')
+  assert.equal(rows.get('groups/select/empty-fallback').referenceDefault.expression, '"COMPATIBLE"')
+  assert.ok(rows.get('groups/fallback').cases.includes('filtered-empty-fallback'))
+  assert.ok(rows.get('groups/select').cases.includes('invalid-member-rejection'))
+  assert.deepEqual(rows.get('groups/relay').cases, ['removed-type-rejection'])
   assert.equal(rows.get('controller/POST /configs/geo').source, 'hub/route/configs.go:30')
-  assert.ok(rows.has('controller/GET /providers/proxies/{providerName}/{name}/healthcheck'))
   assert.deepEqual(rows.get('host/ios-packet-tunnel').applicability.platforms, ['ios'])
   assert.ok(inventory.entries.some((item) => item.id.startsWith('unmapped/')))
 })
 
-async function deviceRecord(t) {
-  const root = await mkdtemp(join(tmpdir(), 'billow-parity-'))
-  const path = 'raw.json'
-  t.after(async () => {
-    await rm(join(root, path), { force: true })
-    await rmdir(root)
-  })
-  const inventory = {
-    platforms: { ios: { version: 'v1.19.34', target: 'aarch64-apple-ios', archiveSha256: archiveHash, sourceCommit: candidateCommit } },
-    entries: [{ id: 'vpn', cases: ['tcp'], evidenceType: 'device', applicability: { platforms: ['ios'], basis: 'Packet Tunnel' } }],
+test('direct is attributed to the real constructor and routing marks have platform-specific behavior', async () => {
+  const inventory = await readInventory()
+  const rows = new Map(inventory.entries.map((item) => [item.id, item]))
+  assert.match(rows.get('proxies/direct').source, /^adapter\/parser\.go:/)
+  assert.deepEqual(rows.get('proxies/direct').applicability.platforms.sort(), ['android', 'ios', 'linux', 'macos', 'windows'])
+  for (const id of ['proxies/direct/routing-mark', 'proxies/socks5/routing-mark', 'configFields/routing-mark']) {
+    const row = rows.get(id)
+    assert.deepEqual(row.platformCases.windows, ['accepted-no-effect'])
+    assert.deepEqual(row.platformCases.ios, ['accepted-no-effect'])
+    assert.ok(row.platformCases.linux.includes('applies-socket-mark'))
+    assert.ok(row.platformCases.linux.includes('rejected-without-permission'))
+    assert.match(row.referencePlatformBehavior.nonLinuxNoEffect[0], /^component\/dialer\/mark_nonlinux\.go:/)
   }
-  const run = {
-    format: 'kernel-parity-observations', version: 1, platform: 'ios', target: 'aarch64-apple-ios', kind: 'device', candidateCommit, candidateSha256: candidateHash,
-    referenceVersion: 'v1.19.34', referenceSourceCommit: candidateCommit, referenceArchiveSha256: archiveHash, referenceSha256: referenceHash,
-    command: 'install both editions and compare the routed echo request',
-    cases: [{ id: 'vpn', case: 'tcp', status: 'pass', input: 'marked request', expected: 'echoed', actual: { mihomo: 'echoed', rust: 'echoed' } }],
-  }
-  const descriptor = { path }
-  const records = { format: 'kernel-parity-records', version: 1, candidateCommit, runs: [descriptor] }
-  const save = async (evidence = run) => {
-    const serialized = JSON.stringify(evidence)
-    await writeFile(join(root, path), serialized)
-    descriptor.sha256 = sha256(serialized)
-  }
-  await save()
-  return { inventory, records, run, root, path, save, verify: () => verifyRecords(inventory, records, { root, candidateMatches: (commit) => commit === candidateCommit }) }
+  assert.match(rows.get('listeners/mixed/routing-mark').referencePlatformBehavior.nonLinuxNoEffect[1], /^common\/sockopt\/mark_other\.go:5$/)
+})
+
+function elfImage(marker) {
+  const bytes = Buffer.alloc(80, marker)
+  Buffer.from('7f454c460201', 'hex').copy(bytes)
+  bytes.writeUInt16LE(62, 18)
+  return bytes
 }
 
-test('matches complete observations to the current candidate and exact platform', async (t) => {
-  const { verify } = await deviceRecord(t)
+async function fixtureEvidence(t) {
+  const root = await mkdtemp(join(tmpdir(), 'billow-parity-'))
+  const paths = new Set()
+  const store = async (path, bytes) => {
+    paths.add(path)
+    await writeFile(join(root, path), bytes)
+    return { path, sha256: sha256(bytes) }
+  }
+  const json = (path, value) => store(path, `${JSON.stringify(value)}\n`)
+  t.after(async () => {
+    for (const path of paths) await rm(join(root, path), { force: true })
+    await rmdir(root)
+  })
+  const asset = 'mihomo-linux-amd64-v1.19.34.gz'
+  const mihomo = elfImage(1)
+  const rust = elfImage(2)
+  const binary = await store('billow-kernel', rust)
+  const archive = await store(asset, gzipSync(mihomo))
+  const target = 'x86_64-unknown-linux-gnu'
+  const output = `/build/${target}/release/billow-kernel`
+  const compiled = [
+    { reason: 'compiler-artifact', executable: output, manifest_path: '/source/native-kernel/crates/billow-kernel-cli/Cargo.toml', target: { name: 'billow-kernel', kind: ['bin'] }, features: ['desktop-tun'], fresh: false, profile: { opt_level: '3' } },
+    { reason: 'build-finished', success: true },
+  ]
+  const transcript = await store('cargo.jsonl', `${compiled.map((event) => JSON.stringify(event)).join('\n')}\n`)
+  const receipt = { format: 'kernel-parity-cargo-build', version: 1, target, ...candidate,
+    argv: ['cargo', ...cargoBuildArgs(target)], output, binarySha256: binary.sha256, transcript }
+  const fixturePath = 'direct-echo.yaml'
+  await store(fixturePath, await readFile(new URL('./fixtures/direct-echo.yaml', import.meta.url)))
+  const fixture = await loadFixture(join(root, fixturePath))
+  const marker = 'billowt1-a-13572468.probe.invalid'
+  const observation = (engine) => ({
+    role: 'kernel', engine, status: 'built', markers: { a: marker },
+    run: { configAccepted: true, flow: { ...fixture.expect.flow,
+      steps: [{ step: 'a', category: 'reached-echo', marker, receipt: { value: marker, path: '/probe', method: 'GET', bodyBytes: 92 } }] } },
+  })
+  const report = {
+    format: 'kernel-compat-report', version: 1, host: { platform: 'linux', arch: 'x64' },
+    endpoints: [
+      { role: 'kernel', engine: 'mihomo', status: 'built', version: 'v1.19.34', sha256: sha256(mihomo) },
+      { role: 'kernel', engine: 'rust', status: 'built', version: kernelVersion, sha256: binary.sha256 },
+    ],
+    cases: [{ id: 'fixtures/direct-echo.yaml', fixture: { expect: fixture.expect, sha256: fixture.sha256,
+      requests: [{ id: 'a', method: 'connect', protocol: 'http' }] }, endpoints: [observation('mihomo'), observation('rust')] }],
+  }
+  const inventory = {
+    platforms: { linux: { target, asset, archiveSha256: archive.sha256, version: 'v1.19.34' } },
+    entries: [{ id: 'flow', cases: ['behavior'], evidenceType: 'runtime', applicability: { platforms: ['linux'] } }],
+    probes: [{ kind: 'runtime', collector: 'kernel-compat-report', case: 'behavior', entries: ['flow'], platforms: ['linux'], fixture: fixturePath }],
+  }
+  const run = { platform: 'linux', kind: 'runtime', collector: 'kernel-compat-report', target, candidate: { binary }, reference: { archive } }
+  const records = { format: 'kernel-parity-records', version: 2, candidateCommit: commit, runs: [run] }
+  const save = async () => {
+    run.rawReport = await json('process.json', report)
+    run.candidate.receipt = await json('build.json', receipt)
+  }
+  await save()
+  const verify = () => verifyRecords(inventory, records, { root, candidateInfo: (id) => id === commit && candidate })
+  return { verify, inventory, records, report, receipt, run, root, save, store }
+}
+
+test('ties a registered scenario to the checked-in fixture, pinned archive, fresh build and echoed payloads', async (t) => {
+  const { verify } = await fixtureEvidence(t)
   assert.deepEqual(await verify(), { ok: true, required: 1, passed: 1, notApplicable: 0, issues: [] })
 })
 
-test('blocks missing and outdated observations even if the run parsed successfully', async (t) => {
-  const { verify, records, run, save } = await deviceRecord(t)
-  run.cases[0].id = 'unrelated'
-  await save()
-  assert.match((await verify()).issues.join('\n'), /unknown or out-of-scope observation/)
-  assert.match((await verify()).issues.join('\n'), /evidence missing/)
-  await save({ format: 't22-differential', results: [{ id: 'pass', status: 'pass' }] })
-  assert.match((await verify()).issues.join('\n'), /expected bound runtime observations/)
-  records.candidateCommit = 'f'.repeat(40)
-  await assert.rejects(verify, /candidate does not match/)
+test('runtime results cannot pass a package or device-only case', async (t) => {
+  const { verify, inventory } = await fixtureEvidence(t)
+  for (const kind of ['package', 'device']) {
+    inventory.entries[0].evidenceType = kind
+    assert.match((await verify()).issues.join('\n'), /collector cannot prove this case/)
+  }
 })
 
-test('blocks altered evidence, incorrect pins and execution kinds too weak for the row', async (t) => {
-  const { verify, run, root, path, save } = await deviceRecord(t)
-  await writeFile(join(root, path), 'edited')
-  assert.match((await verify()).issues.join('\n'), /digest has changed/)
-  run.referenceVersion = 'v1.0.0'
+test('blocks an invented input and expected result even with recalculated hashes', async (t) => {
+  const { verify, report, save } = await fixtureEvidence(t)
+  report.cases[0].fixture.expect = { accept: true, flow: {}, control: {} }
   await save()
-  assert.match((await verify()).issues.join('\n'), /shipped Mihomo pin/)
-  run.referenceVersion = 'v1.19.34'
-  run.kind = 'runtime'
-  await save()
-  assert.match((await verify()).issues.join('\n'), /wrong evidence type/)
+  assert.match((await verify()).issues.join('\n'), /does not identify the fixed checked-in fixture/)
+  assert.equal((await verify()).passed, 0)
 })
 
-test('requires pinned applicability evidence for missing platform behavior', async (t) => {
-  const { verify, inventory, run, save } = await deviceRecord(t)
-  run.cases[0].status = 'not-applicable'
+test('blocks replacing both binaries or reusing another commit’s build proof', async (t) => {
+  const { verify, report, receipt, run, save, store } = await fixtureEvidence(t)
+  report.endpoints[1].sha256 = report.endpoints[0].sha256
   await save()
-  assert.match((await verify()).issues.join('\n'), /missing pinned platform basis/)
-  delete inventory.entries[0].applicability.basis
-  run.cases[0] = { id: 'vpn', case: 'tcp', status: 'not-applicable', basis: 'Excluded by the embedded entry point', upstreamSource: 'hub/route/server.go' }
+  assert.match((await verify()).issues.join('\n'), /does not name the verified rust executable/)
+  receipt.commit = 'f'.repeat(40)
   await save()
-  assert.deepEqual(await verify(), { ok: true, required: 1, passed: 0, notApplicable: 1, issues: [] })
+  assert.match((await verify()).issues.join('\n'), /does not identify the locked release build/)
+  run.reference.archive = await store('other.gz', gzipSync(elfImage(3)))
+  assert.match((await verify()).issues.join('\n'), /differs from the pinned release/)
 })
 
-test('a different raw commit or unequal engine result cannot pass', async (t) => {
-  const { verify, run, save } = await deviceRecord(t)
-  run.candidateCommit = 'f'.repeat(40)
+test('blocks tampered artifact bytes, parse-only claims and requests lacking echo receipts', async (t) => {
+  const { verify, report, run, save, store } = await fixtureEvidence(t)
+  await store(run.candidate.binary.path, elfImage(4))
+  assert.match((await verify()).issues.join('\n'), /empty or altered artifact billow-kernel/)
+  await store(run.candidate.binary.path, elfImage(2))
+  report.cases[0].endpoints[1].run.flow.steps = []
   await save()
-  assert.match((await verify()).issues.join('\n'), /candidate commit and both runtime artifact hashes/)
-  run.candidateCommit = candidateCommit
-  run.cases[0].actual.rust = 'blocked'
+  assert.match((await verify()).issues.join('\n'), /lacks independently observed echo receipts/)
+  report.format = 'kernel-parity-observations'
   await save()
-  assert.match((await verify()).issues.join('\n'), /missing equivalent runtime observations/)
+  assert.match((await verify()).issues.join('\n'), /unexpected raw process differential report/)
+})
+
+test('fabricated applicability and pass assertions cannot close the real inventory', async (t) => {
+  const { records, run, root, store } = await fixtureEvidence(t)
+  const inventory = await readInventory()
+  run.rawReport = await store('fake.json', JSON.stringify({
+    format: 'kernel-parity-observations', version: 1, command: 'no command executed',
+    cases: inventory.entries.map((row, index) => index % 2
+      ? { id: row.id, status: 'not-applicable', upstreamSource: 'fake/file.go:999', basis: 'fake' }
+      : { id: row.id, status: 'pass', input: true, expected: true, actual: { mihomo: true, rust: true } }),
+  }))
+  const wrongArchive = await verifyRecords(inventory, records, { root, candidateInfo: () => candidate })
+  assert.match(wrongArchive.issues[0], /differs from the pinned release/)
+  const testPlatform = { ...inventory.platforms.linux, archiveSha256: run.reference.archive.sha256 }
+  const result = await verifyRecords({ ...inventory, platforms: { ...inventory.platforms, linux: testPlatform } }, records, {
+    root, candidateInfo: () => candidate,
+  })
+  assert.equal(result.ok, false)
+  assert.equal(result.passed, 0)
+  assert.match(result.issues[0], /unexpected raw process differential report/)
+  assert.ok(result.required > 10000)
+  assert.ok(result.notApplicable < 30)
 })

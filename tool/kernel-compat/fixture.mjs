@@ -210,7 +210,7 @@ export function normalizeCompat(compat, { path, text }) {
 }
 
 export async function loadFixture(fixturePath) {
-  const text = await readFile(fixturePath, 'utf8')
+  const text = (await readFile(fixturePath, 'utf8')).replaceAll('\r\n', '\n')
   const { block, config } = readBlock(text)
   const fixture = normalizeCompat(parseCompatBlock(block), { path: fixturePath, text })
   // The echo endpooint port is only known once the run starts; it is injected into hosts and

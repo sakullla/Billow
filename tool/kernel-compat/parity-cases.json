@@ -61,6 +61,16 @@
     "history": { "status": "source-reported-gap", "refs": ["native-kernel/crates/billow-kernel/src/dns.rs:545"] }
   },
   {
+    "id": "behavior/mixed-http-connect",
+    "source": "listener/inbound/mixed.go:66",
+    "verification": "Open a tagged HTTP CONNECT through each engine's mixed listener and compare the actual echo receipt"
+  },
+  {
+    "id": "behavior/mixed-http-forward",
+    "source": "listener/inbound/mixed.go:66",
+    "verification": "Send a tagged ordinary HTTP proxy request through each mixed listener and compare the actual echo receipt"
+  },
+  {
     "id": "behavior/http-connect-reject-framing",
     "source": "listener/inbound/http.go",
     "verification": "Compare the client response status, close and error for an HTTP CONNECT rejected by the same rule, separately from the blocked exit observation",

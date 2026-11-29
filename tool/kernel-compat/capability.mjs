@@ -86,7 +86,7 @@ export function goSwitchCases(source, switchPattern) {
   for (const match of chunk.matchAll(pattern)) {
     const labels = [...match[1].matchAll(/"([^"]+)"/g)].map((label) => label[1])
     const constructor = /(?:outbound|outboundgroup|IN|inbound|RC)\.[A-Z]\w+\(/.exec(match[2])?.[0]?.replace('(', '') ?? null
-    const optionType = /&(?:outbound|IN)\.(\w+)\{/.exec(match[2])?.[1] ?? null
+    const optionType = /&(?:outbound|IN)\.(\w+)\{/.exec(match[2])?.[1] ?? /\bopt := (\w+Option)\{/.exec(match[2])?.[1] ?? null
     for (const label of labels) {
       cases.push({ value: label, constructor, optionType, line: lineOf(source, start + match.index) })
     }
@@ -230,6 +230,41 @@ function rawConfigFields(source, defaults, struct, ancestry) {
   })
 }
 
+function groupOptions(types, parser, type) {
+  const defaults = [
+    ['lazy', /^\s*Lazy:\s*(true|false),/m],
+    ['empty-fallback', /^\s*groupOption\.EmptyFallback = ("[^"]+")/m],
+  ]
+  const options = [...resolveOptions(types, 'GroupCommonOption'), ...resolveOptions(types, type)]
+  return options.map((option) => {
+    const match = defaults.find(([key]) => key === option.name)?.[1].exec(parser)
+    if (!match) return option
+    // Whitespace at the start of a source match can contain a preceding newline.
+    const index = match.index + match[0].search(/\S/)
+    return { ...option, referenceDefault: { expression: match[1], source: `adapter/outboundgroup/parser.go:${lineOf(parser, index)}` } }
+  })
+}
+
+async function routingMarkSemantics(tree) {
+  const refs = [
+    ['dialLinux', 'component/dialer/mark_linux.go', 'return sockopt.RawConnMark(c, mark)'],
+    ['dialOther', 'component/dialer/mark_nonlinux.go', 'func bindMarkToDialer'],
+    ['dialLoopback', 'component/dialer/mark_linux.go', '!addrPort.Addr().IsGlobalUnicast()'],
+    ['dialSocketHook', 'component/dialer/dialer.go', 'ignore interfaceName, routingMark and tfo'],
+    ['listen', 'adapter/inbound/listen.go', 'err := sockopt.RawConnMark(c, l.routeMark)'],
+    ['socketLinux', 'common/sockopt/mark_linux.go', 'syscall.SO_MARK'],
+    ['socketOther', 'common/sockopt/mark_other.go', 'func markControl(fd uintptr, mark int) error { return nil }'],
+  ]
+  const result = {}
+  for (const [key, path, marker] of refs) {
+    const source = await read(tree, path)
+    const index = source.indexOf(marker)
+    if (index < 0) throw new Error(`Review routing-mark platform behavior: ${path} changed`)
+    result[key] = `${path}:${lineOf(source, index)}`
+  }
+  return result
+}
+
 async function walk(root, filter = () => true) {
   const files = []
   async function visit(directory) {
@@ -302,7 +337,7 @@ export async function generateCapabilities(tree, { version, commit, archiveSha25
   const providerTypes = await taggedOptionTypes(tree, [
     join(tree, 'adapter/provider/parser.go'), join(tree, 'rules/provider/parse.go'),
   ])
-  const sharedGroupTypes = await taggedOptionTypes(tree, [join(tree, 'adapter/outboundgroup/parser.go')])
+  const groupTypesByName = await taggedOptionTypes(tree, files.filter((file) => relative(tree, file).replaceAll('\\', '/').startsWith('adapter/outboundgroup/') && !file.endsWith('_test.go')))
   const rawConfig = goStructFields(config, 'RawConfig')
   const routes = await controllerRoutes(tree, files.filter((file) => relative(tree, file).replaceAll('\\', '/').startsWith('hub/route/')))
   const freeFormTypes = new Set(['map[string]map[string]any', '[]map[string]any', 'map[string]any', '[]LC.Tunnel'])
@@ -317,14 +352,7 @@ export async function generateCapabilities(tree, { version, commit, archiveSha25
   const groupTypes = goSwitchCases(groups, /switch groupOption\.Type \{/)
   const ruleTypes = [...rules.matchAll(/case ((?:"[^"]+"(?:,\s*)??)+):/g)].flatMap((match) =>
     [...match[1].matchAll(/"([^"]+)"/g)].map((label) => ({ value: label[1], line: lineOf(rules, match.index) })))
-  // A handler that is only constructed under a build tag (for example gvisor-backed TUN) is
-  // reported with that tag instead of being assumed available everywhere.
-  const gated = []
   const tags = buildTags(files, tree)
-  for (const protocol of protocols) {
-    const hit = tags.find((tag) => tag.locations.some((path) => path.includes(protocol.value)))
-    if (hit) gated.push({ kind: 'protocol', name: protocol.value, tag: hit.expression })
-  }
   const rustMapping = loadRustMapping()
   const allEntries = [
     ...rawConfig.map((field) => ({ rustMapping: mapEntry('configFields', field.yaml ?? field.name, rustMapping) })),
@@ -369,7 +397,7 @@ export async function generateCapabilities(tree, { version, commit, archiveSha25
     listeners: inboundTypes.map((entry) => ({ type: entry.value, constructor: entry.constructor, source: `listener/parse.go:${entry.line}`,
       referenceOptions: resolveOptions(listenerTypes, entry.optionType), rustMapping: mapEntry('listeners', entry.value, rustMapping) })),
     groups: groupTypes.map((entry) => ({ type: entry.value, constructor: entry.constructor, source: `adapter/outboundgroup/parser.go:${entry.line}`,
-      referenceOptions: entry.value === 'relay' ? [] : resolveOptions(sharedGroupTypes, 'GroupCommonOption'), rustMapping: mapEntry('groups', entry.value, rustMapping) })),
+      referenceOptions: entry.value === 'relay' ? [] : groupOptions(groupTypesByName, groups, entry.optionType), rustMapping: mapEntry('groups', entry.value, rustMapping) })),
     rules: ruleTypes.map((entry) => ({ type: entry.value, source: `rules/parser.go:${entry.line}`, rustMapping: mapEntry('rules', entry.value, rustMapping) })),
     controllerRoutes: routes,
     platforms: {
@@ -377,7 +405,7 @@ export async function generateCapabilities(tree, { version, commit, archiveSha25
       androidBuildTags: androidTags,
       buildTags: tags,
       byFileSuffix: platformEvidence(files, tree).byFileSuffix,
-      gated,
+      routingMark: await routingMarkSemantics(tree),
     },
     unmapped: [
       ...unmapped,

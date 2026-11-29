@@ -123,39 +123,40 @@ plan. It downloads the pinned baseline and source on first use and caches them u
 `node tool/kernel-compat/parity-matrix.mjs --inventory` emits the reviewable release inventory.
 Each entry names its upstream source, test entry point, applicable platforms and required
 observations. The inventory uses the release matrix and all three Mihomo manifests. Declared
-configuration defaults, tagged protocol, listener and provider options, and literal control
-routes come from `evidence/source-capabilities.json`. Refresh that index with the `capability.mjs`
-command above when the pin changes. Dynamic configuration shapes and platform restrictions
-still require review of the pinned source and actual package behavior. `parity-cases.json`
-adds cases for these areas and for common Billow client actions.
+configuration defaults, tagged protocol, listener, provider and group options, and literal
+control routes come from `evidence/source-capabilities.json`. Refresh that index with the
+`capability.mjs` command above when the pin changes. Group defaults, fallback and rejection
+are separate observations. Routing-mark scenarios distinguish applied marks, permission
+errors, and settings accepted without setting a socket mark. `parity-cases.json` adds cases
+for dynamic configuration shapes and common Billow client actions. Platform applicability
+comes from the reviewed inventory and its upstream or host source references.
 
 The [Windows x64 baseline from Rust 0.1.4](evidence/parity-rust-v0.1.4-windows-x64.json)
 records the shipped binary identities, case-level differences, scoped equivalent observations
 and skipped cases. The observations are associated with that release and host.
 
+On a clean checkout and supported desktop release host, collect the registered runtime
+probes with `node tool/kernel-compat/parity-matrix.mjs --collect-runtime --out <json>`.
+The command performs a fresh locked Cargo release build, resolves the pinned Mihomo archive
+and writes the Cargo transcript and raw process observations under `.cache/release-evidence`.
+Keep the output JSON and its referenced files when moving the evidence to another checkout.
+
 `node tool/kernel-compat/parity-matrix.mjs --verify` checks `evidence/parity-final.json`.
-Use `--records <json>` to select a different record index for the same candidate. The index
-uses `format: "kernel-parity-records"`, `version: 1`, `candidateCommit`, and `runs`. An element
-of `runs` is a repository-relative observation file `path` and its `sha256` over UTF-8 with LF
-line endings. Each observation file uses `format: "kernel-parity-observations"`, `version: 1`
-and records the following fields.
+Use `--records <json>` to select another record index. The index uses
+`format: "kernel-parity-records"`, `version: 2`, `candidateCommit`, and `runs` from the
+collectors for that same candidate. Each artifact descriptor contains a repository-relative
+`path` and a SHA-256 digest. Text artifact digests use UTF-8 with LF line endings, and binary
+artifact digests cover the exact bytes.
 
-- The platform, release target and `kind` (`runtime`, `package`, or `device`).
-- The candidate commit, candidate and reference artifact SHA-256 digests, and the version
-  and archive checksum of the pinned Mihomo. Mobile runs also carry its source commit.
-- The actual command or device procedure and the `cases` from that run. A case identifies the
-  inventory `id` and the scenario `case`. A pass carries the `input`, `expected` observable
-  value, and `actual` observations for `mihomo` and `rust`. Keep raw logs and captures with
-  the report for review. For platform exclusions, record the `basis` and `upstreamSource`
-  for a `not-applicable` result against the pinned reference.
-
-The verifier checks the measured candidate against the product in the checkout, matches
-both observations to the expected behavior, and requires a result for every applicable
-platform and scenario. Existing parser checks, differential summaries and historical reports
-remain inputs to the inventory and comparison work. Final evidence must directly record the
-specific behaviors from the candidate, including real package or device observations where
-the inventory requires them. `node --test tool/kernel-compat/parity-matrix.test.mjs` exercises
-the inventory and evidence format locally.
+For desktop runtime evidence, the verifier checks the candidate binary, the build receipt
+and the fresh Cargo artifact in its transcript. It extracts the reference executable from
+the archive pinned in the manifest and checks that both binaries match the raw process
+report. Inputs and expectations come from the fixtures registered in `parity-probes.json`.
+For a tagged request, both raw results have to carry the expected echo observations. Report
+summaries, free-form pass claims and platform exclusions supplied by runs cannot cover rows.
+Real package and device rows require collectors tied to those fixed cases and artifacts.
+Rows without such a collector and scenario evidence remain pending. Run the inventory and
+verifier regressions with `node --test tool/kernel-compat/parity-matrix.test.mjs`.
 
 Exit status: 0 only when every provided engine passes every fixture and the locked-source
 reference either passes or is not applicable. A missing engine (for example before T2 ships a

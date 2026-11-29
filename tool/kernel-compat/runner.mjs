@@ -567,7 +567,7 @@ export async function runDifferential({
       tagSource: baseline.tagSource ?? null,
       probe: { status: baseline.probe.status, version: baseline.probe.version ?? null, binarySha256: baseline.probe.binary ? sha256(await readFile(baseline.probe.binary)) : null },
     } : (baseline?.error ? { error: baseline.error } : null),
-    endpoints: descriptions.map(({ role, engine, status, path, version, displayVersion, versionSource, sha256: digest, reason, identity }) => ({ role, engine, status, path, version: version ?? null, displayVersion: displayVersion ?? version ?? null, versionSource: versionSource ?? null, identity: identity ?? null, sha256: digest ?? null, reason: reason ?? null })),
+    endpoints: descriptions.map(({ role, engine, status, path, version, displayVersion, versionSource, sha256: digest, reason, identity, prefixArgs }) => ({ role, engine, status, path, version: version ?? null, displayVersion: displayVersion ?? version ?? null, versionSource: versionSource ?? null, identity: identity ?? null, sha256: digest ?? null, reason: reason ?? null, prefixArgs })),
     echo: { host: echo.host, port: echo.port, requestedPort: preferredPort, portShifted: preferredPort !== 0 && echo.port !== preferredPort, note: 'loopback port allocated for this run; the tag hosts map to it through the fixture hosts entry' },
     cases,
     summary,

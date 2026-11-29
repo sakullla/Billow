@@ -12501,11 +12501,19 @@
         },
         {
           "name": "empty-fallback",
-          "source": "adapter/outboundgroup/parser.go:34"
+          "source": "adapter/outboundgroup/parser.go:34",
+          "referenceDefault": {
+            "expression": "\"COMPATIBLE\"",
+            "source": "adapter/outboundgroup/parser.go:75"
+          }
         },
         {
           "name": "lazy",
-          "source": "adapter/outboundgroup/parser.go:35"
+          "source": "adapter/outboundgroup/parser.go:35",
+          "referenceDefault": {
+            "expression": "true",
+            "source": "adapter/outboundgroup/parser.go:52"
+          }
         },
         {
           "name": "disable-udp",
@@ -12546,6 +12554,10 @@
         {
           "name": "icon",
           "source": "adapter/outboundgroup/parser.go:45"
+        },
+        {
+          "name": "tolerance",
+          "source": "adapter/outboundgroup/urltest.go:18"
         }
       ],
       "rustMapping": {
@@ -12602,11 +12614,19 @@
         },
         {
           "name": "empty-fallback",
-          "source": "adapter/outboundgroup/parser.go:34"
+          "source": "adapter/outboundgroup/parser.go:34",
+          "referenceDefault": {
+            "expression": "\"COMPATIBLE\"",
+            "source": "adapter/outboundgroup/parser.go:75"
+          }
         },
         {
           "name": "lazy",
-          "source": "adapter/outboundgroup/parser.go:35"
+          "source": "adapter/outboundgroup/parser.go:35",
+          "referenceDefault": {
+            "expression": "true",
+            "source": "adapter/outboundgroup/parser.go:52"
+          }
         },
         {
           "name": "disable-udp",
@@ -12647,6 +12667,10 @@
         {
           "name": "icon",
           "source": "adapter/outboundgroup/parser.go:45"
+        },
+        {
+          "name": "default-selected",
+          "source": "adapter/outboundgroup/selector.go:13"
         }
       ],
       "rustMapping": {
@@ -12697,11 +12721,19 @@
         },
         {
           "name": "empty-fallback",
-          "source": "adapter/outboundgroup/parser.go:34"
+          "source": "adapter/outboundgroup/parser.go:34",
+          "referenceDefault": {
+            "expression": "\"COMPATIBLE\"",
+            "source": "adapter/outboundgroup/parser.go:75"
+          }
         },
         {
           "name": "lazy",
-          "source": "adapter/outboundgroup/parser.go:35"
+          "source": "adapter/outboundgroup/parser.go:35",
+          "referenceDefault": {
+            "expression": "true",
+            "source": "adapter/outboundgroup/parser.go:52"
+          }
         },
         {
           "name": "disable-udp",
@@ -12793,11 +12825,19 @@
         },
         {
           "name": "empty-fallback",
-          "source": "adapter/outboundgroup/parser.go:34"
+          "source": "adapter/outboundgroup/parser.go:34",
+          "referenceDefault": {
+            "expression": "\"COMPATIBLE\"",
+            "source": "adapter/outboundgroup/parser.go:75"
+          }
         },
         {
           "name": "lazy",
-          "source": "adapter/outboundgroup/parser.go:35"
+          "source": "adapter/outboundgroup/parser.go:35",
+          "referenceDefault": {
+            "expression": "true",
+            "source": "adapter/outboundgroup/parser.go:52"
+          }
         },
         {
           "name": "disable-udp",
@@ -12838,6 +12878,14 @@
         {
           "name": "icon",
           "source": "adapter/outboundgroup/parser.go:45"
+        },
+        {
+          "name": "strategy",
+          "source": "adapter/outboundgroup/loadbalance.go:23"
+        },
+        {
+          "name": "hash-key",
+          "source": "adapter/outboundgroup/loadbalance.go:24"
         }
       ],
       "rustMapping": {
@@ -13941,53 +13989,15 @@
         "ntp/ntp/time_windows.go"
       ]
     },
-    "gated": [
-      {
-        "kind": "protocol",
-        "name": "ss",
-        "tag": "!darwin && !linux && !windows && (!freebsd || !amd64)"
-      },
-      {
-        "kind": "protocol",
-        "name": "vmess",
-        "tag": "!go1.21"
-      },
-      {
-        "kind": "protocol",
-        "name": "hysteria",
-        "tag": "!linux && !windows && !darwin"
-      },
-      {
-        "kind": "protocol",
-        "name": "tuic",
-        "tag": "!go1.21"
-      },
-      {
-        "kind": "protocol",
-        "name": "direct",
-        "tag": "!linux"
-      },
-      {
-        "kind": "protocol",
-        "name": "dns",
-        "tag": "!(android && cmfa)"
-      },
-      {
-        "kind": "protocol",
-        "name": "tailscale",
-        "tag": "!no_tailscale"
-      },
-      {
-        "kind": "protocol",
-        "name": "zerotier",
-        "tag": "!no_zerotier"
-      },
-      {
-        "kind": "protocol",
-        "name": "easytier",
-        "tag": "!no_easytier"
-      }
-    ]
+    "routingMark": {
+      "dialLinux": "component/dialer/mark_linux.go:29",
+      "dialOther": "component/dialer/mark_nonlinux.go:21",
+      "dialLoopback": "component/dialer/mark_linux.go:25",
+      "dialSocketHook": "component/dialer/dialer.go:160",
+      "listen": "adapter/inbound/listen.go:57",
+      "socketLinux": "common/sockopt/mark_linux.go:6",
+      "socketOther": "common/sockopt/mark_other.go:5"
+    }
   },
   "unmapped": [
     {
