@@ -53,10 +53,25 @@ test('direct is attributed to the real constructor and routing marks have platfo
     assert.match(row.referencePlatformBehavior.nonLinuxNoEffect[0], /^component\/dialer\/mark_nonlinux\.go:/)
   }
   assert.match(rows.get('listeners/mixed/routing-mark').referencePlatformBehavior.nonLinuxNoEffect[1], /^common\/sockopt\/mark_other\.go:5$/)
-  const reject = rows.get('proxies/reject/routing-mark')
-  assert.deepEqual(reject.cases, ['accepted-no-effect'])
-  assert.equal(reject.platformCases, undefined)
-  assert.deepEqual(reject.referencePlatformBehavior.noOutboundSocket, ['adapter/outbound/reject.go:47', 'adapter/outbound/reject.go:25', 'adapter/outbound/reject.go:33'])
+})
+
+test('DNS, REJECT and REMATCH accept the mark without applying it to an outbound socket on any platform', async () => {
+  const inventory = await readInventory()
+  const cases = {
+    reject: { storedInBase: false, lines: [47, 29, 37] },
+    dns: { storedInBase: true, lines: [156, 28, 110] },
+    rematch: { storedInBase: false, lines: [42, 25, 30] },
+  }
+  for (const [proxy, { storedInBase, lines }] of Object.entries(cases)) {
+    const row = inventory.entries.find((item) => item.id === `proxies/${proxy}/routing-mark`)
+    assert.deepEqual(row.applicability.platforms, Object.keys(inventory.platforms))
+    assert.deepEqual(row.cases, ['accepted-no-effect'])
+    assert.equal(row.platformCases, undefined)
+    assert.deepEqual(row.referencePlatformBehavior, {
+      noProxySocketMark: lines.map((line) => `adapter/outbound/${proxy}.go:${line}`),
+      storedInBase,
+    })
+  }
 })
 
 function elfImage(marker) {

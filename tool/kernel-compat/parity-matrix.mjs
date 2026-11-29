@@ -68,11 +68,11 @@ export function buildInventory(index, mapping, platforms, supplement) {
 
   function markSemantics(dial, proxy) {
     const sources = index.platforms.routingMark
-    if (proxy === 'reject') {
-      // The named REJECT constructor drops BasicOption's mark and never opens an outbound socket.
+    const noMark = Object.hasOwn(sources.noProxySocketMark, proxy) ? sources.noProxySocketMark[proxy] : null
+    if (noMark) {
       return {
         cases: ['accepted-no-effect'],
-        referencePlatformBehavior: { noOutboundSocket: [sources.rejectConstructor, sources.rejectDial, sources.rejectPacket] },
+        referencePlatformBehavior: { noProxySocketMark: noMark.sources, storedInBase: noMark.storedInBase },
       }
     }
     return {
@@ -167,7 +167,7 @@ export async function readInventory() {
   const mobile = platforms.android
   if (index.upstream.version !== mobile.version || index.upstream.commit !== mobile.sourceCommit
     || index.upstream.archiveSha256 !== mobile.archiveSha256 || !index.controllerRoutes?.length
-    || !index.proxies.some((entry) => entry.referenceOptions?.length) || !index.platforms.routingMark?.rejectConstructor) {
+    || !index.proxies.some((entry) => entry.referenceOptions?.length) || !index.platforms.routingMark?.noProxySocketMark) {
     throw new Error('The capability index does not match the pinned Mihomo source; regenerate source-capabilities.json')
   }
   const inventory = buildInventory(index, loadRustMapping(), platforms, supplement)

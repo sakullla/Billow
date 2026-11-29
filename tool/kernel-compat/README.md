@@ -127,8 +127,11 @@ configuration defaults, tagged protocol, listener, provider and group options, a
 control routes come from `evidence/source-capabilities.json`. Refresh that index with the
 `capability.mjs` command above when the pin changes. Group defaults, fallback and rejection
 are separate observations. A default observation omits the relevant field, such as `strategy`
-on a load-balance group, and exercises the resulting behavior. Routing-mark scenarios distinguish applied marks, permission
-errors, and settings accepted without setting a socket mark. `parity-cases.json` adds cases
+on a load-balance group, and exercises the resulting behavior. Routing-mark scenarios
+distinguish applied marks, permission errors, and settings accepted without setting a socket
+mark. REJECT and REMATCH discard the option. DNS retains the value in the adapter's base
+metadata and delegates queries to its resolver. All three have no per-proxy socket mark on
+any platform. `parity-cases.json` adds cases
 for dynamic configuration shapes and common Billow client actions. Platform applicability
 comes from the reviewed inventory and its upstream or host source references.
 

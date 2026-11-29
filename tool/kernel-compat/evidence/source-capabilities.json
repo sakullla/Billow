@@ -14001,9 +14001,32 @@
       "listen": "adapter/inbound/listen.go:57",
       "socketLinux": "common/sockopt/mark_linux.go:6",
       "socketOther": "common/sockopt/mark_other.go:5",
-      "rejectDial": "adapter/outbound/reject.go:25",
-      "rejectPacket": "adapter/outbound/reject.go:33",
-      "rejectConstructor": "adapter/outbound/reject.go:47"
+      "noProxySocketMark": {
+        "reject": {
+          "storedInBase": false,
+          "sources": [
+            "adapter/outbound/reject.go:47",
+            "adapter/outbound/reject.go:29",
+            "adapter/outbound/reject.go:37"
+          ]
+        },
+        "dns": {
+          "storedInBase": true,
+          "sources": [
+            "adapter/outbound/dns.go:156",
+            "adapter/outbound/dns.go:28",
+            "adapter/outbound/dns.go:110"
+          ]
+        },
+        "rematch": {
+          "storedInBase": false,
+          "sources": [
+            "adapter/outbound/rematch.go:42",
+            "adapter/outbound/rematch.go:25",
+            "adapter/outbound/rematch.go:30"
+          ]
+        }
+      }
     }
   },
   "unmapped": [

@@ -258,9 +258,6 @@ async function routingMarkSemantics(tree) {
     ['listen', 'adapter/inbound/listen.go', 'err := sockopt.RawConnMark(c, l.routeMark)'],
     ['socketLinux', 'common/sockopt/mark_linux.go', 'syscall.SO_MARK'],
     ['socketOther', 'common/sockopt/mark_other.go', 'func markControl(fd uintptr, mark int) error { return nil }'],
-    ['rejectDial', 'adapter/outbound/reject.go', 'func (r *Reject) DialContext'],
-    ['rejectPacket', 'adapter/outbound/reject.go', 'func (r *Reject) ListenPacketContext'],
-    ['rejectConstructor', 'adapter/outbound/reject.go', 'func NewRejectWithOption'],
   ]
   const result = {}
   for (const [key, path, marker] of refs) {
@@ -268,6 +265,23 @@ async function routingMarkSemantics(tree) {
     const index = source.indexOf(marker)
     if (index < 0) throw new Error(`Review routing-mark platform behavior: ${path} changed`)
     result[key] = `${path}:${lineOf(source, index)}`
+  }
+  const noProxySocket = {
+    reject: ['NewRejectWithOption', 'return NewConn(nopConn{}, r), nil', 'return NewPacketConn(&nopPacketConn{}, r), nil'],
+    dns: ['NewDnsWithOption', 'resolver.RelayDnsConn(context.Background(), right, 0)', 'resolver.RelayDnsPacket(ctx, buf[:len(p)], buf)'],
+    rematch: ['NewRematch', 'return NewConn(nopConn{}, l), nil', 'return NewPacketConn(&nopPacketConn{}, l), nil'],
+  }
+  result.noProxySocketMark = {}
+  for (const [type, [constructorName, ...relayCalls]] of Object.entries(noProxySocket)) {
+    const path = `adapter/outbound/${type}.go`
+    const source = await read(tree, path)
+    const constructor = new RegExp(`^func ${constructorName}\\([^\n]+\n([\\s\\S]*?)^\\}`, 'm').exec(source)
+    const relayLocations = relayCalls.map((call) => source.indexOf(call))
+    if (!constructor || relayLocations.some((index) => index < 0)) throw new Error(`Review routing-mark behavior for ${type}: ${path} changed`)
+    result.noProxySocketMark[type] = {
+      storedInBase: /\bRoutingMark:\s*option\.RoutingMark\b/.test(constructor[1]),
+      sources: [constructor.index, ...relayLocations].map((index) => `${path}:${lineOf(source, index)}`),
+    }
   }
   return result
 }
