@@ -44,6 +44,7 @@ pub mod sudoku;
 pub mod ssh;
 pub mod ssr;
 pub mod quic;
+mod system_lookup;
 pub mod tls;
 pub mod tls_io;
 pub mod tlsmirror;
@@ -706,14 +707,16 @@ pub(crate) async fn resolve_all(
     Ok(addrs)
 }
 
-fn direct_system_candidates(
-    addresses: impl IntoIterator<Item = SocketAddr>,
+fn required_system_family(
+    ip_version: IpVersion,
     ipv6: bool,
-) -> Vec<SocketAddr> {
-    addresses
-        .into_iter()
-        .filter(|addr| ipv6 || addr.ip().to_canonical().is_ipv4())
-        .collect()
+) -> Option<system_lookup::Family> {
+    match ip_version {
+        IpVersion::V4Only => Some(system_lookup::Family::V4),
+        IpVersion::V6Only => Some(system_lookup::Family::V6),
+        _ if !ipv6 => Some(system_lookup::Family::V4),
+        _ => None,
+    }
 }
 
 pub(crate) async fn lookup_direct_system(
@@ -721,8 +724,19 @@ pub(crate) async fn lookup_direct_system(
     port: u16,
     ipv6: bool,
 ) -> io::Result<Vec<SocketAddr>> {
-    let addrs = tokio::net::lookup_host((host, port)).await?;
-    Ok(direct_system_candidates(addrs, ipv6))
+    lookup_direct_system_for_version(host, port, IpVersion::Dual, ipv6).await
+}
+
+async fn lookup_direct_system_for_version(
+    host: &str,
+    port: u16,
+    ip_version: IpVersion,
+    ipv6: bool,
+) -> io::Result<Vec<SocketAddr>> {
+    if let Some(family) = required_system_family(ip_version, ipv6) {
+        return system_lookup::lookup(host, port, family).await;
+    }
+    Ok(tokio::net::lookup_host((host, port)).await?.collect())
 }
 
 /// Resolve a DIRECT endpoint using its own resolver and address-family policy.
@@ -763,7 +777,9 @@ pub(crate) async fn resolve_direct_addresses(
             .map(|ip| SocketAddr::new(ip, port))
             .collect()
     } else {
-        lookup_direct_system(host, port, ipv6).await.map_err(&resolve_error)?
+        lookup_direct_system_for_version(host, port, ip_version, ipv6)
+            .await
+            .map_err(&resolve_error)?
     };
     for addr in &mut addrs {
         let ip = addr.ip().to_canonical();
@@ -1507,11 +1523,14 @@ mod tests {
     async fn system_direct_respects_disabled_ipv6_even_if_ipv6_would_dial_faster() {
         let a: SocketAddr = "127.0.0.1:80".parse().unwrap();
         let aaaa: SocketAddr = "[::1]:80".parse().unwrap();
-        let mapped: SocketAddr = "[::ffff:127.0.0.2]:80".parse().unwrap();
-        assert_eq!(direct_system_candidates([aaaa, mapped, a], false), [mapped, a]);
 
         for (ipv6_enabled, expected) in [(false, a), (true, aaaa)] {
-            let candidates = direct_system_candidates([aaaa, a], ipv6_enabled);
+            // The fake native resolver only returns candidates for the family
+            // it was asked for. The dial race does not filter candidates.
+            let hint = required_system_family(IpVersion::Dual, ipv6_enabled);
+            let candidates: Vec<_> = [aaaa, a].into_iter()
+                .filter(|addr| hint.is_none_or(|family| family.matches(addr)))
+                .collect();
             let selected = dial_direct_candidates(&candidates, false, |addr| async move {
                 if addr == a {
                     tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1519,6 +1538,17 @@ mod tests {
                 Ok(addr)
             }).await.unwrap();
             assert_eq!(selected, expected);
+        }
+    }
+
+    #[test]
+    fn system_direct_selects_native_hints_only_when_bound_to_one_family() {
+        use system_lookup::Family::{V4, V6};
+        assert_eq!(required_system_family(IpVersion::V4Only, true), Some(V4));
+        assert_eq!(required_system_family(IpVersion::V6Only, true), Some(V6));
+        for version in [IpVersion::Dual, IpVersion::V4Prefer, IpVersion::V6Prefer] {
+            assert_eq!(required_system_family(version, false), Some(V4));
+            assert_eq!(required_system_family(version, true), None);
         }
     }
 
