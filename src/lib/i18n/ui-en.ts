@@ -1891,4 +1891,13 @@ export const UI_EN: Record<string, string> = {
   '重载': 'Reload',
   '已切换到 {0} 内核': 'Switched to the {0} kernel',
   '已选择 {0} 扩展': 'Selected the {0} extension',
+  '外观、语言、启动与统计': 'Appearance, language, startup and stats',
+  '打开 Billow 后自动连接；连续失败时会停止重试': 'Connect when Billow opens; stops retrying after repeated failures',
+  'HTTP 与 SOCKS5 共用 · 当前生效': 'Shared by HTTP and SOCKS5 · active',
+  '关于个人热点共享：受 iOS 系统限制，热点流量默认不经过本机 VPN 扩展；连入热点的设备需按上述步骤填写代理地址。': 'About personal hotspot sharing: due to iOS restrictions, hotspot traffic bypasses the local VPN extension by default; connected devices must configure the proxy address above.',
+  '以当前配置重新启动内核，VPN 与出站模式保持不变': 'Restart the kernel with the current config; VPN and outbound mode stay as they are',
+  '内核会以当前生效配置重新启动，已建立的连接会中断；VPN 与出站模式保持不变。': 'The kernel restarts with the active config and drops open connections; VPN and outbound mode stay as they are.',
+  '添加后会下载订阅内容，并读取流量与到期信息。': 'Downloads the subscription and reads its usage and expiry.',
+  '选择 YAML 配置文件': 'Choose YAML config file',
+  '支持 .yaml / .yml / .txt 文件': 'Supports .yaml / .yml / .txt files',
 }

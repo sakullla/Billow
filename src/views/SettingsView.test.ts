@@ -34,3 +34,31 @@ it('shows the packaged Rust kernel on the mobile settings and about pages', asyn
     store.stop()
   }
 })
+
+it('does not repeat identical app and kernel versions in the mobile settings header or about hero', async () => {
+  const backend = createDemoBackend({ os: 'ios' })
+  const app = await backend.appInfo()
+  backend.appInfo = async () => ({ ...app, platform: 'ios', edition: 'rust', version: '0.1.5' })
+  backend.iosEngines = async () => [{
+    engine: 'rust',
+    installed: true,
+    connected: true,
+    version: 'active-profile',
+    engineVersion: '0.1.5',
+    lastError: null,
+  }]
+  const store = createStore(backend)
+  const wrapper = mount(SettingsView, { props: { compact: true }, global: { provide: { [STORE]: store } } })
+  try {
+    store.start()
+    await flushPromises()
+    expect(wrapper.get('.settings-phone-head p').text()).toBe('Billow Rust 0.1.5')
+
+    await wrapper.get('[data-testid="open-backup"]').trigger('click')
+    const versions = wrapper.get('[data-testid="settings-about"] .about-hero-versions').text()
+    expect(versions).toBe('v0.1.5')
+  } finally {
+    wrapper.unmount()
+    store.stop()
+  }
+})

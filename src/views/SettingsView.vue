@@ -16,6 +16,7 @@ import {
 } from '../lib/settings/catalog'
 import { tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
+import { haptic } from '../lib/ui/haptics'
 import PaneStack from './settings/PaneStack.vue'
 
 /**
@@ -29,6 +30,14 @@ const store = useStore()
 const snap = computed(() => store.snapshot.value)
 const kernel = store.displayedKernel
 const product = computed(() => store.app.value?.edition === 'rust' ? 'Billow Rust' : 'Billow')
+/** Only append the kernel version when it actually differs from the app version (avoids "0.1.5 · 0.1.5"). */
+const distinctKernelVersion = computed(() => {
+  const kVer = kernel.value.version?.trim()
+  if (!kVer) return null
+  const appVer = store.app.value?.version?.trim()
+  if (appVer && kVer.replace(/^v/i, '') === appVer.replace(/^v/i, '')) return null
+  return kVer
+})
 
 const platform = computed(() => ({
   android: store.isAndroid.value,
@@ -60,10 +69,21 @@ const activeSubPane = computed<CategoryId>(() => {
 })
 
 function openCategory(id: CategoryId) {
+  if (props.compact && store.isIos.value) haptic('light')
   query.value = ''
   store.settingsFocus.value = null
   store.settingsTab.value = id
   void nextTick(scrollToTop)
+}
+
+function openTool(page: 'connections' | 'logs' | 'rules' | 'resources' | 'apps') {
+  if (store.isIos.value) haptic('light')
+  store.go(page)
+}
+
+function onSettingsBack() {
+  if (store.isIos.value) haptic('light')
+  settingsBack()
 }
 
 function selectSubPane(id: CategoryId) {
@@ -253,7 +273,7 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
       <header class="page-head settings-phone-head">
         <div>
           <h1>{{ tr('设置') }}</h1>
-          <p class="muted small">{{ product }} {{ store.app.value?.version ?? '' }}<template v-if="kernel.version"> · {{ kernel.version }}</template></p>
+          <p class="muted small">{{ product }} {{ store.app.value?.version ?? '' }}<template v-if="distinctKernelVersion"> · {{ distinctKernelVersion }}</template></p>
         </div>
       </header>
       <label class="settings-search">
@@ -317,22 +337,22 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
 
       <template v-else>
         <nav class="tool-grid" :aria-label="tr('工具')" data-testid="tool-grid">
-          <button type="button" class="tool-tile" data-tool="connections" @click="store.go('connections')">
+          <button type="button" class="tool-tile" data-tool="connections" @click="openTool('connections')">
             <span class="tool-icon blue"><Icon name="activity" /></span>
             <strong>{{ tr('连接') }}</strong>
             <span class="muted small">{{ snap.connected ? tr('{0} 个活动', { 0: snap.connection_total }) : tr('未连接') }}</span>
           </button>
-          <button type="button" class="tool-tile" data-tool="logs" @click="store.go('logs')">
+          <button type="button" class="tool-tile" data-tool="logs" @click="openTool('logs')">
             <span class="tool-icon amber"><Icon name="terminal" /></span>
             <strong>{{ tr('日志') }}</strong>
             <span class="muted small">{{ snap.logs.length ? tr('{0} 条', { 0: snap.logs.length }) : tr('暂无') }}</span>
           </button>
-          <button type="button" class="tool-tile" data-tool="rules" @click="store.go('rules')">
+          <button type="button" class="tool-tile" data-tool="rules" @click="openTool('rules')">
             <span class="tool-icon violet"><Icon name="route" /></span>
             <strong>{{ tr('规则') }}</strong>
             <span class="muted small">{{ tr('分流规则与命中') }}</span>
           </button>
-          <button type="button" class="tool-tile" data-tool="resources" @click="store.go('resources')">
+          <button type="button" class="tool-tile" data-tool="resources" @click="openTool('resources')">
             <span class="tool-icon green"><Icon name="database" /></span>
             <strong>{{ tr('外部资源') }}</strong>
             <span class="muted small">{{ tr('规则集与代理集') }}</span>
@@ -349,10 +369,10 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
                 :data-testid="`open-${category.id}`"
                 @click="openCategory(category.id)"
               >
-                <span class="cat-icon" :class="category.tone"><Icon :name="category.icon" :size="17" /></span>
+                <span class="cat-icon" :class="category.tone"><Icon :name="category.icon" :size="16" /></span>
                 <div class="srow-main">
                   <span class="srow-title">{{ category.label() }}</span>
-                  <span class="srow-desc">{{ category.description() }}</span>
+                  <span class="srow-desc">{{ category.description(platform) }}</span>
                 </div>
                 <span v-if="category.id === 'backup' && store.appUpdate.offer.value" class="tag accent sm">{{ tr('更新') }}</span>
                 <span v-else-if="summary(category.id)" class="srow-value">{{ summary(category.id) }}</span>
@@ -363,9 +383,9 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
                 type="button"
                 class="srow srow-nav srow-cat"
                 data-testid="open-apps"
-                @click="store.go('apps')"
+                @click="openTool('apps')"
               >
-                <span class="cat-icon green"><Icon name="apps" :size="17" /></span>
+                <span class="cat-icon green"><Icon name="apps" :size="16" /></span>
                 <div class="srow-main"><span class="srow-title">{{ tr('应用访问控制') }}</span></div>
                 <span class="srow-value">{{ appSummary }}</span>
                 <Icon name="chevron-right" :size="16" class="srow-chevron" />
@@ -379,10 +399,11 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
 
     <template v-else>
       <header class="settings-subhead">
-        <button type="button" class="back-btn" data-testid="settings-back" @click="settingsBack">
-          <Icon name="chevron-left" :size="18" /><span>{{ tr('设置') }}</span>
+        <button type="button" class="back-btn" data-testid="settings-back" @click="onSettingsBack">
+          <Icon name="chevron-left" :size="19" :stroke="2.2" /><span>{{ tr('设置') }}</span>
         </button>
-        <h1>{{ active.label() }}</h1>
+        <h1 class="ellipsis">{{ active.label() }}</h1>
+        <span class="settings-subhead-spacer" aria-hidden="true" />
       </header>
       <div ref="content">
         <PaneStack
@@ -403,7 +424,7 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
     <header class="page-head settings-head">
       <div>
         <h1>{{ tr('设置') }}</h1>
-        <p class="muted small">{{ searching ? tr('搜索全部设置项') : active.description() }}</p>
+        <p class="muted small">{{ searching ? tr('搜索全部设置项') : active.description(platform) }}</p>
       </div>
       <label class="settings-search settings-head-search">
         <Icon name="search" :size="15" />

@@ -602,6 +602,7 @@ function isTouchOrCompact(): boolean {
   return (
     Boolean(props.compact) ||
     store.isAndroid.value ||
+    store.isIos.value ||
     (typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches === true)
   )
 }

@@ -24,7 +24,7 @@ export interface PlatformContext {
 export interface SettingsCategory {
   id: CategoryId
   label: () => string
-  description: () => string
+  description: (ctx?: PlatformContext) => string
   icon: string
   tone: CategoryTone
   /** Panes shown on this page, in order. */
@@ -61,7 +61,15 @@ export const SETTINGS_PANES: readonly SettingsPane[] = [
 ]
 
 export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
-  { id: 'general', label: () => tr('通用'), description: () => tr('外观、启动、统计与快捷键'), icon: 'sliders', tone: 'gray', panes: ['general'], group: 'app' },
+  {
+    id: 'general',
+    label: () => tr('通用'),
+    description: (ctx) => (ctx?.android || ctx?.ios ? tr('外观、语言、启动与统计') : tr('外观、启动、统计与快捷键')),
+    icon: 'sliders',
+    tone: 'gray',
+    panes: ['general'],
+    group: 'app',
+  },
   { id: 'proxy', label: () => tr('系统与 TUN'), description: () => tr('系统代理与 TUN 虚拟网卡'), icon: 'shield', tone: 'indigo', panes: ['proxy', 'tun'], layout: 'tabs', when: desktopTakeover, group: 'network' },
   { id: 'network', label: () => tr('端口与网络'), description: () => tr('代理端口、局域网共享与 IPv6'), icon: 'network', tone: 'blue', panes: ['network'], group: 'network' },
   { id: 'behavior', label: () => tr('代理与测速'), description: () => tr('节点切换、延迟测试、嗅探与订阅'), icon: 'zap', tone: 'amber', panes: ['behavior'], group: 'network' },

@@ -1,5 +1,6 @@
 <script setup lang="ts" generic="T extends string">
 import { ref } from 'vue'
+import { haptic } from '../lib/ui/haptics'
 import Icon from './Icon.vue'
 
 const props = defineProps<{
@@ -11,6 +12,11 @@ const props = defineProps<{
   disabled?: boolean
 }>()
 const emit = defineEmits<{ 'update:modelValue': [value: T] }>()
+
+function select(id: T) {
+  if (props.modelValue !== id) haptic('selection')
+  emit('update:modelValue', id)
+}
 
 const group = ref<HTMLElement | null>(null)
 
@@ -51,7 +57,7 @@ function onKeydown(event: KeyboardEvent, index: number) {
       :tabindex="tabIndex(index)"
       :disabled="disabled"
       :data-value="option.id"
-      @click="emit('update:modelValue', option.id)"
+      @click="select(option.id)"
       @keydown="onKeydown($event, index)"
     >
       <Icon v-if="option.icon" :name="option.icon" :size="15" />

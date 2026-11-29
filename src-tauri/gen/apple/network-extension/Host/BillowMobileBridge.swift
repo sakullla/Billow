@@ -36,6 +36,15 @@ private final class BillowIOSWebShell: NSObject, WKScriptMessageHandler, UIGestu
     private var lastForegroundPush: Date = .distantPast
     private var darkMode: Bool?
     private var backdropColor: UIColor?
+    private var backThresholdCrossed = false
+
+    private lazy var selectionFeedback = UISelectionFeedbackGenerator()
+    private lazy var notificationFeedback = UINotificationFeedbackGenerator()
+    private lazy var lightImpact = UIImpactFeedbackGenerator(style: .light)
+    private lazy var mediumImpact = UIImpactFeedbackGenerator(style: .medium)
+    private lazy var heavyImpact = UIImpactFeedbackGenerator(style: .heavy)
+    private lazy var softImpact = UIImpactFeedbackGenerator(style: .soft)
+    private lazy var rigidImpact = UIImpactFeedbackGenerator(style: .rigid)
 
     func attach(to view: WKWebView) {
         let work = { [weak self, weak view] in
@@ -69,6 +78,7 @@ private final class BillowIOSWebShell: NSObject, WKScriptMessageHandler, UIGestu
         scrollView.showsVerticalScrollIndicator = false
         scrollView.showsHorizontalScrollIndicator = false
         scrollView.contentInsetAdjustmentBehavior = .never
+        scrollView.decelerationRate = .normal
         scrollView.keyboardDismissMode = .interactive
         scrollView.pinchGestureRecognizer?.isEnabled = false
         scrollView.backgroundColor = backdropColor ?? .systemBackground
@@ -108,6 +118,10 @@ private final class BillowIOSWebShell: NSObject, WKScriptMessageHandler, UIGestu
                            name: UIDevice.orientationDidChangeNotification,
                            object: nil)
         center.addObserver(self,
+                           selector: #selector(handleLayoutMetricChange(_:)),
+                           name: UIWindow.didBecomeKeyNotification,
+                           object: nil)
+        center.addObserver(self,
                            selector: #selector(handleVPNStatusChanged(_:)),
                            name: .NEVPNStatusDidChange,
                            object: nil)
@@ -124,13 +138,48 @@ private final class BillowIOSWebShell: NSObject, WKScriptMessageHandler, UIGestu
     // MARK: - Back gesture
 
     @objc private func handleBackGesture(_ gesture: UIScreenEdgePanGestureRecognizer) {
-        guard gesture.state == .ended, let view = gesture.view as? WKWebView else { return }
+        guard let view = gesture.view as? WKWebView else { return }
         let delta = gesture.translation(in: view)
         let velocity = gesture.velocity(in: view)
-        let horizontal = delta.x > abs(delta.y) * 1.25
-        let triggered = delta.x > 48 || (delta.x > 24 && velocity.x > 420)
-        guard horizontal && triggered else { return }
-        view.evaluateJavaScript("window.dispatchEvent(new Event('billow-ios-back'))", completionHandler: nil)
+        let horizontal = delta.x > abs(delta.y) * 1.15
+
+        switch gesture.state {
+        case .began:
+            backThresholdCrossed = false
+            lightImpact.prepare()
+
+        case .changed:
+            let dx = max(0, delta.x)
+            let progress = min(1.0, dx / 72.0)
+            if horizontal && dx >= 48 && !backThresholdCrossed {
+                backThresholdCrossed = true
+                lightImpact.impactOccurred()
+            } else if dx < 36 {
+                backThresholdCrossed = false
+            }
+            let p = String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), Double(progress))
+            let x = Int(round(dx))
+            view.evaluateJavaScript(
+                "window.dispatchEvent(new CustomEvent('billow-ios-back-progress',{detail:{progress:\(p),x:\(x)}}))",
+                completionHandler: nil
+            )
+
+        case .ended:
+            let triggered = horizontal && (delta.x > 48 || (delta.x > 24 && velocity.x > 420))
+            backThresholdCrossed = false
+            if triggered {
+                view.evaluateJavaScript("window.dispatchEvent(new Event('billow-ios-back'))", completionHandler: nil)
+            } else {
+                view.evaluateJavaScript("window.dispatchEvent(new Event('billow-ios-back-cancel'))", completionHandler: nil)
+            }
+
+        case .cancelled, .failed:
+            backThresholdCrossed = false
+            view.evaluateJavaScript("window.dispatchEvent(new Event('billow-ios-back-cancel'))", completionHandler: nil)
+
+        default:
+            break
+        }
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
@@ -172,8 +221,8 @@ private final class BillowIOSWebShell: NSObject, WKScriptMessageHandler, UIGestu
         let style: UIUserInterfaceStyle = dark ? .dark : .light
         view.overrideUserInterfaceStyle = style
         view.window?.overrideUserInterfaceStyle = style
-        let fill = backgroundColor ?? (dark ? UIColor(red: 11.0 / 255.0, green: 17.0 / 255.0, blue: 19.0 / 255.0, alpha: 1)
-                                            : UIColor(red: 245.0 / 255.0, green: 246.0 / 255.0, blue: 248.0 / 255.0, alpha: 1))
+        let fill = backgroundColor ?? (dark ? UIColor(red: 21.0 / 255.0, green: 24.0 / 255.0, blue: 25.0 / 255.0, alpha: 1)
+                                            : UIColor(red: 244.0 / 255.0, green: 246.0 / 255.0, blue: 247.0 / 255.0, alpha: 1))
         view.scrollView.backgroundColor = fill
         view.superview?.backgroundColor = fill
         view.window?.backgroundColor = fill
@@ -182,41 +231,32 @@ private final class BillowIOSWebShell: NSObject, WKScriptMessageHandler, UIGestu
     private func triggerHaptic(style: String) {
         switch style {
         case "selection":
-            let generator = UISelectionFeedbackGenerator()
-            generator.prepare()
-            generator.selectionChanged()
+            selectionFeedback.prepare()
+            selectionFeedback.selectionChanged()
         case "success":
-            let generator = UINotificationFeedbackGenerator()
-            generator.prepare()
-            generator.notificationOccurred(.success)
+            notificationFeedback.prepare()
+            notificationFeedback.notificationOccurred(.success)
         case "warning":
-            let generator = UINotificationFeedbackGenerator()
-            generator.prepare()
-            generator.notificationOccurred(.warning)
+            notificationFeedback.prepare()
+            notificationFeedback.notificationOccurred(.warning)
         case "error":
-            let generator = UINotificationFeedbackGenerator()
-            generator.prepare()
-            generator.notificationOccurred(.error)
+            notificationFeedback.prepare()
+            notificationFeedback.notificationOccurred(.error)
         case "medium":
-            let generator = UIImpactFeedbackGenerator(style: .medium)
-            generator.prepare()
-            generator.impactOccurred()
+            mediumImpact.prepare()
+            mediumImpact.impactOccurred()
         case "heavy":
-            let generator = UIImpactFeedbackGenerator(style: .heavy)
-            generator.prepare()
-            generator.impactOccurred()
+            heavyImpact.prepare()
+            heavyImpact.impactOccurred()
         case "soft":
-            let generator = UIImpactFeedbackGenerator(style: .soft)
-            generator.prepare()
-            generator.impactOccurred()
+            softImpact.prepare()
+            softImpact.impactOccurred()
         case "rigid":
-            let generator = UIImpactFeedbackGenerator(style: .rigid)
-            generator.prepare()
-            generator.impactOccurred()
+            rigidImpact.prepare()
+            rigidImpact.impactOccurred()
         default:
-            let generator = UIImpactFeedbackGenerator(style: .light)
-            generator.prepare()
-            generator.impactOccurred()
+            lightImpact.prepare()
+            lightImpact.impactOccurred()
         }
     }
 

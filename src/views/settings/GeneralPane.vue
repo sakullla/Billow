@@ -41,7 +41,8 @@ const LANGUAGES = computed<{ id: LanguagePreference; label: string }[]>(() => [
 ])
 
 /** Desktop-only window behaviour exists once the shell reports autostart support. */
-const desktopWindow = computed(() => Boolean(app.value && app.value.autostart != null && !store.isAndroid.value))
+const isMobile = computed(() => store.isAndroid.value || store.isIos.value)
+const desktopWindow = computed(() => Boolean(app.value && app.value.autostart != null && !isMobile.value))
 </script>
 
 <template>
@@ -116,7 +117,7 @@ const desktopWindow = computed(() => Boolean(app.value && app.value.autostart !=
   <SettingsSection :title="tr('启动')" data-testid="startup-settings">
     <SettingsRow
       :title="tr('打开时自动启动内核')"
-      :description="tr('打开 Billow 后自动连接；连续失败时会停下并恢复系统代理')"
+      :description="isMobile ? tr('打开 Billow 后自动连接；连续失败时会停止重试') : tr('打开 Billow 后自动连接；连续失败时会停下并恢复系统代理')"
       setting="auto-connect"
     >
       <Toggle
@@ -220,7 +221,7 @@ const desktopWindow = computed(() => Boolean(app.value && app.value.autostart !=
     <SettingsRow
       nav
       :title="tr('键盘快捷键')"
-      :description="store.isAndroid.value ? tr('命令面板、搜索聚焦与快速清除') : tr('应用内快捷键与全局快捷键')"
+      :description="isMobile ? tr('命令面板、搜索聚焦与快速清除') : tr('应用内快捷键与全局快捷键')"
       setting="shortcuts"
       data-testid="settings-shortcuts"
       @open="openShortcuts()"
