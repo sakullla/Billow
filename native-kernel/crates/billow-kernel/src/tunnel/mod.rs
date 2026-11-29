@@ -1159,13 +1159,14 @@ async fn tcp_flow(
             }
         },
     };
-    let original_destination = sniffed.and_then(|(host, rewrite)| {
-        let original_host = std::mem::replace(&mut target.host, host);
+    let original_dial_ip = sniffed.and_then(|(host, rewrite)| {
         if rewrite {
+            target.host = host;
             target.ip = None;
             None
         } else {
-            Some((original_host, target.ip))
+            target.set_sniffed_host(host);
+            Some(target.ip)
         }
     });
     let (route, decision) = match route::decide(&session, &mut target).await {
@@ -1178,12 +1179,9 @@ async fn tcp_flow(
             return;
         }
     };
-    if let Some((host, ip)) = original_destination {
-        target.host = host;
-        target.ip = ip;
-    }
     let host = target.host.clone();
-    let ip = target.ip;
+    // An address found for an IP rule must not narrow the original dial target.
+    let ip = original_dial_ip.unwrap_or(target.ip);
 
     // 2. Dial while acknowledging and buffering incoming device packets.
     let timeout = session.limits.dial_timeout;

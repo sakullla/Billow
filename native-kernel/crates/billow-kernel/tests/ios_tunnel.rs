@@ -604,9 +604,28 @@ rules: ['DOMAIN,original.test,REJECT', 'DOMAIN-SUFFIX,test,DIRECT', 'MATCH,REJEC
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sniffer_routes_fake_ip_by_http_host_without_rewriting_destination() {
+    verify_fake_ip_http_without_rewriting("127.0.0.1", "DOMAIN,sniffed.test,DIRECT").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sniffer_routes_fake_ip_by_original_ip_cidr_without_rewriting_destination() {
+    verify_fake_ip_http_without_rewriting("127.0.0.1", "IP-CIDR,127.0.0.1/32,DIRECT").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sniffer_no_rewrite_keeps_original_dial_candidates_after_ip_rule() {
+    // The first original hosts address matches the rule and has no listener.
+    // The real endpoint remains the second candidate of the original hostname.
+    verify_fake_ip_http_without_rewriting(
+        "[127.0.0.3, 127.0.0.1]",
+        "IP-CIDR,127.0.0.3/32,DIRECT,no-resolve",
+    )
+    .await;
+}
+
+async fn verify_fake_ip_http_without_rewriting(original_hosts: &str, rule: &str) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let (dns, _) = spawn_a_record_dns();
     let config = format!(
         r#"
 mixed-port: {}
@@ -615,9 +634,9 @@ dns:
   enhanced-mode: fake-ip
   fake-ip-range: 198.19.0.1/16
   use-hosts: false
-  nameserver: ['udp://127.0.0.1:{dns}']
+  nameserver: ['rcode://name_error']
 hosts:
-  original.test: 127.0.0.1
+  original.test: {original_hosts}
   sniffed.test: 127.0.0.2
 rule-providers:
   Force: {{type: inline, behavior: domain, payload: ['original.test']}}
@@ -628,7 +647,7 @@ sniffer:
   force-dns-mapping: false
   sniff: {{HTTP: {{ports: [{port}]}}}}
   force-domain: ['RULE-SET:Force']
-rules: ['DOMAIN,sniffed.test,DIRECT', 'MATCH,REJECT']
+rules: ['{rule}', 'MATCH,REJECT']
 "#,
         free_port(),
     );
@@ -655,16 +674,29 @@ rules: ['DOMAIN,sniffed.test,DIRECT', 'MATCH,REJECT']
         source, target, 1001, syn_ack.seq.wrapping_add(1), FLAG_ACK | FLAG_PSH, request,
     );
 
-    // Only the sniffed hostname selects DIRECT. Only the original hostname
-    // resolves to this listener.
+    // The sniffed hostname and the original IP select routes through separate
+    // rules. In both cases the original hostname resolves to this listener.
     tokio::time::timeout(Duration::from_secs(3), async {
         let (mut connection, _) = listener.accept().await.unwrap();
         let mut received = vec![0; request.len()];
         connection.read_exact(&mut received).await.unwrap();
         assert_eq!(received.as_slice(), request);
+        connection.write_all(&received).await.unwrap();
     })
     .await
     .expect("original hostname receives the HTTP request");
+    device.sink
+        .wait_for(|packets| {
+            packets.iter().any(|packet| {
+                parse_segment(packet).is_ok_and(|segment| {
+                    segment.src == target.ip()
+                        && segment.src_port == target.port()
+                        && segment.dst_port == source
+                        && segment.payload == request
+                })
+            })
+        })
+        .await;
     device.tunnel.stop();
 }
 

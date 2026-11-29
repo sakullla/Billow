@@ -21,9 +21,10 @@ use crate::sniff::DomainFilters;
 /// Destination and connection metadata available before dialling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
-    /// Lowercased rule host; empty when the destination was a literal IP
+    /// Lowercased destination host; empty when the destination was a literal IP
     /// (Mihomo's `Metadata.Host` is empty in that case).
     pub host: String,
+    sniffed_host: Option<String>,
     pub ip: Option<IpAddr>,
     pub port: u16,
     pub network: Option<NetworkKind>,
@@ -50,6 +51,7 @@ impl Target {
             } else {
                 host.to_ascii_lowercase()
             },
+            sniffed_host: None,
             ip: ip.or(parsed),
             port: 0,
             network: None,
@@ -66,6 +68,16 @@ impl Target {
             process_checked: false,
             process_peer: None,
         }
+    }
+
+    /// A sniffed name may drive domain matching while `host` still drives DNS.
+    fn rule_host(&self) -> &str {
+        self.sniffed_host.as_deref().unwrap_or(&self.host)
+    }
+
+    #[cfg(feature = "device-vpn")]
+    pub(crate) fn set_sniffed_host(&mut self, host: String) {
+        self.sniffed_host = Some(host);
     }
 
     pub fn with_port(mut self, port: u16) -> Self {
@@ -247,7 +259,7 @@ impl CompiledRuleSet {
         source: bool,
     ) -> Outcome {
         match self.behavior {
-            crate::config::RuleBehavior::Domain => flag(self.domain.matches(&target.host)),
+            crate::config::RuleBehavior::Domain => flag(self.domain.matches(target.rule_host())),
             crate::config::RuleBehavior::IpCidr => {
                 let ip = match resolve_ip(target, state, source, allow_resolve) {
                     Ok(ip) => ip,
@@ -257,7 +269,7 @@ impl CompiledRuleSet {
             }
             crate::config::RuleBehavior::Classical => {
                 let first_domain = self.indexed.as_ref().and_then(|index| {
-                    index.domains.first_match(&target.host).unwrap_or_else(|error| {
+                    index.domains.first_match(target.rule_host()).unwrap_or_else(|error| {
                         tracing::error!(%error, "cannot read the rule-provider domain index");
                         None
                     })
@@ -466,7 +478,7 @@ impl RuleSet {
         };
         let (domain_match, mut other) = match &self.domains {
             Some(index) => (
-                index.first_match(&target.host, start),
+                index.first_match(target.rule_host(), start),
                 Some(index.other[index.other.partition_point(|position| *position < start)..].iter().copied()),
             ),
             None => (None, None),
@@ -601,16 +613,16 @@ impl CompiledMatcher {
         allow_resolve: bool,
     ) -> Outcome {
         let hit = match self {
-            CompiledMatcher::Domain(value) => target.host == *value,
+            CompiledMatcher::Domain(value) => target.rule_host() == value,
             CompiledMatcher::DomainSuffix(value) => {
-                target.host == *value
-                    || target.host.strip_suffix(value).is_some_and(|prefix| prefix.ends_with('.'))
+                let host = target.rule_host();
+                host == value || host.strip_suffix(value).is_some_and(|prefix| prefix.ends_with('.'))
             }
-            CompiledMatcher::DomainKeyword(value) => target.host.contains(value),
-            CompiledMatcher::DomainRegex(regex) => regex.is_match(&target.host),
-            CompiledMatcher::DomainWildcard(pattern) => wildcard_match(pattern, &target.host),
+            CompiledMatcher::DomainKeyword(value) => target.rule_host().contains(value),
+            CompiledMatcher::DomainRegex(regex) => regex.is_match(target.rule_host()),
+            CompiledMatcher::DomainWildcard(pattern) => wildcard_match(pattern, target.rule_host()),
             CompiledMatcher::GeoSite { set: domains, negate } => {
-                domains.matches(&target.host) != *negate
+                domains.matches(target.rule_host()) != *negate
             }
             CompiledMatcher::GeoIp { matcher, source } => {
                 let ip = match resolve_ip(target, state, *source, allow_resolve) {
