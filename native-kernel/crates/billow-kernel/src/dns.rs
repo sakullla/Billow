@@ -2867,12 +2867,18 @@ impl DnsService {
             return a.await.map(|message| message.ips());
         }
         let aaaa = self.exchange_cached(host, TYPE_AAAA, resolver, Some(servers));
-        let (first, second) = tokio::join!(a, aaaa);
-        let mut ips = first.map(|m| m.ips())?;
-        if let Ok(message) = second {
-            ips.extend(message.ips());
+        let (a, aaaa) = tokio::join!(a, aaaa);
+        let aaaa_ips = aaaa.map(|message| message.ips()).unwrap_or_default();
+        // An A error only prevents resolution if AAAA offers no usable address.
+        match a {
+            Ok(message) => {
+                let mut ips = message.ips();
+                ips.extend(aaaa_ips);
+                Ok(ips)
+            }
+            Err(_) if !aaaa_ips.is_empty() => Ok(aaaa_ips),
+            Err(error) => Err(error),
         }
-        Ok(ips)
     }
 
     async fn lookup_type(&self, host: &str, qtype: u16) -> Result<Vec<IpAddr>, DnsError> {

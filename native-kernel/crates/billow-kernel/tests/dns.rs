@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use billow_kernel::dns::{DnsService, EnhancedMode, HostValue, HostsConfig, HostsTable};
+use billow_kernel::dns::{DnsError, DnsService, EnhancedMode, HostValue, HostsConfig, HostsTable};
 use billow_kernel::{load_config, Kernel, Limits};
 use common::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -53,26 +53,22 @@ fn parse_question(raw: &[u8]) -> Option<(String, u16, usize)> {
     Some((labels.join("."), qtype, offset))
 }
 
-/// Build an answer: `rcode` 0 with IPv4/IPv6 answers, 3 for NXDOMAIN.
+/// Build an answer with the selected RCODE and optional IPv4/IPv6 records.
 fn build_answer(query: &[u8], ips: &[IpAddr], rcode: u8, ttl: u32) -> Vec<u8> {
-    let (name, qtype, q_end) = match parse_question(query) {
+    let (name, _, q_end) = match parse_question(query) {
         Some(parts) => parts,
         None => return Vec::new(),
     };
     let id = [query[0], query[1]];
     let mut out = Vec::new();
     out.extend_from_slice(&id);
-    let mut flags = 0x8000u16 | 0x0400 | 0x0080 | rcode as u16;
-    if rcode != 0 {
-        flags |= 0x0003;
-    }
+    let flags = 0x8000u16 | 0x0400 | 0x0080 | u16::from(rcode);
     out.extend_from_slice(&flags.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes());
     out.extend_from_slice(&(ips.len() as u16).to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
     out.extend_from_slice(&query[12..q_end]);
-    let _ = qtype;
     for ip in ips {
         encode_name(&mut out, &name);
         match ip {
@@ -727,6 +723,159 @@ fn free_dns_listener_port() -> u16 {
         }
     }
     panic!("no unused TCP and UDP loopback port in 64 attempts");
+}
+
+#[tokio::test]
+async fn direct_connect_keeps_the_working_dns_family() {
+    let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let cases = [
+        ("v6.builtin.test", Some(v6)),
+        ("v6.named.test", Some(v6)),
+        ("v4.builtin.test", Some(v4)),
+        ("v4.named.test", Some(v4)),
+        ("failed.builtin.test", None),
+        ("failed.named.test", None),
+    ];
+    let mut answers = HashMap::new();
+    for (host, working_ip) in cases {
+        for (qtype, ip, failure) in [(TYPE_A, v4, 2), (TYPE_AAAA, v6, 5)] {
+            let answer = if working_ip == Some(ip) {
+                (vec![ip], 0, 60)
+            } else {
+                (Vec::new(), failure, 0)
+            };
+            answers.insert((host.to_owned(), qtype), answer);
+        }
+    }
+    let upstream = spawn_udp_dns(answers);
+    let config = format!(
+        r#"mixed-port: {}
+ipv6: true
+proxies: [{{name: local, type: direct}}]
+rules: ['DOMAIN-SUFFIX,named.test,local', 'MATCH,DIRECT']
+dns:
+  enable: true
+  ipv6: true
+  nameserver: [rcode://refused]
+  direct-nameserver: ['udp://127.0.0.1:{}']
+"#,
+        free_port(),
+        upstream.port,
+    );
+    let mut kernel = start_kernel(&config);
+
+    for (host, working_ip) in cases {
+        let listener = TcpListener::bind((working_ip.unwrap_or(v4), 0)).await.unwrap();
+        let authority = format!("{host}:{}", listener.local_addr().unwrap().port());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (mut client, status) = http_connect(kernel.listen_addr(), &authority).await.unwrap();
+            if working_ip.is_some() {
+                assert!(status.starts_with("HTTP/1.1 200 "), "{authority}: {status}");
+                let (mut peer, _) = listener.accept().await.unwrap();
+                client.write_all(b"ping").await.unwrap();
+                let mut body = [0; 4];
+                peer.read_exact(&mut body).await.unwrap();
+                assert_eq!(&body, b"ping");
+                peer.write_all(b"pong").await.unwrap();
+                client.read_exact(&mut body).await.unwrap();
+                assert_eq!(&body, b"pong");
+            } else {
+                assert!(status.starts_with("HTTP/1.1 502 "), "{authority}: {status}");
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("CONNECT to {authority} timed out"));
+    }
+    kernel.stop().unwrap();
+}
+
+#[tokio::test]
+async fn direct_and_proxy_dns_keep_results_and_errors_through_policy() {
+    let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let mut answers = HashMap::new();
+    let cases = [
+        ("a-error.policy.test", (vec![], 2), (vec![v6], 0), Ok(vec![v6])),
+        ("aaaa-error.policy.test", (vec![v4], 0), (vec![], 5), Ok(vec![v4])),
+        ("a-only.policy.test", (vec![v4], 0), (vec![], 0), Ok(vec![v4])),
+        ("aaaa-only.policy.test", (vec![], 0), (vec![v6], 0), Ok(vec![v6])),
+        ("dual.policy.test", (vec![v4], 0), (vec![v6], 0), Ok(vec![v4, v6])),
+        ("empty.policy.test", (vec![], 0), (vec![], 0), Ok(vec![])),
+        ("empty-a.policy.test", (vec![], 0), (vec![], 5), Ok(vec![])),
+        ("empty-aaaa.policy.test", (vec![], 2), (vec![], 0), Err("upstream returned RCODE 2")),
+        ("failed.policy.test", (vec![], 2), (vec![], 5), Err("upstream returned RCODE 2")),
+    ];
+    for (host, a, aaaa, _) in &cases {
+        answers.insert(((*host).to_owned(), TYPE_A), (a.0.clone(), a.1, 60));
+        answers.insert(((*host).to_owned(), TYPE_AAAA), (aaaa.0.clone(), aaaa.1, 60));
+    }
+    let policy = spawn_udp_dns(answers);
+    let config = format!(
+        r#"mixed-port: {}
+ipv6: true
+dns:
+  enable: true
+  ipv6: true
+  nameserver: [rcode://refused]
+  direct-nameserver: [rcode://refused]
+  direct-nameserver-follow-policy: true
+  nameserver-policy:
+    '+.policy.test': ['udp://127.0.0.1:{policy_port}']
+  proxy-server-nameserver: [rcode://refused]
+  proxy-server-nameserver-policy:
+    '+.policy.test': ['udp://127.0.0.1:{policy_port}']
+"#,
+        free_port(),
+        policy_port = policy.port,
+    );
+    let mut kernel = start_kernel(&config);
+    let dns = kernel.dns().unwrap();
+    for (host, _, _, expected) in cases {
+        let expected = expected.map_err(|reason| DnsError::Query {
+            name: host.to_owned(),
+            reason: reason.to_owned(),
+        });
+        assert_eq!(dns.resolve_direct(host).await, expected, "DIRECT {host}");
+        assert_eq!(dns.resolve_proxy_server(host).await, expected, "proxy server {host}");
+    }
+    kernel.stop().unwrap();
+}
+
+#[tokio::test]
+async fn direct_dns_does_not_query_aaaa_with_ipv6_disabled() {
+    let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let upstream = spawn_udp_dns(HashMap::from([
+        (("v4-only.test".to_owned(), TYPE_A), (vec![v4], 0, 60)),
+        (("v4-only.test".to_owned(), TYPE_AAAA), (vec![v6], 0, 60)),
+        (("v4-failed.test".to_owned(), TYPE_A), (Vec::new(), 2, 0)),
+        (("v4-failed.test".to_owned(), TYPE_AAAA), (vec![v6], 0, 60)),
+    ]));
+    let config = format!(
+        r#"mixed-port: {}
+ipv6: false
+dns:
+  enable: true
+  ipv6: true
+  nameserver: [rcode://refused]
+  direct-nameserver: ['udp://127.0.0.1:{}']
+"#,
+        free_port(),
+        upstream.port,
+    );
+    let mut kernel = start_kernel(&config);
+    let dns = kernel.dns().unwrap();
+    assert_eq!(dns.resolve_direct("v4-only.test").await, Ok(vec![v4]));
+    assert_eq!(
+        dns.resolve_direct("v4-failed.test").await,
+        Err(DnsError::Query {
+            name: "v4-failed.test".to_owned(),
+            reason: "upstream returned RCODE 2".to_owned(),
+        })
+    );
+    assert_eq!(upstream.queries.load(Ordering::Relaxed), 2);
+    kernel.stop().unwrap();
 }
 
 #[tokio::test]
