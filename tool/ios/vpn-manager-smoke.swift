@@ -27,6 +27,37 @@ enum VPNManagerSmoke {
             let result = BillowMobileHost.waitForReply(command: command, semaphore: .init(value: 0), timeout: 0)
             precondition(result == .timedOut)
         }
+        try await BillowVPNManager.waitForDisconnect(timeout: .seconds(0)) { .disconnected }
+        do {
+            try await BillowVPNManager.waitForDisconnect(timeout: .milliseconds(1)) { .disconnecting }
+            preconditionFailure("An unconfirmed stop was accepted")
+        } catch let error as NSError {
+            precondition(error.domain == BillowVPNError.domain && error.localizedDescription.contains("stop timed out"))
+        }
+        let stop = Task { try await BillowVPNManager.waitForDisconnect(timeout: .seconds(60)) { .disconnecting } }
+        stop.cancel()
+        do {
+            try await stop.value
+            preconditionFailure("A cancelled stop kept waiting")
+        } catch is CancellationError {}
+
+        var lateReply: ((Result<Data?, Error>) -> Void)?
+        do {
+            let _: Data? = try await BillowVPNManager.awaitResponse("Provider reload", timeout: .milliseconds(1)) {
+                lateReply = $0
+            }
+            preconditionFailure("A provider that never replied was reported as reloaded")
+        } catch let error as NSError {
+            precondition(error.domain == BillowVPNError.domain && error.localizedDescription.contains("reload timed out"))
+        }
+        lateReply?(.success(nil))
+        lateReply?(.failure(BillowVPNError.make(.providerFailed, "late duplicate")))
+        let first = try await BillowVPNManager.awaitResponse("Provider reload", timeout: .seconds(1)) {
+            $0(.success(1))
+            $0(.success(2))
+        }
+        precondition(first == 1)
+        print("ok: stop is bounded and cancellable; late or duplicate provider replies are ignored")
         enum PreferencesError: Error { case unavailable }
         do {
             _ = try await BillowMobileEntry.engineStates { throw PreferencesError.unavailable }

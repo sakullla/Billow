@@ -1072,6 +1072,10 @@ pub trait KernelLaunch {
         Err("Packet Tunnel unavailable".into())
     }
 
+    fn refresh_packet_status(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
     fn disconnect_packet_tunnel(&mut self) -> Result<(), String> {
         Err("Packet Tunnel unavailable".into())
     }
@@ -2037,10 +2041,16 @@ impl ProcessRuntime {
                 apply_rust_tunnel(&PlatformTransport, version, directory, active_version, intent == PacketIntent::Restart)
             }
         });
+        if intent == PacketIntent::SelectProfile && applied.is_ok() {
+            // prepare has committed current.json. The caller records the same
+            // selection even if its subsequent preference read is unavailable.
+            self.last_requested_yaml = Some(yaml.to_string());
+            return Ok(());
+        }
         let refreshed = self.refresh_mac_tunnel();
         applied.map_err(|e| e.to_string())?;
         refreshed?;
-        if !prepare_only && !self.packet_tunnel_attached { return Err("Packet Tunnel 已断开".into()); }
+        if !self.packet_tunnel_attached { return Err("Packet Tunnel 已断开".into()); }
         self.last_requested_yaml = Some(yaml.to_string());
         Ok(())
     }
@@ -2441,6 +2451,11 @@ impl KernelLaunch for ProcessRuntime {
     #[cfg(target_os = "macos")]
     fn select_packet_profile(&mut self, yaml: &str) -> Result<(), String> {
         self.apply_mac_tunnel(yaml, PacketIntent::SelectProfile)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn refresh_packet_status(&mut self) -> Result<(), String> {
+        self.refresh_mac_tunnel()
     }
 
     fn disconnect_packet_tunnel(&mut self) -> Result<(), String> {
@@ -4184,9 +4199,13 @@ impl ProfileBook {
         self.publish(kernel)
     }
 
-    fn apply_selected_profile(&self, kernel: &mut dyn KernelLaunch, yaml: &str) -> Result<(), String> {
+    fn apply_selected_profile(&mut self, kernel: &mut dyn KernelLaunch, yaml: &str) -> Result<(), String> {
         match self.platform {
-            ClientPlatform::MacPacketTunnel => kernel.select_packet_profile(yaml),
+            ClientPlatform::MacPacketTunnel => {
+                kernel.select_packet_profile(yaml)?;
+                self.packet_status_error = kernel.refresh_packet_status().err();
+                Ok(())
+            }
             ClientPlatform::Ios if !kernel.running() => Ok(()),
             _ => kernel.start_or_reload(yaml),
         }
@@ -7625,7 +7644,7 @@ impl ProfileBook {
         let saved = self.persist_checked().and_then(|()| {
             if !was_live && self.platform == ClientPlatform::MacPacketTunnel && self.active_id.is_some()
                 && (self.active_id.as_deref() != Some(CUSTOM_PROFILE_ID) || self.custom_nodes.has_enabled_nodes()) {
-                kernel.select_packet_profile(&self.effective_config()?)?;
+                self.apply_selected_profile(kernel, &self.effective_config()?)?;
             }
             Ok(())
         });
@@ -8939,6 +8958,46 @@ proxy-groups:
         book.set_tun(true, &mut kernel, &mut proxy, &mut tun, &mut vpn);
         book.set_system_proxy(true, &mut kernel, &mut proxy, &mut tun, &mut vpn);
         assert_eq!((tun.authorize_calls, proxy.sets, vpn.establish_calls), (0, 0, 0));
+    }
+
+    #[test]
+    fn offline_packet_profile_commit_survives_a_failed_followup_preference_read() {
+        #[derive(Default)]
+        struct OfflineTunnel {
+            active_yaml: String,
+            fail_read: bool,
+        }
+
+        impl KernelLaunch for OfflineTunnel {
+            fn select_packet_profile(&mut self, yaml: &str) -> Result<(), String> {
+                self.active_yaml = yaml.to_owned();
+                Ok(())
+            }
+            fn refresh_packet_status(&mut self) -> Result<(), String> {
+                if self.fail_read { return Err("preferences unavailable".into()); }
+                Ok(())
+            }
+            fn start_or_reload(&mut self, _: &str) -> Result<(), String> {
+                panic!("offline profile selection started a tunnel");
+            }
+        }
+
+        let dir = temp_dir("mac-packet-committed-profile");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::MacPacketTunnel);
+        book.engine = Engine::Rust;
+        let first = book.add_local("a.yaml", &config(7890)).profiles[0].id.clone();
+        let second = book.add_local("b.yaml", &config(8790)).profiles[1].id.clone();
+        let mut tunnel = OfflineTunnel::default();
+        book.enable(&first, &RejectSource, &mut tunnel);
+        tunnel.fail_read = true;
+
+        let snapshot = book.enable(&second, &RejectSource, &mut tunnel);
+        assert_eq!(snapshot.active_id.as_ref(), Some(&second));
+        assert_eq!(ProfileBook::open(&dir.0).snapshot().active_id.as_ref(), Some(&second));
+        assert_eq!(serde_yaml::from_str::<Value>(&tunnel.active_yaml).unwrap()["mixed-port"].as_u64(), Some(8790));
+        assert!(!snapshot.connected && !snapshot.vpn);
+        assert_eq!(snapshot.failure.as_deref(), Some("preferences unavailable"));
     }
 
     #[test]
