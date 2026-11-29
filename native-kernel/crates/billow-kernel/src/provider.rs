@@ -1375,10 +1375,21 @@ fn http_request(
         Some(value) if value.eq_ignore_ascii_case("gzip") => true,
         Some(value) => return Err(format!("{addr}: unsupported provider content-encoding {value:?}")),
     };
-    let body_limit = if gzip {
+    let decode_gzip = automatic_gzip && gzip;
+    // A negotiated gzip body is decoded before the provider's size-limit is
+    // applied. Bound the separate compressed transfer before allocating it.
+    let wire_limit = if decode_gzip {
+        Some(DEFAULT_BODY_BUDGET)
+    } else if gzip {
         Some(size_limit.unwrap_or(DEFAULT_BODY_BUDGET))
     } else {
         size_limit
+    };
+    let check_wire_limit = |len, limit| {
+        if decode_gzip && len as u64 > DEFAULT_BODY_BUDGET {
+            return Err(format!("{addr}: gzip transfer exceeds {DEFAULT_BODY_BUDGET} bytes"));
+        }
+        check_limit(len, limit)
     };
     let mut body = Vec::new();
     if header("transfer-encoding").is_some_and(|value| value.eq_ignore_ascii_case("chunked")) {
@@ -1393,7 +1404,7 @@ fn http_request(
             }
             let start = body.len();
             let end = start.checked_add(size).ok_or_else(|| format!("{addr}: invalid chunk size"))?;
-            check_limit(end, body_limit)?;
+            check_wire_limit(end, wire_limit)?;
             body.resize(end, 0);
             conn.read_exact(&mut body[start..])
                 .map_err(|e| format!("{addr}: chunk body: {e}"))?;
@@ -1408,19 +1419,19 @@ fn http_request(
         let length = length
             .parse::<usize>()
             .map_err(|e| format!("{addr}: content-length {length:?}: {e}"))?;
-        check_limit(length, body_limit)?;
+        check_wire_limit(length, wire_limit)?;
         body.resize(length, 0);
         conn.read_exact(&mut body)
             .map_err(|e| format!("{addr}: body: {e}"))?;
     } else {
-        let budget = body_limit.unwrap_or(DEFAULT_BODY_BUDGET);
+        let budget = wire_limit.unwrap_or(DEFAULT_BODY_BUDGET);
         conn.take(budget.saturating_add(1))
             .read_to_end(&mut body)
             .map_err(|e| format!("{addr}: body: {e}"))?;
-        check_limit(body.len(), Some(budget))?;
+        check_wire_limit(body.len(), Some(budget))?;
     }
-    if automatic_gzip && gzip {
-        let budget = body_limit.unwrap_or(DEFAULT_BODY_BUDGET);
+    if decode_gzip {
+        let budget = size_limit.unwrap_or(DEFAULT_BODY_BUDGET);
         let mut decoded = Vec::new();
         MultiGzDecoder::new(body.as_slice())
             .take(budget.saturating_add(1))
@@ -1542,6 +1553,7 @@ mod http_cache_tests {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         encoder.write_all(data).unwrap();
         let compressed = encoder.finish().unwrap();
+        assert!(compressed.len() > data.len());
         let mut response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n\r\n".to_vec();
         for chunk in compressed.chunks(11) {
             write!(response, "{:x}\r\n", chunk.len()).unwrap();
@@ -1549,11 +1561,24 @@ mod http_cache_tests {
             response.extend(b"\r\n");
         }
         response.extend(b"0\r\n\r\n");
-        assert_eq!(fetch_test_response(&[], response, Some(128)).0.unwrap(), data);
+        let limit = Some(data.len() as u64);
+        assert_eq!(fetch_test_response(&[], response, limit).0.unwrap(), data);
 
         let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Encoding: gzip\r\n\r\n", compressed.len());
         let response = [head.as_bytes(), &compressed[..compressed.len() - 1]].concat();
-        assert!(fetch_test_response(&[], response, Some(128)).0.unwrap_err().contains(": body:"));
+        assert!(fetch_test_response(&[], response, limit).0.unwrap_err().contains(": body:"));
+    }
+
+    #[test]
+    fn http_provider_gzip_keeps_the_transfer_limit_and_explicit_wire_limit() {
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 67108865\r\nContent-Encoding: gzip\r\n\r\n";
+        let error = fetch_test_response(&[], response.to_vec(), Some(100)).0.unwrap_err();
+        assert!(error.contains("gzip transfer exceeds 67108864 bytes"), "{error}");
+
+        let headers = [("Accept-Encoding".into(), "gzip".into())];
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 47\r\nContent-Encoding: gzip\r\n\r\n";
+        let error = fetch_test_response(&headers, response.to_vec(), Some(27)).0.unwrap_err();
+        assert!(error.contains("above size-limit 27"), "{error}");
     }
 
     #[test]

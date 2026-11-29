@@ -440,8 +440,8 @@ impl TestServer {
     }
 }
 
-fn gzip_bytes(body: &[u8], compression: flate2::Compression) -> Vec<u8> {
-    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), compression);
+fn gzip_bytes(body: &[u8]) -> Vec<u8> {
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     gzip.write_all(body).unwrap();
     gzip.finish().unwrap()
 }
@@ -451,34 +451,35 @@ fn http_gzip_rule_provider_update_preserves_cache_on_invalid_or_oversized_body()
     let server = TestServer::start("");
     let first = b"payload:\n  - +.first.example\n";
     let second = b"payload:\n  - +.second.example\n";
-    let compress = |body: &[u8]| gzip_bytes(body, flate2::Compression::default());
-    server.set_gzip(compress(first));
+    let limit = second.len();
+    let compressed_first = gzip_bytes(first);
+    assert!(compressed_first.len() > limit);
+    server.set_gzip(compressed_first);
     let directory = temp_dir("gzip-rule-provider");
     let yaml = format!(
-        "mixed-port: {}\nrule-providers:\n  remote:\n    type: http\n    behavior: domain\n    format: yaml\n    url: http://127.0.0.1:{}/rules.yaml\n    path: rules.yaml\n    size-limit: 256\nrules: ['RULE-SET,remote,REJECT', 'MATCH,DIRECT']\n",
+        "mixed-port: {}\nrule-providers:\n  remote:\n    type: http\n    behavior: domain\n    format: yaml\n    url: http://127.0.0.1:{}/rules.yaml\n    path: rules.yaml\n    size-limit: {limit}\nrules: ['RULE-SET,remote,REJECT', 'MATCH,DIRECT']\n",
         free_port(), server.port,
     );
     let kernel = start_with_base(&yaml, None, directory.clone());
     assert_eq!(domain_eval(&kernel, "a.first.example"), Action::Reject);
     assert_eq!(std::fs::read(directory.join("rules.yaml")).unwrap(), first);
 
-    let compressed = compress(second);
+    let compressed = gzip_bytes(second);
+    assert!(compressed.len() > limit);
     server.set_gzip(compressed.clone());
     let updated = kernel.update_rule_provider("remote").expect("gzip rule update");
     assert_eq!(domain_eval(&kernel, "a.second.example"), Action::Reject);
     assert_eq!(domain_eval(&kernel, "a.first.example"), Action::Direct);
-    let oversized = [b"#".as_slice(), &vec![b'a'; 300], second.as_slice()].concat();
-    let oversized_decoded = compress(&oversized);
-    let oversized_wire = gzip_bytes(&oversized, flate2::Compression::none());
-    assert!(oversized_decoded.len() < 256 && oversized_wire.len() > 256);
+    let oversized = [b"# an extra comment\n".as_slice(), second.as_slice()].concat();
+    let oversized_decoded = gzip_bytes(&oversized);
     let mut corrupt = compressed.clone();
     corrupt[compressed.len() - 8] ^= 0xff;
     let truncated = compressed[..compressed.len() - 1].to_vec();
+    let exceeds_limit = format!("above size-limit {limit}");
     for (body, reason) in [
         (corrupt, "decode provider gzip body"),
         (truncated, "decode provider gzip body"),
-        (oversized_decoded, "above size-limit 256"),
-        (oversized_wire, "above size-limit 256"),
+        (oversized_decoded, exceeds_limit.as_str()),
     ] {
         server.set_gzip(body);
         let error = kernel.update_rule_provider("remote").expect_err("gzip update must fail");
@@ -495,8 +496,7 @@ fn http_gzip_rule_provider_update_preserves_cache_on_invalid_or_oversized_body()
 fn http_gzip_proxy_provider_load_and_update_keep_the_last_valid_snapshot() {
     let server = TestServer::start("");
     let body = |name| format!("proxies:\n  - {{name: {name}, type: socks5, server: 127.0.0.1, port: 1080}}\n");
-    let compress = |body: &str| gzip_bytes(body.as_bytes(), flate2::Compression::default());
-    server.set_gzip(compress(&body("first")));
+    server.set_gzip(gzip_bytes(body("first").as_bytes()));
     let directory = temp_dir("gzip-proxy-provider");
     let yaml = format!(
         "mixed-port: {}\nproxy-providers:\n  sub:\n    type: http\n    url: http://127.0.0.1:{}/nodes.yaml\n    path: nodes.yaml\nrules: ['MATCH,DIRECT']\n",
@@ -507,7 +507,7 @@ fn http_gzip_proxy_provider_load_and_update_keep_the_last_valid_snapshot() {
     let slot = providers.proxy_provider("sub").unwrap();
     assert_eq!(slot.snapshot().proxies[0].name, "first");
     let second = body("second");
-    server.set_gzip(compress(&second));
+    server.set_gzip(gzip_bytes(second.as_bytes()));
     let updated = kernel.update_proxy_provider("sub").expect("gzip proxy update");
     server.set_gzip(b"invalid gzip".to_vec());
     assert!(kernel.update_proxy_provider("sub").is_err());

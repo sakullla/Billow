@@ -27,6 +27,8 @@ import { openTunnel } from './process.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(here, '../..')
+const httpRulePayload = "payload:\n  - '+.localhost'\n"
+const gzipRuleResourceLimit = Buffer.byteLength(httpRulePayload)
 
 // ---------------------------------------------------------------------------
 // Protobuf fixtures
@@ -380,7 +382,7 @@ const cases = [
     expect: 'blocked',
     httpProvider: '/rules-gzip.yaml',
     httpProviderEncoding: 'gzip',
-    ruleProviders: { remote: "  remote:\n    type: http\n    behavior: domain\n    format: yaml\n    url: http://127.0.0.1:{{provider}}/rules-gzip.yaml\n" },
+    ruleProviders: { remote: `  remote:\n    type: http\n    behavior: domain\n    format: yaml\n    url: http://127.0.0.1:{{provider}}/rules-gzip.yaml\n    size-limit: ${gzipRuleResourceLimit}\n` },
     rules: ['RULE-SET,remote,REJECT', 'MATCH,DIRECT'],
     target: { host: 'localhost', port: 'echo' },
   },
@@ -500,10 +502,13 @@ async function prepareCase(item, dir, server) {
     await copyFile(join(repoRoot, 'src-tauri/testdata/domain.mrs'), join(dir, 'providers/rules.mrs'))
   }
   if (server && item.httpProvider) {
-    const body = "payload:\n  - '+.localhost'\n"
     const gzip = item.httpProviderEncoding === 'gzip'
+    const body = gzip ? gzipSync(httpRulePayload) : httpRulePayload
+    if (gzip && body.length <= gzipRuleResourceLimit) {
+      throw new Error('gzip size-limit fixture requires a larger encoded response')
+    }
     server.set(item.httpProvider, {
-      body: gzip ? gzipSync(body) : body,
+      body,
       headers: gzip ? { 'content-encoding': 'gzip' } : {},
       acceptEncoding: item.httpProviderEncoding,
       observedEncodings: [],
