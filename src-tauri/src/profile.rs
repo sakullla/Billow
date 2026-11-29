@@ -1068,6 +1068,10 @@ pub trait KernelLaunch {
     /// Stops the running process without touching OS takeover (the caller
     /// releases that separately so the failure path stays ordered).
     fn stop_kernel(&mut self) {}
+    fn select_packet_profile(&mut self, _yaml: &str) -> Result<(), String> {
+        Err("Packet Tunnel unavailable".into())
+    }
+
     fn disconnect_packet_tunnel(&mut self) -> Result<(), String> {
         Err("Packet Tunnel unavailable".into())
     }
@@ -1516,6 +1520,14 @@ impl PacketTraffic {
         }
         self.baseline = Some((now, start, totals));
     }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PacketIntent {
+    SelectProfile,
+    Connect,
+    Restart,
 }
 
 /// Spawns the already installed kernel. Tests inject [`KernelLaunch`] instead.
@@ -2009,36 +2021,44 @@ impl ProcessRuntime {
     }
 
     #[cfg(target_os = "macos")]
-    fn apply_mac_tunnel(&mut self, yaml: &str, force: bool) -> Result<(), String> {
+    fn apply_mac_tunnel(&mut self, yaml: &str, intent: PacketIntent) -> Result<(), String> {
         use crate::ios_vpn::{apply_rust_tunnel, PlatformTransport};
         let staging = self.mac_staging.as_ref().ok_or("Packet Tunnel 资源目录不可用")?
             .as_ref().map_err(ToString::to_string)?;
         let live = crate::ios_vpn::engine_states().map_err(|e| e.to_string())?
             .into_iter().find(|row| row.engine == "rust" && row.connected);
         let active_version = live.as_ref().map(|row| row.version.as_deref().unwrap_or(""));
+        let prepare_only = intent == PacketIntent::SelectProfile && active_version.is_none();
         let applied = staging.with_staged_rust_resources(yaml, |version, directory| {
-            apply_rust_tunnel(&PlatformTransport, version, directory, active_version, force)
+            if prepare_only {
+                // System Settings may start this extension independently on its next launch.
+                crate::ios_vpn::prepare_rust_resources(&PlatformTransport, version, directory)
+            } else {
+                apply_rust_tunnel(&PlatformTransport, version, directory, active_version, intent == PacketIntent::Restart)
+            }
         });
         let refreshed = self.refresh_mac_tunnel();
         applied.map_err(|e| e.to_string())?;
         refreshed?;
-        if !self.packet_tunnel_attached { return Err("Packet Tunnel 已断开".into()); }
+        if !prepare_only && !self.packet_tunnel_attached { return Err("Packet Tunnel 已断开".into()); }
         self.last_requested_yaml = Some(yaml.to_string());
         Ok(())
     }
 
     #[cfg(target_os = "macos")]
     pub(crate) fn refresh_mac_tunnel(&mut self) -> Result<(), String> {
-        let rows = crate::ios_vpn::engine_states();
-        let installed = rows.as_ref().ok().and_then(|rows| rows.iter().find(|row| row.engine == "rust" && row.installed));
+        let rows = crate::ios_vpn::engine_states().map_err(|error| error.to_string())?;
+        let installed = rows.iter().find(|row| row.engine == "rust" && row.installed);
         self.ios_resource_dir = installed.and_then(|row| row.resource_dir.clone());
         self.attach_packet_tunnel(installed.filter(|row| row.connected), || None);
-        rows.map(|_| ()).map_err(|e| e.to_string())
+        Ok(())
     }
 
     fn launch(&mut self, config_yaml: &str, force: bool) -> Result<(), String> {
         #[cfg(target_os = "macos")]
-        if crate::ios_vpn::mac_packet_tunnel() { return self.apply_mac_tunnel(config_yaml, force); }
+        if crate::ios_vpn::mac_packet_tunnel() {
+            return self.apply_mac_tunnel(config_yaml, if force { PacketIntent::Restart } else { PacketIntent::Connect });
+        }
         if cfg!(target_os = "ios") {
             return self.reload_config(config_yaml);
         }
@@ -2418,6 +2438,11 @@ impl KernelLaunch for ProcessRuntime {
         })
     }
 
+    #[cfg(target_os = "macos")]
+    fn select_packet_profile(&mut self, yaml: &str) -> Result<(), String> {
+        self.apply_mac_tunnel(yaml, PacketIntent::SelectProfile)
+    }
+
     fn disconnect_packet_tunnel(&mut self) -> Result<(), String> {
         let result = crate::ios_vpn::disconnect_tunnel(&crate::ios_vpn::PlatformTransport);
         #[cfg(target_os = "macos")]
@@ -2587,7 +2612,7 @@ impl KernelLaunch for ProcessRuntime {
         #[cfg(target_os = "macos")]
         if crate::ios_vpn::mac_packet_tunnel() {
             if !self.packet_tunnel_attached { return Err(KERNEL_DOWN.to_string()); }
-            return self.apply_mac_tunnel(config_yaml, false);
+            return self.apply_mac_tunnel(config_yaml, PacketIntent::Connect);
         }
         if !self.running() {
             return Err(KERNEL_DOWN.to_string());
@@ -2851,6 +2876,7 @@ pub struct ProfileBook {
     profiles: Vec<Profile>,
     takeover: Takeover,
     pending_url: Option<String>,
+    packet_status_error: Option<String>,
     home_failure: Option<String>,
     /// Structured kind of the current home failure; cleared with it (T8).
     home_failure_hint: Option<FailureHint>,
@@ -2963,6 +2989,7 @@ impl ProfileBook {
             profiles: Vec::new(),
             takeover: Takeover::default(),
             pending_url: None,
+            packet_status_error: None,
             home_failure: None,
             home_failure_hint: None,
             pending_failure_hint: None,
@@ -3067,7 +3094,7 @@ impl ProfileBook {
             tun: self.takeover.tun,
             vpn: self.takeover.vpn,
             pending_url: self.pending_url.clone(),
-            failure: self.home_failure.clone(),
+            failure: self.packet_status_error.clone().or_else(|| self.home_failure.clone()),
             failure_hint: self.home_failure_hint,
             input_error: self.input_error.clone(),
             connected: self.connected,
@@ -4157,6 +4184,14 @@ impl ProfileBook {
         self.publish(kernel)
     }
 
+    fn apply_selected_profile(&self, kernel: &mut dyn KernelLaunch, yaml: &str) -> Result<(), String> {
+        match self.platform {
+            ClientPlatform::MacPacketTunnel => kernel.select_packet_profile(yaml),
+            ClientPlatform::Ios if !kernel.running() => Ok(()),
+            _ => kernel.start_or_reload(yaml),
+        }
+    }
+
     fn activate(
         &mut self,
         id: &str,
@@ -4240,12 +4275,7 @@ impl ProfileBook {
         self.runtime_catalog = nodes::RuntimeCatalog::default();
         self.auto_now.clear();
         kernel.set_engine(self.engine);
-        let launch = if matches!(self.platform, ClientPlatform::Ios | ClientPlatform::MacPacketTunnel) && !kernel.running() {
-            // The host stores the selected profile. Packet Tunnel starts the engine.
-            Ok(())
-        } else {
-            kernel.start_or_reload(&yaml)
-        };
+        let launch = self.apply_selected_profile(kernel, &yaml);
         if let Err(message) = launch {
             let message = if message.is_empty() {
                 kernel_error()
@@ -4360,11 +4390,7 @@ impl ProfileBook {
         self.runtime_catalog = nodes::RuntimeCatalog::default();
         self.auto_now.clear();
         kernel.set_engine(self.engine);
-        let launch = if matches!(self.platform, ClientPlatform::Ios | ClientPlatform::MacPacketTunnel) && !kernel.running() {
-            Ok(())
-        } else {
-            kernel.start_or_reload(&yaml)
-        };
+        let launch = self.apply_selected_profile(kernel, &yaml);
         if let Err(message) = launch {
             let message = if message.is_empty() {
                 kernel_error()
@@ -5292,7 +5318,13 @@ impl ProfileBook {
     }
 
     #[cfg(any(target_os = "ios", target_os = "macos", test))]
+    pub(crate) fn packet_status_unavailable(&mut self, error: String) {
+        self.packet_status_error = Some(error);
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "macos", test))]
     pub(crate) fn sync_packet_tunnel(&mut self, runtime: &mut ProcessRuntime, live: Option<&crate::ios_vpn::IosEngineState>) {
+        self.packet_status_error = None;
         runtime.attach_packet_tunnel(live, || self.effective_config().ok());
         self.connected = runtime.packet_tunnel_attached;
         self.takeover.vpn = self.connected;
@@ -7590,7 +7622,14 @@ impl ProfileBook {
             }
         }
 
-        if let Err(reason) = self.persist_checked() {
+        let saved = self.persist_checked().and_then(|()| {
+            if !was_live && self.platform == ClientPlatform::MacPacketTunnel && self.active_id.is_some()
+                && (self.active_id.as_deref() != Some(CUSTOM_PROFILE_ID) || self.custom_nodes.has_enabled_nodes()) {
+                kernel.select_packet_profile(&self.effective_config()?)?;
+            }
+            Ok(())
+        });
+        if let Err(reason) = saved {
             self.rollback_custom_mutation(
                 point,
                 was_connected,
@@ -8859,18 +8898,44 @@ proxy-groups:
         book.engine = Engine::Rust;
         book.tun_wanted = true;
         let id = book.add_local("one.yaml", &config(7890)).profiles[0].id.clone();
-        let mut kernel = FakeKernel { running: None, fail: true, calls: 0 };
+        #[derive(Default)]
+        struct TestTunnel { prepared: Vec<String>, starts: u32, reject_prepare: bool }
+        impl KernelLaunch for TestTunnel {
+            fn select_packet_profile(&mut self, yaml: &str) -> Result<(), String> {
+                if self.reject_prepare { return Err("prepare failed".into()); }
+                self.prepared.push(yaml.into());
+                Ok(())
+            }
+            fn start_or_reload(&mut self, _: &str) -> Result<(), String> {
+                self.starts += 1;
+                Err("denied".into())
+            }
+        }
+        let mut kernel = TestTunnel::default();
         let mut proxy = takeover::MemoryProxy::default();
         let mut tun = takeover::MemoryTun::default();
         let mut vpn = takeover::MemoryVpn::default();
         let selected = book.enable(&id, &RejectSource, &mut kernel);
         assert!(selected.packet_tunnel && !selected.connected && selected.failure.is_none());
         assert_eq!(selected.platform, "desktop");
-        assert_eq!(kernel.calls, 0);
+        assert_eq!(kernel.starts, 0);
+        assert!(kernel.prepared[0].contains("7890"));
+        let second = book.add_local("two.yaml", &config(8790)).profiles.last().unwrap().id.clone();
+        assert_eq!(book.enable(&second, &RejectSource, &mut kernel).active_id.as_ref(), Some(&second));
+        assert_eq!(serde_yaml::from_str::<serde_yaml::Value>(&kernel.prepared[1]).unwrap()["mixed-port"].as_u64(), Some(8790));
+        kernel.reject_prepare = true;
+        assert_eq!(book.enable(&id, &RejectSource, &mut kernel).active_id.as_ref(), Some(&second));
+        assert_eq!(kernel.prepared.len(), 2);
+        kernel.reject_prepare = false;
+        book.import_custom_nodes("anytls://pass@node.example:443/#Custom", None, &mut kernel).unwrap();
+        let custom = book.use_custom_profile(&mut kernel).unwrap();
+        assert!(custom.custom_profile_active && !custom.connected);
+        assert!(kernel.prepared.last().unwrap().contains("node.example"));
+        assert_eq!(kernel.starts, 0);
         book.settings.auto_connect = true;
         let denied = book.auto_connect_on_launch(&mut kernel, &mut proxy, &mut tun, &mut vpn).unwrap();
         assert!(denied.failure.is_some() && !denied.connected && !denied.vpn);
-        assert_eq!(kernel.calls, 1);
+        assert_eq!(kernel.starts, 1);
         book.set_tun(true, &mut kernel, &mut proxy, &mut tun, &mut vpn);
         book.set_system_proxy(true, &mut kernel, &mut proxy, &mut tun, &mut vpn);
         assert_eq!((tun.authorize_calls, proxy.sets, vpn.establish_calls), (0, 0, 0));
@@ -8919,7 +8984,13 @@ proxy-groups:
         assert_eq!(state.kernel_memory, Some(24000000));
         assert!(state.kernel_uptime_secs.unwrap() >= 5);
         assert_eq!(book.snapshot().node_catalog[0].nodes[0].name, "Provider node");
+        book.packet_status_unavailable("preference read failed".into());
+        let unavailable = book.snapshot();
+        assert!(unavailable.connected && unavailable.vpn && unavailable.kernel_running);
+        assert_eq!(unavailable.failure.as_deref(), Some("preference read failed"));
+        assert_eq!(unavailable.node_catalog[0].nodes[0].name, "Provider node");
         book.sync_packet_tunnel(&mut runtime, None);
+        assert!(book.snapshot().failure.is_none());
         assert!(!book.snapshot().connected && !book.snapshot().kernel_running);
         assert!(book.snapshot().node_catalog[0].nodes.is_empty());
     }

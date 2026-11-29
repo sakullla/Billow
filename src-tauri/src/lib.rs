@@ -866,11 +866,9 @@ fn sync_packet_session(session: &mut ProfileSession) {
             session.book.sync_packet_tunnel(&mut session.runtime, live);
         }
         Err(error) => {
-            session.book.sync_packet_tunnel(&mut session.runtime, None);
-            let reason = error.to_string();
-            if session.book.snapshot().failure.as_ref() != Some(&reason) {
-                session.book.report_failure(reason);
-            }
+            // A failed preference read conveys no transition. Preserve the last
+            // observed session and controller until the next successful read.
+            session.book.packet_status_unavailable(error.to_string());
         }
     }
 }
@@ -1366,7 +1364,7 @@ fn effective_config(app: AppHandle) -> Result<String, String> {
 /// The extension cannot read the app's private sandbox, so referenced
 /// rule-provider/proxy-provider files and the standard geo assets are copied
 /// into the staging directory and the YAML paths are rewritten to their
-/// basenames. `ios_vpn_prepare` then moves the staging tree into the App Group
+/// corresponding bundle-relative paths. `ios_vpn_prepare` then moves the staging tree into the App Group
 /// and validates the manifest for both engines.
 #[tauri::command]
 async fn ios_vpn_prepare_active(
@@ -1474,42 +1472,65 @@ fn stage_provider_files(
     home: &std::path::Path,
     staging: &std::path::Path,
 ) -> Result<(), ios_vpn::IosVpnError> {
+    use std::path::PathBuf;
+
+    // Use the same provider roots as the kernel, including explicit SAFE_PATHS.
+    let mut roots = vec![home.to_path_buf()];
+    if let Some(extra) = std::env::var_os("SAFE_PATHS") {
+        roots.extend(std::env::split_paths(&extra).filter(|path| !path.as_os_str().is_empty()));
+    }
+    let roots = roots.iter().map(|root| provider_absolute_path(root)).collect::<Result<Vec<_>, _>>()?;
+    let resolved_roots: Vec<_> = roots.iter().filter_map(|root| root.canonicalize().ok()).collect();
+
     for group in ["rule-providers", "proxy-providers"] {
         let Some(providers) = value.get_mut(group).and_then(|value| value.as_mapping_mut()) else {
             continue;
         };
-        for (_, provider) in providers.iter_mut() {
-            let Some(path) = provider
-                .as_mapping_mut()
-                .and_then(|mapping| mapping.get_mut(serde_yaml::Value::String("path".into())))
-                .and_then(|value| value.as_str().map(str::to_string))
-            else {
-                continue;
-            };
-            let source = if std::path::Path::new(&path).is_absolute() {
-                std::path::PathBuf::from(&path)
-            } else {
-                home.join(&path)
-            };
-            let Some(name) = source.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            if source.is_file() {
-                std::fs::copy(&source, staging.join(name)).map_err(|error| {
-                    ios_vpn::IosVpnError::host(format!(
-                        "iOS staging: copy {}: {error}",
-                        source.display()
-                    ))
-                })?;
-                *provider
-                    .as_mapping_mut()
-                    .unwrap()
-                    .get_mut(serde_yaml::Value::String("path".into()))
-                    .unwrap() = serde_yaml::Value::String(name.to_string());
+        for (index, provider) in providers.values_mut().enumerate() {
+            let Some(slot) = provider.get_mut("path") else { continue };
+            let Some(path) = slot.as_str().filter(|path| !path.is_empty()) else { continue };
+            let source = provider_absolute_path(&home.join(path))?;
+            if !roots.iter().any(|root| source.starts_with(root)) {
+                return Err(ios_vpn::IosVpnError::host(format!("Provider path outside allowed roots: {path}")));
             }
+            let Some(name) = source.file_name() else {
+                return Err(ios_vpn::IosVpnError::host(format!("Invalid provider file path: {path}")));
+            };
+            // Provider names and source directory components never become output
+            // paths. A private subdirectory preserves the basename and its format
+            // extension without aliasing another provider or a bundle resource.
+            let directory = PathBuf::from("providers").join(group).join(index.to_string());
+            let relative = directory.join(name);
+            std::fs::create_dir_all(staging.join(directory))
+                .map_err(|e| ios_vpn::IosVpnError::host(format!("Create provider staging directory: {e}")))?;
+            match source.canonicalize() {
+                Ok(file) if resolved_roots.iter().any(|root| file.starts_with(root)) => {
+                    std::fs::copy(&file, staging.join(&relative))
+                        .map_err(|e| ios_vpn::IosVpnError::host(format!("Copy provider {}: {e}", file.display())))?;
+                }
+                Ok(_) => return Err(ios_vpn::IosVpnError::host(format!("Provider link outside allowed roots: {path}"))),
+                // HTTP caches need the safe relative path even before the first download.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(ios_vpn::IosVpnError::host(format!("Read provider {}: {error}", source.display()))),
+            }
+            *slot = serde_yaml::Value::String(relative.to_string_lossy().into_owned());
         }
     }
     Ok(())
+}
+
+fn provider_absolute_path(path: &std::path::Path) -> Result<std::path::PathBuf, ios_vpn::IosVpnError> {
+    use std::path::{Component, PathBuf};
+    let absolute = std::path::absolute(path).map_err(|e| ios_vpn::IosVpnError::host(e.to_string()))?;
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::ParentDir => { normalized.pop(); }
+            Component::CurDir => {}
+            _ => normalized.push(component.as_os_str()),
+        }
+    }
+    Ok(normalized)
 }
 
 #[tauri::command(async)]
@@ -3717,6 +3738,53 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packet_staging_keeps_same_named_providers_distinct_and_confines_paths() {
+        let root = std::env::temp_dir().join(format!("billow-stage-providers-{}", std::process::id()));
+        let home = root.join("home");
+        let staging = root.join("stage");
+        for directory in ["a", "b"] {
+            let dir = home.join(directory);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("list.yaml"), directory).unwrap();
+        }
+        let mut config = serde_yaml::Value::Null;
+        config["rule-providers"]["a"]["path"] = "b/../a/list.yaml".into();
+        config["rule-providers"]["b"]["path"] = home.join("b/list.yaml").to_str().unwrap().into();
+        config["proxy-providers"]["../name"]["path"] = "a/list.yaml".into();
+        config["proxy-providers"]["pending"]["path"] = "downloads/config.yaml".into();
+        stage_provider_files(&mut config, &home, &staging).unwrap();
+        let first = config["rule-providers"]["a"]["path"].as_str().unwrap();
+        let second = config["rule-providers"]["b"]["path"].as_str().unwrap();
+        let proxy = config["proxy-providers"]["../name"]["path"].as_str().unwrap();
+        assert_ne!(first, second);
+        assert_ne!(first, proxy);
+        for (path, content) in [(first, "a"), (second, "b"), (proxy, "a")] {
+            assert!(path.starts_with("providers/") && path.ends_with("/list.yaml"));
+            assert_eq!(std::fs::read_to_string(staging.join(path)).unwrap(), content);
+        }
+        let pending = staging.join(config["proxy-providers"]["pending"]["path"].as_str().unwrap());
+        assert_ne!(pending, staging.join("config.yaml"));
+        assert!(pending.parent().unwrap().is_dir() && !pending.exists());
+        let generated = config.clone();
+        stage_provider_files(&mut config, &staging, &root.join("restaged")).unwrap();
+        assert_eq!(config, generated);
+
+        let outside = root.join("outside.yaml");
+        std::fs::write(&outside, "private").unwrap();
+        for path in ["../outside.yaml", outside.to_str().unwrap()] {
+            config["rule-providers"]["a"]["path"] = path.into();
+            assert!(stage_provider_files(&mut config, &home, &staging).is_err());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, home.join("linked.yaml")).unwrap();
+            config["rule-providers"]["a"]["path"] = "linked.yaml".into();
+            assert!(stage_provider_files(&mut config, &home, &staging).is_err());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn failed(reason: &str) -> ProfileSnapshot {
         ProfileSnapshot {
