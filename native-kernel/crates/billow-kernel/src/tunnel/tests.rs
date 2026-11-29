@@ -228,6 +228,57 @@ fn reload_keeps_the_engine_running_and_resets_flows() {
 }
 
 #[test]
+fn sniffer_filters_read_the_latest_rule_provider_snapshot() {
+    let dir = test_dir();
+    let force_path = dir.join("force.txt");
+    let skip_path = dir.join("skip.txt");
+    std::fs::write(&force_path, "original.test\n").unwrap();
+    std::fs::write(&skip_path, "DOMAIN,blocked.test\nIP-CIDR,0.0.0.0/0,no-resolve\n").unwrap();
+    let yaml = format!(
+        r#"
+mixed-port: {}
+rule-providers:
+  Force: {{type: file, behavior: domain, format: text, path: force.txt}}
+  Skip: {{type: file, behavior: classical, format: text, path: skip.txt}}
+sniffer:
+  enable: true
+  sniff: {{HTTP: {{ports: [80], override-destination: true}}}}
+  force-domain: ['rule-set:Force', '+.manual.test']
+  skip-domain: ['rule-set:Skip', '*.literal.test']
+"#,
+        free_port()
+    );
+    let tunnel = Tunnel::start(&yaml, dir.clone(), TunnelOptions::default(), None).unwrap();
+    let session = tunnel.inner.session().unwrap();
+    let sniffer = &session.runtime.config.sniffer;
+    let rules = &session.runtime.rules;
+    let source = "198.18.0.2".parse().unwrap();
+    let destination = "127.0.0.1".parse().unwrap();
+    let wants = |host| sniffer.wants_tcp(host, source, destination, 80, rules);
+    let inspect = |host: &str| {
+        let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        sniffer.inspect_tcp(request.as_bytes(), 80, rules)
+    };
+    assert!(wants("original.test"));
+    assert!(!wants("updated.test"));
+    assert!(wants("sub.manual.test"));
+    assert_eq!(inspect("blocked.test"), crate::sniff::Inspection::NoHost);
+    assert_eq!(inspect("one.literal.test"), crate::sniff::Inspection::NoHost);
+    assert_eq!(inspect("allowed.test"), crate::sniff::Inspection::Host("allowed.test".into(), true));
+
+    std::fs::write(&force_path, "updated.test\n").unwrap();
+    std::fs::write(&skip_path, "DOMAIN,allowed.test\n").unwrap();
+    session.runtime.providers.update_rule_provider("Force").unwrap();
+    session.runtime.providers.update_rule_provider("Skip").unwrap();
+    assert!(!wants("original.test"));
+    assert!(wants("updated.test"));
+    assert_eq!(inspect("blocked.test"), crate::sniff::Inspection::Host("blocked.test".into(), true));
+    assert_eq!(inspect("allowed.test"), crate::sniff::Inspection::NoHost);
+    tunnel.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn stats_are_serialisable_and_count_the_basics() {
     let tunnel = test_tunnel(TunnelOptions::default());
     let packet = ipv4([198, 18, 0, 2], [93, 184, 216, 34], 47, &[0u8; 8]);

@@ -13,7 +13,7 @@
 //! * [`tcp_server`] — the passive-open TCP endpoint (device -> kernel);
 //! * [`udp`] — UDP associations (the same transports the mixed listener uses);
 //! * [`route`] — rule/group/outbound decisions shared with the listener path;
-//! * [`stage`] — device-side config staging (tun/sniffer removal, provider paths).
+//! * [`stage`] — device-side config staging (TUN ownership and provider paths).
 //!
 //! Bounds (R3/R4): one task per TCP flow up to [`TunnelOptions::max_tcp_flows`],
 //! at most [`TunnelOptions::max_udp_flows`] UDP flows, an inbound queue per flow
@@ -1100,13 +1100,14 @@ async fn tcp_flow(
     // 1. Route the flow (rule -> group -> outbound).
     let mut target = target;
     let sniffer = &session.runtime.config.sniffer;
+    let rules = &session.runtime.rules;
     let mut original_destination = None;
-    if sniffer.wants_tcp(&target.host, key.src.ip(), key.dst.ip(), key.dst.port()) {
+    if sniffer.wants_tcp(&target.host, key.src.ip(), key.dst.ip(), key.dst.port(), rules) {
         let mut prefix = Vec::new();
         let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
         let sniffed = loop {
             tcp.append_received_prefix(&mut prefix, crate::sniff::MAX_PREFIX);
-            match sniffer.inspect_tcp(&prefix, key.dst.port()) {
+            match sniffer.inspect_tcp(&prefix, key.dst.port(), rules) {
                 crate::sniff::Inspection::Host(host, rewrite) => break Some((host, rewrite)),
                 crate::sniff::Inspection::NoHost => break None,
                 crate::sniff::Inspection::NeedMore => {}

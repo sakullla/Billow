@@ -1127,10 +1127,11 @@ impl Config {
                 .any(|prefix| prefix.contains(address))
     }
 
-    /// Geodata files referenced by the inline rule list and sub-rules. Rule
-    /// provider payloads add their own references when the providers are read.
+    /// Geodata files referenced by rules, DNS and sniffer filters. Rule
+    /// provider payloads add their references when the providers are read.
     pub fn geodata_requirements(&self) -> GeodataRequirements {
         let mut requirements = GeodataRequirements::default();
+        requirements.geosite_keys.extend(self.sniffer.geosite_keys().map(str::to_owned));
         for rule in &self.rules {
             requirements.visit_matcher(&rule.matcher);
         }
@@ -1859,8 +1860,6 @@ pub fn load_config(yaml: &str, path: &str) -> Result<LoadedConfig, ConfigError> 
             "hosts" => hosts = crate::dns::HostsConfig::parse(value, path)?,
             "dns" => dns = crate::dns::DnsConfig::parse(value, path, &mut warnings)?,
             "ipv6" => general_ipv6 = parse_bool(value, path, key)?,
-            // `tun` is parsed strictly (T34); `sniffer` remains an inert block
-            // because this kernel does not implement sniffing at all.
             "tun" => tun = parse_tun(value, path, &mut warnings)?,
             "global-client-fingerprint" => {
                 if !value.is_null() && !parse_string(value, path, key)?.is_empty() {
@@ -1944,6 +1943,7 @@ pub fn load_config(yaml: &str, path: &str) -> Result<LoadedConfig, ConfigError> 
         None => Vec::new(),
         Some(value) => parse_rule_providers(value, path)?,
     };
+    sniffer.validate_filters(&rule_providers, &mut warnings)?;
     let provider_names = rule_providers
         .iter()
         .map(|provider| provider.name.clone())

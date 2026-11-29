@@ -54,6 +54,42 @@ fn rejects_every_unimplemented_top_level_key() {
 }
 
 #[test]
+fn sniffer_domain_filters_validate_resource_references() {
+    let loaded = load_config(
+        r#"
+sniffer:
+  enable: false
+  force-domain: ['GeoSite:ListA@flag@extra,!ListB', 'RULE-SET:Mixed,Other']
+  skip-domain: ['+.plain.test']
+rule-providers:
+  Mixed: {type: inline, behavior: classical, payload: ['DOMAIN,mixed.test']}
+  Other: {type: inline, behavior: domain, payload: ['other.test']}
+"#,
+        "sniffer.yaml",
+    )
+    .unwrap();
+    assert_eq!(
+        loaded.config.geodata_requirements().geosite_keys.into_iter().collect::<Vec<_>>(),
+        ["!listb", "lista@flag,extra"],
+    );
+    assert!(loaded.warnings.iter().any(|warning| warning.contains("Mixed") && warning.contains("classical")));
+
+    let missing = err_tag("sniffer: {enable: false, skip-domain: ['RULE-SET:missing']}\n");
+    assert!(missing.contains("sniffer.skip-domain[0]") && missing.contains("missing"), "{missing}");
+
+    let wrong_type = err_tag(
+        "rule-providers: {ip: {type: inline, behavior: ipcidr, payload: ['127.0.0.0/8']}}\n\
+         sniffer: {enable: true, force-domain: ['rule-set:ip']}\n",
+    );
+    assert!(wrong_type.contains("sniffer.force-domain[0]") && wrong_type.contains("ipcidr"), "{wrong_type}");
+
+    for malformed in ["geosite:!", "geosite:a,", "broken.*x.test", "domain.test."] {
+        let error = err_tag(&format!("sniffer: {{enable: true, force-domain: ['{malformed}']}}"));
+        assert!(error.starts_with("invalid_value") && error.contains("sniffer.force-domain[0]"), "{malformed}: {error}");
+    }
+}
+
+#[test]
 fn billow_launcher_keys_are_inert_or_named() {
     // Billow's `apply_settings` injects these into every Android/desktop
     // artifact. The disabled/neutral forms must keep the file loadable while
