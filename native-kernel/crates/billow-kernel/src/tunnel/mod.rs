@@ -1077,7 +1077,7 @@ async fn tcp_flow(
     let idle_limit = inner.options.tcp_idle;
     let mut idle = Instant::now() + idle_limit;
 
-    let target = match route::destination(
+    let destination = route::destination(
         &session,
         key.dst.ip(),
         key.dst.port(),
@@ -1085,58 +1085,89 @@ async fn tcp_flow(
         key.src,
         dscp,
     )
-    .await
-    {
-        Ok(target) => target,
-        Err(reason) => {
-            tracing::warn!(dst = %key.dst, reason, "tunnel destination mapping failed");
-            tcp.reset();
-            flush(inner, &mut tcp);
-            inner.stats.tcp_rejected.fetch_add(1, Ordering::Relaxed);
+    .await;
+    if destination.is_ok() && inner.options.should_hijack_dns(key.dst) {
+        if let Some(dns) = session.runtime.dns.clone() {
+            dns_tcp_flow(inner, tcp, rx, dns, idle_limit).await;
             return;
         }
-    };
-    let dns = session.runtime.dns.clone();
-    if inner.options.should_hijack_dns(key.dst) && dns.is_some() {
-        dns_tcp_flow(inner, tcp, rx, dns.expect("checked above"), idle_limit).await;
-        return;
     }
 
-    // 1. Route the flow (rule -> group -> outbound).
-    let mut target = target;
+    // A missing Fake-IP mapping has no hostname. Apply the same sniffing
+    // policy as for other flows with only a destination IP.
+    let host = destination.as_ref().map_or("", |target| target.host.as_str());
     let sniffer = &session.runtime.config.sniffer;
     let rules = &session.runtime.rules;
-    let mut original_destination = None;
-    if sniffer.wants_tcp(&target.host, key.src.ip(), key.dst.ip(), key.dst.port(), rules) {
+    let mut sniffed = if sniffer.wants_tcp(host, key.src.ip(), key.dst.ip(), key.dst.port(), rules) {
         let mut prefix = Vec::new();
         let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
-        let sniffed = loop {
+        loop {
             tcp.append_received_prefix(&mut prefix, crate::sniff::MAX_PREFIX);
             match sniffer.inspect_tcp(&prefix, key.dst.port(), rules) {
                 crate::sniff::Inspection::Host(host, rewrite) => break Some((host, rewrite)),
                 crate::sniff::Inspection::NoHost => break None,
                 crate::sniff::Inspection::NeedMore => {}
             }
+            if tokio::time::Instant::now() >= deadline {
+                break None;
+            }
             match tokio::time::timeout_at(deadline, rx.recv()).await {
                 Ok(Some(packet)) => {
                     tcp.on_packet(&packet, Instant::now());
                     flush(inner, &mut tcp);
-                    if tcp.failure().is_some() { return; }
+                    if tcp.failure().is_some() {
+                        return;
+                    }
                 }
                 Ok(None) => return,
                 Err(_) => break None,
             }
-        };
-        if let Some((host, rewrite)) = sniffed {
-            if !rewrite {
-                original_destination = Some((target.host.clone(), target.ip));
-            }
-            target.host = host;
-            if rewrite {
-                target.ip = None;
-            }
         }
-    }
+    } else {
+        None
+    };
+
+    // 1. Route the flow (rule -> group -> outbound).
+    let mut target = match destination {
+        Ok(target) => target,
+        Err(reason) => match sniffed.take() {
+            Some((host, true)) => route::device_target(
+                &session,
+                key.dst,
+                key.src,
+                NetworkKind::Tcp,
+                dscp,
+                &host,
+                None,
+            ),
+            result => {
+                let sniff_failure = if result.is_some() {
+                    "destination override disabled"
+                } else {
+                    "no usable sniffed hostname"
+                };
+                tracing::warn!(
+                    dst = %key.dst,
+                    reason,
+                    sniff_failure,
+                    "tunnel destination mapping failed"
+                );
+                tcp.reset();
+                flush(inner, &mut tcp);
+                inner.stats.tcp_rejected.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        },
+    };
+    let original_destination = sniffed.and_then(|(host, rewrite)| {
+        let original_host = std::mem::replace(&mut target.host, host);
+        if rewrite {
+            target.ip = None;
+            None
+        } else {
+            Some((original_host, target.ip))
+        }
+    });
     let (route, decision) = match route::decide(&session, &mut target).await {
         Ok(pair) => pair,
         Err(failure) => {

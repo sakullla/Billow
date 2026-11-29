@@ -10,7 +10,7 @@
 //!
 //! Everything here is `pub(crate)`: only [`crate::tunnel::Tunnel`] uses it.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use crate::config::{Action, InType, NetworkKind};
 use crate::engine::{
@@ -63,14 +63,34 @@ pub(crate) async fn destination(
     dscp: u8,
 ) -> Result<Target, String> {
     let (host, ip) = pre_handle_destination(session, "", Some(addr)).await?;
-    let mut target = Target::new(&host, ip)
-        .with_port(port)
+    Ok(device_target(
+        session,
+        SocketAddr::new(addr, port),
+        source,
+        network,
+        dscp,
+        &host,
+        ip,
+    ))
+}
+
+pub(crate) fn device_target(
+    session: &SessionContext,
+    device_destination: SocketAddr,
+    source: SocketAddr,
+    network: NetworkKind,
+    dscp: u8,
+    host: &str,
+    ip: Option<IpAddr>,
+) -> Target {
+    let mut target = Target::new(host, ip)
+        .with_port(device_destination.port())
         .with_network(network)
         .with_source(source.ip(), source.port())
-        .with_process_peer(Some(std::net::SocketAddr::new(addr, port)))
+        .with_process_peer(Some(device_destination))
         .with_inbound(session.listen_port(), InType::Tun);
     target.dscp = dscp;
-    Ok(target)
+    target
 }
 
 /// Rule decision plus group resolution for `target`.

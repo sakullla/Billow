@@ -7,7 +7,7 @@
 //! through the rule/outbound path. DNS hijack is exercised against a local
 //! upstream server.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -24,10 +24,18 @@ use billow_kernel::tunnel::{Ingest, PacketSink, Tunnel, TunnelOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 
-/// Device address used by every test client.
 const DEVICE_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2));
+const DEVICE_IPV6: IpAddr = IpAddr::V6(Ipv6Addr::new(0xfd00, 0xbeef, 0, 0, 0, 0, 0, 2));
 
-/// One TCP segment inside an IPv4 packet, as the device would emit it (the
+fn tcp_device_ip(destination: IpAddr) -> IpAddr {
+    if destination.is_ipv4() {
+        DEVICE_IP
+    } else {
+        DEVICE_IPV6
+    }
+}
+
+/// One TCP segment inside an IP packet, as the device would emit it (the
 /// crate's own builder is `pub(crate)`, so the test carries the 20-byte header
 /// construction and lets `ipstack::transport_checksum` fill the checksum).
 #[allow(clippy::too_many_arguments)]
@@ -203,7 +211,7 @@ impl Device {
         payload: &[u8],
     ) {
         self.send(&tcp_packet(
-            DEVICE_IP,
+            tcp_device_ip(dst.ip()),
             dst.ip(),
             src_port,
             dst.port(),
@@ -324,10 +332,181 @@ async fn tcp_stream_crosses_the_tunnel_in_both_directions() {
         .unwrap();
     assert_eq!(read, 4);
 
+    // The server can finish before the tunnel emits the return FIN.
+    device.wait_tcp(port, target, FLAG_FIN | FLAG_ACK).await;
     let stats = device.tunnel.stats();
     assert_eq!(stats.tcp_opened, 1, "{stats:?}");
-    assert!(stats.out_packets >= 3, "{stats:?}");
     device.tunnel.stop();
+}
+
+fn tls_client_hello(host: &'static str) -> Vec<u8> {
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
+    let mut connection = rustls::ClientConnection::new(
+        Arc::new(config),
+        rustls::pki_types::ServerName::try_from(host).unwrap(),
+    )
+    .unwrap();
+    let mut payload = Vec::new();
+    connection.write_tls(&mut payload).unwrap();
+    payload
+}
+
+fn missing_fake_ip_sniffer_config(range: &str, sniffer: &str, rules: &str) -> String {
+    format!(
+        r#"mixed-port: {}
+ipv6: true
+hosts: {{'sniff-v4.test': 127.0.0.1, 'sniff-v6.test': '::1'}}
+dns:
+  enable: true
+  use-hosts: false
+  ipv6: true
+  enhanced-mode: fake-ip
+  fake-ip-range: {range}
+  fake-ip-range6: 'fd00:beef::1/96'
+  nameserver: ['rcode://name_error']
+sniffer:
+{sniffer}
+rules: {rules}
+"#,
+        free_port(),
+    )
+}
+
+const SNIFFED_HTTP: &[u8] = b"GET / HTTP/1.1\r\nHost: sniff-v4.test\r\n\r\n";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tcp_missing_fake_ip_mapping_recovers_http_and_tls_for_both_families() {
+    let ipv4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ipv6 = TcpListener::bind("[::1]:0").await.unwrap();
+    let port4 = ipv4.local_addr().unwrap().port();
+    let port6 = ipv6.local_addr().unwrap().port();
+    let config = missing_fake_ip_sniffer_config(
+        "198.19.0.1/16",
+        &format!(
+            "  enable: true\n  parse-pure-ip: true\n  sniff:\n    HTTP: {{ports: [{port4}]}}\n    TLS: {{ports: [{port6}]}}"
+        ),
+        "['DOMAIN,sniff-v4.test,DIRECT', 'DOMAIN,sniff-v6.test,DIRECT', 'MATCH,REJECT']",
+    );
+    let device = Device::start(&config, TunnelOptions::default());
+    let tls = tls_client_hello("sniff-v6.test");
+    for (ip, listener, payload, prefix) in [
+        ("198.19.0.4".parse().unwrap(), &ipv4, SNIFFED_HTTP, 19),
+        ("fd00:beef::4".parse().unwrap(), &ipv6, tls.as_slice(), 9),
+        (IpAddr::V4(Ipv4Addr::LOCALHOST), &ipv4, SNIFFED_HTTP, 19),
+    ] {
+        // No DNS request has allocated either fake address. The host rule is
+        // the only way to reach the real listener.
+        let target = SocketAddr::new(ip, listener.local_addr().unwrap().port());
+        let source = device.next_port();
+        device.send_tcp(source, target, 1000, 0, FLAG_SYN, &[]);
+        let packets = device.wait_tcp(source, target, FLAG_SYN | FLAG_ACK).await;
+        let syn_ack = packet_for(&packets, source, target, FLAG_SYN | FLAG_ACK).unwrap();
+        let ack = syn_ack.seq.wrapping_add(1);
+        device.send_tcp(
+            source, target, 1001, ack, FLAG_ACK | FLAG_PSH, &payload[..prefix],
+        );
+        device.send_tcp(
+            source,
+            target,
+            1001 + prefix as u32,
+            ack,
+            FLAG_ACK | FLAG_PSH,
+            &payload[prefix..],
+        );
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut received = vec![0; payload.len()];
+            socket.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, payload);
+            socket.write_all(b"accepted").await.unwrap();
+        })
+        .await
+        .expect("sniffed hostname reaches the configured real endpoint with the full prefix");
+        device.sink
+            .wait_for(|packets| {
+                packets.iter().any(|packet| {
+                    parse_segment(packet).is_ok_and(|segment| {
+                        segment.src == target.ip()
+                            && segment.dst == tcp_device_ip(target.ip())
+                            && segment.dst_port == source
+                            && segment.payload == b"accepted"
+                    })
+                })
+            })
+            .await;
+    }
+    assert_eq!(device.tunnel.stats().tcp_rejected, 0);
+    device.tunnel.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tcp_missing_fake_ip_mapping_without_usable_sniff_does_not_dial() {
+    // Both the fake address and the sniffed host are loopback. A wildcard
+    // listener catches either kind of erroneous dial without external traffic.
+    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let target = SocketAddr::new(
+        "127.0.0.4".parse().unwrap(),
+        listener.local_addr().unwrap().port(),
+    );
+    let port = target.port();
+    let enabled = format!("  enable: true\n  parse-pure-ip: true\n  sniff: {{HTTP: {{ports: [{port}]}}}}");
+    let other_port = if port == 80 { 81 } else { 80 };
+    for (case, sniffer, payload) in [
+        ("disabled", "  enable: false".into(), SNIFFED_HTTP),
+        (
+            "pure IP disabled",
+            format!("  enable: true\n  force-dns-mapping: true\n  sniff: {{HTTP: {{ports: [{port}]}}}}"),
+            SNIFFED_HTTP,
+        ),
+        (
+            "port excluded",
+            format!("  enable: true\n  parse-pure-ip: true\n  sniff: {{HTTP: {{ports: [{other_port}]}}}}"),
+            SNIFFED_HTTP,
+        ),
+        ("source excluded", format!("{enabled}\n  skip-src-address: ['198.18.0.2/32']"), SNIFFED_HTTP),
+        ("destination excluded", format!("{enabled}\n  skip-dst-address: ['127.0.0.4/32']"), SNIFFED_HTTP),
+        ("domain excluded", format!("{enabled}\n  skip-domain: ['sniff-v4.test']"), SNIFFED_HTTP),
+        ("rewrite disabled", format!("{enabled}\n  override-destination: false"), SNIFFED_HTTP),
+        ("non-HTTP/TLS", enabled.clone(), b"\x01plain TCP".as_slice()),
+        ("incomplete prefix", enabled, b"GET / HTTP/1.1\r\nHost: sniff-v4.test".as_slice()),
+    ] {
+        let config = missing_fake_ip_sniffer_config("127.0.0.1/29", &sniffer, "['MATCH,DIRECT']");
+        let device = Device::start(&config, TunnelOptions::default());
+        let source = device.next_port();
+        device.send_tcp(source, target, 1000, 0, FLAG_SYN, &[]);
+        let packets = device.wait_tcp(source, target, FLAG_SYN | FLAG_ACK).await;
+        let syn_ack = packet_for(&packets, source, target, FLAG_SYN | FLAG_ACK).unwrap();
+        if packet_for(&packets, source, target, FLAG_RST).is_none() {
+            let packet = tcp_packet(
+                DEVICE_IP,
+                target.ip(),
+                source,
+                port,
+                1001,
+                syn_ack.seq.wrapping_add(1),
+                FLAG_ACK | FLAG_PSH,
+                payload,
+            );
+            // Policy can reset the flow before the next segment arrives.
+            // Check the device-visible reset and the outbound listener.
+            let _ = device.tunnel.ingest(&packet);
+            tokio::time::timeout(Duration::from_secs(2), device.wait_tcp(source, target, FLAG_RST))
+                .await
+                .unwrap_or_else(|_| panic!("{case}: missing mapping was not refused within the sniff budget"));
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), listener.accept()).await.is_err(),
+            "{case}: missing mapping produced an outbound connection",
+        );
+        device.tunnel.stop();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -386,20 +565,8 @@ rules: ['DOMAIN,original.test,REJECT', 'DOMAIN-SUFFIX,test,DIRECT', 'MATCH,REJEC
     let target = SocketAddr::from((address, port));
 
     let http = |host| format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").into_bytes();
-    let tls = |host: &'static str| {
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions().unwrap()
-            .with_root_certificates(rustls::RootCertStore::empty())
-            .with_no_client_auth();
-        let mut connection = rustls::ClientConnection::new(
-            Arc::new(config), rustls::pki_types::ServerName::try_from(host).unwrap(),
-        ).unwrap();
-        let mut payload = Vec::new();
-        connection.write_tls(&mut payload).unwrap();
-        payload
-    };
     let allowed_http = http("allowed-http.test");
-    let allowed_tls = tls("allowed-tls.test");
+    let allowed_tls = tls_client_hello("allowed-tls.test");
     let expected = [allowed_http.clone(), allowed_tls.clone()];
     let server = tokio::spawn(async move {
         for payload in expected {
@@ -413,7 +580,7 @@ rules: ['DOMAIN,original.test,REJECT', 'DOMAIN-SUFFIX,test,DIRECT', 'MATCH,REJEC
     for (payload, allowed) in [
         (http("blocked-http.test"), false),
         (allowed_http, true),
-        (tls("blocked-tls.test"), false),
+        (tls_client_hello("blocked-tls.test"), false),
         (allowed_tls, true),
     ] {
         let source = device.next_port();
@@ -1686,6 +1853,7 @@ fn packet_for<'a>(
             segment.flags & flags == flags
                 && segment.dst_port == device_port
                 && segment.src_port == target.port()
-                && segment.dst == DEVICE_IP
+                && segment.src == target.ip()
+                && segment.dst == tcp_device_ip(target.ip())
         })
 }
