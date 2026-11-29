@@ -436,19 +436,21 @@ pub unsafe extern "C" fn billow_ios_vpn_stats(buf: *mut c_char, size: i32) -> i3
 }
 
 fn stats_json() -> String {
-    let (running, stats) = {
+    let (running, stats, controller_port) = {
         let tunnel = lock().tunnel.clone();
         (
             tunnel.is_some(),
             tunnel.as_ref().map(|tunnel| tunnel.stats()),
+            tunnel.as_ref().and_then(|tunnel| tunnel.controller_port()),
         )
     };
     let peak = peak_rss_bytes();
+    let resident = crate::controller::rss_bytes();
     match stats {
         Some(stats) => format!(
             concat!(
                 "{{\"running\":{},\"version\":\"{} {}\",",
-                "\"generation\":{},\"reloads\":{},\"peakRssBytes\":{},",
+                "\"generation\":{},\"reloads\":{},\"peakRssBytes\":{},\"residentBytes\":{},\"controllerPort\":{},",
                 "\"inPackets\":{},\"inBytes\":{},\"outPackets\":{},\"outBytes\":{},",
                 "\"tcpOpened\":{},\"tcpClosed\":{},\"tcpRejected\":{},\"tcpFlows\":{},",
                 "\"tcpFlowHigh\":{},\"udpDatagrams\":{},\"udpReplies\":{},\"udpFlows\":{},",
@@ -463,6 +465,8 @@ fn stats_json() -> String {
             stats.generation,
             stats.reloads,
             peak,
+            resident,
+            controller_port.unwrap_or(0),
             stats.in_packets,
             stats.in_bytes,
             stats.out_packets,

@@ -15,7 +15,7 @@ export type KernelChannel = 'stable' | 'preview'
 /** Which kernel carries traffic. Older installs have no stored value and use Mihomo. */
 export type KernelEngine = 'mihomo' | 'rust'
 export type LogLevel = 'debug' | 'info' | 'warning' | 'error'
-export type Platform = 'desktop' | 'android'
+export type Platform = 'desktop' | 'android' | 'ios'
 
 export interface ProfileItem {
   id: string
@@ -696,6 +696,8 @@ export interface IosVpnStats {
   generation: number | null
   reloads: number | null
   peakRssBytes: number | null
+  residentBytes?: number | null
+  controllerPort?: number | null
   inPackets: number | null
   inBytes: number | null
   outPackets: number | null
@@ -1683,7 +1685,7 @@ export function normalizeSnapshot(raw: unknown): Snapshot {
     failure_hint: source.failure_hint === 'port' || source.failure_hint === 'tun' ? source.failure_hint : null,
     input_error: optStr(source.input_error),
     connected: Boolean(source.connected),
-    platform: source.platform === 'android' ? 'android' : 'desktop',
+    platform: source.platform === 'android' || source.platform === 'ios' ? source.platform : 'desktop',
     tun_wanted: Boolean(source.tun_wanted),
     excluded: list(source.excluded).filter((item): item is string => typeof item === 'string'),
     included: list(source.included).filter((item): item is string => typeof item === 'string'),

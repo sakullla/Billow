@@ -74,13 +74,18 @@ fn provider_for(fingerprint: Option<&str>) -> Arc<CryptoProvider> {
 pub struct ClientTls {
     roots: Arc<RootCertStore>,
     extra: usize,
+    #[cfg(target_os = "ios")]
+    extra_der: Vec<CertificateDer<'static>>,
 }
 
 impl ClientTls {
     pub fn new(extra: &[rustls_pki_types::CertificateDer<'static>]) -> ClientTls {
         let mut store = RootCertStore::empty();
-        let native = rustls_native_certs::load_native_certs();
-        let _ = store.add_parsable_certificates(native.certs);
+        #[cfg(not(target_os = "ios"))]
+        {
+            let native = rustls_native_certs::load_native_certs();
+            let _ = store.add_parsable_certificates(native.certs);
+        }
         #[cfg(target_os = "android")]
         if std::env::var_os("SSL_CERT_FILE").is_none() && std::env::var_os("SSL_CERT_DIR").is_none() {
             // Conscrypt owns the system roots on recent Android releases.
@@ -93,10 +98,29 @@ impl ClientTls {
         }
         let before = store.len();
         let _ = store.add_parsable_certificates(extra.to_vec());
-        let extra = store.len() - before;
+        let extra_count = store.len() - before;
         ClientTls {
             roots: Arc::new(store),
-            extra,
+            extra: extra_count,
+            #[cfg(target_os = "ios")]
+            extra_der: extra.to_vec(),
+        }
+    }
+
+    fn server_verifier(&self, provider: Arc<CryptoProvider>) -> io::Result<Arc<dyn ServerCertVerifier>> {
+        #[cfg(target_os = "ios")]
+        {
+            // iOS exposes system trust through Security.framework. Its sandbox
+            // has no Unix CA directory for rustls-native-certs to enumerate.
+            let verifier = rustls_platform_verifier::Verifier::new_with_extra_roots(
+                self.extra_der.iter().cloned(), provider,
+            ).map_err(io::Error::other)?;
+            Ok(Arc::new(verifier))
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            Ok(WebPkiServerVerifier::builder_with_provider(self.roots.clone(), provider)
+                .build().map_err(io::Error::other)?)
         }
     }
 
@@ -311,7 +335,7 @@ impl ServerCertVerifier for PinnedVerifier {
 /// `sni`/`server` (pinned `ca.NewNameCertVerifier`).
 #[derive(Debug)]
 struct NameVerifier {
-    inner: Arc<WebPkiServerVerifier>,
+    inner: Arc<dyn ServerCertVerifier>,
     name: ServerName<'static>,
 }
 
@@ -432,15 +456,8 @@ pub fn jls_quic_client_config(
     alpn: &[String],
     state: Arc<crate::outbound::jls::JlsState>,
 ) -> io::Result<Arc<ClientConfig>> {
-    use rustls::client::WebPkiServerVerifier;
-
     let provider = crate::outbound::jls::provider();
-    let inner: Arc<dyn ServerCertVerifier> = WebPkiServerVerifier::builder_with_provider(
-        Arc::new(tls.roots().clone()),
-        provider.clone(),
-    )
-    .build()
-    .map_err(io::Error::other)?;
+    let inner = tls.server_verifier(provider.clone())?;
     let verifier = Arc::new(crate::outbound::jls::JlsVerifier::new(inner, state));
     let builder = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -466,8 +483,6 @@ pub fn jls_tcp_client_config(
     tls: &ClientTls,
     state: Arc<crate::outbound::jls::JlsState>,
 ) -> io::Result<Arc<ClientConfig>> {
-    use rustls::client::WebPkiServerVerifier;
-
     let provider = crate::outbound::jls::provider();
     let inner: Arc<dyn ServerCertVerifier> = if let Some(pins) = &settings.fingerprint {
         Arc::new(PinnedVerifier {
@@ -482,17 +497,12 @@ pub fn jls_tcp_client_config(
                 format!("invalid name-cert-verify '{name}': {error}"),
             )
         })?;
-        let inner =
-            WebPkiServerVerifier::builder_with_provider(Arc::new(tls.roots().clone()), provider)
-                .build()
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+        let inner = tls.server_verifier(provider)?;
         Arc::new(NameVerifier { inner, name })
     } else if settings.skip_cert_verify {
         Arc::new(AcceptAny { provider })
     } else {
-        WebPkiServerVerifier::builder_with_provider(Arc::new(tls.roots().clone()), provider)
-            .build()
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?
+        tls.server_verifier(provider)?
     };
     let verifier = Arc::new(crate::outbound::jls::JlsVerifier::new(inner, state));
     let builder = ClientConfig::builder_with_provider(crate::outbound::jls::provider())
@@ -567,12 +577,7 @@ fn client_config_with(
                 format!("invalid name-cert-verify '{name}': {error}"),
             )
         })?;
-        let inner = WebPkiServerVerifier::builder_with_provider(
-            Arc::new(tls.roots().clone()),
-            provider.clone(),
-        )
-        .build()
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+        let inner = tls.server_verifier(provider.clone())?;
         builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NameVerifier {
@@ -584,7 +589,10 @@ fn client_config_with(
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AcceptAny { provider }))
     } else {
-        builder.with_root_certificates(tls.roots().clone())
+        #[cfg(target_os = "ios")]
+        { builder.dangerous().with_custom_certificate_verifier(tls.server_verifier(provider)?) }
+        #[cfg(not(target_os = "ios"))]
+        { builder.with_root_certificates(tls.roots().clone()) }
     };
     let mut config = match client_auth(settings)? {
         Some((certs, key)) => builder

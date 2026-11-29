@@ -116,6 +116,8 @@ struct ProviderStats: Codable {
     var generation: UInt64?
     var reloads: UInt64?
     var peakRssBytes: UInt64?
+    var residentBytes: UInt64?
+    var controllerPort: UInt16?
     var inPackets: UInt64?
     var inBytes: UInt64?
     var outPackets: UInt64?

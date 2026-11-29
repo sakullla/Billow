@@ -79,6 +79,9 @@ typenum.workspace = true
 uuid.workspace = true
 x25519-dalek.workspace = true
 
+[target.'cfg(target_os = "ios")'.dependencies]
+rustls-platform-verifier = "0.7"
+
 [[test]]
 # The packet-tunnel integration test needs the data plane.
 name = "ios_tunnel"

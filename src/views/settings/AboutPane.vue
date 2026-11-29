@@ -27,7 +27,7 @@ function openRepo() {
       <p class="muted">{{ tr('跨平台代理客户端 · GPL-3.0') }}</p>
       <p class="about-hero-versions mono">
         <span>v{{ app?.version ?? '—' }}</span>
-        <span>{{ kernel.version ? `${kernel.label} ${kernel.version}` : kernel.label }}</span>
+        <span v-if="kernel.version">{{ kernel.version }}</span>
       </p>
     </div>
     <button type="button" class="btn ghost sm" :title="REPO_URL" data-testid="open-repo" @click="openRepo">

@@ -34,6 +34,8 @@ import type { Mode, NodeGroup, ProfileItem } from '../lib/types'
 defineProps<{ compact?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
+const connected = store.connected
+const desktop = computed(() => !store.isAndroid.value && !store.isIos.value)
 const profile = computed(() => store.current.value)
 const activeProfileLabel = computed(
   () => profile.value?.name ?? (snap.value.custom_profile_active ? t('customNodes.standaloneActive') : null),
@@ -50,8 +52,8 @@ const MODE_OPTIONS = MODES.map(({ id, label, icon }) => ({ id, label, icon }))
 
 const status = computed(() => {
   if (store.restarting.value) return { word: tr('重启中'), tone: 'pending' }
-  if (store.connecting.value) return { word: snap.value.connected ? tr('断开中') : tr('连接中'), tone: 'pending' }
-  if (snap.value.connected) return { word: tr('已连接'), tone: 'on' }
+  if (store.connecting.value) return { word: connected.value ? tr('断开中') : tr('连接中'), tone: 'pending' }
+  if (connected.value) return { word: tr('已连接'), tone: 'on' }
   return { word: tr('未连接'), tone: 'off' }
 })
 
@@ -59,8 +61,8 @@ const status = computed(() => {
 const connectLabel = computed(() => {
   if (!store.hasProfiles.value) return tr('添加配置')
   if (store.restarting.value) return tr('重启中')
-  if (store.connecting.value) return snap.value.connected ? tr('断开中') : tr('连接中')
-  return snap.value.connected ? tr('断开') : tr('连接')
+  if (store.connecting.value) return connected.value ? tr('断开中') : tr('连接中')
+  return connected.value ? tr('断开') : tr('连接')
 })
 const connectIcon = computed(() => (store.hasProfiles.value ? 'power' : 'plus'))
 
@@ -379,10 +381,8 @@ const runtime = computed(() => {
   if (snap.value.kernel_uptime_secs != null) {
     items.push({ key: 'uptime', get label() { return tr('运行时长') }, value: uptimeText(snap.value.kernel_uptime_secs) })
   }
-  const engine = snap.value.running_engine ?? snap.value.engine
-  const version = snap.value.engine_version ?? store.engines.value?.[engine].version
-    ?? (engine === 'mihomo' ? store.kernel.value.version : null)
-  if (version) items.push({ key: 'kernel', get label() { return tr('内核版本') }, value: `${engine === 'rust' ? 'Rust' : 'Mihomo'} ${version}` })
+  const version = store.displayedKernel.value.version
+  if (version) items.push({ key: 'kernel', get label() { return tr('内核版本') }, value: version })
   return items
 })
 
@@ -394,7 +394,8 @@ const takeoverSummary = computed(() => {
   return on.length ? tr('{0} 已开启', { 0: on.join(' · ') }) : tr('未接管系统流量')
 })
 
-const takeoverOn = computed(() => (store.isAndroid.value ? snap.value.vpn : snap.value.system_proxy || snap.value.tun))
+const takeoverOn = computed(() => store.isIos.value ? connected.value
+  : store.isAndroid.value ? snap.value.vpn : snap.value.system_proxy || snap.value.tun)
 const showBareTakeoverActions = computed(() => snap.value.kernel_running && !takeoverOn.value && !store.connecting.value)
 
 const proxySubtitle = computed(() => {
@@ -418,6 +419,7 @@ const tunSubtitle = computed(() => {
 /** The hero's first line answers "is my traffic going through Billow?", not just "is the kernel up?". */
 const heroEyebrow = computed(() => {
   if (store.connecting.value) return tr('请稍候')
+  if (store.isIos.value) return connected.value ? tr('VPN 已接管设备流量') : tr('VPN 未开启')
   if (!snap.value.kernel_running) return tr('代理未运行')
   if (store.isAndroid.value) {
     return snap.value.vpn ? tr('VPN 已接管设备流量') : tr('VPN 未开启 · 未接管设备流量')
@@ -580,7 +582,7 @@ onBeforeUnmount(() => {
           </span>
           <div class="hero-pills-right">
             <button
-              v-if="!store.isAndroid.value && snap.mixed_port"
+              v-if="desktop && snap.mixed_port"
               type="button"
               class="hero-port-btn mono"
               :class="{ copied: portCopied }"
@@ -784,7 +786,7 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <div v-if="!store.isAndroid.value" class="control-block takeover" data-testid="takeover-card">
+            <div v-if="desktop" class="control-block takeover" data-testid="takeover-card">
               <header class="control-head">
                 <h2>{{ tr('流量接管') }}</h2>
                 <p

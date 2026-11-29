@@ -140,7 +140,17 @@ const backLabel = computed(() => {
 })
 
 function goBack() {
-  const previous = backTo.value ?? (hasConnectionReturn.value ? 'connections' : hasRuleReturn.value ? 'rules' : null)
+  const previous = hasConnectionReturn.value ? 'connections' : hasRuleReturn.value ? 'rules' : backTo.value
+  if (store.isIos.value) {
+    const target = previous ?? (showBack.value ? 'settings' : null)
+    if (target === null) return
+    const index = pageStack.lastIndexOf(target)
+    pageStack.splice(index < 0 ? 0 : index)
+    backTo.value = pageStack.at(-1) ?? null
+    ignorePageHistory = target !== store.page.value
+    store.go(target)
+    return
+  }
   if (historyReady && previous != null && guardActive && layerDepth() === 0) {
     window.history.back()
     return
@@ -301,6 +311,14 @@ function onFile(event: Event) {
   input.value = ''
 }
 
+const zoomEvents = ['touchstart', 'touchmove', 'gesturestart', 'gesturechange'] as const
+
+function preventMobileZoom(event: Event) {
+  if ((!compact.value && !store.isIos.value && !store.isAndroid.value) || !event.cancelable) return
+  if ('touches' in event && (event as TouchEvent).touches.length < 2) return
+  event.preventDefault()
+}
+
 function onDrop(event: DragEvent) {
   dragging.value = false
   void addFile(event.dataTransfer?.files?.[0])
@@ -308,6 +326,14 @@ function onDrop(event: DragEvent) {
 
 // ── Command palette ──
 const isAndroid = computed(() => store.isAndroid.value)
+watch(
+  [compact, store.isIos, store.isAndroid],
+  ([small, ios, android]) => {
+    document.documentElement.toggleAttribute('data-ios-compact', small && ios)
+    document.documentElement.toggleAttribute('data-mobile-gestures', small || ios || android)
+  },
+  { immediate: true },
+)
 
 function onPaletteNavigate(page: string) {
   paletteOpen.value = false
@@ -572,7 +598,7 @@ function replaceHistory(state: BillowHistoryState) {
 
 /** Keep exactly one sentinel above the current URL while the app can go back. */
 function ensureGuard() {
-  if (!historyReady || guardActive) return
+  if (!historyReady || guardActive || store.isIos.value) return
   guardActive = true
   pushHistory({ billow: 'guard' })
 }
@@ -602,13 +628,27 @@ watch(
 )
 
 /** Phone settings sub-page back: consume the recorded step when it is on top, else just switch. */
-provide('settingsBack', () => {
+function settingsBack() {
+  if (store.isIos.value) {
+    if (pageStack.at(-1) === 'settings') pageStack.pop()
+    backTo.value = pageStack.at(-1) ?? null
+    store.settingsTab.value = 'home'
+    return
+  }
   if (historyReady && guardActive && pageStack[pageStack.length - 1] === 'settings') {
     window.history.back()
     return
   }
   store.settingsTab.value = 'home'
-})
+}
+provide('settingsBack', settingsBack)
+
+function onIosBack() {
+  if (!historyReady || !store.isIos.value) return
+  if (layerDepth() > 0) dismissTopLayer()
+  else if (store.page.value === 'settings' && store.settingsTab.value !== 'home') settingsBack()
+  else goBack()
+}
 
 /** Layer depth is the single source of truth; never infer it from popstate state. */
 function handleLayerDepth(depth: number) {
@@ -682,6 +722,8 @@ onMounted(async () => {
   window.addEventListener('resize', onResize)
   window.addEventListener('popstate', onPopState)
   document.addEventListener('contextmenu', onGlobalContextMenu)
+  for (const event of zoomEvents) document.addEventListener(event, preventMobileZoom, { capture: true, passive: false })
+  window.addEventListener('billow-ios-back', onIosBack)
   releaseLayerWatch = onLayerChange(handleLayerDepth)
   await store.start()
   if (!unmounted) initHistory()
@@ -690,6 +732,10 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize)
   window.removeEventListener('popstate', onPopState)
   document.removeEventListener('contextmenu', onGlobalContextMenu)
+  for (const event of zoomEvents) document.removeEventListener(event, preventMobileZoom, true)
+  window.removeEventListener('billow-ios-back', onIosBack)
+  document.documentElement.removeAttribute('data-mobile-gestures')
+  document.documentElement.removeAttribute('data-ios-compact')
   releaseLayerWatch?.()
   releaseLayerWatch = null
   releaseInsets?.()
@@ -939,8 +985,8 @@ defineExpose({ store })
 
     <CommandPalette
       :open="paletteOpen"
-      :platform="isAndroid ? 'android' : 'desktop'"
-      :connected="snap.connected"
+      :platform="store.isIos.value ? 'ios' : isAndroid ? 'android' : 'desktop'"
+      :connected="store.connected.value"
       :kernel-running="snap.kernel_running"
       :has-profiles="store.hasProfiles.value"
       :system-proxy="snap.system_proxy"
@@ -983,7 +1029,7 @@ defineExpose({ store })
             </div>
           </dl>
         </section>
-        <HotkeySection v-if="!isAndroid" />
+        <HotkeySection v-if="!isAndroid && !store.isIos.value" />
       </div>
     </Modal>
 

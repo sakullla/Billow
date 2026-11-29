@@ -404,6 +404,23 @@ impl Tunnel {
     ) -> Result<Tunnel, String> {
         let loaded = crate::config::load_config(config_yaml, &config_path.display().to_string())
             .map_err(|error| format!("configuration: {error}"))?;
+        #[cfg(target_os = "ios")]
+        let log_bus = {
+            static BUS: std::sync::OnceLock<crate::LogBus> = std::sync::OnceLock::new();
+            Some(BUS.get_or_init(|| {
+                let bus = crate::LogBus::new();
+                let level = match loaded.config.log_level.as_deref() {
+                    Some("debug") => tracing::Level::DEBUG,
+                    Some("warning") => tracing::Level::WARN,
+                    Some("silent" | "error") => tracing::Level::ERROR,
+                    _ => tracing::Level::INFO,
+                };
+                crate::install_line_logger(level, bus.clone(), false);
+                bus
+            }).clone())
+        };
+        #[cfg(not(target_os = "ios"))]
+        let log_bus = None;
         let (kernel, warnings) = Kernel::start_with_options(
             &loaded,
             Some(options.geodata_dir.clone().unwrap_or_else(|| base_dir.clone())),
@@ -411,7 +428,7 @@ impl Tunnel {
             options.limits,
             &KernelOptions {
                 cache_dir: Some(base_dir.clone()),
-                log_bus: None,
+                log_bus,
             },
         )
         .map_err(|error| format!("kernel start: {error}"))?;
@@ -812,6 +829,13 @@ impl Tunnel {
     }
 
     /// Live counters for the extension (`billow_ios_vpn_stats`).
+    #[cfg(feature = "ios-vpn")]
+    pub(crate) fn controller_port(&self) -> Option<u16> {
+        let core = self.inner.core.upgrade()?;
+        let address = core.controller_updates.borrow().addresses().0?;
+        (address.ip().is_loopback() || address.ip().is_unspecified()).then_some(address.port())
+    }
+
     pub fn stats(&self) -> TunnelStats {
         let stats = &self.inner.stats;
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);

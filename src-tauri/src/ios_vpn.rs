@@ -78,6 +78,12 @@ pub struct IosEngineState {
     pub connected: bool,
     pub version: Option<String>,
     pub engine_version: Option<String>,
+    pub resource_dir: Option<std::path::PathBuf>,
+    pub started_at_ms: Option<u64>,
+    pub resident_bytes: Option<u64>,
+    pub controller_port: Option<u16>,
+    pub in_bytes: Option<u64>,
+    pub out_bytes: Option<u64>,
     pub last_error: Option<String>,
 }
 
@@ -116,6 +122,8 @@ pub struct IosStats {
     pub generation: Option<u64>,
     pub reloads: Option<u64>,
     pub peak_rss_bytes: Option<u64>,
+    pub resident_bytes: Option<u64>,
+    pub controller_port: Option<u16>,
     pub in_packets: Option<u64>,
     pub in_bytes: Option<u64>,
     pub out_packets: Option<u64>,
@@ -312,7 +320,11 @@ fn run<T: Send + 'static>(
 
 #[tauri::command]
 pub async fn ios_vpn_engines() -> Result<Vec<IosEngineState>, IosVpnError> {
-    run(|| decode(dispatch(&PlatformTransport, &HostRequest::new("engines"))?)).await
+    run(engine_states).await
+}
+
+pub(crate) fn engine_states() -> Result<Vec<IosEngineState>, IosVpnError> {
+    decode(dispatch(&PlatformTransport, &HostRequest::new("engines"))?)
 }
 
 #[tauri::command]

@@ -46,6 +46,106 @@ afterEach(() => {
 })
 
 describe('phone layout', () => {
+  it('blocks two-finger zoom on phone pages and teleported sheets but leaves one-finger gestures alone', async () => {
+    const { wrapper } = await mountPhone({ platform: 'android' })
+    const store = storeOf(wrapper)
+    function touch(target: Element, kind: string, fingers: number) {
+      const event = new Event(kind, { bubbles: true, cancelable: true })
+      Object.defineProperty(event, 'touches', { value: Array(fingers).fill({}) })
+      target.dispatchEvent(event)
+      return event.defaultPrevented
+    }
+    for (const page of ['home', 'proxies', 'settings'] as const) {
+      store.go(page)
+      await flushPromises()
+      const content = wrapper.get('.main .page').element
+      expect(touch(content, 'touchstart', 1)).toBe(false)
+      expect(touch(content, 'touchmove', 1)).toBe(false)
+      expect(touch(content, 'touchstart', 2)).toBe(true)
+      expect(touch(content, 'touchmove', 2)).toBe(true)
+    }
+    store.adding.value = true
+    await flushPromises()
+    const sheet = document.body.querySelector('[role="dialog"]')!
+    expect(touch(sheet, 'touchmove', 2)).toBe(true)
+    expect(sheet.dispatchEvent(new Event('gesturestart', { bubbles: true, cancelable: true }))).toBe(false)
+  })
+
+  it('uses the same destination for an iOS edge swipe and the visible back button', async () => {
+    const { wrapper } = await mountPhone({ os: 'ios' })
+    const store = storeOf(wrapper)
+    const back = async () => {
+      window.dispatchEvent(new Event('billow-ios-back'))
+      await flushPromises()
+    }
+    store.go('profiles')
+    await flushPromises()
+    store.go('resources')
+    await flushPromises()
+    await wrapper.get('[data-testid="page-back"]').trigger('click')
+    const buttonDestination = store.page.value
+    expect(buttonDestination).toBe('profiles')
+    store.go('resources')
+    await flushPromises()
+    store.adding.value = true
+    await flushPromises()
+    await back()
+    expect(store.adding.value).toBe(false)
+    expect(store.page.value).toBe('resources')
+    await back()
+    expect(store.page.value).toBe(buttonDestination)
+
+    store.go('settings')
+    await flushPromises()
+    await wrapper.get('[data-testid="open-kernel"]').trigger('click')
+    await back()
+    expect(store.page.value).toBe('settings')
+    expect(store.settingsTab.value).toBe('home')
+  })
+
+  it('starts and stops the embedded Rust VPN from the iOS home screen', async () => {
+    const { wrapper, backend } = await mountPhone({ os: 'ios' })
+    expect(document.documentElement.hasAttribute('data-ios-compact')).toBe(true)
+    let connected = false
+    const processConnect = vi.spyOn(backend, 'connect')
+    const processDisconnect = vi.spyOn(backend, 'disconnect')
+    vi.spyOn(backend, 'iosSelected').mockResolvedValue('rust')
+    const prepare = vi.spyOn(backend, 'iosPrepareActive')
+      .mockResolvedValue({ version: 'active-profile', engines: ['rust'], files: 1 })
+    const vpnConnect = vi.spyOn(backend, 'iosConnect').mockImplementation(async () => { connected = true })
+    const vpnDisconnect = vi.spyOn(backend, 'iosDisconnect').mockImplementation(async () => { connected = false })
+    vi.spyOn(backend, 'iosEngines').mockImplementation(async () => [{
+      engine: 'rust', installed: true, connected, version: 'active-profile', engineVersion: '0.1.3', lastError: null,
+    }])
+
+    await connect(wrapper)
+    expect(prepare).toHaveBeenCalledWith(undefined, 'rust')
+    expect(vpnConnect).toHaveBeenCalledWith('rust', 'active-profile')
+    expect(processConnect).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="status"]').text()).toBe('已连接')
+    expect(wrapper.find('[data-testid="takeover-card"]').exists()).toBe(false)
+
+    const store = storeOf(wrapper)
+    expect(store.snapshot.value).toMatchObject({ connected: true, kernel_running: true, vpn: true, running_engine: 'rust' })
+    for (const page of ['proxies', 'connections', 'resources'] as const) {
+      store.go(page)
+      await settle(50)
+      expect(wrapper.text()).not.toContain('立即连接')
+    }
+    store.go('home')
+    await settle(50)
+
+    await connect(wrapper)
+    expect(vpnDisconnect).toHaveBeenCalledOnce()
+    expect(processDisconnect).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="status"]').text()).toBe('未连接')
+
+    prepare.mockRejectedValueOnce({ code: 3, domain: 'app.billow.client.ios_vpn', message: 'App Group unavailable' })
+    await connect(wrapper)
+    expect(wrapper.get('[data-testid="home-failure"]').text()).toContain('App Group unavailable')
+    expect(vpnConnect).toHaveBeenCalledTimes(1)
+  })
+
   it('keeps list ends reachable above the dock and inside the picker sheet (R8)', () => {
     // Layout is absent in happy-dom, so guard the rules that create the clearance.
     const css = readFileSync(resolve(process.cwd(), 'src/styles.css'), 'utf8')
@@ -79,6 +179,7 @@ describe('phone layout', () => {
 
   it('lets Android users switch to Rust in the kernel settings pane', async () => {
     const { wrapper, backend } = await mountPhone({ platform: 'android' })
+    expect(document.documentElement.hasAttribute('data-ios-compact')).toBe(false)
     const setEngine = vi.spyOn(backend, 'setEngine')
     const store = storeOf(wrapper)
     store.go('settings')
@@ -102,7 +203,7 @@ describe('phone layout', () => {
     await switching
     await connect(wrapper)
 
-    expect(wrapper.get('[data-testid="runtime-kernel"]').text()).toContain('Rust 0.1.0')
+    expect(wrapper.get('[data-testid="runtime-kernel"]').text()).toContain('0.1.0')
     store.openSettings('kernel')
     await flushPromises()
     const card = wrapper.get('[data-testid="engine-card"]')

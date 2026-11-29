@@ -548,3 +548,9 @@ export function hostOf(url: string): string {
     return url
   }
 }
+
+
+/** Kernel identity strings can include the executable name before the version. */
+export function formatKernelVersion(raw: string | null | undefined): string | null {
+  return raw?.trim().replace(/^(?:billow-rust|billow-kernel|mihomo|clash\.meta)\s+/i, '').replace(/^v(?=\d+\.\d+)/, '') || null
+}

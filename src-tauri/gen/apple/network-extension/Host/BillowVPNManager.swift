@@ -39,22 +39,24 @@ final class BillowVPNManager {
     /// Whether the appex ships in this build. `manager.status(of:)` only proves
     /// that an extension answered, so a not-yet-started or failing extension
     /// must not be reported as missing.
-    func isInstalled(_ engine: Engine) -> Bool {
-        guard let plugins = Bundle.main.builtInPlugInsURL else { return false }
-        let url = plugins.appendingPathComponent("\(engine.bundleName).appex", isDirectory: true)
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
-              isDirectory.boolValue else {
-            return false
-        }
-        return Bundle(url: url)?.bundleIdentifier == engine.bundleId
+    func extensionBundle(_ engine: Engine) -> Bundle? {
+        guard let plugins = Bundle.main.builtInPlugInsURL,
+              let bundle = Bundle(url: plugins.appendingPathComponent("\(engine.bundleName).appex")),
+              bundle.bundleIdentifier == engine.bundleId else { return nil }
+        return bundle
     }
+
+    func isInstalled(_ engine: Engine) -> Bool { extensionBundle(engine) != nil }
 
     // MARK: - Configuration management
 
-    func manager(for engine: Engine) async throws -> NETunnelProviderManager {
+    private func existingManager(for engine: Engine) async throws -> NETunnelProviderManager? {
         let managers = try await NETunnelProviderManager.loadAllFromPreferences()
-        if let existing = managers.first(where: { ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == engine.bundleId }) {
+        return managers.first { ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == engine.bundleId }
+    }
+
+    func manager(for engine: Engine) async throws -> NETunnelProviderManager {
+        if let existing = try await existingManager(for: engine) {
             return existing
         }
         let manager = NETunnelProviderManager()
@@ -91,14 +93,19 @@ final class BillowVPNManager {
 
     func disconnect() async throws {
         let managers = try await NETunnelProviderManager.loadAllFromPreferences()
-        for manager in managers {
+        for manager in managers where manager.connection.status != .invalid && manager.connection.status != .disconnected {
             manager.connection.stopVPNTunnel()
+            let state = try await waitForState(.disconnected, connection: manager.connection, timeout: 5)
+            guard state == .disconnected || state == .invalid else {
+                throw BillowVPNError.make(.providerFailed, "VPN did not disconnect (status \(state.rawValue))")
+            }
         }
     }
 
     func status(of engine: Engine) async throws -> ProviderStatus? {
-        let manager = try await manager(for: engine)
-        guard let session = manager.connection as? NETunnelProviderSession else {
+        guard let manager = try await existingManager(for: engine),
+              manager.connection.status == .connected,
+              let session = manager.connection as? NETunnelProviderSession else {
             return nil
         }
         let data = try await send(.status, to: session)
@@ -117,14 +124,18 @@ final class BillowVPNManager {
     /// the last observed state so callers can tell "timed out" apart.
     func waitForState(_ target: NEVPNStatus, engine: Engine, timeout: TimeInterval = 30) async throws -> NEVPNStatus {
         let manager = try await manager(for: engine)
+        return try await waitForState(target, connection: manager.connection, timeout: timeout)
+    }
+
+    private func waitForState(_ target: NEVPNStatus, connection: NEVPNConnection, timeout: TimeInterval) async throws -> NEVPNStatus {
         let deadline = Date().addingTimeInterval(timeout)
-        var state = manager.connection.status
+        var state = connection.status
         while state != target && Date() < deadline {
             if state == .disconnected, target != .disconnected {
                 break
             }
             try await Task.sleep(nanoseconds: 250_000_000)
-            state = manager.connection.status
+            state = connection.status
         }
         return state
     }
@@ -141,7 +152,7 @@ final class BillowVPNManager {
     // MARK: - Selection
 
     func isConnected(engine: Engine) async -> Bool {
-        guard let manager = try? await manager(for: engine) else { return false }
+        guard let manager = try? await existingManager(for: engine) else { return false }
         return manager.connection.status == .connected
     }
 

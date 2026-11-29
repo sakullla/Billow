@@ -19,15 +19,15 @@ it('shows the packaged Rust kernel on the mobile settings and about pages', asyn
   try {
     store.start()
     await flushPromises()
-    expect(wrapper.get('.settings-phone-head p').text()).toBe('Billow Rust 0.1.2 · Rust 0.1.3')
+    expect(wrapper.get('.settings-phone-head p').text()).toBe('Billow Rust 0.1.2 · 0.1.3')
     const kernel = wrapper.get('[data-testid="open-kernel"]')
-    expect(kernel.text()).toContain('Rust 0.1.3')
+    expect(kernel.text()).toContain('0.1.3')
     expect(kernel.text()).not.toContain('Mihomo')
 
     await wrapper.get('[data-testid="open-backup"]').trigger('click')
     const about = wrapper.get('[data-testid="settings-about"]')
     expect(about.text()).toContain('Billow Rust')
-    expect(about.text()).toContain('Rust 0.1.3')
+    expect(about.text()).toContain('0.1.3')
     expect(about.text()).not.toContain('Mihomo')
   } finally {
     wrapper.unmount()

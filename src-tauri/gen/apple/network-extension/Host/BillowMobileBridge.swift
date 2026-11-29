@@ -1,4 +1,28 @@
 import Foundation
+import WebKit
+
+private final class BillowBackGesture: NSObject {
+    static let shared = BillowBackGesture()
+
+    @objc func finish(_ gesture: UIScreenEdgePanGestureRecognizer) {
+        guard gesture.state == .ended, let view = gesture.view as? WKWebView else { return }
+        let delta = gesture.translation(in: view)
+        guard delta.x > 42, delta.x > abs(delta.y) else { return }
+        view.evaluateJavaScript("window.dispatchEvent(new Event('billow-ios-back'))", completionHandler: nil)
+    }
+}
+
+@_cdecl("billow_configure_ios_gestures")
+public func billowConfigureIOSGestures(_ webview: UnsafeMutableRawPointer) {
+    let view = Unmanaged<WKWebView>.fromOpaque(webview).takeUnretainedValue()
+    view.allowsBackForwardNavigationGestures = false
+    view.scrollView.pinchGestureRecognizer?.isEnabled = false
+    let back = UIScreenEdgePanGestureRecognizer(target: BillowBackGesture.shared, action: #selector(BillowBackGesture.finish(_:)))
+    back.name = "BillowBack"
+    back.edges = .left
+    view.addGestureRecognizer(back)
+    view.scrollView.panGestureRecognizer.require(toFail: back)
+}
 
 /// C ABI between the Tauri host commands (`src-tauri/src/ios_vpn.rs`) and the
 /// NetworkExtension management code in this target.
@@ -75,6 +99,12 @@ enum BillowMobileHost {
                         "installed": state.installed,
                         "connected": state.connected,
                         "version": state.version.map { $0 as Any } ?? NSNull(),
+                        "resourceDir": state.resourceDir.map { $0 as Any } ?? NSNull(),
+                        "controllerPort": state.controllerPort.map { $0 as Any } ?? NSNull(),
+                        "residentBytes": state.residentBytes.map { $0 as Any } ?? NSNull(),
+                        "startedAtMs": state.startedAtMs.map { $0 as Any } ?? NSNull(),
+                        "inBytes": state.inBytes.map { $0 as Any } ?? NSNull(),
+                        "outBytes": state.outBytes.map { $0 as Any } ?? NSNull(),
                         "engineVersion": state.engineVersion.map { $0 as Any } ?? NSNull(),
                         "lastError": state.lastError.map { $0 as Any } ?? NSNull(),
                     ]

@@ -1284,7 +1284,7 @@ describe('App', () => {
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
 
-    expect(wrapper.find('[data-testid="runtime-kernel"]').text()).toContain('v1.19.17')
+    expect(wrapper.find('[data-testid="runtime-kernel"]').text()).toContain('1.19.17')
     expect(wrapper.find('[data-testid="runtime-connections"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="runtime-memory"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="runtime-uptime"]').exists()).toBe(false)

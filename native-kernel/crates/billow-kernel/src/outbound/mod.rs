@@ -606,9 +606,9 @@ pub fn default_interface() -> Option<String> {
 
 /// Fill `interface-name` from the process-wide physical binding when the proxy
 /// did not configure one itself.
-pub(crate) fn merge_default_interface(options: &DialerOptions) -> DialerOptions {
+pub(crate) fn merge_default_interface(options: &DialerOptions, address: IpAddr) -> DialerOptions {
     let mut merged = options.clone();
-    if merged.interface_name.is_none() {
+    if merged.interface_name.is_none() && !address.to_canonical().is_loopback() {
         merged.interface_name = default_interface();
     }
     merged
@@ -714,7 +714,7 @@ async fn connect_resolved(
     addr: SocketAddr,
     options: &DialerOptions,
 ) -> io::Result<TcpStream> {
-    let options = merge_default_interface(options);
+    let options = merge_default_interface(options, addr.ip());
     let stream = if options == DialerOptions::default() {
         TcpStream::connect(addr).await?
     } else {
@@ -753,7 +753,7 @@ pub(crate) async fn connect_bound_str(host: &str, port: u16) -> io::Result<TcpSt
 /// Bind a UDP socket with the in-scope BasicOption knobs (interface-name and
 /// routing-mark; tfo/mptcp are TCP-only).
 pub(crate) async fn bind_udp(addr: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
-    let options = merge_default_interface(&current_dialer().unwrap_or_default());
+    let options = merge_default_interface(&current_dialer().unwrap_or_default(), addr.ip());
     if options == DialerOptions::default() {
         return tokio::net::UdpSocket::bind(addr).await;
     }
@@ -787,7 +787,7 @@ pub(crate) fn udp_socket_std_blocking(
 }
 
 fn build_udp_socket(addr: SocketAddr, options: &DialerOptions) -> io::Result<socket2::Socket> {
-    let options = merge_default_interface(options);
+    let options = merge_default_interface(options, addr.ip());
     let domain = if addr.is_ipv4() {
         socket2::Domain::IPV4
     } else {
@@ -806,7 +806,7 @@ pub(crate) fn tcp_stream_std_blocking(
     addr: SocketAddr,
     timeout: Duration,
 ) -> io::Result<std::net::TcpStream> {
-    let options = merge_default_interface(&DialerOptions::default());
+    let options = merge_default_interface(&DialerOptions::default(), addr.ip());
     let domain = if addr.is_ipv4() {
         socket2::Domain::IPV4
     } else {
@@ -822,7 +822,7 @@ pub(crate) fn tcp_stream_std_blocking(
 /// Create a non-blocking TCP socket and apply tfo/mptcp/interface-name/
 /// routing-mark before connecting.
 fn dial_socket(addr: SocketAddr, options: &DialerOptions) -> io::Result<tokio::net::TcpSocket> {
-    let options = merge_default_interface(options);
+    let options = merge_default_interface(options, addr.ip());
     let domain = if addr.is_ipv4() {
         socket2::Domain::IPV4
     } else {
@@ -1241,7 +1241,11 @@ mod tests {
     fn default_interface_can_be_installed_and_cleared() {
         set_default_interface(Some("lo0".to_string()));
         assert_eq!(default_interface().as_deref(), Some("lo0"));
-        let merged = merge_default_interface(&DialerOptions::default());
+        let remote = "192.0.2.1".parse().unwrap();
+        let merged = merge_default_interface(&DialerOptions::default(), remote);
+        for ip in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            assert!(merge_default_interface(&DialerOptions::default(), ip.parse().unwrap()).interface_name.is_none());
+        }
         assert_eq!(merged.interface_name.as_deref(), Some("lo0"));
         // A per-proxy value wins over the process default.
         let configured = DialerOptions {
@@ -1249,29 +1253,24 @@ mod tests {
             ..DialerOptions::default()
         };
         assert_eq!(
-            merge_default_interface(&configured).interface_name.as_deref(),
+            merge_default_interface(&configured, remote).interface_name.as_deref(),
             Some("en0")
         );
         set_default_interface(None);
         assert!(default_interface().is_none());
     }
 
-    /// The TUN anti-loop branch really binds the socket to the interface.
-    /// `IP_BOUND_IF` is available unprivileged on macOS; Linux/Windows policy is
-    /// covered by the cfg implementation and remains platform-acceptance work.
+    /// Local services remain reachable when the TUN selects a physical interface.
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn direct_dial_uses_the_process_interface() {
+    async fn direct_loopback_dial_bypasses_the_process_interface() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let accept = tokio::spawn(async move {
-            let _ = listener.accept().await;
-        });
-        set_default_interface(Some("lo0".to_string()));
+        set_default_interface(Some("en0".to_string()));
         let dialed = connect_bound(addr).await;
         set_default_interface(None);
-        accept.await.unwrap();
         assert!(dialed.is_ok(), "{dialed:?}");
+        listener.accept().await.unwrap();
     }
 
     #[cfg(target_os = "macos")]

@@ -997,8 +997,7 @@ impl FetchedSubscription {
 
 impl RefreshRequest {
     pub fn fetch(&self, source: &dyn SubscriptionSource) -> Result<DownloadedProfile, String> {
-        source.fetch_with_user_agent(&self.source, &self.user_agent)
-            .map_err(|_| fetch_error())?
+        source.fetch_with_user_agent(&self.source, &self.user_agent)?
             .into_profile(&self.age_key)
     }
 }
@@ -1206,6 +1205,19 @@ impl Default for HttpSubscriptionClient {
     }
 }
 
+fn subscription_request_error(error: ureq::Error) -> String {
+    let reason = match error {
+        ureq::Error::Status(code, _) => format!("HTTP {code}"),
+        ureq::Error::Transport(error) => match error.kind() {
+            ureq::ErrorKind::Dns => "DNS 解析失败".to_string(),
+            ureq::ErrorKind::ConnectionFailed => "无法连接订阅服务器".to_string(),
+            ureq::ErrorKind::TooManyRedirects => "订阅重定向次数过多".to_string(),
+            _ => "网络请求失败".to_string(),
+        },
+    };
+    format!("{}（{reason}）", fetch_error())
+}
+
 impl SubscriptionSource for HttpSubscriptionClient {
     fn fetch(&self, url: &str) -> Result<FetchedSubscription, String> {
         self.fetch_with_user_agent(url, "")
@@ -1222,7 +1234,7 @@ impl SubscriptionSource for HttpSubscriptionClient {
             .get(url)
             .set("User-Agent", user_agent)
             .call()
-            .map_err(|_| fetch_error())?;
+            .map_err(subscription_request_error)?;
         let userinfo = response.header("subscription-userinfo").map(str::to_string);
         let mut body = Vec::new();
         response
@@ -1476,8 +1488,46 @@ fn live_tun_fd_argument(fd: i32, is_open: impl Fn(i32) -> bool) -> Option<String
     None
 }
 
+#[cfg(any(target_os = "ios", test))]
+#[derive(Default)]
+struct PacketTraffic {
+    baseline: Option<(Instant, Option<u64>, TrafficTotals)>,
+    totals: Option<TrafficTotals>,
+    rate: Option<(u64, u64)>,
+}
+
+#[cfg(any(target_os = "ios", test))]
+impl PacketTraffic {
+    fn sample(&mut self, now: Instant, start: Option<u64>, totals: TrafficTotals) {
+        self.totals = Some(totals);
+        if let Some((at, previous_start, old)) = self.baseline {
+            if start == previous_start && totals.upload >= old.upload && totals.download >= old.download {
+                let elapsed = now.duration_since(at);
+                if elapsed < Duration::from_millis(250) { return; }
+                let per_second = |bytes: u64| (bytes as f64 / elapsed.as_secs_f64()).round() as u64;
+                self.rate = Some((per_second(totals.upload - old.upload), per_second(totals.download - old.download)));
+            } else {
+                self.rate = None;
+            }
+        }
+        self.baseline = Some((now, start, totals));
+    }
+}
+
 /// Spawns the already installed kernel. Tests inject [`KernelLaunch`] instead.
 pub struct ProcessRuntime {
+    #[cfg(any(target_os = "ios", test))]
+    packet_tunnel_attached: bool,
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) ios_resource_dir: Option<PathBuf>,
+    #[cfg(any(target_os = "ios", test))]
+    packet_traffic: PacketTraffic,
+    #[cfg(any(target_os = "ios", test))]
+    packet_session: Option<(PathBuf, Option<u64>)>,
+    #[cfg(any(target_os = "ios", test))]
+    packet_memory: Option<u64>,
+    #[cfg(any(target_os = "ios", test))]
+    controller_logs: Option<MetricWatch<Vec<LogView>>>,
     /// Engine the next launch uses; kept in sync with the profile book selection.
     engine: Engine,
     /// Mihomo binary installed by [`crate::kernel::KernelManager`].
@@ -1524,7 +1574,7 @@ struct MetricWatch<T> {
     stop: Arc<AtomicBool>,
 }
 
-impl<T: Copy + Send + 'static> MetricWatch<T> {
+impl<T: Send + 'static> MetricWatch<T> {
     fn spawn(
         endpoint: ControllerEndpoint,
         watch: impl FnOnce(ControllerEndpoint, Arc<Mutex<Option<T>>>, Arc<AtomicBool>) + Send + 'static,
@@ -1540,14 +1590,14 @@ impl<T: Copy + Send + 'static> MetricWatch<T> {
         }
     }
 
-    fn latest(&self) -> Option<T> {
+    fn latest(&self) -> Option<T> where T: Copy {
         *self
             .latest
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn halt(self) {
+    fn halt(&self) {
         self.stop.store(true, Ordering::Relaxed);
     }
 }
@@ -1560,6 +1610,18 @@ impl ProcessRuntime {
         #[cfg(not(target_os = "android"))]
         let home_dir = crate::resources::kernel_home().unwrap_or_else(|| work_dir.clone());
         Self {
+            #[cfg(any(target_os = "ios", test))]
+            packet_tunnel_attached: false,
+            #[cfg(any(target_os = "ios", test))]
+            ios_resource_dir: None,
+            #[cfg(any(target_os = "ios", test))]
+            packet_traffic: PacketTraffic::default(),
+            #[cfg(any(target_os = "ios", test))]
+            packet_session: None,
+            #[cfg(any(target_os = "ios", test))]
+            packet_memory: None,
+            #[cfg(any(target_os = "ios", test))]
+            controller_logs: None,
             engine: Engine::Mihomo,
             kernel_path: None,
             rust_path: None,
@@ -1597,6 +1659,8 @@ impl ProcessRuntime {
 
     pub(crate) fn rule_provider_home(&self) -> (Engine, PathBuf) {
         let engine = self.launched_engine.unwrap_or(self.engine);
+        #[cfg(any(target_os = "ios", test))]
+        if let Some(home) = &self.ios_resource_dir { return (engine, home.clone()); }
         let home = match engine {
             Engine::Mihomo => &self.home_dir,
             Engine::Rust => &self.work_dir,
@@ -1753,6 +1817,13 @@ impl ProcessRuntime {
     }
 
     fn halt_metrics(&mut self) {
+        #[cfg(any(target_os = "ios", test))]
+        if let Some(watch) = self.controller_logs.take() {
+            watch.halt();
+            if let Some(lines) = watch.latest.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                diagnostics::push_logs(&mut self.pending_logs, lines);
+            }
+        }
         if let Some(watch) = self.traffic_watch.take() {
             watch.halt();
         }
@@ -1871,6 +1942,9 @@ impl ProcessRuntime {
     }
 
     fn launch(&mut self, config_yaml: &str, force: bool) -> Result<(), String> {
+        if cfg!(target_os = "ios") {
+            return self.reload_config(config_yaml);
+        }
         let Some(path) = self.engine_path() else {
             return Err(missing_kernel());
         };
@@ -2308,6 +2382,8 @@ impl KernelLaunch for ProcessRuntime {
     }
 
     fn running(&mut self) -> bool {
+        #[cfg(any(target_os = "ios", test))]
+        if self.packet_tunnel_attached { return true; }
         let alive = match self.child.as_mut() {
             Some(child) => match child.try_wait() {
                 Ok(None) => true,
@@ -2451,6 +2527,8 @@ impl KernelLaunch for ProcessRuntime {
         if !self.running() {
             return None;
         }
+        #[cfg(any(target_os = "ios", test))]
+        if self.packet_tunnel_attached && self.packet_memory.is_some() { return self.packet_memory; }
         self.memory_watch.as_ref().and_then(MetricWatch::latest)
     }
 
@@ -2462,6 +2540,8 @@ impl KernelLaunch for ProcessRuntime {
     }
 
     fn connection_totals(&mut self) -> Option<TrafficTotals> {
+        #[cfg(any(target_os = "ios", test))]
+        if let Some(totals) = self.packet_traffic.totals { return Some(totals); }
         self.totals
     }
 
@@ -2482,6 +2562,12 @@ impl KernelLaunch for ProcessRuntime {
 
     fn pull_logs(&mut self) -> Vec<LogView> {
         let mut lines = std::mem::take(&mut self.pending_logs);
+        #[cfg(any(target_os = "ios", test))]
+        if let Some(watch) = &self.controller_logs {
+            if let Some(pending) = watch.latest.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                diagnostics::push_logs(&mut lines, pending);
+            }
+        }
         if let Some(buffer) = &self.log_buffer {
             let mut guard = buffer.lines.lock().unwrap_or_else(|p| p.into_inner());
             diagnostics::push_logs(&mut lines, std::mem::take(&mut *guard));
@@ -2503,6 +2589,8 @@ impl KernelLaunch for ProcessRuntime {
         if !self.running() {
             return None;
         }
+        #[cfg(any(target_os = "ios", test))]
+        if self.packet_traffic.totals.is_some() { return self.packet_traffic.rate; }
         let Some(watch) = self.traffic_watch.as_mut() else {
             return None;
         };
@@ -3947,7 +4035,6 @@ impl ProfileBook {
         let fetched = if needs_fetch {
             self.profiles[index].refresh_revision += 1;
             match source.fetch_with_user_agent(&self.profiles[index].source, self.subscription_user_agent(index))
-                .map_err(|_| fetch_error())
                 .and_then(|fetched| fetched.into_profile(&self.profiles[index].age_key))
             {
                 Ok(profile) => Some(profile),
@@ -4012,7 +4099,13 @@ impl ProfileBook {
         self.runtime_catalog = nodes::RuntimeCatalog::default();
         self.auto_now.clear();
         kernel.set_engine(self.engine);
-        if let Err(message) = kernel.start_or_reload(&yaml) {
+        let launch = if self.platform == ClientPlatform::Ios && !kernel.running() {
+            // The host stores the selected profile. Packet Tunnel starts the engine.
+            Ok(())
+        } else {
+            kernel.start_or_reload(&yaml)
+        };
+        if let Err(message) = launch {
             let message = if message.is_empty() {
                 kernel_error()
             } else {
@@ -4121,7 +4214,12 @@ impl ProfileBook {
         self.runtime_catalog = nodes::RuntimeCatalog::default();
         self.auto_now.clear();
         kernel.set_engine(self.engine);
-        if let Err(message) = kernel.start_or_reload(&yaml) {
+        let launch = if self.platform == ClientPlatform::Ios && !kernel.running() {
+            Ok(())
+        } else {
+            kernel.start_or_reload(&yaml)
+        };
+        if let Err(message) = launch {
             let message = if message.is_empty() {
                 kernel_error()
             } else {
@@ -5055,6 +5153,68 @@ impl ProfileBook {
             self.download = None;
             self.totals = None;
         }
+    }
+
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) fn sync_packet_tunnel(&mut self, runtime: &mut ProcessRuntime, live: Option<&crate::ios_vpn::IosEngineState>) {
+        let engine = live.and_then(|row| Engine::parse(&row.engine).ok());
+        let session = live.and_then(|row| Some((row.resource_dir.clone()?, row.started_at_ms)));
+        let changed = runtime.launched_engine != engine || runtime.packet_session != session;
+        let reported_port = live.and_then(|row| row.controller_port).filter(|p| *p != 0);
+        let endpoint = if !changed && runtime.controller.as_ref().is_some_and(|e| reported_port.is_none_or(|p| p == e.port)) {
+            runtime.controller.clone()
+        } else {
+            // NetworkExtension can still be running a previously prepared version.
+            // Authenticate against the configuration in that extension's own directory.
+            engine.and_then(|engine| {
+                let staged = session.as_ref().and_then(|(dir, _)| {
+                    let file = if engine == Engine::Rust { "config.rust.yaml" } else { "config.yaml" };
+                    fs::read_to_string(dir.join(file)).or_else(|_| fs::read_to_string(dir.join("config.yaml"))).ok()
+                });
+                let yaml = staged.or_else(|| self.effective_config().ok())?;
+                if let Some(port) = reported_port {
+                    let config: Value = serde_yaml::from_str(&yaml).ok()?;
+                    return Some(ControllerEndpoint {
+                        host: "127.0.0.1".into(), port, secret: read_string(&config, "secret").unwrap_or_default(),
+                    });
+                }
+                nodes::controller_from_yaml(&yaml)
+            })
+        };
+        if changed || runtime.controller != endpoint {
+            runtime.halt_metrics();
+            runtime.packet_traffic = PacketTraffic::default();
+            runtime.cached_catalog = nodes::RuntimeCatalog::default();
+            runtime.invalidate_node_catalog();
+            runtime.last_requested_yaml = None;
+            runtime.started = None;
+            if let Some(endpoint) = &endpoint {
+                if live.and_then(|row| row.in_bytes.zip(row.out_bytes)).is_none() {
+                    runtime.traffic_watch = Some(MetricWatch::spawn(endpoint.clone(), diagnostics::watch_traffic));
+                }
+                if live.and_then(|row| row.resident_bytes).is_none() {
+                    runtime.memory_watch = Some(MetricWatch::spawn(endpoint.clone(), diagnostics::watch_memory));
+                }
+                runtime.controller_logs = Some(MetricWatch::spawn(endpoint.clone(), diagnostics::watch_controller_logs));
+            }
+        }
+        runtime.packet_session = session;
+        runtime.packet_memory = live.and_then(|row| row.resident_bytes).filter(|bytes| *bytes > 0);
+        runtime.started = live.and_then(|row| row.started_at_ms).and_then(|start| {
+            Instant::now().checked_sub(Duration::from_millis(now_ms().saturating_sub(start)))
+        });
+        runtime.controller = endpoint;
+        runtime.launched_engine = engine;
+        runtime.launched_version = live.and_then(|row| row.engine_version.clone());
+        if let Some(row) = live {
+            if let Some((upload, download)) = row.in_bytes.zip(row.out_bytes) {
+                runtime.packet_traffic.sample(Instant::now(), row.started_at_ms, TrafficTotals { upload, download });
+            }
+        }
+        runtime.packet_tunnel_attached = engine.is_some();
+        self.connected = runtime.packet_tunnel_attached;
+        self.takeover.vpn = self.connected;
+        self.sync_runtime(runtime);
     }
 
     pub fn set_outbound_mode(
@@ -8591,6 +8751,78 @@ proxy-groups:
 
     fn config(port: i64) -> String {
         format!("mixed-port: {port}\nmode: rule\nproxies: []\n")
+    }
+
+    #[test]
+    fn ios_selects_a_profile_for_the_packet_tunnel_without_starting_a_process() {
+        let dir = temp_dir("ios-profile");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Ios);
+        let id = book.add_local("ios.yaml", &config(7890)).profiles[0].id.clone();
+        let mut kernel = FakeKernel { running: None, fail: true, calls: 0 };
+
+        let selected = book.enable(&id, &RejectSource, &mut kernel);
+
+        assert_eq!(selected.active_id.as_deref(), Some(id.as_str()));
+        assert!(selected.failure.is_none());
+        assert_eq!(kernel.calls, 0);
+        assert!(book.effective_config().is_ok());
+    }
+
+    #[test]
+    fn packet_tunnel_rates_track_actual_bytes_and_reset_on_reconnect() {
+        let at = Instant::now();
+        let mut sample = PacketTraffic::default();
+        sample.sample(at, Some(1), TrafficTotals { upload: 100, download: 300 });
+        assert_eq!(sample.rate, None);
+        sample.sample(at + Duration::from_millis(10), Some(1), TrafficTotals { upload: 101, download: 303 });
+        sample.sample(at + Duration::from_secs(2), Some(1), TrafficTotals { upload: 300, download: 900 });
+        assert_eq!(sample.rate, Some((100, 300)));
+        sample.sample(at + Duration::from_secs(3), Some(2), TrafficTotals { upload: 0, download: 0 });
+        assert_eq!(sample.rate, None);
+    }
+
+    #[test]
+    fn ios_nodes_use_provider_members_from_the_tunnel_controller() {
+        let dir = temp_dir("ios-provider-nodes");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Ios);
+        let config = "external-controller: ''\nmixed-port: 7890\nproxy-providers:\n  Remote: {type: http, url: 'https://example.com/nodes'}\nproxy-groups:\n  - {name: Select, type: select, use: [Remote]}\nrules: ['MATCH,Select']\n";
+        let id = book.add_local("ios.yaml", config).profiles[0].id.clone();
+        let mut kernel = FakeKernel { running: None, fail: true, calls: 0 };
+        book.enable(&id, &RejectSource, &mut kernel);
+        assert!(book.snapshot().node_catalog[0].nodes.is_empty());
+
+        let catalog = nodes::runtime_catalog(&serde_json::json!({"proxies": {
+            "Select": {"type": "Selector", "all": ["Provider node"], "now": "Provider node"},
+            "Provider node": {"type": "Shadowsocks"}
+        }})).unwrap();
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        let live = crate::ios_vpn::IosEngineState { engine: "rust".into(), installed: true,
+            connected: true, version: None, engine_version: Some("0.1.3".into()), resource_dir: None, started_at_ms: Some(now_ms()-5000), resident_bytes: Some(24000000), controller_port: None, in_bytes: None, out_bytes: None, last_error: None };
+        // Seed the controller response without starting a child or talking to a real socket.
+        runtime.controller = book.effective_config().ok().and_then(|yaml| nodes::controller_from_yaml(&yaml));
+        runtime.launched_engine = Some(Engine::Rust);
+        runtime.cached_catalog = catalog;
+        runtime.catalog_updated = Some(Instant::now());
+        book.sync_packet_tunnel(&mut runtime, Some(&live));
+        let state = book.snapshot();
+        assert!(state.connected && state.kernel_running && state.vpn);
+        assert_eq!(state.running_engine.as_deref(), Some("rust"));
+        assert_eq!(state.kernel_memory, Some(24000000));
+        assert!(state.kernel_uptime_secs.unwrap() >= 5);
+        assert_eq!(book.snapshot().node_catalog[0].nodes[0].name, "Provider node");
+        book.sync_packet_tunnel(&mut runtime, None);
+        assert!(!book.snapshot().connected && !book.snapshot().kernel_running);
+        assert!(book.snapshot().node_catalog[0].nodes.is_empty());
+    }
+
+    #[test]
+    fn subscription_http_error_reports_status_without_response_contents() {
+        let response = ureq::Response::new(403, "Forbidden", "private response").unwrap();
+        let reason = subscription_request_error(ureq::Error::Status(403, response));
+        assert!(reason.contains("HTTP 403"));
+        assert!(!reason.contains("private response"));
     }
 
     #[test]

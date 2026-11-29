@@ -51,7 +51,7 @@ const props = withDefaults(
     mode?: string | null
     sidebarCollapsed?: boolean
     /** Android hides the TUN category in settings, so the palette must skip it too. */
-    platform?: 'desktop' | 'android'
+    platform?: 'desktop' | 'android' | 'ios'
   }>(),
   {
     open: true,
@@ -112,7 +112,7 @@ const active = ref(0)
 const paletteKey = shortcutKeyLabel(getShortcut('palette').combo)
 const settings = computed(() => [
   ...props.settings.filter(
-    (item) => !(props.platform === 'android' && (item.id === 'tun' || item.id === 'proxy')),
+    (item) => !(props.platform !== 'desktop' && (item.id === 'tun' || item.id === 'proxy')),
   ),
   // Traffic stats live on the general settings page, where the switch and the
   // stats button are; the palette jumps there so the entry always has a target (R43).
@@ -172,7 +172,7 @@ const defaultActions = computed<PaletteAction[]>(() => [
     icon: 'zap',
     hint: props.mode === 'direct' ? tr('当前') : 'Direct',
   },
-  ...(props.platform === 'android'
+  ...(props.platform !== 'desktop'
     ? []
     : [
         {
@@ -230,7 +230,7 @@ const queryTokens = computed(() => splitQueryTokens(query.value))
 
 const sidebarPageIds = PAGES.filter((page) => page.group === 'core' || page.group === 'tools').map((page) => page.id)
 function pageKeyHint(id: string): string | undefined {
-  if (props.platform === 'android') return undefined
+  if (props.platform !== 'desktop') return undefined
   if (id === 'settings') return shortcutKeyLabel(getShortcut('settings').combo)
   const idx = sidebarPageIds.indexOf(id as (typeof sidebarPageIds)[number])
   const combo = pageShortcutCombo(idx)

@@ -32,6 +32,7 @@ const product = computed(() => store.app.value?.edition === 'rust' ? 'Billow Rus
 
 const platform = computed(() => ({
   android: store.isAndroid.value,
+  ios: store.isIos.value,
   windows:
     store.app.value?.platform === 'windows' || (typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent)),
   linux: store.isLinux.value,
@@ -86,10 +87,10 @@ function summary(id: CategoryId): string {
     case 'dns':
       return s.settings.dns_override ? tr('已覆写') : tr('跟随配置')
     case 'kernel': {
-      const { label, ready, version } = kernel.value
+      const { ready, version } = kernel.value
       if (ready === null) return tr('正在读取…')
       if (!ready) return tr('未安装')
-      return version ? `${label} ${version}` : tr('已安装')
+      return version ?? tr('已安装')
     }
     case 'backup':
       return store.app.value?.version ? `v${store.app.value.version}` : ''
@@ -251,7 +252,7 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
       <header class="page-head settings-phone-head">
         <div>
           <h1>{{ tr('设置') }}</h1>
-          <p class="muted small">{{ product }} {{ store.app.value?.version ?? '' }}<template v-if="kernel.version"> · {{ kernel.label }} {{ kernel.version }}</template></p>
+          <p class="muted small">{{ product }} {{ store.app.value?.version ?? '' }}<template v-if="kernel.version"> · {{ kernel.version }}</template></p>
         </div>
       </header>
       <label class="settings-search">

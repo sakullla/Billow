@@ -58,6 +58,8 @@ pub use dns::{
     HostsTable, NameServer, NameServerNet, NameServerPolicy,
 };
 pub use controller::LogBus;
+mod logging;
+pub use logging::install_line_logger;
 pub use engine::{Kernel, KernelOptions, Limits, StartError, Stats, VERSION};
 pub use groups::{
     GroupError, GroupRegistry, GroupStatus, MemberHealth, Selected, SelectionCache,

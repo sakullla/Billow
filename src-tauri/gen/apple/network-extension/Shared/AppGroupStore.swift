@@ -28,7 +28,7 @@ enum AppGroupLayout {
 }
 
 struct SharedManifest: Codable {
-    struct FileEntry: Codable {
+    struct FileEntry: Codable, Equatable {
         let sha256: String
         let size: Int
     }
@@ -163,15 +163,22 @@ final class AppGroupStore {
         let target = versionURL(version)
         try fm.createDirectory(at: versionsURL, withIntermediateDirectories: true)
         try fm.createDirectory(at: target, withIntermediateDirectories: true)
+        let previous = (try? Data(contentsOf: target.appendingPathComponent(AppGroupLayout.manifestFile)))
+            .flatMap { try? JSONDecoder().decode(SharedManifest.self, from: $0) }
+        if let previous, let first = engines.first, previous.files == stagedFiles,
+           engines.allSatisfy(previous.engines.contains), (try? activeVersion()) == version,
+           (try? validatedResources(version, expectedEngine: first)) != nil {
+            return previous
+        }
         try mergeContents(of: stagedDir, into: target)
-        // Re-hash whatever is now in the version directory: the merged tree
-        // may contain files from an earlier prepare for the other engine.
-        let files = try listedFiles(target)
         var merged = engines
-        if let data = try? Data(contentsOf: target.appendingPathComponent(AppGroupLayout.manifestFile)),
-           let existing = try? JSONDecoder().decode(SharedManifest.self, from: data) {
-            for engine in existing.engines where !merged.contains(engine) {
+        var files = stagedFiles
+        if let previous {
+            for engine in previous.engines where !merged.contains(engine) {
                 merged.append(engine)
+            }
+            if previous.engines.contains(where: { !engines.contains($0) }) {
+                files.merge(previous.files) { staged, _ in staged }
             }
         }
         let manifest = SharedManifest(
@@ -186,9 +193,8 @@ final class AppGroupStore {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(manifest).write(to: target.appendingPathComponent(AppGroupLayout.manifestFile),
                                            options: .atomic)
-        for engine in merged {
-            _ = try validatedResources(version, expectedEngine: engine)
-        }
+        guard let first = merged.first else { throw AppGroupError.engineMismatch }
+        _ = try validatedResources(version, expectedEngine: first)
         try JSONEncoder().encode(ActiveVersionRecord(active: version)).write(to: currentURL, options: .atomic)
         return manifest
     }
@@ -269,12 +275,14 @@ enum FileDigest {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hasher = SHA256()
-        while true {
-            let chunk = try handle.read(upToCount: 1 << 20) ?? Data()
-            if chunk.isEmpty {
-                break
+        // Release Foundation's temporary buffers while hashing large GEO files.
+        var readMore = true
+        while readMore {
+            readMore = try autoreleasepool {
+                guard let chunk = try handle.read(upToCount: 256 * 1024), !chunk.isEmpty else { return false }
+                hasher.update(data: chunk)
+                return true
             }
-            hasher.update(data: chunk)
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }

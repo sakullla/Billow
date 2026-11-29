@@ -132,6 +132,7 @@ impl SystemProxySettings {
 pub enum ClientPlatform {
     Desktop,
     Android,
+    Ios,
 }
 
 impl ClientPlatform {
@@ -140,7 +141,11 @@ impl ClientPlatform {
         {
             Self::Android
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(target_os = "ios")]
+        {
+            Self::Ios
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             Self::Desktop
         }
@@ -150,6 +155,7 @@ impl ClientPlatform {
         match self {
             Self::Desktop => "desktop",
             Self::Android => "android",
+            Self::Ios => "ios",
         }
     }
 }

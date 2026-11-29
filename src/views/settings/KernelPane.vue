@@ -7,6 +7,7 @@ import SelectField from '../../components/SelectField.vue'
 import SettingsRow from '../../components/settings/SettingsRow.vue'
 import SettingsSection from '../../components/settings/SettingsSection.vue'
 import { tr } from '../../lib/i18n'
+import { formatKernelVersion } from '../../lib/format'
 import { useSettingsSave } from '../../lib/settings/save'
 import { useStore } from '../../lib/store'
 import { emptySniffPorts, type KernelChannel, type KernelEngine } from '../../lib/types'
@@ -23,7 +24,7 @@ const engineName = (id: string | null) => (id === 'rust' ? 'Rust' : id === 'miho
 const runningEngineText = computed(() => {
   if (!snap.value.kernel_running) return tr('未运行')
   const name = engineName(snap.value.running_engine)
-  return snap.value.engine_version ? `${name} ${snap.value.engine_version}` : name
+  return formatKernelVersion(snap.value.engine_version) ?? name
 })
 function bundledEngine(engine: KernelEngine) {
   const info = engines.value?.[engine]
@@ -183,7 +184,7 @@ function resetOverrides() {
         <p class="muted small">
           <template v-if="row.installed">
             <template v-if="row.connected">
-              {{ row.engineVersion ?? row.version ?? tr('已启动') }} · {{ tr('正在承载流量') }}
+              {{ formatKernelVersion(row.engineVersion) ?? tr('已启动') }} · {{ tr('正在承载流量') }}
             </template>
             <template v-else>
               {{ tr('已安装（未启动）') }}<template v-if="row.version"> · {{ tr('资源 {0}', { 0: row.version }) }}</template>
@@ -205,8 +206,8 @@ function resetOverrides() {
       </div>
       <div style="display: flex; gap: 8px; flex-wrap: wrap">
         <button type="button" class="btn ghost sm" :disabled="Boolean(store.busy.connect)" data-testid="ios-prepare" @click="store.prepareIosResources()">{{ tr('准备当前配置') }}</button>
-        <button type="button" class="btn primary sm" :disabled="Boolean(store.busy.connect)" data-testid="ios-connect" @click="store.connectIos()">{{ tr('连接') }}</button>
-        <button type="button" class="btn ghost sm" :disabled="Boolean(store.busy.connect)" data-testid="ios-disconnect" @click="store.disconnectIos()">{{ tr('断开') }}</button>
+        <button type="button" class="btn primary sm" :disabled="Boolean(store.busy.connect)" data-testid="ios-connect" @click="store.connect()">{{ tr('连接') }}</button>
+        <button type="button" class="btn ghost sm" :disabled="Boolean(store.busy.connect)" data-testid="ios-disconnect" @click="store.disconnect()">{{ tr('断开') }}</button>
         <button type="button" class="btn ghost sm" :disabled="Boolean(store.busy.connect)" data-testid="ios-reload" @click="store.reloadIos()">{{ tr('重载') }}</button>
       </div>
     </div>

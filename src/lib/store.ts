@@ -1,7 +1,7 @@
 import { computed, inject, reactive, ref, shallowRef, watch, type InjectionKey } from 'vue'
 import type { Backend, NodeTestEvent } from './backend'
 import { createAppUpdater, nativeUpdateDriver } from './appUpdate'
-import { hostOf } from './format'
+import { formatKernelVersion, hostOf } from './format'
 import { applyLocale, normalizeLanguage, normalizeLocale, t, tr } from './i18n'
 import { runPool } from './pool'
 import {
@@ -232,7 +232,7 @@ function reuseEqual<T>(previous: T, incoming: T): T {
 
 export function createStore(backend: Backend) {
   // Backend snapshots are replaced as a whole; large lists need no deep proxies.
-  const snapshot = shallowRef<Snapshot>(emptySnapshot())
+  const nativeSnapshot = shallowRef<Snapshot>(emptySnapshot())
   const kernel = ref<KernelStatus>({ channel: 'stable', failure: null, ready: false, version: null })
   const engines = ref<EnginesState | null>(null)
   /** iOS packet-tunnel rows and the last per-engine status (null on other platforms). */
@@ -240,6 +240,18 @@ export function createStore(backend: Backend) {
   const iosSelected = ref<KernelEngine>('mihomo')
   const iosStatus = ref<Partial<Record<KernelEngine, IosVpnStatus | null>>>({})
   const app = ref<AppInfo | null>(null)
+  const snapshot = computed<Snapshot>({
+    get() {
+      const state = nativeSnapshot.value
+      if ((state.platform !== 'ios' && app.value?.platform !== 'ios') || !iosEngines.value.length) return state
+      const engine = iosEngines.value.find((row) => row.connected)
+      return {
+        ...state, connected: Boolean(engine), kernel_running: Boolean(engine), vpn: Boolean(engine),
+        running_engine: engine?.engine ?? null, engine_version: engine?.engineVersion ?? null,
+      }
+    },
+    set(state) { nativeSnapshot.value = state },
+  })
   const theme = ref<ThemePreference>('system')
   const palette = ref<PalettePreference>('teal')
   /** Stored language preference; the dictionary locale comes from the backend (R42). */
@@ -348,7 +360,8 @@ export function createStore(backend: Backend) {
   /** Desktop OS from `AppInfo.platform` (Rust `std::env::consts::OS`); gates Linux / macOS-only options. */
   const isLinux = computed(() => !isAndroid.value && app.value?.platform === 'linux')
   const isMac = computed(() => !isAndroid.value && app.value?.platform === 'macos')
-  const isIos = computed(() => app.value?.platform === 'ios')
+  const isIos = computed(() => snapshot.value.platform === 'ios' || app.value?.platform === 'ios')
+  const connected = computed(() => snapshot.value.connected)
   const displayedKernel = computed(() => {
     const current = snapshot.value
     const id = app.value?.edition ?? current.running_engine ?? current.engine
@@ -358,7 +371,7 @@ export function createStore(backend: Backend) {
     const installed = isIos.value ? ios?.installed : info?.available ?? (id === 'mihomo' ? kernel.value.ready : null)
     const version = (running ? current.engine_version : null) ?? (isIos.value ? ios?.engineVersion : info?.version)
       ?? (id === 'mihomo' && !isIos.value ? kernel.value.version : null)
-    return { label: id === 'rust' ? 'Rust' : 'Mihomo', ready: running || (installed ?? null), version }
+    return { label: id === 'rust' ? 'Rust' : 'Mihomo', ready: running || (installed ?? null), version: formatKernelVersion(version) }
   })
   const connecting = computed(() => Boolean(busy.connect))
   const connectStage = ref('')
@@ -491,6 +504,8 @@ export function createStore(backend: Backend) {
   function pushTraffic(next: Snapshot) {
     if (!next.connected) {
       trafficSamples.value = 0
+    } else if (next.upload == null && next.download == null) {
+      return
     } else if (trafficSamples.value === 0) {
       // A new session starts from a clean history instead of the previous curve (R2).
       traffic.value = { up: Array(HISTORY).fill(0), down: Array(HISTORY).fill(0) }
@@ -769,7 +784,8 @@ export function createStore(backend: Backend) {
         return result
       } catch (error) {
         console.error(error)
-        lastRunError.value = error instanceof Error ? error.message : String(error)
+        const message = error && typeof error === 'object' && 'message' in error ? error.message : null
+        lastRunError.value = typeof message === 'string' ? message : String(error)
         toast(lastRunError.value, 'error')
         return undefined
       } finally {
@@ -1103,13 +1119,35 @@ export function createStore(backend: Backend) {
 
   async function poll(session: number) {
     if (!isCurrent(session) || !isVisible()) return
-    if (!polling && Object.keys(busy).length === 0) {
+    const watchConnections = page.value === 'connections' && snapshot.value.connected
+    const connectionSession = connectionSessionId.value
+    if (!polling && (watchConnections || Object.keys(busy).length === 0)) {
       polling = true
       try {
         const next = await backend.state()
+        const previousEngine = iosEngines.value.find((row) => row.connected)
+        const needsIosRows = isIos.value && (next.platform !== 'ios' || !iosEngines.value.length
+          || (previousEngine?.engine ?? null) !== next.running_engine
+          || (previousEngine?.engineVersion ?? null) !== next.engine_version)
+        const iosRows = needsIosRows ? await backend.iosEngines().catch(() => null) : null
         if (!isCurrent(session)) return
-        if (Object.keys(busy).length === 0) apply(next)
-        pushTraffic(next)
+        if (Object.keys(busy).length === 0) {
+          apply(next)
+          if (iosRows) iosEngines.value = iosRows
+        } else if (watchConnections && connectionSession === connectionSessionId.value) {
+          const current = snapshot.value
+          if (next.connected && current.active_id === next.active_id && current.engine_identity === next.engine_identity) {
+            apply({
+              ...current,
+              connections: next.connections,
+              connection_total: next.connection_total,
+              connections_error: next.connections_error,
+              upload_total: next.upload_total,
+              download_total: next.download_total,
+            })
+          }
+        }
+        pushTraffic(snapshot.value)
       } catch (error) {
         console.error(error)
       } finally {
@@ -1118,7 +1156,7 @@ export function createStore(backend: Backend) {
     } else {
       pushTraffic(snapshot.value)
     }
-    const fast = snapshot.value.kernel_running || snapshot.value.connected
+    const fast = snapshot.value.kernel_running || connected.value
     schedulePoll(session, fast ? 1000 : 3000)
   }
 
@@ -1156,8 +1194,11 @@ export function createStore(backend: Backend) {
       if (isCurrent(session)) {
         app.value = value
         if (value.platform === 'ios') {
-          void backend.iosEngines().then((rows) => {
-            if (isCurrent(session)) iosEngines.value = rows
+          void Promise.all([backend.iosEngines(), backend.iosSelected()]).then(([rows, selected]) => {
+            if (isCurrent(session) && !connecting.value) {
+              iosEngines.value = rows
+              iosSelected.value = selected
+            }
           }).catch(console.error)
         }
         if (backend.live) void appUpdate.checkAutomatically()
@@ -1391,7 +1432,7 @@ export function createStore(backend: Backend) {
 
   /** Explicit connect used by the command palette; no implicit add-profile dialog. */
   function connect() {
-    if (connecting.value || snapshot.value.connected) return Promise.resolve(undefined)
+    if (connecting.value || connected.value) return Promise.resolve(undefined)
     if (!hasProfiles.value) {
       adding.value = true
       return Promise.resolve(undefined)
@@ -1414,6 +1455,16 @@ export function createStore(backend: Backend) {
             if (enabled.active_id !== id || enabled.failure) return enabled
           }
         }
+        if (isIos.value) {
+          const engine = await backend.iosSelected()
+          iosSelected.value = engine
+          connectStage.value = tr('正在初始化内核和配置资源…')
+          const prepared = await backend.iosPrepareActive(undefined, engine)
+          connectStage.value = tr('正在建立 VPN，请留意系统授权提示…')
+          await backend.iosConnect(engine, prepared.version)
+          iosEngines.value = await backend.iosEngines()
+          return await backend.state()
+        }
         connectStage.value = isAndroid.value ? tr('正在建立 VPN，请留意系统授权提示…') : tr('正在建立代理连接…')
         return await backend.connect()
       } finally {
@@ -1421,15 +1472,21 @@ export function createStore(backend: Backend) {
       }
     }, tr('已连接'), {
       action: { kind: 'connect' },
-      done: (next) => next.connected,
+      done: (next) => isIos.value ? connected.value : next.connected,
     })
   }
 
   function disconnect() {
-    if (connecting.value || !snapshot.value.connected) return Promise.resolve(undefined)
-    return act('connect', () => backend.disconnect(), tr('已断开'), {
+    if (connecting.value || !connected.value) return Promise.resolve(undefined)
+    return act('connect', async () => {
+      if (!isIos.value) return backend.disconnect()
+      await backend.iosDisconnect()
+      iosStatus.value = {}
+      iosEngines.value = await backend.iosEngines()
+      return backend.state()
+    }, tr('已断开'), {
       action: { kind: 'disconnect' },
-      done: (next) => !next.connected && !next.kernel_running,
+      done: (next) => isIos.value ? !connected.value : !next.connected && !next.kernel_running,
     })
   }
 
@@ -1562,6 +1619,7 @@ export function createStore(backend: Backend) {
     iosEngines,
     iosSelected,
     iosStatus,
+    connected,
     connecting,
     connectStage,
     restarting,
@@ -1601,7 +1659,7 @@ export function createStore(backend: Backend) {
 
     toggleConnection() {
       if (connecting.value) return Promise.resolve(undefined)
-      if (snapshot.value.connected) return disconnect()
+      if (connected.value) return disconnect()
       return connect()
     },
     setMode,
@@ -1897,42 +1955,6 @@ export function createStore(backend: Backend) {
       } catch (error) {
         toast(`准备资源失败：${error}`, 'error')
         throw error
-      } finally {
-        delete busy.connect
-      }
-    },
-    async connectIos() {
-      if (connecting.value) return
-      const engine = iosSelected.value
-      const row = iosEngines.value.find((item) => item.engine === engine)
-      const version = row?.version ?? (await backend.iosActiveVersion().catch(() => null))
-      if (!version) {
-        toast('没有准备好的配置，请先准备资源', 'error')
-        return
-      }
-      busy.connect = true
-      try {
-        await backend.iosConnect(engine, version)
-        iosStatus.value = { ...iosStatus.value, [engine]: await backend.iosStatus(engine) }
-        await this.refreshIosVpn()
-        toast('iOS 扩展已连接', 'success')
-      } catch (error) {
-        toast(String(error), 'error')
-        await this.refreshIosVpn()
-      } finally {
-        delete busy.connect
-      }
-    },
-    async disconnectIos() {
-      if (busy.connect) return
-      busy.connect = true
-      try {
-        await backend.iosDisconnect()
-        iosStatus.value = {}
-        await this.refreshIosVpn()
-        toast('iOS 扩展已断开', 'success')
-      } catch (error) {
-        toast(String(error), 'error')
       } finally {
         delete busy.connect
       }

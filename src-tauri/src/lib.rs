@@ -549,12 +549,11 @@ fn prepare_kernel(app: &tauri::App) {
             return;
         }
     };
-    #[cfg(not(target_os = "android"))]
+    // iOS prepares resources when a VPN configuration is staged.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let initialized = (|| -> Result<(), String> {
             let resources = app.path().resource_dir().map_err(|error| error.to_string())?.join("runtime");
-            // iOS embeds its kernel in the Packet Tunnel extension.
-            #[cfg(not(target_os = "ios"))]
             if Engine::packaged() != Some(Engine::Rust) {
                 manager.seed_desktop(&resources)?;
             }
@@ -779,6 +778,21 @@ fn connect_kernel(app: AppHandle) -> ConnectStatus {
     manager.connect().into()
 }
 
+#[cfg(target_os = "ios")]
+fn profile_snapshot(app: &AppHandle) -> ProfileSnapshot {
+    let states = ios_vpn::engine_states();
+    with_profile(app, |session| {
+        if let Ok(rows) = &states {
+            let live = rows.iter().find(|row| row.connected);
+            let installed = live.or_else(|| rows.iter().find(|row| row.installed && row.engine == session.book.engine().as_str()));
+            session.runtime.ios_resource_dir = installed.and_then(|row| row.resource_dir.clone());
+            session.book.sync_packet_tunnel(&mut session.runtime, live);
+        }
+        session.book.snapshot()
+    })
+}
+
+#[cfg(not(target_os = "ios"))]
 fn profile_snapshot(app: &AppHandle) -> ProfileSnapshot {
     let (mihomo, rust) = engine_paths(app);
     let store = app.state::<ProfileStore>();
@@ -811,6 +825,9 @@ fn with_profile<T>(app: &AppHandle, change: impl FnOnce(&mut ProfileSession) -> 
 }
 
 fn subscription_client(app: &AppHandle) -> HttpSubscriptionClient {
+    if Engine::packaged() == Some(Engine::Rust) {
+        return HttpSubscriptionClient::new();
+    }
     let store = app.state::<KernelStore>();
     let version = lock_kernel(&store.manager).status().version;
     HttpSubscriptionClient::with_kernel_version(version.as_deref())
@@ -1263,10 +1280,11 @@ async fn ios_vpn_prepare_active(
     if !cfg!(target_os = "ios") {
         return Err(ios_vpn::IosVpnError::not_ios_error());
     }
+    let rust_tunnel = engine.as_deref() == Some("rust") || Engine::packaged() == Some(Engine::Rust);
     let staging_app = app.clone();
     let (staged_version, staged_dir) =
         tauri::async_runtime::spawn_blocking(move || {
-            stage_ios_config(&staging_app, version.as_deref())
+            stage_ios_config(&staging_app, version.as_deref(), rust_tunnel)
         })
         .await
         .map_err(|error| ios_vpn::IosVpnError::host(format!("staging task failed: {error}")))??;
@@ -1276,6 +1294,7 @@ async fn ios_vpn_prepare_active(
 fn stage_ios_config(
     app: &AppHandle,
     version: Option<&str>,
+    rust_tunnel: bool,
 ) -> Result<(String, String), ios_vpn::IosVpnError> {
     use sha2::{Digest, Sha256};
 
@@ -1284,22 +1303,32 @@ fn stage_ios_config(
     let home = kernel_home(app).ok_or_else(|| {
         ios_vpn::IosVpnError::host("iOS staging: kernel home directory is unavailable")
     })?;
-    if let Ok(resources) = app.path().resource_dir() {
-        let _ = bundled_geo::seed_directory(&resources.join("runtime").join("geo"), &home);
+    let geo_resources = app.path().resource_dir()
+        .map_err(|error| ios_vpn::IosVpnError::host(format!("iOS GEO 资源目录不可用：{error}")))?
+        .join("runtime")
+        .join("geo");
+    let mut value: serde_yaml::Value = serde_yaml::from_str(&yaml).map_err(|error| {
+        ios_vpn::IosVpnError::host(format!("iOS staging: effective config is not YAML: {error}"))
+    })?;
+    // The Rust extension binds the port and reports it over the VPN session.
+    // A host-process port must not change the resource version on every launch.
+    if rust_tunnel {
+        value["external-controller"] = serde_yaml::Value::String("127.0.0.1:0".into());
     }
+    let resource_yaml = serde_yaml::to_string(&value).map_err(|error| ios_vpn::IosVpnError::host(error.to_string()))?;
     let version = match version.map(str::trim).filter(|value| !value.is_empty()) {
         Some(value) => value.to_string(),
-        None => Sha256::digest(yaml.as_bytes())
+        None => Sha256::digest(resource_yaml.as_bytes())
             .iter()
             .take(6)
             .map(|byte| format!("{byte:02x}"))
             .collect(),
     };
-    let staging = app
+    let cache = app
         .path()
         .app_cache_dir()
-        .map_err(|error| ios_vpn::IosVpnError::host(format!("iOS staging: cache dir: {error}")))?
-        .join("ios-staging")
+        .map_err(|error| ios_vpn::IosVpnError::host(format!("iOS staging: cache dir: {error}")))?;
+    let staging = cache.join("ios-staging")
         .join(&version);
     if staging.exists() {
         std::fs::remove_dir_all(&staging).map_err(|error| {
@@ -1309,26 +1338,8 @@ fn stage_ios_config(
     std::fs::create_dir_all(&staging).map_err(|error| {
         ios_vpn::IosVpnError::host(format!("iOS staging: create {}: {error}", staging.display()))
     })?;
-    let mut value: serde_yaml::Value = serde_yaml::from_str(&yaml).map_err(|error| {
-        ios_vpn::IosVpnError::host(format!("iOS staging: effective config is not YAML: {error}"))
-    })?;
     stage_provider_files(&mut value, &home, &staging)?;
-    for name in ["ASN.mmdb", "Country.mmdb", "GeoIP.dat", "GeoSite.dat"] {
-        let source = if name == "Country.mmdb" {
-            bundled_geo::country_file(&home)
-        } else {
-            let path = home.join(name);
-            path.is_file().then_some(path)
-        };
-        if let Some(source) = source {
-            std::fs::copy(&source, staging.join(name)).map_err(|error| {
-                ios_vpn::IosVpnError::host(format!(
-                    "iOS staging: copy {}: {error}",
-                    source.display()
-                ))
-            })?;
-        }
-    }
+    bundled_geo::stage_ios(&geo_resources, &home, &cache.join("bundled-geo"), &staging).map_err(ios_vpn::IosVpnError::host)?;
     let staged_yaml = serde_yaml::to_string(&value).map_err(|error| {
         ios_vpn::IosVpnError::host(format!("iOS staging: serialize config: {error}"))
     })?;
@@ -1678,11 +1689,14 @@ async fn match_rule(
     app: AppHandle,
     input: diagnostics::RuleMatchInput,
 ) -> Result<diagnostics::RuleMatchResult, String> {
-    let (ctx, (engine, home)) = with_session_raw(&app, |session| {
+    let (mut ctx, (engine, home)) = with_session_raw(&app, |session| {
         let ProfileSession { book, runtime, .. } = session;
         let ctx = book.rule_match_context(runtime)?;
         Ok::<_, String>((ctx, runtime.rule_provider_home()))
     })?;
+    if let Some(active) = ios_provider_yaml(&home, engine) {
+        ctx.config_yaml = active;
+    }
     // Validate input early before making a controller HTTP round-trip.
     diagnostics::parse_rule_target(&input)?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -1752,6 +1766,12 @@ async fn provider_action(app: AppHandle, kind: String, name: String, action: Str
     Ok(())
 }
 
+fn ios_provider_yaml(home: &std::path::Path, engine: Engine) -> Option<String> {
+    if !cfg!(target_os = "ios") { return None; }
+    let name = if engine == Engine::Rust { "config.rust.yaml" } else { "config.yaml" };
+    std::fs::read_to_string(home.join(name)).ok()
+}
+
 /// Nodes of a proxy provider (live from the kernel) or rules of a rule provider (from its file).
 #[tauri::command]
 async fn provider_detail(
@@ -1764,7 +1784,7 @@ async fn provider_detail(
         let (config, (engine, home)) = with_profile(&app, |session| {
             (session.book.effective_config(), session.runtime.rule_provider_home())
         });
-        let config = config?;
+        let config = ios_provider_yaml(&home, engine).map(Ok).unwrap_or(config)?;
         return tauri::async_runtime::spawn_blocking(move || {
             resources::rule_detail(&config, &name, Some(&home), query.as_deref().unwrap_or(""), engine)
         })
@@ -1781,6 +1801,8 @@ async fn provider_detail(
 #[tauri::command(async)]
 fn geo_files(app: AppHandle) -> Vec<resources::GeoFile> {
     let home = kernel_home(&app);
+    #[cfg(target_os = "ios")]
+    let home = with_profile(&app, |session| session.runtime.ios_resource_dir.clone()).or(home);
     #[cfg(target_os = "android")]
     if let (Some(apk), Some(dir)) = (kernel::android_app_dir("sourceDir"), home.as_deref()) {
         let _ = bundled_geo::seed(&apk, dir);
@@ -1876,14 +1898,14 @@ fn export_logs(app: AppHandle, content: String) -> Result<String, String> {
         .map(|path| path.display().to_string())
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 fn export_directory(app: &AppHandle) -> Result<std::path::PathBuf, String> {
     app.path()
         .document_dir()
         .map_err(|_| "日志没有导出".to_string())
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn export_directory(app: &AppHandle) -> Result<std::path::PathBuf, String> {
     app.path()
         .download_dir()
@@ -3431,6 +3453,14 @@ pub fn run() {
             geo_files
         ])
         .setup(move |app| {
+            #[cfg(target_os = "ios")]
+            if let Some(window) = app.get_webview_window("main") {
+                window.with_webview(|webview| {
+                    unsafe extern "C" { fn billow_configure_ios_gestures(view: *mut std::ffi::c_void); }
+                    // Tauri supplies the live WKWebView on its UI thread.
+                    unsafe { billow_configure_ios_gestures(webview.inner()) };
+                })?;
+            }
             prepare_shell(app);
             prepare_kernel(app);
             prepare_profiles(app);

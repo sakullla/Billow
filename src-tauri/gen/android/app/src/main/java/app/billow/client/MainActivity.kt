@@ -99,6 +99,8 @@ class MainActivity : TauriActivity() {
 
     override fun onWebViewCreate(webView: WebView) {
         this.webView = webView
+        webView.settings.setSupportZoom(false)
+        webView.settings.builtInZoomControls = false
         webView.addJavascriptInterface(InsetsBridge(), "BillowInsets")
         webView.addJavascriptInterface(AppIconBridge(), "BillowApps")
         // Edge-to-edge windows no longer resize for the keyboard, and some WebView

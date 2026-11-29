@@ -214,6 +214,46 @@ describe('store lifecycle', () => {
     expect(vi.getTimerCount()).toBe(1)
   })
 
+  it('refreshes the active connections while a separate operation is pending', async () => {
+    const { store, state } = setup()
+    const initial = {
+      ...emptySnapshot(),
+      connected: true,
+      active_id: 'profile',
+      engine_identity: 'running-engine',
+      connection_total: 8,
+    }
+    state.mockResolvedValue(initial)
+    await store.start()
+    store.go('connections')
+    store.busy.backup = true
+
+    state.mockResolvedValue({ ...initial, connection_total: 10, upload_total: 1234, notice: 'stale operation state' })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(store.snapshot.value.connection_total).toBe(10)
+    expect(store.snapshot.value.upload_total).toBe(1234)
+    expect(store.snapshot.value.notice).toBeNull()
+
+    state.mockResolvedValue({ ...initial, engine_identity: 'replacement', connection_total: 2 })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(store.snapshot.value.connection_total).toBe(10)
+  })
+
+  it('counts measured traffic samples while connected, including an idle reading', async () => {
+    const { store, state } = setup()
+    const connected = { ...emptySnapshot(), connected: true, kernel_running: true }
+    state.mockResolvedValue(connected)
+    await store.start()
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(store.trafficSamples.value).toBe(0)
+    state.mockResolvedValue({ ...connected, upload: 0, download: 0 })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(store.trafficSamples.value).toBe(1)
+    state.mockResolvedValue({ ...connected, upload: 123, download: 456 })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(store.traffic.value.down.at(-1)).toBe(456)
+  })
+
   it('does not publish or schedule a poll that finishes after stop', async () => {
     const { store, state } = setup()
     await store.start()

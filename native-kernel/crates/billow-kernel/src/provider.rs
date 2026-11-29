@@ -266,10 +266,13 @@ pub fn prepare(
         .filter_map(|(index, input)| input.implicit_http().then_some(index))
         .collect();
     let mut completed = BTreeMap::new();
+    // Packet Tunnel has a separate memory budget. Bound simultaneous MRS
+    // decompression and YAML parsing buffers during extension startup.
     if parallel.len() > 1 {
+        let concurrency = if cfg!(target_os = "ios") { 2 } else { 4 };
         let next = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..parallel.len().min(4)).map(|_| {
+            let workers: Vec<_> = (0..parallel.len().min(concurrency)).map(|_| {
                 scope.spawn(|| {
                     let mut results = Vec::new();
                     while let Some(index) = parallel.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
@@ -859,10 +862,10 @@ fn read_proxy_payload(
                     ConfigError::Invalid(format!("proxy-provider '{}': invalid YAML merge: {e}", provider.name))
                 })?;
                 download = Some(payload);
-                match value.as_mapping().and_then(|mapping| {
-                    mapping.get(serde_yaml::Value::String("proxies".to_string()))
+                match value.as_mapping_mut().and_then(|mapping| {
+                    mapping.remove(serde_yaml::Value::String("proxies".to_string()))
                 }) {
-                    Some(proxies) => proxies.clone(),
+                    Some(proxies) => proxies,
                     None => {
                         return Err(ConfigError::Unsupported(format!(
                             "proxy-provider '{}': file must have a `proxies` field",
@@ -893,21 +896,19 @@ fn read_proxy_payload(
             }
         }
     };
-    let entries = raw.as_sequence().ok_or_else(|| {
-        ConfigError::InvalidValue(format!(
-            "proxy-provider '{}': payload must be a list of proxy mappings",
-            provider.name
-        ))
-    })?;
+    let serde_yaml::Value::Sequence(entries) = raw else {
+        return Err(ConfigError::InvalidValue(format!(
+            "proxy-provider '{}': payload must be a list of proxy mappings", provider.name
+        )));
+    };
     let mut kept = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
-    for (index, entry) in entries.iter().enumerate() {
-        let mapping = entry.as_mapping().ok_or_else(|| {
-            ConfigError::InvalidValue(format!(
-                "proxy-provider '{}': proxies[{index}] must be a mapping",
-                provider.name
-            ))
-        })?;
+    for (index, entry) in entries.into_iter().enumerate() {
+        let serde_yaml::Value::Mapping(mut mapping) = entry else {
+            return Err(ConfigError::InvalidValue(format!(
+                "proxy-provider '{}': proxies[{index}] must be a mapping", provider.name
+            )));
+        };
         // The pinned parser filters on the source `type`/`name`, before any
         // override renames the proxy.
         let kind = mapping
@@ -937,7 +938,6 @@ fn read_proxy_payload(
         if !seen.insert(name.to_string()) {
             continue;
         }
-        let mut mapping = mapping.clone();
         apply_proxy_override(&mut mapping, &provider.overrides, provider)?;
         kept.push(serde_yaml::Value::Mapping(mapping));
     }

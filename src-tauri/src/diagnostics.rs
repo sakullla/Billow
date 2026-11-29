@@ -2373,12 +2373,35 @@ fn watch_metric<T>(
     stop: Arc<AtomicBool>,
     parse: fn(&str) -> Option<T>,
 ) {
+    watch_controller_stream(endpoint, path, stop, Duration::from_millis(1500), |line| {
+        if let Some(value) = parse(line) {
+            *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(value);
+            true
+        } else { false }
+    });
+}
+
+#[cfg(any(target_os = "ios", test))]
+pub fn watch_controller_logs(endpoint: ControllerEndpoint, lines: Arc<Mutex<Option<Vec<LogView>>>>, stop: Arc<AtomicBool>) {
+    watch_controller_stream(endpoint, "/logs?level=debug", stop, Duration::from_secs(10), |line| {
+        if let Some(log) = parse_log_json(line) {
+            let mut pending = lines.lock().unwrap_or_else(|e| e.into_inner());
+            push_logs(pending.get_or_insert_with(Vec::new), [log]);
+            true
+        } else { false }
+    });
+}
+
+fn watch_controller_stream(
+    endpoint: ControllerEndpoint, path: &str, stop: Arc<AtomicBool>, timeout: Duration,
+    consume: impl Fn(&str) -> bool,
+) {
     if !loopback(&endpoint.host) || endpoint.port == 0 {
         return;
     }
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_millis(400))
-        .timeout_read(Duration::from_millis(1500))
+        .timeout_read(timeout)
         .timeout_write(Duration::from_millis(400))
         .redirects(0)
         .try_proxy_from_env(false)
@@ -2409,12 +2432,12 @@ fn watch_metric<T>(
                 Ok(0) => break,
                 Ok(count) => {
                     buf.extend_from_slice(&tmp[..count]);
-                    store_metric_buf(&mut buf, &latest, parse);
+                    consume_stream_lines(&mut buf, &consume);
                     // A malformed stream without delimiters cannot grow the buffer indefinitely.
                     if buf.len() > 16_384 { break; }
                 }
                 Err(_) => {
-                    store_metric_buf(&mut buf, &latest, parse);
+                    consume_stream_lines(&mut buf, &consume);
                     break;
                 }
             }
@@ -2427,23 +2450,12 @@ fn watch_metric<T>(
     }
 }
 
-fn store_metric_buf<T>(buf: &mut Vec<u8>, latest: &Mutex<Option<T>>, parse: fn(&str) -> Option<T>) {
-    loop {
-        let Some(end) = buf.iter().position(|byte| *byte == b'\n') else {
-            break;
-        };
-        let line: Vec<u8> = buf.drain(..=end).collect();
-        if let Some(sample) = std::str::from_utf8(&line)
-            .ok()
-            .and_then(parse)
-        {
-            *latest.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sample);
-        }
+fn consume_stream_lines(buf: &mut Vec<u8>, consume: &impl Fn(&str) -> bool) {
+    while let Some(end) = buf.iter().position(|byte| *byte == b'\n') {
+        if let Ok(line) = std::str::from_utf8(&buf[..end]) { consume(line); }
+        buf.drain(..=end);
     }
-    if let Some(sample) = std::str::from_utf8(buf).ok().and_then(parse) {
-        buf.clear();
-        *latest.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sample);
-    }
+    if std::str::from_utf8(buf).is_ok_and(consume) { buf.clear(); }
 }
 
 fn json_u64(value: Option<&serde_json::Value>) -> Option<u64> {
@@ -2992,12 +3004,16 @@ mod tests {
     #[test]
     fn metric_samples_accept_fragmented_lines_and_skip_the_initial_memory_zero() {
         let latest = Mutex::new(None);
-        let parse = |text: &str| memory_inuse(&serde_json::from_str(text).ok()?);
+        let consume = |text: &str| {
+            let value = serde_json::from_str(text).ok().and_then(|value| memory_inuse(&value));
+            if let Some(sample) = value { *latest.lock().unwrap() = Some(sample); }
+            value.is_some()
+        };
         let mut buf = b"{\"inuse\":0}\n{\"inuse\":".to_vec();
-        store_metric_buf(&mut buf, &latest, parse);
+        consume_stream_lines(&mut buf, &consume);
         assert_eq!(*latest.lock().unwrap(), None);
         buf.extend_from_slice(b"4096}\n{\"inuse\":8192}\n");
-        store_metric_buf(&mut buf, &latest, parse);
+        consume_stream_lines(&mut buf, &consume);
         assert_eq!(*latest.lock().unwrap(), Some(8192));
         assert!(buf.is_empty());
     }

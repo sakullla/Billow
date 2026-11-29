@@ -334,12 +334,25 @@ impl TcpControllers {
                 Err(io::Error::new(io::ErrorKind::InvalidInput, "missing or invalid controller TLS credentials"))
             } else {
                 let existing = available.iter_mut().find(|entry| {
-                    entry.is_some_and(|old| old.spec == *spec)
+                    entry.is_some_and(|old| old.spec == *spec || (
+                        cfg!(target_os = "ios") && old.listener.local_addr().ok()
+                            .is_some_and(|addr| spec.parse::<SocketAddr>().ok() == Some(addr))
+                    ))
                 }).and_then(Option::take);
                 let listener = if let Some(old) = existing {
                     Ok(old.listener.clone())
                 } else {
-                    bind_tcp(spec).and_then(tokio::net::TcpListener::from_std).map(Arc::new)
+                    let listener = bind_tcp(spec);
+                    #[cfg(target_os = "ios")]
+                    let listener = listener.or_else(|error| {
+                        if startup && !secure && error.kind() == io::ErrorKind::AddrInUse
+                            && spec.parse::<SocketAddr>().is_ok_and(|addr| addr.ip().is_loopback())
+                        {
+                            return bind_tcp("127.0.0.1:0");
+                        }
+                        Err(error)
+                    });
+                    listener.and_then(tokio::net::TcpListener::from_std).map(Arc::new)
                 };
                 listener.map(|listener| Some(TcpController { spec: spec.clone(), listener, tls }))
             };
@@ -2964,7 +2977,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
 }
 
-fn rss_bytes() -> u64 {
+pub(crate) fn rss_bytes() -> u64 {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         // ru_maxrss can retain the launcher's peak across exec. statm reports
@@ -2980,16 +2993,26 @@ fn rss_bytes() -> u64 {
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(0) as u64;
         resident.saturating_mul(page_size)
     }
-    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    #[cfg(target_vendor = "apple")]
     {
-        // ru_maxrss is in bytes on macOS and kilobytes on the other Unix targets here.
+        let mut info = std::mem::MaybeUninit::<libc::mach_task_basic_info>::uninit();
+        let mut count = libc::MACH_TASK_BASIC_INFO_COUNT;
+        // task_info fills MACH_TASK_BASIC_INFO_COUNT words, including the current RSS in bytes.
+        #[allow(deprecated)]
+        let status = unsafe {
+            libc::task_info(libc::mach_task_self_, libc::MACH_TASK_BASIC_INFO,
+                info.as_mut_ptr().cast(), &mut count)
+        };
+        if status != libc::KERN_SUCCESS || count < libc::MACH_TASK_BASIC_INFO_COUNT {
+            return 0;
+        }
+        unsafe { info.assume_init() }.resident_size
+    }
+    #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "linux", target_os = "android"))))]
+    {
         let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
         if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0 {
-            let value = usage.ru_maxrss.max(0) as u64;
-            if cfg!(target_os = "macos") {
-                return value;
-            }
-            return value.saturating_mul(1024);
+            return (usage.ru_maxrss.max(0) as u64).saturating_mul(1024);
         }
         0
     }

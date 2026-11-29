@@ -13,6 +13,7 @@ export type CategoryTone = 'slate' | 'blue' | 'indigo' | 'teal' | 'amber' | 'vio
 
 export interface PlatformContext {
   android: boolean
+  ios?: boolean
   windows: boolean
   linux: boolean
   mac: boolean
@@ -43,7 +44,7 @@ export interface SettingsPane {
   when?: (ctx: PlatformContext) => boolean
 }
 
-const desktop = (ctx: PlatformContext) => !ctx.android
+const desktop = (ctx: PlatformContext) => !ctx.android && !ctx.ios
 
 export const SETTINGS_PANES: readonly SettingsPane[] = [
   { id: 'general', label: () => tr('通用'), description: () => tr('外观、启动、统计与快捷键') },

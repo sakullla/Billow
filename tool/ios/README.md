@@ -76,7 +76,7 @@ signature and verifies the bundle IDs, versions and embedded extension.
 | Edition | Host bundle ID | Packet Tunnel bundle ID | App Group |
 | --- | --- | --- | --- |
 | Mihomo | `app.billow.client` | `app.billow.client.mihomo` | `group.app.billow.client` |
-| Rust | `app.billow.client.rust` | `app.billow.client.rust.rust` | `group.app.billow.client.rust` |
+| Rust | `app.billow.client.rust` | `app.billow.client.rust.rust` | `group.app.billow.client` |
 
 ## Engineers' notes (verified on macOS 27.2, Xcode 27.2, Go 1.26.2)
 

@@ -210,6 +210,11 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
+## iOS TLS certificate verification
+
+The iOS Packet Tunnel uses `rustls-platform-verifier` 0.7.1 (MIT OR Apache-2.0)
+to verify server certificates with Apple's Security framework. [Upstream project](https://github.com/rustls/rustls-platform-verifier)
+
 ## T24 rules/providers/geodata (Rust dependencies)
 
 T24 adds two direct Rust dependencies and their transitive crates. They are

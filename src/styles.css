@@ -2133,6 +2133,11 @@ button.delay:hover:not(:disabled) {
     align-items: start;
   }
 }
+html[data-mobile-gestures],
+html[data-mobile-gestures] :where(.shell, .page, .overlay, .modal) {
+  touch-action: pan-x pan-y;
+}
+
 .compact .home-columns {
   display: flex;
 }

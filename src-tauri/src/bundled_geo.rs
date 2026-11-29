@@ -41,6 +41,23 @@ pub fn country_file(home: &Path) -> Option<PathBuf> {
     candidates.into_iter().map(|(_, path)| path).find(|path| usable_cache(path))
 }
 
+fn cached_file(home: &Path, name: &str) -> Option<PathBuf> {
+    if name == "Country.mmdb" {
+        return country_file(home);
+    }
+    let canonical = home.join(name);
+    if usable_cache(&canonical) {
+        return Some(canonical);
+    }
+    let aliases: &[&str] = match name {
+        "ASN.mmdb" => &["asn.mmdb", "GeoLite2-ASN.mmdb"],
+        "GeoIP.dat" => &["geoip.dat"],
+        "GeoSite.dat" => &["geosite.dat"],
+        _ => &[],
+    };
+    aliases.iter().map(|alias| home.join(alias)).find(|path| usable_cache(path))
+}
+
 #[derive(Deserialize)]
 struct GeoBundle { files: Vec<GeoEntry> }
 #[derive(Deserialize)]
@@ -63,24 +80,21 @@ pub fn seed_directory(resources: &Path, home: &Path) -> Result<(), String> {
     fs::create_dir_all(home).map_err(|error| format!("GEO 数据目录不可用：{error}"))?;
     let mut manifest = None;
     for name in FILES {
-        if usable_cache(&home.join(name)) { continue; }
-        // Mihomo also recognises lowercase files and the historic MMDB filenames.
-        let aliases: &[&str] = match name {
-            "ASN.mmdb" => &["asn.mmdb"],
-            "GeoIP.dat" => &["geoip.dat"],
-            "GeoSite.dat" => &["geosite.dat"],
-            _ => &[],
-        };
-        if (name == "Country.mmdb" && country_file(home).is_some())
-            || aliases.iter().any(|alias| usable_cache(&home.join(alias))) {
-            // A broken canonical file must not shadow a valid user-updated alias.
-            let destination = home.join(name);
-            if destination.is_file() {
-                fs::remove_file(&destination).map_err(|error| format!("无法清理损坏的 GEO 数据：{name}：{error}"))?;
+        let destination = home.join(name);
+        let source = if let Some(existing) = cached_file(home, name) {
+            // GeoLite2-ASN.mmdb is an import alias. The engines consume ASN.mmdb.
+            if existing.file_name().is_some_and(|file| file == "GeoLite2-ASN.mmdb") {
+                existing
+            } else {
+                // A broken canonical file must not shadow a valid user-updated alias.
+                if existing != destination && destination.is_file() {
+                    fs::remove_file(&destination).map_err(|error| format!("无法清理损坏的 GEO 数据：{name}：{error}"))?;
+                }
+                continue;
             }
-            continue;
-        }
-        let source = resources.join(name);
+        } else {
+            resources.join(name)
+        };
         if !source.exists() {
             if manifest.is_none() {
                 let file = File::open(resources.join("build.json")).map_err(|_| format!("安装包中的 GEO 数据缺失：{name}"))?;
@@ -100,12 +114,39 @@ pub fn seed_directory(resources: &Path, home: &Path) -> Result<(), String> {
             io::copy(&mut input, &mut output)?;
             output.sync_all()?;
             drop(output);
-            let destination = home.join(name);
             if destination.exists() { fs::remove_file(&destination)?; }
             fs::rename(&temporary, destination)
         })();
         if copied.is_err() { let _ = fs::remove_file(temporary); }
         copied.map_err(|error| format!("内置 GEO 数据初始化失败：{name}：{error}"))?;
+    }
+    Ok(())
+}
+
+/// Copy usable downloaded resources into the Packet Tunnel staging directory.
+/// Fill missing resources from the signed bundle without writing to the cache.
+pub fn stage_ios(resources: &Path, home: &Path, cache: &Path, staging: &Path) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    // The bundle manifest changes when its packaged data changes. Reuse its
+    // verified extraction on subsequent connections, keeping user updates first.
+    let mut packaged = None;
+    for name in FILES {
+        let source = if let Some(path) = cached_file(home, name) {
+            path
+        } else if usable_cache(&resources.join(name)) {
+            resources.join(name)
+        } else {
+            if packaged.is_none() {
+                let manifest = fs::read(resources.join("build.json"))
+                    .map_err(|_| format!("安装包中的 GEO 数据缺失：{name}"))?;
+                let directory = cache.join(format!("{:x}", Sha256::digest(&manifest)));
+                seed_directory(resources, &directory)?;
+                packaged = Some(directory);
+            }
+            packaged.as_ref().unwrap().join(name)
+        };
+        fs::copy(source, staging.join(name))
+            .map_err(|error| format!("无法复制 GEO 数据：{name}：{error}"))?;
     }
     Ok(())
 }
@@ -182,9 +223,15 @@ mod tests {
         let android = root.join("android");
         seed_directory(&resources, &desktop).unwrap();
         seed(&apk, &android).unwrap();
+        let stage = root.join("ios");
+        fs::create_dir(&stage).unwrap();
+        let missing_cache = root.join("missing-cache");
+        stage_ios(&resources, &missing_cache, &root.join("bundled-cache"), &stage).unwrap();
+        assert!(!missing_cache.exists());
         for name in FILES {
             assert!(usable_cache(&desktop.join(name)));
             assert_eq!(fs::read(desktop.join(name)).unwrap(), fs::read(android.join(name)).unwrap());
+            assert_eq!(fs::read(stage.join(name)).unwrap(), fs::read(desktop.join(name)).unwrap());
         }
         fs::write(desktop.join("GeoSite.dat"), b"user-update").unwrap();
         fs::write(android.join("GeoSite.dat"), b"user-update").unwrap();
@@ -195,6 +242,31 @@ mod tests {
         seed(&apk, &android).unwrap();
         assert_eq!(fs::read(desktop.join("GeoSite.dat")).unwrap(), b"user-update");
         assert_eq!(fs::read(android.join("GeoSite.dat")).unwrap(), b"user-update");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ios_stages_all_cached_geo_aliases_under_their_canonical_names() {
+        let root = std::env::temp_dir().join(format!("billow-ios-geo-aliases-{}", std::process::id()));
+        let home = root.join("cache");
+        let stage = root.join("stage");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+        let resources = root.join("missing-bundle");
+        let runtime_files = [
+            ("GeoLite2-ASN.mmdb", "ASN.mmdb", b"asn\xab\xcd\xefMaxMind.com".as_slice()),
+            ("geoip.metadb", "Country.mmdb", b"country\xab\xcd\xefMaxMind.com".as_slice()),
+            ("geoip.dat", "GeoIP.dat", b"geoip".as_slice()),
+            ("geosite.dat", "GeoSite.dat", b"geosite".as_slice()),
+        ];
+        for (alias, _, contents) in runtime_files {
+            fs::write(home.join(alias), contents).unwrap();
+        }
+        stage_ios(&resources, &home, &root.join("bundled-cache"), &stage).unwrap();
+        for (alias, canonical, contents) in runtime_files {
+            assert_eq!(fs::read(home.join(alias)).unwrap(), contents);
+            assert_eq!(fs::read(stage.join(canonical)).unwrap(), contents);
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

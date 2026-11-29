@@ -768,6 +768,53 @@ body {
 }
 
 /* ───────────── 10. Mobile ───────────── */
+:root[data-ios-compact] {
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-md: 14px;
+  --text-base: 16px;
+  --text-lg: 18px;
+  --text-xl: 28px;
+  --text-2xl: 32px;
+  --text-3xl: 34px;
+  --tabbar-h: 66px;
+}
+[data-ios-compact] .shell.compact {
+  --card-pad: 18px;
+}
+[data-ios-compact] .compact .page-head h1 {
+  font-size: var(--text-2xl);
+}
+[data-ios-compact] .btn:not(.icon-only):not(.sm),
+[data-ios-compact] :is(.field input, .field select, .input, .input-group input) {
+  min-height: 42px;
+}
+[data-ios-compact] :is(.field input, .field textarea, .field select, .input, .input-group input) {
+  font-size: var(--text-base);
+}
+[data-ios-compact] .btn.sm:not(.icon-only),
+[data-ios-compact] .segment {
+  min-height: 36px;
+}
+[data-ios-compact] .settings-phone .srow {
+  min-height: 60px;
+}
+[data-ios-compact] .compact .tab {
+  min-height: 52px;
+}
+[data-ios-compact] .compact .hero .connect-glyph {
+  width: 82px;
+  height: 82px;
+}
+[data-ios-compact] .compact .banner .grow {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+[data-ios-compact] .settings-phone .about-hero > .btn {
+  flex-basis: 100%;
+  justify-content: flex-start;
+}
+
 .compact {
   --page-pad: 14px;
   --page-pad-x: 16px;
