@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import http from 'node:http'
 import net from 'node:net'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -6,6 +6,27 @@ import { setTimeout as delay } from 'node:timers/promises'
 export const host = '127.0.0.1'
 const headLimit = 16 * 1024
 const queueLimit = 4 * 1024 * 1024
+
+function payloadClock(onFirstByte) {
+  const measurement = { first: null, last: null, chunks: 0, largestGapMs: null, bytes: 0 }
+  return {
+    measurement,
+    receive(chunk) {
+      if (chunk.length === 0) return
+      const now = performance.now()
+      measurement.chunks += 1
+      measurement.bytes += chunk.length
+      if (measurement.first === null) {
+        measurement.first = now
+        measurement.last = now
+        onFirstByte?.()
+        return
+      }
+      measurement.largestGapMs = Math.max(measurement.largestGapMs ?? 0, now - measurement.last)
+      measurement.last = now
+    },
+  }
+}
 
 async function listen(server) {
   await new Promise((resolve, reject) => {
@@ -207,6 +228,7 @@ export async function startFixture(payloadBytes) {
   const payloadSha256 = createHash('sha256').update(payload).digest('hex')
   const probeBody = Buffer.from('Billow benchmark probe\n')
   const probeSha256 = createHash('sha256').update(probeBody).digest('hex')
+  const uploads = new Map()
   const endpoint = (exit) => http.createServer((request, response) => {
     void serve(request, response, exit).catch(() => response.destroy())
   })
@@ -215,14 +237,17 @@ export async function startFixture(payloadBytes) {
     response.setHeader('Connection', 'close')
     response.setHeader('X-Benchmark-Exit', exit)
     if (request.method === 'POST' && request.url === '/upload') {
-      let bytes = 0
+      const uploadId = request.headers['x-benchmark-upload-id']
+      const clock = uploads.get(uploadId)
+      if (!clock || clock.measurement.first !== null) throw new Error('upload has no matching measurement')
       const digest = createHash('sha256')
       for await (const chunk of request) {
-        bytes += chunk.length
-        if (bytes > payload.length) throw new Error('upload exceeds fixture size')
+        clock.receive(chunk)
+        if (clock.measurement.bytes > payload.length) throw new Error('upload exceeds fixture size')
         digest.update(chunk)
       }
-      response.setHeader('X-Benchmark-Upload-Bytes', bytes)
+      response.setHeader('X-Benchmark-Upload-Id', uploadId)
+      response.setHeader('X-Benchmark-Upload-Bytes', clock.measurement.bytes)
       response.setHeader('X-Benchmark-Upload-Sha256', digest.digest('hex'))
       response.setHeader('Content-Length', probeBody.length)
       response.end(probeBody)
@@ -249,7 +274,15 @@ export async function startFixture(payloadBytes) {
     const alternatePort = await listen(alternate)
     firstRelay = await startRelay(port, authority)
     secondRelay = await startRelay(alternatePort, authority)
-    return { authority, payload, payloadSha256, probeBody, probeSha256, primary: firstRelay, alternate: secondRelay, close }
+    return {
+      authority, payload, payloadSha256, probeBody, probeSha256, primary: firstRelay, alternate: secondRelay, close,
+      trackUpload(onFirstByte) {
+        const id = randomUUID()
+        const clock = payloadClock(onFirstByte)
+        uploads.set(id, clock)
+        return { id, ...clock, close: () => uploads.delete(id) }
+      },
+    }
   } catch (error) {
     await close()
     throw error
@@ -266,14 +299,14 @@ function parseResponse(head) {
   return { status, headers }
 }
 
-export async function requestThrough(port, fixture, { kind = 'probe', wantedExit = 'primary', timeoutMs = 7000, onFirstByte } = {}) {
+export async function requestThrough(port, fixture, { kind = 'probe', wantedExit = 'primary', timeoutMs = 7000, onFirstByte, timeOrigin } = {}) {
   const start = performance.now()
+  const origin = timeOrigin ?? start
   const socket = net.connect({ host, port })
   socket.setNoDelay(true)
-  let firstByteMs = null
-  let lastByteMs = null
-  let largestGapMs = 0
-  let deliveredBytes = 0
+  const upload = kind === 'upload' ? fixture.trackUpload(onFirstByte) : null
+  const response = payloadClock(upload ? undefined : onFirstByte)
+  const delivered = upload?.measurement ?? response.measurement
   let exit = null
   const expired = setTimeout(() => socket.destroy(new Error(`request timed out after ${timeoutMs} ms`)), timeoutMs)
   socket.on('error', () => {})
@@ -281,10 +314,10 @@ export async function requestThrough(port, fixture, { kind = 'probe', wantedExit
     socket.write(`CONNECT ${fixture.authority} HTTP/1.1\r\nHost: ${fixture.authority}\r\n\r\n`)
     const connect = parseResponse(await readHead(socket))
     if (connect.status !== 200) throw new Error(`CONNECT returned HTTP ${connect.status}`)
-    const upload = kind === 'upload'
     const body = upload ? fixture.payload : null
-    socket.write(`${upload ? 'POST' : 'GET'} /${kind} HTTP/1.1\r\nHost: ${fixture.authority}\r\nConnection: close\r\n${body ? `Content-Length: ${body.length}\r\n` : ''}\r\n`)
-    if (body) socket.write(body)
+    const bodyHeaders = upload ? `Content-Length: ${body.length}\r\nX-Benchmark-Upload-Id: ${upload.id}\r\n` : ''
+    socket.write(`${upload ? 'POST' : 'GET'} /${kind} HTTP/1.1\r\nHost: ${fixture.authority}\r\nConnection: close\r\n${bodyHeaders}\r\n`)
+    if (upload) socket.write(body)
     const { status, headers } = parseResponse(await readHead(socket))
     exit = headers['x-benchmark-exit'] ?? null
     if (status !== 200) throw new Error(`origin returned HTTP ${status}`)
@@ -295,22 +328,13 @@ export async function requestThrough(port, fixture, { kind = 'probe', wantedExit
 
     const digest = createHash('sha256')
     for await (const chunk of socket) {
-      const now = performance.now() - start
-      if (firstByteMs === null) {
-        firstByteMs = now
-        onFirstByte?.()
-      } else {
-        largestGapMs = Math.max(largestGapMs, now - lastByteMs)
-      }
-      lastByteMs = now
-      deliveredBytes += chunk.length
+      response.receive(chunk)
       digest.update(chunk)
-      if (deliveredBytes >= expectedLength) break
+      if (response.measurement.bytes >= expectedLength) break
     }
-    if (deliveredBytes !== expectedLength || digest.digest('hex') !== expectedSha256) throw new Error('incomplete or corrupted response body')
+    if (response.measurement.bytes !== expectedLength || digest.digest('hex') !== expectedSha256) throw new Error('incomplete or corrupted response body')
     if (upload) {
-      deliveredBytes = Number(headers['x-benchmark-upload-bytes'])
-      if (deliveredBytes !== body.length || headers['x-benchmark-upload-sha256'] !== fixture.payloadSha256) throw new Error('origin did not verify the upload')
+      if (headers['x-benchmark-upload-id'] !== upload.id || Number(headers['x-benchmark-upload-bytes']) !== body.length || delivered.bytes !== body.length || headers['x-benchmark-upload-sha256'] !== fixture.payloadSha256) throw new Error('origin did not verify the upload')
     }
     return result(true)
   } catch (error) {
@@ -318,10 +342,22 @@ export async function requestThrough(port, fixture, { kind = 'probe', wantedExit
   } finally {
     clearTimeout(expired)
     socket.destroy()
+    upload?.close()
   }
 
   function result(ok) {
-    const elapsedMs = performance.now() - start
-    return { ok, exit, elapsedMs, firstByteMs, largestGapMs, deliveredBytes, effectiveMbps: ok ? deliveredBytes * 8 / elapsedMs / 1000 : null }
+    const finish = performance.now()
+    const elapsedMs = finish - start
+    return {
+      ok, exit, elapsedMs,
+      startedMs: start - origin,
+      finishedMs: finish - origin,
+      firstByteMs: delivered.first === null ? null : delivered.first - start,
+      responseFirstByteMs: response.measurement.first === null ? null : response.measurement.first - start,
+      payloadWindow: delivered.first === null ? null : { startMs: delivered.first - origin, endMs: delivered.last - origin, chunks: delivered.chunks },
+      largestGapMs: delivered.largestGapMs,
+      deliveredBytes: delivered.bytes,
+      effectiveMbps: ok ? delivered.bytes * 8 / elapsedMs / 1000 : null,
+    }
   }
 }

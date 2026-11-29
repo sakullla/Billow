@@ -12,14 +12,13 @@ import { CLI_PROFILES, describeKernel, identifyKernel } from '../kernel-compat/r
 import { resolveBaseline } from '../kernel-compat/baseline.mjs'
 import { writeAtomic } from '../kernel-compat/manifest.mjs'
 import { host, requestThrough, startFixture } from './loopback.mjs'
-import { summariseBaseline, verifyDelivery } from './evidence.mjs'
+import { baselineBuilds, candidateHead, candidateKernelVersion, summariseBaseline, verifyDelivery } from './evidence.mjs'
 
 const run = promisify(execFile)
 const seconds = 1000
 const megabyte = 1024 * 1024
 const digest = (data) => createHash('sha256').update(data).digest('hex')
 const defaultDelivery = fileURLToPath(new URL('./evidence/delivery.json', import.meta.url))
-const pinnedMihomo = 'v1.19.34'
 
 export function configText({ mixed, controller, upstream, alternate, secret, rules, selection = 'benchmark' }) {
   return [
@@ -44,15 +43,16 @@ export function configText({ mixed, controller, upstream, alternate, secret, rul
 
 async function identifyInputs(paths) {
   const identifiers = [
-    ['rust-0.1.3', 'rust', '0.1.3', paths.rust013],
-    ['rust-0.1.4', 'rust', '0.1.4', paths.rust014],
-    ['mihomo', 'mihomo', pinnedMihomo, paths.mihomo],
+    ['rust-0.1.3', 'rust', paths.rust013],
+    ['rust-0.1.4', 'rust', paths.rust014],
+    ['mihomo', 'mihomo', paths.mihomo],
   ]
-  if (paths.candidate) identifiers.push(['candidate', 'rust', null, paths.candidate])
+  if (paths.candidate) identifiers.push(['candidate', 'rust', paths.candidate])
   const pinned = await resolveBaseline()
   if (pinned.status !== 'locked') throw new Error(`could not verify the Mihomo baseline: ${pinned.reason}`)
 
-  return Promise.all(identifiers.map(async ([id, kind, expected, path]) => {
+  return Promise.all(identifiers.map(async ([id, kind, path]) => {
+    const expected = baselineBuilds[id]?.version ?? paths.candidateVersion
     const result = await identifyKernel(await describeKernel(path ?? (kind === 'mihomo' ? pinned.binary : null), kind))
     if (result.status !== 'built' || !result.version || (expected && expected !== result.version)) {
       throw new Error(`${id}: expected ${expected ?? 'a versioned kernel'}, received ${result.version ?? result.reason ?? result.status}`)
@@ -161,16 +161,25 @@ async function sampleResources(pid, port, secret) {
   }
 }
 
-async function measureDirection(port, fixture, kind) {
-  const start = performance.now()
-  const transferPromise = requestThrough(port, fixture, { kind, timeoutMs: 20 * seconds }).then((result) => ({ ...result, finishedMs: performance.now() - start }))
-  const short = Array.from({ length: 5 }, (_, index) => (async () => {
-    if (index) await delay(index * 10)
-    const startedMs = performance.now() - start
-    return { ...await requestThrough(port, fixture), startedMs, finishedMs: performance.now() - start }
-  })())
-  const [transfer, probes] = await Promise.all([transferPromise, Promise.all(short)])
-  return { transfer, probes: probes.map((probe) => ({ ...probe, overlapped: probe.startedMs < transfer.finishedMs })) }
+export function overlapsPayload(probe, transfer) {
+  const window = transfer.payloadWindow
+  return Boolean(window && window.endMs > window.startMs && probe.startedMs < window.endMs && probe.finishedMs > window.startMs)
+}
+
+export async function measureDirection(port, fixture, kind) {
+  const timeOrigin = performance.now()
+  let short = []
+  const transfer = await requestThrough(port, fixture, {
+    kind, timeOrigin, timeoutMs: 20 * seconds,
+    onFirstByte() {
+      short = Array.from({ length: 5 }, (_, index) => (async () => {
+        if (index) await delay(index * 10)
+        return requestThrough(port, fixture, { timeOrigin })
+      })())
+    },
+  })
+  const probes = await Promise.all(short)
+  return { transfer, probes: probes.map((probe) => ({ ...probe, overlapped: overlapsPayload(probe, transfer) })) }
 }
 
 async function measureNetwork(port, fixture, conditions) {
@@ -351,20 +360,26 @@ async function collect(values) {
   if (!values['rust-013'] || !values['rust-014']) throw new Error('collection needs --rust-013 and --rust-014 release executables')
   if (Boolean(values.candidate) !== Boolean(values.commit)) throw new Error('--candidate and --commit must be provided together')
   if (values.commit && !/^[0-9a-f]{40}$/.test(values.commit)) throw new Error('--commit must be a full Git commit SHA')
+  if (values.commit && values.commit !== await candidateHead()) throw new Error('--commit must match the measured candidate checkout')
   const releaseOrigin = values.origin?.trim()
   if (!releaseOrigin) throw new Error('--origin must identify how the Rust release executables were obtained')
-  const engines = await identifyInputs({ rust013: values['rust-013'], rust014: values['rust-014'], mihomo: values.mihomo, candidate: values.candidate })
+  const candidateVersion = values.commit ? await candidateKernelVersion(values.commit) : null
+  const engines = await identifyInputs({ rust013: values['rust-013'], rust014: values['rust-014'], mihomo: values.mihomo, candidate: values.candidate, candidateVersion })
   const fixture = await startFixture(workload.payloadBytes)
   workload.payloadSha256 = fixture.payloadSha256
   workload.rulesSha256 = digest(configText({ mixed: 0, controller: 0, upstream: 0, alternate: 0, secret: '', rules: workload.rules }))
   const report = {
-    format: 'billow-loopback-benchmark-v1',
+    format: 'billow-loopback-benchmark-v2',
     at: new Date().toISOString(),
     platform: process.platform,
     arch: process.arch,
     host: { osRelease: release(), cpu: cpus()[0]?.model ?? null, logicalCpus: availableParallelism(), memoryBytes: totalmem(), node: process.version },
     workload,
-    engines: engines.map(({ path, status, ...engine }) => ({ ...engine, ...(engine.engine === 'rust' && { profile: 'release', origin: releaseOrigin }), ...(engine.id === 'candidate' && { commit: values.commit }) })),
+    engines: engines.map(({ path, status, ...engine }) => ({
+      ...engine,
+      sourceRef: baselineBuilds[engine.id]?.sourceRef ?? values.commit,
+      ...(engine.engine === 'rust' && { profile: 'release', origin: releaseOrigin }),
+    })),
     samples: [],
     pending: [
       'wire-level RTT, loss, congestion, and reordering on actual network interfaces',
@@ -397,7 +412,7 @@ async function main(args) {
   const { values } = parseArgs({ args, options: { collect: { type: 'boolean' }, verify: { type: 'boolean' }, ...flags } })
   if (values.collect === values.verify) throw new Error('choose --collect or --verify')
   if (values.verify) {
-    const result = await verifyDelivery(resolve(values.evidence ?? defaultDelivery))
+    const result = await verifyDelivery(resolve(values.evidence ?? process.env.BILLOW_PERFORMANCE_EVIDENCE ?? defaultDelivery))
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
     if (!result.ok) process.exitCode = 1
     return
