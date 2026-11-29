@@ -69,6 +69,30 @@ targets:
           - UIInterfaceOrientationLandscapeRight
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Editor
+            CFBundleURLName: app.billow.client.billow
+            CFBundleURLSchemes:
+              - billow
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: YAML Configuration
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.yaml
+        UTImportedTypeDeclarations:
+          - UTTypeIdentifier: public.yaml
+            UTTypeDescription: YAML Configuration
+            UTTypeConformsTo:
+              - public.plain-text
+              - public.text
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - yaml
+                - yml
+              public.mime-type:
+                - application/x-yaml
+                - text/yaml
         # The packet tunnel talks to 127.0.0.1 (tunnelRemoteAddress) and hands
         # DNS to the stack at 198.18.0.1; plain HTTP to those needs ATS local
         # networking enabled for the host and both extensions.
@@ -193,10 +217,11 @@ targets:
     sources:
       - path: network-extension/Shared
       - path: network-extension/RustExtension
-        excludes: ["Info.plist"]
+        excludes: ["Info.plist", "*.sh"]
     info:
       path: network-extension/RustExtension/Info.plist
       properties:
+        CFBundleDisplayName: Billow Rust VPN
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:

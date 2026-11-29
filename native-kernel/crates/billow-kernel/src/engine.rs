@@ -2401,6 +2401,10 @@ async fn serve_udp_associate_inner(
     let limits = context.limits;
     let counters = &context.counters;
     let peer = udp.peer();
+    let relay_addr = match udp {
+        UdpSource::Socks { relay, .. } => relay.local_addr().ok(),
+        UdpSource::Forward { relay, .. } => relay.local_addr().ok(),
+    };
     let forwarding = matches!(udp, UdpSource::Forward { .. });
     let in_type = if forwarding { InType::Tunnel } else { InType::Socks5 };
     let forced_proxy = entry.and_then(|entry| entry.proxy);
@@ -2669,6 +2673,7 @@ async fn serve_udp_associate_inner(
                     .with_port(datagram.target.port)
                     .with_network(NetworkKind::Udp)
                     .with_source(source.ip(), source.port())
+                    .with_process_peer(relay_addr)
                     .with_inbound(inbound_port, in_type);
                 udp_target.in_name = entry.and_then(|entry| entry.route_name.clone());
                 if let Some((peer, checked, name, path)) = &process_owner {

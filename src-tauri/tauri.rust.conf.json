@@ -3,6 +3,10 @@
   "mainBinaryName": "billow-rust",
   "identifier": "app.billow.client.rust",
   "version": "tauri.rust.mobile.conf.json",
+  "bundle": {
+    "macOS": { "infoPlist": "Info.rust.plist" },
+    "iOS": { "infoPlist": "Info.rust.plist" }
+  },
   "plugins": {
     "updater": {
       "endpoints": [

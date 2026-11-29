@@ -1699,8 +1699,8 @@ pub fn load_config(yaml: &str, path: &str) -> Result<LoadedConfig, ConfigError> 
                         "{path}: find-process-mode '{mode}' must be strict, always or off"
                     ))),
                 };
-                if !cfg!(any(windows, target_os = "android")) && find_process_mode != FindProcessMode::Off {
-                    warnings.push(format!("find-process-mode '{mode}': system process lookup is currently available on Windows and the Android VPN host"));
+                if !cfg!(any(windows, target_os = "macos", target_os = "android")) && find_process_mode != FindProcessMode::Off {
+                    warnings.push(format!("find-process-mode '{mode}': system process lookup is currently available on Windows, macOS and the Android VPN host"));
                 }
             }
             "allow-lan" => allow_lan = Some(parse_bool(value, path, key)?),

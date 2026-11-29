@@ -110,3 +110,6 @@ tokio = { workspace = true, features = ["test-util", "full"] }
 hex.workspace = true
 rand.workspace = true
 x25519-dalek.workspace = true
+
+[build-dependencies]
+cc = "1"

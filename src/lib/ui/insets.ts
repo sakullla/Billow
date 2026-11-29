@@ -1,9 +1,14 @@
+import { postIosNativeMessage } from './haptics'
+
 /**
- * Android edge-to-edge bridge. The native shell (MainActivity) measures the
- * status bar, navigation bar, display cutout and keyboard, and exposes them as
- * `window.BillowInsets.get()` plus a push callback `window.__billowInsets`.
- * Values land as CSS custom properties consumed by `--safe-*` in styles.css;
- * browsers and desktop shells never define the bridge and keep `env()`.
+ * Mobile edge-to-edge & system bar bridge.
+ * - Android (`MainActivity`): exposes `window.BillowInsets.get()`, `setLightBars(light)`,
+ *   and pushes updates through `window.__billowInsets`.
+ * - iOS (`BillowIOSWebShell`): exposes `window.webkit.messageHandlers.billowNative`
+ *   for theme/status-bar sync and inset requests, and pushes safe-area + keyboard
+ *   metrics through the same `window.__billowInsets` callback.
+ * Values land as CSS custom properties consumed by `--safe-*` and `--native-ime` in styles.css;
+ * browsers and desktop shells never define either bridge and keep `env()`.
  */
 export interface Insets {
   top: number
@@ -48,25 +53,52 @@ function bridge(): InsetsBridge | null {
 /** Read the current insets once and subscribe to native pushes. Returns a disposer. */
 export function installInsets(): () => void {
   if (typeof window === 'undefined') return () => {}
-  window.__billowInsets = (insets) => applyInsets(insets)
+  let nativePushed = false
+  window.__billowInsets = (insets) => {
+    nativePushed = true
+    applyInsets(insets)
+  }
   const native = bridge()
   if (native) {
     try {
       applyInsets(JSON.parse(native.get()) as Partial<Insets>)
+      nativePushed = true
     } catch {
       /* bridge not ready; the next native push fills the values */
     }
+  } else {
+    postIosNativeMessage({ type: 'requestInsets' })
   }
+
+  // Fallback for iOS/mobile web environments without native keyboard notifications.
+  const vv = window.visualViewport
+  const onViewportResize = () => {
+    if (nativePushed || !vv) return
+    const delta = Math.round(window.innerHeight - vv.height - vv.offsetTop)
+    const ime = delta > 100 ? delta : 0
+    const root = document.documentElement
+    root.style.setProperty('--native-ime', `${ime}px`)
+    if (ime > 0) root.setAttribute('data-keyboard', '')
+    else root.removeAttribute('data-keyboard')
+  }
+  vv?.addEventListener('resize', onViewportResize)
+
   return () => {
+    vv?.removeEventListener('resize', onViewportResize)
     if (window.__billowInsets) delete window.__billowInsets
   }
 }
 
-/** Keep the system bar icons readable against the app's own background. */
-export function syncSystemBars(dark: boolean): void {
+/** Keep the system bar icons and native backdrop readable against the app's own background. */
+export function syncSystemBars(dark: boolean, background?: string): void {
   try {
     bridge()?.setLightBars?.(!dark)
   } catch {
     /* older shells have no bar control */
   }
+  postIosNativeMessage({
+    type: 'theme',
+    dark,
+    ...(background ? { background } : {}),
+  })
 }

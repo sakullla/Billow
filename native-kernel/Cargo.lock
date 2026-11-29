@@ -193,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "billow-kernel"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -202,6 +202,7 @@ dependencies = [
  "base64",
  "blake2",
  "bytes",
+ "cc",
  "chacha20 0.9.1",
  "chacha20poly1305",
  "ctr",
@@ -250,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "billow-kernel-cli"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "billow-kernel",

@@ -1,27 +1,340 @@
 import Foundation
+import NetworkExtension
+import UIKit
 import WebKit
 
-private final class BillowBackGesture: NSObject {
-    static let shared = BillowBackGesture()
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
 
-    @objc func finish(_ gesture: UIScreenEdgePanGestureRecognizer) {
+    init(_ target: WKScriptMessageHandler) {
+        self.target = target
+    }
+
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+/// Native iOS WebView shell adapter:
+/// - configures WKWebView scrolling, zoom, link preview, and background fill;
+/// - coordinates left-edge swipe back with horizontal scrollers;
+/// - syncs UIUserInterfaceStyle and backdrop color with the active theme;
+/// - pushes safe-area + keyboard insets through `window.__billowInsets`;
+/// - exposes native haptics via `window.webkit.messageHandlers.billowNative`;
+/// - forwards `NEVPNStatusDidChange` and foreground resume to the web layer.
+private final class BillowIOSWebShell: NSObject, WKScriptMessageHandler, UIGestureRecognizerDelegate {
+    static let shared = BillowIOSWebShell()
+    private static let handlerName = "billowNative"
+
+    private weak var webView: WKWebView?
+    private weak var backGesture: UIScreenEdgePanGestureRecognizer?
+    private var observing = false
+    private var lastKeyboardHeight: CGFloat = 0
+    private var lastInsetsJson: String?
+    private var lastForegroundPush: Date = .distantPast
+    private var darkMode: Bool?
+    private var backdropColor: UIColor?
+
+    func attach(to view: WKWebView) {
+        let work = { [weak self, weak view] in
+            guard let self, let view else { return }
+            self.configureWebView(view)
+            self.installObserversIfNeeded()
+            self.pushInsets(force: true)
+        }
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
+    }
+
+    private func configureWebView(_ view: WKWebView) {
+        let controller = view.configuration.userContentController
+        controller.removeScriptMessageHandler(forName: Self.handlerName)
+        controller.add(WeakScriptMessageHandler(self), name: Self.handlerName)
+
+        self.webView = view
+        view.allowsBackForwardNavigationGestures = false
+        view.allowsLinkPreview = false
+        view.isOpaque = false
+        view.backgroundColor = .clear
+
+        let scrollView = view.scrollView
+        scrollView.bounces = false
+        scrollView.alwaysBounceVertical = false
+        scrollView.alwaysBounceHorizontal = false
+        scrollView.showsVerticalScrollIndicator = false
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.contentInsetAdjustmentBehavior = .never
+        scrollView.keyboardDismissMode = .interactive
+        scrollView.pinchGestureRecognizer?.isEnabled = false
+        scrollView.backgroundColor = backdropColor ?? .systemBackground
+
+        if let dark = darkMode {
+            applyTheme(dark: dark, backgroundColor: backdropColor)
+        }
+
+        if let existing = view.gestureRecognizers?.first(where: { $0.name == "BillowBack" }) as? UIScreenEdgePanGestureRecognizer {
+            existing.delegate = self
+            backGesture = existing
+        } else {
+            let back = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleBackGesture(_:)))
+            back.name = "BillowBack"
+            back.edges = .left
+            back.delegate = self
+            view.addGestureRecognizer(back)
+            scrollView.panGestureRecognizer.require(toFail: back)
+            backGesture = back
+        }
+    }
+
+    private func installObserversIfNeeded() {
+        guard !observing else { return }
+        observing = true
+        let center = NotificationCenter.default
+        center.addObserver(self,
+                           selector: #selector(handleKeyboardChange(_:)),
+                           name: UIResponder.keyboardWillChangeFrameNotification,
+                           object: nil)
+        center.addObserver(self,
+                           selector: #selector(handleKeyboardHide(_:)),
+                           name: UIResponder.keyboardWillHideNotification,
+                           object: nil)
+        center.addObserver(self,
+                           selector: #selector(handleLayoutMetricChange(_:)),
+                           name: UIDevice.orientationDidChangeNotification,
+                           object: nil)
+        center.addObserver(self,
+                           selector: #selector(handleVPNStatusChanged(_:)),
+                           name: .NEVPNStatusDidChange,
+                           object: nil)
+        center.addObserver(self,
+                           selector: #selector(handleEnterForeground(_:)),
+                           name: UIApplication.willEnterForegroundNotification,
+                           object: nil)
+        center.addObserver(self,
+                           selector: #selector(handleEnterForeground(_:)),
+                           name: UIApplication.didBecomeActiveNotification,
+                           object: nil)
+    }
+
+    // MARK: - Back gesture
+
+    @objc private func handleBackGesture(_ gesture: UIScreenEdgePanGestureRecognizer) {
         guard gesture.state == .ended, let view = gesture.view as? WKWebView else { return }
         let delta = gesture.translation(in: view)
-        guard delta.x > 42, delta.x > abs(delta.y) else { return }
+        let velocity = gesture.velocity(in: view)
+        let horizontal = delta.x > abs(delta.y) * 1.25
+        let triggered = delta.x > 48 || (delta.x > 24 && velocity.x > 420)
+        guard horizontal && triggered else { return }
         view.evaluateJavaScript("window.dispatchEvent(new Event('billow-ios-back'))", completionHandler: nil)
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        false
+    }
+
+    // MARK: - WKScriptMessageHandler
+
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage) {
+        guard message.name == Self.handlerName,
+              let body = message.body as? [String: Any],
+              let type = body["type"] as? String else {
+            return
+        }
+        switch type {
+        case "theme":
+            let dark = (body["dark"] as? Bool) ?? false
+            let color = (body["background"] as? String).flatMap(Self.parseHexColor)
+            darkMode = dark
+            if let color { backdropColor = color }
+            applyTheme(dark: dark, backgroundColor: color ?? backdropColor)
+
+        case "haptic":
+            let style = (body["style"] as? String) ?? "light"
+            triggerHaptic(style: style)
+
+        case "requestInsets":
+            pushInsets(force: true)
+
+        default:
+            break
+        }
+    }
+
+    private func applyTheme(dark: Bool, backgroundColor: UIColor?) {
+        guard let view = webView else { return }
+        let style: UIUserInterfaceStyle = dark ? .dark : .light
+        view.overrideUserInterfaceStyle = style
+        view.window?.overrideUserInterfaceStyle = style
+        let fill = backgroundColor ?? (dark ? UIColor(red: 11.0 / 255.0, green: 17.0 / 255.0, blue: 19.0 / 255.0, alpha: 1)
+                                            : UIColor(red: 245.0 / 255.0, green: 246.0 / 255.0, blue: 248.0 / 255.0, alpha: 1))
+        view.scrollView.backgroundColor = fill
+        view.superview?.backgroundColor = fill
+        view.window?.backgroundColor = fill
+    }
+
+    private func triggerHaptic(style: String) {
+        switch style {
+        case "selection":
+            let generator = UISelectionFeedbackGenerator()
+            generator.prepare()
+            generator.selectionChanged()
+        case "success":
+            let generator = UINotificationFeedbackGenerator()
+            generator.prepare()
+            generator.notificationOccurred(.success)
+        case "warning":
+            let generator = UINotificationFeedbackGenerator()
+            generator.prepare()
+            generator.notificationOccurred(.warning)
+        case "error":
+            let generator = UINotificationFeedbackGenerator()
+            generator.prepare()
+            generator.notificationOccurred(.error)
+        case "medium":
+            let generator = UIImpactFeedbackGenerator(style: .medium)
+            generator.prepare()
+            generator.impactOccurred()
+        case "heavy":
+            let generator = UIImpactFeedbackGenerator(style: .heavy)
+            generator.prepare()
+            generator.impactOccurred()
+        case "soft":
+            let generator = UIImpactFeedbackGenerator(style: .soft)
+            generator.prepare()
+            generator.impactOccurred()
+        case "rigid":
+            let generator = UIImpactFeedbackGenerator(style: .rigid)
+            generator.prepare()
+            generator.impactOccurred()
+        default:
+            let generator = UIImpactFeedbackGenerator(style: .light)
+            generator.prepare()
+            generator.impactOccurred()
+        }
+    }
+
+    // MARK: - Safe area & keyboard insets
+
+    @objc private func handleKeyboardChange(_ notification: Notification) {
+        guard let view = webView,
+              let endFrame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else {
+            return
+        }
+        let converted = view.convert(endFrame, from: nil)
+        let overlap = max(0, view.bounds.maxY - converted.minY)
+        lastKeyboardHeight = overlap
+        pushInsets(force: false)
+    }
+
+    @objc private func handleKeyboardHide(_ notification: Notification) {
+        lastKeyboardHeight = 0
+        pushInsets(force: false)
+    }
+
+    @objc private func handleLayoutMetricChange(_ notification: Notification) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            self?.pushInsets(force: true)
+        }
+    }
+
+    private func pushInsets(force: Bool) {
+        guard let view = webView else { return }
+        let safe = view.window?.safeAreaInsets ?? view.safeAreaInsets
+        let keyboardOpen = lastKeyboardHeight > 1
+        let ime = max(0, Int(round(lastKeyboardHeight - safe.bottom)))
+        let bottom = keyboardOpen ? 0 : max(0, Int(round(safe.bottom)))
+        let payload = "{\"top\":\(max(0, Int(round(safe.top)))),\"right\":\(max(0, Int(round(safe.right)))),\"bottom\":\(bottom),\"left\":\(max(0, Int(round(safe.left)))),\"ime\":\(ime)}"
+        if !force && payload == lastInsetsJson {
+            return
+        }
+        lastInsetsJson = payload
+        view.evaluateJavaScript("window.__billowInsets&&window.__billowInsets(\(payload))", completionHandler: nil)
+    }
+
+    // MARK: - VPN status & foreground lifecycle
+
+    @objc private func handleVPNStatusChanged(_ notification: Notification) {
+        let statusName: String
+        if let connection = notification.object as? NEVPNConnection {
+            switch connection.status {
+            case .invalid: statusName = "invalid"
+            case .disconnected: statusName = "disconnected"
+            case .connecting: statusName = "connecting"
+            case .connected: statusName = "connected"
+            case .reasserting: statusName = "reasserting"
+            case .disconnecting: statusName = "disconnecting"
+            @unknown default: statusName = "unknown"
+            }
+        } else {
+            statusName = "unknown"
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let view = self?.webView else { return }
+            view.evaluateJavaScript(
+                "window.dispatchEvent(new CustomEvent('billow-ios-vpn-status',{detail:{status:'\(statusName)'}}))",
+                completionHandler: nil
+            )
+        }
+    }
+
+    @objc private func handleEnterForeground(_ notification: Notification) {
+        let now = Date()
+        guard now.timeIntervalSince(lastForegroundPush) > 0.25 else { return }
+        lastForegroundPush = now
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let view = self.webView else { return }
+            self.pushInsets(force: true)
+            view.evaluateJavaScript("window.dispatchEvent(new Event('billow-ios-foreground'))", completionHandler: nil)
+        }
+    }
+
+    private static func parseHexColor(_ raw: String) -> UIColor? {
+        let hex = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "#", with: "")
+        guard hex.count == 6, let value = UInt64(hex, radix: 16) else { return nil }
+        let r = CGFloat((value >> 16) & 0xff) / 255.0
+        let g = CGFloat((value >> 8) & 0xff) / 255.0
+        let b = CGFloat(value & 0xff) / 255.0
+        return UIColor(red: r, green: g, blue: b, alpha: 1.0)
     }
 }
 
 @_cdecl("billow_configure_ios_gestures")
 public func billowConfigureIOSGestures(_ webview: UnsafeMutableRawPointer) {
     let view = Unmanaged<WKWebView>.fromOpaque(webview).takeUnretainedValue()
-    view.allowsBackForwardNavigationGestures = false
-    view.scrollView.pinchGestureRecognizer?.isEnabled = false
-    let back = UIScreenEdgePanGestureRecognizer(target: BillowBackGesture.shared, action: #selector(BillowBackGesture.finish(_:)))
-    back.name = "BillowBack"
-    back.edges = .left
-    view.addGestureRecognizer(back)
-    view.scrollView.panGestureRecognizer.require(toFail: back)
+    BillowIOSWebShell.shared.attach(to: view)
+}
+
+/// Reads a UTF-8 file from a `file://` URL using iOS security-scoped access
+/// when required (e.g. YAML configs opened via Files / Share Sheet).
+/// Returns a `malloc`'d C string released with `billow_mobile_free`, or `nil`.
+@_cdecl("billow_read_scoped_file")
+public func billowReadScopedFile(_ urlString: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    guard let urlString,
+          let url = URL(string: String(cString: urlString)),
+          url.isFileURL else {
+        return nil
+    }
+    let accessed = url.startAccessingSecurityScopedResource()
+    defer {
+        if accessed {
+            url.stopAccessingSecurityScopedResource()
+        }
+    }
+    let maxBytes = 16 * 1024 * 1024
+    guard let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+          (values.fileSize ?? 0) <= maxBytes,
+          let data = try? Data(contentsOf: url),
+          data.count <= maxBytes,
+          let text = String(data: data, encoding: .utf8) else {
+        return nil
+    }
+    return strdup(text)
 }
 
 /// C ABI between the Tauri host commands (`src-tauri/src/ios_vpn.rs`) and the

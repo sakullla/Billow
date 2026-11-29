@@ -451,4 +451,108 @@ describe('phone layout', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="active-hide-failed-pill"]').exists()).toBe(false)
   })
+
+  it('syncs iOS VPN state immediately on native VPN status and foreground events', async () => {
+    const postMessage = vi.fn()
+    window.webkit = { messageHandlers: { billowNative: { postMessage } } }
+    try {
+      const { wrapper, backend } = await mountPhone({ os: 'ios' })
+      const store = storeOf(wrapper)
+      expect(document.documentElement.hasAttribute('data-ios')).toBe(true)
+      expect(document.documentElement.hasAttribute('data-ios-compact')).toBe(true)
+
+      let connected = false
+      const enginesSpy = vi.spyOn(backend, 'iosEngines').mockImplementation(async () => [{
+        engine: 'rust', installed: true, connected, version: 'active-profile', engineVersion: '0.1.4', lastError: null,
+      }])
+      const stateSpy = vi.spyOn(backend, 'state')
+      const beforeEngines = enginesSpy.mock.calls.length
+      const beforeState = stateSpy.mock.calls.length
+
+      connected = true
+      window.dispatchEvent(new CustomEvent('billow-ios-vpn-status', { detail: { status: 'connected' } }))
+      await flushPromises()
+      expect(enginesSpy.mock.calls.length).toBeGreaterThan(beforeEngines)
+      expect(stateSpy.mock.calls.length).toBeGreaterThan(beforeState)
+      expect(store.connected.value).toBe(true)
+
+      connected = false
+      window.dispatchEvent(new Event('billow-ios-foreground'))
+      await flushPromises()
+      expect(store.connected.value).toBe(false)
+
+      // Tab switch emits selection haptic
+      postMessage.mockClear()
+      await wrapper.find('.tab[data-page="proxies"]').trigger('click')
+      await flushPromises()
+      expect(postMessage).toHaveBeenCalledWith({ type: 'haptic', style: 'selection' })
+
+      // Mode switch emits selection haptic
+      postMessage.mockClear()
+      const modePromise = store.setMode('global')
+      await settle(500)
+      await modePromise
+      expect(postMessage).toHaveBeenCalledWith({ type: 'haptic', style: 'selection' })
+    } finally {
+      delete window.webkit
+    }
+  })
+
+  it('marks iPad-width iOS viewports with data-ios without data-ios-compact and cleans up on unmount', async () => {
+    vi.useFakeTimers()
+    const backend = createDemoBackend({ os: 'ios' })
+    const wrapper = mount(App, { props: { backend, width: 1024 }, attachTo: document.body })
+    mounted.push(wrapper)
+    await settle(50)
+
+    expect(document.documentElement.hasAttribute('data-ios')).toBe(true)
+    expect(document.documentElement.hasAttribute('data-ios-compact')).toBe(false)
+
+    wrapper.unmount()
+    mounted.pop()
+    expect(document.documentElement.hasAttribute('data-ios')).toBe(false)
+  })
+
+  it('dismisses bottom sheet modals on downward swipe gesture on phone viewports', async () => {
+    const postMessage = vi.fn()
+    window.webkit = { messageHandlers: { billowNative: { postMessage } } }
+    const originalWidth = window.innerWidth
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 })
+    try {
+      const { wrapper } = await mountPhone({ os: 'ios' })
+      const store = storeOf(wrapper)
+      store.adding.value = true
+      await flushPromises()
+
+      const modal = document.body.querySelector('.modal') as HTMLElement
+      const head = modal.querySelector('.modal-head') as HTMLElement
+      expect(modal).toBeTruthy()
+
+      const makeTouch = (type: string, clientY: number) => {
+        const event = new Event(type, { bubbles: true, cancelable: true })
+        Object.defineProperty(event, 'touches', { value: type === 'touchend' ? [] : [{ clientX: 160, clientY }] })
+        return event
+      }
+
+      // Short drag (< 96px, slow) springs back without closing
+      head.dispatchEvent(makeTouch('touchstart', 200))
+      await vi.advanceTimersByTimeAsync(400)
+      head.dispatchEvent(makeTouch('touchmove', 240))
+      head.dispatchEvent(makeTouch('touchend', 240))
+      await flushPromises()
+      expect(store.adding.value).toBe(true)
+
+      // Full pull-down dismisses sheet with light haptic
+      postMessage.mockClear()
+      head.dispatchEvent(makeTouch('touchstart', 200))
+      head.dispatchEvent(makeTouch('touchmove', 340))
+      head.dispatchEvent(makeTouch('touchend', 340))
+      await flushPromises()
+      expect(store.adding.value).toBe(false)
+      expect(postMessage).toHaveBeenCalledWith({ type: 'haptic', style: 'light' })
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalWidth })
+      delete window.webkit
+    }
+  })
 })

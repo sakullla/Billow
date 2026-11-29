@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { haptic, postIosNativeMessage } from './haptics'
 import { applyInsets, installInsets, syncSystemBars } from './insets'
 
 const root = () => document.documentElement
@@ -6,6 +7,7 @@ const root = () => document.documentElement
 afterEach(() => {
   delete window.BillowInsets
   delete window.__billowInsets
+  delete window.webkit
   root().removeAttribute('style')
   root().removeAttribute('data-keyboard')
 })
@@ -50,5 +52,24 @@ describe('insets bridge', () => {
     expect(setLightBars).toHaveBeenLastCalledWith(true)
     syncSystemBars(true)
     expect(setLightBars).toHaveBeenLastCalledWith(false)
+  })
+
+  it('forwards iOS theme, insets request, and haptics to webkit.messageHandlers.billowNative', () => {
+    const postMessage = vi.fn()
+    window.webkit = { messageHandlers: { billowNative: { postMessage } } }
+
+    const dispose = installInsets()
+    expect(postMessage).toHaveBeenCalledWith({ type: 'requestInsets' })
+
+    syncSystemBars(true, '#0b1113')
+    expect(postMessage).toHaveBeenLastCalledWith({ type: 'theme', dark: true, background: '#0b1113' })
+
+    haptic('selection')
+    expect(postMessage).toHaveBeenLastCalledWith({ type: 'haptic', style: 'selection' })
+    expect(postIosNativeMessage({ type: 'haptic', style: 'success' })).toBe(true)
+
+    dispose()
+    delete window.webkit
+    expect(postIosNativeMessage({ type: 'haptic', style: 'light' })).toBe(false)
   })
 })

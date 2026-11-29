@@ -4,6 +4,7 @@ import { createAppUpdater, nativeUpdateDriver } from './appUpdate'
 import { formatKernelVersion, hostOf } from './format'
 import { applyLocale, normalizeLanguage, normalizeLocale, t, tr } from './i18n'
 import { runPool } from './pool'
+import { haptic } from './ui/haptics'
 import {
   emptySnapshot,
   normalizePalette,
@@ -1117,6 +1118,31 @@ export function createStore(backend: Backend) {
     if (isVisible()) void poll(generation)
   }
 
+  let iosSyncing = false
+  function onIosNativeSync() {
+    const session = generation
+    if (!isCurrent(session) || !isIos.value || iosSyncing || connecting.value) return
+    iosSyncing = true
+    cancelPoll()
+    void Promise.all([
+      backend.iosEngines().catch(() => null),
+      backend.state().catch(() => null),
+    ]).then(([rows, next]) => {
+      if (!isCurrent(session)) return
+      if (rows) iosEngines.value = rows
+      if (next && Object.keys(busy).length === 0) {
+        apply(next)
+        pushTraffic(snapshot.value)
+      }
+    }).finally(() => {
+      iosSyncing = false
+      if (isCurrent(session) && isVisible()) {
+        const fast = snapshot.value.kernel_running || connected.value
+        schedulePoll(session, fast ? 1000 : 3000)
+      }
+    })
+  }
+
   async function poll(session: number) {
     if (!isCurrent(session) || !isVisible()) return
     const watchConnections = page.value === 'connections' && snapshot.value.connected
@@ -1231,6 +1257,10 @@ export function createStore(backend: Backend) {
     }
     if (!isCurrent(session)) return
     document.addEventListener('visibilitychange', onVisibilityChange)
+    if (typeof window !== 'undefined') {
+      window.addEventListener('billow-ios-vpn-status', onIosNativeSync)
+      window.addEventListener('billow-ios-foreground', onIosNativeSync)
+    }
     schedulePoll(session, 1000)
   }
 
@@ -1251,6 +1281,10 @@ export function createStore(backend: Backend) {
     starting = null
     cancelPoll()
     document.removeEventListener('visibilitychange', onVisibilityChange)
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('billow-ios-vpn-status', onIosNativeSync)
+      window.removeEventListener('billow-ios-foreground', onIosNativeSync)
+    }
     unlisten?.()
     unlisten = null
     unlistenNodeTest?.()
@@ -1456,6 +1490,7 @@ export function createStore(backend: Backend) {
           }
         }
         if (isIos.value) {
+          haptic('medium')
           const engine = await backend.iosSelected()
           iosSelected.value = engine
           connectStage.value = tr('正在初始化内核和配置资源…')
@@ -1463,10 +1498,14 @@ export function createStore(backend: Backend) {
           connectStage.value = tr('正在建立 VPN，请留意系统授权提示…')
           await backend.iosConnect(engine, prepared.version)
           iosEngines.value = await backend.iosEngines()
+          haptic('success')
           return await backend.state()
         }
         connectStage.value = isAndroid.value ? tr('正在建立 VPN，请留意系统授权提示…') : tr('正在建立代理连接…')
         return await backend.connect()
+      } catch (error) {
+        if (isIos.value) haptic('error')
+        throw error
       } finally {
         connectStage.value = ''
       }
@@ -1480,9 +1519,11 @@ export function createStore(backend: Backend) {
     if (connecting.value || !connected.value) return Promise.resolve(undefined)
     return act('connect', async () => {
       if (!isIos.value) return backend.disconnect()
+      haptic('light')
       await backend.iosDisconnect()
       iosStatus.value = {}
       iosEngines.value = await backend.iosEngines()
+      haptic('success')
       return backend.state()
     }, tr('已断开'), {
       action: { kind: 'disconnect' },
@@ -1520,6 +1561,7 @@ export function createStore(backend: Backend) {
   }
 
   function setMode(mode: Mode) {
+    if (isIos.value) haptic('selection')
     return act('mode', () => backend.setMode(mode), undefined, {
       action: { kind: 'mode', mode },
       done: (next) => next.mode === mode,
@@ -1769,7 +1811,10 @@ export function createStore(backend: Backend) {
       }
     },
 
-    selectNode: (group: string, node: string) => act(`select:${group}`, () => backend.selectNode(group, node)),
+    selectNode: (group: string, node: string) => {
+      if (isIos.value) haptic('selection')
+      return act(`select:${group}`, () => backend.selectNode(group, node))
+    },
     /** 恢复自动: a fixed url-test / fallback group picks by its own strategy again (R28). */
     unfixGroup: (group: string) => act(`select:${group}`, () => backend.unfixGroup(group), tr('已恢复自动选择')),
 

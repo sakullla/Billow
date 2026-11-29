@@ -18,6 +18,11 @@ root=src-tauri/gen/apple/network-extension
 shared=("$root"/Shared/*.swift)
 common=(-typecheck -swift-version 5 -target "$target" -sdk "$sdk")
 
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+xcrun ibtool --errors --warnings --notices --platform iphoneos --compilation-directory "$out" --minimum-deployment-target 15.0 \
+  --target-device iphone --target-device ipad src-tauri/gen/apple/LaunchScreen.storyboard
+
 echo "== host (BILLOW_ENGINE_HOST): billed target Sources = Shared + Host"
 xcrun swiftc "${common[@]}" -D BILLOW_ENGINE_HOST \
   "${shared[@]}" "$root"/Host/*.swift

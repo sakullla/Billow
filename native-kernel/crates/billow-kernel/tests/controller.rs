@@ -805,11 +805,36 @@ fn unavailable_http_providers_remain_registered_and_can_recover() {
     server.join().unwrap();
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn connections_identify_an_external_macos_application() {
+    let yaml = format!("mixed-port: {}\nexternal-controller: 127.0.0.1:0\nsecret: {SECRET}\nfind-process-mode: always\nrules: ['MATCH,DIRECT']\n", free_port());
+    let harness = Harness::start(&yaml);
+    let target = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut curl = std::process::Command::new("/usr/bin/curl")
+        .args(["--silent", "--max-time", "8", "--noproxy", "", "--proxytunnel", "--proxy"])
+        .arg(format!("http://{}", harness.kernel.listen_addr()))
+        .arg(format!("http://{}/", target.local_addr().unwrap()))
+        .spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let found = loop {
+        let current = harness.authed("GET", "/connections", "", SECRET).json();
+        if current["connections"].as_array().is_some_and(|rows| rows.iter().any(|row| {
+            row["metadata"]["process"] == "curl" && row["metadata"]["processPath"] == "/usr/bin/curl"
+        })) { break true; }
+        if Instant::now() >= deadline || curl.try_wait().unwrap().is_some() { break false; }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let _ = curl.kill();
+    let _ = curl.wait();
+    assert!(found, "the controller did not identify the external curl process");
+}
+
 #[test]
 fn connections_are_listed_with_metadata_and_can_be_closed() {
     let image = std::env::current_exe().unwrap();
     let image_name = image.file_name().unwrap().to_str().unwrap();
-    let rules = if cfg!(windows) {
+    let rules = if cfg!(any(windows, target_os = "macos")) {
         format!("  - PROCESS-NAME,{image_name},DIRECT\n  - MATCH,REJECT\n")
     } else {
         "  - MATCH,DIRECT\n".into()
@@ -866,7 +891,7 @@ fn connections_are_listed_with_metadata_and_can_be_closed() {
     );
     assert_eq!(row["metadata"]["inboundName"], "DEFAULT-MIXED");
     assert_eq!(row["chains"][0], "DIRECT");
-    if cfg!(windows) {
+    if cfg!(any(windows, target_os = "macos")) {
         assert_eq!(row["rule"], "ProcessName");
         assert_eq!(row["rulePayload"], image_name);
         assert_eq!(row["metadata"]["process"], image_name);

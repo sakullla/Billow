@@ -1,7 +1,8 @@
 <script setup lang="ts">import { tr } from '../lib/i18n'
 
-import { defineComponent, ref, useId, type PropType } from 'vue'
+import { computed, defineComponent, ref, useId, watch, type PropType } from 'vue'
 import { useFocusTrap } from '../lib/ui/focus'
+import { haptic } from '../lib/ui/haptics'
 import Icon from './Icon.vue'
 
 const ModalTrap = defineComponent({
@@ -37,9 +38,90 @@ const props = withDefaults(
 const emit = defineEmits<{ close: [] }>()
 
 const panel = ref<HTMLElement | null>(null)
+const bodyEl = ref<HTMLElement | null>(null)
 const titleId = useId()
 const subtitleId = useId()
 const closing = ref(false)
+const dragY = ref(0)
+let dragStartX = 0
+let dragStartY = 0
+let dragStartAt = 0
+let dragTracking = false
+let dragLocked = false
+
+watch(() => props.open, (open) => {
+  if (!open) {
+    dragY.value = 0
+    dragTracking = false
+    dragLocked = false
+  }
+})
+
+const sheetStyle = computed(() =>
+  dragY.value > 0 ? { transform: `translateY(${dragY.value}px)`, transition: 'none' } : undefined,
+)
+
+function isSheetViewport(): boolean {
+  return typeof window !== 'undefined' && window.innerWidth <= 560
+}
+
+function onSheetTouchStart(event: TouchEvent) {
+  if (!isSheetViewport() || props.closeOnBackdrop === false || event.touches.length !== 1) return
+  const target = event.target as HTMLElement | null
+  if (target?.closest('input, textarea, select, [contenteditable="true"], [role="slider"]')) return
+  const inHeader = Boolean(target?.closest('.modal-head'))
+  const atTop = !bodyEl.value || bodyEl.value.scrollTop <= 0
+  if (!inHeader && !atTop) return
+  const touch = event.touches[0]!
+  dragStartX = touch.clientX
+  dragStartY = touch.clientY
+  dragStartAt = Date.now()
+  dragTracking = true
+  dragLocked = false
+}
+
+function onSheetTouchMove(event: TouchEvent) {
+  if (!dragTracking || event.touches.length !== 1) return
+  const touch = event.touches[0]!
+  const dx = touch.clientX - dragStartX
+  const dy = touch.clientY - dragStartY
+  if (!dragLocked) {
+    if (dy <= 0) {
+      if (dy < -8 || Math.abs(dx) > 12) dragTracking = false
+      return
+    }
+    if (dy > 8 && dy > Math.abs(dx) * 1.2) {
+      dragLocked = true
+    } else if (Math.abs(dx) > 12) {
+      dragTracking = false
+      return
+    } else {
+      return
+    }
+  }
+  if (event.cancelable) event.preventDefault()
+  dragY.value = Math.max(0, Math.round(dy))
+}
+
+function onSheetTouchEnd() {
+  if (!dragTracking) return
+  const distance = dragY.value
+  const elapsed = Math.max(1, Date.now() - dragStartAt)
+  const velocity = distance / elapsed
+  dragTracking = false
+  dragLocked = false
+  dragY.value = 0
+  if (distance > 96 || (distance > 32 && velocity > 0.45)) {
+    haptic('light')
+    void requestClose()
+  }
+}
+
+function onSheetTouchCancel() {
+  dragTracking = false
+  dragLocked = false
+  dragY.value = 0
+}
 
 async function requestClose() {
   if (closing.value || !props.open) return
@@ -87,11 +169,16 @@ function resolveInitialFocus(): HTMLElement | null | undefined {
         <section
           ref="panel"
           class="modal"
-          :class="{ wide }"
+          :class="{ wide, dragging: dragY > 0 }"
+          :style="sheetStyle"
           role="dialog"
           aria-modal="true"
           :aria-labelledby="titleId"
           :aria-describedby="subtitle ? subtitleId : undefined"
+          @touchstart.passive="onSheetTouchStart"
+          @touchmove="onSheetTouchMove"
+          @touchend="onSheetTouchEnd"
+          @touchcancel="onSheetTouchCancel"
         >
           <header class="modal-head">
             <div>
@@ -102,7 +189,7 @@ function resolveInitialFocus(): HTMLElement | null | undefined {
               <Icon name="x" />
             </button>
           </header>
-          <div class="modal-body">
+          <div ref="bodyEl" class="modal-body">
             <slot />
           </div>
           <footer v-if="$slots.footer" class="modal-foot">
