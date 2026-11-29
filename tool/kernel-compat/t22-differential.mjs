@@ -184,8 +184,9 @@ function startUdpDns(handler) {
     const spec = handler(name, qtype)
     if (spec.silent) return
     const reply = buildAnswer(message, spec)
-    const send = () => socket.send(reply, peer.port, peer.address)
-    if (spec.delayMs) setTimeout(send, spec.delayMs)
+    const send = () => socket.send(reply, peer.port, peer.address, spec.onSend)
+    if (spec.waitFor) spec.waitFor.then(() => setTimeout(send, spec.delayMs))
+    else if (spec.delayMs) setTimeout(send, spec.delayMs)
     else send()
   })
   return new Promise((resolveServer) => {
@@ -326,6 +327,7 @@ function startSilentUdp() {
 
 const routedHost = 'upstream.probe.invalid'
 const routedHostV6 = 'upstream-v6.probe.invalid'
+const delayedRoutedHostV6 = 'upstream-delayed-v6.probe.invalid'
 
 /** Local SOCKS5 CONNECT peer that records the target before resolving it. */
 function startSocks5() {
@@ -626,6 +628,7 @@ function formatDns(caseDef, fixtures) {
     if (caseDef.fakeIpFilter) lines.push(`  fake-ip-filter: [${caseDef.fakeIpFilter.map((name) => `'${name}'`).join(', ')}]`)
   }
   if (caseDef.ipv6 !== undefined) lines.push(`  ipv6: ${caseDef.ipv6}`)
+  if (caseDef.ipv6Timeout !== undefined) lines.push(`  ipv6-timeout: ${caseDef.ipv6Timeout}`)
   if (caseDef.useHosts !== undefined) lines.push(`  use-hosts: ${caseDef.useHosts}`)
   if (caseDef.nameservers) lines.push(`  nameserver: ${nameserver(caseDef.nameservers(fixtures))}`)
   if (caseDef.defaultNameservers) {
@@ -666,7 +669,18 @@ const routedConfig = {
   nameservers: (fixtures) => [`tcp://${routedHost}:${fixtures.tcp.port}`],
   queries: ['tcp.test'],
 }
+const routedIpv6Config = {
+  ...routedConfig,
+  ipv6: false,
+  defaultNameservers: (fixtures) => [
+    ...localBootstrap(fixtures),
+    `udp://127.0.0.1:${fixtures.bootstrapEmptyV4.port}`,
+  ],
+  rules: ['IP-CIDR6,::1/128,DIRECT,no-resolve', 'MATCH,REJECT'],
+  queryTimeoutMs: 3000,
+}
 const routedTcpAnswer = (answer) => rcodeAnswer(answer, 0) && answer.answers[0]?.ip === '10.0.0.2'
+const delayedIpv6Nameserver = (fixtures) => [`tcp://${delayedRoutedHostV6}:${fixtures.tcpV6.port}`]
 
 const cases = [
   {
@@ -980,17 +994,27 @@ const cases = [
       && counters.socks > 0 && counters.socksTarget === routedHost,
   },
   {
-    ...routedConfig,
+    ...routedIpv6Config,
     id: 'respect-rules-bootstrap-ipv6-cidr',
-    defaultNameservers: (fixtures) => [
-      ...localBootstrap(fixtures),
-      `udp://127.0.0.1:${fixtures.bootstrapEmptyV4.port}`,
-    ],
     nameservers: (fixtures) => [`tcp://${routedHostV6}:${fixtures.tcpV6.port}`],
-    rules: ['IP-CIDR6,::1/128,DIRECT,no-resolve', 'MATCH,REJECT'],
-    queryTimeoutMs: 3000,
     expect: ([answer], counters) => routedTcpAnswer(answer)
       && counters.bootstrapAaaa > 0 && counters.bootstrapEmptyV4A > 0 && counters.tcpV6 > 0,
+  },
+  {
+    ...routedIpv6Config,
+    id: 'respect-rules-bootstrap-zero-ipv6-timeout',
+    ipv6Timeout: 0,
+    nameservers: delayedIpv6Nameserver,
+    expect: ([answer], counters) => routedTcpAnswer(answer)
+      && counters.bootstrapAaaa > 0 && counters.bootstrapEmptyV4A > 0 && counters.tcpV6 > 0,
+  },
+  {
+    ...routedIpv6Config,
+    id: 'respect-rules-bootstrap-short-ipv6-timeout',
+    ipv6Timeout: 1,
+    nameservers: delayedIpv6Nameserver,
+    expect: ([answer], counters) => rcodeAnswer(answer, 2)
+      && answer.answers.length === 0 && counters.bootstrapEmptyV4A > 0 && counters.tcpV6 === 0,
   },
   {
     ...routedConfig,
@@ -1195,16 +1219,27 @@ async function main() {
     cert: execFileSync('cat', [certPath]),
   }
 
+  const bootstrapAnswers = resolver({
+    [`${routedHost}/A`]: A('127.0.0.1'),
+    [`${routedHostV6}/A`]: { silent: true },
+    [`${routedHostV6}/AAAA`]: A('0:0:0:0:0:0:0:1'),
+  })
+  const bootstrapEmptyV4 = resolver({
+    [`${routedHostV6}/A`]: { ips: [] },
+    [`${routedHostV6}/AAAA`]: { silent: true },
+  })
+  let bootstrapASent
+  let signalBootstrapASent
   const fixtures = {
-    bootstrap: await startUdpDns(resolver({
-      [`${routedHost}/A`]: A('127.0.0.1'),
-      [`${routedHostV6}/A`]: { silent: true },
-      [`${routedHostV6}/AAAA`]: A('0:0:0:0:0:0:0:1'),
-    })),
-    bootstrapEmptyV4: await startUdpDns(resolver({
-      [`${routedHostV6}/A`]: { ips: [] },
-      [`${routedHostV6}/AAAA`]: { silent: true },
-    })),
+    bootstrap: await startUdpDns((name, qtype) => {
+      if (name !== delayedRoutedHostV6) return bootstrapAnswers(name, qtype)
+      if (qtype !== TYPE.AAAA) return { silent: true }
+      return { ...A('0:0:0:0:0:0:0:1'), waitFor: bootstrapASent, delayMs: 50 }
+    }),
+    bootstrapEmptyV4: await startUdpDns((name, qtype) => {
+      if (name !== delayedRoutedHostV6) return bootstrapEmptyV4(name, qtype)
+      return qtype === TYPE.A ? { ips: [], onSend: signalBootstrapASent } : { silent: true }
+    }),
     main: await startUdpDns(resolver(upstreamAnswers)),
     policy: await startUdpDns(resolver(policyAnswers)),
     fallback: await startUdpDns(resolver(fallbackAnswers)),
@@ -1243,6 +1278,9 @@ async function main() {
           for (const fixture of Object.values(fixtures).filter((fixture) => fixture.counters)) {
             for (const key of Object.keys(fixture.counters)) fixture.counters[key] = 0
           }
+          // Delay this case's AAAA from the second fixture's A response,
+          // independent of the first fixture's silent A query.
+          bootstrapASent = new Promise((resolveSent) => { signalBootstrapASent = resolveSent })
           run = await runEngine(engine, binary, item, fixtures, dir, context)
           run.context = context
           if (item.rejectConfig || run.ready) break

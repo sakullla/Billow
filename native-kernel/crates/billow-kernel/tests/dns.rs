@@ -1114,6 +1114,76 @@ dns:
 }
 
 #[tokio::test]
+async fn routed_dns_uses_the_default_ipv6_timeout_when_configured_zero() {
+    async fn receive_question(
+        socket: &UdpSocket,
+        packet: &mut [u8],
+        qtype: u16,
+    ) -> (usize, SocketAddr) {
+        loop {
+            let (len, peer) = socket.recv_from(packet).await.unwrap();
+            if parse_question(&packet[..len]).is_some_and(|(_, kind, _)| kind == qtype) {
+                return (len, peer);
+            }
+        }
+    }
+
+    let host = "route-upstream-v6-timeout.test";
+    let answer_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42));
+    let listener = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+    let (upstream, accepts) = spawn_tcp_dns_on(listener, answer_map(&[("routed.test", answer_ip)]));
+    for (timeout, accepted) in [(0, true), (1, false)] {
+        let first = common::bind_loopback_udp();
+        let second = common::bind_loopback_udp();
+        first.set_nonblocking(true).unwrap();
+        second.set_nonblocking(true).unwrap();
+        let first_port = first.local_addr().unwrap().port();
+        let second_port = second.local_addr().unwrap().port();
+        let bootstrap = tokio::spawn(async move {
+            let first = UdpSocket::from_std(first).unwrap();
+            let second = UdpSocket::from_std(second).unwrap();
+            let mut a = [0; 512];
+            let mut aaaa = [0; 512];
+            let ((a_len, a_peer), (aaaa_len, aaaa_peer)) = tokio::join!(
+                receive_question(&second, &mut a, TYPE_A),
+                receive_question(&first, &mut aaaa, TYPE_AAAA),
+            );
+            second.send_to(&build_answer(&a[..a_len], &[], 0, 0), a_peer).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let ip = IpAddr::V6(Ipv6Addr::LOCALHOST);
+            first.send_to(&build_answer(&aaaa[..aaaa_len], &[ip], 0, 60), aaaa_peer).await.unwrap();
+        });
+        let listen = free_dns_listener_port();
+        let yaml = format!(
+            r#"mixed-port: {}
+ipv6: true
+rules: ['IP-CIDR6,::1/128,DIRECT,no-resolve', 'MATCH,REJECT']
+dns:
+  enable: true
+  ipv6: false
+  ipv6-timeout: {timeout}
+  listen: 127.0.0.1:{listen}
+  default-nameserver: ['udp://127.0.0.1:{first_port}', 'udp://127.0.0.1:{second_port}']
+  proxy-server-nameserver: ['udp://127.0.0.1:{second_port}']
+  respect-rules: true
+  nameserver: ['tcp://{host}:{upstream}']
+"#,
+            free_port(),
+        );
+        let loaded = load_config(&yaml, "routed-timeout").unwrap();
+        assert_eq!(loaded.config.dns.ipv6_timeout, Duration::from_millis(timeout));
+        let mut kernel = start_kernel(&yaml);
+        let dns_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, listen));
+        let reply = listener_query(dns_addr, "routed.test", TYPE_A).await.expect("listener reply");
+        assert_eq!(reply[3] & 0x0f, if accepted { 0 } else { 2 }, "ipv6-timeout: {timeout}");
+        assert_eq!(first_answer_ip(&reply), accepted.then_some(answer_ip), "ipv6-timeout: {timeout}");
+        assert_eq!(accepts.load(Ordering::Relaxed), 1);
+        bootstrap.await.unwrap();
+        kernel.stop().unwrap();
+    }
+}
+
+#[tokio::test]
 async fn rcode_listener_preserves_request_and_selects_policy() {
     let listen = free_dns_listener_port();
     let yaml = format!(

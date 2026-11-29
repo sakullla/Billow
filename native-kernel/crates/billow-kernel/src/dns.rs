@@ -58,6 +58,7 @@ use stream_pool::{StreamKey, StreamPool};
 
 /// Pinned `resolver.DefaultDNSTimeout`.
 pub const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_IPV6_TIMEOUT: Duration = Duration::from_millis(100);
 /// Largest DNS message this module builds or accepts.
 pub const DNS_MAX_MESSAGE: usize = 65535;
 /// Pinned minimum fake-ip TTL (`NewEnhancer` clamps `fake-ip-ttl` to 1).
@@ -302,7 +303,7 @@ impl Default for DnsConfig {
             enable: false,
             prefer_h3: false,
             ipv6: false,
-            ipv6_timeout: Duration::from_millis(100),
+            ipv6_timeout: DEFAULT_IPV6_TIMEOUT,
             use_hosts: true,
             use_system_hosts: true,
             respect_rules: false,
@@ -2596,7 +2597,11 @@ impl DnsService {
         Ok(DnsService {
             general_ipv6,
             ipv6,
-            ipv6_timeout: config.ipv6_timeout,
+            ipv6_timeout: if config.ipv6_timeout.is_zero() {
+                DEFAULT_IPV6_TIMEOUT
+            } else {
+                config.ipv6_timeout
+            },
             main: config.nameserver.clone(),
             fallback: config.fallback.clone(),
             default: config.default_nameserver.clone(),
