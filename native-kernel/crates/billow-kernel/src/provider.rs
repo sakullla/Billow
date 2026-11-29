@@ -15,6 +15,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
+use flate2::read::MultiGzDecoder;
 
 use crate::config::{
     Config, ConfigError, GeodataRequirements, ProviderVehicle, ProxyOverride,
@@ -1275,6 +1276,8 @@ fn http_request(
     tls: &Arc<ClientTls>,
     size_limit: Option<u64>,
 ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+    const DEFAULT_BODY_BUDGET: u64 = 64 * 1024 * 1024;
+
     let addr = format!("{}:{}", url.host, url.port);
     let socket: SocketAddr = addr
         .to_socket_addrs()
@@ -1299,12 +1302,25 @@ fn http_request(
     } else {
         Conn::Plain(tcp)
     };
+    let request_header = |name: &str| {
+        headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map_or("", |(_, value)| value.as_str())
+    };
+    // Mihomo's transport decodes gzip when it negotiated the encoding itself.
+    // A caller-supplied encoding or range leaves the response body as received.
+    let automatic_gzip = request_header("accept-encoding").is_empty()
+        && request_header("range").is_empty();
     let mut request = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: clash.meta\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: clash.meta\r\nAccept: */*\r\nConnection: close\r\n",
         url.path, url.authority
     );
     for (name, value) in headers {
         request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if automatic_gzip {
+        request.push_str("Accept-Encoding: gzip\r\n");
     }
     request.push_str("\r\n");
     conn.write_all(request.as_bytes())
@@ -1353,12 +1369,17 @@ fn http_request(
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.clone())
     };
-    if header("content-encoding").is_some_and(|value| !value.eq_ignore_ascii_case("identity")) {
-        return Err(format!(
-            "{addr}: compressed provider responses ({}) are not implemented",
-            header("content-encoding").unwrap_or_default()
-        ));
-    }
+    let gzip = match header("content-encoding").as_deref() {
+        None => false,
+        Some(value) if value.eq_ignore_ascii_case("identity") => false,
+        Some(value) if value.eq_ignore_ascii_case("gzip") => true,
+        Some(value) => return Err(format!("{addr}: unsupported provider content-encoding {value:?}")),
+    };
+    let body_limit = if gzip {
+        Some(size_limit.unwrap_or(DEFAULT_BODY_BUDGET))
+    } else {
+        size_limit
+    };
     let mut body = Vec::new();
     if header("transfer-encoding").is_some_and(|value| value.eq_ignore_ascii_case("chunked")) {
         loop {
@@ -1372,28 +1393,41 @@ fn http_request(
             }
             let start = body.len();
             let end = start.checked_add(size).ok_or_else(|| format!("{addr}: invalid chunk size"))?;
-            check_limit(end, size_limit)?;
+            check_limit(end, body_limit)?;
             body.resize(end, 0);
             conn.read_exact(&mut body[start..])
                 .map_err(|e| format!("{addr}: chunk body: {e}"))?;
             let mut crlf = [0u8; 2];
             conn.read_exact(&mut crlf)
                 .map_err(|e| format!("{addr}: chunk terminator: {e}"))?;
+            if crlf != *b"\r\n" {
+                return Err(format!("{addr}: invalid chunk terminator"));
+            }
         }
     } else if let Some(length) = header("content-length") {
         let length = length
             .parse::<usize>()
             .map_err(|e| format!("{addr}: content-length {length:?}: {e}"))?;
-        check_limit(length, size_limit)?;
+        check_limit(length, body_limit)?;
         body.resize(length, 0);
         conn.read_exact(&mut body)
             .map_err(|e| format!("{addr}: body: {e}"))?;
     } else {
-        let budget = size_limit.unwrap_or(64 * 1024 * 1024);
-        conn.take(budget + 1)
+        let budget = body_limit.unwrap_or(DEFAULT_BODY_BUDGET);
+        conn.take(budget.saturating_add(1))
             .read_to_end(&mut body)
             .map_err(|e| format!("{addr}: body: {e}"))?;
-        check_limit(body.len(), size_limit)?;
+        check_limit(body.len(), Some(budget))?;
+    }
+    if automatic_gzip && gzip {
+        let budget = body_limit.unwrap_or(DEFAULT_BODY_BUDGET);
+        let mut decoded = Vec::new();
+        MultiGzDecoder::new(body.as_slice())
+            .take(budget.saturating_add(1))
+            .read_to_end(&mut decoded)
+            .map_err(|e| format!("{addr}: decode provider gzip body: {e}"))?;
+        check_limit(decoded.len(), Some(budget))?;
+        body = decoded;
     }
     Ok((status, response_headers, body))
 }
@@ -1450,6 +1484,77 @@ impl Write for Conn {
 #[cfg(test)]
 mod http_cache_tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
+
+    fn fetch_test_response(
+        headers: &[(String, String)],
+        response: Vec<u8>,
+        limit: Option<u64>,
+    ) -> (Result<Vec<u8>, String>, String) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/provider", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut request = String::new();
+            while !request.ends_with("\r\n\r\n") {
+                assert!(reader.read_line(&mut request).unwrap() > 0);
+            }
+            let _ = stream.write_all(&response);
+            request
+        });
+        let body = http_get(&url, headers, &Arc::new(ClientTls::new(&[])), limit);
+        (body, server.join().unwrap())
+    }
+
+    #[test]
+    fn http_provider_gzip_negotiation_respects_explicit_encoding_and_range() {
+        let data = b"payload:\n  - +.gzip.example\n";
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(data).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Encoding: GZIP\r\n\r\n",
+            compressed.len()
+        );
+        let response = [response.as_bytes(), &compressed].concat();
+        for (headers, expected_encoding, expected_body) in [
+            (vec![], vec!["gzip"], data.as_slice()),
+            (vec![("Accept-Encoding".into(), String::new())], vec!["", "gzip"], data.as_slice()),
+            (vec![("aCcEpT-EnCoDiNg".into(), "gzip".into())], vec!["gzip"], compressed.as_slice()),
+            (vec![("Accept-Encoding".into(), "identity".into())], vec!["identity"], compressed.as_slice()),
+            (vec![("Range".into(), "bytes=0-".into())], vec![], compressed.as_slice()),
+        ] {
+            let (body, request) = fetch_test_response(&headers, response.clone(), None);
+            assert_eq!(body.unwrap(), expected_body);
+            let encoding = request.lines().filter_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case("accept-encoding").then(|| value.trim())
+            }).collect::<Vec<_>>();
+            assert_eq!(encoding, expected_encoding);
+        }
+    }
+
+    #[test]
+    fn http_provider_gzip_decodes_across_chunk_boundaries_and_rejects_truncated_transport() {
+        let data = b"payload:\n  - +.gzip.example\n";
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(data).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n\r\n".to_vec();
+        for chunk in compressed.chunks(11) {
+            write!(response, "{:x}\r\n", chunk.len()).unwrap();
+            response.extend(chunk);
+            response.extend(b"\r\n");
+        }
+        response.extend(b"0\r\n\r\n");
+        assert_eq!(fetch_test_response(&[], response, Some(128)).0.unwrap(), data);
+
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Encoding: gzip\r\n\r\n", compressed.len());
+        let response = [head.as_bytes(), &compressed[..compressed.len() - 1]].concat();
+        assert!(fetch_test_response(&[], response, Some(128)).0.unwrap_err().contains(": body:"));
+    }
 
     #[test]
     fn unnamed_provider_cache_survives_restart_and_manual_update_still_fetches() {

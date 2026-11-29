@@ -382,6 +382,7 @@ fn classical_provider_names_unsupported_rule_types_instead_of_dropping_them() {
 struct ServerState {
     status: u16,
     body: Vec<u8>,
+    encoding: Option<&'static str>,
 }
 
 struct TestServer {
@@ -396,6 +397,7 @@ impl TestServer {
         let state = Arc::new(Mutex::new(ServerState {
             status: 200,
             body: body.as_bytes().to_vec(),
+            encoding: None,
         }));
         let shared = state.clone();
         std::thread::spawn(move || {
@@ -405,13 +407,14 @@ impl TestServer {
                 std::thread::spawn(move || {
                     let mut buffer = [0u8; 8192];
                     let _ = stream.read(&mut buffer);
-                    let (status, body) = {
+                    let (status, body, encoding) = {
                         let state = state.lock().unwrap();
-                        (state.status, state.body.clone())
+                        (state.status, state.body.clone(), state.encoding)
                     };
                     let reason = if status == 200 { "OK" } else { "FAIL" };
+                    let encoded = encoding.map_or_else(String::new, |value| format!("Content-Encoding: {value}\r\n"));
                     let head = format!(
-                        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\n{encoded}Connection: close\r\n\r\n",
                         body.len()
                     );
                     let _ = stream.write_all(head.as_bytes());
@@ -426,7 +429,93 @@ impl TestServer {
         let mut state = self.state.lock().unwrap();
         state.status = status;
         state.body = body.as_bytes().to_vec();
+        state.encoding = None;
     }
+
+    fn set_gzip(&self, compressed: Vec<u8>) {
+        let mut state = self.state.lock().unwrap();
+        state.status = 200;
+        state.body = compressed;
+        state.encoding = Some("gzip");
+    }
+}
+
+fn gzip_bytes(body: &[u8], compression: flate2::Compression) -> Vec<u8> {
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), compression);
+    gzip.write_all(body).unwrap();
+    gzip.finish().unwrap()
+}
+
+#[test]
+fn http_gzip_rule_provider_update_preserves_cache_on_invalid_or_oversized_body() {
+    let server = TestServer::start("");
+    let first = b"payload:\n  - +.first.example\n";
+    let second = b"payload:\n  - +.second.example\n";
+    let compress = |body: &[u8]| gzip_bytes(body, flate2::Compression::default());
+    server.set_gzip(compress(first));
+    let directory = temp_dir("gzip-rule-provider");
+    let yaml = format!(
+        "mixed-port: {}\nrule-providers:\n  remote:\n    type: http\n    behavior: domain\n    format: yaml\n    url: http://127.0.0.1:{}/rules.yaml\n    path: rules.yaml\n    size-limit: 256\nrules: ['RULE-SET,remote,REJECT', 'MATCH,DIRECT']\n",
+        free_port(), server.port,
+    );
+    let kernel = start_with_base(&yaml, None, directory.clone());
+    assert_eq!(domain_eval(&kernel, "a.first.example"), Action::Reject);
+    assert_eq!(std::fs::read(directory.join("rules.yaml")).unwrap(), first);
+
+    let compressed = compress(second);
+    server.set_gzip(compressed.clone());
+    let updated = kernel.update_rule_provider("remote").expect("gzip rule update");
+    assert_eq!(domain_eval(&kernel, "a.second.example"), Action::Reject);
+    assert_eq!(domain_eval(&kernel, "a.first.example"), Action::Direct);
+    let oversized = [b"#".as_slice(), &vec![b'a'; 300], second.as_slice()].concat();
+    let oversized_decoded = compress(&oversized);
+    let oversized_wire = gzip_bytes(&oversized, flate2::Compression::none());
+    assert!(oversized_decoded.len() < 256 && oversized_wire.len() > 256);
+    let mut corrupt = compressed.clone();
+    corrupt[compressed.len() - 8] ^= 0xff;
+    let truncated = compressed[..compressed.len() - 1].to_vec();
+    for (body, reason) in [
+        (corrupt, "decode provider gzip body"),
+        (truncated, "decode provider gzip body"),
+        (oversized_decoded, "above size-limit 256"),
+        (oversized_wire, "above size-limit 256"),
+    ] {
+        server.set_gzip(body);
+        let error = kernel.update_rule_provider("remote").expect_err("gzip update must fail");
+        assert!(error.to_string().contains(reason), "{error}");
+        assert_eq!(kernel.providers().rule_provider("remote").unwrap().snapshot().generation, updated.generation);
+        assert_eq!(domain_eval(&kernel, "a.second.example"), Action::Reject);
+        assert_eq!(std::fs::read(directory.join("rules.yaml")).unwrap(), second);
+    }
+    drop(kernel);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn http_gzip_proxy_provider_load_and_update_keep_the_last_valid_snapshot() {
+    let server = TestServer::start("");
+    let body = |name| format!("proxies:\n  - {{name: {name}, type: socks5, server: 127.0.0.1, port: 1080}}\n");
+    let compress = |body: &str| gzip_bytes(body.as_bytes(), flate2::Compression::default());
+    server.set_gzip(compress(&body("first")));
+    let directory = temp_dir("gzip-proxy-provider");
+    let yaml = format!(
+        "mixed-port: {}\nproxy-providers:\n  sub:\n    type: http\n    url: http://127.0.0.1:{}/nodes.yaml\n    path: nodes.yaml\nrules: ['MATCH,DIRECT']\n",
+        free_port(), server.port,
+    );
+    let kernel = start_with_base(&yaml, None, directory.clone());
+    let providers = kernel.providers();
+    let slot = providers.proxy_provider("sub").unwrap();
+    assert_eq!(slot.snapshot().proxies[0].name, "first");
+    let second = body("second");
+    server.set_gzip(compress(&second));
+    let updated = kernel.update_proxy_provider("sub").expect("gzip proxy update");
+    server.set_gzip(b"invalid gzip".to_vec());
+    assert!(kernel.update_proxy_provider("sub").is_err());
+    assert_eq!(slot.snapshot().generation, updated.generation);
+    assert_eq!(slot.snapshot().proxies[0].name, "second");
+    assert_eq!(std::fs::read(directory.join("nodes.yaml")).unwrap(), second.as_bytes());
+    drop(kernel);
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]

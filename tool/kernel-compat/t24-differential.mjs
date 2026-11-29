@@ -21,6 +21,7 @@ import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { gzipSync } from 'node:zlib'
 import { reserveMixedPort, reservePort } from './ports.mjs'
 import { openTunnel } from './process.mjs'
 
@@ -119,7 +120,18 @@ function startProviderServer(routes) {
       response.writeHead(404).end('not found')
       return
     }
-    response.writeHead(route.status ?? 200, { 'content-type': 'application/octet-stream' })
+    if (route.acceptEncoding) {
+      const encoding = request.headersDistinct['accept-encoding'] ?? []
+      route.observedEncodings.push(encoding)
+      if (encoding.length !== 1 || encoding[0] !== route.acceptEncoding) {
+        response.writeHead(400).end('unexpected Accept-Encoding')
+        return
+      }
+    }
+    response.writeHead(route.status ?? 200, {
+      'content-type': 'application/octet-stream',
+      ...route.headers,
+    })
     response.end(route.body)
   })
   return new Promise((resolveServer, rejectServer) => {
@@ -128,6 +140,7 @@ function startProviderServer(routes) {
       resolveServer({
         port: server.address().port,
         set(path, value) { state.set(path, { ...value }) },
+        observedEncodings(path) { return state.get(path)?.observedEncodings ?? [] },
         close: () => new Promise((done) => server.close(done)),
       })
     })
@@ -363,6 +376,24 @@ const cases = [
     target: { host: 'localhost', port: 'echo' },
   },
   {
+    id: 'rule-set-http-gzip',
+    expect: 'blocked',
+    httpProvider: '/rules-gzip.yaml',
+    httpProviderEncoding: 'gzip',
+    ruleProviders: { remote: "  remote:\n    type: http\n    behavior: domain\n    format: yaml\n    url: http://127.0.0.1:{{provider}}/rules-gzip.yaml\n" },
+    rules: ['RULE-SET,remote,REJECT', 'MATCH,DIRECT'],
+    target: { host: 'localhost', port: 'echo' },
+  },
+  {
+    id: 'rule-set-http-explicit-identity',
+    expect: 'blocked',
+    httpProvider: '/rules-identity.yaml',
+    httpProviderEncoding: 'identity',
+    ruleProviders: { remote: "  remote:\n    type: http\n    behavior: domain\n    format: yaml\n    url: http://127.0.0.1:{{provider}}/rules-identity.yaml\n    header:\n      aCcEpT-EnCoDiNg: [identity]\n" },
+    rules: ['RULE-SET,remote,REJECT', 'MATCH,DIRECT'],
+    target: { host: 'localhost', port: 'echo' },
+  },
+  {
     id: 'logic-and-hit',
     expect: 'blocked',
     rules: ['AND,((NETWORK,TCP),(DOMAIN,localhost)),REJECT', 'MATCH,DIRECT'],
@@ -468,7 +499,16 @@ async function prepareCase(item, dir, server) {
     await mkdir(join(dir, 'providers'), { recursive: true })
     await copyFile(join(repoRoot, 'src-tauri/testdata/domain.mrs'), join(dir, 'providers/rules.mrs'))
   }
-  if (server && item.httpProvider) server.set(item.httpProvider, { status: 200, body: "payload:\n  - '+.localhost'\n" })
+  if (server && item.httpProvider) {
+    const body = "payload:\n  - '+.localhost'\n"
+    const gzip = item.httpProviderEncoding === 'gzip'
+    server.set(item.httpProvider, {
+      body: gzip ? gzipSync(body) : body,
+      headers: gzip ? { 'content-encoding': 'gzip' } : {},
+      acceptEncoding: item.httpProviderEncoding,
+      observedEncodings: [],
+    })
+  }
   if (item.geodata === 'dat') {
     await writeFile(join(dir, 'GeoSite.dat'), geositeDat([
       { code: 'CN', domains: [domain(3, 'localhost')] },
@@ -547,6 +587,7 @@ async function main() {
         await writeFile(join(dir, 'GeoSite.dat'), geositeDat([{ code: 'CN', domains: [domain(3, 'localhost')] }]))
       }
       const entry = { id: item.id, expect: item.expect, engines: {} }
+      if (item.httpProviderEncoding) entry.providerRequests = {}
       for (const engine of ['mihomo', 'rust']) {
         const context = {
           echoPort: echo.port,
@@ -555,7 +596,13 @@ async function main() {
           providerPort: server.port,
         }
         mixedByEngine[engine] = context.mixedPort
-        entry.engines[engine] = await runKernel(engine, engine === 'mihomo' ? args.mihomo : args.rust, item, dir, context)
+        const engineDir = item.httpProviderEncoding ? join(dir, engine) : dir
+        const previousRequests = server.observedEncodings(item.httpProvider).length
+        if (item.httpProviderEncoding) await mkdir(engineDir, { recursive: true })
+        entry.engines[engine] = await runKernel(engine, engine === 'mihomo' ? args.mihomo : args.rust, item, engineDir, context)
+        if (item.httpProviderEncoding) {
+          entry.providerRequests[engine] = server.observedEncodings(item.httpProvider).slice(previousRequests)
+        }
       }
       const mihomo = entry.engines.mihomo
       const rust = entry.engines.rust
@@ -577,8 +624,12 @@ async function main() {
       const matchesExpect = (category) => item.expect === 'blocked'
         ? category === 'blocked'
         : category === item.expect
+      const matchesEncoding = !item.httpProviderEncoding || ['mihomo', 'rust'].every((engine) => {
+        const requests = entry.providerRequests[engine]
+        return requests.length > 0 && requests.every((values) => values.length === 1 && values[0] === item.httpProviderEncoding)
+      })
       entry.status = !mihomo.ready || !rust.ready ? 'startup-failed'
-        : normalized.mihomo === normalized.rust && matchesExpect(normalized.rust) ? 'pass'
+        : normalized.mihomo === normalized.rust && matchesExpect(normalized.rust) && matchesEncoding ? 'pass'
         : normalized.mihomo !== normalized.rust ? 'differ'
           : 'unexpected'
       results.push(entry)
