@@ -188,11 +188,12 @@ fn transport_options(option: &HysteriaOutbound) -> Result<QuicOptions, DialError
 /// Open the QUIC connection and complete the binary control hello.
 async fn connect_control(
     option: &HysteriaOutbound,
+    hops: &[&crate::proxies::Proxy],
     tls: &ClientTls,
     timeout: Duration,
 ) -> Result<(quinn::Connection, quinn::Endpoint), DialError> {
     let quic_options = transport_options(option)?;
-    let (connection, endpoint) = quic::connect(
+    let (connection, endpoint) = quic::connect_via(
         &option.server,
         &option.server,
         option.port,
@@ -200,6 +201,7 @@ async fn connect_control(
         tls,
         &quic_options,
         timeout,
+        hops,
     )
     .await?;
 
@@ -261,7 +263,7 @@ pub async fn dial(
     tls: &ClientTls,
     timeout: Duration,
 ) -> Result<Dialed, DialError> {
-    let (connection, endpoint) = connect_control(option, tls, timeout).await?;
+    let (connection, endpoint) = connect_control(option, &[], tls, timeout).await?;
 
     // One bidirectional stream per TCP session.
     let (mut send, recv) = tokio::time::timeout(timeout, connection.open_bi())
@@ -318,7 +320,16 @@ pub async fn dial_udp(
     tls: &ClientTls,
     timeout: Duration,
 ) -> Result<HysteriaUdpSession, DialError> {
-    let (connection, endpoint) = connect_control(option, tls, timeout).await?;
+    dial_udp_via(option, &[], tls, timeout).await
+}
+
+pub(super) async fn dial_udp_via(
+    option: &HysteriaOutbound,
+    hops: &[&crate::proxies::Proxy],
+    tls: &ClientTls,
+    timeout: Duration,
+) -> Result<HysteriaUdpSession, DialError> {
+    let (connection, endpoint) = connect_control(option, hops, tls, timeout).await?;
     let (mut send, recv) = tokio::time::timeout(timeout, connection.open_bi())
         .await
         .map_err(|_| timeout_error(timeout))?

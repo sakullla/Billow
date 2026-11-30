@@ -1,3 +1,4 @@
+import Darwin
 import CryptoKit
 import Foundation
 
@@ -33,7 +34,7 @@ struct SharedManifest: Codable {
         let size: Int
     }
 
-    struct Options: Codable {
+    struct Options: Codable, Equatable {
         var logLevel: String?
         var loopbackListen: String?
         var loopbackFraction: Double?
@@ -115,10 +116,37 @@ final class AppGroupStore {
         return record.active
     }
 
+    // The host and its extensions share the manifest and its files. Keep
+    // validation, publication and pruning consistent across processes.
+    private func withResourceLock<T>(_ mode: Int32, _ body: () throws -> T) throws -> T {
+        let path = rootURL.appendingPathComponent(".resources.lock").path
+        let fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        defer { close(fd) }
+        while flock(fd, mode) != 0 {
+            if errno != EINTR { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        }
+        return try body()
+    }
+
+    func validatedActiveResources(expectedEngine: String) throws -> (SharedManifest, URL) {
+        try withResourceLock(LOCK_SH) {
+            let version = try activeVersion()
+            let dir = versionURL(version)
+            return (try validate(dir, version: version, engine: expectedEngine), dir)
+        }
+    }
+
     /// Validates manifest.json and every listed file. Returns the manifest and
     /// the version directory.
     func validatedResources(_ version: String, expectedEngine: String) throws -> (SharedManifest, URL) {
         let dir = versionURL(version)
+        return try withResourceLock(LOCK_SH) {
+            (try validate(dir, version: version, engine: expectedEngine), dir)
+        }
+    }
+
+    private func validate(_ dir: URL, version: String, engine: String) throws -> SharedManifest {
         let manifestURL = dir.appendingPathComponent(AppGroupLayout.manifestFile)
         guard let data = try? Data(contentsOf: manifestURL),
               let manifest = try? JSONDecoder().decode(SharedManifest.self, from: data)
@@ -126,7 +154,7 @@ final class AppGroupStore {
             throw AppGroupError.corruptManifest
         }
         guard manifest.version == version else { throw AppGroupError.corruptManifest }
-        guard manifest.engines.contains(expectedEngine) else { throw AppGroupError.engineMismatch }
+        guard manifest.engines.contains(engine) else { throw AppGroupError.engineMismatch }
         for (path, entry) in manifest.files {
             let fileURL = dir.appendingPathComponent(path)
             guard let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
@@ -137,7 +165,7 @@ final class AppGroupStore {
                 throw AppGroupError.fileMismatch
             }
         }
-        return (manifest, dir)
+        return manifest
     }
 
     /// Copies `stagedDir` over versions/<version>, merges the engine list with
@@ -160,17 +188,38 @@ final class AppGroupStore {
         guard stagedFiles[AppGroupLayout.configFile] != nil else {
             throw AppGroupError.corruptManifest
         }
+        guard let first = engines.first else { throw AppGroupError.engineMismatch }
+        return try withResourceLock(LOCK_EX) {
+            try publish(version: version, stagedDir: stagedDir, stagedFiles: stagedFiles, engines: engines,
+                        first: first, options: options, appVersion: appVersion)
+        }
+    }
+
+    private func publish(version: String, stagedDir: URL, stagedFiles: [String: SharedManifest.FileEntry],
+                         engines: [String], first: String, options: SharedManifest.Options?,
+                         appVersion: String?) throws -> SharedManifest {
         let target = versionURL(version)
         try fm.createDirectory(at: versionsURL, withIntermediateDirectories: true)
-        try fm.createDirectory(at: target, withIntermediateDirectories: true)
         let previous = (try? Data(contentsOf: target.appendingPathComponent(AppGroupLayout.manifestFile)))
             .flatMap { try? JSONDecoder().decode(SharedManifest.self, from: $0) }
-        if let previous, let first = engines.first, previous.files == stagedFiles,
-           engines.allSatisfy(previous.engines.contains), (try? activeVersion()) == version,
-           (try? validatedResources(version, expectedEngine: first)) != nil {
+        let active = try? activeVersion()
+        if let previous, previous.files == stagedFiles, previous.options == options,
+           previous.appVersion == appVersion, engines.allSatisfy(previous.engines.contains),
+           active == version, (try? validate(target, version: version, engine: first)) != nil {
             return previous
         }
-        try mergeContents(of: stagedDir, into: target)
+
+        // Use a sibling on the same filesystem for an atomic directory swap.
+        // A left-over candidate from an interrupted prepare is eligible for prune.
+        let candidate = versionsURL.appendingPathComponent(".prepare-" + UUID().uuidString)
+        defer { try? fm.removeItem(at: candidate) }
+        let replacing = fm.fileExists(atPath: target.path)
+        if replacing {
+            try fm.copyItem(at: target, to: candidate)
+        } else {
+            try fm.createDirectory(at: candidate, withIntermediateDirectories: false)
+        }
+        try mergeContents(of: stagedDir, into: candidate)
         var merged = engines
         var files = stagedFiles
         if let previous {
@@ -191,11 +240,19 @@ final class AppGroupStore {
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(manifest).write(to: target.appendingPathComponent(AppGroupLayout.manifestFile),
+        try encoder.encode(manifest).write(to: candidate.appendingPathComponent(AppGroupLayout.manifestFile),
                                            options: .atomic)
-        guard let first = merged.first else { throw AppGroupError.engineMismatch }
-        _ = try validatedResources(version, expectedEngine: first)
-        try JSONEncoder().encode(ActiveVersionRecord(active: version)).write(to: currentURL, options: .atomic)
+        _ = try validate(candidate, version: version, engine: first)
+        if replacing {
+            guard renamex_np(candidate.path, target.path, UInt32(RENAME_SWAP)) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        } else {
+            try fm.moveItem(at: candidate, to: target)
+        }
+        if active != version {
+            try JSONEncoder().encode(ActiveVersionRecord(active: version)).write(to: currentURL, options: .atomic)
+        }
         return manifest
     }
 
@@ -232,13 +289,12 @@ final class AppGroupStore {
     /// Removes every version except the active one and those listed in
     /// `keeping` (for example a version a running tunnel still reports).
     func prune(keeping: [String]) {
-        let active = (try? activeVersion()) ?? ""
-        let keep = Set(keeping + [active])
-        guard let entries = try? fm.contentsOfDirectory(at: versionsURL, includingPropertiesForKeys: nil) else {
-            return
-        }
-        for entry in entries where !keep.contains(entry.lastPathComponent) {
-            try? fm.removeItem(at: entry)
+        try? withResourceLock(LOCK_EX) {
+            let keep = Set(keeping + [try activeVersion()])
+            let entries = try fm.contentsOfDirectory(at: versionsURL, includingPropertiesForKeys: nil)
+            for entry in entries where !keep.contains(entry.lastPathComponent) {
+                try? fm.removeItem(at: entry)
+            }
         }
     }
 

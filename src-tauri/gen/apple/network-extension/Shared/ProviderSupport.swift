@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import NetworkExtension
 
 /// Per-target identity. The Swift sources in network-extension/Shared are
@@ -104,5 +105,92 @@ extension NETunnelProviderProtocol {
 
     var requestedVersion: String? {
         providerConfiguration?[AppGroupLayout.versionKey] as? String
+    }
+}
+
+
+/// Track network identity independently of cost/Low Data Mode changes.
+private struct TunnelRoute: Equatable {
+    let interfaces: Set<Int>
+    let gateways: Set<Network.NWEndpoint>
+    let ipv4: Bool
+    let ipv6: Bool
+
+    init(_ path: Network.NWPath) {
+        interfaces = Set(path.availableInterfaces.filter { path.usesInterfaceType($0.type) }.map(\.index))
+        gateways = Set(path.gateways)
+        ipv4 = path.supportsIPv4
+        ipv6 = path.supportsIPv6
+    }
+}
+
+struct TunnelPathChanges<Route: Equatable> {
+    enum Action { case none, cancel, schedule }
+    private var applied: Route?
+    private var pending: Route?
+    private var offline = false
+
+    mutating func observe(_ route: Route?) -> Action {
+        guard let route else {
+            offline = true
+            guard pending != nil else { return .none }
+            pending = nil
+            return .cancel
+        }
+        if !offline, applied == nil {
+            applied = route
+            return .none
+        }
+        if !offline, applied == route {
+            guard pending != nil else { return .none }
+            pending = nil
+            return .cancel
+        }
+        guard pending != route else { return .none }
+        pending = route
+        return .schedule
+    }
+
+    mutating func apply() {
+        applied = pending
+        pending = nil
+        offline = false
+    }
+}
+
+/// Start, stop and all delivered callbacks run on the provider's command queue.
+final class TunnelPathMonitor {
+    private let monitor = NWPathMonitor()
+    private var changes = TunnelPathChanges<TunnelRoute>()
+    private var pending: DispatchWorkItem?
+
+    func start(on queue: DispatchQueue, recovery: @escaping () -> Void) {
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            switch self.changes.observe(path.status == .satisfied ? TunnelRoute(path) : nil) {
+            case .none: return
+            case .cancel:
+                self.pending?.cancel()
+                self.pending = nil
+            case .schedule:
+                self.pending?.cancel()
+                let update = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.pending = nil
+                    self.changes.apply()
+                    recovery()
+                }
+                self.pending = update
+                queue.asyncAfter(deadline: .now() + .milliseconds(500), execute: update)
+            }
+        }
+        monitor.start(queue: queue)
+    }
+
+    func cancel() {
+        pending?.cancel()
+        pending = nil
+        monitor.pathUpdateHandler = nil
+        monitor.cancel()
     }
 }

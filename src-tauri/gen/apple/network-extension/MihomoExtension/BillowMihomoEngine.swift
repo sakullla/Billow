@@ -14,8 +14,8 @@ func GoMihomoReload(_ errOut: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>
 func GoMihomoNetworkChanged() -> Int32
 @_silgen_name("GoMihomoShutdown")
 func GoMihomoShutdown()
-@_silgen_name("GoMihomoReadPacket")
-func GoMihomoReadPacket(_ record: UnsafeMutableRawPointer?, _ size: UInt32) -> Int32
+@_silgen_name("GoMihomoReadIPPacket")
+func GoMihomoReadIPPacket(_ packet: UnsafeRawPointer?, _ size: UInt32) -> Int32
 @_silgen_name("GoMihomoWritePackets")
 func GoMihomoWritePackets(_ packet: UnsafeMutableRawPointer?, _ length: UInt32) -> Int32
 @_silgen_name("GoMihomoLoopbackStart")
@@ -52,56 +52,39 @@ final class BillowMihomoEngine {
 
     var isRunning: Bool { running }
 
-    /// Validates the active App Group resources, registers the packet port and
-    /// starts the engine on a background queue (mihomo parses the config and
-    /// builds the gVisor stack synchronously).
-    func start(store: AppGroupStore, requestedVersion: String?, completion: @escaping (Error?) -> Void) {
-        let active: String
+    /// Called on the provider's command queue so stop cannot race native startup.
+    func start(store: AppGroupStore, requestedVersion: String?) throws {
+        let manifest: SharedManifest
+        let dir: URL
         do {
-            active = try store.activeVersion()
-            _ = try store.validatedResources(active, expectedEngine: BillowEngineIdentity.engine)
+            (manifest, dir) = try store.validatedActiveResources(expectedEngine: BillowEngineIdentity.engine)
         } catch {
-            let mapped = error as NSError
-            lastError = mapped.domain == BillowVPNError.domain
-                ? mapped
-                : BillowVPNError.make(.resourceInvalid, "\(error)", underlying: error)
-            completion(lastError)
-            return
+            throw BillowVPNError.make(.resourceInvalid, "\(error)", underlying: error)
         }
+        let active = manifest.version
         if let requestedVersion, requestedVersion != active {
-            self.log.error("requested resources \(requestedVersion) are not active; using \(active)")
+            log.info("requested resources \(requestedVersion) are not active; using \(active)")
         }
         version = active
-        let dir = store.versionURL(active).path
         guard let provider else {
-            completion(BillowVPNError.make(.tunnelSetupFailed, "provider deallocated"))
-            return
+            throw BillowVPNError.make(.tunnelSetupFailed, "provider deallocated")
         }
         let ctx = Unmanaged.passUnretained(provider).toOpaque()
         let writeCB = unsafeBitCast(mihomoWriteCallback as MihomoWriteCallback, to: UInt.self)
         let checkCB = unsafeBitCast(mihomoCheckCallback as MihomoCheckCallback, to: UInt.self)
-        DispatchQueue.global(qos: .userInitiated).async { [self] in
-            var errOut: UnsafeMutablePointer<CChar>?
-            var versionBuf = [CChar](repeating: 0, count: 32)
-            let home = strdup(dir)!
-            let rc = versionBuf.withUnsafeMutableBufferPointer { buf in
-                GoMihomoStart(home, writeCB, checkCB, ctx, &errOut)
-            }
-            free(home)
-            if rc != 0 {
-                let text = errOut.map { String(cString: $0) } ?? "mihomo start failed"
-                if let errOut {
-                    billowMihomoFree(errOut)
-                }
-                lastError = BillowVPNError.make(.engineStartFailed, text)
-                completion(lastError)
-                return
-            }
-            embeddedVersion = String(cString: versionBuf)
-            DispatchQueue.main.async {
-                completion(nil)
-            }
+        var errOut: UnsafeMutablePointer<CChar>?
+        let rc = dir.path.withCString { home in
+            GoMihomoStart(UnsafeMutablePointer(mutating: home), writeCB, checkCB, ctx, &errOut)
         }
+        defer { if let errOut { billowMihomoFree(errOut) } }
+        guard rc == 0 else {
+            let text = errOut.map { String(cString: $0) } ?? "mihomo start failed"
+            throw BillowVPNError.make(.engineStartFailed, text)
+        }
+        var versionBuf = [CChar](repeating: 0, count: 64)
+        _ = versionBuf.withUnsafeMutableBufferPointer { GoMihomoVersion($0.baseAddress!, Int32($0.count)) }
+        embeddedVersion = String(cString: versionBuf)
+        startLoopback(manifest: manifest)
     }
 
     /// Starts the optional loopback for the Rust data plane (manifest
@@ -180,21 +163,8 @@ final class BillowMihomoEngine {
 let mihomoWriteCallback: MihomoWriteCallback = { ctx, packet, length in
     guard let ctx, let packet else { return -1 }
     let provider = Unmanaged<NEPacketTunnelProvider>.fromOpaque(ctx).takeUnretainedValue()
-    return provider.writeIPPacket(packet.assumingMemoryBound(to: UInt8.self), Int(length))
+    return ProviderSupport.writePacket(to: provider.packetFlow, bytes: packet, length: length)
 }
 
-/// Path check used by GoMihomoNetworkChanged; the extension keeps the tunnel
-/// up (mihomo's dialer follows the system default route).
+/// Path check used by GoMihomoNetworkChanged.
 let mihomoCheckCallback: MihomoCheckCallback = { _ in 0 }
-
-extension NEPacketTunnelProvider {
-    /// Writes one IP packet; Go keeps the memory valid until writePackets
-    /// returns (it calls this synchronously from the stack).
-    fileprivate func writeIPPacket(_ bytes: UnsafeMutablePointer<UInt8>, _ length: Int) -> Int64 {
-        let family: sa_family_t = (bytes.pointee >> 4) == 6 ? sa_family_t(AF_INET6) : sa_family_t(AF_INET)
-        // Go keeps the memory valid until writePackets returns (synchronous).
-        let buffer = Data(bytesNoCopy: bytes, count: length, deallocator: .none)
-        packetFlow.writePackets([buffer], withProtocols: [NSNumber(value: family)])
-        return 0
-    }
-}

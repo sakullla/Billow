@@ -13,29 +13,40 @@ final class RustTunnelProvider: NEPacketTunnelProvider {
     private let log = BillowLog("rust")
     private var engine: BillowRustEngine?
     private var groupId: String?
-    private var pathMonitor: NWPathMonitor?
+    private var pathMonitor: TunnelPathMonitor?
     private var stopping = false
-    private var startCompleted = false
+    private var pendingStart: ((Error?) -> Void)?
     private var updatingRoutes = false
     private let commandQueue = DispatchQueue(label: "billow.rust.commands")
 
     override func startTunnel(options: [String: NSObject]?,
                               completionHandler: @escaping (Error?) -> Void) {
+        commandQueue.async {
+            guard self.engine == nil, self.pendingStart == nil else {
+                completionHandler(BillowVPNError.make(.tunnelSetupFailed, "Tunnel already starting or running"))
+                return
+            }
+            self.pendingStart = completionHandler
+            self.start()
+        }
+    }
+
+    private func start() {
         stopping = false
-        startCompleted = false
         let proto = protocolConfiguration as? NETunnelProviderProtocol
         groupId = BillowEngineIdentity.appGroup(from: proto)
         guard let group = groupId, let store = AppGroupStore(groupId: group) else {
-            completeStart(error: BillowVPNError.make(.resourceInvalid,
-                                                     "App Group \(groupId ?? "?") unavailable (entitlement missing?)"),
-                          completionHandler: completionHandler)
+            completeStart(error: BillowVPNError.make(.resourceInvalid, "App Group unavailable"))
             return
         }
         let eng = BillowRustEngine(provider: self)
         engine = eng
-        BillowRustTunnelProvider.current = eng
-        eng.failedHandler = { [weak self] error in
-            self?.handleRuntimeFailure(error)
+        eng.failedHandler = { [weak self, weak eng] error in
+            guard let self, let eng else { return }
+            self.commandQueue.async {
+                guard self.engine === eng else { return }
+                self.handleRuntimeFailure(error)
+            }
         }
         do {
             try eng.start(store: store, requestedVersion: proto?.requestedVersion)
@@ -44,42 +55,38 @@ final class RustTunnelProvider: NEPacketTunnelProvider {
             let mapped = ns.domain == BillowVPNError.domain
                 ? ns
                 : BillowVPNError.make(BillowVPNError.classify(error), "\(error)", underlying: error)
-            eng.shutdown()
-            engine = nil
-            BillowRustTunnelProvider.current = nil
-            completeStart(error: mapped, completionHandler: completionHandler)
+            teardown()
+            completeStart(error: mapped)
             return
         }
         let settings = ProviderSupport.networkSettings(ipv6Enabled: billow_rust_kernel_ipv6_enabled() != 0)
-        setTunnelNetworkSettings(settings) { [weak self] error in
-            guard let self else {
-                completionHandler(BillowVPNError.make(.tunnelSetupFailed, "provider deallocated"))
-                return
+        setTunnelNetworkSettings(settings) { [weak self, weak eng] error in
+            guard let self, let eng else { return }
+            self.commandQueue.async {
+                guard self.engine === eng, !self.stopping else { return }
+                if let error {
+                    self.teardown()
+                    self.completeStart(error: BillowVPNError.make(.tunnelSetupFailed,
+                                                                  "setTunnelNetworkSettings: \(error)",
+                                                                  underlying: error))
+                    return
+                }
+                eng.startMainPump()
+                self.startPathMonitor()
+                self.completeStart(error: nil)
             }
-            if let error {
-                eng.shutdown()
-                self.engine = nil
-                BillowRustTunnelProvider.current = nil
-                self.completeStart(error: BillowVPNError.make(.tunnelSetupFailed,
-                                                              "setTunnelNetworkSettings: \(error)",
-                                                              underlying: error),
-                                   completionHandler: completionHandler)
-                return
-            }
-            eng.startMainPump()
-            self.startPathMonitor()
-            self.completeStart(error: nil, completionHandler: completionHandler)
         }
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
-        log.info("stopTunnel reason=\(reason.rawValue)")
-        // Keep the last structured state (engine, version, start time) in the
-        // status file, marked as not running.
-        let snapshot = engine?.status
-        teardown()
-        publishStatus(snapshot: snapshot, running: false)
-        completionHandler()
+        commandQueue.async {
+            self.log.info("stopTunnel reason=\(reason.rawValue)")
+            let snapshot = self.engine?.status
+            self.teardown()
+            self.completeStart(error: BillowVPNError.make(.engineStopped, "Tunnel stopped before start completed"))
+            self.publishStatus(snapshot: snapshot, running: false)
+            completionHandler()
+        }
     }
 
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
@@ -124,11 +131,11 @@ final class RustTunnelProvider: NEPacketTunnelProvider {
                     updatingRoutes = true
                     setTunnelNetworkSettings(ProviderSupport.networkSettings(ipv6Enabled: needsIPv6)) { error in
                         self.commandQueue.async {
-                            self.updatingRoutes = false
                             guard self.engine === engine && !self.stopping else {
                                 completionHandler?(self.reply(error: BillowVPNError.make(.engineStopped, "Tunnel stopped during reload")))
                                 return
                             }
+                            self.updatingRoutes = false
                             if let error {
                                 let failure = BillowVPNError.make(.tunnelSetupFailed, error.localizedDescription, underlying: error)
                                 self.handleRuntimeFailure(failure)
@@ -152,31 +159,19 @@ final class RustTunnelProvider: NEPacketTunnelProvider {
     // MARK: - Path changes
 
     private func startPathMonitor() {
-        let monitor = NWPathMonitor()
-        monitor.pathUpdateHandler = { [weak self] path in
-            guard let self, !self.stopping else { return }
-            self.log.info("path update satisfied=\(path.status == .satisfied)")
-            self.commandQueue.async {
-                // The Rust kernel follows the system route after a path
-                // change; a failure it reports arrives through
-                // recordFailure -> handleRuntimeFailure.
-                if path.status == .unsatisfied {
-                    self.log.info("network path unsatisfied; waiting for the kernel")
-                }
-            }
-        }
-        monitor.start(queue: commandQueue)
+        let monitor = TunnelPathMonitor()
         pathMonitor = monitor
+        monitor.start(on: commandQueue) { [weak self] in
+            guard let self, !self.stopping else { return }
+            billow_rust_kernel_network_changed()
+        }
     }
 
     // MARK: - Completion and failure
 
-    private func completeStart(error: Error?, completionHandler: (Error?) -> Void) {
-        guard !startCompleted else {
-            log.warning("startTunnel completed twice; ignoring \(error.map { "\($0)" } ?? "success")")
-            return
-        }
-        startCompleted = true
+    private func completeStart(error: Error?) {
+        guard let completionHandler = pendingStart else { return }
+        pendingStart = nil
         if let error {
             log.error("startTunnel failed: \(error.localizedDescription)")
         }
@@ -205,7 +200,7 @@ final class RustTunnelProvider: NEPacketTunnelProvider {
         pathMonitor = nil
         engine?.shutdown()
         engine = nil
-        BillowRustTunnelProvider.current = nil
+        updatingRoutes = false
     }
 
     private func reply(error: Error?) -> Data? {

@@ -166,6 +166,7 @@ impl DesktopTun {
         let tunnel_options = TunnelOptions {
             mtu: tun.effective_mtu(),
             dns_hijack: effective_dns_hijack(tun, &addresses),
+            ipv4_broadcast: addresses.ipv4_broadcast(),
             ..options.tunnel
         };
         let tunnel = match start_tunnel(tunnel_options) {

@@ -26,6 +26,7 @@ void GoMihomoShutdown(void);
 // One record: [4-byte big-endian length][IP packet]. Returns the packet length,
 // 0 when malformed, -1 when no engine runs.
 int GoMihomoReadPacket(void *record, uint32_t size);
+int GoMihomoReadIPPacket(const void *packet, uint32_t size);
 int GoMihomoWritePackets(void *packet, uint32_t length);
 int GoMihomoLoopbackStart(char *listen, double fraction);
 void GoMihomoLoopbackStop(void);

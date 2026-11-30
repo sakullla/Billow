@@ -158,17 +158,6 @@ pub struct Dialed {
     pub server: SocketAddr,
 }
 
-impl Dialed {
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        tokio::io::ReadHalf<BoxStream>,
-        tokio::io::WriteHalf<BoxStream>,
-    ) {
-        tokio::io::split(self.stream)
-    }
-}
-
 /// Best-effort peer address for a hop reached through a chain (its server may
 /// be a name the first hop resolved).
 pub fn peer_of(proxy: &Proxy) -> SocketAddr {
@@ -339,9 +328,7 @@ pub(crate) async fn connect_via_hops(
     let mut stream = with_dialer(
         last.dialer.clone(),
         Box::pin(dial_inner(&last.protocol, target.as_ref().unwrap_or(destination), &[], timeout, tls)),
-    )
-    .await?
-    .stream;
+    ).await?.stream;
     for (index, hop) in inner.iter().enumerate().rev() {
         let target = index.checked_sub(1).map(|previous| server_target(inner[previous]));
         stream = dial_over(hop, stream, target.as_ref().unwrap_or(destination), tls).await?.stream;
@@ -358,55 +345,16 @@ fn server_target(proxy: &Proxy) -> Target {
     }
 }
 
-/// Join the two halves of a tunnel into one stream (used when a protocol
-/// connection itself is established through a `dialer-proxy` chain).
-pub(crate) fn joined(read: tokio::io::ReadHalf<BoxStream>, write: tokio::io::WriteHalf<BoxStream>) -> BoxStream {
-    Box::new(Joined { read, write })
-}
-
-/// A stream built from a generic reader/writer pair.
-struct Joined {
-    read: tokio::io::ReadHalf<BoxStream>,
-    write: tokio::io::WriteHalf<BoxStream>,
-}
-
-impl tokio::io::AsyncRead for Joined {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        std::pin::Pin::new(&mut self.read).poll_read(cx, buf)
-    }
-}
-
-impl tokio::io::AsyncWrite for Joined {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<io::Result<usize>> {
-        std::pin::Pin::new(&mut self.write).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        std::pin::Pin::new(&mut self.write).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        std::pin::Pin::new(&mut self.write).poll_shutdown(cx)
-    }
-}
-
 fn supports_stream_transport(proxy: &Proxy) -> bool {
-    matches!(proxy.protocol, Protocol::Socks5(_) | Protocol::Http(_) | Protocol::Shadowsocks(_) | Protocol::Snell(_))
-        || matches!(&proxy.protocol, Protocol::Vless(option) if option.reality.is_some() || option.flow.as_deref() == Some(vless::VISION_FLOW))
+    matches!(
+        proxy.protocol,
+        Protocol::Socks5(_)
+            | Protocol::Http(_)
+            | Protocol::Shadowsocks(_)
+            | Protocol::Snell(_)
+            | Protocol::Anytls(_)
+            | Protocol::Vless(_)
+    )
 }
 
 /// Run a proxy's handshake over the established tunnel to its server.
@@ -422,10 +370,13 @@ async fn dial_over(
         Protocol::Shadowsocks(option) => shadowsocks::connect_outbound(stream, option, target)
             .await
             .map_err(|error| handshake("ss", error))?,
-        Protocol::Snell(option) => snell::connect_stream(stream, peer_of(proxy), option, target).await?,
-        Protocol::Vless(option) if option.reality.is_some() || option.flow.as_deref() == Some(vless::VISION_FLOW) => {
-            vless::protected_client(stream, option, Some(target), vless::CMD_TCP, tls).await?
+        Protocol::Anytls(option) => {
+            anytls::connect_stream(stream, option, target, peer_of(proxy), tls).await?
         }
+        Protocol::Snell(option) => {
+            snell::connect_stream(stream, peer_of(proxy), option, target).await?
+        }
+        Protocol::Vless(option) => vless::connect_stream(stream, option, target, tls).await?,
         _ => return Err(exit_over_stream_error(proxy)),
     };
     Ok(Dialed {

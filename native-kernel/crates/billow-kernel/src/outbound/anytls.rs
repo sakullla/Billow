@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -134,7 +134,7 @@ impl<W> Session<W> {
     /// on the socket are not drained; the peer observes a closed connection.
     fn close(&self) {
         if !self.closed.swap(true, Ordering::AcqRel) {
-            self.shutdown.notify_waiters();
+            self.shutdown.notify_one();
             for state in self.streams.lock().expect("anytls streams").values() {
                 state.fail(io::Error::new(
                     io::ErrorKind::ConnectionAborted,
@@ -432,6 +432,7 @@ struct IdleSession {
 /// and closes idle sessions.
 #[derive(Default)]
 pub struct AnytlsPool {
+    generation: AtomicU64,
     idle: Mutex<Vec<IdleSession>>,
     check_interval: u64,
     timeout: u64,
@@ -468,6 +469,7 @@ impl AnytlsPool {
         _disable_reuse: bool,
     ) -> Arc<AnytlsPool> {
         Arc::new(AnytlsPool {
+            generation: AtomicU64::new(0),
             idle: Mutex::new(Vec::new()),
             check_interval,
             timeout,
@@ -489,25 +491,27 @@ impl AnytlsPool {
         // The pinned skip list iterates newest-idle first; keep that order so
         // `min-idle-session` retains the most recently returned sessions.
         idle.sort_by(|a, b| b.since.cmp(&a.since));
-        let mut kept = Vec::with_capacity(idle.len());
-        for (index, session) in idle.drain(..).enumerate() {
-            let expired = now.duration_since(session.since) >= timeout;
-            if !expired || index < self.min_idle {
-                if expired {
-                    // The minimum-idle set is refreshed, as the pinned sweep
-                    // does, so it is not immediately eligible again.
-                    kept.push(IdleSession {
-                        since: now,
-                        ..session
-                    });
-                } else {
-                    kept.push(session);
-                }
+        let mut index = 0;
+        idle.retain_mut(|entry| {
+            if entry.session.is_closed() { return false }
+            let keep_minimum = index < self.min_idle;
+            index += 1;
+            if now.duration_since(entry.since) < timeout { return true }
+            if keep_minimum {
+                entry.since = now;
+                true
             } else {
-                session.session.close();
+                entry.session.close();
+                false
             }
-        }
-        *idle = kept;
+        });
+    }
+
+    #[cfg(feature = "device-vpn")]
+    pub(crate) fn invalidate(&self) {
+        let mut idle = self.idle.lock().expect("anytls pool");
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        for entry in idle.drain(..) { entry.session.close(); }
     }
 
     fn take(&self) -> Option<(Arc<Session<BoxWriter>>, std::net::SocketAddr)> {
@@ -525,19 +529,15 @@ impl AnytlsPool {
         }
     }
 
-    fn put(self: &Arc<Self>, session: Arc<Session<BoxWriter>>, server: std::net::SocketAddr) {
-        if session.is_closed() {
+    fn put(self: &Arc<Self>, session: Arc<Session<BoxWriter>>, server: std::net::SocketAddr, generation: u64) {
+        self.sweep();
+        let mut idle = self.idle.lock().expect("anytls pool");
+        if generation != self.generation.load(Ordering::Acquire) || session.is_closed() {
+            session.close();
             return;
         }
-        self.sweep();
-        self.idle
-            .lock()
-            .expect("anytls pool")
-            .push(IdleSession {
-                session,
-                server,
-                since: Instant::now(),
-            });
+        idle.push(IdleSession { session, server, since: Instant::now() });
+        drop(idle);
         self.ensure_ticker();
     }
 
@@ -560,7 +560,14 @@ impl AnytlsPool {
             loop {
                 tokio::time::sleep(interval).await;
                 match weak.upgrade() {
-                    Some(pool) => pool.sweep(),
+                    Some(pool) => {
+                        pool.sweep();
+                        let mut ticker = pool.ticker.lock().expect("anytls ticker");
+                        if pool.idle.lock().expect("anytls pool").len() <= pool.min_idle {
+                            ticker.take();
+                            break;
+                        }
+                    }
                     None => break,
                 }
             }
@@ -594,20 +601,29 @@ async fn open_session(
     via: &[&crate::proxies::Proxy],
     timeout: Duration,
 ) -> Result<(Arc<Session<BoxWriter>>, std::net::SocketAddr), DialError> {
-    // `via[0]` is this anytls outbound and `via[1]` the single socks5 hop the
-    // `dialer-proxy` chain may carry (validated at load). The server socket is
-    // therefore either direct or a hop tunnel, never a silent bypass.
-    let (stream, server): (BoxStream, std::net::SocketAddr) = match via.len() {
-        0 | 1 => {
-            let tcp = connect_tcp(&option.server, option.port).await?;
-            let server = tcp.peer_addr().map_err(|e| handshake("anytls", e))?;
-            (Box::new(tcp), server)
-        }
-        _ => (
-            super::udp::server_stream(&option.server, option.port, via, timeout, tls).await?,
-            super::peer_of(via[0]),
-        ),
-    };
+    if via.len() > 1 {
+        let stream =
+            super::udp::server_stream(&option.server, option.port, via, timeout, tls).await?;
+        let server = super::peer_of(via[0]);
+        return start_session(option, tls, stream, server, None)
+            .await
+            .map(|session| (session, server));
+    }
+    let reuse = (!option.disable_reuse).then(|| option.session_pool.generation.load(Ordering::Acquire));
+    let stream = connect_tcp(&option.server, option.port).await?;
+    let server = stream.peer_addr().map_err(|e| handshake("anytls", e))?;
+    start_session(option, tls, Box::new(stream), server, reuse)
+        .await
+        .map(|session| (session, server))
+}
+
+async fn start_session(
+    option: &AnytlsOutbound,
+    tls: &ClientTls,
+    stream: BoxStream,
+    server: std::net::SocketAddr,
+    reuse: Option<u64>,
+) -> Result<Arc<Session<BoxWriter>>, DialError> {
     let mut stream: BoxStream = match &option.security {
         crate::proxies::TlsSecurity::None => Box::new(
             tls::wrap_stream(stream, &option.server, &option.tls_settings, tls)
@@ -670,22 +686,23 @@ async fn open_session(
     tokio::spawn(recv_loop(reader, session.clone()));
     // Install the return/close hook once the session exists.
     let weak_session = Arc::downgrade(&session);
-    let hook: Arc<dyn Fn() + Send + Sync> = if option.disable_reuse {
+    let hook: Arc<dyn Fn() + Send + Sync> = if let Some(generation) = reuse {
+        let weak_pool = Arc::downgrade(&option.session_pool);
         Arc::new(move || {
             if let Some(session) = weak_session.upgrade() {
-                session.close();
+                match weak_pool.upgrade() {
+                    Some(pool) => pool.put(session, server, generation),
+                    None => session.close(),
+                }
             }
         })
     } else {
-        let weak_pool = Arc::downgrade(&option.session_pool);
         Arc::new(move || {
-            if let (Some(session), Some(pool)) = (weak_session.upgrade(), weak_pool.upgrade()) {
-                pool.put(session, server);
-            }
+            if let Some(session) = weak_session.upgrade() { session.close(); }
         })
     };
     *session.idle_hook.lock().expect("anytls idle hook") = Some(hook);
-    Ok((session, server))
+    Ok(session)
 }
 
 async fn acquire_session(
@@ -694,7 +711,9 @@ async fn acquire_session(
     via: &[&crate::proxies::Proxy],
     timeout: Duration,
 ) -> Result<(Arc<Session<BoxWriter>>, std::net::SocketAddr), DialError> {
-    if !option.disable_reuse {
+    // The direct pool has no chain identity. A selected dialer may change
+    // with group selection or provider refresh, so chained sessions are dedicated.
+    if via.len() <= 1 && !option.disable_reuse {
         if let Some((session, server)) = option.session_pool.take() {
             return Ok((session, server));
         }
@@ -725,17 +744,28 @@ async fn open_stream(
     session.active.fetch_add(1, Ordering::AcqRel);
     let mut opening = frame(CMD_SYN, sid, &[]);
     opening.extend_from_slice(&frame(CMD_PSH, sid, &write_destination(target)));
-    if let Err(error) = session.send(&opening).await {
-        let _ = session.streams.lock().expect("anytls streams").remove(&sid);
-        session.active.fetch_sub(1, Ordering::AcqRel);
-        return Err(handshake("anytls", error));
-    }
-    Ok(AnytlsStream {
+    let stream = AnytlsStream {
         session,
         state,
         sid,
         delivered: 0,
-    })
+    };
+    if let Err(error) = stream.session.send(&opening).await {
+        stream.session.close();
+        return Err(handshake("anytls", error));
+    }
+    Ok(stream)
+}
+
+pub(super) async fn connect_stream(
+    stream: BoxStream,
+    option: &AnytlsOutbound,
+    target: &Target,
+    server: std::net::SocketAddr,
+    tls: &ClientTls,
+) -> Result<BoxStream, DialError> {
+    let session = start_session(option, tls, stream, server, None).await?;
+    Ok(Box::new(open_stream(session, target).await?))
 }
 
 pub async fn dial(

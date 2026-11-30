@@ -1247,6 +1247,12 @@ impl Route {
             Route::Connections => Response::json(200, "OK", connections_json(core)),
             Route::ConnectionDeleteAll => {
                 core.connections.close_all();
+                #[cfg(feature = "device-vpn")]
+                if let Some(tunnel) = core.device_tunnel.lock()
+                    .unwrap_or_else(|error| error.into_inner()).upgrade()
+                {
+                    tunnel.reset_flows();
+                }
                 Response::empty(204, "No Content")
             }
             Route::ConnectionDelete(id) => {

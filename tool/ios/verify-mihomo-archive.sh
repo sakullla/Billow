@@ -62,10 +62,26 @@ import Foundation
 typealias WriteCallback = @convention(c) (UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, UInt32) -> Int64
 typealias CheckCallback = @convention(c) (UnsafeMutableRawPointer?) -> Int64
 
-var writeCalls = 0
-let writeCallback: WriteCallback = { _, _, length in writeCalls += 1; return Int64(length) == 0 ? 0 : 0 }
+let replies = DispatchSemaphore(value: 0)
+let writeCallback: WriteCallback = { _, packet, length in
+    guard let packet, length == 32 else { return 0 }
+    let bytes = packet.assumingMemoryBound(to: UInt8.self)
+    if bytes[9] == 17 && bytes[22] == 0xc3 && bytes[23] == 0x50 &&
+       Data(bytes: bytes + 28, count: 4) == Data("ping".utf8) {
+        replies.signal()
+    }
+    return 0
+}
 let checkCallback: CheckCallback = { _ in 0 }
 let ctx = UnsafeMutableRawPointer(bitPattern: 0x1000)
+
+setbuf(stdout, nil)
+func require(_ condition: Bool, _ message: String) {
+    if !condition {
+        FileHandle.standardError.write(Data(("FAIL: " + message + "\n").utf8))
+        exit(1)
+    }
+}
 
 var buffer = [CChar](repeating: 0, count: 32)
 let versionLength = buffer.withUnsafeMutableBufferPointer { GoMihomoVersion($0.baseAddress!, Int32($0.count)) }
@@ -92,8 +108,85 @@ GoMihomoShutdown()
 
 let ok = versionLength > 0 && version == "v1.19.34" && start != 0 && message.contains("home directory")
     && ingest == -1 && written == 0 && network == 1
-print(ok ? "RESULT ok" : "RESULT failed")
-exit(ok ? 0 : 1)
+if !ok { exit(1) }
+
+// A real packet must pass through the Swift-facing port, the routed gVisor
+// stack and a loopback UDP peer, then return to port 50000 on the device.
+let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+defer { try? FileManager.default.removeItem(at: home) }
+try "mode: rule\nlog-level: debug\nrules: ['MATCH,DIRECT']\n".write(
+    to: home.appendingPathComponent("config.yaml"), atomically: true, encoding: .utf8)
+error = nil
+let live = home.path.withCString {
+    GoMihomoStart(UnsafeMutablePointer(mutating: $0), UInt(bitPattern: unsafeBitCast(writeCallback, to: UnsafeRawPointer.self)),
+                  UInt(bitPattern: unsafeBitCast(checkCallback, to: UnsafeRawPointer.self)), ctx, &error)
+}
+guard live == 0 else {
+    print("live start failed: \(error.map { String(cString: $0) } ?? "unknown")")
+    exit(1)
+}
+defer { GoMihomoShutdown() }
+let fd = socket(AF_INET, SOCK_DGRAM, 0)
+precondition(fd >= 0)
+defer { close(fd) }
+var peer = sockaddr_in()
+peer.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+peer.sin_family = sa_family_t(AF_INET)
+// sing-tun returns non-unicast and loopback packets directly to the device.
+// Bind only to an address owned by this test host so the packet traverses DIRECT.
+func localIPv4() -> in_addr? {
+    var list: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&list) == 0 else { return nil }
+    defer { freeifaddrs(list) }
+    var entry = list
+    while let node = entry {
+        let item = node.pointee
+        if let addr = item.ifa_addr, addr.pointee.sa_family == AF_INET,
+           item.ifa_flags & UInt32(IFF_UP) != 0, item.ifa_flags & UInt32(IFF_LOOPBACK) == 0 {
+            return addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+        }
+        entry = item.ifa_next
+    }
+    return nil
+}
+guard let address = localIPv4() else { print("No local unicast IPv4 address for the DIRECT peer"); exit(1) }
+peer.sin_addr = address
+var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+precondition(withUnsafeMutablePointer(to: &peer) { ptr in
+    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { addr in
+        bind(fd, addr, addrLen) == 0 && getsockname(fd, addr, &addrLen) == 0
+    }
+})
+let port = UInt16(bigEndian: peer.sin_port)
+var ip: [UInt8] = [0x45,0,0,32,0,0,0x40,0,64,17,0,0,198,18,0,2]
+ip.append(contentsOf: withUnsafeBytes(of: address.s_addr) { Array($0) })
+var sum = stride(from: 0, to: 20, by: 2).reduce(0) { $0 + (Int(ip[$1]) << 8) + Int(ip[$1 + 1]) }
+while sum > 65535 { sum = (sum & 65535) + (sum >> 16) }
+let checksum = ~UInt16(sum)
+ip[10] = UInt8(checksum >> 8); ip[11] = UInt8(truncatingIfNeeded: checksum)
+ip += [0xc3, 0x50, UInt8(port >> 8), UInt8(truncatingIfNeeded: port), 0, 12, 0, 0]
+ip += Array("ping".utf8)
+for round in 0..<2 {
+    if round == 1 { precondition(GoMihomoNetworkChanged() == 0) }
+    let received = ip.withUnsafeBytes { GoMihomoReadIPPacket($0.baseAddress, UInt32($0.count)) }
+    require(received == ip.count, "gVisor endpoint returned \(received) for round \(round)")
+    var poller = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+    require(poll(&poller, 1, 5000) == 1, "echo peer did not receive the device datagram in round \(round)")
+    var data = [UInt8](repeating: 0, count: 16)
+    var remote = sockaddr_storage()
+    var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+    let echoed = withUnsafeMutablePointer(to: &remote) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { addr in
+            let n = recvfrom(fd, &data, data.count, 0, addr, &length)
+            guard n == 4, Array(data.prefix(n)) == Array("ping".utf8) else { return false }
+            return sendto(fd, data, n, 0, addr, length) == n
+        }
+    }
+    require(echoed && replies.wait(timeout: .now() + 5) == .success, "missing device reply in round \(round)")
+}
+print("ok: device UDP echo before and after network handover")
+print("RESULT ok")
 SWIFT
 
 if [[ "$platform" == device ]]; then

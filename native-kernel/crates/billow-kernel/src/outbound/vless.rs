@@ -7,8 +7,10 @@
 //! WebSocket binary stream (WHATWG path matching the listener's `ws-path`).
 
 use std::io;
+use std::pin::Pin;
+use std::task::{ready, Context, Poll};
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::{connect_tcp, handshake, tls, ws, BoxStream, DialError, Dialed, Target};
 use crate::proxies::VlessOutbound;
@@ -78,47 +80,132 @@ pub async fn dial(
 ) -> Result<Dialed, DialError> {
     let tcp = connect_tcp(&option.server, option.port).await?;
     let server = tcp.peer_addr().map_err(|e| handshake("vless", e))?;
+    let stream = connect_stream(Box::new(tcp), option, target, tls).await?;
+    Ok(Dialed { stream, server })
+}
+
+pub(super) async fn connect_stream(
+    stream: BoxStream,
+    option: &VlessOutbound,
+    target: &Target,
+    tls: &ClientTls,
+) -> Result<BoxStream, DialError> {
     if option.flow.as_deref() == Some(VISION_FLOW) || option.reality.is_some() {
-        let stream = protected_client(tcp, option, Some(target), CMD_TCP, tls).await?;
-        return Ok(Dialed { stream, server });
+        return protected_client(stream, option, Some(target), CMD_TCP, tls).await;
     }
-    let mut stream: BoxStream = match &option.network {
-        crate::proxies::VlessNetwork::Tcp => {
-            let stream = tls::wrap(tcp, &option.server, &option.tls_settings, tls)
-                .await
-                .map_err(|e| handshake("vless tls", e))?;
-            Box::new(stream)
-        }
-        crate::proxies::VlessNetwork::Ws(ws_settings) => {
-            // The server's WebSocket ALPN negotiation (Mihomo's vless listener
-            // with `ws-path`) expects the plain TLS handshake first; the
-            // `ws-opts` request follows over that connection.
-            let stream = tls::wrap(tcp, &option.server, &option.tls_settings, tls)
-                .await
-                .map_err(|e| handshake("vless tls", e))?;
-            let host = option
-                .tls_settings
-                .sni
-                .clone()
-                .unwrap_or_else(|| option.server.clone());
-            let tunnel = ws::connect(
-                stream,
-                &host,
-                &ws_settings.path,
-                &ws_settings.headers,
-                ws_settings.v2ray_http_upgrade,
-            )
-            .await
-            .map_err(|e| handshake("vless ws", e))?;
-            Box::new(tunnel)
-        }
-    };
+    let mut stream = wrap_transport(stream, option, tls).await?;
     stream
         .write_all(&request_header(&option.uuid, target))
         .await
         .map_err(|e| handshake("vless", e))?;
     stream.flush().await.map_err(|e| handshake("vless", e))?;
-    Ok(Dialed { stream, server })
+    Ok(strip_response(stream))
+}
+
+pub(super) async fn wrap_transport(
+    stream: BoxStream,
+    option: &VlessOutbound,
+    tls: &ClientTls,
+) -> Result<BoxStream, DialError> {
+    let stream: BoxStream = if option.tls {
+        Box::new(
+            tls::wrap_stream(stream, &option.server, &option.tls_settings, tls)
+                .await
+                .map_err(|e| handshake("vless tls", e))?,
+        )
+    } else {
+        stream
+    };
+    let crate::proxies::VlessNetwork::Ws(ws_settings) = &option.network else {
+        return Ok(stream);
+    };
+    let host = option.tls_settings.sni.as_deref().unwrap_or(&option.server);
+    let tunnel = ws::connect(
+        stream,
+        host,
+        &ws_settings.path,
+        &ws_settings.headers,
+        ws_settings.v2ray_http_upgrade,
+    )
+    .await
+    .map_err(|e| handshake("vless ws", e))?;
+    Ok(Box::new(tunnel))
+}
+
+/// Consume the VLESS response prefix on first read so the inner protocol
+/// only sees the stream it requested.
+pub(super) fn strip_response(stream: BoxStream) -> BoxStream {
+    Box::new(ResponseStream {
+        stream,
+        header: [0; 2],
+        header_read: 0,
+        addons: 0,
+    })
+}
+
+struct ResponseStream {
+    stream: BoxStream,
+    header: [u8; 2],
+    header_read: usize,
+    addons: usize,
+}
+
+impl AsyncRead for ResponseStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if buffer.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        while this.header_read < this.header.len() {
+            let mut part = ReadBuf::new(&mut this.header[this.header_read..]);
+            ready!(Pin::new(&mut this.stream).poll_read(cx, &mut part))?;
+            if part.filled().is_empty() {
+                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+            }
+            this.header_read += part.filled().len();
+            if this.header_read == this.header.len() {
+                if this.header[0] != VERSION {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid VLESS response version",
+                    )));
+                }
+                this.addons = usize::from(this.header[1]);
+            }
+        }
+        while this.addons != 0 {
+            let mut scratch = [0u8; u8::MAX as usize];
+            let mut part = ReadBuf::new(&mut scratch[..this.addons]);
+            ready!(Pin::new(&mut this.stream).poll_read(cx, &mut part))?;
+            if part.filled().is_empty() {
+                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+            }
+            this.addons -= part.filled().len();
+        }
+        Pin::new(&mut this.stream).poll_read(cx, buffer)
+    }
+}
+
+impl AsyncWrite for ResponseStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
 }
 
 pub(crate) async fn protected_client<S: super::Stream + 'static>(

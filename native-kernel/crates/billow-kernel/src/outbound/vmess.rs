@@ -912,9 +912,7 @@ async fn dial_command(
     tls: &ClientTls,
     command: u8,
 ) -> Result<(VmessStream<BoxStream>, std::net::SocketAddr, Option<ResponseState>), DialError> {
-    // `via[0]` is this vmess outbound; `via[1]` is the single socks5 hop a
-    // `dialer-proxy` chain may carry (validated at load). The server socket is
-    // either direct or the hop tunnel, never a silent bypass.
+    // A TCP transport can use the same stream dialer as other chained exits.
     let (stream, server): (BoxStream, std::net::SocketAddr) = if let VmessNetwork::Mekya(config) = &option.network {
         if via.len() > 1 {
             return Err(handshake(

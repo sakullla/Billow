@@ -10,8 +10,8 @@
 //! userspace L3 stack (`outbound::l3`): one unconnected smoltcp UDP socket per
 //! association carries every destination of the flow. A family without a UDP
 //! association in this kernel is refused by name instead of being sent the
-//! wrong way. The mesh families `tailscale`/`zerotier`/`easytier` and
-//! `gost-relay` still have no TUN transport; that is registered in the
+//! wrong way. The mesh families `tailscale`/`zerotier`/`easytier` still have no
+//! TUN transport; that is registered in the
 //! evidence rather than silently accepted.
 //!
 //! Memory is bounded: at most [`MAX_ASSOCIATIONS`] live proxy associations and
@@ -32,17 +32,16 @@ use tokio::sync::mpsc;
 
 use crate::config::NetworkKind;
 use crate::outbound::{
+    gost_relay::GostRelayUdp,
     self,
     l3::L3UdpSocket,
     masque::MasqueUdpAssociation,
     shadowquic::ShadowQuicUdp,
     snell_v6::SnellUdp,
-    tls::ClientTls,
     trusttunnel::TrustTunnelUdp,
     udp::{
-        AnytlsUot, Hysteria2Udp, HysteriaUdp, SsUdp, SsUot, SsrUdp, SudokuUdp, TrojanUdp,
-        TuicUot, UotReader, UotWriter, VlessUdp, VlessUdpReader, VlessUdpWriter,
-        VmessUdp, VmessUdpReader, VmessUdpWriter, MAX_DATAGRAM,
+        connect_stream_udp, stream_udp, Hysteria2Udp, HysteriaUdp, SsUdp, SsrUdp, StreamWriter,
+        SudokuUdp, TrojanUdp, MAX_DATAGRAM,
     },
 };
 use crate::proxies::{Protocol, Proxy};
@@ -62,82 +61,6 @@ impl Drop for StreamAssociation {
     fn drop(&mut self) {
         self.reader.abort();
     }
-}
-
-enum StreamReader {
-    Bound(UotReader),
-    Vless(VlessUdpReader),
-    Vmess(VmessUdpReader),
-}
-
-impl StreamReader {
-    async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(outbound::Target, usize)>> {
-        match self {
-            Self::Bound(reader) => reader.recv(buffer).await,
-            Self::Vless(reader) => reader.recv(buffer).await,
-            Self::Vmess(reader) => reader.recv(buffer).await,
-        }
-    }
-}
-
-enum StreamWriter {
-    Bound(UotWriter),
-    Vless(VlessUdpWriter),
-    Vmess(VmessUdpWriter),
-}
-
-impl StreamWriter {
-    async fn send(&mut self, target: &outbound::Target, payload: &[u8]) -> io::Result<()> {
-        match self {
-            Self::Bound(writer) => writer.send(payload).await,
-            Self::Vless(writer) => writer.send(target, payload).await,
-            Self::Vmess(writer) => writer.send(target, payload).await,
-        }
-    }
-}
-
-fn stream_udp(protocol: &Protocol) -> bool {
-    match protocol {
-        Protocol::Anytls(option) => option.udp,
-        Protocol::Vless(option) => option.udp,
-        Protocol::Vmess(option) => option.udp,
-        Protocol::Shadowsocks(option) => option.udp && option.udp_over_tcp,
-        Protocol::Tuic(option) => option.udp_over_stream,
-        _ => false,
-    }
-}
-
-async fn connect_stream(
-    proxy: &Proxy,
-    target: &outbound::Target,
-    hops: &[&Proxy],
-    timeout: std::time::Duration,
-    tls: &ClientTls,
-) -> Result<(StreamReader, StreamWriter), outbound::DialError> {
-    let pair = match &proxy.protocol {
-        Protocol::Anytls(option) => {
-            let (reader, writer) = AnytlsUot::connect(option, target, hops, timeout, tls).await?.into_halves();
-            (StreamReader::Bound(UotReader::Anytls(reader)), StreamWriter::Bound(UotWriter::Anytls(writer)))
-        }
-        Protocol::Shadowsocks(option) => {
-            let (reader, writer) = SsUot::connect(option, target, hops, timeout, tls).await?.into_halves();
-            (StreamReader::Bound(UotReader::SsUot(reader)), StreamWriter::Bound(UotWriter::SsUot(writer)))
-        }
-        Protocol::Tuic(option) => {
-            let (reader, writer) = TuicUot::connect(option, target, hops, timeout, tls).await?.into_halves();
-            (StreamReader::Bound(UotReader::Tuic(reader)), StreamWriter::Bound(UotWriter::Tuic(writer)))
-        }
-        Protocol::Vless(option) => {
-            let (reader, writer) = VlessUdp::connect(option, hops, timeout, tls).await?.into_halves();
-            (StreamReader::Vless(reader), StreamWriter::Vless(writer))
-        }
-        Protocol::Vmess(option) => {
-            let (reader, writer) = VmessUdp::connect(option, target, hops, timeout, tls).await?.into_halves();
-            (StreamReader::Vmess(reader), StreamWriter::Vmess(writer))
-        }
-        _ => unreachable!("stream_udp checked before dispatch"),
-    };
-    Ok(pair)
 }
 
 async fn stream_association_task(
@@ -183,12 +106,7 @@ async fn stream_association_task(
         }
         if association.as_ref().is_none_or(|stream| stream.target != target || stream.reader.is_finished()) {
             drop(association.take());
-            let network = if matches!(proxy.protocol, Protocol::Tuic(_)) {
-                NetworkKind::Udp
-            } else {
-                NetworkKind::Tcp
-            };
-            let chain = match session.runtime.groups.proxy_chain(proxy, network) {
+            let chain = match session.runtime.groups.proxy_chain(proxy, NetworkKind::Udp) {
                 Ok(chain) => chain,
                 Err(error) => {
                     inner.note_udp_association_error(&proxy.name, &error.to_string());
@@ -198,7 +116,7 @@ async fn stream_association_task(
             let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
             let connect = outbound::with_dialer(
                 proxy.dialer.clone(),
-                connect_stream(proxy, &target, &hops, timeout, &session.runtime.tls),
+                connect_stream_udp(proxy, &target, &hops, timeout, &session.runtime.tls),
             );
             let connect = async {
                 match &session.runtime.dns {
@@ -222,7 +140,7 @@ async fn stream_association_task(
             let destination = target.clone();
             let fake_host = fake_host.clone();
             let reader = tokio::spawn(async move {
-                let mut buffer = vec![0; MAX_DATAGRAM];
+                let mut buffer = Vec::new();
                 while let Ok(Some((from, length))) = reader.recv(&mut buffer).await {
                     let from = if from.port == destination.port
                         && from.host.eq_ignore_ascii_case(&destination.host)
@@ -348,6 +266,7 @@ enum Transport {
     Trojan(TrojanUdp),
     Sudoku(SudokuUdp),
     Snell(SnellUdp),
+    GostRelay(GostRelayUdp),
     TrustTunnel(TrustTunnelUdp),
     Ssr(SsrUdp),
     Masque(MasqueUdpAssociation),
@@ -366,6 +285,7 @@ impl Transport {
             Transport::Trojan(transport) => transport.send(target, payload).await,
             Transport::Sudoku(transport) => transport.send(target, payload).await,
             Transport::Snell(transport) => transport.send(target, payload).await,
+            Transport::GostRelay(transport) => transport.send(payload).await,
             Transport::TrustTunnel(transport) => transport.send(target, payload).await,
             Transport::Ssr(transport) => transport.send(target, payload).await,
             Transport::Masque(transport) => transport.send(target, payload).await,
@@ -391,12 +311,26 @@ impl Transport {
                     let Some(reply) = transport.recv(buffer).await? else { continue };
                     Ok(Some(reply))
                 }
-                Transport::Ss(transport) => transport.recv(buffer).await,
+                Transport::Ss(transport) => {
+                    let Some(reply) = transport.recv(buffer).await? else {
+                        continue;
+                    };
+                    Ok(Some(reply))
+                }
                 Transport::Trojan(transport) => transport.recv(buffer).await,
                 Transport::Sudoku(transport) => transport.recv(buffer).await,
                 Transport::Snell(transport) => transport.recv(buffer).await,
+                Transport::GostRelay(transport) => transport
+                    .recv(buffer)
+                    .await
+                    .map(|read| read.map(|len| (transport.target().clone(), len))),
                 Transport::TrustTunnel(transport) => transport.recv(buffer).await,
-                Transport::Ssr(transport) => transport.recv(buffer).await,
+                Transport::Ssr(transport) => {
+                    let Some(reply) = transport.recv(buffer).await? else {
+                        continue;
+                    };
+                    Ok(Some(reply))
+                }
                 Transport::Masque(transport) => transport.recv(buffer).await,
                 Transport::ShadowQuic(transport) => transport.recv(buffer).await,
                 Transport::Hysteria(transport) => transport.recv(buffer).await,
@@ -488,6 +422,7 @@ pub(crate) async fn association_task(
         Protocol::TrustTunnel(option) => option.udp,
         Protocol::Sudoku(option) => option.udp,
         Protocol::Snell(option) => option.udp,
+        Protocol::GostRelay(option) => option.udp,
         Protocol::Ssr(option) => option.udp,
         Protocol::Masque(option) => option.udp,
         Protocol::ShadowQuic(_) => true,
@@ -505,26 +440,18 @@ pub(crate) async fn association_task(
         inner.note_udp_unsupported(&name, family);
         return;
     }
-    let network = match &proxy.protocol {
-        Protocol::Trojan(_) | Protocol::TrustTunnel(_) | Protocol::Sudoku(_) => NetworkKind::Tcp,
-        _ => NetworkKind::Udp,
-    };
-    let chain = match session.runtime.groups.proxy_chain(&proxy, network) {
+    let chain = match session.runtime.groups.proxy_chain(&proxy, NetworkKind::Udp) {
         Ok(chain) => chain,
         Err(error) => {
             inner.note_udp_association_error(&name, &error.to_string());
             return;
         }
     };
-    if chain.len() > 1 && matches!(proxy.protocol, Protocol::Socks5(_) | Protocol::Snell(_)) {
-        inner.note_udp_association_error(&name, "UDP transport cannot use a dialer-proxy hop");
-        return;
-    }
     let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
     let connect = outbound::with_dialer(proxy.dialer.clone(), async {
         match &proxy.protocol {
             Protocol::Socks5(option) => {
-                crate::outbound::socks5::Socks5Udp::connect(option, timeout, &tls)
+                crate::outbound::socks5::Socks5Udp::connect_via(option, &hops, timeout, &tls)
                     .await
                     .map(Transport::Socks5)
             }
@@ -543,10 +470,28 @@ pub(crate) async fn association_task(
                     .await
                     .map(Transport::TrustTunnel)
             }
-            Protocol::Snell(option) => tokio::time::timeout(timeout, SnellUdp::connect(option))
-                .await
-                .map_err(|error| outbound::handshake("Snell v6 UDP", io::Error::new(io::ErrorKind::TimedOut, error)))?
-                .map(Transport::Snell),
+            Protocol::GostRelay(option) => {
+                let target = outbound::Target {
+                    host: fake_host
+                        .as_ref()
+                        .map_or_else(|| flow.1.ip().to_string(), |host| host.to_string()),
+                    port: flow.1.port(),
+                };
+                GostRelayUdp::connect_via(option, &target, &hops, timeout, &tls)
+                    .await
+                    .map(Transport::GostRelay)
+            }
+            Protocol::Snell(option) => {
+                tokio::time::timeout(timeout, SnellUdp::connect_via(option, &hops, timeout, &tls))
+                    .await
+                    .map_err(|error| {
+                        outbound::handshake(
+                            "Snell v6 UDP",
+                            io::Error::new(io::ErrorKind::TimedOut, error),
+                        )
+                    })?
+                    .map(Transport::Snell)
+            }
             Protocol::Sudoku(option) => {
                 SudokuUdp::connect(option, &hops, timeout, &tls)
                     .await

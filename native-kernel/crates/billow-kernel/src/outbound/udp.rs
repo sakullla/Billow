@@ -19,22 +19,22 @@
 //!   serving every destination, with `udp-mtu` fragmentation and packet-id
 //!   reassembly (see [`Hysteria2Udp`]).
 //!
-//! Families whose pinned outbound has no UDP association this kernel can
-//! express (http, mieru, snell, ssh, vless without `packet-addr`, anytls
-//! without UoT) drop the datagram and log it; that is a recorded capability
-//! gap, never a silent success. Fragmented SOCKS5 datagrams (`FRAG != 0`) are
-//! dropped as well.
+//! A native UDP server or relay can be reached through a packet-capable
+//! dialer, including stream-framed protocols such as AnyTLS. Stream-framed
+//! exits use the chain's TCP dialer to reach their server.
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 
 use super::tls::ClientTls;
 use super::{connect_tcp, handshake, BoxStream, DialError, SocksAddr, Target};
+use crate::config::NetworkKind;
 use crate::keys::trojan_password_key;
-use crate::proxies::{ShadowsocksCipher, ShadowsocksOutbound, TrojanOutbound};
+use crate::proxies::{Protocol, Proxy, ShadowsocksCipher, ShadowsocksOutbound, TrojanOutbound};
 
 /// Upper bound for one UDP datagram (the IPv4/IPv6 payload limit).
 pub const MAX_DATAGRAM: usize = 65_535;
@@ -173,69 +173,336 @@ pub async fn resolve(target: &Target) -> io::Result<SocketAddr> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "destination resolved to no address"))
 }
 
-/// How a proxy server connection is reached for datagrams: directly, or
-/// through the first `dialer-proxy` hop (a SOCKS5 UDP association), matching
-/// Mihomo's `proxydialer.ListenPacket`.
-enum PacketTransport {
+/// A UDP transport pinned to a proxy server or a SOCKS5 relay. Both direct
+/// sockets and chained associations verify the source of incoming packets.
+pub(super) enum PacketTransport {
     Direct {
         socket: UdpSocket,
         server: SocketAddr,
     },
-    Socks5 {
-        association: super::socks5::Socks5Udp,
-        /// Every address the server name resolves to: the hop reports the IP it
-        /// actually dialled in the reply header, and a multi-A record (or NAT)
-        /// may pick a different one than the first. A reply is accepted when
-        /// its source is one of these, never from an arbitrary address.
+    Via {
+        relay: Box<PacketRelay>,
+        target: Target,
         server_addrs: Vec<SocketAddr>,
     },
 }
 
 impl PacketTransport {
-    async fn send(&mut self, payload: &[u8]) -> io::Result<()> {
+    async fn connect(
+        target: &Target,
+        hops: &[&Proxy],
+        timeout: Duration,
+        tls: &ClientTls,
+    ) -> Result<Self, DialError> {
+        let addresses = resolve_all(target)
+            .await
+            .map_err(|source| DialError::Resolve {
+                host: target.host.clone(),
+                source,
+            })?;
+        Self::connect_resolved(addresses, hops, timeout, tls).await
+    }
+
+    pub(super) async fn connect_resolved(
+        server_addrs: Vec<SocketAddr>,
+        hops: &[&Proxy],
+        timeout: Duration,
+        tls: &ClientTls,
+    ) -> Result<Self, DialError> {
+        let server = server_addrs[0];
+        let hop = match hops.first() {
+            None => return Self::direct(server).await,
+            Some(hop) if matches!(hop.protocol, Protocol::Direct) => {
+                return super::with_dialer(hop.dialer.clone(), Self::direct(server)).await;
+            }
+            Some(hop) => hop,
+        };
+        let target = Target {
+            host: server.ip().to_string(),
+            port: server.port(),
+        };
+        let relay = super::with_dialer(
+            hop.dialer.clone(),
+            Box::pin(PacketRelay::connect(hops, &target, timeout, tls)),
+        )
+        .await?;
+        Ok(Self::Via {
+            relay: Box::new(relay),
+            target,
+            server_addrs,
+        })
+    }
+
+    async fn direct(server: SocketAddr) -> Result<Self, DialError> {
+        let bind = if server.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let socket = super::bind_udp_str(bind)
+            .await
+            .map_err(|source| DialError::Connect {
+                addr: bind.to_string(),
+                source,
+            })?;
+        Ok(Self::Direct { socket, server })
+    }
+
+    pub(super) async fn send(&mut self, payload: &[u8]) -> io::Result<()> {
         match self {
-            PacketTransport::Direct { socket, server } => {
-                socket.send_to(payload, *server).await.map(|_| ())
-            }
-            PacketTransport::Socks5 {
-                association,
-                server_addrs,
-            } => {
-                let server = server_addrs
-                    .first()
-                    .copied()
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "server resolved to no address"))?;
-                let target = Target {
-                    host: server.ip().to_string(),
-                    port: server.port(),
-                };
-                association.send(&target, payload).await
-            }
+            Self::Direct { socket, server } => socket.send_to(payload, *server).await.map(|_| ()),
+            Self::Via { relay, target, .. } => Box::pin(relay.send(target, payload)).await,
         }
     }
 
-    async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<usize>> {
+    pub(super) async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         match self {
-            PacketTransport::Direct { socket, server } => {
+            Self::Direct { socket, server } => loop {
                 let (read, from) = socket.recv_from(buffer).await?;
-                // Only the configured server may answer this association.
-                if from != *server {
-                    return Ok(None);
+                if from == *server {
+                    return Ok(read);
                 }
-                Ok(Some(read))
-            }
-            PacketTransport::Socks5 {
-                association,
+            },
+            Self::Via {
+                relay,
                 server_addrs,
-            } => {
-                match association.recv(buffer).await? {
-                    // Compare against the resolved set, not the configured name:
-                    // a `server: example.org` configuration still receives
-                    // replies whose header carries the IP the hop dialled, even
-                    // when a multi-A record sends it to another address.
-                    Some((from, len)) if target_matches(&from, server_addrs) => Ok(Some(len)),
-                    _ => Ok(None),
+                ..
+            } => loop {
+                let (from, read) = Box::pin(relay.recv(buffer)).await?;
+                if target_matches(&from, server_addrs) {
+                    return Ok(read);
                 }
+            },
+        }
+    }
+}
+
+pub(super) enum PacketRelay {
+    Socks5(super::socks5::Socks5Udp),
+    Ss(SsUdp),
+    Ssr(SsrUdp),
+    Trojan(TrojanUdp),
+    Sudoku(SudokuUdp),
+    Hysteria(HysteriaUdp),
+    Hysteria2(Hysteria2Udp),
+    Tuic(super::tuic::TuicUdp),
+    Snell(super::snell_v6::SnellUdp),
+    TrustTunnel(super::trusttunnel::TrustTunnelUdp),
+    GostRelay(super::gost_relay::GostRelayUdp),
+    Masque(super::masque::MasqueUdpAssociation),
+    ShadowQuic(super::shadowquic::ShadowQuicUdp),
+    L3(super::l3::L3UdpSocket),
+    Stream(StreamRelay),
+}
+
+/// Transport required from the next dialer of an outbound carrying UDP.
+pub(crate) fn dialer_network(protocol: &Protocol) -> NetworkKind {
+    match protocol {
+        Protocol::Trojan(_)
+        | Protocol::Anytls(_)
+        | Protocol::Vless(_)
+        | Protocol::TrustTunnel(_)
+        | Protocol::Sudoku(_)
+        | Protocol::Snell(_)
+        | Protocol::GostRelay(_) => NetworkKind::Tcp,
+        Protocol::Vmess(option)
+            if !matches!(option.network, crate::proxies::VmessNetwork::Mkcp(_)) =>
+        {
+            NetworkKind::Tcp
+        }
+        Protocol::Shadowsocks(option) if option.udp_over_tcp => NetworkKind::Tcp,
+        _ => NetworkKind::Udp,
+    }
+}
+
+/// Compatibility with named SOCKS5 dialers that omit the UDP advertisement.
+pub(crate) fn supports_packet_relay(proxy: &Proxy) -> bool {
+    matches!(proxy.protocol, Protocol::Direct | Protocol::Socks5(_))
+        || proxy.udp_enabled()
+            && (stream_udp(&proxy.protocol)
+                || matches!(
+                    proxy.protocol,
+                    Protocol::Shadowsocks(_)
+                        | Protocol::Ssr(_)
+                        | Protocol::Trojan(_)
+                        | Protocol::Sudoku(_)
+                        | Protocol::Hysteria(_)
+                        | Protocol::Hysteria2(_)
+                        | Protocol::Tuic(_)
+                        | Protocol::Snell(_)
+                        | Protocol::TrustTunnel(_)
+                        | Protocol::GostRelay(_)
+                        | Protocol::Masque(_)
+                        | Protocol::ShadowQuic(_)
+                        | Protocol::Wireguard(_)
+                        | Protocol::OpenVpn(_)
+                ))
+}
+
+impl PacketRelay {
+    async fn connect(
+        hops: &[&Proxy],
+        target: &Target,
+        timeout: Duration,
+        tls: &ClientTls,
+    ) -> Result<Self, DialError> {
+        let hop = hops[0];
+        match &hop.protocol {
+            // A named SOCKS5 dialer has historically attempted UDP ASSOCIATE
+            // even when UDP is not advertised for rule/group selection.
+            Protocol::Socks5(option) => {
+                super::socks5::Socks5Udp::connect_via(option, hops, timeout, tls)
+                    .await
+                    .map(Self::Socks5)
+            }
+            Protocol::Shadowsocks(option) if option.udp && !option.udp_over_tcp => {
+                SsUdp::connect(option, hops, timeout, tls)
+                    .await
+                    .map(Self::Ss)
+            }
+            Protocol::Ssr(option) if option.udp => SsrUdp::connect(option, hops, timeout, tls)
+                .await
+                .map(Self::Ssr),
+            Protocol::Trojan(option) if option.udp => {
+                TrojanUdp::connect(option, hops, timeout, tls)
+                    .await
+                    .map(Self::Trojan)
+            }
+            Protocol::Sudoku(option) if option.udp => {
+                SudokuUdp::connect(option, hops, timeout, tls)
+                    .await
+                    .map(Self::Sudoku)
+            }
+            Protocol::Hysteria(option) => HysteriaUdp::connect(option, hops, timeout, tls)
+                .await
+                .map(Self::Hysteria),
+            Protocol::Hysteria2(option) => Hysteria2Udp::connect(option, hops, timeout, tls)
+                .await
+                .map(Self::Hysteria2),
+            Protocol::Tuic(option) if !option.udp_over_stream => {
+                super::tuic::TuicUdp::connect(option, hops, tls, timeout)
+                    .await
+                    .map(Self::Tuic)
+            }
+            Protocol::Snell(option) if option.udp => {
+                super::snell_v6::SnellUdp::connect_via(option, hops, timeout, tls)
+                    .await
+                    .map(Self::Snell)
+            }
+            Protocol::TrustTunnel(option) if option.udp => {
+                super::trusttunnel::TrustTunnelUdp::connect(option, hops, timeout, tls)
+                    .await
+                    .map(Self::TrustTunnel)
+            }
+            Protocol::GostRelay(option) if option.udp => {
+                super::gost_relay::GostRelayUdp::connect_via(option, target, hops, timeout, tls)
+                    .await
+                    .map(Self::GostRelay)
+            }
+            Protocol::Masque(option) if option.udp => {
+                super::masque::MasqueUdpAssociation::connect(option, tls, timeout)
+                    .await
+                    .map(Self::Masque)
+            }
+            Protocol::ShadowQuic(option) => {
+                super::shadowquic::ShadowQuicUdp::connect(option, tls, timeout)
+                    .await
+                    .map(Self::ShadowQuic)
+            }
+            Protocol::Wireguard(option) if option.udp => {
+                let stack = super::wireguard::connect_stack(option, timeout)
+                    .await
+                    .map_err(|error| handshake("wireguard UDP", io::Error::other(error)))?;
+                stack
+                    .udp_socket()
+                    .map(Self::L3)
+                    .map_err(|error| handshake("wireguard UDP", error))
+            }
+            Protocol::OpenVpn(option) => {
+                let stack = super::openvpn::connect_stack(option, timeout)
+                    .await
+                    .map_err(|error| handshake("openvpn UDP", io::Error::other(error)))?;
+                stack
+                    .udp_socket()
+                    .map(Self::L3)
+                    .map_err(|error| handshake("openvpn UDP", error))
+            }
+            _ if stream_udp(&hop.protocol) => StreamRelay::connect(hop, target, hops, timeout, tls)
+                .await
+                .map(Self::Stream),
+            _ => Err(DialError::Chain(format!(
+                "UDP through {}({}): the hop cannot relay UDP",
+                hop.name,
+                hop.type_name()
+            ))),
+        }
+    }
+
+    async fn send(&mut self, target: &Target, payload: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Socks5(relay) => relay.send(target, payload).await,
+            Self::Ss(relay) => relay.send(target, payload).await,
+            Self::Ssr(relay) => relay.send(target, payload).await,
+            Self::Trojan(relay) => relay.send(target, payload).await,
+            Self::Sudoku(relay) => relay.send(target, payload).await,
+            Self::Hysteria(relay) => relay.send(target, payload).await,
+            Self::Hysteria2(relay) => relay.send(target, payload).await,
+            Self::Tuic(relay) => relay.send(target, payload).await,
+            Self::Snell(relay) => relay.send(target, payload).await,
+            Self::TrustTunnel(relay) => relay.send(target, payload).await,
+            Self::GostRelay(relay) => relay.send(payload).await,
+            Self::Masque(relay) => relay.send(target, payload).await,
+            Self::ShadowQuic(relay) => relay.send(target, payload).await,
+            Self::L3(relay) => {
+                let ip = target
+                    .host
+                    .parse::<IpAddr>()
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+                relay.send(SocketAddr::new(ip, target.port), payload).await
+            }
+            Self::Stream(relay) => relay.send(target, payload).await,
+        }
+    }
+
+    async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<(Target, usize)> {
+        loop {
+            let packet = match self {
+                Self::Socks5(relay) => relay.recv(buffer).await?,
+                Self::Ss(relay) => relay.recv(buffer).await?,
+                Self::Ssr(relay) => relay.recv(buffer).await?,
+                Self::Trojan(relay) => relay.recv(buffer).await?,
+                Self::Sudoku(relay) => relay.recv(buffer).await?,
+                Self::Hysteria(relay) => relay.recv(buffer).await?,
+                Self::Hysteria2(relay) => relay.recv(buffer).await?,
+                Self::Tuic(relay) => relay.recv(buffer).await?,
+                Self::Snell(relay) => relay.recv(buffer).await?,
+                Self::TrustTunnel(relay) => relay.recv(buffer).await?,
+                Self::GostRelay(relay) => relay
+                    .recv(buffer)
+                    .await?
+                    .map(|read| (relay.target().clone(), read)),
+                Self::Masque(relay) => relay.recv(buffer).await?,
+                Self::ShadowQuic(relay) => relay.recv(buffer).await?,
+                Self::L3(relay) => {
+                    let (from, read) = relay.recv(buffer).await?;
+                    Some((
+                        Target {
+                            host: from.ip().to_string(),
+                            port: from.port(),
+                        },
+                        read,
+                    ))
+                }
+                Self::Stream(relay) => relay.recv(buffer).await?,
+            };
+            if let Some(packet) = packet {
+                return Ok(packet);
+            }
+            if !matches!(self, Self::Socks5(_) | Self::Ss(_) | Self::Ssr(_)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "UDP dialer closed",
+                ));
             }
         }
     }
@@ -253,9 +520,6 @@ enum SsUdpCodec {
 }
 
 impl SsUdp {
-    /// `via` is the `dialer-proxy` chain of the matched proxy (first element
-    /// is the proxy itself). A single socks5 hop carries the datagrams; any
-    /// other chain is refused here and was already refused at load time.
     pub async fn connect(
         option: &ShadowsocksOutbound,
         via: &[&crate::proxies::Proxy],
@@ -267,57 +531,7 @@ impl SsUdp {
             host: option.server.clone(),
             port: option.port,
         };
-        // Resolve once: the Direct socket needs the address, and the SOCKS5
-        // hop reports the address it saw (an IP) in its reply header. The whole
-        // set is kept so a multi-A server answering from another address is
-        // still accepted.
-        let resolved = resolve_all(&server)
-            .await
-            .map_err(|source| DialError::Resolve {
-                host: server.host.clone(),
-                source,
-            })?;
-        let transport = match via.len() {
-            1 => {
-                let bind = if resolved[0].is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
-                let socket = super::bind_udp_str(bind)
-                    .await
-                    .map_err(|source| DialError::Connect {
-                        addr: bind.to_string(),
-                        source,
-                    })?;
-                PacketTransport::Direct {
-                    socket,
-                    server: resolved[0],
-                }
-            }
-            2 => match &via[1].protocol {
-                crate::proxies::Protocol::Socks5(hop) => PacketTransport::Socks5 {
-                    // The socket that actually leaves this host is the one to
-                    // the hop (`chain.last()`, as in `dial_chain`), so the
-                    // hop's BasicOption knobs own it, not the exit's.
-                    association: super::with_dialer(
-                        via[1].dialer.clone(),
-                        super::socks5::Socks5Udp::connect(hop, timeout, tls),
-                    )
-                    .await?,
-                    server_addrs: resolved,
-                },
-                other => {
-                    return Err(DialError::Chain(format!(
-                        "udp through {}({}): only a socks5 hop can carry a UDP association",
-                        via[1].name,
-                        other_type(other)
-                    )))
-                }
-            },
-            _ => {
-                return Err(DialError::Chain(format!(
-                    "udp with a multi-hop dialer-proxy chain ({} hops) is not implemented (at most one socks5 hop)",
-                    via.len() - 1
-                )))
-            }
-        };
+        let transport = PacketTransport::connect(&server, &via[1..], timeout, tls).await?;
         let codec = match option.cipher {
             ShadowsocksCipher::Aead2017(cipher) => SsUdpCodec::Aead2017(super::shadowsocks::SsDatagram {
                 cipher,
@@ -345,9 +559,7 @@ impl SsUdp {
 
     /// Receive and open one datagram; returns the sender and the payload.
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
-        let Some(read) = self.transport.recv(buffer).await? else {
-            return Ok(None);
-        };
+        let read = self.transport.recv(buffer).await?;
         let plain = match &mut self.codec {
             SsUdpCodec::Aead2017(codec) => match codec.decode(&buffer[..read]) {
                 Ok(plain) => plain,
@@ -383,38 +595,23 @@ impl SudokuUdp {
         tls: &ClientTls,
     ) -> Result<SudokuUdp, DialError> {
         debug_assert!(option.udp);
-        let (stream, _server) = match via.len() {
-            1 => {
-                super::sudoku::connect(
-                    option,
-                    super::sudoku::Handshake::StartUot,
-                    None,
-                )
-                .await?
-            }
-            2 => {
-                let exit_server = Target {
-                    host: option.server.clone(),
-                    port: option.port,
-                };
-                let stream =
-                    super::connect_via_hops(&via[1..], &exit_server, timeout, tls).await?;
-                super::sudoku::connect_stream(
-                    option,
-                    super::sudoku::Handshake::StartUot,
-                    None,
-                    stream,
-                    super::peer_of(via[0]),
-                )
-                .await?
-            }
-            _ => {
-                return Err(DialError::Chain(format!(
-                    "udp with a multi-hop dialer-proxy chain ({} hops) is not implemented (at most one socks5 hop)",
-                    via.len() - 1
-                )))
-            }
-        };
+        if via.len() <= 1 {
+            let (stream, _) =
+                super::sudoku::connect(option, super::sudoku::Handshake::StartUot, None).await?;
+            return Ok(Self {
+                stream,
+                read_buf: Vec::new(),
+            });
+        }
+        let stream = server_stream(&option.server, option.port, via, timeout, tls).await?;
+        let (stream, _) = super::sudoku::connect_stream(
+            option,
+            super::sudoku::Handshake::StartUot,
+            None,
+            stream,
+            super::peer_of(via[0]),
+        )
+        .await?;
         Ok(SudokuUdp {
             stream,
             read_buf: Vec::new(),
@@ -515,53 +712,7 @@ impl SsrUdp {
             host: option.server.clone(),
             port: option.port,
         };
-        let resolved = resolve_all(&server)
-            .await
-            .map_err(|source| DialError::Resolve {
-                host: server.host.clone(),
-                source,
-            })?;
-        let transport = match via.len() {
-            1 => {
-                let bind = if resolved[0].is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
-                let socket = super::bind_udp_str(bind)
-                    .await
-                    .map_err(|source| DialError::Connect {
-                        addr: bind.to_string(),
-                        source,
-                    })?;
-                PacketTransport::Direct {
-                    socket,
-                    server: resolved[0],
-                }
-            }
-            2 => match &via[1].protocol {
-                crate::proxies::Protocol::Socks5(hop) => PacketTransport::Socks5 {
-                    // The socket that actually leaves this host is the one to
-                    // the hop (`chain.last()`, as in `dial_chain`), so the
-                    // hop's BasicOption knobs own it, not the exit's.
-                    association: super::with_dialer(
-                        via[1].dialer.clone(),
-                        super::socks5::Socks5Udp::connect(hop, timeout, tls),
-                    )
-                    .await?,
-                    server_addrs: resolved,
-                },
-                other => {
-                    return Err(DialError::Chain(format!(
-                        "udp through {}({}): only a socks5 hop can carry a UDP association",
-                        via[1].name,
-                        other_type(other)
-                    )))
-                }
-            },
-            _ => {
-                return Err(DialError::Chain(format!(
-                    "udp with a multi-hop dialer-proxy chain ({} hops) is not implemented (at most one socks5 hop)",
-                    via.len() - 1
-                )))
-            }
-        };
+        let transport = PacketTransport::connect(&server, &via[1..], timeout, tls).await?;
         let key = crate::keys::evp_bytes_to_key(
             option.password.expose().as_bytes(),
             option.cipher.key_len(),
@@ -586,9 +737,7 @@ impl SsrUdp {
     }
 
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
-        let Some(read) = self.transport.recv(buffer).await? else {
-            return Ok(None);
-        };
+        let read = self.transport.recv(buffer).await?;
         let packet = match super::ssr::unpack_datagram(self.cipher, &self.key, &buffer[..read]) {
             Ok(packet) => packet,
             Err(_) => return Ok(None),
@@ -609,36 +758,6 @@ impl SsrUdp {
     }
 }
 
-fn other_type(protocol: &crate::proxies::Protocol) -> &'static str {    match protocol {
-        crate::proxies::Protocol::Direct => "direct",
-        crate::proxies::Protocol::Unavailable(_) => "unavailable",
-        crate::proxies::Protocol::Socks5(_) => "socks5",
-        crate::proxies::Protocol::Http(_) => "http",
-        crate::proxies::Protocol::Shadowsocks(_) => "ss",
-        crate::proxies::Protocol::Trojan(_) => "trojan",
-        crate::proxies::Protocol::Vless(_) => "vless",
-        crate::proxies::Protocol::Anytls(_) => "anytls",
-        crate::proxies::Protocol::Vmess(_) => "vmess",
-        crate::proxies::Protocol::Snell(_) => "snell",
-        crate::proxies::Protocol::TrustTunnel(_) => "trusttunnel",
-        crate::proxies::Protocol::GostRelay(_) => "gost-relay",
-        crate::proxies::Protocol::Ssh(_) => "ssh",
-        crate::proxies::Protocol::Ssr(_) => "ssr",
-        crate::proxies::Protocol::Tuic(_) => "tuic",
-        crate::proxies::Protocol::Hysteria(_) => "hysteria",
-        crate::proxies::Protocol::Hysteria2(_) => "hysteria2",
-        crate::proxies::Protocol::Mieru(_) => "mieru",
-        crate::proxies::Protocol::Sudoku(_) => "sudoku",
-        crate::proxies::Protocol::Masque(_) => "masque",
-        crate::proxies::Protocol::ShadowQuic(_) => "shadowquic",
-        crate::proxies::Protocol::Wireguard(_) => "wireguard (udp: false)",
-        crate::proxies::Protocol::OpenVpn(_) => "openvpn",
-        crate::proxies::Protocol::Tailscale(_) => "tailscale (no UDP association)",
-        crate::proxies::Protocol::Zerotier(_) => "zerotier (no UDP association)",
-        crate::proxies::Protocol::Easytier(_) => "easytier (no UDP association)",
-    }
-}
-
 /// Trojan UDP association: one TLS stream carrying `cmd = 3` and frames of
 /// `addr | length(2) | CRLF | payload` in both directions.
 pub struct TrojanUdp {
@@ -648,51 +767,13 @@ pub struct TrojanUdp {
 }
 
 impl TrojanUdp {
-    /// `via` is the `dialer-proxy` chain of the matched proxy. The server
-    /// connection is TCP, so it is established exactly like the TCP path (a
-    /// socks5 hop carries it) and then carries the UDP frames.
     pub async fn connect(
         option: &TrojanOutbound,
         via: &[&crate::proxies::Proxy],
         timeout: std::time::Duration,
         tls: &ClientTls,
     ) -> Result<TrojanUdp, DialError> {
-        let server_stream: BoxStream = match via.len() {
-            1 => Box::new(connect_tcp(&option.server, option.port).await?),
-            2 => match &via[1].protocol {
-                crate::proxies::Protocol::Socks5(hop) => {
-                    // The hop is the locally dialled socket, so its own
-                    // BasicOption knobs own it (as `dial_chain` uses
-                    // `chain.last()`), not the exit's.
-                    let (read, write) = super::with_dialer(
-                        via[1].dialer.clone(),
-                        super::socks5::tunnel(
-                            hop,
-                            &option.server,
-                            option.port,
-                            &[],
-                            timeout,
-                            tls,
-                        ),
-                    )
-                    .await?;
-                    super::joined(read, write)
-                }
-                other => {
-                    return Err(DialError::Chain(format!(
-                        "udp through {}({}): only a socks5 hop can carry a UDP association",
-                        via[1].name,
-                        other_type(other)
-                    )))
-                }
-            },
-            _ => {
-                return Err(DialError::Chain(format!(
-                    "udp with a multi-hop dialer-proxy chain ({} hops) is not implemented (at most one socks5 hop)",
-                    via.len() - 1
-                )))
-            }
-        };
+        let server_stream = server_stream(&option.server, option.port, via, timeout, tls).await?;
         let stream = super::trojan::wrap_security(server_stream, option, tls).await?;
         let stream: BoxStream = match &option.network {
             crate::proxies::TrojanNetwork::Tcp => stream,
@@ -792,38 +873,22 @@ impl TrojanUdp {
     }
 }
 
-/// One dedicated TCP stream toward the proxy server, honouring the
-/// `dialer-proxy` chain exactly like the TCP dial path: direct, or through one
-/// socks5 hop's CONNECT tunnel.
+/// Open the server's TCP transport through the configured stream dialers.
 pub(crate) async fn server_stream(
     server: &str,
     port: u16,
-    via: &[&crate::proxies::Proxy],
-    timeout: std::time::Duration,
+    via: &[&Proxy],
+    timeout: Duration,
     tls: &ClientTls,
 ) -> Result<BoxStream, DialError> {
-    match via.len() {
-        1 => Ok(Box::new(connect_tcp(server, port).await?)),
-        2 => match &via[1].protocol {
-            crate::proxies::Protocol::Socks5(hop) => {
-                let (read, write) = super::with_dialer(
-                    via[1].dialer.clone(),
-                    super::socks5::tunnel(hop, server, port, &[], timeout, tls),
-                )
-                .await?;
-                Ok(super::joined(read, write))
-            }
-            other => Err(DialError::Chain(format!(
-                "udp through {}({}): only a socks5 hop can carry a UDP association",
-                via[1].name,
-                other_type(other)
-            ))),
-        },
-        _ => Err(DialError::Chain(format!(
-            "udp with a multi-hop dialer-proxy chain ({} hops) is not implemented (at most one socks5 hop)",
-            via.len() - 1
-        ))),
+    if via.len() <= 1 {
+        return Ok(Box::new(connect_tcp(server, port).await?));
     }
+    let target = Target {
+        host: server.to_string(),
+        port,
+    };
+    super::connect_via_hops(&via[1..], &target, timeout, tls).await
 }
 
 /// VLESS UDP association. The pinned outbound never uses the bare UDP command:
@@ -847,10 +912,6 @@ pub(crate) struct VlessUdpReader {
     mode: VlessUdpMode,
     bound: Option<Target>,
     extra: Vec<u8>,
-    /// The VLESS response header (`version || addon length || addon`) arrives
-    /// with the first server write; the pinned client consumes it lazily on its
-    /// first read, so the association does the same.
-    response_pending: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -881,40 +942,21 @@ impl VlessUdp {
             let stream = super::vless::protected_client(stream, option, target.as_ref(), command, tls).await?;
             let (read, write) = tokio::io::split(stream);
             return Ok(VlessUdp(
-                VlessUdpReader { stream: read, mode, bound: None, extra: Vec::new(), response_pending: false },
-                VlessUdpWriter { stream: write, mode, first: true, frame: Vec::new() },
+                VlessUdpReader {
+                    stream: read,
+                    mode,
+                    bound: None,
+                    extra: Vec::new(),
+                },
+                VlessUdpWriter {
+                    stream: write,
+                    mode,
+                    first: true,
+                    frame: Vec::new(),
+                },
             ));
         }
-        let stream: BoxStream = if option.tls {
-            Box::new(
-                super::tls::wrap_stream(stream, &option.server, &option.tls_settings, tls)
-                    .await
-                    .map_err(|e| handshake("vless-udp tls", e))?,
-            )
-        } else {
-            stream
-        };
-        let mut stream: BoxStream = match &option.network {
-            crate::proxies::VlessNetwork::Tcp => stream,
-            crate::proxies::VlessNetwork::Ws(ws) => {
-                let host = option
-                    .tls_settings
-                    .sni
-                    .clone()
-                    .unwrap_or_else(|| option.server.clone());
-                Box::new(
-                    super::ws::connect(
-                        stream,
-                        &host,
-                        &ws.path,
-                        &ws.headers,
-                        ws.v2ray_http_upgrade,
-                    )
-                    .await
-                    .map_err(|e| handshake("vless-udp ws", e))?,
-                )
-            }
-        };
+        let mut stream = super::vless::wrap_transport(stream, option, tls).await?;
         let mode = if option.xudp {
             let header = super::vless::request_header_command(&option.uuid, None, super::vless::CMD_MUX);
             stream
@@ -942,10 +984,20 @@ impl VlessUdp {
             .flush()
             .await
             .map_err(|e| handshake("vless-udp", e))?;
-        let (read, write) = tokio::io::split(stream);
+        let (read, write) = tokio::io::split(super::vless::strip_response(stream));
         Ok(VlessUdp(
-            VlessUdpReader { stream: read, mode, bound: None, extra: Vec::new(), response_pending: true },
-            VlessUdpWriter { stream: write, mode, first: true, frame: Vec::new() },
+            VlessUdpReader {
+                stream: read,
+                mode,
+                bound: None,
+                extra: Vec::new(),
+            },
+            VlessUdpWriter {
+                stream: write,
+                mode,
+                first: true,
+                frame: Vec::new(),
+            },
         ))
     }
 
@@ -1002,27 +1054,35 @@ impl VlessUdpWriter {
     }
 }
 
+/// Length-framed transports know the size before reading the payload. Fixed
+/// buffers serve the public receive API; flow workers grow scratch on demand.
+trait DatagramBuffer {
+    fn space(&mut self, length: usize) -> io::Result<&mut [u8]>;
+}
+
+impl DatagramBuffer for [u8] {
+    fn space(&mut self, length: usize) -> io::Result<&mut [u8]> {
+        self.get_mut(..length).ok_or_else(|| io::Error::new(
+            io::ErrorKind::InvalidData, "UDP frame exceeds receive buffer",
+        ))
+    }
+}
+
+impl DatagramBuffer for Vec<u8> {
+    fn space(&mut self, length: usize) -> io::Result<&mut [u8]> {
+        if length > self.len() {
+            self.resize(length, 0);
+        }
+        Ok(&mut self[..length])
+    }
+}
+
 impl VlessUdpReader {
     pub(crate) async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
-        if self.response_pending {
-            let mut header = [0u8; 2];
-            if self.stream.read_exact(&mut header).await.is_err() {
-                return Ok(None);
-            }
-            if header[0] != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "unexpected vless response version",
-                ));
-            }
-            if header[1] > 0 {
-                let mut addon = vec![0u8; header[1] as usize];
-                if self.stream.read_exact(&mut addon).await.is_err() {
-                    return Ok(None);
-                }
-            }
-            self.response_pending = false;
-        }
+        self.read_frame(buffer).await
+    }
+
+    async fn read_frame<B: DatagramBuffer + ?Sized>(&mut self, buffer: &mut B) -> io::Result<Option<(Target, usize)>> {
         match self.mode {
             VlessUdpMode::PacketAddr => {
                 let mut length = [0u8; 2];
@@ -1030,12 +1090,7 @@ impl VlessUdpReader {
                     return Ok(None);
                 }
                 let length = u16::from_be_bytes(length) as usize;
-                if length > buffer.len() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "vless packet-addr record too long",
-                    ));
-                }
+                let buffer = buffer.space(length)?;
                 if self.stream.read_exact(&mut buffer[..length]).await.is_err() {
                     return Ok(None);
                 }
@@ -1075,9 +1130,7 @@ impl VlessUdpReader {
                     return Ok(None);
                 }
                 let length = u16::from_be_bytes(length_bytes) as usize;
-                if length > buffer.len() {
-                    return Ok(None);
-                }
+                let buffer = buffer.space(length)?;
                 self.stream.read_exact(&mut buffer[..length]).await.map_err(|_| {
                     io::Error::new(io::ErrorKind::UnexpectedEof, "vless xudp frame cut")
                 })?;
@@ -1283,17 +1336,16 @@ pub struct AnyUotReader {
 
 impl AnyUotReader {
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
+        self.read_frame(buffer).await
+    }
+
+    async fn read_frame<B: DatagramBuffer + ?Sized>(&mut self, buffer: &mut B) -> io::Result<Option<(Target, usize)>> {
         let mut length = [0u8; 2];
         if self.read.read_exact(&mut length).await.is_err() {
             return Ok(None);
         }
         let length = u16::from_be_bytes(length) as usize;
-        if length > buffer.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "anytls UoT datagram larger than the buffer",
-            ));
-        }
+        let buffer = buffer.space(length)?;
         if self.read.read_exact(&mut buffer[..length]).await.is_err() {
             return Ok(None);
         }
@@ -1607,6 +1659,10 @@ pub struct SsUotReader {
 
 impl SsUotReader {
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
+        self.read_frame(buffer).await
+    }
+
+    async fn read_frame<B: DatagramBuffer + ?Sized>(&mut self, buffer: &mut B) -> io::Result<Option<(Target, usize)>> {
         let mut target = self.bound.clone();
         // v1 frames start with the UoT `AddrParser` source address.
         if self.version == 1 {
@@ -1654,12 +1710,7 @@ impl SsUotReader {
             return Ok(None);
         }
         let length = u16::from_be_bytes(length) as usize;
-        if length > buffer.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "ss UoT datagram larger than the buffer",
-            ));
-        }
+        let buffer = buffer.space(length)?;
         if self.read.read_exact(&mut buffer[..length]).await.is_err() {
             return Ok(None);
         }
@@ -1716,16 +1767,14 @@ impl TuicUot {
         tls: &ClientTls,
     ) -> Result<TuicUot, DialError> {
         debug_assert!(option.udp_over_stream);
-        // `TuicUdp` refuses a chain by name; the UoT stream must do the same
-        // instead of dialling the TUIC server directly and bypassing the hops.
-        if via.len() > 1 {
-            return Err(DialError::Chain(format!(
-                "tuic udp-over-stream through {} is not implemented: a QUIC stream cannot be carried through a SOCKS5/UoT hop; the association is never dialled around the chain",
-                via[1].name
-            )));
-        }
-        let (stream, _server, version) =
-            super::tuic::dial_uot(option, target, tls, timeout).await?;
+        let (stream, _server, version) = super::tuic::dial_uot_via(
+            option,
+            target,
+            via.get(1..).unwrap_or_default(),
+            tls,
+            timeout,
+        )
+        .await?;
         Ok(TuicUot {
             stream,
             bound: target.clone(),
@@ -1758,6 +1807,10 @@ pub struct TuicUotReader {
 
 impl TuicUotReader {
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
+        self.read_frame(buffer).await
+    }
+
+    async fn read_frame<B: DatagramBuffer + ?Sized>(&mut self, buffer: &mut B) -> io::Result<Option<(Target, usize)>> {
         let mut target = self.bound.clone();
         if self.version == 1 {
             let address = match read_uot_address(&mut self.read).await {
@@ -1771,12 +1824,7 @@ impl TuicUotReader {
             return Ok(None);
         }
         let length = u16::from_be_bytes(length) as usize;
-        if length > buffer.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "tuic UoT datagram larger than the buffer",
-            ));
-        }
+        let buffer = buffer.space(length)?;
         if self.read.read_exact(&mut buffer[..length]).await.is_err() {
             return Ok(None);
         }
@@ -1833,6 +1881,172 @@ async fn read_uot_address<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> io
     Ok(Target { host, port })
 }
 
+pub(crate) enum StreamReader {
+    Bound(UotReader),
+    Vless(VlessUdpReader),
+    Vmess(VmessUdpReader),
+}
+
+impl StreamReader {
+    pub(crate) async fn recv(&mut self, buffer: &mut Vec<u8>) -> io::Result<Option<(Target, usize)>> {
+        match self {
+            Self::Bound(reader) => reader.read_frame(buffer).await,
+            Self::Vless(reader) => reader.read_frame(buffer).await,
+            Self::Vmess(reader) => reader.recv(buffer.space(MAX_DATAGRAM)?).await,
+        }
+    }
+}
+
+pub(crate) enum StreamWriter {
+    Bound(UotWriter),
+    Vless(VlessUdpWriter),
+    Vmess(VmessUdpWriter),
+}
+
+impl StreamWriter {
+    pub(crate) async fn send(&mut self, target: &Target, payload: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Bound(writer) => writer.send(payload).await,
+            Self::Vless(writer) => writer.send(target, payload).await,
+            Self::Vmess(writer) => writer.send(target, payload).await,
+        }
+    }
+}
+
+pub(crate) fn stream_udp(protocol: &Protocol) -> bool {
+    match protocol {
+        Protocol::Anytls(option) => option.udp,
+        Protocol::Vless(option) => option.udp,
+        Protocol::Vmess(option) => option.udp,
+        Protocol::Shadowsocks(option) => option.udp && option.udp_over_tcp,
+        Protocol::Tuic(option) => option.udp_over_stream,
+        _ => false,
+    }
+}
+
+pub(crate) async fn connect_stream_udp(
+    proxy: &Proxy,
+    target: &Target,
+    hops: &[&Proxy],
+    timeout: std::time::Duration,
+    tls: &ClientTls,
+) -> Result<(StreamReader, StreamWriter), DialError> {
+    let pair = match &proxy.protocol {
+        Protocol::Anytls(option) => {
+            let (reader, writer) = AnytlsUot::connect(option, target, hops, timeout, tls)
+                .await?
+                .into_halves();
+            (
+                StreamReader::Bound(UotReader::Anytls(reader)),
+                StreamWriter::Bound(UotWriter::Anytls(writer)),
+            )
+        }
+        Protocol::Shadowsocks(option) => {
+            let (reader, writer) = SsUot::connect(option, target, hops, timeout, tls)
+                .await?
+                .into_halves();
+            (
+                StreamReader::Bound(UotReader::SsUot(reader)),
+                StreamWriter::Bound(UotWriter::SsUot(writer)),
+            )
+        }
+        Protocol::Tuic(option) => {
+            let (reader, writer) = TuicUot::connect(option, target, hops, timeout, tls)
+                .await?
+                .into_halves();
+            (
+                StreamReader::Bound(UotReader::Tuic(reader)),
+                StreamWriter::Bound(UotWriter::Tuic(writer)),
+            )
+        }
+        Protocol::Vless(option) => {
+            let (reader, writer) = VlessUdp::connect(option, hops, timeout, tls)
+                .await?
+                .into_halves();
+            (StreamReader::Vless(reader), StreamWriter::Vless(writer))
+        }
+        Protocol::Vmess(option) => {
+            let (reader, writer) = VmessUdp::connect(option, target, hops, timeout, tls)
+                .await?
+                .into_halves();
+            (StreamReader::Vmess(reader), StreamWriter::Vmess(writer))
+        }
+        _ => unreachable!("stream_udp checked before dispatch"),
+    };
+    Ok(pair)
+}
+
+/// The dedicated reader owns partial frames across sends on the shared writer.
+pub(crate) struct StreamRelay {
+    writer: StreamWriter,
+    replies: tokio::sync::mpsc::Receiver<io::Result<(Target, Vec<u8>)>>,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+impl StreamRelay {
+    async fn connect(
+        hop: &Proxy,
+        target: &Target,
+        hops: &[&Proxy],
+        timeout: Duration,
+        tls: &ClientTls,
+    ) -> Result<Self, DialError> {
+        let (reader, writer) = connect_stream_udp(hop, target, hops, timeout, tls).await?;
+        Ok(Self::from_halves(reader, writer))
+    }
+
+    pub(crate) fn from_halves(mut read: StreamReader, writer: StreamWriter) -> Self {
+        let (tx, replies) = tokio::sync::mpsc::channel(16);
+        let reader = tokio::spawn(async move {
+            let mut buffer = Vec::new();
+            loop {
+                match read.recv(&mut buffer).await {
+                    Ok(Some((from, len))) => match tx.try_reserve() {
+                        Ok(slot) => slot.send(Ok((from, buffer[..len].to_vec()))),
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {}
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => break,
+                    },
+                    Ok(None) => break,
+                    Err(error) => {
+                        let _ = tx.send(Err(error)).await;
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            writer,
+            replies,
+            reader,
+        }
+    }
+
+    pub(crate) async fn send(&mut self, target: &Target, payload: &[u8]) -> io::Result<()> {
+        self.writer.send(target, payload).await
+    }
+
+    pub(crate) async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
+        let Some(reply) = self.replies.recv().await else {
+            return Ok(None);
+        };
+        let (from, payload) = reply?;
+        if payload.len() > buffer.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "UDP reply exceeds the receive buffer",
+            ));
+        }
+        buffer[..payload.len()].copy_from_slice(&payload);
+        Ok(Some((from, payload.len())))
+    }
+}
+
+impl Drop for StreamRelay {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
 /// Events from a per-target association reader task back to the relay.
 pub enum UotEvent {
     Datagram { from: Target, payload: Vec<u8> },
@@ -1875,12 +2089,16 @@ pub enum UotReader {
 
 impl UotReader {
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
+        self.read_frame(buffer).await
+    }
+
+    async fn read_frame<B: DatagramBuffer + ?Sized>(&mut self, buffer: &mut B) -> io::Result<Option<(Target, usize)>> {
         match self {
-            UotReader::Anytls(reader) => reader.recv(buffer).await,
-            UotReader::SsUot(reader) => reader.recv(buffer).await,
-            UotReader::Tuic(reader) => reader.recv(buffer).await,
+            UotReader::Anytls(reader) => reader.read_frame(buffer).await,
+            UotReader::SsUot(reader) => reader.read_frame(buffer).await,
+            UotReader::Tuic(reader) => reader.read_frame(buffer).await,
             UotReader::Vmess { reader, bound } => reader
-                .recv(buffer)
+                .recv(buffer.space(MAX_DATAGRAM)?)
                 .await
                 .map(|read| read.map(|length| (bound.clone(), length))),
         }
@@ -1898,9 +2116,9 @@ pub fn spawn_uot_reader(
 ) -> tokio::task::AbortHandle {
     let handle = tokio::spawn(async move {
         let mut reader = reader;
-        let mut buffer = vec![0u8; MAX_DATAGRAM];
+        let mut buffer = Vec::new();
         loop {
-            match reader.recv(&mut buffer).await {
+            match reader.read_frame(&mut buffer).await {
                 Ok(Some((from, length))) => {
                     let payload = buffer[..length].to_vec();
                     if events.send(UotEvent::Datagram { from, payload }).await.is_err() {
@@ -1936,21 +2154,15 @@ pub struct HysteriaUdp {
 }
 
 impl HysteriaUdp {
-    /// `via` is the `dialer-proxy` chain. A QUIC socket cannot ride a SOCKS5
-    /// UDP hop here, so any hop is refused by name before the handshake.
     pub async fn connect(
         option: &crate::proxies::HysteriaOutbound,
         via: &[&crate::proxies::Proxy],
         timeout: std::time::Duration,
         tls: &ClientTls,
     ) -> Result<HysteriaUdp, DialError> {
-        if via.len() > 1 {
-            return Err(DialError::Chain(format!(
-                "hysteria udp through {} is not implemented: a QUIC socket cannot be carried through a SOCKS5 UDP hop; the association is never dialled around the chain",
-                via[1].name
-            )));
-        }
-        let session = super::hysteria::dial_udp(option, tls, timeout).await?;
+        let session =
+            super::hysteria::dial_udp_via(option, via.get(1..).unwrap_or_default(), tls, timeout)
+                .await?;
         Ok(HysteriaUdp {
             session,
             msg_id: 0,
@@ -2191,23 +2403,19 @@ pub struct Hysteria2Udp {
 }
 
 impl Hysteria2Udp {
-    /// `via` is the `dialer-proxy` chain of the matched proxy. A QUIC socket
-    /// cannot be carried through a SOCKS5 UDP hop here, so any hop is refused
-    /// by name before the QUIC handshake; the configuration itself still loads
-    /// (the pinned client accepts it).
     pub async fn connect(
         option: &crate::proxies::Hysteria2Outbound,
         via: &[&crate::proxies::Proxy],
         timeout: std::time::Duration,
         tls: &ClientTls,
     ) -> Result<Hysteria2Udp, DialError> {
-        if via.len() > 1 {
-            return Err(DialError::Chain(format!(
-                "hysteria2 udp through {} is not implemented: a QUIC socket cannot be carried through a SOCKS5 UDP hop; the association is never dialled around the chain",
-                via[1].name
-            )));
-        }
-        let authenticated = super::hysteria2::connect_authenticated(option, tls, timeout).await?;
+        let authenticated = super::hysteria2::connect_authenticated(
+            option,
+            via.get(1..).unwrap_or_default(),
+            tls,
+            timeout,
+        )
+        .await?;
         let udp_mtu = super::hysteria2::udp_session_mtu(option);
         Ok(Hysteria2Udp {
             connection: authenticated.connection,
@@ -2531,6 +2739,28 @@ impl Hysteria2Fragments {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn stream_scratch_grows_with_the_datagram_and_accepts_the_full_u16_range() {
+        let (stream, mut peer) = tokio::io::duplex(1024);
+        let (read, _) = tokio::io::split(Box::new(stream) as BoxStream);
+        let bound = Target { host: "127.0.0.1".into(), port: 53 };
+        let mut reader = StreamReader::Bound(UotReader::SsUot(SsUotReader {
+            read, version: 2, bound: bound.clone(),
+        }));
+        let mut scratch = Vec::new();
+        for len in [0u16, 128, u16::MAX] {
+            let data = vec![0xa5; usize::from(len)];
+            let send = async {
+                peer.write_u16(len).await.unwrap();
+                peer.write_all(&data).await.unwrap();
+            };
+            let (_, result) = tokio::join!(send, reader.recv(&mut scratch));
+            assert_eq!(result.unwrap().unwrap(), (bound.clone(), usize::from(len)));
+            assert_eq!(&scratch[..usize::from(len)], data);
+            if len < 1024 { assert!(scratch.capacity() < 1024); }
+        }
+    }
+
     fn addr(host: &str, port: u16) -> SocketAddr {
         SocketAddr::new(host.parse().expect("ip"), port)
     }
@@ -2737,80 +2967,6 @@ mod tests {
     }
 
     #[test]
-    fn hysteria2_udp_through_a_hop_is_a_named_chain_error() {
-        // The point of the load-time exemption: the config loads, but the
-        // association itself refuses the hop by name before any QUIC dial.
-        let yaml: serde_yaml::Value = serde_yaml::from_str(
-            "proxies:\n  - {name: q, type: hysteria2, server: 127.0.0.1, port: 8443, password: p, dialer-proxy: hop}\n  - {name: hop, type: socks5, server: 127.0.0.1, port: 1081}\n",
-        )
-        .expect("yaml");
-        let proxies = crate::proxies::parse_proxies(yaml.get("proxies").expect("proxies"))
-            .expect("a hysteria2 chain still loads");
-        let option = match &proxies[0].protocol {
-            crate::proxies::Protocol::Hysteria2(option) => option,
-            other => panic!("expected hysteria2, got {other:?}"),
-        };
-        let via: Vec<&crate::proxies::Proxy> = proxies.iter().collect();
-        let error = match futures_block_on(Hysteria2Udp::connect(
-            option,
-            &via,
-            std::time::Duration::from_secs(1),
-            &crate::outbound::tls::ClientTls::new(&[]),
-        )) {
-            Ok(_) => panic!("a chain must be refused"),
-            Err(error) => error,
-        };
-        let text = error.to_string();
-        assert!(text.contains("hysteria2 udp through hop"), "{text}");
-    }
-
-    #[test]
-    fn hysteria_udp_through_a_hop_is_a_named_chain_error() {
-        // T32-A3: `validate_udp_chains` exempts Hysteria v1 exactly like
-        // Hysteria2, so a legal pinned file loads; the association refuses the
-        // hop by name before any QUIC dial and never reaches the server
-        // directly. Both the reviewer's shapes are covered: a non-socks5 hop
-        // and a multi-hop chain.
-        for (label, hops) in [
-            (
-                "non-socks5 hop",
-                "  - {name: hop, type: vless, server: 127.0.0.1, port: 2, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, tls: true}\n",
-            ),
-            (
-                "multi-hop",
-                "  - {name: hop, type: socks5, server: 127.0.0.1, port: 1081, dialer-proxy: hop2}\n  - {name: hop2, type: socks5, server: 127.0.0.1, port: 1082}\n",
-            ),
-        ] {
-            let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-                "proxies:\n  - {{name: q, type: hysteria, server: 127.0.0.1, port: 443, up: 50 Mbps, down: 50 Mbps, auth-str: p, dialer-proxy: hop}}\n{hops}"
-            ))
-            .expect("yaml");
-            let proxies = crate::proxies::parse_proxies(yaml.get("proxies").expect("proxies"))
-                .unwrap_or_else(|e| panic!("a hysteria chain ({label}) still loads: {e}"));
-            let option = match &proxies[0].protocol {
-                crate::proxies::Protocol::Hysteria(option) => option,
-                other => panic!("expected hysteria, got {other:?}"),
-            };
-            let via: Vec<&crate::proxies::Proxy> = proxies.iter().collect();
-            let error = match futures_block_on(HysteriaUdp::connect(
-                option,
-                &via,
-                std::time::Duration::from_secs(1),
-                &crate::outbound::tls::ClientTls::new(&[]),
-            )) {
-                Ok(_) => panic!("a chain must be refused ({label})"),
-                Err(error) => error,
-            };
-            assert!(
-                matches!(error, crate::outbound::DialError::Chain(_)),
-                "{label}: {error:?}"
-            );
-            let text = error.to_string();
-            assert!(text.contains("hysteria udp through hop"), "{label}: {text}");
-        }
-    }
-
-    #[test]
     fn hysteria_tcp_through_a_hop_still_refuses_the_exit_at_dial_time() {
         // Before T32 enabled Hysteria v1 UDP the chained file loaded and TCP
         // was refused by `dial_chain` when the rule selected the proxy; the
@@ -2845,111 +3001,6 @@ mod tests {
             text.contains("dialer-proxy exit q(hysteria) is not supported"),
             "{text}"
         );
-    }
-
-    #[test]
-    fn tuic_uot_through_a_hop_is_a_named_chain_error() {
-        // `TuicUdp` refuses a chain; the per-destination UoT stream must not
-        // dial the TUIC server directly and bypass the hop.
-        let yaml: serde_yaml::Value = serde_yaml::from_str(
-            "proxies:\n  - {name: q, type: tuic, server: 127.0.0.1, port: 8443, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, password: p, udp-over-stream: true, dialer-proxy: hop}\n  - {name: hop, type: socks5, server: 127.0.0.1, port: 1081}\n",
-        )
-        .expect("yaml");
-        let proxies = crate::proxies::parse_proxies(yaml.get("proxies").expect("proxies"))
-            .expect("a TUIC UoT chain still loads");
-        let option = match &proxies[0].protocol {
-            crate::proxies::Protocol::Tuic(option) => option,
-            other => panic!("expected tuic, got {other:?}"),
-        };
-        let via: Vec<&crate::proxies::Proxy> = proxies.iter().collect();
-        let target = Target {
-            host: "127.0.0.1".into(),
-            port: 9,
-        };
-        let error = match futures_block_on(TuicUot::connect(
-            option,
-            &target,
-            &via,
-            std::time::Duration::from_secs(1),
-            &crate::outbound::tls::ClientTls::new(&[]),
-        )) {
-            Ok(_) => panic!("a chain must be refused"),
-            Err(error) => error,
-        };
-        let text = error.to_string();
-        assert!(text.contains("tuic udp-over-stream through hop"), "{text}");
-    }
-
-    #[test]
-    fn tuic_udp_through_a_hop_loads_and_is_refused_by_name() {
-        // T32-A4: `validate_udp_chains` exempts TUIC exactly like Hysteria, so
-        // a legal pinned file loads; the association refuses the hop by name
-        // before any QUIC dial and never reaches the server directly. Both the
-        // reviewer's shapes are covered, for the datagram association and the
-        // `udp-over-stream` stream.
-        for (label, hops) in [
-            (
-                "non-socks5 hop",
-                "  - {name: hop, type: vless, server: 127.0.0.1, port: 2, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, tls: true}\n",
-            ),
-            (
-                "multi-hop",
-                "  - {name: hop, type: socks5, server: 127.0.0.1, port: 1081, dialer-proxy: hop2}\n  - {name: hop2, type: socks5, server: 127.0.0.1, port: 1082}\n",
-            ),
-        ] {
-            for stream in [false, true] {
-                let uot = if stream { ", udp-over-stream: true" } else { "" };
-                let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
-                    "proxies:\n  - {{name: q, type: tuic, server: 127.0.0.1, port: 8443, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, password: p{uot}, dialer-proxy: hop}}\n{hops}"
-                ))
-                .expect("yaml");
-                let proxies =
-                    crate::proxies::parse_proxies(yaml.get("proxies").expect("proxies"))
-                        .unwrap_or_else(|e| panic!("a tuic chain ({label}) still loads: {e}"));
-                let option = match &proxies[0].protocol {
-                    crate::proxies::Protocol::Tuic(option) => option,
-                    other => panic!("expected tuic, got {other:?}"),
-                };
-                let via: Vec<&crate::proxies::Proxy> = proxies.iter().collect();
-                let target = Target {
-                    host: "127.0.0.1".into(),
-                    port: 9,
-                };
-                let error = if stream {
-                    match futures_block_on(TuicUot::connect(
-                        option,
-                        &target,
-                        &via,
-                        std::time::Duration::from_secs(1),
-                        &crate::outbound::tls::ClientTls::new(&[]),
-                    )) {
-                        Ok(_) => panic!("a chain must be refused ({label}, uot)"),
-                        Err(error) => error,
-                    }
-                } else {
-                    match futures_block_on(crate::outbound::tuic::TuicUdp::connect(
-                        option,
-                        &via,
-                        &crate::outbound::tls::ClientTls::new(&[]),
-                        std::time::Duration::from_secs(1),
-                    )) {
-                        Ok(_) => panic!("a chain must be refused ({label})"),
-                        Err(error) => error,
-                    }
-                };
-                assert!(
-                    matches!(error, crate::outbound::DialError::Chain(_)),
-                    "{label}: {error:?}"
-                );
-                let text = error.to_string();
-                let expected = if stream {
-                    "tuic udp-over-stream through hop"
-                } else {
-                    "tuic udp through hop"
-                };
-                assert!(text.contains(expected), "{label}: {text}");
-            }
-        }
     }
 
     #[test]

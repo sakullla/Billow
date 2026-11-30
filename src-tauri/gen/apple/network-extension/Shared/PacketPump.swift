@@ -18,8 +18,8 @@ final class PacketPump {
     private let flow: NEPacketTunnelFlow
     private let ingest: (NEPacketTunnelFlow, [Data]) -> Int32
     private let onStop: (NSError?) -> Void
+    private let lock = NSLock()
     private var running = false
-    private(set) var lastError: NSError?
 
     init(flow: NEPacketTunnelFlow, ingest: @escaping (NEPacketTunnelFlow, [Data]) -> Int32,
          onStop: @escaping (NSError?) -> Void) {
@@ -29,64 +29,66 @@ final class PacketPump {
     }
 
     func start() {
+        lock.lock()
+        guard !running else {
+            lock.unlock()
+            return
+        }
         running = true
+        lock.unlock()
         readNext()
     }
 
     func stop() {
+        lock.lock()
         running = false
+        lock.unlock()
     }
 
     private func readNext() {
-        guard running else { return }
         flow.readPackets { [weak self] packets, _ in
-            guard let self, self.running else { return }
-            if !packets.isEmpty {
-                let rc = self.ingest(self.flow, packets)
-                if rc < 0 {
-                    let error = BillowVPNError.make(.engineStopped, "engine rejected the packet batch")
-                    self.running = false
-                    self.lastError = error
-                    self.onStop(error)
-                    return
-                }
+            guard let self else { return }
+            self.lock.lock()
+            guard self.running else {
+                self.lock.unlock()
+                return
             }
-            self.readNext()
+            let result = packets.isEmpty ? 0 : self.ingest(self.flow, packets)
+            if result < 0 { self.running = false }
+            self.lock.unlock()
+
+            if result < 0 {
+                self.onStop(BillowVPNError.make(.engineStopped, "engine rejected the packet batch (\(result))"))
+            } else {
+                self.readNext()
+            }
         }
     }
 }
 
-/// Packs a readPackets batch as [4-byte big-endian length][IP packet] records
-/// and injects every record through GoMihomoReadPacket.
+extension ProviderSupport {
+    /// The native engine lends the bytes only for the duration of its callback.
+    static func writePacket(to flow: NEPacketTunnelFlow, bytes: UnsafeRawPointer, length: UInt32) -> Int64 {
+        guard length > 0 else { return -1 }
+        let family: Int32
+        switch bytes.load(as: UInt8.self) >> 4 {
+        case 4: family = AF_INET
+        case 6: family = AF_INET6
+        default: return -1
+        }
+        let packet = Data(bytes: bytes, count: Int(length))
+        return flow.writePackets([packet], withProtocols: [NSNumber(value: family)]) ? 0 : -1
+    }
+}
+
 #if BILLOW_ENGINE_MIHOMO
 func mihomoIngest(_ flow: NEPacketTunnelFlow, _ packets: [Data]) -> Int32 {
-    let capacity = 4 + ProviderSupport.mtu
-    var record = [UInt8](repeating: 0, count: capacity)
-    var rejected = false
     for packet in packets {
-        let n = min(packet.count, capacity - 4)
-        guard n >= 20 else { continue }
-        record[0] = UInt8((n >> 24) & 0xff)
-        record[1] = UInt8((n >> 16) & 0xff)
-        record[2] = UInt8((n >> 8) & 0xff)
-        record[3] = UInt8(n & 0xff)
-        packet.withUnsafeBytes { raw in
-            guard let src = raw.baseAddress else { return }
-            record.withUnsafeMutableBufferPointer { buffer in
-                guard let dst = buffer.baseAddress else { return }
-                (dst + 4).update(from: src.assumingMemoryBound(to: UInt8.self), count: n)
-                if GoMihomoReadPacket(dst, UInt32(n + 4)) < 0 {
-                    rejected = true
-                }
-            }
-        }
-        if rejected {
-            return -1
-        }
+        guard packet.count >= 20, let size = UInt32(exactly: packet.count) else { continue }
+        if packet.withUnsafeBytes({ GoMihomoReadIPPacket($0.baseAddress, size) }) < 0 { return -1 }
     }
     return 0
 }
-
-#endif // BILLOW_ENGINE_MIHOMO
+#endif
 
 #endif // BILLOW_ENGINE_MIHOMO || BILLOW_ENGINE_RUST

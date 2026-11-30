@@ -12,70 +12,76 @@ final class MihomoTunnelProvider: NEPacketTunnelProvider {
     private let log = BillowLog("mihomo")
     private var engine: BillowMihomoEngine?
     private var pump: PacketPump?
-    private var pathMonitor: NWPathMonitor?
+    private var pathMonitor: TunnelPathMonitor?
     private var groupId: String?
     private var stopping = false
-    private var startCompleted = false
+    private var pendingStart: ((Error?) -> Void)?
     private let commandQueue = DispatchQueue(label: "billow.mihomo.commands")
 
     override func startTunnel(options: [String: NSObject]?,
                               completionHandler: @escaping (Error?) -> Void) {
+        commandQueue.async {
+            guard self.engine == nil, self.pendingStart == nil else {
+                completionHandler(BillowVPNError.make(.tunnelSetupFailed, "Tunnel already starting or running"))
+                return
+            }
+            self.pendingStart = completionHandler
+            self.start()
+        }
+    }
+
+    private func start() {
         stopping = false
-        startCompleted = false
         let proto = protocolConfiguration as? NETunnelProviderProtocol
         groupId = BillowEngineIdentity.appGroup(from: proto)
         guard let group = groupId, let store = AppGroupStore(groupId: group) else {
-            completeStart(error: BillowVPNError.make(.resourceInvalid,
-                                                     "App Group \(groupId ?? "?") unavailable (entitlement missing?)"),
-                          completionHandler: completionHandler)
+            completeStart(error: BillowVPNError.make(.resourceInvalid, "App Group unavailable"))
             return
         }
         let eng = BillowMihomoEngine(provider: self)
         engine = eng
-        // Loads config.yaml and starts the gVisor stack; completion may run on
-        // a background queue.
-        eng.start(store: store, requestedVersion: proto?.requestedVersion) { [weak self] error in
-            guard let self else {
-                completionHandler(BillowVPNError.make(.tunnelSetupFailed, "provider deallocated"))
-                return
-            }
-            if let error {
-                self.completeStart(error: error, completionHandler: completionHandler)
-                return
-            }
-            if let version = eng.version,
-               let (manifest, _) = try? store.validatedResources(version, expectedEngine: BillowEngineIdentity.engine) {
-                eng.startLoopback(manifest: manifest)
-            }
-            self.configureNetwork { [weak self] settingsError in
-                guard let self else { return }
-                if let settingsError {
+        do {
+            try eng.start(store: store, requestedVersion: proto?.requestedVersion)
+        } catch {
+            completeStart(error: error)
+            return
+        }
+        configureNetwork { [self, eng] error in
+            self.commandQueue.async { [self, eng] in
+                guard self.engine === eng, !self.stopping else { return }
+                if let error {
                     self.completeStart(error: BillowVPNError.make(.tunnelSetupFailed,
-                                                                  "setTunnelNetworkSettings: \(settingsError)",
-                                                                  underlying: settingsError),
-                                       completionHandler: completionHandler)
+                                                                 "setTunnelNetworkSettings: \(error)",
+                                                                 underlying: error))
                     return
                 }
-                let pump = PacketPump(flow: self.packetFlow, ingest: mihomoIngest) { [weak self] failure in
-                    self?.handlePumpFailure(failure)
+                let pump = PacketPump(flow: self.packetFlow, ingest: mihomoIngest) { [weak self, weak eng] failure in
+                    guard let self, let eng else { return }
+                    self.commandQueue.async {
+                        guard self.engine === eng else { return }
+                        self.handlePumpFailure(failure)
+                    }
                 }
                 self.pump = pump
                 pump.start()
                 eng.markRunning()
                 self.startPathMonitor()
-                self.completeStart(error: nil, completionHandler: completionHandler)
+                self.completeStart(error: nil)
             }
         }
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
-        log.info("stopTunnel reason=\(reason.rawValue)")
-        // Keep the last structured state (engine, version, start time) in the
-        // status file, marked as not running.
-        let snapshot = engine?.status()
-        teardown()
-        publishStatus(snapshot: snapshot, running: false)
-        completionHandler()
+        commandQueue.async {
+            self.log.info("stopTunnel reason=\(reason.rawValue)")
+            let snapshot = self.engine?.status()
+            self.teardown()
+            let start = self.pendingStart
+            self.pendingStart = nil
+            start?(BillowVPNError.make(.engineStopped, "Tunnel stopped before start completed"))
+            self.publishStatus(snapshot: snapshot, running: false)
+            completionHandler()
+        }
     }
 
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
@@ -92,26 +98,14 @@ final class MihomoTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func startPathMonitor() {
-        let monitor = NWPathMonitor()
-        monitor.pathUpdateHandler = { [weak self] path in
-            guard let self, !self.stopping, let eng = self.engine else { return }
-            self.log.info("path update satisfied=\(path.status == .satisfied) expensive=\(path.isExpensive)")
-            // NETunnelProvider must re-apply settings after a path change.
-            self.configureNetwork { [weak self] error in
-                guard let self else { return }
-                if let error {
-                    self.log.error("re-applying network settings failed: \(error.localizedDescription)")
-                }
-                if eng.networkChanged() {
-                    // Restarting the tunnel is how Network Extension expects a
-                    // path change the engine cannot follow to be handled.
-                    self.runtimeFailure(BillowVPNError.make(.networkUnavailable,
-                                                            "engine could not follow the new network path"))
-                }
+        let monitor = TunnelPathMonitor()
+        pathMonitor = monitor
+        monitor.start(on: commandQueue) { [weak self] in
+            guard let self, !self.stopping, let engine = self.engine else { return }
+            if engine.networkChanged() {
+                self.runtimeFailure(BillowVPNError.make(.networkUnavailable, "engine could not follow the new network path"))
             }
         }
-        monitor.start(queue: commandQueue)
-        pathMonitor = monitor
     }
 
     // MARK: - Commands from the host
@@ -174,12 +168,9 @@ final class MihomoTunnelProvider: NEPacketTunnelProvider {
 
     /// Completes start exactly once: the error is reported to the system (and
     /// the App Group status) and the engine is torn down.
-    private func completeStart(error: Error?, completionHandler: (Error?) -> Void) {
-        guard !startCompleted else {
-            log.warning("startTunnel completed twice; ignoring \(error.map { "\($0)" } ?? "success")")
-            return
-        }
-        startCompleted = true
+    private func completeStart(error: Error?) {
+        guard let completionHandler = pendingStart else { return }
+        pendingStart = nil
         if let error {
             let ns = error as NSError
             let mapped = ns.domain == BillowVPNError.domain

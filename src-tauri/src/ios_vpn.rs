@@ -364,7 +364,7 @@ pub(crate) fn engine_states() -> Result<Vec<IosEngineState>, IosVpnError> {
 #[cfg(any(target_os = "ios", test))]
 pub(crate) fn launch_ios_tunnel(
     transport: &impl HostTransport,
-    stage: impl FnOnce(&str) -> Result<(String, String), IosVpnError>,
+    stage: impl FnOnce(&str) -> Result<(String, tempfile::TempDir), IosVpnError>,
 ) -> Result<(), IosVpnError> {
     let selected: IosSelected = decode(dispatch(transport, &HostRequest::new("selected"))?)?;
     let engine = selected.selected;
@@ -376,7 +376,7 @@ pub(crate) fn launch_ios_tunnel(
     if !rows.iter().any(|row| row.engine == engine && row.installed) {
         return Err(IosVpnError::host("Selected Packet Tunnel is unavailable"));
     }
-    dispatch(transport, &HostRequest::new("prepare").engine(&engine).version(&version).staged_dir(&directory))?;
+    dispatch(transport, &HostRequest::new("prepare").engine(&engine).version(&version).staged_dir(&directory.path().to_string_lossy()))?;
     dispatch(transport, &HostRequest::new("select").engine(&engine))?;
     dispatch(transport, &HostRequest::new("connect").engine(&engine).version(&version))?;
     Ok(())
@@ -455,16 +455,15 @@ pub async fn ios_vpn_prepare(
     staged_dir: String,
     engine: Option<String>,
 ) -> Result<IosPrepareResult, IosVpnError> {
-    run(move || {
-        let mut request = HostRequest::new("prepare")
-            .version(&version)
-            .staged_dir(&staged_dir);
-        if let Some(engine) = engine {
-            request = request.engine(&engine);
-        }
-        decode(dispatch(&PlatformTransport, &request)?)
-    })
-    .await
+    run(move || prepare_staged(&version, &staged_dir, engine.as_deref())).await
+}
+
+pub(crate) fn prepare_staged(version: &str, directory: &str, engine: Option<&str>) -> Result<IosPrepareResult, IosVpnError> {
+    let mut request = HostRequest::new("prepare").version(version).staged_dir(directory);
+    if let Some(engine) = engine {
+        request = request.engine(engine);
+    }
+    decode(dispatch(&PlatformTransport, &request)?)
 }
 
 #[tauri::command]
@@ -618,7 +617,7 @@ mod tests {
             let host = LaunchHost { connected, commands: RefCell::default() };
             launch_ios_tunnel(&host, |engine| {
                 assert_eq!(engine, "mihomo");
-                Ok(("v3".into(), "/cache/staged".into()))
+                Ok(("v3".into(), tempfile::tempdir().unwrap()))
             }).unwrap();
             let seen = host.commands.into_inner();
             let commands = seen.iter().map(|r| r.command.as_str()).collect::<Vec<_>>();

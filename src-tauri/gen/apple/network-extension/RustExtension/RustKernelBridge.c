@@ -47,6 +47,11 @@ int32_t billow_rust_kernel_write(const void *packet, uint32_t length) {
     (void)packet; (void)length;
     return -1;
 }
+int32_t billow_rust_kernel_write_batch(const void *batch, billow_ios_visit_batch_fn visit) {
+    (void)batch; (void)visit;
+    return -1;
+}
+void billow_rust_kernel_network_changed(void) {}
 int32_t billow_rust_kernel_drain(void *packet, uint32_t length, uint32_t *produced) {
     (void)packet; (void)length;
     if (produced != NULL) {
@@ -97,6 +102,12 @@ int32_t billow_rust_kernel_start(void *ctx, char *home, billow_rust_write_fn wri
 int32_t billow_rust_kernel_write(const void *packet, uint32_t length) {
     return billow_ios_vpn_write((void *)packet, length);
 }
+
+int32_t billow_rust_kernel_write_batch(const void *batch, billow_ios_visit_batch_fn visit) {
+    return billow_ios_vpn_write_batch(batch, visit);
+}
+
+void billow_rust_kernel_network_changed(void) { billow_ios_vpn_network_changed(); }
 
 int32_t billow_rust_kernel_drain(void *packet, uint32_t length, uint32_t *produced) {
     // `length` is the caller's writable byte capacity. One record is at most

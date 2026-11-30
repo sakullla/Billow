@@ -20,7 +20,7 @@ use h2::{RecvStream, SendStream};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::tls::ClientTls;
-use super::{base64, connect_tcp, handshake, tls, DialError, Dialed, Target};
+use super::{base64, connect_tcp, handshake, tls, BoxStream, DialError, Dialed, Target};
 use crate::proxies::TrustTunnelOutbound;
 
 type ConnectionFuture = Pin<Box<dyn Future<Output = Result<(), h2::Error>> + Send>>;
@@ -195,29 +195,28 @@ pub async fn dial(
     tls: &ClientTls,
 ) -> Result<Dialed, DialError> {
     let user_agent = format!("{} billow-kernel/{}", std::env::consts::OS, env!("CARGO_PKG_VERSION"));
-    let (stream, server) = open(option, &target.authority(), &user_agent, tls).await?;
+    let tcp = connect_tcp(&option.server, option.port).await?;
+    let server = tcp.peer_addr().map_err(|e| handshake("trusttunnel", e))?;
+    let stream = open(Box::new(tcp), option, &target.authority(), &user_agent, tls).await?;
     Ok(Dialed {
         stream: Box::new(stream),
         server,
     })
 }
 
-/// Open one HTTP/2 CONNECT stream whose `:authority` is `authority`. The TCP
-/// transport passes the target, the UDP association the `_udp2` magic name;
-/// both share the pinned TLS/h2/auth setup.
+/// TCP and the `_udp2` association share TLS, HTTP/2 and authentication.
 async fn open(
+    stream: BoxStream,
     option: &TrustTunnelOutbound,
     authority: &str,
     user_agent: &str,
     tls: &ClientTls,
-) -> Result<(H2Tunnel, std::net::SocketAddr), DialError> {
-    let tcp = connect_tcp(&option.server, option.port).await?;
-    let server = tcp.peer_addr().map_err(|e| handshake("trusttunnel", e))?;
+) -> Result<H2Tunnel, DialError> {
     let mut settings = option.tls_settings.clone();
     if settings.alpn.is_empty() {
         settings.alpn = vec!["h2".to_string()];
     }
-    let stream = tls::wrap(tcp, &option.server, &settings, tls)
+    let stream = tls::wrap_stream(stream, &option.server, &settings, tls)
         .await
         .map_err(|e| handshake("trusttunnel tls", e))?;
 
@@ -276,7 +275,7 @@ async fn open(
         ));
     }
     let recv = response.into_body();
-    Ok((H2Tunnel::new(send, recv, connection), server))
+    Ok(H2Tunnel::new(send, recv, connection))
 }
 
 /// The `_udp2` packet stream of one TrustTunnel association.
@@ -299,26 +298,17 @@ pub struct TrustTunnelUdp {
 const APP_NAME: &str = "mihomo";
 
 impl TrustTunnelUdp {
-    /// `via` is the `dialer-proxy` chain of the matched proxy. The association
-    /// is an h2 stream over the TLS connection to the server, and the TCP
-    /// transport already refuses a `dialer-proxy` exit at dial time, so a
-    /// chain is refused here rather than silently bypassed.
     pub async fn connect(
         option: &TrustTunnelOutbound,
         via: &[&crate::proxies::Proxy],
-        _timeout: std::time::Duration,
+        timeout: std::time::Duration,
         tls: &ClientTls,
     ) -> Result<TrustTunnelUdp, DialError> {
         debug_assert!(option.udp);
-        if via.len() > 1 {
-            return Err(DialError::Chain(format!(
-                "udp through {}({}): trusttunnel does not support a dialer-proxy chain",
-                via[0].name,
-                via[0].type_name()
-            )));
-        }
+        let stream =
+            super::udp::server_stream(&option.server, option.port, via, timeout, tls).await?;
         let user_agent = format!("{} _udp2", std::env::consts::OS);
-        let (tunnel, _) = open(option, "_udp2", &user_agent, tls).await?;
+        let tunnel = open(stream, option, "_udp2", &user_agent, tls).await?;
         Ok(TrustTunnelUdp {
             tunnel,
             read_buf: Vec::new(),

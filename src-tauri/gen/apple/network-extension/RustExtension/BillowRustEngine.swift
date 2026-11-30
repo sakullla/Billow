@@ -38,9 +38,7 @@ enum RustKernel {
 
 /// Data plane of the Rust extension. Swift owns readPackets and the tunnel
 /// settings; the Rust kernel (libapp.a) owns routing, DNS and egress. Each
-/// readPackets batch is replayed into the Rust tunnel through
-/// billow_ios_vpn_drain; duplicates and re-injected packets are rejected by
-/// libapp.a.
+/// readPackets batch is borrowed by the Rust tunnel for one synchronous call.
 final class BillowRustEngine {
     private weak var provider: NEPacketTunnelProvider?
     private var pump: PacketPump?
@@ -65,9 +63,8 @@ final class BillowRustEngine {
 
     /// Validates the App Group version for this engine and starts libapp.a.
     func start(store: AppGroupStore, requestedVersion: String?) throws {
-        let active = try store.activeVersion()
-        let (_, dir) = try store.validatedResources(active, expectedEngine: BillowEngineIdentity.engine)
-        version = active
+        let (manifest, dir) = try store.validatedActiveResources(expectedEngine: BillowEngineIdentity.engine)
+        version = manifest.version
         _ = requestedVersion
         guard let provider else {
             throw BillowVPNError.make(.tunnelSetupFailed, "provider deallocated")
@@ -118,9 +115,9 @@ final class BillowRustEngine {
         stateLock.lock()
         let first = !failed
         failed = true
+        if first { lastError = error }
         stateLock.unlock()
         if first {
-            lastError = error
             log.error("rust engine failure: \(error.localizedDescription)")
             failedHandler?(error)
         }
@@ -187,16 +184,20 @@ final class BillowRustEngine {
     }
 
     var status: ProviderStatus {
-        ProviderStatus(
+        stateLock.lock()
+        let running = !failed && startedAt != nil && !stopping
+        let error = lastError
+        stateLock.unlock()
+        return ProviderStatus(
             extensionId: BillowEngineIdentity.bundleId,
             engine: BillowEngineIdentity.engine,
             embeddedVersion: embeddedVersion,
-            running: !failed && startedAt != nil && !stopping,
+            running: running,
             version: version,
             loopbackPort: nil,
             loopbackListen: nil,
-            lastError: lastError?.localizedDescription,
-            errorCode: lastError?.code,
+            lastError: error?.localizedDescription,
+            errorCode: error?.code,
             startedAt: startedAt,
             stats: Self.statsSnapshot()
         )
@@ -209,32 +210,22 @@ final class BillowRustEngine {
 let rustKernelWrite: @convention(c) (UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, UInt32) -> Int64 = { ctx, packet, length in
     guard let ctx, let packet else { return -1 }
     let provider = Unmanaged<NEPacketTunnelProvider>.fromOpaque(ctx).takeUnretainedValue()
-    let family: sa_family_t = (packet.assumingMemoryBound(to: UInt8.self).pointee >> 4) == 6
-        ? sa_family_t(AF_INET6) : sa_family_t(AF_INET)
-    let data = Data(bytesNoCopy: packet, count: Int(length), deallocator: .none)
-    provider.packetFlow.writePackets([data], withProtocols: [NSNumber(value: family)])
-    return 0
+    return ProviderSupport.writePacket(to: provider.packetFlow, bytes: packet, length: length)
 }
 
-/// Feed packets directly while their Data storage is borrowed. The Rust
-/// input ABI accepts an unframed IP packet and consumes it synchronously.
+/// Feed one batch without retaining individual packet pointers or copying Data.
 func rustIngest(_ flow: NEPacketTunnelFlow, _ packets: [Data]) -> Int32 {
-    guard let engine = BillowRustTunnelProvider.current else { return 0 }
-    for packet in packets {
-        guard packet.count >= 20, let size = UInt32(exactly: packet.count) else { continue }
-        let result: Int32 = packet.withUnsafeBytes { raw in
-            guard let bytes = raw.baseAddress else { return 0 }
-            return billow_rust_kernel_write(bytes, size)
-        }
-        if result < 0 {
-            engine.recordFailure(BillowVPNError.make(.engineStopped, "billow_ios_vpn_write returned \(result)"))
-            return result
+    withUnsafePointer(to: packets) { batch in
+        billow_rust_kernel_write_batch(batch) { context, sink, ingest in
+            guard let context, let ingest else { return -1 }
+            for packet in context.assumingMemoryBound(to: [Data].self).pointee {
+                guard packet.count >= 20, let size = UInt32(exactly: packet.count) else { continue }
+                let result = packet.withUnsafeBytes { bytes in
+                    ingest(sink, bytes.baseAddress, size)
+                }
+                if result < 0 { return result }
+            }
+            return 0
         }
     }
-    return 0
-}
-
-/// Strong reference for the global ingest function.
-enum BillowRustTunnelProvider {
-    static weak var current: BillowRustEngine?
 }

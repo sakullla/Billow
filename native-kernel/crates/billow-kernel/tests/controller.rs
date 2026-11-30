@@ -1413,7 +1413,7 @@ rules:
     );
     let loaded = billow_kernel::load_config(&config, "diagnostics").unwrap();
     let bus = billow_kernel::LogBus::new();
-    billow_kernel::install_line_logger(tracing::Level::WARN, bus.clone(), false);
+    billow_kernel::install_line_logger(tracing::Level::DEBUG, bus.clone(), false);
     let (kernel, _) = Kernel::start_with_options(
         &loaded,
         None,
@@ -1428,16 +1428,16 @@ rules:
     };
     let mixed = harness.kernel.listen_addr();
     let bearer = format!("Bearer {SECRET}");
-    let (mut logs, head) = open_stream(harness.addr, "/logs?level=warning", &[("Authorization", &bearer)]);
+    let (mut logs, head) = open_stream(harness.addr, "/logs?level=debug", &[("Authorization", &bearer)]);
     assert_eq!(head.status, 200);
     let mut logs = head.body.as_bytes().chain(&mut logs);
-    let mut expect_warning = |needles: &[&str]| {
+    let mut expect_log = |level: &str, needles: &[&str]| {
         for _ in 0..512 {
             let line = read_frame(&mut logs);
             let frame: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
             let payload = frame["payload"].as_str().unwrap();
             if needles.iter().all(|needle| payload.contains(needle)) {
-                assert_eq!(frame["type"], "warning");
+                assert_eq!(frame["type"], level);
                 return;
             }
         }
@@ -1455,25 +1455,25 @@ rules:
                 bus.publish("warning", "diagnostics stream subscribed");
             }
         });
-        expect_warning(&["diagnostics stream subscribed"]);
+        expect_log("warning", &["diagnostics stream subscribed"]);
         ready.send(()).unwrap();
     });
 
     assert_eq!(request(mixed, "CONNECT", "198.19.0.16:443", &[], "").status, 502);
-    expect_warning(&["destination mapping failed", "fake DNS record 198.19.0.16 missing"]);
+    expect_log("warning", &["destination mapping failed", "fake DNS record 198.19.0.16 missing"]);
 
     for host in ["builtin-direct-timeout.test", "named-direct-timeout.test"] {
         let target = format!("{host}:443");
         assert_eq!(request(mixed, "CONNECT", &target, &[], "").status, 502);
         receive_direct_dns_query(&dns, host, &mut [0; 512]);
-        expect_warning(&[host, "DIRECT DNS resolution timed out"]);
+        expect_log("warning", &[host, "DIRECT DNS resolution timed out"]);
     }
 
     #[cfg(windows)]
-    direct_connect_timeout_after_dns_answer(mixed, &dns, &mut expect_warning);
+    direct_connect_timeout_after_dns_answer(mixed, &dns, &mut |needles| expect_log("warning", needles));
 
     #[cfg(feature = "device-vpn")]
-    tunnel_mapping_and_sniff_diagnostics(&mut expect_warning);
+    tunnel_mapping_and_sniff_diagnostics(&mut |needles| expect_log("warning", needles));
 
     let socks_handshake = || {
         let mut client = TcpStream::connect(mixed).unwrap();
@@ -1484,19 +1484,17 @@ rules:
         assert_eq!(method, [5, 0]);
         client
     };
-    for reset in [false, true] {
-        let client = socks_handshake();
-        let peer = client.local_addr().unwrap().to_string();
-        let code = if reset {
-            socket2::SockRef::from(&client).set_linger(Some(Duration::ZERO)).unwrap();
-            "code=\"io\""
-        } else {
-            client.shutdown(std::net::Shutdown::Write).unwrap();
-            "code=\"closed\""
-        };
-        drop(client);
-        expect_warning(&["handshake failed", &peer, code]);
-    }
+    let client = socks_handshake();
+    let peer = client.local_addr().unwrap().to_string();
+    client.shutdown(std::net::Shutdown::Write).unwrap();
+    drop(client);
+    expect_log("debug", &["local client closed before the proxy handshake", &peer]);
+
+    let client = socks_handshake();
+    let peer = client.local_addr().unwrap().to_string();
+    socket2::SockRef::from(&client).set_linger(Some(Duration::ZERO)).unwrap();
+    drop(client);
+    expect_log("warning", &["handshake failed", &peer, "code=\"io\""]);
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let target = listener.local_addr().unwrap();
@@ -1522,7 +1520,7 @@ rules:
         assert_eq!(&pong, b"pong");
     });
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    expect_warning(&["TCP Fast Open", "regular TCP connection"]);
+    expect_log("warning", &["TCP Fast Open", "regular TCP connection"]);
 }
 
 fn receive_direct_dns_query(dns: &UdpSocket, host: &str, query: &mut [u8]) -> (usize, SocketAddr) {

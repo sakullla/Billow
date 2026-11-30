@@ -398,45 +398,23 @@ fn process_rejects_unimplemented_config_and_exits_non_zero() {
     let dir = std::env::temp_dir().join(format!("billow-cli-bad-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let config = dir.join("bad.yaml");
-    // T25 implements `external-controller`, the Unix socket and TLS; the
-    // Windows named pipe remains an explicit named rejection.
-    std::fs::write(
-        &config,
-        "mixed-port: 1\nexternal-controller-routing-mark: 1\nrules:\n  - 'MATCH,DIRECT'\n",
-    )
-    .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_billow-kernel"))
-        .arg(&config)
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("[unsupported]"), "{stderr}");
-    assert!(stderr.contains("'external-controller-routing-mark'"), "{stderr}");
-
-    // An implemented block still rejects an unimplemented shape by name.
-    std::fs::write(
-        &config,
-        "mixed-port: 1\ndns:\n  enable: true\n  nameserver: ['system']\n",
-    )
-    .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_billow-kernel"))
-        .arg(&config)
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("[unsupported]"), "{stderr}");
-    assert!(stderr.contains("system://"), "{stderr}");
-
-    std::fs::write(&config, "mixed-port: 1\nrules:\n  - 'REMATCH-NAME,tun,DIRECT'\n").unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_billow-kernel"))
-        .arg(&config)
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("rule type 'REMATCH-NAME'"), "{stderr}");
+    let cases = [
+        ("external-controller-routing-mark: 1\n", "'external-controller-routing-mark'"),
+        ("dns:\n  enable: true\n  nameserver: ['dhcp://en0']\n", "dhcp://"),
+        ("rules:\n  - 'REMATCH-NAME,tun,DIRECT'\n", "rule type 'REMATCH-NAME'"),
+    ];
+    for (body, diagnostic) in cases {
+        std::fs::write(&config, body).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_billow-kernel"))
+            .arg(&config)
+            .args(["--check", "--port", "0"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{body}: {stderr}");
+        assert!(stderr.contains("[unsupported]"), "{stderr}");
+        assert!(stderr.contains(diagnostic), "{stderr}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -458,7 +436,7 @@ fn check_rejects_a_provider_path_outside_the_configuration_root() {
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_billow-kernel"))
         .arg(&config)
-        .arg("--check")
+        .args(["--check", "--port", "0"])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -476,7 +454,7 @@ fn check_rejects_a_provider_path_outside_the_configuration_root() {
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_billow-kernel"))
         .arg(&config)
-        .arg("--check")
+        .args(["--check", "--port", "0"])
         .output()
         .unwrap();
     assert!(

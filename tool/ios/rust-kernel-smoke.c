@@ -17,6 +17,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,7 +42,13 @@ static int failures = 0;
 
 static uint8_t last_packet[4096];
 static size_t last_length;
-static int emitted;
+static atomic_int emitted;
+
+struct input_batch { const uint8_t *packet; uint32_t length; };
+static int32_t visit_batch(const void *context, const void *sink, billow_ios_ingest_fn ingest) {
+    const struct input_batch *batch = context;
+    return ingest(sink, batch->packet, batch->length);
+}
 
 static int64_t on_write(void *ctx, void *packet, uint32_t length) {
     (void)ctx;
@@ -218,6 +225,14 @@ int main(int argc, char **argv) {
         } else {
             CHECK(0, "the reply is a UDP packet");
         }
+        billow_ios_vpn_network_changed();
+        packet_length = build_udp(packet, target, 51000, echo_port, (const uint8_t *)"roamed", 6);
+        struct input_batch batch = {packet, (uint32_t)packet_length};
+        emitted = 0;
+        CHECK(billow_ios_vpn_write_batch(&batch, visit_batch) == 0, "packet batch accepted after path reset");
+        for (int attempt = 0; attempt < 200 && emitted == 0; attempt++) { usleep(10000); }
+        CHECK(emitted > 0 && last_length == 34 && memcmp(last_packet + 28, "roamed", 6) == 0,
+              "fresh UDP association replies to the same device flow after handover");
     }
 
     length = billow_ios_vpn_stats(NULL, 0);

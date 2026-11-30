@@ -2780,6 +2780,7 @@ impl DnsService {
 
     pub fn clear_cache(&self) {
         self.cache.clear();
+        self.streams.clear();
     }
 
     /// Pinned `preHandleMetadata`: rebuild the destination from a mapped IP

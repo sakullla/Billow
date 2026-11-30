@@ -105,6 +105,7 @@ pub(crate) struct Authenticated {
 /// authentication. Shared by the TCP dial and the UDP association.
 pub(crate) async fn connect_authenticated(
     option: &Hysteria2Outbound,
+    hops: &[&crate::proxies::Proxy],
     tls: &ClientTls,
     timeout: Duration,
 ) -> Result<Authenticated, DialError> {
@@ -115,6 +116,11 @@ pub(crate) async fn connect_authenticated(
         Duration::from_secs(option.handshake_timeout)
     };
     let (connection, endpoint) = if let Some(realm) = &option.realm {
+        if !hops.is_empty() {
+            return Err(DialError::Chain(
+                "Hysteria2 realm rendezvous over a dialer-proxy is unsupported".into(),
+            ));
+        }
         // The realm rendezvous owns the UDP socket: STUN discovery, the HTTP
         // control exchange and hole punching happen before the same socket
         // carries the QUIC handshake to the returned peer address.
@@ -129,7 +135,7 @@ pub(crate) async fn connect_authenticated(
         )
         .await?
     } else {
-        quic::connect(
+        quic::connect_via(
             &option.server,
             &option.server,
             option.port,
@@ -137,6 +143,7 @@ pub(crate) async fn connect_authenticated(
             tls,
             &quic_options,
             handshake_timeout,
+            hops,
         )
         .await?
     };
@@ -188,7 +195,7 @@ pub async fn dial(
         connection,
         endpoint,
         hold,
-    } = connect_authenticated(option, tls, timeout).await?;
+    } = connect_authenticated(option, &[], tls, timeout).await?;
 
     // One bidirectional stream per TCP session.
     let (mut send, mut recv) = tokio::time::timeout(timeout, connection.open_bi())

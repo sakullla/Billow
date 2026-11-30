@@ -1486,6 +1486,7 @@ async fn vless_peer(cert: &Cert, uuid: [u8; 16], ws_path: Option<&'static str>) 
                                         forwarded: true,
                                     },
                                 );
+                                let _ = stream.write_all(&[0, 0]).await;
                                 let _ = stream.write_all(&payload).await;
                                 let _ = stream.shutdown().await;
                             }
@@ -1564,14 +1565,16 @@ async fn vless_peer(cert: &Cert, uuid: [u8; 16], ws_path: Option<&'static str>) 
                             forwarded: true,
                         },
                     );
-                    // Echo one masked-free binary frame back, like the echo target.
+                    // The first server bytes on the WebSocket stream are the VLESS response.
                     let mut out = vec![0x82u8];
-                    if payload.len() < 126 {
-                        out.push(payload.len() as u8);
+                    let length = payload.len() + 2;
+                    if length < 126 {
+                        out.push(length as u8);
                     } else {
                         out.push(126);
-                        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+                        out.extend_from_slice(&(length as u16).to_be_bytes());
                     }
+                    out.extend_from_slice(&[0, 0]);
                     out.extend_from_slice(&payload);
                     stream.write_all(&out).await.unwrap();
                     // A Mihomo WS handler finishes the stream with a TLS close_notify;
@@ -1602,6 +1605,7 @@ async fn vless_peer(cert: &Cert, uuid: [u8; 16], ws_path: Option<&'static str>) 
                                 forwarded: true,
                             },
                         );
+                        let _ = stream.write_all(&[0, 0]).await;
                         let _ = stream.write_all(&payload).await;
                         let _ = stream.shutdown().await;
                     }

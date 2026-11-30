@@ -78,8 +78,31 @@ impl GostRelayUdp {
         target: &Target,
         tls: &ClientTls,
     ) -> Result<GostRelayUdp, DialError> {
+        let (stream, _) = connect_stream(option, tls).await?;
+        Self::associate(option, target, stream).await
+    }
+
+    pub(crate) async fn connect_via(
+        option: &GostRelayOutbound,
+        target: &Target,
+        via: &[&crate::proxies::Proxy],
+        timeout: std::time::Duration,
+        tls: &ClientTls,
+    ) -> Result<Self, DialError> {
+        if via.len() <= 1 {
+            return Self::connect(option, target, tls).await;
+        }
+        let stream =
+            super::udp::server_stream(&option.server, option.port, via, timeout, tls).await?;
+        Self::associate(option, target, wrap_stream(stream, option, tls).await?).await
+    }
+
+    async fn associate(
+        option: &GostRelayOutbound,
+        target: &Target,
+        mut stream: BoxStream,
+    ) -> Result<Self, DialError> {
         debug_assert!(option.udp);
-        let (mut stream, _) = connect_stream(option, tls).await?;
         let request = request_header_for(option, Some(target), true)
             .map_err(|e| handshake("gost-relay", e))?;
         stream
@@ -152,14 +175,22 @@ async fn connect_stream(
 ) -> Result<(BoxStream, std::net::SocketAddr), DialError> {
     let tcp = connect_tcp(&option.server, option.port).await?;
     let server = tcp.peer_addr().map_err(|e| handshake("gost-relay", e))?;
+    Ok((wrap_stream(Box::new(tcp), option, tls).await?, server))
+}
+
+async fn wrap_stream(
+    stream: BoxStream,
+    option: &GostRelayOutbound,
+    tls: &ClientTls,
+) -> Result<BoxStream, DialError> {
     let mut stream: BoxStream = if option.tls {
         Box::new(
-            tls::wrap(tcp, &option.server, &option.tls_settings, tls)
+            tls::wrap_stream(stream, &option.server, &option.tls_settings, tls)
                 .await
                 .map_err(|e| handshake("gost-relay tls", e))?,
         )
     } else {
-        Box::new(tcp)
+        stream
     };
     if option.mux {
         let session = smux::open(stream)
@@ -167,7 +198,7 @@ async fn connect_stream(
             .map_err(|e| handshake("gost-relay smux", e))?;
         stream = Box::new(session);
     }
-    Ok((stream, server))
+    Ok(stream)
 }
 
 /// Encode the version-1 request: `[version, command, len_hi, len_lo]` followed

@@ -86,6 +86,10 @@ impl StreamPool {
         }
     }
 
+    pub fn clear(&self) {
+        self.state.lock().unwrap_or_else(|error| error.into_inner()).streams.clear();
+    }
+
     pub fn reclaim_expired(&self) {
         let now = Instant::now();
         self.state

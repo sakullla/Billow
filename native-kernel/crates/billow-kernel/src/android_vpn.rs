@@ -23,11 +23,13 @@
 //! same ownership rule: a successful `start` takes the fd.
 
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::os::fd::RawFd;
+use std::io;
+use std::net::Shutdown;
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
 
 use crate::identity::Identity;
 use crate::tunnel::stage::stage_config;
@@ -36,8 +38,6 @@ use crate::tunnel::{PacketSink, Tunnel, TunnelOptions, TunnelStats};
 /// The kernel version prefix the host and the settings card report.
 pub const VERSION_PREFIX: &str = "billow-rust";
 
-/// How long the reader/writer threads sleep between stop checks.
-const POLL_TIMEOUT: Duration = Duration::from_millis(200);
 /// Largest IP packet a TUN read may return (IPv4/IPv6 headers included).
 const MAX_PACKET: usize = 65_535;
 
@@ -89,7 +89,7 @@ pub struct AndroidVpnStats {
 
 /// Egress through the bounded writer queue.
 struct FdSink {
-    tx: SyncSender<Vec<u8>>,
+    tx: SyncSender<Option<Vec<u8>>>,
     counters: Arc<FdCounters>,
 }
 
@@ -102,12 +102,54 @@ impl PacketSink for FdSink {
         if packet.is_empty() {
             return false;
         }
-        match self.tx.try_send(packet) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                self.counters.dropped.fetch_add(1, Ordering::Relaxed);
-                false
+        if self.tx.try_send(Some(packet)).is_ok() {
+            return true;
+        }
+        self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+        false
+    }
+}
+
+/// A single stop signal for the fd pollers and the idle writer queue.
+struct PumpControl {
+    stopped: AtomicBool,
+    notify: UnixStream,
+    wake: UnixStream,
+    writer: SyncSender<Option<Vec<u8>>>,
+}
+
+impl PumpControl {
+    fn stop(&self) {
+        if !self.stopped.swap(true, Ordering::AcqRel) {
+            // EOF remains readable until both pollers have returned.
+            let _ = self.notify.shutdown(Shutdown::Write);
+            // A full queue already wakes the writer, which checks stopped
+            // before writing the next packet.
+            let _ = self.writer.try_send(None);
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    fn wait_for(&self, fd: RawFd, events: libc::c_short) -> io::Result<bool> {
+        let mut fds = [
+            libc::pollfd { fd: self.wake.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd, events, revents: 0 },
+        ];
+        loop {
+            let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+            if result < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
             }
+            return Ok(!self.is_stopped() && fds[0].revents == 0
+                && fds[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) == 0
+                && fds[1].revents & events != 0);
         }
     }
 }
@@ -116,7 +158,7 @@ impl PacketSink for FdSink {
 pub struct AndroidVpn {
     tunnel: Arc<Tunnel>,
     fd: RawFd,
-    stop_flag: Arc<AtomicBool>,
+    control: Arc<PumpControl>,
     counters: Arc<FdCounters>,
     reader: Mutex<Option<std::thread::JoinHandle<()>>>,
     writer: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -151,10 +193,18 @@ impl AndroidVpn {
     ) -> Result<AndroidVpn, String> {
         validate_fd(fd)?;
         let counters = Arc::new(FdCounters::default());
-        let (tx, rx) = sync_channel::<Vec<u8>>(options.egress_queue.max(1));
+        let (tx, rx) = sync_channel(options.egress_queue.max(1));
         let sink = Arc::new(FdSink {
-            tx,
+            tx: tx.clone(),
             counters: counters.clone(),
+        });
+        let (notify, wake) = UnixStream::pair()
+            .map_err(|error| format!("android-vpn: create pump wake socket: {error}"))?;
+        let control = Arc::new(PumpControl {
+            stopped: AtomicBool::new(false),
+            notify,
+            wake,
+            writer: tx,
         });
         let tunnel = Arc::new(Tunnel::start_at(
             config_yaml,
@@ -163,36 +213,43 @@ impl AndroidVpn {
             options.tunnel,
             Some(sink as Arc<dyn PacketSink>),
         )?);
-        let stop_flag = Arc::new(AtomicBool::new(false));
+        // Polling both descriptors only makes stop interruptible if a read
+        // or write that races readiness cannot block inside the fd syscall.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(format!("android-vpn: set TUN fd nonblocking: {}", io::Error::last_os_error()));
+        }
         let reader = {
-            let stop = stop_flag.clone();
+            let control = control.clone();
             let counters = counters.clone();
             let tunnel = tunnel.clone();
             std::thread::Builder::new()
                 .name("billow-tun-read".to_string())
-                .spawn(move || reader_loop(fd, stop, counters, tunnel))
+                .spawn(move || reader_loop(fd, control, counters, tunnel))
         };
         let reader = match reader {
             Ok(handle) => handle,
             Err(error) => {
                 // A failed start leaves the descriptor with the caller (see
                 // `start_at`); closing it here would double-close the host's fd.
+                unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
                 tunnel.stop();
                 return Err(format!("android-vpn: reader thread: {error}"));
             }
         };
         let writer = {
-            let stop = stop_flag.clone();
+            let control = control.clone();
             let counters = counters.clone();
             std::thread::Builder::new()
                 .name("billow-tun-write".to_string())
-                .spawn(move || writer_loop(fd, stop, counters, rx))
+                .spawn(move || writer_loop(fd, control, counters, rx))
         };
         let writer = match writer {
             Ok(handle) => handle,
             Err(error) => {
-                stop_flag.store(true, Ordering::SeqCst);
+                control.stop();
                 let _ = reader.join();
+                unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
                 tunnel.stop();
                 // Same ownership rule: the caller still owns `fd` after a
                 // failed start and closes it exactly once.
@@ -202,7 +259,7 @@ impl AndroidVpn {
         Ok(AndroidVpn {
             tunnel,
             fd,
-            stop_flag,
+            control,
             counters,
             reader: Mutex::new(Some(reader)),
             writer: Mutex::new(Some(writer)),
@@ -227,7 +284,7 @@ impl AndroidVpn {
                 read_errors: counters.read_errors.load(Ordering::Relaxed),
                 write_errors: counters.write_errors.load(Ordering::Relaxed),
             },
-            running: !self.stop_flag.load(Ordering::SeqCst),
+            running: !self.control.is_stopped(),
         }
     }
 
@@ -239,16 +296,10 @@ impl AndroidVpn {
     /// Stops both threads, the tunnel and closes the fd. Idempotent; `Drop`
     /// calls it, so a panic before an explicit stop still releases the fd.
     pub fn stop(&self) {
-        self.stop_flag.store(true, Ordering::SeqCst);
-        {
-            let mut stopped = self
-                .stopped
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if *stopped {
-                return;
-            }
-            *stopped = true;
+        self.control.stop();
+        let mut stopped = self.stopped.lock().unwrap_or_else(|error| error.into_inner());
+        if *stopped {
+            return;
         }
         if let Some(handle) = self
             .reader
@@ -270,6 +321,7 @@ impl AndroidVpn {
         // The fd is ours after `start_at`; close it last so neither thread can
         // observe a reused descriptor.
         unsafe { libc::close(self.fd) };
+        *stopped = true;
     }
 }
 
@@ -295,72 +347,47 @@ fn validate_fd(fd: RawFd) -> Result<(), String> {
     Ok(())
 }
 
-fn reader_loop(fd: RawFd, stop: Arc<AtomicBool>, counters: Arc<FdCounters>, tunnel: Arc<Tunnel>) {
+fn reader_loop(fd: RawFd, control: Arc<PumpControl>, counters: Arc<FdCounters>, tunnel: Arc<Tunnel>) {
     let mut buffer = vec![0u8; MAX_PACKET];
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    let nonblocking = flags >= 0 && flags & libc::O_NONBLOCK != 0;
-    let mut read_ready = false;
-    while !stop.load(Ordering::SeqCst) {
-        if !read_ready {
-            let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-            let ready = unsafe { libc::poll(&mut poll, 1, POLL_TIMEOUT.as_millis() as i32) };
-            if ready < 0 {
-                if interrupted() {
-                    continue;
-                }
-                counters.read_errors.fetch_add(1, Ordering::Relaxed);
-                break;
-            }
-            if ready == 0 {
-                continue;
-            }
-            if poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                break;
-            }
-        }
+    while !control.is_stopped() {
         let read = unsafe { libc::read(fd, buffer.as_mut_ptr() as *mut c_void, buffer.len()) };
         if read > 0 {
             counters.reads.fetch_add(1, Ordering::Relaxed);
             let _ = tunnel.ingest(&buffer[..read as usize]);
-            // The VpnService fd is normally nonblocking. Drain a burst with
-            // reads only, then poll when the receive queue empties.
-            read_ready = nonblocking;
         } else if read == 0 {
-            // The peer (the VpnService side) closed the descriptor.
             break;
         } else if would_block() {
-            read_ready = false;
+            match control.wait_for(fd, libc::POLLIN) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(_) => {
+                    counters.read_errors.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+            }
         } else if !interrupted() {
             counters.read_errors.fetch_add(1, Ordering::Relaxed);
             break;
         }
     }
-    // A revoked VPN or a hard read error ends the pump; the writer must not
-    // keep draining packets into a descriptor the host is releasing.
-    stop.store(true, Ordering::SeqCst);
+    // Revoking the fd wakes the writer too, even if it is idle or its last
+    // write was backpressured.
+    control.stop();
 }
 
-fn writer_loop(fd: RawFd, stop: Arc<AtomicBool>, counters: Arc<FdCounters>, rx: Receiver<Vec<u8>>) {
-    while !stop.load(Ordering::SeqCst) {
-        match rx.recv_timeout(POLL_TIMEOUT) {
-            Ok(packet) => match write_packet(fd, &packet, &stop, &counters) {
-                PacketWrite::Written => {
-                    counters.written.fetch_add(1, Ordering::Relaxed);
-                }
-                PacketWrite::Dropped => {
-                    counters.dropped.fetch_add(1, Ordering::Relaxed);
-                }
-                PacketWrite::Stopped => {
-                    // `stop` was requested or the descriptor failed; either way
-                    // the writer must not keep draining the queue.
-                    stop.store(true, Ordering::SeqCst);
-                    break;
-                }
-            },
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+fn writer_loop(fd: RawFd, control: Arc<PumpControl>, counters: Arc<FdCounters>, rx: Receiver<Option<Vec<u8>>>) {
+    while let Ok(Some(packet)) = rx.recv() {
+        match write_packet(fd, &packet, &control, &counters) {
+            PacketWrite::Written => {
+                counters.written.fetch_add(1, Ordering::Relaxed);
+            }
+            PacketWrite::Dropped => {
+                counters.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            PacketWrite::Stopped => break,
         }
     }
+    control.stop();
 }
 
 enum PacketWrite {
@@ -371,9 +398,9 @@ enum PacketWrite {
 
 /// Writes one whole packet. Retries `EINTR`/`EAGAIN` and leaves the VPN
 /// running after a packet-specific error.
-fn write_packet(fd: RawFd, packet: &[u8], stop: &AtomicBool, counters: &FdCounters) -> PacketWrite {
+fn write_packet(fd: RawFd, packet: &[u8], control: &PumpControl, counters: &FdCounters) -> PacketWrite {
     loop {
-        if stop.load(Ordering::SeqCst) {
+        if control.is_stopped() {
             return PacketWrite::Stopped;
         }
         let written = unsafe { libc::write(fd, packet.as_ptr() as *const c_void, packet.len()) };
@@ -384,13 +411,14 @@ fn write_packet(fd: RawFd, packet: &[u8], stop: &AtomicBool, counters: &FdCounte
             continue;
         }
         if written < 0 && would_block() {
-            let mut poll = libc::pollfd {
-                fd,
-                events: libc::POLLOUT,
-                revents: 0,
-            };
-            let _ = unsafe { libc::poll(&mut poll, 1, POLL_TIMEOUT.as_millis() as i32) };
-            continue;
+            match control.wait_for(fd, libc::POLLOUT) {
+                Ok(true) => continue,
+                Ok(false) => return PacketWrite::Stopped,
+                Err(_) => {
+                    counters.write_errors.fetch_add(1, Ordering::Relaxed);
+                    return PacketWrite::Stopped;
+                }
+            }
         }
         let too_big = written < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EMSGSIZE);
         counters.write_errors.fetch_add(1, Ordering::Relaxed);
@@ -705,5 +733,41 @@ mod tests {
         assert!(!error.is_null());
         unsafe { billow_android_vpn_free_error(error) };
         billow_android_vpn_stop();
+    }
+}
+
+#[cfg(test)]
+mod pump_tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn stop_wakes_an_idle_reader_and_a_backpressured_writer() {
+        let (mut fd, _peer) = UnixStream::pair().unwrap();
+        fd.set_nonblocking(true).unwrap();
+        while let Ok(written) = fd.write(&[7; 4096]) {
+            assert_ne!(written, 0);
+        }
+        let (notify, wake) = UnixStream::pair().unwrap();
+        let (writer, _queued) = sync_channel(1);
+        let control = PumpControl { stopped: AtomicBool::new(false), notify, wake, writer };
+        std::thread::scope(|scope| {
+            let (entered, started) = mpsc::channel();
+            let (finished, results) = mpsc::channel();
+            for events in [libc::POLLIN, libc::POLLOUT] {
+                let (entered, finished) = (entered.clone(), finished.clone());
+                let (control, fd) = (&control, fd.as_raw_fd());
+                scope.spawn(move || {
+                    entered.send(()).unwrap();
+                    finished.send(control.wait_for(fd, events).unwrap()).unwrap();
+                });
+            }
+            for _ in 0..2 { started.recv_timeout(Duration::from_secs(2)).unwrap(); }
+            assert!(matches!(results.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            control.stop();
+            for _ in 0..2 { assert!(!results.recv_timeout(Duration::from_secs(2)).unwrap()); }
+        });
     }
 }

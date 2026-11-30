@@ -358,6 +358,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EarlyResponse<S> {
 async fn connect_and_open(
     option: &TuicOutbound,
     target: &Target,
+    hops: &[&crate::proxies::Proxy],
     tls: &ClientTls,
     timeout: Duration,
 ) -> Result<(QuicStream, std::net::SocketAddr), DialError> {
@@ -402,7 +403,7 @@ async fn connect_and_open(
         quic_options.congestion_controller = controller;
         quic_options.initial_congestion_window = initial;
     }
-    let (connection, endpoint) = quic::connect(
+    let (connection, endpoint) = quic::connect_via(
         &option.server,
         address,
         option.port,
@@ -410,6 +411,7 @@ async fn connect_and_open(
         tls,
         &quic_options,
         timeout,
+        hops,
     )
     .await?;
 
@@ -480,7 +482,7 @@ pub async fn dial(
     tls: &ClientTls,
     timeout: Duration,
 ) -> Result<Dialed, DialError> {
-    let (mut stream, server) = connect_and_open(option, target, tls, timeout).await?;
+    let (mut stream, server) = connect_and_open(option, target, &[], tls, timeout).await?;
     if option.token.is_some() {
         if option.fast_open {
             return Ok(Dialed {
@@ -508,6 +510,16 @@ pub async fn dial_uot(
     tls: &ClientTls,
     timeout: Duration,
 ) -> Result<(QuicStream, std::net::SocketAddr, u8), DialError> {
+    dial_uot_via(option, target, &[], tls, timeout).await
+}
+
+pub(super) async fn dial_uot_via(
+    option: &TuicOutbound,
+    target: &Target,
+    hops: &[&crate::proxies::Proxy],
+    tls: &ClientTls,
+    timeout: Duration,
+) -> Result<(QuicStream, std::net::SocketAddr, u8), DialError> {
     let magic = Target {
         host: match option.udp_over_stream_version {
             1 => UOT_MAGIC_V1.to_string(),
@@ -515,7 +527,7 @@ pub async fn dial_uot(
         },
         port: 0,
     };
-    let (mut stream, server) = connect_and_open(option, &magic, tls, timeout).await?;
+    let (mut stream, server) = connect_and_open(option, &magic, hops, tls, timeout).await?;
     if option.token.is_some() {
         read_v4_response(&mut stream).await?;
     }
@@ -659,21 +671,14 @@ pub struct TuicUdp {
 }
 
 impl TuicUdp {
-    /// Open the UDP association. A `dialer-proxy` chain is refused by name:
-    /// a QUIC socket cannot ride a SOCKS5 UDP hop in this kernel. The
-    /// configuration itself still loads.
+    /// Open a native TUIC datagram association.
     pub async fn connect(
         option: &TuicOutbound,
         via: &[&crate::proxies::Proxy],
         tls: &ClientTls,
         timeout: Duration,
     ) -> Result<TuicUdp, DialError> {
-        if via.len() > 1 {
-            return Err(DialError::Chain(format!(
-                "tuic udp through {} is not implemented: a QUIC socket cannot be carried through a SOCKS5 UDP hop; the association is never dialled around the chain",
-                via[1].name
-            )));
-        }
+        let hops = via.get(1..).unwrap_or_default();
         if option.udp_over_stream {
             return Err(DialError::Chain(
                 "tuic udp-over-stream is handled by the per-target UoT association, not by the shared datagram association".into(),
@@ -716,7 +721,7 @@ impl TuicUdp {
             quic_options.congestion_controller = controller;
             quic_options.initial_congestion_window = initial;
         }
-        let (connection, endpoint) = quic::connect(
+        let (connection, endpoint) = quic::connect_via(
             &option.server,
             address,
             option.port,
@@ -724,6 +729,7 @@ impl TuicUdp {
             tls,
             &quic_options,
             timeout,
+            hops,
         )
         .await?;
         // Authenticate exactly like the TCP path.
@@ -906,6 +912,14 @@ impl TuicUdp {
             buffer[..payload.len()].copy_from_slice(&payload);
             return Ok(Some((target, payload.len())));
         }
+    }
+}
+
+impl Drop for TuicUdp {
+    fn drop(&mut self) {
+        // The uni-stream receive task has its own connection handle.
+        self.connection
+            .close(0u32.into(), b"UDP association closed");
     }
 }
 

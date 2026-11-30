@@ -55,6 +55,17 @@ impl DeviceAddresses {
         DeviceAddresses { v4, v6 }
     }
 
+    /// Directed broadcast of the IPv4 subnet assigned to the TUN device.
+    pub(super) fn ipv4_broadcast(&self) -> Option<Ipv4Addr> {
+        let IpAddr::V4(address) = self.v4.network() else {
+            return None;
+        };
+        let host_bits = u32::MAX
+            .checked_shr(u32::from(self.v4.prefix()))
+            .unwrap_or(0);
+        Some(Ipv4Addr::from(u32::from(address) | host_bits))
+    }
+
     /// `tun4+1` and `tun6+1`, the addresses pinned `DNSServerAddress` hands to
     /// the system resolver.
     pub fn dns_servers(&self) -> (Option<IpAddr>, Option<IpAddr>) {
@@ -1110,6 +1121,20 @@ mod tests {
 
     fn rendered(commands: &[Command]) -> Vec<String> {
         commands.iter().map(Command::render).collect()
+    }
+
+    #[test]
+    fn directed_broadcast_uses_the_assigned_subnet() {
+        assert_eq!(
+            addresses().ipv4_broadcast(),
+            Some(Ipv4Addr::new(198, 18, 0, 3))
+        );
+        let mut addresses = addresses();
+        addresses.v4 = "198.19.16.9/30".parse().unwrap();
+        assert_eq!(
+            addresses.ipv4_broadcast(),
+            Some(Ipv4Addr::new(198, 19, 16, 11))
+        );
     }
 
     #[test]

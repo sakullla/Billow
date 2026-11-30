@@ -3,6 +3,18 @@ import NetworkExtension
 @main
 enum VPNManagerSmoke {
     static func main() async throws {
+        var path = TunnelPathChanges<String>()
+        precondition(path.observe("wifi") == .none)
+        precondition(path.observe("cellular") == .schedule)
+        precondition(path.observe("cellular") == .none)
+        precondition(path.observe("wifi") == .cancel)
+        precondition(path.observe(nil) == .none)
+        precondition(path.observe("wifi") == .schedule)
+        path.apply()
+        precondition(path.observe("wifi") == .none)
+        precondition(path.observe("cellular") == .schedule)
+        path.apply()
+        precondition(path.observe("cellular") == .none)
         typealias Engine = BillowVPNManager.Engine
         let tunnel = NETunnelProviderProtocol()
         precondition(Engine.matching(tunnel) == nil)

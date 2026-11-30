@@ -90,6 +90,42 @@ fn unsupported_ipv4_protocol_is_answered_with_icmp_protocol_unreachable() {
 }
 
 #[test]
+fn udp_link_broadcast_is_discarded_before_fake_ip_mapping() {
+    let yaml = format!(
+        "mixed-port: {}\ndns: {{enable: true, enhanced-mode: fake-ip, nameserver: ['rcode://name_error']}}\nrules: ['MATCH,REJECT']\n",
+        free_port(),
+    );
+    let options = TunnelOptions {
+        ipv4_broadcast: Some("198.18.0.3".parse().unwrap()),
+        ..TunnelOptions::default()
+    };
+    let tunnel = Tunnel::start(&yaml, test_dir(), options, None).unwrap();
+    let source = "198.18.0.1".parse().unwrap();
+    for dst in ["198.18.0.3", "255.255.255.255"] {
+        let packet =
+            ipstack::build_udp_packet(source, dst.parse().unwrap(), 137, 137, b"discovery", 64)
+                .unwrap();
+        assert_eq!(
+            tunnel.ingest(&packet),
+            Ingest::Dropped("UDP link broadcast")
+        );
+    }
+    assert_eq!(tunnel.stats().dropped_inbound, 2);
+    assert_eq!(tunnel.stats().udp_flows, 0);
+    let unicast = ipstack::build_udp_packet(
+        source,
+        "198.18.0.4".parse().unwrap(),
+        137,
+        137,
+        b"unicast",
+        64,
+    )
+    .unwrap();
+    assert_eq!(tunnel.ingest(&unicast), Ingest::Accepted);
+    tunnel.stop();
+}
+
+#[test]
 fn fragments_are_refused_by_name_and_counted() {
     let tunnel = test_tunnel(TunnelOptions::default());
     assert_eq!(

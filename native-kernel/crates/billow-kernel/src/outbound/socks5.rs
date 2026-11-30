@@ -4,12 +4,13 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::{connect_hop, handshake, tls, BoxStream, DialError, Dialed, SocksAddr, Target};
 use crate::proxies::{Proxy, Socks5Outbound};
 
 use super::tls::ClientTls;
+use super::udp::{self, PacketTransport};
 
 pub async fn dial(
     option: &Socks5Outbound,
@@ -19,8 +20,6 @@ pub async fn dial(
     tls: &ClientTls,
 ) -> Result<Dialed, DialError> {
     if !via.is_empty() {
-        // `tunnel()` is how dial_with_rest reaches a hop that itself carries a
-        // chain; calling `dial` directly for such a hop would bypass it.
         return Err(DialError::Chain(format!(
             "socks5 '{}' reached through a dialer-proxy chain: internal dispatch reached dial() instead of tunnel()",
             option.server
@@ -31,8 +30,7 @@ pub async fn dial(
     Ok(Dialed { stream, server })
 }
 
-/// Tunnel a destination through this SOCKS5 proxy (used when this proxy is
-/// the `dialer-proxy` of another hop), returning the split stream.
+/// Open a SOCKS5 CONNECT tunnel and return its read and write halves.
 pub async fn tunnel(
     option: &Socks5Outbound,
     target: &str,
@@ -40,13 +38,13 @@ pub async fn tunnel(
     via: &[&Proxy],
     timeout: Duration,
     tls: &ClientTls,
-) -> Result<(ReadHalf<BoxStream>, WriteHalf<BoxStream>), DialError> {
-    let request = Target {
+) -> Result<(tokio::io::ReadHalf<BoxStream>, tokio::io::WriteHalf<BoxStream>), DialError> {
+    let target = Target {
         host: target.to_string(),
         port,
     };
-    let dialed = dial(option, &request, via, timeout, tls).await?;
-    Ok(dialed.into_parts())
+    let dialed = dial(option, &target, via, timeout, tls).await?;
+    Ok(tokio::io::split(dialed.stream))
 }
 
 /// Negotiate SOCKS5 over a locally connected or tunnelled server stream.
@@ -220,9 +218,9 @@ async fn request<S: AsyncRead + AsyncWrite + Unpin>(
 /// the lifetime of the association and each datagram is sent to the relay the
 /// server named, wrapped in the RFC 1928 UDP request header.
 pub struct Socks5Udp {
-    socket: tokio::net::UdpSocket,
+    transport: PacketTransport,
     relay: SocketAddr,
-    _control: BoxStream,
+    control: BoxStream,
 }
 
 impl Socks5Udp {
@@ -231,14 +229,31 @@ impl Socks5Udp {
         timeout: Duration,
         tls: &ClientTls,
     ) -> Result<Socks5Udp, DialError> {
-        let (tcp, _) = connect_hop(&option.server, option.port).await?;
-        let mut control: BoxStream = if option.tls {
-            let stream = tls::wrap(tcp, &option.server, &option.tls_settings, tls)
-                .await
-                .map_err(|e| handshake("socks5-udp tls", e))?;
-            Box::new(stream)
+        Self::connect_via(option, &[], timeout, tls).await
+    }
+
+    pub(crate) async fn connect_via(
+        option: &Socks5Outbound,
+        via: &[&Proxy],
+        timeout: Duration,
+        tls: &ClientTls,
+    ) -> Result<Socks5Udp, DialError> {
+        let hops = via.get(1..).unwrap_or_default();
+        let (stream, peer): (BoxStream, Option<SocketAddr>) = if hops.is_empty() {
+            let (tcp, peer) = connect_hop(&option.server, option.port).await?;
+            (Box::new(tcp), Some(peer))
         } else {
-            Box::new(tcp)
+            let stream = udp::server_stream(&option.server, option.port, via, timeout, tls).await?;
+            (stream, None)
+        };
+        let mut control: BoxStream = if option.tls {
+            Box::new(
+                tls::wrap_stream(stream, &option.server, &option.tls_settings, tls)
+                    .await
+                    .map_err(|e| handshake("socks5-udp tls", e))?,
+            )
+        } else {
+            stream
         };
         let inner = async {
             authenticate(&mut control, option).await?;
@@ -253,32 +268,21 @@ impl Socks5Udp {
             Ok(Err(e)) => return Err(handshake("socks5-udp", e)),
             Err(_) => return Err(DialError::Timeout(timeout)),
         };
-        // The relay may be reported as 0.0.0.0 when the server does not know its
-        // external address; use the server's address in that case.
+        // An unspecified relay address refers to the SOCKS5 server itself.
         let relay = if relay.ip().is_unspecified() {
-            let ip = if let Ok(ip) = option.server.parse::<IpAddr>() {
-                ip
-            } else {
-                super::resolve(&option.server, option.port)
-                    .await
-                    .map(|addr| addr.ip())
-                    .map_err(|e| handshake("socks5-udp relay", io::Error::other(format!("{e}"))))?
+            let peer = match peer {
+                Some(peer) => peer,
+                None => super::resolve(&option.server, option.port).await?,
             };
-            SocketAddr::new(ip, relay.port())
+            SocketAddr::new(peer.ip(), relay.port())
         } else {
             relay
         };
-        let bind = if relay.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
-        let socket = super::bind_udp_str(bind)
-            .await
-            .map_err(|source| DialError::Connect {
-                addr: bind.to_string(),
-                source,
-            })?;
+        let transport = PacketTransport::connect_resolved(vec![relay], hops, timeout, tls).await?;
         Ok(Socks5Udp {
-            socket,
+            transport,
             relay,
-            _control: control,
+            control,
         })
     }
 
@@ -291,15 +295,22 @@ impl Socks5Udp {
         let mut packet = vec![0u8, 0u8, 0u8];
         packet.extend_from_slice(&SocksAddr::encode(target));
         packet.extend_from_slice(payload);
-        self.socket.send_to(&packet, self.relay).await.map(|_| ())
+        self.transport.send(&packet).await
     }
 
-    /// Receive one relayed datagram; `None` when it is not from the relay.
+    /// Receive one relayed datagram; `None` when the SOCKS5 header is invalid.
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
-        let (read, from) = self.socket.recv_from(buffer).await?;
-        if from != self.relay {
-            return Ok(None);
-        }
+        let mut probe = [0; 16];
+        let read = loop {
+            tokio::select! {
+                read = self.transport.recv(buffer) => break read?,
+                control = self.control.read(&mut probe) => {
+                    if control? == 0 {
+                        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "SOCKS5 UDP control connection closed"));
+                    }
+                }
+            }
+        };
         let Some(datagram) = super::udp::parse_datagram(&buffer[..read]) else {
             return Ok(None);
         };

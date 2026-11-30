@@ -93,6 +93,8 @@ pub struct TunnelOptions {
     /// Pinned `ShouldHijackDns`: exact targets, or an unspecified entry that
     /// matches any target on port 53.
     pub dns_hijack: Vec<SocketAddr>,
+    /// Directed broadcast address of the IPv4 subnet assigned to the device.
+    pub ipv4_broadcast: Option<std::net::Ipv4Addr>,
     /// Maximum size of each upstream TCP read.
     pub buffer_size: usize,
     /// GEO data directory, falling back to the tunnel home.
@@ -113,6 +115,7 @@ impl Default for TunnelOptions {
             udp_idle: Duration::from_secs(60),
             tcp_idle: Duration::from_secs(300),
             dns_hijack: vec![SocketAddr::from(([0, 0, 0, 0], 53))],
+            ipv4_broadcast: None,
             buffer_size: 16 * 1024,
             geodata_dir: None,
             limits: Limits {
@@ -520,6 +523,9 @@ impl Tunnel {
             closed: AtomicBool::new(false),
             runtime: Mutex::new(Some(runtime.handle().clone())),
         });
+        if let Some(core) = inner.core.upgrade() {
+            *core.device_tunnel.lock().unwrap_or_else(|error| error.into_inner()) = Arc::downgrade(&inner);
+        }
         let (udp_tx, udp_rx) = mpsc::channel::<UdpCommand>(datagram_queue.max(1));
         *inner
             .udp
@@ -691,6 +697,18 @@ impl Tunnel {
         };
         let src = SocketAddr::new(datagram.src, datagram.src_port);
         let dst = SocketAddr::new(datagram.dst, datagram.dst_port);
+        if let IpAddr::V4(ip) = dst.ip() {
+            if ip.is_broadcast() || self.inner.options.ipv4_broadcast == Some(ip) {
+                // Discovery packets addressed to the TUN's own link have no
+                // upstream destination. In particular, on a /30 they use the
+                // address immediately before the first allocatable Fake-IP.
+                self.inner
+                    .stats
+                    .dropped_inbound
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ingest::Dropped("UDP link broadcast");
+            }
+        }
         if self.inner.options.should_hijack_dns(dst) {
             if let Some(session) = self.inner.session() {
                 if let Some(dns) = session.runtime.dns.clone() {
@@ -839,32 +857,19 @@ impl Tunnel {
 
     /// Close every flow and association (a reload, or a host request).
     pub fn reset_flows(&self) {
-        self.inner
-            .tcp
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-        self.inner
-            .associations
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-        self.inner.udp_generation.fetch_add(1, Ordering::Release);
-        if let Some(sender) = self
-            .inner
-            .udp
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-        {
-            let _ = sender.try_send(UdpCommand::Reload);
+        self.inner.reset_flows();
+    }
+
+    /// Forget sockets and upstream DNS answers tied to a previous network.
+    /// Fake-IP mappings and the configured policy still belong to the device.
+    pub fn network_changed(&self) {
+        if let Some(session) = self.inner.session() {
+            if let Some(dns) = &session.runtime.dns {
+                dns.clear_cache();
+            }
+            session.connections.close_all();
         }
-        let mut queue = self
-            .inner
-            .queue
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        queue.clear();
+        self.reset_flows();
     }
 
     /// Identity line of the engine inside this tunnel. The iOS and Android
@@ -1027,6 +1032,49 @@ impl Drop for Tunnel {
 }
 
 impl Inner {
+    pub(crate) fn reset_flows(&self) {
+        if let Some(session) = self.session() {
+            let invalidate = |proxy: &crate::proxies::Proxy| match &proxy.protocol {
+                crate::proxies::Protocol::Anytls(option) => option.session_pool.invalidate(),
+                crate::proxies::Protocol::Snell(option) => {
+                    if let Some(config) = &option.v6 { config.invalidate(); }
+                }
+                _ => {}
+            };
+            session.runtime.config.proxies.iter().for_each(invalidate);
+            let providers = &session.runtime.providers;
+            for name in providers.proxy_provider_names() {
+                if let Some(slot) = providers.proxy_provider(name) {
+                    slot.snapshot().proxies.iter().for_each(invalidate);
+                }
+            }
+        }
+        self
+            .tcp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self
+            .associations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.udp_generation.fetch_add(1, Ordering::Release);
+        if let Some(sender) = self
+            .udp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            let _ = sender.try_send(UdpCommand::Reload);
+        }
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.clear();
+    }
+
     fn mss(&self, dst: IpAddr) -> u16 {
         let overhead = if dst.is_ipv4() {
             ipstack::IPV4_TCP_OVERHEAD

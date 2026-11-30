@@ -47,6 +47,15 @@ pub struct Config {
 }
 
 impl Config {
+    #[cfg(feature = "device-vpn")]
+    pub(crate) fn invalidate(&self) {
+        if let Some(pool) = &self.pool {
+            let mut idle = pool.idle.lock().unwrap_or_else(|error| error.into_inner());
+            pool.generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            idle.clear();
+        }
+    }
+
     pub(crate) fn new(mode: Mode, reuse: bool, psk: &Secret) -> Self {
         Self {
             mode,
@@ -75,6 +84,7 @@ impl Eq for Config {}
 
 #[derive(Default)]
 struct Pool {
+    generation: std::sync::atomic::AtomicU64,
     idle: Mutex<Vec<(Instant, RecordStream)>>,
 }
 
@@ -85,10 +95,10 @@ impl Pool {
         idle.pop().map(|(_, stream)| stream)
     }
 
-    fn put(self: &Arc<Self>, stream: RecordStream) {
+    fn put(self: &Arc<Self>, stream: RecordStream, generation: u64) {
         {
             let mut idle = self.idle.lock().unwrap_or_else(|error| error.into_inner());
-            if idle.len() >= POOL_SIZE {
+            if idle.len() >= POOL_SIZE || self.generation.load(std::sync::atomic::Ordering::Acquire) != generation {
                 return;
             }
             idle.push((Instant::now(), stream));
@@ -495,7 +505,7 @@ impl AsyncWrite for RecordStream {
 
 struct Connection {
     stream: Option<RecordStream>,
-    pool: Option<Arc<Pool>>,
+    pool: Option<(Arc<Pool>, u64)>,
     reply: Option<PendingReply>,
 }
 
@@ -549,7 +559,7 @@ impl PendingReply {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        if let (Some(pool), Some(mut stream)) = (&self.pool, self.stream.take()) {
+        if let (Some((pool, generation)), Some(mut stream)) = (&self.pool, self.stream.take()) {
             if self.reply.is_none()
                 && stream.sent_end
                 && stream.peer_end
@@ -558,7 +568,7 @@ impl Drop for Connection {
             {
                 stream.sent_end = false;
                 stream.peer_end = false;
-                pool.put(stream);
+                pool.put(stream, *generation);
             }
         }
     }
@@ -633,6 +643,9 @@ pub(super) async fn dial(
     config: &Config,
     target: &Target,
 ) -> Result<Dialed, DialError> {
+    let pool = config.pool.as_ref().map(|pool| {
+        (pool.clone(), pool.generation.load(std::sync::atomic::Ordering::Acquire))
+    });
     let mut header = request_header(6, target);
     if config.pool.is_some() {
         header[1] = 5;
@@ -646,7 +659,7 @@ pub(super) async fn dial(
             return Ok(Dialed {
                 stream: Box::new(Connection {
                     stream: Some(stream),
-                    pool: config.pool.clone(),
+                    pool,
                     reply: Some(PendingReply::default()),
                 }),
                 server,
@@ -660,7 +673,7 @@ pub(super) async fn dial(
     Ok(Dialed {
         stream: Box::new(Connection {
             stream: Some(stream),
-            pool: config.pool.clone(),
+            pool,
             reply: Some(PendingReply::default()),
         }),
         server,
@@ -693,7 +706,31 @@ pub struct SnellUdp(RecordStream);
 impl SnellUdp {
     pub async fn connect(option: &SnellOutbound) -> Result<Self, DialError> {
         let config = option.v6.as_ref().expect("Snell UDP is enabled for v6");
-        let mut stream = open(option, config).await?;
+        Self::associate(open(option, config).await?).await
+    }
+
+    pub(crate) async fn connect_via(
+        option: &SnellOutbound,
+        via: &[&crate::proxies::Proxy],
+        timeout: std::time::Duration,
+        tls: &super::tls::ClientTls,
+    ) -> Result<Self, DialError> {
+        if via.len() <= 1 {
+            return Self::connect(option).await;
+        }
+        let config = option.v6.as_ref().expect("Snell UDP is enabled for v6");
+        let target = super::server_target(via[0]);
+        let stream = super::connect_via_hops(&via[1..], &target, timeout, tls).await?;
+        Self::associate(RecordStream::new(
+            stream,
+            super::peer_of(via[0]),
+            option.psk.clone(),
+            config,
+        ))
+        .await
+    }
+
+    async fn associate(mut stream: RecordStream) -> Result<Self, DialError> {
         async {
             send_header(&mut stream, &[1, 6, 0]).await?;
             read_reply(&mut stream).await

@@ -975,35 +975,32 @@ fn every_unimplemented_proxy_option_is_rejected_with_its_field() {
 }
 
 
-/// `udp: true` with a `dialer-proxy` must be explicit about the hop: a UDP
-/// association can only be carried by a SOCKS5 hop, and a longer chain is not
-/// implemented. Both cases fail at load time so `--check` shows it, instead of
-/// a UDP association silently dialling the server directly.
+/// Native UDP needs a UDP-capable relay, while stream-framed UDP needs a TCP hop.
 #[test]
-fn udp_with_a_dialer_proxy_requires_one_socks5_hop() {
-    let socks_hop = |extra: &str| {
+fn udp_dialer_proxy_accepts_packet_and_stream_chains() {
+    let profile = |exit: &str, hops: &str| {
         format!(
-            "proxies:\n  - {{name: exit, type: ss, server: 127.0.0.1, port: 1, cipher: aes-256-gcm, password: p, udp: true, dialer-proxy: hop}}\n  - {{name: hop, type: socks5, server: 127.0.0.1, port: 2{extra}}}\nrules: ['MATCH,exit']\n"
+            "proxies:\n  - {{name: exit, {exit}, server: 127.0.0.1, port: 1, udp: true, dialer-proxy: hop}}\n{hops}rules: ['MATCH,exit']\n"
         )
     };
-    assert_eq!(proxy_err(&socks_hop("")), "ok", "a single socks5 hop is supported");
-    let loaded = load_config(&socks_hop(""), "t").unwrap();
-    assert!(loaded.config.proxies[0].udp_enabled());
-
-    // A hop without a UDP association is refused, naming both sides.
-    let e = proxy_err(
-        "proxies:\n  - {name: exit, type: ss, server: 127.0.0.1, port: 1, cipher: aes-256-gcm, password: p, udp: true, dialer-proxy: hop}\n  - {name: hop, type: vless, server: 127.0.0.1, port: 2, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, tls: true}\nrules: ['MATCH,exit']\n",
+    let ss = "type: ss, cipher: aes-256-gcm, password: p";
+    let anytls = "  - {name: hop, type: anytls, server: 127.0.0.1, port: 2, password: p, udp: true, dialer-proxy: outer}\n  - {name: outer, type: socks5, server: 127.0.0.1, port: 3}\n";
+    assert_eq!(proxy_err(&profile(ss, anytls)), "ok");
+    assert_eq!(proxy_err(&profile("type: socks5", anytls)), "ok");
+    let only_tcp = "  - {name: hop, type: http, server: 127.0.0.1, port: 2}\n";
+    assert_eq!(
+        proxy_err(&profile("type: trojan, password: p", only_tcp)),
+        "ok"
     );
+    assert_eq!(
+        proxy_err(&profile(&format!("{ss}, udp-over-tcp: true"), only_tcp)),
+        "ok"
+    );
+    let e = proxy_err(&profile(ss, only_tcp));
     assert!(e.starts_with("unsupported"), "{e}");
     assert!(e.contains("proxies[0] (name=exit, type=ss)"), "{e}");
-    assert!(e.contains("dialer-proxy' 'hop' (type=vless)"), "{e}");
-    assert!(e.contains("only a socks5 hop can carry a UDP association"), "{e}");
-
-    // A second hop would need nested associations.
-    let e = proxy_err(
-        "proxies:\n  - {name: exit, type: ss, server: 127.0.0.1, port: 1, cipher: aes-256-gcm, password: p, udp: true, dialer-proxy: hop}\n  - {name: hop, type: socks5, server: 127.0.0.1, port: 2, dialer-proxy: hop2}\n  - {name: hop2, type: socks5, server: 127.0.0.1, port: 3}\nrules: ['MATCH,exit']\n",
-    );
-    assert!(e.contains("multi-hop 'dialer-proxy' chain is not implemented"), "{e}");
+    assert!(e.contains("dialer-proxy' 'hop' (type=http)"), "{e}");
+    assert!(e.contains("the hop cannot relay UDP"), "{e}");
 
     // TCP-only proxies keep the old behaviour (the chain is validated at dial
     // time); `udp: false` does not trigger the UDP rule.
@@ -2497,17 +2494,17 @@ fn t27_quic_transport_tuning_is_parsed() {
 }
 
 #[test]
-fn t27_socks5_udp_is_accepted_and_chain_is_named() {
+fn socks5_udp_is_accepted_with_and_without_a_dialer() {
     let loaded = load_config(
         "proxies:\n  - {name: s, type: socks5, server: 127.0.0.1, port: 1080, udp: true}\nrules: ['MATCH,s']\n",
         "t",
     )
     .expect("socks5 UDP association loads");
     assert!(loaded.config.proxies[0].udp_enabled());
-    let error = proxy_err(
+    let result = proxy_err(
         "proxies:\n  - {name: s, type: socks5, server: 127.0.0.1, port: 1080, udp: true, dialer-proxy: hop}\n  - {name: hop, type: socks5, server: 127.0.0.1, port: 1081}\nrules: ['MATCH,s']\n",
     );
-    assert!(error.contains("option 'udp' with 'dialer-proxy'"), "{error}");
+    assert_eq!(result, "ok");
 }
 
 #[test]

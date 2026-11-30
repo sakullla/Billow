@@ -63,17 +63,18 @@ fn check_validates_a_tun_configuration_without_creating_a_device() {
 #[test]
 fn a_rejected_tun_shape_exits_non_zero_with_its_name() {
     let yaml = format!(
-        "mixed-port: {}\ntun: {{enable: true, stack: system}}\nrules: ['MATCH,DIRECT']\n",
+        "mixed-port: {}\ntun: {{enable: true, stack: invalid-test-stack}}\nrules: ['MATCH,DIRECT']\n",
         free_port()
     );
     let dir = config_dir("reject", &yaml);
     let output = Command::new(env!("CARGO_BIN_EXE_billow-kernel"))
         .arg(dir.join("config.yaml"))
-        .arg("--check")
+        .args(["--check", "--port", "0"])
         .output()
         .expect("run the CLI");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "stderr={stderr}");
-    assert!(stderr.contains("tun.stack 'system'"), "{stderr}");
+    assert!(stderr.contains("[unsupported]"), "{stderr}");
+    assert!(stderr.contains("tun.stack 'invalid-test-stack'"), "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }

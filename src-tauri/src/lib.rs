@@ -1392,21 +1392,19 @@ async fn ios_vpn_prepare_active(
         return Err(ios_vpn::IosVpnError::not_ios_error());
     }
     let rust_tunnel = engine.as_deref() == Some("rust") || Engine::packaged() == Some(Engine::Rust);
-    let staging_app = app.clone();
-    let (staged_version, staged_dir) =
-        tauri::async_runtime::spawn_blocking(move || {
-            stage_ios_config(&staging_app, version.as_deref(), rust_tunnel)
-        })
-        .await
-        .map_err(|error| ios_vpn::IosVpnError::host(format!("staging task failed: {error}")))??;
-    ios_vpn::ios_vpn_prepare(staged_version, staged_dir, engine).await
+    tauri::async_runtime::spawn_blocking(move || {
+        let (version, directory) = stage_ios_config(&app, version.as_deref(), rust_tunnel)?;
+        ios_vpn::prepare_staged(&version, &directory.path().to_string_lossy(), engine.as_deref())
+    })
+    .await
+    .map_err(|error| ios_vpn::IosVpnError::host(format!("staging task failed: {error}")))?
 }
 
 fn stage_ios_config(
     app: &AppHandle,
     version: Option<&str>,
     rust_tunnel: bool,
-) -> Result<(String, String), ios_vpn::IosVpnError> {
+) -> Result<(String, tempfile::TempDir), ios_vpn::IosVpnError> {
     let yaml = with_profile(app, |session| session.book.effective_config())
         .map_err(ios_vpn::IosVpnError::host)?;
     PacketStaging::new(app)?.stage(&yaml, version, rust_tunnel)
@@ -1431,15 +1429,11 @@ impl PacketStaging {
     fn with_staged_rust_resources(&self, yaml: &str, perform: impl FnOnce(&str, &str) -> Result<(), ios_vpn::IosVpnError>)
         -> Result<(), ios_vpn::IosVpnError> {
         let (version, directory) = self.stage(yaml, None, true)?;
-        let result = perform(&version, &directory);
-        if let Err(error) = std::fs::remove_dir_all(&directory) {
-            eprintln!("Packet Tunnel staging cleanup: {error}");
-        }
-        result
+        perform(&version, &directory.path().to_string_lossy())
     }
 
     fn stage(&self, yaml: &str, version: Option<&str>, rust_tunnel: bool)
-        -> Result<(String, String), ios_vpn::IosVpnError> {
+        -> Result<(String, tempfile::TempDir), ios_vpn::IosVpnError> {
         use sha2::{Digest, Sha256};
         let mut value: serde_yaml::Value = serde_yaml::from_str(yaml).map_err(|error| {
             ios_vpn::IosVpnError::host(format!("Packet Tunnel staging: effective config is not YAML: {error}"))
@@ -1462,24 +1456,21 @@ impl PacketStaging {
             || version.contains("..") {
             return Err(ios_vpn::IosVpnError::host("Invalid Packet Tunnel resource version"));
         }
-        let staging = self.cache.join("ios-staging").join(&version);
-        if staging.exists() {
-            std::fs::remove_dir_all(&staging).map_err(|error| {
-                ios_vpn::IosVpnError::host(format!("Packet Tunnel staging: clear {}: {error}", staging.display()))
-            })?;
-        }
-        std::fs::create_dir_all(&staging).map_err(|error| {
-            ios_vpn::IosVpnError::host(format!("Packet Tunnel staging: create {}: {error}", staging.display()))
-        })?;
-        stage_provider_files(&mut value, &self.home, &staging)?;
-        bundled_geo::stage_ios(&self.geo, &self.home, &self.cache.join("bundled-geo"), &staging).map_err(ios_vpn::IosVpnError::host)?;
+        let root = self.cache.join("ios-staging");
+        std::fs::create_dir_all(&root)
+            .map_err(|error| ios_vpn::IosVpnError::host(format!("create staging root: {error}")))?;
+        let directory = tempfile::Builder::new().prefix("resources-").tempdir_in(&root)
+            .map_err(|error| ios_vpn::IosVpnError::host(format!("create resource staging directory: {error}")))?;
+        let staging = directory.path();
+        stage_provider_files(&mut value, &self.home, staging)?;
+        bundled_geo::stage_ios(&self.geo, &self.home, &self.cache.join("bundled-geo"), staging).map_err(ios_vpn::IosVpnError::host)?;
         let staged_yaml = serde_yaml::to_string(&value).map_err(|error| {
             ios_vpn::IosVpnError::host(format!("Packet Tunnel staging: serialize config: {error}"))
         })?;
         std::fs::write(staging.join("config.yaml"), staged_yaml).map_err(|error| {
             ios_vpn::IosVpnError::host(format!("Packet Tunnel staging: write config.yaml: {error}"))
         })?;
-        Ok((version, staging.to_string_lossy().to_string()))
+        Ok((version, directory))
     }
 }
 

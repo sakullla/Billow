@@ -516,9 +516,6 @@ fn tcp_dns_answers_a_query_sent_with_fin() {
 fn stop_releases_the_fd_and_every_flow() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let target = listener.local_addr().expect("addr");
-    let server = std::thread::spawn(move || {
-        let _ = listener.accept();
-    });
     let device = Device::start(&direct_config(), TunnelOptions::default());
     let port = device.next_port();
     device.send_tcp(port, target, 1, 0, FLAG_SYN, &[]);
@@ -536,7 +533,6 @@ fn stop_releases_the_fd_and_every_flow() {
     assert_eq!(stats.tunnel.tcp_flows, 0, "flows are released: {stats:?}");
     // Idempotent: a host that stops twice (disconnect then drop) is safe.
     device.vpn.stop();
-    let _ = server.join();
 }
 
 #[test]

@@ -392,6 +392,8 @@ pub(crate) struct ControlCore {
     runtime_handle: Mutex<Option<tokio::runtime::Handle>>,
     listener_updates: watch::Sender<Option<Arc<InboundListeners>>>,
     pub(crate) controller_updates: watch::Sender<crate::controller::TcpControllers>,
+    #[cfg(feature = "device-vpn")]
+    pub(crate) device_tunnel: Mutex<std::sync::Weak<crate::tunnel::Inner>>,
     dns_updates: watch::Sender<Option<DnsListeners>>,
     reload_lock: Mutex<()>,
     #[cfg(feature = "desktop-tun")]
@@ -807,6 +809,8 @@ impl Kernel {
             connections,
             runtime_handle: Mutex::new(Some(runtime_handle.clone())),
             controller_updates,
+            #[cfg(feature = "device-vpn")]
+            device_tunnel: Mutex::new(std::sync::Weak::new()),
             listener_updates,
             dns_updates,
             reload_lock: Mutex::new(()),
@@ -2465,8 +2469,8 @@ async fn serve_udp_associate_inner(
     let in_type = if forwarding { InType::Tunnel } else { InType::Socks5 };
     let forced_proxy = entry.and_then(|entry| entry.proxy);
     macro_rules! resolve_chain {
-        ($proxy:ident, $network:expr, $failed:ident) => {{
-            match context.runtime.groups.proxy_chain(&$proxy, $network) {
+        ($proxy:ident, $failed:ident) => {{
+            match context.runtime.groups.proxy_chain(&$proxy, NetworkKind::Udp) {
                 Ok(chain) => chain,
                 Err(error) => {
                     warn!(session = id, proxy = %$proxy.name, "UDP dialer-proxy: {error}");
@@ -2475,6 +2479,19 @@ async fn serve_udp_associate_inner(
                 }
             }
         }};
+    }
+
+    let mut association_proxies: std::collections::HashMap<
+        &'static str,
+        Arc<crate::proxies::Proxy>,
+    > = Default::default();
+    macro_rules! reset_on_proxy_change {
+        ($association:ident, $proxy:ident) => {
+            if association_proxies.get($proxy.type_name()) != Some(&$proxy) {
+                $association = None;
+                association_proxies.insert($proxy.type_name(), $proxy.clone());
+            }
+        };
     }
 
     let mut client_udp: Option<SocketAddr> = None;
@@ -2489,7 +2506,7 @@ async fn serve_udp_associate_inner(
     let mut direct_peer = None;
     let mut socks5: Option<outbound::socks5::Socks5Udp> = None;
     let mut ss: Option<outbound::udp::SsUdp> = None;
-    let mut vless: Option<outbound::udp::VlessUdp> = None;
+    let mut vless: Option<outbound::udp::StreamRelay> = None;
     let mut vmess: Option<outbound::udp::VmessUdp> = None;
     let mut trojan: Option<outbound::udp::TrojanUdp> = None;
     let mut ssr: Option<outbound::udp::SsrUdp> = None;
@@ -2842,16 +2859,15 @@ async fn serve_udp_associate_inner(
                     }
                     Some(proxy) => match &proxy.protocol {
                         crate::proxies::Protocol::Socks5(option) if option.udp => {
+                            reset_on_proxy_change!(socks5, proxy);
                             if socks5.is_none() {
-                                if resolve_chain!(proxy, NetworkKind::Udp, failed).len() > 1 {
-                                    warn!(session = id, proxy = %proxy.name, "UDP transport cannot use a dialer-proxy hop");
-                                    failed = true;
-                                    continue;
-                                }
+                                let chain = resolve_chain!(proxy, failed);
+                                let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                 match outbound::with_dialer(
                                     proxy.dialer.clone(),
-                                    outbound::socks5::Socks5Udp::connect(
+                                    outbound::socks5::Socks5Udp::connect_via(
                                         option,
+                                        &hops,
                                         limits.dial_timeout,
                                         &context.runtime.tls,
                                     ),
@@ -2883,7 +2899,7 @@ async fn serve_udp_associate_inner(
                                 target: outgoing.clone(),
                             };
                             if !uot_map.contains_key(&key) {
-                                let chain = resolve_chain!(proxy, NetworkKind::Tcp, failed);
+                                let chain = resolve_chain!(proxy, failed);
                                 let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                 match outbound::with_dialer(
                                     proxy.dialer.clone(),
@@ -2918,8 +2934,9 @@ async fn serve_udp_associate_inner(
                             send_on_uot(&mut uot_map, &key, payload).await
                         }
                         crate::proxies::Protocol::Vless(option) if option.udp => {
+                            reset_on_proxy_change!(vless, proxy);
                             if vless.is_none() {
-                                let chain = resolve_chain!(proxy, NetworkKind::Tcp, failed);
+                                let chain = resolve_chain!(proxy, failed);
                                 let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                 match outbound::udp::VlessUdp::connect(
                                     option,
@@ -2930,7 +2947,11 @@ async fn serve_udp_associate_inner(
                                 .await
                                 {
                                     Ok(association) => {
-                                        vless = Some(association);
+                                        let (reader, writer) = association.into_halves();
+                                        vless = Some(outbound::udp::StreamRelay::from_halves(
+                                            outbound::udp::StreamReader::Vless(reader),
+                                            outbound::udp::StreamWriter::Vless(writer),
+                                        ));
                                         vless_buf = Some(vec![0u8; outbound::udp::MAX_DATAGRAM]);
                                     }
                                     Err(e) => {
@@ -2940,6 +2961,27 @@ async fn serve_udp_associate_inner(
                                     }
                                 }
                             }
+                            let outgoing = if option.packet_addr && !option.xudp && outgoing.host.parse::<IpAddr>().is_err() {
+                                match proxy_udp_destination(
+                                    context,
+                                    proxy.dialer.ip_version,
+                                    &outgoing.host,
+                                    ip,
+                                    outgoing.port,
+                                ).await {
+                                    Ok(address) => outbound::Target {
+                                        host: address.ip().to_string(),
+                                        port: address.port(),
+                                    },
+                                    Err(error) => {
+                                        warn!(session = id, proxy = %proxy.name, "vless UDP destination: {error}");
+                                        failed = true;
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                outgoing
+                            };
                             vless
                                 .as_mut()
                                 .expect("connected above")
@@ -2952,7 +2994,7 @@ async fn serve_udp_associate_inner(
                                 target: outgoing.clone(),
                             };
                             if !uot_map.contains_key(&key) {
-                                let chain = resolve_chain!(proxy, NetworkKind::Tcp, failed);
+                                let chain = resolve_chain!(proxy, failed);
                                 let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                 match outbound::with_dialer(
                                     proxy.dialer.clone(),
@@ -2991,7 +3033,7 @@ async fn serve_udp_associate_inner(
                                 // XUDP and packet-addr carry the destination per
                                 // frame, so one association serves every target.
                                 if vmess.is_none() {
-                                    let chain = resolve_chain!(proxy, NetworkKind::Tcp, failed);
+                                    let chain = resolve_chain!(proxy, failed);
                                     let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                     match outbound::with_dialer(
                                         proxy.dialer.clone(),
@@ -3030,7 +3072,7 @@ async fn serve_udp_associate_inner(
                                     target: outgoing.clone(),
                                 };
                                 if !uot_map.contains_key(&key) {
-                                    let chain = resolve_chain!(proxy, NetworkKind::Tcp, failed);
+                                    let chain = resolve_chain!(proxy, failed);
                                     let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                     match outbound::with_dialer(
                                         proxy.dialer.clone(),
@@ -3069,8 +3111,9 @@ async fn serve_udp_associate_inner(
                             }
                         }
                         crate::proxies::Protocol::Shadowsocks(option) if option.udp => {
+                            reset_on_proxy_change!(ss, proxy);
                             if ss.is_none() {
-                                let chain = resolve_chain!(proxy, NetworkKind::Udp, failed);
+                                let chain = resolve_chain!(proxy, failed);
                                 let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                             match outbound::with_dialer(
                                 proxy.dialer.clone(),
@@ -3097,8 +3140,9 @@ async fn serve_udp_associate_inner(
                             ss.as_mut().expect("connected above").send(&outgoing, payload).await
                         }
                         crate::proxies::Protocol::Trojan(option) if option.udp => {
+                            reset_on_proxy_change!(trojan, proxy);
                             if trojan.is_none() {
-                                let chain = resolve_chain!(proxy, NetworkKind::Tcp, failed);
+                                let chain = resolve_chain!(proxy, failed);
                                 let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                 match outbound::with_dialer(
                                     proxy.dialer.clone(),
@@ -3125,8 +3169,9 @@ async fn serve_udp_associate_inner(
                             trojan.as_mut().expect("connected above").send(&outgoing, payload).await
                         }
                         crate::proxies::Protocol::Ssr(option) if option.udp => {
+                            reset_on_proxy_change!(ssr, proxy);
                             if ssr.is_none() {
-                                let chain = resolve_chain!(proxy, NetworkKind::Udp, failed);
+                                let chain = resolve_chain!(proxy, failed);
                                 let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                 match outbound::with_dialer(
                                     proxy.dialer.clone(),
@@ -3159,20 +3204,20 @@ async fn serve_udp_associate_inner(
                             // The pinned relay binds one association to one
                             // target, so a new destination replaces the
                             // association (and its in-flight replies).
-                            let reuse = gost_target.as_ref() == Some(&outgoing);
+                            reset_on_proxy_change!(gost, proxy);
+                            let reuse = gost.is_some() && gost_target.as_ref() == Some(&outgoing);
                             if !reuse {
                                 gost = None;
                                 gost_target = None;
-                                if resolve_chain!(proxy, NetworkKind::Udp, failed).len() > 1 {
-                                    warn!(session = id, proxy = %proxy.name, "UDP transport cannot use a dialer-proxy hop");
-                                    failed = true;
-                                    continue;
-                                }
+                                let chain = resolve_chain!(proxy, failed);
+                                let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                 match outbound::with_dialer(
                                     proxy.dialer.clone(),
-                                    outbound::gost_relay::GostRelayUdp::connect(
+                                    outbound::gost_relay::GostRelayUdp::connect_via(
                                         option,
                                         &outgoing,
+                                        &hops,
+                                        limits.dial_timeout,
                                         &context.runtime.tls,
                                     ),
                                 )
@@ -3193,6 +3238,7 @@ async fn serve_udp_associate_inner(
                             gost.as_mut().expect("connected above").send(payload).await
                         }
                         crate::proxies::Protocol::Masque(option) if option.udp => {
+                            reset_on_proxy_change!(masque, proxy);
                             if masque.is_none() {
                                 match outbound::with_dialer(
                                     proxy.dialer.clone(),
@@ -3223,13 +3269,11 @@ async fn serve_udp_associate_inner(
                         }
                         crate::proxies::Protocol::Snell(option) if option.udp => {
                             if snell.as_ref().is_none_or(|(name, _)| name != &proxy.name) {
-                                if resolve_chain!(proxy, NetworkKind::Udp, failed).len() > 1 {
-                                    warn!(session = id, proxy = %proxy.name, "UDP transport cannot use a dialer-proxy hop");
-                                    failed = true;
-                                    continue;
-                                }
+                                let chain = resolve_chain!(proxy, failed);
+                                let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                 let connect = outbound::with_dialer(
-                                    proxy.dialer.clone(), outbound::snell_v6::SnellUdp::connect(option),
+                                    proxy.dialer.clone(),
+                                    outbound::snell_v6::SnellUdp::connect_via(option, &hops, limits.dial_timeout, &context.runtime.tls),
                                 );
                                 match tokio::time::timeout(limits.dial_timeout, connect).await {
                                     Ok(Ok(association)) => {
@@ -3246,8 +3290,9 @@ async fn serve_udp_associate_inner(
                             snell.as_mut().expect("connected above").1.send(&outgoing, payload).await
                         }
                         crate::proxies::Protocol::Sudoku(option) if option.udp => {
+                            reset_on_proxy_change!(sudoku, proxy);
                             if sudoku.is_none() {
-                                let chain = resolve_chain!(proxy, NetworkKind::Tcp, failed);
+                                let chain = resolve_chain!(proxy, failed);
                                 let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                 match outbound::with_dialer(
                                     proxy.dialer.clone(),
@@ -3278,8 +3323,9 @@ async fn serve_udp_associate_inner(
                                 .await
                         }
                         crate::proxies::Protocol::TrustTunnel(option) if option.udp => {
+                            reset_on_proxy_change!(trusttunnel, proxy);
                             if trusttunnel.is_none() {
-                                let chain = resolve_chain!(proxy, NetworkKind::Tcp, failed);
+                                let chain = resolve_chain!(proxy, failed);
                                 let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                 match outbound::with_dialer(
                                     proxy.dialer.clone(),
@@ -3336,6 +3382,7 @@ async fn serve_udp_associate_inner(
                                 .await
                         }
                         crate::proxies::Protocol::ShadowQuic(option) => {
+                            reset_on_proxy_change!(shadowquic, proxy);
                             if shadowquic.is_none() {
                                 match outbound::shadowquic::ShadowQuicUdp::connect(
                                     option,
@@ -3365,8 +3412,9 @@ async fn serve_udp_associate_inner(
                             // Hysteria v1 always enables UDP in the pinned
                             // outbound (`ProxyInfo.UDP: true`): one `udp=1`
                             // session carries every destination.
+                            reset_on_proxy_change!(hysteria, proxy);
                             if hysteria.is_none() {
-                                let chain = resolve_chain!(proxy, NetworkKind::Udp, failed);
+                                let chain = resolve_chain!(proxy, failed);
                                 let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                 match outbound::with_dialer(
                                     proxy.dialer.clone(),
@@ -3400,8 +3448,9 @@ async fn serve_udp_associate_inner(
                             // Hysteria2 UDP is always enabled in the pinned
                             // outbound: one QUIC datagram session serves every
                             // destination, so the association is reused.
+                            reset_on_proxy_change!(hysteria2, proxy);
                             if hysteria2.is_none() {
-                                let chain = resolve_chain!(proxy, NetworkKind::Udp, failed);
+                                let chain = resolve_chain!(proxy, failed);
                                 let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                 match outbound::with_dialer(
                                     proxy.dialer.clone(),
@@ -3438,7 +3487,7 @@ async fn serve_udp_associate_inner(
                                     target: outgoing.clone(),
                                 };
                                 if !uot_map.contains_key(&key) {
-                                    let chain = resolve_chain!(proxy, NetworkKind::Udp, failed);
+                                    let chain = resolve_chain!(proxy, failed);
                                     let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                     match outbound::with_dialer(
                                         proxy.dialer.clone(),
@@ -3472,8 +3521,9 @@ async fn serve_udp_associate_inner(
                                 }
                                 send_on_uot(&mut uot_map, &key, payload).await
                             } else {
+                                reset_on_proxy_change!(tuic, proxy);
                                 if tuic.is_none() {
-                                    let chain = resolve_chain!(proxy, NetworkKind::Udp, failed);
+                                    let chain = resolve_chain!(proxy, failed);
                                     let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                     match outbound::with_dialer(
                                         proxy.dialer.clone(),

@@ -1184,13 +1184,10 @@ fn vless_outbound_over_tls_reaches_the_receiving_side_through_mihomo() {
             "  - {{name: p0, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, tls: true, skip-cert-verify: true}}\n"
         ));
         let marker = "marker-vless-through-mihomo";
-        let status = connect_while(
-            running.proxy,
-            &format!("127.0.0.1:{}", sink.port),
-            marker.as_bytes(),
-            || expect_marker("vless", sink, marker),
-        );
+        let (status, back) = connect(running.proxy, &format!("127.0.0.1:{}", sink.port), marker.as_bytes());
         assert_eq!(status, "HTTP/1.1 200 Connection Established");
+        expect_marker("vless", sink, marker);
+        assert!(back.first().is_some_and(u8::is_ascii_graphic), "unexpected VLESS response prefix: {back:?}");
     });
 }
 
@@ -1714,6 +1711,130 @@ fn trojan_udp_wrong_password_never_reaches_the_echo() {
     });
 }
 
+
+#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
+#[test]
+fn socks5_udp_uses_an_anytls_dialer_group() {
+    let hop_port = free_port();
+    let listeners = listener(
+        "anytls",
+        hop_port,
+        &format!(", certificate: CERT, private-key: KEY, users: {{user1: '{ANYTLS_PASSWORD}'}}"),
+    );
+    with_udp_peer("socks5-udp-via-anytls", &listeners, |_mihomo, _| {
+        let (exit, _) = Kernel::start_from_yaml(
+            &format!("mixed-port: {}\nrules: ['MATCH,DIRECT']\n", free_port()),
+            None,
+            Limits::default(),
+        )
+        .unwrap();
+        let exit_port = exit.listen_addr().port();
+        let yaml = format!(
+            "mixed-port: {}\nlog-level: warn\nproxies:\n  - {{name: p0, type: socks5, server: 127.0.0.1, port: {exit_port}, udp: true, dialer-proxy: hop}}\n  - {{name: at, type: anytls, server: 127.0.0.1, port: {hop_port}, password: '{ANYTLS_PASSWORD}', sni: localhost, skip-cert-verify: true, udp: true}}\nproxy-groups:\n  - {{name: hop, type: select, proxies: [at]}}\nrules: ['MATCH,p0']\n",
+            free_port(),
+        );
+        let (mut client, _) = Kernel::start_from_yaml(&yaml, None, Limits::default()).unwrap();
+        let echo = UdpEcho::start();
+        let target = SocketAddr::from(([127, 0, 0, 1], echo.port));
+        let (_control, relay) = udp_associate(client.listen_addr());
+        let payload = b"socks5-udp-via-anytls";
+        send_datagram(relay, target, payload);
+        assert_eq!(echo.received(), vec![payload.to_vec()]);
+        client.stop().unwrap();
+
+        #[cfg(feature = "device-vpn")]
+        verify_tun_udp_chain(&yaml, target);
+
+        let nested = yaml.replace(
+            "udp: true}\nproxy-groups:",
+            &format!("udp: true, dialer-proxy: outer}}\n  - {{name: outer, type: socks5, server: 127.0.0.1, port: {exit_port}}}\nproxy-groups:"),
+        );
+        let (mut client, _) = Kernel::start_from_yaml(&nested, None, Limits::default()).unwrap();
+        let (_control, relay) = udp_associate(client.listen_addr());
+        send_datagram(relay, target, b"socks5-udp-via-anytls-and-socks5");
+        client.stop().unwrap();
+
+        let bad_yaml = yaml.replace(ANYTLS_PASSWORD, "wrong-password");
+        let (mut blocked, _) = Kernel::start_from_yaml(&bad_yaml, None, Limits::default()).unwrap();
+        let (_control, relay) = udp_associate(blocked.listen_addr());
+        assert!(try_datagram(relay, target, b"must-not-bypass-the-hop").is_none());
+        assert!(!echo
+            .received()
+            .iter()
+            .any(|packet| packet == b"must-not-bypass-the-hop"));
+        blocked.stop().unwrap();
+    });
+}
+
+#[cfg(feature = "device-vpn")]
+fn verify_tun_udp_chain(yaml: &str, target: SocketAddr) {
+    use billow_kernel::outbound::ipstack;
+    use billow_kernel::tunnel::{Ingest, PacketSink, Tunnel, TunnelOptions};
+
+    struct Sink(std::sync::mpsc::Sender<Vec<u8>>);
+    impl PacketSink for Sink {
+        fn emit(&self, packet: &[u8]) -> bool {
+            self.0.send(packet.to_vec()).is_ok()
+        }
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let device = Tunnel::start(
+        yaml,
+        PathBuf::from("."),
+        TunnelOptions::default(),
+        Some(Arc::new(Sink(tx))),
+    )
+    .unwrap();
+    let source = "10.0.0.2".parse().unwrap();
+    let payload = b"tun-udp-via-anytls";
+    let packet =
+        ipstack::build_udp_packet(source, target.ip(), 50000, target.port(), payload, 64).unwrap();
+    assert_eq!(device.ingest(&packet), Ingest::Accepted);
+    let reply = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("UDP reply via TUN");
+    let ip = ipstack::parse_ip_packet(&reply).unwrap();
+    let udp = ipstack::parse_udp(&ip).unwrap();
+    assert_eq!((ip.src, udp.src_port), (target.ip(), target.port()));
+    assert_eq!((ip.dst, udp.dst_port), (source, 50000));
+    assert_eq!(udp.payload, payload);
+    device.stop();
+}
+
+#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
+#[test]
+fn quic_udp_uses_an_anytls_dialer() {
+    let hop = free_port();
+    let port = free_port();
+    let tuic = free_port();
+    let anytls = listener(
+        "anytls",
+        hop,
+        &format!(", certificate: CERT, private-key: KEY, users: {{user1: '{ANYTLS_PASSWORD}'}}"),
+    );
+    let quic = format!(
+        "  - {{name: hy2, type: hysteria2, listen: 127.0.0.1, port: {port}, certificate: CERT, private-key: KEY, users: {{alice: '{HYSTERIA2_PASSWORD}'}}}}\n  - {{name: tuic, type: tuic, listen: 127.0.0.1, port: {tuic}, certificate: CERT, private-key: KEY, users: {{{TUIC_UUID}: '{TUIC_PASSWORD}'}}}}\n"
+    );
+    with_udp_peer("quic-udp-anytls-hop", &anytls, |_mihomo, _| {
+        with_udp_quic_peer("quic-udp-anytls-exit", &quic, |_mihomo, ports| {
+            for exit in [
+                format!("type: hysteria2, port: {}, password: '{HYSTERIA2_PASSWORD}'", ports[0]),
+                format!("type: tuic, port: {}, uuid: {TUIC_UUID}, password: '{TUIC_PASSWORD}'", ports[1]),
+                format!("type: tuic, port: {}, uuid: {TUIC_UUID}, password: '{TUIC_PASSWORD}', udp-over-stream: true", ports[1]),
+            ] {
+                let (running, _) = start_kernel(&format!(
+                    "  - {{name: p0, {exit}, server: 127.0.0.1, skip-cert-verify: true, dialer-proxy: hop}}\n  - {{name: hop, type: anytls, server: 127.0.0.1, port: {hop}, password: '{ANYTLS_PASSWORD}', sni: localhost, skip-cert-verify: true, udp: true}}\n"
+                ));
+                let echo = UdpEcho::start();
+                let target = SocketAddr::from(([127, 0, 0, 1], echo.port));
+                let (_control, relay) = udp_associate(running.proxy);
+                let payload = vec![0xa5; 2000];
+                assert_eq!(udp_exchange_retry(relay, target, &payload), payload, "{exit}");
+            }
+        });
+    });
+}
 
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
 #[test]
@@ -4092,6 +4213,50 @@ fn sudoku_multiplex_handles_concurrent_streams() {
         }
         assert!(sink.wait_marker("marker-sudoku-mux-concurrent-0", Duration::from_secs(10)));
         assert!(sink.wait_marker("marker-sudoku-mux-concurrent-1", Duration::from_secs(10)));
+    });
+}
+
+#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
+#[test]
+fn vless_udp_crosses_a_dialer_chain_in_both_roles() {
+    let vless_port = free_port();
+    let anytls_port = free_port();
+    let anytls = listener(
+        "anytls",
+        anytls_port,
+        &format!(", certificate: CERT, private-key: KEY, users: {{user1: '{ANYTLS_PASSWORD}'}}"),
+    );
+    let vless = listener(
+        "vless",
+        vless_port,
+        &format!(", certificate: CERT, private-key: KEY, users: [{{username: u1, uuid: {UUID}}}]"),
+    );
+    with_udp_peer("vless-chain-anytls-peer", &anytls, |_mihomo, _| {
+        with_udp_quic_peer("vless-chain-vless-peer", &vless, |_mihomo, _| {
+            let (socks, _) = Kernel::start_from_yaml(
+                &format!("mixed-port: {}\nrules: ['MATCH,DIRECT']\n", free_port()),
+                None,
+                Limits::default(),
+            )
+            .unwrap();
+            let vless = format!("type: vless, server: 127.0.0.1, port: {vless_port}, uuid: {UUID}, tls: true, skip-cert-verify: true, udp: true");
+            for encoding in ["", ", packet-encoding: packetaddr"] {
+                let (exit, _) = start_kernel(&format!(
+                    "  - {{name: p0, {vless}{encoding}, dialer-proxy: hop}}\n  - {{name: hop, type: anytls, server: 127.0.0.1, port: {anytls_port}, password: '{ANYTLS_PASSWORD}', sni: localhost, skip-cert-verify: true, udp: true}}\n"
+                ));
+                let (front, _) = start_kernel(&format!(
+                    "  - {{name: p0, type: socks5, server: 127.0.0.1, port: {}, udp: true, dialer-proxy: hop}}\n  - {{name: hop, {vless}{encoding}}}\n",
+                    socks.listen_addr().port(),
+                ));
+                for client in [exit, front] {
+                    let echo = UdpEcho::start();
+                    let target = SocketAddr::from(([127, 0, 0, 1], echo.port));
+                    let (_control, relay) = udp_associate(client.proxy);
+                    send_datagrams(relay, target, &[b"first", b"second", b"third"]);
+                    assert_eq!(echo.received().len(), 3);
+                }
+            }
+        });
     });
 }
 

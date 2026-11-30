@@ -1010,6 +1010,163 @@ impl AsyncUdpSocket for LayeredSocket {
     }
 }
 
+/// Bridge Quinn's poll-based socket to a UDP association without opening a
+/// local route to the peer. The queue bounds the work held by the endpoint.
+#[derive(Debug)]
+struct RelayedSocket {
+    peer: SocketAddr,
+    outgoing: tokio::sync::mpsc::Sender<Vec<u8>>,
+    incoming: Mutex<tokio::sync::mpsc::Receiver<io::Result<Vec<u8>>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl RelayedSocket {
+    fn new(
+        peer: SocketAddr,
+        mut association: super::udp::PacketTransport,
+        timeout: Duration,
+    ) -> Self {
+        let (outgoing, mut tx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+        let (rx, incoming) = tokio::sync::mpsc::channel(32);
+        let task = tokio::spawn(async move {
+            let mut buffer = vec![0u8; super::udp::MAX_DATAGRAM];
+            let error = loop {
+                tokio::select! {
+                    data = tx.recv() => {
+                        let Some(data) = data else { return };
+                        match tokio::time::timeout(timeout, association.send(&data)).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => break error,
+                            Err(error) => break io::Error::new(io::ErrorKind::TimedOut, error),
+                        }
+                    }
+                    result = association.recv(&mut buffer) => match result {
+                        Ok(read) => {
+                            if let Ok(slot) = rx.try_reserve() {
+                                slot.send(Ok(buffer[..read].to_vec()));
+                            }
+                        }
+                        Err(error) => break error,
+                    },
+                }
+            };
+            drop(tx);
+            let _ = rx.send(Err(error)).await;
+        });
+        Self {
+            peer,
+            outgoing,
+            incoming: Mutex::new(incoming),
+            task,
+        }
+    }
+}
+
+impl Drop for RelayedSocket {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl AsyncUdpSocket for RelayedSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        Box::pin(RelayedPoller {
+            sender: self.outgoing.clone(),
+            waiting: Mutex::new(None),
+        })
+    }
+
+    fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
+        if transmit.destination != self.peer || transmit.segment_size.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid relayed QUIC destination or segmentation",
+            ));
+        }
+        self.outgoing
+            .try_reserve()
+            .map_err(|error| match error {
+                tokio::sync::mpsc::error::TrySendError::Full(()) => io::ErrorKind::WouldBlock,
+                tokio::sync::mpsc::error::TrySendError::Closed(()) => io::ErrorKind::BrokenPipe,
+            })?
+            .send(transmit.contents.to_vec());
+        Ok(())
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [io::IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        let mut incoming = self.incoming.lock().expect("QUIC relay receive queue");
+        loop {
+            let Some(result) = std::task::ready!(incoming.poll_recv(cx)) else {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            };
+            let data = result?;
+            if data.len() > bufs[0].len() {
+                continue;
+            }
+            bufs[0][..data.len()].copy_from_slice(&data);
+            meta[0] = RecvMeta {
+                addr: self.peer,
+                len: data.len(),
+                stride: data.len(),
+                ecn: None,
+                dst_ip: None,
+            };
+            return Poll::Ready(Ok(1));
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        let ip = if self.peer.is_ipv4() {
+            IpAddr::from([0; 4])
+        } else {
+            IpAddr::from([0u16; 8])
+        };
+        Ok(SocketAddr::new(ip, 0))
+    }
+}
+
+type WaitWritable = Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send>>;
+
+struct RelayedPoller {
+    sender: tokio::sync::mpsc::Sender<Vec<u8>>,
+    waiting: Mutex<Option<WaitWritable>>,
+}
+
+impl std::fmt::Debug for RelayedPoller {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RelayedPoller")
+            .finish_non_exhaustive()
+    }
+}
+
+impl UdpPoller for RelayedPoller {
+    fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let waiting = this.waiting.get_mut().expect("QUIC relay readiness");
+        let future = waiting.get_or_insert_with(|| {
+            let sender = this.sender.clone();
+            Box::pin(async move {
+                sender
+                    .reserve()
+                    .await
+                    .map(drop)
+                    .map_err(|_| io::ErrorKind::BrokenPipe.into())
+            })
+        });
+        let result = future.as_mut().poll(cx);
+        if result.is_ready() {
+            *waiting = None;
+        }
+        result
+    }
+}
+
 /// Brutal: the pinned Hysteria2 sender's congestion window. quinn exposes the
 /// window but no pacing hook, so the TX rate is enforced through the window
 /// (`bps * smoothed_rtt * 2 / ack_rate`) while the ACK-rate adjustment follows
@@ -1146,6 +1303,19 @@ pub async fn connect(
     options: &QuicOptions,
     timeout: Duration,
 ) -> Result<(Connection, Endpoint), DialError> {
+    connect_via(server, address, port, settings, tls, options, timeout, &[]).await
+}
+
+pub(super) async fn connect_via(
+    server: &str,
+    address: &str,
+    port: u16,
+    settings: &TlsSettings,
+    tls: &ClientTls,
+    options: &QuicOptions,
+    timeout: Duration,
+    hops: &[&crate::proxies::Proxy],
+) -> Result<(Connection, Endpoint), DialError> {
     if options.alpn.is_empty() {
         return Err(DialError::Handshake {
             protocol: "quic",
@@ -1165,15 +1335,23 @@ pub async fn connect(
             protocol: "quic tls",
             source: io::Error::new(io::ErrorKind::InvalidInput, e.to_string()),
         })?;
-    connect_with_crypto(
-        server,
-        address,
-        port,
-        settings,
-        options,
-        timeout,
-        Arc::new(quic_crypto),
-    )
+    let crypto = Arc::new(quic_crypto);
+    if hops.is_empty() {
+        return connect_with_crypto(server, address, port, settings, options, timeout, crypto)
+            .await;
+    }
+    let target = super::resolve(address, port).await?;
+    if options.hop.is_some() {
+        return Err(DialError::Chain(
+            "QUIC port hopping over a dialer-proxy is unsupported".into(),
+        ));
+    }
+    let association =
+        super::udp::PacketTransport::connect_resolved(vec![target], hops, timeout, tls).await?;
+    let socket = Arc::new(RelayedSocket::new(target, association, timeout));
+    Box::pin(connect_with_async_socket(
+        socket, target, server, settings, options, timeout, crypto,
+    ))
     .await
 }
 
@@ -1356,6 +1534,34 @@ async fn connect_with_socket(
             addr: bind.clone(),
             source,
         })?;
+    connect_with_async_socket(
+        abstract_socket,
+        target,
+        server,
+        settings,
+        options,
+        timeout,
+        crypto,
+    )
+    .await
+}
+
+async fn connect_with_async_socket(
+    abstract_socket: Arc<dyn AsyncUdpSocket>,
+    target: SocketAddr,
+    server: &str,
+    settings: &TlsSettings,
+    options: &QuicOptions,
+    timeout: Duration,
+    crypto: Arc<dyn quinn::crypto::ClientConfig>,
+) -> Result<(Connection, Endpoint), DialError> {
+    let bind = abstract_socket
+        .local_addr()
+        .map_or_else(|_| target.to_string(), |addr| addr.to_string());
+    let runtime = quinn::default_runtime().ok_or_else(|| DialError::Connect {
+        addr: bind.clone(),
+        source: io::Error::other("quinn has no default async runtime"),
+    })?;
     let hop_state = options.hop.as_ref().map(|hop| {
         Arc::new(HopState {
             port: AtomicU16::new(hop.ports[0]),

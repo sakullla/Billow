@@ -52,6 +52,15 @@ int32_t billow_ios_vpn_drain(uint8_t *packets, uint32_t max_count, uint32_t *pac
 // and its contents stay valid only for the duration of the call.
 int32_t billow_ios_vpn_write(void *packet, uint32_t length);
 
+// The visitor synchronously feeds borrowed bare IP packets into one tunnel.
+// The visitor may use the sink and its callback only during this call.
+typedef int32_t (*billow_ios_ingest_fn)(const void *sink, const void *packet, uint32_t length);
+typedef int32_t (*billow_ios_visit_batch_fn)(const void *batch, const void *sink, billow_ios_ingest_fn ingest);
+int32_t billow_ios_vpn_write_batch(const void *batch, billow_ios_visit_batch_fn visit);
+
+// Drop flows and DNS transport state tied to the previous network.
+void billow_ios_vpn_network_changed(void);
+
 // Stops the tunnel, joins its threads and releases all buffers. No callback
 // or packet pointer from earlier calls may be used afterwards.
 void billow_ios_vpn_stop(void);

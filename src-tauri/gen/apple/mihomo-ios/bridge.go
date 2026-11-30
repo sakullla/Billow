@@ -3,67 +3,10 @@
 // as an iOS Go archive and drives it from the Billow Mihomo Packet Tunnel
 // extension.
 //
-// Data path (public mihomo / sing-tun APIs only):
-//
-//	NEPacketTunnelProvider.packetFlow IP packets
-//	  -> Swift pump: packetFlow.readPackets (Swift owns struct lifetimes)
-//	  -> GoMihomoReadPacket (C export): one IP packet per call, injected into
-//	     the gVisor stack
-//	  (switching the poll to the notification-socket API is tracked for T7)
-//	  -> sing-tun gVisor stack LinkEndpoint
-//	       |-> TCP/UDP/ICMP -> mihomo tunnel.HandleTCPConn / HandleUDPPacket
-//	       |    (rules, DNS hijack of :53 goes to the configured DNS, proxies)
-//	       +-> egress -> stack writes -> packetEndpoint.WritePackets
-//	            -> GoMihomoWritePackets (C export) -> port.write
-//	            -> packetFlow.writePackets (blocks until consumed)
-//
-// Callback direction Go -> Swift: Swift passes @convention(c) function
-// pointers (its write / network-check port functions) and the opaque provider
-// context to GoMihomoStart; Go calls them through the C helper of the preamble.
-// Swift -> Go uses the //export functions below. No Go function address is
-// handed to Swift.
-//
-// Package main: -buildmode=c-archive needs a main package. main() never runs
-// (the extension calls the exports); Swift declares them with @_silgen_name
-// through billow_mihomo_bridge.h.
-//
-// Source mapping (upstream files relative to the module root; resolve it with
-// `go list -m -f '{{.Dir}}' github.com/metacubex/mihomo`):
-//
-//	hub/executor/executor.go:64     Parse (default path)
-//	hub/executor/executor.go:79     ParseWithBytes (initial load and reload)
-//	hub/executor/executor.go:85     ApplyConfig
-//	hub/executor/executor.go:532    Shutdown
-//	config/initial.go:12            config.Init (home dir, default config.yaml)
-//	constant/path.go:62             C.SetHomeDir
-//	tunnel/tunnel.go:80             Tunnel.HandleTCPConn
-//	tunnel/tunnel.go:99             Tunnel.HandleUDPPacket
-//	listener/sing_tun/server.go:136 sing_tun.New(options LC.Tun, tunnel C.Tunnel)
-//	listener/sing_tun/server.go:152 fd==0 would open a utun socket (not used)
-//	listener/sing_tun/server.go:489 tun.NewStack(options.Stack) -> gVisor
-//	listener/sing_tun/server.go:605 OnReload
-//	listener/sing_tun/server.go:677 Close (tunStack, tunIf, monitors, ...)
-//	listener/sing_tun/server.go:701 Address
-//	listener/sing_tun/dns.go:21     ShouldHijackDns
-//	listener/sing_tun/prepare.go:18 PrepareConnection
-//	listener/sing/sing.go:126       NewConnection -> tunnel.HandleTCPConn
-//	listener/sing/sing.go:215       NewPacket -> tunnel.HandleUDPPacket
-//	listener/config/tun.go:19       LC.Tun
-//	tunnel/mode.go:256             tunnel.SetMode (TUN readers inherit the config mode)
-//
-// Upstream v1.19.34 has no cgo //export entry point (no embedded package) and
-// no packetFlow-backed GVisorTun: sing-tun only ships one for file descriptors
-// (internal/fdbased_darwin). gVisorTun and packetEndpoint below implement the
-// public interfaces instead:
-//
-//	sing-tun tun.go:44           Tun (io.ReadWriter, Close)
-//	sing-tun tun.go:66           GVisorTun (WritePacket, NewEndpoint)
-//	sing-tun stack_gvisor.go:85  GVisor.Start
-//	sing-tun stack_gvisor.go:105 GVisor.Close (endpoint.Attach(nil), CleanupEndpoints)
-//	gvisor registration.go       LinkEndpoint (NetworkLinkEndpoint + LinkWriter)
-//
-// LC.Tun.FileDescriptor is a non-zero sentinel so sing-tun neither opens a utun
-// socket nor touches the system resolver (tunNew is then unused).
+// NetworkExtension owns the IP interface. The Swift pump lends bare IP
+// packets to GoMihomoReadIPPacket. The sing-tun gVisor stack attaches to
+// gVisorTun.NewEndpoint and dispatches TCP/UDP/DNS through Mihomo's listener
+// handlers. Replies return through the same instance's write callback.
 package main
 
 /*
@@ -81,11 +24,13 @@ __attribute__((unused)) static int64_t billowMihomoCallCheck(uintptr_t fn, void 
 import "C"
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -98,14 +43,16 @@ import (
 	"github.com/metacubex/gvisor/pkg/tcpip/stack"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
-	"github.com/metacubex/mihomo/config"
+	"github.com/metacubex/mihomo/component/iface"
+	"github.com/metacubex/mihomo/component/resolver"
 	Cst "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/hub/executor"
-	LC "github.com/metacubex/mihomo/listener/config"
+	"github.com/metacubex/mihomo/listener/sing"
 	"github.com/metacubex/mihomo/listener/sing_tun"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/transport/socks5"
 	"github.com/metacubex/mihomo/tunnel"
+	"github.com/metacubex/mihomo/tunnel/statistic"
 	singtun "github.com/metacubex/sing-tun"
 )
 
@@ -114,55 +61,64 @@ var version = "devel"
 
 const (
 	mtu          = 9000
-	fdSentinel   = 1 // non-zero: keep sing-tun away from utun and DNS registration
 	tunName      = "utun-billow"
-	dnsHijack    = "any:53"
 	inet4Address = "198.18.0.1/16"
 	inet6Address = "fdfe:dcba:9876::1/126"
 )
 
 type instance struct {
-	tunnel *sing_tun.Listener
-	gTun   *gVisorTun
-
-	closeOnce sync.Once
-	closed    chan struct{}
-
-	readMu sync.Mutex
+	stack            singtun.Stack
+	gTun             *gVisorTun
+	closed           chan struct{}
+	portMu           sync.RWMutex
+	writeCB, checkCB C.uintptr_t
+	ctx              unsafe.Pointer
 }
 
 func (in *instance) close() error {
-	var err error
-	in.closeOnce.Do(func() {
-		if in.tunnel != nil {
-			err = in.tunnel.Close()
-		}
-		close(in.closed)
-	})
-	return err
+	// Wait for any Swift callback that still borrows the provider.
+	in.portMu.Lock()
+	in.writeCB, in.checkCB, in.ctx = 0, 0, nil
+	in.portMu.Unlock()
+	close(in.closed)
+	resolver.RemoveSystemDnsBlacklist(netip.MustParsePrefix(inet4Address).Addr().String())
+	if in.stack != nil {
+		return in.stack.Close()
+	}
+	return nil
 }
 
-func newInstance() (*instance, error) {
-	in := &instance{closed: make(chan struct{})}
+func (in *instance) start() error {
 	in.gTun = &gVisorTun{in: in}
-	options := LC.Tun{
-		Enable:              true,
-		Device:              tunName,
-		FileDescriptor:      fdSentinel,
-		Stack:               Cst.TunGvisor,
-		MTU:                 mtu,
-		AutoRoute:           false,
-		AutoDetectInterface: false,
-		DNSHijack:           []string{dnsHijack},
-		Inet4Address:        []netip.Prefix{netip.MustParsePrefix(inet4Address)},
-		Inet6Address:        []netip.Prefix{netip.MustParsePrefix(inet6Address)},
+	options := singtun.Options{
+		Name: tunName, MTU: mtu,
+		Inet4Address: []netip.Prefix{netip.MustParsePrefix(inet4Address)},
+		Inet6Address: []netip.Prefix{netip.MustParsePrefix(inet6Address)},
 	}
-	l, err := sing_tun.New(options, tunnel.Tunnel)
+	base, err := sing.NewListenerHandler(sing.ListenerConfig{
+		Tunnel:    tunnel.Tunnel,
+		Type:      Cst.TUN,
+		Additions: []inbound.Addition{inbound.WithInName("DEFAULT-TUN"), inbound.WithSpecialRules("")},
+	})
 	if err != nil {
-		return nil, fmt.Errorf("sing_tun.New: %w", err)
+		return err
 	}
-	in.tunnel = l
-	return in, nil
+	handler := &sing_tun.ListenerHandler{
+		ListenerHandler: base,
+		DnsAddrPorts:    []netip.AddrPort{netip.MustParseAddrPort("0.0.0.0:53")},
+		Inet4Address:    options.Inet4Address,
+		Inet6Address:    options.Inet6Address,
+	}
+	in.stack, err = singtun.NewStack("gvisor", singtun.StackOptions{
+		Context: context.Background(),
+		Tun:     in.gTun, TunOptions: options,
+		UDPTimeout: sing.UDPTimeout, ICMPTimeout: sing.ICMPTimeout,
+		Handler: handler, Logger: log.SingLogger, InterfaceFinder: sing_tun.DefaultInterfaceFinder,
+	})
+	if err != nil {
+		return err
+	}
+	return in.stack.Start()
 }
 
 func loadConfig() error {
@@ -175,6 +131,9 @@ func loadConfig() error {
 	if err != nil {
 		return fmt.Errorf("parse config: %w", err)
 	}
+	// NetworkExtension has already supplied the device. A YAML tun.enable
+	// setting must not open a second OS TUN.
+	cfg.General.Tun.Enable = false
 	executor.ApplyConfig(cfg, true)
 	return nil
 }
@@ -232,26 +191,19 @@ func GoMihomoStart(home *C.char, writeCB C.uintptr_t, checkNetworkCB C.uintptr_t
 		return fail(errOut, "mihomo: missing write callback")
 	}
 	Cst.SetHomeDir(dir)
-	if err := config.Init(dir); err != nil {
-		return fail(errOut, "mihomo: %v", err)
-	}
+	Cst.SetConfig(filepath.Join(dir, "config.yaml"))
 	if err := loadConfig(); err != nil {
 		return fail(errOut, "mihomo: %v", err)
 	}
-	registerCallbacks(writeCB, checkNetworkCB, userCtx)
-	in, err := newInstance()
-	if err != nil {
-		writePort.Store(nil)
-		networkCheck.Store(nil)
-		portCtx.Store(nil)
-		return fail(errOut, "mihomo: %v", err)
+	current = &instance{closed: make(chan struct{}), ctx: userCtx, writeCB: writeCB, checkCB: checkNetworkCB}
+	if err := current.start(); err != nil {
+		current.close()
+		current = nil
+		executor.Shutdown()
+		return fail(errOut, "mihomo: start packetFlow stack: %v", err)
 	}
-	current = in
-	if in.tunnel != nil {
-		log.Infoln("[iOS] mihomo %s embedded, home=%s tun=%s", version, dir, in.tunnel.Address())
-	} else {
-		log.Infoln("[iOS] mihomo %s embedded, home=%s", version, dir)
-	}
+	resolver.AddSystemDnsBlacklist(netip.MustParsePrefix(inet4Address).Addr().String())
+	log.Infoln("[iOS] mihomo %s embedded, home=%s tun=packetFlow", version, dir)
 	return 0
 }
 
@@ -287,7 +239,6 @@ func GoMihomoReload(errOut **C.char) (rc C.int) {
 	if err := loadConfig(); err != nil {
 		return fail(errOut, "mihomo: %v", err)
 	}
-	current.tunnel.OnReload()
 	return 0
 }
 
@@ -302,15 +253,24 @@ func GoMihomoNetworkChanged() C.int {
 	if in == nil {
 		return 1
 	}
-	fn := networkCheck.Load()
-	if fn == nil {
-		return 0
-	}
-	ctx := portCtx.Load()
-	if ctx == nil {
+	// The device remains established. Fresh flows and DNS queries must use
+	// the new uplink, while the device keeps its existing Fake-IP mappings.
+	iface.FlushCache()
+	resolver.ResetConnection()
+	resolver.ClearCache()
+	statistic.DefaultManager.Range(func(conn statistic.Tracker) bool {
+		_ = conn.Close()
+		return true
+	})
+	in.portMu.RLock()
+	defer in.portMu.RUnlock()
+	if in.writeCB == 0 {
 		return 1
 	}
-	return C.int((*fn)(*ctx))
+	if in.checkCB == 0 {
+		return 0
+	}
+	return C.int(C.billowMihomoCallCheck(in.checkCB, in.ctx))
 }
 
 // GoMihomoShutdown stops the stack and shuts down the embedded executor.
@@ -356,48 +316,47 @@ func GoMihomoReadPacket(record unsafe.Pointer, size C.uint32_t) C.int {
 	return C.int(n)
 }
 
+// GoMihomoReadIPPacket borrows one bare packet from NetworkExtension.
+// deliver copies the bytes into a gVisor-owned view before returning.
+//
+//export GoMihomoReadIPPacket
+func GoMihomoReadIPPacket(packet unsafe.Pointer, size C.uint32_t) C.int {
+	in := getCurrent()
+	if in == nil {
+		return -1
+	}
+	if packet == nil || size < 20 {
+		return 0
+	}
+	if err := in.gTun.deliver(unsafe.Slice((*byte)(packet), int(size))); err != nil {
+		log.Debugln("[iOS] drop inbound packet: %v", err)
+		return 0
+	}
+	return C.int(size)
+}
+
 // GoMihomoWritePackets is called for every egress packet produced by the
 // stack; returns 0 on success.
 //
 //export GoMihomoWritePackets
 func GoMihomoWritePackets(packet unsafe.Pointer, length C.uint32_t) C.int {
-	return C.int(writePacket(packet, uint32(length)))
-}
-
-// Callback state registered by the extension before GoMihomoStart.
-var (
-	writePort    atomic.Pointer[func(ctx unsafe.Pointer, packet unsafe.Pointer, length C.uint32_t) C.int64_t]
-	networkCheck atomic.Pointer[func(ctx unsafe.Pointer) C.int64_t]
-	portCtx      atomic.Pointer[unsafe.Pointer]
-)
-
-// registerCallbacks stores the Swift port functions (passed to GoMihomoStart
-// by the extension) and the opaque NEPacketTunnelProvider context.
-func registerCallbacks(writeCB, checkCB C.uintptr_t, ctx unsafe.Pointer) {
-	w := func(ctx unsafe.Pointer, packet unsafe.Pointer, length C.uint32_t) C.int64_t {
-		return C.billowMihomoCallWrite(writeCB, ctx, packet, length)
-	}
-	writePort.Store(&w)
-	c := func(ctx unsafe.Pointer) C.int64_t {
-		if checkCB == 0 {
-			return 0
-		}
-		return C.billowMihomoCallCheck(checkCB, ctx)
-	}
-	networkCheck.Store(&c)
-	portCtx.Store(&ctx)
-}
-
-func writePacket(packet unsafe.Pointer, length uint32) int {
 	if length == 0 {
 		return 0
 	}
-	fn := writePort.Load()
-	ctxp := portCtx.Load()
-	if fn == nil || ctxp == nil {
+	in := getCurrent()
+	if in == nil {
 		return -1
 	}
-	if (*fn)(*ctxp, packet, C.uint32_t(length)) != 0 {
+	return C.int(in.writePacket(packet, uint32(length)))
+}
+
+func (in *instance) writePacket(packet unsafe.Pointer, length uint32) int {
+	in.portMu.RLock()
+	defer in.portMu.RUnlock()
+	if in.writeCB == 0 {
+		return -1
+	}
+	if C.billowMihomoCallWrite(in.writeCB, in.ctx, packet, C.uint32_t(length)) != 0 {
 		return -1
 	}
 	return 0
@@ -596,7 +555,7 @@ func (t *gVisorTun) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if writePacket(unsafe.Pointer(&p[0]), uint32(len(p))) != 0 {
+	if t.in.writePacket(unsafe.Pointer(&p[0]), uint32(len(p))) != 0 {
 		return 0, errors.New("packetFlow.writePackets failed")
 	}
 	return len(p), nil
@@ -611,8 +570,8 @@ func (t *gVisorTun) Close() error {
 
 func (t *gVisorTun) deliver(packet []byte) error {
 	t.mu.RLock()
+	defer t.mu.RUnlock()
 	d := t.disp
-	t.mu.RUnlock()
 	if d == nil {
 		return errors.New("stack not attached")
 	}
@@ -643,7 +602,7 @@ func (t *gVisorTun) WritePacket(pkt *stack.PacketBuffer) (int, error) {
 	if len(data) == 0 {
 		return 0, nil
 	}
-	if writePacket(unsafe.Pointer(&data[0]), uint32(len(data))) != 0 {
+	if t.in.writePacket(unsafe.Pointer(&data[0]), uint32(len(data))) != 0 {
 		return 0, errors.New("packetFlow.writePackets failed")
 	}
 	return len(data), nil
@@ -711,7 +670,7 @@ func (e *packetEndpoint) ARPHardwareType() header.ARPHardwareType { return heade
 // AddHeader/ParseHeader: headerless endpoint, the IP header stays in the buffer.
 func (e *packetEndpoint) AddHeader(*stack.PacketBuffer) {}
 
-func (e *packetEndpoint) ParseHeader(*stack.PacketBuffer) bool { return false }
+func (e *packetEndpoint) ParseHeader(*stack.PacketBuffer) bool { return true }
 
 func (e *packetEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
 	n := 0

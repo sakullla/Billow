@@ -63,6 +63,22 @@ enum ManifestSmoke {
         check(third.engines.sorted() == ["mihomo", "rust"], "repeat prepare keeps both engines")
         _ = try store.validatedResources("v1", expectedEngine: "rust")
 
+        // A same-version upgrade that conflicts with an asset retained
+        // for the other engine must leave the current resources usable.
+        let conflicting = try stage("stage-conflicting", files: [
+            "config.yaml": Data("mode: global".utf8),
+            "rules": Data("replaces a directory".utf8),
+        ])
+        do {
+            _ = try store.prepareVersion(version: "v1", stagedDir: conflicting, engines: ["mihomo"],
+                                         options: nil, appVersion: "upgrade")
+            check(false, "the conflicting upgrade must be rejected")
+        } catch {}
+        let (preserved, _) = try store.validatedResources("v1", expectedEngine: "rust")
+        check(preserved.appVersion == "smoke", "failed upgrade keeps the validated manifest")
+        let preservedConfig = try Data(contentsOf: versionDir.appendingPathComponent("config.yaml"))
+        check(preservedConfig == config, "failed upgrade keeps the active config")
+
         // A missing file is still a named validation failure.
         try Data("broken".utf8).write(to: versionDir.appendingPathComponent("Country.mmdb"))
         do {

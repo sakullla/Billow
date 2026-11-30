@@ -306,6 +306,39 @@ pub unsafe extern "C" fn billow_ios_vpn_write(packet: *mut c_void, length: u32) 
     }
 }
 
+type IngestPacket = unsafe extern "C" fn(*const c_void, *const c_void, u32) -> i32;
+type VisitBatch = unsafe extern "C" fn(*const c_void, *const c_void, IngestPacket) -> i32;
+
+/// Ingest a batch while retaining the tunnel once. The synchronous visitor
+/// borrows each packet's bytes and must not retain the sink or callback.
+#[no_mangle]
+pub unsafe extern "C" fn billow_ios_vpn_write_batch(
+    batch: *const c_void,
+    visit: Option<VisitBatch>,
+) -> i32 {
+    let (Some(visit), Some(tunnel)) = (visit, lock().tunnel.clone()) else { return -1 };
+    visit(batch, Arc::as_ptr(&tunnel).cast(), ingest_packet)
+}
+
+unsafe extern "C" fn ingest_packet(sink: *const c_void, packet: *const c_void, length: u32) -> i32 {
+    if packet.is_null() || length == 0 {
+        return -2;
+    }
+    let tunnel = &*sink.cast::<Tunnel>();
+    let bytes = std::slice::from_raw_parts(packet.cast::<u8>(), length as usize);
+    let _ = tunnel.ingest(bytes);
+    0
+}
+
+/// Called after the underlying network has become usable again or changed routes.
+#[no_mangle]
+pub extern "C" fn billow_ios_vpn_network_changed() {
+    let tunnel = lock().tunnel.clone();
+    if let Some(tunnel) = tunnel {
+        tunnel.network_changed();
+    }
+}
+
 /// `void billow_ios_vpn_stop(void)`: stops the data plane and the engine and
 /// releases every buffer.
 #[no_mangle]

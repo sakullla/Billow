@@ -1731,72 +1731,29 @@ pub(crate) fn validate_dialer_proxies(
     validate_udp_chains(proxies)
 }
 
-/// A `udp: true` proxy with a `dialer-proxy` needs one SOCKS5 hop: its UDP
-/// relay is the only association this kernel can build, and that is what
-/// Mihomo's `proxydialer.ListenPacket` uses. Rejecting anything else here makes
-/// the limitation visible in `--check` instead of letting a UDP association
-/// dial the server directly while TCP goes through the chain.
-///
-/// Hysteria2, Hysteria v1, TUIC and TrustTunnel are exempt: their UDP
-/// association is a QUIC socket or a TLS/h2 stream that this kernel builds
-/// directly, and the association refuses a chain by name at association time.
-/// The pinned client accepts the configuration, and rejecting it here would
-/// reject the whole file (every unrelated proxy, and TCP) even when the
-/// chained proxy is never used, so the limitation stays a per-association
-/// error instead of a load-time one.
-/// AnyTLS, VLESS and VMess carry their UDP frames over the stream dialer.
+/// Native UDP endpoints need a packet relay. Stream-framed UDP uses the TCP
+/// dialer instead. Group-selected hops are validated after selection.
 fn validate_udp_chains(proxies: &[Proxy]) -> Result<(), ConfigError> {
-    let index = |name: &str| proxies.iter().position(|proxy| proxy.name == name);
     for (i, proxy) in proxies.iter().enumerate() {
-        if !proxy.udp_enabled()
-            || matches!(
-                proxy.protocol,
-                Protocol::Hysteria2(_) | Protocol::Hysteria(_) | Protocol::Tuic(_) | Protocol::TrustTunnel(_)
-                    | Protocol::Vless(_) | Protocol::Vmess(_) | Protocol::Anytls(_)
-            )
-        {
+        if !proxy.udp_enabled() {
             continue;
         }
-        let mut hops: Vec<&Proxy> = vec![proxy];
-        while hops.len() < 9 {
-            let next = hops
-                .last()
-                .and_then(|hop| hop.dialer_proxy())
-                .and_then(index);
-            match next {
-                Some(next) if !hops.iter().any(|hop| std::ptr::eq(*hop, &proxies[next])) => {
-                    hops.push(&proxies[next]);
-                }
-                _ => break,
-            }
-        }
-        match hops.len() {
-            1 => {}
-            2 if matches!(proxy.protocol, Protocol::Socks5(_)) => {
-                return Err(ConfigError::Unsupported(format!(
-                    "proxies[{i}] (name={}, type=socks5): option 'udp' with 'dialer-proxy' is not implemented (the SOCKS5 UDP association dials the server directly)",
-                    proxy.name
-                )))
-            }
-            2 => {
-                let hop = hops[1];
-                if !matches!(hop.protocol, Protocol::Socks5(_)) {
-                    return Err(ConfigError::Unsupported(format!(
-                        "proxies[{i}] (name={}, type={}): option 'udp' with 'dialer-proxy' '{}' (type={}) is not implemented: only a socks5 hop can carry a UDP association",
-                        proxy.name,
-                        proxy.type_name(),
-                        hop.name,
-                        hop.type_name()
-                    )));
-                }
-            }
-            _ => {
-                return Err(ConfigError::Unsupported(format!(
-                    "proxies[{i}] (name={}, type={}): option 'udp' with a multi-hop 'dialer-proxy' chain is not implemented (at most one socks5 hop)",
-                    proxy.name,
-                    proxy.type_name()
-                )))
-            }
+        let Some(hop) = proxy
+            .dialer_proxy()
+            .and_then(|name| proxies.iter().find(|candidate| candidate.name == name))
+        else {
+            continue;
+        };
+        let needs_packets = matches!(proxy.protocol, Protocol::Socks5(_) | Protocol::Ssr(_))
+            || matches!(&proxy.protocol, Protocol::Shadowsocks(option) if !option.udp_over_tcp);
+        if needs_packets && !crate::outbound::udp::supports_packet_relay(hop) {
+            return Err(ConfigError::Unsupported(format!(
+                "proxies[{i}] (name={}, type={}): UDP with 'dialer-proxy' '{}' (type={}): the hop cannot relay UDP",
+                proxy.name,
+                proxy.type_name(),
+                hop.name,
+                hop.type_name(),
+            )));
         }
     }
     Ok(())
