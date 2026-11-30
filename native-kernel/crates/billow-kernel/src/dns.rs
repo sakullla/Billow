@@ -2938,7 +2938,10 @@ impl DnsService {
         ip_version: IpVersion,
     ) -> Result<Vec<IpAddr>, DnsError> {
         let query = |qtype| async move {
-            self.exchange_cached(host, qtype, resolver, servers).await.map(|answer| answer.ips())
+            // The caller can already be inside a stack of proxy transports.
+            // Keep independent DNS futures out of its inline dial state.
+            Box::pin(self.exchange_cached(host, qtype, resolver, servers))
+                .await.map(|answer| answer.ips())
         };
         match ip_version {
             IpVersion::V4Only => return query(TYPE_A).await,
@@ -3697,7 +3700,7 @@ impl ExchangeContext {
             .resolve_server(server)
             .await
             .map_err(|e| format!("resolve upstream {}: {e}", server.address()))?;
-        self.exchange_to(server, addr, raw).await
+        Box::pin(self.exchange_to(server, addr, raw)).await
     }
 
     async fn exchange_to(&self, server: &NameServer, addr: SocketAddr, raw: &[u8]) -> Result<Vec<u8>, String> {
@@ -3826,7 +3829,7 @@ impl ExchangeContext {
             let context = context.clone();
             let path = DNS_QUERY_PATH.try_with(Clone::clone).unwrap_or_default();
             pending.spawn(DNS_QUERY_PATH.scope(path, async move {
-                let bytes = context.exchange_to(&server, addr, &raw).await.ok()?;
+                let bytes = Box::pin(context.exchange_to(&server, addr, &raw)).await.ok()?;
                 let message = parse_message(&bytes).ok()?;
                 let expected = if server.net == NameServerNet::Quic { 0 } else { id };
                 (message.id == expected).then_some(message)
