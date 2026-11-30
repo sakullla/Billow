@@ -1,0 +1,49 @@
+name: BillowMacVPN
+options:
+  deploymentTarget:
+    macOS: "12.0"
+settings:
+  base:
+    ARCHS: arm64
+    SWIFT_VERSION: "5.0"
+    CODE_SIGNING_ALLOWED: NO
+    SKIP_INSTALL: YES
+targets:
+  BillowVPN:
+    type: library.dynamic
+    platform: macOS
+    sources:
+      - ../Shared
+      - path: ../Host
+        excludes: [BillowVPNIntents.swift]
+    settings:
+      base:
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: BILLOW_ENGINE_HOST
+        EXECUTABLE_PREFIX: lib
+        LD_DYLIB_INSTALL_NAME: "@rpath/libBillowVPN.dylib"
+    dependencies:
+      - sdk: NetworkExtension.framework
+  BillowRust:
+    type: app-extension
+    platform: macOS
+    sources:
+      - ../Shared
+      - path: ../RustExtension
+        excludes: ["Info.plist", "*.sh", "*.entitlements"]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.billow.client.rust.rust
+        INFOPLIST_FILE: $(BILLOW_NE_ROOT)/macOS/Info.plist
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: BILLOW_ENGINE_RUST
+        APPLICATION_EXTENSION_API_ONLY: YES
+        GCC_PREPROCESSOR_DEFINITIONS: $(inherited) BILLOW_RUST_KERNEL_LINKED=1
+        SWIFT_OBJC_BRIDGING_HEADER: $(BILLOW_NE_ROOT)/RustExtension/BillowRust-Bridging-Header.h
+        HEADER_SEARCH_PATHS: '"$(BILLOW_NE_ROOT)/RustExtension/include"'
+        LIBRARY_SEARCH_PATHS: '$(inherited) "$(BILLOW_KERNEL_DIR)"'
+        OTHER_LDFLAGS: $(inherited) -lresolv -liconv
+    dependencies:
+      - framework: ${BILLOW_KERNEL_ARCHIVE}
+        embed: false
+      - sdk: NetworkExtension.framework
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
