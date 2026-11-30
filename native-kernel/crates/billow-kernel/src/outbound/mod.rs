@@ -951,6 +951,10 @@ async fn dial_named_direct_address(
     } else {
         DialerOptions { interface_name: None, routing_mark: 0, ..options }
     };
+    // Android DIRECT may have to read a server greeting before it has
+    // anything to write. TCP_FASTOPEN_CONNECT can defer its SYN until write.
+    #[cfg(target_os = "android")]
+    let options = DialerOptions { tfo: false, ..options };
     let stream = connect_socket(addr, &options)
         .await
         .map_err(|source| DialError::Connect { addr: addr.to_string(), source })?;
@@ -1438,10 +1442,10 @@ fn apply_routing_mark(_socket: &socket2::Socket, mark: u32) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 fn apply_tfo(socket: &socket2::Socket, enabled: bool) {
     use std::os::fd::AsRawFd;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     const OPTION: (libc::c_int, &str) = (30, "TCP_FASTOPEN_CONNECT");
     #[cfg(target_os = "macos")]
     const OPTION: (libc::c_int, &str) = (0x105, "TCP_FASTOPEN");
@@ -1476,7 +1480,7 @@ fn apply_tfo(socket: &socket2::Socket, enabled: bool) {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", test))]
 fn configure_tfo_option(
     enabled: bool,
     option: &str,
@@ -1496,7 +1500,7 @@ fn configure_tfo_option(
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 fn apply_tfo(_socket: &socket2::Socket, enabled: bool) {
     if enabled {
         // Never a silent success: a configuration that asks for TFO on a

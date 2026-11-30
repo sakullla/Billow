@@ -1330,7 +1330,11 @@ async fn tcp_flow(
     let routed = match routed {
         Ok(routed) => routed,
         Err(failure) => {
-            tracing::warn!(dst = %key.dst, reason = %failure.reason, "tunnel TCP dial failed");
+            if cfg!(target_os = "android") && failure.is_lan_echo_refusal(key.dst) {
+                tracing::debug!(dst = %key.dst, reason = %failure, "LAN TCP echo connection refused");
+            } else {
+                tracing::warn!(dst = %key.dst, reason = %failure, "tunnel TCP dial failed");
+            }
             tcp.reset();
             flush(inner, &mut tcp);
             return;

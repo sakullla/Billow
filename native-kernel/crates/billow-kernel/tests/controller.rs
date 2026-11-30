@@ -1519,7 +1519,7 @@ rules:
         client.read_exact(&mut pong).unwrap();
         assert_eq!(&pong, b"pong");
     });
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
     expect_log("warning", &["TCP Fast Open", "regular TCP connection"]);
 }
 
