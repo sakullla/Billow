@@ -15,8 +15,12 @@ use crate::proxies::VlessOutbound;
 
 use super::tls::ClientTls;
 
+mod vision;
+
+pub(crate) const VISION_FLOW: &str = "xtls-rprx-vision";
+
 const VERSION: u8 = 0;
-const CMD_TCP: u8 = 1;
+pub(super) const CMD_TCP: u8 = 1;
 /// VLESS command 2: one UDP destination per stream, length-framed payloads.
 pub const CMD_UDP: u8 = 2;
 /// VLESS command 3: the XUDP frames carry their own destination.
@@ -30,10 +34,19 @@ pub fn request_header(uuid: &[u8; 16], target: &Target) -> Vec<u8> {
 /// Request header for a command. `target` is `None` for the mux command,
 /// whose frames carry the destination instead.
 pub fn request_header_command(uuid: &[u8; 16], target: Option<&Target>, command: u8) -> Vec<u8> {
+    request_with_flow(uuid, target, command, None)
+}
+
+fn request_with_flow(uuid: &[u8; 16], target: Option<&Target>, command: u8, flow: Option<&str>) -> Vec<u8> {
     let mut out = Vec::with_capacity(23 + target.map(|t| t.host.len()).unwrap_or(0));
     out.push(VERSION);
     out.extend_from_slice(uuid);
-    out.push(0); // addon length
+    if let Some(flow) = flow {
+        out.extend_from_slice(&[(flow.len() + 2) as u8, 0x0a, flow.len() as u8]);
+        out.extend_from_slice(flow.as_bytes());
+    } else {
+        out.push(0); // addon length
+    }
     out.push(command);
     let Some(target) = target else {
         return out;
@@ -65,6 +78,10 @@ pub async fn dial(
 ) -> Result<Dialed, DialError> {
     let tcp = connect_tcp(&option.server, option.port).await?;
     let server = tcp.peer_addr().map_err(|e| handshake("vless", e))?;
+    if option.flow.as_deref() == Some(VISION_FLOW) || option.reality.is_some() {
+        let stream = protected_client(tcp, option, Some(target), CMD_TCP, tls).await?;
+        return Ok(Dialed { stream, server });
+    }
     let mut stream: BoxStream = match &option.network {
         crate::proxies::VlessNetwork::Tcp => {
             let stream = tls::wrap(tcp, &option.server, &option.tls_settings, tls)
@@ -102,6 +119,38 @@ pub async fn dial(
         .map_err(|e| handshake("vless", e))?;
     stream.flush().await.map_err(|e| handshake("vless", e))?;
     Ok(Dialed { stream, server })
+}
+
+pub(crate) async fn protected_client<S: super::Stream + 'static>(
+    stream: S,
+    option: &VlessOutbound,
+    target: Option<&Target>,
+    command: u8,
+    tls_config: &ClientTls,
+) -> Result<BoxStream, DialError> {
+    let stream = vision::RecordStream::new(stream);
+    let use_vision = option.flow.as_deref() == Some(VISION_FLOW);
+    let header = request_with_flow(&option.uuid, target, command, use_vision.then_some(VISION_FLOW));
+    if let Some(settings) = &option.reality {
+        let stream = super::reality::connect(stream, &option.server, &option.tls_settings, settings)
+            .await.map_err(|error| handshake("vless reality", error))?;
+        return finish_protected(stream, &header, option.uuid, use_vision).await;
+    }
+    let stream = tls::wrap_stream(stream, &option.server, &option.tls_settings, tls_config)
+        .await.map_err(|error| handshake("vless vision tls", error))?;
+    finish_protected(stream, &header, option.uuid, use_vision).await
+}
+
+async fn finish_protected<T: vision::Transport + 'static>(
+    mut stream: T,
+    header: &[u8],
+    uuid: [u8; 16],
+    vision: bool,
+) -> Result<BoxStream, DialError> {
+    stream.write_all(header).await.map_err(|error| handshake("vless", error))?;
+    stream.flush().await.map_err(|error| handshake("vless", error))?;
+    let client = vision::Client::new(stream, uuid, vision).map_err(|error| handshake("vless", error))?;
+    Ok(Box::new(client))
 }
 
 /// Parse the request header the way a VLESS server does (tests and diagnostics).

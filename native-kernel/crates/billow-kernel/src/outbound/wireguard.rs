@@ -807,6 +807,13 @@ impl Shutdown {
     fn is_stopped(&self) -> bool {
         self.stopped.load(AtomicOrdering::SeqCst)
     }
+
+    async fn stopped(&self) {
+        let notified = self.notify.notified();
+        if !self.is_stopped() {
+            notified.await;
+        }
+    }
 }
 
 /// The userspace stack plus its lazily connected WireGuard peers.
@@ -818,6 +825,12 @@ pub struct WireguardCarrier {
     /// Signals every peer actor and the dispatcher to stop (stop/reload or
     /// explicit forget).
     shutdown: Arc<Shutdown>,
+}
+
+impl Drop for WireguardCarrier {
+    fn drop(&mut self) {
+        self.shutdown.stop();
+    }
 }
 
 impl std::fmt::Debug for WireguardCarrier {
@@ -1113,21 +1126,12 @@ async fn peer_task(
     let interval = Duration::from_secs(u64::from(spec.keepalive.max(1)));
     let mut keepalive_tick = tokio::time::interval(interval);
     keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut liveness_tick = tokio::time::interval(Duration::from_millis(500));
-    liveness_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         if shutdown.is_stopped() {
             return;
         }
         tokio::select! {
-            _ = shutdown.notify.notified() => {
-                return;
-            }
-            _ = liveness_tick.tick() => {
-                if weak.upgrade().is_none() {
-                    return;
-                }
-            }
+            _ = shutdown.stopped() => return,
             command = commands.recv() => match command {
                 None => {
                     for waiter in waiters.drain(..) {
@@ -1193,6 +1197,7 @@ async fn peer_task(
                 match result {
                     Ok(connection) => {
                         tunnel = Some(connection);
+                        keepalive_tick.reset();
                         retry_after = None;
                         rekeyed = false;
                         for waiter in waiters.drain(..) {
@@ -1249,24 +1254,12 @@ async fn peer_task(
                     }
                 }
             },
-            _ = keepalive_tick.tick() => {
-                if spec.keepalive != 0 {
-                    let sent = match tunnel.as_mut() {
-                        Some(active) => match active.send_keepalive().await {
-                            Ok(()) => true,
-                            Err(_) => {
-                                drop_tunnel(&mut tunnel, &mut retry_after);
-                                false
-                            }
-                        },
-                        // A down peer has no live session to keep warm; do not
-                        // touch the stack or the idle reaper would never stop.
-                        None => false,
-                    };
-                    if sent {
-                        if let Some(stack) = weak.upgrade() {
-                            stack.touch();
-                        }
+            _ = keepalive_tick.tick(), if spec.keepalive != 0 && tunnel.is_some() => {
+                if let Some(active) = tunnel.as_mut() {
+                    if active.send_keepalive().await.is_err() {
+                        drop_tunnel(&mut tunnel, &mut retry_after);
+                    } else if let Some(stack) = weak.upgrade() {
+                        stack.touch();
                     }
                 }
             }
@@ -1293,28 +1286,24 @@ fn spawn_carrier(
         tokio::spawn(peer_task(weak, spec, rx, shutdown));
     }
     let dispatcher_allowed = allowed.clone();
+    let transmit = stack.transmit_signal();
     // Egress dispatcher: take IP packets the stack produced and hand each to
     // the peer whose allowed-ips prefix covers its destination. The peer actor
     // performs the lazy handshake on the first packet.
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_millis(2));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             if shutdown.is_stopped() {
                 return;
             }
             tokio::select! {
-                _ = shutdown.notify.notified() => return,
-                _ = tick.tick() => {}
+                _ = shutdown.stopped() => return,
+                _ = transmit.notified() => {}
             }
             let Some(stack) = weak.upgrade() else {
                 return;
             };
-            let mut packets = Vec::new();
-            while let Some(packet) = stack.take_tx_packet() {
-                packets.push(packet);
-            }
-            for packet in packets {
+            for _ in 0..stack.pending_tx() {
+                let Some(packet) = stack.take_tx_packet() else { break };
                 let Some(dst) = packet_destination(&packet) else {
                     continue;
                 };

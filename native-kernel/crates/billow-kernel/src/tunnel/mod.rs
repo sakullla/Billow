@@ -50,7 +50,7 @@ use crate::outbound::tcp::build_segment;
 use crate::outbound::tcp::{
     build_tcp_packet, parse_segment_from_ip, FLAG_ACK, FLAG_FIN, FLAG_RST, FLAG_SYN,
 };
-use crate::tunnel::tcp_server::{ServerConfig, ServerTcp};
+use crate::tunnel::tcp_server::{IncomingSegment, ServerConfig, ServerTcp};
 use crate::tunnel::udp::{direct_reader, AssocCommand, UdpFlowKey, UdpReply, MAX_ASSOCIATIONS};
 
 /// Default tunnel MTU: the extension configures 9000 for the Mihomo (gVisor)
@@ -166,7 +166,7 @@ pub(crate) struct FlowKey {
 
 struct TcpFlowEntry {
     id: u64,
-    sender: mpsc::Sender<Vec<u8>>,
+    sender: mpsc::Sender<IncomingSegment>,
 }
 
 struct TcpFlowRegistration {
@@ -443,7 +443,7 @@ impl Tunnel {
         options: TunnelOptions,
         sink: Option<Arc<dyn PacketSink>>,
     ) -> Result<Tunnel, String> {
-        let loaded = crate::config::load_config(config_yaml, &config_path.display().to_string())
+        let loaded = crate::config::load_profile_config(config_yaml, &config_path.display().to_string())
             .map_err(|error| format!("configuration: {error}"))?;
         #[cfg(any(target_os = "ios", all(target_os = "macos", feature = "ios-vpn")))]
         let log_bus = {
@@ -573,7 +573,7 @@ impl Tunnel {
             }
         };
         match parsed.protocol {
-            ipstack::IPPROTO_TCP => self.ingest_tcp(packet, &parsed),
+            ipstack::IPPROTO_TCP => self.ingest_tcp(&parsed),
             ipstack::IPPROTO_UDP => self.ingest_udp(&parsed),
             // ICMP is not answered by this stack (the pinned adapter answers
             // ping through gVisor); it is counted and dropped by name.
@@ -592,7 +592,7 @@ impl Tunnel {
         }
     }
 
-    fn ingest_tcp(&self, packet: &[u8], parsed: &ipstack::IpPacket<'_>) -> Ingest {
+    fn ingest_tcp(&self, parsed: &ipstack::IpPacket<'_>) -> Ingest {
         let segment = match parse_segment_from_ip(parsed) {
             Ok(segment) => segment,
             Err(error) => {
@@ -622,7 +622,7 @@ impl Tunnel {
                     .fetch_add(1, Ordering::Relaxed);
                 return Ingest::Dropped("flow queue full");
             };
-            permit.send(packet.to_vec());
+            permit.send(segment.into());
             return Ingest::Accepted;
         }
         if segment.flags & FLAG_SYN == 0 || segment.flags & FLAG_ACK != 0 {
@@ -1110,7 +1110,7 @@ fn flush(inner: &Inner, tcp: &mut ServerTcp) {
 async fn tcp_flow(
     registration: TcpFlowRegistration,
     mut tcp: ServerTcp,
-    mut rx: mpsc::Receiver<Vec<u8>>,
+    mut rx: mpsc::Receiver<IncomingSegment>,
     dscp: u8,
 ) {
     let inner = registration.inner.as_ref();
@@ -1162,7 +1162,7 @@ async fn tcp_flow(
             }
             match tokio::time::timeout_at(deadline, rx.recv()).await {
                 Ok(Some(packet)) => {
-                    tcp.on_packet(&packet, Instant::now());
+                    tcp.on_segment(packet, Instant::now());
                     flush(inner, &mut tcp);
                     if tcp.failure().is_some() {
                         return;
@@ -1233,8 +1233,9 @@ async fn tcp_flow(
 
     // 2. Dial while acknowledging and buffering incoming device packets.
     let timeout = session.limits.dial_timeout;
-    let dial = crate::outbound::with_tcp_keepalive(
+    let dial = crate::outbound::with_tcp_settings(
         session.runtime.config.tcp_keepalive,
+        session.runtime.config.tcp_concurrent,
         crate::outbound::with_direct_ipv6(
             session.runtime.config.ipv6,
             crate::outbound::with_direct_hosts(
@@ -1264,7 +1265,7 @@ async fn tcp_flow(
             },
             packet = rx.recv() => match packet {
                 Some(packet) => {
-                    tcp.on_packet(&packet, Instant::now());
+                    tcp.on_segment(packet, Instant::now());
                     flush(inner, &mut tcp);
                     if tcp.failure().is_some() {
                         return;
@@ -1353,12 +1354,12 @@ async fn tcp_flow(
                 Some(packet) => {
                     idle = Instant::now() + idle_limit;
                     let now = Instant::now();
-                    tcp.on_packet(&packet, now);
+                    tcp.on_segment(packet, now);
                     // Coalesce already queued ACKs and small uploads. Bound
                     // each batch so upstream I/O and other flows keep running.
                     for _ in 0..3 {
                         let Ok(packet) = rx.try_recv() else { break };
-                        tcp.on_packet(&packet, now);
+                        tcp.on_segment(packet, now);
                     }
                 }
                 None => {
@@ -1447,7 +1448,7 @@ async fn read_into_tcp(
 async fn dns_tcp_flow(
     inner: &Inner,
     mut tcp: ServerTcp,
-    mut rx: mpsc::Receiver<Vec<u8>>,
+    mut rx: mpsc::Receiver<IncomingSegment>,
     dns: Arc<crate::dns::DnsService>,
     idle_limit: Duration,
 ) {
@@ -1497,7 +1498,7 @@ async fn dns_tcp_flow(
             packet = rx.recv() => match packet {
                 Some(packet) => {
                     idle = Instant::now() + idle_limit;
-                    tcp.on_packet(&packet, Instant::now());
+                    tcp.on_segment(packet, Instant::now());
                 }
                 None => {
                     tcp.reset();

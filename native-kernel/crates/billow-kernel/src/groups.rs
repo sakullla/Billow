@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use regex::Regex;
+use fancy_regex::Regex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
 
@@ -77,6 +77,12 @@ pub struct Member {
     pub name: String,
     pub source: MemberSource,
     pub reference: MemberRef,
+}
+
+impl Member {
+    fn unavailable(&self) -> bool {
+        matches!(&self.reference, MemberRef::Proxy(proxy) if proxy.unavailable_reason().is_some())
+    }
 }
 
 /// Where a member came from. Two providers may carry proxies with the same
@@ -279,7 +285,7 @@ impl GroupRuntime {
         let compile = |patterns: &[String]| {
             patterns
                 .iter()
-                .map(|pattern| Regex::new(pattern).expect("validated at load"))
+                .map(|pattern| crate::config::compile_proxy_filter(pattern).expect("validated at load"))
                 .collect::<Vec<_>>()
         };
         let filter = compile(&def.filter);
@@ -352,6 +358,7 @@ pub struct GroupRegistry {
     tls: Arc<ClientTls>,
     dial_timeout: Duration,
     tcp_keepalive: Option<crate::config::TcpKeepalive>,
+    tcp_concurrent: bool,
     unified_delay: AtomicBool,
     /// DNS runtime for proxy server names and DIRECT probe targets (T22);
     /// `None` keeps the OS resolver, like a DNS-disabled pinned engine.
@@ -463,6 +470,7 @@ impl GroupRegistry {
             tls,
             dial_timeout,
             tcp_keepalive: config.tcp_keepalive,
+            tcp_concurrent: config.tcp_concurrent,
             unified_delay: AtomicBool::new(config.unified_delay),
             dns,
             hosts,
@@ -675,7 +683,7 @@ impl GroupRegistry {
                 let mut seen = BTreeSet::new();
                 for regex in &runtime.filter {
                     for member in members {
-                        if regex.is_match(&member.name) && seen.insert(member.name.clone()) {
+                        if regex.is_match(&member.name).unwrap_or(false) && seen.insert(member.name.clone()) {
                             proxies.push(member.clone());
                         }
                     }
@@ -690,7 +698,7 @@ impl GroupRegistry {
             let mut reordered = Vec::new();
             for regex in &runtime.filter {
                 for member in &proxies {
-                    if regex.is_match(&member.name) && seen.insert(member.name.clone()) {
+                    if regex.is_match(&member.name).unwrap_or(false) && seen.insert(member.name.clone()) {
                         reordered.push(member.clone());
                     }
                 }
@@ -708,7 +716,7 @@ impl GroupRegistry {
                 !runtime
                     .exclude_filter
                     .iter()
-                    .any(|regex| regex.is_match(&member.name))
+                    .any(|regex| regex.is_match(&member.name).unwrap_or(true))
             });
         }
         if !def.exclude_type.is_empty() {
@@ -799,6 +807,7 @@ impl GroupRegistry {
     /// Pinned `AliveForTestUrl`: a URL with no record yet falls back to the
     /// adapter's initial `alive = true`.
     fn alive_for(&self, member: &Member, url: &str) -> bool {
+        if member.unavailable() { return false; }
         self.health_state(member, url)
             .map(|state| state.alive)
             .unwrap_or(true)
@@ -817,7 +826,7 @@ impl GroupRegistry {
         let state = self.health_state(member, url);
         MemberHealth {
             name: member.name.clone(),
-            alive: state.as_ref().map(|state| state.alive).unwrap_or(true),
+            alive: !member.unavailable() && state.as_ref().map(|state| state.alive).unwrap_or(true),
             delay: state
                 .as_ref()
                 .filter(|state| state.alive && state.delay != 0)
@@ -850,7 +859,7 @@ impl GroupRegistry {
                 return Some(member.clone());
             }
         }
-        members.first().cloned()
+        members.iter().find(|member| !member.unavailable()).or_else(|| members.first()).cloned()
     }
 
     fn fast_member(&self, position: usize, members: &[Member]) -> Option<Member> {
@@ -881,11 +890,12 @@ impl GroupRegistry {
                 return Some(member.clone());
             }
         }
-        let first = members.first()?;
+        let first_index = members.iter().position(|member| !member.unavailable()).unwrap_or(0);
+        let first = members.get(first_index)?;
         let mut fast = first.clone();
         let mut min_delay = self.last_delay_for(first, &def.url);
         let mut fast_not_exist = state.fast_node.is_none();
-        for member in &members[1..] {
+        for member in &members[first_index + 1..] {
             if state
                 .fast_node
                 .as_deref()
@@ -1096,6 +1106,9 @@ impl GroupRegistry {
                         "the configured proxy index is stale".to_string(),
                     )
                 })?;
+                if let Some(reason) = proxy.unavailable_reason() {
+                    return Err(GroupError::NotDialable("<rule>".into(), proxy.name.clone(), reason.into()));
+                }
                 if require_udp && !proxy.udp_enabled() {
                     return Err(GroupError::UdpDisabled);
                 }
@@ -1162,13 +1175,15 @@ impl GroupRegistry {
                 }
                 selected
             }
-            MemberRef::Proxy(proxy) if check_member_udp && !proxy.udp_enabled() => {
-                return Err(GroupError::UdpDisabled);
+            MemberRef::Proxy(proxy) => {
+                if let Some(reason) = proxy.unavailable_reason() {
+                    return Err(GroupError::NotDialable(def.def.name.clone(), proxy.name.clone(), reason.into()));
+                }
+                if check_member_udp && !proxy.udp_enabled() {
+                    return Err(GroupError::UdpDisabled);
+                }
+                Selected::Proxy { proxy: proxy.clone(), path: vec![def.def.name.clone()] }
             }
-            MemberRef::Proxy(proxy) => Selected::Proxy {
-                proxy: proxy.clone(),
-                path: vec![def.def.name.clone()],
-            },
         };
         if touch && require_udp {
             self.touch_group(position);
@@ -1204,6 +1219,9 @@ impl GroupRegistry {
     ) -> Result<Vec<Arc<Proxy>>, outbound::DialError> {
         let mut hops = vec![proxy.clone()];
         while let Some(current) = hops.last() {
+            if let Some(reason) = current.unavailable_reason() {
+                return Err(outbound::DialError::Chain(format!("{}: {reason}", current.name)));
+            }
             let Some(name) = current.dialer_proxy().filter(|name| !name.is_empty()) else { break };
             let next = if let Some(&index) = self.inline_index.get(name) {
                 self.inline[index].clone()
@@ -1567,7 +1585,7 @@ impl GroupRegistry {
             .into_iter()
             .enumerate()
             .filter(|(_, member)| {
-                filter.is_empty() || filter.iter().any(|regex| regex.is_match(&member.name))
+                filter.is_empty() || filter.iter().any(|regex| regex.is_match(&member.name).unwrap_or(false))
             });
         let mut set = tokio::task::JoinSet::new();
         loop {
@@ -1726,8 +1744,9 @@ impl GroupRegistry {
             ).await.map_err(|error| error.to_string())?;
             Ok::<_, String>(outcome)
         };
-        let probe = outbound::with_tcp_keepalive(
+        let probe = outbound::with_tcp_settings(
             self.tcp_keepalive,
+            self.tcp_concurrent,
             outbound::with_direct_hosts(self.hosts.clone(), probe),
         );
         let result = match &self.dns {

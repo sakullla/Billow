@@ -374,6 +374,7 @@ struct RngState {
     mode: RngMode,
     calls: Vec<Vec<u8>>,
     next: usize,
+    key_share: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -394,6 +395,7 @@ impl JlsRng {
                 mode: RngMode::Record,
                 calls: Vec::new(),
                 next: 0,
+                key_share: None,
             }),
         })
     }
@@ -412,17 +414,25 @@ impl JlsRng {
                 },
                 calls,
                 next: 0,
+                key_share: None,
             }),
         })
     }
 
     fn fill(&self, buf: &mut [u8]) -> Result<(), GetRandomFailed> {
+        self.fill_for(buf, false)
+    }
+
+    fn fill_for(&self, buf: &mut [u8], key_share: bool) -> Result<(), GetRandomFailed> {
         let mut state = match self.state.lock() {
             Ok(state) => state,
             Err(poisoned) => poisoned.into_inner(),
         };
         let index = state.next;
         state.next += 1;
+        if key_share {
+            state.key_share = Some(index);
+        }
         match &state.mode {
             RngMode::Record => {
                 rand::rngs::OsRng.fill_bytes(buf);
@@ -452,6 +462,12 @@ impl JlsRng {
                 Ok(())
             }
         }
+    }
+
+    fn recorded_key_share(&self) -> Option<StaticSecret> {
+        let state = self.state.lock().ok()?;
+        let seed: [u8; 32] = state.calls.get(state.key_share?)?.as_slice().try_into().ok()?;
+        Some(StaticSecret::from(seed))
     }
 
     fn recorded_calls(&self) -> Vec<Vec<u8>> {
@@ -515,8 +531,9 @@ impl fmt::Debug for JlsX25519Exchange {
 impl SupportedKxGroup for JlsX25519 {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, TlsError> {
         let mut seed = [0u8; 32];
-        THREAD_RANDOM
-            .fill(&mut seed)
+        ACTIVE_RNG.with(|cell| {
+            cell.borrow().as_ref().ok_or(GetRandomFailed)?.fill_for(&mut seed, true)
+        })
             .map_err(|_| TlsError::General("JLS: no randomness for X25519".to_string()))?;
         let secret = StaticSecret::from(seed);
         let public = PublicKey::from(&secret).to_bytes();
@@ -660,6 +677,43 @@ pub fn tcp_client(
         });
     }
     Err("JLS: no acceptable sealed random after retries".to_string())
+}
+
+/// Build a disposable ClientHello, then replay the same fresh randomness with
+/// the sealed session ID in place. The first hello never leaves the process.
+/// A byte comparison checks that rustls hashed exactly what will be sent.
+pub(super) fn tcp_client_with_session_id(
+    config: &Arc<rustls::ClientConfig>,
+    server_name: ServerName<'static>,
+    seal: impl FnOnce(&[u8], StaticSecret) -> Result<[u8; 32], String>,
+) -> Result<(rustls::ClientConnection, Vec<u8>), String> {
+    const SESSION_ID: std::ops::Range<usize> = 39..71;
+    let recording = JlsRng::recording();
+    let mut dry = new_tcp_connection(config, server_name.clone(), &recording)?;
+    let mut dry_record = Vec::new();
+    dry.write_tls(&mut dry_record).map_err(|error| error.to_string())?;
+    let (message, record_header) = single_handshake_record(&dry_record)
+        .ok_or("no complete TLS ClientHello record")?;
+    let original = message.get(SESSION_ID).filter(|_| message.get(38) == Some(&32))
+        .ok_or("ClientHello has no 32-byte session id")?;
+    let calls = recording.recorded_calls();
+    let override_call = calls.iter().position(|bytes| bytes == original)
+        .ok_or("the session id randomness was not recorded")?;
+    let secret = recording.recorded_key_share().ok_or("no recorded X25519 key share")?;
+    let mut transcript = message.to_vec();
+    transcript[SESSION_ID].fill(0);
+    let session_id = seal(&transcript, secret)?;
+
+    let replay = JlsRng::replay(&recording, override_call, session_id);
+    let mut connection = new_tcp_connection(config, server_name, &replay)?;
+    let mut hello = Vec::new();
+    connection.write_tls(&mut hello).map_err(|error| error.to_string())?;
+    let range = record_header + SESSION_ID.start..record_header + SESSION_ID.end;
+    dry_record[range].copy_from_slice(&session_id);
+    if hello != dry_record {
+        return Err("replayed TLS ClientHello differs from the authenticated record".into());
+    }
+    Ok((connection, hello))
 }
 
 /// Certificate verifier that trusts the JLS-authenticated camouflage

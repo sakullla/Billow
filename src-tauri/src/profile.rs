@@ -1202,6 +1202,7 @@ pub trait KernelLaunch {
 
 pub struct HttpSubscriptionClient {
     agent: ureq::Agent,
+    dns_fallback: Option<ureq::Agent>,
     default_user_agent: String,
 }
 
@@ -1214,7 +1215,33 @@ impl HttpSubscriptionClient {
             .timeout_connect(Duration::from_secs(15))
             .timeout_read(Duration::from_secs(30))
             .build()).clone();
-        Self { agent, default_user_agent: default_subscription_user_agent(version) }
+        Self { agent, dns_fallback: None, default_user_agent: default_subscription_user_agent(version) }
+    }
+
+    pub fn with_dns_fallback(mut self, endpoint: Option<ControllerEndpoint>) -> Self {
+        if let Some(endpoint) = endpoint {
+            self.dns_fallback = Some(ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(15))
+                .timeout_read(Duration::from_secs(30))
+                .resolver(move |address: &str| {
+                    if let Ok(address) = address.parse::<std::net::SocketAddr>() {
+                        return Ok(vec![address]);
+                    }
+                    let (host, port) = address.rsplit_once(':').ok_or(std::io::ErrorKind::InvalidInput)?;
+                    let port = port.parse::<u16>().map_err(|_| std::io::ErrorKind::InvalidInput)?;
+                    for kind in ["A", "AAAA"] {
+                        let answer = diagnostics::dns_query(Some(&endpoint), host, kind, Duration::from_secs(6));
+                        let addresses: Vec<_> = answer.answers.into_iter().filter_map(|row| {
+                            let ip = row.value.parse::<std::net::IpAddr>().ok()?;
+                            (answer.status == Some(0) && row.kind == kind)
+                                .then_some(std::net::SocketAddr::new(ip, port))
+                        }).collect();
+                        if !addresses.is_empty() { return Ok(addresses); }
+                    }
+                    Err(std::io::Error::new(std::io::ErrorKind::NotFound, "kernel DNS returned no subscription address"))
+                }).build());
+        }
+        self
     }
 }
 
@@ -1248,12 +1275,16 @@ impl SubscriptionSource for HttpSubscriptionClient {
         if validate_subscription_url(url).is_err() {
             return Err(fetch_error());
         }
-        let response = self
-            .agent
-            .get(url)
-            .set("User-Agent", user_agent)
-            .call()
-            .map_err(subscription_request_error)?;
+        let request = |agent: &ureq::Agent| agent.get(url).set("User-Agent", user_agent).call();
+        let response = match request(&self.agent) {
+            Err(ureq::Error::Transport(error)) if error.kind() == ureq::ErrorKind::Dns => {
+                match &self.dns_fallback {
+                    Some(agent) => request(agent),
+                    None => Err(ureq::Error::Transport(error)),
+                }
+            }
+            result => result,
+        }.map_err(subscription_request_error)?;
         let userinfo = response.header("subscription-userinfo").map(str::to_string);
         let mut body = Vec::new();
         response
@@ -10743,6 +10774,7 @@ rules:\n  - MATCH,pick\n",
         });
         let client = HttpSubscriptionClient {
             agent: ureq::AgentBuilder::new().try_proxy_from_env(false).build(),
+            dns_fallback: None,
             default_user_agent: default_subscription_user_agent(Some("v1.19.34")),
         };
         let url = format!("http://{address}/subscription");
@@ -10750,6 +10782,35 @@ rules:\n  - MATCH,pick\n",
         client.fetch_with_user_agent(&url, "other-client/2").unwrap();
         client.fetch_with_user_agent(&url, " ").unwrap();
         assert_eq!(server.join().unwrap(), ["clash.meta/v1.19.34", "other-client/2", "clash.meta/v1.19.34"]);
+    }
+
+    #[test]
+    fn subscription_recovers_from_system_dns_failure_using_the_local_kernel() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for (expected, body) in [
+                ("GET /dns/query?name=subscription.test&type=A ", r#"{"Status":0,"Answer":[{"type":1,"data":"127.0.0.1"}]}"#),
+                ("GET /subscription ", "mixed-port: 7890\n"),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with(expected), "{line}");
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let mut client = HttpSubscriptionClient::new().with_dns_fallback(Some(ControllerEndpoint {
+            host: address.ip().to_string(), port: address.port(), secret: String::new(),
+        }));
+        client.agent = ureq::AgentBuilder::new().try_proxy_from_env(false)
+            .resolver(|_: &str| Err(std::io::Error::from(std::io::ErrorKind::NotFound))).build();
+        let result = client.fetch(&format!("http://subscription.test:{}/subscription", address.port())).unwrap();
+        assert_eq!(result.content, "mixed-port: 7890\n");
+        server.join().unwrap();
     }
 
     #[test]

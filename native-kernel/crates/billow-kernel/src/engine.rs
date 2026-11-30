@@ -664,7 +664,7 @@ impl ControlCore {
 
     /// `PUT /configs` implementation: build first, then swap.
     pub fn reload(self: &Arc<Self>, yaml: &str) -> Result<Vec<String>, StartError> {
-        let loaded = crate::config::load_config(yaml, "<reload>")?;
+        let loaded = crate::config::load_profile_config(yaml, "<reload>")?;
         let warnings = loaded.warnings.clone();
         let next = self.build_reload(&loaded)?;
         self.install_reload(next)?;
@@ -682,7 +682,7 @@ impl Kernel {
         let yaml = std::fs::read_to_string(path).map_err(|e| {
             StartError::Config(ConfigError::Invalid(format!("{}: {e}", path.display())))
         })?;
-        let loaded = crate::config::load_config(&yaml, &path.display().to_string())?;
+        let loaded = crate::config::load_profile_config(&yaml, &path.display().to_string())?;
         let base_dir = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -697,7 +697,7 @@ impl Kernel {
         geodata_dir: Option<PathBuf>,
         limits: Limits,
     ) -> Result<(Kernel, Vec<String>), StartError> {
-        let loaded = crate::config::load_config(yaml, "<inline>")?;
+        let loaded = crate::config::load_profile_config(yaml, "<inline>")?;
         let base_dir = geodata_dir.clone().unwrap_or_else(|| PathBuf::from("."));
         Kernel::start_with_dir(&loaded, geodata_dir, base_dir, limits)
     }
@@ -1385,8 +1385,9 @@ async fn listen_loop(
                 let _ = stream.set_nodelay(true);
                 let keepalive = session.runtime.config.tcp_keepalive;
                 outbound::apply_tcp_keepalive(&stream, keepalive);
-                set.spawn(outbound::with_tcp_keepalive(
+                set.spawn(outbound::with_tcp_settings(
                     keepalive,
+                    session.runtime.config.tcp_concurrent,
                     outbound::with_direct_ipv6(
                         session.runtime.config.ipv6,
                         outbound::with_direct_hosts(
@@ -1582,7 +1583,7 @@ impl EngineRoute {
         port: u16,
         addr: Option<SocketAddr>,
     ) -> io::Result<RouteStreamBox> {
-        outbound::with_tcp_keepalive(self.config.tcp_keepalive, async {
+        outbound::with_tcp_settings(self.config.tcp_keepalive, self.config.tcp_concurrent, async {
             match selected {
                 Selected::Direct => {
                     let stream = match addr {
@@ -1981,7 +1982,11 @@ async fn serve_request(
     let mut request = match request {
         Ok(request) => request,
         Err(err) => {
-            warn!(session = id, peer = %peer, code = err.code(), "handshake failed: {err}");
+            if peer.ip().is_loopback() && matches!(err, HandshakeError::Closed) {
+                tracing::debug!(session = id, peer = %peer, "local client closed before the proxy handshake");
+            } else {
+                warn!(session = id, peer = %peer, code = err.code(), "handshake failed: {err}");
+            }
             return Err(SessionOutcome::Failed);
         }
     };
@@ -3987,6 +3992,7 @@ async fn serve_udp_associate_inner(
 fn other_type(protocol: &crate::proxies::Protocol) -> &'static str {
     match protocol {
         crate::proxies::Protocol::Direct => "direct",
+        crate::proxies::Protocol::Unavailable(_) => "unavailable",
         crate::proxies::Protocol::Socks5(_) => "socks5",
         crate::proxies::Protocol::Http(_) => "http",
         crate::proxies::Protocol::Shadowsocks(_) => "ss (udp: false)",

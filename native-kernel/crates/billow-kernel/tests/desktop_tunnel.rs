@@ -93,7 +93,7 @@ fn tun_config_accepts_the_billow_desktop_shape_and_rejects_by_name() {
         assert!(load_config(&yaml, "t").is_ok(), "{stack} must load");
     }
     let tag = |yaml: &str| load_config(yaml, "t").unwrap_err().tag().to_string();
-    assert_eq!(tag("tun: {enable: true, stack: system}\n"), "unsupported");
+    assert_eq!(load_config("tun: {enable: true, stack: system}\n", "t").unwrap().config.tun.stack, "mixed");
     assert_eq!(tag("tun: {enable: true, stack: ebpf}\n"), "unsupported");
     assert_eq!(tag("tun: {enable: true, gso: true}\n"), "unsupported");
     assert_eq!(tag("tun: {enable: true, file-descriptor: 4}\n"), "unsupported");

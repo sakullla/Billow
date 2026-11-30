@@ -69,9 +69,9 @@ pub fn to_text(file: &BackupFile) -> Result<String, String> {
 }
 
 /// Read and validate a backup. Every rejection happens before any state
-/// changes, and the message names the cause: unrecognised format, a file from a
-/// newer version, or a damaged file.
-pub fn parse(text: &str, current_app_version: &str) -> Result<BackupFile, String> {
+/// changes. The backup schema version controls compatibility; the exporting
+/// app version is metadata.
+pub fn parse(text: &str) -> Result<BackupFile, String> {
     let value: serde_json::Value =
         serde_json::from_str(text).map_err(|_| i18n::tr(Key::BackupUnknown))?;
     let Some(object) = value.as_object() else {
@@ -96,24 +96,11 @@ pub fn parse(text: &str, current_app_version: &str) -> Result<BackupFile, String
     if version < u64::from(VERSION) {
         return Err(i18n::tr(Key::BackupDamaged).to_string());
     }
-    if newer_app_version(app_version, current_app_version) {
-        return Err(newer_version(app_version));
-    }
     serde_json::from_value::<BackupFile>(value).map_err(|_| i18n::tr(Key::BackupDamaged).to_string())
 }
 
 fn newer_version(version: &str) -> String {
     i18n::tr_args(Key::BackupNewer, &[("version", version)])
-}
-
-/// `true` only when both versions parse and the file's one is ahead. An
-/// unreadable app version never blocks a restore the format version accepts.
-fn newer_app_version(file: &str, current: &str) -> bool {
-    let parse = |raw: &str| semver::Version::parse(raw.trim().trim_start_matches('v')).ok();
-    match (parse(file), parse(current)) {
-        (Some(file), Some(current)) => file > current,
-        _ => false,
-    }
 }
 
 /// Write a backup next to the other exports and return its full path.
@@ -633,7 +620,7 @@ mod tests {
     #[test]
     fn a_backup_round_trips_and_leaves_sensitive_or_runtime_data_out() {
         let text = to_text(&sample_file()).unwrap();
-        let parsed = parse(&text, "0.1.33").unwrap();
+        let parsed = parse(&text).unwrap();
         assert_eq!(parsed, sample_file());
         assert_eq!(parsed.profiles.profiles[0].source, "https://example.com/sub");
         assert!(parsed.profiles.profiles[0].content.contains("mixed-port"));
@@ -680,37 +667,37 @@ mod tests {
     fn newer_damaged_and_unrecognised_files_are_rejected_with_a_reason() {
         let text = to_text(&sample_file()).unwrap();
 
-        let unknown = parse("not json at all", "0.1.33").unwrap_err();
+        let unknown = parse("not json at all").unwrap_err();
         assert!(unknown.contains("无法识别"), "{unknown}");
-        let wrong_format = parse(r#"{"format":"something-else","version":1}"#, "0.1.33").unwrap_err();
+        let wrong_format = parse(r#"{"format":"something-else","version":1}"#).unwrap_err();
         assert!(wrong_format.contains("无法识别"), "{wrong_format}");
-        let array = parse("[1,2,3]", "0.1.33").unwrap_err();
+        let array = parse("[1,2,3]").unwrap_err();
         assert!(array.contains("无法识别"), "{array}");
 
         let newer = text.replace("\"version\": 1", "\"version\": 2");
-        let reason = parse(&newer, "0.1.33").unwrap_err();
+        let reason = parse(&newer).unwrap_err();
         assert!(reason.contains("更新的版本"), "{reason}");
 
         let newer_app = text.replace("\"app_version\": \"0.1.33\"", "\"app_version\": \"0.2.0\"");
-        let reason = parse(&newer_app, "0.1.33").unwrap_err();
-        assert!(reason.contains("更新的版本") && reason.contains("0.2.0"), "{reason}");
+        let accepted = parse(&newer_app).unwrap();
+        assert_eq!(accepted.app_version, "0.2.0");
 
         let same_app = text.replace("\"app_version\": \"0.1.33\"", "\"app_version\": \"0.1.33-beta.1\"");
-        assert!(parse(&same_app, "0.1.33").is_ok(), "a pre-release of this version is not newer");
+        assert!(parse(&same_app).is_ok(), "a pre-release of this version is not newer");
 
         // A missing block or a wrong type is a damaged file, never a partial restore.
         let no_profiles = r#"{"format":"billow-backup","version":1,"app_version":"0.1.33","platform":"desktop","shell":{}}"#;
-        let reason = parse(no_profiles, "0.1.33").unwrap_err();
+        let reason = parse(no_profiles).unwrap_err();
         assert!(reason.contains("损坏"), "{reason}");
         let broken_entry = text.replace("\"kind\": \"subscription\"", "\"kind\": \"mystery\"");
-        let reason = parse(&broken_entry, "0.1.33").unwrap_err();
+        let reason = parse(&broken_entry).unwrap_err();
         assert!(reason.contains("损坏"), "{reason}");
         let broken_content = text.replace(
             "\"content\": \"mixed-port: 7890\\nproxies: []\\n\",",
             "\"content\": 42,",
         );
         assert_ne!(broken_content, text, "the sample keeps content in the test");
-        let reason = parse(&broken_content, "0.1.33").unwrap_err();
+        let reason = parse(&broken_content).unwrap_err();
         assert!(reason.contains("损坏"), "{reason}");
     }
 
@@ -1011,7 +998,7 @@ mod tests {
 
         let downloaded = download(&account, &name).unwrap();
         assert_eq!(downloaded, text);
-        assert_eq!(parse(&downloaded, "0.1.33").unwrap(), sample_file());
+        assert_eq!(parse(&downloaded).unwrap(), sample_file());
         assert!(server.methods().iter().any(|entry| entry.starts_with("GET")), "{:?}", server.methods());
     }
 
@@ -1079,10 +1066,10 @@ mod tests {
     #[test]
     fn only_this_machines_settings_survive_a_cross_platform_parse() {
         // The merge runs after validation, so the file still parses as written.
-        let mut file = parse(&to_text(&sample_file()).unwrap(), "0.1.33").unwrap();
+        let mut file = parse(&to_text(&sample_file()).unwrap()).unwrap();
         assert!(merge_platform(&mut file, "android", &sample_profile_backup(), &sample_shell()));
         let text = to_text(&file).unwrap();
-        assert_eq!(parse(&text, "0.1.33").unwrap().platform, "android");
+        assert_eq!(parse(&text).unwrap().platform, "android");
     }
 
     #[test]
@@ -1100,7 +1087,7 @@ mod tests {
         assert!(path.ends_with("billow-backup-20231114-221320.json"), "{}", path.display());
         let text = fs::read_to_string(&path).unwrap();
         assert_eq!(text, to_text(&file).unwrap());
-        assert_eq!(parse(&text, "0.1.33").unwrap().profiles.profiles.len(), 1);
+        assert_eq!(parse(&text).unwrap().profiles.profiles.len(), 1);
         let _ = fs::remove_dir_all(&directory);
     }
 }

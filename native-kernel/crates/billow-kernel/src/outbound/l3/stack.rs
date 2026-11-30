@@ -37,7 +37,7 @@ use smoltcp::wire::{
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 
-use super::device::MemDevice;
+use super::device::{MemDevice, TX_QUEUE_PACKETS};
 use crate::outbound::BoxStream;
 
 /// TCP sockets one stack may own. A dial that arrives while all slots are busy
@@ -64,9 +64,8 @@ pub const IDLE_RECLAIM: Duration = Duration::from_secs(60);
 /// that activates more proxies at the same time is refused by name instead of
 /// growing without a limit.
 pub const MAX_STACKS: usize = 64;
-/// Poll cadence of the stack actor. The carriers wake it on ingress with
-/// [`Stack::push_rx_packet`]; this is the fallback for timers and egress.
-const POLL_INTERVAL: Duration = Duration::from_millis(2);
+/// Retry an immediate deadline if smoltcp couldn't make progress in one poll.
+const MIN_POLL_DELAY: Duration = Duration::from_millis(1);
 /// How long a closed TCP socket may stay in the set for FIN/RST delivery.
 const ZOMBIE_LIFETIME: Duration = Duration::from_secs(5);
 
@@ -179,7 +178,9 @@ struct Core {
     udp: HashMap<u16, SocketHandle>,
     /// Handles whose owner dropped them; kept until FIN/RST is delivered.
     zombies: Vec<(SocketHandle, u16, Instant)>,
-    wakers: Vec<Waker>,
+    /// Most recent reader and writer per TCP socket.
+    read_wakers: HashMap<SocketHandle, Waker>,
+    write_wakers: HashMap<SocketHandle, Waker>,
     fatal: Option<String>,
     next_port: u16,
 }
@@ -194,13 +195,21 @@ pub struct Stack {
     route_guard: Mutex<Option<Arc<dyn Fn(IpAddr) -> bool + Send + Sync>>>,
     /// Wakes `dial_tcp`/`udp recv` waiters after every poll.
     change: Notify,
-    /// Wakes the stack poller when a carrier queues a received packet.
-    ingress: Notify,
+    /// Wakes the poller after socket work or a change in the carrier queues.
+    ingress: Arc<Notify>,
+    /// Wakes the carrier when the stack has IP packets to send.
+    transmit: Arc<Notify>,
     /// Wakes dials waiting for a free TCP slot.
     tcp_slot: Notify,
     tcp_waiters: AtomicUsize,
     poller_running: AtomicBool,
     last_used: AtomicU64,
+}
+
+impl Drop for Stack {
+    fn drop(&mut self) {
+        self.ingress.notify_one();
+    }
 }
 
 impl std::fmt::Debug for Stack {
@@ -300,14 +309,16 @@ impl Stack {
                 tcp: HashMap::new(),
                 udp: HashMap::new(),
                 zombies: Vec::new(),
-                wakers: Vec::new(),
+                read_wakers: HashMap::new(),
+                write_wakers: HashMap::new(),
                 fatal: None,
                 next_port: start_port,
             }),
             config,
             route_guard: Mutex::new(None),
             change: Notify::new(),
-            ingress: Notify::new(),
+            ingress: Arc::new(Notify::new()),
+            transmit: Arc::new(Notify::new()),
             tcp_slot: Notify::new(),
             tcp_waiters: AtomicUsize::new(0),
             poller_running: AtomicBool::new(false),
@@ -403,12 +414,15 @@ impl Stack {
         if core.fatal.is_none() {
             core.fatal = Some(message.into());
         }
-        for waker in std::mem::take(&mut core.wakers) {
+        let readers = std::mem::take(&mut core.read_wakers);
+        let writers = std::mem::take(&mut core.write_wakers);
+        drop(core);
+        for waker in readers.into_values().chain(writers.into_values()) {
             waker.wake();
         }
-        drop(core);
         self.change.notify_waiters();
         self.touch();
+        self.ingress.notify_one();
     }
 
     pub fn fatal_error(&self) -> Option<String> {
@@ -418,14 +432,10 @@ impl Stack {
     /// Queue one IP packet received by the carrier. Restarts the poller if it
     /// had stopped after an idle period.
     pub fn push_rx_packet(self: &Arc<Self>, packet: &[u8]) -> bool {
-        self.ensure_poller();
-        let accepted = {
-            let mut core = self.lock();
-            let accepted = core.device.push_rx(packet);
-            accepted
-        };
+        let accepted = self.lock().device.push_rx(packet);
         if accepted {
             self.touch();
+            self.ensure_poller();
             self.ingress.notify_one();
         }
         accepted
@@ -433,7 +443,20 @@ impl Stack {
 
     /// Next IP packet smoltcp wants the carrier to send.
     pub fn take_tx_packet(&self) -> Option<Vec<u8>> {
-        self.lock().device.pop_tx()
+        let mut core = self.lock();
+        let was_full = core.device.tx_len() == TX_QUEUE_PACKETS;
+        let packet = core.device.pop_tx();
+        let drained_idle_stack = packet.is_some() && !core.device.has_tx()
+            && core.tcp.is_empty() && core.udp.is_empty();
+        drop(core);
+        if was_full || drained_idle_stack {
+            self.ingress.notify_one();
+        }
+        packet
+    }
+
+    pub(crate) fn transmit_signal(&self) -> Arc<Notify> {
+        self.transmit.clone()
     }
 
     pub fn has_tx_packets(&self) -> bool {
@@ -451,15 +474,13 @@ impl Stack {
             return;
         }
         let weak = Arc::downgrade(self);
+        let ingress = self.ingress.clone();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(POLL_INTERVAL);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                tick.tick().await;
                 let Some(stack) = weak.upgrade() else {
                     return;
                 };
-                stack.poll_once();
+                let delay = stack.poll_once();
                 if stack.should_stop() {
                     // Publish the stop before the final socket re-check. A dial
                     // that inserted a socket before this store is seen by the
@@ -467,30 +488,33 @@ impl Stack {
                     // `ensure_poller` and observes `false`, starting a new
                     // poller. This closes the store/insert ordering window.
                     stack.poller_running.store(false, Ordering::SeqCst);
-                    if !stack.should_stop() {
-                        stack.poller_running.store(true, Ordering::SeqCst);
-                        continue;
+                    if stack.should_stop() || stack.poller_running.swap(true, Ordering::SeqCst) {
+                        return;
                     }
-                    return;
+                    continue;
+                }
+                drop(stack);
+                if let Some(delay) = delay {
+                    tokio::select! {
+                        _ = ingress.notified() => {},
+                        _ = tokio::time::sleep(delay.max(MIN_POLL_DELAY)) => {},
+                    }
+                } else {
+                    ingress.notified().await;
                 }
             }
         });
     }
 
-    fn poll_once(&self) {
+    fn poll_once(&self) -> Option<Duration> {
         let mut core = self.lock();
         if core.fatal.is_some() {
-            let wakers = std::mem::take(&mut core.wakers);
-            drop(core);
-            for waker in wakers {
-                waker.wake();
-            }
-            self.change.notify_waiters();
-            return;
+            // fail() already wakes waiters, and new calls report the error.
+            return None;
         }
         let now = smoltcp_now();
         let this = &mut *core;
-        let mut changed = this.iface.poll(now, &mut this.device, &mut this.sockets);
+        this.iface.poll(now, &mut this.device, &mut this.sockets);
         let mut freed = false;
         // Retire dropped sockets once their FIN/RST is no longer owed.
         let mut index = 0;
@@ -504,26 +528,37 @@ impl Stack {
                 core.sockets.get_mut::<tcp::Socket>(handle).abort();
                 core.sockets.remove(handle);
                 core.tcp.remove(&port);
-                changed = true;
                 freed = true;
             } else {
                 index += 1;
             }
         }
-        let wakers = std::mem::take(&mut core.wakers);
+        let has_tx = core.device.has_tx();
+        let idle_delay = (core.tcp.is_empty() && core.udp.is_empty() && !has_tx).then(|| {
+            let idle = monotonic_millis().saturating_sub(self.last_used.load(Ordering::Relaxed));
+            self.config.idle_reclaim.saturating_sub(Duration::from_millis(idle))
+        });
+        let zombie_delay = core.zombies.iter().map(|(_, _, since)| {
+            ZOMBIE_LIFETIME.saturating_sub(since.elapsed())
+        }).min();
+        let this = &mut *core;
+        let socket_delay = this.iface.poll_delay(smoltcp_now(), &this.sockets)
+            .map(|delay| Duration::from_micros(delay.total_micros()));
+        let readers = std::mem::take(&mut core.read_wakers);
+        let writers = std::mem::take(&mut core.write_wakers);
         drop(core);
+        if has_tx {
+            self.transmit.notify_one();
+        }
         if freed {
             self.tcp_slot.notify_waiters();
         }
-        // Readiness can change without `poll` returning true (a reader waiting
-        // for data that arrived without a state transition), so every tick
-        // wakes the registered waiters. The set is only populated by socket
-        // poll methods that returned Pending.
-        let _ = changed;
-        for waker in wakers {
+        // Readers and writers only register a waker when they return Pending.
+        for waker in readers.into_values().chain(writers.into_values()) {
             waker.wake();
         }
         self.change.notify_waiters();
+        idle_delay.into_iter().chain(zombie_delay).chain(socket_delay).min()
     }
 
     fn allocate_port(core: &mut Core) -> Option<u16> {
@@ -749,6 +784,7 @@ impl Stack {
         core.zombies.retain(|(known, _, _)| *known != handle);
         drop(core);
         self.tcp_slot.notify_waiters();
+        self.ingress.notify_one();
     }
 
     /// Open a UDP association bound to one ephemeral local port. The socket is
@@ -789,6 +825,8 @@ impl Stack {
         let mut core = self.lock();
         core.sockets.remove(handle);
         core.udp.remove(&port);
+        drop(core);
+        self.ingress.notify_one();
     }
 }
 
@@ -841,6 +879,7 @@ impl Drop for L3TcpStream {
             }
             core.zombies
                 .push((handle, self.local_port, Instant::now()));
+            self.stack.ingress.notify_one();
         }
         self.active = false;
     }
@@ -852,6 +891,9 @@ impl AsyncRead for L3TcpStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         let this = self.get_mut();
         let mut core = this.stack.lock();
         if let Some(error) = Self::fatal(&core) {
@@ -863,11 +905,12 @@ impl AsyncRead for L3TcpStream {
         let socket = core.sockets.get_mut::<tcp::Socket>(handle);
         match socket.recv_slice(buf.initialize_unfilled()) {
             Ok(0) => {
-                core.wakers.push(cx.waker().clone());
+                core.read_wakers.insert(handle, cx.waker().clone());
                 Poll::Pending
             }
             Ok(read) => {
                 buf.advance(read);
+                this.stack.ingress.notify_one();
                 Poll::Ready(Ok(()))
             }
             Err(tcp::RecvError::Finished) => Poll::Ready(Ok(())),
@@ -878,7 +921,7 @@ impl AsyncRead for L3TcpStream {
                         "userspace TCP connection was reset",
                     )))
                 } else {
-                    core.wakers.push(cx.waker().clone());
+                    core.read_wakers.insert(handle, cx.waker().clone());
                     Poll::Pending
                 }
             }
@@ -915,10 +958,13 @@ impl AsyncWrite for L3TcpStream {
         }
         match socket.send_slice(buf) {
             Ok(0) => {
-                core.wakers.push(cx.waker().clone());
+                core.write_wakers.insert(handle, cx.waker().clone());
                 Poll::Pending
             }
-            Ok(written) => Poll::Ready(Ok(written)),
+            Ok(written) => {
+                this.stack.ingress.notify_one();
+                Poll::Ready(Ok(written))
+            }
             Err(tcp::SendError::InvalidState) => Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "userspace TCP connection closed while writing",
@@ -938,6 +984,7 @@ impl AsyncWrite for L3TcpStream {
             let socket = core.sockets.get_mut::<tcp::Socket>(handle);
             if socket.may_send() {
                 socket.close();
+                this.stack.ingress.notify_one();
             }
         }
         Poll::Ready(Ok(()))
@@ -1019,7 +1066,7 @@ impl L3UdpSocket {
     }
 
     /// Receive one datagram and the remote it came from. Waits on the stack's
-    /// change notification; the poller guarantees progress every tick.
+    /// change notification; carrier packets wake the poller.
     pub async fn recv(&self, buffer: &mut [u8]) -> io::Result<(SocketAddr, usize)> {
         loop {
             let notified = self.stack.change.notified();
@@ -1127,9 +1174,7 @@ pub fn reap_idle() -> usize {
     before - map.len()
 }
 
-/// One process-wide reaper. The poller of a live stack runs at 500 Hz
-/// (`POLL_INTERVAL` 2 ms); this sweep only decides when a whole idle stack may
-/// leave the registry, so 5 s is enough.
+/// One process-wide reaper for entries no longer in use.
 fn spawn_reaper() {
     static STARTED: OnceLock<()> = OnceLock::new();
     if STARTED.set(()).is_err() {
@@ -1213,6 +1258,28 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert!(reap_idle() >= 1, "the idle stack must be reaped");
         assert!(lookup("idle-reap-test").is_none());
+    }
+
+    #[tokio::test]
+    async fn idle_udp_waits_without_polling_and_wakes_for_an_outbound_datagram() {
+        let config = StackConfig::new(
+            Some(Ipv4Addr::new(10, 0, 0, 2)), None, 1408, "idle-udp-wake",
+        );
+        let stack = Stack::new(config).unwrap();
+        let socket = stack.udp_socket().unwrap();
+        // Let startup and socket-registration notifications finish first.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(tokio::time::timeout(Duration::from_millis(30), stack.change.notified())
+            .await.is_err());
+
+        let transmit = stack.transmit_signal();
+        let remote = SocketAddr::from(([10, 0, 0, 1], 8000));
+        socket.send(remote, b"wake").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), transmit.notified()).await.unwrap();
+        let packet = stack.take_tx_packet().unwrap();
+        let ip = crate::outbound::ipstack::parse_ip_packet(&packet).unwrap();
+        let udp = crate::outbound::ipstack::parse_udp(&ip).unwrap();
+        assert_eq!((udp.dst, udp.dst_port, udp.payload), (remote.ip(), 8000, b"wake".as_slice()));
     }
 
     #[test]

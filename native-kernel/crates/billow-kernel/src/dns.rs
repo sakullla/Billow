@@ -23,7 +23,7 @@
 //!   pinned middleware order hosts → fake-ip → mapping → resolver.
 //!
 //! Everything a configuration asks for that this module does not implement is
-//! rejected by name at load time (DHCP/Tailscale/EasyTier/system
+//! rejected by name at load time (DHCP/Tailscale/EasyTier
 //! upstreams, fake-ip-filter `rule` mode, a `#proxy` suffix, EDNS client
 //! subnet, `name-cert-verify`, `profile.store-fake-ip` persistence); see
 //! `native-kernel/README.md` and `tool/kernel-compat/evidence/rust-mapping.json`.
@@ -53,6 +53,7 @@ use crate::proxies::IpVersion;
 
 mod cache;
 mod stream_pool;
+mod system;
 use cache::Resolver;
 use stream_pool::{StreamKey, StreamPool};
 
@@ -130,6 +131,7 @@ pub enum NameServerNet {
     Tls,
     Https,
     Quic,
+    System,
     Rcode(u8),
 }
 
@@ -141,6 +143,7 @@ impl NameServerNet {
             NameServerNet::Tls => "tls",
             NameServerNet::Https => "https",
             NameServerNet::Quic => "quic",
+            NameServerNet::System => "system",
             NameServerNet::Rcode(_) => "rcode",
         }
     }
@@ -173,6 +176,7 @@ impl NameServer {
         match self.net {
             NameServerNet::Https => format!("https://{}:{}{}", self.host, self.port, self.path),
             NameServerNet::Rcode(_) => format!("rcode://{}", self.host),
+            NameServerNet::System => "system://".to_string(),
             other => format!("{}://{}:{}", other.scheme(), self.host, self.port),
         }
     }
@@ -696,7 +700,7 @@ pub(crate) fn parse_nameserver(
     }
     // Pinned `parsePureDNSServer` + `url.Parse`: a bare IP or host gets
     // `udp://`, `system` is its own scheme.
-    let with_scheme = if raw == "system" {
+    let with_scheme = if raw.eq_ignore_ascii_case("system") {
         "system://".to_string()
     } else if raw.contains("://") {
         raw.to_string()
@@ -715,6 +719,16 @@ pub(crate) fn parse_nameserver(
     if scheme.eq_ignore_ascii_case("rcode") {
         return parse_rcode_nameserver(rest, fragment, respect_rules, prefer_h3, at);
     }
+    if scheme.eq_ignore_ascii_case("system") {
+        if !rest.is_empty() || !fragment.is_empty() {
+            return Err(ConfigError::InvalidValue(format!("{at}: use system or system:// without a host or parameters")));
+        }
+        return Ok(NameServer {
+            net: NameServerNet::System,
+            host: String::new(), port: 0, path: String::new(), params: BTreeMap::new(),
+            proxy: None, plain_http: false, respect_rules: false, prefer_h3: false,
+        });
+    }
     let (params, proxy) = parse_nameserver_fragment(fragment);
     let net = match scheme {
         "udp" => NameServerNet::Udp,
@@ -722,11 +736,6 @@ pub(crate) fn parse_nameserver(
         "tls" => NameServerNet::Tls,
         "http" | "https" => NameServerNet::Https,
         "quic" => NameServerNet::Quic,
-        "system" => {
-            return Err(ConfigError::Unsupported(format!(
-                "{at}: system:// nameservers are not implemented (udp, tcp, tls and https are)"
-            )))
-        }
         "dhcp" => {
             return Err(ConfigError::Unsupported(format!(
                 "{at}: dhcp:// nameservers are not implemented"
@@ -760,7 +769,7 @@ pub(crate) fn parse_nameserver(
         NameServerNet::Tls | NameServerNet::Quic => 853,
         NameServerNet::Https if scheme == "http" => 80,
         NameServerNet::Https => 443,
-        NameServerNet::Rcode(_) => unreachable!("RCODE has no transport port"),
+        NameServerNet::System | NameServerNet::Rcode(_) => unreachable!("virtual resolvers have no port"),
     };
     let port = port.unwrap_or(default_port);
     let path = if net == NameServerNet::Https {
@@ -2458,6 +2467,7 @@ pub struct DnsService {
     tls: Arc<ClientTls>,
     route: RwLock<Option<Arc<dyn DnsRoute>>>,
     listen: Option<SocketAddr>,
+    fake_ranges: [Option<IpNet>; 2],
 }
 
 impl fmt::Debug for DnsService {
@@ -2636,6 +2646,7 @@ impl DnsService {
             tls,
             route: RwLock::new(None),
             listen: config.listen,
+            fake_ranges: [config.fake_ip_range, config.fake_ip_range6],
         })
     }
 
@@ -3141,6 +3152,8 @@ impl DnsService {
             tls: self.tls.clone(),
             streams: self.streams.clone(),
             route: self.route.read().ok().and_then(|slot| slot.clone()),
+            listen: self.listen,
+            fake_ranges: self.fake_ranges,
         }
     }
 
@@ -3568,6 +3581,8 @@ struct ExchangeContext {
     tls: Arc<ClientTls>,
     streams: Arc<StreamPool>,
     route: Option<Arc<dyn DnsRoute>>,
+    listen: Option<SocketAddr>,
+    fake_ranges: [Option<IpNet>; 2],
 }
 
 impl ExchangeContext {
@@ -3638,6 +3653,9 @@ impl ExchangeContext {
     }
 
     async fn exchange_once(&self, server: &NameServer, raw: &[u8]) -> Result<Vec<u8>, String> {
+        if server.net == NameServerNet::System {
+            return self.exchange_system(raw).await;
+        }
         let addr = self
             .resolve_server(server)
             .await
@@ -3666,8 +3684,52 @@ impl ExchangeContext {
                 }
             }
             NameServerNet::Https => self.exchange_doh(server, addr, raw).await,
-            NameServerNet::Rcode(_) => unreachable!("RCODE exchange does not open a socket"),
+            NameServerNet::System | NameServerNet::Rcode(_) => unreachable!("virtual resolvers use a separate exchange"),
         }
+    }
+
+    async fn exchange_system(&self, raw: &[u8]) -> Result<Vec<u8>, String> {
+        let mut servers = system::servers().await;
+        servers.retain(|addr| {
+            let ip = addr.ip();
+            Some(*addr) != self.listen && !self.fake_ranges.iter().flatten().any(|range| range.contains(ip))
+        });
+        if servers.is_empty() {
+            // As in Mihomo, use configured bootstrap servers when the OS only
+            // exposes the tunnel's own resolver or supplies no addresses.
+            return self.race_system_exchanges(self.default.iter().filter_map(|server| {
+                let ip = server.host.parse::<IpAddr>().ok()?;
+                let addr = SocketAddr::new(ip, server.port);
+                matches!(server.net, NameServerNet::Udp | NameServerNet::Tcp).then_some((server.net, addr))
+                    .filter(|(_, addr)| Some(*addr) != self.listen && !self.fake_ranges.iter().flatten().any(|range| range.contains(ip)))
+            }), raw).await;
+        }
+        self.race_system_exchanges(servers.into_iter().map(|addr| (NameServerNet::Udp, addr)), raw).await
+    }
+
+    async fn race_system_exchanges(
+        &self,
+        servers: impl IntoIterator<Item = (NameServerNet, SocketAddr)>,
+        raw: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let raw: Arc<[u8]> = raw.into();
+        let mut pending = tokio::task::JoinSet::new();
+        for (net, addr) in servers {
+            let query = raw.clone();
+            pending.spawn(async move {
+                let mut reply = bootstrap_exchange(net, addr, &query).await.ok()?;
+                if reply.get(..2) != query.get(..2) { return None; }
+                if net == NameServerNet::Udp && reply.get(2).is_some_and(|flags| flags & 2 != 0) {
+                    reply = bootstrap_exchange(NameServerNet::Tcp, addr, &query).await.ok()?;
+                }
+                let message = parse_message(&reply).ok()?;
+                (reply.get(..2) == query.get(..2) && message.completes_upstream_race()).then_some(reply)
+            });
+        }
+        while let Some(result) = pending.join_next().await {
+            if let Ok(Some(reply)) = result { return Ok(reply); }
+        }
+        Err("no usable system DNS resolver responded".to_string())
     }
 
     async fn resolve_server(&self, server: &NameServer) -> Result<SocketAddr, String> {
@@ -3680,19 +3742,19 @@ impl ExchangeContext {
         {
             self.resolve_routed_server(&server.host).await
         } else {
-            self.bootstrap_address(&server.host, TYPE_A).await
+            self.race_bootstrap_servers(&server.host, TYPE_A, false).await
         };
         ip.map(|ip| SocketAddr::new(ip, server.port))
             .ok_or_else(|| "default-nameserver returned no address".to_string())
     }
 
     async fn resolve_routed_server(&self, host: &str) -> Option<IpAddr> {
-        let a = self.race_bootstrap_servers(host, TYPE_A);
+        let a = self.race_bootstrap_servers(host, TYPE_A, true);
         // The rules dialer uses global IPv6 independently of client AAAA replies.
         if !self.general_ipv6 {
             return a.await;
         }
-        let aaaa = self.race_bootstrap_servers(host, TYPE_AAAA);
+        let aaaa = self.race_bootstrap_servers(host, TYPE_AAAA, true);
         tokio::pin!(a, aaaa);
         tokio::select! {
             ip = &mut a => match ip {
@@ -3703,7 +3765,12 @@ impl ExchangeContext {
         }
     }
 
-    async fn race_bootstrap_servers(&self, host: &str, qtype: u16) -> Option<IpAddr> {
+    async fn race_bootstrap_servers(
+        &self,
+        host: &str,
+        qtype: u16,
+        finish_without_address: bool,
+    ) -> Option<IpAddr> {
         let id = rand::random();
         let raw: Arc<[u8]> = build_query(id, &Question { name: host.to_owned(), qtype }).into();
         // One exchange per configured endpoint, all under the outer DNS
@@ -3722,46 +3789,16 @@ impl ExchangeContext {
         }
         while let Some(joined) = pending.join_next().await {
             let Ok(Some(message)) = joined else { continue };
-            if message.completes_upstream_race() {
-                // NOERROR without an address and NXDOMAIN complete the family.
-                // SERVFAIL and REFUSED wait for another bootstrap endpoint.
-                return if message.rcode == 0 {
-                    message.ips().into_iter().find(|ip| ip.is_ipv4() == (qtype == TYPE_A))
-                } else {
-                    None
-                };
+            if !message.completes_upstream_race() {
+                continue;
             }
-        }
-        None
-    }
-
-    async fn bootstrap_address(&self, host: &str, qtype: u16) -> Option<IpAddr> {
-        // Pinned dials a nameserver hostname through `default-nameserver`;
-        // those entries are pure IPs, so the bootstrap query is a plain
-        // UDP/TCP exchange and cannot recurse.
-        let question = Question {
-            name: host.to_owned(),
-            qtype,
-        };
-        let raw = build_query(rand::random(), &question);
-        for default in &self.default {
-            let Ok(ip) = default.host.parse::<IpAddr>() else {
-                continue;
+            let address = if message.rcode == 0 {
+                message.ips().into_iter().find(|ip| ip.is_ipv4() == (qtype == TYPE_A))
+            } else {
+                None
             };
-            let addr = SocketAddr::new(ip, default.port);
-            let result = tokio::time::timeout(
-                DNS_TIMEOUT,
-                bootstrap_exchange(default.net, addr, &raw),
-            )
-            .await;
-            let Ok(Ok(bytes)) = result else { continue };
-            let Ok(message) = parse_message(&bytes) else {
-                continue;
-            };
-            if message.rcode == 0 {
-                if let Some(ip) = message.ips().into_iter().find(|ip| ip.is_ipv4() == (qtype == TYPE_A)) {
-                    return Some(ip);
-                }
+            if address.is_some() || finish_without_address {
+                return address;
             }
         }
         None

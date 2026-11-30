@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use billow_kernel::outbound::ipstack;
-use billow_kernel::outbound::l3::{Stack, StackConfig, MAX_TCP_WAITERS, TCP_SOCKETS};
+use billow_kernel::outbound::l3::{Stack, StackConfig, MAX_TCP_WAITERS, TCP_BUFFER_BYTES, TCP_SOCKETS};
 use billow_kernel::outbound::tcp::{parse_segment, FLAG_SYN};
 use billow_kernel::tunnel::tcp_server::{ServerConfig, ServerTcp};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -168,6 +168,25 @@ async fn tcp_three_concurrent_connections_echo() {
     assert_eq!(stack.socket_counts(), (3, 0));
     drop(streams);
     peer.abort();
+}
+
+#[tokio::test]
+async fn tcp_advertises_the_receive_buffer_instead_of_one_packet() {
+    for remote in [IpAddr::V4(PEER_V4), IpAddr::V6(PEER_V6)] {
+        let stack = stack(1408, true);
+        let dial = tokio::spawn({
+            let stack = stack.clone();
+            async move { stack.dial_tcp(SocketAddr::new(remote, 443), Duration::from_secs(1)).await }
+        });
+        wait_until(|| stack.has_tx_packets()).await;
+        let packet = stack.take_tx_packet().unwrap();
+        let syn = parse_segment(&packet).unwrap();
+        assert_eq!(syn.dst, remote);
+        assert_ne!(syn.flags & FLAG_SYN, 0);
+        assert_eq!(usize::from(syn.window), TCP_BUFFER_BYTES);
+        dial.abort();
+        let _ = dial.await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

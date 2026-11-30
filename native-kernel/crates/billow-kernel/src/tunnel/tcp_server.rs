@@ -102,6 +102,28 @@ struct Sent {
     retransmits: u32,
 }
 
+/// A validated segment queued to its TCP flow. The flow key already identifies
+/// the endpoints, so only the header fields the state machine uses are kept.
+pub(super) struct IncomingSegment {
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    payload: Vec<u8>,
+}
+
+impl From<TcpSegment<'_>> for IncomingSegment {
+    fn from(segment: TcpSegment<'_>) -> Self {
+        Self {
+            seq: segment.seq,
+            ack: segment.ack,
+            flags: segment.flags,
+            window: segment.window,
+            payload: segment.payload.to_vec(),
+        }
+    }
+}
+
 /// The kernel side of one tunnel TCP connection.
 pub struct ServerTcp {
     cfg: ServerConfig,
@@ -307,32 +329,33 @@ impl ServerTcp {
         {
             return;
         }
+        self.on_segment(segment.into(), now);
+    }
+
+    pub(super) fn on_segment(&mut self, segment: IncomingSegment, now: Instant) {
+        if self.state == ServerState::Closed {
+            return;
+        }
         if segment.flags & FLAG_RST != 0 {
             self.fail(io::ErrorKind::ConnectionReset, "connection reset by device");
             return;
         }
         if self.state == ServerState::SynReceived {
-            self.on_handshake(&segment);
-            return;
-        }
-        if self.state == ServerState::Closed {
+            self.on_handshake(segment);
             return;
         }
         if segment.flags & FLAG_ACK == 0 {
             return;
         }
         self.on_ack(&segment, now);
-        self.on_payload(&segment);
+        self.on_payload_and_fin(segment);
         if self.error.is_some() {
             return;
-        }
-        if segment.flags & FLAG_FIN != 0 {
-            self.on_fin(&segment);
         }
         self.advance_close_state();
     }
 
-    fn on_handshake(&mut self, segment: &TcpSegment<'_>) {
+    fn on_handshake(&mut self, segment: IncomingSegment) {
         if segment.flags & FLAG_SYN != 0 && segment.flags & FLAG_ACK == 0 {
             // The device retransmitted its SYN before our SYN-ACK arrived:
             // answer again from the same ISS.
@@ -352,13 +375,10 @@ impl ServerTcp {
         self.state = ServerState::Established;
         self.rto = INITIAL_RTO;
         // The third ACK may carry data (the device sends immediately).
-        self.on_payload(segment);
-        if segment.flags & FLAG_FIN != 0 {
-            self.on_fin(segment);
-        }
+        self.on_payload_and_fin(segment);
     }
 
-    fn on_ack(&mut self, segment: &TcpSegment<'_>, now: Instant) {
+    fn on_ack(&mut self, segment: &IncomingSegment, now: Instant) {
         if seq_after(segment.ack, self.snd_nxt) {
             return;
         }
@@ -407,9 +427,15 @@ impl ServerTcp {
         }
     }
 
-    fn on_payload(&mut self, segment: &TcpSegment<'_>) {
-        let mut payload = segment.payload;
-        let mut seq = segment.seq;
+    fn on_payload_and_fin(&mut self, segment: IncomingSegment) {
+        let end = segment.seq.wrapping_add(segment.payload.len() as u32);
+        self.on_payload(segment.seq, segment.payload);
+        if self.error.is_none() && segment.flags & FLAG_FIN != 0 {
+            self.on_fin(end);
+        }
+    }
+
+    fn on_payload(&mut self, mut seq: u32, mut payload: Vec<u8>) {
         if payload.is_empty() {
             return;
         }
@@ -420,7 +446,7 @@ impl ServerTcp {
                 self.ack_pending = true;
                 return;
             }
-            payload = &payload[skip..];
+            payload = payload[skip..].to_vec();
             seq = self.rcv_nxt;
         }
         if seq != self.rcv_nxt {
@@ -434,16 +460,15 @@ impl ServerTcp {
             return;
         }
         self.buffered += payload.len();
-        self.received.push_back(payload.to_vec());
         self.rcv_nxt = self.rcv_nxt.wrapping_add(payload.len() as u32);
+        self.received.push_back(payload);
         self.ack_pending = true;
     }
 
-    fn on_fin(&mut self, segment: &TcpSegment<'_>) {
+    fn on_fin(&mut self, end: u32) {
         if self.fin_received {
             return;
         }
-        let end = segment.seq.wrapping_add(segment.payload.len() as u32);
         if end != self.rcv_nxt {
             self.ack_pending = true;
             return;

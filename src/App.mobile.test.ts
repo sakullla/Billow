@@ -363,7 +363,7 @@ describe('phone layout', () => {
     expect(wrapper.find('.tabbar .update-dot').exists()).toBe(false)
     expect(wrapper.find('.hero-dot').exists()).toBe(false)
     expect(wrapper.find('.chart-collecting-dot').exists()).toBe(false)
-    expect(wrapper.findAll('[data-testid="chart-legend"] .legend-item .icon')).toHaveLength(2)
+    expect(wrapper.findAll('[data-testid="rates"] .rate-label .icon')).toHaveLength(2)
 
     // Proxies: options button never renders a marked corner dot even when sort/view are non-default
     storeOf(wrapper).go('proxies')

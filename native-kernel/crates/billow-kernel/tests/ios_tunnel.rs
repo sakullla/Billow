@@ -718,6 +718,7 @@ async fn verify_fake_ip_http_without_rewriting(original_hosts: &str, rule: &str)
     let config = format!(
         r#"
 mixed-port: {}
+tcp-concurrent: true
 dns:
   enable: true
   enhanced-mode: fake-ip

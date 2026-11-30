@@ -25,7 +25,7 @@ use crate::config::{
 use crate::domain_index::{self, IndexedDomains};
 use crate::geodata::{decode_mrs, GeoIpSource, Geodata};
 use crate::outbound::tls::{self, ClientTls};
-use crate::proxies::{parse_proxy_entries, Proxy};
+use crate::proxies::{parse_imported_proxy_entries, Proxy};
 use crate::rules::{compile_provider_payload, CompiledRuleSet, RuleProviderSlot, RuleProviderSnapshot};
 
 /// Provider payload before it is compiled into matchers.
@@ -1051,10 +1051,10 @@ fn read_proxy_payload(
         {
             continue;
         }
-        if exclude_filter.iter().any(|regex| regex.is_match(name)) {
+        if exclude_filter.iter().any(|regex| regex.is_match(name).unwrap_or(true)) {
             continue;
         }
-        if !filter.is_empty() && !filter.iter().any(|regex| regex.is_match(name)) {
+        if !filter.is_empty() && !filter.iter().any(|regex| regex.is_match(name).unwrap_or(false)) {
             continue;
         }
         if !seen.insert(name.to_string()) {
@@ -1074,7 +1074,7 @@ fn read_proxy_payload(
             provider.name
         )));
     }
-    let mut proxies = parse_proxy_entries(&serde_yaml::Value::Sequence(kept))?;
+    let mut proxies = parse_imported_proxy_entries(&serde_yaml::Value::Sequence(kept))?;
     // Pinned applies the provider-level dialer first, then `override` may
     // replace it. Doing this after `parse_proxies` keeps the hop lookup at
     // evaluation time (the hop may be a top-level proxy, not in this provider).
@@ -1102,7 +1102,7 @@ fn compile_provider_filters(
     provider: &ProxyProviderConfig,
     patterns: Option<&str>,
     key: &str,
-) -> Result<Vec<regex::Regex>, ConfigError> {
+) -> Result<Vec<fancy_regex::Regex>, ConfigError> {
     let Some(patterns) = patterns else {
         return Ok(Vec::new());
     };
@@ -1111,7 +1111,7 @@ fn compile_provider_filters(
         if pattern.is_empty() {
             continue;
         }
-        compiled.push(regex::Regex::new(pattern).map_err(|e| {
+        compiled.push(crate::config::compile_proxy_filter(pattern).map_err(|e| {
             ConfigError::Unsupported(format!(
                 "proxy-provider '{}' {key} {pattern:?}: {e}",
                 provider.name

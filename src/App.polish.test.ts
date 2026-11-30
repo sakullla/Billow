@@ -81,7 +81,7 @@ describe('UI/UX polish', () => {
     expect(store.page.value).toBe('proxies')
   })
 
-  it('R2: the traffic chart waits for samples and orders its legend like the rate cards', async () => {
+  it('R2: the traffic chart waits for samples and the rate column keys its series', async () => {
     const { wrapper } = await mountApp()
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1200)
@@ -91,8 +91,10 @@ describe('UI/UX polish', () => {
     await settle(6000)
     expect(wrapper.find('[data-testid="chart-collecting"]').exists()).toBe(false)
     expect(wrapper.findAll('.chart-line')).toHaveLength(2)
-    const legend = wrapper.findAll('[data-testid="chart-legend"] .legend-item').map((item) => item.text())
-    expect(legend).toEqual(['下载', '上传'])
+    // The rate column is the chart's key on Home: download first, and the chart does not repeat it.
+    const key = wrapper.findAll('[data-testid="rates"] .rate-label').map((item) => item.text())
+    expect(key).toEqual(['下载', '上传'])
+    expect(wrapper.find('[data-testid="chart-legend"]').exists()).toBe(false)
 
     // A new session starts collecting again instead of reusing the old curve.
     const store = storeOf(wrapper)

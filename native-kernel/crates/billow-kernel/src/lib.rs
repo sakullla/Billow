@@ -49,7 +49,7 @@ pub mod rules;
 mod sniff;
 
 pub use config::{
-    load_config, Action, Config, ConfigError, ControllerConfig, CorsConfig, ExpectedStatus,
+    load_config, load_profile_config, Action, Config, ConfigError, ControllerConfig, CorsConfig, ExpectedStatus,
     GeoSiteDatabase, GroupKind, LoadBalanceStrategy, LoadedConfig, Matcher, NetworkKind, InType,
     ProfileConfig, ProxyGroup, TunConfig,
 };

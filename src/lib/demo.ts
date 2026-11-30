@@ -1099,19 +1099,6 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     )
   }
 
-  function newerVersion(candidate: string, current: string): boolean {
-    const parse = (raw: string) =>
-      raw.trim().replace(/^v/, '').split(/[.-]/).map((part) => Number.parseInt(part, 10) || 0)
-    const left = parse(candidate)
-    const right = parse(current)
-    for (let index = 0; index < 3; index += 1) {
-      const a = left[index] ?? 0
-      const b = right[index] ?? 0
-      if (a !== b) return a > b
-    }
-    return false
-  }
-
   function readBackup(text: string) {
     let raw: unknown
     try {
@@ -1124,9 +1111,10 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     if (file.format !== 'billow-backup') throw new Error(UNKNOWN_BACKUP)
     const version = typeof file.version === 'number' ? file.version : 0
     const versionText = typeof file.app_version === 'string' ? file.app_version : String(version)
-    if (version > 1 || newerVersion(versionText, app.version)) {
+    if (version > 1) {
       throw new Error(`备份来自更新的版本（${versionText}），请先更新 Billow`)
     }
+    if (version !== 1) throw new Error(DAMAGED_BACKUP)
     const part = file.profiles
     if (!part || typeof part !== 'object' || Array.isArray(part)) throw new Error(DAMAGED_BACKUP)
     const profiles = part as Record<string, unknown>

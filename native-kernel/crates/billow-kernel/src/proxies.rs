@@ -276,6 +276,7 @@ pub struct VlessOutbound {
     pub flow: Option<String>,
     pub tls: bool,
     pub tls_settings: TlsSettings,
+    pub reality: Option<RealitySettings>,
     pub network: VlessNetwork,
     /// `udp: true`: the pinned server accepts the UDP command, XUDP or the
     /// packet-addr framing (the resolved mode is stored below).
@@ -284,6 +285,12 @@ pub struct VlessOutbound {
     pub xudp: bool,
     pub packet_encoding: Option<String>,
     pub dialer_proxy: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RealitySettings {
+    pub public_key: [u8; 32],
+    pub short_id: [u8; 8],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1275,6 +1282,7 @@ pub struct Proxy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Protocol {
     Direct,
+    Unavailable(&'static str),
     Socks5(Socks5Outbound),
     Http(HttpOutbound),
     Shadowsocks(ShadowsocksOutbound),
@@ -1307,7 +1315,7 @@ impl Protocol {
         match self {
             // Pinned DirectOption decodes dialer-proxy but NewDirectWithOption
             // creates its own dialer, including for provider overrides.
-            Protocol::Direct => {}
+            Protocol::Direct | Protocol::Unavailable(_) => {}
             Protocol::Socks5(p) => p.dialer_proxy = value,
             Protocol::Http(p) => p.dialer_proxy = value,
             Protocol::Shadowsocks(p) => p.dialer_proxy = value,
@@ -1338,7 +1346,7 @@ impl Protocol {
 
     fn dialer_proxy(&self) -> Option<&str> {
         match self {
-            Protocol::Direct => None,
+            Protocol::Direct | Protocol::Unavailable(_) => None,
             Protocol::Socks5(p) => p.dialer_proxy.as_deref(),
             Protocol::Http(p) => p.dialer_proxy.as_deref(),
             Protocol::Shadowsocks(p) => p.dialer_proxy.as_deref(),
@@ -1368,9 +1376,17 @@ impl Protocol {
 }
 
 impl Proxy {
+    pub fn unavailable_reason(&self) -> Option<&'static str> {
+        match self.protocol {
+            Protocol::Unavailable(reason) => Some(reason),
+            _ => None,
+        }
+    }
+
     pub fn type_name(&self) -> &'static str {
         match self.protocol {
             Protocol::Direct => "direct",
+            Protocol::Unavailable(_) => "unavailable",
             Protocol::Socks5(_) => "socks5",
             Protocol::Http(_) => "http",
             Protocol::Shadowsocks(_) => "ss",
@@ -1403,6 +1419,7 @@ impl Proxy {
     pub fn adapter_type_name(&self) -> &'static str {
         match self.protocol {
             Protocol::Direct => "Direct",
+            Protocol::Unavailable(_) => "Unavailable",
             Protocol::Socks5(_) => "Socks5",
             Protocol::Http(_) => "Http",
             Protocol::Shadowsocks(_) => "Shadowsocks",
@@ -1432,7 +1449,7 @@ impl Proxy {
 
     pub fn server(&self) -> (&str, u16) {
         match &self.protocol {
-            Protocol::Direct => ("", 0),
+            Protocol::Direct | Protocol::Unavailable(_) => ("", 0),
             Protocol::Socks5(p) => (&p.server, p.port),
             Protocol::Http(p) => (&p.server, p.port),
             Protocol::Shadowsocks(p) => (&p.server, p.port),
@@ -1644,6 +1661,14 @@ pub fn parse_proxies(value: &serde_yaml::Value) -> Result<Vec<Proxy>, ConfigErro
 }
 
 pub(crate) fn parse_proxy_entries(value: &serde_yaml::Value) -> Result<Vec<Proxy>, ConfigError> {
+    parse_proxy_list(value, false)
+}
+
+pub(crate) fn parse_imported_proxy_entries(value: &serde_yaml::Value) -> Result<Vec<Proxy>, ConfigError> {
+    parse_proxy_list(value, true)
+}
+
+fn parse_proxy_list(value: &serde_yaml::Value, importing: bool) -> Result<Vec<Proxy>, ConfigError> {
     let Some(seq) = value.as_sequence() else {
         if value.is_null() {
             return Ok(Vec::new());
@@ -1660,7 +1685,24 @@ pub(crate) fn parse_proxy_entries(value: &serde_yaml::Value) -> Result<Vec<Proxy
         let mapping = item.as_mapping().ok_or_else(|| {
             ConfigError::InvalidValue(format!("proxies[{index}] must be a mapping"))
         })?;
-        let proxy = parse_proxy(mapping, index)?;
+        let proxy = match parse_proxy(mapping, index) {
+            Ok(proxy) => proxy,
+            Err(error) if importing => {
+                let Some(name) = item.get("name").and_then(serde_yaml::Value::as_str).filter(|name| !name.is_empty()) else {
+                    continue;
+                };
+                let reason = if item.get("reality-opts").is_some_and(|value| !value.is_null()) {
+                    "Invalid or unsupported REALITY node configuration"
+                } else if matches!(error, ConfigError::Unsupported(_)) {
+                    "Node protocol or option is unavailable in the Rust kernel"
+                } else {
+                    "Incomplete or invalid node configuration"
+                };
+                tracing::warn!(proxy = name, index, "{reason}");
+                Proxy { name: name.to_string(), protocol: Protocol::Unavailable(reason), dialer: DialerOptions::default() }
+            }
+            Err(error) => return Err(error),
+        };
         if matches!(
             proxy.name.as_str(),
             "DIRECT" | "REJECT" | "REJECT-DROP" | "COMPATIBLE" | "PASS" | "PASS-RULE" | "GLOBAL"
@@ -3329,7 +3371,7 @@ fn parse_vless(entry: &mut Entry<'_>) -> Result<VlessOutbound, ConfigError> {
     let uuid_raw = entry.required_string("uuid")?;
     let uuid = parse_uuid(&uuid_raw).map_err(|e| entry.invalid(format!("option 'uuid': {e}")))?;
     let flow = entry.string("flow")?.filter(|s| !s.is_empty());
-    if let Some(flow) = &flow {
+    if let Some(flow) = flow.as_deref().filter(|flow| *flow != crate::outbound::vless::VISION_FLOW) {
         return Err(ConfigError::Unsupported(format!(
             "{}: option 'flow' value '{flow}' is not implemented",
             entry.prefix()
@@ -3350,6 +3392,7 @@ fn parse_vless(entry: &mut Entry<'_>) -> Result<VlessOutbound, ConfigError> {
     if tls_settings.sni.is_none() {
         tls_settings.sni = entry.string("servername")?.filter(|value| !value.is_empty());
     }
+    let reality = parse_reality(entry)?;
     let dialer_proxy = entry.string("dialer-proxy")?.filter(|s| !s.is_empty());
     let network = entry
         .string("network")?
@@ -3361,6 +3404,22 @@ fn parse_vless(entry: &mut Entry<'_>) -> Result<VlessOutbound, ConfigError> {
         "ws" => VlessNetwork::Ws(ws),
         other => return Err(entry.unsupported(format!("option 'network' value '{other}' is not implemented (tcp is always accepted, ws over tls)"))),
     };
+    if flow.is_some() && (!tls || !matches!(network, VlessNetwork::Tcp)) {
+        return Err(entry.unsupported("option 'flow' value 'xtls-rprx-vision' requires TCP with tls: true"));
+    }
+    if reality.is_some() {
+        if !tls || !matches!(network, VlessNetwork::Tcp) {
+            return Err(entry.unsupported("reality-opts requires TCP with tls: true"));
+        }
+        if tls_settings.sni.as_deref().unwrap_or(&server).parse::<IpAddr>().is_ok() {
+            return Err(entry.invalid("reality-opts requires a DNS servername or sni"));
+        }
+        if tls_settings.fingerprint.is_some() || tls_settings.name_cert_verify.is_some()
+            || tls_settings.certificate.is_some() || tls_settings.private_key.is_some()
+        {
+            return Err(entry.unsupported("reality-opts authenticates the peer itself and cannot be combined with certificate pins, name verification or client certificates"));
+        }
+    }
     if matches!(network, VlessNetwork::Ws(_)) && !tls {
         // Mihomo runs VLESS with tls: true against `listeners: type: vless`.
         return Err(entry.unsupported(
@@ -3426,9 +3485,10 @@ fn parse_vless(entry: &mut Entry<'_>) -> Result<VlessOutbound, ConfigError> {
         server,
         port,
         uuid,
-        flow: None,
+        flow,
         tls,
         tls_settings,
+        reality,
         network,
         udp,
         packet_addr,
@@ -3436,6 +3496,35 @@ fn parse_vless(entry: &mut Entry<'_>) -> Result<VlessOutbound, ConfigError> {
         packet_encoding,
         dialer_proxy,
     })
+}
+
+fn parse_reality(entry: &mut Entry<'_>) -> Result<Option<RealitySettings>, ConfigError> {
+    use base64::{engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD}, Engine};
+
+    let Some(block) = entry.block("reality-opts")? else { return Ok(None) };
+    let key = block.get("public-key").and_then(serde_yaml::Value::as_str)
+        .ok_or_else(|| entry.invalid("reality-opts.public-key is required"))?;
+    let key = URL_SAFE_NO_PAD.decode(key.trim()).or_else(|_| URL_SAFE.decode(key.trim()))
+        .map_err(|_| entry.invalid("reality-opts.public-key must be base64url"))?;
+    let public_key = key.try_into().map_err(|_| entry.invalid("reality-opts.public-key must contain 32 bytes"))?;
+    let short = match block.get("short-id") {
+        None | Some(serde_yaml::Value::Null) => String::new(),
+        Some(serde_yaml::Value::String(value)) => value.trim().to_string(),
+        Some(serde_yaml::Value::Number(value)) if value.as_u64().is_some() => value.to_string(),
+        _ => return Err(entry.invalid("reality-opts.short-id must be hexadecimal")),
+    };
+    let bytes = hex::decode(short).map_err(|_| entry.invalid("reality-opts.short-id must contain pairs of hexadecimal digits"))?;
+    if bytes.len() > 8 {
+        return Err(entry.invalid("reality-opts.short-id cannot exceed 8 bytes"));
+    }
+    if block.get("support-x25519mlkem768").and_then(serde_yaml::Value::as_bool) == Some(true)
+        || block.get("mldsa65-verify").and_then(serde_yaml::Value::as_str).is_some_and(|value| !value.trim().is_empty())
+    {
+        return Err(entry.unsupported("reality-opts post-quantum authentication is unavailable"));
+    }
+    let mut short_id = [0; 8];
+    short_id[..bytes.len()].copy_from_slice(&bytes);
+    Ok(Some(RealitySettings { public_key, short_id }))
 }
 
 /// The pinned `session.NewClient` normalisation: `<= 5s` becomes 30s.

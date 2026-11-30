@@ -1595,6 +1595,7 @@ fn configs_json(runtime: &crate::engine::RuntimeSnapshot, tun_enabled: bool) -> 
     object.insert("inbound-mptcp".into(), json!(false));
     object.insert("mode".into(), json!(runtime.mode().as_str()));
     object.insert("unified-delay".into(), json!(runtime.groups.unified_delay()));
+    object.insert("tcp-concurrent".into(), json!(config.tcp_concurrent));
     object.insert("find-process-mode".into(), json!(config.find_process_mode.as_str()));
     object.insert("log-level".into(), json!(config.log_level.clone().unwrap_or_else(|| "info".to_string())));
     object.insert("ipv6".into(), json!(config.ipv6));
@@ -1894,6 +1895,10 @@ fn proxy_json(
                 json!([{ "time": now_rfc3339(), "delay": delay }]),
             );
         }
+    }
+    if let Some(reason) = proxy.unavailable_reason() {
+        object.insert("alive".into(), json!(false));
+        object.insert("error".into(), json!(reason));
     }
     Value::Object(object)
 }
@@ -2481,8 +2486,9 @@ async fn proxy_delay(
         runtime.hosts.clone(),
         measure_delay(&runtime, node, &url, timeout, &tls, expected.as_deref(), &counters),
     );
-    let result = tokio::time::timeout(timeout, crate::outbound::with_tcp_keepalive(
+    let result = tokio::time::timeout(timeout, crate::outbound::with_tcp_settings(
         runtime.config.tcp_keepalive,
+        runtime.config.tcp_concurrent,
         async {
             match &runtime.dns {
                 Some(dns) => crate::outbound::with_proxy_dns(dns.clone(), measure).await,

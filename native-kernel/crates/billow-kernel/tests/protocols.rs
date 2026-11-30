@@ -2165,6 +2165,90 @@ const VLESS_UUID: [u8; 16] = [
 /// The same UUID in the textual form a configuration uses.
 const VLESS_UUID_TEXT: &str = "9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68";
 
+#[tokio::test]
+async fn vless_vision_client_switches_each_direction_at_the_outer_record_boundary() {
+    use billow_kernel::outbound::{tls::ClientTls, vless, Target};
+    use billow_kernel::proxies::Protocol;
+
+    async fn read_frame(stream: &mut (impl AsyncRead + Unpin), command: u8, content: &[u8]) {
+        assert_eq!(stream.read_u8().await.unwrap(), command);
+        assert_eq!(usize::from(stream.read_u16().await.unwrap()), content.len());
+        let padding = usize::from(stream.read_u16().await.unwrap());
+        let mut data = vec![0; content.len() + padding];
+        stream.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data[..content.len()], content);
+    }
+
+    fn frame(command: u8, content: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![command];
+        bytes.extend_from_slice(&(content.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(&[0, 3]);
+        bytes.extend_from_slice(content);
+        bytes.extend_from_slice(&[0; 3]);
+        bytes
+    }
+
+    let mut hello = vec![0x16, 3, 3, 0, 50, 2, 0, 0, 46, 3, 3];
+    hello.extend_from_slice(&[0; 32]);
+    hello.extend_from_slice(&[0, 0x13, 1, 0, 0, 6, 0, 43, 0, 2, 3, 4]);
+    let application = [0x17, 3, 3, 0, 1, 0x42];
+    let client_hello = [0x16, 3, 1, 0, 1, 1];
+    let cert = require_cert("vless-vision-records");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let acceptor = tls_acceptor(&cert);
+    let expected_hello = hello.clone();
+    let peer = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let mut base = [0; 18];
+        tls.read_exact(&mut base).await.unwrap();
+        assert_eq!(&base[1..17], &VLESS_UUID);
+        let mut addon = vec![0; usize::from(base[17])];
+        tls.read_exact(&mut addon).await.unwrap();
+        assert_eq!(&addon[..2], &[10, 16]);
+        assert_eq!(&addon[2..], b"xtls-rprx-vision");
+        tls.read_exact(&mut [0; 8]).await.unwrap();
+        let mut uuid = [0; 16];
+        tls.read_exact(&mut uuid).await.unwrap();
+        assert_eq!(uuid, VLESS_UUID);
+        read_frame(&mut tls, 0, &client_hello).await;
+
+        let mut response = vec![0, 0];
+        response.extend_from_slice(&VLESS_UUID);
+        response.extend(frame(0, &expected_hello));
+        tls.write_all(&response).await.unwrap();
+        tls.flush().await.unwrap();
+        read_frame(&mut tls, 2, &application).await;
+        tls.write_all(&frame(2, b"padded-")).await.unwrap();
+        tls.flush().await.unwrap();
+        tls.get_mut().0.write_all(b"raw-down").await.unwrap();
+        let mut raw = [0; 6];
+        tls.get_mut().0.read_exact(&mut raw).await.unwrap();
+        assert_eq!(&raw, b"raw-up");
+    });
+
+    let yaml = format!("proxies:\n - {{name: test, type: vless, server: 127.0.0.1, port: {port}, uuid: {VLESS_UUID_TEXT}, tls: true, skip-cert-verify: true, flow: xtls-rprx-vision}}\n");
+    let loaded = load_config(&yaml, "vision").unwrap();
+    let Protocol::Vless(option) = &loaded.config.proxies[0].protocol else { panic!("expected VLESS") };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut stream = vless::dial(option, &Target { host: "127.0.0.1".into(), port: 443 }, &ClientTls::new(&[])).await.unwrap().stream;
+        stream.write_all(&client_hello).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut data = vec![0; hello.len()];
+        stream.read_exact(&mut data).await.unwrap();
+        assert_eq!(data, hello);
+        stream.write_all(&application).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut data = [0; 15];
+        stream.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"padded-raw-down");
+        stream.write_all(b"raw-up").await.unwrap();
+        stream.flush().await.unwrap();
+        peer.await.unwrap();
+    }).await.expect("Vision direct switch did not complete");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn vless_over_tls_sends_uuid_target_and_payload() {
     let cert = require_cert("vless");

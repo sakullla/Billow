@@ -73,7 +73,7 @@ pub const KNOWN_UNSUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
     "interface-name", "routing-mark",
     "global-ua", "etag-support",
     "ntp", "tuic-server",
-    "iptables", "experimental", "geox-url", "sniffer", "clash-for-android"
+    "iptables", "experimental", "geox-url", "sniffer"
 ];
 
 /// Rule types understood by the kernel. `IP-ASN` needs `ASN.mmdb`; the other
@@ -1063,6 +1063,7 @@ pub struct Config {
     pub port_rebound_from: Option<u16>,
     pub mode: Option<String>,
     pub unified_delay: bool,
+    pub tcp_concurrent: bool,
     pub find_process_mode: FindProcessMode,
     pub(crate) sniffer: crate::sniff::Sniffer,
     pub log_level: Option<String>,
@@ -1279,12 +1280,7 @@ fn parse_tun(
         }
         serde_yaml::Value::Bool(flag) => {
             tun.enable = *flag;
-            if *flag {
-                warnings.push(
-                    "tun.enable is true; the desktop runner creates the device only with --tun (feature desktop-tun), and --check still only validates"
-                        .to_string(),
-                );
-            } else {
+            if !*flag {
                 warnings.push("'tun' is disabled; no device is created".to_string());
             }
             return Ok(tun);
@@ -1312,22 +1308,17 @@ fn parse_tun(
             "stack" => {
                 let stack = parse_string(item, path, &label)?.to_ascii_lowercase();
                 match stack.as_str() {
-                    "mips" | "mixed" | "gvisor" => {
+                    "system" | "mips" | "mixed" | "gvisor" => {
                         if stack != "mixed" {
                             warnings.push(format!(
                                 "tun.stack '{stack}' is served by this kernel's in-tree userspace IP stack, not the pinned {stack} implementation"
                             ));
                         }
-                        tun.stack = stack;
-                    }
-                    "system" => {
-                        return Err(ConfigError::Unsupported(format!(
-                            "{path}: tun.stack 'system' is not implemented (this kernel terminates TCP/UDP in userspace; mips/mixed/gvisor all run that stack)"
-                        )))
+                        tun.stack = if stack == "system" { "mixed".into() } else { stack };
                     }
                     other => {
                         return Err(ConfigError::Unsupported(format!(
-                            "{path}: tun.stack '{other}' is not a pinned value (accepted: mips, mixed, gvisor)"
+                            "{path}: tun.stack '{other}' is not a pinned value (accepted: system, mips, mixed, gvisor)"
                         )))
                     }
                 }
@@ -1422,12 +1413,7 @@ fn parse_tun(
             }
         }
     }
-    if tun.enable {
-        warnings.push(
-            "tun.enable is true; the desktop runner creates the device only with --tun (feature desktop-tun), and --check still only validates"
-                .to_string(),
-        );
-    } else {
+    if !tun.enable {
         warnings.push("'tun' is present but disabled; no device is created".to_string());
     }
     if tun.strict_route {
@@ -1552,6 +1538,16 @@ fn parse_prefix_list(
 
 /// Parse and validate `yaml`. `path` is only used for diagnostics.
 pub fn load_config(yaml: &str, path: &str) -> Result<LoadedConfig, ConfigError> {
+    load_config_impl(yaml, path, false)
+}
+
+/// User profiles retain the names of incompatible nodes so references stay
+/// intact. Such a node fails explicitly if it is selected.
+pub fn load_profile_config(yaml: &str, path: &str) -> Result<LoadedConfig, ConfigError> {
+    load_config_impl(yaml, path, true)
+}
+
+fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedConfig, ConfigError> {
     let mut raw: serde_yaml::Value =
         serde_yaml::from_str(yaml).map_err(|e| ConfigError::Invalid(format!("{path}: {e}")))?;
     raw.apply_merge().map_err(|e| ConfigError::Invalid(format!("{path}: {e}")))?;
@@ -1589,6 +1585,7 @@ pub fn load_config(yaml: &str, path: &str) -> Result<LoadedConfig, ConfigError> 
     let mut bind: Option<String> = None;
     let mut mode = None;
     let mut unified_delay = false;
+    let mut tcp_concurrent = false;
     let mut find_process_mode = FindProcessMode::default();
     let mut sniffer = crate::sniff::Sniffer::default();
     let mut log_level = None;
@@ -1688,13 +1685,7 @@ pub fn load_config(yaml: &str, path: &str) -> Result<LoadedConfig, ConfigError> 
                     parse_bool(value, path, key)?;
             }
             "unified-delay" => unified_delay = parse_bool(value, path, key)?,
-            "tcp-concurrent" => {
-                let _ = parse_bool(value, path, key)?;
-                warnings.push(
-                    "tcp-concurrent is recorded but dials use one ordered address attempt (hedged concurrent dialing is not implemented)"
-                        .to_string(),
-                );
-            }
+            "tcp-concurrent" => tcp_concurrent = parse_bool(value, path, key)?,
             "find-process-mode" => {
                 let mode = parse_string(value, path, key)?;
                 find_process_mode = match mode.as_str() {
@@ -1895,10 +1886,8 @@ pub fn load_config(yaml: &str, path: &str) -> Result<LoadedConfig, ConfigError> 
                         "top-level key '{key}' is not implemented by the Rust kernel slice{boundary}"
                     )));
                 }
-                // Not a Mihomo top-level key: Mihomo's decoder tolerates extra
-                // keys (fixtures carry `x-kernel-compat`, newer versions add
-                // keys), so the same file must load here.
-                warnings.push(format!("ignored unknown top-level key '{key}'"));
+                // Mihomo profiles often put YAML anchor templates at the root.
+                // Merges have already expanded and extra keys have no runtime effect.
             }
         }
     }
@@ -1938,6 +1927,7 @@ pub fn load_config(yaml: &str, path: &str) -> Result<LoadedConfig, ConfigError> 
 
     let proxies = match proxies_value {
         None => Vec::new(),
+        Some(value) if importing => crate::proxies::parse_imported_proxy_entries(value)?,
         Some(value) => crate::proxies::parse_proxy_entries(value)?,
     };
     let proxy_providers = match proxy_providers_value {
@@ -2059,12 +2049,6 @@ pub fn load_config(yaml: &str, path: &str) -> Result<LoadedConfig, ConfigError> 
         Some(value) => (parse_rules(value, path, &context, "rules")?, RulesSource::Inline),
     };
 
-    if !general_ipv6 && tun.enable {
-        warnings.push(
-            "ipv6: false clears the TUN IPv6 address, routes and DNS entries".to_string(),
-        );
-    }
-
     let config = Config {
         listen: SocketAddr::new(host, port),
         allow_lan: allow_lan.unwrap_or_default(),
@@ -2076,6 +2060,7 @@ pub fn load_config(yaml: &str, path: &str) -> Result<LoadedConfig, ConfigError> 
         port_rebound_from: requested_port.filter(|p| Some(*p) != listen_port),
         mode,
         unified_delay,
+        tcp_concurrent,
         find_process_mode,
         sniffer,
         log_level,
@@ -2660,6 +2645,15 @@ fn validate_regex(pattern: &str) -> Result<(), ConfigError> {
         })
 }
 
+/// Proxy names are matched case-sensitively unless the pattern opts in to
+/// case folding. Bound the work of lookaround and backreferences.
+pub(crate) fn compile_proxy_filter(pattern: &str) -> Result<fancy_regex::Regex, ConfigError> {
+    fancy_regex::RegexBuilder::new(pattern)
+        .backtrack_limit(100_000)
+        .build()
+        .map_err(|error| ConfigError::Unsupported(format!("invalid proxy filter: {error}")))
+}
+
 fn parse_required_ranges<T: FromStr + Ord + Copy>(
     payload: &str,
     kind: &str,
@@ -3129,7 +3123,7 @@ fn parse_proxy_groups(
         let exclude_filter = split_backtick(optional_string(mapping, "exclude-filter")?);
         for (key, patterns) in [("filter", &filter), ("exclude-filter", &exclude_filter)] {
             for pattern in patterns {
-                validate_regex(pattern).map_err(|e| {
+                compile_proxy_filter(pattern).map_err(|e| {
                     config_error_with_prefix(e, &format!("{location}: {key} {pattern:?}"))
                 })?;
             }
@@ -3139,9 +3133,9 @@ fn parse_proxy_groups(
                 proxies_list.extend(all_proxy_names.iter().cloned());
             } else {
                 for pattern in &filter {
-                    let regex = regex::Regex::new(pattern).expect("validated above");
+                    let regex = compile_proxy_filter(pattern).expect("validated above");
                     for candidate in &all_proxy_names {
-                        if regex.is_match(candidate) {
+                        if regex.is_match(candidate).unwrap_or(false) {
                             proxies_list.push(candidate.clone());
                         }
                     }
@@ -3380,7 +3374,7 @@ fn validate_provider_filter(
         if pattern.is_empty() {
             continue;
         }
-        validate_regex(pattern).map_err(|e| {
+        compile_proxy_filter(pattern).map_err(|e| {
             config_error_with_prefix(e, &format!("{location}: {key} {pattern:?}"))
         })?;
     }

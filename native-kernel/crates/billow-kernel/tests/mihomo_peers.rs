@@ -462,6 +462,13 @@ fn with_peer<F>(test: &str, listeners: &str, body: F)
 where
     F: FnOnce(&Sink, &Mihomo, &[u16]),
 {
+    with_peer_rule(test, listeners, "MATCH,sink-http", body);
+}
+
+fn with_peer_rule<F>(test: &str, listeners: &str, rule: &str, body: F)
+where
+    F: FnOnce(&Sink, &Mihomo, &[u16]),
+{
     // Each case starts its own kernel and its own Mihomo process. Run one at
     // a time: with several in flight the host starves a just-accepted session
     // for seconds, which shows up as "the sink never saw the marker" and is a
@@ -489,7 +496,7 @@ where
         certs,
         sink.port,
         listeners,
-        "MATCH,sink-http",
+        rule,
         None,
     ) else {
         panic!("{test}: Mihomo did not start its listeners");
@@ -1184,6 +1191,87 @@ fn vless_outbound_over_tls_reaches_the_receiving_side_through_mihomo() {
             || expect_marker("vless", sink, marker),
         );
         assert_eq!(status, "HTTP/1.1 200 Connection Established");
+    });
+}
+
+#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
+#[test]
+fn vless_vision_client_exchanges_payload_with_a_mihomo_peer() {
+    let port = free_port();
+    let listeners = listener("vless", port,
+        &format!(", certificate: CERT, private-key: KEY, users: [{{username: u1, uuid: {UUID}, flow: xtls-rprx-vision}}]"));
+    with_peer("vless-vision", &listeners, |sink, _mihomo, _| {
+        let (running, _) = start_kernel(&format!(
+            "  - {{name: p0, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, tls: true, skip-cert-verify: true, flow: xtls-rprx-vision}}\n"
+        ));
+        let marker = "marker-vision-client";
+        let (status, back) = connect(running.proxy, &format!("127.0.0.1:{}", sink.port), marker.as_bytes());
+        assert_eq!(status, "HTTP/1.1 200 Connection Established");
+        expect_marker("vless-vision", sink, marker);
+        assert!(!back.is_empty() && back[0].is_ascii_graphic(), "unframed server response: {back:?}");
+    });
+}
+
+#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
+#[test]
+fn vless_reality_authenticates_the_mihomo_peer_and_carries_vision() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use x25519_dalek::{PublicKey, StaticSecret};
+
+    if mihomo_bin().is_none() {
+        skip("vless-reality", "set KC_MIHOMO_BIN to the pinned Mihomo binary");
+        return;
+    }
+    struct Cover(Child);
+    impl Drop for Cover {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let certs = cert_dir().expect("test TLS certificate");
+    let cover_port = free_port();
+    let cover = format!("127.0.0.1:{cover_port}");
+    let _cover = Cover(Command::new("openssl")
+        .args(["s_server", "-accept", &cover, "-tls1_3", "-quiet", "-cert"])
+        .arg(certs.join("cert.pem")).arg("-key").arg(certs.join("key.pem"))
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn().expect("local cover TLS server"));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while TcpStream::connect(&cover).is_err() {
+        assert!(Instant::now() < deadline, "cover TLS server did not start");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Fixture key material, used only on loopback.
+    let secret = StaticSecret::from([0x29; 32]);
+    let private_key = URL_SAFE_NO_PAD.encode(secret.to_bytes());
+    let public_key = URL_SAFE_NO_PAD.encode(PublicKey::from(&secret).to_bytes());
+    let port = free_port();
+    let plain_uuid = "749f7168-c173-43d0-af38-625e6b2a4d90";
+    let listeners = listener("vless", port, &format!(
+        ", users: [{{username: vision, uuid: {UUID}, flow: xtls-rprx-vision}}, {{username: plain, uuid: {plain_uuid}}}], reality-config: {{dest: '{cover}', private-key: '{private_key}', short-id: ['0123456789abcdef'], server-names: ['cover.test']}}"
+    ));
+    let rule = format!("DST-PORT,{cover_port},DIRECT\n  - MATCH,sink-http");
+    with_peer_rule("vless-reality", &listeners, &rule, |sink, _mihomo, _| {
+        let config = |uuid: &str, flow: &str, short: &str| format!(
+            "  - {{name: p0, type: vless, server: 127.0.0.1, port: {port}, uuid: {uuid}, tls: true, servername: cover.test, {flow}reality-opts: {{public-key: '{public_key}', short-id: '{short}'}}}}\n"
+        );
+        let target = format!("127.0.0.1:{}", sink.port);
+        for (uuid, flow, marker) in [
+            (UUID, "flow: xtls-rprx-vision, ", "marker-reality-vision"),
+            (plain_uuid, "", "marker-reality-plain"),
+        ] {
+            let (running, _) = start_kernel(&config(uuid, flow, "0123456789abcdef"));
+            let (status, back) = connect(running.proxy, &target, marker.as_bytes());
+            assert_eq!(status, "HTTP/1.1 200 Connection Established");
+            expect_marker("vless-reality", sink, marker);
+            assert!(!back.is_empty() && back[0].is_ascii_graphic(), "unframed REALITY response: {back:?}");
+        }
+        let (wrong, _) = start_kernel(&config(UUID, "flow: xtls-rprx-vision, ", "00"));
+        let (status, _) = connect(wrong.proxy, &target, b"wrong-reality-authentication");
+        assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
+        assert!(!sink.wait_marker("wrong-reality-authentication", Duration::from_millis(300)));
     });
 }
 
@@ -4033,6 +4121,25 @@ fn vless_udp_xudp_reaches_the_echo_through_mihomo() {
             vec![payload.to_vec()],
             "the UDP echo must receive the XUDP datagram through the vless listener"
         );
+    });
+}
+
+#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
+#[test]
+fn vless_vision_xudp_reaches_the_echo_through_mihomo() {
+    let port = free_port();
+    let listeners = listener("vless", port,
+        &format!(", certificate: CERT, private-key: KEY, users: [{{username: u1, uuid: {UUID}, flow: xtls-rprx-vision}}]"));
+    with_udp_peer("vless-vision-xudp", &listeners, |_mihomo, _| {
+        let echo = UdpEcho::start();
+        let (running, _) = start_kernel(&format!(
+            "  - {{name: p0, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, tls: true, skip-cert-verify: true, udp: true, flow: xtls-rprx-vision}}\n"
+        ));
+        let (_control, relay) = udp_associate(running.proxy);
+        let target = SocketAddr::from(([127, 0, 0, 1], echo.port));
+        let payload = b"marker-vision-xudp";
+        send_datagram(relay, target, payload);
+        assert_eq!(echo.received(), vec![payload.to_vec()]);
     });
 }
 

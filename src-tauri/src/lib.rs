@@ -923,12 +923,17 @@ fn with_profile<T>(app: &AppHandle, change: impl FnOnce(&mut ProfileSession) -> 
 }
 
 fn subscription_client(app: &AppHandle) -> HttpSubscriptionClient {
-    if Engine::packaged() == Some(Engine::Rust) {
-        return HttpSubscriptionClient::new();
-    }
-    let store = app.state::<KernelStore>();
-    let version = lock_kernel(&store.manager).status().version;
-    HttpSubscriptionClient::with_kernel_version(version.as_deref())
+    let client = if Engine::packaged() == Some(Engine::Rust) {
+        HttpSubscriptionClient::new()
+    } else {
+        let store = app.state::<KernelStore>();
+        let version = lock_kernel(&store.manager).status().version;
+        HttpSubscriptionClient::with_kernel_version(version.as_deref())
+    };
+    let endpoint = with_profile(app, |session| {
+        if session.book.is_connected() { ProfileBook::controller_of(&mut session.runtime) } else { None }
+    });
+    client.with_dns_fallback(endpoint)
 }
 
 fn activate_profile(app: &AppHandle, id: &str, update: bool) -> ProfileSnapshot {
@@ -2146,8 +2151,7 @@ fn export_backup(app: AppHandle) -> Result<String, String> {
 /// follows the restored switch (R38, R39, R43).
 #[tauri::command(async)]
 fn restore_backup_text(app: AppHandle, text: String) -> Result<ProfileSnapshot, String> {
-    let version = app.package_info().version.to_string();
-    let mut file = backup::parse(&text, &version)?;
+    let mut file = backup::parse(&text)?;
     let shell_before = {
         let store = app.state::<Store>();
         lock(&store.state).clone()

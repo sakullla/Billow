@@ -25,7 +25,7 @@ use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::config::{load_config, Config, TunConfig};
+use crate::config::{load_profile_config, Config, TunConfig};
 use crate::engine::ControlCore;
 use crate::identity::Identity;
 use crate::tunnel::{Tunnel, TunnelOptions, TunnelStats};
@@ -92,7 +92,7 @@ impl DesktopTun {
         base_dir: PathBuf,
         options: DesktopTunOptions,
     ) -> Result<DesktopTun, String> {
-        let loaded = load_config(config_yaml, &config_path.display().to_string())
+        let loaded = load_profile_config(config_yaml, &config_path.display().to_string())
             .map_err(|error| format!("desktop-tun: configuration: {error}"))?;
         Self::start_device(&loaded.config, options, None, |tunnel_options| {
             Tunnel::start_at(config_yaml, config_path, base_dir, tunnel_options, None)
@@ -546,6 +546,6 @@ fn command_output(program: &str, args: &[&str]) -> Option<String> {
 /// Validate the `tun` block without creating anything. `--check` uses this so a
 /// configuration can be accepted on a host without root/administrator rights.
 pub fn validate_only(config_yaml: &str, path: &str) -> Result<TunConfig, String> {
-    let loaded = load_config(config_yaml, path).map_err(|error| error.to_string())?;
+    let loaded = load_profile_config(config_yaml, path).map_err(|error| error.to_string())?;
     Ok(loaded.config.tun)
 }

@@ -114,7 +114,7 @@ fn real_main(args: Args) -> Result<ExitCode, String> {
         return run_android_tunnel(&args, &yaml, &base_dir, fd);
     }
     // Validate before starting threads so a rejected configuration exits non-zero with its explicit reason.
-    let loaded = billow_kernel::load_config(&yaml, &args.config.display().to_string())
+    let loaded = billow_kernel::load_profile_config(&yaml, &args.config.display().to_string())
         .map_err(|e| format!("[{}] {e}", e.tag()))?;
     let max_level = match loaded.config.log_level.as_deref() {
         Some("silent") | Some("error") => tracing::Level::ERROR,
@@ -125,6 +125,10 @@ fn real_main(args: Args) -> Result<ExitCode, String> {
     billow_kernel::install_line_logger(max_level, log_bus.clone(), true);
     for warning in &loaded.warnings {
         tracing::warn!("{warning}");
+    }
+    #[cfg(feature = "desktop-tun")]
+    if loaded.config.tun.enable && !args.tun && !args.check {
+        tracing::info!("TUN is configured. This invocation has no --tun, so only the proxy listener starts.");
     }
 
     let mut config = loaded.config.clone();

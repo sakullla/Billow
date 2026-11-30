@@ -104,10 +104,10 @@ fn billow_launcher_keys_are_inert_or_named() {
     for needle in [
         "redir-port 0",
         "tproxy-port 0",
-        "tcp-concurrent",
     ] {
         assert!(warnings.contains(needle), "missing warning '{needle}': {warnings}");
     }
+    assert!(loaded.config.tcp_concurrent);
     for yaml in [
         "mixed-port: 1\nredir-port: 7892\n",
         "mixed-port: 1\ntproxy-port: 7893\n",
@@ -550,21 +550,12 @@ rules: ['MATCH,DIRECT']
 #[test]
 fn unknown_top_level_keys_are_ignored_like_mihomo() {
     let loaded = load_config(
-        "mixed-port: 1\nx-kernel-compat:\n  requests: []\nrulez: [MATCH,DIRECT]\nrules: ['MATCH,DIRECT']\n",
+        "mixed-port: 1\nx-kernel-compat:\n  requests: []\nclash-for-android: {append-system-dns: true}\nrulez: [MATCH,DIRECT]\nrules: ['MATCH,DIRECT']\n",
         "t",
     )
     .expect("unknown top-level keys load");
     assert_eq!(loaded.config.rules.len(), 1);
-    assert!(
-        loaded.warnings.iter().any(|w| w.contains("x-kernel-compat")),
-        "{:?}",
-        loaded.warnings
-    );
-    assert!(
-        loaded.warnings.iter().any(|w| w.contains("rulez")),
-        "{:?}",
-        loaded.warnings
-    );
+    assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
     // Known but unimplemented keys still fail with their name.
     for key in ["ntp", "external-controller-routing-mark"] {
         let yaml = format!("mixed-port: 1\n{key}: {{}}\n");
@@ -594,8 +585,8 @@ fn unknown_top_level_keys_are_ignored_like_mihomo() {
     assert!(err_tag("sniffer: {enable: true}\n").starts_with("ok"));
 
     // T34: `tun` is parsed strictly. The pinned default stack name is accepted
-    // (served by the in-tree userspace stack), while `system` and unknown keys
-    // are named rejections.
+    // (served by the in-tree userspace stack), with a compatibility mapping for
+    // `system`. Unknown stack names and options still have named errors.
     let loaded = load_config(
         "mixed-port: 1\ntun: {enable: true, stack: gvisor, mtu: 1400, auto-route: false, auto-detect-interface: false, strict-route: true, dns-hijack: ['any:53'], route-address: ['10.0.0.0/8'], route-exclude-address: ['192.168.0.0/16']}\n",
         "t",
@@ -612,12 +603,40 @@ fn unknown_top_level_keys_are_ignored_like_mihomo() {
         let yaml = format!("mixed-port: 1\ntun: {{enable: true, stack: {stack}}}\n");
         assert!(load_config(&yaml, "t").is_ok(), "stack {stack}");
     }
-    assert!(err_tag("tun: {enable: true, stack: system}\n").starts_with("unsupported"));
+    let system = load_config("tun: {enable: true, stack: system}\n", "t").unwrap();
+    assert_eq!(system.config.tun.stack, "mixed");
+    assert!(system.warnings.iter().any(|warning| warning.contains("'system'") && warning.contains("userspace")));
     assert!(err_tag("tun: {enable: true, stack: nft}\n").starts_with("unsupported"));
     assert!(err_tag("tun: {enable: true, gso: true}\n").starts_with("unsupported"));
     assert!(err_tag("tun: {enable: true, mtu: 70000}\n").starts_with("invalid"));
     assert!(err_tag("tun: {enable: true, route-address: ['10.0.0.1']}\n").starts_with("invalid"));
     assert!(err_tag("tun: {enable: true, file-descriptor: 7}\n").starts_with("unsupported"));
+}
+
+#[test]
+fn profile_with_anchors_filters_and_a_mixed_node_list_loads() {
+    use billow_kernel::load_profile_config;
+    let loaded = load_profile_config(r#"
+Group: &group
+  type: select
+  include-all-proxies: true
+  filter: '^(?=.*HK)(?!.*trial).*$'
+clash-for-android: {append-system-dns: true}
+dns: {enable: true, direct-nameserver: [system]}
+tun: {enable: true, stack: system, dns-hijack: ['any:53']}
+proxies:
+  - {name: 'HK reality', type: vless, server: example.test, port: 443, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, tls: true, flow: xtls-rprx-vision, reality-opts: {public-key: test}}
+  - {name: 'HK plain', type: direct}
+  - {name: 'HK trial', type: direct}
+proxy-groups:
+  - <<: *group
+    name: available
+rules: ['DOMAIN,unavailable.test,HK reality', 'MATCH,available']
+"#, "profile").unwrap();
+    assert_eq!(loaded.config.tun.stack, "mixed");
+    assert!(loaded.config.proxies[0].unavailable_reason().unwrap().contains("REALITY"));
+    assert_eq!(loaded.config.proxy_groups[0].proxies, ["HK plain", "HK reality"]);
+    assert_eq!(loaded.config.rules.len(), 2);
 }
 
 #[test]
@@ -844,7 +863,7 @@ fn unimplemented_protocol_and_option_name_the_field() {
     assert!(e.contains("proxies[0] (name=s1, type=mesh-unknown)"), "{e}");
     let e = proxy_err("proxies:\n  - {name: v, type: vless, server: x, port: 1, uuid: 9d0cb9d0964f4ef6897d6c6b3ccf9e68, tls: true, reality-opts: {public-key: k}}\nrules: ['MATCH,DIRECT']\n");
     assert!(
-        e.contains("option 'reality-opts' is not implemented"),
+        e.contains("reality-opts.public-key"),
         "{e}"
     );
     // Keys the pinned type does not know are ignored by Mihomo's decoder, so
@@ -1070,11 +1089,9 @@ fn noop_option_forms_mihomo_accepts_are_loaded() {
         assert_eq!(proxy_err(&yaml), "ok", "{kind}/{option} must load");
     }
 
-    // `reality-opts`/`jls-opts` require fields: Mihomo's own `-t` rejects the
+    // `jls-opts` requires fields: Mihomo's own `-t` rejects the
     // empty block, so the kernel rejects it too (even with TLS off).
     for (kind, base, option) in [
-        ("vless", "server: 127.0.0.1, port: 1, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68", "reality-opts: {}"),
-        ("vless", "server: 127.0.0.1, port: 1, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, tls: true", "reality-opts: {}"),
         ("trojan", "server: 127.0.0.1, port: 1, password: p", "jls-opts: {}"),
         ("anytls", "server: 127.0.0.1, port: 1, password: p", "jls-opts: {}"),
     ] {
@@ -1091,7 +1108,6 @@ fn noop_option_forms_mihomo_accepts_are_loaded() {
     let enabled: &[(&str, &str, &str)] = &[
         // `ech-opts`/`udp-over-tcp` are not socks5 options: Mihomo ignores them
         // there (covered by the no-op list), so they cannot be "enabled".
-        ("vless", "server: 127.0.0.1, port: 1, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, tls: true", "reality-opts: {public-key: k}"),
         // anytls ShadowTLS v3 carries the account in the ClientHello session
         // id, which rustls generates internally: a named rejection.
         ("anytls", "server: 127.0.0.1, port: 1, password: p", "shadow-tls-opts: {password: p, version: 3}"),
@@ -1108,6 +1124,35 @@ fn noop_option_forms_mihomo_accepts_are_loaded() {
         assert!(e.starts_with("unsupported"), "{kind}/{key}: {e}");
         assert!(e.contains(&format!("option '{key}'")), "{kind}/{key}: {e}");
     }
+}
+
+#[test]
+fn vless_reality_validates_key_short_id_and_transport() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use billow_kernel::proxies::Protocol;
+
+    let public_key = URL_SAFE_NO_PAD.encode([7u8; 32]);
+    let config = |tls: bool, network: &str, opts: &str| format!(
+        "proxies:\n  - {{name: v, type: vless, server: 127.0.0.1, port: 443, servername: cover.example, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, tls: {tls}, network: {network}, reality-opts: {opts}}}\nrules: ['MATCH,v']\n"
+    );
+    let valid = format!("{{public-key: '{public_key}', short-id: 1234}}");
+    let loaded = load_config(&config(true, "tcp", &valid), "t").unwrap();
+    let Protocol::Vless(vless) = &loaded.config.proxies[0].protocol else { panic!("expected VLESS") };
+    let reality = vless.reality.as_ref().unwrap();
+    assert_eq!(reality.public_key, [7; 32]);
+    assert_eq!(reality.short_id, [0x12, 0x34, 0, 0, 0, 0, 0, 0]);
+
+    for (tls, network, opts, field) in [
+        (true, "tcp", "{}", "public-key"),
+        (false, "tcp", valid.as_str(), "TLS"),
+        (true, "ws", valid.as_str(), "TCP"),
+        (true, "tcp", "{public-key: eA}", "32 bytes"),
+    ] {
+        let error = proxy_err(&config(tls, network, opts));
+        assert!(error.to_ascii_lowercase().contains(&field.to_ascii_lowercase()), "{error}");
+    }
+    let malformed_short = format!("{{public-key: '{public_key}', short-id: 'abc'}}");
+    assert!(proxy_err(&config(true, "tcp", &malformed_short)).contains("short-id"));
 }
 
 #[test]

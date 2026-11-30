@@ -605,8 +605,8 @@ fn omitted_main_nameservers_use_pinned_defaults_when_dns_is_enabled() {
 fn rejects_unimplemented_dns_shapes_by_name() {
     let cases = [
         (
-            "system://",
-            "system://",
+            "dhcp://en0",
+            "dhcp://",
         ),
     ];
     for (nameserver, needle) in cases {
@@ -661,6 +661,15 @@ fn rejects_unimplemented_dns_shapes_by_name() {
         "mixed-port: 18990\nhosts:\n  multi.test: [1.2.3.4, nope.test]\n",
         "not an IP",
     );
+}
+
+#[test]
+fn system_nameservers_accept_both_spellings_except_as_bootstrap() {
+    let loaded = load_config("dns: {enable: true, nameserver: [system], direct-nameserver: ['system://']}\n", "t").unwrap();
+    assert_eq!(loaded.config.dns.nameserver[0].address(), "system://");
+    assert_eq!(loaded.config.dns.direct_nameserver[0], loaded.config.dns.nameserver[0]);
+    assert!(load_config("dns: {enable: true, default-nameserver: [system]}\n", "t")
+        .unwrap_err().to_string().contains("pure IP"));
 }
 
 #[test]
@@ -842,6 +851,7 @@ async fn built_in_direct_tries_other_hosts_addresses_and_preserves_ip_literals()
     let config = format!(
         r#"mixed-port: {}
 ipv6: false
+tcp-concurrent: true
 hosts:
   multi-v4.test: [127.0.0.2, 127.0.0.1]
   dual.test: [127.0.0.2, '::1']
@@ -1019,6 +1029,33 @@ dns:
     );
     assert_eq!(upstream.queries.load(Ordering::Relaxed), 2);
     kernel.stop().unwrap();
+}
+
+#[tokio::test]
+async fn named_dns_upstream_bootstraps_when_the_first_default_server_is_silent() {
+    let host = "upstream.test";
+    let answer_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42));
+    let silent = spawn_udp_dns_with_silent_type(HashMap::new(), Some(TYPE_A));
+    let bootstrap = spawn_udp_dns(answer_map(&[(host, IpAddr::V4(Ipv4Addr::LOCALHOST))]));
+    let (upstream, accepts) = spawn_tcp_dns(answer_map(&[("service.test", answer_ip)]));
+    let listen = free_dns_listener_port();
+    let config = format!(
+        r#"mixed-port: {}
+dns:
+  enable: true
+  ipv6: false
+  listen: 127.0.0.1:{listen}
+  default-nameserver: ['udp://127.0.0.1:{}', 'udp://127.0.0.1:{}']
+  nameserver: ['tcp://{host}:{upstream}']
+"#,
+        free_port(), silent.port, bootstrap.port,
+    );
+    let kernel = start_kernel(&config);
+    let reply = listener_query(SocketAddr::from((Ipv4Addr::LOCALHOST, listen)), "service.test", TYPE_A)
+        .await.expect("the second bootstrap resolver allows the query to finish");
+    assert_eq!(first_answer_ip(&reply), Some(answer_ip));
+    assert_eq!(accepts.load(Ordering::Relaxed), 1);
+    drop(kernel);
 }
 
 #[tokio::test]

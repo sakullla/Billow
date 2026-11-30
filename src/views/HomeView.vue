@@ -432,6 +432,13 @@ const heroEyebrow = computed(() => {
   return port ? tr('内核运行中 · 未接管系统流量 · 仅端口 {0} 可用', { 0: port }) : tr('内核运行中 · 未接管系统流量')
 })
 
+/** "930 KB/s" → value + unit, so the number carries the weight and the unit stays quiet. */
+function speedParts(value: number | null | undefined): { value: string; unit: string } {
+  const text = formatSpeed(value ?? 0)
+  const cut = text.lastIndexOf(' ')
+  return cut > 0 ? { value: text.slice(0, cut), unit: text.slice(cut + 1) } : { value: text, unit: '' }
+}
+
 function uptimeText(seconds: number): string {
   const total = Math.max(0, Math.floor(seconds))
   const days = Math.floor(total / 86_400)
@@ -660,21 +667,6 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <Transition name="hero-reveal">
-            <div v-if="snap.connected" class="hero-rates" data-testid="rates">
-              <div class="rate down">
-                <span class="rate-label"><Icon name="down" :size="13" />{{ tr('下载') }}</span>
-                <span class="rate-value">{{ formatSpeed(snap.download ?? 0) }}</span>
-                <span v-if="snap.download_total != null" class="rate-total">{{ tr('本次') }} {{ formatBytes(snap.download_total) }}</span>
-              </div>
-              <div class="rate up">
-                <span class="rate-label"><Icon name="up" :size="13" />{{ tr('上传') }}</span>
-                <span class="rate-value">{{ formatSpeed(snap.upload ?? 0) }}</span>
-                <span v-if="snap.upload_total != null" class="rate-total">{{ tr('本次') }} {{ formatBytes(snap.upload_total) }}</span>
-              </div>
-            </div>
-          </Transition>
-
           <div class="hero-action" data-testid="home-action">
             <button
               type="button"
@@ -736,21 +728,37 @@ onBeforeUnmount(() => {
           </template>
         </div>
 
+        <!-- Live traffic: the two rates read as the chart's own scale, one block instead of cards + legend rows. -->
         <Transition name="hero-reveal">
-          <div v-if="snap.connected" class="hero-chart" data-testid="traffic-card">
-            <TrafficChart
-              :up="store.traffic.value.up"
-              :down="store.traffic.value.down"
-              :height="compact ? 52 : 84"
-              :collecting="store.trafficSamples.value < MIN_CHART_SAMPLES"
-            >
-              <!-- History lives one click away from the live chart, but only once recording is on (R43). -->
-              <template v-if="store.app.value?.traffic_history" #head-end>
-                <button type="button" class="chart-link" data-testid="open-traffic-stats" @click="store.openTrafficStats">
-                  {{ t('settings.traffic.open') }}<Icon name="chevron-right" :size="12" />
-                </button>
-              </template>
-            </TrafficChart>
+          <div v-if="snap.connected" class="hero-traffic">
+            <div class="hero-rates" data-testid="rates">
+              <div class="rate down">
+                <span class="rate-label"><Icon name="down" :size="12" :stroke="2.4" />{{ tr('下载') }}</span>
+                <span class="rate-value">{{ speedParts(snap.download).value }}<span class="rate-unit">{{ speedParts(snap.download).unit }}</span></span>
+                <span v-if="snap.download_total != null" class="rate-total">{{ tr('本次') }} {{ formatBytes(snap.download_total) }}</span>
+              </div>
+              <div class="rate up">
+                <span class="rate-label"><Icon name="up" :size="12" :stroke="2.4" />{{ tr('上传') }}</span>
+                <span class="rate-value">{{ speedParts(snap.upload).value }}<span class="rate-unit">{{ speedParts(snap.upload).unit }}</span></span>
+                <span v-if="snap.upload_total != null" class="rate-total">{{ tr('本次') }} {{ formatBytes(snap.upload_total) }}</span>
+              </div>
+            </div>
+            <div class="hero-chart" data-testid="traffic-card">
+              <TrafficChart
+                :up="store.traffic.value.up"
+                :down="store.traffic.value.down"
+                :height="compact ? 56 : 92"
+                :collecting="store.trafficSamples.value < MIN_CHART_SAMPLES"
+                hide-legend
+              >
+                <!-- History lives one click away from the live chart, but only once recording is on (R43). -->
+                <template v-if="store.app.value?.traffic_history" #head-end>
+                  <button type="button" class="chart-link" data-testid="open-traffic-stats" @click="store.openTrafficStats">
+                    {{ t('settings.traffic.open') }}<Icon name="chevron-right" :size="12" />
+                  </button>
+                </template>
+              </TrafficChart>
+            </div>
           </div>
         </Transition>
 
@@ -801,70 +809,66 @@ onBeforeUnmount(() => {
                   <span>{{ takeoverSummary }}</span>
                 </p>
               </header>
-              <div class="takeover-grid">
+              <div class="takeover-list">
                 <div
-                  class="takeover-tile"
+                  class="takeover-row"
                   :class="{ active: snap.system_proxy, busy: Boolean(store.busy.proxy) }"
                   @click="toggleSystemProxyTile"
                 >
-                  <div class="takeover-tile-top">
-                    <span class="row-icon"><Icon name="monitor" :size="17" /></span>
-                    <div class="takeover-tile-actions" @click.stop>
-                      <button
-                        type="button"
-                        class="icon-btn sm"
-                        :title="tr('系统代理设置')"
-                        :aria-label="tr('系统代理设置')"
-                        data-testid="proxy-settings-link"
-                        @click="store.openSettings('proxy')"
-                      >
-                        <Icon name="sliders" :size="14" />
-                      </button>
-                      <Toggle
-                        :model-value="snap.system_proxy"
-                        :busy="store.busy.proxy"
-                        :label="tr('系统代理')"
-                        data-testid="toggle-proxy"
-                        @update:model-value="store.setSystemProxy"
-                      />
-                    </div>
-                  </div>
-                  <div class="takeover-tile-body">
+                  <span class="takeover-icon"><Icon name="monitor" :size="16" /></span>
+                  <div class="takeover-body">
                     <strong>{{ tr('系统代理') }}</strong>
-                    <p class="muted small ellipsis">{{ proxySubtitle }}</p>
+                    <p class="ellipsis">{{ proxySubtitle }}</p>
+                  </div>
+                  <div class="takeover-actions" @click.stop>
+                    <button
+                      type="button"
+                      class="icon-btn sm"
+                      :title="tr('系统代理设置')"
+                      :aria-label="tr('系统代理设置')"
+                      data-testid="proxy-settings-link"
+                      @click="store.openSettings('proxy')"
+                    >
+                      <Icon name="sliders" :size="14" />
+                    </button>
+                    <Toggle
+                      :model-value="snap.system_proxy"
+                      :busy="store.busy.proxy"
+                      :label="tr('系统代理')"
+                      data-testid="toggle-proxy"
+                      @update:model-value="store.setSystemProxy"
+                    />
                   </div>
                 </div>
 
                 <div
-                  class="takeover-tile"
+                  class="takeover-row"
                   :class="{ active: snap.tun, busy: Boolean(store.busy.tun) }"
                   @click="toggleTunTile"
                 >
-                  <div class="takeover-tile-top">
-                    <span class="row-icon"><Icon name="shield" :size="17" /></span>
-                    <div class="takeover-tile-actions" @click.stop>
-                      <button
-                        type="button"
-                        class="icon-btn sm"
-                        :title="tr('TUN 设置')"
-                        :aria-label="tr('TUN 设置')"
-                        data-testid="tun-settings-link"
-                        @click="store.openSettings('tun')"
-                      >
-                        <Icon name="sliders" :size="14" />
-                      </button>
-                      <Toggle
-                        :model-value="snap.tun"
-                        :busy="store.busy.tun"
-                        :label="tr('TUN 模式')"
-                        data-testid="toggle-tun"
-                        @update:model-value="store.setTun"
-                      />
-                    </div>
-                  </div>
-                  <div class="takeover-tile-body">
+                  <span class="takeover-icon"><Icon name="shield" :size="16" /></span>
+                  <div class="takeover-body">
                     <strong>{{ tr('TUN 模式') }}</strong>
-                    <p class="muted small ellipsis">{{ tunSubtitle }}</p>
+                    <p class="ellipsis">{{ tunSubtitle }}</p>
+                  </div>
+                  <div class="takeover-actions" @click.stop>
+                    <button
+                      type="button"
+                      class="icon-btn sm"
+                      :title="tr('TUN 设置')"
+                      :aria-label="tr('TUN 设置')"
+                      data-testid="tun-settings-link"
+                      @click="store.openSettings('tun')"
+                    >
+                      <Icon name="sliders" :size="14" />
+                    </button>
+                    <Toggle
+                      :model-value="snap.tun"
+                      :busy="store.busy.tun"
+                      :label="tr('TUN 模式')"
+                      data-testid="toggle-tun"
+                      @update:model-value="store.setTun"
+                    />
                   </div>
                 </div>
               </div>
@@ -1046,7 +1050,7 @@ onBeforeUnmount(() => {
             </header>
             <p v-if="snap.mode === 'direct' && manualGroups.length" class="card-note muted small">{{ tr('当前为直连模式，新发起的连接不经过代理组') }}</p>
             <p v-if="!manualGroups.length" class="empty-line muted">{{ snap.nodes_notice ? tr(snap.nodes_notice) : tr('这份配置没有可手动选择的代理组') }}</p>
-            <div v-else class="home-groups-grid" :class="{ single: manualGroups.length === 1 }">
+            <div v-else class="home-groups-grid">
               <div
                 v-for="group in manualGroups"
                 :key="group.name"
@@ -1058,84 +1062,43 @@ onBeforeUnmount(() => {
                 @click="openNodePicker(group.name)"
                 @keydown="onGroupCardKeydown($event, group.name)"
               >
-                <template v-if="compact">
-                  <span class="group-row-icon"><GroupIcon :icon="group.icon" :type="group.group_type" :size="20" /></span>
-                  <div class="group-row-text">
-                    <span class="group-row-head">
-                      <span class="group-row-name" :title="group.name">{{ group.name }}</span>
-                      <span v-if="autoTypeLabel(group)" class="tag sm" data-testid="home-group-type">{{ autoTypeLabel(group) }}</span>
-                      <span
-                        v-if="group.fixed"
-                        class="tag sm accent"
-                        :title="tr('已固定使用 {0}', { 0: group.fixed })"
-                        data-testid="home-group-fixed"
-                      >{{ tr('已固定') }}</span>
-                    </span>
-                    <span class="group-row-now">
-                      <ChainPath :hops="hopsOf(group)" :groups="groupNames" fold data-testid="home-group-now" />
-                    </span>
-                  </div>
-                  <span class="group-row-side">
-                    <button
-                      type="button"
-                      class="icon-btn xs group-pin-btn"
-                      :class="{ active: isGroupPinned(group.name) }"
-                      :aria-pressed="isGroupPinned(group.name)"
-                      :aria-label="isGroupPinned(group.name) ? tr('取消置顶') : tr('置顶')"
-                      :title="isGroupPinned(group.name) ? tr('取消置顶') : tr('置顶')"
-                      :data-testid="`pin-group-${group.name}`"
-                      @click.stop="togglePinGroup(group.name)"
-                      @keydown.stop
-                    >
-                      <Icon name="up" :size="12" />
-                    </button>
-                    <span
-                      class="delay home-group-delay mono"
-                      :class="groupDelay(group).tone"
-                      data-testid="home-group-delay"
-                    >{{ groupDelay(group).text }}</span>
-                    <Icon name="chevron-right" :size="14" class="group-tile-arrow" />
-                  </span>
-                </template>
-                <template v-else>
-                  <div class="group-tile-top">
-                    <span class="group-row-icon"><GroupIcon :icon="group.icon" :type="group.group_type" :size="20" /></span>
-                    <span class="group-tile-meta">
-                      <span v-if="autoTypeLabel(group)" class="tag sm" data-testid="home-group-type">{{ autoTypeLabel(group) }}</span>
-                      <span
-                        v-if="group.fixed"
-                        class="tag sm accent"
-                        :title="tr('已固定使用 {0}', { 0: group.fixed })"
-                        data-testid="home-group-fixed"
-                      >{{ tr('已固定') }}</span>
-                      <span
-                        class="delay home-group-delay mono"
-                        :class="groupDelay(group).tone"
-                        data-testid="home-group-delay"
-                      >{{ groupDelay(group).text }}</span>
-                      <button
-                        type="button"
-                        class="icon-btn xs group-pin-btn"
-                        :class="{ active: isGroupPinned(group.name) }"
-                        :aria-pressed="isGroupPinned(group.name)"
-                        :aria-label="isGroupPinned(group.name) ? tr('取消置顶') : tr('置顶')"
-                        :title="isGroupPinned(group.name) ? tr('取消置顶') : tr('置顶')"
-                        :data-testid="`pin-group-${group.name}`"
-                        @click.stop="togglePinGroup(group.name)"
-                        @keydown.stop
-                      >
-                        <Icon name="up" :size="12" />
-                      </button>
-                    </span>
-                  </div>
-                  <div class="group-row-text">
+                <span class="group-row-icon"><GroupIcon :icon="group.icon" :type="group.group_type" :size="20" /></span>
+                <div class="group-row-text">
+                  <span class="group-row-head">
                     <span class="group-row-name" :title="group.name">{{ group.name }}</span>
-                    <span class="group-row-now">
-                      <ChainPath :hops="hopsOf(group)" :groups="groupNames" fold data-testid="home-group-now" />
-                      <Icon name="chevron-right" :size="13" class="group-tile-arrow" />
-                    </span>
-                  </div>
-                </template>
+                    <span v-if="autoTypeLabel(group)" class="tag sm" data-testid="home-group-type">{{ autoTypeLabel(group) }}</span>
+                    <span
+                      v-if="group.fixed"
+                      class="tag sm accent"
+                      :title="tr('已固定使用 {0}', { 0: group.fixed })"
+                      data-testid="home-group-fixed"
+                    >{{ tr('已固定') }}</span>
+                  </span>
+                  <span class="group-row-now">
+                    <ChainPath :hops="hopsOf(group)" :groups="groupNames" fold data-testid="home-group-now" />
+                  </span>
+                </div>
+                <span class="group-row-side">
+                  <button
+                    type="button"
+                    class="icon-btn xs group-pin-btn"
+                    :class="{ active: isGroupPinned(group.name) }"
+                    :aria-pressed="isGroupPinned(group.name)"
+                    :aria-label="isGroupPinned(group.name) ? tr('取消置顶') : tr('置顶')"
+                    :title="isGroupPinned(group.name) ? tr('取消置顶') : tr('置顶')"
+                    :data-testid="`pin-group-${group.name}`"
+                    @click.stop="togglePinGroup(group.name)"
+                    @keydown.stop
+                  >
+                    <Icon name="up" :size="12" />
+                  </button>
+                  <span
+                    class="delay home-group-delay mono"
+                    :class="groupDelay(group).tone"
+                    data-testid="home-group-delay"
+                  >{{ groupDelay(group).text }}</span>
+                  <Icon name="chevron-right" :size="14" class="group-row-arrow" />
+                </span>
               </div>
             </div>
             <button
@@ -1406,56 +1369,6 @@ onBeforeUnmount(() => {
   color: var(--accent-ink);
 }
 
-.hero-bare-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  padding-top: 2px;
-}
-
-.compact .hero-bare-actions {
-  justify-content: center;
-}
-
-.group-row {
-  cursor: pointer;
-}
-
-.group-row:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
-.group-row.pinned {
-  border-color: color-mix(in srgb, var(--accent) 34%, var(--border));
-}
-
-.group-pin-btn {
-  width: 24px;
-  height: 24px;
-  border-radius: 7px;
-  color: var(--text-3);
-  opacity: 0.72;
-  transition: color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
-}
-
-.group-row:hover .group-pin-btn,
-.group-pin-btn:focus-visible,
-.group-pin-btn.active {
-  opacity: 1;
-}
-
-.group-pin-btn.active {
-  background: var(--accent-soft);
-  color: var(--accent-ink);
-}
-
-.group-pin-btn:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-
 .profile-sheet-search {
   margin-bottom: 4px;
 }
@@ -1491,9 +1404,4 @@ onBeforeUnmount(() => {
   color: var(--good-ink);
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .group-pin-btn {
-    transition: none;
-  }
-}
 </style>

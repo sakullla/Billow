@@ -106,9 +106,9 @@ impl Device for MemDevice {
         let mut capabilities = DeviceCapabilities::default();
         capabilities.medium = Medium::Ip;
         capabilities.max_transmission_unit = self.mtu;
-        // One packet per poll keeps the queue accounting simple: smoltcp asks
-        // `transmit` again on the next iteration when it has more to send.
-        capabilities.max_burst_size = Some(1);
+        // smoltcp uses this receive burst limit to cap the advertised TCP
+        // window. The device can queue a full socket window across MTUs.
+        capabilities.max_burst_size = Some(RX_QUEUE_PACKETS);
         capabilities.checksum = ChecksumCapabilities::default();
         capabilities
     }

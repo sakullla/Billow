@@ -5,7 +5,8 @@ import { formatSpeed } from '../lib/format'
 import Icon from './Icon.vue'
 
 /** `collecting` hides the curves until the session has enough samples to show a trend (R2). */
-const props = defineProps<{ up: number[]; down: number[]; height?: number; collecting?: boolean }>()
+/** `hideLegend` is for hosts that already label both series (Home's rate column), so the key is not shown twice. */
+const props = defineProps<{ up: number[]; down: number[]; height?: number; collecting?: boolean; hideLegend?: boolean }>()
 
 const W = 600
 const H = computed(() => props.height ?? 140)
@@ -156,7 +157,7 @@ const label = computed(() =>
 </script>
 
 <template>
-  <div class="chart-wrap">
+  <div class="chart-wrap" :class="{ idle: !collecting && highest === 0 }">
     <!-- One header row: the legend, swapped for the hovered sample's readout, so nothing ever stacks. -->
     <div class="chart-head">
       <div v-if="inspected" class="chart-readout mono" aria-hidden="true" data-testid="chart-tooltip">
@@ -165,7 +166,7 @@ const label = computed(() =>
         <span class="up">↑ {{ formatSpeed(inspected.upVal) }}</span>
       </div>
       <!-- Same order as the rate cards above: download first (R2). -->
-      <div v-else class="legend" aria-hidden="true" data-testid="chart-legend">
+      <div v-else-if="!hideLegend" class="legend" aria-hidden="true" data-testid="chart-legend">
         <span class="legend-item down"><Icon name="down" :size="12" />{{ tr('下载') }}</span>
         <span class="legend-item up"><Icon name="up" :size="12" />{{ tr('上传') }}</span>
       </div>
@@ -193,7 +194,8 @@ const label = computed(() =>
             <stop offset="100%" stop-color="var(--data-up)" stop-opacity="0.0" />
           </linearGradient>
         </defs>
-        <line v-for="i in 3" :key="i" x1="0" :x2="W" :y1="(H / 4) * i" :y2="(H / 4) * i" class="chart-grid" />
+        <!-- One quiet mid guide instead of a dashed grid; the curves carry the information. -->
+        <line x1="0" :x2="W" :y1="H / 2" :y2="H / 2" class="chart-grid" vector-effect="non-scaling-stroke" />
         <template v-if="!collecting">
           <path :d="downArea" :fill="`url(#${uid}-down)`" class="chart-area down" />
           <path :d="upArea" :fill="`url(#${uid}-up)`" class="chart-area up" />

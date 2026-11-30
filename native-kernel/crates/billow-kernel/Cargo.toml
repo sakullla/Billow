@@ -56,6 +56,7 @@ quinn.workspace = true
 quinn-proto.workspace = true
 rand.workspace = true
 regex.workspace = true
+fancy-regex = "0.16"
 russh.workspace = true
 ruzstd.workspace = true
 ring.workspace = true
@@ -78,6 +79,7 @@ tracing.workspace = true
 typenum.workspace = true
 uuid.workspace = true
 x25519-dalek.workspace = true
+der = { version = "0.7", features = ["oid"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 rustls-platform-verifier = "0.7"

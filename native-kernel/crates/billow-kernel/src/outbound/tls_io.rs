@@ -25,7 +25,7 @@ use sha1::Sha1;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::jls;
-use super::BoxStream;
+use super::{BoxStream, Stream};
 
 const RECORD_HEADER: usize = 5;
 const RECORD_HANDSHAKE: u8 = 22;
@@ -151,25 +151,26 @@ pub async fn connect_jls(
 }
 
 /// TLS over a stream with an explicit connection.
-pub struct TlsIo {
+pub struct TlsIo<S = BoxStream> {
     connection: rustls::ClientConnection,
-    io: BoxStream,
+    io: S,
     read_scratch: Vec<u8>,
     write_scratch: Vec<u8>,
+    write_pending: std::ops::Range<usize>,
     watch: Option<JlsWatch>,
     read_hash: Option<ReadHash>,
     eof: bool,
 }
 
-impl TlsIo {
+impl<S: Stream> TlsIo<S> {
     /// Wrap `io`, sending `greeting` (a pre-serialised ClientHello) first.
     pub async fn start(
         connection: rustls::ClientConnection,
-        mut io: BoxStream,
+        mut io: S,
         greeting: Option<&[u8]>,
         credentials: Option<(jls::JlsCredentials, Arc<jls::JlsState>)>,
         read_hash: Option<ReadHash>,
-    ) -> io::Result<TlsIo> {
+    ) -> io::Result<Self> {
         if let Some(greeting) = greeting {
             use tokio::io::AsyncWriteExt;
             io.write_all(greeting).await?;
@@ -187,6 +188,7 @@ impl TlsIo {
             io,
             read_scratch: vec![0u8; 16 * 1024],
             write_scratch: vec![0u8; 20 * 1024],
+            write_pending: 0..0,
             watch,
             read_hash,
             eof: false,
@@ -194,14 +196,22 @@ impl TlsIo {
     }
 
     /// Hand back the raw stream and the SHA-1 HMAC of every byte read so far.
-    pub fn into_parts(self) -> (BoxStream, Option<ReadHash>) {
+    pub fn into_parts(self) -> (S, Option<ReadHash>) {
         (self.io, self.read_hash)
+    }
+
+    pub(crate) fn raw_stream(&mut self) -> &mut S {
+        &mut self.io
+    }
+
+    pub(crate) fn protocol_version(&self) -> Option<rustls::ProtocolVersion> {
+        self.connection.protocol_version()
     }
 
     /// Drive the handshake to completion (writing and reading as needed).
     pub async fn handshake(&mut self) -> io::Result<()> {
         std::future::poll_fn(|cx| loop {
-            if self.connection.wants_write() {
+            if self.connection.wants_write() || !self.write_pending.is_empty() {
                 match self.write_io(cx) {
                     Poll::Ready(Ok(())) => {}
                     Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
@@ -258,28 +268,29 @@ impl TlsIo {
     }
 
     fn write_io(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.connection.wants_write() {
-            let mut target: &mut [u8] = &mut self.write_scratch;
-            let n = self
-                .connection
-                .write_tls(&mut target)
-                .map_err(|e| invalid_owned(format!("tls: {e}")))?;
-            if n == 0 {
-                break;
-            }
-            let mut slice = &self.write_scratch[..n];
-            while !slice.is_empty() {
-                match Pin::new(&mut self.io).poll_write(cx, slice) {
-                    Poll::Ready(Ok(0)) => {
-                        return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)))
-                    }
-                    Poll::Ready(Ok(wrote)) => slice = &slice[wrote..],
-                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                    Poll::Pending => return Poll::Pending,
+        loop {
+            if self.write_pending.is_empty() {
+                if !self.connection.wants_write() {
+                    return Poll::Ready(Ok(()));
                 }
+                let mut target: &mut [u8] = &mut self.write_scratch;
+                let n = self.connection.write_tls(&mut target)
+                    .map_err(|e| invalid_owned(format!("tls: {e}")))?;
+                if n == 0 {
+                    return Poll::Ready(Ok(()));
+                }
+                self.write_pending = 0..n;
+            }
+            let slice = &self.write_scratch[self.write_pending.clone()];
+            match Pin::new(&mut self.io).poll_write(cx, slice) {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)))
+                }
+                Poll::Ready(Ok(wrote)) => self.write_pending.start += wrote,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
             }
         }
-        Poll::Ready(Ok(()))
     }
 
     fn flush_io(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -292,7 +303,7 @@ impl TlsIo {
     }
 }
 
-impl AsyncRead for TlsIo {
+impl<S: Stream> AsyncRead for TlsIo<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -334,7 +345,7 @@ impl AsyncRead for TlsIo {
     }
 }
 
-impl AsyncWrite for TlsIo {
+impl<S: Stream> AsyncWrite for TlsIo<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,

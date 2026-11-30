@@ -44,6 +44,7 @@ pub mod sudoku;
 pub mod ssh;
 pub mod ssr;
 pub mod quic;
+mod reality;
 mod system_lookup;
 pub mod tls;
 pub mod tls_io;
@@ -405,6 +406,7 @@ impl tokio::io::AsyncWrite for Joined {
 
 fn supports_stream_transport(proxy: &Proxy) -> bool {
     matches!(proxy.protocol, Protocol::Socks5(_) | Protocol::Http(_) | Protocol::Shadowsocks(_) | Protocol::Snell(_))
+        || matches!(&proxy.protocol, Protocol::Vless(option) if option.reality.is_some() || option.flow.as_deref() == Some(vless::VISION_FLOW))
 }
 
 /// Run a proxy's handshake over the established tunnel to its server.
@@ -421,6 +423,9 @@ async fn dial_over(
             .await
             .map_err(|error| handshake("ss", error))?,
         Protocol::Snell(option) => snell::connect_stream(stream, peer_of(proxy), option, target).await?,
+        Protocol::Vless(option) if option.reality.is_some() || option.flow.as_deref() == Some(vless::VISION_FLOW) => {
+            vless::protected_client(stream, option, Some(target), vless::CMD_TCP, tls).await?
+        }
         _ => return Err(exit_over_stream_error(proxy)),
     };
     Ok(Dialed {
@@ -439,6 +444,7 @@ async fn dial_inner(
     tls: &ClientTls,
 ) -> Result<Dialed, DialError> {
     match protocol {
+        Protocol::Unavailable(reason) => Err(handshake("unavailable node", io::Error::new(io::ErrorKind::Unsupported, *reason))),
         Protocol::Direct => {
             refuse_chain(via, "direct")?;
             dial_direct(target).await
@@ -597,6 +603,7 @@ pub(crate) async fn with_dialer<F: Future>(options: DialerOptions, future: F) ->
 
 tokio::task_local! {
     static TCP_KEEPALIVE: Option<TcpKeepalive>;
+    static TCP_CONCURRENT: bool;
 }
 
 pub(crate) fn with_tcp_keepalive<F: Future>(
@@ -604,6 +611,18 @@ pub(crate) fn with_tcp_keepalive<F: Future>(
     future: F,
 ) -> impl Future<Output = F::Output> {
     TCP_KEEPALIVE.scope(settings, future)
+}
+
+pub(crate) fn with_tcp_settings<F: Future>(
+    keepalive: Option<TcpKeepalive>,
+    concurrent: bool,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    TCP_CONCURRENT.scope(concurrent, with_tcp_keepalive(keepalive, future))
+}
+
+fn tcp_concurrent() -> bool {
+    TCP_CONCURRENT.try_with(|enabled| *enabled).unwrap_or(false)
 }
 
 pub(crate) fn apply_tcp_keepalive(stream: &TcpStream, settings: Option<TcpKeepalive>) {
@@ -874,10 +893,56 @@ async fn dial_direct(target: &Target) -> Result<Dialed, DialError> {
         ),
     ).await?;
     let prefer_primary = matches!(options.ip_version, IpVersion::V4Prefer | IpVersion::V6Prefer);
-    with_direct_stage(
-        DirectStage::Connect,
-        dial_direct_candidates(&addrs, prefer_primary, |addr| dial_named_direct_address(addr, &options)),
-    ).await
+    with_direct_stage(DirectStage::Connect, async {
+        if tcp_concurrent() {
+            let connect = |addr| {
+                let options = options.clone();
+                async move { dial_named_direct_address(addr, &options).await }
+            };
+            if prefer_primary {
+                if let Some(split) = addrs.iter().position(|addr| addr.is_ipv4() != addrs[0].is_ipv4()) {
+                    let (primary, secondary) = addrs.split_at(split);
+                    return race_direct_families(
+                        race_tcp_candidates(primary, &connect), race_tcp_candidates(secondary, &connect), true,
+                    ).await;
+                }
+            }
+            return race_tcp_candidates(&addrs, &connect).await;
+        }
+        dial_direct_candidates(&addrs, prefer_primary, |addr| dial_named_direct_address(addr, &options)).await
+    }).await
+}
+
+/// Keep each racing dial bounded. Dropping the set cancels outstanding
+/// socket connects as soon as an address succeeds or the caller times out.
+async fn race_tcp_candidates<T, F>(
+    addrs: &[SocketAddr],
+    connect: &impl Fn(SocketAddr) -> F,
+) -> Result<T, DialError>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T, DialError>> + Send + 'static,
+{
+    const CONCURRENT_ADDRESSES: usize = 8;
+    let mut addresses = addrs.iter().copied();
+    let mut pending = tokio::task::JoinSet::new();
+    let keepalive = TCP_KEEPALIVE.try_with(|settings| *settings).ok().flatten();
+    let mut last = None;
+    loop {
+        while pending.len() < CONCURRENT_ADDRESSES {
+            let Some(addr) = addresses.next() else { break };
+            pending.spawn(with_tcp_keepalive(keepalive, connect(addr)));
+        }
+        match pending.join_next().await {
+            Some(Ok(Ok(stream))) => return Ok(stream),
+            Some(Ok(Err(error))) => last = Some(error),
+            Some(Err(error)) => last = Some(DialError::Connect { addr: "resolved addresses".into(), source: io::Error::other(error) }),
+            None => return Err(last.unwrap_or_else(|| DialError::Connect {
+                addr: "resolved addresses".into(),
+                source: io::Error::new(io::ErrorKind::NotFound, "no address"),
+            })),
+        }
+    }
 }
 
 /// Try candidates within each address family in order, with both families
@@ -1000,14 +1065,19 @@ pub(crate) async fn resolve(server: &str, port: u16) -> Result<SocketAddr, DialE
 }
 
 pub(crate) async fn connect_tcp(server: &str, port: u16) -> Result<TcpStream, DialError> {
-    let addr = resolve(server, port).await?;
     let options = current_dialer().unwrap_or_default();
-    let stream = connect_resolved(addr, &options)
-        .await
-        .map_err(|source| DialError::Connect {
-            addr: addr.to_string(),
-            source,
-        })?;
+    let connect = |addr: SocketAddr| {
+        let options = options.clone();
+        async move {
+            connect_resolved(addr, &options).await
+                .map_err(|source| DialError::Connect { addr: addr.to_string(), source })
+        }
+    };
+    let stream = if tcp_concurrent() {
+        race_tcp_candidates(&resolve_all(server, port).await?, &connect).await?
+    } else {
+        connect(resolve(server, port).await?).await?
+    };
     let _ = stream.set_nodelay(true);
     Ok(stream)
 }
@@ -1053,12 +1123,16 @@ pub(crate) async fn connect_bound_candidates(
     }
     order_addresses(&mut addrs, IpVersion::Dual);
     addrs.dedup();
-    dial_direct_candidates(&addrs, false, |addr| async move {
+    let connect = |addr: SocketAddr| async move {
         connect_bound(addr)
             .await
             .map_err(|source| DialError::Connect { addr: addr.to_string(), source })
-    })
-    .await
+    };
+    if tcp_concurrent() {
+        race_tcp_candidates(&addrs, &connect).await
+    } else {
+        dial_direct_candidates(&addrs, false, connect).await
+    }
 }
 
 /// [`connect_bound`] for a name or literal address.
@@ -1420,6 +1494,12 @@ fn apply_tfo(socket: &socket2::Socket, enabled: bool) {
     const OPTION: (libc::c_int, &str) = (30, "TCP_FASTOPEN_CONNECT");
     #[cfg(target_os = "macos")]
     const OPTION: (libc::c_int, &str) = (0x105, "TCP_FASTOPEN");
+    #[cfg(target_os = "macos")]
+    static OPTION_UNAVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    #[cfg(target_os = "macos")]
+    if OPTION_UNAVAILABLE.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     static REJECTION_REPORTED: std::sync::Once = std::sync::Once::new();
     configure_tfo_option(enabled, OPTION.1, &REJECTION_REPORTED, || {
         let enabled: libc::c_int = 1;
@@ -1435,7 +1515,12 @@ fn apply_tfo(socket: &socket2::Socket, enabled: bool) {
         if result == 0 {
             Ok(())
         } else {
-            Err(io::Error::last_os_error())
+            let error = io::Error::last_os_error();
+            #[cfg(target_os = "macos")]
+            if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOPROTOOPT | libc::EOPNOTSUPP)) {
+                OPTION_UNAVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            Err(error)
         }
     });
 }

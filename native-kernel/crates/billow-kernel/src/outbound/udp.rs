@@ -611,6 +611,7 @@ impl SsrUdp {
 
 fn other_type(protocol: &crate::proxies::Protocol) -> &'static str {    match protocol {
         crate::proxies::Protocol::Direct => "direct",
+        crate::proxies::Protocol::Unavailable(_) => "unavailable",
         crate::proxies::Protocol::Socks5(_) => "socks5",
         crate::proxies::Protocol::Http(_) => "http",
         crate::proxies::Protocol::Shadowsocks(_) => "ss",
@@ -867,6 +868,23 @@ impl VlessUdp {
     ) -> Result<VlessUdp, DialError> {
         debug_assert!(option.udp);
         let stream = server_stream(&option.server, option.port, via, timeout, tls).await?;
+        let vision = option.flow.as_deref() == Some(super::vless::VISION_FLOW);
+        if vision || option.reality.is_some() {
+            if vision && !option.xudp {
+                return Err(handshake("vless vision UDP", io::Error::new(io::ErrorKind::Unsupported, "Vision UDP requires XUDP")));
+            }
+            let (mode, command, target) = if option.xudp {
+                (VlessUdpMode::Xudp, super::vless::CMD_MUX, None)
+            } else {
+                (VlessUdpMode::PacketAddr, super::vless::CMD_UDP, Some(Target { host: PACKETADDR_MAGIC.into(), port: 443 }))
+            };
+            let stream = super::vless::protected_client(stream, option, target.as_ref(), command, tls).await?;
+            let (read, write) = tokio::io::split(stream);
+            return Ok(VlessUdp(
+                VlessUdpReader { stream: read, mode, bound: None, extra: Vec::new(), response_pending: false },
+                VlessUdpWriter { stream: write, mode, first: true, frame: Vec::new() },
+            ));
+        }
         let stream: BoxStream = if option.tls {
             Box::new(
                 super::tls::wrap_stream(stream, &option.server, &option.tls_settings, tls)
