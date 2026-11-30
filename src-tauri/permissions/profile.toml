@@ -1,0 +1,154 @@
+[[permission]]
+identifier = "allow-profile-state"
+description = "Enables the profile_state command without any pre-configured scope."
+commands.allow = ["profile_state"]
+
+[[permission]]
+identifier = "allow-add-subscription-profile"
+description = "Enables the add_subscription_profile command without any pre-configured scope."
+commands.allow = ["add_subscription_profile"]
+
+[[permission]]
+identifier = "allow-add-local-profile"
+description = "Enables the add_local_profile command without any pre-configured scope."
+commands.allow = ["add_local_profile"]
+
+[[permission]]
+identifier = "allow-stage-install-link"
+description = "Enables the stage_install_link command without any pre-configured scope."
+commands.allow = ["stage_install_link"]
+
+[[permission]]
+identifier = "allow-confirm-install-link"
+description = "Enables the confirm_install_link command without any pre-configured scope."
+commands.allow = ["confirm_install_link"]
+
+[[permission]]
+identifier = "allow-cancel-install-link"
+description = "Enables the cancel_install_link command without any pre-configured scope."
+commands.allow = ["cancel_install_link"]
+
+[[permission]]
+identifier = "allow-enable-profile"
+description = "Enables the enable_profile command without any pre-configured scope."
+commands.allow = ["enable_profile"]
+
+[[permission]]
+identifier = "allow-update-profile"
+description = "Enables the update_profile command without any pre-configured scope."
+commands.allow = ["update_profile"]
+
+[[permission]]
+identifier = "allow-save-profile-override"
+description = "Enables the save_profile_override command without any pre-configured scope."
+commands.allow = ["save_profile_override"]
+
+[[permission]]
+identifier = "allow-preview-profile-override"
+description = "Enables the preview_profile_override command without any pre-configured scope."
+commands.allow = ["preview_profile_override"]
+
+[[permission]]
+identifier = "allow-set-profile-age-key"
+description = "Enables the set_profile_age_key command without any pre-configured scope."
+commands.allow = ["set_profile_age_key"]
+
+[[permission]]
+identifier = "allow-connect-session"
+description = "Enables the connect_session command without any pre-configured scope."
+commands.allow = ["connect_session"]
+
+[[permission]]
+identifier = "allow-disconnect-session"
+description = "Enables the disconnect_session command without any pre-configured scope."
+commands.allow = ["disconnect_session"]
+
+[[permission]]
+identifier = "allow-set-system-proxy"
+description = "Enables the set_system_proxy command without any pre-configured scope."
+commands.allow = ["set_system_proxy"]
+
+[[permission]]
+identifier = "allow-set-tun-enabled"
+description = "Enables the set_tun_enabled command without any pre-configured scope."
+commands.allow = ["set_tun_enabled"]
+
+[[permission]]
+identifier = "allow-exclude-package"
+description = "Enables the exclude_package command without any pre-configured scope."
+commands.allow = ["exclude_package"]
+
+[[permission]]
+identifier = "allow-include-package"
+description = "Enables the include_package command without any pre-configured scope."
+commands.allow = ["include_package"]
+
+[[permission]]
+identifier = "allow-select-profile-node"
+description = "Enables the select_profile_node command without any pre-configured scope."
+commands.allow = ["select_profile_node"]
+
+[[permission]]
+identifier = "allow-test-profile-group"
+description = "Enables the test_profile_group command without any pre-configured scope."
+commands.allow = ["test_profile_group"]
+
+[[permission]]
+identifier = "allow-set-node-query"
+description = "Enables the set_node_query command without any pre-configured scope."
+commands.allow = ["set_node_query"]
+
+[[permission]]
+identifier = "allow-set-node-sort"
+description = "Enables the set_node_sort command without any pre-configured scope."
+commands.allow = ["set_node_sort"]
+
+[[permission]]
+identifier = "allow-set-connection-query"
+description = "Enables the set_connection_query command without any pre-configured scope."
+commands.allow = ["set_connection_query"]
+
+[[permission]]
+identifier = "allow-set-log-filter"
+description = "Enables the set_log_filter command without any pre-configured scope."
+commands.allow = ["set_log_filter"]
+
+[[permission]]
+identifier = "allow-preview-custom-nodes-import"
+description = "Enables the preview_custom_nodes_import command without any pre-configured scope."
+commands.allow = ["preview_custom_nodes_import"]
+
+[[permission]]
+identifier = "allow-import-custom-nodes"
+description = "Enables the import_custom_nodes command without any pre-configured scope."
+commands.allow = ["import_custom_nodes"]
+
+[[permission]]
+identifier = "allow-save-custom-node"
+description = "Enables the save_custom_node command without any pre-configured scope."
+commands.allow = ["save_custom_node"]
+
+[[permission]]
+identifier = "allow-delete-custom-node"
+description = "Enables the delete_custom_node command without any pre-configured scope."
+commands.allow = ["delete_custom_node"]
+
+[[permission]]
+identifier = "allow-set-custom-node-enabled"
+description = "Enables the set_custom_node_enabled command without any pre-configured scope."
+commands.allow = ["set_custom_node_enabled"]
+
+[[permission]]
+identifier = "allow-set-custom-nodes-overlay"
+description = "Enables the set_custom_nodes_overlay command without any pre-configured scope."
+commands.allow = ["set_custom_nodes_overlay"]
+
+[[permission]]
+identifier = "allow-save-landing-rules"
+description = "Enables the save_landing_rules command without any pre-configured scope."
+commands.allow = ["save_landing_rules"]
+
+[[permission]]
+identifier = "allow-use-custom-profile"
+description = "Enables the use_custom_profile command without any pre-configured scope."
+commands.allow = ["use_custom_profile"]

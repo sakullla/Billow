@@ -1,0 +1,1395 @@
+#!/usr/bin/env node
+// T22 differential probe: DNS, hosts and fake-ip against the pinned Mihomo
+// v1.19.34 binary.
+//
+// Every DNS upstream is a loopback fixture started here with fixed answers:
+// UDP, TCP, DoT (self-signed, `skip-cert-verify`), DoH (HTTP/1.1 over TLS) and
+// a silent UDP port for the timeout case. Both engines run the same effective
+// configuration, answer queries on `dns.listen`, and the answers (rcode,
+// address, TTL) are compared. The last cases drive real CONNECT sessions
+// through the mixed inbound so rule-time resolution and fake-ip destination
+// rebuilding are compared too.
+//
+// Command:
+//   node tool/kernel-compat/t22-differential.mjs \
+//     --mihomo tool/kernel-compat/.cache/baseline/mihomo-a55a9073f9b7 \
+//     --rust native-kernel/target/debug/billow-kernel \
+//     --out tool/kernel-compat/evidence/t22-dns.json
+import { execFileSync, spawn } from 'node:child_process'
+import dgram from 'node:dgram'
+import { writeFile, mkdir, mkdtemp, rm, copyFile } from 'node:fs/promises'
+import net from 'node:net'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import tls from 'node:tls'
+import { fileURLToPath } from 'node:url'
+import { reserveMixedPort } from './ports.mjs'
+import { openTunnel } from './process.mjs'
+
+const here = dirname(fileURLToPath(import.meta.url))
+
+// ---------------------------------------------------------------------------
+// DNS wire format
+// ---------------------------------------------------------------------------
+
+const TYPE = { A: 1, CNAME: 5, SOA: 6, TXT: 16, AAAA: 28, ZONEMD: 63 }
+const QUERY_ID = 0x2222
+
+function encodeName(name) {
+  const parts = []
+  for (const label of name.replace(/\.$/, '').split('.')) {
+    const bytes = Buffer.from(label)
+    parts.push(Buffer.from([bytes.length]), bytes)
+  }
+  parts.push(Buffer.from([0]))
+  return Buffer.concat(parts)
+}
+
+function buildQuery(name, qtype, id = QUERY_ID) {
+  const header = Buffer.alloc(12)
+  header.writeUInt16BE(id, 0)
+  header.writeUInt16BE(0x0100, 2)
+  header.writeUInt16BE(1, 4)
+  const question = Buffer.concat([
+    encodeName(name),
+    Buffer.from([qtype >> 8, qtype & 0xff, 0, 1]),
+  ])
+  return Buffer.concat([header, question])
+}
+
+function readName(message, offset) {
+  const labels = []
+  let cursor = offset
+  let end = offset
+  let jumped = false
+  for (let guard = 0; guard < 32; guard += 1) {
+    const len = message[cursor]
+    if (len === 0) {
+      if (!jumped) end = cursor + 1
+      return { name: labels.join('.'), end }
+    }
+    if ((len & 0xc0) === 0xc0) {
+      if (!jumped) end = cursor + 2
+      jumped = true
+      cursor = ((len & 0x3f) << 8) | message[cursor + 1]
+      continue
+    }
+    labels.push(message.subarray(cursor + 1, cursor + 1 + len).toString('latin1'))
+    cursor += 1 + len
+  }
+  throw new Error('compression loop')
+}
+
+function parseMessage(message) {
+  if (message.length < 12) throw new Error('short DNS message')
+  const flags = message.readUInt16BE(2)
+  const qd = message.readUInt16BE(4)
+  const an = message.readUInt16BE(6)
+  let offset = 12
+  for (let i = 0; i < qd; i += 1) {
+    offset = readName(message, offset).end + 4
+  }
+  const answers = []
+  for (let i = 0; i < an; i += 1) {
+    const named = readName(message, offset)
+    offset = named.end
+    const rtype = message.readUInt16BE(offset)
+    const ttl = message.readUInt32BE(offset + 4)
+    const rdlength = message.readUInt16BE(offset + 8)
+    const rdataStart = offset + 10
+    const data = message.subarray(rdataStart, rdataStart + rdlength)
+    offset = rdataStart + rdlength
+    if (rtype === TYPE.A && rdlength === 4) {
+      answers.push({ type: 'A', ip: `${data[0]}.${data[1]}.${data[2]}.${data[3]}`, ttl })
+    } else if (rtype === TYPE.AAAA && rdlength === 16) {
+      const groups = []
+      for (let j = 0; j < 16; j += 2) groups.push(data.readUInt16BE(j).toString(16))
+      answers.push({ type: 'AAAA', ip: groups.join(':'), ttl })
+    } else if (rtype === TYPE.CNAME) {
+      // `ip` carries the CNAME target so `normalizedDns` compares it too.
+      answers.push({ type: 'CNAME', ip: readName(message, rdataStart).name, ttl })
+    }
+  }
+  return {
+    id: message.readUInt16BE(0),
+    response: (flags & 0x8000) !== 0,
+    questionCount: qd,
+    rcode: flags & 0x000f,
+    truncated: (flags & 0x0200) !== 0,
+    answers,
+  }
+}
+
+/** Build an answer for `query`; `spec.ips` are strings. */
+function buildAnswer(query, spec) {
+  const question = query.subarray(12)
+  // Locate the end of the question section (QNAME + type + class).
+  let offset = 12
+  while (query[offset] !== 0) offset += 1 + query[offset]
+  const questionLength = offset + 1 + 4 - 12
+  const header = Buffer.alloc(12)
+  header.writeUInt16BE(query.readUInt16BE(0), 0)
+  header.writeUInt16BE(0x8180 | (spec.rcode ?? 0), 2)
+  header.writeUInt16BE(1, 4)
+  header.writeUInt16BE((spec.ips ?? []).length, 6)
+  const answerParts = []
+  for (const entry of spec.ips ?? []) {
+    const type = entry.includes(':') ? TYPE.AAAA : TYPE.A
+    const data = type === TYPE.A
+      ? Buffer.from(entry.split('.').map(Number))
+      : Buffer.from(entry.split(':').flatMap((group) => {
+        const value = parseInt(group || '0', 16)
+        return [value >> 8, value & 0xff]
+      }))
+    // RR after the 2-byte name pointer: type, class, ttl, rdlength (10 bytes)
+    const rr = Buffer.alloc(12)
+    rr.writeUInt16BE(0xc00c, 0) // pointer to the question name
+    rr.writeUInt16BE(type, 2)
+    rr.writeUInt16BE(1, 4)
+    rr.writeUInt32BE(spec.ttl ?? 60, 6)
+    rr.writeUInt16BE(data.length, 10)
+    answerParts.push(rr, data)
+  }
+  return Buffer.concat([header, question.subarray(0, questionLength), ...answerParts])
+}
+
+// ---------------------------------------------------------------------------
+// Controlled DNS fixtures
+// ---------------------------------------------------------------------------
+
+/** A scripted resolver: `answers` maps "name/TYPE" to {ips, ttl, rcode, delayMs}. */
+function resolver(answers) {
+  return (name, qtype) => {
+    const type = qtype === TYPE.AAAA ? 'AAAA' : qtype === TYPE.A ? 'A' : String(qtype)
+    return answers[`${name.toLowerCase()}/${type}`] ?? { rcode: 3, ips: [] }
+  }
+}
+
+function startUdpDns(handler) {
+  const socket = dgram.createSocket('udp4')
+  const counters = { queries: 0, aQueries: 0, aaaaQueries: 0 }
+  socket.on('message', (message, peer) => {
+    counters.queries += 1
+    let name = ''
+    let qtype = 0
+    try {
+      const question = readName(message, 12)
+      name = question.name
+      qtype = message.readUInt16BE(question.end)
+    } catch {
+      return
+    }
+    if (qtype === TYPE.A) counters.aQueries += 1
+    if (qtype === TYPE.AAAA) counters.aaaaQueries += 1
+    const spec = handler(name, qtype)
+    if (spec.silent) return
+    const reply = buildAnswer(message, spec)
+    const send = () => socket.send(reply, peer.port, peer.address, spec.onSend)
+    if (spec.waitFor) spec.waitFor.then(() => setTimeout(send, spec.delayMs))
+    else if (spec.delayMs) setTimeout(send, spec.delayMs)
+    else send()
+  })
+  return new Promise((resolveServer) => {
+    socket.bind(0, '127.0.0.1', () => {
+      resolveServer({
+        port: socket.address().port,
+        counters,
+        close: () => new Promise((done) => socket.close(done)),
+      })
+    })
+  })
+}
+
+function startTcpDns(handler, host = '127.0.0.1') {
+  const counters = { queries: 0 }
+  const server = net.createServer((socket) => {
+    let buffered = Buffer.alloc(0)
+    socket.on('data', (chunk) => {
+      buffered = Buffer.concat([buffered, chunk])
+      while (buffered.length >= 2) {
+        const length = buffered.readUInt16BE(0)
+        if (buffered.length < 2 + length) return
+        const query = buffered.subarray(2, 2 + length)
+        buffered = buffered.subarray(2 + length)
+        counters.queries += 1
+        const question = readName(query, 12)
+        const qtype = query.readUInt16BE(question.end)
+        const reply = buildAnswer(query, handler(question.name, qtype))
+        const prefix = Buffer.alloc(2)
+        prefix.writeUInt16BE(reply.length)
+        socket.write(Buffer.concat([prefix, reply]))
+      }
+    })
+    socket.on('error', () => socket.destroy())
+  })
+  return new Promise((resolveServer) => {
+    server.listen(0, host, () => {
+      resolveServer({
+        port: server.address().port,
+        counters,
+        close: () => new Promise((done) => server.close(done)),
+      })
+    })
+  })
+}
+
+function startTlsDns(handler, tlsOptions) {
+  const counters = { queries: 0, servername: '' }
+  const server = tls.createServer(tlsOptions, (socket) => {
+    counters.servername = socket.servername
+    let buffered = Buffer.alloc(0)
+    socket.on('data', (chunk) => {
+      buffered = Buffer.concat([buffered, chunk])
+      while (buffered.length >= 2) {
+        const length = buffered.readUInt16BE(0)
+        if (buffered.length < 2 + length) return
+        const query = buffered.subarray(2, 2 + length)
+        buffered = buffered.subarray(2 + length)
+        counters.queries += 1
+        const question = readName(query, 12)
+        const qtype = query.readUInt16BE(question.end)
+        const reply = buildAnswer(query, handler(question.name, qtype))
+        const prefix = Buffer.alloc(2)
+        prefix.writeUInt16BE(reply.length)
+        socket.write(Buffer.concat([prefix, reply]))
+      }
+    })
+    socket.on('error', () => socket.destroy())
+  })
+  return new Promise((resolveServer) => {
+    server.listen(0, '127.0.0.1', () => {
+      resolveServer({
+        port: server.address().port,
+        counters,
+        close: () => new Promise((done) => server.close(done)),
+      })
+    })
+  })
+}
+
+/** DoH over HTTP/1.1 + TLS (the pinned `DefaultHTTPVersions` starts with 1.1). */
+function startDohDns(handler, tlsOptions) {
+  const counters = { queries: 0, servername: '', authority: '' }
+  const server = tls.createServer(tlsOptions, (socket) => {
+    counters.servername = socket.servername
+    let buffered = Buffer.alloc(0)
+    const onData = (chunk) => {
+      buffered = Buffer.concat([buffered, chunk])
+      const headEnd = buffered.indexOf('\r\n\r\n')
+      if (headEnd < 0) return
+      socket.off('data', onData)
+      const head = buffered.subarray(0, headEnd).toString('latin1')
+      counters.authority = /^host: *([^\r\n]+)/im.exec(head)?.[1] ?? ''
+      const path = head.split('\r\n')[0].split(/\s+/)[1] ?? ''
+      const encoded = new URL(path, 'https://example.invalid').searchParams.get('dns') ?? ''
+      const query = Buffer.from(encoded.replace(/-/g, '+').replace(/_/g, '/'), 'base64')
+      counters.queries += 1
+      let reply = Buffer.alloc(0)
+      try {
+        const question = readName(query, 12)
+        const qtype = query.readUInt16BE(question.end)
+        reply = buildAnswer(query, handler(question.name, qtype))
+      } catch {
+        reply = buildAnswer(query, { rcode: 1, ips: [] })
+      }
+      socket.write(`HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: ${reply.length}\r\nConnection: close\r\n\r\n`)
+      socket.write(reply)
+      socket.end()
+    }
+    socket.on('data', onData)
+    socket.on('error', () => socket.destroy())
+  })
+  return new Promise((resolveServer) => {
+    server.listen(0, '127.0.0.1', () => {
+      resolveServer({
+        port: server.address().port,
+        counters,
+        close: () => new Promise((done) => server.close(done)),
+      })
+    })
+  })
+}
+
+function startSilentUdp() {
+  const socket = dgram.createSocket('udp4')
+  const counters = { queries: 0 }
+  socket.on('message', () => { counters.queries += 1 })
+  return new Promise((resolveServer) => {
+    socket.bind(0, '127.0.0.1', () => {
+      resolveServer({
+        port: socket.address().port,
+        counters,
+        close: () => new Promise((done) => socket.close(done)),
+      })
+    })
+  })
+}
+
+const routedHost = 'upstream.probe.invalid'
+const routedHostV6 = 'upstream-v6.probe.invalid'
+const delayedRoutedHostV6 = 'upstream-delayed-v6.probe.invalid'
+
+/** Local SOCKS5 CONNECT peer that records the target before resolving it. */
+function startSocks5() {
+  const counters = { connects: 0, target: '' }
+  const server = net.createServer((socket) => {
+    let stage = 'greeting'
+    let buffered = Buffer.alloc(0)
+    const onData = (chunk) => {
+      buffered = Buffer.concat([buffered, chunk])
+      if (stage === 'greeting') {
+        if (buffered.length < 2 || buffered.length < 2 + buffered[1]) return
+        buffered = buffered.subarray(2 + buffered[1])
+        socket.write(Buffer.from([0x05, 0x00]))
+        stage = 'request'
+      }
+      if (stage === 'request') {
+        if (buffered.length < 5) return
+        const atyp = buffered[3]
+        let target = null
+        let offset = 4
+        if (atyp === 1) {
+          if (buffered.length < 10) return
+          target = `${buffered[4]}.${buffered[5]}.${buffered[6]}.${buffered[7]}`
+          offset = 8
+        } else if (atyp === 4) {
+          if (buffered.length < 22) return
+          const groups = []
+          for (let i = 0; i < 8; i += 1) groups.push(buffered.readUInt16BE(4 + i * 2).toString(16))
+          target = groups.join(':')
+          offset = 20
+        } else if (atyp === 3) {
+          offset = 5 + buffered[4]
+          if (buffered.length < offset + 2) return
+          target = buffered.subarray(5, offset).toString('latin1')
+        }
+        if (!target) return
+        const targetPort = buffered.readUInt16BE(offset)
+        const rest = buffered.subarray(offset + 2)
+        const address = target === routedHost ? '127.0.0.1' : target === routedHostV6 ? '::1' : target
+        if (!['127.0.0.1', '::1', '0:0:0:0:0:0:0:1'].includes(address)) {
+          socket.destroy()
+          return
+        }
+        stage = 'tunnel'
+        socket.off('data', onData)
+        counters.connects += 1
+        counters.target = target
+        const upstream = net.connect(targetPort, address, () => {
+          socket.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]))
+          if (rest.length) upstream.write(rest)
+          upstream.pipe(socket)
+          socket.pipe(upstream)
+        })
+        upstream.on('error', () => socket.destroy())
+        socket.on('error', () => upstream.destroy())
+      }
+    }
+    socket.on('data', onData)
+    socket.on('error', () => socket.destroy())
+  })
+  return new Promise((resolveServer) => {
+    server.listen(0, '127.0.0.1', () => {
+      resolveServer({
+        port: server.address().port,
+        counters,
+        close: () => new Promise((done) => { server.close(done) }),
+      })
+    })
+  })
+}
+
+/// HTTP echo with a fixed Content-Length, matching `openTunnel.write` (which
+/// delimits replies by HTTP framing).
+function startEchoServer() {
+  const server = net.createServer((socket) => {
+    let buffered = Buffer.alloc(0)
+    socket.on('data', (chunk) => {
+      buffered = Buffer.concat([buffered, chunk])
+      const headEnd = buffered.indexOf('\r\n\r\n')
+      if (headEnd < 0) return
+      const head = buffered.subarray(0, headEnd).toString('utf8')
+      const length = Number(/content-length: *(\d+)/i.exec(head)?.[1] ?? 0)
+      const body = buffered.subarray(headEnd + 4)
+      if (body.length < length) return
+      let marker = null
+      try { marker = JSON.parse(body.subarray(0, length).toString('utf8')).marker ?? null } catch { marker = null }
+      const reply = Buffer.from(JSON.stringify({ marker, receivedBytes: body.length }))
+      socket.write(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${reply.length}\r\nConnection: close\r\n\r\n`)
+      socket.write(reply)
+      socket.end()
+    })
+    socket.on('error', () => socket.destroy())
+  })
+  return new Promise((resolveServer) => {
+    server.listen(0, '0.0.0.0', () => {
+      resolveServer({
+        port: server.address().port,
+        close: () => new Promise((done) => server.close(done)),
+      })
+    })
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Process helpers
+// ---------------------------------------------------------------------------
+
+function startProcess(command, args, cwd) {
+  const logs = { stdout: '', stderr: '' }
+  const child = spawn(command, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] })
+  child.stdout.on('data', (chunk) => { logs.stdout = (logs.stdout + chunk).slice(-6000) })
+  child.stderr.on('data', (chunk) => { logs.stderr = (logs.stderr + chunk).slice(-6000) })
+  const exited = new Promise((done) => child.once('exit', (code, signal) => done({ code, signal })))
+  return { child, logs, exited }
+}
+
+async function stopProcess(handle) {
+  if (!handle) return
+  handle.child.kill('SIGTERM')
+  const result = await Promise.race([handle.exited, new Promise((done) => setTimeout(() => done({ timeout: true }), 4000))])
+  if (result.timeout) {
+    handle.child.kill('SIGKILL')
+    await handle.exited
+  }
+}
+
+function queryDns(port, name, qtype = TYPE.A, timeoutMs = 8000) {
+  return new Promise((resolveQuery) => {
+    const socket = dgram.createSocket('udp4')
+    const started = performance.now()
+    let settled = false
+    const finish = (result) => {
+      if (settled) return
+      settled = true
+      socket.close()
+      resolveQuery({ ...result, elapsedMs: Math.round(performance.now() - started) })
+    }
+    socket.on('message', (message) => {
+      try {
+        const parsed = parseMessage(message)
+        finish({ ...parsed, timeout: false })
+      } catch (error) {
+        finish({ error: error.message, timeout: false })
+      }
+    })
+    socket.on('error', (error) => finish({ error: error.message, timeout: false }))
+    socket.send(buildQuery(name, qtype), port, '127.0.0.1', (error) => {
+      if (error) finish({ error: error.message, timeout: false })
+    })
+    setTimeout(() => finish({ timeout: true, answers: [], rcode: null }), timeoutMs)
+  })
+}
+
+async function waitPort(port, timeoutMs = 12000) {
+  const started = performance.now()
+  while (performance.now() - started < timeoutMs) {
+    const ok = await new Promise((resolveProbe) => {
+      const socket = net.connect(port, '127.0.0.1')
+      socket.once('connect', () => { socket.destroy(); resolveProbe(true) })
+      socket.once('error', () => resolveProbe(false))
+    })
+    if (ok) return true
+    await new Promise((done) => setTimeout(done, 100))
+  }
+  return false
+}
+
+async function attempt(mixedPort, host, targetPort, marker) {
+  const exchange = await openTunnel({
+    host: '127.0.0.1',
+    port: mixedPort,
+    target: { host, port: targetPort },
+    connectTimeoutMs: 4000,
+  })
+  if (exchange.error) {
+    return { category: exchange.error.name === 'TimeoutError' ? 'timeout' : 'closed', connectStatus: 0, error: exchange.error.message }
+  }
+  const status = exchange.response.status
+  if (status !== 200) {
+    await exchange.close()
+    return { category: 'blocked', connectStatus: status }
+  }
+  try {
+    const payload = `POST /probe HTTP/1.1\r\nHost: probe\r\nContent-Length: ${Buffer.byteLength(JSON.stringify({ marker }))}\r\nConnection: close\r\n\r\n${JSON.stringify({ marker })}`
+    const reply = await exchange.write(payload, 4000)
+    return {
+      category: reply.includes(marker) ? 'echoed' : 'empty',
+      connectStatus: status,
+      replyLength: reply.length,
+    }
+  } catch (error) {
+    return { category: 'timeout', connectStatus: status, error: error.message }
+  } finally {
+    await exchange.close()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Cases
+// ---------------------------------------------------------------------------
+
+const A = (ip, ttl = 60) => ({ ips: [ip], ttl })
+const NX = { rcode: 3, ips: [] }
+
+const upstreamAnswers = {
+  'ready.test/A': A('9.9.9.9'),
+  'a.test/A': A('1.2.3.4'),
+  'loop.test/A': A('127.0.0.1'),
+  'filtered.test/A': A('1.1.1.1'),
+  'public.test/A': A('8.8.8.8'),
+  'only.test/A': A('9.9.9.9'),
+  'fake.test/A': A('127.0.0.1'),
+  'real.test/A': A('127.0.0.1'),
+  'host-only.test/A': A('5.5.5.5'),
+  'tcp.test/A': A('10.0.0.2'),
+  'dot.test/A': A('10.2.0.1'),
+  'doh.test/A': A('10.2.0.2'),
+  'policy.test/A': A('10.0.0.1'),
+  'deep.policy.test/A': A('10.0.0.1'),
+  'v6.test/AAAA': { ips: ['2001:db8::1'], ttl: 60 },
+  'rule.test/A': A('127.0.0.1'),
+  'hosts-only.test/A': A('127.0.0.1'),
+  'alias-target.test/A': A('9.9.9.9'),
+  'geoip-zz.test/A': A('1.2.3.4'),
+  'geoip-other.test/A': A('8.8.8.8'),
+  'mmdb-au.test/A': A('1.1.1.1'),
+  'mmdb-foreign.test/A': A('8.8.8.8'),
+  'mmdb-lan.test/A': A('192.168.1.10'),
+  'mmdb-unspecified.test/A': A('0.0.0.0'),
+  'mmdb-multicast.test/A': A('224.0.0.1'),
+  'mmdb-mapped-lan.test/AAAA': A('0:0:0:0:0:ffff:c0a8:10a'),
+}
+
+const policyAnswers = {
+  'policy.test/A': A('10.0.0.3'),
+  'deep.policy.test/A': A('10.0.0.3'),
+}
+
+const fallbackAnswers = {
+  'filtered.test/A': A('7.7.7.7'),
+  'only.test/A': A('6.6.6.6'),
+  'geoip-zz.test/A': A('7.7.7.7'),
+  'geoip-other.test/A': A('6.6.6.6'),
+  'mmdb-au.test/A': A('192.0.2.20'),
+  'mmdb-foreign.test/A': A('192.0.2.21'),
+  'mmdb-lan.test/A': A('192.0.2.22'),
+  'mmdb-unspecified.test/A': A('192.0.2.23'),
+  'mmdb-multicast.test/A': A('192.0.2.24'),
+  'mmdb-mapped-lan.test/AAAA': A('2001:db8:0:0:0:0:0:21'),
+}
+
+// Minimal protobuf geodata fixture: `GeoIPList { entry: GeoIP { country_code,
+// cidr } }`, the same shapes T24 generates.
+function varint(value) {
+  const out = []
+  let current = value
+  do {
+    let byte = current & 0x7f
+    current >>>= 7
+    if (current) byte |= 0x80
+    out.push(byte)
+  } while (current)
+  return Buffer.from(out)
+}
+
+const fieldBytes = (field, bytes) => Buffer.concat([varint((field << 3) | 2), varint(bytes.length), bytes])
+const fieldVarint = (field, value) => Buffer.concat([varint(field << 3), varint(value)])
+const text = (value) => Buffer.from(value)
+
+function geoipDat(countries) {
+  return Buffer.concat(countries.map((country) => {
+    const entry = Buffer.concat([
+      fieldBytes(1, text(country.code)),
+      ...country.cidrs.map(({ bytes, prefix }) => fieldBytes(2, Buffer.concat([
+        fieldBytes(1, Buffer.from(bytes)),
+        fieldVarint(2, prefix),
+      ]))),
+    ])
+    return fieldBytes(1, entry)
+  }))
+}
+
+function formatDns(caseDef, fixtures) {
+  const nameserver = (specs) => `[${specs.map((spec) => `'${spec}'`).join(', ')}]`
+  const lines = [
+    `mixed-port: {{mixed}}`,
+    'mode: rule',
+    'log-level: warning',
+    'profile:',
+    '  store-selected: false',
+    '  store-fake-ip: false',
+  ]
+  if (caseDef.geodata) lines.push('geodata-mode: true')
+  if (caseDef.mmdb) lines.push('geodata-mode: false')
+  if (caseDef.hosts) {
+    lines.push('hosts:')
+    for (const [domain, ip] of Object.entries(caseDef.hosts)) lines.push(`  ${domain}: ${ip}`)
+  }
+  if (caseDef.proxies) {
+    lines.push('proxies:')
+    for (const line of caseDef.proxies) lines.push(`  - ${line}`)
+  }
+  lines.push('dns:')
+  lines.push(`  enable: ${caseDef.dnsEnabled ?? true}`)
+  lines.push(`  listen: 127.0.0.1:{{dns}}`)
+  lines.push(`  enhanced-mode: ${caseDef.enhancedMode ?? 'normal'}`)
+  if ((caseDef.enhancedMode ?? 'normal') === 'fake-ip') {
+    lines.push('  fake-ip-range: 198.18.0.1/16')
+    lines.push('  fake-ip-ttl: 3')
+    if (caseDef.fakeIpFilter) lines.push(`  fake-ip-filter: [${caseDef.fakeIpFilter.map((name) => `'${name}'`).join(', ')}]`)
+  }
+  if (caseDef.ipv6 !== undefined) lines.push(`  ipv6: ${caseDef.ipv6}`)
+  if (caseDef.ipv6Timeout !== undefined) lines.push(`  ipv6-timeout: ${caseDef.ipv6Timeout}`)
+  if (caseDef.useHosts !== undefined) lines.push(`  use-hosts: ${caseDef.useHosts}`)
+  if (caseDef.nameservers) lines.push(`  nameserver: ${nameserver(caseDef.nameservers(fixtures))}`)
+  if (caseDef.defaultNameservers) {
+    lines.push(`  default-nameserver: ${nameserver(caseDef.defaultNameservers(fixtures))}`)
+  }
+  if (caseDef.fallback) lines.push(`  fallback: ${nameserver(caseDef.fallback(fixtures))}`)
+  if (caseDef.fallbackLazy) lines.push('  fallback-lazy-query: true')
+  if (caseDef.fallbackFilter) {
+    lines.push('  fallback-filter:')
+    for (const [key, value] of Object.entries(caseDef.fallbackFilter)) {
+      lines.push(`    ${key}: ${JSON.stringify(value)}`)
+    }
+  }
+  if (caseDef.policy) {
+    lines.push('  nameserver-policy:')
+    for (const [key, values] of Object.entries(caseDef.policy(fixtures))) {
+      lines.push(`    '${key}': ${nameserver(values)}`)
+    }
+  }
+  if (caseDef.respectRules) {
+    lines.push('  respect-rules: true')
+    lines.push(`  proxy-server-nameserver: ${nameserver(caseDef.proxyServerNameservers(fixtures))}`)
+  }
+  lines.push('rules:')
+  for (const rule of caseDef.rules ?? ['MATCH,DIRECT']) lines.push(`  - ${rule}`)
+  return lines.join('\n') + '\n'
+}
+
+const tcpNameserver = (fixtures) => [`tcp://127.0.0.1:${fixtures.tcp.port}`]
+const udpNameserver = (fixtures) => [`udp://127.0.0.1:${fixtures.main.port}`]
+const rcodeAnswer = (answer, code) => answer?.id === QUERY_ID
+  && answer.response && answer.questionCount === 1 && answer.rcode === code && !answer.truncated
+const socksProxy = '{name: RULES, type: socks5, server: 127.0.0.1, port: {{socks}}}'
+const localBootstrap = (fixtures) => [`udp://127.0.0.1:${fixtures.bootstrap.port}`]
+const routedConfig = {
+  respectRules: true,
+  defaultNameservers: localBootstrap,
+  proxyServerNameservers: localBootstrap,
+  nameservers: (fixtures) => [`tcp://${routedHost}:${fixtures.tcp.port}`],
+  queries: ['tcp.test'],
+}
+const routedIpv6Config = {
+  ...routedConfig,
+  ipv6: false,
+  defaultNameservers: (fixtures) => [
+    ...localBootstrap(fixtures),
+    `udp://127.0.0.1:${fixtures.bootstrapEmptyV4.port}`,
+  ],
+  rules: ['IP-CIDR6,::1/128,DIRECT,no-resolve', 'MATCH,REJECT'],
+  queryTimeoutMs: 3000,
+}
+const routedTcpAnswer = (answer) => rcodeAnswer(answer, 0) && answer.answers[0]?.ip === '10.0.0.2'
+const delayedIpv6Nameserver = (fixtures) => [`tcp://${delayedRoutedHostV6}:${fixtures.tcpV6.port}`]
+
+function mmdbFallbackCase(id, code, au, fallbackQueries, rules) {
+  const expected = [au, '192.0.2.21', '192.168.1.10', '0.0.0.0', '224.0.0.1', '0:0:0:0:0:ffff:c0a8:10a']
+  return {
+    id,
+    mmdb: true,
+    ipv6: true,
+    nameservers: udpNameserver,
+    fallback: (fixtures) => [`udp://127.0.0.1:${fixtures.fallback.port}`],
+    fallbackLazy: true,
+    fallbackFilter: { geoip: true, 'geoip-code': code },
+    queries: ['mmdb-au.test', 'mmdb-foreign.test', 'mmdb-lan.test',
+      'mmdb-unspecified.test', 'mmdb-multicast.test', { name: 'mmdb-mapped-lan.test', type: TYPE.AAAA }],
+    rules,
+    expect: (answers, counters) => answers.length === expected.length
+      && expected.every((ip, index) => rcodeAnswer(answers[index], 0)
+        && answers[index].answers[0]?.ip === ip)
+      && counters.main === expected.length && counters.fallback === fallbackQueries,
+  }
+}
+
+const cases = [
+  {
+    id: 'a-record-udp',
+    nameservers: udpNameserver,
+    queries: ['a.test'],
+    expect: (answers) => answers[0]?.rcode === 0 && answers[0]?.answers?.[0]?.ip === '1.2.3.4' && answers[0]?.answers?.[0]?.ttl === 60,
+  },
+  {
+    id: 'nxdomain',
+    nameservers: udpNameserver,
+    queries: ['absent.test'],
+    expect: (answers) => answers[0]?.rcode === 3 && (answers[0]?.answers?.length ?? 0) === 0,
+  },
+  {
+    id: 'tcp-upstream',
+    nameservers: tcpNameserver,
+    queries: ['tcp.test'],
+    expect: (answers) => answers[0]?.answers?.[0]?.ip === '10.0.0.2',
+  },
+  {
+    id: 'main-nameserver-omitted',
+    // Exercise startup with the pinned defaults without contacting them.
+    policy: () => ({ 'default-check.probe.invalid': ['rcode://name_error'] }),
+    queries: ['default-check.probe.invalid'],
+    expect: ([answer]) => rcodeAnswer(answer, 3) && answer.answers.length === 0,
+  },
+  {
+    id: 'main-nameserver-empty-enabled',
+    nameservers: () => [],
+    rejectConfig: /nameserver cannot be empty/i,
+  },
+  {
+    id: 'main-nameserver-empty-disabled',
+    dnsEnabled: false,
+    nameservers: () => [],
+    connect: '127.0.0.1',
+  },
+  {
+    id: 'nameserver-policy',
+    nameservers: udpNameserver,
+    policy: (fixtures) => ({ '+.policy.test': [`udp://127.0.0.1:${fixtures.policy.port}`] }),
+    queries: ['policy.test', 'deep.policy.test', 'a.test'],
+    expect: (answers) => answers[0]?.answers?.[0]?.ip === '10.0.0.3'
+      && answers[1]?.answers?.[0]?.ip === '10.0.0.3'
+      && answers[2]?.answers?.[0]?.ip === '1.2.3.4',
+  },
+  {
+    id: 'rcode-nameserver-policy',
+    nameservers: () => ['rcode://refused'],
+    policy: () => ({
+      'success.test': ['rcode://success'],
+      'formerr.test': ['rcode://format_error'],
+      'servfail.test': ['rcode://server_failure'],
+      'nxdomain.test': ['rcode://name_error'],
+      'notimp.test': ['rcode://not_implemented'],
+    }),
+    hosts: { 'alias.test': 'servfail.test' },
+    queries: ['success.test', 'formerr.test', 'servfail.test', 'nxdomain.test', 'notimp.test', 'outside.test',
+      { name: 'outside.test', type: TYPE.TXT }, { name: 'outside.test', type: TYPE.SOA }, 'alias.test'],
+    expect: (answers) => [0, 1, 2, 3, 4, 5, 5, 5].every((code, index) => rcodeAnswer(answers[index], code)
+      && answers[index].answers.length === 0)
+      && rcodeAnswer(answers[8], 2)
+      && answers[8].answers.length === 1
+      && answers[8].answers[0]?.type === 'CNAME'
+      && answers[8].answers[0]?.ip === 'servfail.test',
+  },
+  {
+    id: 'rcode-first-bare-upstream',
+    nameservers: (fixtures) => [...udpNameserver(fixtures), 'rcode://refused', 'rcode://success'],
+    queries: ['a.test'],
+    expect: ([answer]) => rcodeAnswer(answer, 5) && answer.answers.length === 0,
+  },
+  {
+    id: 'rcode-wrapped-refused-race',
+    nameservers: (fixtures) => [...udpNameserver(fixtures), 'rcode://refused#disable-ipv6=true'],
+    queries: ['a.test'],
+    expect: ([answer]) => rcodeAnswer(answer, 0) && answer.answers[0]?.ip === '1.2.3.4',
+  },
+  {
+    id: 'rcode-wrapped-refused-sole',
+    nameservers: () => ['rcode://refused#disable-ipv6=true'],
+    policy: () => ({ 'filtered.test': ['rcode://refused#disable-ipv4=true'] }),
+    queries: ['a.test', { name: 'a.test', type: TYPE.TXT }, 'filtered.test'],
+    expect: (answers) => [2, 2, 0].every((code, index) => rcodeAnswer(answers[index], code)
+      && answers[index].answers.length === 0),
+  },
+  {
+    id: 'rcode-fallback-from-empty-main',
+    nameservers: () => ['rcode://refused'],
+    fallback: udpNameserver,
+    fallbackFilter: { geoip: false },
+    queries: ['a.test'],
+    expect: ([answer]) => rcodeAnswer(answer, 0) && answer.answers[0]?.ip === '1.2.3.4',
+  },
+  {
+    id: 'rcode-fallback-domain',
+    nameservers: udpNameserver,
+    fallback: () => ['rcode://name_error'],
+    fallbackFilter: { geoip: false, domain: ['a.test'] },
+    queries: ['a.test'],
+    expect: ([answer]) => rcodeAnswer(answer, 3) && answer.answers.length === 0,
+  },
+  {
+    id: 'rcode-invalid-config',
+    nameservers: () => ['rcode://unexpected'],
+    rejectConfig: /unsupported RCode type: unexpected/,
+  },
+  {
+    id: 'rcode-url-parameters',
+    nameservers: () => ['RCODE://user:p%40ss@refused/path%20part?ignored=%zz'],
+    policy: () => ({
+      'unknown.test': ['rcode://refused#disable-qtype-65530=true'],
+      'known.test': ['rcode://refused#disable-qtype-6=true'],
+      'zonemd.test': ['rcode://refused#disable-qtype-63=true'],
+      'encoded-type.test': ['rcode://refused#%64isable-ipv4%3Dtrue'],
+      'invalid-ecs.test': ['rcode://refused#ecs=invalid'],
+      'encoded-ecs.test': ['rcode://refused#ecs=1.2.3.4%2F24'],
+    }),
+    queries: ['outside.test', 'unknown.test', 'known.test', { name: 'known.test', type: TYPE.SOA },
+      'zonemd.test', { name: 'zonemd.test', type: TYPE.ZONEMD }, 'encoded-type.test', 'invalid-ecs.test', 'encoded-ecs.test'],
+    expect: (answers) => [5, 5, 2, 0, 2, 0, 0, 5, 2].every((code, index) => rcodeAnswer(answers[index], code)
+      && answers[index].answers.length === 0),
+  },
+  {
+    id: 'rcode-invalid-url-escape',
+    nameservers: () => ['rcode://refused/%zz'],
+    rejectConfig: /URL escape/,
+  },
+  {
+    id: 'fallback-ipcidr',
+    nameservers: udpNameserver,
+    fallback: (fixtures) => [`udp://127.0.0.1:${fixtures.fallback.port}`],
+    fallbackFilter: { geoip: false, ipcidr: ['1.0.0.0/8'], domain: ['+.only.test'] },
+    queries: ['filtered.test', 'public.test', 'only.test'],
+    expect: (answers) => answers[0]?.answers?.[0]?.ip === '7.7.7.7'
+      && answers[1]?.answers?.[0]?.ip === '8.8.8.8'
+      && answers[2]?.answers?.[0]?.ip === '6.6.6.6',
+  },
+  {
+    // T22-A2: `!` in fallback-filter.geoip-code must not be dropped. The
+    // filter is inverted by the resolver, so `zz` falls back for a non-zz
+    // address and `!zz` for a zz one (pinned `LoadGeoIPMatcher` + `MatchIp`).
+    id: 'fallback-geoip-code',
+    geodata: true,
+    nameservers: udpNameserver,
+    fallback: (fixtures) => [`udp://127.0.0.1:${fixtures.fallback.port}`],
+    fallbackFilter: { geoip: true, 'geoip-code': 'zz' },
+    queries: ['geoip-zz.test', 'geoip-other.test'],
+    expect: (answers) => answers[0]?.answers?.[0]?.ip === '1.2.3.4'
+      && answers[1]?.answers?.[0]?.ip === '6.6.6.6',
+  },
+  {
+    id: 'fallback-geoip-code-negated',
+    geodata: true,
+    nameservers: udpNameserver,
+    fallback: (fixtures) => [`udp://127.0.0.1:${fixtures.fallback.port}`],
+    fallbackFilter: { geoip: true, 'geoip-code': '!zz' },
+    queries: ['geoip-zz.test', 'geoip-other.test'],
+    expect: (answers) => answers[0]?.answers?.[0]?.ip === '7.7.7.7'
+      && answers[1]?.answers?.[0]?.ip === '8.8.8.8',
+  },
+  {
+    id: 'hosts-answer',
+    hosts: { 'host-only.test': '1.2.3.4' },
+    nameservers: udpNameserver,
+    queries: ['host-only.test'],
+    expect: (answers) => answers[0]?.answers?.[0]?.ip === '1.2.3.4' && answers[0]?.answers?.[0]?.ttl === 10,
+  },
+  {
+    id: 'use-hosts-false',
+    hosts: { 'host-only.test': '1.2.3.4' },
+    useHosts: false,
+    nameservers: udpNameserver,
+    queries: ['host-only.test'],
+    expect: (answers) => answers[0]?.answers?.[0]?.ip === '5.5.5.5',
+  },
+  {
+    // T22-A2: the enhancer mutex was locked twice on this path, so a hosts
+    // query in redir-host/fake-ip wedged the whole listener. All three queries
+    // must answer, the last proving the listener is still serving.
+    id: 'hosts-redir-host',
+    enhancedMode: 'redir-host',
+    hosts: { 'host-only.test': '1.2.3.4' },
+    nameservers: udpNameserver,
+    queries: ['localhost', 'host-only.test', 'a.test'],
+    expect: (answers) => answers[0]?.answers?.[0]?.ip === '127.0.0.1'
+      && answers[0]?.answers?.[0]?.ttl === 10
+      && answers[1]?.answers?.[0]?.ip === '1.2.3.4'
+      && answers[2]?.answers?.[0]?.ip === '1.2.3.4',
+  },
+  {
+    id: 'hosts-fake-ip',
+    enhancedMode: 'fake-ip',
+    hosts: { 'host-only.test': '1.2.3.4' },
+    fakeIpFilter: ['real.test'],
+    nameservers: udpNameserver,
+    queries: ['localhost', 'host-only.test', 'fake.test'],
+    expect: (answers) => answers[0]?.answers?.[0]?.ip === '127.0.0.1'
+      && answers[0]?.answers?.[0]?.ttl === 10
+      && answers[1]?.answers?.[0]?.ip === '1.2.3.4'
+      && answers[2]?.answers?.[0]?.ip === '198.18.0.4',
+  },
+  {
+    // Domain-valued hosts: pinned replaces the question name, resolves the
+    // target and prepends a CNAME (TTL 10), so the alias is not delegated.
+    id: 'hosts-domain-alias',
+    hosts: { 'alias.test': 'alias-target.test' },
+    nameservers: udpNameserver,
+    queries: ['alias.test'],
+    expect: (answers) => answers[0]?.rcode === 0
+      && answers[0]?.answers?.[0]?.type === 'CNAME'
+      && answers[0]?.answers?.[0]?.ip === 'alias-target.test'
+      && answers[0]?.answers?.[0]?.ttl === 10
+      && answers[0]?.answers?.[1]?.type === 'A'
+      && answers[0]?.answers?.[1]?.ip === '9.9.9.9',
+  },
+  {
+    id: 'hosts-domain-servfail-no-cname',
+    // T22-A2 review: pinned `withHosts` sets Id/Question and prepends the
+    // CNAME only when the inner exchange returns `err == nil`; a transport
+    // failure becomes an empty SERVFAIL reply (`server.go`). The candidate used
+    // to prepend a CNAME to its SERVFAIL message.
+    hosts: { 'alias.test': 'dead-target.test' },
+    nameservers: (fixtures) => [`udp://127.0.0.1:${fixtures.silent.port}`],
+    queries: ['alias.test'],
+    queryTimeoutMs: 12000,
+    expect: (answers) => answers[0]?.rcode === 2 && (answers[0]?.answers?.length ?? 0) === 0,
+  },
+  mmdbFallbackCase('fallback-geoip-code-mmdb-positive', 'AU', '1.1.1.1', 1),
+  mmdbFallbackCase('fallback-geoip-code-mmdb-negated', '!aU', '192.0.2.20', 2),
+  mmdbFallbackCase('fallback-geoip-code-mmdb-lan', 'lan', '192.0.2.20', 2),
+  // The route's GEOIP rule also loads Country.mmdb before evaluating !lan.
+  mmdbFallbackCase('fallback-geoip-code-mmdb-negated-lan', '!lan', '192.0.2.20', 2,
+    ['GEOIP,AU,DIRECT,no-resolve', 'MATCH,DIRECT']),
+  {
+    id: 'fake-ip',
+    enhancedMode: 'fake-ip',
+    fakeIpFilter: ['real.test'],
+    nameservers: udpNameserver,
+    queries: ['fake.test', 'fake.test', 'other.test', 'real.test'],
+    expect: (answers) => answers[0]?.answers?.[0]?.ip === '198.18.0.4'
+      && answers[0]?.answers?.[0]?.ttl === 3
+      && answers[1]?.answers?.[0]?.ip === '198.18.0.4'
+      && answers[2]?.answers?.[0]?.ip === '198.18.0.5'
+      && answers[3]?.answers?.[0]?.ip === '127.0.0.1',
+  },
+  {
+    id: 'ipv6-disabled-aaaa',
+    nameservers: udpNameserver,
+    ipv6: false,
+    queries: [{ name: 'v6.test', type: TYPE.AAAA }],
+    expect: (answers) => answers[0]?.rcode === 0 && (answers[0]?.answers?.length ?? 0) === 0,
+  },
+  {
+    id: 'dot-upstream',
+    nameservers: (fixtures) => [`tls://127.0.0.1:${fixtures.dot.port}#skip-cert-verify=true`],
+    queries: ['dot.test'],
+    expect: (answers) => answers[0]?.answers?.[0]?.ip === '10.2.0.1',
+  },
+  {
+    id: 'doh-upstream',
+    nameservers: (fixtures) => [`https://127.0.0.1:${fixtures.doh.port}/dns-query#skip-cert-verify=true`],
+    queries: ['doh.test'],
+    expect: (answers) => answers[0]?.answers?.[0]?.ip === '10.2.0.2',
+  },
+  {
+    id: 'timeout-is-servfail',
+    nameservers: (fixtures) => [`udp://127.0.0.1:${fixtures.silent.port}`],
+    queries: ['slow.test'],
+    queryTimeoutMs: 12000,
+    expect: (answers) => answers[0]?.rcode !== 0 && (answers[0]?.answers?.length ?? 0) === 0,
+  },
+  {
+    id: 'respect-rules',
+    nameservers: tcpNameserver,
+    respectRules: true,
+    proxyServerNameservers: localBootstrap,
+    proxies: [socksProxy],
+    rules: ['IP-CIDR,127.0.0.1/32,RULES', 'MATCH,DIRECT'],
+    queries: ['tcp.test'],
+    expect: ([answer], counters) => routedTcpAnswer(answer)
+      && counters.socks > 0 && counters.socksTarget === '127.0.0.1',
+  },
+  {
+    ...routedConfig,
+    id: 'respect-rules-domain-socks',
+    proxies: [socksProxy],
+    rules: [`DOMAIN,${routedHost},RULES`, 'MATCH,REJECT'],
+    expect: ([answer], counters) => routedTcpAnswer(answer)
+      && counters.bootstrap > 0 && counters.tcp > 0
+      && counters.socks > 0 && counters.socksTarget === routedHost,
+  },
+  {
+    ...routedIpv6Config,
+    id: 'respect-rules-bootstrap-ipv6-cidr',
+    nameservers: (fixtures) => [`tcp://${routedHostV6}:${fixtures.tcpV6.port}`],
+    expect: ([answer], counters) => routedTcpAnswer(answer)
+      && counters.bootstrapAaaa > 0 && counters.bootstrapEmptyV4A > 0 && counters.tcpV6 > 0,
+  },
+  {
+    ...routedIpv6Config,
+    id: 'respect-rules-bootstrap-zero-ipv6-timeout',
+    ipv6Timeout: 0,
+    nameservers: delayedIpv6Nameserver,
+    expect: ([answer], counters) => routedTcpAnswer(answer)
+      && counters.bootstrapAaaa > 0 && counters.bootstrapEmptyV4A > 0 && counters.tcpV6 > 0,
+  },
+  {
+    ...routedIpv6Config,
+    id: 'respect-rules-bootstrap-short-ipv6-timeout',
+    ipv6Timeout: 1,
+    nameservers: delayedIpv6Nameserver,
+    expect: ([answer], counters) => rcodeAnswer(answer, 2)
+      && answer.answers.length === 0 && counters.bootstrapEmptyV4A > 0 && counters.tcpV6 === 0,
+  },
+  {
+    ...routedConfig,
+    id: 'respect-rules-domain-reject',
+    rules: [`DOMAIN,${routedHost},REJECT`, 'MATCH,DIRECT'],
+    expect: ([answer], counters) => rcodeAnswer(answer, 2)
+      && answer.answers.length === 0 && counters.bootstrap > 0 && counters.tcp === 0,
+  },
+  {
+    ...routedConfig,
+    id: 'respect-rules-domain-named-direct',
+    proxies: ['{name: local, type: direct}'],
+    rules: [`DOMAIN,${routedHost},local`, 'MATCH,REJECT'],
+    expect: ([answer], counters) => routedTcpAnswer(answer)
+      && counters.bootstrap > 0 && counters.tcp > 0,
+  },
+  {
+    ...routedConfig,
+    id: 'respect-rules-dot-identity',
+    nameservers: (fixtures) => [`tls://${routedHost}:${fixtures.dot.port}#skip-cert-verify=true`],
+    rules: [`DOMAIN,${routedHost},DIRECT`, 'MATCH,REJECT'],
+    queries: ['dot.test'],
+    expect: ([answer], counters) => rcodeAnswer(answer, 0) && answer.answers[0]?.ip === '10.2.0.1'
+      && counters.bootstrap > 0 && counters.dotServername === routedHost,
+  },
+  {
+    ...routedConfig,
+    id: 'respect-rules-doh-identity',
+    nameservers: (fixtures) => [`https://${routedHost}:${fixtures.doh.port}/dns-query#skip-cert-verify=true`],
+    rules: [`DOMAIN,${routedHost},DIRECT`, 'MATCH,REJECT'],
+    queries: ['doh.test'],
+    expect: ([answer], counters) => rcodeAnswer(answer, 0) && answer.answers[0]?.ip === '10.2.0.2'
+      && counters.bootstrap > 0 && counters.dohServername === routedHost
+      && counters.dohAuthority.startsWith(`${routedHost}:`),
+  },
+  {
+    id: 'engine-ip-rule',
+    nameservers: udpNameserver,
+    rules: ['IP-CIDR,127.0.0.0/8,REJECT', 'MATCH,DIRECT'],
+    connect: 'loop.test',
+    expectConnect: 'blocked',
+  },
+  {
+    id: 'engine-no-resolve',
+    nameservers: udpNameserver,
+    rules: ['IP-CIDR,127.0.0.0/8,REJECT,no-resolve', 'MATCH,DIRECT'],
+    connect: 'loop.test',
+    expectConnect: 'echoed',
+  },
+  {
+    id: 'engine-fake-ip',
+    enhancedMode: 'fake-ip',
+    nameservers: udpNameserver,
+    rules: ['MATCH,DIRECT'],
+    fakeConnect: 'fake.test',
+    expectConnect: 'echoed',
+  },
+]
+
+function fill(template, context) {
+  return template
+    .replaceAll('{{mixed}}', String(context.mixedPort))
+    .replaceAll('{{dns}}', String(context.dnsPort))
+}
+
+function rewriteProxies(line, context) {
+  if (context.socksPort) {
+    return line.replaceAll('{{socks}}', String(context.socksPort))
+  }
+  return line
+}
+
+async function runEngine(engine, binary, item, fixtures, dir, context) {
+  const template = formatDns(item, fixtures)
+  const config = template
+    .split('\n')
+    .map((line) => fill(rewriteProxies(line, context), context))
+    .join('\n')
+  await writeFile(join(dir, 'config.yaml'), config)
+  if (item.geodata) {
+    // Pinned `geodata.InitGeoIP` sanity-loads CN from the file, so keep a CN
+    // entry next to the zz one the fallback filter selects.
+    await writeFile(join(dir, 'GeoIP.dat'), geoipDat([
+      { code: 'CN', cidrs: [{ bytes: [10, 0, 0, 0], prefix: 8 }] },
+      { code: 'zz', cidrs: [{ bytes: [1, 2, 3, 4], prefix: 32 }] },
+    ]))
+  }
+  if (item.mmdb) {
+    await copyFile(join(context.mmdbDir, 'Country.mmdb'), join(dir, 'Country.mmdb'))
+  }
+  const args = engine === 'mihomo'
+    ? ['-d', dir, '-f', join(dir, 'config.yaml')]
+    : item.geodata || item.mmdb
+      ? [join(dir, 'config.yaml'), '--geosite-dir', dir]
+      : [join(dir, 'config.yaml')]
+  if (item.rejectConfig) {
+    try {
+      const output = execFileSync(binary, [...args, engine === 'mihomo' ? '-t' : '--check'], {
+        cwd: dir, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      return { engine, config, accepted: true, output }
+    } catch (error) {
+      if (!Number.isInteger(error.status)) throw error
+      return { engine, config, accepted: false, output: `${error.stdout}\n${error.stderr}` }
+    }
+  }
+  const handle = startProcess(binary, args, dir)
+  // Readiness is a TCP/port check: a query-based probe would wait for the
+  // 5s resolver timeout in the silent-upstream case.
+  const dnsEnabled = item.dnsEnabled ?? true
+  const readyMixed = await waitPort(context.mixedPort)
+  const dnsListening = readyMixed && await waitPort(context.dnsPort, dnsEnabled ? 12000 : 250)
+  const ready = readyMixed && dnsListening === dnsEnabled
+  const result = { engine, ready, dnsListening, config, logs: handle.logs, dns: [], connect: null }
+  if (!result.ready) {
+    await stopProcess(handle)
+    return result
+  }
+  try {
+    if (item.fakeConnect) {
+      const answer = await queryDns(context.dnsPort, item.fakeConnect)
+      const fakeIp = answer.answers?.[0]?.ip
+      result.fakeIp = fakeIp
+      if (fakeIp) {
+        result.connect = await attempt(context.mixedPort, fakeIp, fixtures.echo.port, 't22-fake')
+      }
+    } else if (item.connect) {
+      result.connect = await attempt(context.mixedPort, item.connect, fixtures.echo.port, 't22-probe')
+    } else {
+      for (const query of item.queries) {
+        const spec = typeof query === 'string' ? { name: query, type: TYPE.A } : query
+        const answer = await queryDns(context.dnsPort, spec.name, spec.type, item.queryTimeoutMs ?? 8000)
+        result.dns.push({ name: spec.name, type: spec.type, ...answer })
+      }
+    }
+    result.counters = {
+      bootstrap: fixtures.bootstrap.counters.queries,
+      bootstrapA: fixtures.bootstrap.counters.aQueries,
+      bootstrapAaaa: fixtures.bootstrap.counters.aaaaQueries,
+      bootstrapEmptyV4A: fixtures.bootstrapEmptyV4.counters.aQueries,
+      main: fixtures.main.counters.queries,
+      policy: fixtures.policy.counters.queries,
+      fallback: fixtures.fallback.counters.queries,
+      tcp: fixtures.tcp.counters.queries,
+      tcpV6: fixtures.tcpV6.counters.queries,
+      dot: fixtures.dot.counters.queries,
+      dotServername: fixtures.dot.counters.servername,
+      doh: fixtures.doh.counters.queries,
+      dohServername: fixtures.doh.counters.servername,
+      dohAuthority: fixtures.doh.counters.authority,
+      socks: fixtures.socks.counters.connects,
+      socksTarget: fixtures.socks.counters.target,
+    }
+  } finally {
+    await stopProcess(handle)
+  }
+  return result
+}
+
+function normalizedDns(answers) {
+  return answers.map((answer) => ({
+    rcode: answer.rcode,
+    timeout: answer.timeout,
+    answers: (answer.answers ?? []).map((entry) => `${entry.type}:${entry.ip}:${entry.ttl}`),
+  }))
+}
+
+function normalizeConnect(engine, observation) {
+  if (!observation) return null
+  if (observation.category === 'closed') return 'blocked'
+  if (observation.category === 'timeout' && engine === 'mihomo') return 'blocked'
+  return observation.category
+}
+
+function parseArgs(argv) {
+  const args = { mihomo: null, rust: null, out: null, mmdbDir: null }
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index]
+    if (arg === '--mihomo') args.mihomo = resolve(argv[++index])
+    else if (arg === '--rust') args.rust = resolve(argv[++index])
+    else if (arg === '--out') args.out = resolve(argv[++index])
+    else if (arg === '--mmdb-dir') args.mmdbDir = resolve(argv[++index])
+    else throw new Error(`unknown argument ${arg}`)
+  }
+  if (!args.mihomo || !args.rust || !args.out) throw new Error('usage: --mihomo <binary> --rust <binary> --out <json> [--mmdb-dir <dir>]')
+  return args
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2))
+  const certDir = await mkdtemp(join(tmpdir(), 'billow-t22-cert-'))
+  const keyPath = join(certDir, 'key.pem')
+  const certPath = join(certDir, 'cert.pem')
+  execFileSync('openssl', [
+    'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+    '-subj', '/CN=localhost',
+    '-addext', 'subjectAltName=IP:127.0.0.1,DNS:localhost',
+    '-keyout', keyPath, '-out', certPath,
+  ], { stdio: 'ignore' })
+  const tlsOptions = {
+    key: execFileSync('cat', [keyPath]),
+    cert: execFileSync('cat', [certPath]),
+  }
+
+  const bootstrapAnswers = resolver({
+    [`${routedHost}/A`]: A('127.0.0.1'),
+    [`${routedHostV6}/A`]: { silent: true },
+    [`${routedHostV6}/AAAA`]: A('0:0:0:0:0:0:0:1'),
+  })
+  const bootstrapEmptyV4 = resolver({
+    [`${routedHostV6}/A`]: { ips: [] },
+    [`${routedHostV6}/AAAA`]: { silent: true },
+  })
+  let bootstrapASent
+  let signalBootstrapASent
+  const fixtures = {
+    bootstrap: await startUdpDns((name, qtype) => {
+      if (name !== delayedRoutedHostV6) return bootstrapAnswers(name, qtype)
+      if (qtype !== TYPE.AAAA) return { silent: true }
+      return { ...A('0:0:0:0:0:0:0:1'), waitFor: bootstrapASent, delayMs: 50 }
+    }),
+    bootstrapEmptyV4: await startUdpDns((name, qtype) => {
+      if (name !== delayedRoutedHostV6) return bootstrapEmptyV4(name, qtype)
+      return qtype === TYPE.A ? { ips: [], onSend: signalBootstrapASent } : { silent: true }
+    }),
+    main: await startUdpDns(resolver(upstreamAnswers)),
+    policy: await startUdpDns(resolver(policyAnswers)),
+    fallback: await startUdpDns(resolver(fallbackAnswers)),
+    tcp: await startTcpDns(resolver(upstreamAnswers)),
+    tcpV6: await startTcpDns(resolver(upstreamAnswers), '::1'),
+    dot: await startTlsDns(resolver(upstreamAnswers), tlsOptions),
+    doh: await startDohDns(resolver(upstreamAnswers), tlsOptions),
+    silent: await startSilentUdp(),
+    socks: await startSocks5(),
+    echo: await startEchoServer(),
+  }
+  const sandbox = await mkdtemp(join(tmpdir(), 'billow-t22-diff-'))
+  const results = []
+  try {
+    for (const item of cases) {
+      if (item.mmdb && !args.mmdbDir) {
+        results.push({ id: item.id, status: 'skipped', reason: 'pass --mmdb-dir with decompressed Country.mmdb (brotli -dk on src-tauri/resources/runtime/geo/Country.mmdb.br)' })
+        continue
+      }
+      const entry = { id: item.id, engines: {} }
+      for (const engine of ['mihomo', 'rust']) {
+        const binary = engine === 'mihomo' ? args.mihomo : args.rust
+        // A reserved TCP port can be taken by a UDP ephemeral socket before
+        // the kernel binds `dns.listen`; retry once with fresh ports.
+        let run = null
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          const dir = join(sandbox, `${item.id}-${engine}-${attempt}`)
+          await mkdir(dir, { recursive: true })
+          const context = {
+            mixedPort: await reserveMixedPort(),
+            dnsPort: await reserveMixedPort(),
+            socksPort: fixtures.socks.port,
+            mmdbDir: args.mmdbDir,
+          }
+          // Counters are per-run for the cases that depend on them.
+          for (const fixture of Object.values(fixtures).filter((fixture) => fixture.counters)) {
+            for (const key of Object.keys(fixture.counters)) fixture.counters[key] = 0
+          }
+          // Delay this case's AAAA from the second fixture's A response,
+          // independent of the first fixture's silent A query.
+          bootstrapASent = new Promise((resolveSent) => { signalBootstrapASent = resolveSent })
+          run = await runEngine(engine, binary, item, fixtures, dir, context)
+          run.context = context
+          if (item.rejectConfig || run.ready) break
+          const stderr = run.logs?.stderr ?? ''
+          const startupLogs = run.logs?.stdout ?? ''
+          if (!/Address already in use|address already in use/.test(stderr + startupLogs)) break
+        }
+        entry.engines[engine] = run
+      }
+      const mihomo = entry.engines.mihomo
+      const rust = entry.engines.rust
+      let status
+      if (item.rejectConfig) {
+        const rejectedAsExpected = (engine) => !engine.accepted && item.rejectConfig.test(engine.output)
+        status = rejectedAsExpected(mihomo) && rejectedAsExpected(rust) ? 'pass' : 'unexpected'
+      } else if (!mihomo.ready || !rust.ready) {
+        status = 'startup-failed'
+      } else if (item.connect || item.fakeConnect) {
+        const normalized = {
+          mihomo: normalizeConnect('mihomo', mihomo.connect),
+          rust: normalizeConnect('rust', rust.connect),
+        }
+        entry.observed = normalized
+        status = normalized.mihomo === normalized.rust && normalized.rust === (item.expectConnect ?? 'echoed')
+          ? 'pass'
+          : normalized.mihomo !== normalized.rust ? 'differ' : 'unexpected'
+        if (item.fakeConnect) {
+          entry.fakeIp = { mihomo: mihomo.fakeIp, rust: rust.fakeIp }
+          if (mihomo.fakeIp !== rust.fakeIp) status = 'differ'
+        }
+      } else {
+        const left = normalizedDns(mihomo.dns)
+        const right = normalizedDns(rust.dns)
+        entry.observed = { mihomo: left, rust: right }
+        const same = JSON.stringify(left) === JSON.stringify(right)
+        const expectation = item.expect(mihomo.dns, mihomo.counters) && item.expect(rust.dns, rust.counters)
+        status = same && expectation ? 'pass' : !same ? 'differ' : 'unexpected'
+        if (item.knownDifference) {
+          // Registered divergence: the exact observed pair is checked so a
+          // later change on either side is still reported.
+          const recorded = item.knownDifference.observed
+          const observed = { mihomo: left, rust: right }
+          entry.knownDifference = { reason: item.knownDifference.reason, observed }
+          status = recorded && JSON.stringify(recorded) === JSON.stringify(observed)
+            ? 'known-difference'
+            : 'unexpected'
+        }
+        if (item.id === 'respect-rules') {
+          entry.socksConnects = { mihomo: mihomo.counters?.socks ?? 0, rust: rust.counters?.socks ?? 0 }
+        }
+      }
+      entry.status = status
+      results.push(entry)
+    }
+    const summary = {
+      cases: results.length,
+      pass: results.filter((entry) => entry.status === 'pass').length,
+      differ: results.filter((entry) => entry.status === 'differ').length,
+      knownDifference: results.filter((entry) => entry.status === 'known-difference').length,
+      unexpected: results.filter((entry) => entry.status === 'unexpected').length,
+      startupFailed: results.filter((entry) => entry.status === 'startup-failed').length,
+      skipped: results.filter((entry) => entry.status === 'skipped').length,
+    }
+    const report = {
+      format: 't22-differential',
+      version: 1,
+      startedAt: new Date().toISOString(),
+      mihomo: args.mihomo,
+      rust: args.rust,
+      mmdbDir: args.mmdbDir,
+      fixtures: Object.fromEntries(Object.entries(fixtures).map(([name, value]) => [name, value.port])),
+      summary,
+      notes: [
+        'Both engines answer on their own dns.listen with the same effective configuration; answers are compared as rcode + A/AAAA address + TTL.',
+        'The rcode cases also validate the query ID, response bit, question count, first bare rcode priority and wrapped refusal fallback.',
+        'DoT/DoH use self-signed certificates with skip-cert-verify, as the pinned `#skip-cert-verify=true` parameter allows.',
+        'The timeout case compares the failure rcode, not elapsed time: both resolvers use the pinned 5s timeout.',
+        'Routed DNS cases record bootstrap, DNS traffic, SOCKS destination and TLS/HTTPS identity through local fixtures.',
+        'CONNECT cases normalize Mihomo\'s 200-then-close rejection to `blocked`; the Rust inbound answers 403.',
+        'Not covered here (named gaps, see evidence): DoQ, DHCP/system/Tailscale/EasyTier upstreams, fake-ip-filter rule mode, profile.store-fake-ip persistence, nameserver #proxy names, EDNS client subnet, name-cert-verify, and HTTP/3 DoH.',
+      ],
+      results,
+      exitOk: summary.differ === 0 && summary.unexpected === 0 && summary.startupFailed === 0,
+    }
+    await writeFile(args.out, JSON.stringify(report, null, 2))
+    console.log(JSON.stringify(summary))
+    process.exitCode = report.exitOk ? 0 : 1
+  } finally {
+    for (const fixture of Object.values(fixtures)) await fixture.close()
+    await rm(sandbox, { recursive: true, force: true }).catch(() => null)
+    await rm(certDir, { recursive: true, force: true }).catch(() => null)
+  }
+}
+
+main().catch((error) => {
+  console.error(error)
+  process.exitCode = 2
+})
