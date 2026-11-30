@@ -1125,23 +1125,27 @@ export function createStore(backend: Backend) {
   }
 
   let pollAgain = false
-  function requestVisiblePoll(recheck = false) {
+  function requestVisiblePoll(recheck = false, source: 'event' | 'confirmation' = 'event') {
     cancelPoll()
     if (!isCurrent(generation) || !isVisible()) return
     if (pollingSession === generation) {
       pollAgain ||= recheck
       return
     }
-    void poll(generation, true)
+    void poll(generation, source)
   }
 
   function onVisibilityChange() { requestVisiblePoll(true) }
 
   function onIosNativeSync(event: Event) {
-    if (isIos.value && !connecting.value) requestVisiblePoll(event.type === 'billow-ios-vpn-status')
+    if (!isIos.value || connecting.value) return
+    const statusEvent = event.type === 'billow-ios-vpn-status'
+    const status = statusEvent ? (event as CustomEvent<{ status?: string }>).detail?.status : undefined
+    if (status === snapshot.value.packet_session_state) return
+    requestVisiblePoll(statusEvent)
   }
 
-  async function poll(session: number, nativeEvent = false) {
+  async function poll(session: number, source: 'timer' | 'event' | 'confirmation' = 'timer') {
     if (!isCurrent(session) || !isVisible()) return
     const watchConnections = page.value === 'connections' && snapshot.value.connected
     const connectionSession = connectionSessionId.value
@@ -1150,11 +1154,11 @@ export function createStore(backend: Backend) {
       try {
         const next = await backend.state()
         const previousEngine = iosEngines.value.find((row) => row.connected)
-        const needsIosRows = isIos.value && next.packet_session_state == null && (nativeEvent || next.platform !== 'ios' || !iosEngines.value.length
+        const needsIosRows = isIos.value && next.packet_session_state == null && (source !== 'timer' || next.platform !== 'ios' || !iosEngines.value.length
           || (previousEngine?.engine ?? null) !== next.running_engine
           || (previousEngine?.engineVersion ?? null) !== next.engine_version)
         const iosRows = needsIosRows ? await backend.iosEngines().catch(() => null) : null
-        if (!isCurrent(session) || !isVisible() || pollAgain) return
+        if (!isCurrent(session) || !isVisible() || (pollAgain && source !== 'confirmation')) return
         if (Object.keys(busy).length === 0) {
           apply(next)
           if (iosRows) iosEngines.value = iosRows
@@ -1178,7 +1182,11 @@ export function createStore(backend: Backend) {
         if (pollingSession === session) pollingSession = null
         if (pollAgain && isCurrent(session)) {
           pollAgain = false
-          if (isVisible()) queueMicrotask(requestVisiblePoll)
+          // Reading NetworkExtension preferences can itself emit a status event.
+          // Finish the confirmation and resume the normal polling interval.
+          if (source !== 'confirmation' && isVisible()) queueMicrotask(() => {
+            if (isCurrent(session)) requestVisiblePoll(false, 'confirmation')
+          })
         }
       }
     } else {

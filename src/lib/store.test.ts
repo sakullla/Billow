@@ -96,6 +96,28 @@ describe('store lifecycle', () => {
     expect(store.connected.value).toBe(false)
   })
 
+  it.each([[undefined, 10], ['connected', 5]] as const)(
+    'keeps applying traffic samples when every iOS VPN read triggers status %s', async (status, reads) => {
+      const { store, state } = setup()
+      const live: Snapshot = { ...emptySnapshot(), platform: 'ios', connected: true,
+        kernel_running: true, vpn: true, packet_session_state: 'connected', ios_engines: [] }
+      state.mockResolvedValue(live)
+      await store.start()
+
+      let notifications = 30
+      state.mockClear().mockImplementation(async () => {
+        if (notifications-- > 0) {
+          window.dispatchEvent(new CustomEvent('billow-ios-vpn-status', { detail: { status } }))
+        }
+        return { ...live, upload: 300, download: 900 }
+      })
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(state).toHaveBeenCalledTimes(reads)
+      expect(store.trafficSamples.value).toBe(5)
+      expect(store.traffic.value.down.at(-1)).toBe(900)
+    },
+  )
+
   it('samples a connected iOS settings page less often and refreshes the live home view on return', async () => {
     const { store, state } = setup()
     state.mockResolvedValue({ ...emptySnapshot(), platform: 'ios', connected: true, kernel_running: true,
