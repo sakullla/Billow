@@ -2229,6 +2229,9 @@ struct WebdavInfo {
     url: String,
     username: String,
     password: String,
+    /// The `<server>/billow/` folder backups go to; `None` while the address
+    /// is empty or unusable.
+    folder: Option<String>,
     /// A connection test succeeded in this session; any change resets it.
     available: bool,
 }
@@ -2237,6 +2240,7 @@ fn webdav_info(app: &AppHandle) -> WebdavInfo {
     let store = app.state::<Store>();
     let state = lock(&store.state);
     WebdavInfo {
+        folder: backup::WebDavAccount::from_state(&state).directory().ok(),
         url: state.webdav_url.clone(),
         username: state.webdav_user.clone(),
         password: state.webdav_password.clone(),
@@ -2281,6 +2285,21 @@ fn set_webdav_settings(
     webdav_info(&app)
 }
 
+/// Forget the WebDAV account on this device. Cloud files are left untouched.
+#[tauri::command(async)]
+fn clear_webdav_settings(app: AppHandle) -> WebdavInfo {
+    {
+        let store = app.state::<Store>();
+        let mut state = lock(&store.state);
+        state.webdav_url.clear();
+        state.webdav_user.clear();
+        state.webdav_password.clear();
+        persist(&app, &state);
+    }
+    app.state::<Store>().webdav_ok.store(false, Ordering::SeqCst);
+    webdav_info(&app)
+}
+
 #[derive(serde::Serialize)]
 struct WebdavTest {
     available: bool,
@@ -2315,6 +2334,24 @@ fn upload_backup(app: AppHandle) -> Result<String, String> {
 #[tauri::command(async)]
 fn list_remote_backups(app: AppHandle) -> Result<Vec<backup::RemoteBackup>, String> {
     backup::list(&webdav_account(&app))
+}
+
+/// Read what a cloud backup holds without restoring it.
+#[tauri::command(async)]
+fn inspect_remote_backup(app: AppHandle, name: String) -> Result<backup::BackupDetail, String> {
+    backup::inspect(&webdav_account(&app), &name)
+}
+
+/// Delete one cloud backup; only ever started by the user (R45).
+#[tauri::command(async)]
+fn delete_remote_backup(app: AppHandle, name: String) -> Result<(), String> {
+    backup::delete(&webdav_account(&app), &name)
+}
+
+/// Delete every Billow backup in the cloud folder; returns how many went.
+#[tauri::command(async)]
+fn delete_all_remote_backups(app: AppHandle) -> Result<usize, String> {
+    backup::delete_all(&webdav_account(&app))
 }
 
 #[tauri::command(async)]
@@ -3645,10 +3682,14 @@ pub fn run() {
             restore_backup_text,
             webdav_settings,
             set_webdav_settings,
+            clear_webdav_settings,
             test_webdav,
             upload_backup,
             list_remote_backups,
             restore_remote_backup,
+            inspect_remote_backup,
+            delete_remote_backup,
+            delete_all_remote_backups,
             clear_notice,
             refresh_kernel,
             app_info,

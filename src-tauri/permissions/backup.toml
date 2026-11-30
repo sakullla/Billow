@@ -37,3 +37,23 @@ commands.allow = ["list_remote_backups"]
 identifier = "allow-restore-remote-backup"
 description = "Enables the restore_remote_backup command without any pre-configured scope."
 commands.allow = ["restore_remote_backup"]
+
+[[permission]]
+identifier = "allow-clear-webdav-settings"
+description = "Enables the clear_webdav_settings command without any pre-configured scope."
+commands.allow = ["clear_webdav_settings"]
+
+[[permission]]
+identifier = "allow-inspect-remote-backup"
+description = "Enables the inspect_remote_backup command without any pre-configured scope."
+commands.allow = ["inspect_remote_backup"]
+
+[[permission]]
+identifier = "allow-delete-remote-backup"
+description = "Enables the delete_remote_backup command without any pre-configured scope."
+commands.allow = ["delete_remote_backup"]
+
+[[permission]]
+identifier = "allow-delete-all-remote-backups"
+description = "Enables the delete_all_remote_backups command without any pre-configured scope."
+commands.allow = ["delete_all_remote_backups"]

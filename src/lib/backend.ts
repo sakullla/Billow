@@ -42,6 +42,7 @@ import {
   type ProviderDetail,
   type GeoFile,
   type RemoteBackup,
+  type RemoteBackupDetail,
   type RuleMatchInput,
   type RuleMatchResult,
   type RulesResult,
@@ -227,12 +228,20 @@ export interface Backend {
   restoreBackup(text: string): Promise<Snapshot>
   webdavSettings(): Promise<WebdavSettings>
   setWebdav(url: string, username: string, password: string): Promise<WebdavSettings>
+  /** Forget the WebDAV account on this device; cloud files stay. */
+  clearWebdav(): Promise<WebdavSettings>
   /** Test the WebDAV folder; only a success marks it usable. */
   testWebdav(): Promise<WebdavTestResult>
   /** Upload the current state by hand; returns the remote file name. */
   uploadBackup(): Promise<string>
   listRemoteBackups(): Promise<RemoteBackup[]>
   restoreRemoteBackup(name: string): Promise<Snapshot>
+  /** Read what a cloud backup holds without restoring it. */
+  inspectRemoteBackup(name: string): Promise<RemoteBackupDetail>
+  /** Delete one cloud backup; only a user action calls this (R45). */
+  deleteRemoteBackup(name: string): Promise<void>
+  /** Delete every Billow backup in the cloud folder; resolves to how many went. */
+  deleteAllRemoteBackups(): Promise<number>
 
   onChange(handler: (snapshot: Snapshot) => void): Promise<() => void>
   /** Desktop tray asks the window to open a page or the add-profile dialog. */
@@ -262,7 +271,31 @@ export function normalizeWebdav(raw: unknown): WebdavSettings {
     url: typeof value.url === 'string' ? value.url : '',
     username: typeof value.username === 'string' ? value.username : '',
     password: typeof value.password === 'string' ? value.password : '',
+    folder: typeof value.folder === 'string' && value.folder ? value.folder : null,
     available: Boolean(value.available),
+  }
+}
+
+export function normalizeRemoteBackupDetail(raw: unknown): RemoteBackupDetail {
+  const value = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
+  const text = (field: unknown) => (typeof field === 'string' ? field : '')
+  const count = (field: unknown) => (typeof field === 'number' && Number.isFinite(field) ? field : 0)
+  const profiles = Array.isArray(value.profiles) ? value.profiles : []
+  return {
+    name: text(value.name),
+    app_version: text(value.app_version),
+    platform: text(value.platform),
+    device: text(value.device),
+    created_ms: count(value.created_ms),
+    size: count(value.size),
+    profiles: profiles.map((entry) => {
+      const item = entry && typeof entry === 'object' ? (entry as Record<string, unknown>) : {}
+      return {
+        name: text(item.name),
+        kind: item.kind === 'subscription' ? 'subscription' : 'local',
+        active: Boolean(item.active),
+      }
+    }),
   }
 }
 
@@ -503,6 +536,7 @@ function createTauriBackend(): Backend {
     webdavSettings: async () => normalizeWebdav(await call<unknown>('webdav_settings')),
     setWebdav: async (url, username, password) =>
       normalizeWebdav(await call<unknown>('set_webdav_settings', { url, username, password })),
+    clearWebdav: async () => normalizeWebdav(await call<unknown>('clear_webdav_settings')),
     testWebdav: async () => {
       const raw = await call<{ available?: unknown; error?: unknown }>('test_webdav')
       return {
@@ -516,6 +550,15 @@ function createTauriBackend(): Backend {
       return Array.isArray(raw) ? raw.map(normalizeRemoteBackup) : []
     },
     restoreRemoteBackup: (name) => snap('restore_remote_backup', { name }),
+    inspectRemoteBackup: async (name) =>
+      normalizeRemoteBackupDetail(await call<unknown>('inspect_remote_backup', { name })),
+    deleteRemoteBackup: async (name) => {
+      await call<unknown>('delete_remote_backup', { name })
+    },
+    deleteAllRemoteBackups: async () => {
+      const count = await call<unknown>('delete_all_remote_backups')
+      return typeof count === 'number' ? count : 0
+    },
 
     async onChange(handler) {
       const { listen } = await import('@tauri-apps/api/event')

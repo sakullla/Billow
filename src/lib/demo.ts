@@ -1051,6 +1051,15 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   const UNKNOWN_BACKUP = '无法识别这个备份文件，请选择 Billow 导出的备份文件'
   const DAMAGED_BACKUP = '备份文件已损坏，无法恢复'
 
+  /** `<server>/billow/`, as `WebDavAccount::directory` builds it. */
+  function webdavFolder(url: string): string | null {
+    const raw = url.trim()
+    if (!/^https?:\/\//i.test(raw)) return null
+    let base = raw.replace(/\/+$/, '')
+    if (!base.toLowerCase().endsWith('/billow')) base += '/billow'
+    return `${base}/`
+  }
+
   function backupText(): string {
     return JSON.stringify(
       {
@@ -2210,14 +2219,19 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       return done(0)
     },
     async webdavSettings() {
-      return { ...webdav, available: webdavVerified }
+      return { ...webdav, folder: webdavFolder(webdav.url), available: webdavVerified }
+    },
+    async clearWebdav() {
+      webdav = { url: '', username: '', password: '' }
+      webdavVerified = false
+      return { ...webdav, folder: null, available: false }
     },
     async setWebdav(url, username, password) {
       const changed = webdav.url !== url || webdav.username !== username || webdav.password !== password
       webdav = { url, username, password }
       // Saving the same account again keeps a successful test; a change drops it.
       if (changed) webdavVerified = false
-      return { ...webdav, available: webdavVerified }
+      return { ...webdav, folder: webdavFolder(url), available: webdavVerified }
     },
     async testWebdav() {
       await wait(150)
@@ -2260,6 +2274,39 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       applyBackup(profiles, shell)
       log('info', `已从云端备份恢复 ${state.profiles.length} 份配置`)
       return done(0)
+    },
+    async inspectRemoteBackup(name) {
+      await wait(120)
+      const item = remoteBackups.find((entry) => entry.name === name)
+      if (!item) throw new Error('云端没有这份备份，请刷新列表')
+      const { profiles } = readBackup(item.text)
+      const file = JSON.parse(item.text) as Record<string, unknown>
+      const text = (field: unknown) => (typeof field === 'string' ? field : '')
+      const entries = profiles.profiles as Record<string, unknown>[]
+      return {
+        name,
+        app_version: text(file.app_version),
+        platform: text(file.platform),
+        device: text(file.device),
+        created_ms: typeof file.created_ms === 'number' ? file.created_ms : 0,
+        size: item.text.length,
+        profiles: entries.map((entry) => ({
+          name: text(entry.name),
+          kind: entry.kind === 'subscription' ? ('subscription' as const) : ('local' as const),
+          active: entry.id === profiles.active_id,
+        })),
+      }
+    },
+    async deleteRemoteBackup(name) {
+      await wait(120)
+      remoteBackups = remoteBackups.filter((entry) => entry.name !== name)
+    },
+    async deleteAllRemoteBackups() {
+      await wait(150)
+      if (!/^https?:\/\//i.test(webdav.url.trim())) throw new Error('请填写 WebDAV 服务器地址')
+      const count = remoteBackups.length
+      remoteBackups = []
+      return count
     },
     async saveSettings(settings) {
       const refused = demoSettingsError(settings, settings.mixed_port || state.config_values.mixed_port || 7890)

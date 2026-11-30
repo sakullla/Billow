@@ -7,7 +7,7 @@ import SettingsSection from './settings/SettingsSection.vue'
 import { formatRelative } from '../lib/format'
 import { t } from '../lib/i18n'
 import { useStore } from '../lib/store'
-import type { RemoteBackup, WebdavSettings } from '../lib/types'
+import type { RemoteBackup, RemoteBackupDetail, WebdavSettings } from '../lib/types'
 
 /**
  * 备份与恢复 (R38): a local file next to the other exports, and a WebDAV
@@ -31,7 +31,7 @@ type PendingRestore =
 const pending = ref<PendingRestore | null>(null)
 const restoring = ref(false)
 
-const form = ref<WebdavSettings>({ url: '', username: '', password: '', available: false })
+const form = ref<WebdavSettings>({ url: '', username: '', password: '', folder: null, available: false })
 const available = ref(false)
 const editingAccount = ref(true)
 const showPassword = ref(false)
@@ -43,6 +43,22 @@ const listError = ref<string | null>(null)
 const uploaded = ref<string | null>(null)
 const remote = ref<RemoteBackup[]>([])
 const listed = ref(false)
+
+/**
+ * One WebDAV dialog at a time: the account details, forgetting the account,
+ * a cloud backup's details, or deleting a cloud backup. Nothing here touches
+ * the cloud without a confirmation (R45).
+ */
+type WebdavDialog =
+  | { kind: 'account' }
+  | { kind: 'clear-account'; error: string | null }
+  | { kind: 'delete-all'; error: string | null }
+  | { kind: 'backup'; item: RemoteBackup; detail: RemoteBackupDetail | null; error: string | null }
+  | { kind: 'delete-backup'; item: RemoteBackup; error: string | null }
+const dialog = ref<WebdavDialog | null>(null)
+const dialogBusy = ref(false)
+const detailPassword = ref(false)
+const hasAccount = computed(() => Boolean(form.value.url || form.value.username || form.value.password))
 
 function reason(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -123,6 +139,7 @@ async function saveAccount(): Promise<boolean> {
     const saved = await store.backend.setWebdav(form.value.url, form.value.username, form.value.password)
     // Any change makes a previous test result stale.
     available.value = saved.available
+    form.value.folder = saved.folder
     return saved.available
   } catch (error) {
     testError.value = reason(error)
@@ -143,6 +160,149 @@ async function refreshList() {
   } finally {
     listing.value = false
   }
+}
+
+function openAccountDetails() {
+  detailPassword.value = false
+  dialog.value = { kind: 'account' }
+}
+
+function editFromDetails() {
+  dialog.value = null
+  editingAccount.value = true
+}
+
+async function copyText(text: string) {
+  try {
+    await navigator.clipboard?.writeText(text)
+    store.toast(t('backup.webdav.copied'), 'success')
+  } catch {
+    // The value stays visible and selectable when the clipboard is unavailable.
+  }
+}
+
+function askClearAccount() {
+  dialog.value = { kind: 'clear-account', error: null }
+}
+
+/**
+ * Forget the account on this device. With `withCloud` every Billow backup in
+ * the cloud folder is deleted first; if that fails the account is kept so the
+ * user can fix it and try again.
+ */
+async function confirmClearAccount(withCloud = false) {
+  const target = dialog.value
+  if (!target || target.kind !== 'clear-account' || dialogBusy.value) return
+  dialogBusy.value = true
+  try {
+    if (withCloud) {
+      try {
+        await saveAccount()
+        await store.backend.deleteAllRemoteBackups()
+      } catch (error) {
+        dialog.value = { kind: 'clear-account', error: reason(error) }
+        return
+      }
+    }
+    const cleared = await store.backend.clearWebdav()
+    form.value = { ...cleared }
+    available.value = false
+    editingAccount.value = true
+    showPassword.value = false
+    testError.value = null
+    uploaded.value = null
+    remote.value = []
+    listed.value = false
+    listError.value = null
+    dialog.value = null
+    store.toast(withCloud ? t('backup.webdav.clearedWithCloud') : t('backup.webdav.cleared'), 'success')
+  } catch (error) {
+    testError.value = reason(error)
+    dialog.value = null
+  } finally {
+    dialogBusy.value = false
+  }
+}
+
+async function openBackupDetails(item: RemoteBackup) {
+  uploaded.value = null
+  dialog.value = { kind: 'backup', item, detail: null, error: null }
+  try {
+    const detail = await store.backend.inspectRemoteBackup(item.name)
+    // Only fill the dialog that is still showing this backup.
+    if (dialog.value?.kind === 'backup' && dialog.value.item.name === item.name) {
+      dialog.value = { kind: 'backup', item, detail, error: null }
+    }
+  } catch (error) {
+    if (dialog.value?.kind === 'backup' && dialog.value.item.name === item.name) {
+      dialog.value = { kind: 'backup', item, detail: null, error: reason(error) }
+    }
+  }
+}
+
+function askDeleteBackup(item: RemoteBackup) {
+  uploaded.value = null
+  dialog.value = { kind: 'delete-backup', item, error: null }
+}
+
+function restoreFromDetails(item: RemoteBackup) {
+  dialog.value = null
+  askRestore({ kind: 'remote', name: item.name, device: item.device, modified: item.modified, size: item.size })
+}
+
+async function confirmDeleteBackup() {
+  const target = dialog.value
+  if (!target || target.kind !== 'delete-backup' || dialogBusy.value) return
+  dialogBusy.value = true
+  try {
+    await store.backend.deleteRemoteBackup(target.item.name)
+    remote.value = remote.value.filter((entry) => entry.name !== target.item.name)
+    dialog.value = null
+    store.toast(t('backup.webdav.deleted'), 'success')
+    await refreshList()
+  } catch (error) {
+    dialog.value = { ...target, error: reason(error) }
+  } finally {
+    dialogBusy.value = false
+  }
+}
+
+function askDeleteAll() {
+  uploaded.value = null
+  dialog.value = { kind: 'delete-all', error: null }
+}
+
+async function confirmDeleteAll() {
+  if (dialog.value?.kind !== 'delete-all' || dialogBusy.value) return
+  dialogBusy.value = true
+  try {
+    await saveAccount()
+    const count = await store.backend.deleteAllRemoteBackups()
+    remote.value = []
+    dialog.value = null
+    store.toast(t('backup.webdav.deletedAll', { count }), 'success')
+    await refreshList()
+  } catch (error) {
+    dialog.value = { kind: 'delete-all', error: reason(error) }
+  } finally {
+    dialogBusy.value = false
+  }
+}
+
+function closeDialog() {
+  if (!dialogBusy.value) dialog.value = null
+}
+
+function platformLabel(value: string): string {
+  const known: Record<string, string> = { desktop: t('backup.platform.desktop'), android: 'Android', ios: 'iOS' }
+  return known[value.toLowerCase()] ?? value
+}
+
+function formatCreated(ms: number): string {
+  if (!ms) return '—'
+  const date = new Date(ms)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
 async function onTest() {
@@ -335,6 +495,14 @@ function backupTitle(item: RemoteBackup): string {
         <button
           type="button"
           class="btn sm"
+          data-testid="webdav-details"
+          @click="openAccountDetails"
+        >
+          <Icon name="info" :size="14" />{{ t('backup.webdav.details') }}
+        </button>
+        <button
+          type="button"
+          class="btn sm"
           data-testid="webdav-edit"
           @click="editingAccount = true"
         >
@@ -419,6 +587,15 @@ function backupTitle(item: RemoteBackup): string {
         </div>
         <div class="backup-actions">
           <button
+            v-if="hasAccount"
+            type="button"
+            class="btn ghost sm danger-text"
+            data-testid="webdav-clear"
+            @click="askClearAccount"
+          >
+            <Icon name="trash" :size="14" />{{ t('backup.webdav.clear') }}
+          </button>
+          <button
             v-if="available"
             type="button"
             class="btn ghost sm"
@@ -473,6 +650,18 @@ function backupTitle(item: RemoteBackup): string {
           </span>
         </div>
         <button
+          v-if="listed && remote.length"
+          type="button"
+          class="icon-btn sm danger-text"
+          data-testid="webdav-delete-all"
+          :disabled="!available || listing"
+          :title="t('backup.webdav.deleteAll')"
+          :aria-label="t('backup.webdav.deleteAll')"
+          @click="askDeleteAll"
+        >
+          <Icon name="trash" :size="14" />
+        </button>
+        <button
           type="button"
           class="icon-btn sm"
           data-testid="webdav-refresh"
@@ -517,6 +706,28 @@ function backupTitle(item: RemoteBackup): string {
               </template>
             </span>
           </div>
+          <div class="backup-row-tools">
+            <button
+              type="button"
+              class="icon-btn sm"
+              data-testid="webdav-item-details"
+              :title="t('backup.webdav.backupDetails')"
+              :aria-label="t('backup.webdav.backupDetails')"
+              @click="openBackupDetails(item)"
+            >
+              <Icon name="info" :size="14" />
+            </button>
+            <button
+              type="button"
+              class="icon-btn sm danger-text"
+              data-testid="webdav-item-delete"
+              :title="t('backup.webdav.deleteBackup')"
+              :aria-label="t('backup.webdav.deleteBackup')"
+              @click="askDeleteBackup(item)"
+            >
+              <Icon name="trash" :size="14" />
+            </button>
+          </div>
           <button
             type="button"
             class="btn sm backup-row-btn"
@@ -529,6 +740,233 @@ function backupTitle(item: RemoteBackup): string {
       </ul>
     </template>
   </SettingsSection>
+
+  <Modal
+    v-if="dialog?.kind === 'account'"
+    :title="t('backup.webdav.accountTitle')"
+    @close="closeDialog"
+  >
+    <dl class="backup-detail-list" data-testid="webdav-account-details">
+      <div>
+        <dt>{{ t('backup.webdav.url') }}</dt>
+        <dd>
+          <span class="mono backup-detail-value" data-testid="webdav-detail-url">{{ form.url || '—' }}</span>
+          <button
+            v-if="form.url"
+            type="button"
+            class="icon-btn xs"
+            :title="t('backup.copyPath')"
+            :aria-label="t('backup.copyPath')"
+            @click="copyText(form.url)"
+          >
+            <Icon name="copy" :size="13" />
+          </button>
+        </dd>
+      </div>
+      <div>
+        <dt>{{ t('backup.webdav.folder') }}</dt>
+        <dd><span class="mono backup-detail-value" data-testid="webdav-detail-folder">{{ form.folder || '—' }}</span></dd>
+      </div>
+      <div>
+        <dt>{{ t('backup.webdav.username') }}</dt>
+        <dd><span class="backup-detail-value" data-testid="webdav-detail-username">{{ form.username || t('backup.webdav.none') }}</span></dd>
+      </div>
+      <div>
+        <dt>{{ t('backup.webdav.password') }}</dt>
+        <dd>
+          <span class="mono backup-detail-value" data-testid="webdav-detail-password">{{
+            !form.password ? t('backup.webdav.none') : detailPassword ? form.password : '•'.repeat(Math.min(form.password.length, 12))
+          }}</span>
+          <button
+            v-if="form.password"
+            type="button"
+            class="icon-btn xs"
+            :title="detailPassword ? t('backup.webdav.hidePassword') : t('backup.webdav.showPassword')"
+            :aria-label="detailPassword ? t('backup.webdav.hidePassword') : t('backup.webdav.showPassword')"
+            :aria-pressed="detailPassword"
+            data-testid="webdav-detail-toggle-password"
+            @click="detailPassword = !detailPassword"
+          >
+            <Icon :name="detailPassword ? 'eye-off' : 'eye'" :size="13" />
+          </button>
+        </dd>
+      </div>
+      <div>
+        <dt>{{ t('backup.webdav.state') }}</dt>
+        <dd>
+          <span class="tag" :class="available ? 'ok' : ''">{{ available ? t('backup.webdav.available') : t('backup.webdav.unavailable') }}</span>
+        </dd>
+      </div>
+      <div v-if="listed">
+        <dt>{{ t('backup.webdav.list') }}</dt>
+        <dd>{{ t('backup.webdav.count', { count: remote.length }) }}</dd>
+      </div>
+    </dl>
+    <template #footer>
+      <button type="button" class="btn ghost danger-text" data-testid="webdav-detail-clear" @click="askClearAccount">
+        <Icon name="trash" :size="14" />{{ t('backup.webdav.clear') }}
+      </button>
+      <span class="grow" />
+      <button type="button" class="btn" data-testid="webdav-detail-edit" @click="editFromDetails">
+        <Icon name="edit" :size="14" />{{ t('backup.webdav.edit') }}
+      </button>
+      <button type="button" class="btn primary" @click="closeDialog">{{ t('backup.webdav.close') }}</button>
+    </template>
+  </Modal>
+
+  <Modal
+    v-if="dialog?.kind === 'clear-account'"
+    :title="t('backup.webdav.clearTitle')"
+    :before-close="() => !dialogBusy"
+    @close="closeDialog"
+  >
+    <div class="backup-confirm">
+      <p>{{ t('backup.webdav.clearBody') }}</p>
+      <p class="backup-note small muted"><Icon name="info" :size="14" /><span>{{ t('backup.webdav.clearKeepsCloud') }}</span></p>
+      <p v-if="form.folder" class="backup-note warn small"><Icon name="alert" :size="14" /><span>{{ t('backup.webdav.clearCloudHint') }}</span></p>
+      <p v-if="dialog.error" class="field-error small backup-note" role="alert" data-testid="webdav-clear-error">
+        <Icon name="alert" :size="14" /><span>{{ dialog.error }}</span>
+      </p>
+    </div>
+    <template #footer>
+      <button type="button" class="btn ghost" :disabled="dialogBusy" @click="closeDialog">{{ t('backup.confirm.cancel') }}</button>
+      <span class="grow" />
+      <button
+        v-if="form.folder"
+        type="button"
+        class="btn danger"
+        data-testid="webdav-clear-with-cloud"
+        :disabled="dialogBusy"
+        @click="confirmClearAccount(true)"
+      >
+        {{ t('backup.webdav.clearWithCloud') }}
+      </button>
+      <button type="button" class="btn" data-testid="webdav-clear-confirm" :disabled="dialogBusy" @click="confirmClearAccount(false)">
+        <span v-if="dialogBusy" class="spinner xs" aria-hidden="true" />{{ t('backup.webdav.clearOnly') }}
+      </button>
+    </template>
+  </Modal>
+
+  <Modal
+    v-if="dialog?.kind === 'backup'"
+    :title="t('backup.webdav.backupDetails')"
+    :subtitle="dialog.item.name"
+    @close="closeDialog"
+  >
+    <div class="backup-confirm" data-testid="webdav-backup-details">
+      <div v-if="!dialog.detail && !dialog.error" class="muted small backup-loading">
+        <span class="spinner xs" aria-hidden="true" /><span>{{ t('backup.webdav.reading') }}</span>
+      </div>
+      <p v-else-if="dialog.error" class="field-error small backup-note" role="alert" data-testid="webdav-detail-error">
+        <Icon name="alert" :size="14" /><span>{{ dialog.error }}</span>
+      </p>
+      <template v-else-if="dialog.detail">
+        <dl class="backup-detail-list">
+          <div>
+            <dt>{{ t('backup.webdav.device') }}</dt>
+            <dd>{{ dialog.detail.device || dialog.item.device || '—' }}</dd>
+          </div>
+          <div>
+            <dt>{{ t('backup.webdav.platform') }}</dt>
+            <dd>{{ platformLabel(dialog.detail.platform) }}</dd>
+          </div>
+          <div>
+            <dt>{{ t('backup.webdav.appVersion') }}</dt>
+            <dd class="mono">{{ dialog.detail.app_version || '—' }}</dd>
+          </div>
+          <div>
+            <dt>{{ t('backup.webdav.created') }}</dt>
+            <dd>{{ formatCreated(dialog.detail.created_ms) }}</dd>
+          </div>
+          <div>
+            <dt>{{ t('backup.webdav.size') }}</dt>
+            <dd>{{ formatSize(dialog.detail.size) }}</dd>
+          </div>
+        </dl>
+        <div class="backup-confirm-card">
+          <div class="backup-confirm-head small">
+            <span class="backup-confirm-device">{{ t('backup.webdav.profiles', { count: dialog.detail.profiles.length }) }}</span>
+          </div>
+          <ul class="backup-profile-list" data-testid="webdav-detail-profiles">
+            <li v-if="!dialog.detail.profiles.length" class="muted small">{{ t('backup.webdav.noProfiles') }}</li>
+            <li v-for="(entry, index) in dialog.detail.profiles" :key="index" class="small">
+              <Icon :name="entry.kind === 'subscription' ? 'globe' : 'file'" :size="13" />
+              <span class="ellipsis">{{ entry.name }}</span>
+              <span class="muted">{{ entry.kind === 'subscription' ? t('backup.webdav.kindSubscription') : t('backup.webdav.kindLocal') }}</span>
+              <span v-if="entry.active" class="srow-badge">{{ t('backup.webdav.activeProfile') }}</span>
+            </li>
+          </ul>
+        </div>
+      </template>
+    </div>
+    <template #footer>
+      <button type="button" class="btn ghost danger-text" data-testid="webdav-detail-delete" @click="askDeleteBackup(dialog.item)">
+        <Icon name="trash" :size="14" />{{ t('backup.webdav.delete') }}
+      </button>
+      <span class="grow" />
+      <button type="button" class="btn ghost" @click="closeDialog">{{ t('backup.webdav.close') }}</button>
+      <button
+        type="button"
+        class="btn primary"
+        data-testid="webdav-detail-restore"
+        :disabled="Boolean(dialog.error)"
+        @click="restoreFromDetails(dialog.item)"
+      >
+        {{ t('backup.webdav.restore') }}
+      </button>
+    </template>
+  </Modal>
+
+  <Modal
+    v-if="dialog?.kind === 'delete-backup'"
+    :title="t('backup.webdav.deleteTitle')"
+    :before-close="() => !dialogBusy"
+    @close="closeDialog"
+  >
+    <div class="backup-confirm">
+      <p>{{ t('backup.webdav.deleteBody') }}</p>
+      <div class="backup-confirm-card" data-testid="webdav-delete-file">
+        <p class="backup-confirm-file small">
+          <Icon name="file" :size="14" /><span class="ellipsis mono" :title="dialog.item.name">{{ dialog.item.name }}</span>
+        </p>
+      </div>
+      <p v-if="dialog.error" class="field-error small backup-note" role="alert" data-testid="webdav-delete-error">
+        <Icon name="alert" :size="14" /><span>{{ dialog.error }}</span>
+      </p>
+    </div>
+    <template #footer>
+      <button type="button" class="btn ghost" :disabled="dialogBusy" @click="closeDialog">{{ t('backup.confirm.cancel') }}</button>
+      <button type="button" class="btn danger" data-testid="webdav-delete-confirm" :disabled="dialogBusy" @click="confirmDeleteBackup">
+        <span v-if="dialogBusy" class="spinner xs" aria-hidden="true" />{{ dialogBusy ? t('backup.webdav.deleting') : t('backup.webdav.delete') }}
+      </button>
+    </template>
+  </Modal>
+
+  <Modal
+    v-if="dialog?.kind === 'delete-all'"
+    :title="t('backup.webdav.deleteAllTitle')"
+    :before-close="() => !dialogBusy"
+    @close="closeDialog"
+  >
+    <div class="backup-confirm">
+      <p>{{ t('backup.webdav.deleteAllBody', { count: remote.length }) }}</p>
+      <div class="backup-confirm-card">
+        <p class="backup-confirm-file small">
+          <Icon name="globe" :size="14" /><span class="ellipsis mono" :title="form.folder ?? ''">{{ form.folder }}</span>
+        </p>
+      </div>
+      <p class="backup-note small muted"><Icon name="info" :size="14" /><span>{{ t('backup.webdav.deleteAllScope') }}</span></p>
+      <p v-if="dialog.error" class="field-error small backup-note" role="alert" data-testid="webdav-delete-all-error">
+        <Icon name="alert" :size="14" /><span>{{ dialog.error }}</span>
+      </p>
+    </div>
+    <template #footer>
+      <button type="button" class="btn ghost" :disabled="dialogBusy" @click="closeDialog">{{ t('backup.confirm.cancel') }}</button>
+      <button type="button" class="btn danger" data-testid="webdav-delete-all-confirm" :disabled="dialogBusy" @click="confirmDeleteAll">
+        <span v-if="dialogBusy" class="spinner xs" aria-hidden="true" />{{ dialogBusy ? t('backup.webdav.deleting') : t('backup.webdav.deleteAll') }}
+      </button>
+    </template>
+  </Modal>
 
   <Modal v-if="pending" :title="t('backup.confirm.title')" :before-close="() => !restoring" @close="pending = null">
     <div class="backup-confirm">
@@ -734,6 +1172,61 @@ function backupTitle(item: RemoteBackup): string {
   flex-wrap: wrap;
   gap: 0 2px;
   font-variant-numeric: tabular-nums;
+}
+.backup-row-tools {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.backup-detail-list {
+  display: grid;
+  gap: 10px;
+  margin: 0 0 4px;
+}
+.backup-detail-list > div {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr);
+  gap: 12px;
+  align-items: center;
+}
+.backup-detail-list dt {
+  color: var(--text-3);
+  font-size: var(--text-xs);
+}
+.backup-detail-list dd {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+}
+.backup-detail-value {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.backup-profile-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow: auto;
+}
+.backup-profile-list > li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.backup-profile-list > li > svg {
+  flex: none;
+}
+.backup-profile-list > li > .ellipsis {
+  min-width: 0;
 }
 .backup-confirm {
   display: flex;

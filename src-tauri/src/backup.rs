@@ -16,7 +16,7 @@ use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::{self, Key};
-use crate::profile::ProfileBackup;
+use crate::profile::{ProfileBackup, ProfileKind};
 use crate::shell::{ShellBackup, ShellState};
 
 pub const FORMAT: &str = "billow-backup";
@@ -375,7 +375,7 @@ pub fn upload(account: &WebDavAccount, text: &str, now_ms: u64) -> Result<String
 }
 
 const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
-<d:propfind xmlns:d="DAV:"><d:prop><d:getlastmodified/><d:getcontentlength/></d:prop></d:propfind>"#;
+<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getlastmodified/><d:getcontentlength/></d:prop></d:propfind>"#;
 
 /// List the backups in the folder, newest first.
 pub fn list(account: &WebDavAccount) -> Result<Vec<RemoteBackup>, String> {
@@ -406,14 +406,32 @@ fn stamp_of(name: &str) -> &str {
     name.get(cut..).unwrap_or(name)
 }
 
-/// Download one backup by the file name the listing returned.
-pub fn download(account: &WebDavAccount, name: &str) -> Result<String, String> {
+/// The full URL of one backup in the folder. Only plain Billow backup names are
+/// accepted, so no request can reach a path outside the folder or another file.
+fn backup_url(account: &WebDavAccount, name: &str) -> Result<String, String> {
     let directory = account.directory()?;
-    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || !name.starts_with(NAME_PREFIX)
+        || !name.ends_with(".json")
+    {
         return Err(i18n::tr(Key::WebdavUnknownBackup).to_string());
     }
+    let mut url = tauri::Url::parse(&directory)
+        .map_err(|_| i18n::tr(Key::WebdavInvalidServer).to_string())?;
+    url.path_segments_mut()
+        .map_err(|_| i18n::tr(Key::WebdavInvalidServer).to_string())?
+        .pop_if_empty()
+        .push(name);
+    Ok(url.into())
+}
+
+/// Download one backup by the file name the listing returned.
+pub fn download(account: &WebDavAccount, name: &str) -> Result<String, String> {
+    let url = backup_url(account, name)?;
     let agent = agent();
-    let url = format!("{directory}{name}");
     match request(&agent, "GET", &url, account).call() {
         Ok(response) => {
             let mut text = String::new();
@@ -429,10 +447,86 @@ pub fn download(account: &WebDavAccount, name: &str) -> Result<String, String> {
     }
 }
 
+/// Delete one backup from the folder. Only a user action deletes anything (R45);
+/// a file that is already gone counts as deleted.
+pub fn delete(account: &WebDavAccount, name: &str) -> Result<(), String> {
+    let url = backup_url(account, name)?;
+    let agent = agent();
+    match request(&agent, "DELETE", &url, account).call() {
+        Ok(_) | Err(ureq::Error::Status(404, _)) => Ok(()),
+        Err(error) => Err(transport(error)),
+    }
+}
+
+/// Delete every Billow backup in the folder and return how many were removed.
+/// Other files in the folder are never touched. Stops at the first failure so
+/// the reason reaches the user; files deleted before it stay deleted.
+pub fn delete_all(account: &WebDavAccount) -> Result<usize, String> {
+    let items = list(account)?;
+    for item in &items {
+        delete(account, &item.name)?;
+    }
+    Ok(items.len())
+}
+
+/// One configuration a backup holds, as the detail view lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BackupProfileSummary {
+    pub name: String,
+    pub kind: ProfileKind,
+    /// It was the active configuration when the backup was made.
+    pub active: bool,
+}
+
+/// What a backup holds, read without restoring anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BackupDetail {
+    pub name: String,
+    pub app_version: String,
+    pub platform: String,
+    pub device: String,
+    /// `0` when the exporting version did not record it.
+    pub created_ms: u64,
+    pub size: u64,
+    pub profiles: Vec<BackupProfileSummary>,
+}
+
+/// Validate a backup text and summarise it; secrets such as subscription links
+/// and age identities stay out of the summary.
+pub fn describe(name: &str, text: &str) -> Result<BackupDetail, String> {
+    let file = parse(text)?;
+    let active = file.profiles.active_id.as_deref();
+    Ok(BackupDetail {
+        name: name.to_string(),
+        app_version: file.app_version,
+        platform: file.platform,
+        device: file.device,
+        created_ms: file.created_ms,
+        size: text.len() as u64,
+        profiles: file
+            .profiles
+            .profiles
+            .iter()
+            .map(|entry| BackupProfileSummary {
+                name: entry.name.clone(),
+                kind: entry.kind,
+                active: active == Some(entry.id.as_str()),
+            })
+            .collect(),
+    })
+}
+
+/// Download one backup and summarise it without restoring it.
+pub fn inspect(account: &WebDavAccount, name: &str) -> Result<BackupDetail, String> {
+    let text = download(account, name)?;
+    describe(name, &text)
+}
+
 /// Collect `response` blocks from a `multistatus` answer, keeping only Billow
 /// backup file names. `local_name` ignores the server's namespace prefixes.
 pub fn parse_listing(body: &str) -> Vec<RemoteBackup> {
     struct Block {
+        collection: bool,
         href: String,
         modified: Option<String>,
         size: Option<u64>,
@@ -444,8 +538,11 @@ pub fn parse_listing(body: &str) -> Vec<RemoteBackup> {
     let mut text = String::new();
     loop {
         match reader.read_event() {
+            Ok(Event::Start(event) | Event::Empty(event)) if event.local_name().as_ref() == "collection" => {
+                if let Some(block) = current.as_mut() { block.collection = true; }
+            }
             Ok(Event::Start(event)) => match event.local_name().as_ref() {
-                "response" => current = Some(Block { href: String::new(), modified: None, size: None }),
+                "response" => current = Some(Block { collection: false, href: String::new(), modified: None, size: None }),
                 "href" => {
                     capture = Some("href");
                     text.clear();
@@ -481,6 +578,7 @@ pub fn parse_listing(body: &str) -> Vec<RemoteBackup> {
                 }
                 "response" => {
                     if let Some(block) = current.take()
+                        && !block.collection
                         && let Some(name) = file_name_of(&block.href)
                     {
                         blocks.push(Block { href: name, ..block });
@@ -507,7 +605,7 @@ pub fn parse_listing(body: &str) -> Vec<RemoteBackup> {
 /// Keep the last path segment of an `href` and undo percent-encoding.
 fn file_name_of(href: &str) -> Option<String> {
     let path = href.split(['?', '#']).next().unwrap_or(href);
-    let segment = path.trim_end_matches('/').rsplit('/').next()?;
+    let segment = path.rsplit('/').next()?;
     let name = percent_decode(segment);
     let name = name.trim();
     if !name.starts_with(NAME_PREFIX) || !name.ends_with(".json") || name.len() <= NAME_PREFIX.len() {
@@ -927,6 +1025,10 @@ mod tests {
                     ("201", "Created", Vec::new(), "text/plain")
                 }
             }
+            "DELETE" => match state.files.remove(&name) {
+                Some(_) => ("204", "No Content", Vec::new(), "text/plain"),
+                None => ("404", "Not Found", Vec::new(), "text/plain"),
+            },
             "GET" => match state.files.get(&name) {
                 Some(content) => ("200", "OK", content.clone(), "application/json"),
                 None => ("404", "Not Found", Vec::new(), "text/plain"),
@@ -1000,6 +1102,76 @@ mod tests {
         assert_eq!(downloaded, text);
         assert_eq!(parse(&downloaded).unwrap(), sample_file());
         assert!(server.methods().iter().any(|entry| entry.starts_with("GET")), "{:?}", server.methods());
+    }
+
+    #[test]
+    fn webdav_inspects_and_deletes_a_cloud_backup_without_leaking_secrets() {
+        let server = MockDav::start();
+        let account = account(&server, "pw");
+        test_connection(&account).unwrap();
+        let text = to_text(&sample_file()).unwrap();
+        let name = upload(&account, &text, 1_700_000_000_000).unwrap();
+
+        let detail = inspect(&account, &name).unwrap();
+        assert_eq!(detail.name, name);
+        assert_eq!(detail.app_version, "0.1.33");
+        assert_eq!(detail.platform, "desktop");
+        assert_eq!(detail.device, "test-pc");
+        assert_eq!(detail.created_ms, 1_700_000_000_000);
+        assert_eq!(detail.size, text.len() as u64);
+        assert_eq!(
+            detail.profiles,
+            [BackupProfileSummary { name: "机场 A".to_string(), kind: ProfileKind::Subscription, active: true }]
+        );
+        let json = serde_json::to_string(&detail).unwrap();
+        for absent in ["example.com/sub", "AGE-SECRET-KEY", "mixed-port"] {
+            assert!(!json.contains(absent), "{absent} must not be in a detail: {json}");
+        }
+
+        delete(&account, &name).unwrap();
+        assert!(server.methods().iter().any(|entry| entry.starts_with("DELETE")), "{:?}", server.methods());
+        assert!(list(&account).unwrap().is_empty());
+        // Deleting again is not an error: the file is gone either way.
+        delete(&account, &name).unwrap();
+        // Only Billow backups inside the folder can be deleted.
+        let requests = server.methods().len();
+        for name in ["../secrets.json", "notes.txt", "billow-backup-a/b.json", ""] {
+            assert!(delete(&account, name).unwrap_err().contains("云端没有"), "{name}");
+        }
+        assert_eq!(server.methods().len(), requests, "a refused name sends no request");
+    }
+
+    #[test]
+    fn listing_skips_collections_and_file_requests_encode_one_path_segment() {
+        let xml = r#"<d:multistatus xmlns:d="DAV:">
+          <d:response><d:href>/billow/billow-backup-a.json/</d:href></d:response>
+          <d:response><d:href>/billow/billow-backup-b.json</d:href>
+          <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+          <d:response><d:href>/billow/billow-backup-%23%252F.json</d:href></d:response>
+        </d:multistatus>"#;
+        let files = parse_listing(xml);
+        assert_eq!(files.len(), 1);
+        let account = WebDavAccount { url: "https://example.org".into(), ..Default::default() };
+        assert_eq!(backup_url(&account, &files[0].name).unwrap(), "https://example.org/billow/billow-backup-%23%252F.json");
+    }
+
+    #[test]
+    fn deleting_every_cloud_backup_leaves_other_files_alone() {
+        let server = MockDav::start();
+        let account = account(&server, "pw");
+        test_connection(&account).unwrap();
+        upload(&account, "{}", 1_700_000_000_000).unwrap();
+        upload(&account, "{}", 1_700_000_100_000).unwrap();
+        server.state.lock().unwrap().files.insert("notes.txt".to_string(), b"keep".to_vec());
+
+        assert_eq!(delete_all(&account).unwrap(), 2);
+        assert!(list(&account).unwrap().is_empty());
+        let files = server.state.lock().unwrap().files.keys().cloned().collect::<Vec<_>>();
+        assert_eq!(files, ["notes.txt"]);
+        assert_eq!(delete_all(&account).unwrap(), 0);
+
+        server.state.lock().unwrap().require = Some(expected_auth());
+        assert!(delete_all(&WebDavAccount { password: "nope".to_string(), ..account }).unwrap_err().contains("401"));
     }
 
     #[test]

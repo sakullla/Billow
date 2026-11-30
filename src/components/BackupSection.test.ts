@@ -242,6 +242,139 @@ describe('BackupSection', () => {
     expect(document.querySelector('[data-testid="webdav-summary"]')).not.toBeNull()
   })
 
+  it('shows the WebDAV account details and removes the account only after confirming', async () => {
+    const { backend } = await setup()
+    await type('webdav-url', 'https://dav.example.com/dav/')
+    await type('webdav-username', 'Billow')
+    await type('webdav-password', 'secret')
+    await click('webdav-test')
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="webdav-summary"]')).not.toBeNull()
+    })
+    await click('webdav-upload')
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('[data-testid="webdav-item"]')).toHaveLength(1)
+    })
+
+    await click('webdav-details')
+    expect(find('[data-testid="webdav-detail-url"]').textContent).toBe('https://dav.example.com/dav/')
+    expect(find('[data-testid="webdav-detail-folder"]').textContent).toBe('https://dav.example.com/dav/billow/')
+    expect(find('[data-testid="webdav-detail-username"]').textContent).toBe('Billow')
+    const password = find('[data-testid="webdav-detail-password"]')
+    expect(password.textContent).not.toContain('secret')
+    await click('webdav-detail-toggle-password')
+    expect(password.textContent).toBe('secret')
+
+    // Editing from the details opens the form with the saved values.
+    await click('webdav-detail-edit')
+    expect(find<HTMLInputElement>('[data-testid="webdav-url"]').value).toBe('https://dav.example.com/dav/')
+    await click('webdav-collapse')
+
+    await click('webdav-details')
+    await click('webdav-detail-clear')
+    expect(document.querySelector('[data-testid="webdav-clear-confirm"]')).not.toBeNull()
+    expect((await backend.webdavSettings()).url).toBe('https://dav.example.com/dav/')
+    await click('webdav-clear-confirm')
+    await vi.waitFor(() => {
+      expect(find<HTMLInputElement>('[data-testid="webdav-url"]').value).toBe('')
+    })
+    expect(find('[data-testid="webdav-status"]').textContent).toContain('未测试')
+    expect(document.querySelector('[data-testid="webdav-list"]')).toBeNull()
+    expect(await backend.webdavSettings()).toMatchObject({ url: '', username: '', password: '', available: false })
+    // The cloud backups themselves stay.
+    expect(await backend.listRemoteBackups()).toHaveLength(1)
+  })
+
+  it('shows what a cloud backup holds and deletes it after confirming', async () => {
+    const { backend, store } = await setup()
+    await type('webdav-url', 'https://dav.example.com/billow')
+    await type('webdav-password', 'pw')
+    await click('webdav-test')
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="webdav-summary"]')).not.toBeNull()
+    })
+    await click('webdav-upload')
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('[data-testid="webdav-item"]')).toHaveLength(1)
+    })
+
+    await click('webdav-item-details')
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="webdav-detail-profiles"]')).not.toBeNull()
+    })
+    const details = find('[data-testid="webdav-backup-details"]').textContent ?? ''
+    expect(details).toContain('demo')
+    for (const profile of store.snapshot.value.profiles) expect(details).toContain(profile.name)
+
+    // Delete from the details asks first; cancelling keeps the file.
+    await click('webdav-detail-delete')
+    expect(find('[data-testid="webdav-delete-file"]').textContent).toContain('billow-backup-demo-')
+    find('[data-testid="webdav-delete-confirm"]').parentElement?.querySelector<HTMLButtonElement>('.btn.ghost')?.click()
+    await flushPromises()
+    expect(await backend.listRemoteBackups()).toHaveLength(1)
+
+    await click('webdav-item-delete')
+    await click('webdav-delete-confirm')
+    await vi.waitFor(() => {
+      expect(find('[data-testid="webdav-list"]').textContent).toContain('云端还没有备份')
+    })
+    expect(await backend.listRemoteBackups()).toHaveLength(0)
+  })
+
+  it('deletes every cloud backup after confirming', async () => {
+    const { backend } = await setup()
+    await type('webdav-url', 'https://dav.example.com/billow')
+    await type('webdav-password', 'pw')
+    await click('webdav-test')
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="webdav-summary"]')).not.toBeNull()
+    })
+    await click('webdav-upload')
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('[data-testid="webdav-item"]')).toHaveLength(1)
+    })
+    await new Promise((resolve) => setTimeout(resolve, 1100))
+    await click('webdav-upload')
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('[data-testid="webdav-item"]')).toHaveLength(2)
+    })
+
+    await click('webdav-delete-all')
+    expect(document.body.textContent).toContain('2 份备份')
+    expect(await backend.listRemoteBackups()).toHaveLength(2)
+    await click('webdav-delete-all-confirm')
+    await vi.waitFor(() => {
+      expect(find('[data-testid="webdav-list"]').textContent).toContain('云端还没有备份')
+    })
+    expect(await backend.listRemoteBackups()).toHaveLength(0)
+    expect(document.querySelector('[data-testid="webdav-delete-all"]')).toBeNull()
+    // The account itself stays.
+    expect((await backend.webdavSettings()).url).toBe('https://dav.example.com/billow')
+  })
+
+  it('can remove the account together with its cloud backups', async () => {
+    const { backend } = await setup()
+    await type('webdav-url', 'https://dav.example.com/billow')
+    await type('webdav-password', 'pw')
+    await click('webdav-test')
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="webdav-summary"]')).not.toBeNull()
+    })
+    await click('webdav-upload')
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('[data-testid="webdav-item"]')).toHaveLength(1)
+    })
+
+    await click('webdav-details')
+    await click('webdav-detail-clear')
+    await click('webdav-clear-with-cloud')
+    await vi.waitFor(() => {
+      expect(find<HTMLInputElement>('[data-testid="webdav-url"]').value).toBe('')
+    })
+    expect(await backend.listRemoteBackups()).toHaveLength(0)
+    expect((await backend.webdavSettings()).url).toBe('')
+  })
+
   it('renders readable device titles with a latest badge and supports copying exported paths', async () => {
     await setup()
     await click('backup-export')

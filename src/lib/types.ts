@@ -883,7 +883,29 @@ export interface WebdavSettings {
   url: string
   username: string
   password: string
+  /** `<server>/billow/`, where backups are stored; null while the address is unusable. */
+  folder: string | null
   available: boolean
+}
+
+/** One configuration listed in a backup's detail view; secrets stay out. */
+export interface BackupProfileSummary {
+  name: string
+  kind: 'subscription' | 'local'
+  /** It was the active configuration when the backup was made. */
+  active: boolean
+}
+
+/** What a cloud backup holds, read without restoring it. */
+export interface RemoteBackupDetail {
+  name: string
+  app_version: string
+  platform: string
+  device: string
+  /** 0 when the exporting version did not record it. */
+  created_ms: number
+  size: number
+  profiles: BackupProfileSummary[]
 }
 
 export interface WebdavTestResult {
