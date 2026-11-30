@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/billow-kernel", "crates/billow-kernel-cli"]
 
 [workspace.package]
-version = "0.1.8"
+version = "0.1.9"
 edition = "2021"
 # MSRV raised to 1.89 by T11: `russh` 0.56 declares 1.85 but pulls `home`
 # 0.5.12 (1.88) and the Windows-only `pageant` 0.2.5 (1.89); `uuid` 1.29.3
