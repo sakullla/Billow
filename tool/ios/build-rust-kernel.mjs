@@ -86,7 +86,11 @@ function build(target, profile, out) {
     args.push('--release')
   }
   console.log(`== cargo ${args.join(' ')}`)
-  execFileSync('cargo', args, { stdio: 'inherit', cwd: workspace })
+  execFileSync('cargo', args, {
+    stdio: 'inherit',
+    cwd: workspace,
+    env: { ...process.env, IPHONEOS_DEPLOYMENT_TARGET: process.env.IPHONEOS_DEPLOYMENT_TARGET || '15.0' },
+  })
 
   const metadata = JSON.parse(
     execFileSync('cargo', ['metadata', '--no-deps', '--format-version', '1', '--manifest-path', join(workspace, 'Cargo.toml')], {

@@ -14,11 +14,29 @@ export async function prepareGeo(target) {
   const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN
   if (token) headers.Authorization = `Bearer ${token}`
   let commit = process.env.BILLOW_GEO_REVISION
+  const api = `https://api.github.com/repos/${manifest.repository}`
   if (!commit) {
-    const revision = await downloadBytes(`https://api.github.com/repos/${manifest.repository}/commits/${manifest.ref}`, { headers, timeout: 30000 })
+    const revision = await downloadBytes(`${api}/commits/${manifest.ref}`, { headers, timeout: 30000 })
     commit = JSON.parse(revision).sha
   }
   if (!/^[a-f0-9]{40}$/.test(commit)) throw new Error('Invalid GEO revision')
+  let tree
+  async function fetchGeoFile(name, timeout) {
+    try {
+      return await downloadBytes(`https://raw.githubusercontent.com/${manifest.repository}/${commit}/${name}`, { timeout })
+    } catch {
+      // Use the Git object from the same commit when the raw CDN is unavailable.
+      tree ??= JSON.parse(await downloadBytes(`${api}/git/trees/${commit}`, { headers })).tree
+      const entry = tree.find(item => item.path === name && item.type === 'blob')
+      if (!entry) throw new Error(`Missing GEO source file: ${name}`)
+      const blob = JSON.parse(await downloadBytes(`${api}/git/blobs/${entry.sha}`, { headers, timeout }))
+      const bytes = Buffer.from(blob.content, 'base64')
+      if (blob.encoding !== 'base64' || bytes.length !== entry.size) {
+        throw new Error(`Invalid GEO source file: ${name}`)
+      }
+      return bytes
+    }
+  }
   const provenance = { repository: manifest.repository, commit, fetchedAt: new Date().toISOString(), files: [] }
   await mkdir(target, { recursive: true })
   const cache = resolve(root, 'src-tauri/.runtime-cache/geo')
@@ -26,8 +44,7 @@ export async function prepareGeo(target) {
   const sha = bytes => createHash('sha256').update(bytes).digest('hex')
   for (const entry of manifest.files) {
     // Resolve the latest revision on every build, then use one immutable snapshot.
-    const url = `https://raw.githubusercontent.com/${manifest.repository}/${commit}/${entry.source}`
-    const checksum = await downloadBytes(`${url}.sha256sum`, { timeout: 30000 })
+    const checksum = await fetchGeoFile(`${entry.source}.sha256sum`, 30000)
     const expected = checksum.toString().trim().split(/\s+/)[0]
     if (!/^[a-f0-9]{64}$/.test(expected)) throw new Error(`Invalid GEO checksum: ${entry.name}`)
     const path = resolve(cache, expected)
@@ -36,7 +53,7 @@ export async function prepareGeo(target) {
       bytes = await readFile(resolve(target, entry.name)).catch(() => null)
       if (!bytes || sha(bytes) !== expected) {
         console.log(`Downloading bundled ${entry.name}`)
-        bytes = await downloadBytes(url)
+        bytes = await fetchGeoFile(entry.source)
         if (sha(bytes) !== expected) throw new Error(`GEO checksum mismatch: ${entry.name}`)
       }
       await writeFile(path, bytes)
