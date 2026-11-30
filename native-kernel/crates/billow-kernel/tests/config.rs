@@ -96,17 +96,11 @@ fn billow_launcher_keys_are_inert_or_named() {
     // the tuning they request is named as a gap; a value that would need the
     // missing implementation is still a named rejection.
     let loaded = load_config(
-        "mixed-port: 1\nredir-port: 0\ntproxy-port: 0\nunified-delay: true\ntcp-concurrent: true\nfind-process-mode: off\nkeep-alive-idle: 60\nkeep-alive-interval: 30\ndisable-keep-alive: false\n",
+        "mixed-port: 1\nsocks-port: 0\nredir-port: 0\ntproxy-port: 0\nunified-delay: true\ntcp-concurrent: true\nfind-process-mode: off\nkeep-alive-idle: 60\nkeep-alive-interval: 30\ndisable-keep-alive: false\n",
         "test.yaml",
     )
     .expect("Billow launcher keys load");
-    let warnings = loaded.warnings.join("\n");
-    for needle in [
-        "redir-port 0",
-        "tproxy-port 0",
-    ] {
-        assert!(warnings.contains(needle), "missing warning '{needle}': {warnings}");
-    }
+    assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
     assert!(loaded.config.tcp_concurrent);
     for yaml in [
         "mixed-port: 1\nredir-port: 7892\n",

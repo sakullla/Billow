@@ -1634,7 +1634,6 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
                 let port = parse_port(value, path, key)?;
                 if port == 0 {
                     listener_disabled = true;
-                    warnings.push("socks-port 0 disables the legacy listener".to_string());
                 } else if listen_port.is_none() {
                     listen_port = Some(port);
                     warnings.push(
@@ -1653,9 +1652,7 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
                 // `0`; the kernel has no redir/tproxy path (T6/T7 own device
                 // routing), so only the disabled form is inert.
                 let port = parse_port(value, path, key)?;
-                if port == 0 {
-                    warnings.push(format!("{key} 0 disables a listener this kernel never starts"));
-                } else {
+                if port != 0 {
                     return Err(ConfigError::Unsupported(format!(
                         "top-level key '{key}' is set to {port} (redir/tproxy listeners belong to the device/TUN layer, T6/T7)"
                     )));

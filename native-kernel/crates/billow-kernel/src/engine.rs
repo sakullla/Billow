@@ -1186,6 +1186,7 @@ fn build_runtime(
             config: config.clone(),
             rules: rules.clone(),
             groups: Arc::downgrade(&groups),
+            dns: Arc::downgrade(dns),
             tls: tls.clone(),
             timeout: limits.dial_timeout,
         }));
@@ -1521,6 +1522,7 @@ struct EngineRoute {
     // GroupRegistry holds this DNS service for health probes. Keep the
     // reverse reference weak so a replaced generation can be reclaimed.
     groups: std::sync::Weak<GroupRegistry>,
+    dns: std::sync::Weak<DnsService>,
     tls: Arc<ClientTls>,
     timeout: Duration,
 }
@@ -1613,14 +1615,13 @@ impl EngineRoute {
                             | Protocol::Easytier(_)) => addr.ip().to_string(),
                         _ => host.to_owned(),
                     };
-                    let dialed = outbound::dial_chain(
-                        &hops,
-                        &outbound::Target { host, port },
-                        self.timeout,
-                        &self.tls,
-                    )
-                    .await
-                    .map_err(io::Error::other)?;
+                    let dns = self.dns.upgrade()
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "DNS route generation expired"))?;
+                    let destination = outbound::Target { host, port };
+                    let dialed = outbound::with_proxy_dns(
+                        dns,
+                        outbound::dial_chain(&hops, &destination, self.timeout, &self.tls),
+                    ).await.map_err(io::Error::other)?;
                     Ok(dialed.stream)
                 }
                 Selected::Reject | Selected::RejectDrop => Err(io::Error::new(

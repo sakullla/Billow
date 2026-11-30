@@ -1059,6 +1059,43 @@ dns:
 }
 
 #[tokio::test]
+async fn bootstrap_uses_the_configured_http_dns_transport() {
+    let bootstrap = spawn_plain_doh_dns(answer_map(&[("upstream.test", Ipv4Addr::LOCALHOST.into())]));
+    let ip: IpAddr = "192.0.2.42".parse().unwrap();
+    let (upstream, _) = spawn_tcp_dns(answer_map(&[("service.test", ip)]));
+    let config = format!(
+        "mixed-port: {}\ndns:\n  enable: true\n  default-nameserver: ['http://127.0.0.1:{bootstrap}/dns-query']\n  nameserver: ['tcp://upstream.test:{upstream}']\n",
+        free_port(),
+    );
+    let mut kernel = start_kernel(&config);
+    let dns = kernel.dns().unwrap();
+    assert_eq!(dns.resolve_direct("service.test").await, Ok(vec![ip]));
+    kernel.stop().unwrap();
+}
+
+#[tokio::test]
+async fn direct_and_proxy_resolution_return_when_only_one_address_family_answers() {
+    for (silent, record) in [(TYPE_AAAA, "192.0.2.42"), (TYPE_A, "2001:db8::42")] {
+        let ip: IpAddr = record.parse().unwrap();
+        let upstream = spawn_udp_dns_with_silent_type(answer_map(&[("dual.test", ip)]), Some(silent));
+        let config = format!(
+            "mixed-port: {}\ndns:\n  enable: true\n  ipv6: true\n  ipv6-timeout: 50\n  nameserver: ['udp://127.0.0.1:{}']\n",
+            free_port(), upstream.port,
+        );
+        let mut kernel = start_kernel(&config);
+        let dns = kernel.dns().unwrap();
+        let both = async {
+            tokio::join!(dns.resolve_direct("dual.test"), dns.resolve_proxy_server("dual.test"))
+        };
+        let (direct, proxy) = tokio::time::timeout(Duration::from_secs(2), both)
+            .await.expect("a silent address family must not delay a usable answer");
+        assert_eq!(direct, Ok(vec![ip]));
+        assert_eq!(proxy, Ok(vec![ip]));
+        kernel.stop().unwrap();
+    }
+}
+
+#[tokio::test]
 async fn routed_dns_uses_domain_for_rules_and_bootstrap_address_for_direct() {
     let host = "route-upstream.test";
     let answer_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42));
@@ -2865,6 +2902,38 @@ async fn named_dns_route_dials_the_selected_group_member() {
     let mut kernel = start_kernel(&yaml);
     assert_eq!(kernel.dns().unwrap().resolve_one("named.test").await, Some(record));
     assert_eq!(proxy.connections.load(Ordering::Relaxed), 1);
+    kernel.stop().unwrap();
+}
+
+#[tokio::test]
+async fn dns_routing_resolves_the_hop_using_the_proxy_nameserver() {
+    let proxy = common::spawn_socks5_node();
+    let bootstrap = spawn_udp_dns(answer_map(&[("socks-node.test", Ipv4Addr::LOCALHOST.into())]));
+    let record: IpAddr = "192.0.2.42".parse().unwrap();
+    let (upstream, _) = spawn_tcp_dns(answer_map(&[("routed.test", record)]));
+    let yaml = format!(
+        "mixed-port: {}\nproxies:\n  - {{name: hop, type: socks5, server: socks-node.test, port: {}}}\ndns:\n  enable: true\n  nameserver: ['tcp://127.0.0.1:{upstream}#hop']\n  proxy-server-nameserver: ['udp://127.0.0.1:{}']\n",
+        free_port(), proxy.port, bootstrap.port,
+    );
+    let mut kernel = start_kernel(&yaml);
+    assert_eq!(kernel.dns().unwrap().resolve_one("routed.test").await, Some(record));
+    assert!(bootstrap.a_queries.load(Ordering::Relaxed) > 0);
+    assert_eq!(proxy.connections.load(Ordering::Relaxed), 1);
+    kernel.stop().unwrap();
+}
+
+#[tokio::test]
+async fn recursive_proxy_dns_is_rejected_without_waiting_for_the_timeout() {
+    let upstream = free_port();
+    let yaml = format!(
+        "mixed-port: {}\nproxies:\n  - {{name: hop, type: socks5, server: socks-node.test, port: 1080}}\ndns:\n  enable: true\n  nameserver: ['tcp://127.0.0.1:{upstream}#hop']\n  proxy-server-nameserver: ['tcp://127.0.0.1:{upstream}#hop']\n",
+        free_port(),
+    );
+    let mut kernel = start_kernel(&yaml);
+    let dns = kernel.dns().unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(2), dns.resolve_direct("routed.test"))
+        .await.expect("cycle must fail before the DNS timeout").unwrap_err();
+    assert!(error.to_string().contains("recursive DNS upstream route"), "{error}");
     kernel.stop().unwrap();
 }
 

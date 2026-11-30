@@ -173,6 +173,19 @@ pub async fn resolve(target: &Target) -> io::Result<SocketAddr> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "destination resolved to no address"))
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("UDP dialer closed")]
+struct UdpDialerClosed;
+
+pub(super) fn dialer_closed() -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, UdpDialerClosed)
+}
+
+#[cfg(feature = "device-vpn")]
+pub(crate) fn is_dialer_closed(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|source| source.is::<UdpDialerClosed>())
+}
+
 /// A UDP transport pinned to a proxy server or a SOCKS5 relay. Both direct
 /// sockets and chained associations verify the source of incoming packets.
 pub(super) enum PacketTransport {
@@ -499,10 +512,7 @@ impl PacketRelay {
                 return Ok(packet);
             }
             if !matches!(self, Self::Socks5(_) | Self::Ss(_) | Self::Ssr(_)) {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "UDP dialer closed",
-                ));
+                return Err(dialer_closed());
             }
         }
     }

@@ -704,7 +704,7 @@ pub(crate) async fn resolve_all(
     }
     let dns = PROXY_DNS.try_with(|dns| dns.clone()).ok();
     let mut addrs = if let Some(dns) = dns {
-        dns.resolve_proxy_server(server)
+        dns.resolve_proxy_server_for(server, ip_version)
             .await
             .map_err(|error| DialError::Resolve {
                 host: server.to_string(),

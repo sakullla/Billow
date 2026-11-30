@@ -583,6 +583,7 @@ pub(crate) async fn association_task(
                     }
                 }
                 Ok(None) => break,
+                Err(error) if outbound::udp::is_dialer_closed(&error) => break,
                 Err(error) => {
                     inner.note_udp_association_error(&name, &error.to_string());
                     break;

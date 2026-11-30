@@ -306,7 +306,7 @@ impl Socks5Udp {
                 read = self.transport.recv(buffer) => break read?,
                 control = self.control.read(&mut probe) => {
                     if control? == 0 {
-                        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "SOCKS5 UDP control connection closed"));
+                        return Err(super::udp::dialer_closed());
                     }
                 }
             }

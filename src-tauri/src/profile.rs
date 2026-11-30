@@ -4840,11 +4840,22 @@ impl ProfileBook {
         }
         let mut config: Value = serde_yaml::from_str(&staged).map_err(|_| content_error())?;
         let map = config.as_mapping_mut().ok_or_else(content_error)?;
-        let key = Value::String("find-process-mode".to_string());
-        if map.contains_key(&key) {
-            return Ok(staged);
+        let process_key = Value::String("find-process-mode".to_string());
+        map.entry(process_key).or_insert_with(|| Value::String("always".into()));
+        if self.platform == ClientPlatform::Android
+            && map.get("dns").is_some_and(|dns| {
+                dns.get("enable").and_then(Value::as_bool) == Some(true)
+                    && dns.get("enhanced-mode").and_then(Value::as_str) == Some("fake-ip")
+            })
+        {
+            let profile = map.entry(Value::String("profile".into()))
+                .or_insert_with(|| Value::Mapping(serde_yaml::Mapping::new()));
+            if let Some(profile) = profile.as_mapping_mut() {
+                // Keep addresses already cached by Android apps across an
+                // orderly VpnService/kernel restart. Honor explicit opt-out.
+                profile.entry(Value::String("store-fake-ip".into())).or_insert(Value::Bool(true));
+            }
         }
-        map.insert(key, Value::String("always".into()));
         serde_yaml::to_string(&config).map_err(|_| content_error())
     }
 
@@ -14046,6 +14057,19 @@ proxy-groups:
         assert!(!yaml.contains("tun:"), "{yaml}");
         let value: Value = serde_yaml::from_str(&yaml).unwrap();
         assert_eq!(value["find-process-mode"].as_str(), Some("always"));
+    }
+
+    #[test]
+    fn android_rust_keeps_fake_ip_mappings_by_default_and_honors_explicit_opt_out() {
+        let dir = temp_dir("android-fake-ip-persistence");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Android);
+        let yaml = "mixed-port: 7890\ndns: {enable: true, enhanced-mode: fake-ip}\n";
+        for (profile, expected) in [("", true), ("profile: {store-fake-ip: false}\n", false)] {
+            let staged = book.stage_tun(Engine::Rust, &format!("{yaml}{profile}"), true, None).unwrap();
+            let value: Value = serde_yaml::from_str(&staged).unwrap();
+            assert_eq!(value["profile"]["store-fake-ip"].as_bool(), Some(expected));
+        }
     }
 
     #[test]

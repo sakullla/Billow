@@ -2894,14 +2894,7 @@ impl DnsService {
                 .flatten();
             Some(policy.unwrap_or(&self.direct))
         };
-        let qtype = match ip_version {
-            IpVersion::V4Only => TYPE_A,
-            IpVersion::V6Only => TYPE_AAAA,
-            _ => return self.lookup_with(servers, host, Resolver::Direct).await,
-        };
-        self.exchange_cached(host, qtype, Resolver::Direct, servers)
-            .await
-            .map(|message| message.ips())
+        self.lookup_with(servers, host, Resolver::Direct, ip_version).await
     }
 
     pub(crate) fn general_ipv6(&self) -> bool {
@@ -2914,6 +2907,14 @@ impl DnsService {
 
     /// Proxy-server resolver (`proxy-server-nameserver` when configured).
     pub async fn resolve_proxy_server(&self, host: &str) -> Result<Vec<IpAddr>, DnsError> {
+        self.resolve_proxy_server_for(host, IpVersion::Dual).await
+    }
+
+    pub(crate) async fn resolve_proxy_server_for(
+        &self,
+        host: &str,
+        ip_version: IpVersion,
+    ) -> Result<Vec<IpAddr>, DnsError> {
         if let Some((HostValue::Ips(ips), true)) = self.hosts.search(host, false) {
             if !ips.is_empty() {
                 return Ok(ips);
@@ -2922,40 +2923,54 @@ impl DnsService {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(vec![ip]);
         }
-        if let Some(servers) = self.policy_for(&self.proxy_policies, host) {
-            return self.lookup_with(Some(servers), host, Resolver::Proxy).await;
-        }
-        let servers = if self.proxy_server.is_empty() {
-            &self.main
-        } else {
-            &self.proxy_server
-        };
-        self.lookup_with(Some(servers), host, Resolver::Proxy).await
+        let servers = self.policy_for(&self.proxy_policies, host)
+            .or_else(|| (!self.proxy_server.is_empty()).then_some(self.proxy_server.as_slice()));
+        self.lookup_with(servers, host, Resolver::Proxy, ip_version).await
     }
 
-    /// Resolve `host` against an explicit server list (used by
-    /// `proxy-server-nameserver-policy` too).
+    /// Try both permitted families concurrently. Once one family has a usable
+    /// answer, bound the wait for the other using the configured IPv6 grace.
     async fn lookup_with(
         &self,
         servers: Option<&[NameServer]>,
         host: &str,
         resolver: Resolver,
+        ip_version: IpVersion,
     ) -> Result<Vec<IpAddr>, DnsError> {
-        let a = self.exchange_cached(host, TYPE_A, resolver, servers);
-        if !self.ipv6 {
-            return a.await.map(|message| message.ips());
+        let query = |qtype| async move {
+            self.exchange_cached(host, qtype, resolver, servers).await.map(|answer| answer.ips())
+        };
+        match ip_version {
+            IpVersion::V4Only => return query(TYPE_A).await,
+            IpVersion::V6Only => return query(TYPE_AAAA).await,
+            _ if !self.ipv6 => return query(TYPE_A).await,
+            _ => {}
         }
-        let aaaa = self.exchange_cached(host, TYPE_AAAA, resolver, servers);
-        let (a, aaaa) = tokio::join!(a, aaaa);
-        let aaaa_ips = aaaa.map(|message| message.ips()).unwrap_or_default();
-        // An A error only prevents resolution if AAAA offers no usable address.
-        match a {
-            Ok(message) => {
-                let mut ips = message.ips();
-                ips.extend(aaaa_ips);
-                Ok(ips)
+        let v4 = query(TYPE_A);
+        let v6 = query(TYPE_AAAA);
+        tokio::pin!(v4, v6);
+        let (a, aaaa) = tokio::select! {
+            a = &mut v4 => {
+                let aaaa = if a.as_ref().is_ok_and(|ips| !ips.is_empty()) {
+                    tokio::time::timeout(self.ipv6_timeout, v6).await.unwrap_or(Ok(Vec::new()))
+                } else {
+                    v6.await
+                };
+                (a, aaaa)
             }
-            Err(_) if !aaaa_ips.is_empty() => Ok(aaaa_ips),
+            aaaa = &mut v6 => {
+                let a = if aaaa.as_ref().is_ok_and(|ips| !ips.is_empty()) {
+                    tokio::time::timeout(self.ipv6_timeout, v4).await.unwrap_or(Ok(Vec::new()))
+                } else {
+                    v4.await
+                };
+                (a, aaaa)
+            }
+        };
+        let aaaa = aaaa.unwrap_or_default();
+        match a {
+            Ok(mut a) => { a.extend(aaaa); Ok(a) }
+            Err(_) if !aaaa.is_empty() => Ok(aaaa),
             Err(error) => Err(error),
         }
     }
@@ -2984,27 +2999,40 @@ impl DnsService {
         if let Some(message) = self.cache.get(&key) {
             return Ok(message);
         }
-        let query = self.cache.active_query(&key);
-        query.result.get_or_init(|| async {
-            // The previous query may have filled the cache just before we
-            // acquired the in-flight entry.
+        let mut path = DNS_QUERY_PATH.try_with(Clone::clone).unwrap_or_default();
+        if path.contains(&key) || path.len() >= 8 {
+            return Err(DnsError::Query {
+                name: key.0,
+                reason: "recursive DNS upstream route".to_string(),
+            });
+        }
+        let nested = !path.is_empty();
+        path.push(key.clone());
+        let resolve = || async {
             if let Some(message) = self.cache.get(&key) {
                 return Ok(Arc::new(message));
             }
             let name = &key.0;
-            let (mut message, cache) = match servers {
-                Some(servers) => self.query_servers(servers, name, qtype).await?,
-                None => self.exchange_uncached(name, qtype).await?,
-            };
+            let (mut message, cache) = DNS_QUERY_PATH.scope(path, async {
+                match servers {
+                    Some(servers) => self.query_servers(servers, name, qtype).await,
+                    None => self.exchange_uncached(name, qtype).await,
+                }
+            }).await?;
             message.id = 0;
             message.question = Some(Question { name: name.clone(), qtype });
             let message = Arc::new(message);
-            // Pinned IP resolution caches independently of batchExchange.
             if cache || matches!(qtype, TYPE_A | TYPE_AAAA | TYPE_CNAME) {
                 self.cache.put(key.clone(), message.clone());
             }
             Ok(message)
-        }).await.as_ref().map(|message| message.as_ref().clone()).map_err(Clone::clone)
+        };
+        if nested {
+            return resolve().await.map(|message| message.as_ref().clone());
+        }
+        let query = self.cache.active_query(&key);
+        query.result.get_or_init(resolve).await
+            .as_ref().map(|message| message.as_ref().clone()).map_err(Clone::clone)
     }
 
     /// Pinned `Resolver.exchangeWithoutCache`: policy, IP fallback, then main.
@@ -3113,7 +3141,10 @@ impl DnsService {
             let raw = raw.clone();
             let name = owned_name.clone();
             let context = self.exchange_context();
-            set.spawn(async move { context.exchange(&server, &raw, &name, qtype).await });
+            let path = DNS_QUERY_PATH.try_with(Clone::clone).unwrap_or_default();
+            set.spawn(DNS_QUERY_PATH.scope(path, async move {
+                context.exchange(&server, &raw, &name, qtype).await
+            }));
         }
         let mut first_error: Option<DnsError> = None;
         let mut join_errors = 0usize;
@@ -3575,6 +3606,11 @@ fn form_error(raw: &[u8]) -> Vec<u8> {
 // Upstream exchanges (UDP/TCP/DoT/DoH)
 // ---------------------------------------------------------------------------
 
+tokio::task_local! {
+    static DNS_QUERY_PATH: Vec<crate::dns::cache::Key>;
+}
+
+#[derive(Clone)]
 struct ExchangeContext {
     default: Vec<NameServer>,
     general_ipv6: bool,
@@ -3661,6 +3697,10 @@ impl ExchangeContext {
             .resolve_server(server)
             .await
             .map_err(|e| format!("resolve upstream {}: {e}", server.address()))?;
+        self.exchange_to(server, addr, raw).await
+    }
+
+    async fn exchange_to(&self, server: &NameServer, addr: SocketAddr, raw: &[u8]) -> Result<Vec<u8>, String> {
         match server.net {
             NameServerNet::Udp => self.exchange_udp(server, addr, raw).await,
             NameServerNet::Tcp => self.exchange_tcp(server, addr, raw).await,
@@ -3777,16 +3817,20 @@ impl ExchangeContext {
         // One exchange per configured endpoint, all under the outer DNS
         // deadline. Dropping the set cancels slow exchanges, including on timeout.
         let mut pending = tokio::task::JoinSet::new();
+        let context = Arc::new(self.clone());
         for server in &self.default {
             let Ok(ip) = server.host.parse() else { continue };
             let addr = SocketAddr::new(ip, server.port);
-            let net = server.net;
+            let server = server.clone();
             let raw = raw.clone();
-            pending.spawn(async move {
-                let bytes = bootstrap_exchange(net, addr, &raw).await.ok()?;
+            let context = context.clone();
+            let path = DNS_QUERY_PATH.try_with(Clone::clone).unwrap_or_default();
+            pending.spawn(DNS_QUERY_PATH.scope(path, async move {
+                let bytes = context.exchange_to(&server, addr, &raw).await.ok()?;
                 let message = parse_message(&bytes).ok()?;
-                (message.id == id).then_some(message)
-            });
+                let expected = if server.net == NameServerNet::Quic { 0 } else { id };
+                (message.id == expected).then_some(message)
+            }));
         }
         while let Some(joined) = pending.join_next().await {
             let Ok(Some(message)) = joined else { continue };

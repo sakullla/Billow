@@ -1956,8 +1956,8 @@ async fn forward_datagram(
         route::Route::Direct => None,
         route::Route::Proxy { proxy, .. } => Some(proxy),
     };
-    let fake_host = (fake_ip || sniffed.is_some_and(|sniffed| sniffed.rewrite))
-        .then_some(target.host.as_str());
+    let has_fake_host = fake_ip || sniffed.is_some_and(|sniffed| sniffed.rewrite);
+    let fake_host = has_fake_host.then_some(target.host.as_str());
     match proxy {
         proxy if proxy.as_ref().is_none_or(|proxy| matches!(proxy.protocol, crate::proxies::Protocol::Direct)) => {
             relay.proxy = None;
@@ -2031,38 +2031,6 @@ async fn forward_datagram(
             }) {
                 relay.proxy = None;
             }
-            if relay.proxy.is_none() {
-                let Ok(slot) = proxy_slots.clone().try_acquire_owned() else {
-                    inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
-                    tracing::debug!(proxy = %proxy.name, "UDP association limit reached");
-                    return false;
-                };
-                let queue = if datagram.reservation.is_some() { udp_sniff::MAX_FLOW_DATAGRAMS } else { 32 };
-                let (sender, receiver) = mpsc::channel::<AssocCommand>(queue);
-                let fake_host: Option<Arc<str>> = fake_host.map(Arc::from);
-                let name = proxy.name.clone();
-                let run = udp::association_task(
-                    inner.clone(),
-                    session.clone(),
-                    name.clone(),
-                    proxy,
-                    key,
-                    datagram.epoch.clone(),
-                    fake_host.clone(),
-                    receiver,
-                    reply_tx.clone(),
-                );
-                let worker = tokio::spawn(async move {
-                    let _slot = slot;
-                    run.await;
-                });
-                relay.proxy = Some(ProxyUdpAssociation {
-                    name,
-                    fake_host,
-                    commands: sender,
-                    worker,
-                });
-            }
             let outgoing = crate::outbound::Target {
                 host: if target.host.is_empty() {
                     target.ip.map(|ip| ip.to_string()).unwrap_or_else(|| datagram.dst.ip().to_string())
@@ -2071,15 +2039,59 @@ async fn forward_datagram(
                 },
                 port: datagram.dst.port(),
             };
-            let relay = relay.proxy.as_ref().expect("associated above");
-            if relay.commands.try_send(AssocCommand::Send {
+            let queue = if datagram.reservation.is_some() { udp_sniff::MAX_FLOW_DATAGRAMS } else { 32 };
+            let mut command = AssocCommand::Send {
                 target: outgoing,
                 payload: datagram.payload,
                 reservation: datagram.reservation,
-            }).is_err() {
-                inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
-                return false;
+            };
+            // The old worker can close after the is_closed check above.
+            // Preserve this datagram if the channel rejected it without sending.
+            for _ in 0..2 {
+                if relay.proxy.is_none() {
+                    let Ok(slot) = proxy_slots.clone().try_acquire_owned() else {
+                        inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
+                        tracing::debug!(proxy = %proxy.name, "UDP association limit reached");
+                        return false;
+                    };
+                    let (sender, receiver) = mpsc::channel::<AssocCommand>(queue);
+                    let AssocCommand::Send { target, .. } = &command;
+                    let fake_host = has_fake_host.then(|| Arc::<str>::from(target.host.as_str()));
+                    let name = proxy.name.clone();
+                    let run = udp::association_task(
+                        inner.clone(),
+                        session.clone(),
+                        name.clone(),
+                        proxy.clone(),
+                        key,
+                        datagram.epoch.clone(),
+                        fake_host.clone(),
+                        receiver,
+                        reply_tx.clone(),
+                    );
+                    let worker = tokio::spawn(async move {
+                        let _slot = slot;
+                        run.await;
+                    });
+                    relay.proxy = Some(ProxyUdpAssociation {
+                        name,
+                        fake_host,
+                        commands: sender,
+                        worker,
+                    });
+                }
+                let active = relay.proxy.as_ref().expect("associated above");
+                match active.commands.try_send(command) {
+                    Ok(()) => return true,
+                    Err(mpsc::error::TrySendError::Closed(unsent)) => {
+                        relay.proxy = None;
+                        command = unsent;
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => break,
+                }
             }
+            inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
+            return false;
         }
         None => unreachable!("the direct branch handles the built-in route"),
     }
