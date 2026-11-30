@@ -1692,7 +1692,8 @@ impl ProcessRuntime {
     fn attach_packet_tunnel(&mut self, live: Option<&crate::ios_vpn::IosEngineState>) {
         let engine = live.and_then(|row| Engine::parse(&row.engine).ok());
         let session = live.and_then(|row| Some((row.resource_dir.clone()?, row.started_at_ms)));
-        let changed = self.launched_engine != engine || self.packet_session != session;
+        let engine_changed = self.launched_engine != engine;
+        let changed = engine_changed || self.packet_session != session;
         let reported_port = live.and_then(|row| row.controller_port).filter(|p| *p != 0);
         let endpoint = if live.is_some_and(|row| !row.details_available) {
             // System ownership is authoritative even before a provider reply.
@@ -1719,9 +1720,13 @@ impl ProcessRuntime {
                 nodes::controller_from_yaml(&yaml)
             })
         };
+        // Provider details can disappear while the same system tunnel stays connected.
+        // The sampler detects restarts from the provider's start time or counters.
+        if engine_changed {
+            self.packet_traffic = PacketTraffic::default();
+        }
         if changed || self.controller != endpoint {
             self.halt_metrics();
-            self.packet_traffic = PacketTraffic::default();
             self.cached_catalog = nodes::RuntimeCatalog::default();
             self.invalidate_node_catalog();
             self.last_requested_yaml = None;
@@ -9189,6 +9194,54 @@ proxy-groups:
         assert_eq!(sample.rate, Some((100, 300)));
         sample.sample(at + Duration::from_secs(3), Some(2), TrafficTotals { upload: 0, download: 0 });
         assert_eq!(sample.rate, None);
+    }
+
+    #[test]
+    fn ios_traffic_rates_survive_missing_provider_details() {
+        use crate::ios_vpn::IosEngineState;
+
+        let root = temp_dir("ios-packet-traffic");
+        let mut book = ProfileBook::open(&root.0);
+        book.set_platform(ClientPlatform::Ios);
+        let mut runtime = ProcessRuntime::new(&root.0);
+        let system_only: IosEngineState = serde_json::from_value(serde_json::json!({
+            "engine": "rust", "installed": true, "connected": true, "detailsAvailable": false
+        }))
+        .unwrap();
+        let mut live = IosEngineState {
+            details_available: true,
+            resource_dir: Some(root.0.join("active-config")),
+            started_at_ms: Some(now_ms()),
+            in_bytes: Some(100),
+            out_bytes: Some(200),
+            ..system_only.clone()
+        };
+
+        book.sync_packet_tunnel(&mut runtime, Some(&live));
+        assert_eq!(book.snapshot().download_total, Some(200));
+        assert_eq!(book.snapshot().download, None);
+        runtime.packet_traffic.baseline.as_mut().unwrap().0 -= Duration::from_secs(1);
+
+        book.sync_packet_tunnel(&mut runtime, Some(&system_only));
+        assert!(book.snapshot().connected);
+        live.in_bytes = Some(1100);
+        live.out_bytes = Some(2200);
+        book.sync_packet_tunnel(&mut runtime, Some(&live));
+        let snapshot = book.snapshot();
+        assert_eq!(snapshot.download_total, Some(2200));
+        assert!(snapshot.upload.is_some_and(|rate| rate > 0));
+        assert!(snapshot.download.is_some_and(|rate| rate > 0));
+
+        runtime.packet_traffic.baseline.as_mut().unwrap().0 -= Duration::from_secs(1);
+        book.sync_packet_tunnel(&mut runtime, Some(&system_only));
+        book.sync_packet_tunnel(&mut runtime, Some(&live));
+        assert_eq!((book.snapshot().upload, book.snapshot().download), (Some(0), Some(0)));
+
+        book.sync_packet_tunnel(&mut runtime, None);
+        assert!(!book.snapshot().connected);
+        assert_eq!(book.snapshot().download_total, None);
+        book.sync_packet_tunnel(&mut runtime, Some(&live));
+        assert_eq!(book.snapshot().download, None);
     }
 
     #[test]
