@@ -193,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "billow-kernel"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -253,7 +253,7 @@ dependencies = [
 
 [[package]]
 name = "billow-kernel-cli"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "billow-kernel",
