@@ -1,0 +1,1997 @@
+//! Protocol outbounds: dial one configured proxy to reach a destination.
+//!
+//! Every variant establishes a real TCP connection to the configured server
+//! (optionally TLS / WebSocket), performs the protocol handshake and hands
+//! back a byte stream. Boundaries are explicit:
+//!
+//! - `udp` on the rule path is accepted only where a UDP transport exists
+//!   (ss and trojan associations); the inbound still refuses UDP ASSOCIATE,
+//!   so no rule traffic reaches those paths yet (see `CAPABILITY.md`).
+//! - Any failed handshake, TLS verification or authentication aborts the
+//!   session; the client sees the inbound failure reply.
+
+pub mod anytls;
+pub mod blake3;
+pub mod easytier;
+pub mod gost_relay;
+pub mod h3;
+pub mod http;
+pub(crate) mod http_probe;
+pub mod hysteria;
+pub mod hysteria2;
+pub mod hysteria2_realm;
+pub mod ipstack;
+pub mod jls;
+pub mod l3;
+pub mod masque;
+pub mod masque_ip;
+pub mod mekya;
+pub mod mieru;
+pub mod mkcp;
+pub mod openvpn;
+pub mod shadowsocks;
+pub mod tailscale;
+pub mod tcp;
+pub mod zerotier;
+pub mod shadowquic;
+pub mod shadow_tls;
+pub mod snell;
+pub mod snell_v6;
+mod snell_v6_profile;
+pub mod socks5;
+pub mod smux;
+pub mod sudoku;
+pub mod ssh;
+pub mod ssr;
+pub mod quic;
+mod reality;
+mod system_lookup;
+pub mod tls;
+pub mod tls_io;
+pub mod tlsmirror;
+pub mod trojan;
+pub mod trusttunnel;
+pub mod tuic;
+pub mod udp;
+pub mod vless;
+pub mod vmess;
+pub mod warp;
+pub mod wireguard;
+pub mod ws;
+
+use std::cell::Cell;
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+
+use crate::config::TcpKeepalive;
+use crate::proxies::{DialerOptions, IpVersion, Protocol, Proxy};
+
+use self::tls::ClientTls;
+
+/// Boxed duplex stream with half-close support (plain TCP, TLS, TLS+WS, ...).
+pub type BoxStream = Box<dyn Stream>;
+
+pub trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
+
+/// One dial target as requested by the inbound.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Target {
+    pub host: String,
+    pub port: u16,
+}
+
+impl Target {
+    pub fn authority(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
+/// SOCKS5 address encoding used by SOCKS5 requests, Shadowsocks and Trojan.
+pub enum SocksAddr {}
+
+impl SocksAddr {
+    pub fn encode(target: &Target) -> Vec<u8> {
+        let mut out = Vec::with_capacity(target.host.len() + 20);
+        if let Ok(ip) = target.host.parse::<IpAddr>() {
+            match ip {
+                IpAddr::V4(v4) => {
+                    out.push(0x01);
+                    out.extend_from_slice(&v4.octets());
+                }
+                IpAddr::V6(v6) => {
+                    out.push(0x04);
+                    out.extend_from_slice(&v6.octets());
+                }
+            }
+        } else {
+            out.push(0x03);
+            out.push(target.host.len().min(255) as u8);
+            out.extend_from_slice(&target.host.as_bytes()[..target.host.len().min(255)]);
+        }
+        out.extend_from_slice(&target.port.to_be_bytes());
+        out
+    }
+}
+
+/// Failure of one outbound attempt; `err` is logged, the session fails.
+#[derive(Debug, thiserror::Error)]
+pub enum DialError {
+    #[error("resolve {host}: {source}")]
+    Resolve { host: String, source: io::Error },
+    #[error("connect {addr}: {source}")]
+    Connect {
+        addr: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("{protocol} handshake: {source}")]
+    Handshake {
+        protocol: &'static str,
+        #[source]
+        source: io::Error,
+    },
+    #[error("timed out after {0:?}")]
+    Timeout(Duration),
+    #[error("DIRECT DNS resolution timed out after {0:?}")]
+    DirectResolveTimeout(Duration),
+    #[error("DIRECT TCP connect timed out after {0:?}")]
+    DirectConnectTimeout(Duration),
+    #[error("dialer-proxy chain: {0}")]
+    Chain(String),
+}
+
+/// An established outbound session before the inbound success reply.
+pub struct Dialed {
+    pub stream: BoxStream,
+    /// Where the protocol server was reached (logged as the session exit).
+    pub server: SocketAddr,
+}
+
+/// Best-effort peer address for a hop reached through a chain (its server may
+/// be a name the first hop resolved).
+pub fn peer_of(proxy: &Proxy) -> SocketAddr {
+    let (host, port) = proxy.server();
+    match host.parse::<IpAddr>() {
+        Ok(ip) => SocketAddr::new(ip, port),
+        Err(_) => SocketAddr::from(([0, 0, 0, 0], port)),
+    }
+}
+
+/// Dial `target` through `proxy`.
+pub async fn dial(
+    proxy: &Proxy,
+    target: &Target,
+    timeout: Duration,
+    tls: &ClientTls,
+) -> Result<Dialed, DialError> {
+    let transport = Box::pin(dial_inner(&proxy.protocol, target, &[], timeout, tls));
+    let inner = with_dial_timeout(timeout, transport);
+    with_dialer(proxy.dialer.clone(), inner).await?
+}
+
+/// Dial `target` through the `dialer-proxy` chain that starts at `chain[0]`;
+/// Each subsequent entry is the concrete proxy selected for the previous hop.
+/// `chain[0]` is the exit the rule selected; the exit is never dropped:
+/// its server connection is tunnelled through `chain[1..]` (the last hop is
+/// dialled locally, every earlier hop is entered through the hop after it),
+/// then the exit protocol runs over that stream toward `target`. The total is
+/// bounded by the caller's timeout.
+pub async fn dial_chain(
+    chain: &[&Proxy],
+    target: &Target,
+    timeout: Duration,
+    tls: &ClientTls,
+) -> Result<Dialed, DialError> {
+    let Some((exit, hops)) = chain.split_first() else {
+        return Err(DialError::Chain("empty dialer-proxy chain".to_string()));
+    };
+    // The transport holds the state of every supported protocol. Keep it
+    // out of the enclosing timeout and task-local scope's inline state.
+    let inner = Box::pin(dial_through(exit, hops, target, timeout, tls));
+    // The last hop is the only one dialled locally; its BasicOption knobs own
+    // the socket. A chain with no hops is the exit itself.
+    let local = chain.last().copied().unwrap_or(exit);
+    with_dialer(local.dialer.clone(), with_dial_timeout(timeout, inner)).await?
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DirectStage {
+    Resolve,
+    Connect,
+}
+
+tokio::task_local! {
+    static DIRECT_STAGE: Cell<Option<DirectStage>>;
+}
+
+/// Preserve the active DIRECT stage at any enclosing dial deadline.
+pub(crate) fn with_dial_timeout<F: Future>(
+    timeout: Duration,
+    future: F,
+) -> impl Future<Output = Result<F::Output, DialError>> {
+    let timer = tokio::time::timeout(timeout, future);
+    async move {
+        let dial = async move {
+            tokio::pin!(timer);
+            // Inspect the stage before dropping the timed-out dial and its guard.
+            timer.as_mut().await.map_err(|_| match DIRECT_STAGE.with(Cell::get) {
+                Some(DirectStage::Resolve) => DialError::DirectResolveTimeout(timeout),
+                Some(DirectStage::Connect) => DialError::DirectConnectTimeout(timeout),
+                None => DialError::Timeout(timeout),
+            })
+        };
+        if DIRECT_STAGE.try_with(|_| ()).is_ok() {
+            dial.await
+        } else {
+            DIRECT_STAGE.scope(Cell::new(None), dial).await
+        }
+    }
+}
+
+pub(crate) async fn with_direct_stage<F: Future>(stage: DirectStage, future: F) -> F::Output {
+    struct ResetStage;
+    impl Drop for ResetStage {
+        fn drop(&mut self) {
+            let _ = DIRECT_STAGE.try_with(|active| active.set(None));
+        }
+    }
+
+    // A resolver may need to dial a DNS server through DIRECT. Keep the
+    // enclosing resolution stage until that resolver returns to its caller.
+    let _reset = DIRECT_STAGE
+        .try_with(|active| {
+            if active.get().is_some() {
+                return None;
+            }
+            active.set(Some(stage));
+            Some(ResetStage)
+        })
+        .ok()
+        .flatten();
+    future.await
+}
+
+/// Establish `exit` over `hops`, then run the exit protocol toward `target`.
+async fn dial_through(
+    exit: &Proxy,
+    hops: &[&Proxy],
+    target: &Target,
+    timeout: Duration,
+    tls: &ClientTls,
+) -> Result<Dialed, DialError> {
+    if hops.is_empty() {
+        return dial_inner(&exit.protocol, target, &[], timeout, tls).await;
+    }
+    if let Protocol::Sudoku(option) = &exit.protocol {
+        // Sudoku owns the hop stream: with `multiplex: on` a cached session is
+        // reused before any hop connection is opened, and a new session needs
+        // the KIP `StartMux` handshake over the hop tunnel.
+        return sudoku::dial_chained(
+            option,
+            target,
+            hops,
+            peer_of(exit),
+            timeout,
+            tls,
+        )
+        .await;
+    }
+    if !supports_stream_transport(exit) {
+        return Err(exit_over_stream_error(exit));
+    }
+    // The exit's own server is the destination of its dialer hop.
+    let exit_server = server_target(exit);
+    let stream = connect_via_hops(hops, &exit_server, timeout, tls).await?;
+    dial_over(exit, stream, target, tls).await
+}
+
+/// Only protocols whose handshake can run over a stream someone else produced
+/// can be an exit with a `dialer-proxy`; the exit is never dropped or bypassed.
+fn exit_over_stream_error(exit: &Proxy) -> DialError {
+    DialError::Chain(format!(
+        "dialer-proxy exit {}({}) is not supported: its protocol cannot run over a connection established through a hop",
+        exit.name,
+        exit.type_name()
+    ))
+}
+
+/// A stream connected to `destination`, tunnelled through `hops`: `hops[0]`
+/// carries the connection, and when there are more hops its own server is
+/// reached through them (`hops[0]`'s server is `hops[1]`'s destination).
+pub(crate) async fn connect_via_hops(
+    hops: &[&Proxy],
+    destination: &Target,
+    timeout: Duration,
+    tls: &ClientTls,
+) -> Result<BoxStream, DialError> {
+    let Some((last, inner)) = hops.split_last() else {
+        return Err(DialError::Chain("empty dialer-proxy hop list".to_string()));
+    };
+    // Validate stream layers before opening the socket to the outermost hop.
+    for hop in inner {
+        if !supports_stream_transport(hop) {
+            return Err(exit_over_stream_error(hop));
+        }
+    }
+    let target = inner.last().map(|hop| server_target(hop));
+    let mut stream = with_dialer(
+        last.dialer.clone(),
+        Box::pin(dial_inner(&last.protocol, target.as_ref().unwrap_or(destination), &[], timeout, tls)),
+    ).await?.stream;
+    for (index, hop) in inner.iter().enumerate().rev() {
+        let target = index.checked_sub(1).map(|previous| server_target(inner[previous]));
+        stream = dial_over(hop, stream, target.as_ref().unwrap_or(destination), tls).await?.stream;
+    }
+    Ok(stream)
+}
+
+/// `server:port` of a proxy as a dial destination.
+fn server_target(proxy: &Proxy) -> Target {
+    let (host, port) = proxy.server();
+    Target {
+        host: host.to_string(),
+        port,
+    }
+}
+
+fn supports_stream_transport(proxy: &Proxy) -> bool {
+    matches!(
+        proxy.protocol,
+        Protocol::Socks5(_)
+            | Protocol::Http(_)
+            | Protocol::Shadowsocks(_)
+            | Protocol::Snell(_)
+            | Protocol::Anytls(_)
+            | Protocol::Vless(_)
+    )
+}
+
+/// Run a proxy's handshake over the established tunnel to its server.
+async fn dial_over(
+    proxy: &Proxy,
+    stream: BoxStream,
+    target: &Target,
+    tls: &ClientTls,
+) -> Result<Dialed, DialError> {
+    let stream = match &proxy.protocol {
+        Protocol::Socks5(option) => socks5::connect_stream(stream, option, target, tls).await?,
+        Protocol::Http(option) => http::connect_stream(stream, option, target, tls).await?,
+        Protocol::Shadowsocks(option) => shadowsocks::connect_outbound(stream, option, target)
+            .await
+            .map_err(|error| handshake("ss", error))?,
+        Protocol::Anytls(option) => {
+            anytls::connect_stream(stream, option, target, peer_of(proxy), tls).await?
+        }
+        Protocol::Snell(option) => {
+            snell::connect_stream(stream, peer_of(proxy), option, target).await?
+        }
+        Protocol::Vless(option) => vless::connect_stream(stream, option, target, tls).await?,
+        _ => return Err(exit_over_stream_error(proxy)),
+    };
+    Ok(Dialed {
+        stream,
+        server: peer_of(proxy),
+    })
+}
+
+/// Dispatch one hop's protocol over its server connection; `via` is that
+/// hop's own `dialer-proxy` chain (empty for a direct server connection).
+async fn dial_inner(
+    protocol: &Protocol,
+    target: &Target,
+    via: &[&Proxy],
+    timeout: Duration,
+    tls: &ClientTls,
+) -> Result<Dialed, DialError> {
+    match protocol {
+        Protocol::Unavailable(reason) => Err(handshake("unavailable node", io::Error::new(io::ErrorKind::Unsupported, *reason))),
+        Protocol::Direct => {
+            refuse_chain(via, "direct")?;
+            dial_direct(target).await
+        }
+        Protocol::Socks5(p) => socks5::dial(p, target, via, timeout, tls).await,
+        Protocol::Http(p) => {
+            refuse_chain(via, "http")?;
+            http::dial(p, target, tls).await
+        }
+        Protocol::Shadowsocks(p) => {
+            refuse_chain(via, "ss")?;
+            shadowsocks::dial(p, target).await
+        }
+        Protocol::Trojan(p) => {
+            refuse_chain(via, "trojan")?;
+            trojan::dial(p, target, tls).await
+        }
+        Protocol::Vless(p) => {
+            refuse_chain(via, "vless")?;
+            vless::dial(p, target, tls).await
+        }
+        Protocol::Anytls(p) => {
+            refuse_chain(via, "anytls")?;
+            anytls::dial(p, target, tls, timeout).await
+        }
+        Protocol::Vmess(p) => {
+            refuse_chain(via, "vmess")?;
+            vmess::dial(p, target, via, timeout, tls).await
+        }
+        Protocol::Snell(p) => {
+            refuse_chain(via, "snell")?;
+            snell::dial(p, target).await
+        }
+        Protocol::TrustTunnel(p) => {
+            refuse_chain(via, "trusttunnel")?;
+            trusttunnel::dial(p, target, tls).await
+        }
+        Protocol::GostRelay(p) => {
+            refuse_chain(via, "gost-relay")?;
+            gost_relay::dial(p, target, tls).await
+        }
+        Protocol::Ssh(p) => {
+            refuse_chain(via, "ssh")?;
+            ssh::dial(p, target).await
+        }
+        Protocol::Ssr(p) => {
+            refuse_chain(via, "ssr")?;
+            ssr::dial(p, target).await
+        }
+        Protocol::Tuic(p) => {
+            refuse_chain(via, "tuic")?;
+            tuic::dial(p, target, tls, timeout).await
+        }
+        Protocol::Hysteria(p) => {
+            refuse_chain(via, "hysteria")?;
+            hysteria::dial(p, target, tls, timeout).await
+        }
+        Protocol::Hysteria2(p) => {
+            refuse_chain(via, "hysteria2")?;
+            hysteria2::dial(p, target, tls, timeout).await
+        }
+        Protocol::Mieru(p) => {
+            refuse_chain(via, "mieru")?;
+            mieru::dial(p, target).await
+        }
+        Protocol::Sudoku(p) => {
+            refuse_chain(via, "sudoku")?;
+            sudoku::dial(p, target).await
+        }
+        Protocol::Masque(p) => {
+            refuse_chain(via, "masque")?;
+            masque::dial(p, target, tls, timeout).await
+        }
+        Protocol::ShadowQuic(p) => {
+            refuse_chain(via, "shadowquic")?;
+            shadowquic::dial(p, target, tls, timeout).await
+        }
+        Protocol::OpenVpn(p) => {
+            refuse_chain(via, "openvpn")?;
+            openvpn::dial(p, target, timeout).await
+        }
+        Protocol::Tailscale(_) => {
+            refuse_chain(via, "tailscale")?;
+            Err(handshake(
+                "tailscale",
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "the control-plane Noise transport, HTTP/2 control request and DERP frame codec are implemented in outbound/tailscale.rs, but TCP/UDP through the tunnel needs the userspace IP stack and TUN device owned by T6/T7",
+                ),
+            ))
+        }
+        Protocol::Easytier(_) => {
+            refuse_chain(via, "easytier")?;
+            Err(handshake(
+                "easytier",
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "the LGPL-3.0-derived cleartext host/discovery frame, HandshakeRequest, PeerManagerHeader and PingPong are implemented in outbound/easytier.rs, but TCP/UDP through the network needs the userspace IP stack and TUN device owned by T6/T7; the secure-datagram path is available to the T6/T7 layer",
+                ),
+            ))
+        }
+        Protocol::Zerotier(_) => {
+            refuse_chain(via, "zerotier")?;
+            Err(handshake(
+                "zerotier",
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "the identity, planet, VL1 armor/HELLO/OK and VL2 frame layers are implemented in outbound/zerotier.rs, but TCP/UDP through the network needs the userspace IP stack and TUN device owned by T6/T7",
+                ),
+            ))
+        }
+        Protocol::Wireguard(p) => {
+            refuse_chain(via, "wireguard")?;
+            wireguard::dial(p, target, timeout).await
+        }
+    }
+}
+
+/// Only a socks5 hop can be entered through a previous hop (its handshake is
+/// plain bytes over a stream); the TLS-bearing protocols need their own server
+/// socket, so they are refused as later hops instead of silently bypassing the
+/// previous hop.
+fn refuse_chain(via: &[&Proxy], kind: &'static str) -> Result<(), DialError> {
+    match via.first() {
+        None => Ok(()),
+        Some(previous) => Err(DialError::Chain(format!(
+            "{kind} hop reached through {}({}) is not supported: only a socks5 hop can be reached through a dialer-proxy chain",
+            previous.name,
+            previous.type_name()
+        ))),
+    }
+}
+
+/// Open a hop's server connection locally (no `dialer-proxy` in this tree:
+/// only the first hop of a chain is dialled locally, later hops arrive as
+/// tunnels of the previous hop).
+pub(crate) async fn connect_hop(
+    server: &str,
+    port: u16,
+) -> Result<(TcpStream, SocketAddr), DialError> {
+    let stream = connect_tcp(server, port).await?;
+    let peer = stream.peer_addr().map_err(|e| handshake("connect", e))?;
+    Ok((stream, peer))
+}
+
+tokio::task_local! {
+    /// BasicOption socket knobs of the proxy whose server is dialled locally.
+    static DIALER: DialerOptions;
+}
+
+/// Run `future` with `options` as the socket knobs for locally dialled
+/// proxy-server connections.
+pub(crate) async fn with_dialer<F: Future>(options: DialerOptions, future: F) -> F::Output {
+    DIALER.scope(options, future).await
+}
+
+tokio::task_local! {
+    static TCP_KEEPALIVE: Option<TcpKeepalive>;
+    static TCP_CONCURRENT: bool;
+}
+
+pub(crate) fn with_tcp_keepalive<F: Future>(
+    settings: Option<TcpKeepalive>,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    TCP_KEEPALIVE.scope(settings, future)
+}
+
+pub(crate) fn with_tcp_settings<F: Future>(
+    keepalive: Option<TcpKeepalive>,
+    concurrent: bool,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    TCP_CONCURRENT.scope(concurrent, with_tcp_keepalive(keepalive, future))
+}
+
+fn tcp_concurrent() -> bool {
+    TCP_CONCURRENT.try_with(|enabled| *enabled).unwrap_or(false)
+}
+
+pub(crate) fn apply_tcp_keepalive(stream: &TcpStream, settings: Option<TcpKeepalive>) {
+    let Some(settings) = settings else { return };
+    let socket = socket2::SockRef::from(stream);
+    let result = if settings.disabled {
+        socket.set_keepalive(false)
+    } else {
+        let keepalive = socket2::TcpKeepalive::new()
+            .with_time(settings.idle)
+            .with_interval(settings.interval);
+        socket.set_tcp_keepalive(&keepalive)
+    };
+    if let Err(error) = result {
+        warn_once("tcp-keepalive", &format!("unable to set TCP keep-alive: {error}"));
+    }
+}
+
+tokio::task_local! {
+    /// Proxy-server resolver installed for a session or health probe: the
+    /// pinned engine resolves proxy `server` names through
+    /// `proxy-server-nameserver` (`resolver.ProxyServerHostResolver`), not
+    /// through the OS resolver.
+    static PROXY_DNS: Arc<crate::dns::DnsService>;
+}
+
+/// Run `future` with `dns` as the resolver for proxy server names.
+pub(crate) async fn with_proxy_dns<F: Future>(dns: Arc<crate::dns::DnsService>, future: F) -> F::Output {
+    PROXY_DNS.scope(dns, future).await
+}
+
+tokio::task_local! {
+    static DIRECT_HOSTS: Arc<crate::dns::HostsTable>;
+    static DIRECT_IPV6: bool;
+}
+
+pub(crate) fn with_direct_hosts<F: Future>(
+    hosts: Arc<crate::dns::HostsTable>,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    DIRECT_HOSTS.scope(hosts, future)
+}
+
+/// Scope the session's top-level IPv6 setting even when DNS is disabled.
+pub(crate) fn with_direct_ipv6<F: Future>(
+    enabled: bool,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    DIRECT_IPV6.scope(enabled, future)
+}
+
+/// The `ip-version` of the dial currently in progress (`dual` when none is
+/// scoped, e.g. a direct/health path).
+fn current_dialer() -> Option<DialerOptions> {
+    DIALER.try_with(|options| options.clone()).ok()
+}
+
+fn default_interface_slot() -> &'static Mutex<Option<String>> {
+    static SLOT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// Physical interface kernel-originated sockets must leave through. A desktop
+/// TUN with `auto-detect-interface` installs the detected default interface so
+/// proxy-server dials, DIRECT TCP/UDP and DNS queries cannot be captured by the
+/// TUN again. `None` clears it (tunnel stop).
+pub fn set_default_interface(name: Option<String>) {
+    let mut slot = default_interface_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = name.filter(|name| !name.is_empty());
+}
+
+/// The process-wide physical interface, when one is installed.
+pub fn default_interface() -> Option<String> {
+    default_interface_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// Fill `interface-name` from the process-wide physical binding when the proxy
+/// did not configure one itself.
+pub(crate) fn merge_default_interface(options: &DialerOptions, address: IpAddr) -> DialerOptions {
+    let mut merged = options.clone();
+    if merged.interface_name.is_none() && !address.to_canonical().is_loopback() {
+        merged.interface_name = default_interface();
+    }
+    merged
+}
+
+/// Sort (and, for `ipv4`/`ipv6`, filter) addresses the way the pinned
+/// `dialer.WithPreferIPv4`/`WithOnlySingleStack` options do.
+pub(crate) fn order_addresses(addrs: &mut Vec<SocketAddr>, ip_version: IpVersion) {
+    match ip_version {
+        IpVersion::V4Only => addrs.retain(SocketAddr::is_ipv4),
+        IpVersion::V6Only => addrs.retain(SocketAddr::is_ipv6),
+        IpVersion::Dual | IpVersion::V4Prefer => {
+            addrs.sort_by_key(|addr| if addr.is_ipv4() { 0 } else { 1 })
+        }
+        IpVersion::V6Prefer => addrs.sort_by_key(|addr| if addr.is_ipv6() { 0 } else { 1 }),
+    }
+}
+
+/// Every address a proxy `server` name resolves to, with the in-scope
+/// `ip-version` applied (filter for `ipv4`/`ipv6`, order for the prefer
+/// values). Proxy server names go through `proxy-server-nameserver` when the
+/// caller scoped [`with_proxy_dns`], exactly like [`resolve`]; the OS resolver
+/// is only the fallback when DNS is off.
+pub(crate) async fn resolve_all(
+    server: &str,
+    port: u16,
+) -> Result<Vec<SocketAddr>, DialError> {
+    let ip_version = current_dialer().map(|options| options.ip_version).unwrap_or_default();
+    if let Ok(ip) = server.parse::<IpAddr>() {
+        if ip_version == IpVersion::V4Only && !ip.is_ipv4()
+            || ip_version == IpVersion::V6Only && !ip.is_ipv6()
+        {
+            return Err(DialError::Resolve {
+                host: server.to_string(),
+                source: io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("address does not match ip-version {}", ip_version.as_str()),
+                ),
+            });
+        }
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let dns = PROXY_DNS.try_with(|dns| dns.clone()).ok();
+    let mut addrs = if let Some(dns) = dns {
+        dns.resolve_proxy_server_for(server, ip_version)
+            .await
+            .map_err(|error| DialError::Resolve {
+                host: server.to_string(),
+                source: io::Error::other(error.to_string()),
+            })?
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect::<Vec<_>>()
+    } else {
+        tokio::net::lookup_host((server, port))
+            .await
+            .map_err(|source| DialError::Resolve {
+                host: server.to_string(),
+                source,
+            })?
+            .collect::<Vec<_>>()
+    };
+    order_addresses(&mut addrs, ip_version);
+    addrs.dedup();
+    if addrs.is_empty() {
+        return Err(DialError::Resolve {
+            host: server.to_string(),
+            source: io::Error::new(io::ErrorKind::NotFound, "resolved to no address"),
+        });
+    }
+    Ok(addrs)
+}
+
+fn required_system_family(
+    ip_version: IpVersion,
+    ipv6: bool,
+) -> Option<system_lookup::Family> {
+    match ip_version {
+        IpVersion::V4Only => Some(system_lookup::Family::V4),
+        IpVersion::V6Only => Some(system_lookup::Family::V6),
+        _ if !ipv6 => Some(system_lookup::Family::V4),
+        _ => None,
+    }
+}
+
+pub(crate) async fn lookup_direct_system(
+    host: &str,
+    port: u16,
+    ipv6: bool,
+) -> io::Result<Vec<SocketAddr>> {
+    lookup_direct_system_for_version(host, port, IpVersion::Dual, ipv6).await
+}
+
+async fn lookup_direct_system_for_version(
+    host: &str,
+    port: u16,
+    ip_version: IpVersion,
+    ipv6: bool,
+) -> io::Result<Vec<SocketAddr>> {
+    if let Some(family) = required_system_family(ip_version, ipv6) {
+        return system_lookup::lookup(host, port, family).await;
+    }
+    Ok(tokio::net::lookup_host((host, port)).await?.collect())
+}
+
+/// Resolve a DIRECT endpoint using its own resolver and address-family policy.
+/// Explicit hosts remain authoritative, even if none match the chosen family.
+pub(crate) async fn resolve_direct_addresses(
+    host: &str,
+    port: u16,
+    ip_version: IpVersion,
+    hosts: Option<&crate::dns::HostsTable>,
+    dns: Option<&crate::dns::DnsService>,
+    ipv6: bool,
+) -> Result<Vec<SocketAddr>, DialError> {
+    let resolve_error = |source| DialError::Resolve { host: host.to_string(), source };
+    if !ipv6 && ip_version == IpVersion::V6Only {
+        return Err(resolve_error(io::Error::new(io::ErrorKind::NotFound, "IPv6 is disabled")));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        let ip = ip.to_canonical();
+        if ip_version == IpVersion::V4Only && !ip.is_ipv4()
+            || ip_version == IpVersion::V6Only && !ip.is_ipv6()
+        {
+            return Err(resolve_error(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("address does not match ip-version {}", ip_version.as_str()),
+            )));
+        }
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let hosted = hosts.map(|hosts| hosts.lookup_ips(host)).unwrap_or_default();
+    let from_hosts = !hosted.is_empty();
+    let mut addrs: Vec<_> = if from_hosts {
+        hosted.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()
+    } else if let Some(dns) = dns {
+        dns.lookup_direct_name(host, ip_version)
+            .await
+            .map_err(|error| resolve_error(io::Error::other(error.to_string())))?
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect()
+    } else {
+        lookup_direct_system_for_version(host, port, ip_version, ipv6)
+            .await
+            .map_err(&resolve_error)?
+    };
+    for addr in &mut addrs {
+        let ip = addr.ip().to_canonical();
+        if ip != addr.ip() {
+            addr.set_ip(ip);
+        }
+    }
+    order_addresses(&mut addrs, ip_version);
+    addrs.dedup();
+    if addrs.is_empty() {
+        let reason = if from_hosts {
+            format!("hosts addresses do not match ip-version {}", ip_version.as_str())
+        } else {
+            "resolved to no address".to_string()
+        };
+        return Err(resolve_error(io::Error::new(io::ErrorKind::NotFound, reason)));
+    }
+    Ok(addrs)
+}
+
+async fn dial_direct(target: &Target) -> Result<Dialed, DialError> {
+    let options = current_dialer().unwrap_or_default();
+    let hosts = DIRECT_HOSTS.try_with(Arc::clone).ok();
+    let dns = PROXY_DNS.try_with(Arc::clone).ok();
+    let ipv6 = DIRECT_IPV6.try_with(|enabled| *enabled)
+        .unwrap_or_else(|_| dns.as_ref().is_none_or(|dns| dns.general_ipv6()));
+    let addrs = with_direct_stage(
+        DirectStage::Resolve,
+        resolve_direct_addresses(
+            &target.host,
+            target.port,
+            options.ip_version,
+            hosts.as_deref(),
+            dns.as_deref(),
+            ipv6,
+        ),
+    ).await?;
+    let prefer_primary = matches!(options.ip_version, IpVersion::V4Prefer | IpVersion::V6Prefer);
+    with_direct_stage(DirectStage::Connect, async {
+        if tcp_concurrent() {
+            let connect = |addr| {
+                let options = options.clone();
+                async move { dial_named_direct_address(addr, &options).await }
+            };
+            if prefer_primary {
+                if let Some(split) = addrs.iter().position(|addr| addr.is_ipv4() != addrs[0].is_ipv4()) {
+                    let (primary, secondary) = addrs.split_at(split);
+                    return race_direct_families(
+                        race_tcp_candidates(primary, &connect), race_tcp_candidates(secondary, &connect), true,
+                    ).await;
+                }
+            }
+            return race_tcp_candidates(&addrs, &connect).await;
+        }
+        dial_direct_candidates(&addrs, prefer_primary, |addr| dial_named_direct_address(addr, &options)).await
+    }).await
+}
+
+/// Keep each racing dial bounded. Dropping the set cancels outstanding
+/// socket connects as soon as an address succeeds or the caller times out.
+async fn race_tcp_candidates<T, F>(
+    addrs: &[SocketAddr],
+    connect: &impl Fn(SocketAddr) -> F,
+) -> Result<T, DialError>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T, DialError>> + Send + 'static,
+{
+    const CONCURRENT_ADDRESSES: usize = 8;
+    let mut addresses = addrs.iter().copied();
+    let mut pending = tokio::task::JoinSet::new();
+    let keepalive = TCP_KEEPALIVE.try_with(|settings| *settings).ok().flatten();
+    let mut last = None;
+    loop {
+        while pending.len() < CONCURRENT_ADDRESSES {
+            let Some(addr) = addresses.next() else { break };
+            pending.spawn(with_tcp_keepalive(keepalive, connect(addr)));
+        }
+        match pending.join_next().await {
+            Some(Ok(Ok(stream))) => return Ok(stream),
+            Some(Ok(Err(error))) => last = Some(error),
+            Some(Err(error)) => last = Some(DialError::Connect { addr: "resolved addresses".into(), source: io::Error::other(error) }),
+            None => return Err(last.unwrap_or_else(|| DialError::Connect {
+                addr: "resolved addresses".into(),
+                source: io::Error::new(io::ErrorKind::NotFound, "no address"),
+            })),
+        }
+    }
+}
+
+/// Try candidates within each address family in order, with both families
+/// sharing the caller's dial deadline. Callers pass a nonempty list grouped
+/// by address family, with the preferred family first.
+async fn dial_direct_candidates<T, F, Fut>(
+    addrs: &[SocketAddr],
+    prefer_primary: bool,
+    connect: F,
+) -> Result<T, DialError>
+where
+    F: Fn(SocketAddr) -> Fut,
+    Fut: Future<Output = Result<T, DialError>>,
+{
+    let first_family = addrs[0].is_ipv4();
+    let Some(split) = addrs.iter().position(|addr| addr.is_ipv4() != first_family) else {
+        return dial_direct_family(addrs, &connect).await;
+    };
+    let (primary, secondary) = addrs.split_at(split);
+    race_direct_families(
+        dial_direct_family(primary, &connect),
+        dial_direct_family(secondary, &connect),
+        prefer_primary,
+    )
+    .await
+}
+
+async fn dial_direct_family<T, Fut>(
+    addrs: &[SocketAddr],
+    connect: &impl Fn(SocketAddr) -> Fut,
+) -> Result<T, DialError>
+where
+    Fut: Future<Output = Result<T, DialError>>,
+{
+    let mut last = None;
+    for &addr in addrs {
+        match connect(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last = Some(error),
+        }
+    }
+    Err(last.expect("resolver returns at least one address"))
+}
+
+async fn dial_named_direct_address(
+    addr: SocketAddr,
+    options: &DialerOptions,
+) -> Result<Dialed, DialError> {
+    let options = merge_default_interface(options, addr.ip());
+    // Mihomo's Linux bind and mark controls skip non-global-unicast
+    // destinations, including loopback. Private unicast still uses them.
+    #[cfg(target_os = "linux")]
+    let options = if is_global_unicast(addr.ip()) {
+        options
+    } else {
+        DialerOptions { interface_name: None, routing_mark: 0, ..options }
+    };
+    // Android DIRECT may have to read a server greeting before it has
+    // anything to write. TCP_FASTOPEN_CONNECT can defer its SYN until write.
+    #[cfg(target_os = "android")]
+    let options = DialerOptions { tfo: false, ..options };
+    let stream = connect_socket(addr, &options)
+        .await
+        .map_err(|source| DialError::Connect { addr: addr.to_string(), source })?;
+    let _ = stream.set_nodelay(true);
+    Ok(Dialed { stream: Box::new(stream), server: addr })
+}
+
+/// Each address family dials independently. When a family is preferred,
+/// hold a successful secondary connection until the next 300 ms fallback tick
+/// or until the primary fails, following Mihomo's `dualStackDialContext`.
+async fn race_direct_families<T, E>(
+    primary: impl Future<Output = Result<T, E>>,
+    secondary: impl Future<Output = Result<T, E>>,
+    prefer_primary: bool,
+) -> Result<T, E> {
+    tokio::pin!(primary, secondary);
+    let interval = Duration::from_millis(300);
+    let mut fallback = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    let mut standby = None;
+    loop {
+        tokio::select! {
+            result = &mut primary => return match result {
+                Ok(stream) => Ok(stream),
+                Err(error) => match standby {
+                    Some(stream) => Ok(stream),
+                    None => secondary.await.or(Err(error)),
+                },
+            },
+            result = &mut secondary, if standby.is_none() => match result {
+                Ok(stream) if prefer_primary => standby = Some(stream),
+                Ok(stream) => return Ok(stream),
+                Err(_) => return primary.await,
+            },
+            _ = fallback.tick(), if prefer_primary => if let Some(stream) = standby.take() {
+                return Ok(stream);
+            },
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_global_unicast(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && match ip {
+            IpAddr::V4(ip) => !ip.is_broadcast() && !ip.is_link_local(),
+            IpAddr::V6(ip) => !ip.is_unicast_link_local(),
+        }
+}
+
+/// Resolve the server name once, applying the in-scope `ip-version`.
+pub(crate) async fn resolve(server: &str, port: u16) -> Result<SocketAddr, DialError> {
+    resolve_all(server, port)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| DialError::Resolve {
+            host: server.to_string(),
+            source: io::Error::new(io::ErrorKind::NotFound, "resolved to no address"),
+        })
+}
+
+pub(crate) async fn connect_tcp(server: &str, port: u16) -> Result<TcpStream, DialError> {
+    let options = current_dialer().unwrap_or_default();
+    let connect = |addr: SocketAddr| {
+        let options = options.clone();
+        async move {
+            connect_resolved(addr, &options).await
+                .map_err(|source| DialError::Connect { addr: addr.to_string(), source })
+        }
+    };
+    let stream = if tcp_concurrent() {
+        race_tcp_candidates(&resolve_all(server, port).await?, &connect).await?
+    } else {
+        connect(resolve(server, port).await?).await?
+    };
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
+/// Connect with the BasicOption socket knobs. With no options set this is
+/// tokio's own connect; otherwise the socket is created through `socket2`, the
+/// options are applied and the non-blocking connect is awaited by tokio.
+async fn connect_resolved(
+    addr: SocketAddr,
+    options: &DialerOptions,
+) -> io::Result<TcpStream> {
+    let options = merge_default_interface(options, addr.ip());
+    connect_socket(addr, &options).await
+}
+
+async fn connect_socket(addr: SocketAddr, options: &DialerOptions) -> io::Result<TcpStream> {
+    let stream = if options == &DialerOptions::default() {
+        TcpStream::connect(addr).await?
+    } else {
+        dial_socket(addr, options, apply_tfo)?.connect(addr).await?
+    };
+    let keepalive = TCP_KEEPALIVE.try_with(|settings| *settings).ok().flatten();
+    apply_tcp_keepalive(&stream, keepalive);
+    Ok(stream)
+}
+
+/// DIRECT TCP dial that honours the process-wide physical-interface binding
+/// (the TUN anti-loop path).
+pub(crate) async fn connect_bound(addr: SocketAddr) -> io::Result<TcpStream> {
+    connect_resolved(addr, &DialerOptions::default()).await
+}
+
+/// Dial a nonempty set of built-in DIRECT targets with the same socket
+/// controls as a single bound connection.
+pub(crate) async fn connect_bound_candidates(
+    mut addrs: Vec<SocketAddr>,
+) -> Result<TcpStream, DialError> {
+    for addr in &mut addrs {
+        let ip = addr.ip().to_canonical();
+        if ip != addr.ip() {
+            addr.set_ip(ip);
+        }
+    }
+    order_addresses(&mut addrs, IpVersion::Dual);
+    addrs.dedup();
+    let connect = |addr: SocketAddr| async move {
+        connect_bound(addr)
+            .await
+            .map_err(|source| DialError::Connect { addr: addr.to_string(), source })
+    };
+    if tcp_concurrent() {
+        race_tcp_candidates(&addrs, &connect).await
+    } else {
+        dial_direct_candidates(&addrs, false, connect).await
+    }
+}
+
+/// [`connect_bound`] for a name or literal address.
+pub(crate) async fn connect_bound_str(host: &str, port: u16) -> io::Result<TcpStream> {
+    if let Ok(addr) = host.parse::<SocketAddr>() {
+        return connect_bound(addr).await;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return connect_bound(SocketAddr::new(ip, port)).await;
+    }
+    let mut addrs = tokio::net::lookup_host((host, port)).await?;
+    let mut last = io::Error::new(io::ErrorKind::NotFound, format!("{host} resolved to no address"));
+    for addr in addrs.by_ref() {
+        match connect_bound(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
+}
+
+/// Bind a UDP socket with the in-scope BasicOption knobs (interface-name and
+/// routing-mark; tfo/mptcp are TCP-only).
+pub(crate) async fn bind_udp(addr: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
+    let options = merge_default_interface(&current_dialer().unwrap_or_default(), addr.ip());
+    if options == DialerOptions::default() {
+        return tokio::net::UdpSocket::bind(addr).await;
+    }
+    let socket = udp_socket_std(addr, &options)?;
+    tokio::net::UdpSocket::from_std(socket)
+}
+
+/// [`bind_udp`] for the `"0.0.0.0:0"` / `"[::]:0"` literals the outbounds use.
+pub(crate) async fn bind_udp_str(bind: &str) -> io::Result<tokio::net::UdpSocket> {
+    let addr: SocketAddr = bind.parse().map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidInput, format!("invalid bind address '{bind}'"))
+    })?;
+    bind_udp(addr).await
+}
+
+/// Bind a local UDP socket for a direct route. Mihomo chooses the interface
+/// using the remote address and leaves loopback datagrams unbound to an interface.
+pub(crate) async fn bind_direct_udp(
+    destination: SocketAddr,
+    proxy: Option<&Proxy>,
+) -> io::Result<tokio::net::UdpSocket> {
+    let bind = if destination.is_ipv4() {
+        SocketAddr::from(([0; 4], 0))
+    } else {
+        SocketAddr::from(([0; 8], 0))
+    };
+    let Some(proxy) = proxy else { return bind_udp(bind).await };
+    let mut options = merge_default_interface(&proxy.dialer, destination.ip());
+    if destination.ip().to_canonical().is_loopback() {
+        options.interface_name = None;
+    }
+    let socket = udp_socket_with_options(bind, &options)?;
+    socket.set_nonblocking(true)?;
+    tokio::net::UdpSocket::from_std(socket.into())
+}
+
+/// The raw bound socket for QUIC endpoints, which need to own the socket.
+pub(crate) fn udp_socket_std(addr: SocketAddr, options: &DialerOptions) -> io::Result<std::net::UdpSocket> {
+    let socket = build_udp_socket(addr, options)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
+}
+
+/// A bound UDP socket that stays in blocking mode (mKCP's packet loop uses
+/// `set_read_timeout` + blocking reads).
+pub(crate) fn udp_socket_std_blocking(
+    addr: SocketAddr,
+    options: &DialerOptions,
+) -> io::Result<std::net::UdpSocket> {
+    let socket = build_udp_socket(addr, options)?;
+    Ok(socket.into())
+}
+
+fn build_udp_socket(addr: SocketAddr, options: &DialerOptions) -> io::Result<socket2::Socket> {
+    let options = merge_default_interface(options, addr.ip());
+    udp_socket_with_options(addr, &options)
+}
+
+fn udp_socket_with_options(addr: SocketAddr, options: &DialerOptions) -> io::Result<socket2::Socket> {
+    let domain = if addr.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    apply_interface(&socket, addr, options.interface_name.as_deref())?;
+    apply_routing_mark(&socket, options.routing_mark)?;
+    socket.bind(&addr.into())?;
+    Ok(socket)
+}
+
+/// A blocking TCP connection with the process-wide interface binding (provider
+/// downloads and other synchronous kernel-originated requests).
+pub(crate) fn tcp_stream_std_blocking(
+    addr: SocketAddr,
+    timeout: Duration,
+) -> io::Result<std::net::TcpStream> {
+    let options = merge_default_interface(&DialerOptions::default(), addr.ip());
+    let domain = if addr.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    apply_interface(&socket, addr, options.interface_name.as_deref())?;
+    apply_routing_mark(&socket, options.routing_mark)?;
+    socket.connect_timeout(&addr.into(), timeout)?;
+    Ok(socket.into())
+}
+
+/// Create a non-blocking TCP socket using the caller's effective options.
+fn dial_socket(
+    addr: SocketAddr,
+    options: &DialerOptions,
+    configure_tfo: impl FnOnce(&socket2::Socket, bool),
+) -> io::Result<tokio::net::TcpSocket> {
+    let domain = if addr.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let protocol = mptcp_protocol(options.mptcp);
+    let socket = match socket2::Socket::new(domain, socket2::Type::STREAM, Some(protocol)) {
+        Ok(socket) => socket,
+        Err(error) if options.mptcp => {
+            // Go's net package falls back to TCP when the MPTCP protocol is
+            // not available; keep the configuration usable the same way.
+            tracing::warn!("mptcp: socket creation failed ({error}); falling back to TCP");
+            socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?
+        }
+        Err(error) => return Err(error),
+    };
+    apply_interface(&socket, addr, options.interface_name.as_deref())?;
+    apply_routing_mark(&socket, options.routing_mark)?;
+    configure_tfo(&socket, options.tfo);
+    socket.set_nonblocking(true)?;
+    let std_stream: std::net::TcpStream = socket.into();
+    Ok(tokio::net::TcpSocket::from_std_stream(std_stream))
+}
+
+fn mptcp_protocol(enabled: bool) -> socket2::Protocol {
+    if !enabled {
+        return socket2::Protocol::TCP;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // `IPPROTO_MPTCP`; the kernel falls back to TCP when the stack does
+        // not implement it.
+        socket2::Protocol::from(262)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        warn_once(
+            "mptcp",
+            "multipath TCP is not available on this platform; the connection uses TCP",
+        );
+        socket2::Protocol::TCP
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn apply_interface(
+    socket: &socket2::Socket,
+    _addr: SocketAddr,
+    name: Option<&str>,
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let Some(name) = name else {
+        return Ok(());
+    };
+    let bytes = name.as_bytes();
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            bytes.as_ptr().cast(),
+            bytes.len() as libc::socklen_t,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn apply_interface(
+    socket: &socket2::Socket,
+    addr: SocketAddr,
+    name: Option<&str>,
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let Some(name) = name else {
+        return Ok(());
+    };
+    let c_name = std::ffi::CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interface name has a NUL"))?;
+    let index = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+    if index == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Darwin binds sockets with IP_BOUND_IF / IPV6_BOUND_IF rather than
+    // SO_BINDTODEVICE.
+    const IP_BOUND_IF: libc::c_int = 25;
+    const IPV6_BOUND_IF: libc::c_int = 125;
+    let (level, option) = if addr.is_ipv4() {
+        (libc::IPPROTO_IP, IP_BOUND_IF)
+    } else {
+        (libc::IPPROTO_IPV6, IPV6_BOUND_IF)
+    };
+    let index = index as libc::c_int;
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            level,
+            option,
+            (&index as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn apply_interface(
+    socket: &socket2::Socket,
+    addr: SocketAddr,
+    name: Option<&str>,
+) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    let Some(name) = name else {
+        return Ok(());
+    };
+    // Winsock `IP_UNICAST_IF` takes the interface index in network byte order
+    // for IPv4 and host byte order for IPv6.
+    const IPPROTO_IP: i32 = 0;
+    const IPPROTO_IPV6: i32 = 41;
+    const IP_UNICAST_IF: i32 = 31;
+    const IPV6_UNICAST_IF: i32 = 31;
+
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn if_nametoindex(name: *const i8) -> u32;
+        fn ConvertInterfaceAliasToLuid(name: *const u16, luid: *mut u64) -> u32;
+        fn ConvertInterfaceLuidToIndex(luid: *const u64, index: *mut u32) -> u32;
+    }
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn setsockopt(
+            socket: usize,
+            level: i32,
+            option: i32,
+            value: *const i8,
+            length: i32,
+        ) -> i32;
+    }
+
+    let c_name = std::ffi::CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interface name has a NUL"))?;
+    let mut index = unsafe { if_nametoindex(c_name.as_ptr()) };
+    if index == 0 {
+        // Get-NetRoute and the user-facing interface list return Unicode
+        // aliases, while if_nametoindex accepts system interface names.
+        let alias: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut luid = 0;
+        let result = unsafe { ConvertInterfaceAliasToLuid(alias.as_ptr(), &mut luid) };
+        if result != 0 {
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!(
+                "interface-name {name:?}: {}", io::Error::from_raw_os_error(result as i32)
+            )));
+        }
+        let result = unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) };
+        if result != 0 {
+            return Err(io::Error::from_raw_os_error(result as i32));
+        }
+    }
+    let (level, option, value) = if addr.is_ipv4() {
+        (IPPROTO_IP, IP_UNICAST_IF, index.to_be())
+    } else {
+        (IPPROTO_IPV6, IPV6_UNICAST_IF, index)
+    };
+    let result = unsafe {
+        setsockopt(
+            socket.as_raw_socket() as usize,
+            level,
+            option,
+            (&value as *const u32).cast(),
+            std::mem::size_of::<u32>() as i32,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn apply_interface(
+    _socket: &socket2::Socket,
+    _addr: SocketAddr,
+    name: Option<&str>,
+) -> io::Result<()> {
+    match name {
+        None => Ok(()),
+        Some(name) => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "interface-name '{name}' is not implemented on this platform (Linux SO_BINDTODEVICE, macOS IP_BOUND_IF and Windows IP_UNICAST_IF are the implemented bindings)"
+            ),
+        )),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn apply_routing_mark(socket: &socket2::Socket, mark: u32) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    if mark == 0 {
+        return Ok(());
+    }
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_MARK,
+            (&mark as *const u32).cast(),
+            std::mem::size_of::<u32>() as libc::socklen_t,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apply_routing_mark(_socket: &socket2::Socket, mark: u32) -> io::Result<()> {
+    if mark != 0 {
+        warn_once(
+            "routing-mark",
+            "routing mark on sockets is not supported on this platform (the pinned dialer also only logs this)",
+        );
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn apply_tfo(socket: &socket2::Socket, enabled: bool) {
+    use std::os::fd::AsRawFd;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const OPTION: (libc::c_int, &str) = (30, "TCP_FASTOPEN_CONNECT");
+    #[cfg(target_os = "macos")]
+    const OPTION: (libc::c_int, &str) = (0x105, "TCP_FASTOPEN");
+    #[cfg(target_os = "macos")]
+    static OPTION_UNAVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    #[cfg(target_os = "macos")]
+    if OPTION_UNAVAILABLE.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    static REJECTION_REPORTED: std::sync::Once = std::sync::Once::new();
+    configure_tfo_option(enabled, OPTION.1, &REJECTION_REPORTED, || {
+        let enabled: libc::c_int = 1;
+        let result = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                OPTION.0,
+                (&enabled as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            let error = io::Error::last_os_error();
+            #[cfg(target_os = "macos")]
+            if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOPROTOOPT | libc::EOPNOTSUPP)) {
+                OPTION_UNAVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            Err(error)
+        }
+    });
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", test))]
+fn configure_tfo_option(
+    enabled: bool,
+    option: &str,
+    rejection_reported: &std::sync::Once,
+    set_option: impl FnOnce() -> io::Result<()>,
+) {
+    if !enabled {
+        return;
+    }
+    if let Err(error) = set_option() {
+        // tfo-go falls back to a normal connect when the option is rejected.
+        rejection_reported.call_once(|| tracing::warn!(
+            option,
+            reason = %error,
+            "TCP Fast Open socket option rejected; using a regular TCP connection"
+        ));
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+fn apply_tfo(_socket: &socket2::Socket, enabled: bool) {
+    if enabled {
+        // Never a silent success: a configuration that asks for TFO on a
+        // platform this dialer cannot express it on is logged once and uses a
+        // normal connect, the same fallback tfo-go uses.
+        warn_once(
+            "tfo",
+            if cfg!(windows) {
+                "Windows TCP Fast Open requires sending initial data with ConnectEx; this dialer uses a regular TCP connection"
+            } else {
+                "TCP Fast Open is unavailable in the dialer on this platform; using a regular TCP connection"
+            },
+        );
+    }
+}
+
+/// Upstream logs an unsupported platform knob once; do the same instead of
+/// rejecting a configuration the pinned engine accepts.
+fn warn_once(key: &'static str, message: &str) {
+    static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<&'static str>>> =
+        std::sync::OnceLock::new();
+    let warned = WARNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let mut guard = warned
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.insert(key) {
+        tracing::warn!("{message}");
+    }
+}
+
+pub(crate) fn handshake(protocol: &'static str, source: io::Error) -> DialError {
+    DialError::Handshake { protocol, source }
+}
+
+/// `base64(user:pass)` for HTTP Proxy-Authorization.
+/// `base64` for the HTTP and WebSocket handshakes (public for the fixtures).
+pub fn http_pub_base64(input: &[u8]) -> String {
+    base64(input)
+}
+
+pub(crate) fn base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(triple >> 18) as usize & 63] as char);
+        out.push(TABLE[(triple >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(triple >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[triple as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn tfo_rejection_warns_once_and_the_socket_transfers_both_ways() {
+        use std::fmt::Write as _;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Level, Metadata, Subscriber};
+
+        #[derive(Default)]
+        struct Fields(String);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                write!(self.0, " {}={value:?}", field.name()).unwrap();
+            }
+        }
+
+        struct Diagnostics(Arc<Mutex<Vec<(Level, String)>>>);
+        impl Subscriber for Diagnostics {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                *metadata.level() <= Level::INFO
+            }
+            fn new_span(&self, _span: &Attributes<'_>) -> Id { Id::from_u64(1) }
+            fn record(&self, _span: &Id, _values: &Record<'_>) {}
+            fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+            fn enter(&self, _span: &Id) {}
+            fn exit(&self, _span: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut fields = Fields::default();
+                event.record(&mut fields);
+                self.0.lock().unwrap().push((*event.metadata().level(), fields.0));
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let options = DialerOptions { tfo: true, ..DialerOptions::default() };
+        let diagnostics = Arc::new(Mutex::new(Vec::new()));
+        let rejection_reported = std::sync::Once::new();
+        let socket = tracing::subscriber::with_default(Diagnostics(diagnostics.clone()), || {
+            let make_socket = || dial_socket(addr, &options, |_socket, enabled| {
+                configure_tfo_option(enabled, "TCP_FASTOPEN_CONNECT", &rejection_reported, || {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "fixture rejected option"))
+                });
+            }).unwrap();
+            let socket = make_socket();
+            drop(make_socket());
+            socket
+        });
+        {
+            let events = diagnostics.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            let (level, message) = &events[0];
+            assert_eq!(*level, Level::WARN);
+            assert!(message.contains("TCP_FASTOPEN_CONNECT"));
+            assert!(message.contains("fixture rejected option"));
+            assert!(message.contains("using a regular TCP connection"));
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut client = socket.connect(addr).await.unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut payload = [0u8; 4];
+            client.write_all(b"ping").await.unwrap();
+            peer.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"ping");
+            peer.write_all(b"pong").await.unwrap();
+            client.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"pong");
+        }).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_resolution_timeout_survives_an_enclosing_deadline() {
+        let timeout = Duration::from_secs(1);
+        let result = with_dial_timeout(timeout, async {
+            with_dial_timeout(
+                timeout * 2,
+                with_direct_stage(DirectStage::Resolve, async {
+                    with_direct_stage(DirectStage::Connect, std::future::pending::<()>()).await;
+                }),
+            ).await
+        }).await;
+
+        assert!(matches!(result, Err(DialError::DirectResolveTimeout(limit)) if limit == timeout));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_connect_timeout_uses_the_budget_remaining_after_resolution() {
+        let timeout = Duration::from_secs(1);
+        let start = tokio::time::Instant::now();
+        let result = with_dial_timeout(timeout, async {
+            let address = with_direct_stage(DirectStage::Resolve, async {
+                tokio::time::sleep(Duration::from_millis(750)).await;
+                SocketAddr::from(([127, 0, 0, 1], 443))
+            }).await;
+            assert_eq!(address.port(), 443);
+            with_direct_stage(DirectStage::Connect, std::future::pending::<()>()).await;
+        }).await;
+
+        assert!(matches!(result, Err(DialError::DirectConnectTimeout(limit)) if limit == timeout));
+        assert_eq!(start.elapsed(), timeout);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_stage_clears_after_success_or_a_nested_timeout() {
+        let timeout = Duration::from_secs(3);
+        let result = with_dial_timeout(timeout, async {
+            with_direct_stage(DirectStage::Connect, async {}).await;
+            let inner = with_dial_timeout(
+                Duration::from_secs(1),
+                with_direct_stage(DirectStage::Resolve, std::future::pending::<()>()),
+            ).await;
+            assert!(matches!(inner, Err(DialError::DirectResolveTimeout(_))));
+            // A later proxy handshake has its own generic failure.
+            std::future::pending::<()>().await;
+        }).await;
+
+        assert!(matches!(result, Err(DialError::Timeout(limit)) if limit == timeout));
+    }
+
+    #[tokio::test]
+    async fn named_direct_does_not_resolve_past_a_hosts_family_mismatch() {
+        let yaml = "hosts: {localhost: 127.0.0.1}";
+        let config = crate::load_config(yaml, "test").unwrap().config;
+        let hosts = Arc::new(crate::dns::HostsTable::build(&config.hosts, false).unwrap());
+        let result = resolve_direct_addresses(
+            "localhost", 80, IpVersion::V6Only, Some(&hosts), None, true,
+        ).await;
+        let error = result.expect_err("the configured IPv4 address rules out an IPv6 dial");
+        assert!(error.to_string().contains("hosts addresses do not match ip-version ipv6"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn named_direct_falls_back_while_the_preferred_family_is_pending() {
+        let start = tokio::time::Instant::now();
+        let chosen = race_direct_families(
+            std::future::pending::<Result<_, ()>>(),
+            async {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                Ok("secondary")
+            },
+            true,
+        )
+        .await;
+        assert_eq!(chosen, Ok("secondary"));
+        assert_eq!(start.elapsed(), Duration::from_millis(300));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn named_direct_respects_preference_and_keeps_dual_mode_unbiased() {
+        let start = tokio::time::Instant::now();
+        let chosen = race_direct_families(
+            async {
+                tokio::time::sleep(Duration::from_millis(90)).await;
+                Ok::<_, ()>("preferred")
+            },
+            async { Ok("secondary") },
+            true,
+        )
+        .await;
+        assert_eq!(chosen, Ok("preferred"));
+        assert_eq!(start.elapsed(), Duration::from_millis(90));
+
+        let start = tokio::time::Instant::now();
+        let chosen = race_direct_families(
+            std::future::pending::<Result<_, ()>>(),
+            async { Ok("secondary") },
+            false,
+        )
+        .await;
+        assert_eq!(chosen, Ok("secondary"));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn system_direct_respects_disabled_ipv6_even_if_ipv6_would_dial_faster() {
+        let a: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        let aaaa: SocketAddr = "[::1]:80".parse().unwrap();
+
+        for (ipv6_enabled, expected) in [(false, a), (true, aaaa)] {
+            // The fake native resolver only returns candidates for the family
+            // it was asked for. The dial race does not filter candidates.
+            let hint = required_system_family(IpVersion::Dual, ipv6_enabled);
+            let candidates: Vec<_> = [aaaa, a].into_iter()
+                .filter(|addr| hint.is_none_or(|family| family.matches(addr)))
+                .collect();
+            let selected = dial_direct_candidates(&candidates, false, |addr| async move {
+                if addr == a {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Ok(addr)
+            }).await.unwrap();
+            assert_eq!(selected, expected);
+        }
+    }
+
+    #[test]
+    fn system_direct_selects_native_hints_only_when_bound_to_one_family() {
+        use system_lookup::Family::{V4, V6};
+        assert_eq!(required_system_family(IpVersion::V4Only, true), Some(V4));
+        assert_eq!(required_system_family(IpVersion::V6Only, true), Some(V6));
+        for version in [IpVersion::Dual, IpVersion::V4Prefer, IpVersion::V6Prefer] {
+            assert_eq!(required_system_family(version, false), Some(V4));
+            assert_eq!(required_system_family(version, true), None);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_candidates_try_the_other_family_within_the_caller_deadline() {
+        let ipv4: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        let ipv6: SocketAddr = "[::1]:80".parse().unwrap();
+        let addrs = [ipv4, ipv6];
+        let deadline = Duration::from_millis(100);
+        let started = tokio::time::Instant::now();
+        let selected = tokio::time::timeout(
+            deadline,
+            dial_direct_candidates(&addrs, false, |addr| async move {
+                if addr == ipv4 {
+                    return std::future::pending().await;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                Ok(addr)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(selected, ipv6);
+        assert_eq!(started.elapsed(), Duration::from_millis(25));
+
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            deadline,
+            dial_direct_candidates(&addrs, false, |_| {
+                std::future::pending::<Result<(), DialError>>()
+            }),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(started.elapsed(), deadline);
+    }
+
+    #[tokio::test]
+    async fn direct_candidates_exhaust_both_families_before_failing() {
+        let addrs: Vec<SocketAddr> = ["127.0.0.2:80", "127.0.0.1:80", "[::1]:80"]
+            .into_iter()
+            .map(|addr| addr.parse().unwrap())
+            .collect();
+        let attempted = std::cell::RefCell::new(Vec::new());
+        let result = dial_direct_candidates(&addrs, false, |addr| {
+            attempted.borrow_mut().push(addr);
+            std::future::ready(Err::<(), _>(DialError::Connect {
+                addr: addr.to_string(),
+                source: io::ErrorKind::ConnectionRefused.into(),
+            }))
+        })
+        .await;
+        let attempted = attempted.into_inner();
+        let ipv4: Vec<_> = attempted.iter().copied().filter(SocketAddr::is_ipv4).collect();
+        let ipv6: Vec<_> = attempted.iter().copied().filter(SocketAddr::is_ipv6).collect();
+        assert_eq!(ipv4, addrs[..2]);
+        assert_eq!(ipv6, addrs[2..]);
+        assert!(matches!(result, Err(DialError::Connect { addr, .. }) if addr == addrs[1].to_string()));
+    }
+
+    #[test]
+    fn named_direct_classifies_addresses_for_linux_socket_controls() {
+        for ip in ["0.0.0.0", "127.0.0.1", "::1", "::ffff:127.0.0.1", "255.255.255.255",
+            "169.254.20.1", "fe80::1234", "224.0.0.1", "ff02::1", "::"]
+        {
+            assert!(!is_global_unicast(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["1.1.1.1", "192.168.1.1", "2400:3200::1", "fd00::1"] {
+            assert!(is_global_unicast(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn named_direct_linux_can_reach_loopback_with_interface_and_mark_options() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        let options = DialerOptions {
+            interface_name: Some("does_not_exist".to_string()),
+            routing_mark: 32,
+            ..Default::default()
+        };
+        let dialed = dial_named_direct_address(target, &options).await.unwrap();
+        assert_eq!(dialed.server, target);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn tcp_keepalive_from_config_is_applied_only_to_its_dials() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let setting = |yaml| crate::load_config(yaml, "test").unwrap().config.tcp_keepalive;
+        for (keepalive, expected) in [
+            (setting("keep-alive-idle: 60\nkeep-alive-interval: 30\n"), Some((60, 30))),
+            (setting("keep-alive-idle: 0\n"), Some((15, 15))),
+            (setting("keep-alive-idle: 60\ndisable-keep-alive: true\n"), None),
+            (None, None),
+        ] {
+            let (result, peer) = tokio::join!(
+                with_tcp_keepalive(keepalive, connect_bound(address)),
+                listener.accept(),
+            );
+            let stream = result.unwrap();
+            let _peer = peer.unwrap();
+            let socket = socket2::SockRef::from(&stream);
+            assert_eq!(socket.keepalive().unwrap(), expected.is_some());
+            if let Some((idle, interval)) = expected {
+                assert_eq!(socket.tcp_keepalive_time().unwrap(), Duration::from_secs(idle));
+                assert_eq!(socket.tcp_keepalive_interval().unwrap(), Duration::from_secs(interval));
+            }
+        }
+    }
+
+    #[test]
+    fn base64_matches_rfc4648() {
+        for (raw, encoded) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("user:pa ss", "dXNlcjpwYSBzcw=="),
+        ] {
+            assert_eq!(base64(raw.as_bytes()), encoded);
+        }
+    }
+
+    #[test]
+    fn socks_address_forms() {
+        assert_eq!(
+            SocksAddr::encode(&Target {
+                host: "1.2.3.4".into(),
+                port: 80
+            }),
+            vec![1, 1, 2, 3, 4, 0, 80]
+        );
+        assert_eq!(
+            SocksAddr::encode(&Target {
+                host: "a.example".into(),
+                port: 443
+            }),
+            vec![3, 9, b'a', b'.', b'e', b'x', b'a', b'm', b'p', b'l', b'e', 1, 187]
+        );
+        let v6 = SocksAddr::encode(&Target {
+            host: "::1".into(),
+            port: 1,
+        });
+        assert_eq!(v6[0], 4);
+        assert_eq!(v6.len(), 19);
+    }
+
+    #[tokio::test]
+    async fn default_interface_can_be_installed_and_cleared() {
+        let interface = "billow-missing";
+        set_default_interface(Some(interface.to_string()));
+        assert_eq!(default_interface().as_deref(), Some(interface));
+        let remote = "192.0.2.1".parse().unwrap();
+        let merged = merge_default_interface(&DialerOptions::default(), remote);
+        for ip in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            assert!(merge_default_interface(&DialerOptions::default(), ip.parse().unwrap()).interface_name.is_none());
+        }
+        assert_eq!(merged.interface_name.as_deref(), Some(interface));
+        // A per-proxy value wins over the process default.
+        let configured = DialerOptions {
+            interface_name: Some("en0".to_string()),
+            ..DialerOptions::default()
+        };
+        assert_eq!(
+            merge_default_interface(&configured, remote).interface_name.as_deref(),
+            Some("en0")
+        );
+        // For a named direct link-local dial, the caller clears the
+        // interface before entering this socket constructor.
+        let link_local = "169.254.10.1:80".parse().unwrap();
+        let options = DialerOptions { ip_version: IpVersion::V4Only, ..Default::default() };
+        let socket = dial_socket(link_local, &options, apply_tfo);
+        set_default_interface(None);
+        assert!(socket.is_ok(), "{socket:?}");
+        assert!(default_interface().is_none());
+    }
+
+    /// Local services remain reachable when the TUN selects a physical interface.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn direct_loopback_dial_bypasses_the_process_interface() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        set_default_interface(Some("en0".to_string()));
+        let dialed = connect_bound(addr).await;
+        set_default_interface(None);
+        assert!(dialed.is_ok(), "{dialed:?}");
+        listener.accept().await.unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn blocking_udp_helper_stays_blocking_and_binds_the_interface() {
+        set_default_interface(Some("lo0".to_string()));
+        let socket = udp_socket_std_blocking(
+            "0.0.0.0:0".parse().unwrap(),
+            &DialerOptions::default(),
+        );
+        set_default_interface(None);
+        let socket = socket.expect("blocking UDP bind with the interface");
+        use std::os::fd::AsRawFd;
+        let flags = unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(flags & libc::O_NONBLOCK, 0, "mKCP needs blocking reads");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn blocking_tcp_helper_connects_on_the_process_interface() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = std::thread::spawn(move || listener.accept().unwrap().0);
+        set_default_interface(Some("lo0".to_string()));
+        let stream = tcp_stream_std_blocking(addr, Duration::from_secs(2));
+        set_default_interface(None);
+        let _peer = accept.join().unwrap();
+        assert!(stream.is_ok(), "{stream:?}");
+    }
+}

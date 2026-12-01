@@ -1,0 +1,79 @@
+[
+  {
+    "id": "host/subscription-import-and-refresh",
+    "source": "src-tauri/src/profile.rs",
+    "verification": "From the installed app, activate the same subscription, verify the marked exit, refresh the subscription, then repeat with an invalid response",
+    "evidenceType": "package",
+    "cases": ["activate", "refresh", "refresh-failure-keeps-active"]
+  },
+  {
+    "id": "host/system-proxy",
+    "source": "src-tauri/src/takeover.rs",
+    "verification": "Observe traffic from a second app after enabling the system proxy, then verify cleanup after disconnect and failed startup",
+    "evidenceType": "package",
+    "platforms": ["windows", "macos", "linux"],
+    "platformBasis": "The desktop system proxy is an OS-specific takeover in src-tauri/src/takeover.rs. Android and iOS takeover is recorded under their system VPN entries.",
+    "cases": ["takeover-traffic", "disconnect-cleanup", "startup-failure-cleanup"]
+  },
+  {
+    "id": "host/desktop-tun",
+    "source": "tool/engine-switch.md",
+    "verification": "Use the shipped kernel with a real desktop TUN interface; compare TCP, UDP, DNS hijack, and teardown",
+    "evidenceType": "package",
+    "platforms": ["windows", "macos", "linux"],
+    "platformBasis": "The standalone desktop TUN implementations and platform tests are under native-kernel/crates/billow-kernel/src/desktop_tun and tests/desktop_tunnel.rs.",
+    "cases": ["tcp", "udp", "dns", "route-and-interface-cleanup"]
+  },
+  {
+    "id": "host/android-system-vpn",
+    "source": "tool/engine-switch.md",
+    "verification": "Install the APK, establish the VpnService, verify traffic from a controlled app, and compare reconnect, revoke and policy results",
+    "evidenceType": "device",
+    "platforms": ["android"],
+    "platformBasis": "Android VpnService and package attribution are Android app platform capabilities.",
+    "cases": ["tcp", "udp", "dns", "app-attribution", "selective-takeover", "revoke-and-reconnect"]
+  },
+  {
+    "id": "host/ios-packet-tunnel",
+    "source": "tool/ios/verify-device.md",
+    "verification": "Install the signed app and use the real Packet Tunnel; observe data from a second app and verify configuration reload and recovery",
+    "evidenceType": "device",
+    "platforms": ["ios"],
+    "platformBasis": "Packet Tunnel is the iOS VPN platform entry in src-tauri/gen/apple/network-extension.",
+    "cases": ["tcp", "udp", "dns", "geo-and-https-providers", "recovery"]
+  },
+  {
+    "id": "behavior/sniffer-quic",
+    "source": "hub/executor/executor.go",
+    "verification": "Send a controlled QUIC connection with a known server name and observe the rule hit and chosen exit",
+    "history": { "status": "source-reported-gap", "refs": ["native-kernel/crates/billow-kernel/src/sniff.rs:88"] }
+  },
+  {
+    "id": "behavior/sniffer-rule-domain-filters",
+    "source": "config/config.go",
+    "verification": "Exercise force-domain and skip-domain with matching and non-matching geosite and rule-set entries",
+    "history": { "status": "source-reported-gap", "refs": ["native-kernel/crates/billow-kernel/src/sniff.rs:58"] }
+  },
+  {
+    "id": "behavior/dns-respect-rules-udp",
+    "source": "config/config.go",
+    "verification": "Route a UDP nameserver through a proxy rule, compare the DNS answer and the peer that receives the datagram",
+    "history": { "status": "source-reported-gap", "refs": ["native-kernel/crates/billow-kernel/src/dns.rs:545"] }
+  },
+  {
+    "id": "behavior/mixed-http-connect",
+    "source": "listener/inbound/mixed.go:66",
+    "verification": "Open a tagged HTTP CONNECT through each engine's mixed listener and compare the actual echo receipt"
+  },
+  {
+    "id": "behavior/mixed-http-forward",
+    "source": "listener/inbound/mixed.go:66",
+    "verification": "Send a tagged ordinary HTTP proxy request through each mixed listener and compare the actual echo receipt"
+  },
+  {
+    "id": "behavior/http-connect-reject-framing",
+    "source": "listener/inbound/http.go",
+    "verification": "Compare the client response status, close and error for an HTTP CONNECT rejected by the same rule, separately from the blocked exit observation",
+    "history": { "status": "prior-normalized-difference", "refs": ["tool/kernel-compat/t24-differential.mjs"] }
+  }
+]
