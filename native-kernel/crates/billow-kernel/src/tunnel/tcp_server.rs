@@ -127,6 +127,7 @@ impl From<TcpSegment<'_>> for IncomingSegment {
 /// The kernel side of one tunnel TCP connection.
 pub struct ServerTcp {
     cfg: ServerConfig,
+    buffer_limit: Option<usize>,
     state: ServerState,
     snd_una: u32,
     snd_nxt: u32,
@@ -160,8 +161,17 @@ impl ServerTcp {
     /// Accept one SYN: the sequence numbers and the peer's window follow the
     /// segment, the SYN-ACK is produced by the next [`ServerTcp::poll_transmit`].
     pub fn accept(cfg: ServerConfig, syn: &TcpSegment<'_>) -> ServerTcp {
+        Self::accept_with_buffer_limit(cfg, syn, None)
+    }
+
+    pub(super) fn accept_with_buffer_limit(
+        cfg: ServerConfig,
+        syn: &TcpSegment<'_>,
+        buffer_limit: Option<usize>,
+    ) -> ServerTcp {
         let mut connection = ServerTcp {
             cfg,
+            buffer_limit: buffer_limit.map(|limit| limit.clamp(1, SEND_BUFFER)),
             state: ServerState::SynReceived,
             snd_una: cfg.initial_seq,
             snd_nxt: cfg.initial_seq,
@@ -242,7 +252,10 @@ impl ServerTcp {
             )
             && !self.app_shutdown
         {
-            SEND_BUFFER - self.send_queue.len()
+            let (limit, inflight) = self.buffer_limit.map_or((SEND_BUFFER, 0), |limit| {
+                (limit, self.snd_nxt.wrapping_sub(self.snd_una) as usize)
+            });
+            limit.saturating_sub(self.send_queue.len() + inflight)
         } else {
             0
         }
@@ -455,7 +468,7 @@ impl ServerTcp {
             self.ack_pending = true;
             return;
         }
-        if self.buffered + payload.len() > RECEIVE_BUFFER {
+        if self.buffered + payload.len() > self.buffer_limit.unwrap_or(RECEIVE_BUFFER) {
             self.ack_pending = true;
             return;
         }
@@ -661,7 +674,8 @@ impl ServerTcp {
     }
 
     fn advertised_window(&self) -> u16 {
-        ADVERTISED_WINDOW.saturating_sub(self.buffered.min(usize::from(ADVERTISED_WINDOW)) as u16)
+        let limit = self.buffer_limit.unwrap_or(usize::from(ADVERTISED_WINDOW));
+        limit.saturating_sub(self.buffered).min(usize::from(ADVERTISED_WINDOW)) as u16
     }
 
     fn packet(&self, seq: u32, ack: u32, flags: u8, mss: Option<u16>, payload: &[u8]) -> Vec<u8> {
@@ -825,6 +839,27 @@ mod tests {
         assert_eq!(parsed.payload, b"HTTP/1.1 200 OK\r\n");
         assert_eq!(parsed.flags & FLAG_ACK, FLAG_ACK);
         assert_eq!(connection.take_received(), None);
+    }
+
+    #[test]
+    fn limited_buffer_accounts_for_in_flight_bytes_until_acked() {
+        let syn_bytes = syn_packet(1, Some(1460));
+        let syn = parse_segment(&syn_bytes).unwrap();
+        let mut connection = ServerTcp::accept_with_buffer_limit(config(), &syn, Some(4096));
+        let device_seq = permissive_peer(&mut connection);
+        assert_eq!(connection.advertised_window(), 4096);
+        assert_eq!(connection.enqueue(&[42; 8192]), 4096);
+        let sent = connection.poll_transmit(Instant::now()).unwrap();
+        let sent = parse_segment(&sent).unwrap();
+        assert_eq!(connection.send_capacity(), 0);
+        connection.on_segment(IncomingSegment {
+            seq: device_seq,
+            ack: sent.seq + sent.payload.len() as u32,
+            flags: FLAG_ACK,
+            window: 65_535,
+            payload: Vec::new(),
+        }, Instant::now());
+        assert_eq!(connection.send_capacity(), sent.payload.len());
     }
 
     #[tokio::test]

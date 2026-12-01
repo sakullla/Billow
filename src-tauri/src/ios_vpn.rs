@@ -76,6 +76,7 @@ pub struct IosEngineState {
     pub resource_dir: Option<std::path::PathBuf>,
     pub started_at_ms: Option<u64>,
     pub resident_bytes: Option<u64>,
+    pub footprint_bytes: Option<u64>,
     pub controller_port: Option<u16>,
     pub in_bytes: Option<u64>,
     pub out_bytes: Option<u64>,
@@ -120,6 +121,8 @@ pub struct IosStats {
     pub reloads: Option<u64>,
     pub peak_rss_bytes: Option<u64>,
     pub resident_bytes: Option<u64>,
+    pub footprint_bytes: Option<u64>,
+    pub peak_footprint_bytes: Option<u64>,
     pub controller_port: Option<u16>,
     pub in_packets: Option<u64>,
     pub in_bytes: Option<u64>,
@@ -720,6 +723,7 @@ mod tests {
                 "startedAt":"2026-11-24T00:00:00Z",
                 "stats":{"running":true,"version":"billow-rust 0.1.0",
                     "generation":3,"reloads":2,"peakRssBytes":28491776,
+                    "footprintBytes":22000000,"peakFootprintBytes":25000000,
                     "tcpFlows":8,"tcpOpened":12,"tcpClosed":4,
                     "queuedPackets":0,"queueHigh":7,
                     "udpFlows":2,"dnsQueries":5}
@@ -732,6 +736,8 @@ mod tests {
         assert_eq!(stats.generation, Some(3));
         assert_eq!(stats.reloads, Some(2));
         assert_eq!(stats.peak_rss_bytes, Some(28_491_776));
+        assert_eq!(stats.footprint_bytes, Some(22_000_000));
+        assert_eq!(stats.peak_footprint_bytes, Some(25_000_000));
         assert_eq!(stats.tcp_flows, Some(8));
         assert_eq!(stats.tcp_opened, Some(12));
         assert_eq!(stats.queued_packets, Some(0));

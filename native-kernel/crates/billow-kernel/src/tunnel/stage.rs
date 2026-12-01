@@ -25,7 +25,7 @@ pub struct Staged {
 
 /// Stages `yaml` into `home/config.rust.yaml` and returns both the in-memory
 /// text and the file path the tunnel reloads from.
-pub fn stage_config(home: &Path, yaml: &str) -> Result<Staged, String> {
+pub fn stage_config(home: &Path, yaml: &str, store_fake_ip_default: bool) -> Result<Staged, String> {
     let mut value: serde_yaml::Value = serde_yaml::from_str(yaml)
         .map_err(|error| format!("device-staging: config.yaml is not YAML: {error}"))?;
     let mapping = value
@@ -36,6 +36,20 @@ pub fn stage_config(home: &Path, yaml: &str) -> Result<Staged, String> {
         tracing::warn!(
             "tun.enable was removed for the Rust engine: the device tunnel owns the TUN"
         );
+    }
+    if store_fake_ip_default && mapping.get("dns").is_some_and(|dns| {
+        dns.get("enable").and_then(serde_yaml::Value::as_bool) == Some(true)
+            && dns.get("enhanced-mode").and_then(serde_yaml::Value::as_str) == Some("fake-ip")
+    }) {
+        let profile = mapping.entry(serde_yaml::Value::String("profile".into()))
+            .or_insert_with(|| serde_yaml::Value::Mapping(serde_yaml::Mapping::new()));
+        if profile.is_null() {
+            *profile = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
+        }
+        if let Some(profile) = profile.as_mapping_mut() {
+            profile.entry(serde_yaml::Value::String("store-fake-ip".into()))
+                .or_insert(serde_yaml::Value::Bool(true));
+        }
     }
     for group in ["rule-providers", "proxy-providers"] {
         let Some(providers) = mapping

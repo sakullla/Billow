@@ -7,19 +7,23 @@
 //! port - as `sing`'s SocksaddrSerializer writes it), then `PSH` frames.
 //!
 //! Frame: `cmd(1) | stream id(4, BE) | length(2, BE) | data`.
-//! This client opens one stream per connection and sends no optional padding
-//! frames; the initial padding length is 0, which the server accepts.
+//! Each carrier handles one active stream at a time. We send no optional
+//! padding frames, and the initial padding length is 0.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::io;
+use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
+use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
 
 use ring::digest::{digest, SHA256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::PollSender;
 
 use super::{connect_tcp, handshake, tls, BoxStream, DialError, Dialed, Target};
 use crate::proxies::AnytlsOutbound;
@@ -40,6 +44,8 @@ const CMD_SERVER_SETTINGS: u8 = 10;
 
 const HEADER: usize = 7;
 const MAX_FRAME: usize = 0xFF_FF;
+const RECEIVE_BUFFER: usize = MAX_FRAME + 1;
+const WRITE_FRAME: usize = 16 * 1024;
 
 fn frame(cmd: u8, sid: u32, data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER + data.len());
@@ -91,12 +97,34 @@ fn settings(client_metadata: Option<&str>) -> Vec<u8> {
 struct StreamState {
     synack: Mutex<Option<tokio::sync::oneshot::Sender<io::Result<()>>>>,
     recv: Mutex<Option<std::task::Waker>>,
-    inbox: Mutex<Vec<u8>>,
+    inbox: Mutex<Option<VecDeque<u8>>>,
+    space: tokio::sync::Notify,
     closed: Mutex<Option<io::Result<()>>>,
-    fin_sent: AtomicBool,
 }
 
 impl StreamState {
+    async fn enqueue(&self, data: &[u8]) {
+        loop {
+            {
+                let mut inbox = self.inbox.lock().expect("anytls inbox");
+                let Some(inbox) = inbox.as_mut() else { return };
+                if data.len() <= RECEIVE_BUFFER - inbox.len() {
+                    let needed = inbox.len() + data.len();
+                    if needed > inbox.capacity() {
+                        let capacity = (inbox.capacity() * 2).clamp(needed, RECEIVE_BUFFER);
+                        inbox.reserve_exact(capacity - inbox.len());
+                    }
+                    inbox.extend(data);
+                    break;
+                }
+            }
+            // The session carries one active stream. Stop reading the
+            // carrier until the relay frees space, propagating TCP backpressure.
+            self.space.notified().await;
+        }
+        self.wake();
+    }
+
     fn fail(&self, error: io::Error) {
         let mut closed = self.closed.lock().expect("anytls closed");
         if closed.is_none() {
@@ -113,8 +141,13 @@ impl StreamState {
     }
 }
 
-struct Session<W> {
-    writer: tokio::sync::Mutex<W>,
+struct WriteCommand {
+    bytes: Vec<u8>,
+    flushed: Option<oneshot::Sender<io::Result<()>>>,
+}
+
+struct Session {
+    writes: mpsc::Sender<WriteCommand>,
     streams: Mutex<HashMap<u32, Arc<StreamState>>>,
     next_sid: AtomicU32,
     active: AtomicUsize,
@@ -125,7 +158,19 @@ struct Session<W> {
     idle_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
-impl<W> Session<W> {
+impl Session {
+    fn new(writes: mpsc::Sender<WriteCommand>) -> Self {
+        Self {
+            writes,
+            streams: Mutex::new(HashMap::new()),
+            next_sid: AtomicU32::new(0),
+            active: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+            shutdown: tokio::sync::Notify::new(),
+            idle_hook: Mutex::new(None),
+        }
+    }
+
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
@@ -143,71 +188,46 @@ impl<W> Session<W> {
             }
         }
     }
-}
 
-impl<W: AsyncWrite + Unpin> Session<W> {
-    async fn send(&self, bytes: &[u8]) -> io::Result<()> {
-        let mut writer = self.writer.lock().await;
-        writer.write_all(bytes).await?;
-        writer.flush().await
+    async fn send(&self, bytes: Vec<u8>) -> io::Result<()> {
+        let (flushed, reply) = oneshot::channel();
+        self.writes.send(WriteCommand { bytes, flushed: Some(flushed) })
+            .await.map_err(|_| writer_closed())?;
+        reply.await.map_err(|_| writer_closed())?
     }
 }
 
-/// Poll a `write` on the shared session writer without blocking the caller:
-/// when the mutex is contended the task is woken and tries again.
-fn poll_session_write<W: AsyncWrite + Unpin>(
-    session: &Session<W>,
-    cx: &mut Context<'_>,
-    bytes: &[u8],
-    flush: bool,
-) -> Poll<io::Result<()>> {
-    let mut writer = match session.writer.try_lock() {
-        Ok(writer) => writer,
-        Err(_) => {
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
-        }
-    };
-    let mut written = 0;
-    while written < bytes.len() {
-        match Pin::new(&mut *writer).poll_write(cx, &bytes[written..]) {
-            Poll::Ready(Ok(0)) => {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "anytls session closed",
-                )))
-            }
-            Poll::Ready(Ok(n)) => written += n,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Pending => {
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
-            }
-        }
-    }
-    if flush {
-        match Pin::new(&mut *writer).poll_flush(cx) {
-            Poll::Ready(result) => Poll::Ready(result),
-            Poll::Pending => {
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-        }
-    } else {
+fn writer_closed() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "anytls session writer closed")
+}
+
+/// The writer type used by the boxed carrier.
+pub type BoxWriter = tokio::io::WriteHalf<BoxStream>;
+
+/// The AnyTLS stream handed to the relay. The carrier task owns the writer.
+pub struct AnytlsStream<W = BoxWriter> {
+    session: Arc<Session>,
+    state: Arc<StreamState>,
+    sid: u32,
+    writes: PollSender<WriteCommand>,
+    flushing: Option<oneshot::Receiver<io::Result<()>>>,
+    needs_flush: bool,
+    fin_sent: bool,
+    writer_type: PhantomData<fn() -> W>,
+}
+
+impl<W> AnytlsStream<W> {
+    fn poll_frame(&mut self, cx: &mut Context<'_>, cmd: u8, bytes: &[u8]) -> Poll<io::Result<()>> {
+        ready!(self.writes.poll_reserve(cx)).map_err(|_| writer_closed())?;
+        let bytes = frame(cmd, self.sid, bytes);
+        self.writes.send_item(WriteCommand { bytes, flushed: None })
+            .map_err(|_| writer_closed())?;
+        self.needs_flush = true;
         Poll::Ready(Ok(()))
     }
 }
 
-/// The AnyTLS stream handed to the relay.
-pub struct AnytlsStream<W: AsyncWrite + Unpin + Send> {
-    session: Arc<Session<W>>,
-    state: Arc<StreamState>,
-    sid: u32,
-    /// Bytes of the current inbox chunk already delivered.
-    delivered: usize,
-}
-
-impl<W: AsyncWrite + Unpin + Send> AsyncWrite for AnytlsStream<W> {
+impl<W> AsyncWrite for AnytlsStream<W> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -217,61 +237,75 @@ impl<W: AsyncWrite + Unpin + Send> AsyncWrite for AnytlsStream<W> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let len = buf.len().min(MAX_FRAME);
-        let bytes = frame(CMD_PSH, this.sid, &buf[..len]);
-        match poll_session_write(&this.session, cx, &bytes, false) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(len)),
-            other => other.map(|r| r.map(|_| 0)),
+        if this.fin_sent {
+            return Poll::Ready(Err(writer_closed()));
         }
+        let len = buf.len().min(WRITE_FRAME);
+        ready!(this.poll_frame(cx, CMD_PSH, &buf[..len]))?;
+        Poll::Ready(Ok(len))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        poll_session_write(&this.session, cx, &[], true)
+        loop {
+            if let Some(reply) = &mut this.flushing {
+                let result = ready!(Pin::new(reply).poll(cx));
+                this.flushing = None;
+                result.map_err(|_| writer_closed())??;
+            }
+            if !this.needs_flush {
+                return Poll::Ready(Ok(()));
+            }
+            ready!(this.writes.poll_reserve(cx)).map_err(|_| writer_closed())?;
+            let (flushed, reply) = oneshot::channel();
+            this.writes.send_item(WriteCommand { bytes: Vec::new(), flushed: Some(flushed) })
+                .map_err(|_| writer_closed())?;
+            this.flushing = Some(reply);
+            this.needs_flush = false;
+        }
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if !this.state.fin_sent.swap(true, Ordering::SeqCst) {
-            let bytes = frame(CMD_FIN, this.sid, &[]);
-            match poll_session_write(&this.session, cx, &bytes, false) {
-                Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => {
-                    this.state.fin_sent.store(false, Ordering::SeqCst);
-                    return Poll::Pending;
-                }
-            }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.fin_sent {
+            ready!(self.poll_frame(cx, CMD_FIN, &[]))?;
+            self.fin_sent = true;
         }
-        poll_session_write(&this.session, cx, &[], true)
+        self.poll_flush(cx)
     }
 }
 
-impl<W: AsyncWrite + Unpin + Send> AsyncRead for AnytlsStream<W> {
+impl<W> AsyncRead for AnytlsStream<W> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         loop {
             {
                 let mut inbox = this.state.inbox.lock().expect("anytls inbox");
-                if this.delivered < inbox.len() {
-                    let n = buf.remaining().min(inbox.len() - this.delivered);
-                    buf.put_slice(&inbox[this.delivered..this.delivered + n]);
-                    this.delivered += n;
-                    if this.delivered == inbox.len() {
-                        inbox.clear();
-                        this.delivered = 0;
+                if let Some(inbox) = inbox.as_mut().filter(|inbox| !inbox.is_empty()) {
+                    let n = buf.remaining().min(inbox.len());
+                    let (first, second) = inbox.as_slices();
+                    let split = n.min(first.len());
+                    buf.put_slice(&first[..split]);
+                    buf.put_slice(&second[..n - split]);
+                    inbox.drain(..n);
+                    if inbox.is_empty() && inbox.capacity() > 16 * 1024 {
+                        *inbox = VecDeque::new();
                     }
+                    this.state.space.notify_one();
                     return Poll::Ready(Ok(()));
                 }
-                inbox.clear();
-                this.delivered = 0;
             }
-            if let Some(result) = this.state.closed.lock().expect("anytls closed").take() {
-                return Poll::Ready(result);
+            {
+                let mut closed = this.state.closed.lock().expect("anytls closed");
+                if let Some(result) = closed.as_mut() {
+                    return Poll::Ready(std::mem::replace(result, Ok(())));
+                }
             }
             *this.state.recv.lock().expect("anytls waker") = Some(cx.waker().clone());
             // The receive loop may have queued bytes or a close between the
@@ -279,7 +313,7 @@ impl<W: AsyncWrite + Unpin + Send> AsyncRead for AnytlsStream<W> {
             // waker is visible so no wakeup is lost; the loop delivers it.
             let ready = {
                 let inbox = this.state.inbox.lock().expect("anytls inbox");
-                !inbox.is_empty()
+                inbox.as_ref().is_some_and(|bytes| !bytes.is_empty())
             } || this.state.closed.lock().expect("anytls closed").is_some();
             if ready {
                 // Drop our waker (the receive loop may already have taken it
@@ -292,8 +326,11 @@ impl<W: AsyncWrite + Unpin + Send> AsyncRead for AnytlsStream<W> {
     }
 }
 
-impl<W: AsyncWrite + Unpin + Send> Drop for AnytlsStream<W> {
+impl<W> Drop for AnytlsStream<W> {
     fn drop(&mut self) {
+        self.state.inbox.lock().expect("anytls inbox").take();
+        self.state.recv.lock().expect("anytls waker").take();
+        self.state.space.notify_one();
         let _ = self
             .session
             .streams
@@ -319,19 +356,61 @@ impl<W: AsyncWrite + Unpin + Send> Drop for AnytlsStream<W> {
     }
 }
 
-/// Read frames until the session ends; a stream that is still open then fails.
-async fn recv_loop<R, W>(mut reader: R, session: Arc<Session<W>>)
+/// A single task drives the carrier. Shutdown cancels both directions, even
+/// during a partial frame or while awaiting space in the application inbox.
+async fn run_session<R, W>(
+    mut reader: R,
+    mut writer: W,
+    mut writes: mpsc::Receiver<WriteCommand>,
+    session: Arc<Session>,
+)
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let failure = tokio::select! {
+        biased;
+        _ = session.shutdown.notified() => return,
+        result = send_frames(&mut writer, &mut writes) =>
+            result.err().unwrap_or_else(writer_closed),
+        _ = recv_frames(&mut reader, &session) =>
+            io::Error::new(io::ErrorKind::UnexpectedEof, "anytls session closed"),
+    };
+    session.closed.store(true, Ordering::Release);
+    for state in session.streams.lock().expect("anytls streams").values() {
+        state.fail(io::Error::new(failure.kind(), failure.to_string()));
+    }
+}
+
+async fn send_frames<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    writes: &mut mpsc::Receiver<WriteCommand>,
+) -> io::Result<()> {
+    while let Some(command) = writes.recv().await {
+        let result = async {
+            writer.write_all(&command.bytes).await?;
+            // Flush at explicit barriers or the end of a burst. The carrier
+            // can buffer several records without a flush between each one.
+            if command.flushed.is_some() || writes.is_empty() {
+                writer.flush().await?;
+            }
+            Ok(())
+        }.await;
+        if let Some(reply) = command.flushed {
+            let ack = result.as_ref().map(|()| ()).map_err(|error: &io::Error| {
+                io::Error::new(error.kind(), error.to_string())
+            });
+            let _ = reply.send(ack);
+        }
+        result?;
+    }
+    Ok(())
+}
+
+async fn recv_frames<R: AsyncRead + Unpin>(reader: &mut R, session: &Session) {
     let mut header = [0u8; HEADER];
     'frames: loop {
-        let read = tokio::select! {
-            _ = session.shutdown.notified() => break 'frames,
-            result = reader.read_exact(&mut header) => result,
-        };
-        if read.is_err() {
+        if reader.read_exact(&mut header).await.is_err() {
             break;
         }
         let cmd = header[0];
@@ -350,12 +429,7 @@ where
         match cmd {
             CMD_PSH => {
                 if let Some(state) = &state {
-                    state
-                        .inbox
-                        .lock()
-                        .expect("anytls inbox")
-                        .extend_from_slice(&data);
-                    state.wake();
+                    state.enqueue(&data).await;
                 }
             }
             CMD_SYNACK => {
@@ -390,32 +464,23 @@ where
                 break 'frames;
             }
             CMD_HEART_REQUEST => {
-                let _ = session.send(&frame(CMD_HEART_RESPONSE, sid, &[])).await;
+                if session.send(frame(CMD_HEART_RESPONSE, sid, &[])).await.is_err() {
+                    break;
+                }
             }
             CMD_SERVER_SETTINGS | CMD_UPDATE_PADDING | CMD_SETTINGS | CMD_WASTE
             | CMD_HEART_RESPONSE => {}
             _ => {}
         }
     }
-    session.closed.store(true, Ordering::Release);
-    for state in session.streams.lock().expect("anytls streams").values() {
-        state.fail(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "anytls session closed",
-        ));
-    }
 }
-
-/// The concrete writer of a pooled AnyTLS session (both halves come from
-/// `tokio::io::split` over the boxed TLS/WebSocket stream).
-pub type BoxWriter = tokio::io::WriteHalf<BoxStream>;
 
 /// One AnyTLS stream over a pooled session, as handed to the UDP relay.
 pub type AnyUotStream = AnytlsStream<BoxWriter>;
 
 /// One idle session plus the server address it was dialled at.
 struct IdleSession {
-    session: Arc<Session<BoxWriter>>,
+    session: Arc<Session>,
     server: std::net::SocketAddr,
     since: Instant,
 }
@@ -514,7 +579,7 @@ impl AnytlsPool {
         for entry in idle.drain(..) { entry.session.close(); }
     }
 
-    fn take(&self) -> Option<(Arc<Session<BoxWriter>>, std::net::SocketAddr)> {
+    fn take(&self) -> Option<(Arc<Session>, std::net::SocketAddr)> {
         self.sweep();
         let mut idle = self.idle.lock().expect("anytls pool");
         loop {
@@ -529,7 +594,7 @@ impl AnytlsPool {
         }
     }
 
-    fn put(self: &Arc<Self>, session: Arc<Session<BoxWriter>>, server: std::net::SocketAddr, generation: u64) {
+    fn put(self: &Arc<Self>, session: Arc<Session>, server: std::net::SocketAddr, generation: u64) {
         self.sweep();
         let mut idle = self.idle.lock().expect("anytls pool");
         if generation != self.generation.load(Ordering::Acquire) || session.is_closed() {
@@ -600,7 +665,7 @@ async fn open_session(
     tls: &ClientTls,
     via: &[&crate::proxies::Proxy],
     timeout: Duration,
-) -> Result<(Arc<Session<BoxWriter>>, std::net::SocketAddr), DialError> {
+) -> Result<(Arc<Session>, std::net::SocketAddr), DialError> {
     if via.len() > 1 {
         let stream =
             super::udp::server_stream(&option.server, option.port, via, timeout, tls).await?;
@@ -623,7 +688,7 @@ async fn start_session(
     stream: BoxStream,
     server: std::net::SocketAddr,
     reuse: Option<u64>,
-) -> Result<Arc<Session<BoxWriter>>, DialError> {
+) -> Result<Arc<Session>, DialError> {
     let mut stream: BoxStream = match &option.security {
         crate::proxies::TlsSecurity::None => Box::new(
             tls::wrap_stream(stream, &option.server, &option.tls_settings, tls)
@@ -674,16 +739,10 @@ async fn start_session(
         .map_err(|e| handshake("anytls", e))?;
     stream.flush().await.map_err(|e| handshake("anytls", e))?;
     let (reader, writer) = tokio::io::split(stream);
-    let session = Arc::new(Session {
-        writer: tokio::sync::Mutex::new(writer),
-        streams: Mutex::new(HashMap::new()),
-        next_sid: AtomicU32::new(0),
-        active: AtomicUsize::new(0),
-        closed: AtomicBool::new(false),
-        shutdown: tokio::sync::Notify::new(),
-        idle_hook: Mutex::new(None),
-    });
-    tokio::spawn(recv_loop(reader, session.clone()));
+    // One queued frame plus the frame being written per carrier.
+    let (tx, rx) = mpsc::channel(1);
+    let session = Arc::new(Session::new(tx));
+    tokio::spawn(run_session(reader, writer, rx, session.clone()));
     // Install the return/close hook once the session exists.
     let weak_session = Arc::downgrade(&session);
     let hook: Arc<dyn Fn() + Send + Sync> = if let Some(generation) = reuse {
@@ -710,7 +769,7 @@ async fn acquire_session(
     tls: &ClientTls,
     via: &[&crate::proxies::Proxy],
     timeout: Duration,
-) -> Result<(Arc<Session<BoxWriter>>, std::net::SocketAddr), DialError> {
+) -> Result<(Arc<Session>, std::net::SocketAddr), DialError> {
     // The direct pool has no chain identity. A selected dialer may change
     // with group selection or provider refresh, so chained sessions are dedicated.
     if via.len() <= 1 && !option.disable_reuse {
@@ -723,18 +782,18 @@ async fn acquire_session(
 
 /// Open one stream on `session`, sending the destination first.
 async fn open_stream(
-    session: Arc<Session<BoxWriter>>,
+    session: Arc<Session>,
     target: &Target,
-) -> Result<AnytlsStream<BoxWriter>, DialError> {
+) -> Result<AnytlsStream, DialError> {
     let sid = session.next_sid.fetch_add(1, Ordering::AcqRel) + 1;
     // The server's success/failure report for this stream (SYNACK).
     let (syn_tx, _syn_rx) = tokio::sync::oneshot::channel();
     let state = Arc::new(StreamState {
         synack: Mutex::new(Some(syn_tx)),
         recv: Mutex::new(None),
-        inbox: Mutex::new(Vec::new()),
+        inbox: Mutex::new(Some(VecDeque::new())),
+        space: tokio::sync::Notify::new(),
         closed: Mutex::new(None),
-        fin_sent: AtomicBool::new(false),
     });
     session
         .streams
@@ -745,12 +804,16 @@ async fn open_stream(
     let mut opening = frame(CMD_SYN, sid, &[]);
     opening.extend_from_slice(&frame(CMD_PSH, sid, &write_destination(target)));
     let stream = AnytlsStream {
+        writes: PollSender::new(session.writes.clone()),
         session,
         state,
         sid,
-        delivered: 0,
+        flushing: None,
+        needs_flush: false,
+        fin_sent: false,
+        writer_type: PhantomData,
     };
-    if let Err(error) = stream.session.send(&opening).await {
+    if let Err(error) = stream.session.send(opening).await {
         stream.session.close();
         return Err(handshake("anytls", error));
     }
@@ -793,7 +856,7 @@ pub async fn dial_uot(
     via: &[&crate::proxies::Proxy],
     timeout: Duration,
     tls: &ClientTls,
-) -> Result<(AnytlsStream<BoxWriter>, std::net::SocketAddr), DialError> {
+) -> Result<(AnytlsStream, std::net::SocketAddr), DialError> {
     let (session, server) = acquire_session(option, tls, via, timeout).await?;
     let magic = Target {
         host: UOT_MAGIC.to_string(),
@@ -812,4 +875,97 @@ pub async fn dial_uot(
         .await
         .map_err(|e| handshake("anytls uot", e))?;
     Ok((stream, server))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn start_mock_session(capacity: usize) -> (Arc<Session>, tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+        let (client, peer) = tokio::io::duplex(capacity);
+        let (reader, writer) = tokio::io::split(client);
+        let (tx, rx) = mpsc::channel(1);
+        let session = Arc::new(Session::new(tx));
+        let worker = tokio::spawn(run_session(reader, writer, rx, session.clone()));
+        (session, peer, worker)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_receiver_backpressures_the_carrier_and_preserves_bytes() {
+        let (session, mut peer, receiver) = start_mock_session(MAX_FRAME);
+        let target = Target { host: "example.test".to_owned(), port: 443 };
+        let mut stream = open_stream(session.clone(), &target).await.unwrap();
+        let sid = stream.sid;
+        let sender = tokio::spawn(async move {
+            for index in 0..32u8 {
+                peer.write_all(&frame(CMD_PSH, sid, &vec![index; MAX_FRAME])).await.unwrap();
+            }
+            peer.write_all(&frame(CMD_FIN, sid, &[])).await.unwrap();
+        });
+        let mut sender = sender;
+        // The duplex buffer holds one frame. A stalled relay cannot accept
+        // the entire burst, and reading again must unblock it without loss.
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut sender).await.is_err());
+        let buffered = stream.state.inbox.lock().unwrap().as_ref().unwrap().len();
+        assert!(buffered > 0 && buffered <= RECEIVE_BUFFER);
+        let mut buffer = vec![0; MAX_FRAME];
+        for index in 0..32u8 {
+            tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut buffer))
+                .await.unwrap().unwrap();
+            assert!(buffer.iter().all(|byte| *byte == index));
+        }
+        sender.await.unwrap();
+        assert_eq!(stream.read(&mut buffer).await.unwrap(), 0);
+        session.close();
+        receiver.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_session_releases_a_reader_waiting_for_the_rest_of_a_frame() {
+        let (session, mut peer, receiver) = start_mock_session(1);
+        let weak = Arc::downgrade(&session);
+        let bytes = frame(CMD_PSH, 1, &[0; 16]);
+        peer.write_all(&bytes[..HEADER + 1]).await.unwrap();
+        session.close();
+        drop(session);
+        tokio::time::timeout(Duration::from_secs(1), receiver).await.unwrap().unwrap();
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_carrier_keeps_partial_frames_in_order_and_sends_fin_once() {
+        let (session, mut peer, driver) = start_mock_session(64);
+        let target = Target { host: "example.test".to_owned(), port: 443 };
+        let payload: Vec<u8> = (0..(3 * WRITE_FRAME + 20)).map(|i| (i % 251) as u8).collect();
+        let sender = async {
+            let mut stream = open_stream(session.clone(), &target).await.unwrap();
+            stream.write_all(&payload).await.unwrap();
+            stream.flush().await.unwrap();
+            stream.shutdown().await.unwrap();
+            stream.shutdown().await.unwrap();
+        };
+        let receiver = async {
+            let mut opening = frame(CMD_SYN, 1, &[]);
+            opening.extend(frame(CMD_PSH, 1, &write_destination(&target)));
+            let mut received = vec![0; opening.len()];
+            peer.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, opening);
+            // The 64-byte carrier fills before one frame completes.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            for chunk in payload.chunks(WRITE_FRAME) {
+                let expected = frame(CMD_PSH, 1, chunk);
+                received.resize(expected.len(), 0);
+                peer.read_exact(&mut received).await.unwrap();
+                assert_eq!(received, expected);
+            }
+            let mut fin = [0; HEADER];
+            peer.read_exact(&mut fin).await.unwrap();
+            assert_eq!(fin.as_slice(), frame(CMD_FIN, 1, &[]));
+            assert!(tokio::time::timeout(Duration::from_millis(10), peer.read_u8()).await.is_err());
+        };
+        tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(sender, receiver); })
+            .await.unwrap();
+        session.close();
+        driver.await.unwrap();
+    }
 }

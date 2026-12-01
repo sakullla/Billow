@@ -76,8 +76,12 @@ extension ProviderSupport {
         case 6: family = AF_INET6
         default: return -1
         }
-        let packet = Data(bytes: bytes, count: Int(length))
-        return flow.writePackets([packet], withProtocols: [NSNumber(value: family)]) ? 0 : -1
+        // Native worker threads can live for the entire tunnel. Drain each
+        // packet's Foundation and NetworkExtension temporaries on return.
+        return autoreleasepool {
+            let packet = Data(bytes: bytes, count: Int(length))
+            return flow.writePackets([packet], withProtocols: [NSNumber(value: family)]) ? 0 : -1
+        }
     }
 }
 

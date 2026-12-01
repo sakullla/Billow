@@ -70,8 +70,7 @@ thread_local! {
     static TCP_READ_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Tunables of one tunnel. The defaults are the values the iOS extension
-/// starts with; tests shrink them.
+/// Tunables shared by the device tunnel hosts.
 #[derive(Debug, Clone)]
 pub struct TunnelOptions {
     /// Tunnel MTU used for the advertised TCP MSS (never for receiving).
@@ -97,8 +96,12 @@ pub struct TunnelOptions {
     pub ipv4_broadcast: Option<std::net::Ipv4Addr>,
     /// Maximum size of each upstream TCP read.
     pub buffer_size: usize,
+    /// Optional cap for device-side TCP send (queued + in-flight) and receive bytes.
+    pub tcp_buffer_limit: Option<usize>,
     /// GEO data directory, falling back to the tunnel home.
     pub geodata_dir: Option<PathBuf>,
+    /// Persistent runtime state, falling back to the tunnel home.
+    pub cache_dir: Option<PathBuf>,
     /// Engine limits (dial timeouts, UDP association idle) for this host.
     pub limits: Limits,
 }
@@ -117,7 +120,9 @@ impl Default for TunnelOptions {
             dns_hijack: vec![SocketAddr::from(([0, 0, 0, 0], 53))],
             ipv4_broadcast: None,
             buffer_size: 16 * 1024,
+            tcp_buffer_limit: None,
             geodata_dir: None,
+            cache_dir: None,
             limits: Limits {
                 // The extension relays whole packets; a 16 KiB copy buffer per
                 // direction matches the engine default and keeps R3 in reach.
@@ -471,7 +476,7 @@ impl Tunnel {
             base_dir.clone(),
             options.limits,
             &KernelOptions {
-                cache_dir: Some(base_dir.clone()),
+                cache_dir: options.cache_dir.clone().or(Some(base_dir)),
                 log_bus,
             },
         )
@@ -664,7 +669,7 @@ impl Tunnel {
             initial_seq: rand::random::<u32>(),
             hop_limit: HOP_LIMIT,
         };
-        let tcp = ServerTcp::accept(config, &segment);
+        let tcp = ServerTcp::accept_with_buffer_limit(config, &segment, self.inner.options.tcp_buffer_limit);
         let (sender, receiver) = mpsc::channel(self.inner.options.inbound_queue.max(1));
         let id = self.inner.stats.tcp_opened.fetch_add(1, Ordering::Relaxed);
         map.insert(key, TcpFlowEntry { id, sender });
@@ -1185,7 +1190,7 @@ async fn tcp_flow(
     .await;
     if destination.is_ok() && inner.options.should_hijack_dns(key.dst) {
         if let Some(dns) = session.runtime.dns.clone() {
-            dns_tcp_flow(inner, tcp, rx, dns, idle_limit).await;
+            Box::pin(dns_tcp_flow(inner, tcp, rx, dns, idle_limit)).await;
             return;
         }
     }
@@ -1267,7 +1272,7 @@ async fn tcp_flow(
     // Preserve the destination from pre-handle and sniffing. Rule-time
     // resolution can supply one candidate for matching but must not pin a dial.
     let ip = target.ip;
-    let (route, decision) = match route::decide(&session, &mut target).await {
+    let (route, decision) = match Box::pin(route::decide(&session, &mut target)).await {
         Ok(pair) => pair,
         Err(failure) => {
             tracing::info!(dst = %key.dst, reason = %failure.reason, "tunnel TCP flow refused");
@@ -1281,50 +1286,53 @@ async fn tcp_flow(
 
     // 2. Dial while acknowledging and buffering incoming device packets.
     let timeout = session.limits.dial_timeout;
-    let dial = crate::outbound::with_tcp_settings(
-        session.runtime.config.tcp_keepalive,
-        session.runtime.config.tcp_concurrent,
-        crate::outbound::with_direct_ipv6(
-            session.runtime.config.ipv6,
-            crate::outbound::with_direct_hosts(
-                session.runtime.hosts.clone(),
-                route::dial_tcp(&session, route, &decision, &target, host.clone(), ip, timeout),
+    let routed = {
+        // The dial can hold DNS, TLS and nested proxy handshakes. Keep its
+        // state out of the long-lived relay task and release it after dialing.
+        let mut dial = Box::pin(crate::outbound::with_tcp_settings(
+            session.runtime.config.tcp_keepalive,
+            session.runtime.config.tcp_concurrent,
+            crate::outbound::with_direct_ipv6(
+                session.runtime.config.ipv6,
+                crate::outbound::with_direct_hosts(
+                    session.runtime.hosts.clone(),
+                    route::dial_tcp(&session, route, &decision, &target, host.clone(), ip, timeout),
+                ),
             ),
-        ),
-    );
-    tokio::pin!(dial);
-    let routed = loop {
-        let deadline = tcp.next_timer().unwrap_or(idle).min(idle);
-        tokio::select! {
-            biased;
-            result = &mut dial => break result,
-            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
-                let now = Instant::now();
-                if now >= idle {
-                    tcp.reset();
-                    flush(inner, &mut tcp);
-                    return;
-                }
-                tcp.on_timer(now);
-                flush(inner, &mut tcp);
-                if tcp.failure().is_some() {
-                    return;
-                }
-            },
-            packet = rx.recv() => match packet {
-                Some(packet) => {
-                    tcp.on_segment(packet, Instant::now());
+        ));
+        loop {
+            let deadline = tcp.next_timer().unwrap_or(idle).min(idle);
+            tokio::select! {
+                biased;
+                result = &mut dial => break result,
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                    let now = Instant::now();
+                    if now >= idle {
+                        tcp.reset();
+                        flush(inner, &mut tcp);
+                        return;
+                    }
+                    tcp.on_timer(now);
                     flush(inner, &mut tcp);
                     if tcp.failure().is_some() {
                         return;
                     }
-                }
-                None => {
-                    tcp.reset();
-                    flush(inner, &mut tcp);
-                    return;
-                }
-            },
+                },
+                packet = rx.recv() => match packet {
+                    Some(packet) => {
+                        tcp.on_segment(packet, Instant::now());
+                        flush(inner, &mut tcp);
+                        if tcp.failure().is_some() {
+                            return;
+                        }
+                    }
+                    None => {
+                        tcp.reset();
+                        flush(inner, &mut tcp);
+                        return;
+                    }
+                },
+            }
         }
     };
     let routed = match routed {

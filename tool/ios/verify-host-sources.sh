@@ -44,6 +44,13 @@ echo "== ProviderStatus codec (reply + stats + status file keys)"
 # Runs the real Shared model on the macOS host; no simulator/device needed.
 cat "$root"/Shared/BillowVPNError.swift tool/ios/status-codec-smoke.swift | xcrun swift -
 
+echo "== Packet Tunnel egress lifetime"
+xcrun --sdk macosx clang -fno-objc-arc -c tool/ios/packet-pump-smoke.m -o "$out/packet-pump-smoke.o"
+xcrun --sdk macosx swiftc -D BILLOW_ENGINE_RUST -import-objc-header tool/ios/packet-pump-smoke.h \
+  "$root"/Shared/{PacketPump,BillowVPNError}.swift tool/ios/packet-pump-smoke.swift \
+  "$out/packet-pump-smoke.o" -framework NetworkExtension -o "$out/packet-pump-smoke"
+"$out/packet-pump-smoke"
+
 echo "== VPN manager ownership"
 xcrun --sdk macosx swiftc -D BILLOW_ENGINE_HOST "${shared[@]}" \
   "$root/Host"/{BillowVPNManager,BillowMobileEntry,BillowMobileBridge,ResourcesInstaller}.swift \

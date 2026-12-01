@@ -74,6 +74,7 @@ serde_json.workspace = true
 serde_yaml.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio-util = "0.7"
 tokio-rustls.workspace = true
 tracing.workspace = true
 typenum.workspace = true

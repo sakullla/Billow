@@ -193,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "billow-kernel"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -244,6 +244,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tracing",
  "typenum",
  "uuid",
@@ -253,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "billow-kernel-cli"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "anyhow",
  "billow-kernel",

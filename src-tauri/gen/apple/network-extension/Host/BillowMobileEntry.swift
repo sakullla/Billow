@@ -14,6 +14,7 @@ enum BillowMobileEntry {
         var resourceDir: String?
         var startedAtMs: UInt64?
         var residentBytes: UInt64?
+        var footprintBytes: UInt64?
         var controllerPort: UInt16?
         var inBytes: UInt64?
         var outBytes: UInt64?
@@ -36,7 +37,8 @@ enum BillowMobileEntry {
                 engineVersion: reportedVersion ?? (connected && details == nil ? nil : packagedVersion),
                 resourceDir: directory?.path,
                 startedAtMs: details?.startedAt.map { UInt64($0.timeIntervalSince1970 * 1000) },
-                residentBytes: details?.stats?.residentBytes, controllerPort: details?.stats?.controllerPort,
+                residentBytes: details?.stats?.residentBytes, footprintBytes: details?.stats?.footprintBytes,
+                controllerPort: details?.stats?.controllerPort,
                 inBytes: details?.stats?.inBytes, outBytes: details?.stats?.outBytes,
                 lastError: connected ? (warning ?? details?.lastError) : (installed ? lastFailure() : nil)
             )

@@ -107,7 +107,7 @@ final class RustTunnelProvider: NEPacketTunnelProvider {
             case .status:
                 // The host decodes the reply as `ProviderStatus`, the same
                 // shape as status/rust.json; `stats` carries the live counters
-                // and peak RSS (R3/R4).
+                // and the extension's memory metrics.
                 completionHandler?(ProviderSupport.encodeStatus(currentStatus()))
             case .reload:
                 guard let engine = self.engine else {

@@ -714,6 +714,8 @@ export interface IosVpnStats {
   reloads: number | null
   peakRssBytes: number | null
   residentBytes?: number | null
+  footprintBytes?: number | null
+  peakFootprintBytes?: number | null
   controllerPort?: number | null
   inPackets: number | null
   inBytes: number | null

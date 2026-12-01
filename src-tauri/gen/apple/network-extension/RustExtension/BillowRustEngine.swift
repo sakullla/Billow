@@ -145,9 +145,8 @@ final class BillowRustEngine {
         log.info("rust engine configuration reloaded")
     }
 
-    /// JSON counters + peak RSS of this process (empty when the kernel is not
-    /// linked), published in the status reply and the App Group status file so
-    /// R3/R4 can sample a running extension without Instruments.
+    /// Packet counters and memory metrics for this extension process, published
+    /// in the status reply and the App Group status file.
     static func statsJSON() -> String? {
         guard kernelLinked else { return nil }
         // The usual JSON fits in one call, so the kernel samples memory and

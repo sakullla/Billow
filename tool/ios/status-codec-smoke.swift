@@ -36,6 +36,8 @@ let reply = """
     "generation": 3,
     "reloads": 2,
     "peakRssBytes": 28491776,
+    "footprintBytes": 22000000,
+    "peakFootprintBytes": 25000000,
     "tcpFlows": 8,
     "tcpOpened": 12,
     "tcpClosed": 4,
@@ -60,6 +62,7 @@ guard let stats = status.stats else {
     fail("stats was dropped by ProviderStatus")
 }
 guard stats.generation == 3, stats.reloads == 2, stats.peakRssBytes == 28_491_776,
+      stats.footprintBytes == 22_000_000, stats.peakFootprintBytes == 25_000_000,
       stats.tcpFlows == 8, stats.tcpOpened == 12, stats.queuedPackets == 0,
       stats.queueHigh == 7, stats.dnsQueries == 5 else {
     fail("stats counters changed during decoding")
@@ -79,6 +82,7 @@ guard object["extensionId"] as? String == "app.billow.client.rust",
 }
 guard let encodedStats = object["stats"] as? [String: Any],
       encodedStats["peakRssBytes"] as? Int == 28_491_776,
+      encodedStats["footprintBytes"] as? Int == 22_000_000,
       encodedStats["generation"] as? Int == 3 else {
     fail("stats did not survive the status-file encoding")
 }
@@ -89,6 +93,7 @@ guard encodedStats["futureCounter"] == nil else {
 // The dictionary BillowMobileBridge.statusDictionary embeds under "stats".
 let bridgeStats = stats.dictionary
 guard bridgeStats["queueHigh"] as? Int == 7,
+      bridgeStats["peakFootprintBytes"] as? Int == 25_000_000,
       bridgeStats["dnsQueries"] as? Int == 5 else {
     fail("bridge stats dictionary lost counters")
 }

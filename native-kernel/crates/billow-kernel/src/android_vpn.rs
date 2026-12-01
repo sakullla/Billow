@@ -176,7 +176,7 @@ impl AndroidVpn {
         options: AndroidVpnOptions,
     ) -> Result<AndroidVpn, String> {
         validate_fd(fd)?;
-        let staged = stage_config(&base_dir, config_yaml)?;
+        let staged = stage_config(&base_dir, config_yaml, false)?;
         Self::start_at(fd, &staged.yaml, staged.path, base_dir, options)
     }
 
@@ -577,7 +577,7 @@ pub unsafe extern "C" fn billow_android_vpn_reload(error: *mut *mut c_char) -> i
             return 1;
         }
     };
-    if let Err(message) = stage_config(&home, &yaml) {
+    if let Err(message) = stage_config(&home, &yaml, false) {
         set_error(error, &format!("billow_android_vpn_reload: {message}"));
         return 1;
     }

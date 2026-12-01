@@ -4955,6 +4955,7 @@ async fn gost_relay_mux_and_udp_share_the_smux_session() {
 async fn ssr_peer(
     cipher: billow_kernel::proxies::SsrCipher,
     password: &str,
+    echo_port: u16,
 ) -> (u16, Log) {
     let key = billow_kernel::keys::evp_bytes_to_key(password.as_bytes(), cipher.key_len());
     let std_listener = common::bind_loopback();
@@ -4998,7 +4999,19 @@ async fn ssr_peer(
                         return;
                     }
                 };
-                let connect = TcpStream::connect((host.as_str(), target_port));
+                // A wrong password can still produce a syntactically valid
+                // address. This fixture only serves the loopback echo server.
+                if host != "127.0.0.1" || target_port != echo_port {
+                    push(
+                        &log,
+                        Attempt {
+                            details: vec!["address-error=outside the echo fixture".to_owned()],
+                            forwarded: false,
+                        },
+                    );
+                    return;
+                }
+                let connect = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, echo_port));
                 let mut upstream = match tokio::time::timeout(SSR_PEER_ADDRESS_TIMEOUT, connect)
                     .await
                 {
@@ -5116,8 +5129,8 @@ async fn ssr_roundtrip(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ssr_outbound_origin_plain_relays_with_aes_256_cfb() {
     use billow_kernel::proxies::SsrCipher;
-    let (peer_port, log) = ssr_peer(SsrCipher::Aes256Cfb, "ssr-password").await;
     let (target_port, received) = echo_target().await;
+    let (peer_port, log) = ssr_peer(SsrCipher::Aes256Cfb, "ssr-password", target_port).await;
     let dir = scratch("ssr-aes");
     let (mut kernel, _) = start_kernel(
         &dir,
@@ -5156,8 +5169,8 @@ async fn ssr_outbound_rc4_md5_and_dummy_ciphers_relay() {
         ("rc4-md5", SsrCipher::Rc4Md5),
         ("none", SsrCipher::Dummy),
     ] {
-        let (peer_port, _log) = ssr_peer(cipher, "ssr-password").await;
         let (target_port, received) = echo_target().await;
+        let (peer_port, _log) = ssr_peer(cipher, "ssr-password", target_port).await;
         let dir = scratch(&format!("ssr-{cipher_name}"));
         let (mut kernel, _) = start_kernel(
             &dir,
@@ -5186,8 +5199,8 @@ async fn ssr_outbound_rc4_md5_and_dummy_ciphers_relay() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ssr_outbound_wrong_password_never_reaches_the_target() {
     use billow_kernel::proxies::SsrCipher;
-    let (peer_port, log) = ssr_peer(SsrCipher::Aes256Cfb, "right-password").await;
     let (target_port, received) = echo_target().await;
+    let (peer_port, log) = ssr_peer(SsrCipher::Aes256Cfb, "right-password", target_port).await;
     let dir = scratch("ssr-bad-password");
     let (mut kernel, _) = start_kernel(
         &dir,

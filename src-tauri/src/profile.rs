@@ -1773,7 +1773,9 @@ impl ProcessRuntime {
             }
         }
         self.packet_session = session;
-        self.packet_memory = live.and_then(|row| row.resident_bytes).filter(|bytes| *bytes > 0);
+        self.packet_memory = live.and_then(|row| {
+            row.footprint_bytes.filter(|bytes| *bytes > 0).or(row.resident_bytes)
+        }).filter(|bytes| *bytes > 0);
         self.started = live.and_then(|row| row.started_at_ms).and_then(|start| {
             Instant::now().checked_sub(Duration::from_millis(now_ms().saturating_sub(start)))
         });
@@ -9303,7 +9305,7 @@ proxy-groups:
         }})).unwrap();
         let mut runtime = ProcessRuntime::new(&dir.0);
         let live = crate::ios_vpn::IosEngineState { engine: "rust".into(), installed: true,
-            connected: true, details_available: true, version: None, engine_version: Some("0.1.3".into()), resource_dir: None, started_at_ms: Some(now_ms()-5000), resident_bytes: Some(24000000), controller_port: None, in_bytes: None, out_bytes: None, last_error: None };
+            connected: true, details_available: true, version: None, engine_version: Some("0.1.3".into()), resource_dir: None, started_at_ms: Some(now_ms()-5000), resident_bytes: Some(50000000), footprint_bytes: Some(24000000), controller_port: None, in_bytes: None, out_bytes: None, last_error: None };
         // Seed the controller response without starting a child or talking to a real socket.
         runtime.controller = book.effective_config().ok().and_then(|yaml| nodes::controller_from_yaml(&yaml));
         runtime.launched_engine = Some(Engine::Rust);

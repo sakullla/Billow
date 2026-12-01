@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::tunnel::stage::stage_config;
+use crate::tunnel::stage::{stage_config, Staged};
 use crate::tunnel::{PacketSink, Tunnel, TunnelOptions};
 
 /// The kernel version string the extension reports (`billow-rust 0.1.0`).
@@ -143,11 +143,15 @@ fn selected_at(home: &Path) -> i32 {
 
 /// Device source addresses are the job of the OS; the tunnel only needs the
 /// configuration and the App Group directory.
-fn tunnel_options() -> TunnelOptions {
+fn tunnel_options(home: &Path) -> TunnelOptions {
     // The extension may tune the MTU through the environment (the iOS
     // provider cannot pass a providerConfiguration key into libapp.a without
     // another ABI entry, so this is the smallest honest knob).
-    let mut options = TunnelOptions::default();
+    let mut options = TunnelOptions {
+        cache_dir: container_of(home).map(|container| container.join("cache").join("rust")),
+        tcp_buffer_limit: if cfg!(target_os = "ios") { Some(32 * 1024) } else { None },
+        ..TunnelOptions::default()
+    };
     if let Ok(value) = std::env::var("BILLOW_TUNNEL_MTU") {
         if let Ok(mtu) = value.parse::<usize>() {
             if (576..=9000).contains(&mtu) {
@@ -156,6 +160,10 @@ fn tunnel_options() -> TunnelOptions {
         }
     }
     options
+}
+
+fn stage_apple_config(home: &Path, yaml: &str) -> Result<Staged, String> {
+    stage_config(home, yaml, true)
 }
 
 /// `int32_t billow_ios_vpn_start(rust_tunnel_port_t *port, void *ctx, char *home, char **error)`.
@@ -209,13 +217,14 @@ pub unsafe extern "C" fn billow_ios_vpn_start(
             return 1;
         }
     };
-    let staged = match stage_config(&home, &yaml) {
+    let staged = match stage_apple_config(&home, &yaml) {
         Ok(staged) => staged,
         Err(message) => {
             set_error(error, &format!("billow_ios_vpn_start: {message}"));
             return 1;
         }
     };
+    drop(yaml);
     let sink: Option<Arc<dyn PacketSink>> = if !port.is_null() && !ctx.is_null() {
         let write = (*port).write;
         match write {
@@ -225,7 +234,7 @@ pub unsafe extern "C" fn billow_ios_vpn_start(
     } else {
         None
     };
-    match Tunnel::start_at(&staged.yaml, staged.path, home.clone(), tunnel_options(), sink) {
+    match Tunnel::start_at(&staged.yaml, staged.path, home.clone(), tunnel_options(&home), sink) {
         Ok(tunnel) => {
             let mut guard = lock();
             guard.home = Some(home);
@@ -424,7 +433,7 @@ pub unsafe extern "C" fn billow_ios_vpn_reload(error: *mut *mut c_char) -> i32 {
     if let Some(home) = home {
         match std::fs::read_to_string(home.join("config.yaml")) {
             Ok(yaml) => {
-                if let Err(message) = stage_config(&home, &yaml) {
+                if let Err(message) = stage_apple_config(&home, &yaml) {
                     set_error(error, &format!("billow_ios_vpn_reload: {message}"));
                     return 1;
                 }
@@ -485,11 +494,13 @@ fn stats_json() -> String {
     };
     let peak = peak_rss_bytes();
     let resident = crate::controller::rss_bytes();
+    let (footprint, peak_footprint) = footprint_bytes();
     match stats {
         Some(stats) => format!(
             concat!(
                 "{{\"running\":{},\"version\":\"{} {}\",",
-                "\"generation\":{},\"reloads\":{},\"peakRssBytes\":{},\"residentBytes\":{},\"controllerPort\":{},",
+                "\"generation\":{},\"reloads\":{},\"peakRssBytes\":{},\"residentBytes\":{},",
+                "\"footprintBytes\":{},\"peakFootprintBytes\":{},\"controllerPort\":{},",
                 "\"inPackets\":{},\"inBytes\":{},\"outPackets\":{},\"outBytes\":{},",
                 "\"tcpOpened\":{},\"tcpClosed\":{},\"tcpRejected\":{},\"tcpFlows\":{},",
                 "\"tcpFlowHigh\":{},\"udpDatagrams\":{},\"udpReplies\":{},\"udpFlows\":{},",
@@ -505,6 +516,8 @@ fn stats_json() -> String {
             stats.reloads,
             peak,
             resident,
+            footprint,
+            peak_footprint,
             controller_port.unwrap_or(0),
             stats.in_packets,
             stats.in_bytes,
@@ -538,6 +551,20 @@ fn stats_json() -> String {
             peak
         ),
     }
+}
+
+fn footprint_bytes() -> (u64, u64) {
+    #[cfg(target_vendor = "apple")]
+    {
+        extern "C" {
+            fn billow_apple_footprint_bytes(peak: *mut u64) -> u64;
+        }
+        let mut peak = 0;
+        let current = unsafe { billow_apple_footprint_bytes(&mut peak) };
+        (current, peak)
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    (0, 0)
 }
 
 /// Peak resident set size of this process in bytes (`ru_maxrss` is bytes on
@@ -692,7 +719,7 @@ mod tests {
         let yaml = "mixed-port: 17890\n\
                     tun:\n  enable: true\n  stack: gvisor\n\
                     rules:\n  - MATCH,DIRECT\n";
-        let staged = stage_config(&home, yaml).unwrap();
+        let staged = stage_apple_config(&home, yaml).unwrap();
         let value: serde_yaml::Value = serde_yaml::from_str(&staged.yaml).unwrap();
         assert_eq!(
             value.get("mixed-port").and_then(serde_yaml::Value::as_u64),
@@ -707,6 +734,25 @@ mod tests {
     }
 
     #[test]
+    fn apple_fake_ip_default_and_cache_location_survive_resource_version_change() {
+        let root = stage_dir("fake-ip");
+        let yaml = "mixed-port: 17890\ndns: {enable: true, enhanced-mode: fake-ip}\n";
+        for (version, profile, expected) in [
+            ("v1", "", true),
+            ("v2", "profile: {store-fake-ip: false}\n", false),
+            ("v3", "profile: null\n", true),
+        ] {
+            let home = root.join("versions").join(version);
+            std::fs::create_dir_all(&home).unwrap();
+            let staged = stage_apple_config(&home, &format!("{yaml}{profile}")).unwrap();
+            let value: serde_yaml::Value = serde_yaml::from_str(&staged.yaml).unwrap();
+            assert_eq!(value["profile"]["store-fake-ip"].as_bool(), Some(expected));
+            assert_eq!(tunnel_options(&home).cache_dir, Some(root.join("cache/rust")));
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn staging_preserves_enabled_tcp_sniffing() {
         use crate::config::load_config;
 
@@ -714,7 +760,7 @@ mod tests {
         let yaml = "mixed-port: 17893\n\
                     sniffer:\n  enable: true\n  sniff:\n    HTTP:\n      ports: [80]\n\
                     rules:\n  - MATCH,DIRECT\n";
-        let staged = stage_config(&home, yaml).unwrap();
+        let staged = stage_apple_config(&home, yaml).unwrap();
         let value: serde_yaml::Value = serde_yaml::from_str(&staged.yaml).unwrap();
         assert_eq!(
             value.get("mixed-port").and_then(serde_yaml::Value::as_u64),
@@ -729,7 +775,7 @@ mod tests {
     fn staging_keeps_a_disabled_tun_block_for_the_config_loader() {
         let home = stage_dir("tun-off");
         let yaml = "mixed-port: 17891\ntun:\n  enable: false\nrules:\n  - MATCH,DIRECT\n";
-        let staged = stage_config(&home, yaml).unwrap();
+        let staged = stage_apple_config(&home, yaml).unwrap();
         let value: serde_yaml::Value = serde_yaml::from_str(&staged.yaml).unwrap();
         assert_eq!(
             value
@@ -759,7 +805,7 @@ mod tests {
             outside.join("proxies.yaml").display()
         );
         std::fs::write(outside.join("proxies.yaml"), b"proxies: []\n").unwrap();
-        let staged = stage_config(&home, &yaml).unwrap();
+        let staged = stage_apple_config(&home, &yaml).unwrap();
         let value: serde_yaml::Value = serde_yaml::from_str(&staged.yaml).unwrap();
         assert_eq!(
             value["rule-providers"]["ads"]["path"],
@@ -777,7 +823,7 @@ mod tests {
     #[test]
     fn staging_rejects_non_mapping_configuration() {
         let home = stage_dir("bad");
-        let error = stage_config(&home, "- just\n- a\n- list\n").unwrap_err();
+        let error = stage_apple_config(&home, "- just\n- a\n- list\n").unwrap_err();
         assert!(error.contains("top level must be a mapping"), "{error}");
         let _ = std::fs::remove_dir_all(&home);
     }

@@ -470,6 +470,7 @@ enum BillowMobileHost {
                         "resourceDir": state.resourceDir.map { $0 as Any } ?? NSNull(),
                         "controllerPort": state.controllerPort.map { $0 as Any } ?? NSNull(),
                         "residentBytes": state.residentBytes.map { $0 as Any } ?? NSNull(),
+                        "footprintBytes": state.footprintBytes.map { $0 as Any } ?? NSNull(),
                         "startedAtMs": state.startedAtMs.map { $0 as Any } ?? NSNull(),
                         "inBytes": state.inBytes.map { $0 as Any } ?? NSNull(),
                         "outBytes": state.outBytes.map { $0 as Any } ?? NSNull(),
