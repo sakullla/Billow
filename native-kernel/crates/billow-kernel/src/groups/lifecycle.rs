@@ -10,7 +10,7 @@ const MAX_EVENTS: usize = 48;
 // Each row is bound to the actual edges used for a route. Stable labels
 // identify a configuration slot; its fact includes its current semantics.
 pub(super) type Fact = [u8; 16];
-#[derive(Default, PartialEq, Eq, Debug)]
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub(crate) struct Membership(BTreeMap<Fact, Fact>);
 
 pub(super) fn digest(parts: std::fmt::Arguments<'_>) -> Fact {
@@ -32,6 +32,9 @@ impl Membership {
     fn add(&mut self, slot: Fact, details: std::fmt::Arguments<'_>) {
         self.0
             .insert(slot, digest(format_args!("{slot:?} {details}")));
+    }
+    pub(super) fn retain_matching(&mut self, next: &Self) {
+        self.0.retain(|slot, fact| next.0.get(slot) == Some(fact));
     }
     pub(super) fn facts(&self) -> impl Iterator<Item = &Fact> {
         self.0.values()
@@ -218,15 +221,25 @@ impl GroupRegistry {
     }
 
     pub(crate) fn transfer_smart_to(&self, next: &Self) {
-        let mut state = self.smart.lock().unwrap_or_else(|p| p.into_inner());
-        self.smart_retired.store(true, Ordering::Release);
+        let mut state = {
+            let mut old = self.smart.lock().unwrap_or_else(|p| p.into_inner());
+            self.smart_retired.store(true, Ordering::Release);
+            std::mem::take(&mut *old)
+        };
+        // Retired feedback can now finish without waiting for storage recovery
+        // in the replacement registry, which is still private to reload.
         let before = self.smart_membership();
         let after = next.smart_membership();
-        if before != after && state.replace_catalog(&before, Arc::new(after)).is_err() {
+        let persisted = if before != after {
+            state.replace_catalog(&before, Arc::new(after))
+        } else {
+            state.reconcile_history().map(|_| ())
+        };
+        if persisted.is_err() {
             next.record_smart_event("", "", "history_unavailable", "storage");
         }
         state.fence_tokens();
-        *next.smart.lock().unwrap_or_else(|p| p.into_inner()) = std::mem::take(&mut *state);
+        *next.smart.lock().unwrap_or_else(|p| p.into_inner()) = state;
     }
 
     pub(crate) fn clear_smart(&self) -> std::io::Result<()> {

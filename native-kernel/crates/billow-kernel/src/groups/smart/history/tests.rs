@@ -721,7 +721,14 @@ fn smart_history_partial_permissions_fence_known_changed_members_before_rollback
     if unsafe { libc::geteuid() } == 0 {
         return;
     }
-    for denied in ["profiles.lock", "key", "members", "lease-v2"] {
+    for (denied, mode) in [
+        ("profiles.lock", 0o400),
+        ("key", 0o400),
+        ("members", 0o400),
+        ("lease-v2", 0o400),
+        ("key", 0),
+        ("members", 0),
+    ] {
         let d = Sandbox::new();
         let old = routing_registry(&d.0, 2001, 2002, 2003, 2004, "B");
         old.attach_smart_history(&d.0, PROFILE);
@@ -736,7 +743,7 @@ fn smart_history_partial_permissions_fence_known_changed_members_before_rollback
         } else {
             dir.join(denied)
         };
-        fs::set_permissions(&f, fs::Permissions::from_mode(0o400)).unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(mode)).unwrap();
         let changed = routing_registry(&d.0, 2001, 2102, 2003, 2004, "B");
         changed.attach_smart_history(&d.0, PROFILE);
         assert!(
@@ -751,5 +758,119 @@ fn smart_history_partial_permissions_fence_known_changed_members_before_rollback
             rollback.group_status("S").unwrap().now.is_empty(),
             "{denied}"
         );
+    }
+}
+
+#[test]
+fn smart_history_uncertain_owner_keeps_only_the_observed_generation() {
+    for (name, len) in [("key", 3), ("key", 33), ("members", 3), ("members", 33)] {
+        let d = Sandbox::new();
+        let mut current = open(&d.0, PROFILE);
+        let dir = folder(&d.0);
+        assert!(PendingFence::capture(&dir, [1; 32]).unwrap().is_none());
+        let path = dir.join(name);
+        let original = fs::read(&path).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(len)
+            .unwrap();
+        let uncertain = PendingFence::capture(&dir, [1; 32])
+            .unwrap()
+            .expect("a malformed ownership record cannot prove a match");
+        fs::write(path, original).unwrap();
+        current.replace_membership([2; 32], true).unwrap();
+        let live = plan(&mut current, PRIVATE_SITE, "A", 1002);
+        learn(&mut current, &live);
+        uncertain.apply().unwrap();
+        assert!(current.current_epoch(&live.primary));
+    }
+}
+
+#[test]
+fn smart_history_memory_only_start_retries_the_catalog_on_reload() {
+    for replace_endpoint in [false, true] {
+        let d = Sandbox::new();
+        let registry = |port| routing_registry(&d.0, 2001, port, 2003, 2004, "B");
+        let old = registry(2002);
+        old.attach_smart_history(&d.0, PROFILE);
+        record(&old, &actual(&old));
+        old.retire_smart();
+        let held = guard(&folder(&d.0)).unwrap();
+        let memory = registry(2002);
+        memory.attach_smart_history(&d.0, PROFILE);
+        assert!(memory.smart.lock().unwrap().storage_unavailable());
+        drop(held);
+
+        let after = registry(if replace_endpoint { 2099 } else { 2002 });
+        memory.transfer_smart_to(&after);
+        assert!(!after.smart.lock().unwrap().storage_unavailable());
+        let wanted = if replace_endpoint { "" } else { "B" };
+        assert_eq!(after.group_status("S").unwrap().now, wanted);
+        after.retire_smart();
+        let rollback = registry(2002);
+        rollback.attach_smart_history(&d.0, PROFILE);
+        assert_eq!(rollback.group_status("S").unwrap().now, wanted);
+    }
+}
+
+#[test]
+fn smart_history_recovery_replays_the_clear_or_intermediate_catalog_before_rollback() {
+    for clear in [false, true] {
+        let d = Sandbox::new();
+        let registry = |port| routing_registry(&d.0, 2001, port, 2003, 2004, "B");
+        let old = registry(2002);
+        old.attach_smart_history(&d.0, PROFILE);
+        let stale = actual(&old);
+        record(&old, &stale);
+        let c = old
+            .resolve_dial_plan(
+                crate::config::Action::Group(old.group_index("Other").unwrap()),
+                &Target::new("another.example", None),
+                true,
+                false,
+            )
+            .unwrap()
+            .primary;
+        record(&old, &c);
+        old.smart.lock().unwrap().flush_history().unwrap();
+        // A regular file at the root makes *all* on-disk generation markers
+        // unreachable, regardless of the test user's permissions.
+        let root = d.0.join(".billow-smart");
+        let hidden = d.0.join("offline");
+        fs::rename(&root, &hidden).unwrap();
+        fs::write(&root, b"unavailable").unwrap();
+        let memory = registry(2002);
+        memory.attach_smart_history(&d.0, PROFILE);
+        if clear {
+            assert!(memory.clear_smart().is_err());
+        }
+        let replaced = registry(2099);
+        memory.transfer_smart_to(&replaced);
+        let rollback_while_offline = registry(2002);
+        replaced.transfer_smart_to(&rollback_while_offline);
+        assert!(rollback_while_offline
+            .smart
+            .lock()
+            .unwrap()
+            .storage_unavailable());
+        fs::remove_file(&root).unwrap();
+        fs::rename(hidden, &root).unwrap();
+
+        let recovered = registry(2002);
+        rollback_while_offline.transfer_smart_to(&recovered);
+        assert!(!recovered.smart.lock().unwrap().storage_unavailable());
+        assert!(recovered.group_status("S").unwrap().now.is_empty());
+        let wanted = if clear { "" } else { "C" };
+        assert_eq!(recovered.group_status("Other").unwrap().now, wanted);
+        // Even old in-flight feedback must not repopulate the recovered cache.
+        record(&old, &stale);
+        old.retire_smart();
+        recovered.retire_smart();
+        let restart = registry(2002);
+        restart.attach_smart_history(&d.0, PROFILE);
+        assert!(restart.group_status("S").unwrap().now.is_empty());
+        assert_eq!(restart.group_status("Other").unwrap().now, wanted);
     }
 }

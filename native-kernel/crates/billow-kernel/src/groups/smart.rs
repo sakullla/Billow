@@ -474,6 +474,10 @@ struct HistoryTarget {
     root: PathBuf,
     profile: String,
     members: [u8; 32],
+    // Only facts continuously valid since the first uncommitted change can
+    // retain old rows. This stays bounded even across repeated offline edits.
+    pending_catalog: Option<Arc<Membership>>,
+    pending_clear: Option<bool>,
 }
 
 impl std::fmt::Debug for HistoryTarget {
@@ -631,11 +635,13 @@ impl SmartState {
         self.catalog = Some(after.clone());
         if let Some(target) = self.history_target.as_mut() {
             target.members = sig;
+            if let Some(valid) = target.pending_catalog.as_mut() {
+                Arc::make_mut(valid).retain_matching(&after);
+            } else {
+                target.pending_catalog = Some(after);
+            }
         }
-        if let Some(h) = &mut self.history {
-            h.change_catalog(sig, Some(&after), true)?;
-        }
-        Ok(())
+        self.reconcile_history().map(|_| ())
     }
 
     /// The caller has compared both provider snapshots. Adding a member
@@ -679,11 +685,10 @@ impl SmartState {
             root: root.to_owned(),
             profile: profile.to_owned(),
             members,
+            pending_catalog: None,
+            pending_clear: None,
         });
-        let (history, damaged) =
-            history::History::open_catalog(root, profile, members, self.catalog.as_deref())?;
-        self.history = Some(history);
-        if damaged {
+        if self.reconcile_history()? {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "damaged Smart history was reset",
@@ -699,36 +704,60 @@ impl SmartState {
         Ok(())
     }
 
-    pub(super) fn clear_history(&mut self) -> io::Result<()> {
-        self.reset();
-        if self
-            .history
-            .as_ref()
-            .is_some_and(history::History::disabled)
-        {
+    /// Only lifecycle/control operations reopen storage. A dial, feedback
+    /// callback or status read never waits for an unavailable filesystem.
+    pub(super) fn reconcile_history(&mut self) -> io::Result<bool> {
+        let Some(target) = &mut self.history_target else {
+            return Ok(false);
+        };
+        if self.history.as_ref().is_some_and(history::History::disabled) {
             self.history.take();
         }
+        let mut damaged = false;
         if self.history.is_none() {
-            if let Some(target) = &self.history_target {
-                let (h, _) = history::History::open_catalog(
-                    &target.root,
-                    &target.profile,
-                    target.members,
-                    self.catalog.as_deref(),
-                )?;
-                self.history = Some(h);
-            }
+            let (history, repaired) = history::History::open_catalog(
+                &target.root,
+                &target.profile,
+                target.members,
+                target.pending_catalog.as_deref().or(self.catalog.as_deref()),
+            )?;
+            // The original cache directory may have been evicted or replaced.
+            // Do not reuse keys sealed under a previous directory's salt.
+            self.fact_keys.clear();
+            self.route_keys.clear();
+            self.history = Some(history);
+            damaged = repaired;
         }
-        self.history.as_mut().map_or(Ok(()), |h| h.clear(true))
+        let history = self.history.as_mut().expect("opened above");
+        if let Some(valid) = &target.pending_catalog {
+            // Even when the on-disk owner already matches after a rollback,
+            // fence delayed writers which observed the pre-change generation.
+            history.change_catalog(target.members, Some(valid), true)?;
+            target.pending_catalog = None;
+        }
+        if let Some(explicit) = target.pending_clear {
+            history.clear(explicit)?;
+            target.pending_clear = None;
+        }
+        Ok(damaged)
+    }
+
+    pub(super) fn clear_history(&mut self) -> io::Result<()> {
+        self.clear_persisted_history(true)
     }
 
     pub(super) fn reset_network_history(&mut self) -> io::Result<()> {
-        self.forget_history()
+        self.clear_persisted_history(false)
     }
 
-    pub(super) fn forget_history(&mut self) -> io::Result<()> {
+    fn clear_persisted_history(&mut self, explicit: bool) -> io::Result<()> {
         self.reset();
-        self.history.as_mut().map_or(Ok(()), |h| h.clear(false))
+        if let Some(target) = &mut self.history_target {
+            // An implicit network reset cannot downgrade a user's outstanding
+            // request to clear all persisted samples for this profile.
+            target.pending_clear = Some(explicit || target.pending_clear == Some(true));
+        }
+        self.reconcile_history().map(|_| ())
     }
 
     pub(super) fn flush_history(&mut self) -> io::Result<()> {
@@ -746,9 +775,11 @@ impl SmartState {
     }
 
     pub(super) fn storage_unavailable(&self) -> bool {
-        self.history
-            .as_ref()
-            .map_or(self.history_target.is_some(), history::History::failed)
+        self.history_target.as_ref().is_some_and(|target| {
+            target.pending_catalog.is_some()
+                || target.pending_clear.is_some()
+                || self.history.as_ref().is_none_or(history::History::failed)
+        })
     }
 
     fn synchronize_history(&mut self) {

@@ -358,12 +358,26 @@ impl PendingFence {
         // SAFETY: the open file pins this incarnation; see mapped_counter.
         let fence = unsafe { MmapOptions::new().len(8).map_mut(&file)? };
         let epoch = mapped_counter(&fence).load(Ordering::Acquire);
-        let mut salt = [0u8; 32];
-        File::open(dir.join("key"))?.read_exact(&mut salt)?;
-        let mut owner = [0u8; 32];
-        File::open(dir.join("members"))?.read_exact(&mut owner)?;
-        let key = hmac::Key::new(hmac::HMAC_SHA256, &salt);
-        Ok((hmac::sign(&key, &members).as_ref() != owner).then_some(Self { fence, epoch }))
+        // Only a verified matching owner can keep its generation on a failed
+        // open. An inaccessible or malformed key/marker leaves ownership
+        // unknown, but cannot undo the already-pinned file and generation.
+        let matches = Self::tag(&dir.join("key")).and_then(|salt| {
+            let key = hmac::Key::new(hmac::HMAC_SHA256, &salt);
+            Self::tag(&dir.join("members"))
+                .map(|owner| hmac::sign(&key, &members).as_ref() == owner)
+        });
+        Ok((matches != Some(true)).then_some(Self { fence, epoch }))
+    }
+
+    fn tag(path: &Path) -> Option<[u8; 32]> {
+        let metadata = fs::metadata(path).ok()?;
+        if !metadata.is_file() || metadata.len() != 32 {
+            return None;
+        }
+        let mut f = File::open(path).ok()?;
+        let mut bytes = [0; 32];
+        f.read_exact(&mut bytes).ok()?;
+        Some(bytes)
     }
 
     fn apply(self) -> io::Result<()> {
