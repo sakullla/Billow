@@ -2232,6 +2232,31 @@ pub fn android_event_acknowledged(endpoint: &ControllerEndpoint, change: Android
     flush_cache(endpoint, "dns").is_ok() || closed || controller_responds(endpoint)
 }
 
+/// Ask the exact managed child to finish its local cache transaction before
+/// Windows terminates it or a mobile supervisor replaces its descriptor.
+pub(crate) fn checkpoint_smart_cache(
+    endpoint: &ControllerEndpoint, profile: &str, instance: &str,
+) -> Result<(), String> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    if !loopback(&endpoint.host) || endpoint.port == 0 || endpoint.secret.is_empty() {
+        return Err("Smart 历史未保存：本地控制器缺少认证连接".into());
+    }
+    let budget = Duration::from_millis(1200);
+    let url = format!("http://{}:{}/cache/smart/checkpoint", endpoint.host, endpoint.port);
+    let request = authorize(controller_agent(budget).post(&url), endpoint)
+        .timeout(budget)
+        .set("X-Billow-Smart-Profile", &URL_SAFE_NO_PAD.encode(profile))
+        .set("X-Billow-Instance", instance);
+    match request.call() {
+        Ok(response) if response.status() == 204 => Ok(()),
+        Err(ureq::Error::Status(404 | 405, _)) => Ok(()),
+        Err(ureq::Error::Status(401 | 403, _)) => Err("Smart 历史未保存：控制器认证失败".into()),
+        Err(ureq::Error::Status(409, _)) => Err("Smart 历史未保存：运行实例或配置已切换".into()),
+        Err(ureq::Error::Status(500, _)) => Err("Smart 历史未能写入磁盘".into()),
+        _ => Err("Smart 历史保存未收到内核确认".into()),
+    }
+}
+
 pub fn clear_smart_cache(endpoint: &ControllerEndpoint, expected_profile: Option<&str>) -> Result<(), String> {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     if !loopback(&endpoint.host) || endpoint.port == 0 {

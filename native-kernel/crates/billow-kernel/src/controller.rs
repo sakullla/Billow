@@ -448,6 +448,7 @@ async fn accept_tcp(
             accepted = accept_controller(listeners.tls.as_ref()), if sessions.len() < 256 => accepted,
         };
         let Ok((stream, tls)) = accepted else { continue };
+        let local = stream.peer_addr().is_ok_and(|addr| addr.ip().to_canonical().is_loopback());
         let state = state.clone();
         sessions.spawn(async move {
             let conn: BoxConn = match tls {
@@ -460,7 +461,7 @@ async fn accept_tcp(
                 }
                 None => Box::new(stream),
             };
-            serve_connection(conn, state, true).await;
+            serve_connection(conn, state, true, local).await;
         });
     }
 }
@@ -481,7 +482,7 @@ async fn accept_unix(
                 tokio::spawn(async move {
                     // Pinned starts the Unix router with an empty secret; the
                     // socket permission is the access control there.
-                    serve_connection(Box::new(stream), state, false).await;
+                    serve_connection(Box::new(stream), state, false, true).await;
                 });
             }
         }
@@ -515,7 +516,7 @@ impl Request {
     }
 }
 
-async fn serve_connection(mut conn: BoxConn, state: Arc<ControlState>, enforce_auth: bool) {
+async fn serve_connection(mut conn: BoxConn, state: Arc<ControlState>, enforce_auth: bool, local: bool) {
     let request = match tokio::time::timeout(Duration::from_secs(15), read_request(&mut conn)).await
     {
         Ok(Ok(Some(request))) => request,
@@ -526,7 +527,7 @@ async fn serve_connection(mut conn: BoxConn, state: Arc<ControlState>, enforce_a
         }
         Err(_) => return,
     };
-    handle_request(conn, state, request, enforce_auth).await;
+    handle_request(conn, state, request, enforce_auth, local).await;
 }
 
 async fn read_request(conn: &mut BoxConn) -> Result<Option<Request>, String> {
@@ -913,6 +914,7 @@ async fn handle_request(
     state: Arc<ControlState>,
     request: Request,
     enforce_auth: bool,
+    local: bool,
 ) {
     // CORS preflight is answered before routing/auth, like the pinned `chi/cors`
     // middleware. An OPTIONS request without the preflight headers falls through
@@ -966,6 +968,10 @@ async fn handle_request(
             Response::message(401, "Unauthorized", "Unauthorized"),
         )
         .await;
+        return;
+    }
+    if matches!(route, Route::SmartCacheCheckpoint) && !local {
+        write_response(&mut conn, &request, &state, Response::message(403, "Forbidden", "Local host required")).await;
         return;
     }
     if let Some((stream, response)) = route.stream(&request, &state).await {
@@ -1053,6 +1059,7 @@ enum Route {
     Connections,
     ConnectionDeleteAll,
     SmartCacheClear,
+    SmartCacheCheckpoint,
     ConnectionDelete(String),
     ProxyProviders,
     ProxyProviderGet(String),
@@ -1263,7 +1270,7 @@ impl Route {
                 Response::json(200, "OK", json!({ "rules": rules }))
             }
             Route::Connections => Response::json(200, "OK", connections_json(core)),
-            Route::SmartCacheClear => {
+            Route::SmartCacheClear | Route::SmartCacheCheckpoint => {
                 let core = core.clone();
                 let expected = match request.header("x-billow-smart-profile") {
                     None => None,
@@ -1272,6 +1279,19 @@ impl Route {
                         _ => return Response::message(400, "Bad Request", "invalid profile identity"),
                     }
                 };
+                if matches!(self, Route::SmartCacheCheckpoint) {
+                    let (Some(profile), Some(instance)) = (expected, request.header("x-billow-instance")) else {
+                        return Response::message(400, "Bad Request", "instance and profile identities required");
+                    };
+                    let instance = instance.to_owned();
+                    let bearer = request.header("authorization").and_then(|h| h.strip_prefix("Bearer ")).unwrap_or_default().to_owned();
+                    return match tokio::task::spawn_blocking(move || core.checkpoint_smart_history(&profile, &instance, &bearer)).await {
+                        Ok(Ok(true)) => Response::empty(204, "No Content"),
+                        Ok(Ok(false)) => Response::message(409, "Conflict", "instance or profile changed"),
+                        Ok(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied => Response::message(401, "Unauthorized", "Unauthorized"),
+                        _ => Response::message(500, "Internal Server Error", "Smart history could not be saved on disk"),
+                    };
+                }
                 match tokio::task::spawn_blocking(move || core.clear_smart_history(expected.as_deref())).await {
                     Ok(Ok(true)) => Response::empty(204, "No Content"),
                     Ok(Ok(false)) => Response::message(409, "Conflict", "the active profile changed"),
@@ -1488,6 +1508,8 @@ fn resolve_route(request: &Request, parts: &[String]) -> Result<Route, Response>
             matched(Route::Network(event), &["POST"])
         }
         [dns, query] if dns == "dns" && query == "query" => matched(Route::DnsQuery, &["GET"]),
+        [cache, smart, checkpoint] if cache == "cache" && smart == "smart" && checkpoint == "checkpoint" =>
+            matched(Route::SmartCacheCheckpoint, &["POST"]),
         [cache, smart] if cache == "cache" && smart == "smart" => matched(Route::SmartCacheClear, &["DELETE"]),
         [cache, which, flush] if cache == "cache" && flush == "flush" && matches!(which.as_str(), "dns" | "fakeip") => {
             matched(Route::CacheFlush { fake_ip: which == "fakeip" }, &["POST"])

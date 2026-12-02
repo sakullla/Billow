@@ -1877,6 +1877,21 @@ impl ProcessRuntime {
                 nodes::patch_tun_disable(endpoint);
             }
         }
+        if self.launched_engine == Some(Engine::Rust) {
+            if let (Some(endpoint), Some(instance), Some(yaml)) =
+                (&self.controller, &self.launched_identity, &self.last_requested_yaml)
+            {
+                let profile = serde_yaml::from_str::<Value>(yaml).ok().and_then(|config|
+                    read_string(config.get("profile")?, "x-billow-profile-id"));
+                if let Some(profile) = profile {
+                    if let Err(message) = diagnostics::checkpoint_smart_cache(endpoint, &profile, instance) {
+                        diagnostics::push_logs(&mut self.pending_logs, vec![LogView {
+                            level: "warning".into(), message, time_ms: now_ms(), hint: None, hint_kind: None,
+                        }]);
+                    }
+                }
+            }
+        }
         if let Some(mut child) = self.child.take() {
             #[cfg(unix)]
             {
@@ -9022,6 +9037,52 @@ proxy-groups:
         ));
         fs::create_dir_all(&path).unwrap();
         TempDir(path)
+    }
+
+    #[test]
+    fn process_shutdown_checks_the_owned_smart_profile_before_terminating() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        for (status, warning) in [
+            (204, None), (404, None), (405, None),
+            (401, Some("认证失败")), (409, Some("已切换")),
+            (500, Some("写入磁盘")), (0, Some("未收到")),
+        ] {
+            let dir = temp_dir("stop-checkpoint");
+            let server = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = server.local_addr().unwrap().port();
+            let peer = std::thread::spawn(move || {
+                let (mut socket, _) = server.accept().unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") && reader.read_line(&mut head).unwrap() > 0 {}
+                let head = head.to_ascii_lowercase();
+                assert!(head.starts_with("post /cache/smart/checkpoint http/"));
+                assert!(head.contains("authorization: bearer local-secret"));
+                assert!(head.contains("x-billow-instance: owned-child"));
+                assert!(head.contains("x-billow-smart-profile: yq"));
+                if status == 0 {
+                    std::thread::sleep(Duration::from_millis(1800));
+                } else {
+                    write!(socket, "HTTP/1.1 {status} Result\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                }
+            });
+            let mut runtime = ProcessRuntime::new(&dir.0);
+            runtime.launched_engine = Some(Engine::Rust);
+            runtime.last_requested_yaml = Some("profile: {x-billow-profile-id: a}\n".into());
+            runtime.launched_identity = Some("owned-child".into());
+            runtime.controller = Some(ControllerEndpoint { host: "127.0.0.1".into(), port, secret: "local-secret".into() });
+            let start = Instant::now();
+            runtime.shutdown();
+            assert!(start.elapsed() < Duration::from_millis(1700), "stop exceeded the checkpoint budget");
+            assert!(runtime.controller.is_none());
+            if let Some(text) = warning {
+                assert!(runtime.pending_logs.iter().any(|line| line.message.contains(text)), "{status}");
+            } else {
+                assert!(runtime.pending_logs.is_empty());
+            }
+            peer.join().unwrap();
+        }
     }
 
     struct MapSource {

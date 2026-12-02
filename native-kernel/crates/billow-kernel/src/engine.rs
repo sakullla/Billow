@@ -624,6 +624,20 @@ impl ControlCore {
         Ok(())
     }
 
+    pub(crate) fn checkpoint_smart_history(
+        &self, profile: &str, instance: &str, bearer: &str,
+    ) -> io::Result<bool> {
+        let _guard = self.reload_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let runtime = self.runtime.snapshot();
+        if bearer.is_empty() || bearer != runtime.config.controller.secret {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if self.identity().uuid != instance || self.options.smart_profile(&runtime.config) != Some(profile) {
+            return Ok(false);
+        }
+        runtime.groups.checkpoint_smart().map(|()| true).map_err(io::Error::other)
+    }
+
     pub(crate) fn clear_smart_history(&self, expected_profile: Option<&str>) -> std::io::Result<bool> {
         let _guard = self.reload_lock.lock().unwrap_or_else(|p| p.into_inner());
         let runtime = self.runtime.snapshot();

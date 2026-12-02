@@ -2662,3 +2662,36 @@ fn smart_exhaustion_names_the_candidate_that_produced_the_final_error() {
     assert_eq!(event["member"], member);
     assert_eq!(event["phase"], phase);
 }
+
+#[test]
+fn smart_stop_checkpoint_requires_the_local_managed_instance_and_current_profile() {
+    let yaml = format!("mixed-port: {}\nexternal-controller: 127.0.0.1:0\nsecret: {SECRET}\nprofile: {{x-billow-profile-id: a}}\nproxy-groups: [{{name: S, type: smart, proxies: [DIRECT]}}]\nrules: ['MATCH,S']\n", free_port());
+    let harness = Harness::start(&yaml);
+    let instance = harness.kernel.identity().uuid;
+    let call = |token: &str, profile: &str, id: &str| {
+        harness
+            .request(
+                "POST",
+                "/cache/smart/checkpoint",
+                &[
+                    ("Authorization", token),
+                    ("X-Billow-Smart-Profile", profile),
+                    ("X-Billow-Instance", id),
+                ],
+                "",
+            )
+            .status
+    };
+    let auth = format!("Bearer {SECRET}");
+    assert_eq!(call("Bearer other", "YQ", &instance), 401);
+    assert_eq!(call(&auth, "Yg", &instance), 409);
+    assert_eq!(call(&auth, "YQ", "previous-instance"), 409);
+    assert_eq!(
+        harness
+            .authed("POST", "/cache/smart/checkpoint", "", SECRET)
+            .status,
+        400
+    );
+    assert_eq!(call(&auth, "YQ", &instance), 204);
+    assert_eq!(harness.authed("GET", "/version", "", SECRET).status, 200);
+}

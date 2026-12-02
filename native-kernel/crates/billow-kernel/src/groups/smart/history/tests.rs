@@ -874,3 +874,61 @@ fn smart_history_recovery_replays_the_clear_or_intermediate_catalog_before_rollb
         assert_eq!(restart.group_status("Other").unwrap().now, wanted);
     }
 }
+
+#[test]
+fn smart_history_retirement_retries_pending_work_only_for_its_original_generation() {
+    // A newly created cache can have the same counter and member names.
+    // Its per-directory member tag must still protect the new owner.
+    for (successor, replaced_directory) in [(false, false), (true, false), (true, true)] {
+        for clear in [false, true] {
+            let d = Sandbox::new();
+            let registry = |port| routing_registry(&d.0, 2001, port, 2003, 2004, "B");
+            let original = registry(2002);
+            original.attach_smart_history(&d.0, PROFILE);
+            record(&original, &actual(&original));
+            original.retire_smart();
+
+            let held = guard(&folder(&d.0)).unwrap();
+            let memory = registry(2002);
+            memory.attach_smart_history(&d.0, PROFILE);
+            drop(held);
+            let root = d.0.join(".billow-smart");
+            let offline = d.0.join("offline");
+            fs::rename(&root, &offline).unwrap();
+            fs::write(&root, b"offline").unwrap();
+            let pending = if clear {
+                assert!(memory.clear_smart().is_err());
+                memory
+            } else {
+                let changed = registry(2099);
+                memory.transfer_smart_to(&changed);
+                changed
+            };
+            fs::remove_file(&root).unwrap();
+            fs::rename(offline, &root).unwrap();
+
+            if replaced_directory {
+                fs::rename(&root, d.0.join("evicted")).unwrap();
+            }
+            let next_port = if successor && !replaced_directory { 2077 } else { 2002 };
+            let next = registry(next_port);
+            if successor {
+                next.attach_smart_history(&d.0, PROFILE);
+                record(&next, &actual(&next));
+                next.smart.lock().unwrap().flush_history().unwrap();
+            }
+            pending.retire_smart();
+            pending.retire_smart();
+            if successor {
+                assert_eq!(next.group_status("S").unwrap().now, "B");
+                next.retire_smart();
+            }
+            let restarted = registry(next_port);
+            restarted.attach_smart_history(&d.0, PROFILE);
+            assert_eq!(
+                restarted.group_status("S").unwrap().now,
+                if successor { "B" } else { "" }
+            );
+        }
+    }
+}

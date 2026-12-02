@@ -581,6 +581,36 @@ impl std::fmt::Debug for History {
     }
 }
 
+/// An epoch alone can recur after directory eviction. The persisted member
+/// tag is keyed by this directory's random salt, including in legacy caches.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Generation {
+    epoch: u64,
+    owner: [u8; 32],
+}
+
+impl Generation {
+    pub(super) fn observe(dir: &Path) -> Option<Self> {
+        let mut bytes = [0; 8];
+        let file = File::open(dir.join("epoch")).ok()?;
+        if file.metadata().ok()?.len() != 8 {
+            return None;
+        }
+        (&file).read_exact(&mut bytes).ok()?;
+        Some(Self {
+            // A failed update may quarantine its own original generation.
+            epoch: u64::from_ne_bytes(bytes) & !QUARANTINED,
+            owner: PendingFence::tag(&dir.join("members"))?,
+        })
+    }
+}
+
+struct Retirement {
+    generation: Generation,
+    catalog_changed: bool,
+    clear: bool,
+}
+
 impl History {
     #[cfg(test)]
     pub(super) fn open(root: &Path, profile: &str, members: [u8; 32]) -> io::Result<(Self, bool)> {
@@ -594,7 +624,8 @@ impl History {
     ) -> io::Result<(Self, bool)> {
         let dir = super::profile_cache::path(root, profile);
         let pending = PendingFence::capture(&dir, members).ok().flatten();
-        let result = Self::open_storage(dir, members, catalog);
+        let result = Self::open_storage(dir, members, catalog, None)
+            .map(|opened| opened.expect("an active open returns a writer"));
         if result.is_err() {
             if let Some(pending) = pending {
                 pending.apply()?;
@@ -603,13 +634,50 @@ impl History {
         result
     }
 
+    pub(super) fn generation(&self) -> Generation {
+        Generation {
+            epoch: self.epoch & !QUARANTINED,
+            owner: self.writer.backing.member_key(),
+        }
+    }
+
+    pub(super) fn finish_pending(
+        root: &Path,
+        profile: &str,
+        members: [u8; 32],
+        catalog: Option<&super::Membership>,
+        generation: Generation,
+        catalog_changed: bool,
+        clear: bool,
+    ) -> io::Result<()> {
+        let dir = super::profile_cache::path(root, profile);
+        // If quota eviction already removed the original, it has no history to
+        // invalidate. Recheck the identity under lock before any write.
+        if !dir.try_exists()? {
+            return Ok(());
+        }
+        let closing = Retirement { generation, catalog_changed, clear };
+        Self::open_storage(dir, members, catalog, Some(closing)).map(|_| ())
+    }
+
     fn open_storage(
         dir: PathBuf,
         members: [u8; 32],
         catalog: Option<&super::Membership>,
-    ) -> io::Result<(Self, bool)> {
+        closing: Option<Retirement>,
+    ) -> io::Result<Option<(Self, bool)>> {
         let lease = super::profile_cache::acquire(&dir)?;
         let _lock = guard(&dir)?;
+        if let Some(closing) = &closing {
+            let current = Generation::observe(&dir).ok_or_else(|| {
+                io::Error::other("could not verify the Smart history generation on retirement")
+            })?;
+            if current != closing.generation {
+                // A later owner committed or replaced this directory. The
+                // retiring process must neither take ownership nor clear it.
+                return Ok(None);
+            }
+        }
         let file = open_private(&dir.join("epoch"))?;
         if file.metadata()?.len() < 8 {
             file.set_len(8)?;
@@ -655,11 +723,15 @@ impl History {
         if let Some(c) = catalog {
             retain_catalog(&mut restored, &key, c);
         }
-        if epoch == 0 || epoch & QUARANTINED != 0 || !owns || damaged {
-            if catalog.is_none() {
+        let changed = closing.as_ref().is_some_and(|r| r.catalog_changed || r.clear);
+        if epoch == 0 || epoch & QUARANTINED != 0 || !owns || damaged || changed {
+            if catalog.is_none() || closing.as_ref().is_some_and(|r| r.clear) {
                 restored.clear();
             }
             epoch = backing.install(member_key, restored.clone())?;
+        }
+        if closing.is_some() {
+            return Ok(None);
         }
         let writer = Arc::new(Writer {
             backing,
@@ -678,7 +750,7 @@ impl History {
             .name("billow-smart-history".into())
             .stack_size(192 * 1024)
             .spawn(move || bg.run())?;
-        Ok((
+        Ok(Some((
             Self {
                 key,
                 epoch,
@@ -687,7 +759,7 @@ impl History {
                 thread: Some(thread),
             },
             damaged,
-        ))
+        )))
     }
     pub(super) fn changed(&self) -> bool {
         self.writer.backing.current() != self.epoch

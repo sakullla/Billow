@@ -474,6 +474,7 @@ struct HistoryTarget {
     root: PathBuf,
     profile: String,
     members: [u8; 32],
+    generation: Option<history::Generation>,
     // Only facts continuously valid since the first uncommitted change can
     // retain old rows. This stays bounded even across repeated offline edits.
     pending_catalog: Option<Arc<Membership>>,
@@ -611,8 +612,9 @@ impl SmartState {
         catalog: Arc<Membership>,
     ) -> io::Result<()> {
         let signature = catalog.signature();
+        let retired = self.detach_history();
         self.catalog = Some(catalog);
-        self.attach_history(root, profile, signature)
+        self.start_history(root, profile, signature).and(retired)
     }
 
     pub(super) fn replace_catalog(
@@ -674,6 +676,7 @@ impl SmartState {
         self.nodes.clear();
     }
 
+    #[cfg(test)]
     pub(super) fn attach_history(
         &mut self,
         root: &Path,
@@ -681,10 +684,15 @@ impl SmartState {
         members: [u8; 32],
     ) -> io::Result<()> {
         self.detach_history()?;
+        self.start_history(root, profile, members)
+    }
+
+    fn start_history(&mut self, root: &Path, profile: &str, members: [u8; 32]) -> io::Result<()> {
         self.history_target = Some(HistoryTarget {
             root: root.to_owned(),
             profile: profile.to_owned(),
             members,
+            generation: history::Generation::observe(&profile_cache::path(root, profile)),
             pending_catalog: None,
             pending_clear: None,
         });
@@ -725,6 +733,7 @@ impl SmartState {
             // Do not reuse keys sealed under a previous directory's salt.
             self.fact_keys.clear();
             self.route_keys.clear();
+            target.generation = Some(history.generation());
             self.history = Some(history);
             damaged = repaired;
         }
@@ -733,10 +742,12 @@ impl SmartState {
             // Even when the on-disk owner already matches after a rollback,
             // fence delayed writers which observed the pre-change generation.
             history.change_catalog(target.members, Some(valid), true)?;
+            target.generation = Some(history.generation());
             target.pending_catalog = None;
         }
         if let Some(explicit) = target.pending_clear {
             history.clear(explicit)?;
+            target.generation = Some(history.generation());
             target.pending_clear = None;
         }
         Ok(damaged)
@@ -766,8 +777,27 @@ impl SmartState {
             .map_or(Ok(()), history::History::flush)
     }
 
+    pub(super) fn checkpoint_history(&mut self) -> io::Result<()> {
+        let flush = self.flush_history();
+        let Some(target) = &mut self.history_target else { return flush };
+        if self.history.is_some() && target.pending_catalog.is_none() && target.pending_clear.is_none() {
+            return flush;
+        }
+        let generation = target.generation.ok_or_else(|| {
+            io::Error::other("could not identify the original Smart history on retirement")
+        })?;
+        history::History::finish_pending(
+            &target.root, &target.profile, target.members,
+            target.pending_catalog.as_deref().or(self.catalog.as_deref()),
+            generation, target.pending_catalog.is_some(), target.pending_clear.is_some(),
+        )?;
+        target.pending_catalog = None;
+        target.pending_clear = None;
+        flush
+    }
+
     pub(super) fn detach_history(&mut self) -> io::Result<()> {
-        let outcome = self.flush_history();
+        let outcome = self.checkpoint_history();
         self.history.take();
         self.history_target = None;
         self.reset();

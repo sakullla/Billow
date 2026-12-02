@@ -215,8 +215,10 @@ impl GroupRegistry {
         if self.smart_retired.swap(true, Ordering::AcqRel) {
             return;
         }
-        if state.detach_history().is_err() {
-            tracing::warn!("could not flush Smart history on retirement");
+        let mut retired = std::mem::take(&mut *state);
+        drop(state);
+        if let Err(error) = retired.detach_history() {
+            tracing::warn!(%error, "could not persist Smart history on retirement");
         }
     }
 
@@ -240,6 +242,15 @@ impl GroupRegistry {
         }
         state.fence_tokens();
         *next.smart.lock().unwrap_or_else(|p| p.into_inner()) = state;
+    }
+
+    pub(crate) fn checkpoint_smart(&self) -> std::io::Result<()> {
+        let mut state = self.smart.lock().unwrap_or_else(|p| p.into_inner());
+        let result = state.checkpoint_history();
+        if result.is_err() {
+            self.record_smart_event("", "", "history_unavailable", "storage");
+        }
+        result
     }
 
     pub(crate) fn clear_smart(&self) -> std::io::Result<()> {
