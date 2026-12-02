@@ -12,6 +12,7 @@ import {
   delayText,
   delayTone,
   effectiveGroupDelay,
+  isSmartGroup,
   groupTypeLabel,
   isInfoNode,
   protocolLabel,
@@ -155,6 +156,7 @@ function nestedGroupOf(node: NodeItem): NodeGroup | null {
 }
 
 function viaOf(node: NodeItem): string {
+  if (isSmartGroup(nestedGroupOf(node))) return ''
   const chain = resolveChain(node.name, snap.value.node_catalog)
   return chain[chain.length - 1] ?? catalogByName.value.get(node.name)?.now ?? ''
 }
@@ -630,7 +632,7 @@ function onSearchKeydown(event: KeyboardEvent) {
                 <span v-if="nestedGroupOf(node)" class="node-meta node-via" data-testid="picker-node-via">
                   <span class="node-type strategy">{{ groupTypeLabel(nestedGroupOf(node)!) }}</span>
                   <span class="node-via-target" :title="viaOf(node) || undefined">
-                    {{ viaOf(node) ? `→ ${viaOf(node)}` : snap.kernel_running ? tr('→ 等待测速') : tr('→ 连接后显示') }}
+                    {{ isSmartGroup(nestedGroupOf(node)) ? tr('按站点选择出口') : viaOf(node) ? `→ ${viaOf(node)}` : snap.kernel_running ? tr('→ 等待测速') : tr('→ 连接后显示') }}
                   </span>
                 </span>
                 <span v-else class="node-meta" data-testid="picker-node-meta">

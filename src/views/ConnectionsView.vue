@@ -20,6 +20,7 @@ import {
   isFakeIp,
   processBasename,
   resolveChain,
+  smartDecisionLabel,
 } from '../lib/format'
 import { highlightTokens, matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore, type ConnectionProtocolFilter, type ConnectionRouteFilter } from '../lib/store'
@@ -204,7 +205,7 @@ const dialersByNode = computed(() => {
  */
 function hopsOf(row: ConnectionRow): string[] {
   const hops = row.chains.length ? [...row.chains].reverse() : [row.outbound]
-  if (hops.length === 0 || dialersByNode.value.size === 0) return hops
+  if (row.smartDecision || hops.length === 0 || dialersByNode.value.size === 0) return hops
   const exit = hops[hops.length - 1]!
   const dialer = dialersByNode.value.get(exit)
   if (!dialer) return hops
@@ -900,6 +901,14 @@ const detail = computed<DetailEntry[]>(() => {
     { get label() { return tr('规则') }, value: row.rule ? `${row.rule}${row.rule_payload ? ` (${row.rule_payload})` : ''}` : '' },
     { get label() { return tr('代理链') }, value: hopsOf(row).join(' → ') },
   ]
+  if (row.smartDecision) {
+    const { reason, phase, group, member } = row.smartDecision
+    entries.push(
+      { label: tr('Smart 选路'), value: member ? [group, member].join(' → ') : group },
+      { label: tr('选择原因'), value: smartDecisionLabel(reason, 'reason') },
+      { label: tr('观测阶段'), value: smartDecisionLabel(phase, 'phase') },
+    )
+  }
   return entries.filter((item) => Boolean(item.value))
 })
 

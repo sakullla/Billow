@@ -190,6 +190,37 @@ const STRATEGIES: Record<string, GroupStrategy> = {
   'load-balance': { label: tr('负载均衡'), icon: 'load-balance', hint: tr('把连接分摊到多个节点，不固定使用某一个。'), ordered: false },
   smart: { label: tr('智能'), icon: 'sparkles', hint: tr('根据历史连接质量为不同站点自动挑选节点。'), ordered: false },
 }
+export function isSmartGroup(group: Pick<NodeGroup, 'group_type'> | null | undefined): boolean {
+  return group?.group_type?.toLowerCase() === 'smart'
+}
+
+const smartReasons: Record<string, string> = {
+  cold_start: '首次选择',
+  affinity: '沿用本站出口',
+  explore: '尝试其他出口',
+  degraded: '原线路持续变慢',
+  backup: '备用出口接管',
+  recovery: '复查恢复的线路',
+  exhausted: '没有可用出口',
+  rejected: '配置拒绝',
+  unknown: '尚无足够样本',
+}
+const smartPhases: Record<string, string> = {
+  dial: '建立连接中',
+  ready: '已建立通路',
+  first_downstream: '已收到首个回包',
+  transfer: '正在传输',
+  failed: '连接失败',
+  probe: '主动探测',
+  unknown: '观测阶段未知',
+}
+
+export function smartDecisionLabel(value: string, field: 'reason' | 'phase'): string {
+  const labels = field === 'reason' ? smartReasons : smartPhases
+  const key = value.replaceAll('-', '_')
+  return Object.hasOwn(labels, key) ? tr(labels[key]) : value
+}
+
 const STRATEGY_ALIASES: Record<string, string> = { urltest: 'url-test', loadbalance: 'load-balance' }
 
 /** Group lists skip config `hidden: true`; chains still resolve through the full catalog (R29). */
@@ -216,13 +247,15 @@ export function groupStrategy(type: string): GroupStrategy | null {
  */
 export function resolveChain(
   start: string,
-  groups: readonly { name: string; now: string; nodes?: readonly { name: string; dialer_proxy?: string | null }[] }[],
+  groups: readonly { name: string; now: string; group_type?: string; nodes?: readonly { name: string; dialer_proxy?: string | null }[] }[],
 ): string[] {
   const byName = new Map(groups.map((group) => [group.name, group]))
   const chain: string[] = []
   let current = byName.get(start)?.now ?? ''
   while (current && !chain.includes(current) && chain.length < 8) {
     chain.push(current)
+    // A parent's actual exit through Smart depends on the destination of each connection.
+    if (byName.get(current)?.group_type?.toLowerCase() === 'smart') break
     current = byName.get(current)?.now ?? ''
   }
   const dialerByNode = new Map<string, string>()

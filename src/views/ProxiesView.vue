@@ -9,7 +9,7 @@ import ProxyNodeGrid from '../components/ProxyNodeGrid.vue'
 import Icon from '../components/Icon.vue'
 import type { MenuItem } from '../components/Menu.vue'
 import Segmented from '../components/Segmented.vue'
-import { autoTypeLabel, canPickNode, compareText, delayText, delayTone, effectiveGroupDelay, formatRelative, groupStrategy, groupTypeLabel, isInfoNode, listedGroups, parseSubscriptionInfo, protocolLabel, resolveChain, splitNodePrefix, type SubscriptionInfo } from '../lib/format'
+import { autoTypeLabel, canPickNode, compareText, delayText, delayTone, effectiveGroupDelay, formatRelative, groupStrategy, groupTypeLabel, isInfoNode, isSmartGroup, listedGroups, parseSubscriptionInfo, protocolLabel, resolveChain, splitNodePrefix, type SubscriptionInfo } from '../lib/format'
 import { highlightTokens, matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore } from '../lib/store'
 import type { Mode, NodeGroup, NodeItem } from '../lib/types'
@@ -22,6 +22,7 @@ const catalog = computed(() => snap.value.node_catalog)
 /** Config `hidden: true` groups stay out of every list; chains still resolve through `catalog` (R29). */
 const listed = computed(() => listedGroups(catalog.value))
 const allGroupsHidden = computed(() => catalog.value.length > 0 && listed.value.length === 0)
+const showSmartHistory = computed(() => snap.value.running_engine === 'rust' && Boolean(snap.value.active_id) && listed.value.some(isSmartGroup))
 const mode = computed(() => snap.value.mode)
 const modeListed = computed(() => {
   if (mode.value === 'global') {
@@ -130,6 +131,7 @@ function groupHops(group: NodeGroup): string[] {
 
 /** The server an auto entry currently resolves to, following nested groups (R14). */
 function viaOf(node: NodeItem): string {
+  if (isSmartGroup(autoOf(node))) return ''
   const chain = resolveChain(node.name, catalog.value)
   return chain[chain.length - 1] ?? ''
 }
@@ -1179,6 +1181,14 @@ onBeforeUnmount(() => {
             <Icon :name="item.icon" :size="14" />
           </button>
         </div>
+        <button
+          v-if="showSmartHistory"
+          type="button"
+          class="btn ghost sm"
+          :disabled="store.busy['flush:smart']"
+          data-testid="clear-smart-history"
+          @click="store.clearSmartHistory()"
+        >{{ store.busy['flush:smart'] ? tr('清除中…') : tr('清除本配置 Smart 历史') }}</button>
         <div class="toolbar-quick-pair">
           <button
             type="button"
@@ -1405,8 +1415,9 @@ onBeforeUnmount(() => {
             </span>
             <span class="group-now small">
               <Icon v-if="group.kind === 'auto'" name="cpu" :size="13" />
+              <span v-if="isSmartGroup(group) && group.now" class="muted">{{ tr('最近常用') }}</span>
               <ChainPath v-if="group.now" class="group-now-name" :hops="groupHops(group)" :groups="groupNamesSet" :fold="compact" />
-              <span v-else class="group-now-name">{{ group.kind === 'auto' ? tr('连接后显示') : '—' }}</span>
+              <span v-else class="group-now-name">{{ isSmartGroup(group) && snap.kernel_running ? tr('尚无使用记录') : group.kind === 'auto' ? tr('连接后显示') : '—' }}</span>
               <span v-if="groupNowDelay(group)" class="group-delay mono" :class="groupNowTone(group)">{{ groupNowDelay(group) }}</span>
               <span v-if="store.activeTest.value?.group === group.name" class="small mono" data-testid="group-test-progress" aria-live="polite">{{ tr('已测') }} {{ store.testProgress.value.tested }}/{{ store.testProgress.value.total }}</span>
               <span v-else-if="groupTestedAt(group)" class="group-tested">{{ tr('测速') }} {{ formatRelative(groupTestedAt(group)!) }}</span>
@@ -1547,7 +1558,8 @@ onBeforeUnmount(() => {
               @keydown.space.prevent="pick(group, node)"
             >
               <span class="node-name" :title="dense && autoOf(node) && viaOf(node) ? `${node.name} → ${viaOf(node)}` : node.name">
-                <Icon v-if="node.selected" name="check" :size="13" :stroke="2.8" class="node-check" />
+                <span v-if="isSmartGroup(group) && node.selected" class="tag sm">{{ tr('最近常用') }}</span>
+                <Icon v-else-if="node.selected" name="check" :size="13" :stroke="2.8" class="node-check" />
                 <span
                   v-if="groupStrategy(group.group_type)?.ordered"
                   class="node-rank mono"
@@ -1565,7 +1577,7 @@ onBeforeUnmount(() => {
               <!-- An auto group entry says how it picks and where it currently points (R14). -->
               <span v-if="!dense && autoOf(node)" class="node-meta node-via" data-testid="node-via">
                 <span class="node-type strategy">{{ groupTypeLabel(autoOf(node)!) }}</span>
-                <span class="node-via-target" :title="viaOf(node) || undefined">{{ viaOf(node) ? `→ ${viaOf(node)}` : snap.kernel_running ? tr('→ 等待测速') : tr('→ 连接后显示') }}</span>
+                <span class="node-via-target" :title="viaOf(node) || undefined">{{ isSmartGroup(autoOf(node)) ? tr('按站点选择出口') : viaOf(node) ? `→ ${viaOf(node)}` : snap.kernel_running ? tr('→ 等待测速') : tr('→ 连接后显示') }}</span>
               </span>
               <span v-else-if="!dense" class="node-meta" :title="metaTitle(node) || undefined" data-testid="node-meta">
                 <span class="node-type">{{ protocolLabel(node.node_type) || ' ' }}</span>

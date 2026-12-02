@@ -211,7 +211,7 @@ export interface Backend {
   providerDetail(kind: 'proxy' | 'rule', name: string, query?: string): Promise<ProviderDetail>
   /** GEO database files the kernel loads, with size and modification time. */
   geoFiles(): Promise<GeoFile[]>
-  flushCache(which: 'fakeip' | 'dns'): Promise<Snapshot>
+  flushCache(which: 'fakeip' | 'dns' | 'smart', profileId?: string): Promise<Snapshot>
   /** Stop and respawn the kernel with the running config; takeover and mode come back (R35). */
   restartKernel(): Promise<Snapshot>
   /** `PUT /debug/gc`; the kernel serves it only at log level debug (R35). */
@@ -520,7 +520,7 @@ function createTauriBackend(): Backend {
     saveUwpExemptions: (familyNames) => call<UwpApp[]>('save_uwp_exemptions', { familyNames }),
     providerDetail: (kind, name, query) => call<ProviderDetail>('provider_detail', { kind, name, query: query ?? null }),
     geoFiles: () => call<GeoFile[]>('geo_files'),
-    flushCache: (which) => snap('flush_cache', { which }),
+    flushCache: (which, profileId) => snap('flush_cache', { which, profileId }),
     restartKernel: () => snap('restart_kernel'),
     gcKernel: () => call<void>('kernel_gc'),
     clearLogs: () => snap('clear_logs'),

@@ -12,6 +12,14 @@ use crate::nodes::ControllerEndpoint;
 
 pub const LOG_LIMIT: usize = 1000;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SmartDecisionView {
+    pub reason: String,
+    pub phase: String,
+    pub group: String,
+    pub member: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 pub struct ConnectionView {
     pub host: String,
@@ -25,6 +33,8 @@ pub struct ConnectionView {
     pub rule: String,
     pub rule_payload: String,
     pub chains: Vec<String>,
+    #[serde(rename = "smartDecision", skip_serializing_if = "Option::is_none")]
+    pub smart_decision: Option<SmartDecisionView>,
     pub upload: u64,
     pub download: u64,
     pub start: String,
@@ -1232,6 +1242,7 @@ pub fn accept_connections(rows: Vec<ConnectionView>) -> Vec<ConnectionView> {
             clean.rule = clean_token(&row.rule, 60);
             clean.rule_payload = clean_token(&row.rule_payload, 200);
             clean.chains = row.chains.iter().map(|item| clean_token(item, 200)).collect();
+            clean.smart_decision = row.smart_decision;
             clean.upload = row.upload;
             clean.download = row.download;
             clean.start = clean_token(&row.start, 60);
@@ -1356,6 +1367,18 @@ pub fn read_connections(text: &str) -> ConnectionsReading {
             200,
         );
         row.chains = chains.iter().map(|item| clean_token(item, 200)).collect();
+        let decision = item.get("smartDecision").or_else(|| metadata.and_then(|meta| meta.get("smartDecision")));
+        if let Some(group) = text_field(decision, "group") {
+            let group = clean_token(group, 200);
+            if !group.is_empty() {
+                row.smart_decision = Some(SmartDecisionView {
+                    group,
+                    member: clean_token(text_field(decision, "member").unwrap_or(""), 200),
+                    reason: clean_token(text_field(decision, "reason").unwrap_or("unknown"), 64),
+                    phase: clean_token(text_field(decision, "phase").unwrap_or("unknown"), 64),
+                });
+            }
+        }
         row.upload = json_u64(item.get("upload")).unwrap_or(0);
         row.download = json_u64(item.get("download")).unwrap_or(0);
         row.start = clean_token(item.get("start").and_then(serde_json::Value::as_str).unwrap_or(""), 60);
@@ -2156,6 +2179,16 @@ pub fn android_controller_ready(endpoint: &ControllerEndpoint, change: AndroidRe
 pub fn flush_cache(endpoint: &ControllerEndpoint, which: &str) -> Result<(), String> {
     if !loopback(&endpoint.host) || endpoint.port == 0 {
         return Err("内核没有运行".to_string());
+    }
+    if which == "smart" {
+        let url = format!("http://{}:{}/cache/smart", endpoint.host, endpoint.port);
+        return authorize(controller_agent(Duration::from_millis(1500)).delete(&url), endpoint)
+            .call()
+            .map(|_| ())
+            .map_err(|error| match error {
+                ureq::Error::Status(404 | 405, _) => "当前内核不支持清除 Smart 历史".to_string(),
+                _ => "Smart 历史清除失败".to_string(),
+            });
     }
     let which = if which == "fakeip" { "fakeip" } else { "dns" };
     let url = format!("http://{}:{}/cache/{which}/flush", endpoint.host, endpoint.port);
@@ -3482,6 +3515,36 @@ rules:
         assert_eq!(close_connection_list(&endpoint, &[]).unwrap(), 0);
         let down = ControllerEndpoint { host: "127.0.0.1".into(), port: 0, secret: String::new() };
         assert_eq!(close_connection_list(&down, &ids).unwrap_err(), "内核没有运行");
+    }
+
+    #[test]
+    fn smart_history_clear_uses_delete_and_surfaces_an_old_controller() {
+        let (endpoint, server) = scripted_controller(1, |_| Some((204, String::new())));
+        flush_cache(&endpoint, "smart").unwrap();
+        assert_eq!(server.join().unwrap(), ["DELETE /cache/smart HTTP/1.1"]);
+
+        let (endpoint, server) = scripted_controller(1, |_| Some((404, String::new())));
+        assert_eq!(flush_cache(&endpoint, "smart").unwrap_err(), "当前内核不支持清除 Smart 历史");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn smart_connection_metadata_survives_normal_publication_and_is_optional() {
+        let payload = serde_json::json!({"connections": [
+            {"metadata":{"host":"one.example"}, "chains":["B","Smart"], "smartDecision":{
+                "group":"Smart", "reason":"backup", "phase":"first_downstream", "member":" B\n"
+            }},
+            {"metadata":{"host":"two.example"}, "chains":["A"], "smartDecision":{"group":4}},
+            {"metadata":{"host":"three.example"}, "chains":["C"]}
+        ]});
+        let rows = accept_connections(connections_from_body(&payload.to_string()));
+        assert_eq!(rows.len(), 3);
+        let row = serde_json::to_value(&rows[0]).unwrap();
+        assert_eq!(row["smartDecision"], serde_json::json!({
+            "group":"Smart", "reason":"backup", "phase":"first_downstream", "member":"B"
+        }));
+        assert_eq!(row["chains"], serde_json::json!(["B","Smart"]));
+        assert!(rows[1..].iter().all(|entry| entry.smart_decision.is_none()));
     }
 
     #[test]

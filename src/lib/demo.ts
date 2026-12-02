@@ -122,6 +122,8 @@ interface DemoOptions {
   hiddenGroups?: readonly string[]
   /** Add a `load-balance` group, which stays automatic (R28). */
   loadBalance?: boolean
+  /** Route the demo profile through the Rust Smart group on first connect. */
+  smart?: boolean
   /** OS language the demo reports: `system` resolves to this locale (R42). */
   systemLocale?: Locale
   /** Latin-only demo data (`?demo=latin`) for the English whole-UI check (T8). */
@@ -285,6 +287,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   const state: Snapshot = emptySnapshot()
   state.platform = options.platform ?? 'desktop'
   state.mode = 'rule'
+  if (options.smart) state.engine = 'rust'
   let theme: ThemePreference = 'system'
   let palette: PalettePreference = 'teal'
   let entry = 'home'
@@ -334,6 +337,13 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     selections.set('节点选择', '自动选择')
     selections.set('漏网之鱼', '节点选择')
   }
+  if (options.smart) selections.set('节点选择', 'Smart')
+  interface SmartHistory {
+    sites: Map<string, string>
+    uses: Map<string, number>
+    common: string
+  }
+  const smartHistory = new Map<string, SmartHistory>()
   const autoNow = new Map<string, string>()
   /** Nodes fixed on url-test / fallback groups; replayed whenever the demo kernel starts (R28). */
   const fixed = new Map<string, string>()
@@ -361,13 +371,14 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   const DIRECT_POLICIES = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS'])
 
   const groupsDef = (): { name: string; type: string; proxies: string[] }[] => [
-    { name: '节点选择', type: 'select', proxies: ['自动选择', '故障转移', ...(options.big ? DEMO_QUOTA_INFO : []), ...names, 'DIRECT'] },
+    { name: '节点选择', type: 'select', proxies: ['自动选择', '故障转移', ...(state.engine === 'rust' ? ['Smart'] : []), ...(options.big ? DEMO_QUOTA_INFO : []), ...names, 'DIRECT'] },
     { name: '自动选择', type: 'url-test', proxies: names },
     { name: '故障转移', type: 'fallback', proxies: names.slice(0, 6) },
     { name: '流媒体', type: 'select', proxies: ['节点选择', ...names.filter((n) => !n.startsWith('德国'))] },
     { name: 'OpenAI', type: 'select', proxies: ['美国 01', '美国 02', '日本 01', '新加坡 01'] },
     { name: '国内网站', type: 'select', proxies: ['DIRECT', '节点选择'] },
     { name: '漏网之鱼', type: 'select', proxies: ['节点选择', 'DIRECT'] },
+    ...(state.engine === 'rust' ? [{ name: 'Smart', type: 'smart', proxies: names }] : []),
     ...(options.loadBalance ? [{ name: '负载均衡', type: 'load-balance', proxies: names.slice(0, 4) }] : []),
     ...(options.big
       ? Array.from({ length: 24 }, (_, index) => ({ name: `策略组 ${index + 1}`, type: 'select', proxies: ['节点选择', '自动选择', ...names] }))
@@ -782,6 +793,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       const pinned = canPin ? fixed.get(group.name) ?? null : null
       const now = manual
         ? selections.get(group.name) ?? group.proxies[0] ?? ''
+        : group.type === 'smart' ? (state.kernel_running && state.active_id ? smartHistory.get(state.active_id)?.common ?? '' : '')
         : autoNow.get(group.name) ?? pinned ?? (state.kernel_running ? group.proxies[0] ?? '' : '')
       return {
         name: group.name,
@@ -832,12 +844,29 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     const host = pick ?? HOSTS[Math.floor(Math.random() * HOSTS.length)]
     const target = host.includes('bilibili') ? 'DIRECT' : options.longNames ? '漏网之鱼' : '节点选择'
     const hops: string[] = []
+    let smartDecision: ConnectionRow['smartDecision']
     for (let at: string | undefined = target; at && !hops.includes(at); ) {
       hops.unshift(at)
       const group = catalog().find((item) => item.name === at)
-      at = group ? group.now || undefined : undefined
+      if (group?.group_type === 'smart' && state.active_id) {
+        let history = smartHistory.get(state.active_id)
+        if (!history) {
+          history = { sites: new Map(), uses: new Map(), common: '' }
+          smartHistory.set(state.active_id, history)
+        }
+        const prior = history.sites.get(host)
+        const member = prior ?? names[host.length % names.length]!
+        smartDecision = { group: group.name, member, reason: prior ? 'affinity' : 'cold-start', phase: 'transfer' }
+        history.sites.set(host, member)
+        const used = (history.uses.get(member) ?? 0) + 1
+        history.uses.set(member, used)
+        if (used > (history.uses.get(history.common) ?? 0)) history.common = member
+        at = member
+      } else {
+        at = group ? group.now || undefined : undefined
+      }
     }
-    if (!options.longNames && hops.length > 2) hops.splice(1, hops.length - 2)
+    if (!smartDecision && !options.longNames && hops.length > 2) hops.splice(1, hops.length - 2)
     const chain = hops[0] ?? 'DIRECT'
     return {
       id: Math.random().toString(16).slice(2, 10) + '-' + Date.now().toString(16),
@@ -851,6 +880,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       rule: host.includes('bilibili') ? 'DomainSuffix' : 'Match',
       rule_payload: host.includes('bilibili') ? 'bilibili.com' : '',
       chains: hops,
+      ...(smartDecision ? { smartDecision } : {}),
       upload: Math.floor(Math.random() * 40_000),
       download: Math.floor(Math.random() * 4_000_000),
       start: new Date(Date.now() - Math.floor(Math.random() * 600_000)).toISOString(),
@@ -2167,7 +2197,15 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         { key: 'asn', label: 'ASN', file: 'ASN.mmdb', ...geoStore.asn },
       ]
     },
-    async flushCache(which) {
+    async flushCache(which, profileId) {
+      if (which === 'smart') {
+        if (!state.kernel_running) throw new Error('内核没有运行')
+        if (state.running_engine !== 'rust') throw new Error('当前内核不支持清除 Smart 历史')
+        if (!profileId || profileId !== state.active_id) throw new Error('当前配置已变更，请重新打开代理组')
+        smartHistory.delete(profileId)
+        state.notice = null
+        return done(100)
+      }
       log('info', which === 'fakeip' ? 'FakeIP 缓存已清除' : 'DNS 缓存已清除')
       return done(100)
     },

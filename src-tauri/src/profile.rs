@@ -7535,13 +7535,20 @@ impl ProfileBook {
         kernel.controller()
     }
 
-    /// Drops the kernel's fake-ip mapping or DNS cache.
-    pub fn flush_cache(&mut self, which: &str, kernel: &mut dyn KernelLaunch) -> ProfileSnapshot {
+    /// Clears a cache on the active controller. Smart history is scoped to the profile shown to the user.
+    pub fn flush_cache(&mut self, which: &str, profile_id: Option<&str>, kernel: &mut dyn KernelLaunch) -> ProfileSnapshot {
         let Some(endpoint) = kernel.controller() else {
             self.notice = Some(KERNEL_DOWN.to_string());
             return self.snapshot();
         };
         let result = match which {
+            "smart" if profile_id.is_none() || profile_id != self.active_id.as_deref() => {
+                Err("当前配置已变更，请重新打开代理组".to_string())
+            }
+            "smart" if !kernel.identity().is_some_and(|identity| identity.engine == Engine::Rust) => {
+                Err("当前内核不支持清除 Smart 历史".to_string())
+            }
+            "smart" => diagnostics::flush_cache(&endpoint, "smart"),
             "fakeip" => diagnostics::flush_cache(&endpoint, "fakeip"),
             _ => diagnostics::flush_cache(&endpoint, "dns"),
         };

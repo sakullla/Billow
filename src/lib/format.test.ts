@@ -22,6 +22,7 @@ import {
   parseSubscriptionInfo,
   resolveChain,
   protocolLabel,
+  smartDecisionLabel,
   splitNodePrefix,
   usagePercent,
 } from './format'
@@ -163,7 +164,19 @@ describe('format', () => {
     ]
     expect(resolveChain('节点选择', groups)).toEqual(['自动选择', '香港 01'])
     expect(resolveChain('A', groups)).toEqual(['B', 'A'])
+    expect(resolveChain('Route', [
+      { name: 'Route', now: 'Smart' },
+      { name: 'Smart', now: 'Recent', group_type: 'smart' },
+    ])).toEqual(['Smart'])
     expect(resolveChain('missing', groups)).toEqual([])
+  })
+
+  it('explains Smart observations and preserves new controller codes', () => {
+    expect(smartDecisionLabel('failed', 'phase')).toBe('连接失败')
+    expect(smartDecisionLabel('unknown', 'phase')).toBe('观测阶段未知')
+    expect(smartDecisionLabel('unknown', 'reason')).toBe('尚无足够样本')
+    expect(smartDecisionLabel('probe', 'phase')).toBe('主动探测')
+    expect(smartDecisionLabel('new-phase', 'phase')).toBe('new-phase')
   })
 
   it('lists only unhidden groups while chains still pass through hidden ones', () => {

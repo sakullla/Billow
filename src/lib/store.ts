@@ -1916,6 +1916,13 @@ export function createStore(backend: Backend) {
     setTrafficRecording,
     clearTrafficHistory,
     clearLogs: () => act(null, () => backend.clearLogs()),
+    async clearSmartHistory() {
+      const profileId = snapshot.value.active_id
+      if (!profileId || busy['flush:smart']) return
+      const result = await run('flush:smart', () => backend.flushCache('smart', profileId))
+      if (result?.notice) toast(tr(result.notice), 'error', { dedupe: false })
+      else if (result) toast(tr('当前配置的 Smart 历史已清除'), 'success')
+    },
     flushCache: (which: 'fakeip' | 'dns') =>
       act(`flush:${which}`, () => backend.flushCache(which), which === 'fakeip' ? tr('FakeIP 缓存已清除') : tr('DNS 缓存已清除')),
     restartKernel,

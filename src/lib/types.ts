@@ -77,7 +77,15 @@ export interface NodeGroup {
   hidden?: boolean
 }
 
+export interface SmartDecision {
+  group: string
+  member: string
+  reason: string
+  phase: string
+}
+
 export interface ConnectionRow {
+  smartDecision?: SmartDecision
   id: string
   host: string
   outbound: string
@@ -1691,6 +1699,17 @@ export function normalizeCustomNodesImportResult(raw: unknown): CustomNodesImpor
 }
 
 /** Accepts whatever the backend sends and fills every field the UI reads. */
+function normalizeSmartDecision(raw: unknown): SmartDecision | undefined {
+  const value = obj(raw)
+  if (!str(value.group).trim()) return undefined
+  return {
+    group: str(value.group),
+    member: str(value.member),
+    reason: str(value.reason) || 'unknown',
+    phase: str(value.phase) || 'unknown',
+  }
+}
+
 export function normalizeSnapshot(raw: unknown): Snapshot {
   const source = obj(raw)
   const config = obj(source.config_values)
@@ -1756,6 +1775,7 @@ export function normalizeSnapshot(raw: unknown): Snapshot {
     connections: list(source.connections).map((item) => {
       const row = obj(item)
       return {
+        smartDecision: normalizeSmartDecision(row.smartDecision),
         id: str(row.id),
         host: str(row.host),
         outbound: str(row.outbound),

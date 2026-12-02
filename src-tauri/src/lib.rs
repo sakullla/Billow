@@ -2047,10 +2047,10 @@ fn kernel_gc(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command(async)]
-fn flush_cache(app: AppHandle, which: String) -> ProfileSnapshot {
+fn flush_cache(app: AppHandle, which: String, profile_id: Option<String>) -> ProfileSnapshot {
     with_session(&app, |session| {
         let ProfileSession { book, runtime, .. } = session;
-        book.flush_cache(&which, runtime)
+        book.flush_cache(&which, profile_id.as_deref(), runtime)
     })
 }
 
