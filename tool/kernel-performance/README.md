@@ -1,0 +1,81 @@
+# Billow Rust 性能基线
+
+`benchmark.mjs` 用相同的本地受控负载比较 Rust 0.1.3、Rust 0.1.4 和仓库锁定的 Mihomo。0.1.3 对应需求中的历史参照，0.1.4 对应此次开工版本。采样轮次轮换运行顺序。各内核单独运行，使用临时目录、随机回环端口与同一份逻辑配置。
+
+## 采集回环对照
+
+准备当前平台两个 Rust 发布版的 `billow-kernel` 执行文件，保留发布包来源以及包和内核校验值。也可使用两个 Git 标签按同样的 release 配置编译，`--origin` 记录所用来源。Mihomo 复用 `tool/kernel-compat/baseline.mjs` 的校验和缓存。可显式传 `--mihomo` 指定文件，采集会核对它的 SHA-256 与锁定二进制是否相同。
+
+```sh
+node tool/kernel-performance/benchmark.mjs --collect --rust-013 <runtime-0.1.3> --rust-014 <runtime-0.1.4> --origin "published release runtime" --out <results.json>
+node --test tool/kernel-performance/benchmark.test.mjs
+```
+
+- 默认三轮，每轮每个内核分别经过基础配置和 20,000 条确定性域名规则的配置启动，并验证首个代理请求的出口和完整载荷。
+- 内核混合端口接收 HTTP CONNECT 请求。实际出站是另一个本地 CONNECT 中继，按正常、60 ms 单向附加延迟，以及该延迟叠加最大 20 ms 方向内抖动运行。受控终点校验上传 SHA-256，客户端校验下载 SHA-256 和两侧路由标记。
+- 每种条件运行 8 MiB 上传、下载。上传窗口和停顿取自受控终点实际收到的请求体，下载取自客户端实际收到的响应体。终点和客户端用同一单调时钟。每个长传输记录首个与末个载荷块的时刻，短探针从首个载荷块到达时开始调度。只有探针请求区间与载荷窗口相交才计入并行整体耗时。有效吞吐以端到端请求时长和校验通过的字节数计算。断流实验在传输首个载荷抵达后切断实际出站，中断期间发起失败探针，随后开启出站并测量首个成功请求。
+- 进程样本覆盖首次成功请求后、带规则启动后、空闲、活跃期、活跃结束和每轮重载。记录 Windows 工作集及进程寿命内的峰值、私有字节、CPU 时间、线程、句柄和内核 `/connections` 的活跃连接计数。Linux 使用进程 RSS、CPU 时间和 `/proc` 的峰值，macOS 桌面用 `ps` 读 RSS 和 CPU 时间。关联活跃期的实际持续时间、完成请求数和已验证字节量后比较 CPU。
+- 切换节点、无效配置更新和成功重载通过内核控制接口触发。记录接口状态、首个实际可用请求及其出口。启动样本是新内核进程，操作系统文件缓存会影响各轮表现。
+
+环境、三个二进制的身份与哈希、负载配置、原始逐次样本、分布和失败计数写入同一份 JSON。`--rounds`、`--rules`、`--payload-mib`、`--delay-ms`、`--jitter-ms`、`--outage-ms`、`--activity-ms`、`--resource-interval-ms`、`--idle-ms` 和 `--cycles` 可调整。延长活跃采样时同步设定间隔并保留前后对等空闲样本。避免在编译、差分或其他持续高负载作业期间采集正式数据。
+
+### 采集候选构建
+
+候选采集前，由构建方归档对应提交的产物及构建清单。桌面开发可运行下列入口，从当前 `HEAD` 的 Git 归档在临时目录中执行带 `desktop-tun` 的锁定 release 构建，输出候选产物及单平台构建清单。
+
+```sh
+node tool/kernel-performance/candidate-build.mjs --out <artifact-directory>
+node tool/kernel-performance/benchmark.mjs --collect --rust-013 <runtime-0.1.3> --rust-014 <runtime-0.1.4> --origin "published release runtime" --candidate <built-executable> --commit <full-sha> --candidate-builds <artifact-directory>/candidate-builds.json --out <results.json>
+```
+
+采集核对当前检出、内核版本、运行架构及构建清单，从候选文件读取实际字节并核对 SHA-256。成功后将同一份字节写入本轮临时执行文件，探测版本并运行，报表记录其目标架构和构建来源。发布包的测量使用发布构建方另行归档的随包产物。
+
+### 证据覆盖范围
+
+回环脚本的延迟加在实际出站字节流，系统 TCP 的拥塞窗口、包丢失和重传仍需在受控网络或网卡上测量。HTTP 流量基线只代表这个协议和入口。真实系统代理与 TUN/VPN、UDP、设备切网、休眠和 App 正常入口的操作时间需另取相应平台证据。生产规则集、真实持续在线及周期资源回收需加实际任务负载。iOS 真机的扩展峰值使用 `Physical Footprint`，复用 [设备验证入口](../ios/verify-device.md) 和 [内存测量场景](../../docs/testing/2026-11-23-ios-rust-extension-memory.md)。
+
+## Windows x64 实测基线
+
+2026-11-29 12:31 开始，Windows `10.0.26300`，Intel i7-9700F，Node `v26.4.0`。采样机有常规后台负载。本工具在独立临时目录及回环端口逐个运行三个发布内核，和编译、差分任务错开。三个内核各三轮，54 次长传输和 270 次在载荷窗口内重叠的短请求均通过载荷及出口检查。27 次上传均记录到接收端载荷的块间停顿。九次出站中断均观测到截断、拒绝和恢复，27 次无效配置重载均保留旧出口。采样进程已全部退出。[v2 原始数据和二进制 SHA-256](evidence/windows-loopback-baseline-v2.json)
+
+先前一轮的上传停顿取自短确认响应，短请求的重叠条件使用长请求的结束时刻。以下统计使用按载荷窗口重跑的 v2 数据。[v1 原始记录](evidence/windows-loopback-baseline.json)
+
+| 指标 | Rust 0.1.3 | Rust 0.1.4 | Mihomo v1.19.34 |
+| --- | ---: | ---: | ---: |
+| 正常下载有效吞吐中位数，Mbit/s | 723.1 | 530.6 | 566.8 |
+| 附加延迟下下载有效吞吐的中位数与范围，Mbit/s | 107.2（105.6–110.2） | 104.3（103.5–108.9） | 102.8（99.2–102.9） |
+| 附加延迟下上传有效吞吐中位数，Mbit/s | 115.7 | 119.6 | 117.1 |
+| 附加延迟上传最长块间停顿中位数，ms | 69.3 | 72.1 | 67.8 |
+| 附加延迟下载时并行短请求 p95，ms | 339.3 | 373.1 | 377.8 |
+| 断流恢复至首个成功请求中位数，ms | 251.1 | 249.0 | 238.1 |
+| 大规则配置启动至首个成功请求中位数，ms | 114.8 | 243.3 | 112.3 |
+| 大规则配置空闲工作集中位数，MiB | 23.03 | 23.08 | 34.15 |
+| 进程峰值工作集的中位数，MiB | 38.46 | 38.63 | 46.91 |
+| 切节点至首个成功请求中位数，ms | 11.4 | 12.5 | 43.4 |
+| 合法重载至首个成功请求中位数，ms | 64.6 | 66.0 | 138.4 |
+
+回环附加延迟下，两个 Rust 下载吞吐的观测范围重叠。对此路径评估吞吐优化时，先按同配置重复采样并锁定范围。以这三轮为例，候选正常下载中位数的保持线为两份 Rust 观测下限中的较高值 525.64 Mbit/s，附加延迟下载的改善线为两份 Rust 观测上限中的较高值 110.17 Mbit/s。使用原始精度计算，其他平台和网络条件各自采集。
+
+两个 Rust 版的重载后活跃连接采样均为 0。Mihomo 第 2 轮重载后的三次采样均为 1，第 1 和第 3 轮均为 0。Rust 0.1.4 的三轮进程样本中，重载后最高空闲工作集较首个空闲值增加约 1.49–2.27 MiB。下一次 Windows 试采样可从 `--activity-ms 60000 --resource-interval-ms 5000 --cycles 20 --idle-ms 2000` 开始，取得约 12 个活跃期进程样本和 20 个重载后的空闲样本。以连接归零耗时、进程资源的波动区间和工作集是否继续增长为依据，确定正式长跑的时长和恢复阈值。当前活跃 CPU 区间不足以单独确定生产负载的 CPU 改善门槛。
+
+## 交付核对
+
+`node tool/kernel-performance/benchmark.mjs --verify` 默认读取 `tool/kernel-performance/evidence/delivery.json` 和 `tool/kernel-performance/evidence/candidate-build/candidate-builds.json`。两者可分别用 `--evidence <file>` 与 `--candidate-builds <file>` 指定，也可设置 `BILLOW_PERFORMANCE_EVIDENCE` 与 `BILLOW_PERFORMANCE_CANDIDATE_BUILDS`。默认清单及证据目录在 Git 忽略范围内，便于在最终候选提交形成后归档。
+
+交付执行者先从各平台候选构建任务取得同一候选提交的构建清单和实际产物，再收集测量清单及原始场景。桌面产物是随包内核，Android 是 APK 中的 `libbillow_kernel.so`，iOS 是实际安装的 Packet Tunnel 扩展可执行文件。签名后上机的扩展按所测安装包的最终字节归档，同步保留构建或签名作业来源。交付时将构建方的产物及身份作为独立输入提供给核对命令。
+
+候选构建清单 `format` 为 `billow-performance-candidate-builds-v1`，包含 `commit`、Rust 内核 `version` 和按 `windows`、`macos`、`linux`、`android`、`ios` 分键的 `platforms`。各平台记录 Cargo 风格的 `target`、归档内 `artifact` 相对路径、产物 `sha256` 及构建作业来源 `source`。候选采集只需要运行所在平台的一条记录。交付核对会读取并计算五平台实际产物的 SHA-256，再用这些构建身份比对原始候选测量。
+
+清单的 `format` 为 `billow-performance-delivery-v2`，`commit` 为候选的完整 Git 提交，`platforms` 按 `windows`、`macos`、`linux`、`android`、`ios` 分键。各平台只提供以下核对输入。
+
+- `sources` 为四个构建各自的原始观测文件。每项写 `path` 和 `sha256`，引用位于清单所在目录内。
+- `goals` 按 `evidence.mjs` 的 `requiredChecks(platform)` 分键，值为 `maintain` 或 `improve`。目标根据基准数据及需求在候选测量前确定。保持项以两个 Rust 基线的观测波动区间约束，改善项要求候选中位数超过两份 Rust 基线的观察范围，Mihomo 作为对照记录。
+
+每个原始观测文件 `format` 为 `billow-performance-observations-v1`。记录 `platform`、用于核对设备及测试环境一致性的 `environment`，以及 `engine` 的 `id`、`version`、`sha256` 和 `sourceRef`。引擎 ID 为 `rust-0.1.3`、`rust-0.1.4`、`mihomo`、`candidate`。Rust 基线的 `sourceRef` 为对应发布提交，桌面 Mihomo 为 `v1.19.34`，移动端 Mihomo 为仓库锁定的源码提交，候选为最终 Git 提交。候选另记录 `target`。其 `sourceRef` 和 `version` 须匹配实际检出及该提交中的 Rust 内核包版本，`target` 与 `sha256` 须对应候选构建清单的归档产物。同平台四份内核身份和哈希需要分别记录。
+
+原始 `observations` 数组中，每条记录写 `scenario`、`round`、采集器生成的 `captureId`、ISO 采样时间 `capturedAt`、标识配置和网络负载的 `workload` 与 `metrics`。场景取 `requiredChecks(platform)` 中指标键最后一个点之前的部分，`metrics` 的字段取点之后的部分。各构建按同一场景和轮次提供至少三次独立观测。相同轮次须使用同一 `workload`，重复轮次、采集标识或同场景重复采样时间会被拒绝。成功率用 0 到 1 的比例，长跑内存增长量以零为下限。
+
+- 候选的 `long-run` 每轮附 `duration-hours`、`idle-noise-bytes`、`expired-flows`、`expired-queues` 和 `unexpected-stops`。`failed-reload` 的各轮写 `status`、`before-exit`、`after-exit`、`after-request-verified`。用实际请求校验失败重载前后的出口。
+- iOS 候选补充 `physical-footprint.startup`、`physical-footprint.locked-idle`、`physical-footprint.concurrent-forwarding`、`physical-footprint.reload`、`physical-footprint.network-switch`、`physical-footprint.repeated-recovery`。各场景记录真机的 `physical-device`、`instrument`（`Physical Footprint`）、`termination-count` 和字节 `peak-bytes`。同一物理设备完成六类采样，保留 Instruments 输出与系统终止原始材料供交付复核。
+
+核对命令从原始观测取值并复算结果。缺少报告、平台、配对轮次、候选身份、校验匹配的原始引用或必要结果时返回非零。
