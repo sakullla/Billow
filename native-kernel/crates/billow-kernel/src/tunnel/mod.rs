@@ -1592,6 +1592,7 @@ struct DirectUdpAssociation {
     proxy: Option<Arc<crate::proxies::Proxy>>,
     fake_host: Option<Arc<str>>,
     socket: Arc<tokio::net::UdpSocket>,
+    peer: SocketAddr,
     reader: tokio::task::JoinHandle<()>,
 }
 
@@ -1821,7 +1822,7 @@ async fn udp_destination(
 async fn handle_datagram(
     inner: &Arc<Inner>,
     session: &Arc<SessionContext>,
-    datagram: UdpIn,
+    mut datagram: UdpIn,
     state: &mut UdpState,
     reply_tx: &mpsc::Sender<UdpReply>,
 ) {
@@ -1837,6 +1838,9 @@ async fn handle_datagram(
             return;
         }
     };
+    if udp_flow::forward_tftp_transfer(inner, session, &mut datagram, &target, state).await {
+        return;
+    }
     let now = tokio::time::Instant::now();
     let Some((new_flow, id)) = state.touch(inner, key, &target, now) else { return };
     if let Some(relay) = state.quic_relays.get(&key) {
@@ -2004,7 +2008,8 @@ async fn forward_datagram(
         if let Some(flow) = crate::smart_udp::UdpFlow::new(session.runtime.groups.clone(), candidate, target.port) {
             let mut flows = inner.udp_flows.lock().unwrap_or_else(|e| e.into_inner());
             let Some(entry) = flows.get_mut(&key).filter(|entry| entry.id == relay.id) else { return false };
-            let binding = SmartBinding::register(inner, session, key, entry.id, &target, rule, flow);
+            let binding = SmartBinding::register(inner, session, key, entry.id, &target, rule, flow,
+                crate::smart_udp::TftpRequest::parse(&datagram.payload).is_some());
             relay.direct = None;
             relay.proxy = None;
             relay.smart = Some(binding.feedback.clone());
@@ -2054,13 +2059,15 @@ async fn forward_datagram(
                 }
                 match crate::outbound::bind_direct_udp(address, proxy.as_deref()).await {
                     Ok(socket) => {
-                        if let Err(error) = socket.connect(address).await {
-                            if udp::remote_io_failure(&error) && inner.udp_epoch_current(&datagram.epoch) {
-                                if let Some(smart) = &relay.smart { smart.flow.failed(); }
+                        if !relay.smart.as_ref().is_some_and(Feedback::tftp) {
+                            if let Err(error) = socket.connect(address).await {
+                                if udp::remote_io_failure(&error) && inner.udp_epoch_current(&datagram.epoch) {
+                                    if let Some(smart) = &relay.smart { smart.flow.failed(); }
+                                }
+                                tracing::warn!(dst = %datagram.dst, %error, "UDP DIRECT connect failed");
+                                inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
+                                return false;
                             }
-                            tracing::warn!(dst = %datagram.dst, %error, "UDP DIRECT connect failed");
-                            inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
-                            return false;
                         }
                         if !inner.udp_epoch_current(&datagram.epoch) {
                             inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
@@ -2068,12 +2075,13 @@ async fn forward_datagram(
                         }
                         let socket = Arc::new(socket);
                         let reader = tokio::spawn(direct_reader(
-                            socket.clone(), reply_sender(relay.smart.clone()),
+                            socket.clone(), address, reply_sender(relay.smart.clone()),
                         ));
                         relay.direct = Some(DirectUdpAssociation {
                             proxy,
                             fake_host: fake_host.map(Arc::from),
                             socket,
+                            peer: address,
                             reader,
                         });
                     }
@@ -2084,8 +2092,13 @@ async fn forward_datagram(
                     }
                 }
             }
-            let socket = &relay.direct.as_ref().expect("bound above").socket;
-            if let Err(error) = socket.send(&datagram.payload).await {
+            let direct = relay.direct.as_ref().expect("bound above");
+            let sent = if relay.smart.as_ref().is_some_and(Feedback::tftp) {
+                direct.socket.send_to(&datagram.payload, direct.peer).await
+            } else {
+                direct.socket.send(&datagram.payload).await
+            };
+            if let Err(error) = sent {
                 if udp::remote_io_failure(&error) && inner.udp_epoch_current(&datagram.epoch) {
                     if let Some(smart) = &relay.smart { smart.flow.failed(); }
                 }
@@ -2167,15 +2180,10 @@ async fn forward_datagram(
 
 fn emit_udp_reply(inner: &Inner, reply: &UdpReply) {
     let (src, _) = reply.path.flow;
-    let from = reply.path.source.address;
-    if !reply.path.received(inner, &reply.payload) {
-        tracing::debug!(
-            from = %from,
-            src = %src,
-            "UDP reply for an expired device flow dropped"
-        );
+    let Some(from) = reply.path.received(inner, &reply.payload) else {
+        tracing::debug!(from = %reply.path.source.address, src = %src, "UDP reply for a retired device flow dropped");
         return;
-    }
+    };
     match ipstack::build_udp_packet(
         from.ip(),
         src.ip(),

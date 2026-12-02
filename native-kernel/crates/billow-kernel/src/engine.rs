@@ -29,7 +29,7 @@ use crate::outbound::tls::ClientTls;
 use crate::outbound::{self, DialError, DirectStage};
 use crate::proxies::{IpVersion, Protocol, Proxy};
 use crate::rules::{MatchInput, MatchStep, RuleMatch, RuleSet, Target};
-use crate::smart_udp::UdpFlow;
+use crate::smart_udp::{TftpRequest, UdpFlow};
 
 mod forward_udp;
 
@@ -2283,6 +2283,7 @@ impl UdpSource {
             Self::Socks { relay, .. } => relay.recv_from(buffer).await,
             Self::Pinned { route, queue } => {
                 let packet = queue.recv().await.ok_or(io::ErrorKind::UnexpectedEof)?;
+                route.packet_target = packet.transfer;
                 let len = packet.payload.len();
                 buffer[..len].copy_from_slice(&packet.payload);
                 Ok((len, route.peer))
@@ -2307,7 +2308,11 @@ impl UdpSource {
         match self {
             Self::Socks { .. } => outbound::udp::parse_datagram(bytes),
             Self::Pinned { route, .. } => Some(outbound::udp::Datagram {
-                target: route.original.clone(),
+                target: route
+                    .packet_target
+                    .as_ref()
+                    .unwrap_or(&route.original)
+                    .clone(),
                 offset: 0,
             }),
             Self::Forward { target, .. } => Some(outbound::udp::Datagram {
@@ -2326,17 +2331,18 @@ impl UdpSource {
 
     /// Only a confirmed transport refusal/break supplies target failure evidence.
     /// DNS errors, local socket/binding constraints and cancellations stay neutral.
-    fn transport_error(
-        &self,
-        error: &(dyn std::error::Error + 'static),
-        observe: fn(&UdpFlow),
-    ) {
+    fn transport_error(&self, error: &(dyn std::error::Error + 'static), observe: fn(&UdpFlow)) {
         let Some(route) = self.pinned() else { return };
         let mut cause = Some(error);
         while let Some(error) = cause {
-            if matches!(error.downcast_ref::<DialError>(), Some(
-                DialError::Resolve { .. } | DialError::DirectResolveTimeout(_) | DialError::Chain(_)
-            )) {
+            if matches!(
+                error.downcast_ref::<DialError>(),
+                Some(
+                    DialError::Resolve { .. }
+                        | DialError::DirectResolveTimeout(_)
+                        | DialError::Chain(_)
+                )
+            ) {
                 return;
             }
             if let Some(io) = error.downcast_ref::<io::Error>() {
@@ -2379,8 +2385,14 @@ impl UdpSource {
         &mut self,
         resolver: impl std::future::Future<Output = io::Result<SocketAddr>>,
     ) -> io::Result<SocketAddr> {
-        if let Some(address) = self.pinned().and_then(|route| route.bound_peer) {
-            return Ok(address);
+        if let Some(route) = self.pinned() {
+            if let Some(address) = route.bound_peer {
+                let port = route
+                    .packet_target
+                    .as_ref()
+                    .map_or(address.port(), |target| target.port);
+                return Ok(SocketAddr::new(address.ip(), port));
+            }
         }
         let address = resolver.await?;
         if let Self::Pinned { route, .. } = self {
@@ -2400,27 +2412,62 @@ impl UdpSource {
             Self::Socks { relay, .. } => (relay, true),
             Self::Forward { relay, .. } => (relay, false),
             Self::Pinned { route, .. } => {
-                if !route.flow.is_current() || from.port != route.original.port {
+                if !route.flow.is_current() {
                     return;
                 }
                 let source_ip = from.host.parse::<IpAddr>().ok();
-                let expected = route.bound_peer.map(|peer| peer.ip()).or(route.ip);
+                // A rule-time address for a hostname need not be the one the
+                // proxy resolved. Only the actual bound peer or an IP literal
+                // can authenticate an address without an application exchange.
+                let expected = route.bound_peer.map(|peer| peer.ip()).or_else(|| {
+                    if route.host.is_empty() {
+                        route.ip
+                    } else {
+                        None
+                    }
+                });
                 let exact_host =
                     !route.host.is_empty() && from.host.eq_ignore_ascii_case(&route.host);
-                if exact_host || source_ip.is_some() && source_ip == expected {
+                let known_host = exact_host || source_ip.is_some() && source_ip == expected;
+                let remote_dns =
+                    !route.host.is_empty() && route.bound_peer.is_none() && source_ip.is_some();
+                if from.port != route.original.port {
+                    // RFC 1928 exposes the actual datagram source. A server may
+                    // reply from a different port (e.g. a TFTP transfer ID).
+                    // A fixed-target forward listener has no address header.
+                    if !route.socks {
+                        return;
+                    }
+                    if (known_host || remote_dns)
+                        && route
+                            .transfers
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .accept_reply(from, payload, known_host)
+                    {
+                        route.flow.received(payload);
+                    }
+                } else if known_host {
                     route.flow.received(payload);
-                } else if route.host.is_empty() || source_ip.is_none() || route.bound_peer.is_some()
-                {
+                } else if remote_dns {
+                    if let Some(ip) = source_ip {
+                        route
+                            .flow
+                            .received_from_proxy(payload, SocketAddr::new(ip, from.port));
+                    }
+                } else if !route.socks {
                     return;
-                } else {
-                    // The proxy resolved this host. Only a matching application
-                    // transaction can attribute a numeric reply to the hostname.
-                    route.flow.received_correlated(payload);
                 }
-                *route
-                    .last_reply
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner()) = Some(tokio::time::Instant::now());
+                // An unrelated reply received on this socket is still delivered
+                // to its own SOCKS association with its actual source. It cannot
+                // keep the flow alive or supply evidence for another target.
+                if known_host || remote_dns {
+                    *route
+                        .last_reply
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner()) =
+                        Some(tokio::time::Instant::now());
+                }
                 route
                     .download
                     .fetch_add(payload.len() as u64, Ordering::Relaxed);
@@ -2445,6 +2492,8 @@ impl UdpSource {
 /// their protocol and display name coincide.
 struct PinnedUdpRoute {
     original: outbound::Target,
+    packet_target: Option<outbound::Target>,
+    transfers: Arc<Mutex<TftpTransfers>>,
     host: String,
     ip: Option<IpAddr>,
     bound_peer: Option<SocketAddr>,
@@ -2463,29 +2512,150 @@ struct PinnedUdpBudget {
 }
 
 struct PinnedUdpPacket {
+    transfer: Option<outbound::Target>,
     payload: Vec<u8>,
     _capacity: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl PinnedUdpPacket {
-    fn reserve(payload: &[u8], budget: &Arc<tokio::sync::Semaphore>) -> Option<Self> {
+    fn reserve(payload: &[u8], transfer: Option<&outbound::Target>, budget: &Arc<tokio::sync::Semaphore>) -> Option<Self> {
         let permit = budget
             .clone()
             .try_acquire_many_owned(payload.len().max(1) as u32)
             .ok()?;
         Some(Self {
+            transfer: transfer.cloned(),
             payload: payload.to_vec(),
             _capacity: permit,
         })
     }
 }
 
+struct TftpTransfers {
+    idle: Duration,
+    pending: Option<(TftpRequest, tokio::time::Instant)>,
+    bindings: Vec<TftpBinding>,
+}
+
+struct TftpBinding {
+    peer: outbound::Target,
+    request: TftpRequest,
+    expires: tokio::time::Instant,
+    authorized: bool,
+    client_sent: bool,
+}
+
+impl TftpTransfers {
+    fn new(idle: Duration) -> Self {
+        Self {
+            idle,
+            pending: None,
+            bindings: Default::default(),
+        }
+    }
+
+    fn sent_request(&mut self, request: TftpRequest) {
+        self.pending = Some((request, tokio::time::Instant::now() + self.idle));
+    }
+
+    fn accept_reply(
+        &mut self,
+        source: &outbound::Target,
+        payload: &[u8],
+        known_host: bool,
+    ) -> bool {
+        let now = tokio::time::Instant::now();
+        if let Some(binding) = self.bindings.iter_mut().find(|binding| {
+            binding.peer == *source
+                && binding.expires > now
+                && binding.request.accepts_server_packet(payload)
+        }) {
+            binding.expires = now + self.idle;
+            return known_host || binding.client_sent;
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|(request, until)| now < *until && request.accepts_first_reply(payload))
+        {
+            let (request, _) = self.pending.take().expect("matched pending request");
+            self.bindings
+                .retain(|binding| binding.peer != *source && binding.expires > now);
+            if self.bindings.len() == 8 {
+                return known_host; // Keep live transfers on their original transport.
+            }
+            self.bindings.push(TftpBinding {
+                peer: source.clone(),
+                request,
+                expires: now + self.idle,
+                authorized: false,
+                client_sent: false,
+            });
+            return known_host;
+        }
+        false
+    }
+
+    fn binding(&mut self, peer: &outbound::Target, payload: &[u8]) -> Option<&mut TftpBinding> {
+        let now = tokio::time::Instant::now();
+        self.bindings.iter_mut().find(|binding| {
+            binding.peer == *peer
+                && binding.expires > now
+                && binding.request.accepts_client_packet(payload)
+        })
+    }
+}
+
 struct PinnedUdpTask {
+    action: Action,
+    transfers: Arc<Mutex<TftpTransfers>>,
     queue: tokio::sync::mpsc::Sender<PinnedUdpPacket>,
     bytes: Arc<tokio::sync::Semaphore>,
     abort: tokio::task::AbortHandle,
     last_reply: Arc<Mutex<Option<tokio::time::Instant>>>,
     flow: UdpFlow,
+}
+
+impl PinnedUdpTask {
+    /// False means the flow has retired before accepting this datagram.
+    fn enqueue(&self, payload: &[u8], transfer: Option<&outbound::Target>) -> bool {
+        if !self.flow.is_current() {
+            return false;
+        }
+        match self.queue.try_reserve() {
+            Ok(slot) => {
+                if let Some(packet) = PinnedUdpPacket::reserve(payload, transfer, &self.bytes) {
+                    slot.send(packet);
+                }
+                true
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => true,
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+}
+
+fn tftp_continuation<'a>(
+    tasks: &'a HashMap<outbound::Target, PinnedUdpTask>,
+    target: &outbound::Target,
+    payload: &[u8],
+) -> Option<(&'a PinnedUdpTask, bool)> {
+    if !matches!(payload.get(..2), Some([0, 3 | 4 | 5])) {
+        return None;
+    }
+    let mut matches = tasks.values().filter_map(|task| {
+        if task.queue.is_closed() || !task.flow.is_current() {
+            return None;
+        }
+        let mut transfers = task.transfers.lock().unwrap_or_else(|e| e.into_inner());
+        transfers
+            .binding(target, payload)
+            .map(|binding| (task, binding.authorized))
+    });
+    let found = matches.next()?;
+    // A shared client association has no other identifier to disambiguate two
+    // simultaneous offers of the same TID. Use ordinary routing in that case.
+    matches.next().is_none().then_some(found)
 }
 
 impl Drop for PinnedUdpTask {
@@ -2517,7 +2687,7 @@ fn start_pinned_udp(
             bytes: Arc::new(tokio::sync::Semaphore::new(1024 * 1024)),
         });
     let slot = budget.tasks.clone().try_acquire_owned().ok()?;
-    let packet = PinnedUdpPacket::reserve(payload, &budget.bytes)?;
+    let packet = PinnedUdpPacket::reserve(payload, None, &budget.bytes)?;
     let (relay, socks) = match source {
         UdpSource::Socks { relay, .. } => (relay.clone(), true),
         UdpSource::Forward { relay, .. } => (relay.clone(), false),
@@ -2556,8 +2726,11 @@ fn start_pinned_udp(
         close: close.clone(),
     });
     let last_reply = Arc::new(Mutex::new(None));
+    let transfers = Arc::new(Mutex::new(TftpTransfers::new(context.limits.udp_idle_timeout)));
     let route = PinnedUdpRoute {
         original,
+        transfers: transfers.clone(),
+        packet_target: None,
         host,
         ip,
         bound_peer: None,
@@ -2594,6 +2767,8 @@ fn start_pinned_udp(
         ),
     ));
     Some(PinnedUdpTask {
+        action: decision.action,
+        transfers,
         queue,
         bytes: budget.bytes.clone(),
         abort: task.abort_handle(),
@@ -3005,22 +3180,24 @@ async fn serve_udp_associate_inner(
                         Selected::Direct => None,
                         Selected::Reject | Selected::RejectDrop => continue,
                     };
-                    (route.host.clone(), route.ip, proxy)
+                    let (host, ip) = match &route.packet_target {
+                        Some(transfer) => match transfer.host.parse::<IpAddr>() {
+                            Ok(ip) => (String::new(), Some(ip)),
+                            Err(_) => (transfer.host.clone(), route.ip),
+                        },
+                        None => (route.host.clone(), route.ip),
+                    };
+                    (host, ip, proxy)
                 } else {
                     if let Some(task) = pinned_tasks.get(&datagram.target) {
-                        if task.flow.is_current() {
-                            match task.queue.try_reserve() {
-                                Ok(slot) => {
-                                    if let Some(packet) = PinnedUdpPacket::reserve(payload, &task.bytes) {
-                                        slot.send(packet);
-                                    }
-                                    continue;
-                                }
-                                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => continue,
-                                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
-                            }
+                        if task.enqueue(payload, None) {
+                            continue;
                         }
                         pinned_tasks.remove(&datagram.target);
+                    }
+                    let continuation = tftp_continuation(&pinned_tasks, &datagram.target, payload);
+                    if let Some((task, true)) = continuation {
+                        if task.enqueue(payload, Some(&datagram.target)) { continue; }
                     }
                     let raw_ip: Option<IpAddr> = datagram.target.host.parse().ok();
                     let (host, ip) = match pre_handle_destination(
@@ -3092,6 +3269,24 @@ async fn serve_udp_associate_inner(
                             Some(proxy.clone())
                         }
                     };
+                    if let Some((task, _)) = continuation {
+                        let same_group = task.flow.candidate().smart.first().zip(candidate.smart.first())
+                            .is_some_and(|(original, current)| original.group == current.group);
+                        let same_leaf = match (&task.flow.candidate().selected, &candidate.selected) {
+                            (Selected::Direct, Selected::Direct) => true,
+                            (Selected::Proxy { proxy: old, .. }, Selected::Proxy { proxy: new, .. }) => Arc::ptr_eq(old, new),
+                            _ => false,
+                        };
+                        if (action == task.action && same_group) || same_leaf {
+                            // The transfer port policy permits this leaf. Keep the
+                            // initiating TID's original transport and source port.
+                            let mut transfers = task.transfers.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(binding) = transfers.binding(&datagram.target, payload) {
+                                binding.authorized = true;
+                                if task.enqueue(payload, Some(&datagram.target)) { continue; }
+                            }
+                        }
+                    }
                     if !candidate.smart.is_empty() {
                         pinned_tasks.retain(|_, task| !task.queue.is_closed() && task.flow.is_current());
                         if let Some(task) = start_pinned_udp(udp, context, id, source, datagram.target.clone(), host, ip, udp_target, decision, candidate, payload) {
@@ -3148,7 +3343,7 @@ async fn serve_udp_associate_inner(
                             }
                         }
                         let socket = direct.as_ref().expect("bound above");
-                        if forwarding || udp.pinned().is_some() {
+                        if forwarding || udp.pinned().is_some_and(|route| !route.socks) {
                             if direct_peer != Some(destination) {
                                 if let Err(error) = socket.connect(destination).await {
                                     debug!(session = id, "UDP tunnel connect: {error}");
@@ -3999,6 +4194,17 @@ async fn serve_udp_associate_inner(
                     Ok(()) => {
                         if let Some(route) = udp.pinned() {
                             route.flow.sent(payload);
+                            if let Some(peer) = &route.packet_target {
+                                let mut transfers = route.transfers.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(binding) = transfers.binding(peer, payload) {
+                                    binding.client_sent = true;
+                                    binding.expires = tokio::time::Instant::now() + limits.udp_idle_timeout;
+                                }
+                            } else if route.socks {
+                                if let Some(request) = TftpRequest::parse(payload) {
+                                    route.transfers.lock().unwrap_or_else(|e| e.into_inner()).sent_request(request);
+                                }
+                            }
                             route.upload.fetch_add(payload.len() as u64, Ordering::Relaxed);
                         }
                         counters.bytes_up.fetch_add(payload.len() as u64, Ordering::Relaxed);

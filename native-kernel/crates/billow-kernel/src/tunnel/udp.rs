@@ -269,6 +269,7 @@ pub(crate) type UdpFlowKey = (SocketAddr, SocketAddr);
 #[derive(Clone, Copy)]
 pub(super) struct ReplySource {
     pub address: SocketAddr,
+    pub proxy_peer: Option<SocketAddr>,
     pub verified: bool,
 }
 
@@ -276,8 +277,21 @@ impl ReplySource {
     fn verified(address: SocketAddr) -> Self {
         Self {
             address,
+            proxy_peer: None,
             verified: true,
         }
+    }
+
+    fn numeric_proxy(destination: SocketAddr, actual: SocketAddr, resolved: Option<IpAddr>) -> Self {
+        let verified = resolved == Some(actual.ip());
+        // Keep the baseline wire address for unrelated ports. The owner of a
+        // validated TFTP exchange can map its transfer ID to the app's Fake-IP.
+        let address = if verified || actual.port() == destination.port() {
+            SocketAddr::new(destination.ip(), actual.port())
+        } else {
+            actual
+        };
+        Self { address, proxy_peer: Some(actual), verified }
     }
 }
 
@@ -288,19 +302,14 @@ fn reply_source(
     from: &outbound::Target,
 ) -> Option<ReplySource> {
     let source = from.host.parse::<IpAddr>().ok();
-    if from.port == destination.port() {
-        if let Some(host) = fake_host {
-            if host.eq_ignore_ascii_case(&from.host) {
-                return Some(ReplySource::verified(destination));
-            }
-            // A proxy can resolve a name remotely and return its IP. Preserve
-            // the device's destination address but only credit correlated replies
-            // unless that IP is the address our transport actually dialled.
-            return source.map(|ip| ReplySource {
-                address: destination,
-                verified: resolved_peer == Some(ip),
-            });
+    if let Some(host) = fake_host {
+        let device_address = SocketAddr::new(destination.ip(), from.port);
+        if host.eq_ignore_ascii_case(&from.host) {
+            return Some(ReplySource::verified(device_address));
         }
+        return source.map(|ip| ReplySource::numeric_proxy(
+            destination, SocketAddr::new(ip, from.port), resolved_peer,
+        ));
     }
     source.map(|ip| ReplySource::verified(SocketAddr::new(ip, from.port)))
 }
@@ -314,29 +323,26 @@ pub(super) struct ReplyPath {
 }
 
 impl ReplyPath {
-    pub fn received(&self, inner: &Inner, payload: &[u8]) -> bool {
+    pub fn received(&self, inner: &Inner, payload: &[u8]) -> Option<SocketAddr> {
         if !inner.udp_epoch_current(&self.epoch) {
-            return false;
+            return None;
         }
         let mut flows = inner.udp_flows.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(flow) = flows.get_mut(&self.flow) else {
-            return false;
-        };
+        let flow = flows.get_mut(&self.flow)?;
         let now = tokio::time::Instant::now();
         if flow.id != self.id || flow.deadline <= now {
-            return false;
+            return None;
         }
-        if let Some(binding) = &flow.smart {
-            if !self.from_smart
-                || self.source.address != self.flow.1
-                || !binding.feedback.flow.is_current()
-            {
-                return false;
+        let address = if let Some(binding) = &flow.smart {
+            if !self.from_smart || !binding.feedback.flow.is_current() {
+                return None;
             }
-            binding.feedback.received(payload, self.source.verified);
-        }
+            binding.feedback.received(self.flow.1, self.source, payload)
+        } else {
+            self.source.address
+        };
         flow.deadline = now + inner.udp_idle();
-        true
+        Some(address)
     }
 }
 
@@ -381,7 +387,7 @@ impl ReplySender {
             }),
             Err(mpsc::error::TrySendError::Full(())) => {
                 if self.smart.is_some() {
-                    path.received(&self.inner, payload);
+                    let _ = path.received(&self.inner, payload);
                 }
             }
             Err(mpsc::error::TrySendError::Closed(())) => return false,
@@ -479,8 +485,8 @@ impl Transport {
                 // The smoltcp socket already supplies a parsed address.
                 Transport::L3(transport) => {
                     return transport.recv(buffer).await.map(|received| received.map(|(from, read)| {
-                        let source = if fake_host.is_some() && from.port() == destination.port() {
-                            ReplySource { address: destination, verified: resolved_peer == Some(from.ip()) }
+                        let source = if fake_host.is_some() {
+                            ReplySource::numeric_proxy(destination, from, resolved_peer)
                         } else {
                             ReplySource::verified(from)
                         };
@@ -774,11 +780,12 @@ pub(super) async fn association_task(
     inner.note_udp_association_closed(name);
 }
 
-/// One DIRECT UDP socket per device flow (the socket is connected to the
-/// flow's remote, so the kernel only delivers packets from that remote). The
-/// reader tags every datagram with the owning flow.
+/// A device flow owns one DIRECT UDP socket. TFTP keeps it unconnected so
+/// DATA can arrive from the server's negotiated port. Every response still
+/// belongs to this device socket and must come from the resolved server IP.
 pub(super) async fn direct_reader(
     socket: Arc<tokio::net::UdpSocket>,
+    peer: SocketAddr,
     replies: ReplySender,
 ) {
     thread_local! {
@@ -793,8 +800,12 @@ pub(super) async fn direct_reader(
                 // The scratch is borrowed during a single poll only. Pending
                 // readers keep their socket and waker without a packet buffer.
                 let mut buffer = ReadBuf::new(scratch);
-                socket.poll_recv(cx, &mut buffer).map(|result| {
-                    result.map(|()| replies.send(ReplySource::verified(replies.flow.1), buffer.filled()))
+                socket.poll_recv_from(cx, &mut buffer).map(|result| {
+                    result.map(|from| {
+                        if from.ip() != peer.ip() { return true; }
+                        let device_peer = SocketAddr::new(replies.flow.1.ip(), from.port());
+                        replies.send(ReplySource::verified(device_peer), buffer.filled())
+                    })
                 })
             })
         }).await;

@@ -2919,3 +2919,324 @@ async fn smart_tun_quic_handshake_and_application_datagram_use_the_registered_ex
     );
     device.tunnel.stop();
 }
+
+async fn receive_socks_submission(
+    socket: &UdpSocket,
+    host: &str,
+    port: u16,
+    payload: &[u8],
+) -> SocketAddr {
+    let mut buffer = [0u8; 2048];
+    let (n, peer) = tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut buffer))
+        .await
+        .expect("SOCKS received the device submission")
+        .unwrap();
+    let parsed = billow_kernel::outbound::udp::parse_datagram(&buffer[..n]).unwrap();
+    assert_eq!(
+        (parsed.target.host.as_str(), parsed.target.port),
+        (host, port)
+    );
+    assert_eq!(&buffer[parsed.offset..n], payload);
+    peer
+}
+
+async fn send_socks_reply(
+    socket: &UdpSocket,
+    peer: SocketAddr,
+    source: SocketAddr,
+    payload: &[u8],
+) {
+    let mut packet = vec![0, 0, 0];
+    packet.extend(billow_kernel::outbound::udp::address_header(
+        &billow_kernel::outbound::Target {
+            host: source.ip().to_string(),
+            port: source.port(),
+        },
+    ));
+    packet.extend_from_slice(payload);
+    socket.send_to(&packet, peer).await.unwrap();
+}
+
+async fn expect_device_udp(device: &Device, src: SocketAddr, dst: SocketAddr, payload: &[u8]) {
+    let frames = device.sink.wait_for(|frames| !frames.is_empty()).await;
+    assert_eq!(frames.len(), 1);
+    let ip = ipstack::parse_ip_packet(&frames[0]).unwrap();
+    let udp = ipstack::parse_udp(&ip).unwrap();
+    assert_eq!((udp.src, udp.src_port), (src.ip(), src.port()));
+    assert_eq!((udp.dst, udp.dst_port), (dst.ip(), dst.port()));
+    assert_eq!(udp.payload, payload);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn smart_tun_proxy_forwards_negotiated_ports_to_the_owning_socket_and_reuses_its_association()
+{
+    let (port, relay) = socks5_udp_relay().await;
+    let ctl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = ctl.local_addr().unwrap();
+    let yaml = format!("mixed-port: {}\nexternal-controller: {address}\nsecret: tun-udp\nproxies: [{{name: exit, type: socks5, server: 127.0.0.1, port: {port}, udp: true}}]\nproxy-groups: [{{name: adaptive, type: smart, proxies: [exit]}}]\nrules: ['DST-PORT,13003,REJECT', 'MATCH,adaptive']\n", free_port());
+    drop(ctl);
+    let device = Device::start(&yaml, Default::default());
+    let target: SocketAddr = "192.0.2.18:69".parse().unwrap();
+    let host = "192.0.2.18";
+    let rrq = b"\x00\x01file\x00octet\x00";
+    let first = SocketAddr::new(DEVICE_IP, device.next_port());
+    let second = SocketAddr::new(DEVICE_IP, device.next_port());
+    send_tunnel_udp(&device, first, target, rrq);
+    let a = receive_socks_submission(&relay, host, 69, rrq).await;
+    send_tunnel_udp(&device, second, target, rrq);
+    let b = receive_socks_submission(&relay, host, 69, rrq).await;
+    assert_ne!(a, b);
+    let transfer = SocketAddr::new(target.ip(), 13001);
+    // A reply with another source port is delivered to its owning socket.
+    // Only a matching TFTP opening response can establish that transfer port.
+    send_socks_reply(&relay, a, transfer, b"ordinary").await;
+    expect_device_udp(&device, transfer, first, b"ordinary").await;
+    assert!(smart_udp_connections(address)
+        .await
+        .iter()
+        .all(|r| r["smartDecision"]["phase"] == "sent"));
+    let data = b"\x00\x03\x00\x01payload";
+    let ack = b"\x00\x04\x00\x01";
+    for (src, endpoint) in [(first, a), (second, b)] {
+        send_socks_reply(&relay, endpoint, transfer, data).await;
+        expect_device_udp(&device, transfer, src, data).await;
+        send_tunnel_udp(&device, src, transfer, ack);
+        assert_eq!(
+            receive_socks_submission(&relay, host, transfer.port(), ack).await,
+            endpoint
+        );
+    }
+    let denied = SocketAddr::new(target.ip(), 13003);
+    let third = SocketAddr::new(DEVICE_IP, device.next_port());
+    send_tunnel_udp(&device, third, target, rrq);
+    let c = receive_socks_submission(&relay, host, 69, rrq).await;
+    send_socks_reply(&relay, c, denied, data).await;
+    expect_device_udp(&device, denied, third, data).await;
+    let dropped = device.tunnel.stats().dropped_inbound;
+    send_tunnel_udp(&device, third, denied, ack);
+    wait_dropped_udp(&device, dropped + 1).await;
+    assert!(relay.try_recv_from(&mut [0; 64]).is_err());
+    device.tunnel.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn smart_tun_direct_tftp_ack_has_the_same_source_socket_as_the_read_request() {
+    let rendezvous = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let transfer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target = rendezvous.local_addr().unwrap();
+    let tid = transfer.local_addr().unwrap();
+    let yaml = format!("mixed-port: {}\nproxy-groups: [{{name: adaptive, type: smart, proxies: [DIRECT]}}]\nrules: ['MATCH,adaptive']\n", free_port());
+    let device = Device::start(&yaml, Default::default());
+    let source = SocketAddr::new(DEVICE_IP, device.next_port());
+    let rrq = b"\x00\x01file\x00octet\x00";
+    send_tunnel_udp(&device, source, target, rrq);
+    let mut buffer = [0; 128];
+    let (n, peer) = tokio::time::timeout(Duration::from_secs(3), rendezvous.recv_from(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buffer[..n], rrq);
+    let data = b"\x00\x03\x00\x01file bytes";
+    transfer.send_to(data, peer).await.unwrap();
+    expect_device_udp(&device, tid, source, data).await;
+    let ack = b"\x00\x04\x00\x01";
+    send_tunnel_udp(&device, source, tid, ack);
+    let (n, ack_from) =
+        tokio::time::timeout(Duration::from_secs(3), transfer.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(peer, ack_from);
+    assert_eq!(&buffer[..n], ack);
+    // Reusing the device socket for a later transfer negotiates a fresh TID.
+    let next_transfer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let next_tid = next_transfer.local_addr().unwrap();
+    send_tunnel_udp(&device, source, target, rrq);
+    let (_, next_peer) =
+        tokio::time::timeout(Duration::from_secs(3), rendezvous.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(next_peer, peer);
+    // An old DATA1 retransmission still belongs to the older TID; the new
+    // RRQ is awaiting its own peer even when that older block reaches us first.
+    transfer.send_to(data, peer).await.unwrap();
+    expect_device_udp(&device, tid, source, data).await;
+    next_transfer.send_to(data, peer).await.unwrap();
+    expect_device_udp(&device, next_tid, source, data).await;
+    send_tunnel_udp(&device, source, next_tid, ack);
+    let (n, next_ack_from) =
+        tokio::time::timeout(Duration::from_secs(3), next_transfer.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!((next_ack_from, &buffer[..n]), (peer, ack.as_slice()));
+    let write = b"\x00\x02upload\x00octet\x00";
+    send_tunnel_udp(&device, source, target, write);
+    let (n, from) = tokio::time::timeout(Duration::from_secs(3), rendezvous.recv_from(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((from, &buffer[..n]), (peer, write.as_slice()));
+    let ack0 = b"\x00\x04\x00\x00";
+    next_transfer.send_to(ack0, peer).await.unwrap();
+    expect_device_udp(&device, next_tid, source, ack0).await;
+    send_tunnel_udp(&device, source, next_tid, data);
+    let (n, from) =
+        tokio::time::timeout(Duration::from_secs(3), next_transfer.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!((from, &buffer[..n]), (peer, data.as_slice()));
+    device.tunnel.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn smart_tun_remote_quic_tracks_the_correlated_numeric_peer_and_negotiated_initial() {
+    let (port, relay) = socks5_udp_relay().await;
+    let ctl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = ctl.local_addr().unwrap();
+    let (dns, _) = spawn_a_record_dns();
+    let yaml = format!("mixed-port: {}\nexternal-controller: {address}\nsecret: tun-udp\ndns: {{enable: true, enhanced-mode: fake-ip, fake-ip-range: 198.19.0.1/16, nameserver: ['udp://127.0.0.1:{dns}']}}\nproxies: [{{name: exit, type: socks5, server: 127.0.0.1, port: {port}, udp: true}}]\nproxy-groups: [{{name: adaptive, type: smart, proxies: [exit]}}]\nrules: ['MATCH,adaptive']\n", free_port());
+    drop(ctl);
+    let device = Device::start(&yaml, Default::default());
+    let source = SocketAddr::new(DEVICE_IP, device.next_port());
+    let host = "udp-probe.test";
+    let query = b"\x13\x37\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x09udp-probe\x04test\x00\x00\x01\x00\x01";
+    let answer =
+        tunnel_udp_exchange(&device, source, "198.19.0.1:53".parse().unwrap(), query).await;
+    let fake: [u8; 4] = answer[answer.len() - 4..].try_into().unwrap();
+    let target = SocketAddr::new(IpAddr::from(fake), 443);
+    let server: SocketAddr = "192.0.2.4:443".parse().unwrap();
+    let wrong_server: SocketAddr = "192.0.2.5:443".parse().unwrap();
+    // Controlled headers exercise correlation, independently of the encrypted Quinn test.
+    let mut initial = vec![
+        0xc0, 0, 0, 0, 1, 8, 1, 2, 3, 4, 5, 6, 7, 8, 2, 0xab, 0xcd, 0, 20,
+    ];
+    initial.resize(1200, 0);
+    send_tunnel_udp(&device, source, target, &initial);
+    let peer = receive_socks_submission(&relay, host, 443, &initial).await;
+    let mut response = vec![0x84, 0, 0, 0, 1, 2, 0xab, 0xcd, 1, 7, 0, 20];
+    response.resize(response.len() + 20, 0);
+    send_socks_reply(&relay, peer, server, &response).await;
+    expect_device_udp(&device, target, source, &response).await;
+    let short = b"\x40\xab\xcdnumbered frame";
+    send_tunnel_udp(&device, source, target, short);
+    assert_eq!(
+        receive_socks_submission(&relay, host, 443, short).await,
+        peer
+    );
+    send_socks_reply(&relay, peer, wrong_server, short).await;
+    expect_device_udp(&device, target, source, short).await;
+    assert_eq!(
+        smart_udp_connections(address).await[0]["smartDecision"]["phase"],
+        "first_downstream"
+    );
+    send_socks_reply(&relay, peer, server, short).await;
+    expect_device_udp(&device, target, source, short).await;
+    assert_eq!(
+        smart_udp_connections(address).await[0]["smartDecision"]["phase"],
+        "bidirectional"
+    );
+
+    let second = SocketAddr::new(DEVICE_IP, device.next_port());
+    send_tunnel_udp(&device, second, target, &initial);
+    let other_peer = receive_socks_submission(&relay, host, 443, &initial).await;
+    let vn = [
+        0x81, 0, 0, 0, 0, 2, 0xab, 0xcd, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0x6b, 0x33, 0x43, 0xcf,
+    ];
+    send_socks_reply(&relay, other_peer, server, &vn).await;
+    expect_device_udp(&device, target, second, &vn).await;
+    initial[0] = 0xd0;
+    initial[1..5].copy_from_slice(&[0x6b, 0x33, 0x43, 0xcf]);
+    send_tunnel_udp(&device, second, target, &initial);
+    assert_eq!(
+        receive_socks_submission(&relay, host, 443, &initial).await,
+        other_peer
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let rows = smart_udp_connections(address).await;
+            if rows.iter().any(|row| {
+                row["metadata"]["sourcePort"] == second.port().to_string()
+                    && row["smartDecision"]["phase"] == "unanswered"
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("a new Initial after version negotiation still expects a reply");
+    device.tunnel.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn smart_tun_tftp_remote_name_keeps_its_fake_address_and_sends_to_the_negotiated_numeric_tid()
+{
+    let (port, relay) = socks5_udp_relay().await;
+    let (dns, _) = spawn_a_record_dns();
+    let ctl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = ctl.local_addr().unwrap();
+    let yaml = format!("mixed-port: {}\nexternal-controller: {address}\nsecret: tun-udp\ndns: {{enable: true, enhanced-mode: fake-ip, fake-ip-range: 198.19.0.1/16, nameserver: ['udp://127.0.0.1:{dns}']}}\nproxies: [{{name: exit, type: socks5, server: 127.0.0.1, port: {port}, udp: true}}]\nproxy-groups: [{{name: adaptive, type: smart, proxies: [exit]}}]\nrules: ['IP-CIDR,203.0.113.9/32,REJECT,no-resolve', 'MATCH,adaptive']\n", free_port());
+    drop(ctl);
+    let device = Device::start(&yaml, Default::default());
+    let src = SocketAddr::new(DEVICE_IP, device.next_port());
+    let query = b"\x13\x37\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x09udp-probe\x04test\x00\x00\x01\x00\x01";
+    let answer = tunnel_udp_exchange(&device, src, "198.19.0.1:53".parse().unwrap(), query).await;
+    let fake: [u8; 4] = answer[answer.len() - 4..].try_into().unwrap();
+    let fake = IpAddr::from(fake);
+    let rrq = b"\x00\x01first\x00octet\x00blksize\x001024\x00";
+    send_tunnel_udp(&device, src, SocketAddr::new(fake, 69), rrq);
+    let peer = receive_socks_submission(&relay, "udp-probe.test", 69, rrq).await;
+    let actual: SocketAddr = "192.0.2.23:13001".parse().unwrap();
+    let device_tid = SocketAddr::new(fake, actual.port());
+    let oack = b"\x00\x06blksize\x00512\x00";
+    send_socks_reply(&relay, peer, actual, oack).await;
+    expect_device_udp(&device, device_tid, src, oack).await;
+    let ack0 = b"\x00\x04\x00\x00";
+    send_tunnel_udp(&device, src, device_tid, ack0);
+    assert_eq!(
+        receive_socks_submission(&relay, "192.0.2.23", actual.port(), ack0).await,
+        peer
+    );
+    send_socks_reply(&relay, peer, actual, b"unrelated").await;
+    expect_device_udp(&device, device_tid, src, b"unrelated").await;
+    assert_eq!(
+        smart_udp_connections(address).await[0]["smartDecision"]["phase"],
+        "first_downstream"
+    );
+    let data = b"\x00\x03\x00\x01numbered first block";
+    send_socks_reply(&relay, peer, actual, data).await;
+    expect_device_udp(&device, device_tid, src, data).await;
+    let ack1 = b"\x00\x04\x00\x01";
+    send_tunnel_udp(&device, src, device_tid, ack1);
+    assert_eq!(
+        receive_socks_submission(&relay, "192.0.2.23", actual.port(), ack1).await,
+        peer
+    );
+    assert_eq!(
+        smart_udp_connections(address).await[0]["smartDecision"]["phase"],
+        "bidirectional"
+    );
+
+    // The second request is approved by name, but its negotiated numeric peer
+    // falls under a deny rule. Its ACK must never reach that address.
+    let second = b"\x00\x01second\x00octet\x00";
+    send_tunnel_udp(&device, src, SocketAddr::new(fake, 69), second);
+    assert_eq!(
+        receive_socks_submission(&relay, "udp-probe.test", 69, second).await,
+        peer
+    );
+    send_socks_reply(&relay, peer, actual, oack).await;
+    expect_device_udp(&device, device_tid, src, oack).await;
+    let denied: SocketAddr = "203.0.113.9:14009".parse().unwrap();
+    let denied_tid = SocketAddr::new(fake, denied.port());
+    send_socks_reply(&relay, peer, denied, data).await;
+    expect_device_udp(&device, denied_tid, src, data).await;
+    let before = device.tunnel.stats().dropped_inbound;
+    send_tunnel_udp(&device, src, denied_tid, ack1);
+    wait_dropped_udp(&device, before + 1).await;
+    assert!(relay.try_recv_from(&mut [0u8; 64]).is_err());
+    device.tunnel.stop();
+}
