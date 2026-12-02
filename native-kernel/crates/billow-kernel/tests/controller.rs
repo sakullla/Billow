@@ -2584,3 +2584,81 @@ fn smart_cancelled_dial_is_distinct_from_exhaustion_and_events_are_bounded() {
     assert_eq!(snapshot["smartEvents"].as_array().unwrap().len(), 48);
     assert!(snapshot["connections"].is_null());
 }
+
+#[test]
+fn smart_exhaustion_names_the_candidate_that_produced_the_final_error() {
+    use billow_kernel::{
+        groups::SmartObservation::FirstResponse, rules::Target, Action, NetworkKind,
+    };
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc;
+
+    let primary = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = primary.local_addr().unwrap().port();
+    let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let (attempt, receipt) = mpsc::channel();
+    let peer = std::thread::spawn(move || {
+        for connection in primary.incoming() {
+            let mut stream = connection.unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_millis(350)))
+                .unwrap();
+            let mut head = String::new();
+            let mut reader = BufReader::new(&stream);
+            while !head.ends_with("\r\n\r\n") && reader.read_line(&mut head).unwrap_or(0) > 0 {}
+            if head.starts_with(&format!("CONNECT {addr} ")) {
+                attempt.send(()).unwrap();
+                stream
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+                return;
+            }
+        }
+    });
+    let yaml = format!("mixed-port: {}\nexternal-controller: 127.0.0.1:0\nproxies: [{{name: A, type: http, server: 127.0.0.1, port: {port}}}]\nproxy-groups: [{{name: Daily, type: smart, proxies: [A,DIRECT]}}]\nrules: ['MATCH,Daily']\n", free_port());
+    let harness = Harness::start(&yaml);
+    let groups = harness.kernel.groups();
+    let group = Action::Group(groups.group_index("Daily").unwrap());
+    let target = Target::new("", Some(addr.ip()))
+        .with_port(addr.port())
+        .with_network(NetworkKind::Tcp);
+    let plan = groups
+        .resolve_dial_plan(group, &target, true, false)
+        .unwrap();
+    let route = [&plan.primary, plan.backup.as_ref().unwrap()]
+        .into_iter()
+        .find(|c| c.leaf == "A")
+        .unwrap();
+    for _ in 0..2 {
+        groups.observe_smart(route, FirstResponse(Duration::from_millis(5)));
+    }
+    assert_eq!(
+        groups
+            .resolve_dial_plan(group, &target, true, false)
+            .unwrap()
+            .primary
+            .leaf,
+        "A"
+    );
+    let mut client = TcpStream::connect(harness.kernel.listen_addr()).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(4)))
+        .unwrap();
+    write!(client, "CONNECT {addr} HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 502"), "{reply}");
+    receipt.recv_timeout(Duration::from_secs(2)).unwrap();
+    peer.join().unwrap();
+    let event = &harness.request("GET", "/connections", &[], "").json()["smartEvents"][0];
+    assert_eq!(event["reason"], "exhausted");
+    let (member, phase) = if std::env::var_os("BILLOW_SMART_DISABLE_BACKUP").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        ("A", "handshake_failed")
+    } else {
+        ("DIRECT", "transport_failed")
+    };
+    assert_eq!(event["member"], member);
+    assert_eq!(event["phase"], phase);
+}

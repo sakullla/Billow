@@ -117,7 +117,8 @@ pub(super) async fn serve(
             let entry = listener.entry.clone();
             let keepalive = session.runtime.config.tcp_keepalive;
             tasks.spawn(crate::outbound::with_tcp_keepalive(keepalive, async move {
-                let _ = route_udp(None, &mut source, id, &session, local.port(), Some(&entry)).await;
+                let mut client_state = super::UdpClientState::new(session.limits.udp_idle_timeout);
+                let _ = route_udp(None, &mut source, id, &session, local.port(), Some(&entry), &mut client_state).await;
                 (key, id)
             }));
         }

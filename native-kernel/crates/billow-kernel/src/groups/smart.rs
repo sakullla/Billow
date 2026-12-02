@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use lru::LruCache;
 use sha2::{Digest, Sha256};
 
-use super::{Member, MemberSource, Selected};
+use super::{Member, MemberRef, MemberSource, Selected};
+use super::lifecycle::{digest, Fact, Membership};
 use crate::{proxies::Proxy, rules::Target};
 
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -226,7 +227,19 @@ struct RouteId {
     fingerprint: Option<[u8; 32]>,
 }
 
+fn usage_identity(name: &str, source: &MemberSource, fingerprint: Option<&[u8; 32]>) -> Fact {
+    digest(format_args!("{name:?} {source:?} {fingerprint:?}"))
+}
+
 impl RouteId {
+    fn usage_identity(&self) -> Fact {
+        if self.path.is_empty() {
+            usage_identity(&self.member, &self.source, self.fingerprint.as_ref())
+        } else {
+            usage_identity(&self.member, &MemberSource::Group, None)
+        }
+    }
+
     fn new(member: &str, candidate: &DialCandidate, identities: &mut IdentityCache) -> Self {
         let mut id = Self {
             member: member.into(),
@@ -476,6 +489,8 @@ pub(super) struct SmartState {
     identities: IdentityCache,
     history: Option<history::History>,
     history_target: Option<HistoryTarget>,
+    catalog: Option<Arc<Membership>>,
+    fact_keys: LruCache<(Arc<str>, RouteId), Vec<String>>,
     route_keys: LruCache<RouteId, String>,
     affinity: LruCache<(Scope, Arc<str>), Affinity>,
     hosts: LruCache<(Scope, Arc<str>, RouteId), Quality>,
@@ -489,6 +504,8 @@ impl Default for SmartState {
             serial: 0,
             history: None,
             history_target: None,
+            catalog: None,
+            fact_keys: LruCache::sparse(NonZeroUsize::new(MAX_NODE_ENTRIES).unwrap()),
             route_keys: LruCache::sparse(NonZeroUsize::new(MAX_NODE_ENTRIES).unwrap()),
             identities: IdentityCache(LruCache::sparse(
                 NonZeroUsize::new(MAX_HOST_ENTRIES).unwrap(),
@@ -510,7 +527,7 @@ impl SmartState {
     }
 
     pub(super) fn most_used(
-        &self,
+        &mut self,
         group: &str,
         members: &[Member],
         now: Instant,
@@ -518,19 +535,61 @@ impl SmartState {
         if self.history.as_ref().is_some_and(history::History::changed) {
             return None;
         }
-        let mut uses = std::collections::BTreeMap::<&str, f64>::new();
+        if self.nodes.is_empty()
+            && !self
+                .history
+                .as_ref()
+                .is_some_and(history::History::has_restored)
+        {
+            return None;
+        }
+        let restored = self
+            .history
+            .as_ref()
+            .is_some_and(history::History::has_restored);
+        let live: std::collections::BTreeSet<_> = self
+            .nodes
+            .iter()
+            .filter(|((s, _), q)| s.group.as_ref() == group && q.recent_uses(now) > 0.0)
+            .map(|((_, r), _)| r.member.clone())
+            .collect();
+        let mut active = std::collections::BTreeMap::new();
+        for m in members {
+            if !restored && !live.contains(m.name.as_str()) {
+                continue;
+            }
+            let fingerprint = match &m.reference {
+                MemberRef::Proxy(p) => Some(self.identities.get(p)),
+                _ => None,
+            };
+            let source = if matches!(m.reference, MemberRef::Group(_)) {
+                &MemberSource::Group
+            } else {
+                &m.source
+            };
+            active.insert(
+                usage_identity(&m.name, source, fingerprint.as_ref()),
+                m.name.as_str(),
+            );
+        }
+        let mut uses = std::collections::BTreeMap::new();
         if let Some(h) = &self.history {
-            h.add_restored_uses(group, members, now, &mut uses);
+            h.add_restored_uses(group, &active, now, &mut uses);
         }
         for ((scope, id), q) in self.nodes.iter() {
-            if scope.group.as_ref() == group && q.recent_uses(now) > 0.0 {
-                *uses.entry(&id.member).or_default() += q.recent_uses(now);
+            if scope.group.as_ref() != group {
+                continue;
+            }
+            let weight = q.recent_uses(now);
+            if weight > 0.0 {
+                if let Some(name) = active.get(&id.usage_identity()) {
+                    *uses.entry(*name).or_default() += weight;
+                }
             }
         }
         uses.into_iter()
-            .filter(|(name, _)| members.iter().any(|m| m.name == *name))
             .max_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(name, _)| name.to_owned())
+            .map(|(name, _)| name.into())
     }
 
     pub(super) fn fence_tokens(&mut self) {
@@ -541,8 +600,47 @@ impl SmartState {
         }
     }
 
+    pub(super) fn attach_catalog(
+        &mut self,
+        root: &Path,
+        profile: &str,
+        catalog: Arc<Membership>,
+    ) -> io::Result<()> {
+        let signature = catalog.signature();
+        self.catalog = Some(catalog);
+        self.attach_history(root, profile, signature)
+    }
+
+    pub(super) fn replace_catalog(
+        &mut self,
+        before: &Membership,
+        after: Arc<Membership>,
+    ) -> io::Result<()> {
+        // In-memory keys retain source and route, so validate against the
+        // exact edges in both registries even on memory-only installations.
+        let eligible = |s: &Scope, r: &RouteId| {
+            let old = before.route(&s.group, &r.path, &r.leaf, &r.source);
+            old.is_some() && old == after.route(&s.group, &r.path, &r.leaf, &r.source)
+        };
+        self.affinity.retain(|(s, _), a| eligible(s, &a.chosen));
+        self.hosts.retain(|(s, _, r), _| eligible(s, r));
+        self.nodes.retain(|(s, r), _| eligible(s, r));
+        self.fact_keys.clear();
+        self.fence_tokens();
+        let sig = after.signature();
+        self.catalog = Some(after.clone());
+        if let Some(target) = self.history_target.as_mut() {
+            target.members = sig;
+        }
+        if let Some(h) = &mut self.history {
+            h.change_catalog(sig, Some(&after), true)?;
+        }
+        Ok(())
+    }
+
     /// The caller has compared both provider snapshots. Adding a member
     /// leaves valid evidence in place. Destructive changes invalidate it.
+    #[cfg(test)]
     pub(super) fn replace_membership(
         &mut self,
         members: [u8; 32],
@@ -558,11 +656,12 @@ impl SmartState {
         }
         self.history
             .as_mut()
-            .map_or(Ok(()), |h| h.replace_membership(members, removed))
+            .map_or(Ok(()), |h| h.change_catalog(members, None, removed))
     }
 
     pub(super) fn reset(&mut self) {
         self.epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
+        self.fact_keys.clear();
         self.route_keys.clear();
         self.affinity.clear();
         self.hosts.clear();
@@ -581,7 +680,8 @@ impl SmartState {
             profile: profile.to_owned(),
             members,
         });
-        let (history, damaged) = history::History::open(root, profile, members)?;
+        let (history, damaged) =
+            history::History::open_catalog(root, profile, members, self.catalog.as_deref())?;
         self.history = Some(history);
         if damaged {
             return Err(io::Error::new(
@@ -594,16 +694,28 @@ impl SmartState {
 
     pub(super) fn discard_inactive_history(root: &Path, profile: &str) -> io::Result<()> {
         if profile_cache::path(root, profile).try_exists()? {
-            let _ = history::History::open(root, profile, [0; 32])?;
+            let _ = history::History::open_catalog(root, profile, [0; 32], None)?;
         }
         Ok(())
     }
 
     pub(super) fn clear_history(&mut self) -> io::Result<()> {
         self.reset();
+        if self
+            .history
+            .as_ref()
+            .is_some_and(history::History::disabled)
+        {
+            self.history.take();
+        }
         if self.history.is_none() {
             if let Some(target) = &self.history_target {
-                let (h, _) = history::History::open(&target.root, &target.profile, target.members)?;
+                let (h, _) = history::History::open_catalog(
+                    &target.root,
+                    &target.profile,
+                    target.members,
+                    self.catalog.as_deref(),
+                )?;
                 self.history = Some(h);
             }
         }
@@ -695,6 +807,24 @@ impl SmartState {
 
     fn persist_observation(&mut self, token: &SmartToken, now: Instant) {
         let Some(h) = &self.history else { return };
+        let get_facts = |cache: &mut LruCache<(Arc<str>, RouteId), Vec<String>>,
+                         id: &RouteId|
+         -> Option<Vec<String>> {
+            let group = &token.scope.group;
+            let key = (group.clone(), id.clone());
+            if let Some(saved) = cache.get(&key) {
+                return Some(saved.clone());
+            }
+            let tags = match self.catalog.as_ref() {
+                Some(c) => h.seal_route(c, &group, id)?,
+                None => Vec::new(),
+            };
+            cache.put(key, tags.clone());
+            Some(tags)
+        };
+        let Some(facts) = get_facts(&mut self.fact_keys, &token.route) else {
+            return;
+        };
         let route = self
             .route_keys
             .get_or_insert_mut(token.route.clone(), || h.route_key(&token.route))
@@ -709,6 +839,7 @@ impl SmartState {
                 q,
                 now,
                 None,
+                facts.clone(),
             );
         }
         if let Some(q) = self.nodes.peek(&(token.scope.clone(), token.route.clone())) {
@@ -716,7 +847,8 @@ impl SmartState {
                 h.scope_key(b"node", &token.scope, "", &route),
                 q,
                 now,
-                Some(h.usage_key(&token.scope.group, &token.route.member)),
+                Some(h.usage_key(&token.scope.group, &token.route.usage_identity())),
+                facts.clone(),
             );
         }
         if let Some(a) = self
@@ -727,11 +859,15 @@ impl SmartState {
                 .route_keys
                 .get_or_insert_mut(a.chosen.clone(), || h.route_key(&a.chosen))
                 .clone();
+            let Some(tags) = get_facts(&mut self.fact_keys, &a.chosen) else {
+                return;
+            };
             h.put_affinity(
                 h.scope_key(b"site", &token.scope, &token.destinations.site, ""),
                 chosen,
                 a,
                 now,
+                tags,
             );
         }
     }

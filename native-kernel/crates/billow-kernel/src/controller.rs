@@ -1152,7 +1152,14 @@ impl Route {
                 }
             }
             Route::Network(event) => {
-                core.network_event(*event);
+                if let Some(header) = request.header("x-billow-network-event") {
+                    let Some(id) = header.parse::<u64>().ok().filter(|id| *id > 0) else {
+                        return Response::message(400, "Bad Request", "invalid network event sequence");
+                    };
+                    core.deliver_network_event(*event, id);
+                } else {
+                    core.network_event(*event);
+                }
                 Response::empty(204, "No Content")
             }
             Route::CacheFlush { fake_ip } => {

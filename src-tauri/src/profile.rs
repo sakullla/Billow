@@ -3527,16 +3527,18 @@ impl ProfileBook {
     /// Refresh only the two rates, for the tile's and widget's two-second ticker
     /// (R41). The samples themselves come from the kernel's traffic watch.
     #[cfg(any(target_os = "android", test))]
-    pub fn refresh_link_rates(&mut self, kernel: &mut dyn KernelLaunch) {
+    pub fn refresh_link_rates(&mut self, kernel: &mut dyn KernelLaunch) -> bool {
         if !self.connected {
             self.upload = None;
             self.download = None;
-            return;
+            return false;
         }
         if let Some((upload, download)) = kernel.traffic() {
             self.upload = Some(upload);
             self.download = Some(download);
+            return true;
         }
+        false
     }
 
     /// The running profile's id and name, captured when a traffic sample lands

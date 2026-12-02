@@ -412,6 +412,7 @@ pub(crate) struct ControlCore {
     pub(crate) device_tunnel: Mutex<std::sync::Weak<crate::tunnel::Inner>>,
     dns_updates: watch::Sender<Option<DnsListeners>>,
     reload_lock: Mutex<()>,
+    pub(crate) delivered_network_events: Mutex<[u64; 3]>,
     #[cfg(feature = "desktop-tun")]
     desktop_tun: Mutex<Option<DesktopTunControl>>,
     #[cfg(feature = "desktop-tun")]
@@ -720,8 +721,11 @@ impl ControlCore {
         if let Some(mode) = patch.mode {
             runtime.set_mode(mode);
         }
+        let mut admission_changed = false;
         if let Some(prefixes) = patch.skip_auth_prefixes {
-            *runtime.skip_auth_prefixes.write().unwrap_or_else(|error| error.into_inner()) = Some(prefixes);
+            let mut current = runtime.skip_auth_prefixes.write().unwrap_or_else(|error| error.into_inner());
+            admission_changed = current.as_ref() != Some(&prefixes);
+            *current = Some(prefixes);
         }
         if let Some((next, listeners)) = next {
             let mut identity = self.identity();
@@ -729,6 +733,8 @@ impl ControlCore {
             self.runtime.replace(next);
             self.listener_updates.send_replace(Some(Arc::new(listeners)));
             self.set_identity(identity);
+        } else if admission_changed {
+            self.listener_updates.send_modify(|_| {});
         }
         Ok(())
     }
@@ -887,6 +893,7 @@ impl Kernel {
             listener_updates,
             dns_updates,
             reload_lock: Mutex::new(()),
+            delivered_network_events: Mutex::new([0; 3]),
             #[cfg(feature = "desktop-tun")]
             desktop_tun: Mutex::new(None),
             #[cfg(feature = "desktop-tun")]
@@ -1310,6 +1317,54 @@ struct InboundListeners {
 }
 
 impl InboundListeners {
+    /// An established SOCKS control connection has already authenticated to
+    /// one listener. Re-evaluate its admission, UDP capability and credentials
+    /// before adopting that listener's current forced route. Closing the
+    /// control socket asks the client to negotiate again when admission changed.
+    fn socks_udp_entry(
+        &self,
+        local: SocketAddr,
+        peer: SocketAddr,
+        original: Option<&ExtraInbound>,
+        authenticated: &InboundAuth,
+    ) -> Result<Option<&ExtraInbound>, SessionOutcome> {
+        let runtime = &self.context.runtime;
+        if !runtime.config.allows_inbound(peer.ip()) {
+            return Err(SessionOutcome::Rejected);
+        }
+        let matches_socket = |socket: &TcpListener| {
+            socket.local_addr().is_ok_and(|addr| {
+                addr.port() == local.port()
+                    && (addr.ip().is_unspecified() || addr.ip() == local.ip())
+            })
+        };
+        let entry = match original {
+            None if matches_socket(&self.primary) => None,
+            Some(original) => Some(
+                self.extra
+                    .iter()
+                    .find(|(socket, entry)| {
+                        matches_socket(socket)
+                            && entry.name == original.name
+                            && entry.udp
+                            && matches!(entry.kind, InboundKind::Socks | InboundKind::Mixed)
+                    })
+                    .ok_or(SessionOutcome::Rejected)?
+                    .1
+                    .as_ref(),
+            ),
+            None => return Err(SessionOutcome::Rejected),
+        };
+        let required = entry.and_then(|e| e.auth.as_ref()).unwrap_or(&runtime.auth);
+        if !runtime.skip_inbound_auth(peer.ip())
+            && required.is_enabled()
+            && required != authenticated
+        {
+            return Err(SessionOutcome::Rejected);
+        }
+        Ok(entry)
+    }
+
     fn prepare(context: Arc<SessionContext>, previous: Option<&Self>) -> Result<Self, StartError> {
         let config = &context.runtime.config;
         let mut available = HashMap::new();
@@ -1471,7 +1526,7 @@ async fn listen_loop(
                         session.runtime.config.ipv6,
                         outbound::with_direct_hosts(
                             session.runtime.hosts.clone(),
-                            serve(stream, peer, session_id, session, stop.clone(), entry),
+                            serve(stream, peer, session_id, session, stop.clone(), entry, listener_updates.clone()),
                         ),
                     ),
                 ));
@@ -1520,6 +1575,7 @@ async fn serve(
     context: Arc<SessionContext>,
     mut stop: watch::Receiver<bool>,
     entry: Option<Arc<ExtraInbound>>,
+    listeners: watch::Receiver<Option<Arc<InboundListeners>>>,
 ) {
     // The inbound request is read before the stop-aware select: the bytes
     // arrive with the accept, and reading them here keeps the relay framed by
@@ -1562,7 +1618,7 @@ async fn serve(
             debug!(session = id, "closed by the control API");
             None
         }
-        outcome = serve_request(stream, peer, id, request, &context, &closed, auth, entry.as_deref()) => Some(outcome),
+        outcome = serve_request(stream, peer, id, request, &context, &closed, auth, entry.as_deref(), listeners) => Some(outcome),
     };
     let Some(outcome) = outcome else {
         context.counters.active.fetch_sub(1, Ordering::Relaxed);
@@ -2083,6 +2139,7 @@ async fn serve_request(
     closed: &Arc<tokio::sync::Notify>,
     auth: &InboundAuth,
     entry: Option<&ExtraInbound>,
+    listeners: watch::Receiver<Option<Arc<InboundListeners>>>,
 ) -> Result<(), SessionOutcome> {
     let limits = context.limits;
     let counters = &context.counters;
@@ -2115,7 +2172,7 @@ async fn serve_request(
             inbound::reply_failure(&mut client, protocol, 0x07).await;
             return Err(SessionOutcome::Rejected);
         }
-        return serve_udp_associate(client, peer, id, context, entry).await;
+        return serve_udp_associate(client, peer, id, context, entry, auth, listeners).await;
     }
     let deadline = tokio::time::Instant::now() + limits.dial_timeout;
     let raw_ip: Option<IpAddr> = request.host.parse().ok();
@@ -2313,6 +2370,8 @@ async fn serve_udp_associate(
     id: u64,
     context: &SessionContext,
     entry: Option<&ExtraInbound>,
+    authenticated: &InboundAuth,
+    mut listeners: watch::Receiver<Option<Arc<InboundListeners>>>,
 ) -> Result<(), SessionOutcome> {
     let local = client.local_addr().map_err(|_| SessionOutcome::Failed)?;
     let relay = match tokio::net::UdpSocket::bind((local.ip(), 0)).await {
@@ -2324,10 +2383,63 @@ async fn serve_udp_associate(
         }
     };
     let relay_addr = relay.local_addr().map_err(|_| SessionOutcome::Failed)?;
-    inbound::reply_udp_associate(&mut client, relay_addr).await.map_err(|_| SessionOutcome::Failed)?;
+    inbound::reply_udp_associate(&mut client, relay_addr)
+        .await
+        .map_err(|_| SessionOutcome::Failed)?;
     info!(session = id, peer = %peer, relay = %relay_addr, config = %context.runtime.config.digest, "UDP association established");
-    let mut source = UdpSource::Socks { relay: Arc::new(relay), peer };
-    route_udp(Some(&mut client), &mut source, id, context, local.port(), entry).await
+    let mut source = UdpSource::Socks {
+        relay: Arc::new(relay),
+        peer,
+    };
+    let mut association = UdpClientState::new(context.limits.udp_idle_timeout);
+    loop {
+        let active = listeners
+            .borrow_and_update()
+            .clone()
+            .ok_or(SessionOutcome::Rejected)?;
+        let current_entry = active.socks_udp_entry(local, peer, entry, authenticated)?;
+        let context = &active.context;
+        let config = &context.runtime.config;
+        // Only the client-facing relay, bound sender and idle deadline outlive
+        // a routing generation. Dropping the route cancels old readers and
+        // transport queues. Never resubmit a datagram already read by it.
+        let route = outbound::with_tcp_settings(
+            config.tcp_keepalive,
+            config.tcp_concurrent,
+            outbound::with_direct_ipv6(
+                config.ipv6,
+                outbound::with_direct_hosts(
+                    context.runtime.hosts.clone(),
+                    route_udp(
+                        Some(&mut client),
+                        &mut source,
+                        id,
+                        context,
+                        local.port(),
+                        current_entry,
+                        &mut association,
+                    ),
+                ),
+            ),
+        );
+        tokio::pin!(route);
+        loop {
+            tokio::select! {
+                biased;
+                changed = listeners.changed() => {
+                    if changed.is_err() { return Ok(()) }
+                    let latest = listeners.borrow_and_update().clone().ok_or(SessionOutcome::Rejected)?;
+                    if !Arc::ptr_eq(&active, &latest) {
+                        break;
+                    }
+                    // A PATCH of the authentication exemption uses the same
+                    // snapshot. Admitted clients keep their live transports.
+                    latest.socks_udp_entry(local, peer, entry, authenticated)?;
+                }
+                result = &mut route => return result,
+            }
+        }
+    }
 }
 
 enum UdpSource {
@@ -2858,15 +2970,30 @@ fn run_pinned_udp(
 ) -> crate::dns::BoxFuture<'static, ()> {
     Box::pin(async move {
         let (_connection, _slot) = (connection, slot);
+        let mut client_state = UdpClientState::new(context.limits.udp_idle_timeout);
         tokio::select! {
             biased;
             _ = close.notified() => {}
-            _ = route_udp(None, &mut source, id, &context, inbound_port, None) => {}
+            _ = route_udp(None, &mut source, id, &context, inbound_port, None, &mut client_state) => {}
         }
         if let Some(route) = source.pinned() {
             route.flow.end();
         }
     })
+}
+
+struct UdpClientState {
+    endpoint: Option<SocketAddr>,
+    idle_deadline: tokio::time::Instant,
+}
+
+impl UdpClientState {
+    fn new(idle_timeout: Duration) -> Self {
+        Self {
+            endpoint: None,
+            idle_deadline: tokio::time::Instant::now() + idle_timeout,
+        }
+    }
 }
 
 async fn route_udp(
@@ -2876,8 +3003,17 @@ async fn route_udp(
     context: &SessionContext,
     inbound_port: u16,
     entry: Option<&ExtraInbound>,
+    client_state: &mut UdpClientState,
 ) -> Result<(), SessionOutcome> {
-    let route = Box::pin(serve_udp_associate_inner(client, source, id, context, inbound_port, entry));
+    let route = Box::pin(serve_udp_associate_inner(
+        client,
+        source,
+        id,
+        context,
+        inbound_port,
+        entry,
+        client_state,
+    ));
     match context.runtime.dns.clone() {
         Some(dns) => outbound::with_proxy_dns(dns, route).await,
         None => route.await,
@@ -2956,6 +3092,7 @@ async fn serve_udp_associate_inner(
     context: &SessionContext,
     inbound_port: u16,
     entry: Option<&ExtraInbound>,
+    client_state: &mut UdpClientState,
 ) -> Result<(), SessionOutcome> {
     let limits = context.limits;
     let counters = &context.counters;
@@ -2994,7 +3131,7 @@ async fn serve_udp_associate_inner(
         };
     }
 
-    let mut client_udp: Option<SocketAddr> = None;
+    let mut client_udp = client_state.endpoint;
     let mut direct: Option<tokio::net::UdpSocket> = None;
     // The DIRECT socket is bound to the wildcard of the destination's family,
     // so a loopback-bound listener can still reach remote UDP targets (a socket
@@ -3056,7 +3193,7 @@ async fn serve_udp_associate_inner(
     let mut l3_buf: Option<Vec<u8>> = None;
     let mut control_probe = [0u8; 1];
     let mut failed = false;
-    let mut idle_deadline = tokio::time::Instant::now() + limits.udp_idle_timeout;
+
     // A transport that reported EOF/error is dropped outside the `select`, so
     // its branch cannot be polled again against a dead stream (which would spin
     // on an immediate EOF).
@@ -3173,14 +3310,14 @@ async fn serve_udp_associate_inner(
         }
         tokio::select! {
             biased;
-            _ = tokio::time::sleep_until(idle_deadline) => {
+            _ = tokio::time::sleep_until(client_state.idle_deadline) => {
                 let newest_reply = udp.pinned().map(|route| &route.last_reply).into_iter()
                     .chain(pinned_tasks.values().map(|task| &task.last_reply))
                     .filter_map(|last| *last.lock().unwrap_or_else(|error| error.into_inner()))
                     .max();
                 if let Some(next) = newest_reply.map(|at| at + limits.udp_idle_timeout) {
                     if next > tokio::time::Instant::now() {
-                        idle_deadline = next;
+                        client_state.idle_deadline = next;
                         continue;
                     }
                 }
@@ -3232,10 +3369,10 @@ async fn serve_udp_associate_inner(
                 match client_udp {
                     Some(known) if known != source => continue,
                     None if source.ip() != peer.ip() => continue,
-                    None => client_udp = Some(source),
+                    None => { client_udp = Some(source); client_state.endpoint = client_udp; }
                     _ => {}
                 }
-                idle_deadline = tokio::time::Instant::now() + limits.udp_idle_timeout;
+                client_state.idle_deadline = tokio::time::Instant::now() + limits.udp_idle_timeout;
                 let Some(datagram) = udp.datagram(&client_buf[..read]) else {
                     debug!(session = id, "UDP datagram dropped: malformed or fragmented");
                     continue;

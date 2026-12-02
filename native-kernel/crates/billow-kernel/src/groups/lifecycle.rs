@@ -7,31 +7,68 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_EVENTS: usize = 48;
 
-pub(crate) struct Membership(BTreeSet<[u8; 32]>);
+// Each row is bound to the actual edges used for a route. Stable labels
+// identify a configuration slot; its fact includes its current semantics.
+pub(super) type Fact = [u8; 16];
+#[derive(Default, PartialEq, Eq, Debug)]
+pub(crate) struct Membership(BTreeMap<Fact, Fact>);
+
+pub(super) fn digest(parts: std::fmt::Arguments<'_>) -> Fact {
+    use sha2::{Digest, Sha256};
+    use std::fmt::{self, Write};
+    struct Sink(Sha256);
+    impl Write for Sink {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            self.0.update(s.as_bytes());
+            Ok(())
+        }
+    }
+    let mut writer = Sink(Sha256::new());
+    writer.write_fmt(parts).unwrap();
+    writer.0.finalize()[..16].try_into().unwrap()
+}
 
 impl Membership {
-    fn add(&mut self, identity: std::fmt::Arguments<'_>) {
-        use sha2::{Digest, Sha256};
-        use std::fmt::{self, Write};
-        struct Writer(Sha256);
-        impl Write for Writer {
-            fn write_str(&mut self, value: &str) -> fmt::Result {
-                self.0.update(value.as_bytes());
-                Ok(())
-            }
-        }
-        let mut digest = Writer(Sha256::new());
-        digest.write_fmt(identity).unwrap();
-        self.0.insert(digest.0.finalize().into());
+    fn add(&mut self, slot: Fact, details: std::fmt::Arguments<'_>) {
+        self.0
+            .insert(slot, digest(format_args!("{slot:?} {details}")));
     }
-
-    fn signature(&self) -> [u8; 32] {
+    pub(super) fn facts(&self) -> impl Iterator<Item = &Fact> {
+        self.0.values()
+    }
+    pub(super) fn signature(&self) -> [u8; 32] {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
-        for part in &self.0 {
-            hash.update(part);
+        for fact in self.0.values() {
+            hash.update(fact);
         }
         hash.finalize().into()
+    }
+    pub(super) fn route(
+        &self,
+        group: &str,
+        path: &[String],
+        leaf: &str,
+        source: &MemberSource,
+    ) -> Option<Vec<Fact>> {
+        let mut group = group;
+        let mut facts = Vec::new();
+        for next in path {
+            facts.push(*self.0.get(&digest(format_args!("group {group:?}")))?);
+            facts.push(
+                *self
+                    .0
+                    .get(&digest(format_args!("edge {group:?} {next:?}")))?,
+            );
+            group = next;
+        }
+        facts.push(*self.0.get(&digest(format_args!("group {group:?}")))?);
+        facts.push(
+            *self
+                .0
+                .get(&digest(format_args!("leaf {group:?} {source:?} {leaf:?}")))?,
+        );
+        Some(facts)
     }
 }
 
@@ -155,11 +192,11 @@ impl GroupRegistry {
 
     pub(crate) fn attach_smart_history(&self, dir: &std::path::Path, profile: &str) {
         let result = if self.has_smart() {
-            let members = self.smart_membership().signature();
+            let members = Arc::new(self.smart_membership());
             self.smart
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .attach_history(dir, profile, members)
+                .attach_catalog(dir, profile, members)
         } else {
             SmartState::discard_inactive_history(dir, profile)
         };
@@ -185,11 +222,7 @@ impl GroupRegistry {
         self.smart_retired.store(true, Ordering::Release);
         let before = self.smart_membership();
         let after = next.smart_membership();
-        if before.0 != after.0
-            && state
-                .replace_membership(after.signature(), !before.0.is_subset(&after.0))
-                .is_err()
-        {
+        if before != after && state.replace_catalog(&before, Arc::new(after)).is_err() {
             next.record_smart_event("", "", "history_unavailable", "storage");
         }
         state.fence_tokens();
@@ -242,7 +275,10 @@ impl GroupRegistry {
     }
 
     pub(crate) fn inherit_smart_network(&self, previous: &Self) {
-        self.host_sleeping.store(previous.host_sleeping.load(Ordering::Acquire), Ordering::Release);
+        self.host_sleeping.store(
+            previous.host_sleeping.load(Ordering::Acquire),
+            Ordering::Release,
+        );
         self.smart_online
             .store(previous.smart_network_online(), Ordering::Release);
     }
@@ -251,26 +287,28 @@ impl GroupRegistry {
     /// eligible leaves and recursive dialer identities, but no live probes,
     /// controller reads or transient generation numbers.
     pub(crate) fn smart_membership(&self) -> Membership {
-        let mut group_names = BTreeSet::new();
-        let mut proxies = BTreeSet::new();
+        let mut pending: BTreeSet<_> = self
+            .groups
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.def.kind == GroupKind::Smart)
+            .map(|(i, _)| i)
+            .collect();
         let mut seen = BTreeSet::new();
-        for g in &self.groups {
-            if g.def.kind == GroupKind::Smart {
-                group_names.insert(g.def.name.as_str());
-            }
-        }
-        let mut catalog = Membership(BTreeSet::new());
-        while let Some(name) = group_names.pop_first() {
-            if !seen.insert(name) {
+        let mut dialers = BTreeMap::new();
+        let mut catalog = Membership::default();
+        while let Some(pos) = pending.pop_first() {
+            if !seen.insert(pos) {
                 continue;
             }
-            let pos = self.index[name];
             let def = &self.groups[pos].def;
-            catalog.add(format_args!(
-                "group {name:?} {:?} {}",
-                def.kind, def.disable_udp
-            ));
+            let name = &def.name;
+            catalog.add(
+                digest(format_args!("group {name:?}")),
+                format_args!("{:?} {}", def.kind, def.disable_udp),
+            );
             for m in self.members(pos) {
+                let slot = digest(format_args!("leaf {name:?} {:?} {:?}", m.source, m.name));
                 let origin = match &m.source {
                     MemberSource::Provider(source) => self
                         .providers
@@ -279,35 +317,21 @@ impl GroupRegistry {
                     _ => None,
                 };
                 match m.reference {
-                    MemberRef::Builtin(b) => catalog.add(format_args!(
-                        "builtin {name:?} {:?} {:?} {b:?}",
-                        m.source, m.name
-                    )),
+                    MemberRef::Builtin(b) => catalog.add(slot, format_args!("{b:?}")),
                     MemberRef::Group(i) => {
-                        catalog.add(format_args!("nested {name:?} {:?}", m.name));
-                        group_names.insert(&self.groups[i].def.name);
+                        catalog.add(
+                            digest(format_args!("edge {name:?} {:?}", m.name)),
+                            format_args!("nested"),
+                        );
+                        pending.insert(i);
                     }
                     MemberRef::Proxy(p) => {
-                        catalog.add(format_args!(
-                            "leaf {name:?} {:?} {origin:?} {p:?}",
-                            m.source
-                        ));
-                        let mut via = p.dialer_proxy();
-                        while let Some(via_name) = via {
-                            if let Some(&i) = self.inline_index.get(via_name) {
-                                if !proxies.insert(i) {
-                                    break;
-                                }
-                                let hop = &self.inline[i];
-                                catalog.add(format_args!("dialer {hop:?}"));
-                                via = hop.dialer_proxy();
-                            } else {
-                                if let Some(&i) = self.index.get(via_name) {
-                                    group_names.insert(&self.groups[i].def.name);
-                                }
-                                break;
-                            }
-                        }
+                        let via = p.dialer_proxy().map(|v| {
+                            *dialers
+                                .entry(v.to_owned())
+                                .or_insert_with(|| self.dialer_signature(v))
+                        });
+                        catalog.add(slot, format_args!("{origin:?} {p:?} {via:?}"));
                     }
                 }
             }
@@ -315,16 +339,72 @@ impl GroupRegistry {
         catalog
     }
 
+    /// A proxy can name a changing group as its dialer. That choice is made
+    /// below Smart, so all eligible legs of that specific dialer matter. A
+    /// separate dialer (or a sibling exit) does not change this identity.
+    fn dialer_signature(&self, root: &str) -> Fact {
+        let mut pending = vec![root.to_owned()];
+        let mut seen = BTreeSet::new();
+        let mut facts = BTreeSet::new();
+        while let Some(name) = pending.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            if let Some(&i) = self.inline_index.get(&name) {
+                let p = &self.inline[i];
+                facts.insert(digest(format_args!("inline {name:?} {p:?}")));
+                if let Some(v) = p.dialer_proxy() {
+                    pending.push(v.to_owned());
+                }
+            } else if let Some(&i) = self.index.get(&name) {
+                let def = &self.groups[i].def;
+                facts.insert(digest(format_args!(
+                    "group {name:?} {:?} {}",
+                    def.kind, def.disable_udp
+                )));
+                for m in self.members(i) {
+                    let origin = match &m.source {
+                        MemberSource::Provider(src) => self
+                            .providers
+                            .proxy_provider(src)
+                            .map(|s| &s.config.vehicle),
+                        _ => None,
+                    };
+                    match m.reference {
+                        MemberRef::Builtin(b) => {
+                            facts.insert(digest(format_args!(
+                                "builtin {name:?} {:?} {b:?}",
+                                m.name
+                            )));
+                        }
+                        MemberRef::Group(j) => {
+                            facts.insert(digest(format_args!("edge {name:?} {:?}", m.name)));
+                            pending.push(self.groups[j].def.name.clone());
+                        }
+                        MemberRef::Proxy(p) => {
+                            facts.insert(digest(format_args!(
+                                "leaf {name:?} {:?} {origin:?} {p:?}",
+                                m.source
+                            )));
+                            if let Some(v) = p.dialer_proxy() {
+                                pending.push(v.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        digest(format_args!("{facts:?}"))
+    }
+
     pub(crate) fn smart_members_changed(&self, before: Membership) {
         let after = self.smart_membership();
-        if before.0 == after.0 {
+        if before == after {
             return;
         }
         let mut state = self.smart.lock().unwrap_or_else(|p| p.into_inner());
         if !self.smart_retired.load(Ordering::Acquire)
-            && state
-                .replace_membership(after.signature(), !before.0.is_subset(&after.0))
-                .is_err()
+            && state.replace_catalog(&before, Arc::new(after)).is_err()
         {
             self.record_smart_event("", "", "history_unavailable", "storage");
         }

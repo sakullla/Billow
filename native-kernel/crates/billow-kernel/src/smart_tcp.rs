@@ -311,30 +311,29 @@ pub(crate) fn dial<'a>(
         let mut pending = pending;
         let result = dial_candidates(session, plan, host, ip, port, deadline).await;
         pending.finished = true;
-        if let Err(error) = &result {
-            let last = match error {
-                TcpDialFailure::Proxy { label, .. } | TcpDialFailure::Direct { label, .. } => {
-                    plan.backup.as_ref().filter(|c| c.leaf == *label).unwrap_or(&plan.primary)
-                }
-                _ => &plan.primary,
-            };
-            session.runtime.groups.record_candidate_event(last, "exhausted", error.phase());
-        }
-        result
+        result.map_err(|(route, error)| {
+            session.runtime.groups.record_candidate_event(route, "exhausted", error.phase());
+            error
+        })
     }
 }
 
-async fn dial_candidates(
+async fn dial_candidates<'a>(
     session: &SessionContext,
-    plan: &DialPlan,
+    plan: &'a DialPlan,
     host: &str,
     ip: Option<IpAddr>,
     port: u16,
     deadline: Instant,
-) -> Result<OpenedTcp, TcpDialFailure> {
+) -> Result<OpenedTcp, (&'a DialCandidate, TcpDialFailure)> {
     let groups = &session.runtime.groups;
+    let attempt = |route: &'a DialCandidate| async move {
+        open(session, route, host, ip, port, deadline)
+            .await
+            .map_err(|error| (route, error))
+    };
     let DialPlan { primary, backup } = plan;
-    let primary_dial = open(session, primary, host, ip, port, deadline);
+    let primary_dial = attempt(primary);
     tokio::pin!(primary_dial);
     let backup = backup.as_ref().filter(|_| {
         std::env::var_os("BILLOW_SMART_DISABLE_BACKUP").as_deref()
@@ -364,18 +363,14 @@ async fn dial_candidates(
                 let Some(_slots) = groups.try_smart_backup(alt) else {
                     return Err(error);
                 };
-                (
-                    open(session, alt, host, ip, port, deadline).await?,
-                    alt,
-                    true,
-                )
+                (attempt(alt).await?, alt, true)
             }
             None => {
                 if let Some(_slots) = (Instant::now() < deadline)
                     .then(|| groups.try_smart_backup(alt))
                     .flatten()
                 {
-                    let alternate_dial = open(session, alt, host, ip, port, deadline);
+                    let alternate_dial = attempt(alt);
                     tokio::pin!(alternate_dial);
                     tokio::select! {
                         biased;

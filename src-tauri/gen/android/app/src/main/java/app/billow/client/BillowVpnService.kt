@@ -414,7 +414,7 @@ class BillowVpnBridge {
         @JvmStatic
         internal fun reportNetworkChanged(change: UpstreamChange) {
             try {
-                nativeNetworkChanged(change.code)
+                nativeNetworkChanged(change.code, SystemClock.elapsedRealtimeNanos())
             } catch (_: Throwable) {
             }
         }
@@ -453,7 +453,7 @@ class BillowVpnBridge {
         private external fun nativeServiceDestroyed()
 
         @JvmStatic
-        private external fun nativeNetworkChanged(routeChanged: Int)
+        private external fun nativeNetworkChanged(kind: Int, elapsedNanos: Long)
 
         @JvmStatic
         private external fun nativeResumeCheck()

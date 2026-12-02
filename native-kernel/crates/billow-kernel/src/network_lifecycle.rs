@@ -23,6 +23,21 @@ impl NetworkEvent {
 }
 
 impl ControlCore {
+    /// Serialize the host acknowledgement with its effect. Retrying an HTTP
+    /// request whose response was lost must not close a newly recovered call.
+    pub(crate) fn deliver_network_event(&self, event: NetworkEvent, id: u64) {
+        let lane = match event {
+            NetworkEvent::Offline | NetworkEvent::Changed => 0,
+            NetworkEvent::Sleep | NetworkEvent::Resume => 1,
+            NetworkEvent::Dns => 2,
+        };
+        let mut delivered = self.delivered_network_events.lock().unwrap_or_else(|p| p.into_inner());
+        if id > delivered[lane] {
+            self.network_event(event);
+            delivered[lane] = id;
+        }
+    }
+
     pub(crate) fn network_event(&self, event: NetworkEvent) {
         match event {
             NetworkEvent::Offline => self.set_smart_network(false),

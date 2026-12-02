@@ -184,6 +184,7 @@ fn smart_history_older_writer_merges_only_touched_keys_and_never_rolls_back_newe
     let b = "b".repeat(32);
     let now = millis();
     let entry = |at, trials| Row {
+        facts: vec![],
         at,
         value: Value::Affinity {
             route: "0".repeat(32),
@@ -211,6 +212,7 @@ fn smart_history_eviction_expiration_and_damage_are_bounded() {
             epoch,
             format!("{n:032x}"),
             Row {
+                facts: vec![],
                 at: now,
                 value: Value::Affinity {
                     route: "a".repeat(32),
@@ -229,6 +231,7 @@ fn smart_history_eviction_expiration_and_damage_are_bounded() {
     malformed.insert(
         malformed_key,
         Row {
+            facts: vec![],
             at: now,
             value: Value::Affinity {
                 route: "bad".repeat(50_000),
@@ -437,5 +440,191 @@ fn smart_history_suspended_writer_does_not_block_new_kernel_or_report_a_false_cl
     assert_eq!(
         plan(&mut reopened, PRIVATE_SITE, "A", 1002).primary.leaf,
         "A"
+    );
+}
+
+fn routing_registry(
+    dir: &Path,
+    a_port: u16,
+    b_port: u16,
+    c_port: u16,
+    hop_port: u16,
+    members: &str,
+) -> Arc<crate::groups::GroupRegistry> {
+    use crate::{geodata::Geodata, groups::GroupRegistry, outbound::tls::ClientTls, provider};
+    let yaml = format!(
+        "proxies:
+  - {{name: A, type: socks5, server: 127.0.0.1, port: {a_port}}}
+  - {{name: B, type: socks5, server: 127.0.0.1, port: {b_port}, dialer-proxy: Hop}}
+  - {{name: C, type: socks5, server: 127.0.0.1, port: {c_port}}}
+  - {{name: H, type: socks5, server: 127.0.0.1, port: {hop_port}}}
+proxy-groups:
+  - {{name: S, type: smart, proxies: [{members}]}}
+  - {{name: Nested, type: select, proxies: [B,A]}}
+  - {{name: Hop, type: select, proxies: [H]}}
+  - {{name: Other, type: smart, proxies: [C]}}
+rules: ['MATCH,S']"
+    );
+    let config = load_config(&yaml, "test").unwrap().config;
+    let tls = Arc::new(ClientTls::new(&[]));
+    let providers = provider::finish(
+        &config,
+        provider::prepare(&config, dir, &tls).unwrap(),
+        Arc::new(Geodata::default()),
+        dir,
+        tls.clone(),
+    )
+    .unwrap();
+    GroupRegistry::new(
+        &config,
+        providers,
+        tls,
+        Duration::from_secs(1),
+        dir.into(),
+        None,
+        None,
+    )
+    .unwrap()
+}
+
+fn actual(g: &crate::groups::GroupRegistry) -> DialCandidate {
+    let action = crate::config::Action::Group(g.group_index("S").unwrap());
+    g.resolve_dial_plan(action, &Target::new(PRIVATE_SITE, None), true, false)
+        .unwrap()
+        .primary
+}
+
+fn record(g: &crate::groups::GroupRegistry, candidate: &DialCandidate) {
+    for _ in 0..2 {
+        g.observe_smart(
+            candidate,
+            SmartObservation::FirstResponse(Duration::from_millis(10)),
+        );
+    }
+}
+
+#[test]
+fn smart_history_nested_binding_survives_sibling_updates_and_expires_with_its_dialer() {
+    let d = Sandbox::new();
+    let root = routing_registry(&d.0, 2001, 2002, 2003, 2004, "Nested");
+    root.attach_smart_history(&d.0, PROFILE);
+    let b = actual(&root);
+    assert_eq!(b.leaf, "B");
+    record(&root, &b);
+    assert_eq!(root.group_status("S").unwrap().now, "Nested");
+    root.retire_smart();
+    // Reloading from disk with A before Nested, another S candidate changed,
+    // and another Smart group's endpoint changed must preserve S -> Nested -> B.
+    let second = routing_registry(&d.0, 2101, 2002, 2103, 2004, "A,Nested");
+    second.attach_smart_history(&d.0, PROFILE);
+    assert_eq!(second.group_status("S").unwrap().now, "Nested");
+    let b = actual(&second);
+    assert_eq!(b.leaf, "B");
+    record(&second, &b);
+    let sibling = routing_registry(&d.0, 2201, 2002, 2203, 2004, "A,Nested");
+    second.transfer_smart_to(&sibling);
+    assert_eq!(sibling.group_status("S").unwrap().now, "Nested");
+    assert_eq!(actual(&sibling).leaf, "B");
+    // B keeps its source, display name and server, but the proxy chain it
+    // actually uses now terminates elsewhere. Old affinity/usage must go.
+    let changed = routing_registry(&d.0, 2201, 2002, 2203, 2005, "A,Nested");
+    sibling.transfer_smart_to(&changed);
+    assert!(changed.group_status("S").unwrap().now.is_empty());
+    assert_eq!(actual(&changed).leaf, "A");
+    changed.retire_smart();
+    let reverted = routing_registry(&d.0, 2201, 2002, 2203, 2004, "A,Nested");
+    reverted.attach_smart_history(&d.0, PROFILE);
+    assert!(reverted.group_status("S").unwrap().now.is_empty());
+    assert_eq!(actual(&reverted).leaf, "A");
+}
+
+#[test]
+fn smart_history_busy_membership_change_quarantines_old_and_concurrent_writers_across_restart() {
+    let d = Sandbox::new();
+    let old = routing_registry(&d.0, 2001, 2002, 2003, 2004, "B");
+    old.attach_smart_history(&d.0, PROFILE);
+    let b = actual(&old);
+    record(&old, &b);
+    old.smart.lock().unwrap().flush_history().unwrap();
+    let other = routing_registry(&d.0, 2001, 2002, 2003, 2004, "B");
+    other.attach_smart_history(&d.0, PROFILE);
+    let concurrent = actual(&other);
+    record(&other, &concurrent);
+    assert_eq!(other.group_status("S").unwrap().now, "B");
+    let held = guard(&folder(&d.0)).unwrap();
+    let next = routing_registry(&d.0, 2001, 2022, 2003, 2004, "B");
+    old.transfer_smart_to(&next);
+    assert!(next.group_status("S").unwrap().now.is_empty());
+    assert!(next.smart.lock().unwrap().storage_unavailable());
+    drop(held);
+    assert!(other.group_status("S").unwrap().now.is_empty());
+    other.smart.lock().unwrap().flush_history().unwrap();
+    record(&other, &concurrent);
+    let stale = actual(&other);
+    record(&other, &stale);
+    other.retire_smart();
+    next.retire_smart();
+    // Roll back the file before any process could complete the membership
+    // transaction. The former marker still names this membership on disk.
+    let after = routing_registry(&d.0, 2001, 2002, 2003, 2004, "B");
+    after.attach_smart_history(&d.0, PROFILE);
+    assert!(after.group_status("S").unwrap().now.is_empty());
+    let fresh = actual(&after);
+    assert_eq!(fresh.smart[0].response_baseline, None);
+    record(&after, &fresh);
+    after.retire_smart();
+    let again = routing_registry(&d.0, 2001, 2002, 2003, 2004, "B");
+    again.attach_smart_history(&d.0, PROFILE);
+    assert_eq!(again.group_status("S").unwrap().now, "B");
+}
+
+#[test]
+fn smart_history_changed_profile_first_started_while_busy_cannot_resurrect_an_old_snapshot() {
+    let d = Sandbox::new();
+    let old = routing_registry(&d.0, 2001, 2002, 2003, 2004, "B");
+    old.attach_smart_history(&d.0, PROFILE);
+    record(&old, &actual(&old));
+    old.retire_smart();
+    let held = guard(&folder(&d.0)).unwrap();
+    let changed = routing_registry(&d.0, 2001, 2222, 2003, 2004, "B");
+    changed.attach_smart_history(&d.0, PROFILE);
+    assert!(changed.smart.lock().unwrap().storage_unavailable());
+    assert!(changed.group_status("S").unwrap().now.is_empty());
+    changed.retire_smart();
+    drop(held);
+    let rollback = routing_registry(&d.0, 2001, 2002, 2003, 2004, "B");
+    rollback.attach_smart_history(&d.0, PROFILE);
+    assert!(rollback.group_status("S").unwrap().now.is_empty());
+    assert_eq!(actual(&rollback).smart[0].response_baseline, None);
+}
+
+#[test]
+fn smart_history_nested_evidence_evicts_by_bytes_as_well_as_count() {
+    let d = Sandbox::new();
+    let (h, _) = History::open(&d.0, PROFILE, [1; 32]).unwrap();
+    let now = millis();
+    for n in 0..MAX_ROWS {
+        h.writer.put(
+            h.epoch,
+            format!("{n:032x}"),
+            Row {
+                at: now - MAX_ROWS as u64 + n as u64,
+                facts: vec!["a".repeat(32); 64],
+                value: Value::Affinity {
+                    route: "b".repeat(32),
+                    trials: 0,
+                },
+            },
+        );
+    }
+    h.flush().unwrap();
+    let rows = read_rows(&folder(&d.0), h.epoch).unwrap();
+    assert!(rows.len() < MAX_ROWS && !rows.is_empty());
+    assert!(rows.contains_key(&format!("{:032x}", MAX_ROWS - 1)));
+    assert!(
+        fs::metadata(folder(&d.0).join("history.json"))
+            .unwrap()
+            .len()
+            <= MAX_FILE as u64
     );
 }

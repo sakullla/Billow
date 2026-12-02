@@ -2176,7 +2176,7 @@ pub(crate) fn encode_path(value: &str) -> String {
 }
 
 #[cfg(any(target_os = "android", test))]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AndroidRecovery { Check, Dns, Route, Offline, Resume, Sleep }
 
 #[cfg(any(target_os = "android", test))]
@@ -2193,8 +2193,13 @@ pub fn controller_responds(endpoint: &ControllerEndpoint) -> bool {
     authorize(agent.get(&url), endpoint).call().is_ok()
 }
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(test)]
 pub fn android_controller_ready(endpoint: &ControllerEndpoint, change: AndroidRecovery, rust: bool) -> bool {
+    android_event_acknowledged(endpoint, change, rust, None)
+}
+
+#[cfg(any(target_os = "android", test))]
+pub fn android_event_acknowledged(endpoint: &ControllerEndpoint, change: AndroidRecovery, rust: bool, id: Option<u64>) -> bool {
     if rust && !matches!(change, AndroidRecovery::Check) {
         if !loopback(&endpoint.host) || endpoint.port == 0 { return false; }
         let event = match change {
@@ -2206,8 +2211,13 @@ pub fn android_controller_ready(endpoint: &ControllerEndpoint, change: AndroidRe
             AndroidRecovery::Check => unreachable!(),
         };
         let url = format!("http://{}:{}/network/{event}", endpoint.host, endpoint.port);
-        if authorize(controller_agent(Duration::from_millis(1500)).post(&url), endpoint).call().is_ok() {
-            return true;
+        let mut request = authorize(controller_agent(Duration::from_millis(1500)).post(&url), endpoint);
+        if let Some(id) = id { request = request.set("X-Billow-Network-Event", &id.to_string()); }
+        match request.call() {
+            Ok(response) => return response.status() == 204,
+            Err(ureq::Error::Status(404 | 405, _)) => {}
+            // A live /version, connection close or DNS flush cannot acknowledge this event.
+            Err(_) => return false,
         }
     }
     // Older kernels keep the original controller recovery contract.
@@ -3517,11 +3527,11 @@ rules:
         handle2.join().unwrap();
     }
 
-    /// Serves `count` requests, answering each from `respond(request line)`, and
+    /// Serves `count` requests, answering each from `respond(request headers)`, and
     /// returns the request lines it saw (sorted, since callers may run in parallel).
     fn scripted_controller(
         count: usize,
-        respond: fn(&str) -> Option<(u16, String)>,
+        mut respond: impl FnMut(&str) -> Option<(u16, String)> + Send + 'static,
     ) -> (ControllerEndpoint, std::thread::JoinHandle<Vec<String>>) {
         use std::io::{BufRead, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3534,13 +3544,15 @@ rules:
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut first = String::new();
                 reader.read_line(&mut first).unwrap();
+                let mut head = first.clone();
                 loop {
                     let mut line = String::new();
                     reader.read_line(&mut line).unwrap();
                     if line == "\r\n" || line.is_empty() { break; }
+                    head.push_str(&line);
                 }
                 let line = first.trim().to_string();
-                match respond(&line) {
+                match respond(&head) {
                     Some((code, body)) => {
                         let _ = write!(stream, "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                     }
@@ -3623,6 +3635,123 @@ rules:
         let (endpoint, server) = scripted_controller(1, |_| Some((204, String::new())));
         close_connections(&endpoint, None).unwrap();
         assert!(server.join().unwrap()[0].starts_with("DELETE /connections HTTP"));
+    }
+
+    #[test]
+    fn android_failed_delivery_is_distinct_from_liveness_and_an_unsupported_legacy_kernel() {
+        for event in [AndroidRecovery::Offline, AndroidRecovery::Route] {
+            let (endpoint, server) = scripted_controller(2, |line| Some((
+                if line.starts_with("GET /version") { 200 } else { 500 }, String::new())));
+            assert!(!android_event_acknowledged(&endpoint, event, true, Some(41)));
+            assert!(controller_responds(&endpoint));
+            let lines = server.join().unwrap();
+            assert!(lines[0].starts_with("GET /version") && lines[1].starts_with("POST /network/"));
+        }
+        for code in [404, 405] {
+            let fallback = |line: &str, code| Some((if line.contains("/network/") { code } else { 204 }, String::new()));
+            let (endpoint, server) = scripted_controller(3, move |line| fallback(line, code));
+            assert!(android_event_acknowledged(&endpoint, AndroidRecovery::Route, true, Some(42)));
+            let lines = server.join().unwrap();
+            assert!(lines.iter().any(|line| line.starts_with("DELETE /connections")));
+            assert!(lines.iter().any(|line| line.starts_with("POST /cache/dns/flush")));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires BILLOW_TEST_RUST_KERNEL; isolated local kernel, controller and Smart echo"]
+    fn android_lost_route_update_reaches_real_smart_and_ambiguous_ack_never_closes_the_recovered_call() {
+        use crate::android_network::{Queue, Work};
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::process::{Child, Command, Stdio};
+        use std::time::Instant;
+        struct Running(Child);
+        impl Drop for Running { fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); } }
+
+        let temp = tempfile::tempdir().unwrap();
+        let mixed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let control = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mixed_addr = mixed.local_addr().unwrap();
+        let endpoint = ControllerEndpoint { host: "127.0.0.1".into(), port: control.local_addr().unwrap().port(), secret: "test".into() };
+        let config = temp.path().join("net.yaml");
+        std::fs::write(&config, format!("mixed-port: {}\nexternal-controller: 127.0.0.1:{}\nsecret: test\nproxy-groups: [{{name: S, type: smart, proxies: [DIRECT], interval: 0, url: 'http://127.0.0.1:1/check'}}]\nrules: ['MATCH,S']\n", mixed_addr.port(), endpoint.port)).unwrap();
+        drop((mixed, control));
+        let _kernel = Running(Command::new(std::env::var_os("BILLOW_TEST_RUST_KERNEL").unwrap())
+            .arg(&config).current_dir(temp.path()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !controller_responds(&endpoint) {
+            assert!(Instant::now() < deadline, "kernel did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = origin.local_addr().unwrap();
+        let echo = std::thread::spawn(move || {
+            let (mut peer, _) = origin.accept().unwrap();
+            let mut bytes = [0; 1];
+            while peer.read(&mut bytes).unwrap_or(0) == 1 { peer.write_all(&bytes).unwrap(); }
+        });
+        let connect = || {
+            let mut stream = TcpStream::connect(mixed_addr).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            write!(stream, "CONNECT {address} HTTP/1.1\r\nHost: {address}\r\n\r\n").unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let ok = line.starts_with("HTTP/1.1 200");
+            while ok && line != "\r\n" {
+                line.clear();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+            }
+            (ok, reader.into_inner())
+        };
+        assert!(android_event_acknowledged(&endpoint, AndroidRecovery::Offline, true, Some(901)));
+        assert!(!connect().0);
+        let relay_target = endpoint.clone();
+        let mut posts = 0;
+        let (relay, relay_thread) = scripted_controller(4, move |line| {
+            if line.starts_with("GET /version") { return Some((200, String::new())); }
+            let id = line.lines().filter_map(|l| l.split_once(':'))
+                .find(|(k, _)| k.eq_ignore_ascii_case("X-Billow-Network-Event"))
+                .and_then(|(_, value)| value.trim().parse::<u64>().ok()).unwrap();
+            assert_eq!(id, 902);
+            posts += 1;
+            if posts == 1 { return Some((500, String::new())); }
+            assert!(android_event_acknowledged(&relay_target, AndroidRecovery::Route, true, Some(id)));
+            // Drop the second response after the current kernel accepted the transition.
+            if posts == 2 { None } else { Some((204, String::new())) }
+        });
+        let start = Instant::now();
+        let mut queue = Queue::default();
+        queue.submit(AndroidRecovery::Route, 902, start);
+        let Work::Send(event) = queue.next(start) else { panic!() };
+        let ack = android_event_acknowledged(&relay, event.change, true, Some(event.id));
+        assert!(!ack && controller_responds(&relay));
+        queue.finish(event, ack, start);
+        assert!(!connect().0);
+        let Work::Wait(delay) = queue.next(start) else { panic!() };
+        let Work::Send(retry) = queue.next(start + delay) else { panic!() };
+        assert_eq!(retry.id, event.id);
+        let ack = android_event_acknowledged(&relay, retry.change, true, Some(retry.id));
+        assert!(!ack);
+        let at = start + delay;
+        queue.finish(retry, ack, at);
+        let (ok, mut stream) = connect();
+        assert!(ok, "the first Smart request after restoring the OS route must connect");
+        let Work::Wait(delay) = queue.next(at) else { panic!() };
+        let Work::Send(retry) = queue.next(at + delay) else { panic!() };
+        assert!(android_event_acknowledged(&relay, retry.change, true, Some(retry.id)));
+        queue.finish(retry, true, at + delay);
+        assert!(matches!(queue.next(at + delay), Work::Idle));
+        relay_thread.join().unwrap();
+        for (event, id) in [(AndroidRecovery::Route, 902), (AndroidRecovery::Offline, 901)] {
+            assert!(android_event_acknowledged(&endpoint, event, true, Some(id)));
+            stream.write_all(b"x").unwrap();
+            let mut got = [0];
+            stream.read_exact(&mut got).unwrap();
+            assert_eq!(got, *b"x");
+        }
+        drop(stream);
+        echo.join().unwrap();
     }
 
     #[test]

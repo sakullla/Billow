@@ -3,6 +3,8 @@ mod app_update;
 mod backup;
 mod bundled_geo;
 mod custom_nodes;
+#[cfg(any(target_os = "android", test))]
+mod android_network;
 mod diagnostics;
 mod engine;
 #[cfg(target_os = "windows")]
@@ -3237,10 +3239,16 @@ fn android_app() -> Option<AppHandle> {
 /// for a two-second ticker: an unchanged status never crosses into Kotlin.
 #[cfg(target_os = "android")]
 fn publish_android(app: &AppHandle) {
-    let link = with_profile(app, |session| {
-        session.book.refresh_link_rates(&mut session.runtime);
-        session.book.link_status()
+    let (link, reachable) = with_profile(app, |session| {
+        let reachable = session.book.refresh_link_rates(&mut session.runtime);
+        (session.book.link_status(), reachable)
     });
+    // Reuse the existing traffic watcher. A steady healthy /version or periodic
+    // widget refresh alone must not turn a parked 5xx into an infinite POST loop.
+    static REACHABLE: AtomicBool = AtomicBool::new(false);
+    if !REACHABLE.swap(reachable, Ordering::AcqRel) && reachable {
+        pump_android_network(app, android_network::Queue::rearm);
+    }
     // A tap that is connecting shows 连接中 instead of the state of the kernel
     // it is about to replace.
     let connecting = ANDROID_CONNECTING.load(Ordering::SeqCst);
@@ -3463,23 +3471,23 @@ static ANDROID_SCREEN_INTERACTIVE: AtomicBool = AtomicBool::new(true);
 
 /// Serialize wake checks and handovers so a concurrent read-only probe cannot drop a roam.
 #[cfg(target_os = "android")]
-fn recover_android_connection(app: AppHandle, change: diagnostics::AndroidRecovery) {
+fn recover_android_connection(app: AppHandle, change: diagnostics::AndroidRecovery, id: Option<u64>) -> bool {
     let _guard = ANDROID_RECOVERY.lock().unwrap_or_else(|err| err.into_inner());
     let connection = with_profile(&app, |session| {
         session.book.is_connected().then(|| (ProfileBook::controller_of(&mut session.runtime), session.book.engine()))
     });
-    let Some((endpoint, engine)) = connection else { return };
-    if endpoint.as_ref().is_some_and(|ep| diagnostics::android_controller_ready(ep, change, engine == Engine::Rust)) {
-        return;
+    let Some((endpoint, engine)) = connection else { return false };
+    if endpoint.as_ref().is_some_and(|ep| diagnostics::android_event_acknowledged(ep, change, engine == Engine::Rust, id)) {
+        return true;
     }
 
-    if matches!(change, diagnostics::AndroidRecovery::Offline | diagnostics::AndroidRecovery::Sleep) { return; }
+    if matches!(change, diagnostics::AndroidRecovery::Offline | diagnostics::AndroidRecovery::Sleep) { return false; }
 
     // Give a waking or GC-paused kernel a brief breather before tearing down a live VPN.
     if let Some(ep) = endpoint.as_ref() {
         std::thread::sleep(std::time::Duration::from_millis(400));
         if diagnostics::controller_responds(ep) {
-            return;
+            return matches!(change, diagnostics::AndroidRecovery::Check);
         }
     }
 
@@ -3504,23 +3512,25 @@ fn recover_android_connection(app: AppHandle, change: diagnostics::AndroidRecove
         refresh_tray(&app, &snapshot);
         let _ = app.emit("profile-changed", snapshot);
     }
+    false
 }
 
 #[cfg(target_os = "android")]
 pub(crate) static ANDROID_NETWORK_OFFLINE: AtomicBool = AtomicBool::new(false);
 
-/// Keep the latest route and power state behind the in-flight controller request. The
-/// Kotlin looper delivers ordered callbacks; concurrent blocking tasks would lose that order.
 #[cfg(target_os = "android")]
-static ANDROID_NETWORK_QUEUE: std::sync::Mutex<(bool, Option<diagnostics::AndroidRecovery>, Option<diagnostics::AndroidRecovery>)> =
-    std::sync::Mutex::new((false, None, None));
+static ANDROID_NETWORK_QUEUE: std::sync::LazyLock<(Mutex<android_network::Queue>, std::sync::Condvar)> =
+    std::sync::LazyLock::new(Default::default);
 
+/// The Kotlin looper captures the monotonic boot clock before calling the host.
+/// Each retry uses the original sequence across ambiguous HTTP failures.
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeNetworkChanged(
     _env: *mut std::ffi::c_void,
     _class: *mut std::ffi::c_void,
     kind: i32,
+    elapsed_nanos: i64,
 ) {
     use diagnostics::AndroidRecovery::{Dns, Route, Offline, Resume, Sleep};
     let change = match kind {
@@ -3529,30 +3539,50 @@ pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeNetworkChang
         2 => Offline,
         3 => Resume,
         5 => Sleep,
-        4 => {
-            if !ANDROID_NETWORK_OFFLINE.swap(false, Ordering::AcqRel) { return; }
-            Route
-        }
+        4 => Route,
         _ => return,
     };
-    if matches!(change, Offline | Route) {
-        ANDROID_NETWORK_OFFLINE.store(matches!(change, Offline), Ordering::Release);
-    }
     let Some(app) = android_app() else { return; };
-    let mut queue = ANDROID_NETWORK_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    match (queue.1, change) {
-        (_, Sleep | Resume) => queue.2 = Some(change),
-        (Some(Route | Offline), Dns) => {}
-        _ => queue.1 = Some(change),
-    }
-    if queue.0 { return; }
-    queue.0 = true;
+    pump_android_network(&app, |queue, now| {
+        let id = elapsed_nanos.max(1) as u64;
+        if kind == 4 && !ANDROID_NETWORK_OFFLINE.load(Ordering::Acquire) {
+            queue.online_baseline(id);
+            return;
+        }
+        if queue.submit(change, id, now) && matches!(change, Offline | Route) {
+            ANDROID_NETWORK_OFFLINE.store(matches!(change, Offline), Ordering::Release);
+        }
+    });
+}
+
+#[cfg(target_os = "android")]
+fn pump_android_network(app: &AppHandle, update: impl FnOnce(&mut android_network::Queue, std::time::Instant)) {
+    use android_network::Work;
+    use std::time::Instant;
+    let (lock, signal) = &*ANDROID_NETWORK_QUEUE;
+    let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+    update(&mut queue, Instant::now());
+    if queue.running { signal.notify_one(); return; }
+    if matches!(queue.next(Instant::now()), Work::Idle) { return; }
+    queue.running = true;
     drop(queue);
-    tauri::async_runtime::spawn_blocking(move || loop {
-        let mut queue = ANDROID_NETWORK_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(next) = queue.1.take().or_else(|| queue.2.take()) else { queue.0 = false; return; };
-        drop(queue);
-        recover_android_connection(app.clone(), next);
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match queue.next(Instant::now()) {
+                Work::Send(event) => {
+                    drop(queue);
+                    let ack = recover_android_connection(app.clone(), event.change, Some(event.id));
+                    queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    queue.finish(event, ack, Instant::now());
+                }
+                Work::Wait(delay) => {
+                    queue = signal.wait_timeout(queue, delay).unwrap_or_else(|e| e.into_inner()).0;
+                }
+                Work::Idle => { queue.running = false; return; }
+            }
+        }
     });
 }
 
@@ -3566,7 +3596,11 @@ pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeResumeCheck(
     let Some(app) = android_app() else {
         return;
     };
-    tauri::async_runtime::spawn_blocking(move || recover_android_connection(app, diagnostics::AndroidRecovery::Check));
+    tauri::async_runtime::spawn_blocking(move || {
+        if recover_android_connection(app.clone(), diagnostics::AndroidRecovery::Check, None) {
+            pump_android_network(&app, android_network::Queue::rearm);
+        }
+    });
 }
 
 /// Screen interactive state changed: refresh widget immediately on wake, back off when off.

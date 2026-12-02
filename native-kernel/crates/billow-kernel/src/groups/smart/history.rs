@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -18,7 +18,8 @@ use sha2::{Digest, Sha256};
 
 use super::{Affinity, Quality, RouteId, Scope, Timing, HISTORY_TTL, MAX_WARMUP_TRIALS};
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
+const QUARANTINED: u64 = 1 << 63;
 const MAX_ROWS: usize = 512;
 const MAX_FILE: usize = 512 * 1024;
 const BATCH_DELAY: Duration = Duration::from_secs(5);
@@ -139,6 +140,8 @@ enum Value {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Row {
+    #[serde(default)]
+    facts: Vec<Key>,
     at: u64,
     value: Value,
 }
@@ -158,6 +161,24 @@ struct Snapshot {
     version: u8,
     epoch: u64,
     rows: Rows,
+}
+
+fn seal_fact(key: &hmac::Key, fact: &super::Fact) -> Key {
+    hex::encode(&hmac::sign(key, fact).as_ref()[..16])
+}
+fn retain_catalog(rows: &mut Rows, key: &hmac::Key, catalog: &super::Membership) {
+    if rows.is_empty() {
+        return;
+    }
+    let wanted: std::collections::HashSet<_> = rows.values().flat_map(|r| r.facts.iter()).collect();
+    // The temporary set is proportional to the small retained snapshot,
+    // including when the subscription contains thousands of members.
+    let valid: std::collections::HashSet<_> = catalog
+        .facts()
+        .map(|f| seal_fact(key, f))
+        .filter(|f| wanted.contains(f))
+        .collect();
+    rows.retain(|_, r| !r.facts.is_empty() && r.facts.iter().all(|f| valid.contains(f)));
 }
 
 fn valid_key(key: &str) -> bool {
@@ -267,16 +288,26 @@ fn read_rows(dir: &Path, epoch: u64) -> io::Result<Rows> {
 }
 
 fn save_rows(dir: &Path, epoch: u64, rows: Rows) -> io::Result<()> {
-    let bytes = serde_json::to_vec(&Snapshot {
+    let mut snapshot = Snapshot {
         version: VERSION,
         epoch,
         rows,
-    })?;
+    };
+    let mut bytes = serde_json::to_vec(&snapshot)?;
+    // Nested routes add dependency tags. Evict the oldest rows if their
+    // actual encoded size reaches the byte bound before the entry bound.
     if bytes.len() > MAX_FILE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Smart history exceeds size limit",
-        ));
+        let mut newest: Vec<_> = std::mem::take(&mut snapshot.rows).into_iter().collect();
+        newest.sort_unstable_by(|a, b| b.1.at.cmp(&a.1.at).then(a.0.cmp(&b.0)));
+        let mut size = serde_json::to_vec(&snapshot)?.len();
+        for (key, row) in newest {
+            let cost = key.len() + 4 + serde_json::to_vec(&row)?.len();
+            if size + cost <= MAX_FILE {
+                snapshot.rows.insert(key, row);
+                size += cost;
+            }
+        }
+        bytes = serde_json::to_vec(&snapshot)?;
     }
     // Writers hold the permanent lock. A killed writer leaves at most one
     // unused temporary file, reused by the next successful transaction.
@@ -299,20 +330,66 @@ struct Backing {
     _lease: File,
 }
 
+fn mapped_counter(map: &MmapMut) -> &AtomicU64 {
+    // SAFETY: every map is eight bytes, page-aligned at offset zero, and all
+    // access is atomic. While mapped, the profile has an active lease. Billow
+    // never replaces, unlinks or truncates this file on an active profile.
+    unsafe { &*map.as_ptr().cast::<AtomicU64>() }
+}
+
+// A process may start (or remove Smart altogether) while another host is
+// suspended holding the configuration lock. Fence a known different on-disk
+// owner before returning memory-only, even if no History was ever attached.
+fn quarantine_changed_start(dir: &Path, members: [u8; 32]) -> io::Result<()> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join("epoch"))?;
+    if file.metadata()?.len() != 8 {
+        return Ok(());
+    }
+    // SAFETY: the caller holds the profile lease; see mapped_counter.
+    let fence = unsafe { MmapOptions::new().len(8).map_mut(&file)? };
+    let counter = mapped_counter(&fence);
+    let epoch = counter.load(Ordering::Acquire);
+    let mut salt = [0u8; 32];
+    File::open(dir.join("key"))?.read_exact(&mut salt)?;
+    let mut owner = [0u8; 32];
+    File::open(dir.join("members"))?.read_exact(&mut owner)?;
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &salt);
+    if hmac::sign(&key, &members).as_ref() != owner
+        && counter
+            .compare_exchange(
+                epoch,
+                epoch | QUARANTINED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    {
+        fence.flush()?;
+    }
+    Ok(())
+}
+
 impl Backing {
     fn counter(&self) -> &AtomicU64 {
-        // SAFETY: this eight-byte map begins at page offset zero, is aligned
-        // for AtomicU64, and all access uses atomics. The dedicated fence file
-        // is private and never replaced, shrunk or unlinked by the kernel.
-        unsafe { &*self.fence.as_ptr().cast::<AtomicU64>() }
+        mapped_counter(&self.fence)
     }
     fn current(&self) -> u64 {
         self.counter().load(Ordering::Acquire)
     }
 
-    fn bump_locked(&self) -> io::Result<u64> {
-        let epoch = self.current().wrapping_add(1).max(1);
-        self.counter().store(epoch, Ordering::Release);
+    fn bump_locked(&self, allow_reopen: bool) -> io::Result<u64> {
+        let next = |v: u64| {
+            ((v.wrapping_add(1) & !QUARANTINED).max(1))
+                | if allow_reopen { 0 } else { v & QUARANTINED }
+        };
+        let old = self
+            .counter()
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| Some(next(v)))
+            .unwrap();
+        let epoch = next(old);
         self.fence.flush()?;
         Ok(epoch)
     }
@@ -344,7 +421,7 @@ impl Backing {
     }
     fn merge(&self, epoch: u64, updates: &Rows) -> io::Result<()> {
         let _lock = guard(&self.dir)?;
-        if self.current() != epoch {
+        if epoch & QUARANTINED != 0 || self.current() != epoch {
             return Ok(());
         }
         if !self.matches_members()? {
@@ -375,6 +452,7 @@ struct Pending {
 
 struct Writer {
     backing: Arc<Backing>,
+    disabled: AtomicBool,
     batch: Mutex<Pending>,
     // Never take this on the routing hot path. It serializes a foreground
     // graceful flush with any batch already handed to the background worker.
@@ -387,6 +465,9 @@ impl Writer {
         self.batch.lock().unwrap_or_else(|e| e.into_inner())
     }
     fn put(&self, epoch: u64, key: Key, row: Row) {
+        if self.disabled.load(Ordering::Acquire) {
+            return;
+        }
         let mut batch = self.batch();
         if batch.epoch != epoch {
             batch.rows.clear();
@@ -399,6 +480,9 @@ impl Writer {
     }
 
     fn flush(&self) -> io::Result<()> {
+        if self.disabled.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let _serial = self.writing.lock().unwrap_or_else(|p| p.into_inner());
         let (epoch, rows) = {
             let mut b = self.batch();
@@ -459,10 +543,25 @@ impl std::fmt::Debug for History {
 }
 
 impl History {
+    #[cfg(test)]
     pub(super) fn open(root: &Path, profile: &str, members: [u8; 32]) -> io::Result<(Self, bool)> {
+        Self::open_catalog(root, profile, members, None)
+    }
+    pub(super) fn open_catalog(
+        root: &Path,
+        profile: &str,
+        members: [u8; 32],
+        catalog: Option<&super::Membership>,
+    ) -> io::Result<(Self, bool)> {
         let dir = super::profile_cache::path(root, profile);
         let lease = super::profile_cache::acquire(&dir)?;
-        let _lock = guard(&dir)?;
+        let _lock = match guard(&dir) {
+            Ok(lock) => lock,
+            Err(error) => {
+                let _ = quarantine_changed_start(&dir, members);
+                return Err(error);
+            }
+        };
         let file = open_private(&dir.join("epoch"))?;
         if file.metadata()?.len() < 8 {
             file.set_len(8)?;
@@ -491,26 +590,34 @@ impl History {
             member_key: Mutex::new(member_key),
             _lease: lease,
         });
-        if backing.current() == 0 || !backing.matches_members()? {
-            // Invalidate first: interruption during the marker write must
-            // never restore a snapshot from an old membership on restart.
-            let epoch = backing.bump_locked()?;
-            backing.write_members(member_key)?;
-            save_rows(&dir, epoch, Rows::new())?;
-        }
-        let mut damaged = false;
         let mut epoch = backing.current();
-        let restored = match read_rows(&dir, epoch) {
-            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                damaged = true;
-                epoch = backing.bump_locked()?;
-                save_rows(&dir, epoch, Rows::new())?;
-                Rows::new()
+        let mut damaged = false;
+        let mut restored = if epoch & QUARANTINED != 0 {
+            Rows::new()
+        } else {
+            match read_rows(&dir, epoch) {
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                    damaged = true;
+                    Rows::new()
+                }
+                other => other?,
             }
-            rows => rows?,
         };
+        let owns = backing.matches_members()?;
+        if let Some(c) = catalog {
+            retain_catalog(&mut restored, &key, c);
+        }
+        if epoch == 0 || epoch & QUARANTINED != 0 || !owns || damaged {
+            if catalog.is_none() {
+                restored.clear();
+            }
+            epoch = backing.bump_locked(true)?;
+            backing.write_members(member_key)?;
+            save_rows(&dir, epoch, restored.clone())?;
+        }
         let writer = Arc::new(Writer {
             backing,
+            disabled: AtomicBool::new(false),
             batch: Mutex::new(Pending {
                 epoch,
                 rows: lru::LruCache::sparse(std::num::NonZeroUsize::new(MAX_ROWS).unwrap()),
@@ -551,7 +658,7 @@ impl History {
             self.epoch = backing.current();
             return Ok(());
         }
-        self.epoch = backing.bump_locked()?;
+        self.epoch = backing.bump_locked(false)?;
         save_rows(&backing.dir, self.epoch, Rows::new())?;
         let mut batch = self.writer.batch();
         batch.rows.clear();
@@ -559,9 +666,10 @@ impl History {
         batch.failed = false;
         Ok(())
     }
-    pub(super) fn replace_membership(
+    pub(super) fn change_catalog(
         &mut self,
         members: [u8; 32],
+        catalog: Option<&super::Membership>,
         removed: bool,
     ) -> io::Result<()> {
         let desired = hmac::sign(&self.key, &members)
@@ -569,41 +677,113 @@ impl History {
             .try_into()
             .expect("SHA-256 output size");
         let backing = &self.writer.backing;
-        if !removed && desired == backing.member_key() {
+        if desired == backing.member_key() && !removed {
             return Ok(());
         }
-        if !removed {
-            self.writer.flush()?;
+        // Filter the read-side view before doing any fallible IO. A same-name
+        // replacement can already be returned by the controller on error.
+        if let Some(c) = catalog {
+            retain_catalog(&mut self.restored, &self.key, c);
+        } else if removed {
+            self.restored.clear();
         }
+        let original = self.epoch;
+        let result = self.change_locked(desired, catalog, removed);
+        if result.is_err() {
+            // A suspended writer may hold the OS lock throughout this update.
+            // Close this writer and invalidate its generation without that
+            // lock. Other old writers cannot commit in quarantine. The next
+            // successfully opened configuration starts a fresh generation.
+            let backing = &self.writer.backing;
+            self.writer.disabled.store(true, Ordering::Release);
+            self.writer.batch().rows.clear();
+            self.restored.clear();
+            if backing
+                .recorded_members()
+                .ok()
+                .flatten()
+                .is_none_or(|owner| owner == backing.member_key())
+                && backing
+                    .counter()
+                    .compare_exchange(
+                        original,
+                        original | QUARANTINED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+            {
+                backing.fence.flush()?;
+            }
+            self.epoch = backing.current();
+        }
+        result
+    }
+
+    fn change_locked(
+        &mut self,
+        desired: [u8; 32],
+        catalog: Option<&super::Membership>,
+        removed: bool,
+    ) -> io::Result<()> {
+        let w = &self.writer;
+        let _serial = w.writing.lock().unwrap_or_else(|p| p.into_inner());
+        let backing = &w.backing;
         let _lock = guard(&backing.dir)?;
         let recorded = backing.recorded_members()?;
-        if recorded != Some(backing.member_key()) && recorded != Some(desired) {
-            self.adopt();
+        let old_owner = backing.member_key();
+        if recorded != Some(old_owner) && recorded != Some(desired) {
             return Err(io::Error::other(
                 "another Smart configuration owns this history",
             ));
         }
-        let same_live_owner = backing.member_key() == desired && backing.current() == self.epoch;
-        if recorded != Some(desired) || (removed && same_live_owner) {
-            let rows = if removed {
-                Rows::new()
-            } else {
-                read_rows(&backing.dir, backing.current())?
-            };
-            self.epoch = backing.bump_locked()?;
-            backing.write_members(desired)?;
-            save_rows(&backing.dir, self.epoch, rows)?;
+        let epoch = backing.current();
+        let mut rows = if epoch & QUARANTINED == 0 {
+            read_rows(&backing.dir, epoch)?
         } else {
-            self.epoch = backing.current();
-        }
-        *backing.member_key.lock().unwrap_or_else(|e| e.into_inner()) = desired;
-        if removed {
+            Rows::new()
+        };
+        let mut pending = w.batch();
+        if epoch != self.epoch {
             self.restored.clear();
         }
+        while let Some((k, r)) = pending.rows.pop_lru() {
+            if pending.epoch == epoch
+                && epoch == self.epoch
+                && recorded == Some(old_owner)
+                && rows.get(&k).is_none_or(|old| old.at < r.at)
+            {
+                rows.insert(k, r);
+            }
+        }
+        if let Some(c) = catalog {
+            retain_catalog(&mut rows, &self.key, c);
+        } else if removed {
+            rows.clear();
+        }
+        if recorded != Some(desired)
+            || epoch & QUARANTINED != 0
+            || (removed && old_owner == desired && epoch == self.epoch)
+        {
+            self.epoch = backing.bump_locked(true)?;
+            backing.write_members(desired)?;
+            prune(&mut rows, millis());
+            save_rows(&backing.dir, self.epoch, rows)?;
+        } else {
+            self.epoch = epoch;
+        }
+        *backing.member_key.lock().unwrap_or_else(|e| e.into_inner()) = desired;
+        pending.epoch = self.epoch;
+        pending.failed = false;
+        w.disabled.store(false, Ordering::Release);
         Ok(())
     }
+
+    pub(super) fn disabled(&self) -> bool {
+        self.writer.disabled.load(Ordering::Acquire)
+    }
     pub(super) fn failed(&self) -> bool {
-        self.writer.batch().failed
+        self.disabled() || self.writer.batch().failed
     }
     pub(super) fn flush(&self) -> io::Result<()> {
         self.writer.flush()
@@ -636,13 +816,22 @@ impl History {
             ],
         )
     }
-    pub(super) fn usage_key(&self, group: &str, member: &str) -> Key {
-        self.digest(b"usage", &[group.as_bytes(), member.as_bytes()])
+    pub(super) fn seal_route(
+        &self,
+        catalog: &super::Membership,
+        group: &str,
+        id: &RouteId,
+    ) -> Option<Vec<Key>> {
+        let facts = catalog.route(group, &id.path, &id.leaf, &id.source)?;
+        Some(facts.iter().map(|f| seal_fact(&self.key, f)).collect())
+    }
+    pub(super) fn usage_key(&self, group: &str, member: &super::Fact) -> Key {
+        self.digest(b"usage", &[group.as_bytes(), member])
     }
     pub(super) fn add_restored_uses<'a>(
         &self,
         group: &str,
-        members: &'a [super::Member],
+        members: &BTreeMap<super::Fact, &'a str>,
         now: Instant,
         uses: &mut BTreeMap<&'a str, f64>,
     ) {
@@ -651,7 +840,7 @@ impl History {
         }
         let member_names: std::collections::HashMap<_, _> = members
             .iter()
-            .map(|m| (self.usage_key(group, &m.name), m.name.as_str()))
+            .map(|(identity, name)| (self.usage_key(group, identity), *name))
             .collect();
         let wall = millis();
         for row in self.restored.values() {
@@ -701,6 +890,7 @@ impl History {
         quality: &Quality,
         now: Instant,
         usage: Option<Key>,
+        facts: Vec<Key>,
     ) {
         if let Some(updated_ms) = age(now, Some(quality.updated)) {
             self.writer.put(
@@ -709,17 +899,26 @@ impl History {
                 Row {
                     at: millis().saturating_sub(u64::from(updated_ms)),
                     value: Value::Quality(SavedQuality::capture(quality, quality.updated, usage)),
+                    facts,
                 },
             );
         }
     }
-    pub(super) fn put_affinity(&self, key: Key, route: Key, affinity: &Affinity, now: Instant) {
+    pub(super) fn put_affinity(
+        &self,
+        key: Key,
+        route: Key,
+        affinity: &Affinity,
+        now: Instant,
+        facts: Vec<Key>,
+    ) {
         if let Some(updated_ms) = age(now, Some(affinity.updated)) {
             self.writer.put(
                 self.epoch,
                 key,
                 Row {
                     at: millis().saturating_sub(u64::from(updated_ms)),
+                    facts,
                     value: Value::Affinity {
                         route,
                         trials: affinity.exploration_trials,
