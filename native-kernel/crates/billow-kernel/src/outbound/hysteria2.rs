@@ -32,7 +32,7 @@ use super::quic::{
     Salamander,
 };
 use super::tls::ClientTls;
-use super::{DialError, Dialed, Target};
+use super::{DialError, DialSetup, Dialed, Target};
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
 
 use crate::proxies::Hysteria2Outbound;
@@ -215,6 +215,7 @@ pub async fn dial(
     let server = connection.remote_address();
     let stream = QuicStream::with_hold(send, recv, connection, endpoint, hold);
     Ok(Dialed {
+        setup: DialSetup::Fresh,
         stream: Box::new(stream),
         server,
     })

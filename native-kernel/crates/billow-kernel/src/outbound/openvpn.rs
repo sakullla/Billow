@@ -922,6 +922,7 @@ pub(crate) async fn dial(
         }
     })?;
     Ok(crate::outbound::Dialed {
+        setup: crate::outbound::DialSetup::Unknown,
         stream,
         server: option
             .server

@@ -43,7 +43,7 @@ use tokio::sync::mpsc;
 use super::jls::JlsCredentials;
 use super::quic::{self, CongestionController, QuicOptions, QuicStream};
 use super::tls::ClientTls;
-use super::{DialError, Dialed, SocksAddr, Target};
+use super::{DialError, DialSetup, Dialed, SocksAddr, Target};
 use crate::proxies::ShadowQuicOutbound;
 
 pub const COMMAND_CONNECT: u8 = 0x01;
@@ -268,6 +268,7 @@ pub async fn dial(
         return Err(handshake(io::ErrorKind::BrokenPipe, e.to_string()));
     }
     Ok(Dialed {
+        setup: DialSetup::Fresh,
         stream: Box::new(QuicStream::new(send, recv, connection, endpoint)),
         server,
     })

@@ -9,7 +9,7 @@ use std::io;
 
 use tokio::io::AsyncWriteExt;
 
-use super::{connect_tcp, handshake, tls, ws, BoxStream, DialError, Dialed, SocksAddr, Target};
+use super::{connect_tcp, handshake, tls, ws, BoxStream, DialError, DialSetup, Dialed, SocksAddr, Target};
 use crate::keys::trojan_password_key;
 use crate::proxies::{TlsSecurity, TrojanOutbound};
 
@@ -51,7 +51,7 @@ pub async fn dial(
         .await
         .map_err(|e| handshake("trojan", e))?;
     stream.flush().await.map_err(|e| handshake("trojan", e))?;
-    Ok(Dialed { stream, server })
+    Ok(Dialed { stream, server, setup: DialSetup::Fresh })
 }
 
 /// The TLS layer of the pinned `Trojan.StreamConnContext`: a plain rustls

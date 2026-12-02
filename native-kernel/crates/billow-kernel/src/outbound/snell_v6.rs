@@ -21,7 +21,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::snell::{increment, read_reply, request_header, snell_key};
 use super::snell_v6_profile::Profile;
-use super::{connect_tcp, handshake, BoxStream, DialError, Dialed, SocksAddr, Target};
+use super::{connect_tcp, handshake, BoxStream, DialError, DialSetup, Dialed, SocksAddr, Target};
 use crate::{keys::Secret, proxies::SnellOutbound};
 
 const SALT_SIZE: usize = 16;
@@ -650,6 +650,7 @@ pub(super) async fn dial(
     if config.pool.is_some() {
         header[1] = 5;
     }
+    let mut setup = DialSetup::Fresh;
     if let Some(mut stream) = config.pool.as_ref().and_then(|pool| pool.take()) {
         // A remotely closed or half-open idle socket may still accept a write.
         // Bound the reuse attempt so a fresh dial still has time to complete.
@@ -657,6 +658,7 @@ pub(super) async fn dial(
             tokio::time::timeout(Duration::from_secs(2), send_header(&mut stream, &header)).await
         {
             return Ok(Dialed {
+                setup: DialSetup::Reused,
                 stream: Box::new(Connection {
                     stream: Some(stream),
                     pool,
@@ -665,12 +667,15 @@ pub(super) async fn dial(
                 server,
             });
         }
+        // The elapsed time also includes the unsuccessful reuse attempt.
+        setup = DialSetup::Unknown;
     }
     let mut stream = open(option, config).await?;
     let server = send_header(&mut stream, &header)
         .await
         .map_err(|error| handshake("Snell v6", error))?;
     Ok(Dialed {
+        setup,
         stream: Box::new(Connection {
             stream: Some(stream),
             pool,
@@ -853,8 +858,10 @@ mod tests {
         });
 
         tokio::time::timeout(Duration::from_secs(4), async {
-            for marker in [b'a', b'b'] {
-                let mut stream = dial(&option, &config, &target).await.unwrap().stream;
+            for (marker, setup) in [(b'a', DialSetup::Fresh), (b'b', DialSetup::Reused)] {
+                let dialed = dial(&option, &config, &target).await.unwrap();
+                assert_eq!(dialed.setup, setup);
+                let mut stream = dialed.stream;
                 stream.write_all(&[marker]).await.unwrap();
                 stream.shutdown().await.unwrap();
                 let mut reply = Vec::new();

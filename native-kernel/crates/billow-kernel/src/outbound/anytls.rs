@@ -25,7 +25,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::PollSender;
 
-use super::{connect_tcp, handshake, tls, BoxStream, DialError, Dialed, Target};
+use super::{connect_tcp, handshake, tls, BoxStream, DialError, DialSetup, Dialed, Target};
 use crate::proxies::AnytlsOutbound;
 
 use super::tls::ClientTls;
@@ -95,7 +95,6 @@ fn settings(client_metadata: Option<&str>) -> Vec<u8> {
 }
 
 struct StreamState {
-    synack: Mutex<Option<tokio::sync::oneshot::Sender<io::Result<()>>>>,
     recv: Mutex<Option<std::task::Waker>>,
     inbox: Mutex<Option<VecDeque<u8>>>,
     space: tokio::sync::Notify,
@@ -333,6 +332,13 @@ impl<W> Drop for AnytlsStream<W> {
         // this carrier. Only a fully opened stream may return it to the pool.
         if !self.opening_flushed {
             self.session.close();
+        } else if !self.fin_sent && !self.session.is_closed() {
+            // A cancelled relay can drop an open stream before poll_shutdown.
+            // Queue its FIN before the pool can lend the carrier again.
+            let fin = WriteCommand { bytes: frame(CMD_FIN, self.sid, &[]), flushed: None };
+            if self.session.writes.try_send(fin).is_err() {
+                self.session.close();
+            }
         }
         self.state.inbox.lock().expect("anytls inbox").take();
         self.state.recv.lock().expect("anytls waker").take();
@@ -439,23 +445,17 @@ async fn recv_frames<R: AsyncRead + Unpin>(reader: &mut R, session: &Session) {
                 }
             }
             CMD_SYNACK => {
-                if let Some(state) = &state {
-                    if let Some(tx) = state.synack.lock().expect("anytls synack").take() {
-                        let result = if data.is_empty() {
-                            Ok(())
-                        } else {
-                            Err(io::Error::new(
-                                io::ErrorKind::ConnectionRefused,
-                                String::from_utf8_lossy(&data).to_string(),
-                            ))
-                        };
-                        let _ = tx.send(result);
-                    }
+                if let Some(state) = state.filter(|_| !data.is_empty()) {
+                    state.fail(io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        "AnyTLS proxy rejected the destination",
+                    ));
                 }
             }
             CMD_FIN => {
                 if let Some(state) = &state {
-                    *state.closed.lock().expect("anytls closed") = Some(Ok(()));
+                    // Preserve an earlier rejection until the application reads it.
+                    state.closed.lock().expect("anytls closed").get_or_insert(Ok(()));
                     state.wake();
                 }
             }
@@ -775,15 +775,17 @@ async fn acquire_session(
     tls: &ClientTls,
     via: &[&crate::proxies::Proxy],
     timeout: Duration,
-) -> Result<(Arc<Session>, std::net::SocketAddr), DialError> {
+) -> Result<(Arc<Session>, std::net::SocketAddr, DialSetup), DialError> {
     // The direct pool has no chain identity. A selected dialer may change
     // with group selection or provider refresh, so chained sessions are dedicated.
     if via.len() <= 1 && !option.disable_reuse {
         if let Some((session, server)) = option.session_pool.take() {
-            return Ok((session, server));
+            return Ok((session, server, DialSetup::Reused));
         }
     }
-    open_session(option, tls, via, timeout).await
+    let (session, server) = open_session(option, tls, via, timeout).await?;
+    let setup = if via.len() <= 1 { DialSetup::Fresh } else { DialSetup::Unknown };
+    Ok((session, server, setup))
 }
 
 /// Open one stream on `session`, sending the destination first.
@@ -792,10 +794,7 @@ async fn open_stream(
     target: &Target,
 ) -> Result<AnytlsStream, DialError> {
     let sid = session.next_sid.fetch_add(1, Ordering::AcqRel) + 1;
-    // The server's success/failure report for this stream (SYNACK).
-    let (syn_tx, _syn_rx) = tokio::sync::oneshot::channel();
     let state = Arc::new(StreamState {
-        synack: Mutex::new(Some(syn_tx)),
         recv: Mutex::new(None),
         inbox: Mutex::new(Some(VecDeque::new())),
         space: tokio::sync::Notify::new(),
@@ -845,9 +844,10 @@ pub async fn dial(
     tls: &ClientTls,
     timeout: Duration,
 ) -> Result<Dialed, DialError> {
-    let (session, server) = acquire_session(option, tls, &[], timeout).await?;
+    let (session, server, setup) = acquire_session(option, tls, &[], timeout).await?;
     let stream = open_stream(session, target).await?;
     Ok(Dialed {
+        setup,
         stream: Box::new(stream),
         server,
     })
@@ -865,7 +865,7 @@ pub async fn dial_uot(
     timeout: Duration,
     tls: &ClientTls,
 ) -> Result<(AnytlsStream, std::net::SocketAddr), DialError> {
-    let (session, server) = acquire_session(option, tls, via, timeout).await?;
+    let (session, server, _) = acquire_session(option, tls, via, timeout).await?;
     let magic = Target {
         host: UOT_MAGIC.to_string(),
         port: 0,
@@ -911,6 +911,44 @@ mod tests {
         let mut bytes = Vec::new();
         peer.read_to_end(&mut bytes).await.unwrap();
         assert_eq!(bytes, [CMD_SYN]);
+    }
+
+    #[tokio::test]
+    async fn dropped_stream_closes_carrier_when_its_fin_cannot_be_queued() {
+        let (writes, mut commands) = mpsc::channel(1);
+        let session = Arc::new(Session::new(writes));
+        let target = Target { host: "account.test".into(), port: 443 };
+        let acknowledge_open = async {
+            let opening = commands.recv().await.unwrap();
+            opening.flushed.unwrap().send(Ok(())).unwrap();
+        };
+        let (stream, ()) = tokio::join!(open_stream(session.clone(), &target), acknowledge_open);
+        let stream = stream.unwrap();
+        session.writes.try_send(WriteCommand {
+            bytes: frame(CMD_PSH, stream.sid, b"queued"),
+            flushed: None,
+        }).unwrap();
+        drop(stream);
+        assert!(session.is_closed());
+        assert_eq!(session.active.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejected_synack_wakes_the_reader_and_survives_immediate_fin() {
+        let (session, mut peer, worker) = start_mock_session(1024);
+        let target = Target { host: "example.test".into(), port: 443 };
+        let mut stream = open_stream(session.clone(), &target).await.unwrap();
+        let mut rejection = frame(CMD_SYNACK, stream.sid, b"destination refused");
+        rejection.extend(frame(CMD_FIN, stream.sid, &[]));
+        let reader = tokio::spawn(async move { stream.read_u8().await });
+        tokio::task::yield_now().await;
+        assert!(!reader.is_finished());
+        peer.write_all(&rejection).await.unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(1), reader).await
+            .unwrap().unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+        session.close();
+        worker.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]

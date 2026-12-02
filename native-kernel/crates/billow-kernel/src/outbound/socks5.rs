@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use super::{connect_hop, handshake, tls, BoxStream, DialError, Dialed, SocksAddr, Target};
+use super::{connect_hop, handshake, tls, BoxStream, DialError, DialSetup, Dialed, SocksAddr, Target};
 use crate::proxies::{Proxy, Socks5Outbound};
 
 use super::tls::ClientTls;
@@ -27,7 +27,7 @@ pub async fn dial(
     }
     let (tcp, server) = connect_hop(&option.server, option.port).await?;
     let stream = connect_stream(Box::new(tcp), option, target, tls).await?;
-    Ok(Dialed { stream, server })
+    Ok(Dialed { stream, server, setup: DialSetup::Fresh })
 }
 
 /// Open a SOCKS5 CONNECT tunnel and return its read and write halves.

@@ -1376,7 +1376,7 @@ pub async fn dial(
             protocol: "wireguard",
             source: error,
         })?;
-    Ok(super::Dialed { stream, server })
+    Ok(super::Dialed { stream, server, setup: super::DialSetup::Unknown })
 }
 
 struct InitiatorHandshake {

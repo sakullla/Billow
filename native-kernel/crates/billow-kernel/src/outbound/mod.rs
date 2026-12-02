@@ -151,8 +151,18 @@ pub enum DialError {
     Chain(String),
 }
 
+/// The carrier used to open a logical stream, observed by the protocol adapter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DialSetup {
+    Fresh,
+    Reused,
+    /// A tunnel, chain or mixed attempt obscured the physical setup time.
+    Unknown,
+}
+
 /// An established outbound session before the inbound success reply.
 pub struct Dialed {
+    pub setup: DialSetup,
     pub stream: BoxStream,
     /// Where the protocol server was reached (logged as the session exit).
     pub server: SocketAddr,
@@ -380,6 +390,7 @@ async fn dial_over(
         _ => return Err(exit_over_stream_error(proxy)),
     };
     Ok(Dialed {
+        setup: DialSetup::Unknown,
         stream,
         server: peer_of(proxy),
     })
@@ -959,7 +970,7 @@ async fn dial_named_direct_address(
         .await
         .map_err(|source| DialError::Connect { addr: addr.to_string(), source })?;
     let _ = stream.set_nodelay(true);
-    Ok(Dialed { stream: Box::new(stream), server: addr })
+    Ok(Dialed { setup: DialSetup::Fresh, stream: Box::new(stream), server: addr })
 }
 
 /// Each address family dials independently. When a family is preferred,

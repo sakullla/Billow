@@ -1986,6 +1986,30 @@ pub(crate) fn rule_payload_text(matcher: &Matcher) -> String {
     payload.to_string()
 }
 
+/// Observe an aborted inbound without consuming pipelined application bytes.
+/// A client that only finishes its upload can still receive the entire response.
+async fn client_aborted(client: &TcpStream) {
+    #[cfg(not(windows))]
+    {
+        let _ = client.ready(tokio::io::Interest::ERROR).await;
+    }
+    #[cfg(windows)]
+    {
+        // Mio reports AFD_POLL_ABORT as write-closed on Windows. Wait for a
+        // read event first: clients waiting for CONNECT need no timer. An
+        // early upload or FIN can leave the socket permanently read-ready.
+        if client.peek(&mut [0u8; 1]).await.is_ok() {
+            loop {
+                match client.ready(tokio::io::Interest::WRITABLE).await {
+                    Ok(ready) if !ready.is_write_closed() => {}
+                    _ => return,
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+}
+
 async fn serve_request(
     mut client: TcpStream,
     peer: SocketAddr,
@@ -2114,7 +2138,16 @@ async fn serve_request(
     }
     let rule_kind = rule_type_name(&decision.rule.matcher);
     let rule_payload = rule_payload_text(&decision.rule.matcher);
-    let opened = match crate::smart_tcp::dial(context, plan, &host, ip, request.port, deadline).await {
+    let smart = !plan.primary.smart.is_empty();
+    let dialed = tokio::select! {
+        biased;
+        _ = client_aborted(&client), if smart => {
+            debug!(session = id, target = %authority, "client aborted while dialing");
+            return Err(SessionOutcome::Failed);
+        }
+        result = crate::smart_tcp::dial(context, plan, &host, ip, request.port, deadline) => result,
+    };
+    let opened = match dialed {
         Ok(opened) => opened,
         Err(error) => {
             warn!(session = id, target = %authority, rule = %decision, "outbound dial failed: {error}");

@@ -37,7 +37,7 @@ use tokio::sync::mpsc;
 use super::quic::{self, BbrProfile, CongestionController, QuicOptions};
 pub use super::quic::QuicStream;
 use super::tls::ClientTls;
-use super::{DialError, Dialed, Target};
+use super::{DialError, DialSetup, Dialed, Target};
 
 use crate::proxies::{TuicOutbound, TuicRelayMode};
 
@@ -486,6 +486,7 @@ pub async fn dial(
     if option.token.is_some() {
         if option.fast_open {
             return Ok(Dialed {
+                setup: DialSetup::Fresh,
                 stream: Box::new(EarlyResponse::new(stream)),
                 server,
             });
@@ -496,6 +497,7 @@ pub async fn dial(
             .map_err(|_| timeout_error(request_timeout))??;
     }
     Ok(Dialed {
+        setup: DialSetup::Fresh,
         stream: Box::new(stream),
         server,
     })

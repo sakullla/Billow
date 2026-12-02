@@ -63,7 +63,7 @@ use super::h3::{self, Session};
 use super::masque_ip::MasqueIp;
 use super::quic::{self, QuicOptions};
 use super::tls::ClientTls;
-use super::{DialError, Dialed, Target};
+use super::{DialError, DialSetup, Dialed, Target};
 use crate::proxies::MasqueOutbound;
 
 /// Capsule type `DATAGRAM` (RFC 9297 §3.5, used by RFC 9298 for UDP payloads).
@@ -448,6 +448,7 @@ pub async fn dial(
     let stream = super::masque_ip::MasqueTcpStream::connect(option, target, tls, timeout).await?;
     let server = super::resolve(&option.server, option.port).await?;
     Ok(Dialed {
+        setup: DialSetup::Unknown,
         stream: Box::new(stream),
         server,
     })

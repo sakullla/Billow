@@ -20,7 +20,7 @@ use aes::cipher::{BlockEncrypt, KeyInit};
 use chacha20::cipher::{KeyIvInit, StreamCipher};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use super::{connect_tcp, handshake, BoxStream, DialError, Dialed, SocksAddr, Target};
+use super::{connect_tcp, handshake, BoxStream, DialError, DialSetup, Dialed, SocksAddr, Target};
 use crate::keys::{evp_bytes_to_key, md5};
 use crate::proxies::{SsrCipher, SsrOutbound};
 
@@ -57,6 +57,7 @@ pub async fn dial(option: &SsrOutbound, target: &Target) -> Result<Dialed, DialE
         .await
         .map_err(|e| handshake("ssr flush", e))?;
     Ok(Dialed {
+        setup: DialSetup::Fresh,
         stream: Box::new(stream),
         server,
     })

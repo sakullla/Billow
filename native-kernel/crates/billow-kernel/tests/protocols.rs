@@ -5549,3 +5549,62 @@ async fn socks5_udp_association_reaches_the_peer_relay() {
     drop(control);
     kernel.stop().unwrap();
 }
+
+#[tokio::test]
+async fn anytls_setup_tracks_two_pool_hits_and_reconnect_after_carrier_loss() {
+    use billow_kernel::outbound::{anytls, dial_chain, tls::ClientTls, DialSetup, Target};
+
+    async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> (u8, u32, Vec<u8>) {
+        let command = reader.read_u8().await.unwrap();
+        let sid = reader.read_u32().await.unwrap();
+        let len = reader.read_u16().await.unwrap();
+        let mut bytes = vec![0; usize::from(len)];
+        reader.read_exact(&mut bytes).await.unwrap();
+        (command, sid, bytes)
+    }
+
+    let (listener, address) = spawn_tcp().await;
+    let acceptor = tls_acceptor(&require_cert("anytls-setup"));
+    let yaml = format!(
+        "- {{name: peer, type: anytls, server: 127.0.0.1, port: {}, password: pool-test, skip-cert-verify: true}}",
+        address.port()
+    );
+    let proxies = billow_kernel::proxies::parse_proxies(&serde_yaml::from_str(&yaml).unwrap()).unwrap();
+    let tls = ClientTls::new(&[]);
+    let target = Target { host: "account.test".into(), port: 443 };
+    let destination = anytls::write_destination(&target);
+    let peer = tokio::spawn(async move {
+        // Close the first TCP/TLS connection after its third logical stream.
+        for stream_count in [3, 1] {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut carrier = acceptor.accept(tcp).await.unwrap();
+            let mut opening = [0; 34];
+            carrier.read_exact(&mut opening).await.unwrap();
+            assert_eq!(opening.as_slice(), anytls::hello("pool-test"));
+            let (cmd, sid, _) = read_frame(&mut carrier).await;
+            assert_eq!((cmd, sid), (4, 0)); // SETTINGS
+            for sid in 1..=stream_count {
+                assert_eq!(read_frame(&mut carrier).await, (1, sid, vec![])); // SYN
+                assert_eq!(read_frame(&mut carrier).await, (2, sid, destination.clone())); // PSH
+                carrier.write_all(&[2, 0, 0, 0, sid as u8, 0, 1, b'y']).await.unwrap();
+                carrier.flush().await.unwrap();
+                if sid < stream_count {
+                    // Dropping an open stream releases its remote destination before reuse.
+                    assert_eq!(read_frame(&mut carrier).await, (3, sid, vec![])); // FIN
+                }
+            }
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(6), async {
+        let expected = [DialSetup::Fresh, DialSetup::Reused, DialSetup::Reused, DialSetup::Fresh];
+        for (index, setup) in expected.into_iter().enumerate() {
+            let mut result = dial_chain(&[&proxies[0]], &target, Duration::from_secs(2), &tls).await.unwrap();
+            assert_eq!(result.setup, setup);
+            assert_eq!(result.stream.read_u8().await.unwrap(), b'y');
+            if index == 2 {
+                assert_eq!(result.stream.read_u8().await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+            }
+        }
+        peer.await.unwrap();
+    }).await.unwrap();
+}

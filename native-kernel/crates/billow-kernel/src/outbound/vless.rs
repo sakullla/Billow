@@ -12,7 +12,7 @@ use std::task::{ready, Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use super::{connect_tcp, handshake, tls, ws, BoxStream, DialError, Dialed, Target};
+use super::{connect_tcp, handshake, tls, ws, BoxStream, DialError, DialSetup, Dialed, Target};
 use crate::proxies::VlessOutbound;
 
 use super::tls::ClientTls;
@@ -81,7 +81,7 @@ pub async fn dial(
     let tcp = connect_tcp(&option.server, option.port).await?;
     let server = tcp.peer_addr().map_err(|e| handshake("vless", e))?;
     let stream = connect_stream(Box::new(tcp), option, target, tls).await?;
-    Ok(Dialed { stream, server })
+    Ok(Dialed { stream, server, setup: DialSetup::Fresh })
 }
 
 pub(super) async fn connect_stream(

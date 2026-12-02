@@ -473,7 +473,7 @@ pub async fn dial(
     let stream = connect_outbound(tcp, option, target)
         .await
         .map_err(|e| super::handshake("ss", e))?;
-    Ok(super::Dialed { stream, server })
+    Ok(super::Dialed { stream, server, setup: super::DialSetup::Fresh })
 }
 
 pub(super) async fn connect_outbound<S>(

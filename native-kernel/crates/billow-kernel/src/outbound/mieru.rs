@@ -45,7 +45,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
 
-use super::{connect_tcp, handshake, BoxStream, DialError, Dialed, Target};
+use super::{connect_tcp, handshake, BoxStream, DialError, DialSetup, Dialed, Target};
 use crate::proxies::{MieruOutbound, MieruTransport};
 
 const NONCE_LEN: usize = 24;
@@ -854,6 +854,7 @@ async fn dial_port(option: &MieruOutbound, port: u16, target: &Target) -> Result
     tokio::spawn(read_loop(read_half, Arc::clone(&shared), receiver, session_id));
     tokio::spawn(heartbeat(shared));
     Ok(Dialed {
+        setup: DialSetup::Fresh,
         stream: Box::new(stream) as BoxStream,
         server,
     })
@@ -899,7 +900,12 @@ pub async fn dial(option: &MieruOutbound, target: &Target) -> Result<Dialed, Dia
     let mut last: Option<DialError> = None;
     for port in ports {
         match dial_port(option, port, target).await {
-            Ok(dialed) => return Ok(dialed),
+            Ok(mut dialed) => {
+                if last.is_some() {
+                    dialed.setup = DialSetup::Unknown;
+                }
+                return Ok(dialed);
+            }
             Err(error) => last = Some(error),
         }
     }

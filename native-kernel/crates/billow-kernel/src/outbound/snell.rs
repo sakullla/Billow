@@ -21,7 +21,7 @@ use chacha20poly1305::ChaCha20Poly1305;
 use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use super::{connect_tcp, handshake, BoxStream, DialError, Dialed, Target};
+use super::{connect_tcp, handshake, BoxStream, DialError, DialSetup, Dialed, Target};
 use crate::proxies::{SnellObfs, SnellOutbound};
 
 const VERSION: u8 = 1;
@@ -666,7 +666,7 @@ pub async fn dial(option: &SnellOutbound, target: &Target) -> Result<Dialed, Dia
     let tcp = connect_tcp(&option.server, option.port).await?;
     let server = tcp.peer_addr().map_err(|e| handshake("snell", e))?;
     let stream = connect_stream(Box::new(tcp), server, option, target).await?;
-    Ok(Dialed { stream, server })
+    Ok(Dialed { stream, server, setup: DialSetup::Fresh })
 }
 
 pub(crate) async fn connect_stream(

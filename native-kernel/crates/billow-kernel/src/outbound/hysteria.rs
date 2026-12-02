@@ -28,7 +28,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 
 use super::quic::{self, HopConfig, Obfs, QuicOptions, QuicStream, WeChat, XPlus};
 use super::tls::ClientTls;
-use super::{DialError, Dialed, Target};
+use super::{DialError, DialSetup, Dialed, Target};
 
 use crate::proxies::{HysteriaOutbound, HysteriaProtocol};
 
@@ -291,6 +291,7 @@ pub async fn dial(
         // The pinned `DialTCP` returns the stream before reading the server
         // response and replays the verdict on the first read.
         return Ok(Dialed {
+            setup: DialSetup::Fresh,
             stream: Box::new(EarlyResponse::new(stream)),
             server,
         });
@@ -298,6 +299,7 @@ pub async fn dial(
     let mut stream = stream;
     let _ = read_response(&mut stream).await?;
     Ok(Dialed {
+        setup: DialSetup::Fresh,
         stream: Box::new(stream),
         server,
     })

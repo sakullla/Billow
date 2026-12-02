@@ -54,7 +54,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use super::{connect_tcp, handshake, BoxStream, DialError, Dialed, Target};
+use super::{connect_tcp, handshake, BoxStream, DialError, DialSetup, Dialed, Target};
 use crate::proxies::{SudokuAead, SudokuMultiplex, SudokuOutbound};
 use codec::{Downlink, PackedDownlink, PureDownlink};
 use record::{AeadMethod, RecordReceiver, RecordSender};
@@ -704,10 +704,10 @@ pub async fn dial(option: &SudokuOutbound, target: &Target) -> Result<Dialed, Di
     if option.multiplex == SudokuMultiplex::On {
         let key = mux_cache_key(option);
         let (stream, server) = mux::dial(option, target, &key).await?;
-        return Ok(Dialed { stream, server });
+        return Ok(Dialed { stream, server, setup: DialSetup::Unknown });
     }
     let (stream, server) = connect(option, Handshake::OpenTcp, Some(target)).await?;
-    Ok(Dialed { stream, server })
+    Ok(Dialed { stream, server, setup: DialSetup::Fresh })
 }
 
 /// A chained dial: the exit's server connection is tunnelled through `hops`.
@@ -726,7 +726,7 @@ pub async fn dial_chained(
         let key = mux_cache_key(option) + &chain_suffix(hops);
         let (stream, server) =
             mux::dial_chained(option, target, &key, hops, server, timeout, tls).await?;
-        return Ok(Dialed { stream, server });
+        return Ok(Dialed { stream, server, setup: DialSetup::Unknown });
     }
     let exit_server = Target {
         host: option.server.clone(),
@@ -735,7 +735,7 @@ pub async fn dial_chained(
     let stream = super::connect_via_hops(hops, &exit_server, timeout, tls).await?;
     let (stream, server) =
         connect_stream(option, Handshake::OpenTcp, Some(target), stream, server).await?;
-    Ok(Dialed { stream, server })
+    Ok(Dialed { stream, server, setup: DialSetup::Unknown })
 }
 
 /// Identity of the hop chain for the mux session cache (name, type and port).

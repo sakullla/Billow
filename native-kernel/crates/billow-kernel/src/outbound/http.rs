@@ -4,7 +4,7 @@ use std::io;
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
-use super::{base64, connect_tcp, handshake, tls, BoxStream, DialError, Dialed, Target};
+use super::{base64, connect_tcp, handshake, tls, BoxStream, DialError, DialSetup, Dialed, Target};
 use crate::proxies::HttpOutbound;
 
 use super::tls::ClientTls;
@@ -19,7 +19,7 @@ pub async fn dial(
     let tcp = connect_tcp(&option.server, option.port).await?;
     let server = tcp.peer_addr().map_err(|e| handshake("http", e))?;
     let stream = connect_stream(Box::new(tcp), option, target, tls).await?;
-    Ok(Dialed { stream, server })
+    Ok(Dialed { stream, server, setup: DialSetup::Fresh })
 }
 
 pub(super) async fn connect_stream(

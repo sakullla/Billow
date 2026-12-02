@@ -671,6 +671,81 @@ async fn read_http_head(stream: &mut tokio::net::TcpStream) -> String {
 }
 
 #[tokio::test]
+async fn smart_connect_aborts_on_client_reset_and_fin_still_receives_the_response() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let primary = loopback_listener();
+        let backup = spawn_socks5_node();
+        let (running, _) = Running::start(
+            &smart_session_config(primary.local_addr().unwrap().port(), backup.port),
+            standard_limits(),
+        );
+        // Two completed dials enable the history-based backup for the next dial.
+        for host in ["warm-one.test:443", "warm-two.test:443"] {
+            tokio::join!(
+                async {
+                    let (mut client, _) = http_connect(running.proxy, host).await.unwrap();
+                    client.write_all(b"x").await.unwrap();
+                    assert_eq!(client.read_u8().await.unwrap(), b'y');
+                },
+                async {
+                    let (mut upstream, _) = primary.accept().await.unwrap();
+                    assert!(read_http_head(&mut upstream).await.starts_with("CONNECT "));
+                    upstream
+                        .write_all(b"HTTP/1.1 200 OK\r\n\r\n")
+                        .await
+                        .unwrap();
+                    assert_eq!(upstream.read_u8().await.unwrap(), b'x');
+                    upstream.write_all(b"y").await.unwrap();
+                }
+            );
+        }
+        let head = b"CONNECT cancel.example:443 HTTP/1.1\r\nHost: cancel.example:443\r\n\r\n";
+        let mut client = tokio::net::TcpStream::connect(running.proxy).await.unwrap();
+        client.write_all(head).await.unwrap();
+        let (mut pending, _) = primary.accept().await.unwrap();
+        assert!(
+            read_http_head(&mut pending)
+                .await
+                .starts_with("CONNECT cancel.example:443 ")
+        );
+        socket2::SockRef::from(&client)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(client);
+        assert_eq!(pending.read(&mut [0; 1]).await.unwrap(), 0);
+        assert_eq!(backup.connections.load(Ordering::Relaxed), 0);
+
+        // The same target keeps its primary. The next client sends application
+        // data and a FIN before the upstream handshake completes.
+        let mut client = tokio::net::TcpStream::connect(running.proxy).await.unwrap();
+        client.write_all(head).await.unwrap();
+        client.write_all(b"hello").await.unwrap();
+        client.shutdown().await.unwrap();
+        let (mut upstream, _) = primary.accept().await.unwrap();
+        assert!(
+            read_http_head(&mut upstream)
+                .await
+                .starts_with("CONNECT cancel.example:443 ")
+        );
+        upstream
+            .write_all(b"HTTP/1.1 200 OK\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(read_http_head(&mut client).await.contains("200"));
+        let mut body = Vec::new();
+        upstream.read_to_end(&mut body).await.unwrap();
+        assert_eq!(body, b"hello");
+        upstream.write_all(b"reply").await.unwrap();
+        let mut reply = [0; 5];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"reply");
+        assert_eq!(backup.connections.load(Ordering::Relaxed), 0);
+    })
+    .await
+    .expect("cancelled dial is released and the half-closed client still receives its reply");
+}
+
+#[tokio::test]
 async fn smart_rescues_one_http_forward_submission_and_reports_the_actual_backup() {
     tokio::time::timeout(Duration::from_secs(8), async {
         let primary = loopback_listener();

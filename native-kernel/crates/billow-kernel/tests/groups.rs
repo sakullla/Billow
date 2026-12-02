@@ -2155,3 +2155,32 @@ fn smart_nested_warmup_allows_one_trial_across_concurrent_resolutions() {
     kernel.stop().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn smart_delayed_vless_response_failure_changes_only_the_next_request() {
+    let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backup = spawn_socks5_node();
+    let echo = spawn_endpoint(EchoMode::Echo).await;
+    let target = format!("127.0.0.1:{}", echo.port).parse().unwrap();
+    let dir = temp_dir("smart-vless-delayed");
+    let yaml = format!("mixed-port: {}\nproxy-providers:\n  peers:\n    type: inline\n    payload:\n      - {{name: A, type: vless, server: 127.0.0.1, port: {}, uuid: 00112233-4455-6677-8899-aabbccddeeff}}\n      - {{name: B, type: socks5, server: 127.0.0.1, port: {}}}\nproxy-groups:\n  - {{name: Daily, type: smart, use: [peers]}}\nrules: ['MATCH,Daily']\n",
+        free_port(), primary.local_addr().unwrap().port(), backup.port);
+    let (mut kernel, _) = start(&yaml, &dir, None);
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let (received, _) = tokio::join!(connect_through(&kernel, target), async {
+            let (mut client, _) = primary.accept().await.unwrap();
+            let mut header = [0; 26];
+            client.read_exact(&mut header).await.unwrap();
+            let mut payload = [0; 4];
+            client.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"ping");
+            // EOF before the two-byte VLESS response prefix is a protocol failure.
+        });
+        assert!(received.is_empty());
+        assert_eq!(backup.connections.load(Ordering::Relaxed), 0);
+        assert_eq!(connect_through(&kernel, target).await, "ping");
+        assert_eq!(backup.connections.load(Ordering::Relaxed), 1);
+    }).await.expect("the next request reached the healthy alternative");
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}

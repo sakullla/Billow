@@ -20,7 +20,7 @@ use h2::{RecvStream, SendStream};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::tls::ClientTls;
-use super::{base64, connect_tcp, handshake, tls, BoxStream, DialError, Dialed, Target};
+use super::{base64, connect_tcp, handshake, tls, BoxStream, DialError, DialSetup, Dialed, Target};
 use crate::proxies::TrustTunnelOutbound;
 
 type ConnectionFuture = Pin<Box<dyn Future<Output = Result<(), h2::Error>> + Send>>;
@@ -199,6 +199,7 @@ pub async fn dial(
     let server = tcp.peer_addr().map_err(|e| handshake("trusttunnel", e))?;
     let stream = open(Box::new(tcp), option, &target.authority(), &user_agent, tls).await?;
     Ok(Dialed {
+        setup: DialSetup::Fresh,
         stream: Box::new(stream),
         server,
     })

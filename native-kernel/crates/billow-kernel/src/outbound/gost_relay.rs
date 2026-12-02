@@ -23,7 +23,7 @@ use std::net::IpAddr;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::{connect_tcp, handshake, smux, tls, BoxStream, DialError, Dialed, Target};
+use super::{connect_tcp, handshake, smux, tls, BoxStream, DialError, DialSetup, Dialed, Target};
 use super::tls::ClientTls;
 use crate::proxies::GostRelayOutbound;
 
@@ -61,7 +61,7 @@ pub async fn dial(
     read_connect_response(&mut stream)
         .await
         .map_err(|e| handshake("gost-relay", e))?;
-    Ok(Dialed { stream, server })
+    Ok(Dialed { stream, server, setup: DialSetup::Fresh })
 }
 
 /// One UDP association, bound to `target` exactly like the pinned

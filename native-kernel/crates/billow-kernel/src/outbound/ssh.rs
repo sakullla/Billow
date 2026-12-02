@@ -23,7 +23,7 @@ use russh::client;
 use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKey};
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use super::{connect_tcp, handshake, BoxStream, DialError, Dialed, Target};
+use super::{connect_tcp, handshake, BoxStream, DialError, DialSetup, Dialed, Target};
 use crate::proxies::SshOutbound;
 
 /// Client handler: accepts any host key when the configuration pins none,
@@ -204,5 +204,5 @@ pub async fn dial(option: &SshOutbound, target: &Target) -> Result<Dialed, DialE
         inner: channel.into_stream(),
         _session: session,
     });
-    Ok(Dialed { stream, server })
+    Ok(Dialed { stream, server, setup: DialSetup::Fresh })
 }

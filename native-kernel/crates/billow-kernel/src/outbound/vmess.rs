@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::tls::ClientTls;
-use super::{connect_tcp, handshake, tls, ws, BoxStream, DialError, Dialed, Target};
+use super::{connect_tcp, handshake, tls, ws, BoxStream, DialError, DialSetup, Dialed, Target};
 use crate::keys::md5;
 use crate::proxies::{VmessCipher, VmessNetwork, VmessOutbound};
 
@@ -870,7 +870,13 @@ pub async fn dial(
     tls: &ClientTls,
 ) -> Result<Dialed, DialError> {
     let (stream, server, _) = dial_command(option, target, via, timeout, tls, COMMAND_TCP).await?;
+    let setup = if via.len() <= 1 && matches!(option.network, VmessNetwork::Tcp | VmessNetwork::Ws(_)) {
+        DialSetup::Fresh
+    } else {
+        DialSetup::Unknown
+    };
     Ok(Dialed {
+        setup,
         stream: Box::new(stream),
         server,
     })

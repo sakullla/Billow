@@ -19,7 +19,7 @@ use tokio::time::Instant;
 use crate::config::NetworkKind;
 use crate::engine::{direct_stream, SessionContext};
 use crate::groups::{DialCandidate, DialPlan, GroupRegistry, Selected, SmartObservation};
-use crate::outbound::{self, BoxStream, DialError};
+use crate::outbound::{self, BoxStream, DialError, DialSetup};
 
 /// The snapshot clone and the stream share only a phase byte. Both the winner
 /// and the reason are immutable for the lifetime of this application flow.
@@ -105,6 +105,7 @@ impl TcpDialFailure {
 
 struct Connection {
     stream: BoxStream,
+    setup: DialSetup,
     outbound: String,
 }
 
@@ -142,6 +143,7 @@ async fn open(
                         .unwrap_or_else(|_| "?".into());
                     Ok(Connection {
                         stream: Box::new(tcp),
+                        setup: DialSetup::Fresh,
                         outbound: format!("DIRECT {peer}"),
                     })
                 }
@@ -174,11 +176,13 @@ async fn open(
                         .join("->");
                     Ok(Connection {
                         stream: dialed.stream,
+                        setup: dialed.setup,
                         outbound: format!(
-                            "proxy={} type={} server={} chain={chain}",
+                            "proxy={} type={} server={} chain={chain} setup={:?}",
                             proxy.name,
                             proxy.type_name(),
-                            dialed.server
+                            dialed.server,
+                            dialed.setup
                         ),
                     })
                 }
@@ -217,9 +221,9 @@ async fn open(
         }
     };
     match &result {
-        Ok(_) => {
+        Ok(connection) => {
             groups.note_dial_success(&route.path);
-            groups.observe_smart(route, SmartObservation::DialReady(start.elapsed()));
+            observe_setup(groups, route, connection.setup, start.elapsed());
         }
         Err(error) => {
             if matches!(route.selected, Selected::Direct) {
@@ -229,6 +233,19 @@ async fn open(
         }
     }
     result
+}
+
+// A reused carrier only measured the cost of opening another logical stream.
+// Unknown (e.g. a chain) may mix both cases, so neither warms a cold dial timer.
+fn observe_setup(
+    groups: &GroupRegistry,
+    route: &DialCandidate,
+    setup: DialSetup,
+    elapsed: Duration,
+) {
+    if setup == DialSetup::Fresh {
+        groups.observe_smart(route, SmartObservation::DialReady(elapsed));
+    }
 }
 
 /// A port-reachable proxy can require the first real write before it verifies
@@ -310,18 +327,16 @@ pub(crate) async fn dial(
     chains.extend(chosen.path.iter().rev().cloned());
     let decision = FlowDecision::for_candidate(chosen, used_backup);
     let stream = if let Some(decision) = decision.as_ref() {
-        if used_backup {
-            groups.observe_smart(chosen, SmartObservation::BackupWon);
-        }
         Box::new(ObservedStream {
             stream: connection.stream,
             groups: groups.clone(),
             candidate: chosen.clone(),
             decision: decision.clone(),
-            last_write: None,
-            first_downstream: None,
-            bytes: 0,
-            read_failed: false,
+            pending_write: None,
+            downstream_seen: false,
+            transfer: Default::default(),
+            failure_reported: false,
+            promote_backup: used_backup,
         }) as BoxStream
     } else {
         connection.stream
@@ -336,15 +351,99 @@ pub(crate) async fn dial(
 
 const TRANSFER_SAMPLE: usize = 1024 * 1024;
 
+// A gap this long without downstream activity could be an idle connection or
+// a paused consumer. Begin a new comparable sample after it.
+const MAX_TRANSFER_GAP: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct TransferWindow {
+    bytes: usize,
+    waiting_since: Option<Instant>,
+    waited: Duration,
+    sampled: bool,
+}
+
+impl TransferWindow {
+    fn restart(&mut self) {
+        self.bytes = 0;
+        self.waited = Duration::ZERO;
+        self.waiting_since = None;
+    }
+
+    fn pending(&mut self, now: Instant) {
+        if self.bytes != 0 && !self.sampled {
+            self.waiting_since.get_or_insert(now);
+        }
+    }
+
+    fn received(&mut self, bytes: usize, now: Instant) -> Option<SmartObservation> {
+        if self.sampled {
+            return None;
+        }
+        if let Some(start) = self.waiting_since.take() {
+            let gap = now.saturating_duration_since(start);
+            if gap >= MAX_TRANSFER_GAP {
+                self.restart();
+            } else {
+                self.waited += gap;
+            }
+        }
+        // Only count time that a relay was actually waiting for upstream
+        // bytes. Waiting for a downstream socket to accept data is local.
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes < TRANSFER_SAMPLE {
+            return None;
+        }
+        self.sampled = true;
+        Some(SmartObservation::Transfer {
+            bytes: self.bytes,
+            elapsed: self.waited,
+        })
+    }
+}
+
 struct ObservedStream {
     stream: BoxStream,
     groups: Arc<GroupRegistry>,
     candidate: DialCandidate,
     decision: FlowDecision,
-    last_write: Option<Instant>,
-    first_downstream: Option<Instant>,
-    bytes: usize,
-    read_failed: bool,
+    pending_write: Option<Instant>,
+    downstream_seen: bool,
+    transfer: TransferWindow,
+    failure_reported: bool,
+    promote_backup: bool,
+}
+
+impl ObservedStream {
+    fn confirm_winner(&mut self) {
+        // A dial may finish just as its client abandons the inbound. Commit
+        // affinity when the relay actually uses the winning stream.
+        if std::mem::take(&mut self.promote_backup) {
+            self.groups
+                .observe_smart(&self.candidate, SmartObservation::BackupWon);
+        }
+    }
+
+    fn payload_failure(&mut self, error: &io::Error) {
+        if !self.failure_reported
+            && matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::NotConnected
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::InvalidData
+                    | io::ErrorKind::WriteZero
+            )
+        {
+            self.failure_reported = true;
+            self.groups
+                .observe_smart(&self.candidate, SmartObservation::TargetFailure);
+        }
+    }
 }
 
 impl AsyncRead for ObservedStream {
@@ -355,56 +454,40 @@ impl AsyncRead for ObservedStream {
     ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
         let poll = Pin::new(&mut self.stream).poll_read(cx, buf);
-        if let Poll::Ready(Ok(())) = &poll {
-            let n = buf.filled().len() - before;
-            if n > 0 {
+        match &poll {
+            Poll::Pending => self.transfer.pending(Instant::now()),
+            Poll::Ready(Ok(())) if buf.filled().len() > before => {
                 let now = Instant::now();
-                if self.first_downstream.is_none() {
-                    self.first_downstream = Some(now);
+                self.confirm_winner();
+                let sent = self.pending_write.take();
+                if !self.downstream_seen {
+                    self.downstream_seen = true;
                     self.decision.first_response();
-                    // Idle browser preconnects and user think time before the
-                    // first write have no request/response latency sample.
-                    if let Some(sent) = self.last_write {
+                    if let Some(sent) = sent {
                         self.groups.observe_smart(
                             &self.candidate,
                             SmartObservation::FirstResponse(now.saturating_duration_since(sent)),
                         );
                     }
                 }
-                if self.bytes < TRANSFER_SAMPLE {
-                    self.bytes = self.bytes.saturating_add(n);
-                    if self.bytes >= TRANSFER_SAMPLE {
-                        let elapsed =
-                            now.saturating_duration_since(self.first_downstream.unwrap_or(now));
-                        if self.last_write.is_some() {
-                            self.groups.observe_smart(
-                                &self.candidate,
-                                SmartObservation::Transfer {
-                                    bytes: self.bytes,
-                                    elapsed,
-                                },
-                            );
-                        }
+                if self.transfer.bytes != 0 || sent.is_some() {
+                    if let Some(sample) = self.transfer.received(buf.filled().len() - before, now) {
+                        self.groups.observe_smart(&self.candidate, sample);
                         self.decision.transfer();
                     }
                 }
             }
-        } else if let Poll::Ready(Err(error)) = &poll {
-            if !self.read_failed
-                && self.last_write.is_some()
-                && self.first_downstream.is_none()
-                && matches!(
-                    error.kind(),
-                    io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::ConnectionAborted
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::InvalidData
-                )
+            Poll::Ready(Err(error))
+                if self.pending_write.is_some()
+                    || (self.transfer.bytes > 0
+                        && matches!(
+                            error.kind(),
+                            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                        )) =>
             {
-                self.read_failed = true;
-                self.groups
-                    .observe_smart(&self.candidate, SmartObservation::TargetFailure);
+                self.payload_failure(error)
             }
+            _ => {}
         }
         poll
     }
@@ -416,15 +499,32 @@ impl AsyncWrite for ObservedStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let result = Pin::new(&mut self.stream).poll_write(cx, buf);
-        if matches!(result, Poll::Ready(Ok(n)) if n > 0) && self.first_downstream.is_none() {
-            self.last_write = Some(Instant::now());
+        let poll = Pin::new(&mut self.stream).poll_write(cx, buf);
+        match &poll {
+            Poll::Ready(Ok(n)) if *n > 0 => {
+                self.confirm_winner();
+                self.pending_write = Some(Instant::now());
+                // A new upstream direction could be another request on the
+                // same tunnel. Never include the previous response or idle.
+                self.transfer.restart();
+            }
+            Poll::Ready(Err(error)) if !buf.is_empty() => self.payload_failure(error),
+            Poll::Ready(Ok(0)) if !buf.is_empty() => {
+                self.payload_failure(&io::ErrorKind::WriteZero.into())
+            }
+            _ => {}
         }
-        result
+        poll
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
+        let poll = Pin::new(&mut self.stream).poll_flush(cx);
+        if let Poll::Ready(Err(error)) = &poll {
+            if self.pending_write.is_some() {
+                self.payload_failure(error);
+            }
+        }
+        poll
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -465,6 +565,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn transfer_uses_one_active_response_and_excludes_user_and_receiver_idle() {
+        let now = Instant::now();
+        let mut window = TransferWindow::default();
+        assert!(window.received(1, now).is_none());
+        window.pending(now);
+        // The client asks for a second object after thinking for a long time.
+        let next = now + Duration::from_secs(3);
+        window.restart();
+        assert!(window.received(TRANSFER_SAMPLE / 2, next).is_none());
+        // The receiver takes time consuming the first half before polling.
+        window.pending(next + Duration::from_secs(2));
+        let end = next + Duration::from_millis(2070);
+        assert!(matches!(window.received(TRANSFER_SAMPLE / 2, end),
+            Some(SmartObservation::Transfer { bytes: TRANSFER_SAMPLE, elapsed }) if elapsed == Duration::from_millis(70)));
+        // Without a client request, discontinuous reads still cannot combine.
+        let mut idle = TransferWindow::default();
+        assert!(idle.received(TRANSFER_SAMPLE / 2, now).is_none());
+        idle.pending(now);
+        assert!(idle.received(TRANSFER_SAMPLE / 2, next).is_none());
+    }
+
     #[tokio::test]
     async fn nested_budget_and_real_downstream_stages_follow_only_the_opened_stream() {
         let port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -496,6 +618,19 @@ mod tests {
         drop(held);
         assert!(groups.try_smart_backup(alt).is_some());
 
+        let baseline = || plan("Inner").primary.smart[0].dial_baseline;
+        let millis = Duration::from_millis;
+        observe_setup(&groups, &inner.primary, DialSetup::Fresh, millis(180));
+        for setup in [DialSetup::Reused, DialSetup::Reused, DialSetup::Unknown] {
+            observe_setup(&groups, &inner.primary, setup, millis(2));
+        }
+        assert!(
+            baseline().is_none(),
+            "reused opens cannot enable a cold hedge"
+        );
+        observe_setup(&groups, &inner.primary, DialSetup::Fresh, millis(160));
+        assert!(baseline().unwrap() >= millis(160));
+
         let candidate = inner.primary;
         let make_stream = || {
             let (upstream, peer) = tokio::io::duplex(16 * 1024);
@@ -506,10 +641,11 @@ mod tests {
                     groups: groups.clone(),
                     candidate: candidate.clone(),
                     decision: decision.clone(),
-                    last_write: None,
-                    first_downstream: None,
-                    bytes: 0,
-                    read_failed: false,
+                    pending_write: None,
+                    downstream_seen: false,
+                    transfer: Default::default(),
+                    failure_reported: false,
+                    promote_backup: false,
                 },
                 peer,
                 decision,
@@ -533,6 +669,10 @@ mod tests {
             "first_downstream"
         );
         assert_eq!(groups.group_status("Inner").unwrap().now, candidate.leaf);
+        // A later request on this same stream must start a new bulk window.
+        assert_eq!(stream.transfer.bytes, 1);
+        stream.write_all(b"GET").await.unwrap();
+        assert_eq!(stream.transfer.bytes, 0);
         let chunk = [1; 4096];
         let mut received = [0; 4096];
         for _ in 0..TRANSFER_SAMPLE / chunk.len() {
@@ -543,6 +683,28 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&decision).unwrap()["phase"],
             "transfer"
+        );
+        let (mut broken, peer, _) = make_stream();
+        drop(peer);
+        assert_eq!(
+            broken.write(b"submit").await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert!(broken.failure_reported);
+        let (mut buffered, peer, _) = make_stream();
+        buffered.stream = Box::new(tokio::io::BufStream::new(buffered.stream));
+        drop(peer);
+        buffered.write_all(b"buffered upload").await.unwrap();
+        assert!(!buffered.failure_reported);
+        assert_eq!(
+            buffered.flush().await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert!(buffered.failure_reported);
+        assert_ne!(
+            plan("Inner").primary.leaf,
+            candidate.leaf,
+            "future requests avoid the failed write"
         );
         kernel.stop().unwrap();
     }
