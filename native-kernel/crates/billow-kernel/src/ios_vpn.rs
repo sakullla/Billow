@@ -348,6 +348,21 @@ pub extern "C" fn billow_ios_vpn_network_changed() {
     }
 }
 
+/// Host lifecycle events: 0 is an explicit loss of path, 1 a route change, 2 wake, 3 sleep.
+#[no_mangle]
+pub extern "C" fn billow_ios_vpn_network_event(kind: i32) {
+    use crate::network_lifecycle::NetworkEvent;
+    let event = match kind {
+        0 => NetworkEvent::Offline,
+        1 => NetworkEvent::Changed,
+        2 => NetworkEvent::Resume,
+        3 => NetworkEvent::Sleep,
+        _ => return,
+    };
+    let tunnel = lock().tunnel.clone();
+    if let Some(tunnel) = tunnel { tunnel.network_event(event); }
+}
+
 /// `void billow_ios_vpn_stop(void)`: stops the data plane and the engine and
 /// releases every buffer.
 #[no_mangle]

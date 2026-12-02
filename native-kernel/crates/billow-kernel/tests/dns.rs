@@ -3020,3 +3020,39 @@ async fn fake_ip_rules_choose_real_answers_and_restore_fake_ip_across_restart() 
     kernel.stop().unwrap();
     let _ = std::fs::remove_dir_all(path);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn smart_failed_doh_for_one_site_preserves_other_resolvers_and_real_traffic() {
+    let bad = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bad_port = bad.local_addr().unwrap().port();
+    let failed_handshakes = Arc::new(AtomicU64::new(0));
+    let count = failed_handshakes.clone();
+    let blocker = tokio::spawn(async move {
+        while let Ok((stream, _)) = bad.accept().await {
+            count.fetch_add(1, Ordering::Relaxed);
+            drop(stream);
+        }
+    });
+    let dns = spawn_udp_dns(answer_map(&[("reachable.test", IpAddr::from([127, 0, 0, 1]))]));
+    let echo = spawn_endpoint(EchoMode::Echo).await;
+    let yaml = format!("mixed-port: {}\nipv6: false\ndns:\n  enable: true\n  ipv6: false\n  nameserver: ['udp://127.0.0.1:{}']\n  direct-nameserver-follow-policy: true\n  nameserver-policy:\n    broken.test: ['https://127.0.0.1:{bad_port}/dns-query']\nproxy-groups:\n  - {{name: S, type: smart, proxies: [DIRECT], url: 'http://127.0.0.1:1/status', interval: 3600}}\nrules: ['MATCH,S']\n",
+        free_port(), dns.port);
+    let mut kernel = start_kernel(&yaml);
+    let port = echo.port;
+    let bad = tokio::time::timeout(Duration::from_secs(8),
+        http_connect(kernel.listen_addr(), &format!("broken.test:{port}"))).await.unwrap();
+    assert!(bad.is_err() || !bad.unwrap().1.contains("200"));
+    assert!(failed_handshakes.load(Ordering::Relaxed) > 0);
+    for _ in 0..2 {
+        let (mut flow, status) = http_connect(kernel.listen_addr(), &format!("reachable.test:{port}")).await.unwrap();
+        assert!(status.contains("200"), "{status}");
+        flow.write_all(b"hello").await.unwrap();
+        let mut got = [0u8; 5];
+        flow.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"hello");
+    }
+    assert!(dns.a_queries.load(Ordering::Relaxed) > 0);
+    assert_eq!(echo.connections.load(Ordering::Relaxed), 2);
+    kernel.stop().unwrap();
+    blocker.abort();
+}

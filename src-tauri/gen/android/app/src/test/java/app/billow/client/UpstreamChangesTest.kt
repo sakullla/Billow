@@ -23,7 +23,8 @@ class UpstreamChangesTest {
         val changes = UpstreamChanges(null)
         assertTrue(changes.available(1))
         assertTrue(changes.lost(1))
-        assertNull(changes.takePending())
+        assertEquals(UpstreamChange.OFFLINE, changes.takePending())
+        assertFalse(changes.lost(1))
         assertTrue(changes.available(1))
         assertEquals(UpstreamChange.ROUTE, changes.takePending())
     }

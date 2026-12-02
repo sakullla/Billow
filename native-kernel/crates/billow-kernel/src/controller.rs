@@ -1036,6 +1036,7 @@ enum Route {
     ConfigsPatch,
     DnsQuery,
     CacheFlush { fake_ip: bool },
+    Network(crate::network_lifecycle::NetworkEvent),
     ReclaimMemory,
     Proxies,
     ProxyGet(String),
@@ -1051,6 +1052,7 @@ enum Route {
     Rules,
     Connections,
     ConnectionDeleteAll,
+    SmartCacheClear,
     ConnectionDelete(String),
     ProxyProviders,
     ProxyProviderGet(String),
@@ -1148,6 +1150,10 @@ impl Route {
                     Ok(answer) => Response::json(200, "OK", answer),
                     Err(error) => Response::message(500, "Internal Server Error", error.to_string()),
                 }
+            }
+            Route::Network(event) => {
+                core.network_event(*event);
+                Response::empty(204, "No Content")
             }
             Route::CacheFlush { fake_ip } => {
                 if let Some(dns) = &core.runtime.snapshot().dns {
@@ -1250,6 +1256,21 @@ impl Route {
                 Response::json(200, "OK", json!({ "rules": rules }))
             }
             Route::Connections => Response::json(200, "OK", connections_json(core)),
+            Route::SmartCacheClear => {
+                let core = core.clone();
+                let expected = match request.header("x-billow-smart-profile") {
+                    None => None,
+                    Some(encoded) => match URL_SAFE_NO_PAD.decode(encoded).ok().and_then(|v| String::from_utf8(v).ok()) {
+                        Some(id) if !id.is_empty() && id.len() <= 2048 => Some(id),
+                        _ => return Response::message(400, "Bad Request", "invalid profile identity"),
+                    }
+                };
+                match tokio::task::spawn_blocking(move || core.clear_smart_history(expected.as_deref())).await {
+                    Ok(Ok(true)) => Response::empty(204, "No Content"),
+                    Ok(Ok(false)) => Response::message(409, "Conflict", "the active profile changed"),
+                    _ => Response::message(500, "Internal Server Error", "Smart history could not be cleared on disk"),
+                }
+            }
             Route::ConnectionDeleteAll => {
                 core.connections.close_all();
                 #[cfg(feature = "device-vpn")]
@@ -1455,7 +1476,12 @@ fn resolve_route(request: &Request, parts: &[String]) -> Result<Route, Response>
             // capability instead of a silent success.
             Err(Response::not_found())
         }
+        [network, event] if network == "network" => {
+            let event = crate::network_lifecycle::NetworkEvent::parse(event).ok_or_else(Response::not_found)?;
+            matched(Route::Network(event), &["POST"])
+        }
         [dns, query] if dns == "dns" && query == "query" => matched(Route::DnsQuery, &["GET"]),
+        [cache, smart] if cache == "cache" && smart == "smart" => matched(Route::SmartCacheClear, &["DELETE"]),
         [cache, which, flush] if cache == "cache" && flush == "flush" && matches!(which.as_str(), "dns" | "fakeip") => {
             matched(Route::CacheFlush { fake_ip: which == "fakeip" }, &["POST"])
         }
@@ -2299,6 +2325,8 @@ fn rule_providers_map(runtime: &crate::engine::RuntimeSnapshot) -> Map<String, V
 #[serde(rename_all = "camelCase")]
 struct ConnectionsSnapshot {
     connections: ConnectionRows,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    smart_events: Vec<crate::groups::SmartEvent>,
     download_total: u64,
     memory: u64,
     upload_total: u64,
@@ -2322,6 +2350,7 @@ impl Serialize for ConnectionRows {
 fn connections_json(core: &ControlCore) -> ConnectionsSnapshot {
     let stats = core.counters.snapshot();
     ConnectionsSnapshot {
+        smart_events: core.runtime.snapshot().groups.smart_events(),
         connections: ConnectionRows {
             entries: core.connections.snapshot(),
             dns_mode: core.runtime.snapshot().config.dns.enhanced_mode.as_str(),

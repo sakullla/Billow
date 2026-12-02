@@ -60,6 +60,7 @@ int32_t billow_ios_vpn_write_batch(const void *batch, billow_ios_visit_batch_fn 
 
 // Drop flows and DNS transport state tied to the previous network.
 void billow_ios_vpn_network_changed(void);
+void billow_ios_vpn_network_event(int32_t kind);
 
 // Stops the tunnel, joins its threads and releases all buffers. No callback
 // or packet pointer from earlier calls may be used afterwards.

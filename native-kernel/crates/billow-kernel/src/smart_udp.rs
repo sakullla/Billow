@@ -489,6 +489,7 @@ impl UdpFlow {
         }
         self.observe(SmartObservation::TargetFailure);
         self.0.decision.udp_failed();
+        self.0.groups.record_candidate_event(self.candidate(), "failed", "transport_failed");
     }
 
     pub(crate) fn end(&self) {

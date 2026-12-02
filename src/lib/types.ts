@@ -84,6 +84,11 @@ export interface SmartDecision {
   phase: string
 }
 
+export interface SmartEvent extends SmartDecision {
+  time_ms: number
+  count: number
+}
+
 export interface ConnectionRow {
   smartDecision?: SmartDecision
   id: string
@@ -649,6 +654,7 @@ export interface Snapshot {
   kernel_uptime_secs: number | null
   connections: ConnectionRow[]
   /** Open connections the kernel reported, even if the list keeps only 500 rows. */
+  smart_events: SmartEvent[]
   connection_total: number
   /** Set when `/connections` could not be read; an empty list is not a failure. */
   connections_error: string | null
@@ -1261,6 +1267,7 @@ export function emptySnapshot(): Snapshot {
     kernel_memory: null,
     kernel_uptime_secs: null,
     connections: [],
+    smart_events: [],
     connection_total: 0,
     connections_error: null,
     logs: [],
@@ -1791,6 +1798,12 @@ export function normalizeSnapshot(raw: unknown): Snapshot {
         download: num(row.download) ?? 0,
         start: str(row.start),
       }
+    }),
+    smart_events: list(source.smart_events).slice(0, 48).flatMap((item) => {
+      const row = obj(item)
+      if (!str(row.phase) || !str(row.reason) || num(row.time_ms) == null) return []
+      return [{ group: str(row.group), member: str(row.member), phase: str(row.phase), reason: str(row.reason),
+        time_ms: num(row.time_ms)!, count: num(row.count) ?? 1 }]
     }),
     connection_total: num(source.connection_total) ?? 0,
     connections_error: optStr(source.connections_error),

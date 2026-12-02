@@ -161,9 +161,26 @@ final class RustTunnelProvider: NEPacketTunnelProvider {
     private func startPathMonitor() {
         let monitor = TunnelPathMonitor()
         pathMonitor = monitor
-        monitor.start(on: commandQueue) { [weak self] in
+        monitor.start(on: commandQueue, offline: { [weak self] in
+            guard let self, !self.stopping else { return }
+            billow_rust_kernel_network_event(0)
+        }) { [weak self] in
             guard let self, !self.stopping else { return }
             billow_rust_kernel_network_changed()
+        }
+    }
+
+    override func sleep(completionHandler: @escaping () -> Void) {
+        commandQueue.async { [weak self] in
+            if let self, !self.stopping { billow_rust_kernel_network_event(3) }
+            completionHandler()
+        }
+    }
+
+    override func wake() {
+        commandQueue.async { [weak self] in
+            guard let self, !self.stopping else { return }
+            billow_rust_kernel_network_event(2)
         }
     }
 

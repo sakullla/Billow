@@ -128,7 +128,7 @@ struct TunnelPathChanges<Route: Equatable> {
     enum Action { case none, cancel, schedule }
     private var applied: Route?
     private var pending: Route?
-    private var offline = false
+    private(set) var offline = false
 
     mutating func observe(_ route: Route?) -> Action {
         guard let route else {
@@ -151,6 +151,8 @@ struct TunnelPathChanges<Route: Equatable> {
         return .schedule
     }
 
+    mutating func cancelPending() { pending = nil }
+
     mutating func apply() {
         applied = pending
         pending = nil
@@ -164,10 +166,19 @@ final class TunnelPathMonitor {
     private var changes = TunnelPathChanges<TunnelRoute>()
     private var pending: DispatchWorkItem?
 
-    func start(on queue: DispatchQueue, recovery: @escaping () -> Void) {
+    func start(on queue: DispatchQueue, offline: @escaping () -> Void = {}, recovery: @escaping () -> Void) {
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
-            switch self.changes.observe(path.status == .satisfied ? TunnelRoute(path) : nil) {
+            guard path.status != .requiresConnection else {
+                self.pending?.cancel()
+                self.pending = nil
+                self.changes.cancelPending()
+                return
+            }
+            let firstLoss = path.status == .unsatisfied && !self.changes.offline
+            let action = self.changes.observe(path.status == .satisfied ? TunnelRoute(path) : nil)
+            if firstLoss { offline() }
+            switch action {
             case .none: return
             case .cancel:
                 self.pending?.cancel()

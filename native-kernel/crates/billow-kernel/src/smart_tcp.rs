@@ -40,7 +40,7 @@ impl FlowDecision {
             reason: if backup {
                 "backup"
             } else {
-                token.reason.as_str()
+                token.decision_reason()
             },
             phase: Arc::new(AtomicU8::new(0)),
         })
@@ -102,11 +102,24 @@ pub(crate) struct OpenedTcp {
 pub(crate) enum TcpDialFailure {
     #[error("{label}: {source}")]
     Direct { label: String, source: DialError },
+    #[error("{label}: {source}")]
+    Proxy { label: String, source: DialError },
     #[error("{0}")]
     Other(String),
 }
 
 impl TcpDialFailure {
+    fn phase(&self) -> &'static str {
+        match self {
+            Self::Proxy { source, .. } | Self::Direct { source, .. } => match source {
+                DialError::Resolve { .. } | DialError::DirectResolveTimeout(_) => "dns_failed",
+                DialError::Handshake { .. } => "handshake_failed",
+                _ => "transport_failed",
+            },
+            Self::Other(_) => "dial",
+        }
+    }
+
     #[cfg(feature = "device-vpn")]
     pub(crate) fn is_lan_echo_refusal(&self, dst: SocketAddr) -> bool {
         let local = match dst.ip().to_canonical() {
@@ -229,7 +242,7 @@ async fn open(
                             source: error,
                         })
                     } else {
-                        Err(TcpDialFailure::Other(format!("{}: {error}", proxy.name)))
+                        Err(TcpDialFailure::Proxy { label: proxy.name.clone(), source: error })
                     }
                 }
             }
@@ -271,9 +284,49 @@ fn observe_setup(
 /// A port-reachable proxy can require the first real write before it verifies
 /// the remote service. Returning its stream commits the winner; read/write
 /// errors after this point are never handed back to the dial coordinator.
-pub(crate) async fn dial(
+pub(crate) fn dial<'a>(
+    session: &'a SessionContext,
+    plan: &'a DialPlan,
+    host: &'a str,
+    ip: Option<IpAddr>,
+    port: u16,
+    deadline: Instant,
+) -> impl std::future::Future<Output = Result<OpenedTcp, TcpDialFailure>> + 'a {
+    // Construct before polling. A client may already have closed when the
+    // inbound's biased select first polls, without starting either dial.
+    struct Pending<'a> {
+        groups: &'a GroupRegistry,
+        route: &'a DialCandidate,
+        finished: bool,
+    }
+    impl Drop for Pending<'_> {
+        fn drop(&mut self) {
+            if !self.finished {
+                self.groups.record_candidate_event(self.route, "cancelled", "dial");
+            }
+        }
+    }
+    let pending = Pending { groups: &session.runtime.groups, route: &plan.primary, finished: false };
+    async move {
+        let mut pending = pending;
+        let result = dial_candidates(session, plan, host, ip, port, deadline).await;
+        pending.finished = true;
+        if let Err(error) = &result {
+            let last = match error {
+                TcpDialFailure::Proxy { label, .. } | TcpDialFailure::Direct { label, .. } => {
+                    plan.backup.as_ref().filter(|c| c.leaf == *label).unwrap_or(&plan.primary)
+                }
+                _ => &plan.primary,
+            };
+            session.runtime.groups.record_candidate_event(last, "exhausted", error.phase());
+        }
+        result
+    }
+}
+
+async fn dial_candidates(
     session: &SessionContext,
-    plan: DialPlan,
+    plan: &DialPlan,
     host: &str,
     ip: Option<IpAddr>,
     port: u16,
@@ -281,7 +334,7 @@ pub(crate) async fn dial(
 ) -> Result<OpenedTcp, TcpDialFailure> {
     let groups = &session.runtime.groups;
     let DialPlan { primary, backup } = plan;
-    let primary_dial = open(session, &primary, host, ip, port, deadline);
+    let primary_dial = open(session, primary, host, ip, port, deadline);
     tokio::pin!(primary_dial);
     let backup = backup.as_ref().filter(|_| {
         std::env::var_os("BILLOW_SMART_DISABLE_BACKUP").as_deref()
@@ -306,7 +359,7 @@ pub(crate) async fn dial(
             _ = tokio::time::sleep_until(wake) => None,
         };
         match first {
-            Some(Ok(conn)) => (conn, &primary, false),
+            Some(Ok(conn)) => (conn, primary, false),
             Some(Err(error)) => {
                 let Some(_slots) = groups.try_smart_backup(alt) else {
                     return Err(error);
@@ -327,21 +380,21 @@ pub(crate) async fn dial(
                     tokio::select! {
                         biased;
                         result = &mut primary_dial => match result {
-                            Ok(conn) => (conn, &primary, false),
+                            Ok(conn) => (conn, primary, false),
                             Err(_) => (alternate_dial.await?, alt, true),
                         },
                         result = &mut alternate_dial => match result {
                             Ok(conn) => (conn, alt, true),
-                            Err(_) => (primary_dial.await?, &primary, false),
+                            Err(_) => (primary_dial.await?, primary, false),
                         },
                     }
                 } else {
-                    (primary_dial.await?, &primary, false)
+                    (primary_dial.await?, primary, false)
                 }
             }
         }
     } else {
-        (primary_dial.await?, &primary, false)
+        (primary_dial.await?, primary, false)
     };
     let mut chains = vec![chosen.leaf.clone()];
     chains.extend(chosen.path.iter().rev().cloned());

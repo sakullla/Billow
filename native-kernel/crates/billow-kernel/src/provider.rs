@@ -58,8 +58,29 @@ pub struct ProviderUpdate {
 #[derive(Debug)]
 pub struct ProxyProviderSnapshot {
     pub generation: u64,
+    // An unchanged refresh keeps every active Smart UDP socket. Allocate
+    // per-member revisions only after the first actual membership change.
+    smart_revisions: Option<Arc<BTreeMap<String, u64>>>,
     pub proxies: Vec<Proxy>,
     pub updated_at: SystemTime,
+}
+
+impl ProxyProviderSnapshot {
+    pub(crate) fn smart_revision(&self, member: &str) -> Option<u64> {
+        self.smart_revisions.as_ref().map_or(Some(1), |revisions| revisions.get(member).copied())
+    }
+
+    fn updated_revisions(&self, next: &[Proxy]) -> Arc<BTreeMap<String, u64>> {
+        let old: BTreeMap<_, _> = self.proxies.iter().map(|proxy| (proxy.name.as_str(), proxy)).collect();
+        Arc::new(next.iter().map(|proxy| {
+            let revision = if old.get(proxy.name.as_str()).copied() == Some(proxy) {
+                self.smart_revision(&proxy.name).unwrap_or(self.generation + 1)
+            } else {
+                self.generation + 1
+            };
+            (proxy.name.clone(), revision)
+        }).collect())
+    }
 }
 
 #[derive(Debug)]
@@ -110,6 +131,7 @@ pub struct RuleProviders {
     commits: Mutex<ProviderCommits>,
     proxy_slots: BTreeMap<String, Arc<ProxyProviderSlot>>,
     proxy_changes: tokio::sync::watch::Sender<()>,
+    smart_groups: Mutex<std::sync::Weak<crate::groups::GroupRegistry>>,
 }
 
 #[derive(Debug, Default)]
@@ -130,6 +152,10 @@ impl ProviderCommits {
 impl RuleProviders {
     pub(crate) fn lock_commits(&self) -> std::sync::MutexGuard<'_, ProviderCommits> {
         self.commits.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn watch_smart_members(&self, groups: &Arc<crate::groups::GroupRegistry>) {
+        *self.smart_groups.lock().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(groups);
     }
 
     pub(crate) fn proxy_changes(&self) -> tokio::sync::watch::Receiver<()> {
@@ -256,13 +282,24 @@ impl RuleProviders {
                 ConfigError::Unsupported(format!("proxy-provider '{name}': {error}"))
             })?;
         }
+        let groups = self.smart_groups.lock().unwrap_or_else(|p| p.into_inner()).upgrade();
+        let previous = slot.snapshot();
+        let old_catalog = groups.as_ref().filter(|_| previous.proxies != proxies)
+            .map(|groups| groups.smart_membership());
+        let smart_revisions = if old_catalog.is_some() {
+            Some(previous.updated_revisions(&proxies))
+        } else {
+            previous.smart_revisions.clone()
+        };
         let entries = proxies.len();
         let generation = slot.replace_next(ProxyProviderSnapshot {
             generation: 0,
+            smart_revisions,
             proxies,
             updated_at: SystemTime::now(),
         });
         commit.revision += 1;
+        if let (Some(groups), Some(before)) = (groups, old_catalog) { groups.smart_members_changed(before); }
         self.proxy_changes.send_replace(());
         Ok(ProviderUpdate {
             name: name.to_string(),
@@ -524,6 +561,7 @@ pub fn finish(
                 provider.clone(),
                 ProxyProviderSnapshot {
                     generation: 1,
+                    smart_revisions: None,
                     proxies,
                     updated_at: SystemTime::now(),
                 },
@@ -538,6 +576,7 @@ pub fn finish(
         slots,
         proxy_slots,
         proxy_changes: tokio::sync::watch::channel(()).0,
+        smart_groups: Mutex::default(),
     }))
 }
 

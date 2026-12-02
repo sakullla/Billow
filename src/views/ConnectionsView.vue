@@ -1213,6 +1213,17 @@ function speedDisplay(row: ConnectionRow): { text: string; idle: boolean; upOnly
       </div>
     </header>
 
+    <details v-if="snap.smart_events.length" class="small" data-testid="smart-route-events">
+      <summary>{{ tr('近期 Smart 诊断') }} ({{ snap.smart_events.length }})</summary>
+      <ul>
+        <li v-for="(event, index) in snap.smart_events" :key="index">
+          <time>{{ formatClock(event.time_ms) }}</time>
+          {{ [event.group, event.member, smartDecisionLabel(event.reason, 'reason'), smartDecisionLabel(event.phase, 'phase')].filter(Boolean).join(' · ') }}
+          <span v-if="event.count > 1">× {{ event.count }}</span>
+        </li>
+      </ul>
+    </details>
+
     <div v-if="showToolbar" class="toolbar conn-toolbar" data-testid="connection-toolbar">
       <Segmented
         :model-value="tab"

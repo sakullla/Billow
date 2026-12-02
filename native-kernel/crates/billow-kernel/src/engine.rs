@@ -39,6 +39,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Options a host can set beyond [`Limits`].
 #[derive(Debug, Clone, Default)]
 pub struct KernelOptions {
+    /// Standalone configuration identity, independent of its mutable YAML content.
+    pub smart_profile_id: Option<String>,
     /// Directory that holds the selection cache (`cache.yaml`). `None`
     /// disables `profile.store-selected` persistence; the kernel warns when the
     /// configuration asks for it. The CLI and T25 pass the configuration
@@ -51,6 +53,16 @@ pub struct KernelOptions {
 }
 
 impl KernelOptions {
+    fn smart_profile<'a>(&'a self, config: &'a Config) -> Option<&'a str> {
+        self.smart_profile_id.as_deref().or(config.profile.smart_profile_id.as_deref())
+    }
+
+    fn attach_smart_history(&self, runtime: &RuntimeSnapshot) {
+        if let (Some(dir), Some(id)) = (&self.cache_dir, self.smart_profile(&runtime.config)) {
+            runtime.groups.attach_smart_history(dir, id);
+        }
+    }
+
     fn fake_ip_cache_path(&self, config: &Config) -> Option<PathBuf> {
         self.cache_dir
             .as_ref()
@@ -462,6 +474,27 @@ pub(crate) struct ConfigPatch {
 }
 
 impl ControlCore {
+    #[cfg(feature = "desktop-tun")]
+    pub(crate) fn auto_tun_binding(&self) -> Option<(String, Option<String>)> {
+        let tun = self.desktop_tun.lock().unwrap_or_else(|p| p.into_inner());
+        let lifecycle = tun.as_ref()?;
+        let current = lifecycle.config.as_ref()?;
+        if !current.tun.auto_detect_interface { return None; }
+        let active = lifecycle.active.as_ref()?;
+        Some((active.device_name().to_owned(), active.bound_interface().map(str::to_owned)))
+    }
+
+    #[cfg(feature = "desktop-tun")]
+    pub(crate) fn refresh_auto_tun_interface(&self, snapshot: &Arc<RuntimeSnapshot>, device: &str, interface: &str) -> bool {
+        let _guard = self.reload_lock.lock().unwrap_or_else(|p| p.into_inner());
+        if device == interface || !Arc::ptr_eq(snapshot, &self.runtime.snapshot()) { return false; }
+        let mut tun = self.desktop_tun.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(active) = tun.as_mut().and_then(|t| t.active.as_mut()) else { return false; };
+        if !snapshot.config.tun.auto_detect_interface || active.device_name() != device { return false; }
+        active.refresh_auto_interface(interface);
+        true
+    }
+
     pub fn identity(&self) -> Identity {
         self.identity
             .read()
@@ -552,6 +585,14 @@ impl ControlCore {
             let _ = stop.send(true);
         }
         provider_commit.retired = true;
+        let same_profile = self.options.smart_profile(&current.config) == self.options.smart_profile(&next.config);
+        next.groups.inherit_smart_network(&current.groups);
+        if same_profile && current.groups.has_smart() && next.groups.has_smart() {
+            current.groups.transfer_smart_to(&next.groups);
+        } else {
+            current.groups.retire_smart();
+            self.options.attach_smart_history(&next);
+        }
         let old = self.runtime.replace(next.clone());
         installed_caches.commit();
         drop(provider_commit);
@@ -580,6 +621,30 @@ impl ControlCore {
         });
         drop(old);
         Ok(())
+    }
+
+    pub(crate) fn clear_smart_history(&self, expected_profile: Option<&str>) -> std::io::Result<bool> {
+        let _guard = self.reload_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let runtime = self.runtime.snapshot();
+        if expected_profile.is_some() && expected_profile != self.options.smart_profile(&runtime.config) {
+            return Ok(false);
+        }
+        runtime.groups.clear_smart().map(|()| true)
+    }
+
+    pub(crate) fn suspend_smart_probes(&self) {
+        let _guard = self.reload_lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.runtime.snapshot().groups.suspend_health_probes();
+    }
+
+    pub(crate) fn resume_smart_network(&self) {
+        let _guard = self.reload_lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.runtime.snapshot().groups.resume_smart_network();
+    }
+
+    pub(crate) fn set_smart_network(&self, online: bool) {
+        let _guard = self.reload_lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.runtime.snapshot().groups.set_smart_network(online);
     }
 
     fn session_for(&self, runtime: Arc<RuntimeSnapshot>) -> Arc<SessionContext> {
@@ -783,6 +848,10 @@ impl Kernel {
             }
         };
         let local = listeners.primary.local_addr().expect("bound listener");
+        options.attach_smart_history(&runtime);
+        if std::env::var_os("BILLOW_NETWORK_OFFLINE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            runtime.groups.set_smart_network(false);
+        }
         let (listener_updates, listener_rx) = watch::channel(Some(Arc::new(listeners)));
         let (dns_updates, dns_rx) = watch::channel(dns_listeners);
         let shared_for_thread = shared.clone();
@@ -1027,6 +1096,7 @@ impl Kernel {
         {
             let _guard = self.control.reload_lock.lock().unwrap_or_else(|error| error.into_inner());
             self.control.runtime_handle.lock().unwrap_or_else(|error| error.into_inner()).take();
+            self.control.runtime.snapshot().groups.retire_smart();
             #[cfg(feature = "desktop-tun")]
             drop(self.control.desktop_tun.lock().unwrap_or_else(|error| error.into_inner()).take());
             self.control.listener_updates.send_replace(None);
@@ -2139,7 +2209,7 @@ async fn serve_request(
             debug!(session = id, target = %authority, "client aborted while dialing");
             return Err(SessionOutcome::Failed);
         }
-        result = crate::smart_tcp::dial(context, plan, &host, ip, request.port, deadline) => result,
+        result = crate::smart_tcp::dial(context, &plan, &host, ip, request.port, deadline) => result,
     };
     let opened = match dialed {
         Ok(opened) => opened,

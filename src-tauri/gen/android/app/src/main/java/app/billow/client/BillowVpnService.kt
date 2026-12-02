@@ -205,9 +205,11 @@ class BillowVpnService : VpnService() {
         // Our UID bypasses the tunnel, so our default network carries the upstream sockets.
         // Seed before registration to distinguish an offline start from the initial replay.
         try {
-            val callback = DefaultNetworkCallback(cm.activeNetwork?.networkHandle)
+            val initial = cm.activeNetwork
+            val callback = DefaultNetworkCallback(initial?.networkHandle)
             cm.registerDefaultNetworkCallback(callback)
             networkCallback = callback
+            BillowVpnBridge.reportNetworkChanged(if (initial == null) UpstreamChange.OFFLINE else UpstreamChange.INITIAL_ONLINE)
         } catch (_: RuntimeException) {
             // Keep the tunnel usable if the system refuses the callback.
         }
@@ -224,9 +226,7 @@ class BillowVpnService : VpnService() {
                     PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
                         if (Build.VERSION.SDK_INT < 23) return
                         val power = context.getSystemService(PowerManager::class.java) ?: return
-                        if (!power.isDeviceIdleMode) {
-                            BillowVpnBridge.checkHealthOnResume()
-                        }
+                        BillowVpnBridge.reportNetworkChanged(if (power.isDeviceIdleMode) UpstreamChange.SLEEP else UpstreamChange.RESUME)
                     }
                 }
             }
@@ -306,7 +306,7 @@ class BillowVpnService : VpnService() {
             synchronized(this@BillowVpnService) {
                 if (networkCallback !== this) return
                 val change = changes.takePending() ?: return
-                BillowVpnBridge.reportNetworkChanged(change == UpstreamChange.ROUTE)
+                BillowVpnBridge.reportNetworkChanged(change)
             }
         }
     }
@@ -412,9 +412,9 @@ class BillowVpnBridge {
 
         /** A route change invalidates upstream sockets. A DNS-only change preserves them. */
         @JvmStatic
-        fun reportNetworkChanged(routeChanged: Boolean) {
+        internal fun reportNetworkChanged(change: UpstreamChange) {
             try {
-                nativeNetworkChanged(if (routeChanged) 1 else 0)
+                nativeNetworkChanged(change.code)
             } catch (_: Throwable) {
             }
         }

@@ -737,8 +737,10 @@ pub struct ProxyGroup {
 }
 
 /// `profile` (the selection cache switch; `store-fake-ip` belongs to DNS/T22).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileConfig {
+    /// Stable local Billow profile ID stamped after subscription overrides.
+    pub smart_profile_id: Option<String>,
     pub store_selected: bool,
     pub store_fake_ip: bool,
 }
@@ -747,6 +749,7 @@ impl Default for ProfileConfig {
     fn default() -> Self {
         // Pinned `DefaultRawConfig` sets StoreSelected: true, StoreFakeIP: false.
         ProfileConfig {
+            smart_profile_id: None,
             store_selected: true,
             store_fake_ip: false,
         }
@@ -3000,7 +3003,13 @@ fn parse_profile(
             "store-fake-ip" => {
                 profile.store_fake_ip = yaml_bool(item, path, "profile.store-fake-ip")?
             }
-            // Pinned `RawProfile` declares exactly these two keys; its decoder
+            "x-billow-profile-id" => {
+                profile.smart_profile_id = item.as_str().filter(|value| {
+                    !value.is_empty() && value.len() <= 128
+                        && value.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+                }).map(str::to_owned);
+            }
+            // Pinned `RawProfile` declares two standard keys; its decoder
             // tolerates extra keys, so they are ignored the same way.
             _ => {}
         }

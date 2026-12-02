@@ -31,6 +31,7 @@ int32_t billow_rust_kernel_start(void *ctx, char *home, billow_rust_write_fn wri
 int32_t billow_rust_kernel_write(const void *packet, uint32_t length);
 int32_t billow_rust_kernel_write_batch(const void *batch, billow_ios_visit_batch_fn visit);
 void billow_rust_kernel_network_changed(void);
+void billow_rust_kernel_network_event(int32_t kind);
 // Polls egress when the callback route is not used (tests/diagnostics).
 // `length` is the byte capacity of `packet`; the wrapper derives the record
 // count as length / (4 + 65535) so it can never write past the caller's

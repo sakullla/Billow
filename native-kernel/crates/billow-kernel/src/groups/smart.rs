@@ -1,6 +1,11 @@
 //! Target-specific routing evidence. Only the data plane submits observations.
 //! A probe is at most a cold-start hint; it cannot undo a real site failure.
+mod history;
+mod profile_cache;
+
+use std::io;
 use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -79,6 +84,7 @@ pub struct DialCandidate {
     /// Outer Smart group first. An ordinary route carries no tokens.
     pub smart: Vec<SmartToken>,
     pub(super) provider_generation: Option<u64>,
+    pub(super) flow_generation: u64,
 }
 
 impl DialCandidate {
@@ -90,6 +96,7 @@ impl DialCandidate {
             source,
             smart: Vec::new(),
             provider_generation: None,
+            flow_generation: 0,
         }
     }
 
@@ -151,6 +158,7 @@ pub struct SmartToken {
     pub group: Arc<str>,
     pub member: Arc<str>,
     pub reason: SmartReason,
+    shared_slow: bool,
     /// A reliable local baseline for the coordinator; absent during warm-up.
     pub dial_baseline: Option<Duration>,
     pub(crate) response_baseline: Option<Duration>,
@@ -160,6 +168,18 @@ pub struct SmartToken {
     epoch: u64,
     revision: u64,
     conditional: bool,
+}
+
+impl SmartToken {
+    /// Describe observed common slowness without assigning a cause to the
+    /// destination, access network or exit provider.
+    pub fn decision_reason(&self) -> &'static str {
+        if self.reason == SmartReason::Affinity && self.shared_slow {
+            "shared_slow"
+        } else {
+            self.reason.as_str()
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -437,11 +457,26 @@ struct Rated {
     dial_baseline: Option<Duration>,
 }
 
+struct HistoryTarget {
+    root: PathBuf,
+    profile: String,
+    members: [u8; 32],
+}
+
+impl std::fmt::Debug for HistoryTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("profile-local Smart history")
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct SmartState {
     epoch: u64,
     serial: u64,
     identities: IdentityCache,
+    history: Option<history::History>,
+    history_target: Option<HistoryTarget>,
+    route_keys: LruCache<RouteId, String>,
     affinity: LruCache<(Scope, Arc<str>), Affinity>,
     hosts: LruCache<(Scope, Arc<str>, RouteId), Quality>,
     nodes: LruCache<(Scope, RouteId), Quality>,
@@ -452,6 +487,9 @@ impl Default for SmartState {
         Self {
             epoch: NEXT_EPOCH.fetch_add(1, Ordering::Relaxed),
             serial: 0,
+            history: None,
+            history_target: None,
+            route_keys: LruCache::sparse(NonZeroUsize::new(MAX_NODE_ENTRIES).unwrap()),
             identities: IdentityCache(LruCache::sparse(
                 NonZeroUsize::new(MAX_HOST_ENTRIES).unwrap(),
             )),
@@ -464,7 +502,11 @@ impl Default for SmartState {
 
 impl SmartState {
     pub(super) fn current_epoch(&self, candidate: &DialCandidate) -> bool {
-        candidate.smart.iter().all(|token| token.epoch == self.epoch)
+        !self.history.as_ref().is_some_and(history::History::changed)
+            && candidate
+                .smart
+                .iter()
+                .all(|token| token.epoch == self.epoch)
     }
 
     pub(super) fn most_used(
@@ -473,7 +515,13 @@ impl SmartState {
         members: &[Member],
         now: Instant,
     ) -> Option<String> {
+        if self.history.as_ref().is_some_and(history::History::changed) {
+            return None;
+        }
         let mut uses = std::collections::BTreeMap::<&str, f64>::new();
+        if let Some(h) = &self.history {
+            h.add_restored_uses(group, members, now, &mut uses);
+        }
         for ((scope, id), q) in self.nodes.iter() {
             if scope.group.as_ref() == group && q.recent_uses(now) > 0.0 {
                 *uses.entry(&id.member).or_default() += q.recent_uses(now);
@@ -485,11 +533,207 @@ impl SmartState {
             .map(|(name, _)| name.to_owned())
     }
 
+    pub(super) fn fence_tokens(&mut self) {
+        self.epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
+        for (_, affinity) in self.affinity.iter_mut() {
+            affinity.trial = None;
+            affinity.promoted_from = None;
+        }
+    }
+
+    /// The caller has compared both provider snapshots. Adding a member
+    /// leaves valid evidence in place. Destructive changes invalidate it.
+    pub(super) fn replace_membership(
+        &mut self,
+        members: [u8; 32],
+        removed: bool,
+    ) -> io::Result<()> {
+        if let Some(target) = &mut self.history_target {
+            target.members = members;
+        }
+        if removed {
+            self.reset();
+        } else {
+            self.fence_tokens();
+        }
+        self.history
+            .as_mut()
+            .map_or(Ok(()), |h| h.replace_membership(members, removed))
+    }
+
     pub(super) fn reset(&mut self) {
         self.epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
+        self.route_keys.clear();
         self.affinity.clear();
         self.hosts.clear();
         self.nodes.clear();
+    }
+
+    pub(super) fn attach_history(
+        &mut self,
+        root: &Path,
+        profile: &str,
+        members: [u8; 32],
+    ) -> io::Result<()> {
+        self.detach_history()?;
+        self.history_target = Some(HistoryTarget {
+            root: root.to_owned(),
+            profile: profile.to_owned(),
+            members,
+        });
+        let (history, damaged) = history::History::open(root, profile, members)?;
+        self.history = Some(history);
+        if damaged {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "damaged Smart history was reset",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn discard_inactive_history(root: &Path, profile: &str) -> io::Result<()> {
+        if profile_cache::path(root, profile).try_exists()? {
+            let _ = history::History::open(root, profile, [0; 32])?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_history(&mut self) -> io::Result<()> {
+        self.reset();
+        if self.history.is_none() {
+            if let Some(target) = &self.history_target {
+                let (h, _) = history::History::open(&target.root, &target.profile, target.members)?;
+                self.history = Some(h);
+            }
+        }
+        self.history.as_mut().map_or(Ok(()), |h| h.clear(true))
+    }
+
+    pub(super) fn reset_network_history(&mut self) -> io::Result<()> {
+        self.forget_history()
+    }
+
+    pub(super) fn forget_history(&mut self) -> io::Result<()> {
+        self.reset();
+        self.history.as_mut().map_or(Ok(()), |h| h.clear(false))
+    }
+
+    pub(super) fn flush_history(&mut self) -> io::Result<()> {
+        self.history
+            .as_ref()
+            .map_or(Ok(()), history::History::flush)
+    }
+
+    pub(super) fn detach_history(&mut self) -> io::Result<()> {
+        let outcome = self.flush_history();
+        self.history.take();
+        self.history_target = None;
+        self.reset();
+        outcome
+    }
+
+    pub(super) fn storage_unavailable(&self) -> bool {
+        self.history
+            .as_ref()
+            .map_or(self.history_target.is_some(), history::History::failed)
+    }
+
+    fn synchronize_history(&mut self) {
+        if let Some(h) = self.history.as_mut().filter(|h| h.changed()) {
+            h.adopt();
+            self.reset();
+        }
+    }
+
+    fn restore_route(&mut self, scope: &Scope, dest: &Destinations, id: &RouteId, now: Instant) {
+        let Some(history) = &mut self.history else {
+            return;
+        };
+        let route = self
+            .route_keys
+            .get_or_insert_mut(id.clone(), || history.route_key(id))
+            .clone();
+        // Match persisted evidence exclusively against the current, fully
+        // resolved leaf. An obsolete member cannot be selected by cache data.
+        let host_key = (scope.clone(), dest.host.clone(), id.clone());
+        if !self.hosts.contains(&host_key) {
+            if let Some(q) =
+                history.quality(&history.scope_key(b"host", scope, &dest.host, &route), now)
+            {
+                self.hosts.put(host_key, q);
+            }
+        }
+        let node_key = (scope.clone(), id.clone());
+        if !self.nodes.contains(&node_key) {
+            if let Some(q) = history.quality(&history.scope_key(b"node", scope, "", &route), now) {
+                self.nodes.put(node_key, q);
+            }
+        }
+        let site_key = (scope.clone(), dest.site.clone());
+        if !self.affinity.contains(&site_key) {
+            let key = history.scope_key(b"site", scope, &dest.site, "");
+            if let Some((chosen, trials, updated)) = history.affinity(&key, now) {
+                if chosen == route {
+                    history.take_restored(&key);
+                    let revision = self.next_revision();
+                    self.affinity.put(
+                        site_key,
+                        Affinity {
+                            chosen: id.clone(),
+                            promoted_from: None,
+                            exploration_trials: trials,
+                            trial: None,
+                            updated,
+                            revision,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn persist_observation(&mut self, token: &SmartToken, now: Instant) {
+        let Some(h) = &self.history else { return };
+        let route = self
+            .route_keys
+            .get_or_insert_mut(token.route.clone(), || h.route_key(&token.route))
+            .clone();
+        if let Some(q) = self.hosts.peek(&(
+            token.scope.clone(),
+            token.destinations.host.clone(),
+            token.route.clone(),
+        )) {
+            h.put_quality(
+                h.scope_key(b"host", &token.scope, &token.destinations.host, &route),
+                q,
+                now,
+                None,
+            );
+        }
+        if let Some(q) = self.nodes.peek(&(token.scope.clone(), token.route.clone())) {
+            h.put_quality(
+                h.scope_key(b"node", &token.scope, "", &route),
+                q,
+                now,
+                Some(h.usage_key(&token.scope.group, &token.route.member)),
+            );
+        }
+        if let Some(a) = self
+            .affinity
+            .peek(&(token.scope.clone(), token.destinations.site.clone()))
+        {
+            let chosen = self
+                .route_keys
+                .get_or_insert_mut(a.chosen.clone(), || h.route_key(&a.chosen))
+                .clone();
+            h.put_affinity(
+                h.scope_key(b"site", &token.scope, &token.destinations.site, ""),
+                chosen,
+                a,
+                now,
+            );
+        }
     }
 
     fn next_revision(&mut self) -> u64 {
@@ -504,8 +748,10 @@ impl SmartState {
         udp: bool,
         options: Vec<OptionRoute>,
         touch: bool,
+        restore: bool,
         now: Instant,
     ) -> DialPlan {
+        self.synchronize_history();
         let scope = Scope {
             group: group.into(),
             udp,
@@ -518,6 +764,15 @@ impl SmartState {
         let mut rated = Vec::with_capacity(options.len());
         for (index, opt) in options.iter().enumerate() {
             let id = RouteId::new(&opt.name, &opt.plan.primary, &mut self.identities);
+            if restore
+                && !dest.host.is_empty()
+                && self
+                    .history
+                    .as_ref()
+                    .is_some_and(history::History::has_restored)
+            {
+                self.restore_route(&scope, &dest, &id, now);
+            }
             let host = self
                 .hosts
                 .peek(&(scope.clone(), dest.host.clone(), id.clone()))
@@ -666,7 +921,9 @@ impl SmartState {
                 },
             );
         }
+        let shared_slow = rated.len() > 1 && rated.iter().all(|route| route.degraded && !route.cooling);
         let mk_token = |r: &Rated, reason| SmartToken {
+            shared_slow,
             group: scope.group.clone(),
             member: r.id.member.clone(),
             reason,
@@ -757,6 +1014,7 @@ impl SmartState {
         observation: SmartObservation,
         now: Instant,
     ) {
+        self.synchronize_history();
         if token.epoch != self.epoch || token.revision == 0 {
             return;
         }
@@ -774,6 +1032,7 @@ impl SmartState {
                         trial: None,
                     },
                 );
+                self.persist_observation(token, now);
             }
             return;
         };
@@ -799,6 +1058,7 @@ impl SmartState {
                         trial: None,
                     },
                 );
+                self.persist_observation(token, now);
             }
             return;
         }
@@ -833,6 +1093,9 @@ impl SmartState {
                     Quality::new(now)
                 });
             node.update(observation, now);
+        }
+        if !matches!(observation, SmartObservation::UdpProgress) {
+            self.persist_observation(token, now);
         }
     }
 }

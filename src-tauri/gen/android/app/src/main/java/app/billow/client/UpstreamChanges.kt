@@ -1,6 +1,6 @@
 package app.billow.client
 
-internal enum class UpstreamChange { DNS, ROUTE }
+internal enum class UpstreamChange(val code: Int) { DNS(0), ROUTE(1), OFFLINE(2), RESUME(3), INITIAL_ONLINE(4), SLEEP(5) }
 
 /** Tracks only the default network. Each VPN registration starts with a fresh baseline. */
 internal class UpstreamChanges(private var network: Long?) {
@@ -23,7 +23,7 @@ internal class UpstreamChanges(private var network: Long?) {
     fun lost(handle: Long): Boolean {
         if (network != handle) return false
         network = null
-        pending = null
+        pending = UpstreamChange.OFFLINE
         return true
     }
 

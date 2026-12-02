@@ -2344,3 +2344,243 @@ fn named_socks_and_tcp_udp_tunnels_rebind_without_interrupting_tcp() {
     udp_worker.join().unwrap();
     tcp_worker.join().unwrap();
 }
+
+#[test]
+fn smart_failures_survive_without_open_connections_and_clear_requires_auth() {
+    let yaml = format!("mixed-port: {}\nexternal-controller: 127.0.0.1:0\nsecret: {SECRET}\nprofile: {{x-billow-profile-id: local}}\nproxy-groups:\n  - {{name: Empty, type: smart, proxies: []}}\n  - {{name: Denied, type: smart, proxies: [REJECT]}}\nrules: ['DOMAIN,private.example,Denied', 'MATCH,Empty']\n", free_port());
+    let harness = Harness::start(&yaml);
+    for host in ["private.example", "other.example", "other.example"] {
+        let mut client = TcpStream::connect(harness.kernel.listen_addr()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(
+            client,
+            "CONNECT {host}:443 HTTP/1.1\r\nHost: {host}\r\n\r\n"
+        )
+        .unwrap();
+        assert!(client.read(&mut [0; 512]).unwrap() > 0);
+    }
+    let get = || harness.authed("GET", "/connections", "", SECRET).json();
+    let before = get();
+    assert!(before["connections"].is_null());
+    assert_eq!(before["smartEvents"][0]["reason"], "exhausted");
+    assert_eq!(before["smartEvents"][0]["count"], 2);
+    assert_eq!(before["smartEvents"][1]["member"], "REJECT");
+    assert_eq!(before["smartEvents"][1]["reason"], "rejected");
+    assert!(!before["smartEvents"]
+        .to_string()
+        .contains("private.example"));
+    assert_eq!(
+        harness.request("DELETE", "/cache/smart", &[], "").status,
+        401
+    );
+    assert_eq!(get()["smartEvents"], before["smartEvents"]);
+    // The app may have displayed another profile before its privileged action
+    // reached the controller. Compare the identity in the same lock as reload.
+    assert_eq!(
+        harness
+            .request(
+                "DELETE",
+                "/cache/smart",
+                &[
+                    ("Authorization", &format!("Bearer {SECRET}")),
+                    ("X-Billow-Smart-Profile", "b2xk")
+                ],
+                ""
+            )
+            .status,
+        409
+    );
+    assert_eq!(get()["smartEvents"], before["smartEvents"]);
+
+    assert_eq!(
+        harness.authed("DELETE", "/cache/smart", "", SECRET).status,
+        204
+    );
+    assert!(get().get("smartEvents").is_none());
+}
+
+#[test]
+fn smart_current_leaf_matches_each_server_and_clear_keeps_open_tcp_alive() {
+    use billow_kernel::{
+        groups::SmartObservation::FirstResponse, rules::Target, Action, NetworkKind,
+    };
+    use std::io::{BufRead, BufReader};
+
+    // Each origin accepts only its planned hostname. Its response proves which
+    // proxy actually received the bytes; the controller has no access to it.
+    fn endpoint(label: &'static str, host: &'static str) -> (u16, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let mut stream = conn.unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut head = String::new();
+                {
+                    let mut r = BufReader::new(&stream);
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        head.push_str(&line);
+                    }
+                }
+                if !head.starts_with(&format!("CONNECT {host}:443 ")) {
+                    continue;
+                }
+                stream
+                    .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    .unwrap();
+                for wanted in [1, 2] {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    assert_eq!(byte, [wanted]);
+                    stream.write_all(label.as_bytes()).unwrap();
+                }
+                break;
+            }
+        });
+        (port, task)
+    }
+    let (a, ta) = endpoint("A", "alpha.example");
+    let (b, tb) = endpoint("B", "beta.test");
+    let yaml = format!("mixed-port: {}\nexternal-controller: 127.0.0.1:0\nsecret: {SECRET}\nproxies:\n  - {{name: A, type: http, server: 127.0.0.1, port: {a}}}\n  - {{name: B, type: http, server: 127.0.0.1, port: {b}}}\nproxy-groups:\n  - {{name: Both, type: smart, proxies: [A,B]}}\nrules: ['MATCH,Both']\n", free_port());
+    let harness = Harness::start(&yaml);
+    let groups = harness.kernel.groups();
+    let choose = |host| {
+        groups
+            .resolve_dial_plan(
+                Action::Group(groups.group_index("Both").unwrap()),
+                &Target::new(host, None)
+                    .with_port(443)
+                    .with_network(NetworkKind::Tcp),
+                true,
+                false,
+            )
+            .unwrap()
+            .primary
+    };
+    for (host, target_exit) in [("alpha.example", "A"), ("beta.test", "B")] {
+        for _ in 0..5 {
+            let c = choose(host);
+            let ms = if c.leaf == target_exit { 12 } else { 750 };
+            for _ in 0..2 {
+                groups.observe_smart(&c, FirstResponse(Duration::from_millis(ms)));
+            }
+            if c.leaf == target_exit {
+                break;
+            }
+        }
+    }
+    let mut clients = Vec::new();
+    for (host, exit) in [("alpha.example", b'A'), ("beta.test", b'B')] {
+        let mut s = TcpStream::connect(harness.kernel.listen_addr()).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        write!(s, "CONNECT {host}:443 HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            s.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        assert!(head.starts_with(b"HTTP/1.1 200"));
+        s.write_all(&[1]).unwrap();
+        let mut reply = [0];
+        s.read_exact(&mut reply).unwrap();
+        assert_eq!(reply, [exit]);
+        clients.push((s, exit));
+    }
+    let snapshot = harness.authed("GET", "/connections", "", SECRET).json();
+    let rows = snapshot["connections"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (host, exit) in [("alpha.example", "A"), ("beta.test", "B")] {
+        let row = rows
+            .iter()
+            .find(|row| row["metadata"]["host"] == host)
+            .unwrap();
+        assert_eq!(row["chains"], serde_json::json!([exit, "Both"]));
+        assert_eq!(row["smartDecision"]["member"], exit);
+        assert_eq!(row["smartDecision"]["phase"], "first_downstream");
+    }
+    let stale = choose("alpha.example");
+    assert_eq!(
+        harness.authed("DELETE", "/cache/smart", "", SECRET).status,
+        204
+    );
+    for (mut s, exit) in clients {
+        s.write_all(&[2]).unwrap();
+        let mut byte = [0];
+        s.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [exit]);
+    }
+    groups.observe_smart(&stale, FirstResponse(Duration::from_millis(999)));
+    assert!(groups.group_status("Both").unwrap().now.is_empty());
+    ta.join().unwrap();
+    tb.join().unwrap();
+}
+
+#[test]
+fn smart_cancelled_dial_is_distinct_from_exhaustion_and_events_are_bounded() {
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc;
+    let stalled = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = stalled.local_addr().unwrap().port();
+    let refused = free_port();
+    let yaml = format!("mixed-port: {}\nexternal-controller: 127.0.0.1:0\nsecret: {SECRET}\nproxies:\n  - {{name: Waiting, type: http, server: 127.0.0.1, port: {port}}}\n  - {{name: Down, type: http, server: 127.0.0.1, port: {refused}}}\nproxy-groups:\n  - {{name: Hold, type: smart, proxies: [Waiting]}}\n  - {{name: Dead, type: smart, proxies: [Down]}}\n  - {{name: Deny, type: smart, proxies: [REJECT]}}\nrules: ['DOMAIN,cancel.test,Hold','DOMAIN,refused.test,Dead','MATCH,Deny']\n", free_port());
+    let (started, held) = mpsc::channel();
+    let peer = std::thread::spawn(move || {
+        for conn in stalled.incoming() {
+            let conn = conn.unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut reader = BufReader::new(conn);
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) != 0
+                && line.starts_with("CONNECT cancel.test:443 ")
+            {
+                started.send(()).unwrap();
+                let mut tail = Vec::new();
+                reader.read_to_end(&mut tail).unwrap_or(0);
+                break;
+            }
+        }
+    });
+    let harness = Harness::start(&yaml);
+    let connect = |host: &str| {
+        let mut s = TcpStream::connect(harness.kernel.listen_addr()).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(s, "CONNECT {host}:443 HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+        s
+    };
+    let client = connect("cancel.test");
+    held.recv_timeout(Duration::from_secs(3)).unwrap();
+    // A FIN can be a legitimate half-close before the response. RST is an explicit abort.
+    socket2::SockRef::from(&client).set_linger(Some(Duration::ZERO)).unwrap();
+    drop(client);
+    peer.join().unwrap();
+    assert!(connect("refused.test").read(&mut [0; 128]).unwrap() > 0);
+    let get = || harness.authed("GET", "/connections", "", SECRET).json();
+    let snapshot = get();
+    let events = snapshot["smartEvents"].as_array().unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e["reason"] == "cancelled" && e["member"] == "Waiting"));
+    assert!(events.iter().any(|e| e["reason"] == "exhausted"
+        && e["phase"] == "transport_failed"
+        && e["member"] == "Down"));
+    for i in 0..54 {
+        let host = if i % 2 == 0 {
+            "refused.test"
+        } else {
+            "deny.test"
+        };
+        assert!(connect(host).read(&mut [0; 128]).unwrap() > 0);
+    }
+    let snapshot = get();
+    assert_eq!(snapshot["smartEvents"].as_array().unwrap().len(), 48);
+    assert!(snapshot["connections"].is_null());
+}

@@ -135,7 +135,9 @@ fn real_main(args: Args) -> Result<ExitCode, String> {
     if let Some(port) = args.port {
         loaded.config.listen.set_port(port);
     }
+    if args.check { loaded.config.profile.smart_profile_id = None; }
     let options = billow_kernel::KernelOptions {
+        smart_profile_id: standalone_profile_id(&args),
         cache_dir: args
             .cache_dir
             .clone()
@@ -198,14 +200,20 @@ fn real_main(args: Args) -> Result<ExitCode, String> {
         }
     }
 
-    #[cfg(feature = "desktop-tun")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     let reason = runtime.block_on(async {
         tokio::select! {
             reason = stop.wait() => reason,
-            _ = kernel.wait_for_desktop_tun_loss() => "tun device lost",
+            _ = async {
+                #[cfg(feature = "desktop-tun")]
+                kernel.wait_for_desktop_tun_loss().await;
+                #[cfg(not(feature = "desktop-tun"))]
+                std::future::pending::<()>().await;
+            } => "tun device lost",
+            _ = kernel.monitor_desktop_smart_network() => unreachable!(),
         }
     });
-    #[cfg(not(feature = "desktop-tun"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     let reason = runtime.block_on(stop.wait());
     tracing::info!(reason, "stop requested");
     kernel.stop().map_err(|e| e.to_string())?;
@@ -215,6 +223,13 @@ fn real_main(args: Args) -> Result<ExitCode, String> {
         identity.uuid, stats.accepted, stats.active, stats.completed, stats.rejected, stats.failed, stats.bytes_up, stats.bytes_down
     );
     Ok(if reason == "tun device lost" { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+}
+
+fn standalone_profile_id(args: &Args) -> Option<String> {
+    if args.check || std::env::var_os("BILLOW_MANAGED_PROFILE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        return None;
+    }
+    std::fs::canonicalize(&args.config).ok().map(|p| p.to_string_lossy().into_owned())
 }
 
 #[cfg(unix)]
@@ -254,6 +269,8 @@ fn run_android_tunnel(
 
     let options = AndroidVpnOptions {
         tunnel: TunnelOptions {
+            smart_profile_id: standalone_profile_id(args),
+            cache_dir: args.cache_dir.clone(),
             geodata_dir: args.geosite_dir.clone(),
             limits: Limits {
                 buffer_size: args.buffer_bytes,

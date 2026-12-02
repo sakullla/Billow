@@ -3465,13 +3465,15 @@ static ANDROID_SCREEN_INTERACTIVE: AtomicBool = AtomicBool::new(true);
 #[cfg(target_os = "android")]
 fn recover_android_connection(app: AppHandle, change: diagnostics::AndroidRecovery) {
     let _guard = ANDROID_RECOVERY.lock().unwrap_or_else(|err| err.into_inner());
-    let endpoint = with_profile(&app, |session| {
-        session.book.is_connected().then(|| ProfileBook::controller_of(&mut session.runtime))
+    let connection = with_profile(&app, |session| {
+        session.book.is_connected().then(|| (ProfileBook::controller_of(&mut session.runtime), session.book.engine()))
     });
-    let Some(endpoint) = endpoint else { return };
-    if endpoint.as_ref().is_some_and(|ep| diagnostics::android_controller_ready(ep, change)) {
+    let Some((endpoint, engine)) = connection else { return };
+    if endpoint.as_ref().is_some_and(|ep| diagnostics::android_controller_ready(ep, change, engine == Engine::Rust)) {
         return;
     }
+
+    if matches!(change, diagnostics::AndroidRecovery::Offline | diagnostics::AndroidRecovery::Sleep) { return; }
 
     // Give a waking or GC-paused kernel a brief breather before tearing down a live VPN.
     if let Some(ep) = endpoint.as_ref() {
@@ -3504,23 +3506,54 @@ fn recover_android_connection(app: AppHandle, change: diagnostics::AndroidRecove
     }
 }
 
-/// The default route or its DNS configuration changed.
+#[cfg(target_os = "android")]
+pub(crate) static ANDROID_NETWORK_OFFLINE: AtomicBool = AtomicBool::new(false);
+
+/// Keep the latest route and power state behind the in-flight controller request. The
+/// Kotlin looper delivers ordered callbacks; concurrent blocking tasks would lose that order.
+#[cfg(target_os = "android")]
+static ANDROID_NETWORK_QUEUE: std::sync::Mutex<(bool, Option<diagnostics::AndroidRecovery>, Option<diagnostics::AndroidRecovery>)> =
+    std::sync::Mutex::new((false, None, None));
+
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeNetworkChanged(
     _env: *mut std::ffi::c_void,
     _class: *mut std::ffi::c_void,
-    route_changed: i32,
+    kind: i32,
 ) {
-    let Some(app) = android_app() else {
-        return;
+    use diagnostics::AndroidRecovery::{Dns, Route, Offline, Resume, Sleep};
+    let change = match kind {
+        0 => Dns,
+        1 => Route,
+        2 => Offline,
+        3 => Resume,
+        5 => Sleep,
+        4 => {
+            if !ANDROID_NETWORK_OFFLINE.swap(false, Ordering::AcqRel) { return; }
+            Route
+        }
+        _ => return,
     };
-    let change = if route_changed != 0 {
-        diagnostics::AndroidRecovery::Route
-    } else {
-        diagnostics::AndroidRecovery::Dns
-    };
-    tauri::async_runtime::spawn_blocking(move || recover_android_connection(app, change));
+    if matches!(change, Offline | Route) {
+        ANDROID_NETWORK_OFFLINE.store(matches!(change, Offline), Ordering::Release);
+    }
+    let Some(app) = android_app() else { return; };
+    let mut queue = ANDROID_NETWORK_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    match (queue.1, change) {
+        (_, Sleep | Resume) => queue.2 = Some(change),
+        (Some(Route | Offline), Dns) => {}
+        _ => queue.1 = Some(change),
+    }
+    if queue.0 { return; }
+    queue.0 = true;
+    drop(queue);
+    tauri::async_runtime::spawn_blocking(move || loop {
+        let mut queue = ANDROID_NETWORK_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(next) = queue.1.take().or_else(|| queue.2.take()) else { queue.0 = false; return; };
+        drop(queue);
+        recover_android_connection(app.clone(), next);
+    });
 }
 
 /// App resumed to foreground: verify the kernel is still alive if marked connected.

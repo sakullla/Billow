@@ -6205,3 +6205,109 @@ async fn anytls_setup_tracks_two_pool_hits_and_reconnect_after_carrier_loss() {
         peer.await.unwrap();
     }).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn smart_udp_old_association_cannot_open_a_new_target_after_reload() {
+    let (port, _) = socks5_udp_peer().await;
+    let yaml = format!("mixed-port: {}\nexternal-controller: 127.0.0.1:0\nproxies:\n  - {{name: proxy, type: socks5, server: 127.0.0.1, port: {port}, udp: true}}\nproxy-groups:\n  - {{name: Daily, type: smart, proxies: [proxy]}}\nrules: ['MATCH,Daily']\n", free_port());
+    let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, limits()).unwrap();
+    let (control, relay) = udp_associate(kernel.listen_addr());
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dest = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let other = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let packet = |addr: SocketAddr, seq| {
+        let mut w = billow_kernel::outbound::udp::reply_header(&billow_kernel::outbound::Target {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+        });
+        w.push(seq);
+        w
+    };
+    let mut byte = [0];
+    let mut response = [0; 64];
+    client
+        .send_to(&packet(dest.local_addr().unwrap(), 1), relay)
+        .await
+        .unwrap();
+    let (_, from) = tokio::time::timeout(Duration::from_secs(2), dest.recv_from(&mut byte))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(byte, [1]);
+    dest.send_to(&byte, from).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    let id = explicit_udp_connection(&kernel, client.local_addr().unwrap()).await["id"].clone();
+    for (method, endpoint) in [("DELETE", "/cache/smart"), ("POST", "/network/resume")] {
+        let mut socket = tokio::net::TcpStream::connect(kernel.controller_addrs().0.unwrap())
+            .await
+            .unwrap();
+        socket
+            .write_all(
+                format!(
+                    "{method} {endpoint} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut body = String::new();
+        socket.read_to_string(&mut body).await.unwrap();
+        assert!(body.starts_with("HTTP/1.1 204"), "{body}");
+        client
+            .send_to(&packet(dest.local_addr().unwrap(), 12), relay)
+            .await
+            .unwrap();
+        let (_, via) = tokio::time::timeout(Duration::from_secs(2), dest.recv_from(&mut byte))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(byte, [12]);
+        dest.send_to(&byte, via).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            explicit_udp_connection(&kernel, client.local_addr().unwrap()).await["id"],
+            id,
+            "existing UDP flow migrated"
+        );
+    }
+    assert!(kernel.reload("mixed-port: [").is_err());
+    client
+        .send_to(&packet(other.local_addr().unwrap(), 2), relay)
+        .await
+        .unwrap();
+    let (_, from) = tokio::time::timeout(Duration::from_secs(2), other.recv_from(&mut byte))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(byte, [2]);
+    other.send_to(&byte, from).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+
+    kernel.reload(&yaml).unwrap();
+    let fresh = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let wire = packet(fresh.local_addr().unwrap(), 3);
+    client.send_to(&wire, relay).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(160), fresh.recv_from(&mut byte))
+            .await
+            .is_err()
+    );
+    let (next_control, next_relay) = udp_associate(kernel.listen_addr());
+    client.send_to(&wire, next_relay).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), fresh.recv_from(&mut byte))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(byte, [3]);
+    drop((control, next_control));
+    kernel.stop().unwrap();
+}

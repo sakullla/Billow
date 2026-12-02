@@ -368,6 +368,7 @@ fn supervise(
 fn spawn_kernel(launch: &Launch, output: &File) -> io::Result<std::process::Child> {
     let mut command = Command::new(&launch.kernel);
     if launch.engine == "rust" {
+        command.env("BILLOW_MANAGED_PROFILE", "1");
         command.arg(&launch.config).arg("--geosite-dir").arg(&launch.home);
         if launch.tun {
             command.arg("--tun");

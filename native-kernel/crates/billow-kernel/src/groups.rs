@@ -17,6 +17,8 @@
 //!   the selected map semantics are shared).
 
 mod smart;
+mod lifecycle;
+pub(crate) use lifecycle::SmartEvent;
 pub use smart::{DialCandidate, DialPlan, SmartObservation, SmartReason, SmartToken};
 use smart::{OptionRoute, SmartState};
 
@@ -71,6 +73,10 @@ pub enum GroupError {
     Empty(String),
     #[error("proxy group '{0}' resolves to '{1}', which cannot be dialed: {2}")]
     NotDialable(String, String, String),
+    #[error("Smart group '{0}' belongs to a retired configuration")]
+    SmartRetired(String),
+    #[error("Smart group '{0}' is offline")]
+    SmartOffline(String),
     #[error("outbound does not support UDP")]
     UdpDisabled,
     #[error("Smart group '{0}' has no eligible UDP exit")]
@@ -371,6 +377,8 @@ struct Resolution<'a> {
     visiting: Vec<usize>,
     previews: BTreeMap<(usize, bool), Result<DialPlan, GroupError>>,
     probe: bool,
+    smart_group: Option<usize>,
+    data_plane: bool,
 }
 
 /// The group runtime of one kernel instance.
@@ -396,9 +404,16 @@ pub struct GroupRegistry {
     provider_touched: Mutex<BTreeMap<String, Instant>>,
     tasks: Vec<HealthTask>,
     reschedule: tokio::sync::Notify,
+    probe_epoch: tokio::sync::watch::Sender<u64>,
+    smart_probe_slots: tokio::sync::Semaphore,
+    host_sleeping: AtomicBool,
     cache: Option<SelectionCache>,
     dials: AtomicU64,
     smart: Mutex<SmartState>,
+    smart_retired: AtomicBool,
+    smart_online: AtomicBool,
+    smart_flow_generation: AtomicU64,
+    smart_events: lifecycle::SmartEvents,
     /// Time source of the url-test computation cache (see [`FAST_CACHE_WINDOW`]).
     clock: RwLock<Clock>,
     /// The window [`FAST_CACHE_WINDOW`] unless a test shortens it.
@@ -505,9 +520,16 @@ impl GroupRegistry {
             provider_touched: Mutex::new(BTreeMap::new()),
             tasks: Vec::new(),
             reschedule: tokio::sync::Notify::new(),
+            probe_epoch: tokio::sync::watch::channel(0).0,
+            smart_probe_slots: tokio::sync::Semaphore::new(PROBE_LIMIT),
+            host_sleeping: AtomicBool::new(false),
             cache,
             dials: AtomicU64::new(0),
             smart: Mutex::new(SmartState::default()),
+            smart_retired: AtomicBool::new(false),
+            smart_online: AtomicBool::new(true),
+            smart_flow_generation: AtomicU64::new(1),
+            smart_events: Default::default(),
             clock: RwLock::new(Arc::new(Instant::now)),
             fast_cache_window: Mutex::new(FAST_CACHE_WINDOW),
         };
@@ -539,7 +561,9 @@ impl GroupRegistry {
             registry.members(position);
         }
         registry.tasks = registry.build_tasks()?;
-        Ok(Arc::new(registry))
+        let registry = Arc::new(registry);
+        if registry.has_smart() { registry.providers.watch_smart_members(&registry); }
+        Ok(registry)
     }
 
     pub fn group_defs(&self) -> Vec<&ProxyGroup> {
@@ -692,7 +716,7 @@ impl GroupRegistry {
                     members.push(Member {
                         name: proxy.name.clone(),
                         source: MemberSource::Provider(provider_name.clone()),
-                        provider_generation: Some(snapshot.generation),
+                        provider_generation: snapshot.smart_revision(&proxy.name),
                         reference: MemberRef::Proxy(Arc::new(proxy.clone())),
                     });
                 }
@@ -1165,13 +1189,30 @@ impl GroupRegistry {
                 )
             }
             Action::Group(index) => {
+                let mut context = Resolution { data_plane: touch, ..Default::default() };
                 let result = self.group_plan(
                     index,
                     target,
-                    &mut Resolution::default(),
+                    &mut context,
                     touch,
                     require_udp,
                 );
+                if touch {
+                    if let (Some(group), Err(error)) = (context.smart_group, &result) {
+                        let reason = match error {
+                            GroupError::SmartOffline(_) => "offline",
+                            GroupError::SmartUdpDisabled(_) | GroupError::UdpDisabled => "udp_disabled",
+                            _ => "exhausted",
+                        };
+                        self.record_smart_event(&self.groups[group].def.name, "", reason, "selection");
+                    } else if let Ok(plan) = &result {
+                        if plan.primary.rejected() {
+                            if let Some(token) = plan.primary.smart.first() {
+                                self.record_smart_event(&token.group, &plan.primary.leaf, "rejected", "selection");
+                            }
+                        }
+                    }
+                }
                 if touch && (!require_udp || result.is_ok()) {
                     self.dials.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1205,6 +1246,7 @@ impl GroupRegistry {
             )));
         }
         let runtime = &self.groups[position];
+        if runtime.def.kind == GroupKind::Smart { context.smart_group.get_or_insert(position); }
         let udp = require_udp
             || (runtime.def.kind == GroupKind::Smart
                 && target.network == Some(crate::config::NetworkKind::Udp));
@@ -1244,14 +1286,24 @@ impl GroupRegistry {
                 let smart = context.smart.get_or_insert_with(|| {
                     self.smart.lock().unwrap_or_else(|p| p.into_inner())
                 });
+                if self.smart_retired.load(Ordering::Acquire) {
+                    return Err(GroupError::SmartRetired(runtime.def.name.clone()));
+                }
+                if !self.smart_network_online() {
+                    return Err(GroupError::SmartOffline(runtime.def.name.clone()));
+                }
                 let mut plan = smart.choose(
                     &runtime.def.name,
                     target,
                     udp,
                     options,
                     touch && !context.probe,
+                    context.data_plane,
                     now,
                 );
+                let generation = self.smart_flow_generation.load(Ordering::Acquire);
+                plan.primary.flow_generation = generation;
+                if let Some(backup) = &mut plan.backup { backup.flow_generation = generation; }
                 if touch && !context.probe {
                     for token in plan.primary.smart.iter_mut().skip(1) {
                         smart.commit_preview(token, now);
@@ -1414,6 +1466,7 @@ impl GroupRegistry {
         }
         let now = self.clock_now();
         let mut state = self.smart.lock().unwrap_or_else(|p| p.into_inner());
+        if self.smart_retired.load(Ordering::Acquire) || !self.smart_network_online() { return; }
         for token in &candidate.smart {
             state.observe(token, observation, now);
         }
@@ -1422,14 +1475,15 @@ impl GroupRegistry {
     fn current_candidate_source(&self, candidate: &DialCandidate) -> bool {
         match &candidate.source {
             MemberSource::Provider(name) => self.providers.proxy_provider(name)
-                .map(|provider| provider.snapshot().generation) == candidate.provider_generation,
+                .and_then(|provider| provider.snapshot().smart_revision(&candidate.leaf)) == candidate.provider_generation,
             _ => true,
         }
     }
 
     pub(crate) fn current_smart_flow(&self, candidate: &DialCandidate) -> bool {
-        self.current_candidate_source(candidate)
-            && self.smart.lock().unwrap_or_else(|p| p.into_inner()).current_epoch(candidate)
+        !self.smart_retired.load(Ordering::Acquire) && self.smart_network_online()
+            && self.current_candidate_source(candidate)
+            && candidate.flow_generation == self.smart_flow_generation.load(Ordering::Acquire)
     }
 
     /// Do not queue a hedge: if any nested Smart group already has an extra
@@ -1438,7 +1492,7 @@ impl GroupRegistry {
         &self,
         backup: &DialCandidate,
     ) -> Option<Vec<tokio::sync::SemaphorePermit<'_>>> {
-        if backup.smart.is_empty() {
+        if backup.smart.is_empty() || !self.current_smart_flow(backup) {
             return None;
         }
         backup.smart.iter().map(|token| {
@@ -1448,7 +1502,8 @@ impl GroupRegistry {
     }
 
     pub fn reset_smart_history(&self) {
-        self.smart.lock().unwrap_or_else(|p| p.into_inner()).reset();
+        self.smart_flow_generation.fetch_add(1, Ordering::AcqRel);
+        let _ = self.clear_smart();
     }
 
     /// Pinned `GroupBase.Touch()`: touch every provider attached to the group.
@@ -1852,6 +1907,9 @@ impl GroupRegistry {
         filter: Vec<Regex>,
         deadline: Option<tokio::time::Instant>,
     ) -> Vec<(MemberHealth, u16)> {
+        let mut path = self.probe_epoch.subscribe();
+        let epoch = *path.borrow_and_update();
+        if !self.health_probes_enabled() { return Vec::new(); }
         let mut results = Vec::new();
         let mut iter = members
             .into_iter()
@@ -1876,12 +1934,17 @@ impl GroupRegistry {
                         deadline.saturating_duration_since(tokio::time::Instant::now())
                     });
                     let outcome = registry
-                        .probe_one(&member, &url, &expected, timeout)
+                        .probe_one(&member, &url, &expected, timeout, epoch)
                         .await;
                     (index, member, outcome)
                 });
             }
-            match set.join_next().await {
+            let next = tokio::select! {
+                biased;
+                _ = path.changed() => return Vec::new(),
+                next = set.join_next() => next,
+            };
+            match next {
                 Some(Ok((index, member, (alive, elapsed)))) => {
                     let state = self.health_state(&member, &url);
                     results.push((
@@ -1914,11 +1977,28 @@ impl GroupRegistry {
         url: &str,
         expected: &ExpectedStatus,
         timeout: Duration,
+        epoch: u64,
     ) -> (bool, u16) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        // Each group already has a local worker limit. Cap the aggregate network
+        // dials when a Smart profile schedules several overdue groups at once.
+        let _slot = if self.has_smart() {
+            match tokio::time::timeout_at(deadline, self.smart_probe_slots.acquire()).await {
+                Ok(Ok(permit)) => Some(permit),
+                _ => return (false, 0),
+            }
+        } else { None };
+        if !self.health_probes_enabled() || *self.probe_epoch.borrow() != epoch {
+            return (false, 0);
+        }
+        let record = |alive, delay| {
+            let current = self.probe_epoch.borrow();
+            if *current == epoch { self.record_health(member, url, alive, delay); }
+        };
         let parsed = match ParsedUrl::parse(url) {
             Some(parsed) => parsed,
             None => {
-                self.record_health(member, url, false, 0);
+                record(false, 0);
                 return (false, 0);
             }
         };
@@ -2024,15 +2104,15 @@ impl GroupRegistry {
         );
         let result = match &self.dns {
             Some(dns) => {
-                tokio::time::timeout(timeout, outbound::with_proxy_dns(dns.clone(), probe)).await
+                tokio::time::timeout_at(deadline, outbound::with_proxy_dns(dns.clone(), probe)).await
             }
-            None => tokio::time::timeout(timeout, probe).await,
+            None => tokio::time::timeout_at(deadline, probe).await,
         };
         let (alive, delay) = match result {
             Ok(Ok(result)) => (expected.check(result.status), result.delay),
             _ => (false, 0),
         };
-        self.record_health(member, url, alive, if alive { delay } else { 0 });
+        record(alive, if alive { delay } else { 0 });
         tracing::debug!(
             member = %member.name,
             url,
@@ -2251,6 +2331,12 @@ impl GroupRegistry {
             let mut changes = registry.providers.proxy_changes();
             loop {
                 if *stop.borrow() { break; }
+                if !registry.health_probes_enabled() {
+                    tokio::select! {
+                        _ = stop.changed() => break,
+                        _ = registry.reschedule.notified() => continue,
+                    }
+                }
                 registry.scheduler_tick().await;
                 let deadline = registry.tasks.iter().map(|task| {
                     *task.next_due.lock().unwrap_or_else(|p| p.into_inner())
@@ -2263,6 +2349,34 @@ impl GroupRegistry {
                 }
             }
         });
+    }
+
+    fn health_probes_enabled(&self) -> bool {
+        self.smart_network_online() && !self.host_sleeping.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn suspend_health_probes(&self) {
+        self.host_sleeping.store(true, Ordering::Release);
+        self.probe_epoch.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        self.reschedule.notify_one();
+    }
+
+    pub(crate) fn wake_health_scheduler(&self) {
+        // Publishing under the watch lock fences the last result of an old dial.
+        self.probe_epoch.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        self.health.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        if self.health_probes_enabled() && self.has_smart() {
+            let now = Instant::now();
+            for (index, task) in self.tasks.iter().enumerate() {
+                let earliest = now + Duration::from_millis(250 + (index as u64 % 64) * 40);
+                let mut due = task.next_due.lock().unwrap_or_else(|p| p.into_inner());
+                if *due < earliest {
+                    *due = earliest;
+                    task.initial.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+        self.reschedule.notify_one();
     }
 
     async fn scheduler_tick(self: &Arc<Self>) {

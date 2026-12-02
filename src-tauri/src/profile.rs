@@ -910,6 +910,7 @@ pub struct ProfileSnapshot {
     /// Seconds since the kernel process started; `None` while it is not running.
     pub kernel_uptime_secs: Option<u64>,
     pub connections: Vec<ConnectionView>,
+    pub smart_events: Vec<diagnostics::SmartEventView>,
     /// Open connections the kernel reported, even when the list keeps only 500 rows.
     pub connection_total: usize,
     /// Set when `/connections` could not be read; empty results are not failures.
@@ -1151,6 +1152,8 @@ pub trait KernelLaunch {
     fn connections(&mut self) -> Vec<ConnectionView> {
         Vec::new()
     }
+
+    fn smart_events(&self) -> Vec<diagnostics::SmartEventView> { Vec::new() }
 
     /// Open connections counted by the last `/connections` read, before the view keeps 500 rows.
     fn connection_total(&mut self) -> Option<usize> {
@@ -1625,6 +1628,7 @@ pub struct ProcessRuntime {
     memory_watch: Option<MetricWatch<u64>>,
     totals: Option<TrafficTotals>,
     connection_total: Option<usize>,
+    smart_events: Vec<diagnostics::SmartEventView>,
     connections_error: Option<String>,
     started: Option<Instant>,
 }
@@ -1714,6 +1718,7 @@ impl ProcessRuntime {
             memory_watch: None,
             totals: None,
             connection_total: None,
+            smart_events: Vec::new(),
             connections_error: None,
             started: None,
         }
@@ -1806,8 +1811,8 @@ impl ProcessRuntime {
         self.provider_catalog = None;
     }
 
-    fn clear_smart_history(&mut self, endpoint: &ControllerEndpoint) -> Result<(), String> {
-        diagnostics::flush_cache(endpoint, "smart")?;
+    fn clear_smart_history(&mut self, endpoint: &ControllerEndpoint, profile: &str) -> Result<(), String> {
+        diagnostics::clear_smart_cache(endpoint, Some(profile))?;
         // Reset the local summary even if the next /proxies read fails.
         let catalog = &mut self.cached_catalog;
         catalog.now.retain(|group, _| {
@@ -1933,6 +1938,7 @@ impl ProcessRuntime {
         self.exit_detail = None;
         self.totals = None;
         self.connection_total = None;
+        self.smart_events.clear();
         self.connections_error = None;
         self.started = None;
         self.pending_failure_hint = None;
@@ -2263,8 +2269,13 @@ impl ProcessRuntime {
                 command.arg("-f").arg(&config_path);
             }
             Engine::Rust => {
+                command.env("BILLOW_MANAGED_PROFILE", "1");
                 command.arg(&config_path).arg("--geosite-dir").arg(&self.home_dir);
             }
+        }
+        #[cfg(target_os = "android")]
+        if self.engine == Engine::Rust && crate::ANDROID_NETWORK_OFFLINE.load(std::sync::atomic::Ordering::Acquire) {
+            command.env("BILLOW_NETWORK_OFFLINE", "1");
         }
         // Android hands the established VpnService TUN to the Rust process as
         // an inherited fd (close-on-exec is cleared only in the child),
@@ -2563,6 +2574,7 @@ impl KernelLaunch for ProcessRuntime {
             Engine::Rust => {
                 // `--check` binds its listener before exiting; port 0 keeps the
                 // validation off the live session's port.
+                command.env("BILLOW_MANAGED_PROFILE", "1");
                 command.arg(&config_path).arg("--geosite-dir").arg(&self.home_dir);
                 command.arg("--check").arg("--port").arg("0");
             }
@@ -2718,6 +2730,7 @@ impl KernelLaunch for ProcessRuntime {
     }
 
     fn connections(&mut self) -> Vec<ConnectionView> {
+        self.smart_events.clear();
         if !self.running() {
             return Vec::new();
         }
@@ -2725,11 +2738,14 @@ impl KernelLaunch for ProcessRuntime {
             return Vec::new();
         };
         let reading = diagnostics::fetch_connections_with_totals(&endpoint);
+        self.smart_events = reading.smart_events;
         self.totals = reading.totals;
         self.connection_total = Some(reading.total);
         self.connections_error = reading.error;
         reading.rows
     }
+
+    fn smart_events(&self) -> Vec<diagnostics::SmartEventView> { self.smart_events.clone() }
 
     fn connection_total(&mut self) -> Option<usize> {
         self.connection_total
@@ -2990,6 +3006,7 @@ pub struct ProfileBook {
     kernel_uptime_secs: Option<u64>,
     connections: Vec<ConnectionView>,
     connection_total: usize,
+    smart_events: Vec<diagnostics::SmartEventView>,
     connections_error: Option<String>,
     connection_query: String,
     logs: Vec<LogView>,
@@ -3100,6 +3117,7 @@ impl ProfileBook {
             kernel_uptime_secs: None,
             connections: Vec::new(),
             connection_total: 0,
+            smart_events: Vec::new(),
             connections_error: None,
             connection_query: String::new(),
             logs: Vec::new(),
@@ -3216,6 +3234,7 @@ impl ProfileBook {
             } else {
                 Vec::new()
             },
+            smart_events: if self.connected { self.smart_events.clone() } else { Vec::new() },
             connection_total: if self.connected { self.connection_total } else { 0 },
             connections_error: if self.connected {
                 self.connections_error.clone()
@@ -3464,6 +3483,7 @@ impl ProfileBook {
         }
         self.apply_model(model);
         self.connections.clear();
+        self.smart_events.clear();
         self.publish(kernel)
     }
 
@@ -4378,7 +4398,7 @@ impl ProfileBook {
                 // switch; Android passes the VpnService fd as argv and iOS uses its
                 // Packet Tunnel, so their YAML is left untouched here.
                 if self.engine == Engine::Rust || desktop {
-                    self.stage_tun(self.engine, &yaml, self.takeover.tun, None)
+                    self.stage_tun(self.engine, &yaml, self.takeover.tun, None, id)
                         .map(|yaml| (yaml, port))
                 } else {
                     Ok((yaml, port))
@@ -4485,7 +4505,7 @@ impl ProfileBook {
         let (settled, settled_port) =
             match apply_settings(&standalone.yaml, &self.settings, desktop)
                 .and_then(|(yaml, port)| {
-                    self.stage_tun(self.engine, &yaml, tun_enable, fd).map(|yaml| (yaml, port))
+                    self.stage_tun(self.engine, &yaml, tun_enable, fd, CUSTOM_PROFILE_ID).map(|yaml| (yaml, port))
                 })
                 .and_then(|(yaml, port)| {
                     ensure_tun_dns(&yaml, &self.settings).map(|yaml| (yaml, port))
@@ -4581,7 +4601,7 @@ impl ProfileBook {
         let Some(message) = self.home_failure.clone() else {
             return;
         };
-        if !self.connected { self.connections.clear(); }
+        if !self.connected { self.connections.clear(); self.smart_events.clear(); }
         self.append_logs(vec![diagnostics::failure_log(&message)]);
     }
 
@@ -4787,7 +4807,7 @@ impl ProfileBook {
             else {
                 return Err(StartError::Failed("没有本地端口".to_string()));
             };
-            let yaml = self.stage_tun(engine, &settled, tun_enable, fd).map_err(StartError::Failed)?;
+            let yaml = self.stage_tun(engine, &settled, tun_enable, fd, &active).map_err(StartError::Failed)?;
             let yaml = ensure_tun_dns(&yaml, &self.settings).map_err(StartError::Failed)?;
             let yaml = match self.mode.as_deref().and_then(normalize_outbound) {
                 Some(mode) => force_mode(&yaml, mode).map_err(StartError::Failed)?,
@@ -4827,7 +4847,7 @@ impl ProfileBook {
         // host only flips `tun.enable`/adds `--tun`; Android keeps handing its
         // VpnService fd as `--tun-fd` and has the block stripped. iOS uses the
         // Packet Tunnel and its own staging.
-        let yaml = self.stage_tun(engine, &prepared.yaml, tun_enable, fd).map_err(StartError::Failed)?;
+        let yaml = self.stage_tun(engine, &prepared.yaml, tun_enable, fd, &active).map_err(StartError::Failed)?;
         let yaml = ensure_tun_dns(&yaml, &self.settings).map_err(StartError::Failed)?;
         let yaml = match self.mode.as_deref().and_then(normalize_outbound) {
             Some(mode) => force_mode(&yaml, mode).map_err(StartError::Failed)?,
@@ -4837,7 +4857,7 @@ impl ProfileBook {
         Ok((yaml, port))
     }
 
-    fn stage_tun(&self, engine: Engine, yaml: &str, enabled: bool, fd: Option<i32>) -> Result<String, String> {
+    fn stage_tun(&self, engine: Engine, yaml: &str, enabled: bool, fd: Option<i32>, profile_id: &str) -> Result<String, String> {
         let staged = if engine == Engine::Rust && self.platform != ClientPlatform::Desktop {
             strip_tun(yaml)?
         } else {
@@ -4848,11 +4868,21 @@ impl ProfileBook {
             ClientPlatform::Android | ClientPlatform::MacPacketTunnel => true,
             _ => false,
         };
-        if engine != Engine::Rust || !supports_process_lookup {
+        if engine != Engine::Rust {
             return Ok(staged);
         }
         let mut config: Value = serde_yaml::from_str(&staged).map_err(|_| content_error())?;
         let map = config.as_mapping_mut().ok_or_else(content_error)?;
+        // Stamp after subscription/override processing, including a prospective profile
+        // during hot activation. Never trust a profile ID supplied by the subscription.
+        let profile = map.entry(Value::String("profile".into())).or_insert(Value::Null);
+        if profile.is_null() { *profile = Value::Mapping(Default::default()); }
+        profile.as_mapping_mut().ok_or_else(content_error)?.insert(
+            Value::String("x-billow-profile-id".into()), Value::String(profile_id.to_owned()),
+        );
+        if !supports_process_lookup {
+            return serde_yaml::to_string(&config).map_err(|_| content_error());
+        }
         let process_key = Value::String("find-process-mode".to_string());
         map.entry(process_key).or_insert_with(|| Value::String("always".into()));
         if self.platform == ClientPlatform::Android
@@ -5412,6 +5442,7 @@ impl ProfileBook {
             }
             if self.connected {
                 self.connections = diagnostics::accept_connections(kernel.connections());
+                self.smart_events = kernel.smart_events();
                 if let Some(totals) = kernel.connection_totals() {
                     self.totals = Some(totals);
                 }
@@ -5421,6 +5452,7 @@ impl ProfileBook {
                 self.connections_error = kernel.connections_error();
             } else {
                 self.connections.clear();
+                self.smart_events.clear();
                 self.connection_total = 0;
                 self.connections_error = None;
             }
@@ -5428,6 +5460,7 @@ impl ProfileBook {
             self.auto_now.clear();
             self.runtime_catalog = nodes::RuntimeCatalog::default();
             self.connections.clear();
+            self.smart_events.clear();
             self.kernel_memory = None;
             self.kernel_uptime_secs = None;
             self.connection_total = 0;
@@ -7559,7 +7592,7 @@ impl ProfileBook {
             "smart" if !kernel.identity().is_some_and(|identity| identity.engine == Engine::Rust) => {
                 Err("当前内核不支持清除 Smart 历史".to_string())
             }
-            "smart" => kernel.clear_smart_history(&endpoint),
+            "smart" => kernel.clear_smart_history(&endpoint, profile_id.expect("active profile verified above")),
             "fakeip" => diagnostics::flush_cache(&endpoint, "fakeip"),
             _ => diagnostics::flush_cache(&endpoint, "dns"),
         };
@@ -14133,9 +14166,25 @@ proxy-groups:
         book.set_platform(ClientPlatform::Android);
         let yaml = "mixed-port: 7890\ndns: {enable: true, enhanced-mode: fake-ip}\n";
         for (profile, expected) in [("", true), ("profile: {store-fake-ip: false}\n", false)] {
-            let staged = book.stage_tun(Engine::Rust, &format!("{yaml}{profile}"), true, None).unwrap();
+            let staged = book.stage_tun(Engine::Rust, &format!("{yaml}{profile}"), true, None, "profile-test").unwrap();
             let value: Value = serde_yaml::from_str(&staged).unwrap();
             assert_eq!(value["profile"]["store-fake-ip"].as_bool(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn runtime_profile_identity_overrides_imported_markers_and_tracks_the_prospective_profile() {
+        let dir = temp_dir("smart-stable-profile");
+        let mut book = ProfileBook::open(&dir.0);
+        let yaml = "mixed-port: 7890\nprofile: {x-billow-profile-id: foreign, store-selected: false}\n";
+        for platform in [ClientPlatform::Desktop, ClientPlatform::Android, ClientPlatform::Ios, ClientPlatform::MacPacketTunnel] {
+            book.set_platform(platform);
+            for id in ["p1", "p2", CUSTOM_PROFILE_ID] {
+                let staged = book.stage_tun(Engine::Rust, yaml, false, None, id).unwrap();
+                let profile = &serde_yaml::from_str::<Value>(&staged).unwrap()["profile"];
+                assert_eq!(profile["x-billow-profile-id"].as_str(), Some(id));
+                assert_eq!(profile["store-selected"].as_bool(), Some(false));
+            }
         }
     }
 
@@ -14151,7 +14200,7 @@ proxy-groups:
                     if let Some(mode) = mode {
                         yaml.push_str(&format!("find-process-mode: {mode}\n"));
                     }
-                    let yaml = book.stage_tun(engine, &yaml, false, None).unwrap();
+                    let yaml = book.stage_tun(engine, &yaml, false, None, "profile-test").unwrap();
                     let value: Value = serde_yaml::from_str(&yaml).unwrap();
                     let default = engine == Engine::Rust
                         && (platform != ClientPlatform::Desktop || cfg!(any(windows, target_os = "macos")));

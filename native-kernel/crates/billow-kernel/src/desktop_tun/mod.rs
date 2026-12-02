@@ -218,6 +218,11 @@ impl DesktopTun {
         self.bound_interface.as_deref()
     }
 
+    pub(crate) fn refresh_auto_interface(&mut self, interface: &str) {
+        self.bound_interface = Some(interface.to_owned());
+        crate::outbound::set_default_interface(self.bound_interface.clone());
+    }
+
     pub fn identity(&self) -> Option<Identity> {
         self.tunnel.identity()
     }
@@ -515,14 +520,14 @@ pub fn detect_default_route(platform: Platform) -> Option<DefaultRoute> {
     detect_default_route_for_device(platform, "")
 }
 
-fn detect_default_route_for_device(platform: Platform, device: &str) -> Option<DefaultRoute> {
+pub(crate) fn detect_default_route_for_device(platform: Platform, device: &str) -> Option<DefaultRoute> {
     match platform {
-        Platform::Macos => command_output("/sbin/route", &["-n", "get", "default"])
+        Platform::Macos => route_output("/sbin/route", &["-n", "get", "default"])
             .and_then(|text| route_plan::parse_macos_default(&text)),
         Platform::Linux => ["ip", "/sbin/ip", "/usr/sbin/ip"]
             .iter()
             .find_map(|program| {
-                command_output(program, &["route", "show", "default"])
+                route_output(program, &["route", "show", "default"])
                     .and_then(|text| route_plan::parse_linux_default(&text))
             }),
         Platform::Windows => {
@@ -531,11 +536,40 @@ fn detect_default_route_for_device(platform: Platform, device: &str) -> Option<D
                           $routes | Where-Object { $_.State -ne 'Dead' } | Sort-Object @{Expression={ $_.AddressFamily -ne 'IPv4' }}, \
                               @{Expression={ [int]$_.RouteMetric + [int]$_.InterfaceMetric }} | \
                               ForEach-Object { Write-Output ($_.InterfaceAlias + '|' + $_.NextHop) }";
-            command_output(
+            route_output(
                 "powershell",
                 &["-NoProfile", "-NonInteractive", "-Command", script],
             )
             .and_then(|text| route_plan::windows_outbound_route(&text, device))
+        }
+    }
+}
+
+// Route probes are optional. An unresponsive OS management utility must not
+// keep a roaming monitor or the CLI runtime alive indefinitely at shutdown.
+fn route_output(program: &str, args: &[&str]) -> Option<String> {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let mut command = ProcessCommand::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let mut child = command.args(args).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let out = child.wait_with_output().ok()?;
+                return out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned());
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
         }
     }
 }

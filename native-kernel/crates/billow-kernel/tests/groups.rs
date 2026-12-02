@@ -1910,6 +1910,7 @@ fn smart_limits_exploration_when_all_exits_share_a_slow_target() {
     for _ in 0..20 {
         let settled = smart_plan(&groups, "Daily", "download.example.org", false).primary;
         assert_eq!(settled.smart[0].reason, SmartReason::Affinity);
+        assert_eq!(settled.smart[0].decision_reason(), "shared_slow");
         assert_eq!(settled.leaf, "A");
     }
     kernel.stop().unwrap();
@@ -2181,6 +2182,181 @@ async fn smart_delayed_vless_response_failure_changes_only_the_next_request() {
         assert_eq!(connect_through(&kernel, target).await, "ping");
         assert_eq!(backup.connections.load(Ordering::Relaxed), 1);
     }).await.expect("the next request reached the healthy alternative");
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn smart_host_network_events_stop_probes_and_resume_the_first_real_request() {
+    let node = spawn_http_proxy_node(ProxyNodeMode::Forward);
+    let echo = spawn_endpoint(EchoMode::Echo).await;
+    let dir = temp_dir("smart-host-network");
+    let yaml = format!(
+        "{}external-controller: 127.0.0.1:0\n",
+        config_with(free_port(), &http_proxy_line("A", node.port),
+            "  - {name: S, type: smart, proxies: [A], url: 'http://127.0.0.1:1/health', interval: 1, lazy: false}",
+            "  - MATCH,S"),
+    );
+    let (mut kernel, _) = start(&yaml, &dir, None);
+    let controller = kernel.controller_addrs().0.unwrap();
+    async fn event(address: SocketAddr, kind: &str) {
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        client.write_all(format!("POST /network/{kind} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+    }
+    let groups = kernel.groups();
+    assert!(wait_until(Duration::from_secs(2), || node.connections.load(Ordering::SeqCst) > 0).await);
+    let target = format!("127.0.0.1:{}", echo.port);
+    let (mut flow, _) = http_connect(kernel.listen_addr(), &target).await.unwrap();
+    for kind in ["dns", "sleep", "resume"] {
+        event(controller, kind).await;
+        if kind == "sleep" { assert_eq!(groups.probe_all().await, 0); }
+        flow.write_all(b"call").await.unwrap();
+        let mut got = [0; 4];
+        tokio::time::timeout(Duration::from_secs(2), flow.read_exact(&mut got)).await.unwrap().unwrap();
+        assert_eq!(&got, b"call", "{kind} must preserve an existing healthy socket");
+    }
+    event(controller, "offline").await;
+    let mut byte = [0];
+    let read = tokio::time::timeout(Duration::from_secs(2), flow.read(&mut byte)).await.unwrap();
+    assert!(matches!(read, Ok(0) | Err(_)));
+    assert_eq!(groups.probe_all().await, 0);
+    let stopped = node.connections.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    assert_eq!(node.connections.load(Ordering::SeqCst), stopped);
+    event(controller, "changed").await;
+    assert_eq!(connect_through(&kernel, target.parse().unwrap()).await, "ping");
+    kernel.stop().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn smart_profile_restart_reload_and_removed_members_have_separate_histories() {
+    use billow_kernel::groups::{SmartObservation::FirstResponse, SmartReason};
+
+    let dir = temp_dir("smart-profile-lifecycle");
+    let port = free_port();
+    let config = |id: &str, members: &str| {
+        format!("mixed-port: {port}\nprofile: {{x-billow-profile-id: {id}}}\nproxies:\n  - {{name: A, type: socks5, server: 127.0.0.1, port: 1}}\n  - {{name: B, type: socks5, server: 127.0.0.1, port: 2}}\nproxy-groups:\n  - {{name: Daily, type: smart, proxies: [{members}]}}\nrules: ['MATCH,Daily']\n")
+    };
+    let first = config("profile-one", "A");
+    let (mut kernel, _) = start(&first, &dir, Some(dir.clone()));
+    let old = kernel.groups();
+    let token = smart_plan(&old, "Daily", "accounts.example", false).primary;
+    for _ in 0..2 {
+        old.observe_smart(&token, FirstResponse(Duration::from_millis(10)));
+    }
+    assert_eq!(old.group_status("Daily").unwrap().now, "A");
+    assert!(kernel.reload("mixed-port: [").is_err());
+    assert_eq!(kernel.groups().group_status("Daily").unwrap().now, "A");
+    let expanded = config("profile-one", "A,B");
+    kernel.reload(&expanded).unwrap();
+    assert_eq!(
+        kernel.groups().group_status("Daily").unwrap().now,
+        "A",
+        "adding a candidate preserves the established site"
+    );
+    assert!(old
+        .resolve_dial_plan(
+            Action::Group(old.group_index("Daily").unwrap()),
+            &billow_kernel::rules::Target::new("new.test", None),
+            true,
+            false
+        )
+        .is_err());
+    old.observe_smart(&token, FirstResponse(Duration::from_secs(2)));
+
+    kernel.reload(&config("profile-two", "A,B")).unwrap();
+    assert!(kernel
+        .groups()
+        .group_status("Daily")
+        .unwrap()
+        .now
+        .is_empty());
+    kernel.reload(&expanded).unwrap();
+    assert_eq!(kernel.groups().group_status("Daily").unwrap().now, "A");
+    kernel.stop().unwrap();
+    let (mut restarted, _) = start(&expanded, &dir, Some(dir.clone()));
+    let restored = smart_plan(&restarted.groups(), "Daily", "accounts.example", false).primary;
+    assert_eq!(restored.smart[0].reason, SmartReason::Affinity);
+    assert_eq!(restored.leaf, "A");
+    restarted.reload(&config("profile-one", "B")).unwrap();
+    assert!(restarted
+        .groups()
+        .group_status("Daily")
+        .unwrap()
+        .now
+        .is_empty());
+    restarted.reload(&expanded).unwrap();
+    assert_eq!(
+        smart_plan(&restarted.groups(), "Daily", "accounts.example", false)
+            .primary
+            .smart[0]
+            .reason,
+        SmartReason::ColdStart
+    );
+    restarted.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn smart_unreachable_ipv6_leaf_recovers_using_ipv4_in_the_same_client_request() {
+    let node = spawn_http_proxy_node(ProxyNodeMode::Forward);
+    let echo = spawn_endpoint(EchoMode::Echo).await;
+    // Both leaves name the very same port. The proxy listens only on IPv4;
+    // when the host has no IPv6 listener/route, the configured v6 leaf cannot answer.
+    let yaml = config_with(free_port(), &format!(
+        "  - {{name: Six, type: http, server: '::1', port: {0}}}\n  - {{name: Four, type: http, server: 127.0.0.1, port: {0}}}", node.port),
+        "  - {name: S, type: smart, proxies: [Six, Four], url: 'http://127.0.0.1:1/health', interval: 0}",
+        "  - MATCH,S");
+    let dir = temp_dir("smart-v4-fallback");
+    let (mut kernel, _) = start(&yaml, &dir, None);
+    let initial = smart_plan(&kernel.groups(), "S", "127.0.0.1", false);
+    assert_eq!(initial.primary.leaf, "Six");
+    assert_eq!(initial.backup.unwrap().leaf, "Four");
+    let dest = format!("127.0.0.1:{}", echo.port);
+    let (mut s, status) = tokio::time::timeout(Duration::from_secs(2), http_connect(kernel.listen_addr(), &dest)).await.unwrap().unwrap();
+    assert!(status.contains("200"), "{status}");
+    s.write_all(b"one").await.unwrap();
+    let mut reply = [0; 3];
+    s.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"one");
+    let connects = node.heads.lock().unwrap().iter().filter(|line| line.contains(&dest)).count();
+    assert_eq!(connects, 1);
+    assert_eq!(echo.connections.load(Ordering::Relaxed), 1);
+    drop(s);
+    kernel.stop().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn smart_provider_refresh_keeps_unchanged_flow_identity_and_readding_a_leaf_retires_it() {
+    use billow_kernel::groups::SmartObservation::FirstResponse;
+    let dir = temp_dir("smart-provider-incarnation");
+    let mut kernel = smart_fixture(&dir);
+    let groups = kernel.groups();
+    let saved = smart_plan(&groups, "Daily", "voip.example", true).primary;
+    assert_eq!(saved.leaf, "A");
+    let path = dir.join("nodes.yaml");
+    let original = std::fs::read_to_string(&path).unwrap();
+    for bytes in [original.clone(), format!("{original}  - {{name: Extra, type: socks5, server: 127.0.0.1, port: 32199, udp: true}}\n")] {
+        std::fs::write(&path, bytes).unwrap();
+        kernel.update_proxy_provider("Sub").unwrap();
+        groups.observe_smart(&saved, FirstResponse(Duration::from_millis(16)));
+        assert_eq!(groups.group_status("Daily").unwrap().now, "A");
+    }
+    std::fs::write(
+        &path,
+        "proxies:\n  - {name: B, type: socks5, server: 127.0.0.1, port: 12346, udp: true}\n",
+    )
+    .unwrap();
+    kernel.update_proxy_provider("Sub").unwrap();
+    std::fs::write(&path, original).unwrap();
+    kernel.update_proxy_provider("Sub").unwrap();
+    groups.observe_smart(&saved, FirstResponse(Duration::from_millis(16)));
+    assert!(groups.group_status("Daily").unwrap().now.is_empty());
     kernel.stop().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }

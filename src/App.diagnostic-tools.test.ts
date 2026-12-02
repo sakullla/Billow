@@ -537,6 +537,23 @@ describe('Diagnostic tools polish (R1–R5)', () => {
 })
 
 describe('Smart connection diagnostics', () => {
+  it('shows a failed Smart selection separately when the kernel has no open connections', async () => {
+    const { wrapper } = await mountApp({ smart: true })
+    const store = storeOf(wrapper)
+    await openPage(wrapper, 'connections')
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      connections: [],
+      smart_events: [{ group: 'Daily', member: '', reason: 'exhausted', phase: 'selection', time_ms: 9000, count: 3 }],
+    }
+    await wrapper.vm.$nextTick()
+    const event = wrapper.get('[data-testid="smart-route-events"]')
+    expect(event.text()).toContain('没有可用出口')
+    expect(event.text()).toContain('Daily')
+    expect(event.text()).toContain('× 3')
+    expect(wrapper.find('[data-testid="connection-row"]').exists()).toBe(false)
+  })
+
   it.each([
     { name: 'only Smart hidden', hiddenGroups: ['Smart'] },
     { name: 'all groups hidden', hiddenGroups: ['GLOBAL', '节点选择', '自动选择', '故障转移', '流媒体', 'OpenAI', '国内网站', '漏网之鱼', 'Smart'] },

@@ -1,0 +1,441 @@
+use super::*;
+use crate::config::load_config;
+use crate::groups::smart::{DialCandidate, DialPlan, OptionRoute, SmartObservation, SmartState};
+use crate::groups::{MemberSource, Selected};
+use crate::rules::Target;
+
+const PRIVATE_SITE: &str = "login.private-example.test";
+const PROFILE: &str = "private-profile-name";
+const GROUP: &str = "my-private-smart-group";
+
+struct Sandbox(PathBuf);
+impl Sandbox {
+    fn new() -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("billow-smart-history-{}", uuid::Uuid::new_v4()));
+        create_private_dir(&dir).unwrap();
+        Self(dir)
+    }
+}
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn open(dir: &Path, profile: &str) -> SmartState {
+    let mut state = SmartState::default();
+    state.attach_history(dir, profile, [1; 32]).unwrap();
+    state
+}
+
+fn plan(s: &mut SmartState, site: &str, first: &str, b_port: u16) -> DialPlan {
+    let cfg=load_config(&format!("proxies:\n  - {{name: A, type: socks5, server: private-a.node.test, port: 1001}}\n  - {{name: B, type: socks5, server: private-b.node.test, port: {b_port}, username: private-user, password: never-save-this-password}}"),"test").unwrap().config;
+    let mut opts = Vec::new();
+    for proxy in cfg.proxies {
+        let name = proxy.name.clone();
+        let candidate = DialCandidate::new(
+            Selected::Proxy {
+                proxy: Arc::new(proxy),
+                path: vec![],
+            },
+            name.clone(),
+            MemberSource::Provider("private-source".into()),
+        );
+        opts.push(OptionRoute {
+            name,
+            plan: DialPlan::one(candidate),
+            probe_alive: true,
+            probe_delay: 30,
+        });
+    }
+    opts.sort_by_key(|r| r.name != first);
+    s.choose(
+        GROUP,
+        &Target::new(site, None),
+        false,
+        opts,
+        true,
+        true,
+        Instant::now(),
+    )
+}
+
+fn learn(s: &mut SmartState, p: &DialPlan) {
+    for _ in 0..2 {
+        s.observe(
+            &p.primary.smart[0],
+            SmartObservation::DialReady(Duration::from_millis(14)),
+            Instant::now(),
+        );
+        s.observe(
+            &p.primary.smart[0],
+            SmartObservation::FirstResponse(Duration::from_millis(25)),
+            Instant::now(),
+        );
+    }
+}
+
+fn folder(dir: &Path) -> PathBuf {
+    dir.join(".billow-smart")
+        .join(hex::encode(Sha256::digest(PROFILE)))
+}
+
+#[test]
+fn smart_history_restart_matches_site_source_and_endpoint_without_plaintext() {
+    let d = Sandbox::new();
+    let mut state = open(&d.0, PROFILE);
+    let b = plan(&mut state, PRIVATE_SITE, "B", 1002);
+    learn(&mut state, &b);
+    let ip = plan(&mut state, "198.51.100.19", "B", 1002);
+    learn(&mut state, &ip);
+    drop(state);
+    let disk = fs::read_to_string(folder(&d.0).join("history.json")).unwrap();
+    for secret in [
+        PRIVATE_SITE,
+        "198.51.100.19",
+        PROFILE,
+        GROUP,
+        "private-source",
+        "private-b.node.test",
+        "never-save-this-password",
+        "private-user",
+    ] {
+        assert!(!disk.contains(secret), "{secret}");
+    }
+    let mut recovered = open(&d.0, PROFILE);
+    let again = plan(&mut recovered, PRIVATE_SITE, "A", 1002);
+    assert_eq!(again.primary.leaf, "B");
+    assert_eq!(
+        again.primary.smart[0].dial_baseline,
+        Some(Duration::from_millis(14))
+    );
+    assert_eq!(
+        again.primary.smart[0].response_baseline,
+        Some(Duration::from_millis(25))
+    );
+    let sibling = plan(&mut recovered, "cdn.private-example.test", "A", 1002);
+    assert_eq!(sibling.primary.leaf, "B");
+    assert!(sibling.primary.smart[0].response_baseline.is_none());
+    assert_eq!(
+        plan(&mut recovered, "198.51.100.19", "A", 1002)
+            .primary
+            .leaf,
+        "B"
+    );
+    let mut replaced = open(&d.0, PROFILE);
+    assert_eq!(
+        plan(&mut replaced, PRIVATE_SITE, "A", 2009).primary.leaf,
+        "A"
+    );
+    let mut other = open(&d.0, "another-profile");
+    assert_eq!(plan(&mut other, PRIVATE_SITE, "A", 1002).primary.leaf, "A");
+}
+
+#[test]
+fn smart_history_clear_fences_other_process_tokens_and_queued_writes() {
+    const CHILD: &str = "BILLOW_TEST_SMART_HISTORY_CLEAR_CHILD";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let mut remote = open(Path::new(&root), PROFILE);
+        assert_eq!(plan(&mut remote, PRIVATE_SITE, "A", 1002).primary.leaf, "B");
+        remote.clear_history().unwrap();
+        return;
+    }
+    let d = Sandbox::new();
+    let mut old = open(&d.0, PROFILE);
+    let b = plan(&mut old, PRIVATE_SITE, "B", 1002);
+    learn(&mut old, &b);
+    old.flush_history().unwrap();
+    let pending = plan(&mut old, "pending.unrelated.test", "B", 1002);
+    learn(&mut old, &pending);
+    let result=std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact","groups::smart::history::tests::smart_history_clear_fences_other_process_tokens_and_queued_writes"])
+        .env(CHILD,&d.0).output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+    assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+    assert!(!old.current_epoch(&b.primary));
+    old.flush_history().unwrap();
+    learn(&mut old, &b);
+    let fresh = plan(&mut old, PRIVATE_SITE, "A", 1002);
+    assert_eq!(fresh.primary.leaf, "A");
+    assert_eq!(fresh.primary.smart[0].response_baseline, None);
+    assert_eq!(
+        plan(&mut old, "pending.unrelated.test", "A", 1002)
+            .primary
+            .leaf,
+        "A"
+    );
+    learn(&mut old, &fresh);
+    drop(old);
+    let mut after = open(&d.0, PROFILE);
+    assert_eq!(plan(&mut after, PRIVATE_SITE, "B", 1002).primary.leaf, "A");
+}
+
+#[test]
+fn smart_history_older_writer_merges_only_touched_keys_and_never_rolls_back_newer_records() {
+    let d = Sandbox::new();
+    let (first, _) = History::open(&d.0, PROFILE, [1; 32]).unwrap();
+    let (second, _) = History::open(&d.0, PROFILE, [1; 32]).unwrap();
+    let a = "a".repeat(32);
+    let b = "b".repeat(32);
+    let now = millis();
+    let entry = |at, trials| Row {
+        at,
+        value: Value::Affinity {
+            route: "0".repeat(32),
+            trials,
+        },
+    };
+    first.writer.put(first.epoch, a.clone(), entry(now - 3, 1));
+    first.writer.put(first.epoch, b.clone(), entry(now - 1, 3));
+    second.writer.put(second.epoch, a.clone(), entry(now, 2));
+    second.flush().unwrap();
+    first.flush().unwrap();
+    let (reopened, _) = History::open(&d.0, PROFILE, [1; 32]).unwrap();
+    assert_eq!(reopened.affinity(&a, Instant::now()).unwrap().1, 2);
+    assert_eq!(reopened.affinity(&b, Instant::now()).unwrap().1, 3);
+}
+
+#[test]
+fn smart_history_eviction_expiration_and_damage_are_bounded() {
+    let d = Sandbox::new();
+    let (h, _) = History::open(&d.0, PROFILE, [1; 32]).unwrap();
+    let epoch = h.epoch;
+    let now = millis();
+    for n in 0..MAX_ROWS * 3 {
+        h.writer.put(
+            epoch,
+            format!("{n:032x}"),
+            Row {
+                at: now,
+                value: Value::Affinity {
+                    route: "a".repeat(32),
+                    trials: 1,
+                },
+            },
+        );
+    }
+    assert_eq!(h.writer.batch().rows.len(), MAX_ROWS);
+    h.flush().unwrap();
+    let dir = folder(&d.0);
+    let mut disk = read_rows(&dir, epoch).unwrap();
+    assert_eq!(disk.len(), MAX_ROWS);
+    let malformed_key = "f".repeat(32);
+    let mut malformed = Rows::new();
+    malformed.insert(
+        malformed_key,
+        Row {
+            at: now,
+            value: Value::Affinity {
+                route: "bad".repeat(50_000),
+                trials: 1,
+            },
+        },
+    );
+    save_rows(&dir, epoch, malformed).unwrap();
+    assert!(read_rows(&dir, epoch).unwrap().is_empty());
+    let cutoff = HISTORY_TTL.as_millis() as u64;
+    for r in disk.values_mut() {
+        r.at = now - cutoff - 1;
+    }
+    save_rows(&dir, epoch, disk).unwrap();
+    let (expired, _) = History::open(&d.0, PROFILE, [1; 32]).unwrap();
+    assert!(expired.restored.is_empty());
+    fs::write(dir.join("history.json"), b"{damaged").unwrap();
+    let mut reset = SmartState::default();
+    assert_eq!(
+        reset
+            .attach_history(&d.0, PROFILE, [1; 32])
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert!(h.changed());
+    let route = plan(&mut reset, PRIVATE_SITE, "A", 1002);
+    learn(&mut reset, &route);
+    drop(reset);
+    let mut after = open(&d.0, PROFILE);
+    assert_eq!(plan(&mut after, PRIVATE_SITE, "B", 1002).primary.leaf, "A");
+    assert!(fs::metadata(dir.join("history.json")).unwrap().len() < MAX_FILE as u64);
+}
+
+#[test]
+fn smart_history_subscription_changed_while_stopped_or_in_another_process() {
+    let d = Sandbox::new();
+    let mut old = open(&d.0, PROFILE);
+    let b = plan(&mut old, PRIVATE_SITE, "B", 1002);
+    learn(&mut old, &b);
+    old.flush_history().unwrap();
+    let mut amended = SmartState::default();
+    amended.attach_history(&d.0, PROFILE, [2; 32]).unwrap();
+    assert_eq!(
+        plan(&mut amended, PRIVATE_SITE, "A", 1002).primary.leaf,
+        "A"
+    );
+    assert!(!old.current_epoch(&b.primary));
+    // The outdated config is still alive. Even newly created samples in that
+    // process cannot contaminate the current configuration's snapshot.
+    let b = plan(&mut old, "unused-isolated.test", "B", 1002);
+    learn(&mut old, &b);
+    old.flush_history().unwrap();
+    assert!(old.replace_membership([3; 32], true).is_err());
+    drop(old);
+    let mut current = SmartState::default();
+    current.attach_history(&d.0, PROFILE, [2; 32]).unwrap();
+    let x = plan(&mut current, "unused-isolated.test", "A", 1002);
+    assert_eq!(x.primary.leaf, "A");
+    assert!(x.primary.smart[0].response_baseline.is_none());
+
+    learn(&mut current, &x);
+    current.replace_membership([4; 32], false).unwrap();
+    drop(current);
+    let mut added = SmartState::default();
+    added.attach_history(&d.0, PROFILE, [4; 32]).unwrap();
+    assert_eq!(
+        plan(&mut added, "unused-isolated.test", "B", 1002)
+            .primary
+            .leaf,
+        "A"
+    );
+    added.replace_membership([2; 32], true).unwrap();
+    drop(added);
+    let mut back = SmartState::default();
+    back.attach_history(&d.0, PROFILE, [2; 32]).unwrap();
+    assert_eq!(
+        plan(&mut back, "unused-isolated.test", "B", 1002)
+            .primary
+            .leaf,
+        "B"
+    );
+
+    let b = plan(&mut back, PRIVATE_SITE, "B", 1002);
+    learn(&mut back, &b);
+    drop(back);
+    SmartState::discard_inactive_history(&d.0, PROFILE).unwrap();
+    let mut restored = SmartState::default();
+    restored.attach_history(&d.0, PROFILE, [2; 32]).unwrap();
+    assert_eq!(
+        plan(&mut restored, PRIVATE_SITE, "A", 1002).primary.leaf,
+        "A"
+    );
+}
+
+#[test]
+fn smart_history_profile_quota_keeps_active_cache_and_limits_files_across_network_resets() {
+    let d = Sandbox::new();
+    let active = open(&d.0, PROFILE);
+    let root = d.0.join(".billow-smart");
+    for i in 0..super::super::profile_cache::MAX_PROFILES + 4 {
+        let mut h = open(&d.0, &format!("p{i}"));
+        for _ in 0..3 {
+            h.reset_network_history().unwrap();
+        }
+    }
+    assert!(!active.history.as_ref().unwrap().changed());
+    let dirs = fs::read_dir(&root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().unwrap().is_dir())
+        .collect::<Vec<_>>();
+    assert_eq!(dirs.len(), super::super::profile_cache::MAX_PROFILES);
+    for d in dirs {
+        assert!(fs::read_dir(d.path()).unwrap().count() <= 7);
+    }
+}
+
+#[test]
+fn smart_history_clear_reports_inaccessible_profile_and_recovers_after_storage_becomes_available() {
+    let d = Sandbox::new();
+    let denied = d.0.join("denied");
+    fs::write(&denied, b"not a directory").unwrap();
+    let mut s = SmartState::default();
+    assert!(s.attach_history(&denied, PROFILE, [1; 32]).is_err());
+    assert!(s.storage_unavailable());
+    let old = plan(&mut s, PRIVATE_SITE, "B", 1002);
+    learn(&mut s, &old);
+    assert!(s.clear_history().is_err());
+    assert!(!s.current_epoch(&old.primary));
+    fs::remove_file(&denied).unwrap();
+    s.clear_history().unwrap();
+    assert!(!s.storage_unavailable());
+    assert_eq!(plan(&mut s, PRIVATE_SITE, "A", 1002).primary.leaf, "A");
+}
+
+#[test]
+fn smart_history_group_usage_is_available_before_first_request_after_restart() {
+    use crate::groups::{Member, MemberRef};
+    let d = Sandbox::new();
+    let mut s = open(&d.0, PROFILE);
+    let b = plan(&mut s, PRIVATE_SITE, "B", 1002);
+    learn(&mut s, &b);
+    drop(s);
+    let mut restarted = open(&d.0, PROFILE);
+    let Selected::Proxy { proxy, .. } = &b.primary.selected else {
+        panic!("expected B")
+    };
+    let members = vec![Member {
+        name: "B".into(),
+        source: b.primary.source.clone(),
+        reference: MemberRef::Proxy(proxy.clone()),
+        provider_generation: None,
+    }];
+    let entry_count = restarted.history.as_ref().unwrap().restored.len();
+    for _ in 0..3 {
+        assert_eq!(
+            restarted
+                .most_used(GROUP, &members, Instant::now())
+                .as_deref(),
+            Some("B")
+        );
+    }
+    assert_eq!(
+        restarted.history.as_ref().unwrap().restored.len(),
+        entry_count
+    );
+    assert!(restarted.hosts.is_empty());
+    assert!(restarted.affinity.is_empty());
+    assert_eq!(
+        plan(&mut restarted, PRIVATE_SITE, "A", 1002).primary.leaf,
+        "B"
+    );
+}
+
+#[test]
+fn smart_history_suspended_writer_does_not_block_new_kernel_or_report_a_false_clear() {
+    let d = Sandbox::new();
+    let mut reader = open(&d.0, PROFILE);
+    let b = plan(&mut reader, PRIVATE_SITE, "B", 1002);
+    learn(&mut reader, &b);
+    reader.flush_history().unwrap();
+    let held = guard(&folder(&d.0)).unwrap();
+    let before = Instant::now();
+    let mut starter = SmartState::default();
+    assert_eq!(
+        starter
+            .attach_history(&d.0, PROFILE, [1; 32])
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(before.elapsed() < Duration::from_secs(2));
+    assert_eq!(
+        plan(&mut starter, PRIVATE_SITE, "A", 1002).primary.leaf,
+        "A"
+    );
+    assert_eq!(
+        reader.clear_history().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drop(held);
+    reader.clear_history().unwrap();
+    drop(reader);
+    let mut reopened = open(&d.0, PROFILE);
+    assert_eq!(
+        plan(&mut reopened, PRIVATE_SITE, "A", 1002).primary.leaf,
+        "A"
+    );
+}

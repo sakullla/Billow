@@ -75,6 +75,8 @@ thread_local! {
 /// Tunables shared by the device tunnel hosts.
 #[derive(Debug, Clone)]
 pub struct TunnelOptions {
+    /// Stable path for standalone clients. Billow mobile hosts supply their local ID in the staged profile.
+    pub smart_profile_id: Option<String>,
     /// Tunnel MTU used for the advertised TCP MSS (never for receiving).
     pub mtu: usize,
     /// TCP flows alive at once; a new SYN beyond this is refused with RST.
@@ -111,6 +113,7 @@ pub struct TunnelOptions {
 impl Default for TunnelOptions {
     fn default() -> Self {
         TunnelOptions {
+            smart_profile_id: None,
             mtu: DEFAULT_MTU,
             max_tcp_flows: 128,
             max_udp_flows: 256,
@@ -479,6 +482,7 @@ impl Tunnel {
             base_dir.clone(),
             options.limits,
             &KernelOptions {
+                smart_profile_id: options.smart_profile_id.clone(),
                 cache_dir: options.cache_dir.clone().or(Some(base_dir)),
                 log_bus,
             },
@@ -871,13 +875,13 @@ impl Tunnel {
     /// Forget sockets and upstream DNS answers tied to a previous network.
     /// Fake-IP mappings and the configured policy still belong to the device.
     pub fn network_changed(&self) {
-        if let Some(session) = self.inner.session() {
-            if let Some(dns) = &session.runtime.dns {
-                dns.clear_cache();
-            }
-            session.connections.close_all();
+        self.network_event(crate::network_lifecycle::NetworkEvent::Changed);
+    }
+
+    pub(crate) fn network_event(&self, event: crate::network_lifecycle::NetworkEvent) {
+        if let Some(core) = self.inner.core.upgrade() {
+            core.network_event(event);
         }
-        self.reset_flows();
     }
 
     /// Identity line of the engine inside this tunnel. The iOS and Android

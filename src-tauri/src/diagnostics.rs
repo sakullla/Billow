@@ -20,6 +20,16 @@ pub struct SmartDecisionView {
     pub member: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SmartEventView {
+    pub group: String,
+    pub member: String,
+    pub reason: String,
+    pub phase: String,
+    pub time_ms: u64,
+    pub count: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 pub struct ConnectionView {
     pub host: String,
@@ -1279,6 +1289,7 @@ pub fn push_logs(logs: &mut Vec<LogView>, incoming: impl IntoIterator<Item = Log
 /// One `/connections` read: the accepted rows, byte totals, the pre-truncation count and any failure.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ConnectionsReading {
+    pub smart_events: Vec<SmartEventView>,
     pub rows: Vec<ConnectionView>,
     pub totals: Option<TrafficTotals>,
     /// Open connections the kernel reported before the view keeps at most 500 rows.
@@ -1310,8 +1321,21 @@ pub fn read_connections(text: &str) -> ConnectionsReading {
         (Some(upload), Some(download)) => Some(TrafficTotals { upload, download }),
         _ => None,
     };
+    let smart_events = value.get("smartEvents").and_then(|items| items.as_array()).into_iter().flatten()
+        .take(48).filter_map(|item| {
+            let reason = clean_token(item.get("reason")?.as_str()?, 40);
+            let phase = clean_token(item.get("phase")?.as_str()?, 40);
+            if reason.is_empty() || phase.is_empty() { return None }
+            Some(SmartEventView {
+                group: clean_token(text_field(Some(item), "group").unwrap_or(""), 128),
+                member: clean_token(text_field(Some(item), "member").unwrap_or(""), 128),
+                reason, phase, time_ms: json_u64(item.get("timeMs"))?,
+                count: json_u64(item.get("count")).unwrap_or(1).clamp(1, u32::MAX.into()),
+            })
+        }).collect();
     let Some(list) = value.get("connections").and_then(serde_json::Value::as_array) else {
         return ConnectionsReading {
+            smart_events,
             totals,
             ..Default::default()
         };
@@ -1388,6 +1412,7 @@ pub fn read_connections(text: &str) -> ConnectionsReading {
         }
     }
     ConnectionsReading {
+        smart_events,
         rows,
         totals,
         total,
@@ -2151,7 +2176,8 @@ pub(crate) fn encode_path(value: &str) -> String {
 }
 
 #[cfg(any(target_os = "android", test))]
-pub enum AndroidRecovery { Check, Dns, Route }
+#[derive(Clone, Copy)]
+pub enum AndroidRecovery { Check, Dns, Route, Offline, Resume, Sleep }
 
 #[cfg(any(target_os = "android", test))]
 pub fn controller_responds(endpoint: &ControllerEndpoint) -> bool {
@@ -2168,7 +2194,27 @@ pub fn controller_responds(endpoint: &ControllerEndpoint) -> bool {
 }
 
 #[cfg(any(target_os = "android", test))]
-pub fn android_controller_ready(endpoint: &ControllerEndpoint, change: AndroidRecovery) -> bool {
+pub fn android_controller_ready(endpoint: &ControllerEndpoint, change: AndroidRecovery, rust: bool) -> bool {
+    if rust && !matches!(change, AndroidRecovery::Check) {
+        if !loopback(&endpoint.host) || endpoint.port == 0 { return false; }
+        let event = match change {
+            AndroidRecovery::Offline => "offline",
+            AndroidRecovery::Dns => "dns",
+            AndroidRecovery::Route => "changed",
+            AndroidRecovery::Resume => "resume",
+            AndroidRecovery::Sleep => "sleep",
+            AndroidRecovery::Check => unreachable!(),
+        };
+        let url = format!("http://{}:{}/network/{event}", endpoint.host, endpoint.port);
+        if authorize(controller_agent(Duration::from_millis(1500)).post(&url), endpoint).call().is_ok() {
+            return true;
+        }
+    }
+    // Older kernels keep the original controller recovery contract.
+    if matches!(change, AndroidRecovery::Sleep) { return true; }
+    if matches!(change, AndroidRecovery::Offline | AndroidRecovery::Resume) {
+        return controller_responds(endpoint);
+    }
     if matches!(change, AndroidRecovery::Check) {
         return controller_responds(endpoint);
     }
@@ -2176,19 +2222,29 @@ pub fn android_controller_ready(endpoint: &ControllerEndpoint, change: AndroidRe
     flush_cache(endpoint, "dns").is_ok() || closed || controller_responds(endpoint)
 }
 
+pub fn clear_smart_cache(endpoint: &ControllerEndpoint, expected_profile: Option<&str>) -> Result<(), String> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    if !loopback(&endpoint.host) || endpoint.port == 0 {
+        return Err("内核没有运行".to_string());
+    }
+    let url = format!("http://{}:{}/cache/smart", endpoint.host, endpoint.port);
+    let mut request = authorize(controller_agent(Duration::from_millis(1500)).delete(&url), endpoint);
+    if let Some(profile) = expected_profile {
+        request = request.set("X-Billow-Smart-Profile", &URL_SAFE_NO_PAD.encode(profile));
+    }
+    request.call().map(|_| ()).map_err(|error| match error {
+        ureq::Error::Status(404 | 405, _) => "当前内核不支持清除 Smart 历史".to_string(),
+        ureq::Error::Status(409, _) => "当前配置已变更，请重新打开代理组".to_string(),
+        _ => "Smart 历史清除失败".to_string(),
+    })
+}
+
 pub fn flush_cache(endpoint: &ControllerEndpoint, which: &str) -> Result<(), String> {
     if !loopback(&endpoint.host) || endpoint.port == 0 {
         return Err("内核没有运行".to_string());
     }
     if which == "smart" {
-        let url = format!("http://{}:{}/cache/smart", endpoint.host, endpoint.port);
-        return authorize(controller_agent(Duration::from_millis(1500)).delete(&url), endpoint)
-            .call()
-            .map(|_| ())
-            .map_err(|error| match error {
-                ureq::Error::Status(404 | 405, _) => "当前内核不支持清除 Smart 历史".to_string(),
-                _ => "Smart 历史清除失败".to_string(),
-            });
+        return clear_smart_cache(endpoint, None);
     }
     let which = if which == "fakeip" { "fakeip" } else { "dns" };
     let url = format!("http://{}:{}/cache/{which}/flush", endpoint.host, endpoint.port);
@@ -3529,6 +3585,21 @@ rules:
     }
 
     #[test]
+    fn smart_events_publish_without_an_active_connection() {
+        let payload = serde_json::json!({"connections":null,"smartEvents":[
+            {"group":"Phone","member":"","reason":"exhausted","phase":"selection","timeMs":47,"count":3},
+            {"group":"invalid","reason":33},
+        ]});
+        let reading = read_connections(&payload.to_string());
+        assert_eq!(reading.total, 0);
+        assert!(reading.rows.is_empty());
+        assert_eq!(reading.smart_events.len(), 1);
+        assert_eq!(reading.smart_events[0].count, 3);
+        assert_eq!(reading.smart_events[0].group, "Phone");
+        assert!(read_connections("{\"connections\":null}").smart_events.is_empty());
+    }
+
+    #[test]
     fn smart_connection_metadata_survives_normal_publication_and_is_optional() {
         let payload = serde_json::json!({"connections": [
             {"metadata":{"host":"one.example"}, "chains":["B","Smart"], "smartDecision":{
@@ -3555,6 +3626,18 @@ rules:
     }
 
     #[test]
+    fn rust_android_events_keep_offline_route_dns_and_wake_separate() {
+        for (event, route) in [
+            (AndroidRecovery::Offline, "offline"), (AndroidRecovery::Route, "changed"),
+            (AndroidRecovery::Dns, "dns"), (AndroidRecovery::Resume, "resume"), (AndroidRecovery::Sleep, "sleep"),
+        ] {
+            let (endpoint, server) = scripted_controller(1, |_| Some((204, String::new())));
+            assert!(android_controller_ready(&endpoint, event, true));
+            assert!(server.join().unwrap()[0].starts_with(&format!("POST /network/{route} HTTP")));
+        }
+    }
+
+    #[test]
     fn android_recovery_preserves_connections_on_wake_and_dns_changes() {
         for (change, expected) in [
             (AndroidRecovery::Check, vec!["GET /version"]),
@@ -3562,7 +3645,7 @@ rules:
             (AndroidRecovery::Route, vec!["DELETE /connections", "POST /cache/dns/flush"]),
         ] {
             let (endpoint, server) = scripted_controller(expected.len(), |_| Some((200, String::new())));
-            assert!(android_controller_ready(&endpoint, change));
+            assert!(android_controller_ready(&endpoint, change, false));
             let requests = server.join().unwrap();
             for (request, path) in requests.iter().zip(expected) {
                 assert!(request.starts_with(&format!("{path} HTTP")), "{request}");
@@ -3572,7 +3655,7 @@ rules:
         let (endpoint, server) = scripted_controller(2, |line| {
             Some((if line.starts_with("GET /version ") { 200 } else { 500 }, String::new()))
         });
-        assert!(android_controller_ready(&endpoint, AndroidRecovery::Dns));
+        assert!(android_controller_ready(&endpoint, AndroidRecovery::Dns, false));
         server.join().unwrap();
     }
 

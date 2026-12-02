@@ -145,7 +145,7 @@ pub(crate) async fn dial_tcp(
         }
         _ => {}
     }
-    let opened = smart_tcp::dial(session, plan, &target.host, ip, target.port, deadline)
+    let opened = smart_tcp::dial(session, &plan, &target.host, ip, target.port, deadline)
         .await
         .map_err(TcpRouteFailure::Dial)?;
     Ok(RoutedTcp {
