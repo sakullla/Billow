@@ -333,7 +333,7 @@ pub(crate) async fn dial(
             candidate: chosen.clone(),
             decision: decision.clone(),
             pending_write: None,
-            downstream_seen: false,
+            response_sampled: false,
             transfer: Default::default(),
             failure_reported: false,
             promote_backup: used_backup,
@@ -358,7 +358,9 @@ const MAX_TRANSFER_GAP: Duration = Duration::from_secs(1);
 #[derive(Default)]
 struct TransferWindow {
     bytes: usize,
-    waiting_since: Option<Instant>,
+    downstream_credit: usize,
+    // First pending read and the portion of its wait attributable to upstream.
+    waiting: Option<(Instant, Instant)>,
     waited: Duration,
     sampled: bool,
 }
@@ -366,13 +368,37 @@ struct TransferWindow {
 impl TransferWindow {
     fn restart(&mut self) {
         self.bytes = 0;
+        self.downstream_credit = 0;
         self.waited = Duration::ZERO;
-        self.waiting_since = None;
+        self.waiting = None;
+    }
+
+    fn sent(&mut self, bytes: usize, now: Instant) {
+        if self.sampled || self.bytes == 0 {
+            return;
+        }
+        // Keep eight bytes of downstream progress for each byte of interleaved
+        // upstream traffic. A short final read from a fragmented TCP segment
+        // must not erase the progress already made by the same download.
+        if bytes > self.downstream_credit / 8
+            || self.waiting.is_some_and(|(started, _)| {
+                now.saturating_duration_since(started) >= MAX_TRANSFER_GAP
+            })
+        {
+            self.restart();
+            return;
+        }
+        self.downstream_credit -= bytes * 8;
+        if let Some((_, count_from)) = &mut self.waiting {
+            // Earlier silence might have been the client's decision time.
+            // Only the upstream wait after this write remains attributable.
+            *count_from = now;
+        }
     }
 
     fn pending(&mut self, now: Instant) {
         if self.bytes != 0 && !self.sampled {
-            self.waiting_since.get_or_insert(now);
+            self.waiting.get_or_insert((now, now));
         }
     }
 
@@ -380,16 +406,16 @@ impl TransferWindow {
         if self.sampled {
             return None;
         }
-        if let Some(start) = self.waiting_since.take() {
-            let gap = now.saturating_duration_since(start);
-            if gap >= MAX_TRANSFER_GAP {
+        if let Some((started, count_from)) = self.waiting.take() {
+            if now.saturating_duration_since(started) >= MAX_TRANSFER_GAP {
                 self.restart();
             } else {
-                self.waited += gap;
+                self.waited += now.saturating_duration_since(count_from);
             }
         }
         // Only count time that a relay was actually waiting for upstream
         // bytes. Waiting for a downstream socket to accept data is local.
+        self.downstream_credit = self.downstream_credit.saturating_add(bytes);
         self.bytes = self.bytes.saturating_add(bytes);
         if self.bytes < TRANSFER_SAMPLE {
             return None;
@@ -408,7 +434,7 @@ struct ObservedStream {
     candidate: DialCandidate,
     decision: FlowDecision,
     pending_write: Option<Instant>,
-    downstream_seen: bool,
+    response_sampled: bool,
     transfer: TransferWindow,
     failure_reported: bool,
     promote_backup: bool,
@@ -460,10 +486,12 @@ impl AsyncRead for ObservedStream {
                 let now = Instant::now();
                 self.confirm_winner();
                 let sent = self.pending_write.take();
-                if !self.downstream_seen {
-                    self.downstream_seen = true;
+                if !self.response_sampled {
                     self.decision.first_response();
+                    // A server can send settings or a greeting before the
+                    // request. Keep the first request-associated sample open.
                     if let Some(sent) = sent {
+                        self.response_sampled = true;
                         self.groups.observe_smart(
                             &self.candidate,
                             SmartObservation::FirstResponse(now.saturating_duration_since(sent)),
@@ -503,10 +531,9 @@ impl AsyncWrite for ObservedStream {
         match &poll {
             Poll::Ready(Ok(n)) if *n > 0 => {
                 self.confirm_winner();
-                self.pending_write = Some(Instant::now());
-                // A new upstream direction could be another request on the
-                // same tunnel. Never include the previous response or idle.
-                self.transfer.restart();
+                let now = Instant::now();
+                self.pending_write = Some(now);
+                self.transfer.sent(*n, now);
             }
             Poll::Ready(Err(error)) if !buf.is_empty() => self.payload_failure(error),
             Poll::Ready(Ok(0)) if !buf.is_empty() => {
@@ -573,7 +600,7 @@ mod tests {
         window.pending(now);
         // The client asks for a second object after thinking for a long time.
         let next = now + Duration::from_secs(3);
-        window.restart();
+        window.sent(1, next);
         assert!(window.received(TRANSFER_SAMPLE / 2, next).is_none());
         // The receiver takes time consuming the first half before polling.
         window.pending(next + Duration::from_secs(2));
@@ -585,6 +612,45 @@ mod tests {
         assert!(idle.received(TRANSFER_SAMPLE / 2, now).is_none());
         idle.pending(now);
         assert!(idle.received(TRANSFER_SAMPLE / 2, next).is_none());
+    }
+
+    #[test]
+    fn sustained_download_survives_interleaved_upstream_and_excludes_ambiguous_waits() {
+        let mut window = TransferWindow::default();
+        let mut now = Instant::now();
+        let mut sample = None;
+        for _ in 0..32 {
+            assert!(window.received(32 * 1024 - 1, now).is_none());
+            window.pending(now);
+            now += Duration::from_millis(3);
+            window.sent(13, now);
+            // TCP can split one download chunk between two control writes.
+            sample = window.received(1, now);
+            window.pending(now);
+            window.sent(20, now);
+            now += Duration::from_millis(12);
+        }
+        assert!(
+            matches!(sample, Some(SmartObservation::Transfer { bytes: TRANSFER_SAMPLE, elapsed })
+            if elapsed == Duration::from_millis(31 * 12))
+        );
+
+        let mut upload = TransferWindow::default();
+        assert!(upload.received(64 * 1024, now).is_none());
+        upload.sent(32 * 1024, now);
+        assert_eq!(
+            upload.bytes, 0,
+            "a bulk upload separates downstream samples"
+        );
+
+        // Small upstream keepalives cannot hide a long wait with no download progress.
+        let mut stalled = TransferWindow::default();
+        assert!(stalled.received(TRANSFER_SAMPLE / 2, now).is_none());
+        stalled.pending(now);
+        stalled.sent(1, now + Duration::from_millis(800));
+        assert!(stalled
+            .received(TRANSFER_SAMPLE / 2, now + Duration::from_millis(1200))
+            .is_none());
     }
 
     #[tokio::test]
@@ -642,7 +708,7 @@ mod tests {
                     candidate: candidate.clone(),
                     decision: decision.clone(),
                     pending_write: None,
-                    downstream_seen: false,
+                    response_sampled: false,
                     transfer: Default::default(),
                     failure_reported: false,
                     promote_backup: false,
@@ -658,6 +724,10 @@ mod tests {
         assert!(groups.group_status("Inner").unwrap().now.is_empty());
 
         let (mut stream, mut peer, decision) = make_stream();
+        peer.write_all(b"settings").await.unwrap();
+        stream.read_exact(&mut [0; 8]).await.unwrap();
+        assert!(!stream.response_sampled);
+        assert!(groups.group_status("Inner").unwrap().now.is_empty());
         stream.write_all(b"POST").await.unwrap();
         let mut payload = [0; 4];
         peer.read_exact(&mut payload).await.unwrap();
