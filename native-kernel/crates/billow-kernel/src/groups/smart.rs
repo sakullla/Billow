@@ -320,11 +320,7 @@ impl Timing {
         let ms = match self.samples {
             0 => ms,
             1 => ms.min(self.recent[1]),
-            _ => {
-                let mut window = self.recent;
-                window.sort_unstable_by(f64::total_cmp);
-                window[1]
-            }
+            _ => self.recent_median(),
         };
         if self.samples < MIN_SAMPLES {
             self.mean = ms;
@@ -339,12 +335,36 @@ impl Timing {
         self.samples = self.samples.saturating_add(1);
     }
 
+    fn recent_median(&self) -> f64 {
+        let mut window = self.recent;
+        window.sort_unstable_by(f64::total_cmp);
+        window[1]
+    }
+
+    fn fresh(&self, now: Instant) -> bool {
+        self.updated
+            .is_some_and(|t| now.saturating_duration_since(t) < HISTORY_TTL)
+    }
+
     fn known(&self, now: Instant) -> Option<f64> {
-        (self.samples >= MIN_SAMPLES
-            && self
-                .updated
-                .is_some_and(|t| now.saturating_duration_since(t) < HISTORY_TTL))
-        .then_some(self.mean)
+        (self.samples >= MIN_SAMPLES && self.fresh(now)).then_some(self.mean)
+    }
+
+    // Both the recent observations and their history must support a switch:
+    // a route that just slowed can still have a fast historical mean.
+    // With only two samples, require both to support promoting the challenger.
+    fn confirmed(&self, now: Instant) -> Option<f64> {
+        self.known(now).map(|mean| {
+            if self.samples == 2 {
+                self.recent[0].max(self.recent[1])
+            } else {
+                mean.max(self.recent_median())
+            }
+        })
+    }
+
+    fn provisional(&self, now: Instant) -> Option<f64> {
+        (self.samples > 0 && self.samples < MIN_SAMPLES && self.fresh(now)).then_some(self.mean)
     }
 }
 
@@ -353,6 +373,10 @@ struct Quality {
     updated: Instant,
     dial: Timing,
     response: Timing,
+    // Sequence numbers order real responses even when the clock is coarse.
+    // A new run reevaluates these transient comparisons from fresh traffic.
+    response_order: u64,
+    response_slow_since: Option<u64>,
     transfer: Timing,
     failures: u32,
     last_failure: Option<Instant>,
@@ -367,6 +391,8 @@ impl Quality {
             updated: now,
             dial: Default::default(),
             response: Default::default(),
+            response_order: 0,
+            response_slow_since: None,
             transfer: Default::default(),
             failures: 0,
             last_failure: None,
@@ -376,7 +402,7 @@ impl Quality {
         }
     }
 
-    fn update(&mut self, observation: SmartObservation, now: Instant) {
+    fn update(&mut self, observation: SmartObservation, now: Instant, order: u64) {
         if now.saturating_duration_since(self.updated) >= HISTORY_TTL {
             *self = Self::new(now);
         }
@@ -386,6 +412,14 @@ impl Quality {
                 self.uses = self.recent_uses(now) + 1.0;
                 self.last_use = Some(now);
                 self.response.record(d, now);
+                self.response_order = order;
+                if self.response.known(now)
+                    .is_some_and(|ms| ms > self.response.best * 2.0 + 20.0)
+                {
+                    self.response_slow_since.get_or_insert(order);
+                } else {
+                    self.response_slow_since = None;
+                }
                 self.failures = 0;
                 self.last_failure = None;
                 self.last_silence = None;
@@ -464,7 +498,15 @@ struct Rated {
     retry: bool,
     response: Option<f64>,
     response_samples: u32,
+    response_order: u64,
+    response_slow_since: Option<u64>,
+    last_response: Option<f64>,
+    provisional_response: Option<f64>,
+    confirmed_response: Option<f64>,
     transfer: Option<f64>,
+    provisional_transfer: Option<f64>,
+    confirmed_transfer: Option<f64>,
+    transfer_degraded: bool,
     degraded: bool,
     prior: f64,
     dial_baseline: Option<Duration>,
@@ -977,13 +1019,16 @@ impl SmartState {
             let node = self.nodes.peek(&(scope.clone(), id.clone())).filter(fresh);
             let response = host.and_then(|q| q.response.known(now));
             let transfer = host.and_then(|q| q.transfer.known(now));
-            let degraded = host.is_some_and(|q| {
+            let transfer_degraded = host.is_some_and(|q| {
+                transfer.is_some_and(|ms| ms > (q.transfer.best * 2.0 + 50.0).min(1000.0))
+            });
+            let degraded = transfer_degraded || host.is_some_and(|q| {
                 // Compare like measurements against the member's observed best
                 // across sites. A cold, consistently slow first route may have
                 // no comparison yet, so use a conservative exploration trigger.
                 let reference = node.map(|n| n.response.best).unwrap_or(q.response.best);
                 response.is_some_and(|ms| ms > (reference * 2.0 + 20.0).min(400.0))
-                    || transfer.is_some_and(|ms| ms > (q.transfer.best * 2.0 + 50.0).min(1000.0))
+
             });
             let cooling =
                 host.is_some_and(|q| q.cooling(now)) || node.is_some_and(|q| q.cooling(now));
@@ -998,10 +1043,18 @@ impl SmartState {
                 cooling,
                 retry,
                 response,
+                provisional_response: host.and_then(|q| q.response.provisional(now)),
+                confirmed_response: host.and_then(|q| q.response.confirmed(now)),
+                response_order: host.map_or(0, |q| q.response_order),
+                response_slow_since: host.and_then(|q| q.response_slow_since),
+                last_response: host.filter(|_| response.is_some()).map(|q| q.response.recent[0]),
                 response_samples: host
                     .filter(|_| response.is_some())
                     .map_or(0, |q| q.response.samples),
                 transfer,
+                provisional_transfer: host.and_then(|q| q.transfer.provisional(now)),
+                confirmed_transfer: host.and_then(|q| q.transfer.confirmed(now)),
+                transfer_degraded,
                 degraded,
                 prior: if opt.probe_alive {
                     prior
@@ -1057,20 +1110,42 @@ impl SmartState {
                         && current.response_samples <= WARMUP_SPACING * (MAX_WARMUP_TRIALS + 1);
                     let compare_transfer = budget
                         && current.transfer.is_some_and(|ms| ms >= PATH_CHANGE_MARGIN_MS);
-                    if current.degraded || compare_response || compare_transfer {
-                        if let Some(candidate) = rated.iter().find(|r| {
-                            !r.cooling
-                                && r.index != current.index
-                                && !options[r.index].plan.primary.rejected()
-                                && if compare_transfer || (current.degraded && current.transfer.is_some()) {
-                                    r.transfer.is_none()
-                                } else {
-                                    r.response.is_none()
-                                }
-                        }) {
-                            best = candidate;
-                            reason = SmartReason::Explore;
+                    if let Some(candidate) = rated.iter().find(|r| {
+                        if r.cooling || r.index == current.index
+                            || options[r.index].plan.primary.rejected()
+                        {
+                            return false;
                         }
+                        // First-response evidence cannot settle a bulk comparison.
+                        if r.transfer.is_none()
+                            && (current.transfer_degraded
+                                || (budget && improves(r.provisional_transfer, current.transfer))
+                                || (compare_transfer && r.provisional_transfer.is_none()))
+                        {
+                            return true;
+                        }
+                        if r.response.is_some() {
+                            // Recheck a formerly poor route once when genuine
+                            // deterioration makes its old comparison obsolete.
+                            // Confirm a promising result while history catches up.
+                            return current.response_slow_since.is_some_and(|since| {
+                                !improves(current.transfer, r.transfer)
+                                    && (r.response_order < since
+                                        || improves(r.last_response, current.response))
+                            });
+                        }
+                        // A single completed trial can rule out an unpromising
+                        // repeat, but cannot promote the alternative. Recompare
+                        // when the incumbent's recent performance changes.
+                        match r.provisional_response {
+                            Some(first) => {
+                                (budget || current.degraded) && improves(Some(first), current.response)
+                            }
+                            None => current.degraded || compare_response,
+                        }
+                    }) {
+                        best = candidate;
+                        reason = SmartReason::Explore;
                     }
                 }
             }
@@ -1274,6 +1349,11 @@ impl SmartState {
                 current.trial = None;
             }
         }
+        let order = if matches!(observation, SmartObservation::FirstResponse(_)) {
+            self.next_revision()
+        } else {
+            0
+        };
         let host = self.hosts.get_or_insert_mut(
             (
                 token.scope.clone(),
@@ -1282,14 +1362,14 @@ impl SmartState {
             ),
             || Quality::new(now),
         );
-        host.update(observation, now);
+        host.update(observation, now, order);
         if !matches!(observation, SmartObservation::TargetFailure | SmartObservation::UdpSilence(_)) {
             let node = self
                 .nodes
                 .get_or_insert_mut((token.scope.clone(), token.route.clone()), || {
                     Quality::new(now)
                 });
-            node.update(observation, now);
+            node.update(observation, now, order);
         }
         if !matches!(observation, SmartObservation::UdpProgress) {
             self.persist_observation(token, now);
@@ -1297,13 +1377,16 @@ impl SmartState {
     }
 }
 
+fn improves(other: Option<f64>, base: Option<f64>) -> bool {
+    matches!((other, base), (Some(o), Some(b)) if o * 1.3 + PATH_CHANGE_MARGIN_MS < b)
+}
+
 fn materially_faster(candidate: &Rated, current: &Rated) -> bool {
-    let improves = |other: Option<f64>, base: Option<f64>| matches!((other,base), (Some(o),Some(b)) if o * 1.3 + PATH_CHANGE_MARGIN_MS < b);
     // A faster handshake alone must not pull a known slow-transfer path back.
     !improves(current.transfer, candidate.transfer)
         && !improves(current.response, candidate.response)
-        && (improves(candidate.transfer, current.transfer)
-            || improves(candidate.response, current.response))
+        && (improves(candidate.confirmed_transfer, current.transfer)
+            || improves(candidate.confirmed_response, current.response))
 }
 
 fn measured_cost(r: &Rated) -> f64 {

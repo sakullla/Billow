@@ -2053,6 +2053,157 @@ fn smart_learns_cross_site_choices_from_moderate_delays_on_selected_flows() {
 }
 
 #[test]
+fn smart_completed_comparison_preserves_affinity_until_the_incumbent_slows() {
+    use billow_kernel::groups::{SmartObservation::FirstResponse, SmartReason};
+    let dir = temp_dir("smart-comparable-routes");
+    let mut kernel = smart_fixture(&dir);
+    let groups = kernel.groups();
+    let pick = || smart_plan(&groups, "Daily", "login.example.org", false).primary;
+    let mut sampled_alternative = false;
+    // The two healthy routes share a fluctuating access link. Both must be
+    // sampled, but a completed, unpromising sample should end that comparison.
+    for ms in [140, 115, 135, 130, 145, 150, 120]
+        .into_iter()
+        .cycle()
+        .take(40)
+    {
+        let flow = pick();
+        if flow.leaf == "B" {
+            assert!(
+                !sampled_alternative,
+                "repeated a completed, unpromising trial"
+            );
+            sampled_alternative = true;
+            assert_eq!(flow.smart[0].reason, SmartReason::Explore);
+        }
+        groups.observe_smart(&flow, FirstResponse(Duration::from_millis(ms)));
+    }
+    assert!(sampled_alternative);
+    // A has since slowed. B's old sample justifies a new comparison; only
+    // confirmed evidence can promote it. No reset, synthetic probe or failure.
+    let mut confirmed = false;
+    for _ in 0..24 {
+        let flow = pick();
+        if flow.leaf == "B" {
+            confirmed |= flow.smart[0].reason == SmartReason::Explore;
+        }
+        let ms = if flow.leaf == "A" { 300 } else { 125 };
+        groups.observe_smart(&flow, FirstResponse(Duration::from_millis(ms)));
+    }
+    assert!(confirmed);
+    let steady = pick();
+    assert_eq!(steady.leaf, "B");
+    assert_eq!(steady.smart[0].reason, SmartReason::Affinity);
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn smart_requires_confirmation_of_an_apparently_faster_trial() {
+    use billow_kernel::groups::{SmartObservation::FirstResponse, SmartReason};
+    let dir = temp_dir("smart-trial-outlier");
+    let mut kernel = smart_fixture(&dir);
+    let groups = kernel.groups();
+    let mut b_samples = 0;
+    for _ in 0..40 {
+        let flow = smart_plan(&groups, "Daily", "pay.example.org", false).primary;
+        let ms = if flow.leaf == "B" {
+            assert_eq!(flow.smart[0].reason, SmartReason::Explore);
+            b_samples += 1;
+            if b_samples == 1 {
+                30
+            } else {
+                160
+            }
+        } else {
+            130
+        };
+        groups.observe_smart(&flow, FirstResponse(Duration::from_millis(ms)));
+    }
+    assert_eq!(b_samples, 2);
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn smart_shared_slow_response_keeps_the_incumbent_after_both_routes_slow() {
+    use billow_kernel::groups::SmartObservation::FirstResponse;
+    let dir = temp_dir("smart-slow-comparison");
+    let mut kernel = smart_fixture(&dir);
+    let groups = kernel.groups();
+    let pick = || smart_plan(&groups, "Daily", "login.example.org", false).primary;
+    for _ in 0..24 {
+        let flow = pick();
+        assert_eq!(flow.leaf, "A");
+        groups.observe_smart(&flow, FirstResponse(Duration::from_millis(8)));
+    }
+    // A slows first. Switch to the demonstrably faster B.
+    for _ in 0..12 {
+        let flow = pick();
+        let ms = if flow.leaf == "A" { 100 } else { 8 };
+        groups.observe_smart(&flow, FirstResponse(Duration::from_millis(ms)));
+    }
+    // The site now slows for B too. A's long fast history must not present it
+    // as a faster alternative when its last comparable samples were slow.
+    let mut rechecks = 0;
+    for _ in 0..24 {
+        let flow = pick();
+        if flow.leaf == "A" {
+            assert_eq!(
+                flow.smart[0].reason,
+                billow_kernel::groups::SmartReason::Explore
+            );
+            rechecks += 1;
+        }
+        groups.observe_smart(&flow, FirstResponse(Duration::from_millis(95)));
+    }
+    assert!(rechecks <= 1, "repeated a completed slow-path comparison");
+    assert_eq!(pick().leaf, "B");
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn smart_rechecks_a_known_slow_alternative_when_the_incumbent_later_degrades() {
+    use billow_kernel::groups::SmartObservation::FirstResponse;
+    let dir = temp_dir("smart-changed-alternative");
+    let mut kernel = smart_fixture(&dir);
+    let groups = kernel.groups();
+    let pick = || smart_plan(&groups, "Daily", "assets.example.org", false).primary;
+    // Seed a genuinely measured slow history for A and a fast one for B.
+    for _ in 0..24 {
+        let flow = pick();
+        groups.observe_smart(
+            &flow,
+            FirstResponse(Duration::from_millis(if flow.leaf == "A" {
+                110
+            } else {
+                8
+            })),
+        );
+    }
+    assert_eq!(pick().leaf, "B");
+    // The formerly poor A recovered while B was serving this site. A healthy
+    // incumbent would stay pinned; sustained deterioration warrants a recheck.
+    for round in 0..16 {
+        let flow = pick();
+        if round >= 6 {
+            assert_eq!(flow.leaf, "A", "failed to find the recovered alternative");
+        }
+        groups.observe_smart(
+            &flow,
+            FirstResponse(Duration::from_millis(if flow.leaf == "B" {
+                105
+            } else {
+                8
+            })),
+        );
+    }
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn smart_near_instant_login_burst_preserves_the_incumbent_for_the_following_request() {
     use billow_kernel::groups::{SmartObservation::FirstResponse, SmartReason};
     let dir = temp_dir("smart-fast-login");
@@ -2120,6 +2271,10 @@ fn smart_stable_site_requires_repeated_slow_responses_to_switch() {
         assert_eq!(candidate.leaf, incumbent.leaf);
         groups.observe_smart(&candidate, FirstResponse(Duration::from_secs(1)));
     }
+    let confirmation = pick();
+    assert_ne!(confirmation.leaf, incumbent.leaf);
+    assert_eq!(confirmation.smart[0].reason, SmartReason::Explore);
+    groups.observe_smart(&confirmation, FirstResponse(Duration::from_millis(15)));
     let promoted = pick();
     assert_ne!(promoted.leaf, incumbent.leaf);
     assert_eq!(promoted.smart[0].reason, SmartReason::Degraded);
