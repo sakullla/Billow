@@ -1716,6 +1716,7 @@ pub(crate) async fn rule_decision(
     let mut input = MatchInput::default();
     let mut start = 0;
     let udp = target.network == Some(NetworkKind::Udp);
+    let mut skipped_smart = None;
     loop {
         let find_process = process_available && process_mode == FindProcessMode::Strict && !target.process_checked;
         match context.runtime.rules.evaluate_with_process(target, input, start, find_process) {
@@ -1725,14 +1726,19 @@ pub(crate) async fn rule_decision(
                 } else {
                     groups.resolve_action(found.action, target, true)
                 };
-                if !matches!(selected, Err(crate::groups::GroupError::UdpDisabled)) {
-                    return (found, selected);
-                }
-                // A TCP-only outbound leaves the remaining rules eligible for UDP.
+                // Explicit later rules may handle UDP. A Smart group without
+                // a usable UDP member must never introduce implicit DIRECT.
                 start = found.index + 1;
+                match selected {
+                    Err(crate::groups::GroupError::UdpDisabled) => {}
+                    Err(error @ crate::groups::GroupError::SmartUdpDisabled(_)) => {
+                        skipped_smart = Some((found, Err(error)));
+                    }
+                    result => return (found, result),
+                }
             }
             MatchStep::Fallthrough => {
-                return (RuleSet::fallthrough_match(), Ok(Selected::Direct));
+                return skipped_smart.unwrap_or_else(|| (RuleSet::fallthrough_match(), Ok(Selected::Direct)));
             }
             MatchStep::NeedProcess => lookup_process(target).await,
             MatchStep::NeedResolve => {

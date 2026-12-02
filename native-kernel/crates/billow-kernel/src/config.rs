@@ -550,6 +550,7 @@ pub enum GroupKind {
     UrlTest,
     Fallback,
     LoadBalance,
+    Smart,
 }
 
 impl GroupKind {
@@ -559,6 +560,7 @@ impl GroupKind {
             GroupKind::UrlTest => "url-test",
             GroupKind::Fallback => "fallback",
             GroupKind::LoadBalance => "load-balance",
+            GroupKind::Smart => "smart",
         }
     }
 }
@@ -671,6 +673,8 @@ fn parse_status(text: &str) -> Result<u16, String> {
 /// routing decision; a configured proxy name is resolved at load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmptyFallback {
+    /// An empty Smart group with no explicit fallback fails at resolution.
+    Fail,
     /// The pinned default: the `COMPATIBLE` builtin (routes like DIRECT but
     /// keeps its own member name).
     Compatible,
@@ -1951,6 +1955,12 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
         )?,
     };
 
+    if let Some(group) = proxy_groups.iter().find(|g| g.kind == GroupKind::Smart) {
+        if optional_bool(&mapping, "lgbm-auto-update").map_err(|e| config_error_with_prefix(e, path))?.unwrap_or(false) {
+            return Err(ConfigError::Unsupported(format!("{path}: Smart group '{}': 'lgbm-auto-update' requests unsupported model downloads", group.name)));
+        }
+    }
+
     // Mihomo exposes a built-in GLOBAL selector in configuration/rule mode
     // too, so an API mode change can use the same groups without reloading.
     if !proxy_groups.iter().any(|group| group.name == "GLOBAL") {
@@ -3070,6 +3080,7 @@ fn parse_proxy_groups(
             "url-test" => GroupKind::UrlTest,
             "fallback" => GroupKind::Fallback,
             "load-balance" => GroupKind::LoadBalance,
+            "smart" => GroupKind::Smart,
             // Pinned v1.19.34 removed the relay group type with this message.
             "relay" => {
                 return Err(ConfigError::Unsupported(format!(
@@ -3087,6 +3098,30 @@ fn parse_proxy_groups(
                 )))
             }
         };
+        if kind == GroupKind::Smart {
+            for key in ["uselightgbm", "collectdata", "prefer-asn"] {
+                if optional_bool(mapping, key).map_err(|e| config_error_with_prefix(e, &location))?
+                    .unwrap_or(false)
+                {
+                    return Err(ConfigError::Unsupported(format!("{location}: Smart option '{key}' is not supported when enabled")));
+                }
+            }
+            for key in ["strategy", "hash-key", "default-selected"] {
+                if optional_string(mapping, key).map_err(|e| config_error_with_prefix(e, &location))?
+                    .is_some_and(|value| !value.trim().is_empty()) {
+                    return Err(ConfigError::Unsupported(format!("{location}: Smart option '{key}' cannot override automatic selection")));
+                }
+            }
+            if let Some(priority) = optional_string(mapping, "policy-priority")
+                .map_err(|e| config_error_with_prefix(e, &location))? {
+                let neutral = priority.split(';').all(|rule| rule.trim().is_empty()
+                    || rule.rsplit_once(':').is_some_and(|(pattern, weight)|
+                        !pattern.trim().is_empty() && weight.trim().parse::<f64>() == Ok(1.0)));
+                if !neutral {
+                    return Err(ConfigError::Unsupported(format!("{location}: non-neutral Smart 'policy-priority' is not supported (priority direction differs between implementations)")));
+                }
+            }
+        }
         // The pinned decoder reads these keys but only logs a removal notice.
         for (key, message) in [
             ("routing-mark", "routing-mark"),
@@ -3104,7 +3139,7 @@ fn parse_proxy_groups(
         let empty_fallback_name = optional_string(mapping, "empty-fallback")?
             .map(|name| name.trim().to_string())
             .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| "COMPATIBLE".to_string());
+            .unwrap_or_else(|| if kind == GroupKind::Smart { String::new() } else { "COMPATIBLE".into() });
         let include_all = optional_bool(mapping, "include-all")?.unwrap_or(false);
         let mut include_all_proxies = optional_bool(mapping, "include-all-proxies")?.unwrap_or(false);
         let mut include_all_providers =
@@ -3138,7 +3173,7 @@ fn parse_proxy_groups(
                     }
                 }
             }
-            if proxies_list.is_empty() && use_providers.is_empty() {
+            if kind != GroupKind::Smart && proxies_list.is_empty() && use_providers.is_empty() {
                 // Pinned `parser.go`: the empty expansion falls back to the
                 // configured `empty-fallback` name, not a hard-coded
                 // COMPATIBLE. `empty-fallback: REJECT` therefore blocks the
@@ -3146,7 +3181,7 @@ fn parse_proxy_groups(
                 proxies_list.push(empty_fallback_name.clone());
             }
         }
-        if proxies_list.is_empty() && use_providers.is_empty() {
+        if kind != GroupKind::Smart && proxies_list.is_empty() && use_providers.is_empty() {
             return Err(ConfigError::InvalidValue(format!(
                 "{location}: `use` or `proxies` missing"
             )));
@@ -3258,6 +3293,7 @@ fn parse_proxy_groups(
         }
         let default_selected = optional_string(mapping, "default-selected")?;
         let empty_fallback = match empty_fallback_name.as_str() {
+            "" if kind == GroupKind::Smart => EmptyFallback::Fail,
             "COMPATIBLE" => EmptyFallback::Compatible,
             "DIRECT" => EmptyFallback::Direct,
             "REJECT" => EmptyFallback::Reject,

@@ -155,8 +155,8 @@ fn relay_is_rejected_with_the_pinned_removal_message() {
 fn unknown_types_missing_members_and_duplicates_fail_by_name() {
     for (yaml, needle) in [
         (
-            "mixed-port: 1\nproxy-groups:\n  - {name: g, type: smart, proxies: [DIRECT]}\nrules: ['MATCH,DIRECT']\n",
-            "unsupported type: smart",
+            "mixed-port: 1\nproxy-groups:\n  - {name: g, type: unknown-policy, proxies: [DIRECT]}\nrules: ['MATCH,DIRECT']\n",
+            "unsupported type: unknown-policy",
         ),
         (
             "mixed-port: 1\nproxy-groups:\n  - {name: g, type: select}\nrules: ['MATCH,DIRECT']\n",
@@ -1641,4 +1641,319 @@ async fn exclude_type_compares_the_pinned_adapter_name() {
     assert_eq!(node.connections.load(Ordering::Relaxed), 0);
     kernel.stop().expect("stop");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn smart_options_validate_effects_and_default_to_a_closed_empty_group() {
+    for (option, field) in [
+        ("uselightgbm: true", "uselightgbm"),
+        ("collectdata: true", "collectdata"),
+        ("prefer-asn: true", "prefer-asn"),
+        ("policy-priority: 'a:1.3'", "policy-priority"),
+    ] {
+        let yaml = format!("mixed-port: 1\nproxy-groups: [{{name: Daily, type: smart, {option}}}]\nrules: ['MATCH,Daily']\n");
+        let error = billow_kernel::load_config(&yaml, "test.yaml")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Daily") && error.contains(field), "{error}");
+    }
+    let yaml = "mixed-port: 1\nproxy-groups:\n  - {name: Daily, type: smart, proxies: [], uselightgbm: false, collectdata: false, policy-priority: 'a:1'}\n  - {name: Block, type: smart, proxies: [], empty-fallback: REJECT}\n  - {name: Direct, type: smart, proxies: [], empty-fallback: DIRECT}\nrules: ['MATCH,Daily']\n";
+    let loaded = billow_kernel::load_config(yaml, "options").unwrap();
+    assert_eq!(
+        loaded.config.proxy_groups[0].empty_fallback,
+        EmptyFallback::Fail
+    );
+    assert_eq!(
+        loaded.config.proxy_groups[1].empty_fallback,
+        EmptyFallback::Reject
+    );
+    assert_eq!(
+        loaded.config.proxy_groups[2].empty_fallback,
+        EmptyFallback::Direct
+    );
+}
+
+fn smart_fixture(dir: &std::path::Path) -> Kernel {
+    let file = "proxies:\n  - {name: A, type: socks5, server: 127.0.0.1, port: 12345, udp: true}\n  - {name: B, type: socks5, server: 127.0.0.1, port: 12346, udp: true}\n";
+    std::fs::write(dir.join("nodes.yaml"), file).unwrap();
+    let yaml = format!("mixed-port: {}\nlog-level: silent\nproxy-providers:\n  Sub: {{type: file, path: nodes.yaml}}\nproxy-groups:\n  - {{name: Daily, type: smart, use: [Sub]}}\n  - {{name: Parent, type: select, proxies: [Daily]}}\n  - {{name: Outer, type: smart, proxies: [Daily]}}\n  - {{name: Empty, type: smart, use: [Sub], filter: '^absent$'}}\n  - {{name: Explicit, type: smart, include-all-proxies: true, empty-fallback: DIRECT}}\n  - {{name: Block, type: smart, proxies: [REJECT]}}\n  - {{name: Disabled, type: smart, disable-udp: true, use: [Sub]}}\nrules: ['MATCH,Parent']\n", free_port());
+    start(&yaml, dir, None).0
+}
+
+fn smart_plan(
+    registry: &billow_kernel::GroupRegistry,
+    group: &str,
+    host: &str,
+    udp: bool,
+) -> billow_kernel::groups::DialPlan {
+    use billow_kernel::{rules::Target, NetworkKind};
+    let target = Target::new(host, None).with_network(if udp {
+        NetworkKind::Udp
+    } else {
+        NetworkKind::Tcp
+    });
+    registry
+        .resolve_dial_plan(
+            Action::Group(registry.group_index(group).unwrap()),
+            &target,
+            true,
+            udp,
+        )
+        .unwrap()
+}
+
+#[test]
+fn smart_routes_preserve_group_constraints_and_do_not_invent_direct() {
+    use billow_kernel::{
+        groups::{GroupError, Selected},
+        rules::Target,
+    };
+    let dir = temp_dir("smart-constraints");
+    let mut kernel = smart_fixture(&dir);
+    let groups = kernel.groups();
+    let result = |g: &str, udp| {
+        groups.resolve_dial_plan(
+            Action::Group(groups.group_index(g).unwrap()),
+            &Target::new("a.example.com", None),
+            true,
+            udp,
+        )
+    };
+    assert!(matches!(result("Empty", false), Err(GroupError::Empty(_))));
+    assert!(matches!(
+        result("Disabled", true),
+        Err(GroupError::SmartUdpDisabled(_))
+    ));
+    let blocked = result("Block", false).unwrap();
+    assert!(matches!(blocked.primary.selected, Selected::Reject));
+    assert!(blocked.backup.is_none());
+    assert_eq!(blocked.primary.path, ["Block"]);
+    assert!(matches!(
+        result("Explicit", false).unwrap().primary.selected,
+        Selected::Direct
+    ));
+    let routed = result("Parent", false).unwrap();
+    assert_eq!(routed.primary.path, ["Parent", "Daily"]);
+    assert_eq!(routed.backup.unwrap().path, ["Parent", "Daily"]);
+    assert!(groups.select("Daily", "B").is_err());
+    assert!(groups.group_status("Daily").unwrap().now.is_empty());
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn smart_real_site_feedback_changes_future_routes_without_cross_site_or_udp_poisoning() {
+    use billow_kernel::groups::{SmartObservation::*, SmartReason};
+    let dir = temp_dir("smart-routing");
+    let mut kernel = smart_fixture(&dir);
+    let groups = kernel.groups();
+    let start = std::time::Instant::now();
+    let elapsed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let time = elapsed.clone();
+    groups.set_clock(std::sync::Arc::new(move || {
+        start + Duration::from_secs(time.load(Ordering::Relaxed))
+    }));
+
+    let alpha = smart_plan(&groups, "Daily", "alpha.example.com", false);
+    for _ in 0..2 {
+        groups.observe_smart(&alpha.primary, DialReady(Duration::from_millis(10)));
+        groups.observe_smart(&alpha.primary, FirstResponse(Duration::from_millis(12)));
+    }
+    let bravo = smart_plan(&groups, "Daily", "bravo.example.net", false);
+    for _ in 0..2 {
+        groups.observe_smart(&bravo.primary, FirstResponse(Duration::from_millis(750)));
+    }
+    let explore = smart_plan(&groups, "Daily", "bravo.example.net", false);
+    assert_eq!(explore.primary.leaf, "B");
+    assert_eq!(explore.primary.smart[0].reason, SmartReason::Explore);
+    for _ in 0..2 {
+        groups.observe_smart(&explore.primary, FirstResponse(Duration::from_millis(14)));
+    }
+    assert_eq!(
+        smart_plan(&groups, "Daily", "bravo.example.net", false)
+            .primary
+            .leaf,
+        "B"
+    );
+    assert_eq!(
+        smart_plan(&groups, "Daily", "alpha.example.com", false)
+            .primary
+            .leaf,
+        "A"
+    );
+    assert_eq!(
+        smart_plan(&groups, "Daily", "bravo.example.net", true)
+            .primary
+            .leaf,
+        "A"
+    );
+
+    let slow = smart_plan(&groups, "Daily", "alpha.example.com", false);
+    let alt = slow.backup.unwrap();
+    groups.observe_smart(&slow.primary, TargetFailure);
+    groups.observe_smart(&alt, BackupWon);
+    groups.observe_smart(&slow.primary, ProxyFailure); // late loser
+    for _ in 0..2 {
+        groups.observe_smart(&alt, FirstResponse(Duration::from_millis(12)));
+    }
+    assert_eq!(
+        smart_plan(&groups, "Daily", "alpha.example.com", false)
+            .primary
+            .leaf,
+        "B"
+    );
+    elapsed.store(35, Ordering::Relaxed);
+    let recheck = smart_plan(&groups, "Daily", "alpha.example.com", false);
+    assert_eq!(recheck.primary.leaf, "A");
+    assert_eq!(recheck.primary.smart[0].reason, SmartReason::Recovery);
+    groups.reset_smart_history();
+    groups.observe_smart(&alt, FirstResponse(Duration::from_secs(5)));
+    assert!(groups.group_status("Daily").unwrap().now.is_empty());
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn smart_affinity_is_atomic_and_respects_registrable_and_private_suffixes() {
+    use billow_kernel::groups::{SmartObservation::BackupWon, SmartReason};
+    let dir = temp_dir("smart-psl");
+    let mut kernel = smart_fixture(&dir);
+    let groups = kernel.groups();
+    std::thread::scope(|scope| {
+        let tasks = (0..12)
+            .map(|i| {
+                let r = groups.clone();
+                scope.spawn(move || {
+                    smart_plan(&r, "Daily", &format!("s{i}.example.co.uk"), false).primary
+                })
+            })
+            .collect::<Vec<_>>();
+        let selected = tasks
+            .into_iter()
+            .map(|task| task.join().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            selected
+                .iter()
+                .filter(|c| c.smart[0].reason == SmartReason::ColdStart)
+                .count(),
+            1
+        );
+        assert!(selected.iter().all(|c| c.leaf == "A"));
+    });
+    let plan = smart_plan(&groups, "Daily", "s1.example.co.uk", false);
+    groups.observe_smart(&plan.backup.unwrap(), BackupWon);
+    assert_eq!(
+        smart_plan(&groups, "Daily", "S2.EXAMPLE.CO.UK.", false)
+            .primary
+            .leaf,
+        "B"
+    );
+    assert_eq!(
+        smart_plan(&groups, "Daily", "s2.unrelated.co.uk", false)
+            .primary
+            .leaf,
+        "A"
+    );
+    let tenant = smart_plan(&groups, "Daily", "foo.alice.github.io", false);
+    groups.observe_smart(&tenant.backup.unwrap(), BackupWon);
+    assert_eq!(
+        smart_plan(&groups, "Daily", "bar.alice.github.io", false)
+            .primary
+            .leaf,
+        "B"
+    );
+    assert_eq!(
+        smart_plan(&groups, "Daily", "bar.bob.github.io", false)
+            .primary
+            .leaf,
+        "A"
+    );
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn smart_limits_exploration_when_all_exits_share_a_slow_target() {
+    use billow_kernel::groups::{SmartObservation::*, SmartReason};
+    let dir = temp_dir("smart-transfer");
+    let mut kernel = smart_fixture(&dir);
+    let groups = kernel.groups();
+    for _ in 0..2 {
+        let a = smart_plan(&groups, "Daily", "download.example.org", false).primary;
+        groups.observe_smart(&a, FirstResponse(Duration::from_millis(10)));
+        groups.observe_smart(
+            &a,
+            Transfer {
+                bytes: 1024 * 1024,
+                elapsed: Duration::from_secs(2),
+            },
+        );
+    }
+    for _ in 0..2 {
+        let b = smart_plan(&groups, "Daily", "download.example.org", false).primary;
+        assert_eq!(b.leaf, "B");
+        let concurrent = smart_plan(&groups, "Daily", "download.example.org", false).primary;
+        assert_eq!(
+            concurrent.leaf, "A",
+            "only one recovery/exploration trial in flight"
+        );
+        groups.observe_smart(&b, FirstResponse(Duration::from_millis(10)));
+        groups.observe_smart(
+            &b,
+            Transfer {
+                bytes: 1024 * 1024,
+                elapsed: Duration::from_secs(2),
+            },
+        );
+    }
+    for _ in 0..20 {
+        let settled = smart_plan(&groups, "Daily", "download.example.org", false).primary;
+        assert_eq!(settled.smart[0].reason, SmartReason::Affinity);
+        assert_eq!(settled.leaf, "A");
+    }
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn smart_replacement_with_same_name_discards_late_feedback_and_old_quality() {
+    use billow_kernel::groups::{SmartObservation::*, SmartReason};
+    let dir = temp_dir("smart-replaced");
+    let mut kernel = smart_fixture(&dir);
+    let groups = kernel.groups();
+    let current = smart_plan(&groups, "Daily", "a.example.com", false).primary;
+    groups.observe_smart(&current, FirstResponse(Duration::from_millis(15)));
+    std::fs::write(dir.join("nodes.yaml"), "proxies:\n  - {name: A, type: socks5, server: 127.0.0.1, port: 22345, udp: true}\n  - {name: B, type: socks5, server: 127.0.0.1, port: 12346, udp: true}\n").unwrap();
+    kernel.update_proxy_provider("Sub").unwrap();
+    let updated = smart_plan(&groups, "Daily", "a.example.com", false).primary;
+    assert_eq!(updated.leaf, "A");
+    assert_eq!(updated.smart[0].reason, SmartReason::ColdStart);
+    groups.observe_smart(&current, ProxyFailure);
+    assert_eq!(
+        smart_plan(&groups, "Daily", "a.example.com", false)
+            .primary
+            .leaf,
+        "A"
+    );
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn smart_nested_backup_updates_the_actual_leaf_on_every_smart_group() {
+    use billow_kernel::groups::SmartObservation::*;
+    let dir = temp_dir("smart-nested");
+    let mut kernel = smart_fixture(&dir);
+    let groups = kernel.groups();
+    let plan = smart_plan(&groups, "Outer", "login.example.com", false);
+    assert_eq!(plan.primary.leaf, "A");
+    let backup = plan.backup.unwrap();
+    assert_eq!(backup.path, ["Outer", "Daily"]);
+    groups.observe_smart(&backup, BackupWon);
+    groups.observe_smart(&plan.primary, ProxyFailure);
+    assert_eq!(smart_plan(&groups, "Outer", "pay.example.com", false).primary.leaf, "B");
+    assert_eq!(smart_plan(&groups, "Daily", "pay.example.com", false).primary.leaf, "B");
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -50,6 +50,8 @@ salsa20.workspace = true
 hkdf.workspace = true
 hmac.workspace = true
 libc.workspace = true
+psl = "2.1"
+idna = "1"
 lru = { version = "0.19", default-features = false }
 http.workspace = true
 quinn.workspace = true

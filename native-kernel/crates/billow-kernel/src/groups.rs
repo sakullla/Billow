@@ -16,6 +16,10 @@
 //!   `profile.store-selected` is true (pinned writes a bbolt `cache.db`; only
 //!   the selected map semantics are shared).
 
+mod smart;
+pub use smart::{DialCandidate, DialPlan, SmartObservation, SmartReason, SmartToken};
+use smart::{OptionRoute, SmartState};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -69,6 +73,8 @@ pub enum GroupError {
     NotDialable(String, String, String),
     #[error("outbound does not support UDP")]
     UdpDisabled,
+    #[error("Smart group '{0}' has no eligible UDP exit")]
+    SmartUdpDisabled(String),
 }
 
 /// A member of a group after name resolution.
@@ -77,6 +83,8 @@ pub struct Member {
     pub name: String,
     pub source: MemberSource,
     pub reference: MemberRef,
+    /// Captured alongside the proxy from the same immutable provider snapshot.
+    provider_generation: Option<u64>,
 }
 
 impl Member {
@@ -88,7 +96,7 @@ impl Member {
 /// Where a member came from. Two providers may carry proxies with the same
 /// name; health records are kept per source (pinned keeps one adapter per
 /// provider entry).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MemberSource {
     Inline,
     Provider(String),
@@ -349,6 +357,16 @@ struct ProviderTaskDraft {
     probes: Vec<HealthProbe>,
 }
 
+/// Within a single resolution, shared subgroups form a DAG. Memoize
+/// speculative child routes so a diamond of nested groups costs one preview
+/// per group and transport, rather than one per path through the diamond.
+#[derive(Default)]
+struct Resolution {
+    visiting: Vec<usize>,
+    previews: BTreeMap<(usize, bool), Result<DialPlan, GroupError>>,
+    probe: bool,
+}
+
 /// The group runtime of one kernel instance.
 pub struct GroupRegistry {
     base_dir: PathBuf,
@@ -374,6 +392,7 @@ pub struct GroupRegistry {
     reschedule: tokio::sync::Notify,
     cache: Option<SelectionCache>,
     dials: AtomicU64,
+    smart: Mutex<SmartState>,
     /// Time source of the url-test computation cache (see [`FAST_CACHE_WINDOW`]).
     clock: RwLock<Clock>,
     /// The window [`FAST_CACHE_WINDOW`] unless a test shortens it.
@@ -482,6 +501,7 @@ impl GroupRegistry {
             reschedule: tokio::sync::Notify::new(),
             cache,
             dials: AtomicU64::new(0),
+            smart: Mutex::new(SmartState::default()),
             clock: RwLock::new(Arc::new(Instant::now)),
             fast_cache_window: Mutex::new(FAST_CACHE_WINDOW),
         };
@@ -502,7 +522,9 @@ impl GroupRegistry {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.selected = cached.or(default);
+            if def.kind != GroupKind::Smart {
+                state.selected = cached.or(default);
+            }
         }
 
         // Validate member references and build the initial caches so a broken
@@ -603,6 +625,7 @@ impl GroupRegistry {
             .iter()
             .map(|name| Member {
                 name: name.clone(),
+                provider_generation: None,
                 source: MemberSource::Inline,
                 reference: self.resolve_inline_name(name),
             })
@@ -648,6 +671,7 @@ impl GroupRegistry {
                 .iter()
                 .map(|name| Member {
                     name: name.clone(),
+                    provider_generation: None,
                     source: MemberSource::Inline,
                     reference: self.resolve_inline_name(name),
                 })
@@ -662,6 +686,7 @@ impl GroupRegistry {
                     members.push(Member {
                         name: proxy.name.clone(),
                         source: MemberSource::Provider(provider_name.clone()),
+                        provider_generation: Some(snapshot.generation),
                         reference: MemberRef::Proxy(Arc::new(proxy.clone())),
                     });
                 }
@@ -694,17 +719,20 @@ impl GroupRegistry {
         // Multiple providers and filters: order the combined list by filter,
         // then append the unmatched rest (pinned `GroupBase.GetProxies`).
         if blocks.len() > 1 && runtime.filter.len() > 1 {
+            let identity = |m: &Member| (
+                (def.kind == GroupKind::Smart).then(|| m.source.clone()), m.name.clone()
+            );
             let mut seen = BTreeSet::new();
             let mut reordered = Vec::new();
             for regex in &runtime.filter {
                 for member in &proxies {
-                    if regex.is_match(&member.name).unwrap_or(false) && seen.insert(member.name.clone()) {
+                    if regex.is_match(&member.name).unwrap_or(false) && seen.insert(identity(member)) {
                         reordered.push(member.clone());
                     }
                 }
             }
             for member in &proxies {
-                if seen.insert(member.name.clone()) {
+                if seen.insert(identity(member)) {
                     reordered.push(member.clone());
                 }
             }
@@ -729,7 +757,7 @@ impl GroupRegistry {
         }
 
         if proxies.is_empty() {
-            proxies.push(self.empty_fallback(&def.empty_fallback));
+            proxies.extend(self.empty_fallback(&def.empty_fallback));
         }
         proxies
     }
@@ -742,6 +770,7 @@ impl GroupRegistry {
                 GroupKind::UrlTest => "URLTest",
                 GroupKind::Fallback => "Fallback",
                 GroupKind::LoadBalance => "LoadBalance",
+                GroupKind::Smart => "Smart",
             },
             MemberRef::Builtin(Builtin::Direct) => "Compatible",
             MemberRef::Builtin(Builtin::Reject) => "Reject",
@@ -749,25 +778,30 @@ impl GroupRegistry {
         }
     }
 
-    fn empty_fallback(&self, fallback: &EmptyFallback) -> Member {
-        match fallback {
+    fn empty_fallback(&self, fallback: &EmptyFallback) -> Option<Member> {
+        Some(match fallback {
+            EmptyFallback::Fail => return None,
             EmptyFallback::Compatible => Member {
                 name: "COMPATIBLE".to_string(),
+                provider_generation: None,
                 source: MemberSource::EmptyFallback,
                 reference: MemberRef::Builtin(Builtin::Direct),
             },
             EmptyFallback::Direct => Member {
                 name: "DIRECT".to_string(),
+                provider_generation: None,
                 source: MemberSource::EmptyFallback,
                 reference: MemberRef::Builtin(Builtin::Direct),
             },
             EmptyFallback::Reject => Member {
                 name: "REJECT".to_string(),
+                provider_generation: None,
                 source: MemberSource::EmptyFallback,
                 reference: MemberRef::Builtin(Builtin::Reject),
             },
             EmptyFallback::RejectDrop => Member {
                 name: "REJECT-DROP".to_string(),
+                provider_generation: None,
                 source: MemberSource::EmptyFallback,
                 reference: MemberRef::Builtin(Builtin::RejectDrop),
             },
@@ -775,11 +809,12 @@ impl GroupRegistry {
                 let proxy = self.inline[*index].clone();
                 Member {
                     name: proxy.name.clone(),
+                    provider_generation: None,
                     source: MemberSource::EmptyFallback,
                     reference: MemberRef::Proxy(proxy),
                 }
             }
-        }
+        })
     }
 
     fn health_key(&self, member: &Member, url: &str) -> (MemberSource, String, String) {
@@ -841,7 +876,7 @@ impl GroupRegistry {
             GroupKind::Select => self.select_member(runtime, &members),
             GroupKind::UrlTest => self.fast_member(position, &members),
             GroupKind::Fallback => self.fallback_member(runtime, &members),
-            GroupKind::LoadBalance => None,
+            GroupKind::LoadBalance | GroupKind::Smart => None,
         }
     }
 
@@ -1047,7 +1082,7 @@ impl GroupRegistry {
                 for _ in 1..5 {
                     let member = &members[index];
                     if self.alive_for(member, &def.url) {
-                        if !cached {
+                        if !cached && touch {
                             state.sticky.insert(key, (index, now));
                         }
                         return Some(member.clone());
@@ -1057,7 +1092,7 @@ impl GroupRegistry {
                         length as i64,
                     ) as usize;
                 }
-                state.sticky.entry(key).or_insert((0, now));
+                if touch { state.sticky.entry(key).or_insert((0, now)); }
                 members.first().cloned()
             }
         }
@@ -1071,7 +1106,10 @@ impl GroupRegistry {
         target: &crate::rules::Target,
         touch: bool,
     ) -> Result<Selected, GroupError> {
-        self.resolve_action_inner(action, target, touch, false)
+        // Ordinary resolve_action historically leaves capability checking to
+        // its caller. Smart must filter UDP even for forced-action callers.
+        let plan = self.resolve_dial_plan(action, target, touch, false)?;
+        Ok(plan.primary.selected)
     }
 
     pub(crate) fn resolve_udp_action(
@@ -1079,116 +1117,310 @@ impl GroupRegistry {
         action: Action,
         target: &crate::rules::Target,
     ) -> Result<Selected, GroupError> {
-        self.resolve_action_inner(action, target, true, true)
+        self.resolve_dial_plan(action, target, true, true)
+            .map(|p| p.primary.selected)
     }
 
-    fn resolve_action_inner(
+    /// Return a single ordinary route or a Smart primary plus one distinct
+    /// backup. Call once per new flow and retain this decision through dial.
+    pub fn resolve_dial_plan(
         &self,
         action: Action,
         target: &crate::rules::Target,
         touch: bool,
         require_udp: bool,
-    ) -> Result<Selected, GroupError> {
-        match action {
-            Action::Direct => Ok(Selected::Direct),
-            Action::Reject => Ok(Selected::Reject),
-            Action::RejectDrop => Ok(Selected::RejectDrop),
-            Action::PassRule => Err(GroupError::NotDialable(
-                "<rule>".to_string(),
-                action.as_str().to_string(),
-                "PASS-RULE is a sub-rule continuation".to_string(),
-            )),
+    ) -> Result<DialPlan, GroupError> {
+        let (selected, name) = match action {
+            Action::Direct => (Selected::Direct, "DIRECT".to_owned()),
+            Action::Reject => (Selected::Reject, "REJECT".to_owned()),
+            Action::RejectDrop => (Selected::RejectDrop, "REJECT-DROP".to_owned()),
+            Action::PassRule => {
+                return Err(GroupError::NotDialable(
+                    "<rule>".into(),
+                    action.as_str().into(),
+                    "PASS-RULE is a sub-rule continuation".into(),
+                ))
+            }
             Action::Proxy(index) => {
                 let proxy = self.inline.get(index).ok_or_else(|| {
                     GroupError::NotDialable(
-                        "<rule>".to_string(),
+                        "<rule>".into(),
                         format!("proxies[{index}]"),
-                        "the configured proxy index is stale".to_string(),
+                        "the configured proxy index is stale".into(),
                     )
                 })?;
                 if let Some(reason) = proxy.unavailable_reason() {
-                    return Err(GroupError::NotDialable("<rule>".into(), proxy.name.clone(), reason.into()));
+                    return Err(GroupError::NotDialable(
+                        "<rule>".into(),
+                        proxy.name.clone(),
+                        reason.into(),
+                    ));
                 }
                 if require_udp && !proxy.udp_enabled() {
                     return Err(GroupError::UdpDisabled);
                 }
-                Ok(Selected::Proxy {
-                    proxy: proxy.clone(),
-                    path: Vec::new(),
-                })
+                (
+                    Selected::Proxy {
+                        proxy: proxy.clone(),
+                        path: Vec::new(),
+                    },
+                    proxy.name.clone(),
+                )
             }
             Action::Group(index) => {
-                let selected = self.resolve_group(index, target, &mut Vec::new(), touch, require_udp);
-                if touch && (!require_udp || selected.is_ok()) {
+                let result = self.group_plan(
+                    index,
+                    target,
+                    &mut Resolution::default(),
+                    touch,
+                    require_udp,
+                );
+                if touch && (!require_udp || result.is_ok()) {
                     self.dials.fetch_add(1, Ordering::Relaxed);
                 }
-                selected
+                return result;
             }
-        }
+        };
+        Ok(DialPlan::one(DialCandidate::new(
+            selected,
+            name,
+            MemberSource::Inline,
+        )))
     }
 
-    fn resolve_group(
+    fn group_plan(
         &self,
         position: usize,
         target: &crate::rules::Target,
-        visiting: &mut Vec<usize>,
+        context: &mut Resolution,
         touch: bool,
         require_udp: bool,
-    ) -> Result<Selected, GroupError> {
-        if visiting.contains(&position) {
+    ) -> Result<DialPlan, GroupError> {
+        if !touch {
+            if let Some(plan) = context.previews.get(&(position, require_udp)) {
+                return plan.clone();
+            }
+        }
+        if context.visiting.contains(&position) {
             return Err(GroupError::UnknownGroup(format!(
                 "circular proxy group reference at '{}'",
                 self.groups[position].def.name
             )));
         }
-        let def = &self.groups[position];
-        if require_udp && def.def.disable_udp {
-            return Err(GroupError::UdpDisabled);
+        let runtime = &self.groups[position];
+        let udp = require_udp
+            || (runtime.def.kind == GroupKind::Smart
+                && target.network == Some(crate::config::NetworkKind::Udp));
+        if udp && runtime.def.disable_udp {
+            return Err(if runtime.def.kind == GroupKind::Smart {
+                GroupError::SmartUdpDisabled(runtime.def.name.clone())
+            } else {
+                GroupError::UdpDisabled
+            });
         }
-        // Pinned `GetProxies(true)` touches every provider of the group on a
-        // real dial; a nested group is reached through its own `DialContext`,
-        // which touches the nested group's providers as well.
-        if touch && !require_udp {
+        if touch && !udp {
             self.touch_group(position);
         }
-        visiting.push(position);
+        context.visiting.push(position);
         let members = self.members(position);
-        let member = match def.def.kind {
-            GroupKind::Select => self.select_member(def, &members),
-            GroupKind::UrlTest => self.fast_member(position, &members),
-            GroupKind::Fallback => self.fallback_member(def, &members),
-            GroupKind::LoadBalance => self.load_balance_member(position, &members, target, true),
+        let result = if runtime.def.kind == GroupKind::Smart {
+            let mut options = Vec::new();
+            let mut last_error = GroupError::Empty(runtime.def.name.clone());
+            for member in &members {
+                match self.member_plan(position, member, target, context, false, udp) {
+                    Ok(plan) => options.push(OptionRoute {
+                        name: member.name.clone(),
+                        plan,
+                        probe_alive: self.alive_for(member, &runtime.def.url),
+                        probe_delay: self.last_delay_for(member, &runtime.def.url),
+                    }),
+                    Err(error) => last_error = error,
+                }
+            }
+            if options.is_empty() {
+                Err(match last_error {
+                    GroupError::UdpDisabled => GroupError::SmartUdpDisabled(runtime.def.name.clone()),
+                    other => other,
+                })
+            } else {
+                let now = self.clock_now();
+                let mut smart = self.smart.lock().unwrap_or_else(|p| p.into_inner());
+                let mut plan = smart.choose(
+                    &runtime.def.name,
+                    target,
+                    udp,
+                    options,
+                    touch && !context.probe,
+                    now,
+                );
+                if touch && !context.probe {
+                    for token in &mut plan.primary.smart {
+                        smart.commit_preview(token, now);
+                    }
+                    if let Some(backup) = &mut plan.backup {
+                        for token in &mut backup.smart { smart.prepare_backup(token); }
+                    }
+                }
+                Ok(plan)
+            }
+        } else {
+            let member = match runtime.def.kind {
+                GroupKind::Select => self.select_member(runtime, &members),
+                GroupKind::UrlTest => self.fast_member(position, &members),
+                GroupKind::Fallback => self.fallback_member(runtime, &members),
+                GroupKind::LoadBalance => {
+                    // Existing ordinary resolutions advance this strategy even
+                    // when the caller does not touch health timers. Only an
+                    // unchosen Smart preview must leave its cursor in place.
+                    let speculative = context.visiting.iter().any(|i| self.groups[*i].def.kind == GroupKind::Smart);
+                    self.load_balance_member(position, &members, target, touch || !speculative)
+                }
+                GroupKind::Smart => unreachable!(),
+            };
+            match member {
+                Some(member) => self.member_plan(
+                    position,
+                    &member,
+                    target,
+                    context,
+                    touch,
+                    udp && runtime.def.kind != GroupKind::LoadBalance,
+                ),
+                None => Err(GroupError::Empty(runtime.def.name.clone())),
+            }
         };
-        let Some(member) = member else {
-            return Err(GroupError::Empty(def.def.name.clone()));
+        context.visiting.pop();
+        let mut plan = match result {
+            Ok(plan) => plan,
+            Err(error) => {
+                if !touch {
+                    context
+                        .previews
+                        .insert((position, require_udp), Err(error.clone()));
+                }
+                return Err(error);
+            }
         };
-        // Mihomo's load-balance SupportUDP checks the group switch alone.
-        let check_member_udp = require_udp && def.def.kind != GroupKind::LoadBalance;
+        if touch && runtime.def.kind == GroupKind::Smart {
+            for (i, group) in plan.primary.path.iter().enumerate() {
+                if let Some(&index) = self.index.get(group) {
+                    self.touch_group(index);
+                    let child = &self.groups[index];
+                    if child.def.kind == GroupKind::LoadBalance {
+                        let selected = plan.primary.path.get(i + 1).unwrap_or(&plan.primary.leaf);
+                        let members = self.members(index);
+                        if let Some(chosen) = members.iter().position(|m| &m.name == selected) {
+                            let mut state = child.state.lock().unwrap_or_else(|p| p.into_inner());
+                            match child.def.strategy {
+                                LoadBalanceStrategy::RoundRobin => {
+                                    state.round_robin = (chosen + 1) % members.len()
+                                }
+                                LoadBalanceStrategy::StickySessions => {
+                                    state.sticky.insert(
+                                        map_hash(&sticky_key(target)),
+                                        (chosen, Instant::now()),
+                                    );
+                                }
+                                LoadBalanceStrategy::ConsistentHashing => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if touch && udp {
+            self.touch_group(position);
+        }
+        if runtime.def.disable_udp
+            && target.network == Some(crate::config::NetworkKind::Udp)
+            && !plan.primary.smart.is_empty()
+        {
+            return Err(GroupError::SmartUdpDisabled(runtime.def.name.clone()));
+        }
+        plan.prepend_group(&runtime.def.name);
+        if !touch {
+            context
+                .previews
+                .insert((position, require_udp), Ok(plan.clone()));
+        }
+        Ok(plan)
+    }
+
+    fn member_plan(
+        &self,
+        position: usize,
+        member: &Member,
+        target: &crate::rules::Target,
+        context: &mut Resolution,
+        touch: bool,
+        udp: bool,
+    ) -> Result<DialPlan, GroupError> {
         let selected = match &member.reference {
+            MemberRef::Group(inner) => {
+                let plan = self.group_plan(*inner, target, context, touch, udp)?;
+                // A nested load-balance group reports UDP support at group
+                // level. Its selected leaf still must actually support UDP when
+                // used as a candidate of a Smart group.
+                if udp
+                    && self.groups[position].def.kind == GroupKind::Smart
+                    && (self.path_disables_udp(&plan.primary.path)
+                        || matches!(&plan.primary.selected, Selected::Proxy {proxy, ..} if !proxy.udp_enabled()))
+                {
+                    return Err(GroupError::UdpDisabled);
+                }
+                return Ok(plan);
+            }
             MemberRef::Builtin(Builtin::Direct) => Selected::Direct,
             MemberRef::Builtin(Builtin::Reject) => Selected::Reject,
             MemberRef::Builtin(Builtin::RejectDrop) => Selected::RejectDrop,
-            MemberRef::Group(inner) => {
-                let mut selected = self.resolve_group(*inner, target, visiting, touch, check_member_udp)?;
-                if let Selected::Proxy { path, .. } = &mut selected {
-                    path.insert(0, def.def.name.clone());
-                }
-                selected
-            }
             MemberRef::Proxy(proxy) => {
                 if let Some(reason) = proxy.unavailable_reason() {
-                    return Err(GroupError::NotDialable(def.def.name.clone(), proxy.name.clone(), reason.into()));
+                    return Err(GroupError::NotDialable(
+                        self.groups[position].def.name.clone(),
+                        proxy.name.clone(),
+                        reason.into(),
+                    ));
                 }
-                if check_member_udp && !proxy.udp_enabled() {
+                if udp && !proxy.udp_enabled() {
                     return Err(GroupError::UdpDisabled);
                 }
-                Selected::Proxy { proxy: proxy.clone(), path: vec![def.def.name.clone()] }
+                Selected::Proxy {
+                    proxy: proxy.clone(),
+                    path: Vec::new(),
+                }
             }
         };
-        if touch && require_udp {
-            self.touch_group(position);
+        let mut candidate =
+            DialCandidate::new(selected, member.name.clone(), member.source.clone());
+        candidate.provider_generation = member.provider_generation;
+        Ok(DialPlan::one(candidate))
+    }
+
+    /// Submit a stage observed on the actual connection. Provider replacement
+    /// during a dial must not assign the old result to the new membership.
+    pub fn observe_smart(&self, candidate: &DialCandidate, observation: SmartObservation) {
+        if candidate.smart.is_empty() {
+            return;
         }
-        Ok(selected)
+        if let MemberSource::Provider(name) = &candidate.source {
+            if self
+                .providers
+                .proxy_provider(name)
+                .map(|p| p.snapshot().generation)
+                != candidate.provider_generation
+            {
+                return;
+            }
+        }
+        let now = self.clock_now();
+        let mut state = self.smart.lock().unwrap_or_else(|p| p.into_inner());
+        for token in &candidate.smart {
+            state.observe(token, observation, now);
+        }
+    }
+
+    pub fn reset_smart_history(&self) {
+        self.smart.lock().unwrap_or_else(|p| p.into_inner()).reset();
     }
 
     /// Pinned `GroupBase.Touch()`: touch every provider attached to the group.
@@ -1282,10 +1514,12 @@ impl GroupRegistry {
 
     fn status(&self, position: usize, runtime: &GroupRuntime) -> GroupStatus {
         let members = self.members(position);
-        let now = self
-            .now(position)
-            .map(|member| member.name)
-            .unwrap_or_default();
+        let now = if runtime.def.kind == GroupKind::Smart {
+            self.smart.lock().unwrap_or_else(|p| p.into_inner())
+                .most_used(&runtime.def.name, &members, self.clock_now()).unwrap_or_default()
+        } else {
+            self.now(position).map(|member| member.name).unwrap_or_default()
+        };
         let state = runtime
             .state
             .lock()
@@ -1307,6 +1541,7 @@ impl GroupRegistry {
             hidden: runtime.def.hidden,
             icon: runtime.def.icon.clone(),
             empty_fallback: match runtime.def.empty_fallback {
+                EmptyFallback::Fail => String::new(),
                 EmptyFallback::Compatible => "COMPATIBLE".to_string(),
                 EmptyFallback::Direct => "DIRECT".to_string(),
                 EmptyFallback::Reject => "REJECT".to_string(),
@@ -1328,10 +1563,10 @@ impl GroupRegistry {
             .get(group)
             .ok_or_else(|| GroupError::UnknownGroup(group.to_string()))?;
         let runtime = &self.groups[position];
-        if runtime.def.kind == GroupKind::LoadBalance {
+        if matches!(runtime.def.kind, GroupKind::LoadBalance | GroupKind::Smart) {
             return Err(GroupError::UnknownMember(
                 group.to_string(),
-                "load-balance groups have no selection".to_string(),
+                format!("{} groups have no selection", runtime.def.kind.as_str()),
             ));
         }
         let members = self.members(position);
@@ -1547,6 +1782,7 @@ impl GroupRegistry {
             .map(|proxy| Member {
                 name: proxy.name.clone(),
                 source: MemberSource::Provider(provider.to_string()),
+                provider_generation: None,
                 reference: MemberRef::Proxy(Arc::new(proxy.clone())),
             })
             .collect::<Vec<_>>();
@@ -1673,7 +1909,8 @@ impl GroupRegistry {
                 // dial; the touched nested group's lazy tick then runs on its
                 // own interval.
                 MemberRef::Group(position) => self
-                    .resolve_group(*position, &target, &mut Vec::new(), true, false)
+                    .group_plan(*position, &target, &mut Resolution { probe: true, ..Default::default() }, true, false)
+                    .map(|plan| plan.primary.selected)
                     .map_err(|error| error.to_string())?,
                 MemberRef::Proxy(proxy) => Selected::Proxy {
                     proxy: proxy.clone(),
@@ -2089,6 +2326,7 @@ impl GroupRegistry {
                     .map(|proxy| Member {
                         name: proxy.name.clone(),
                         source: MemberSource::Provider(name.clone()),
+                        provider_generation: None,
                         reference: MemberRef::Proxy(Arc::new(proxy.clone())),
                     })
                     .collect(),

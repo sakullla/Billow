@@ -1923,6 +1923,7 @@ fn group_json(
         "url-test" => "URLTest",
         "fallback" => "Fallback",
         "load-balance" => "LoadBalance",
+        "smart" => "Smart",
         other => other,
     };
     let definition = runtime
@@ -1958,7 +1959,10 @@ fn group_json(
                 json!(status.fixed.clone().unwrap_or_default()),
             );
         }
-        "load-balance" => {
+        "load-balance" | "smart" => {
+            if status.kind == "smart" {
+                object.insert("now".into(), json!(status.now));
+            }
             object.insert("testUrl".into(), json!(status.test_url));
             object.insert("expectedStatus".into(), json!(status.expected_status));
         }
@@ -2070,7 +2074,7 @@ fn delete_selection(group: &str, state: &ControlState) -> Response {
     };
     // Pinned `unfixedProxy` only clears `url-test`/`fallback`; a Selector has
     // no `fixed` state and answers 400.
-    if definition.kind == GroupKind::Select || definition.kind == GroupKind::LoadBalance {
+    if !matches!(definition.kind, GroupKind::UrlTest | GroupKind::Fallback) {
         return Response::message(400, "Bad Request", "Body invalid");
     }
     if let Some(status) = runtime.groups.group_status(group) {

@@ -4670,3 +4670,22 @@ fn device_tunnel_udp_streams_round_trip_through_mihomo() {
         }
     });
 }
+
+#[test]
+fn smart_udp_ineligible_members_require_an_explicit_fallback_rule_for_direct() {
+    let echo = UdpEcho::start();
+    let destination = SocketAddr::from(([127, 0, 0, 1], echo.port));
+    for (extra_rule, allowed) in [("", false), ("  - MATCH,DIRECT\n", true)] {
+        let yaml = format!(
+            "mixed-port: {}\nproxies:\n  - {{name: TCP, type: http, server: 127.0.0.1, port: 9}}\nproxy-groups:\n  - {{name: Smart, type: smart, proxies: [TCP]}}\nrules:\n  - NETWORK,udp,Smart\n{extra_rule}",
+            free_port()
+        );
+        let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, Limits::default()).unwrap();
+        let (control, relay) = udp_associate(kernel.listen_addr());
+        let reply = try_datagram(relay, destination, b"one payload");
+        assert_eq!(reply.is_some(), allowed);
+        assert_eq!(echo.received().len(), usize::from(allowed));
+        drop(control);
+        kernel.stop().unwrap();
+    }
+}
