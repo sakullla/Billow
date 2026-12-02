@@ -63,10 +63,10 @@ async function identifyInputs(paths) {
   }))
 }
 
-async function startKernel(engine, mixedPort, configPath, dir) {
+export async function startKernel(engine, mixedPort, configPath, dir, env = process.env) {
   const args = CLI_PROFILES[engine.engine].runArgs(dir, configPath, mixedPort)
   const launchAt = performance.now()
-  const child = spawn(engine.path, args, { cwd: dir, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true })
+  const child = spawn(engine.path, args, { cwd: dir, env, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true })
   let stderr = ''
   let terminated = null
   child.stderr.setEncoding('utf8').on('data', (part) => { stderr = (stderr + part).slice(-4000) })

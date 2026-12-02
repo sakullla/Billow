@@ -79,3 +79,25 @@ node tool/kernel-performance/benchmark.mjs --collect --rust-013 <runtime-0.1.3> 
 - iOS 候选补充 `physical-footprint.startup`、`physical-footprint.locked-idle`、`physical-footprint.concurrent-forwarding`、`physical-footprint.reload`、`physical-footprint.network-switch`、`physical-footprint.repeated-recovery`。各场景记录真机的 `physical-device`、`instrument`（`Physical Footprint`）、`termination-count` 和字节 `peak-bytes`。同一物理设备完成六类采样，保留 Instruments 输出与系统终止原始材料供交付复核。
 
 核对命令从原始观测取值并复算结果。缺少报告、平台、配对轮次、候选身份、校验匹配的原始引用或必要结果时返回非零。
+
+## Rust Smart 双出口基线
+
+Smart 的独立工作负载使用两个仅监听回环的 SOCKS5 出站和两个合成站点。每个出站将 TCP 流交给对应站点的 HTTP 接收器，UDP 报文送至独立的回环数据报接收器。目标端记录测试提交 ID 和实际叶子名，客户端验证回包 ID 或 1 MiB 响应的 SHA-256。每条 UDP 请求新建 association，丢回包时保留服务端单次接收记录。两个节点的健康探测端点始终正常，A 的探测时延更短。每轮创建全新的内核及空状态目录。
+
+1. 在原始内核提交的检出中执行已有构建命令，保留产物及 catalog。基线运行校验 catalog 中记录的 SHA-256 并执行同一份二进制快照。基线工具与候选构建可以来自不同检出。
+2. 基线由固定健康出口 B 和 url-test 交替运行三个轮次。每轮使用相同的 15 个阶段和固定种子。保留逐请求数据、真实提交、握手尝试、阶段时间线、操作系统、CPU、构建 SHA 与 SHA-256。
+3. 在相同机器、OS 和 Node 版本使用候选构建清单与已冻结的基线。工具各跑三轮 Smart 默认模式，以及设置 `BILLOW_SMART_DISABLE_BACKUP=1` 的相同 Smart 配置。后者应只关闭额外拨号，两个成员和学习机制保持可用。候选结果包含对照文件 SHA-256、全部失败和超时。超出预算时仍会保存结果，并以非零退出。
+
+```sh
+node tool/kernel-performance/candidate-build.mjs --out <原始构建目录>
+node tool/kernel-performance/smart-baseline.mjs --catalog <原始构建目录>/candidate-builds.json --out <基线.json>
+node tool/kernel-performance/smart-baseline.mjs --catalog <候选构建目录>/candidate-builds.json --baseline <基线.json> --out <候选.json>
+node --test tool/kernel-performance/smart-baseline.test.mjs
+```
+
+2026-12-02 的 [macOS ARM64 原始对照](evidence/smart-loopback-baseline.json) 采自 `296c43e1194c2172d451736456515e4db8d587e7` 的锁定 release 构建。714 个业务请求覆盖同站并发、双站交叉、单出口慢首字节、慢大对象、同站共同慢、主线路受阻、全部出口失效、恢复、共享瓶颈并发、UDP 有效回包与丢回包。3 轮 url-test 在 A 阻塞时成功 0/24，固定 B 成功 24/24；UDP 丢 A 回包时分别为 0/12 和 12/12。另在同站并发后阻塞刚才成功的实际出口，由同一次客户端提交和两个拨号端事实验证备用是否救回当前请求。
+
+- 正常请求成功率保持 100%。六个控制轮次的健康 P95 为 4.20–5.41 ms，据最大值加波动范围上取整冻结本机 P95 上限 7 ms。跨站、慢首字节与慢大对象的后半段分别取 url-test 轮次 P95 下界减轮间波动作为改善线，并验证两个站点各自偏好实际较快的出口。
+- 每次请求最多新增一次备用拨号；共享瓶颈下同时发起 12 个客户端请求，原始峰值为 12，冻结在途握手峰值上限为 13。已执行两次的业务提交、无法和目标收据对应的客户端成功、全部失效时到达目标的提交均为零容忍。
+- 成功时延单列，`elapsedMs` 保留失败与超时。首个业务响应字节在客户端测量；持续大对象记录接收间隔和校验字节数。客户端截止时间 1200 ms，UDP 回包窗 180 ms。顺序 TCP 请求列出实际尝试过的出口；并发阶段用总拨号与在途峰值约束。
+- 这些界限用于本机回环负载。跨设备重新冻结原版对照。真实 TUN 资源消耗、Wi-Fi/蜂窝切换、QUIC、持续会议和播放器卡顿仍需由 T7 获取对应宿主与应用端证据。
