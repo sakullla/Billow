@@ -537,6 +537,24 @@ describe('Diagnostic tools polish (R1–R5)', () => {
 })
 
 describe('Smart connection diagnostics', () => {
+  it.each([
+    { name: 'only Smart hidden', hiddenGroups: ['Smart'] },
+    { name: 'all groups hidden', hiddenGroups: ['GLOBAL', '节点选择', '自动选择', '故障转移', '流媒体', 'OpenAI', '国内网站', '漏网之鱼', 'Smart'] },
+  ])('clears active history with $name', async ({ hiddenGroups }) => {
+    const { wrapper, backend } = await mountApp({ smart: true, stableConnections: 1, hiddenGroups })
+    await connect(wrapper)
+    await openPage(wrapper, 'proxies')
+    expect(wrapper.find('[data-testid="group-toggle-Smart"]').exists()).toBe(false)
+    const smart = () => storeOf(wrapper).snapshot.value.node_catalog.find((group) => group.name === 'Smart')
+    expect(smart()?.hidden).toBe(true)
+    expect(smart()?.now).toBeTruthy()
+    const flush = vi.spyOn(backend, 'flushCache')
+    await wrapper.get('[data-testid="clear-smart-history"]').trigger('click')
+    await settle(500)
+    expect(flush).toHaveBeenCalledWith('smart', 'p1')
+    expect(smart()?.now).toBe('')
+  })
+
   it('shows the actual decision and clears only the active profile after a failed attempt', async () => {
     const { wrapper, backend } = await mountApp({ smart: true, stableConnections: 2 })
     await connect(wrapper)

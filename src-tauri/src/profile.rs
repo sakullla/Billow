@@ -1806,6 +1806,17 @@ impl ProcessRuntime {
         self.provider_catalog = None;
     }
 
+    fn clear_smart_history(&mut self, endpoint: &ControllerEndpoint) -> Result<(), String> {
+        diagnostics::flush_cache(endpoint, "smart")?;
+        // Reset the local summary even if the next /proxies read fails.
+        let catalog = &mut self.cached_catalog;
+        catalog.now.retain(|group, _| {
+            !catalog.types.get(group).is_some_and(|kind| kind.eq_ignore_ascii_case("smart"))
+        });
+        self.catalog_updated = None;
+        Ok(())
+    }
+
     // The home dashboard polls once per second. A full /proxies response serializes
     // every node, group and delay history in the kernel, even when only traffic changed.
     fn refresh_node_catalog(&mut self, endpoint: &ControllerEndpoint) {
@@ -7536,7 +7547,7 @@ impl ProfileBook {
     }
 
     /// Clears a cache on the active controller. Smart history is scoped to the profile shown to the user.
-    pub fn flush_cache(&mut self, which: &str, profile_id: Option<&str>, kernel: &mut dyn KernelLaunch) -> ProfileSnapshot {
+    pub fn flush_cache(&mut self, which: &str, profile_id: Option<&str>, kernel: &mut ProcessRuntime) -> ProfileSnapshot {
         let Some(endpoint) = kernel.controller() else {
             self.notice = Some(KERNEL_DOWN.to_string());
             return self.snapshot();
@@ -7548,7 +7559,7 @@ impl ProfileBook {
             "smart" if !kernel.identity().is_some_and(|identity| identity.engine == Engine::Rust) => {
                 Err("当前内核不支持清除 Smart 历史".to_string())
             }
-            "smart" => diagnostics::flush_cache(&endpoint, "smart"),
+            "smart" => kernel.clear_smart_history(&endpoint),
             "fakeip" => diagnostics::flush_cache(&endpoint, "fakeip"),
             _ => diagnostics::flush_cache(&endpoint, "dns"),
         };
@@ -11895,6 +11906,53 @@ proxy-groups:
         fn kernel_uptime_secs(&mut self) -> Option<u64> {
             self.uptime
         }
+    }
+
+    #[test]
+    fn smart_history_clear_refreshes_warm_catalog_before_publishing() {
+        use std::io::{BufRead, BufReader, Write};
+        let dir = temp_dir("smart-clear-catalog");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = ControllerEndpoint {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            secret: "fixture".into(),
+        };
+        let server = std::thread::spawn(move || {
+            for (request, status, body) in [
+                ("GET /proxies", 200, r#"{"proxies":{"Route":{"type":"Smart","now":"DIRECT"}}}"#),
+                ("GET /providers/proxies", 200, r#"{"providers":{}}"#),
+                ("DELETE /cache/smart", 500, ""),
+                ("DELETE /cache/smart", 204, ""),
+                ("GET /proxies", 200, r#"{"proxies":{"Route":{"type":"Smart","now":"","all":["DIRECT","REJECT"]}}}"#),
+            ] {
+                let (mut client, _) = listener.accept().unwrap();
+                let mut headers = BufReader::new(&client).lines().map(Result::unwrap);
+                assert_eq!(headers.next().unwrap(), format!("{request} HTTP/1.1"));
+                assert!(headers.take_while(|line| !line.is_empty())
+                    .any(|line| line.eq_ignore_ascii_case("authorization: Bearer fixture")));
+                write!(client, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Desktop);
+        let profile = book.add_local("route.yaml", "proxy-groups:\n  - {name: Route, type: smart, proxies: [DIRECT]}\n");
+        let id = profile.profiles[0].id.clone();
+        book.active_id = Some(id.clone());
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        runtime.packet_tunnel_attached = true;
+        runtime.launched_engine = Some(Engine::Rust);
+        runtime.controller = Some(endpoint);
+        let now = |snap: ProfileSnapshot| snap.node_catalog.into_iter().find(|group| group.name == "Route").unwrap().now;
+        assert_eq!(now(book.publish(&mut runtime)), "DIRECT");
+        let failed = book.flush_cache("smart", Some(&id), &mut runtime);
+        assert_eq!(failed.notice.as_deref(), Some("Smart 历史清除失败"));
+        assert_eq!(now(failed), "DIRECT");
+        let cleared = book.flush_cache("smart", Some(&id), &mut runtime);
+        assert_eq!(cleared.notice, None);
+        assert_eq!(now(cleared), "");
+        assert_eq!(runtime.cached_catalog.members["Route"], ["DIRECT", "REJECT"]);
+        server.join().unwrap();
     }
 
     #[test]

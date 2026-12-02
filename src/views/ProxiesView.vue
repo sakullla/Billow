@@ -22,7 +22,7 @@ const catalog = computed(() => snap.value.node_catalog)
 /** Config `hidden: true` groups stay out of every list; chains still resolve through `catalog` (R29). */
 const listed = computed(() => listedGroups(catalog.value))
 const allGroupsHidden = computed(() => catalog.value.length > 0 && listed.value.length === 0)
-const showSmartHistory = computed(() => snap.value.running_engine === 'rust' && Boolean(snap.value.active_id) && listed.value.some(isSmartGroup))
+const showSmartHistory = computed(() => snap.value.running_engine === 'rust' && Boolean(snap.value.active_id) && catalog.value.some(isSmartGroup))
 const mode = computed(() => snap.value.mode)
 const modeListed = computed(() => {
   if (mode.value === 'global') {
@@ -997,6 +997,14 @@ onBeforeUnmount(() => {
         </p>
       </div>
       <div class="head-actions">
+        <button
+          v-if="showSmartHistory"
+          type="button"
+          class="btn ghost sm"
+          :disabled="store.busy['flush:smart']"
+          data-testid="clear-smart-history"
+          @click="store.clearSmartHistory()"
+        >{{ store.busy['flush:smart'] ? tr('清除中…') : tr('清除本配置 Smart 历史') }}</button>
         <Segmented
           v-if="snap.active_id && !compact"
           :model-value="snap.mode"
@@ -1181,14 +1189,6 @@ onBeforeUnmount(() => {
             <Icon :name="item.icon" :size="14" />
           </button>
         </div>
-        <button
-          v-if="showSmartHistory"
-          type="button"
-          class="btn ghost sm"
-          :disabled="store.busy['flush:smart']"
-          data-testid="clear-smart-history"
-          @click="store.clearSmartHistory()"
-        >{{ store.busy['flush:smart'] ? tr('清除中…') : tr('清除本配置 Smart 历史') }}</button>
         <div class="toolbar-quick-pair">
           <button
             type="button"
