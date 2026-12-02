@@ -2337,7 +2337,7 @@ fn connection_json(entry: &OpenConnection, dns_mode: &str) -> Value {
         .destination_ip
         .map(|ip| ip.to_string())
         .unwrap_or_default();
-    json!({
+    let mut row = json!({
         "id": entry.id,
         "metadata": {
             "network": entry.network,
@@ -2373,7 +2373,11 @@ fn connection_json(entry: &OpenConnection, dns_mode: &str) -> Value {
         "providerChains": [],
         "rule": entry.rule,
         "rulePayload": entry.rule_payload,
-    })
+    });
+    if let Some(decision) = &entry.smart_decision {
+        row["smartDecision"] = json!(decision);
+    }
+    row
 }
 
 fn inbound_ip(entry: &OpenConnection) -> String {

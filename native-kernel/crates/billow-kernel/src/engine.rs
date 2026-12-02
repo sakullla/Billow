@@ -22,7 +22,7 @@ use tracing::{debug, info, warn};
 use crate::config::{Action, Config, ConfigError, InType, LoadedConfig, Matcher, NetworkKind, RoutingMode};
 use crate::config::extra_inbound::{ExtraInbound, InboundKind};
 use crate::dns::{DnsRoute, DnsService, HostValue, HostsTable, RouteStreamBox};
-use crate::groups::{GroupRegistry, Selected};
+use crate::groups::{DialPlan, GroupError, GroupRegistry, Selected};
 use crate::identity::Identity;
 use crate::inbound::{self, HandshakeError, InboundAuth};
 use crate::outbound::tls::ClientTls;
@@ -161,6 +161,7 @@ pub(crate) struct OpenConnection {
     pub inbound_user: Option<String>,
     pub inbound_port: u16,
     pub chains: Vec<String>,
+    pub smart_decision: Option<crate::smart_tcp::FlowDecision>,
     pub rule: String,
     pub rule_payload: String,
     pub start: std::time::SystemTime,
@@ -1685,6 +1686,16 @@ pub(crate) async fn rule_decision(
     context: &SessionContext,
     target: &mut Target,
 ) -> (RuleMatch, Result<Selected, crate::groups::GroupError>) {
+    let (decision, plan) = rule_dial_plan(context, target).await;
+    (decision, plan.map(|p| p.primary.selected))
+}
+
+/// Retain the original candidate and its eligible backup through the dial.
+/// Evaluating the same group twice would advance exploration/round-robin twice.
+pub(crate) async fn rule_dial_plan(
+    context: &SessionContext,
+    target: &mut Target,
+) -> (RuleMatch, Result<DialPlan, GroupError>) {
     use crate::config::FindProcessMode;
     let process_mode = context.runtime.config.find_process_mode;
     let process_available = crate::process::available();
@@ -1702,7 +1713,7 @@ pub(crate) async fn rule_decision(
         let mut decision = RuleSet::fallthrough_match();
         decision.action = action;
         decision.rule.action = action;
-        return (decision, groups.resolve_action(action, target, true));
+        return (decision, groups.resolve_dial_plan(action, target, true, false));
     }
 
     // Pinned `resolveMetadata` applies a hosts entry to `DstIP` before the
@@ -1721,11 +1732,7 @@ pub(crate) async fn rule_decision(
         let find_process = process_available && process_mode == FindProcessMode::Strict && !target.process_checked;
         match context.runtime.rules.evaluate_with_process(target, input, start, find_process) {
             MatchStep::Matched(found) => {
-                let selected = if udp {
-                    groups.resolve_udp_action(found.action, target)
-                } else {
-                    groups.resolve_action(found.action, target, true)
-                };
+                let selected = groups.resolve_dial_plan(found.action, target, true, udp);
                 // Explicit later rules may handle UDP. A Smart group without
                 // a usable UDP member must never introduce implicit DIRECT.
                 start = found.index + 1;
@@ -1738,7 +1745,10 @@ pub(crate) async fn rule_decision(
                 }
             }
             MatchStep::Fallthrough => {
-                return skipped_smart.unwrap_or_else(|| (RuleSet::fallthrough_match(), Ok(Selected::Direct)));
+                return skipped_smart.unwrap_or_else(|| (
+                    RuleSet::fallthrough_match(),
+                    groups.resolve_dial_plan(Action::Direct, target, true, udp),
+                ));
             }
             MatchStep::NeedProcess => lookup_process(target).await,
             MatchStep::NeedResolve => {
@@ -2019,6 +2029,7 @@ async fn serve_request(
         }
         return serve_udp_associate(client, peer, id, context, entry).await;
     }
+    let deadline = tokio::time::Instant::now() + limits.dial_timeout;
     let raw_ip: Option<IpAddr> = request.host.parse().ok();
     // Pinned `preHandleMetadata`: a fake-ip/redir-host mapped address becomes
     // its host name again, and a domain-valued `hosts` entry is followed.
@@ -2047,14 +2058,24 @@ async fn serve_request(
         );
     target.in_name = entry.and_then(|entry| entry.route_name.clone());
     target.in_user = request.auth_user.take();
-    let (decision, selected) = match entry.and_then(|entry| entry.proxy) {
-        Some(action) => {
-            if crate::process::available() && config.find_process_mode == crate::config::FindProcessMode::Always {
-                lookup_process(&mut target).await;
+    let resolve = async {
+        match entry.and_then(|entry| entry.proxy) {
+            Some(action) => {
+                if crate::process::available() && config.find_process_mode == crate::config::FindProcessMode::Always {
+                    lookup_process(&mut target).await;
+                }
+                (forced_action(action), context.runtime.groups.resolve_dial_plan(action, &target, true, false))
             }
-            (forced_action(action), context.runtime.groups.resolve_action(action, &target, true))
+            None => rule_dial_plan(context, &mut target).await,
         }
-        None => rule_decision(context, &mut target).await,
+    };
+    let (decision, plan) = match tokio::time::timeout_at(deadline, resolve).await {
+        Ok(result) => result,
+        Err(_) => {
+            warn!(session = id, target = %request.authority(), "rule resolution timed out");
+            inbound::reply_failure(&mut client, protocol, 0x01).await;
+            return Err(SessionOutcome::Failed);
+        }
     };
     let display_host = if host.is_empty() {
         ip.map(|ip| ip.to_string()).unwrap_or_default()
@@ -2071,147 +2092,40 @@ async fn serve_request(
         rule = %decision, config = %config.digest, "request matched"
     );
 
-    match decision.action {
-        Action::Reject => {
-            info!(session = id, target = %authority, protocol = protocol.as_str(), rule = %decision, "REJECT");
-            inbound::reply_failure(&mut client, protocol, 0x07).await;
-            return Err(SessionOutcome::Rejected);
-        }
-        Action::RejectDrop => {
-            info!(session = id, target = %authority, protocol = protocol.as_str(), rule = %decision, "REJECT-DROP");
-            return Err(SessionOutcome::Rejected);
-        }
-        _ => {}
-    }
-
-    // Group selection decides the leaf outbound (T23). REJECT was handled
-    // above; a group may still choose REJECT/REJECT-DROP/DIRECT.
-    let selected = match selected {
-        Ok(selected) => selected,
+    let plan = match plan {
+        Ok(plan) => plan,
         Err(error) => {
             warn!(session = id, target = %authority, rule = %decision, "group resolution failed: {error}");
             inbound::reply_failure(&mut client, protocol, 0x01).await;
             return Err(SessionOutcome::Failed);
         }
     };
-    match selected {
+    match plan.primary.selected {
         Selected::Reject => {
-            info!(session = id, target = %authority, protocol = protocol.as_str(), rule = %decision, "REJECT (group member)");
+            info!(session = id, target = %authority, rule = %decision, "REJECT");
             inbound::reply_failure(&mut client, protocol, 0x07).await;
             return Err(SessionOutcome::Rejected);
         }
         Selected::RejectDrop => {
-            info!(session = id, target = %authority, protocol = protocol.as_str(), rule = %decision, "REJECT-DROP (group member)");
+            info!(session = id, target = %authority, rule = %decision, "REJECT-DROP");
             return Err(SessionOutcome::Rejected);
         }
         _ => {}
     }
-    let group_path: Vec<String> = selected.path().to_vec();
-    // Pinned `chains`: the leaf outbound first, then every group outward.
-    let chains: Vec<String> = match &selected {
-        Selected::Direct => vec!["DIRECT".to_string()],
-        Selected::Proxy { proxy, path } => {
-            let mut names = vec![proxy.name.clone()];
-            names.extend(path.iter().rev().cloned());
-            names
-        }
-        Selected::Reject | Selected::RejectDrop => vec!["REJECT".to_string()],
-    };
     let rule_kind = rule_type_name(&decision.rule.matcher);
     let rule_payload = rule_payload_text(&decision.rule.matcher);
-    let (mut upstream, outbound, outbound_kind): (Box<dyn outbound::Stream>, String, &str) = match selected {
-        Selected::Direct => {
-            let stream = match outbound::with_dial_timeout(
-                limits.dial_timeout,
-                direct_stream(context, &host, ip, request.port),
-            )
-            .await
-            {
-                Ok(Ok(stream)) => stream,
-                Ok(Err(e)) | Err(e) => {
-                    warn!(session = id, target = %authority, rule = %decision, "direct dial failed: {e}");
-                    inbound::reply_failure(&mut client, protocol, 0x01).await;
-                    return Err(SessionOutcome::Failed);
-                }
-            };
-            let _ = stream.set_nodelay(true);
-            let peer = stream
-                .peer_addr()
-                .map(|a| a.to_string())
-                .unwrap_or_else(|_| "?".to_string());
-            (Box::new(stream) as Box<dyn outbound::Stream>, peer, "DIRECT")
+    let opened = match crate::smart_tcp::dial(context, plan, &host, ip, request.port, deadline).await {
+        Ok(opened) => opened,
+        Err(error) => {
+            warn!(session = id, target = %authority, rule = %decision, "outbound dial failed: {error}");
+            inbound::reply_failure(&mut client, protocol, 0x01).await;
+            return Err(SessionOutcome::Failed);
         }
-        Selected::Proxy { proxy, .. } => {
-            let chain = match context.runtime.groups.proxy_chain(&proxy, NetworkKind::Tcp) {
-                Ok(chain) => chain,
-                Err(error) => {
-                    warn!(session = id, proxy = %proxy.name, "outbound dial failed: {error}");
-                    context.runtime.groups.note_dial_failure(&group_path, &error.to_string());
-                    inbound::reply_failure(&mut client, protocol, 0x01).await;
-                    return Err(SessionOutcome::Failed);
-                }
-            };
-            let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
-            let dial_host = if host.is_empty() {
-                ip.map(|ip| ip.to_string()).unwrap_or_default()
-            } else {
-                host.clone()
-            };
-            let dial_target = outbound::Target {
-                host: dial_host,
-                port: request.port,
-            };
-            // Proxy server names resolve through `proxy-server-nameserver`
-            // when DNS is on (pinned `ProxyServerHostResolver`).
-            let dial = async {
-                match &context.runtime.dns {
-                    Some(dns) => {
-                        outbound::with_proxy_dns(
-                            dns.clone(),
-                            outbound::dial_chain(&hops, &dial_target, limits.dial_timeout, &context.runtime.tls),
-                        )
-                        .await
-                    }
-                    None => {
-                        outbound::dial_chain(&hops, &dial_target, limits.dial_timeout, &context.runtime.tls)
-                            .await
-                    }
-                }
-            };
-            match outbound::with_dial_timeout(limits.dial_timeout, dial).await
-            {
-                Err(DialError::Timeout(_)) => {
-                    warn!(session = id, target = %authority, rule = %decision, proxy = %proxy.name, "outbound dial timed out after {:?}", limits.dial_timeout);
-                    context.runtime.groups.note_dial_failure(&group_path, "timeout");
-                    inbound::reply_failure(&mut client, protocol, 0x01).await;
-                    return Err(SessionOutcome::Failed);
-                }
-                Ok(Err(e)) | Err(e) => {
-                    warn!(session = id, target = %authority, rule = %decision, proxy = %proxy.name, "outbound dial failed: {e}");
-                    context.runtime.groups.note_dial_failure(&group_path, &e.to_string());
-                    inbound::reply_failure(&mut client, protocol, 0x01).await;
-                    return Err(SessionOutcome::Failed);
-                }
-                Ok(Ok(dialed)) => {
-                    context.runtime.groups.note_dial_success(&group_path);
-                    let label = hops
-                        .iter()
-                        .map(|hop| hop.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join("->");
-                    (
-                        dialed.stream,
-                        format!("proxy={} type={} server={} chain={label}", proxy.name, proxy.type_name(), dialed.server),
-                        "PROXY",
-                    )
-                }
-            }
-        }
-        Selected::Reject | Selected::RejectDrop => unreachable!("handled above"),
     };
+    let mut upstream = opened.stream;
     info!(
         session = id, target = %authority, protocol = protocol.as_str(), rule = %decision,
-        outbound = %outbound, config = %config.digest, "{} tunnel established", outbound_kind
+        outbound = %opened.outbound, config = %config.digest, "tunnel established"
     );
 
     if inbound::reply_success(&mut client, &request).await.is_err() {
@@ -2259,7 +2173,8 @@ async fn serve_request(
         uid: target.uid,
         dscp: target.dscp,
         inbound_port,
-        chains,
+        chains: opened.chains,
+        smart_decision: opened.smart_decision,
         rule: rule_kind,
         rule_payload,
         start: std::time::SystemTime::now(),

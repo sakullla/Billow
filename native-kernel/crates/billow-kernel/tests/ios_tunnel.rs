@@ -21,7 +21,7 @@ use billow_kernel::outbound::tcp::{
     parse_segment, TcpSegment, FLAG_ACK, FLAG_FIN, FLAG_PSH, FLAG_RST, FLAG_SYN,
 };
 use billow_kernel::tunnel::{Ingest, PacketSink, Tunnel, TunnelOptions};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 const DEVICE_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2));
@@ -357,6 +357,120 @@ async fn tcp_stream_crosses_the_tunnel_in_both_directions() {
     let stats = device.tunnel.stats();
     assert_eq!(stats.tcp_opened, 1, "{stats:?}");
     device.tunnel.stop();
+}
+
+/// Accept a business CONNECT on each exit. Initial health probes can arrive
+/// on the same listeners, so separate them by their actual destination.
+async fn smart_tun_exit(
+    listener: TcpListener,
+    destination: SocketAddr,
+    name: &'static str,
+    accepted: tokio::sync::mpsc::UnboundedSender<(&'static str, BufReader<TcpStream>)>,
+) {
+    let business = format!("CONNECT {destination} HTTP/1.1\r\n");
+    loop {
+        let (socket, _) = listener.accept().await.expect("accept proxy connection");
+        let mut socket = BufReader::new(socket);
+        let mut first = String::new();
+        if socket.read_line(&mut first).await.unwrap_or(0) == 0 {
+            continue;
+        }
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if socket.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        if first == business {
+            accepted.send((name, socket)).expect("observer is alive");
+        } else {
+            // Finish the probe locally, independently of the real exits.
+            let _ = socket.write_all(b"HTTP/1.1 503 Unavailable\r\n\r\n").await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn smart_tun_tcp_delivers_buffered_data_once_and_registers_the_backup() {
+    let target: SocketAddr = "192.0.2.44:443".parse().unwrap();
+    let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let first_port = first.local_addr().unwrap().port();
+    let second_port = second.local_addr().unwrap().port();
+    let controller = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let controller_addr = controller.local_addr().unwrap();
+    let mixed_port = free_port();
+    let config = format!(
+        r#"mixed-port: {mixed_port}
+external-controller: {controller_addr}
+secret: smart-tun-test
+proxies:
+  - {{name: east, type: http, server: 127.0.0.1, port: {first_port}}}
+  - {{name: west, type: http, server: 127.0.0.1, port: {second_port}}}
+proxy-groups:
+  - {{name: adaptive, type: smart, proxies: [east, west]}}
+rules: ['MATCH,adaptive']
+"#
+    );
+    let (send, mut accepted) = tokio::sync::mpsc::unbounded_channel();
+    let east = tokio::spawn(smart_tun_exit(first, target, "east", send.clone()));
+    let west = tokio::spawn(smart_tun_exit(second, target, "west", send));
+    drop(controller);
+    let device = Device::start(&config, TunnelOptions::default());
+    let client_port = device.next_port();
+    device.send_tcp(client_port, target, 1000, 0, FLAG_SYN, &[]);
+    let packets = device
+        .wait_tcp(client_port, target, FLAG_SYN | FLAG_ACK)
+        .await;
+    let ack = packet_for(&packets, client_port, target, FLAG_SYN | FLAG_ACK)
+        .unwrap()
+        .seq
+        .wrapping_add(1);
+    let payload = b"one submission";
+    device.send_tcp(client_port, target, 1001, ack, FLAG_ACK | FLAG_PSH, payload);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (first_name, mut rejected) = accepted.recv().await.unwrap();
+        rejected.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await.unwrap();
+        let (winner_name, mut winner) = accepted.recv().await.unwrap();
+        assert_ne!(first_name, winner_name);
+        winner.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        let mut lost_bytes = Vec::new();
+        rejected.read_to_end(&mut lost_bytes).await.unwrap();
+        assert!(lost_bytes.is_empty(), "the failed exit saw business bytes");
+        let mut received = vec![0; payload.len()];
+        winner.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, payload);
+        winner.write_all(b"receipt").await.unwrap();
+        let frames = device.sink.wait_for(|frames| {
+            frames.iter().any(|frame| parse_segment(frame).is_ok_and(|s| s.payload == b"receipt"))
+        }).await;
+        let reply = frames.iter().filter_map(|frame| parse_segment(frame).ok())
+            .find(|segment| segment.payload == b"receipt").unwrap();
+
+        let mut ctl = TcpStream::connect(controller_addr).await.unwrap();
+        ctl.write_all(b"GET /connections HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer smart-tun-test\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut body = String::new();
+        ctl.read_to_string(&mut body).await.unwrap();
+        let (headers, body) = body.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200 "));
+        let data: serde_json::Value = serde_json::from_str(body).unwrap();
+        let row = &data["connections"][0];
+        assert_eq!(row["metadata"]["type"], "Tun");
+        assert_eq!(row["chains"], serde_json::json!([winner_name, "adaptive"]));
+        assert_eq!(row["smartDecision"]["member"], winner_name);
+        assert_eq!(row["smartDecision"]["reason"], "backup");
+
+        device.send_tcp(client_port, target, 1001 + payload.len() as u32,
+            reply.seq.wrapping_add(reply.payload.len() as u32), FLAG_FIN | FLAG_ACK, &[]);
+        let mut tail = Vec::new();
+        winner.read_to_end(&mut tail).await.unwrap();
+        assert!(tail.is_empty(), "the chosen exit received duplicate data");
+    }).await.expect("one TUN connection must finish with the second exit");
+    device.tunnel.stop();
+    east.abort();
+    west.abort();
 }
 
 fn tls_client_hello(host: &'static str) -> Vec<u8> {

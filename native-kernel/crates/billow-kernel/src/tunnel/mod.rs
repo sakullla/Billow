@@ -1179,15 +1179,22 @@ async fn tcp_flow(
     let idle_limit = inner.options.tcp_idle;
     let mut idle = Instant::now() + idle_limit;
 
-    let destination = route::destination(
-        &session,
-        key.dst.ip(),
-        key.dst.port(),
-        NetworkKind::Tcp,
-        key.src,
-        dscp,
+    let dial_deadline = tokio::time::Instant::now() + session.limits.dial_timeout;
+    let destination = tokio::time::timeout_at(
+        dial_deadline,
+        route::destination(&session, key.dst.ip(), key.dst.port(), NetworkKind::Tcp, key.src, dscp),
     )
     .await;
+    let destination = match destination {
+        Ok(destination) => destination,
+        Err(_) => {
+            tracing::warn!(dst = %key.dst, "tunnel TCP destination mapping timed out");
+            tcp.reset();
+            flush(inner, &mut tcp);
+            inner.stats.tcp_rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    };
     if destination.is_ok() && inner.options.should_hijack_dns(key.dst) {
         if let Some(dns) = session.runtime.dns.clone() {
             Box::pin(dns_tcp_flow(inner, tcp, rx, dns, idle_limit)).await;
@@ -1202,7 +1209,7 @@ async fn tcp_flow(
     let rules = &session.runtime.rules;
     let mut sniffed = if sniffer.wants_tcp(host, key.src.ip(), key.dst.ip(), key.dst.port(), rules) {
         let mut prefix = Vec::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        let deadline = dial_deadline.min(tokio::time::Instant::now() + Duration::from_millis(200));
         loop {
             tcp.append_received_prefix(&mut prefix, crate::sniff::MAX_PREFIX);
             match sniffer.inspect_tcp(&prefix, key.dst.port(), rules) {
@@ -1269,23 +1276,8 @@ async fn tcp_flow(
             target.set_sniffed_host(host);
         }
     }
-    // Preserve the destination from pre-handle and sniffing. Rule-time
-    // resolution can supply one candidate for matching but must not pin a dial.
-    let ip = target.ip;
-    let (route, decision) = match Box::pin(route::decide(&session, &mut target)).await {
-        Ok(pair) => pair,
-        Err(failure) => {
-            tracing::info!(dst = %key.dst, reason = %failure.reason, "tunnel TCP flow refused");
-            tcp.reset();
-            flush(inner, &mut tcp);
-            inner.stats.tcp_rejected.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-    };
-    let host = target.host.clone();
-
-    // 2. Dial while acknowledging and buffering incoming device packets.
-    let timeout = session.limits.dial_timeout;
+    // Resolve and dial while acknowledging incoming device data. These bytes
+    // stay on the device side until there is a single committed upstream.
     let routed = {
         // The dial can hold DNS, TLS and nested proxy handshakes. Keep its
         // state out of the long-lived relay task and release it after dialing.
@@ -1296,7 +1288,7 @@ async fn tcp_flow(
                 session.runtime.config.ipv6,
                 crate::outbound::with_direct_hosts(
                     session.runtime.hosts.clone(),
-                    route::dial_tcp(&session, route, &decision, &target, host.clone(), ip, timeout),
+                    route::dial_tcp(&session, &mut target, dial_deadline),
                 ),
             ),
         ));
@@ -1337,7 +1329,14 @@ async fn tcp_flow(
     };
     let routed = match routed {
         Ok(routed) => routed,
-        Err(failure) => {
+        Err(route::TcpRouteFailure::Refused(reason)) => {
+            tracing::info!(dst = %key.dst, %reason, "tunnel TCP flow refused");
+            tcp.reset();
+            flush(inner, &mut tcp);
+            inner.stats.tcp_rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        Err(route::TcpRouteFailure::Dial(failure)) => {
             if cfg!(target_os = "android") && failure.is_lan_echo_refusal(key.dst) {
                 tracing::debug!(dst = %key.dst, reason = %failure, "LAN TCP echo connection refused");
             } else {
@@ -1377,7 +1376,8 @@ async fn tcp_flow(
         uid: target.uid,
         dscp: target.dscp,
         inbound_port: session.listen_port(),
-        chains: routed.chains.clone(),
+        chains: routed.chains,
+        smart_decision: routed.smart_decision,
         rule: routed.rule_kind.clone(),
         rule_payload: routed.rule_payload.clone(),
         start: std::time::SystemTime::now(),
@@ -1962,7 +1962,7 @@ async fn forward_datagram(
     }
     let proxy = match route {
         route::Route::Direct => None,
-        route::Route::Proxy { proxy, .. } => Some(proxy),
+        route::Route::Proxy { proxy } => Some(proxy),
     };
     let has_fake_host = fake_ip || sniffed.is_some_and(|sniffed| sniffed.rewrite);
     let fake_host = has_fake_host.then_some(target.host.as_str());

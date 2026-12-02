@@ -212,6 +212,7 @@ pub struct AnytlsStream<W = BoxWriter> {
     writes: PollSender<WriteCommand>,
     flushing: Option<oneshot::Receiver<io::Result<()>>>,
     needs_flush: bool,
+    opening_flushed: bool,
     fin_sent: bool,
     writer_type: PhantomData<fn() -> W>,
 }
@@ -328,6 +329,11 @@ impl<W> AsyncRead for AnytlsStream<W> {
 
 impl<W> Drop for AnytlsStream<W> {
     fn drop(&mut self) {
+        // A cancelled dial may leave a partially written SYN/destination on
+        // this carrier. Only a fully opened stream may return it to the pool.
+        if !self.opening_flushed {
+            self.session.close();
+        }
         self.state.inbox.lock().expect("anytls inbox").take();
         self.state.recv.lock().expect("anytls waker").take();
         self.state.space.notify_one();
@@ -803,13 +809,14 @@ async fn open_stream(
     session.active.fetch_add(1, Ordering::AcqRel);
     let mut opening = frame(CMD_SYN, sid, &[]);
     opening.extend_from_slice(&frame(CMD_PSH, sid, &write_destination(target)));
-    let stream = AnytlsStream {
+    let mut stream = AnytlsStream {
         writes: PollSender::new(session.writes.clone()),
         session,
         state,
         sid,
         flushing: None,
         needs_flush: false,
+        opening_flushed: false,
         fin_sent: false,
         writer_type: PhantomData,
     };
@@ -817,6 +824,7 @@ async fn open_stream(
         stream.session.close();
         return Err(handshake("anytls", error));
     }
+    stream.opening_flushed = true;
     Ok(stream)
 }
 
@@ -888,6 +896,21 @@ mod tests {
         let session = Arc::new(Session::new(tx));
         let worker = tokio::spawn(run_session(reader, writer, rx, session.clone()));
         (session, peer, worker)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_partial_open_cannot_return_an_unfinished_carrier_to_the_pool() {
+        let (session, mut peer, worker) = start_mock_session(1);
+        let target = Target { host: "account.test".into(), port: 443 };
+        let pending = open_stream(session.clone(), &target);
+        assert!(tokio::time::timeout(Duration::from_millis(20), pending).await.is_err());
+        assert!(session.is_closed());
+        assert_eq!(session.active.load(Ordering::Acquire), 0);
+        assert!(session.streams.lock().unwrap().is_empty());
+        tokio::time::timeout(Duration::from_secs(1), worker).await.unwrap().unwrap();
+        let mut bytes = Vec::new();
+        peer.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, [CMD_SYN]);
     }
 
     #[tokio::test(start_paused = true)]

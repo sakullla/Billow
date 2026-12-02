@@ -280,6 +280,8 @@ struct MemberCache {
 }
 
 struct GroupRuntime {
+    /// Bound extra in-flight handshakes shared by all callers of this group.
+    backup_slot: tokio::sync::Semaphore,
     def: ProxyGroup,
     filter: Vec<Regex>,
     exclude_filter: Vec<Regex>,
@@ -299,6 +301,7 @@ impl GroupRuntime {
         let filter = compile(&def.filter);
         let exclude_filter = compile(&def.exclude_filter);
         GroupRuntime {
+            backup_slot: tokio::sync::Semaphore::new(1),
             def,
             filter,
             exclude_filter,
@@ -1115,15 +1118,6 @@ impl GroupRegistry {
         Ok(plan.primary.selected)
     }
 
-    pub(crate) fn resolve_udp_action(
-        &self,
-        action: Action,
-        target: &crate::rules::Target,
-    ) -> Result<Selected, GroupError> {
-        self.resolve_dial_plan(action, target, true, true)
-            .map(|p| p.primary.selected)
-    }
-
     /// Return a single ordinary route or a Smart primary plus one distinct
     /// backup. Call once per new flow and retain this decision through dial.
     pub fn resolve_dial_plan(
@@ -1435,6 +1429,21 @@ impl GroupRegistry {
         }
     }
 
+    /// Do not queue a hedge: if any nested Smart group already has an extra
+    /// handshake in flight, continue with the request's primary connection.
+    pub(crate) fn try_smart_backup(
+        &self,
+        backup: &DialCandidate,
+    ) -> Option<Vec<tokio::sync::SemaphorePermit<'_>>> {
+        if backup.smart.is_empty() {
+            return None;
+        }
+        backup.smart.iter().map(|token| {
+            let index = *self.index.get(token.group.as_ref())?;
+            self.groups[index].backup_slot.try_acquire().ok()
+        }).collect()
+    }
+
     pub fn reset_smart_history(&self) {
         self.smart.lock().unwrap_or_else(|p| p.into_inner()).reset();
     }
@@ -1627,7 +1636,11 @@ impl GroupRegistry {
             let Some(position) = self.index.get(name).copied() else {
                 continue;
             };
-            self.note_group_failure(position, error);
+            // Smart has scoped real-flow feedback and scheduled probes. One
+            // target refusing traffic must not start a group-wide probe burst.
+            if self.groups[position].def.kind != GroupKind::Smart {
+                self.note_group_failure(position, error);
+            }
         }
     }
 

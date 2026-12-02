@@ -14,22 +14,21 @@ use std::net::{IpAddr, SocketAddr};
 
 use crate::config::{Action, InType, NetworkKind};
 use crate::engine::{
-    direct_stream, pre_handle_destination, rule_decision, rule_payload_text,
+    pre_handle_destination, rule_decision, rule_dial_plan, rule_payload_text,
     rule_type_name, SessionContext,
 };
 use crate::groups::Selected;
-use crate::outbound::{self, BoxStream, DialError};
+use crate::outbound::BoxStream;
+use crate::smart_tcp::{self, FlowDecision, TcpDialFailure};
 use crate::rules::{RuleMatch, Target};
 
 /// Where a device flow goes.
 pub(crate) enum Route {
     /// Dial locally (pinned `DIRECT`).
     Direct,
-    /// Dial through the leaf outbound of the rule; `path` is the group chain
-    /// outward.
+    /// Relay through the selected leaf outbound.
     Proxy {
         proxy: std::sync::Arc<crate::proxies::Proxy>,
-        path: Vec<String>,
     },
 }
 
@@ -43,6 +42,7 @@ pub(crate) struct RoutedTcp {
     pub outbound: String,
     /// Pinned `chains` for `/connections`.
     pub chains: Vec<String>,
+    pub smart_decision: Option<FlowDecision>,
     pub host: String,
     pub ip: Option<IpAddr>,
 }
@@ -134,197 +134,60 @@ pub(crate) async fn decide(
                     reason: format!("{rule} (group {} sets disable-udp)", path.join("->")),
                 });
             }
-            Route::Proxy { proxy, path }
+            Route::Proxy { proxy }
         }
     };
     Ok((route, decision))
 }
 
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum TcpDialFailure {
-    #[error("{label}: {source}")]
-    Direct { label: String, source: DialError },
-    #[error("{0}")]
-    Other(String),
+/// Distinguishes rule/selection refusals from errors on an allowed route.
+pub(crate) enum TcpRouteFailure {
+    Refused(String),
+    Dial(TcpDialFailure),
 }
 
-impl TcpDialFailure {
-    fn direct(host: String, ip: Option<IpAddr>, port: u16, source: DialError) -> Self {
-        let label = if host.is_empty() {
-            ip.map(|ip| format!("DIRECT {}", SocketAddr::new(ip, port)))
-                .unwrap_or_else(|| "DIRECT".to_string())
-        } else {
-            format!("DIRECT {}", outbound::Target { host, port }.authority())
-        };
-        Self::Direct { label, source }
-    }
-
-    /// Android's reachability check can probe a LAN host's TCP Echo port.
-    /// A reset from the target answers that probe even without an Echo service.
-    pub(crate) fn is_lan_echo_refusal(&self, dst: SocketAddr) -> bool {
-        let local = match dst.ip().to_canonical() {
-            IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
-            IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
-        };
-        dst.port() == 7 && local && matches!(
-            self, Self::Direct { source: DialError::Connect { addr, source }, .. }
-                if source.kind() == std::io::ErrorKind::ConnectionRefused
-                    && addr.parse::<SocketAddr>().is_ok_and(|peer| peer == dst)
-        )
-    }
-}
-
-/// Dial one TCP flow through the decided route (same selection the mixed
-/// listener performs; only the reply/relay part differs).
+/// Resolve once, then let the same coordinator as the mixed listener commit
+/// to one upstream. Rule-time IP lookups must not pin the actual dial.
 pub(crate) async fn dial_tcp(
     session: &SessionContext,
-    route: Route,
-    decision: &RuleMatch,
-    target: &Target,
-    host: String,
-    ip: Option<IpAddr>,
-    timeout: std::time::Duration,
-) -> Result<RoutedTcp, TcpDialFailure> {
-    let rule = decision.to_string();
-    let rule_kind = rule_type_name(&decision.rule.matcher);
-    let rule_payload = rule_payload_text(&decision.rule.matcher);
-    let port = target.port;
-    let (stream, outbound, chains): (BoxStream, String, Vec<String>) = match route {
-        Route::Direct => {
-            let stream = match outbound::with_dial_timeout(
-                timeout,
-                direct_stream(session, &host, ip, port),
-            )
-            .await
-            {
-                Ok(Ok(stream)) => stream,
-                Ok(Err(error)) | Err(error) => {
-                    return Err(TcpDialFailure::direct(host, ip, port, error));
-                }
-            };
-            let _ = stream.set_nodelay(true);
-            let peer = stream
-                .peer_addr()
-                .map(|addr| addr.to_string())
-                .unwrap_or_else(|_| "?".to_string());
-            (
-                Box::new(stream) as BoxStream,
-                format!("DIRECT {peer}"),
-                vec!["DIRECT".to_string()],
-            )
+    target: &mut Target,
+    deadline: tokio::time::Instant,
+) -> Result<RoutedTcp, TcpRouteFailure> {
+    let ip = target.ip;
+    let (decision, plan) = tokio::time::timeout_at(deadline, rule_dial_plan(session, target))
+        .await
+        .map_err(|_| TcpRouteFailure::Refused("rule resolution timed out".into()))?;
+    if matches!(decision.action, Action::Reject | Action::RejectDrop) {
+        return Err(TcpRouteFailure::Refused(format!("{decision} (rule)")));
+    }
+    let plan = plan.map_err(|error| {
+        TcpRouteFailure::Refused(format!("group resolution for {decision}: {error}"))
+    })?;
+    match plan.primary.selected {
+        Selected::Reject => {
+            return Err(TcpRouteFailure::Refused(format!(
+                "{decision} (group member: REJECT)"
+            )))
         }
-        Route::Proxy { proxy, path } => {
-            let chain = session.runtime.groups.proxy_chain(&proxy, NetworkKind::Tcp)
-                .map_err(|error| {
-                    let reason = error.to_string();
-                    session.runtime.groups.note_dial_failure(&path, &reason);
-                    TcpDialFailure::Other(reason)
-                })?;
-            let hops: Vec<_> = chain.iter().map(std::sync::Arc::as_ref).collect();
-            let dial_host = if host.is_empty() {
-                ip.map(|ip| ip.to_string()).unwrap_or_default()
-            } else {
-                host.clone()
-            };
-            let dial_target = outbound::Target {
-                host: dial_host,
-                port,
-            };
-            let dial = async {
-                match &session.runtime.dns {
-                    Some(dns) => {
-                        outbound::with_proxy_dns(
-                            dns.clone(),
-                            outbound::dial_chain(
-                                &hops,
-                                &dial_target,
-                                timeout,
-                                &session.runtime.tls,
-                            ),
-                        )
-                        .await
-                    }
-                    None => {
-                        outbound::dial_chain(&hops, &dial_target, timeout, &session.runtime.tls)
-                            .await
-                    }
-                }
-            };
-            match outbound::with_dial_timeout(timeout, dial).await {
-                Err(DialError::Timeout(_)) => {
-                    session.runtime.groups.note_dial_failure(&path, "timeout");
-                    return Err(TcpDialFailure::Other(format!("{}: dial timed out after {timeout:?}", proxy.name)));
-                }
-                Ok(Err(error)) | Err(error) => {
-                    session
-                        .runtime
-                        .groups
-                        .note_dial_failure(&path, &error.to_string());
-                    if matches!(proxy.protocol, crate::proxies::Protocol::Direct) {
-                        return Err(TcpDialFailure::Direct { label: proxy.name.clone(), source: error });
-                    }
-                    return Err(TcpDialFailure::Other(format!("{}: {error}", proxy.name)));
-                }
-                Ok(Ok(dialed)) => {
-                    session.runtime.groups.note_dial_success(&path);
-                    let label = hops
-                        .iter()
-                        .map(|hop| hop.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join("->");
-                    let mut names = vec![proxy.name.clone()];
-                    names.extend(path.iter().rev().cloned());
-                    (
-                        dialed.stream,
-                        format!(
-                            "proxy={} type={} server={} chain={label}",
-                            proxy.name,
-                            proxy.type_name(),
-                            dialed.server
-                        ),
-                        names,
-                    )
-                }
-            }
+        Selected::RejectDrop => {
+            return Err(TcpRouteFailure::Refused(format!(
+                "{decision} (group member: REJECT-DROP)"
+            )))
         }
-    };
+        _ => {}
+    }
+    let opened = smart_tcp::dial(session, plan, &target.host, ip, target.port, deadline)
+        .await
+        .map_err(TcpRouteFailure::Dial)?;
     Ok(RoutedTcp {
-        stream,
-        rule,
-        rule_payload,
-        rule_kind,
-        outbound,
-        chains,
-        host,
+        stream: opened.stream,
+        rule: decision.to_string(),
+        rule_kind: rule_type_name(&decision.rule.matcher),
+        rule_payload: rule_payload_text(&decision.rule.matcher),
+        outbound: opened.outbound,
+        chains: opened.chains,
+        smart_decision: opened.smart_decision,
+        host: target.host.clone(),
         ip,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn echo_refusal_matches_only_a_direct_lan_echo_connection_reset_by_the_target() {
-        let failure = |dst: SocketAddr, kind| {
-            TcpDialFailure::direct(String::new(), Some(dst.ip()), dst.port(), DialError::Connect {
-                addr: dst.to_string(),
-                source: std::io::Error::from(kind),
-            })
-        };
-        let local = "192.168.0.1:7".parse().unwrap();
-        for dst in [local, "[fd00::1]:7".parse().unwrap()] {
-            let refused = failure(dst, std::io::ErrorKind::ConnectionRefused);
-            assert!(refused.is_lan_echo_refusal(dst));
-            assert!(refused.to_string().starts_with(&format!("DIRECT {dst}:")));
-        }
-        for dst in ["192.168.0.1:443", "203.0.113.1:7"] {
-            let dst = dst.parse().unwrap();
-            let refused = failure(dst, std::io::ErrorKind::ConnectionRefused);
-            assert!(!refused.is_lan_echo_refusal(dst));
-            assert!(!refused.is_lan_echo_refusal(local));
-        }
-        assert!(!failure(local, std::io::ErrorKind::TimedOut).is_lan_echo_refusal(local));
-        assert!(!TcpDialFailure::Other("proxy connection refused".into()).is_lan_echo_refusal(local));
-    }
 }

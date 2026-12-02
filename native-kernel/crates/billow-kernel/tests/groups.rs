@@ -2052,6 +2052,51 @@ fn smart_learns_cross_site_choices_from_moderate_delays_on_selected_flows() {
 }
 
 #[test]
+fn smart_near_instant_login_burst_preserves_the_incumbent_for_the_following_request() {
+    use billow_kernel::groups::{SmartObservation::FirstResponse, SmartReason};
+    let dir = temp_dir("smart-fast-login");
+    let mut kernel = smart_fixture(&dir);
+    let groups = kernel.groups();
+    let pick = || smart_plan(&groups, "Daily", "login.example.org", false).primary;
+    for _ in 0..6 {
+        groups.observe_smart(&pick(), FirstResponse(Duration::from_millis(2)));
+    }
+    let concurrent = (0..8).map(|_| pick()).collect::<Vec<_>>();
+    for flow in concurrent {
+        assert_eq!(flow.leaf, "A");
+        groups.observe_smart(&flow, FirstResponse(Duration::from_millis(2)));
+    }
+    let after = pick();
+    assert_eq!(after.leaf, "A");
+    assert_eq!(after.smart[0].reason, SmartReason::Affinity);
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn smart_mature_small_requests_do_not_hide_repeated_slow_bulk_downloads() {
+    use billow_kernel::groups::SmartObservation::{FirstResponse, Transfer};
+    let dir = temp_dir("smart-mature-bulk");
+    let mut kernel = smart_fixture(&dir);
+    let groups = kernel.groups();
+    let pick = || smart_plan(&groups, "Daily", "assets.example.org", false).primary;
+    for _ in 0..32 {
+        groups.observe_smart(&pick(), FirstResponse(Duration::from_millis(2)));
+    }
+    for round in 0..12 {
+        let flow = pick();
+        if round >= 6 {
+            assert_eq!(flow.leaf, "B", "a fast first byte did not mask a slow body");
+        }
+        groups.observe_smart(&flow, FirstResponse(Duration::from_millis(2)));
+        let elapsed = Duration::from_millis(if flow.leaf == "A" { 250 } else { 8 });
+        groups.observe_smart(&flow, Transfer { bytes: 1024 * 1024, elapsed });
+    }
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn smart_stable_site_requires_repeated_slow_responses_to_switch() {
     use billow_kernel::groups::{SmartObservation::FirstResponse, SmartReason};
     let dir = temp_dir("smart-payment");

@@ -641,3 +641,172 @@ fn config_without_rules_goes_direct() {
     let mut kernel = kernel;
     kernel.stop().unwrap();
 }
+
+/// Using a provider with no health-check URL keeps the only socket traffic in
+/// these tests attributable to the clients. Each first hop is a real proxy.
+fn smart_session_config(primary_http: u16, backup_socks: u16) -> String {
+    format!(
+        "mixed-port: {}\nexternal-controller: 127.0.0.1:0\nlog-level: silent\n\
+         proxy-providers:\n  nodes:\n    type: inline\n    payload:\n      \
+         - {{name: A, type: http, server: 127.0.0.1, port: {primary_http}}}\n      \
+         - {{name: B, type: socks5, server: 127.0.0.1, port: {backup_socks}}}\n\
+         proxy-groups:\n  - {{name: Daily, type: smart, use: [nodes]}}\nrules: ['MATCH,Daily']\n",
+        free_port(),
+    )
+}
+
+fn loopback_listener() -> tokio::net::TcpListener {
+    let listener = bind_loopback();
+    listener.set_nonblocking(true).unwrap();
+    tokio::net::TcpListener::from_std(listener).unwrap()
+}
+
+async fn read_http_head(stream: &mut tokio::net::TcpStream) -> String {
+    let mut bytes = Vec::new();
+    while !bytes.ends_with(b"\r\n\r\n") {
+        assert!(bytes.len() < 4096);
+        bytes.push(stream.read_u8().await.unwrap());
+    }
+    String::from_utf8(bytes).unwrap()
+}
+
+#[tokio::test]
+async fn smart_rescues_one_http_forward_submission_and_reports_the_actual_backup() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let primary = loopback_listener();
+        let backup = spawn_socks5_node();
+        let origin = loopback_listener();
+        let addr = origin.local_addr().unwrap();
+        let (running, _) = Running::start(
+            &smart_session_config(primary.local_addr().unwrap().port(), backup.port),
+            Limits {
+                dial_timeout: Duration::from_secs(2),
+                ..standard_limits()
+            },
+        );
+
+        // Prime the primary's dial time through the real SOCKS and HTTP CONNECT
+        // entry points. The third handshake will receive no response at all.
+        let peer = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = primary.accept().await.unwrap();
+                assert!(read_http_head(&mut stream).await.starts_with("CONNECT "));
+                stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                assert_eq!(stream.read_u8().await.unwrap(), b'x');
+                stream.write_all(b"y").await.unwrap();
+            }
+            let (mut losing, _) = primary.accept().await.unwrap();
+            assert!(
+                read_http_head(&mut losing)
+                    .await
+                    .starts_with(&format!("CONNECT {addr} "))
+            );
+            let mut bytes_after_handshake = Vec::new();
+            losing
+                .read_to_end(&mut bytes_after_handshake)
+                .await
+                .unwrap();
+            assert!(
+                bytes_after_handshake.is_empty(),
+                "loser received application data"
+            );
+        });
+        for (i, host) in ["warm-one.test", "warm-two.test"].into_iter().enumerate() {
+            let mut client = if i == 0 {
+                socks5_connect(running.proxy, host, 443).await.unwrap()
+            } else {
+                let (stream, status) = http_connect(running.proxy, &format!("{host}:443"))
+                    .await
+                    .unwrap();
+                assert!(status.contains("200"));
+                stream
+            };
+            client.write_all(b"x").await.unwrap();
+            assert_eq!(client.read_u8().await.unwrap(), b'y');
+        }
+
+        let mut client = tokio::net::TcpStream::connect(running.proxy).await.unwrap();
+        client.write_all(format!(
+            "POST http://{addr}/submit HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 5\r\n\r\norder"
+        ).as_bytes()).await.unwrap();
+        let (mut received, _) = origin.accept().await.unwrap();
+        assert!(
+            read_http_head(&mut received)
+                .await
+                .starts_with("POST /submit HTTP/1.1\r\n")
+        );
+        let mut body = Vec::new();
+        received.read_to_end(&mut body).await.unwrap();
+        assert_eq!(body, b"order");
+        assert_eq!(backup.connections.load(Ordering::Relaxed), 1);
+        peer.await.unwrap();
+
+        // Keep the request open after its first downstream byte so /connections
+        // can verify both the actual exit and the phase observed by the relay.
+        received
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\no")
+            .await
+            .unwrap();
+        assert!(
+            read_http_head(&mut client)
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        assert_eq!(client.read_u8().await.unwrap(), b'o');
+        let controller = running.kernel().controller_addrs().0.unwrap();
+        let mut control = tokio::net::TcpStream::connect(controller).await.unwrap();
+        control
+            .write_all(b"GET /connections HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let header = read_http_head(&mut control).await;
+        assert!(header.contains("200 OK"), "{header}");
+        let mut json = Vec::new();
+        control.read_to_end(&mut json).await.unwrap();
+        let snapshot: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        let row = snapshot["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["metadata"]["destinationPort"] == addr.port().to_string())
+            .unwrap();
+        assert_eq!(row["chains"], serde_json::json!(["B", "Daily"]));
+        assert_eq!(
+            row["smartDecision"],
+            serde_json::json!({
+                "group": "Daily", "member": "B", "reason": "backup", "phase": "first_downstream",
+            })
+        );
+        received.write_all(b"k").await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), b'k');
+    })
+    .await
+    .expect("warm-up, backup and single submission complete within the bound");
+}
+
+#[tokio::test]
+async fn smart_never_replays_a_partly_forwarded_upload_on_another_exit() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let primary = loopback_listener();
+        let backup = spawn_socks5_node();
+        let (running, _) = Running::start(
+            &smart_session_config(primary.local_addr().unwrap().port(), backup.port),
+            standard_limits(),
+        );
+        let mut client = tokio::net::TcpStream::connect(running.proxy).await.unwrap();
+        client.write_all(b"POST http://upload.test/submit HTTP/1.1\r\nHost: upload.test\r\nContent-Length: 100\r\n\r\nfirst-half").await.unwrap();
+        let (mut upstream, _) = primary.accept().await.unwrap();
+        assert!(read_http_head(&mut upstream).await.starts_with("CONNECT upload.test:80 "));
+        upstream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        assert!(read_http_head(&mut upstream).await.starts_with("POST /submit HTTP/1.1"));
+        let mut prefix = [0u8; 10];
+        upstream.read_exact(&mut prefix).await.unwrap();
+        assert_eq!(&prefix, b"first-half");
+        drop(upstream);
+        client.shutdown().await.unwrap();
+        let mut response = Vec::new();
+        let _ = client.read_to_end(&mut response).await;
+        assert!(wait_until(Duration::from_secs(1), || running.kernel().stats().active == 0).await);
+        assert_eq!(backup.connections.load(Ordering::Relaxed), 0);
+    }).await.expect("failed upload releases the client without replay");
+}

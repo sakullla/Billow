@@ -19,6 +19,7 @@ const MIN_SAMPLES: u32 = 2;
 // trials with successful incumbent responses; never split the initial burst.
 const MAX_WARMUP_TRIALS: u32 = 4;
 const WARMUP_SPACING: u32 = 4;
+const PATH_CHANGE_MARGIN_MS: f64 = 15.0;
 const MAX_HOST_ENTRIES: usize = 4096;
 const MAX_AFFINITIES: usize = 1024;
 const MAX_NODE_ENTRIES: usize = 512;
@@ -561,15 +562,21 @@ impl SmartState {
                     best = candidate;
                     reason = SmartReason::Degraded;
                 } else {
-                    let warming = exploration_trials < MAX_WARMUP_TRIALS
+                    // Near-instant responses cannot improve by the switching margin.
+                    // Many short responses also say nothing about bulk throughput.
+                    let budget = exploration_trials < MAX_WARMUP_TRIALS;
+                    let compare_response = budget
+                        && current.response.is_some_and(|ms| ms >= PATH_CHANGE_MARGIN_MS)
                         && current.response_samples >= WARMUP_SPACING * (exploration_trials + 1)
                         && current.response_samples <= WARMUP_SPACING * (MAX_WARMUP_TRIALS + 1);
-                    if current.degraded || warming {
+                    let compare_transfer = budget
+                        && current.transfer.is_some_and(|ms| ms >= PATH_CHANGE_MARGIN_MS);
+                    if current.degraded || compare_response || compare_transfer {
                         if let Some(candidate) = rated.iter().find(|r| {
                             !r.cooling
                                 && r.index != current.index
                                 && !options[r.index].plan.primary.rejected()
-                                && if current.degraded && current.transfer.is_some() {
+                                && if compare_transfer || (current.degraded && current.transfer.is_some()) {
                                     r.transfer.is_none()
                                 } else {
                                     r.response.is_none()
@@ -795,7 +802,7 @@ impl SmartState {
 }
 
 fn materially_faster(candidate: &Rated, current: &Rated) -> bool {
-    let improves = |other: Option<f64>, base: Option<f64>| matches!((other,base), (Some(o),Some(b)) if o * 1.3 + 15.0 < b);
+    let improves = |other: Option<f64>, base: Option<f64>| matches!((other,base), (Some(o),Some(b)) if o * 1.3 + PATH_CHANGE_MARGIN_MS < b);
     // A faster handshake alone must not pull a known slow-transfer path back.
     !improves(current.transfer, candidate.transfer)
         && !improves(current.response, candidate.response)
