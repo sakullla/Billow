@@ -1409,24 +1409,27 @@ impl GroupRegistry {
     /// Submit a stage observed on the actual connection. Provider replacement
     /// during a dial must not assign the old result to the new membership.
     pub fn observe_smart(&self, candidate: &DialCandidate, observation: SmartObservation) {
-        if candidate.smart.is_empty() {
+        if candidate.smart.is_empty() || !self.current_candidate_source(candidate) {
             return;
-        }
-        if let MemberSource::Provider(name) = &candidate.source {
-            if self
-                .providers
-                .proxy_provider(name)
-                .map(|p| p.snapshot().generation)
-                != candidate.provider_generation
-            {
-                return;
-            }
         }
         let now = self.clock_now();
         let mut state = self.smart.lock().unwrap_or_else(|p| p.into_inner());
         for token in &candidate.smart {
             state.observe(token, observation, now);
         }
+    }
+
+    fn current_candidate_source(&self, candidate: &DialCandidate) -> bool {
+        match &candidate.source {
+            MemberSource::Provider(name) => self.providers.proxy_provider(name)
+                .map(|provider| provider.snapshot().generation) == candidate.provider_generation,
+            _ => true,
+        }
+    }
+
+    pub(crate) fn current_smart_flow(&self, candidate: &DialCandidate) -> bool {
+        self.current_candidate_source(candidate)
+            && self.smart.lock().unwrap_or_else(|p| p.into_inner()).current_epoch(candidate)
     }
 
     /// Do not queue a hedge: if any nested Smart group already has an extra

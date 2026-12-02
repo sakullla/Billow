@@ -2811,11 +2811,14 @@ async fn socks5_udp_peer_with(
         }
     });
 
-    let control_log = log.clone();
+    serve_udp_peer_control(listener, relay_addr, log.clone());
+    (addr.port(), log)
+}
+
+fn serve_udp_peer_control(listener: TcpListener, relay_addr: SocketAddr, control_log: Log) {
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             let log = control_log.clone();
-            let relay_addr = relay_addr;
             tokio::spawn(async move {
                 let mut greeting = [0u8; 2];
                 if stream.read_exact(&mut greeting).await.is_err() {
@@ -2873,7 +2876,6 @@ async fn socks5_udp_peer_with(
             });
         }
     });
-    (addr.port(), log)
 }
 
 /// Trojan UDP peer over TLS: accepts command 3, then forwards each
@@ -3147,6 +3149,301 @@ async fn named_direct_forwards_tcp_and_udp_through_rule_and_selector() {
     assert!(kernel.select_group("Choice", "REJECT").unwrap());
     assert!(udp_exchange(&client, relay, addr, payload, Duration::from_millis(300)).is_none());
     assert_eq!(udp_received.load(Ordering::Relaxed), payload.len() as u64);
+    kernel.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn smart_udp_pins_each_target_and_discards_retired_replies() {
+    let (a_port, a_log) = socks5_udp_peer().await;
+    let (b_port, b_log) = socks5_udp_peer().await;
+    // Hold A's response until B has replied. Both leaves use the same protocol.
+    let held = common::bind_loopback_udp();
+    held.set_nonblocking(true).unwrap();
+    let held = tokio::net::UdpSocket::from_std(held).unwrap();
+    let a = held.local_addr().unwrap();
+    let (echo_port, echo_bytes) = udp_echo().await;
+    let b = SocketAddr::from(([127, 0, 0, 1], echo_port));
+    let yaml = format!(
+        "mixed-port: {}
+proxies:
+  - {{name: a, type: socks5, server: 127.0.0.1, port: {a_port}, udp: true}}
+  - {{name: b, type: socks5, server: 127.0.0.1, port: {b_port}, udp: true}}
+proxy-groups:
+  - {{name: Choice, type: select, proxies: [a, b]}}
+  - {{name: Daily, type: smart, proxies: [Choice]}}
+rules: ['MATCH,Daily']
+",
+        free_port(),
+    );
+    let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, limits()).unwrap();
+    let (_control, relay) = udp_associate(kernel.listen_addr());
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.connect(relay).await.unwrap();
+    let packet = |dest: SocketAddr, tag: u8| {
+        let mut bytes =
+            billow_kernel::outbound::udp::reply_header(&billow_kernel::outbound::Target {
+                host: dest.ip().to_string(),
+                port: dest.port(),
+            });
+        bytes.push(tag);
+        bytes
+    };
+    tokio::time::timeout(Duration::from_secs(6), async {
+        let mut wire = [0u8; 128];
+        let mut payload = [0u8; 8];
+        client.send(&packet(a, 1)).await.unwrap();
+        let (n, sender) = held.recv_from(&mut payload).await.unwrap();
+        assert_eq!(&payload[..n], &[1]);
+        kernel.select_group("Choice", "b").unwrap();
+        client.send(&packet(b, 2)).await.unwrap();
+        let n = client.recv(&mut wire).await.unwrap();
+        assert_eq!(&wire[..n], packet(b, 2));
+        held.send_to(&[1], sender).await.unwrap();
+        let n = client.recv(&mut wire).await.unwrap();
+        assert_eq!(&wire[..n], packet(a, 1));
+
+        // The existing A flow retains its first leaf despite the selector change.
+        client.send(&packet(a, 3)).await.unwrap();
+        let (n, stale_sender) = held.recv_from(&mut payload).await.unwrap();
+        assert_eq!(&payload[..n], &[3]);
+        let packets = |log: &Log| {
+            detail(log)
+                .iter()
+                .filter(|line| line.starts_with("udp-target="))
+                .count()
+        };
+        assert_eq!((packets(&a_log), packets(&b_log)), (2, 1));
+        kernel.groups().reset_smart_history();
+        held.send_to(&[3], stale_sender).await.unwrap();
+        client.send(&packet(a, 4)).await.unwrap();
+        let (n, new_sender) = held.recv_from(&mut payload).await.unwrap();
+        assert_eq!(&payload[..n], &[4]);
+        held.send_to(&[4], new_sender).await.unwrap();
+        let n = client.recv(&mut wire).await.unwrap();
+        assert_eq!(&wire[..n], packet(a, 4), "a retired flow delivered a reply");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), client.recv(&mut wire))
+                .await
+                .is_err()
+        );
+        assert_eq!((packets(&a_log), packets(&b_log)), (2, 2));
+        assert_eq!(echo_bytes.load(Ordering::Relaxed), 1);
+    })
+    .await
+    .expect("both targets make progress independently");
+    kernel.stop().unwrap();
+}
+
+async fn explicit_udp_connection(kernel: &Kernel, source: SocketAddr) -> serde_json::Value {
+    let mut control = TcpStream::connect(kernel.controller_addrs().0.unwrap()).await.unwrap();
+    control.write_all(b"GET /connections HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+    let mut response = Vec::new();
+    control.read_to_end(&mut response).await.unwrap();
+    let body = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let json: serde_json::Value = serde_json::from_slice(&response[body..]).unwrap();
+    json["connections"].as_array().unwrap().iter()
+        .find(|row| row["metadata"]["sourcePort"] == source.port().to_string()).unwrap().clone()
+}
+
+/// The two providers deliberately publish the same member name. Observe the
+/// actual relay sockets to distinguish learning by source from learning by name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn smart_udp_dns_silence_moves_only_new_flows_to_the_other_provider() {
+    async fn peer() -> (u16, tokio::net::UdpSocket) {
+        let (listener, addr) = spawn_tcp().await;
+        let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        serve_udp_peer_control(listener, relay.local_addr().unwrap(), Default::default());
+        (addr.port(), relay)
+    }
+
+    let (a_port, a) = peer().await;
+    let (b_port, b) = peer().await;
+    let yaml = format!(
+        "mixed-port: {}
+external-controller: 127.0.0.1:0
+proxy-providers:
+  alpha:
+    type: inline
+    payload: [{{name: same, type: socks5, server: 127.0.0.1, port: {a_port}, udp: true}}]
+  beta:
+    type: inline
+    payload: [{{name: same, type: socks5, server: 127.0.0.1, port: {b_port}, udp: true}}]
+proxy-groups: [{{name: Daily, type: smart, use: [alpha, beta]}}]
+rules: ['MATCH,Daily']
+",
+        free_port(),
+    );
+    let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, limits()).unwrap();
+    let inbound = kernel.listen_addr();
+    let open = || async {
+        let (control, relay) = udp_associate(inbound);
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(relay).await.unwrap();
+        (control, client)
+    };
+    let packet = |id: u8| {
+        let mut wire = vec![0, 0, 0, 1, 192, 0, 2, 1, 0, 53];
+        wire.extend_from_slice(&[0, id, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1, 0, 1]);
+        wire
+    };
+    async fn reply(peer: &tokio::net::UdpSocket, client: &tokio::net::UdpSocket, query: &[u8]) {
+        let mut buf = [0; 128];
+        let (n, sender) = peer.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], query);
+        buf[12] = 0x81;
+        let expected = buf[..n].to_vec();
+        peer.send_to(&expected, sender).await.unwrap();
+        let n = client.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], &expected);
+    }
+
+    tokio::time::timeout(Duration::from_secs(9), async {
+        // Establish a measured RTT using two independent flows.
+        for id in [1, 2] {
+            let (_control, client) = open().await;
+            let query = packet(id);
+            client.send(&query).await.unwrap();
+            reply(&a, &client, &query).await;
+        }
+        let (_control, existing) = open().await;
+        let (_second_control, second) = open().await;
+        for (id, client) in [(3, &existing), (4, &second)] {
+            let query = packet(id);
+            client.send(&query).await.unwrap();
+            let mut buf = [0; 128];
+            let (n, _) = a.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], &query);
+            loop {
+                let row = explicit_udp_connection(&kernel, client.local_addr().unwrap()).await;
+                if row["smartDecision"]["phase"] == "unanswered" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        }
+        let (_other_control, fresh) = open().await;
+        let recovered = packet(5);
+        fresh.send(&recovered).await.unwrap();
+        reply(&b, &fresh, &recovered).await;
+
+        // The original flow can still recover through its own relay.
+        let original = packet(6);
+        existing.send(&original).await.unwrap();
+        reply(&a, &existing, &original).await;
+        let mut stray = [0; 128];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), b.recv_from(&mut stray))
+                .await
+                .is_err()
+        );
+    })
+    .await
+    .expect("two silence windows change new traffic only");
+    kernel.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn smart_udp_global_and_forced_socks_filter_members_for_real_quic() {
+    let (cert, ca) = make_ca_signed_cert("smart-udp-quic").unwrap();
+    let mut key = std::io::BufReader::new(std::fs::File::open(&cert.key).unwrap());
+    let key = rustls_pemfile::private_key(&mut key).unwrap().unwrap();
+    let server_config =
+        quinn::ServerConfig::with_single_cert(vec![CertificateDer::from(cert.der.clone())], key)
+            .unwrap();
+    let server = quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut ca = std::io::BufReader::new(std::fs::File::open(ca).unwrap());
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls_pemfile::certs(&mut ca).next().unwrap().unwrap())
+        .unwrap();
+    let client_config = quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+    let target = server.local_addr().unwrap();
+    let forced = free_port();
+    let yaml = format!(
+        "mixed-port: {}
+mode: global
+external-controller: 127.0.0.1:0
+listeners: [{{name: forced, type: socks, listen: 127.0.0.1, port: {forced}, proxy: Daily}}]
+proxies: [{{name: tcp-only, type: http, server: 127.0.0.1, port: 9}}, {{name: loopback, type: direct}}]
+proxy-groups:
+  - {{name: disabled, type: select, proxies: [DIRECT], disable-udp: true}}
+  - {{name: Daily, type: smart, proxies: [tcp-only, disabled, loopback]}}
+rules: ['MATCH,REJECT']
+",
+        free_port(),
+    );
+    let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, limits()).unwrap();
+    let mut header = vec![0, 0, 0, 1, 127, 0, 0, 1];
+    header.extend_from_slice(&target.port().to_be_bytes());
+    for (listener, global) in [
+        (kernel.listen_addr(), "Daily"),
+        (SocketAddr::from(([127, 0, 0, 1], forced)), "REJECT"),
+    ] {
+        kernel.select_group("GLOBAL", global).unwrap();
+        let (_control, relay) = udp_associate(listener);
+        let socks = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socks.connect(relay).await.unwrap();
+        let bridge = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client.set_default_client_config(client_config.clone());
+        let client_addr = client.local_addr().unwrap();
+        let session = async {
+            let (client_connection, server_connection) = tokio::join!(
+                client
+                    .connect(bridge.local_addr().unwrap(), "localhost")
+                    .unwrap(),
+                async { server.accept().await.unwrap().await },
+            );
+            let (client_connection, server_connection) =
+                (client_connection.unwrap(), server_connection.unwrap());
+            client_connection
+                .send_datagram(b"frame 1".to_vec().into())
+                .unwrap();
+            let frame = server_connection.read_datagram().await.unwrap();
+            assert_eq!(&frame[..], b"frame 1");
+            server_connection.send_datagram(frame).unwrap();
+            assert_eq!(
+                &client_connection.read_datagram().await.unwrap()[..],
+                b"frame 1"
+            );
+        };
+        let pump = async {
+            let mut from_client = vec![0u8; 65_535];
+            let mut from_socks = vec![0u8; 65_535];
+            loop {
+                tokio::select! {
+                    result = bridge.recv_from(&mut from_client) => {
+                        let (n, peer) = result.unwrap();
+                        assert_eq!(peer, client_addr);
+                        let mut wire = header.clone();
+                        wire.extend_from_slice(&from_client[..n]);
+                        socks.send(&wire).await.unwrap();
+                    }
+                    result = socks.recv(&mut from_socks) => {
+                        let n = result.unwrap();
+                        let payload = from_socks[..n].strip_prefix(header.as_slice()).expect("same remote target");
+                        bridge.send_to(payload, client_addr).await.unwrap();
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! { () = session => {}, () = pump => unreachable!() }
+        })
+        .await
+        .expect("QUIC handshake and application datagram over SOCKS5");
+        let row = explicit_udp_connection(&kernel, socks.local_addr().unwrap()).await;
+        assert_eq!(row["chains"][0], "loopback");
+        assert_eq!(row["smartDecision"]["group"], "Daily");
+        assert!(
+            matches!(
+                row["smartDecision"]["phase"].as_str(),
+                Some("first_downstream" | "bidirectional")
+            ),
+            "decision {}",
+            row["smartDecision"]
+        );
+    }
     kernel.stop().unwrap();
 }
 
@@ -3430,12 +3727,10 @@ async fn tcp_dialer_proxy_never_bypasses_an_unsupported_exit() {
 /// A trojan UDP peer whose stream ends after each reply: the association must
 /// reconnect on the next datagram instead of staying deaf (the EOF flag must be
 /// reset when the transport is dropped).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn trojan_udp_reconnects_after_the_server_closes_the_stream() {
+async fn one_frame_trojan_udp_peer() -> (SocketAddr, Arc<AtomicU64>) {
     let cert = require_cert("trojan-udp-reconnect");
     let acceptor = tls_acceptor(&cert);
     let (listener, addr) = spawn_tcp().await;
-    let (echo_port, _) = udp_echo().await;
     let connections = Arc::new(AtomicU64::new(0));
     let counter = connections.clone();
     tokio::spawn(async move {
@@ -3446,7 +3741,6 @@ async fn trojan_udp_reconnects_after_the_server_closes_the_stream() {
                 let Ok(mut stream) = acceptor.accept(stream).await else {
                     return;
                 };
-                counter.fetch_add(1, Ordering::Relaxed);
                 // Trojan header: password line, then command + address + CRLF.
                 let mut bytes = Vec::new();
                 let mut byte = [0u8; 1];
@@ -3486,6 +3780,7 @@ async fn trojan_udp_reconnects_after_the_server_closes_the_stream() {
                 if stream.read_exact(&mut payload).await.is_err() {
                     return;
                 }
+                counter.fetch_add(1, Ordering::Relaxed);
                 let mut frame = Vec::new();
                 frame.push(0x01);
                 frame.extend_from_slice(&[127, 0, 0, 1]);
@@ -3500,6 +3795,38 @@ async fn trojan_udp_reconnects_after_the_server_closes_the_stream() {
             });
         }
     });
+    (addr, connections)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn smart_udp_completed_reply_survives_idle_transport_close() {
+    let (peer, connections) = one_frame_trojan_udp_peer().await;
+    let (port, direct_bytes) = udp_echo().await;
+    let target = SocketAddr::from(([127, 0, 0, 1], port));
+    let yaml = format!(
+        "mixed-port: {}\nexternal-controller: 127.0.0.1:0\nproxies: [{{name: primary, type: trojan, server: 127.0.0.1, port: {}, password: pw, sni: localhost, skip-cert-verify: true, udp: true}}]\nproxy-groups: [{{name: smart, type: smart, proxies: [primary, DIRECT]}}]\nrules: ['MATCH,smart']\n",
+        free_port(), peer.port(),
+    );
+    let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, limits()).unwrap();
+    let (_control, relay) = udp_associate(kernel.listen_addr());
+    let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    assert_eq!(udp_exchange(&client, relay, target, b"one", Duration::from_secs(3)).unwrap(), b"one");
+    // The upstream closes its packet stream after echoing the payload. The
+    // client-side association remains open and can reconnect on the same leaf.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let row = explicit_udp_connection(&kernel, client.local_addr().unwrap()).await;
+    assert_eq!(row["smartDecision"]["phase"], "first_downstream");
+    let (_second_control, next) = udp_associate(kernel.listen_addr());
+    assert_eq!(udp_roundtrip(next, target, b"two", Duration::from_secs(3)).unwrap(), b"two");
+    assert_eq!(connections.load(Ordering::Relaxed), 2);
+    assert_eq!(direct_bytes.load(Ordering::Relaxed), 0);
+    kernel.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trojan_udp_reconnects_after_the_server_closes_the_stream() {
+    let (addr, connections) = one_frame_trojan_udp_peer().await;
+    let (echo_port, _) = udp_echo().await;
     let dir = scratch("trojan-udp-reconnect");
     let path = dir.join("kernel.yaml");
     std::fs::write(

@@ -14,23 +14,13 @@ use std::net::{IpAddr, SocketAddr};
 
 use crate::config::{Action, InType, NetworkKind};
 use crate::engine::{
-    pre_handle_destination, rule_decision, rule_dial_plan, rule_payload_text,
+    pre_handle_destination, rule_dial_plan, rule_payload_text,
     rule_type_name, SessionContext,
 };
-use crate::groups::Selected;
+use crate::groups::{DialCandidate, Selected};
 use crate::outbound::BoxStream;
 use crate::smart_tcp::{self, FlowDecision, TcpDialFailure};
 use crate::rules::{RuleMatch, Target};
-
-/// Where a device flow goes.
-pub(crate) enum Route {
-    /// Dial locally (pinned `DIRECT`).
-    Direct,
-    /// Relay through the selected leaf outbound.
-    Proxy {
-        proxy: std::sync::Arc<crate::proxies::Proxy>,
-    },
-}
 
 /// One routed TCP flow, ready to relay bytes.
 pub(crate) struct RoutedTcp {
@@ -94,50 +84,29 @@ pub(crate) fn device_target(
 }
 
 /// Rule decision plus group resolution for `target`.
-pub(crate) async fn decide(
+pub(super) async fn decide_udp(
     session: &SessionContext,
     target: &mut Target,
-) -> Result<(Route, RuleMatch), RouteFailure> {
-    let (decision, selected) = rule_decision(session, target).await;
-    let rule = decision.to_string();
-    match decision.action {
-        Action::Reject | Action::RejectDrop => {
-            return Err(RouteFailure {
-                reason: format!("{rule} (rule)"),
-            })
-        }
-        _ => {}
+) -> Result<(DialCandidate, RuleMatch), RouteFailure> {
+    let (rule, plan) = rule_dial_plan(session, target).await;
+    if matches!(rule.action, Action::Reject | Action::RejectDrop) {
+        return Err(RouteFailure { reason: format!("{rule} (rule)") });
     }
-    let selected = match selected {
-        Ok(selected) => selected,
-        Err(error) => {
-            return Err(RouteFailure {
-                reason: format!("group resolution for {rule}: {error}"),
-            })
+    let candidate = plan.map_err(|error| RouteFailure {
+        reason: format!("group resolution for {rule}: {error}"),
+    })?.primary;
+    let refusal = match candidate.selected {
+        Selected::Reject => Some("group member: REJECT".to_owned()),
+        Selected::RejectDrop => Some("group member: REJECT-DROP".to_owned()),
+        _ if session.runtime.groups.path_disables_udp(&candidate.path) => {
+            Some(format!("group {} sets disable-udp", candidate.path.join("->")))
         }
+        _ => None,
     };
-    let route = match selected {
-        Selected::Direct => Route::Direct,
-        Selected::Reject => {
-            return Err(RouteFailure {
-                reason: format!("{rule} (group member: REJECT)"),
-            })
-        }
-        Selected::RejectDrop => {
-            return Err(RouteFailure {
-                reason: format!("{rule} (group member: REJECT-DROP)"),
-            })
-        }
-        Selected::Proxy { proxy, path } => {
-            if target.network == Some(NetworkKind::Udp) && session.runtime.groups.path_disables_udp(&path) {
-                return Err(RouteFailure {
-                    reason: format!("{rule} (group {} sets disable-udp)", path.join("->")),
-                });
-            }
-            Route::Proxy { proxy }
-        }
-    };
-    Ok((route, decision))
+    if let Some(reason) = refusal {
+        return Err(RouteFailure { reason: format!("{rule} ({reason})") });
+    }
+    Ok((candidate, rule))
 }
 
 /// Distinguishes rule/selection refusals from errors on an allowed route.

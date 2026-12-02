@@ -46,7 +46,35 @@ use crate::outbound::{
 };
 use crate::proxies::{Protocol, Proxy};
 
-use crate::tunnel::{udp_sniff::QueueReservation, Inner, UdpEpoch};
+use crate::tunnel::{udp_flow::Feedback, udp_sniff::QueueReservation, Inner, UdpEpoch};
+
+pub(super) fn remote_io_failure(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::UnexpectedEof
+    )
+}
+
+fn remote_dial_failure(error: &outbound::DialError) -> bool {
+    match error {
+        outbound::DialError::Timeout(_) => true,
+        outbound::DialError::Connect { source, .. }
+        | outbound::DialError::Handshake { source, .. } => remote_io_failure(source),
+        _ => false,
+    }
+}
+
+fn note_failure(inner: &Inner, epoch: &UdpEpoch, smart: Option<&Feedback>) {
+    if inner.udp_epoch_current(epoch) {
+        if let Some(smart) = smart {
+            smart.flow.failed();
+        }
+    }
+}
 
 /// A framed UDP stream cannot cancel a partial read when another datagram
 /// arrives. Keep one reader per device flow and send replies straight to the
@@ -67,12 +95,13 @@ async fn stream_association_task(
     inner: &Inner,
     session: &crate::engine::SessionContext,
     proxy: &Arc<Proxy>,
-    flow: UdpFlowKey,
-    epoch: UdpEpoch,
+    replies: ReplySender,
     fake_host: Option<Arc<str>>,
     mut commands: mpsc::Receiver<AssocCommand>,
-    replies: mpsc::Sender<UdpReply>,
 ) {
+    let flow = replies.flow;
+    let epoch = &replies.epoch;
+    let smart = &replies.smart;
     let mut association: Option<StreamAssociation> = None;
     let timeout = session.limits.dial_timeout;
     let ip_only = match &proxy.protocol {
@@ -82,7 +111,7 @@ async fn stream_association_task(
     };
     let mut resolved = None;
     while let Some(AssocCommand::Send { mut target, payload, reservation: _reservation }) = commands.recv().await {
-        if !inner.udp_epoch_current(&epoch) {
+        if !inner.udp_epoch_current(epoch) {
             break;
         }
         if ip_only && target.host.parse::<IpAddr>().is_err() {
@@ -127,51 +156,64 @@ async fn stream_association_task(
             let (mut reader, writer) = match tokio::time::timeout(timeout, connect).await {
                 Ok(Ok(pair)) => pair,
                 Ok(Err(error)) => {
+                    if remote_dial_failure(&error) { note_failure(inner, epoch, smart.as_ref()); }
                     inner.note_udp_association_error(&proxy.name, &error.to_string());
                     break;
                 }
                 Err(_) => {
+                    note_failure(inner, epoch, smart.as_ref());
                     inner.note_udp_association_error(&proxy.name, "UDP stream connect timed out");
                     break;
                 }
             };
             let reply_tx = replies.clone();
-            let reply_epoch = epoch.clone();
             let destination = target.clone();
             let fake_host = fake_host.clone();
             let reader = tokio::spawn(async move {
                 let mut buffer = Vec::new();
-                while let Ok(Some((from, length))) = reader.recv(&mut buffer).await {
-                    let from = if from.port == destination.port
+                loop {
+                    let (from, length) = match reader.recv(&mut buffer).await {
+                        Ok(Some(frame)) => frame,
+                        Ok(None) => {
+                            reply_tx.read_failed();
+                            break;
+                        }
+                        Err(error) => {
+                            if remote_io_failure(&error) {
+                                reply_tx.read_failed();
+                            }
+                            break;
+                        }
+                    };
+                    let source = if from.port == destination.port
                         && from.host.eq_ignore_ascii_case(&destination.host)
                     {
-                        // A destination-bound stream may report a hostname
-                        // or a resolved IP behind the app's Fake-IP address.
-                        flow.1
-                    } else if let Some(source) = reply_source(flow.1, fake_host.as_deref(), &from) {
+                        ReplySource::verified(flow.1)
+                    } else if let Some(source) = reply_source(flow.1, fake_host.as_deref(), None, &from) {
                         source
                     } else {
                         continue;
                     };
-                    // Reserve before copying. A saturated device queue drops
-                    // a UDP reply without allocating or waking another task.
-                    match reply_tx.try_reserve() {
-                        Ok(slot) => slot.send(UdpReply { flow, epoch: reply_epoch.clone(), from, payload: buffer[..length].to_vec() }),
-                        Err(mpsc::error::TrySendError::Full(())) => {}
-                        Err(mpsc::error::TrySendError::Closed(())) => break,
-                    }
+                    if !reply_tx.send(source, &buffer[..length]) { break; }
                 }
             });
             association = Some(StreamAssociation { target: target.clone(), writer, reader });
             inner.note_udp_association_ready(&proxy.name);
         }
-        if !inner.udp_epoch_current(&epoch) {
+        if !inner.udp_epoch_current(epoch) {
             break;
         }
         let Some(stream) = &mut association else { continue };
         match tokio::time::timeout(timeout, stream.writer.send(&target, &payload)).await {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => {
+                if inner.udp_epoch_current(epoch) {
+                    if let Some(smart) = smart { smart.sent(&payload); }
+                }
+            }
             result => {
+                if result.as_ref().is_err() || matches!(&result, Ok(Err(error)) if remote_io_failure(error)) {
+                    note_failure(inner, epoch, smart.as_ref());
+                }
                 let error = match result {
                     Ok(Err(error)) => error.to_string(),
                     Err(_) => "UDP stream write timed out".to_string(),
@@ -224,31 +266,128 @@ pub(crate) const MAX_ASSOCIATIONS: usize = 32;
 /// Device 4-tuple of one UDP flow.
 pub(crate) type UdpFlowKey = (SocketAddr, SocketAddr);
 
+#[derive(Clone, Copy)]
+pub(super) struct ReplySource {
+    pub address: SocketAddr,
+    pub verified: bool,
+}
+
+impl ReplySource {
+    fn verified(address: SocketAddr) -> Self {
+        Self {
+            address,
+            verified: true,
+        }
+    }
+}
+
 fn reply_source(
     destination: SocketAddr,
     fake_host: Option<&str>,
+    resolved_peer: Option<IpAddr>,
     from: &outbound::Target,
-) -> Option<SocketAddr> {
+) -> Option<ReplySource> {
     let source = from.host.parse::<IpAddr>().ok();
-    if from.port == destination.port()
-        && fake_host.is_some_and(|host| source.is_some() || host.eq_ignore_ascii_case(&from.host))
-    {
-        // A connected device UDP socket accepts replies from the Fake-IP it
-        // dialled. The proxy can return either the real IP or the original name.
-        return Some(destination);
+    if from.port == destination.port() {
+        if let Some(host) = fake_host {
+            if host.eq_ignore_ascii_case(&from.host) {
+                return Some(ReplySource::verified(destination));
+            }
+            // A proxy can resolve a name remotely and return its IP. Preserve
+            // the device's destination address but only credit correlated replies
+            // unless that IP is the address our transport actually dialled.
+            return source.map(|ip| ReplySource {
+                address: destination,
+                verified: resolved_peer == Some(ip),
+            });
+        }
     }
-    source.map(|ip| SocketAddr::new(ip, from.port))
+    source.map(|ip| ReplySource::verified(SocketAddr::new(ip, from.port)))
 }
 
-/// A datagram that a transport received. `flow` is the device 4-tuple the
-/// reply belongs to, so two device sockets that reach the same remote never
-/// receive each other's datagrams (the direct reader and the proxied
-/// association both tag every reply with their own flow).
-pub(crate) struct UdpReply {
+pub(super) struct ReplyPath {
     pub flow: UdpFlowKey,
-    pub epoch: UdpEpoch,
-    pub from: SocketAddr,
+    id: u64,
+    from_smart: bool,
+    epoch: UdpEpoch,
+    pub source: ReplySource,
+}
+
+impl ReplyPath {
+    pub fn received(&self, inner: &Inner, payload: &[u8]) -> bool {
+        if !inner.udp_epoch_current(&self.epoch) {
+            return false;
+        }
+        let mut flows = inner.udp_flows.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(flow) = flows.get_mut(&self.flow) else {
+            return false;
+        };
+        let now = tokio::time::Instant::now();
+        if flow.id != self.id || flow.deadline <= now {
+            return false;
+        }
+        if let Some(binding) = &flow.smart {
+            if !self.from_smart
+                || self.source.address != self.flow.1
+                || !binding.feedback.flow.is_current()
+            {
+                return false;
+            }
+            binding.feedback.received(payload, self.source.verified);
+        }
+        flow.deadline = now + inner.udp_idle();
+        true
+    }
+}
+
+pub(super) struct UdpReply {
+    pub path: ReplyPath,
     pub payload: Vec<u8>,
+}
+
+#[derive(Clone)]
+pub(super) struct ReplySender {
+    pub inner: Arc<Inner>,
+    pub flow: UdpFlowKey,
+    pub id: u64,
+    pub smart: Option<Feedback>,
+    pub epoch: UdpEpoch,
+    pub replies: mpsc::Sender<UdpReply>,
+}
+
+impl ReplySender {
+    fn read_failed(&self) {
+        if self.inner.udp_epoch_current(&self.epoch) {
+            if let Some(smart) = &self.smart {
+                smart.flow.read_failed();
+            }
+        }
+    }
+
+    /// A full device queue is a local drop. An actual upstream reply still
+    /// rules out a black hole even when the device cannot consume it.
+    fn send(&self, source: ReplySource, payload: &[u8]) -> bool {
+        let path = ReplyPath {
+            flow: self.flow,
+            id: self.id,
+            from_smart: self.smart.is_some(),
+            epoch: self.epoch.clone(),
+            source,
+        };
+        match self.replies.try_reserve() {
+            Ok(slot) => slot.send(UdpReply {
+                path,
+                payload: payload.to_vec(),
+            }),
+            Err(mpsc::error::TrySendError::Full(())) => {
+                if self.smart.is_some() {
+                    path.received(&self.inner, payload);
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => return false,
+        }
+        true
+    }
 }
 
 /// Outgoing work for one association task.
@@ -303,7 +442,8 @@ impl Transport {
         buffer: &mut [u8],
         destination: SocketAddr,
         fake_host: Option<&str>,
-    ) -> io::Result<Option<(SocketAddr, usize)>> {
+        resolved_peer: Option<IpAddr>,
+    ) -> io::Result<Option<(ReplySource, usize)>> {
         loop {
             let result = match self {
                 // SOCKS5 uses None for an unrelated or malformed packet.
@@ -339,17 +479,17 @@ impl Transport {
                 // The smoltcp socket already supplies a parsed address.
                 Transport::L3(transport) => {
                     return transport.recv(buffer).await.map(|received| received.map(|(from, read)| {
-                        let from = if fake_host.is_some() && from.port() == destination.port() {
-                            destination
+                        let source = if fake_host.is_some() && from.port() == destination.port() {
+                            ReplySource { address: destination, verified: resolved_peer == Some(from.ip()) }
                         } else {
-                            from
+                            ReplySource::verified(from)
                         };
-                        (from, read)
+                        (source, read)
                     }));
                 }
             };
             let Some((target, read)) = result? else { return Ok(None) };
-            if let Some(source) = reply_source(destination, fake_host, &target) {
+            if let Some(source) = reply_source(destination, fake_host, resolved_peer, &target) {
                 return Ok(Some((source, read)));
             }
             // An unrelated domain cannot be returned in an IP packet. Keep
@@ -386,24 +526,25 @@ async fn resolve_ip_only_target(
 
 /// The one association task: connect once, then multiplex every destination
 /// of that proxy over it (the pinned association is destination-agnostic).
-pub(crate) async fn association_task(
-    inner: Arc<Inner>,
+pub(super) async fn association_task(
     session: Arc<crate::engine::SessionContext>,
-    name: String,
-    proxy: std::sync::Arc<Proxy>,
-    flow: UdpFlowKey,
-    epoch: UdpEpoch,
+    proxy: Arc<Proxy>,
+    replies: ReplySender,
     fake_host: Option<Arc<str>>,
     mut commands: mpsc::Receiver<AssocCommand>,
-    replies: mpsc::Sender<UdpReply>,
 ) {
-    if !inner.udp_epoch_current(&epoch) {
+    let inner = &replies.inner;
+    let epoch = &replies.epoch;
+    let smart = &replies.smart;
+    let flow = replies.flow;
+    let name = &proxy.name;
+    if !inner.udp_epoch_current(epoch) {
         return;
     }
     if stream_udp(&proxy.protocol) {
         outbound::with_tcp_keepalive(
             session.runtime.config.tcp_keepalive,
-            stream_association_task(&inner, &session, &proxy, flow, epoch, fake_host, commands, replies),
+            stream_association_task(inner, &session, &proxy, replies.clone(), fake_host, commands),
         ).await;
         return;
     }
@@ -437,13 +578,13 @@ pub(crate) async fn association_task(
         _ => false,
     };
     if !supported {
-        inner.note_udp_unsupported(&name, family);
+        inner.note_udp_unsupported(name, family);
         return;
     }
     let chain = match session.runtime.groups.proxy_chain(&proxy, NetworkKind::Udp) {
         Ok(chain) => chain,
         Err(error) => {
-            inner.note_udp_association_error(&name, &error.to_string());
+            inner.note_udp_association_error(name, &error.to_string());
             return;
         }
     };
@@ -562,36 +703,41 @@ pub(crate) async fn association_task(
     let mut transport = match transport {
         Ok(transport) => transport,
         Err(error) => {
-            inner.note_udp_association_error(&name, &error.to_string());
+            if remote_dial_failure(&error) { note_failure(inner, epoch, smart.as_ref()); }
+            inner.note_udp_association_error(name, &error.to_string());
             return;
         }
     };
-    inner.note_udp_association_ready(&name);
+    inner.note_udp_association_ready(name);
     let mut buffer = vec![0u8; MAX_DATAGRAM];
+    let mut resolved_peer = None;
     let idle_limit = inner.udp_idle();
     let mut idle = tokio::time::Instant::now() + idle_limit;
     loop {
         tokio::select! {
             biased;
-            reply = transport.recv(&mut buffer, flow.1, fake_host.as_deref()) => match reply {
-                Ok(Some((from, read))) => {
+            reply = transport.recv(&mut buffer, flow.1, fake_host.as_deref(), resolved_peer) => match reply {
+                Ok(Some((source, read))) => {
                     idle = tokio::time::Instant::now() + idle_limit;
-                    match replies.try_reserve() {
-                        Ok(slot) => slot.send(UdpReply { flow, epoch: epoch.clone(), from, payload: buffer[..read].to_vec() }),
-                        Err(mpsc::error::TrySendError::Full(())) => {}
-                        Err(mpsc::error::TrySendError::Closed(())) => break,
-                    }
+                    if !replies.send(source, &buffer[..read]) { break; }
                 }
-                Ok(None) => break,
-                Err(error) if outbound::udp::is_dialer_closed(&error) => break,
+                Ok(None) => {
+                    replies.read_failed();
+                    break;
+                }
+                Err(error) if outbound::udp::is_dialer_closed(&error) => {
+                    replies.read_failed();
+                    break;
+                }
                 Err(error) => {
-                    inner.note_udp_association_error(&name, &error.to_string());
+                    if remote_io_failure(&error) { replies.read_failed(); }
+                    inner.note_udp_association_error(name, &error.to_string());
                     break;
                 }
             },
             command = commands.recv() => match command {
                 Some(AssocCommand::Send { target, payload, reservation: _reservation }) => {
-                    if !inner.udp_epoch_current(&epoch) {
+                    if !inner.udp_epoch_current(epoch) {
                         break;
                     }
                     idle = tokio::time::Instant::now() + idle_limit;
@@ -600,19 +746,24 @@ pub(crate) async fn association_task(
                             match resolve_ip_only_target(&session, &proxy, target).await {
                                 Ok(target) => target,
                                 Err(error) => {
-                                    inner.note_udp_association_error(&name, &error.to_string());
+                                    inner.note_udp_association_error(name, &error.to_string());
                                     break;
                                 }
                             }
                         }
                         _ => target,
                     };
-                    if !inner.udp_epoch_current(&epoch) {
+                    if !inner.udp_epoch_current(epoch) {
                         break;
                     }
                     if let Err(error) = transport.send(&target, &payload).await {
-                        inner.note_udp_association_error(&name, &error.to_string());
+                        if remote_io_failure(&error) { note_failure(inner, epoch, smart.as_ref()); }
+                        inner.note_udp_association_error(name, &error.to_string());
                         break;
+                    }
+                    resolved_peer = target.host.parse::<IpAddr>().ok();
+                    if inner.udp_epoch_current(epoch) {
+                        if let Some(smart) = smart { smart.sent(&payload); }
                     }
                 }
                 None => break,
@@ -620,17 +771,15 @@ pub(crate) async fn association_task(
             _ = tokio::time::sleep_until(idle) => break,
         }
     }
-    inner.note_udp_association_closed(&name);
+    inner.note_udp_association_closed(name);
 }
 
 /// One DIRECT UDP socket per device flow (the socket is connected to the
 /// flow's remote, so the kernel only delivers packets from that remote). The
 /// reader tags every datagram with the owning flow.
-pub(crate) async fn direct_reader(
-    socket: std::sync::Arc<tokio::net::UdpSocket>,
-    flow: UdpFlowKey,
-    epoch: UdpEpoch,
-    replies: mpsc::Sender<UdpReply>,
+pub(super) async fn direct_reader(
+    socket: Arc<tokio::net::UdpSocket>,
+    replies: ReplySender,
 ) {
     thread_local! {
         static DIRECT_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -645,24 +794,19 @@ pub(crate) async fn direct_reader(
                 // readers keep their socket and waker without a packet buffer.
                 let mut buffer = ReadBuf::new(scratch);
                 socket.poll_recv(cx, &mut buffer).map(|result| {
-                    result.map(|()| match replies.try_reserve() {
-                        Ok(slot) => {
-                            slot.send(UdpReply {
-                                flow,
-                                epoch: epoch.clone(),
-                                from: flow.1,
-                                payload: buffer.filled().to_vec(),
-                            });
-                            true
-                        }
-                        Err(mpsc::error::TrySendError::Full(())) => true,
-                        Err(mpsc::error::TrySendError::Closed(())) => false,
-                    })
+                    result.map(|()| replies.send(ReplySource::verified(replies.flow.1), buffer.filled()))
                 })
             })
         }).await;
-        if !matches!(received, Ok(true)) {
-            break;
+        match received {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(error) => {
+                if remote_io_failure(&error) {
+                    replies.read_failed();
+                }
+                break;
+            }
         }
     }
 }

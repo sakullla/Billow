@@ -138,12 +138,6 @@ impl UdpSniffs {
         self.next
     }
 
-    pub(super) fn mapping_changed(&self, key: UdpFlowKey, target: &Target) -> bool {
-        self.flows
-            .get(&key)
-            .is_some_and(|flow| !flow.original.matches(target))
-    }
-
     pub(super) fn receive(
         &mut self,
         session: &SessionContext,

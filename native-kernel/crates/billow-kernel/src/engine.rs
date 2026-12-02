@@ -22,13 +22,14 @@ use tracing::{debug, info, warn};
 use crate::config::{Action, Config, ConfigError, InType, LoadedConfig, Matcher, NetworkKind, RoutingMode};
 use crate::config::extra_inbound::{ExtraInbound, InboundKind};
 use crate::dns::{DnsRoute, DnsService, HostValue, HostsTable, RouteStreamBox};
-use crate::groups::{DialPlan, GroupError, GroupRegistry, Selected};
+use crate::groups::{DialCandidate, DialPlan, GroupError, GroupRegistry, Selected};
 use crate::identity::Identity;
 use crate::inbound::{self, HandshakeError, InboundAuth};
 use crate::outbound::tls::ClientTls;
 use crate::outbound::{self, DialError, DirectStage};
 use crate::proxies::{IpVersion, Protocol, Proxy};
 use crate::rules::{MatchInput, MatchStep, RuleMatch, RuleSet, Target};
+use crate::smart_udp::UdpFlow;
 
 mod forward_udp;
 
@@ -118,6 +119,7 @@ pub struct Stats {
 
 #[derive(Default)]
 pub(crate) struct Counters {
+    smart_udp_budget: std::sync::OnceLock<PinnedUdpBudget>,
     pub(crate) accepted: AtomicU64,
     active: AtomicU64,
     completed: AtomicU64,
@@ -331,6 +333,7 @@ impl RuntimeSnapshot {
 /// Shared with the listener-less data planes (`tunnel`, feature `ios-vpn`), so
 /// a packet path evaluates rules, groups and DNS against exactly the same
 /// generation an accepted session would.
+#[derive(Clone)]
 pub(crate) struct SessionContext {
     pub(crate) runtime: Arc<RuntimeSnapshot>,
     pub(crate) limits: Limits,
@@ -1680,16 +1683,6 @@ async fn resolve_for_rules(context: &SessionContext, host: &str) -> Option<IpAdd
     addrs.iter().find(|addr| addr.is_ipv4()).or_else(|| addrs.first()).map(SocketAddr::ip)
 }
 
-/// Resolve the first eligible rule and its outbound, with lazy IP resolution.
-/// `target.ip` is updated so a group sees the address resolved for matching.
-pub(crate) async fn rule_decision(
-    context: &SessionContext,
-    target: &mut Target,
-) -> (RuleMatch, Result<Selected, crate::groups::GroupError>) {
-    let (decision, plan) = rule_dial_plan(context, target).await;
-    (decision, plan.map(|p| p.primary.selected))
-}
-
 /// Retain the original candidate and its eligible backup through the dial.
 /// Evaluating the same group twice would advance exploration/round-robin twice.
 pub(crate) async fn rule_dial_plan(
@@ -1713,7 +1706,8 @@ pub(crate) async fn rule_dial_plan(
         let mut decision = RuleSet::fallthrough_match();
         decision.action = action;
         decision.rule.action = action;
-        return (decision, groups.resolve_dial_plan(action, target, true, false));
+        let require_udp = target.network == Some(NetworkKind::Udp);
+        return (decision, groups.resolve_dial_plan(action, target, true, require_udp));
     }
 
     // Pinned `resolveMetadata` applies a hosts entry to `DstIP` before the
@@ -2241,9 +2235,8 @@ async fn serve_request(
 /// ends with the control connection (or `udp_idle_timeout`), and both sockets
 /// and buffers are released with it.
 ///
-/// Memory is bounded: two 64 KiB buffers (client datagram, one reply at a
-/// time) plus one socket per transport actually used, so an association costs
-/// at most ~128 KiB regardless of how many destinations it talks to.
+/// Smart destinations have independent bounded queues and transports. Their
+/// total concurrency is bounded by the kernel session limit.
 async fn serve_udp_associate(
     mut client: TcpStream,
     peer: SocketAddr,
@@ -2263,13 +2256,13 @@ async fn serve_udp_associate(
     let relay_addr = relay.local_addr().map_err(|_| SessionOutcome::Failed)?;
     inbound::reply_udp_associate(&mut client, relay_addr).await.map_err(|_| SessionOutcome::Failed)?;
     info!(session = id, peer = %peer, relay = %relay_addr, config = %context.runtime.config.digest, "UDP association established");
-    let mut source = UdpSource::Socks { relay, peer };
+    let mut source = UdpSource::Socks { relay: Arc::new(relay), peer };
     route_udp(Some(&mut client), &mut source, id, context, local.port(), entry).await
 }
 
 enum UdpSource {
     Socks {
-        relay: tokio::net::UdpSocket,
+        relay: Arc<tokio::net::UdpSocket>,
         peer: SocketAddr,
     },
     Forward {
@@ -2278,12 +2271,22 @@ enum UdpSource {
         target: outbound::Target,
         queue: tokio::sync::mpsc::Receiver<forward_udp::Packet>,
     },
+    Pinned {
+        route: Box<PinnedUdpRoute>,
+        queue: tokio::sync::mpsc::Receiver<PinnedUdpPacket>,
+    },
 }
 
 impl UdpSource {
     async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         match self {
             Self::Socks { relay, .. } => relay.recv_from(buffer).await,
+            Self::Pinned { route, queue } => {
+                let packet = queue.recv().await.ok_or(io::ErrorKind::UnexpectedEof)?;
+                let len = packet.payload.len();
+                buffer[..len].copy_from_slice(&packet.payload);
+                Ok((len, route.peer))
+            }
             Self::Forward { queue, peer, .. } => {
                 let packet = queue.recv().await.ok_or(io::ErrorKind::UnexpectedEof)?;
                 let len = packet.payload.len();
@@ -2296,28 +2299,329 @@ impl UdpSource {
     fn peer(&self) -> SocketAddr {
         match self {
             Self::Socks { peer, .. } | Self::Forward { peer, .. } => *peer,
+            Self::Pinned { route, .. } => route.peer,
         }
     }
 
     fn datagram(&self, bytes: &[u8]) -> Option<outbound::udp::Datagram> {
         match self {
             Self::Socks { .. } => outbound::udp::parse_datagram(bytes),
-            Self::Forward { target, .. } => Some(outbound::udp::Datagram { target: target.clone(), offset: 0 }),
+            Self::Pinned { route, .. } => Some(outbound::udp::Datagram {
+                target: route.original.clone(),
+                offset: 0,
+            }),
+            Self::Forward { target, .. } => Some(outbound::udp::Datagram {
+                target: target.clone(),
+                offset: 0,
+            }),
         }
     }
 
-    async fn send_reply(&self, from: &outbound::Target, payload: &[u8], peer: SocketAddr) {
+    fn pinned(&self) -> Option<&PinnedUdpRoute> {
         match self {
-            Self::Socks { relay, .. } => {
-                let mut reply = outbound::udp::reply_header(from);
-                reply.extend_from_slice(payload);
-                let _ = relay.send_to(&reply, peer).await;
-            }
-            Self::Forward { relay, .. } => {
-                let _ = relay.send_to(payload, peer).await;
-            }
+            Self::Pinned { route, .. } => Some(route),
+            _ => None,
         }
     }
+
+    /// Only a confirmed transport refusal/break supplies target failure evidence.
+    /// DNS errors, local socket/binding constraints and cancellations stay neutral.
+    fn transport_error(
+        &self,
+        error: &(dyn std::error::Error + 'static),
+        observe: fn(&UdpFlow),
+    ) {
+        let Some(route) = self.pinned() else { return };
+        let mut cause = Some(error);
+        while let Some(error) = cause {
+            if matches!(error.downcast_ref::<DialError>(), Some(
+                DialError::Resolve { .. } | DialError::DirectResolveTimeout(_) | DialError::Chain(_)
+            )) {
+                return;
+            }
+            if let Some(io) = error.downcast_ref::<io::Error>() {
+                if matches!(
+                    io.kind(),
+                    io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::UnexpectedEof
+                ) {
+                    observe(&route.flow);
+                }
+                return;
+            }
+            cause = error.source();
+        }
+    }
+
+    fn transport_closed(&self) {
+        if let Some(route) = self.pinned() {
+            route.flow.read_failed();
+        }
+    }
+
+    /// Stream-backed adapters use None for EOF. Datagram adapters can use
+    /// None for a malformed individual packet and handle that separately.
+    fn stream_ended<T>(&self, received: &io::Result<Option<T>>) -> bool {
+        match received {
+            Ok(Some(_)) => return false,
+            Ok(None) => self.transport_closed(),
+            Err(error) => self.transport_error(error, UdpFlow::read_failed),
+        }
+        true
+    }
+
+    /// Locally resolved transports keep the exact peer address of this flow;
+    /// an unrelated DNS rotation must not disconnect a live conversation.
+    async fn resolve_peer(
+        &mut self,
+        resolver: impl std::future::Future<Output = io::Result<SocketAddr>>,
+    ) -> io::Result<SocketAddr> {
+        if let Some(address) = self.pinned().and_then(|route| route.bound_peer) {
+            return Ok(address);
+        }
+        let address = resolver.await?;
+        if let Self::Pinned { route, .. } = self {
+            route.bound_peer = Some(address);
+        }
+        Ok(address)
+    }
+
+    async fn send_reply(
+        &self,
+        from: &outbound::Target,
+        payload: &[u8],
+        peer: SocketAddr,
+        counters: &Counters,
+    ) {
+        let (relay, socks) = match self {
+            Self::Socks { relay, .. } => (relay, true),
+            Self::Forward { relay, .. } => (relay, false),
+            Self::Pinned { route, .. } => {
+                if !route.flow.is_current() || from.port != route.original.port {
+                    return;
+                }
+                let source_ip = from.host.parse::<IpAddr>().ok();
+                let expected = route.bound_peer.map(|peer| peer.ip()).or(route.ip);
+                let exact_host =
+                    !route.host.is_empty() && from.host.eq_ignore_ascii_case(&route.host);
+                if exact_host || source_ip.is_some() && source_ip == expected {
+                    route.flow.received(payload);
+                } else if route.host.is_empty() || source_ip.is_none() || route.bound_peer.is_some()
+                {
+                    return;
+                } else {
+                    // The proxy resolved this host. Only a matching application
+                    // transaction can attribute a numeric reply to the hostname.
+                    route.flow.received_correlated(payload);
+                }
+                *route
+                    .last_reply
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(tokio::time::Instant::now());
+                route
+                    .download
+                    .fetch_add(payload.len() as u64, Ordering::Relaxed);
+                (&route.relay, route.socks)
+            }
+        };
+        counters
+            .bytes_down
+            .fetch_add(payload.len() as u64, Ordering::Relaxed);
+        if socks {
+            let mut reply = outbound::udp::reply_header(from);
+            reply.extend_from_slice(payload);
+            let _ = relay.send_to(&reply, peer).await;
+        } else {
+            let _ = relay.send_to(payload, peer).await;
+        }
+    }
+}
+
+/// One Smart target owns an upstream packet association. A late packet from a
+/// retired leaf can therefore never be read by a newly selected leaf, even if
+/// their protocol and display name coincide.
+struct PinnedUdpRoute {
+    original: outbound::Target,
+    host: String,
+    ip: Option<IpAddr>,
+    bound_peer: Option<SocketAddr>,
+    last_reply: Arc<Mutex<Option<tokio::time::Instant>>>,
+    flow: UdpFlow,
+    relay: Arc<tokio::net::UdpSocket>,
+    socks: bool,
+    peer: SocketAddr,
+    upload: Arc<AtomicU64>,
+    download: Arc<AtomicU64>,
+}
+
+struct PinnedUdpBudget {
+    tasks: Arc<tokio::sync::Semaphore>,
+    bytes: Arc<tokio::sync::Semaphore>,
+}
+
+struct PinnedUdpPacket {
+    payload: Vec<u8>,
+    _capacity: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl PinnedUdpPacket {
+    fn reserve(payload: &[u8], budget: &Arc<tokio::sync::Semaphore>) -> Option<Self> {
+        let permit = budget
+            .clone()
+            .try_acquire_many_owned(payload.len().max(1) as u32)
+            .ok()?;
+        Some(Self {
+            payload: payload.to_vec(),
+            _capacity: permit,
+        })
+    }
+}
+
+struct PinnedUdpTask {
+    queue: tokio::sync::mpsc::Sender<PinnedUdpPacket>,
+    bytes: Arc<tokio::sync::Semaphore>,
+    abort: tokio::task::AbortHandle,
+    last_reply: Arc<Mutex<Option<tokio::time::Instant>>>,
+    flow: UdpFlow,
+}
+
+impl Drop for PinnedUdpTask {
+    fn drop(&mut self) {
+        self.flow.end();
+        self.abort.abort();
+    }
+}
+
+fn start_pinned_udp(
+    source: &UdpSource,
+    context: &SessionContext,
+    id: u64,
+    peer: SocketAddr,
+    original: outbound::Target,
+    host: String,
+    ip: Option<IpAddr>,
+    target: Target,
+    decision: RuleMatch,
+    candidate: DialCandidate,
+    payload: &[u8],
+) -> Option<PinnedUdpTask> {
+    let budget = context
+        .counters
+        .smart_udp_budget
+        .get_or_init(|| PinnedUdpBudget {
+            tasks: Arc::new(tokio::sync::Semaphore::new(context.limits.max_sessions)),
+            // Match the bounded UDP payload queue used by the forwarding listener.
+            bytes: Arc::new(tokio::sync::Semaphore::new(1024 * 1024)),
+        });
+    let slot = budget.tasks.clone().try_acquire_owned().ok()?;
+    let packet = PinnedUdpPacket::reserve(payload, &budget.bytes)?;
+    let (relay, socks) = match source {
+        UdpSource::Socks { relay, .. } => (relay.clone(), true),
+        UdpSource::Forward { relay, .. } => (relay.clone(), false),
+        UdpSource::Pinned { .. } => return None,
+    };
+    let mut chains = vec![candidate.leaf.clone()];
+    chains.extend(candidate.path.iter().rev().cloned());
+    let flow = UdpFlow::new(context.runtime.groups.clone(), candidate, original.port)?;
+    let close = Arc::new(tokio::sync::Notify::new());
+    let upload = Arc::new(AtomicU64::new(0));
+    let download = Arc::new(AtomicU64::new(0));
+    let inbound_port = target.in_port;
+    let connection = context.connections.register(OpenConnection {
+        id: uuid::Uuid::new_v4().to_string(),
+        host: host.clone(),
+        destination_ip: ip,
+        destination_port: original.port,
+        source_ip: peer.ip(),
+        source_port: peer.port(),
+        kind: if socks { "Socks5" } else { "Tunnel" },
+        network: "udp",
+        inbound_name: target.inbound_name().to_owned(),
+        inbound_user: target.in_user,
+        process_name: target.process_name,
+        process_path: target.process_path,
+        uid: target.uid,
+        dscp: target.dscp,
+        inbound_port,
+        chains,
+        smart_decision: Some(flow.decision()),
+        rule: rule_type_name(&decision.rule.matcher),
+        rule_payload: rule_payload_text(&decision.rule.matcher),
+        start: std::time::SystemTime::now(),
+        upload: upload.clone(),
+        download: download.clone(),
+        close: close.clone(),
+    });
+    let last_reply = Arc::new(Mutex::new(None));
+    let route = PinnedUdpRoute {
+        original,
+        host,
+        ip,
+        bound_peer: None,
+        last_reply: last_reply.clone(),
+        flow: flow.clone(),
+        relay,
+        socks,
+        peer,
+        upload,
+        download,
+    };
+    let (queue, receiver) = tokio::sync::mpsc::channel(8);
+    queue.try_send(packet).ok()?;
+    let pump = run_pinned_udp(
+        UdpSource::Pinned {
+            route: Box::new(route),
+            queue: receiver,
+        },
+        context.clone(),
+        id,
+        inbound_port,
+        close,
+        connection,
+        slot,
+    );
+    // Tokio task-local dial settings do not cross a spawn boundary.
+    let config = &context.runtime.config;
+    let task = tokio::spawn(outbound::with_tcp_settings(
+        config.tcp_keepalive,
+        config.tcp_concurrent,
+        outbound::with_direct_ipv6(
+            config.ipv6,
+            outbound::with_direct_hosts(context.runtime.hosts.clone(), pump),
+        ),
+    ));
+    Some(PinnedUdpTask {
+        queue,
+        bytes: budget.bytes.clone(),
+        abort: task.abort_handle(),
+        last_reply,
+        flow,
+    })
+}
+
+fn run_pinned_udp(
+    mut source: UdpSource,
+    context: SessionContext,
+    id: u64,
+    inbound_port: u16,
+    close: Arc<tokio::sync::Notify>,
+    connection: ConnectionGuard,
+    slot: tokio::sync::OwnedSemaphorePermit,
+) -> crate::dns::BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let (_connection, _slot) = (connection, slot);
+        tokio::select! {
+            biased;
+            _ = close.notified() => {}
+            _ = route_udp(None, &mut source, id, &context, inbound_port, None) => {}
+        }
+        if let Some(route) = source.pinned() {
+            route.flow.end();
+        }
+    })
 }
 
 async fn route_udp(
@@ -2414,6 +2718,7 @@ async fn serve_udp_associate_inner(
     let relay_addr = match udp {
         UdpSource::Socks { relay, .. } => relay.local_addr().ok(),
         UdpSource::Forward { relay, .. } => relay.local_addr().ok(),
+        UdpSource::Pinned { route, .. } => route.relay.local_addr().ok(),
     };
     let forwarding = matches!(udp, UdpSource::Forward { .. });
     let in_type = if forwarding { InType::Tunnel } else { InType::Socks5 };
@@ -2527,8 +2832,14 @@ async fn serve_udp_associate_inner(
     let mut tuic_eof = false;
     let mut l3_eof = false;
 
+    let mut pinned_tasks: HashMap<outbound::Target, PinnedUdpTask> = HashMap::new();
     let mut process_owner: Option<(SocketAddr, tokio::time::Instant, Option<String>, Option<String>)> = None;
     'associate: loop {
+        if let Some(route) = udp.pinned() {
+            if !route.flow.is_current() {
+                break;
+            }
+        }
         if direct_eof {
             direct = None;
             direct_buf = None;
@@ -2618,6 +2929,16 @@ async fn serve_udp_associate_inner(
         tokio::select! {
             biased;
             _ = tokio::time::sleep_until(idle_deadline) => {
+                let newest_reply = udp.pinned().map(|route| &route.last_reply).into_iter()
+                    .chain(pinned_tasks.values().map(|task| &task.last_reply))
+                    .filter_map(|last| *last.lock().unwrap_or_else(|error| error.into_inner()))
+                    .max();
+                if let Some(next) = newest_reply.map(|at| at + limits.udp_idle_timeout) {
+                    if next > tokio::time::Instant::now() {
+                        idle_deadline = next;
+                        continue;
+                    }
+                }
                 debug!(session = id, "UDP association idle timeout");
                 break 'associate;
             }
@@ -2638,16 +2959,14 @@ async fn serve_udp_associate_inner(
                 match event {
                     Some(outbound::udp::UotEvent::Datagram { from, payload }) => {
                         if let Some(client_udp) = client_udp {
-                            udp.send_reply(&from, &payload, client_udp).await;
-                            counters
-                                .bytes_down
-                                .fetch_add(payload.len() as u64, Ordering::Relaxed);
+                            udp.send_reply(&from, &payload, client_udp, counters).await;
                         }
                     }
                     Some(outbound::udp::UotEvent::Closed { key, id: assoc_id }) => {
                         if uot_map.get(&key).is_some_and(|entry| entry.id == assoc_id) {
                             if let Some(entry) = uot_map.remove(&key) {
                                 entry.abort.abort();
+                                udp.transport_closed();
                             }
                         }
                     }
@@ -2677,74 +2996,110 @@ async fn serve_udp_associate_inner(
                     continue;
                 };
                 let payload = &client_buf[datagram.offset..read];
-                let raw_ip: Option<IpAddr> = datagram.target.host.parse().ok();
-                let (host, ip) = match pre_handle_destination(
-                    context,
-                    &datagram.target.host,
-                    raw_ip,
-                )
-                .await
-                {
-                    Ok(pair) => pair,
-                    Err(reason) => {
-                        debug!(session = id, target = %datagram.target.host, "UDP destination mapping failed: {reason}");
-                        failed = true;
-                        continue;
+                let (host, ip, proxy) = if let Some(route) = udp.pinned() {
+                    if !route.flow.is_current() {
+                        break;
                     }
-                };
-                let mut udp_target = Target::new(&host, ip)
-                    .with_port(datagram.target.port)
-                    .with_network(NetworkKind::Udp)
-                    .with_source(source.ip(), source.port())
-                    .with_process_peer(relay_addr)
-                    .with_inbound(inbound_port, in_type);
-                udp_target.in_name = entry.and_then(|entry| entry.route_name.clone());
-                if let Some((peer, checked, name, path)) = &process_owner {
-                    if *peer == source && checked.elapsed() < Duration::from_secs(2) {
-                        udp_target = udp_target.with_process(name.as_deref(), path.as_deref());
+                    let proxy = match &route.flow.candidate().selected {
+                        Selected::Proxy { proxy, .. } => Some(proxy.clone()),
+                        Selected::Direct => None,
+                        Selected::Reject | Selected::RejectDrop => continue,
+                    };
+                    (route.host.clone(), route.ip, proxy)
+                } else {
+                    if let Some(task) = pinned_tasks.get(&datagram.target) {
+                        if task.flow.is_current() {
+                            match task.queue.try_reserve() {
+                                Ok(slot) => {
+                                    if let Some(packet) = PinnedUdpPacket::reserve(payload, &task.bytes) {
+                                        slot.send(packet);
+                                    }
+                                    continue;
+                                }
+                                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => continue,
+                                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+                            }
+                        }
+                        pinned_tasks.remove(&datagram.target);
                     }
-                }
-                let cached = udp_target.process_checked;
-                let (decision, selected) = match forced_proxy {
-                    Some(action) => (
-                        forced_action(action),
-                        context.runtime.groups.resolve_action(action, &udp_target, true),
-                    ),
-                    None => rule_decision(context, &mut udp_target).await,
-                };
-                if !cached && udp_target.process_checked {
-                    process_owner = Some((source, tokio::time::Instant::now(), udp_target.process_name.clone(), udp_target.process_path.clone()));
-                }
-                let action = decision.action;
-                if matches!(action, Action::Reject | Action::RejectDrop) {
-                    debug!(session = id, target = %datagram.target.host, rule = %decision, "UDP REJECT");
-                    continue;
-                }
-                let selected = match selected {
-                    Ok(selected) => selected,
-                    Err(error) => {
-                        debug!(session = id, target = %datagram.target.host, "UDP group resolution failed: {error}");
-                        failed = true;
-                        continue;
-                    }
-                };
-                let proxy = match selected {
-                    Selected::Direct => None,
-                    Selected::Reject | Selected::RejectDrop => {
-                        debug!(session = id, target = %datagram.target.host, rule = %decision, "UDP REJECT (group member)");
-                        continue;
-                    }
-                    Selected::Proxy { proxy, path } => {
-                        if context.runtime.groups.path_disables_udp(&path) {
-                            debug!(
-                                session = id, target = %datagram.target.host, group = %path.join("->"),
-                                "UDP datagram dropped: the group sets disable-udp"
-                            );
+                    let raw_ip: Option<IpAddr> = datagram.target.host.parse().ok();
+                    let (host, ip) = match pre_handle_destination(
+                        context,
+                        &datagram.target.host,
+                        raw_ip,
+                    )
+                    .await
+                    {
+                        Ok(pair) => pair,
+                        Err(reason) => {
+                            debug!(session = id, target = %datagram.target.host, "UDP destination mapping failed: {reason}");
                             failed = true;
                             continue;
                         }
-                        Some(proxy)
+                    };
+                    let mut udp_target = Target::new(&host, ip)
+                        .with_port(datagram.target.port)
+                        .with_network(NetworkKind::Udp)
+                        .with_source(source.ip(), source.port())
+                        .with_process_peer(relay_addr)
+                        .with_inbound(inbound_port, in_type);
+                    udp_target.in_name = entry.and_then(|entry| entry.route_name.clone());
+                    if let Some((peer, checked, name, path)) = &process_owner {
+                        if *peer == source && checked.elapsed() < Duration::from_secs(2) {
+                            udp_target = udp_target.with_process(name.as_deref(), path.as_deref());
+                        }
                     }
+                    let cached = udp_target.process_checked;
+                    let (decision, selected) = match forced_proxy {
+                        Some(action) => (
+                            forced_action(action),
+                            context.runtime.groups.resolve_dial_plan(action, &udp_target, true, true),
+                        ),
+                        None => rule_dial_plan(context, &mut udp_target).await,
+                    };
+                    if !cached && udp_target.process_checked {
+                        process_owner = Some((source, tokio::time::Instant::now(), udp_target.process_name.clone(), udp_target.process_path.clone()));
+                    }
+                    let action = decision.action;
+                    if matches!(action, Action::Reject | Action::RejectDrop) {
+                        debug!(session = id, target = %datagram.target.host, rule = %decision, "UDP REJECT");
+                        continue;
+                    }
+                    let selected = match selected {
+                        Ok(selected) => selected,
+                        Err(error) => {
+                            debug!(session = id, target = %datagram.target.host, "UDP group resolution failed: {error}");
+                            failed = true;
+                            continue;
+                        }
+                    };
+                    let candidate = selected.primary;
+                    let proxy = match &candidate.selected {
+                        Selected::Direct => None,
+                        Selected::Reject | Selected::RejectDrop => {
+                            debug!(session = id, target = %datagram.target.host, rule = %decision, "UDP REJECT (group member)");
+                            continue;
+                        }
+                        Selected::Proxy { proxy, path } => {
+                            if context.runtime.groups.path_disables_udp(path) {
+                                debug!(
+                                    session = id, target = %datagram.target.host, group = %path.join("->"),
+                                    "UDP datagram dropped: the group sets disable-udp"
+                                );
+                                failed = true;
+                                continue;
+                            }
+                            Some(proxy.clone())
+                        }
+                    };
+                    if !candidate.smart.is_empty() {
+                        pinned_tasks.retain(|_, task| !task.queue.is_closed() && task.flow.is_current());
+                        if let Some(task) = start_pinned_udp(udp, context, id, source, datagram.target.clone(), host, ip, udp_target, decision, candidate, payload) {
+                            pinned_tasks.insert(datagram.target, task);
+                        }
+                        continue;
+                    }
+                    (host, ip, proxy)
                 };
                 let dial_host = if host.is_empty() {
                     ip.map(|ip| ip.to_string()).unwrap_or_default()
@@ -2758,13 +3113,13 @@ async fn serve_udp_associate_inner(
                 let direct_host = if ip.is_some() { "" } else { &host };
                 let sent = match proxy {
                     proxy if proxy.as_ref().is_none_or(|proxy| matches!(proxy.protocol, crate::proxies::Protocol::Direct)) => {
-                        let destination = match direct_udp_destination(
+                        let destination = match udp.resolve_peer(direct_udp_destination(
                             context,
                             direct_host,
                             ip,
                             outgoing.port,
                             proxy.as_deref(),
-                        )
+                        ))
                         .await
                         {
                             Ok(addr) => addr,
@@ -2793,7 +3148,7 @@ async fn serve_udp_associate_inner(
                             }
                         }
                         let socket = direct.as_ref().expect("bound above");
-                        if forwarding {
+                        if forwarding || udp.pinned().is_some() {
                             if direct_peer != Some(destination) {
                                 if let Err(error) = socket.connect(destination).await {
                                     debug!(session = id, "UDP tunnel connect: {error}");
@@ -2830,6 +3185,7 @@ async fn serve_udp_associate_inner(
                                     }
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "socks5 UDP association failed: {e}");
+                                        udp.transport_error(&e, UdpFlow::failed);
                                         failed = true;
                                         continue;
                                     }
@@ -2876,6 +3232,7 @@ async fn serve_udp_associate_inner(
                                     }
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "ss UoT association failed: {e}");
+                                        udp.transport_error(&e, UdpFlow::failed);
                                         failed = true;
                                         continue;
                                     }
@@ -2906,19 +3263,20 @@ async fn serve_udp_associate_inner(
                                     }
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "vless UDP association failed: {e}");
+                                        udp.transport_error(&e, UdpFlow::failed);
                                         failed = true;
                                         continue;
                                     }
                                 }
                             }
                             let outgoing = if option.packet_addr && !option.xudp && outgoing.host.parse::<IpAddr>().is_err() {
-                                match proxy_udp_destination(
+                                match udp.resolve_peer(proxy_udp_destination(
                                     context,
                                     proxy.dialer.ip_version,
                                     &outgoing.host,
                                     ip,
                                     outgoing.port,
-                                ).await {
+                                )).await {
                                     Ok(address) => outbound::Target {
                                         host: address.ip().to_string(),
                                         port: address.port(),
@@ -2971,6 +3329,7 @@ async fn serve_udp_associate_inner(
                                     }
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "anytls UoT association failed: {e}");
+                                        udp.transport_error(&e, UdpFlow::failed);
                                         failed = true;
                                         continue;
                                     }
@@ -3004,6 +3363,7 @@ async fn serve_udp_associate_inner(
                                         }
                                         Err(e) => {
                                             warn!(session = id, proxy = %proxy.name, "vmess UDP association failed: {e}");
+                                            udp.transport_error(&e, UdpFlow::failed);
                                             failed = true;
                                             continue;
                                         }
@@ -3052,6 +3412,7 @@ async fn serve_udp_associate_inner(
                                         }
                                         Err(e) => {
                                             warn!(session = id, proxy = %proxy.name, "vmess UDP association failed: {e}");
+                                            udp.transport_error(&e, UdpFlow::failed);
                                             failed = true;
                                             continue;
                                         }
@@ -3082,6 +3443,7 @@ async fn serve_udp_associate_inner(
                                     }
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "ss UDP association failed: {e}");
+                                        udp.transport_error(&e, UdpFlow::failed);
                                         failed = true;
                                         continue;
                                     }
@@ -3111,6 +3473,7 @@ async fn serve_udp_associate_inner(
                                     }
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "trojan UDP association failed: {e}");
+                                        udp.transport_error(&e, UdpFlow::failed);
                                         failed = true;
                                         continue;
                                     }
@@ -3140,6 +3503,7 @@ async fn serve_udp_associate_inner(
                                     }
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "ssr UDP association failed: {e}");
+                                        udp.transport_error(&e, UdpFlow::failed);
                                         failed = true;
                                         continue;
                                     }
@@ -3180,6 +3544,7 @@ async fn serve_udp_associate_inner(
                                     }
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "gost-relay UDP association failed: {e}");
+                                        udp.transport_error(&e, UdpFlow::failed);
                                         failed = true;
                                         continue;
                                     }
@@ -3206,6 +3571,7 @@ async fn serve_udp_associate_inner(
                                     }
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "masque UDP association failed: {e}");
+                                        udp.transport_error(&e, UdpFlow::failed);
                                         failed = true;
                                         continue;
                                     }
@@ -3261,6 +3627,7 @@ async fn serve_udp_associate_inner(
                                     }
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "sudoku UDP association failed: {e}");
+                                        udp.transport_error(&e, UdpFlow::failed);
                                         failed = true;
                                         continue;
                                     }
@@ -3294,6 +3661,7 @@ async fn serve_udp_associate_inner(
                                     }
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "trusttunnel UDP association failed: {e}");
+                                        udp.transport_error(&e, UdpFlow::failed);
                                         failed = true;
                                         continue;
                                     }
@@ -3305,13 +3673,13 @@ async fn serve_udp_associate_inner(
                             // a name must go through the session hosts/DNS and
                             // the proxy's `ip-version` here, not the system
                             // resolver inside the transport.
-                            let destination = match proxy_udp_destination(
+                            let destination = match udp.resolve_peer(proxy_udp_destination(
                                 context,
                                 proxy.dialer.ip_version,
                                 &outgoing.host,
                                 ip,
                                 outgoing.port,
-                            )
+                            ))
                             .await
                             {
                                 Ok(destination) => destination,
@@ -3347,6 +3715,7 @@ async fn serve_udp_associate_inner(
                                     }
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "shadowquic UDP association failed: {e}");
+                                        udp.transport_error(&e, UdpFlow::failed);
                                         failed = true;
                                         continue;
                                     }
@@ -3383,6 +3752,7 @@ async fn serve_udp_associate_inner(
                                     }
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "hysteria UDP association failed: {e}");
+                                        udp.transport_error(&e, UdpFlow::failed);
                                         failed = true;
                                         continue;
                                     }
@@ -3419,6 +3789,7 @@ async fn serve_udp_associate_inner(
                                     }
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "hysteria2 UDP association failed: {e}");
+                                        udp.transport_error(&e, UdpFlow::failed);
                                         failed = true;
                                         continue;
                                     }
@@ -3464,6 +3835,7 @@ async fn serve_udp_associate_inner(
                                         }
                                         Err(e) => {
                                             warn!(session = id, proxy = %proxy.name, "tuic UoT association failed: {e}");
+                                            udp.transport_error(&e, UdpFlow::failed);
                                             failed = true;
                                             continue;
                                         }
@@ -3492,6 +3864,7 @@ async fn serve_udp_associate_inner(
                                         }
                                         Err(e) => {
                                             warn!(session = id, proxy = %proxy.name, "tuic UDP association failed: {e}");
+                                            udp.transport_error(&e, UdpFlow::failed);
                                             failed = true;
                                             continue;
                                         }
@@ -3529,18 +3902,19 @@ async fn serve_udp_associate_inner(
                                     },
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "wireguard UDP stack failed: {e}");
+                                        udp.transport_error(&e, UdpFlow::failed);
                                         failed = true;
                                         continue;
                                     }
                                 }
                             }
-                            let destination = match direct_udp_destination(
+                            let destination = match udp.resolve_peer(direct_udp_destination(
                                 context,
                                 direct_host,
                                 ip,
                                 outgoing.port,
                                 None,
-                            )
+                            ))
                             .await
                             {
                                 Ok(addr) => addr,
@@ -3580,18 +3954,19 @@ async fn serve_udp_associate_inner(
                                     },
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "openvpn UDP stack failed: {e}");
+                                        udp.transport_error(&e, UdpFlow::failed);
                                         failed = true;
                                         continue;
                                     }
                                 }
                             }
-                            let destination = match direct_udp_destination(
+                            let destination = match udp.resolve_peer(direct_udp_destination(
                                 context,
                                 direct_host,
                                 ip,
                                 outgoing.port,
                                 None,
-                            )
+                            ))
                             .await
                             {
                                 Ok(addr) => addr,
@@ -3622,10 +3997,15 @@ async fn serve_udp_associate_inner(
                 };
                 match sent {
                     Ok(()) => {
+                        if let Some(route) = udp.pinned() {
+                            route.flow.sent(payload);
+                            route.upload.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                        }
                         counters.bytes_up.fetch_add(payload.len() as u64, Ordering::Relaxed);
                     }
                     Err(e) => {
                         debug!(session = id, "UDP send failed: {e}");
+                        udp.transport_error(&e, UdpFlow::failed);
                         failed = true;
                     }
                 }
@@ -3636,7 +4016,8 @@ async fn serve_udp_associate_inner(
                     _ => std::future::pending().await,
                 }
             }, if direct.is_some() && !direct_eof => {
-                if received.is_err() {
+                if let Err(error) = &received {
+                    udp.transport_error(error, UdpFlow::read_failed);
                     direct_eof = true;
                     failed = true;
                 }
@@ -3646,8 +4027,7 @@ async fn serve_udp_associate_inner(
                             host: from.ip().to_string(),
                             port: from.port(),
                         };
-                        udp.send_reply(&target, &buffer[..read], client_udp).await;
-                        counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
+                        udp.send_reply(&target, &buffer[..read], client_udp, counters).await;
                     }
                 }
             }
@@ -3659,14 +4039,14 @@ async fn serve_udp_associate_inner(
                     _ => std::future::pending().await,
                 }
             }, if socks5.is_some() && !socks5_eof => {
-                if received.is_err() {
+                if let Err(error) = &received {
+                    udp.transport_error(error, UdpFlow::read_failed);
                     socks5_eof = true;
                     failed = true;
                 }
                 if let (Ok(Some((from, read))), Some(buffer)) = (received, socks5_buf.as_ref()) {
                     if let Some(client_udp) = client_udp {
-                        udp.send_reply(&from, &buffer[..read], client_udp).await;
-                        counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
+                        udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
                     }
                 }
             }
@@ -3681,14 +4061,14 @@ async fn serve_udp_associate_inner(
                 // `Ok(None)` is one dropped datagram (a foreign or tampered
                 // packet), not the end of the association; only a socket error
                 // retires it.
-                if received.is_err() {
+                if let Err(error) = &received {
+                    udp.transport_error(error, UdpFlow::read_failed);
                     ss_eof = true;
                     failed = true;
                 }
                 if let (Ok(Some((from, read))), Some(buffer)) = (received, ss_buf.as_ref()) {
                     if let Some(client_udp) = client_udp {
-                        udp.send_reply(&from, &buffer[..read], client_udp).await;
-                        counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
+                        udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
                     }
                 }
             }
@@ -3700,17 +4080,13 @@ async fn serve_udp_associate_inner(
                     _ => std::future::pending().await,
                 }
             }, if vless.is_some() && !vless_eof => {
-                match &received {
-                    Ok(Some(_)) => {}
-                    Ok(None) | Err(_) => {
-                        vless_eof = true;
-                        failed = true;
-                    }
+                if udp.stream_ended(&received) {
+                    vless_eof = true;
+                    failed = true;
                 }
                 if let (Ok(Some((from, read))), Some(buffer)) = (received, vless_buf.as_ref()) {
                     if let Some(client_udp) = client_udp {
-                        udp.send_reply(&from, &buffer[..read], client_udp).await;
-                        counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
+                        udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
                     }
                 }
             }
@@ -3722,17 +4098,13 @@ async fn serve_udp_associate_inner(
                     _ => std::future::pending().await,
                 }
             }, if vmess.is_some() && !vmess_eof => {
-                match &received {
-                    Ok(Some(_)) => {}
-                    Ok(None) | Err(_) => {
-                        vmess_eof = true;
-                        failed = true;
-                    }
+                if udp.stream_ended(&received) {
+                    vmess_eof = true;
+                    failed = true;
                 }
                 if let (Ok(Some((from, read))), Some(buffer)) = (received, vmess_buf.as_ref()) {
                     if let Some(client_udp) = client_udp {
-                        udp.send_reply(&from, &buffer[..read], client_udp).await;
-                        counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
+                        udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
                     }
                 }
             }
@@ -3744,19 +4116,13 @@ async fn serve_udp_associate_inner(
                     _ => std::future::pending().await,
                 }
             }, if trojan.is_some() && !trojan_eof => {
-                match &received {
-                    Ok(Some(_)) => {}
-                    // EOF or a broken stream: the server rejected the
-                    // association (for example a wrong password).
-                    Ok(None) | Err(_) => {
-                        trojan_eof = true;
-                        failed = true;
-                    }
+                if udp.stream_ended(&received) {
+                    trojan_eof = true;
+                    failed = true;
                 }
                 if let (Ok(Some((from, read))), Some(buffer)) = (received, trojan_buf.as_ref()) {
                     if let Some(client_udp) = client_udp {
-                        udp.send_reply(&from, &buffer[..read], client_udp).await;
-                        counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
+                        udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
                     }
                 }
             }
@@ -3768,14 +4134,14 @@ async fn serve_udp_associate_inner(
                     _ => std::future::pending().await,
                 }
             }, if ssr.is_some() && !ssr_eof => {
-                if received.is_err() {
+                if let Err(error) = &received {
+                    udp.transport_error(error, UdpFlow::read_failed);
                     ssr_eof = true;
                     failed = true;
                 }
                 if let (Ok(Some((from, read))), Some(buffer)) = (received, ssr_buf.as_ref()) {
                     if let Some(client_udp) = client_udp {
-                        udp.send_reply(&from, &buffer[..read], client_udp).await;
-                        counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
+                        udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
                     }
                 }
             }
@@ -3787,19 +4153,15 @@ async fn serve_udp_associate_inner(
                     _ => std::future::pending().await,
                 }
             }, if gost.is_some() && !gost_eof => {
-                match &received {
-                    Ok(Some(_)) => {}
-                    Ok(None) | Err(_) => {
-                        gost_eof = true;
-                        failed = true;
-                    }
+                if udp.stream_ended(&received) {
+                    gost_eof = true;
+                    failed = true;
                 }
                 if let (Ok(Some(read)), Some(buffer), Some(bound)) =
                     (received, gost_buf.as_ref(), gost_target.as_ref())
                 {
                     if let Some(client_udp) = client_udp {
-                        udp.send_reply(bound, &buffer[..read], client_udp).await;
-                        counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
+                        udp.send_reply(bound, &buffer[..read], client_udp, counters).await;
                     }
                 }
             }
@@ -3811,14 +4173,14 @@ async fn serve_udp_associate_inner(
                     _ => std::future::pending().await,
                 }
             }, if masque.is_some() && !masque_eof => {
-                if received.is_err() {
+                if let Err(error) = &received {
+                    udp.transport_error(error, UdpFlow::read_failed);
                     masque_eof = true;
                     failed = true;
                 }
                 if let (Ok(Some((from, read))), Some(buffer)) = (received, masque_buf.as_ref()) {
                     if let Some(client_udp) = client_udp {
-                        udp.send_reply(&from, &buffer[..read], client_udp).await;
-                        counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
+                        udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
                     }
                 }
             }
@@ -3828,13 +4190,13 @@ async fn serve_udp_associate_inner(
                     _ => std::future::pending().await,
                 }
             }, if snell.is_some() && !snell_eof => {
-                if received.is_err() {
+                if let Err(error) = &received {
+                    udp.transport_error(error, UdpFlow::read_failed);
                     snell_eof = true;
                     failed = true;
                 }
                 if let (Ok(Some((from, read))), Some(buffer), Some(client_udp)) = (received, snell_buf.as_ref(), client_udp) {
-                    udp.send_reply(&from, &buffer[..read], client_udp).await;
-                    counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
+                    udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
                 }
             }
             received = async {
@@ -3845,14 +4207,14 @@ async fn serve_udp_associate_inner(
                     _ => std::future::pending().await,
                 }
             }, if sudoku.is_some() && !sudoku_eof => {
-                if received.is_err() {
+                if let Err(error) = &received {
+                    udp.transport_error(error, UdpFlow::read_failed);
                     sudoku_eof = true;
                     failed = true;
                 }
                 if let (Ok(Some((from, read))), Some(buffer)) = (received, sudoku_buf.as_ref()) {
                     if let Some(client_udp) = client_udp {
-                        udp.send_reply(&from, &buffer[..read], client_udp).await;
-                        counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
+                        udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
                     }
                 }
             }
@@ -3864,14 +4226,14 @@ async fn serve_udp_associate_inner(
                     _ => std::future::pending().await,
                 }
             }, if trusttunnel.is_some() && !trusttunnel_eof => {
-                if received.is_err() {
+                if let Err(error) = &received {
+                    udp.transport_error(error, UdpFlow::read_failed);
                     trusttunnel_eof = true;
                     failed = true;
                 }
                 if let (Ok(Some((from, read))), Some(buffer)) = (received, trusttunnel_buf.as_ref()) {
                     if let Some(client_udp) = client_udp {
-                        udp.send_reply(&from, &buffer[..read], client_udp).await;
-                        counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
+                        udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
                     }
                 }
             }
@@ -3883,17 +4245,13 @@ async fn serve_udp_associate_inner(
                     _ => std::future::pending().await,
                 }
             }, if shadowquic.is_some() && !shadowquic_eof => {
-                match &received {
-                    Ok(None) | Err(_) => {
-                        shadowquic_eof = true;
-                        failed = true;
-                    }
-                    Ok(Some(_)) => {}
+                if udp.stream_ended(&received) {
+                    shadowquic_eof = true;
+                    failed = true;
                 }
                 if let (Ok(Some((from, read))), Some(buffer)) = (received, shadowquic_buf.as_ref()) {
                     if let Some(client_udp) = client_udp {
-                        udp.send_reply(&from, &buffer[..read], client_udp).await;
-                        counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
+                        udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
                     }
                 }
             }
@@ -3905,14 +4263,13 @@ async fn serve_udp_associate_inner(
                     _ => std::future::pending().await,
                 }
             }, if hysteria.is_some() && !hysteria_eof => {
-                if matches!(&received, Ok(None) | Err(_)) {
+                if udp.stream_ended(&received) {
                     hysteria_eof = true;
                     failed = true;
                 }
                 if let (Ok(Some((from, read))), Some(buffer)) = (received, hysteria_buf.as_ref()) {
                     if let Some(client_udp) = client_udp {
-                        udp.send_reply(&from, &buffer[..read], client_udp).await;
-                        counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
+                        udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
                     }
                 }
             }
@@ -3926,14 +4283,13 @@ async fn serve_udp_associate_inner(
             }, if hysteria2.is_some() && !hysteria2_eof => {
                 // The QUIC connection ending is the association ending; the
                 // client keeps its UDP association and simply has no exit.
-                if matches!(&received, Ok(None) | Err(_)) {
+                if udp.stream_ended(&received) {
                     hysteria2_eof = true;
                     failed = true;
                 }
                 if let (Ok(Some((from, read))), Some(buffer)) = (received, hysteria2_buf.as_ref()) {
                     if let Some(client_udp) = client_udp {
-                        udp.send_reply(&from, &buffer[..read], client_udp).await;
-                        counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
+                        udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
                     }
                 }
             }
@@ -3945,7 +4301,7 @@ async fn serve_udp_associate_inner(
                     _ => std::future::pending().await,
                 }
             }, if l3.is_some() && !l3_eof => {
-                if matches!(&received, Ok(None) | Err(_)) {
+                if udp.stream_ended(&received) {
                     l3_eof = true;
                     failed = true;
                 }
@@ -3955,8 +4311,7 @@ async fn serve_udp_associate_inner(
                             host: from.ip().to_string(),
                             port: from.port(),
                         };
-                        udp.send_reply(&target, &buffer[..read], client_udp).await;
-                        counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
+                        udp.send_reply(&target, &buffer[..read], client_udp, counters).await;
                     }
                 }
             }
@@ -3968,14 +4323,13 @@ async fn serve_udp_associate_inner(
                     _ => std::future::pending().await,
                 }
             }, if tuic.is_some() && !tuic_eof => {
-                if matches!(&received, Ok(None) | Err(_)) {
+                if udp.stream_ended(&received) {
                     tuic_eof = true;
                     failed = true;
                 }
                 if let (Ok(Some((from, read))), Some(buffer)) = (received, tuic_buf.as_ref()) {
                     if let Some(client_udp) = client_udp {
-                        udp.send_reply(&from, &buffer[..read], client_udp).await;
-                        counters.bytes_down.fetch_add(read as u64, Ordering::Relaxed);
+                        udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
                     }
                 }
             }

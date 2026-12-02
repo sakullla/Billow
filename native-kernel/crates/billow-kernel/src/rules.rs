@@ -71,7 +71,7 @@ impl Target {
     }
 
     /// A sniffed name may drive domain matching while `host` still drives DNS.
-    fn rule_host(&self) -> &str {
+    pub(crate) fn rule_host(&self) -> &str {
         self.sniffed_host.as_deref().unwrap_or(&self.host)
     }
 

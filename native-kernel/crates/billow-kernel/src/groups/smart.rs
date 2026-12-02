@@ -59,6 +59,11 @@ pub enum SmartObservation {
         bytes: usize,
         elapsed: Duration,
     },
+    /// A protocol-correlated request passed its response budget. Two separate
+    /// silence windows on this target are required to affect future routes.
+    UdpSilence(Duration),
+    /// Continued bidirectional use after the first measured response.
+    UdpProgress,
     TargetFailure,
     ProxyFailure,
     BackupWon,
@@ -138,6 +143,7 @@ impl DialPlan {
 struct Scope {
     group: Arc<str>,
     udp: bool,
+    udp_port: u16,
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +153,7 @@ pub struct SmartToken {
     pub reason: SmartReason,
     /// A reliable local baseline for the coordinator; absent during warm-up.
     pub dial_baseline: Option<Duration>,
+    pub(crate) response_baseline: Option<Duration>,
     scope: Scope,
     destinations: Destinations,
     route: RouteId,
@@ -163,7 +170,8 @@ struct Destinations {
 
 impl Destinations {
     fn new(target: &Target) -> Self {
-        let (host, site): (Arc<str>, Arc<str>) = if target.host.is_empty() {
+        let domain = target.rule_host();
+        let (host, site): (Arc<str>, Arc<str>) = if domain.is_empty() {
             let ip: Arc<str> = target
                 .ip
                 .map(|ip| ip.to_string())
@@ -171,7 +179,7 @@ impl Destinations {
                 .into();
             (ip.clone(), ip)
         } else {
-            let raw = target.host.trim_end_matches('.');
+            let raw = domain.trim_end_matches('.');
             let canonical = idna::domain_to_ascii(raw).unwrap_or_else(|_| raw.to_ascii_lowercase());
             let site = psl::domain(canonical.as_bytes())
                 .filter(|domain| domain.suffix().is_known())
@@ -315,6 +323,7 @@ struct Quality {
     transfer: Timing,
     failures: u32,
     last_failure: Option<Instant>,
+    last_silence: Option<Instant>,
     uses: f64,
     last_use: Option<Instant>,
 }
@@ -328,6 +337,7 @@ impl Quality {
             transfer: Default::default(),
             failures: 0,
             last_failure: None,
+            last_silence: None,
             uses: 0.0,
             last_use: None,
         }
@@ -345,6 +355,25 @@ impl Quality {
                 self.response.record(d, now);
                 self.failures = 0;
                 self.last_failure = None;
+                self.last_silence = None;
+            }
+            SmartObservation::UdpProgress => {
+                self.failures = 0;
+                self.last_failure = None;
+                self.last_silence = None;
+            }
+            SmartObservation::UdpSilence(elapsed) => {
+                match self.last_silence.map(|at| now.saturating_duration_since(at)) {
+                    // Several concurrent flows missing their responses during
+                    // one outage are still only a single observation window.
+                    Some(age) if age < elapsed => {}
+                    Some(age) if age < Duration::from_secs(60) => {
+                        self.failures = self.failures.saturating_add(1);
+                        self.last_failure = Some(now);
+                        self.last_silence = Some(now);
+                    }
+                    _ => self.last_silence = Some(now),
+                }
             }
             SmartObservation::Transfer { bytes, elapsed } if bytes >= 1024 * 1024 => {
                 self.transfer
@@ -434,6 +463,10 @@ impl Default for SmartState {
 }
 
 impl SmartState {
+    pub(super) fn current_epoch(&self, candidate: &DialCandidate) -> bool {
+        candidate.smart.iter().all(|token| token.epoch == self.epoch)
+    }
+
     pub(super) fn most_used(
         &self,
         group: &str,
@@ -476,6 +509,7 @@ impl SmartState {
         let scope = Scope {
             group: group.into(),
             udp,
+            udp_port: if udp { target.port } else { 0 },
         };
         let dest = Destinations::new(target);
         let touch = touch && !dest.host.is_empty();
@@ -637,6 +671,7 @@ impl SmartState {
             member: r.id.member.clone(),
             reason,
             dial_baseline: r.dial_baseline,
+            response_baseline: r.response.map(|ms| Duration::from_secs_f64(ms / 1000.0)),
             scope: scope.clone(),
             destinations: dest.clone(),
             route: r.id.clone(),
@@ -770,6 +805,7 @@ impl SmartState {
         if matches!(
             observation,
             SmartObservation::FirstResponse(_)
+                | SmartObservation::UdpSilence(_)
                 | SmartObservation::TargetFailure
                 | SmartObservation::ProxyFailure
         ) && affinity
@@ -790,7 +826,7 @@ impl SmartState {
             || Quality::new(now),
         );
         host.update(observation, now);
-        if !matches!(observation, SmartObservation::TargetFailure) {
+        if !matches!(observation, SmartObservation::TargetFailure | SmartObservation::UdpSilence(_)) {
             let node = self
                 .nodes
                 .get_or_insert_mut((token.scope.clone(), token.route.clone()), || {

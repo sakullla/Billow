@@ -50,6 +50,22 @@ impl FlowDecision {
         self.phase.store(1, Ordering::Relaxed);
     }
 
+    pub(crate) fn udp_sent(&self) {
+        self.phase.store(6, Ordering::Relaxed);
+    }
+
+    pub(crate) fn udp_progress(&self) {
+        self.phase.store(3, Ordering::Relaxed);
+    }
+
+    pub(crate) fn udp_silence(&self) {
+        self.phase.store(4, Ordering::Relaxed);
+    }
+
+    pub(crate) fn udp_failed(&self) {
+        self.phase.store(5, Ordering::Relaxed);
+    }
+
     fn transfer(&self) {
         self.phase.store(2, Ordering::Relaxed);
     }
@@ -64,6 +80,10 @@ impl Serialize for FlowDecision {
         let phase = match self.phase.load(Ordering::Relaxed) {
             0 => "ready",
             1 => "first_downstream",
+            3 => "bidirectional",
+            4 => "unanswered",
+            5 => "transport_failed",
+            6 => "sent",
             _ => "transfer",
         };
         obj.serialize_field("phase", phase)?;

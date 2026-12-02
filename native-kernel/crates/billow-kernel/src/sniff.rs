@@ -2,6 +2,7 @@
 
 #[cfg(any(feature = "device-vpn", test))]
 pub(crate) mod quic;
+pub(crate) mod quic_header;
 
 use std::net::IpAddr;
 #[cfg(feature = "device-vpn")]

@@ -7,7 +7,8 @@ use hkdf::Hkdf;
 use ring::aead::quic;
 use sha2::Sha256;
 
-use super::{read_length, take};
+use super::quic_header::{read_varint, LongHeader};
+use super::take;
 
 mod hello;
 
@@ -15,22 +16,17 @@ const MAX_CRYPTO_BYTES: usize = 64 * 1024;
 const MAX_DATAGRAM_BYTES: usize = u16::MAX as usize;
 const MAX_INSPECTED_BYTES: usize = 256 * 1024;
 const MAX_PACKETS: usize = 128;
-const MAX_CONNECTION_ID: usize = 20;
 const PACKET_NUMBER_LIMIT: u64 = 1 << 62;
 const HEADER_SAMPLE_LEN: usize = 16;
 const TAG_LEN: usize = 16;
 
 struct Version {
-    initial_type: u8,
-    retry_type: u8,
     salt: [u8; 20],
     labels: [&'static [u8]; 3],
 }
 
 const V1_LABELS: [&[u8]; 3] = [b"quic key", b"quic iv", b"quic hp"];
 const DRAFT_29: Version = Version {
-    initial_type: 0x00,
-    retry_type: 0x30,
     salt: [
         0xaf, 0xbf, 0xec, 0x28, 0x99, 0x93, 0xd2, 0x4c, 0x9e, 0x97, 0x86, 0xf1, 0x9c, 0x61, 0x11,
         0xe0, 0x43, 0x90, 0xa8, 0x99,
@@ -38,8 +34,6 @@ const DRAFT_29: Version = Version {
     labels: V1_LABELS,
 };
 const V1: Version = Version {
-    initial_type: 0x00,
-    retry_type: 0x30,
     salt: [
         0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c,
         0xad, 0xcc, 0xbb, 0x7f, 0x0a,
@@ -47,8 +41,6 @@ const V1: Version = Version {
     labels: V1_LABELS,
 };
 const V2: Version = Version {
-    initial_type: 0x10,
-    retry_type: 0x00,
     salt: [
         0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d,
         0xcb, 0xf9, 0xbd, 0x2e, 0xd9,
@@ -161,66 +153,11 @@ impl InitialSniffer {
 
         // A Retry can change the Initial keys while preserving packet numbering.
         // Keep the original and latest authenticated epochs for delayed packets.
-        let mut key = InitialKeys::new(header.parameters, header.dcid, largest);
+        let mut key = InitialKeys::new(version_parameters(header.version)?, header.dcid, largest);
         let plaintext = key.open(wire, header.number_start, scratch)?;
         let slot = usize::from(self.keys[0].is_some());
         self.keys[slot] = Some(Box::new(key));
         Some(plaintext)
-    }
-}
-
-struct LongHeader<'a> {
-    version: u32,
-    parameters: &'static Version,
-    dcid: &'a [u8],
-    initial: bool,
-    number_start: usize,
-    end: usize,
-}
-
-impl<'a> LongHeader<'a> {
-    fn parse(wire: &'a [u8]) -> Option<Self> {
-        let mut data = wire;
-        let flags = take(&mut data, 1)?[0];
-        if flags & 0xc0 != 0xc0 {
-            return None;
-        }
-        let version = u32::from_be_bytes(take(&mut data, 4)?.try_into().ok()?);
-        let parameters = version_parameters(version)?;
-        let dcid_len = read_length(&mut data, 1)?;
-        if !(1..=MAX_CONNECTION_ID).contains(&dcid_len) {
-            return None;
-        }
-        let dcid = take(&mut data, dcid_len)?;
-        let scid_len = read_length(&mut data, 1)?;
-        if scid_len > MAX_CONNECTION_ID {
-            return None;
-        }
-        take(&mut data, scid_len)?;
-
-        let packet_type = flags & 0x30;
-        let initial = packet_type == parameters.initial_type;
-        if initial {
-            let token_len = usize::try_from(read_varint(&mut data)?).ok()?;
-            take(&mut data, token_len)?;
-        }
-        let length = if packet_type == parameters.retry_type {
-            data.len() // Retry has no Length field.
-        } else {
-            usize::try_from(read_varint(&mut data)?).ok()?
-        };
-        let number_start = wire.len() - data.len();
-        if length > data.len() || (initial && length < 4 + HEADER_SAMPLE_LEN) {
-            return None;
-        }
-        Some(Self {
-            version,
-            parameters,
-            dcid,
-            initial,
-            number_start,
-            end: number_start + length,
-        })
     }
 }
 
@@ -325,18 +262,6 @@ fn decode_packet_number(length: usize, largest: Option<u64>, truncated: u64) -> 
         candidate -= window;
     }
     (candidate < PACKET_NUMBER_LIMIT).then_some(candidate)
-}
-
-fn read_varint(data: &mut &[u8]) -> Option<u64> {
-    let first = *data.first()?;
-    let encoded = take(data, 1 << (first >> 6))?;
-    Some(
-        encoded[1..]
-            .iter()
-            .fold(u64::from(first & 0x3f), |value, &byte| {
-                (value << 8) | u64::from(byte)
-            }),
-    )
 }
 
 #[derive(Default)]

@@ -25,7 +25,9 @@ mod route;
 pub mod stage;
 pub mod tcp_server;
 pub mod udp;
+mod udp_flow;
 mod udp_sniff;
+use udp_flow::{DeviceFlow, Feedback, SmartBinding};
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -236,6 +238,7 @@ impl UdpIn {
 /// previous generation's transports and rules are released).
 enum UdpCommand {
     Datagram(UdpIn),
+    Close(UdpFlowKey, u64),
     Reload,
 }
 
@@ -308,7 +311,7 @@ pub(crate) struct Inner {
     tcp: Mutex<HashMap<FlowKey, TcpFlowEntry>>,
     udp: Mutex<Option<mpsc::Sender<UdpCommand>>>,
     udp_generation: AtomicU64,
-    udp_flows: Arc<Mutex<HashMap<(SocketAddr, SocketAddr), tokio::time::Instant>>>,
+    udp_flows: Arc<Mutex<HashMap<UdpFlowKey, DeviceFlow>>>,
     associations: Mutex<HashMap<String, mpsc::Sender<AssocCommand>>>,
     dns_slots: Arc<tokio::sync::Semaphore>,
     stats: Stats,
@@ -946,6 +949,7 @@ impl Tunnel {
     /// released before this returns.
     pub fn stop(&self) {
         self.inner.closed.store(true, Ordering::Relaxed);
+        self.inner.udp_flows.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.inner
             .tcp
             .lock()
@@ -1065,6 +1069,7 @@ impl Inner {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
         self.udp_generation.fetch_add(1, Ordering::Release);
+        self.udp_flows.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if let Some(sender) = self
             .udp
             .lock()
@@ -1577,7 +1582,7 @@ async fn dns_tcp_flow(
 }
 
 struct ProxyUdpAssociation {
-    name: String,
+    proxy: Arc<crate::proxies::Proxy>,
     fake_host: Option<Arc<str>>,
     commands: mpsc::Sender<AssocCommand>,
     worker: tokio::task::JoinHandle<()>,
@@ -1590,10 +1595,17 @@ struct DirectUdpAssociation {
     reader: tokio::task::JoinHandle<()>,
 }
 
-#[derive(Default)]
 struct UdpRelay {
+    id: u64,
+    smart: Option<Feedback>,
     direct: Option<DirectUdpAssociation>,
     proxy: Option<ProxyUdpAssociation>,
+}
+
+impl UdpRelay {
+    fn new(id: u64) -> Self {
+        Self { id, smart: None, direct: None, proxy: None }
+    }
 }
 
 impl Drop for UdpRelay {
@@ -1623,7 +1635,8 @@ impl Drop for DirectUdpAssociation {
 }
 
 struct UdpState {
-    flows: Arc<Mutex<HashMap<UdpFlowKey, tokio::time::Instant>>>,
+    flows: Arc<Mutex<HashMap<UdpFlowKey, DeviceFlow>>>,
+    next_id: u64,
     relays: HashMap<UdpFlowKey, UdpRelay>,
     quic_relays: HashMap<UdpFlowKey, QuicRelay>,
     proxy_slots: Arc<tokio::sync::Semaphore>,
@@ -1635,6 +1648,7 @@ impl UdpState {
     fn new(inner: &Inner) -> Self {
         Self {
             flows: inner.udp_flows.clone(),
+            next_id: 0,
             relays: HashMap::new(),
             quic_relays: HashMap::new(),
             proxy_slots: Arc::new(tokio::sync::Semaphore::new(MAX_ASSOCIATIONS)),
@@ -1643,22 +1657,36 @@ impl UdpState {
         }
     }
 
-    fn touch(&mut self, inner: &Inner, key: UdpFlowKey, now: tokio::time::Instant) -> Option<bool> {
+    fn touch(&mut self, inner: &Inner, key: UdpFlowKey, target: &crate::rules::Target, now: tokio::time::Instant) -> Option<(bool, u64)> {
         let expiry = now + inner.udp_idle();
         let mut live = self.flows.lock().unwrap_or_else(|error| error.into_inner());
-        if !live.contains_key(&key) && live.len() >= inner.options.max_udp_flows {
+        if let Some(flow) = live.get_mut(&key) {
+            if flow.deadline > now && flow.original_host == target.host && flow.original_ip == target.ip
+                && flow.smart.as_ref().is_none_or(|smart| smart.feedback.flow.is_current())
+            {
+                flow.deadline = expiry;
+                return Some((false, flow.id));
+            }
+            if flow.deadline <= now {
+                flow.end();
+            }
+        } else if live.len() >= inner.options.max_udp_flows {
             inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(dst = %key.1, "UDP flow limit reached");
             return None;
         }
-        let previous = live.insert(key, expiry);
+        self.next_id += 1;
+        let id = self.next_id;
+        let replaced = live.insert(key, DeviceFlow {
+            id, deadline: expiry, original_host: target.host.clone(), original_ip: target.ip, smart: None,
+        }).is_some();
         inner.stats.udp_flow_high.fetch_max(live.len(), Ordering::Relaxed);
         drop(live);
         self.next_expiry = Some(self.next_expiry.map_or(expiry, |next| next.min(expiry)));
-        if previous.is_some_and(|expiry| expiry <= now) {
+        if replaced {
             self.discard_transports(inner, key);
         }
-        Some(previous.is_none_or(|expiry| expiry <= now))
+        Some((true, id))
     }
 
     fn discard_transports(&mut self, inner: &Inner, key: UdpFlowKey) {
@@ -1687,8 +1715,12 @@ impl UdpState {
             return;
         }
         let mut live = self.flows.lock().unwrap_or_else(|error| error.into_inner());
-        live.retain(|_, deadline| *deadline > now);
-        self.next_expiry = live.values().copied().min();
+        live.retain(|_, flow| {
+            if flow.deadline > now { return true }
+            flow.end();
+            false
+        });
+        self.next_expiry = live.values().map(|flow| flow.deadline).min();
         // Expired flow slots release their sockets and all sniff read-ahead.
         self.relays.retain(|key, _| live.contains_key(key));
         self.quic_relays.retain(|key, _| live.contains_key(key));
@@ -1750,8 +1782,15 @@ async fn udp_task(
                     inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
                 }
             }
+            Event::Command(Some(UdpCommand::Close(key, id))) => {
+                let current = state.flows.lock().unwrap_or_else(|e| e.into_inner())
+                    .get(&key).is_some_and(|flow| flow.id == id);
+                if current {
+                    state.forget(&inner, key);
+                }
+            }
             Event::Command(Some(UdpCommand::Reload)) | Event::ConfigChanged => {}
-            Event::Reply(Some(reply)) => emit_udp_reply(&inner, &state.flows, &reply),
+            Event::Reply(Some(reply)) => emit_udp_reply(&inner, &reply),
             Event::Command(None) | Event::Reply(None) => return,
             Event::Timer => {
                 let now = tokio::time::Instant::now();
@@ -1799,22 +1838,17 @@ async fn handle_datagram(
         }
     };
     let now = tokio::time::Instant::now();
-    let Some(new_flow) = state.touch(inner, key, now) else { return };
-    let remapped = state.sniffs.mapping_changed(key, &target);
-    if remapped {
-        // An evicted Fake-IP can be issued again for a different name.
-        state.discard_transports(inner, key);
-    }
+    let Some((new_flow, id)) = state.touch(inner, key, &target, now) else { return };
     if let Some(relay) = state.quic_relays.get(&key) {
         if relay.budget.buffer(datagram).is_none_or(|packet| relay.datagrams.try_send(packet).is_err()) {
             inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
         }
         return;
     }
-    match state.sniffs.receive(session, &target, datagram, new_flow || remapped, now) {
+    match state.sniffs.receive(session, &target, datagram, new_flow, now) {
         udp_sniff::Receive::Pending => {}
         udp_sniff::Receive::Plain(datagram) => {
-            let relay = state.relays.entry(key).or_default();
+            let relay = state.relays.entry(key).or_insert_with(|| UdpRelay::new(id));
             forward_datagram(inner, session, datagram, target, None, relay, &state.proxy_slots, reply_tx).await;
         }
         udp_sniff::Receive::Activate(activation) => {
@@ -1856,13 +1890,14 @@ fn start_quic_relay(
     inner.stats.dropped_inbound.fetch_add(dropped as u64, Ordering::Relaxed);
     let Some(first) = datagrams.first() else { return };
     let key = first.key();
+    let Some(id) = state.flows.lock().unwrap_or_else(|e| e.into_inner()).get(&key).map(|flow| flow.id) else { return };
     let inner = inner.clone();
     let session = session.clone();
     let replies = reply_tx.clone();
     let proxy_slots = state.proxy_slots.clone();
     let (sender, mut input) = mpsc::channel(16);
     let worker = tokio::spawn(async move {
-        let mut relay = UdpRelay::default();
+        let mut relay = UdpRelay::new(id);
         let mut remaining = datagrams.len();
         let outcome = tokio::time::timeout(session.limits.dial_timeout, async {
             for datagram in datagrams {
@@ -1948,29 +1983,50 @@ async fn forward_datagram(
         target.set_sniffed_host(sniffed.host.clone());
     }
     let original_dial_ip = target.ip;
-    let (route, _decision) = match route::decide(session, &mut target).await {
-        Ok(pair) => pair,
-        Err(failure) => {
-            tracing::info!(dst = %datagram.dst, reason = %failure.reason, "tunnel UDP refused");
-            inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
-            return true; // A later datagram may use another DSCP rule.
+    let proxy = if let Some(smart) = &relay.smart {
+        match &smart.flow.candidate().selected {
+            crate::groups::Selected::Proxy { proxy, .. } => Some(proxy.clone()),
+            _ => None,
         }
+    } else {
+        let (candidate, rule) = match route::decide_udp(session, &mut target).await {
+            Ok(pair) => pair,
+            Err(failure) => {
+                tracing::info!(dst = %datagram.dst, reason = %failure.reason, "tunnel UDP refused");
+                inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
+                return true; // A later datagram may use another DSCP rule.
+            }
+        };
+        let proxy = match &candidate.selected {
+            crate::groups::Selected::Proxy { proxy, .. } => Some(proxy.clone()),
+            _ => None, // decide_udp rejects both REJECT forms.
+        };
+        if let Some(flow) = crate::smart_udp::UdpFlow::new(session.runtime.groups.clone(), candidate, target.port) {
+            let mut flows = inner.udp_flows.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = flows.get_mut(&key).filter(|entry| entry.id == relay.id) else { return false };
+            let binding = SmartBinding::register(inner, session, key, entry.id, &target, rule, flow);
+            relay.direct = None;
+            relay.proxy = None;
+            relay.smart = Some(binding.feedback.clone());
+            entry.smart = Some(binding);
+        }
+        proxy
     };
     if !inner.udp_epoch_current(&datagram.epoch) {
         inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
         return false;
     }
-    let proxy = match route {
-        route::Route::Direct => None,
-        route::Route::Proxy { proxy } => Some(proxy),
-    };
     let has_fake_host = fake_ip || sniffed.is_some_and(|sniffed| sniffed.rewrite);
     let fake_host = has_fake_host.then_some(target.host.as_str());
+    let reply_sender = |smart: Option<Feedback>| udp::ReplySender {
+        inner: inner.clone(), flow: key, id: relay.id, smart,
+        epoch: datagram.epoch.clone(), replies: reply_tx.clone(),
+    };
     match proxy {
         proxy if proxy.as_ref().is_none_or(|proxy| matches!(proxy.protocol, crate::proxies::Protocol::Direct)) => {
             relay.proxy = None;
             if relay.direct.as_ref().is_some_and(|active| {
-                active.proxy != proxy || active.fake_host.as_deref() != fake_host
+                active.proxy != proxy || active.fake_host.as_deref() != fake_host || active.reader.is_finished()
             }) {
                 relay.direct = None;
             }
@@ -1999,6 +2055,9 @@ async fn forward_datagram(
                 match crate::outbound::bind_direct_udp(address, proxy.as_deref()).await {
                     Ok(socket) => {
                         if let Err(error) = socket.connect(address).await {
+                            if udp::remote_io_failure(&error) && inner.udp_epoch_current(&datagram.epoch) {
+                                if let Some(smart) = &relay.smart { smart.flow.failed(); }
+                            }
                             tracing::warn!(dst = %datagram.dst, %error, "UDP DIRECT connect failed");
                             inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
                             return false;
@@ -2008,7 +2067,9 @@ async fn forward_datagram(
                             return false;
                         }
                         let socket = Arc::new(socket);
-                        let reader = tokio::spawn(direct_reader(socket.clone(), key, datagram.epoch.clone(), reply_tx.clone()));
+                        let reader = tokio::spawn(direct_reader(
+                            socket.clone(), reply_sender(relay.smart.clone()),
+                        ));
                         relay.direct = Some(DirectUdpAssociation {
                             proxy,
                             fake_host: fake_host.map(Arc::from),
@@ -2025,15 +2086,21 @@ async fn forward_datagram(
             }
             let socket = &relay.direct.as_ref().expect("bound above").socket;
             if let Err(error) = socket.send(&datagram.payload).await {
+                if udp::remote_io_failure(&error) && inner.udp_epoch_current(&datagram.epoch) {
+                    if let Some(smart) = &relay.smart { smart.flow.failed(); }
+                }
                 tracing::debug!(dst = %datagram.dst, %error, "UDP DIRECT send failed");
                 inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
                 return false;
+            }
+            if inner.udp_epoch_current(&datagram.epoch) {
+                if let Some(smart) = &relay.smart { smart.sent(&datagram.payload); }
             }
         }
         Some(proxy) => {
             relay.direct = None;
             if relay.proxy.as_ref().is_some_and(|active| {
-                active.name != proxy.name
+                active.proxy != proxy
                     || active.fake_host.as_deref() != fake_host
                     || active.commands.is_closed()
             }) {
@@ -2065,24 +2132,16 @@ async fn forward_datagram(
                     let (sender, receiver) = mpsc::channel::<AssocCommand>(queue);
                     let AssocCommand::Send { target, .. } = &command;
                     let fake_host = has_fake_host.then(|| Arc::<str>::from(target.host.as_str()));
-                    let name = proxy.name.clone();
                     let run = udp::association_task(
-                        inner.clone(),
-                        session.clone(),
-                        name.clone(),
-                        proxy.clone(),
-                        key,
-                        datagram.epoch.clone(),
-                        fake_host.clone(),
-                        receiver,
-                        reply_tx.clone(),
+                        session.clone(), proxy.clone(), reply_sender(relay.smart.clone()),
+                        fake_host.clone(), receiver,
                     );
                     let worker = tokio::spawn(async move {
                         let _slot = slot;
                         run.await;
                     });
                     relay.proxy = Some(ProxyUdpAssociation {
-                        name,
+                        proxy: proxy.clone(),
                         fake_host,
                         commands: sender,
                         worker,
@@ -2106,40 +2165,21 @@ async fn forward_datagram(
     true
 }
 
-fn emit_udp_reply(
-    inner: &Inner,
-    flows: &Arc<Mutex<HashMap<UdpFlowKey, tokio::time::Instant>>>,
-    reply: &UdpReply,
-) {
-    if !inner.udp_epoch_current(&reply.epoch) {
-        return;
-    }
-    let (src, _dst) = reply.flow;
-    let active = {
-        let mut guard = flows
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.get_mut(&reply.flow).is_some_and(|deadline| {
-            let now = tokio::time::Instant::now();
-            if *deadline <= now {
-                return false;
-            }
-            *deadline = now + inner.udp_idle();
-            true
-        })
-    };
-    if !active {
+fn emit_udp_reply(inner: &Inner, reply: &UdpReply) {
+    let (src, _) = reply.path.flow;
+    let from = reply.path.source.address;
+    if !reply.path.received(inner, &reply.payload) {
         tracing::debug!(
-            from = %reply.from,
+            from = %from,
             src = %src,
             "UDP reply for an expired device flow dropped"
         );
         return;
     }
     match ipstack::build_udp_packet(
-        reply.from.ip(),
+        from.ip(),
         src.ip(),
-        reply.from.port(),
+        from.port(),
         src.port(),
         &reply.payload,
         HOP_LIMIT,

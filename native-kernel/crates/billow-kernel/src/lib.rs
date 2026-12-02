@@ -48,6 +48,7 @@ mod provider_cache;
 pub mod rules;
 mod sniff;
 pub(crate) mod smart_tcp;
+pub(crate) mod smart_udp;
 
 pub use config::{
     load_config, load_profile_config, Action, Config, ConfigError, ControllerConfig, CorsConfig, ExpectedStatus,

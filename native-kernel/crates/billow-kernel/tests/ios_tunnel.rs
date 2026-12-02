@@ -1159,6 +1159,8 @@ fn make_peer_cert() -> PeerCert {
             "/CN=billow-tun-tuic",
             "-addext",
             "subjectAltName=IP:127.0.0.1,DNS:localhost",
+            "-addext",
+            "basicConstraints=critical,CA:FALSE",
         ])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -2651,4 +2653,269 @@ fn packet_for<'a>(
                 && segment.src == target.ip()
                 && segment.dst == tcp_device_ip(target.ip())
         })
+}
+
+async fn smart_udp_control(controller: SocketAddr, method: &str, path: &str) -> String {
+    let mut stream = TcpStream::connect(controller).await.unwrap();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tun-udp\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    response
+}
+
+async fn smart_udp_connections(controller: SocketAddr) -> Vec<serde_json::Value> {
+    let response = smart_udp_control(controller, "GET", "/connections").await;
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200 "));
+    serde_json::from_str::<serde_json::Value>(body).unwrap()["connections"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+async fn selected_udp_exit(
+    relays: &[UdpSocket; 2],
+    target: SocketAddr,
+    expected: &[u8],
+) -> (usize, SocketAddr, Vec<u8>) {
+    let mut first = [0u8; 2048];
+    let mut second = [0u8; 2048];
+    let (exit, addr, packet) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::select! {
+            result = relays[0].recv_from(&mut first) => {
+                let (n, addr) = result.unwrap();
+                (0, addr, first[..n].to_vec())
+            }
+            result = relays[1].recv_from(&mut second) => {
+                let (n, addr) = result.unwrap();
+                (1, addr, second[..n].to_vec())
+            }
+        }
+    })
+    .await
+    .expect("UDP submission at a single SOCKS exit");
+    let parsed = billow_kernel::outbound::udp::parse_datagram(&packet).unwrap();
+    assert_eq!(parsed.target.host, target.ip().to_string());
+    assert_eq!(parsed.target.port, target.port());
+    assert_eq!(&packet[parsed.offset..], expected);
+    (exit, addr, packet)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn smart_tun_udp_silence_changes_new_flows_and_reset_discards_late_replies() {
+    let (first, left) = socks5_udp_relay().await;
+    let (second, right) = socks5_udp_relay().await;
+    let relays = [left, right];
+    let controller = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = controller.local_addr().unwrap();
+    let yaml = format!(
+        "mixed-port: {}\nexternal-controller: {address}\nsecret: tun-udp\n\
+         proxies:\n  - {{name: tcp-only, type: socks5, server: 127.0.0.1, port: {first}, udp: false}}\n  - {{name: left, type: socks5, server: 127.0.0.1, port: {first}, udp: true}}\n  \
+         - {{name: right, type: socks5, server: 127.0.0.1, port: {second}, udp: true}}\n\
+         proxy-groups: [{{name: adaptive, type: smart, proxies: [tcp-only, left, right]}}]\nrules: ['MATCH,adaptive']\n",
+        free_port(),
+    );
+    drop(controller);
+    let device = Device::start(
+        &yaml,
+        TunnelOptions {
+            dns_hijack: vec![],
+            ..TunnelOptions::default()
+        },
+    );
+    let target = "192.0.2.44:53".parse().unwrap();
+    let source = SocketAddr::new(DEVICE_IP, device.next_port());
+    let mut question =
+        b"\x01\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03www\x04test\x00\x00\x01\x00\x01"
+            .to_vec();
+    send_tunnel_udp(&device, source, target, &question);
+    let (initial, old_peer, mut delayed) = selected_udp_exit(&relays, target, &question).await;
+    let one_way: SocketAddr = "192.0.2.55:9000".parse().unwrap();
+    let beacon = b"outgoing conference telemetry";
+    send_tunnel_udp(&device, source, one_way, beacon);
+    let (beacon_exit, beacon_peer, echoed) = selected_udp_exit(&relays, one_way, beacon).await;
+    // The server received the query, but returns no answer during two separate windows.
+    tokio::time::sleep(Duration::from_millis(3200)).await;
+    question[1] += 1;
+    send_tunnel_udp(&device, source, target, &question);
+    assert_eq!(
+        selected_udp_exit(&relays, target, &question).await.0,
+        initial
+    );
+    tokio::time::sleep(Duration::from_millis(3200)).await;
+    let rows = smart_udp_connections(address).await;
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .any(|row| row["metadata"]["destinationPort"] == "53"
+            && row["smartDecision"]["phase"] == "unanswered"));
+    assert!(rows
+        .iter()
+        .any(|row| row["metadata"]["destinationPort"] == "9000"
+            && row["smartDecision"]["phase"] == "sent"));
+    // The unrelated one-way stream now returns its first real echo.
+    relays[beacon_exit]
+        .send_to(&echoed, beacon_peer)
+        .await
+        .unwrap();
+    let echo = device.sink.wait_for(|p| !p.is_empty()).await;
+    let ip = ipstack::parse_ip_packet(&echo[0]).unwrap();
+    assert_eq!(ipstack::parse_udp(&ip).unwrap().payload, beacon);
+
+    // Even with the old path degraded, packets from the original socket stay there.
+    question[1] += 1;
+    send_tunnel_udp(&device, source, target, &question);
+    assert_eq!(
+        selected_udp_exit(&relays, target, &question).await.0,
+        initial
+    );
+    let retry = SocketAddr::new(DEVICE_IP, device.next_port());
+    question[1] += 1;
+    send_tunnel_udp(&device, retry, target, &question);
+    let (alternative, peer, mut answer) = selected_udp_exit(&relays, target, &question).await;
+    assert_ne!(initial, alternative);
+    let dns_offset = answer.len() - question.len();
+    answer[dns_offset + 2] |= 0x80;
+    relays[alternative].send_to(&answer, peer).await.unwrap();
+    let packets = device.sink.wait_for(|p| !p.is_empty()).await;
+    assert_eq!(packets.len(), 1);
+    let ip = ipstack::parse_ip_packet(&packets[0]).unwrap();
+    let udp = ipstack::parse_udp(&ip).unwrap();
+    assert_eq!(udp.dst_port, retry.port());
+    assert_eq!(udp.payload, &answer[dns_offset..]);
+    let rows = smart_udp_connections(address).await;
+    let winner = ["left", "right"][alternative];
+    assert!(rows
+        .iter()
+        .any(|row| row["smartDecision"]["phase"] == "first_downstream"
+            && row["chains"] == serde_json::json!([winner, "adaptive"])));
+
+    device.tunnel.reset_flows();
+    question[1] += 1;
+    send_tunnel_udp(&device, source, target, &question);
+    selected_udp_exit(&relays, target, &question).await;
+    delayed[dns_offset + 2] |= 0x80;
+    relays[initial].send_to(&delayed, old_peer).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        device.sink.take().is_empty(),
+        "stale reply entered the replacement flow"
+    );
+    let rows = smart_udp_connections(address).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["smartDecision"]["phase"], "sent");
+    let close_path = format!("/connections/{}", rows[0]["id"].as_str().unwrap());
+    assert!(smart_udp_control(address, "DELETE", &close_path)
+        .await
+        .starts_with("HTTP/1.1 204 "));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while device.tunnel.stats().udp_flows != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("closing the registered flow releases the relay");
+    // Every numbered request was consumed once at its selected exit.
+    for relay in relays {
+        assert!(relay.try_recv_from(&mut [0u8; 2048]).is_err());
+    }
+    device.tunnel.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn smart_tun_quic_handshake_and_application_datagram_use_the_registered_exit() {
+    let cert = make_peer_cert();
+    let server = quinn::Endpoint::server(
+        peer_server_config(&cert, b"tun-smart"),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let target = server.local_addr().unwrap();
+    let controller = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = controller.local_addr().unwrap();
+    let yaml = format!(
+        "mixed-port: {}\nexternal-controller: {address}\nsecret: tun-udp\n\
+         sniffer: {{enable: true, parse-pure-ip: true, sniff: {{QUIC: {{ports: [{}], override-destination: false}}}}}}\n\
+         proxies: [{{name: loopback, type: direct}}]\nproxy-groups: [{{name: adaptive, type: smart, proxies: [loopback]}}]\nrules: ['MATCH,adaptive']\n",
+        free_port(), target.port(),
+    );
+    drop(controller);
+    let device = Device::start(&yaml, TunnelOptions::default());
+    let source = SocketAddr::new(DEVICE_IP, device.next_port());
+    let bridge = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let bridge_addr = bridge.local_addr().unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(cert.der.clone())).unwrap();
+    let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    crypto.alpn_protocols = vec![b"tun-smart".to_vec()];
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap();
+    let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    client.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+    let client_addr = client.local_addr().unwrap();
+    let session = async {
+        let (connection, server_connection) =
+            tokio::join!(client.connect(bridge_addr, "localhost").unwrap(), async {
+                server.accept().await.unwrap().await
+            },);
+        let connection = connection.unwrap();
+        let server_connection = server_connection.unwrap();
+        connection
+            .send_datagram(b"conference frame 1".to_vec().into())
+            .unwrap();
+        let frame = server_connection.read_datagram().await.unwrap();
+        assert_eq!(frame.as_ref(), b"conference frame 1");
+        server_connection.send_datagram(frame).unwrap();
+        assert_eq!(
+            connection.read_datagram().await.unwrap().as_ref(),
+            b"conference frame 1"
+        );
+    };
+    let pump = async {
+        let mut buffer = [0u8; 65535];
+        loop {
+            tokio::select! {
+                event = bridge.recv_from(&mut buffer) => {
+                    let (length, peer) = event.unwrap();
+                    assert_eq!(peer, client_addr);
+                    send_tunnel_udp(&device, source, target, &buffer[..length]);
+                }
+                packets = device.sink.wait_for(|p| !p.is_empty()) => {
+                    for packet in packets {
+                        let ip = ipstack::parse_ip_packet(&packet).unwrap();
+                        let udp = ipstack::parse_udp(&ip).unwrap();
+                        assert_eq!(udp.dst_port, source.port());
+                        bridge.send_to(udp.payload, client_addr).await.unwrap();
+                    }
+                }
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::select! { () = session => {}, () = pump => unreachable!() }
+    })
+    .await
+    .expect("QUIC handshake and one application datagram through the TUN");
+    let rows = smart_udp_connections(address).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0]["chains"],
+        serde_json::json!(["loopback", "adaptive"])
+    );
+    assert!(
+        matches!(
+            rows[0]["smartDecision"]["phase"].as_str(),
+            Some("first_downstream" | "bidirectional")
+        ),
+        "{rows:?}"
+    );
+    device.tunnel.stop();
 }
