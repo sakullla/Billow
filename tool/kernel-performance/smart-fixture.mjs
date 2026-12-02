@@ -89,6 +89,26 @@ export function shape(phase, exit, site) {
   return { dial: 3 }
 }
 
+// The target can recognize a bidirectional transaction from its wire format.
+// The DNS answer names the actual exit; the transaction id and question are echoed.
+export function dnsQuery(id, phase) {
+  const head = Buffer.from([0x4f, 0x21, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+  const labels = [id, phase, 'test'].map((s) => {
+    const bytes = Buffer.from(s)
+    if (!bytes.length || bytes.length > 63) throw new Error('invalid fixture DNS label')
+    return Buffer.concat([Buffer.from([bytes.length]), bytes])
+  })
+  return Buffer.concat([head, ...labels, Buffer.from([0, 0, 1, 0, 1])])
+}
+
+export function dnsAnswer(query, exit) {
+  const message = Buffer.from(query)
+  message.writeUInt16BE(0x8180, 2)
+  message.writeUInt16BE(1, 6)
+  const record = Buffer.from([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 192, 0, 2, exit === 'A' ? 1 : 2])
+  return Buffer.concat([message, record])
+}
+
 export async function startSmartFixture() {
   let phase = 'cold'
   let incumbent
@@ -150,10 +170,15 @@ export async function startSmartFixture() {
       const originPort = await bindUdp(udpOrigin)
       udpOrigin.on('message', (packet, sender) => {
         if (packet.length < 10 || packet[3] !== 1) return
-        const [requestPhase, id] = packet.subarray(10).toString().split('/')
+        const query = packet.subarray(10)
+        if (query.length < 20) return
+        const end = 13 + query[12]
+        const id = query.subarray(13, end).toString()
+        const requestPhase = query.subarray(end + 1, end + 1 + query[end]).toString()
+        if (!id || !requestPhase || !query.equals(dnsQuery(id, requestPhase))) return
         receipts.push({ protocol: 'udp', phase: requestPhase, exit, id })
         if (requestPhase === 'udp-drop-A' && exit === 'A') return
-        const ack = Buffer.concat([packet.subarray(0, 10), Buffer.from(exit + '/' + id)])
+        const ack = Buffer.concat([packet.subarray(0, 10), dnsAnswer(query, exit)])
         udpOrigin.send(ack, sender.port, host)
       })
 
@@ -192,11 +217,16 @@ export async function startSmartFixture() {
         }
         if (head[1] !== 1 || target.port !== 80 || !origins.has(target.name)) throw new Error('unknown target')
         const policy = phase === 'hang-incumbent' && target.name !== healthSite && exit === incumbent
-          ? { dial: 420, reject: true } : shape(phase, exit, target.name)
-        const fact = { phase, exit, site: target.name, started: performance.now(), ended: null }
+          ? { silent: true } : shape(phase, exit, target.name)
+        const fact = { phase, exit, site: target.name, started: performance.now(), ended: null, behavior: policy.silent ? 'silent' : policy.reject ? 'reject' : 'connect' }
         attempts.push(fact)
         const end = () => { fact.ended ??= performance.now() }
         socket.once('close', end)
+        if (policy.silent) {
+          // No response, even after the driver's deadline. Record cancellation/teardown.
+          socket.resume()
+          return
+        }
         let wait = policy.dial ?? 3
         if (phase === 'shared-burst' && target.name !== healthSite) {
           nextSlot = Math.max(performance.now(), nextSlot) + 22

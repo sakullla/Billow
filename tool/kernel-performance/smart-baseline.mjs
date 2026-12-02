@@ -14,7 +14,7 @@ import { startKernel } from './benchmark.mjs'
 import { desktopBuildTarget, loadCandidateBuilds, snapshotCandidate } from './candidate-build.mjs'
 import { statistics } from './evidence.mjs'
 import { host } from './loopback.mjs'
-import { bindUdp, bodyBytes, healthSite, readBytes, readHeader, sites, startSmartFixture } from './smart-fixture.mjs'
+import { bindUdp, bodyBytes, dnsAnswer, dnsQuery, healthSite, readBytes, readHeader, sites, startSmartFixture } from './smart-fixture.mjs'
 
 const roundMs = (value) => Math.round(value * 100) / 100
 const digest = (b) => createHash('sha256').update(b).digest('hex')
@@ -24,7 +24,7 @@ const phases = [
   ['common-slow', 12], ['hang-A', 8], ['all-down', 3], ['recovered', 6], ['shared-burst', 12],
   ['udp-echo', 4], ['udp-drop-A', 4], ['udp-recovered', 4],
 ]
-export const defaultWorkload = { version: 1, seed: 20261202, rounds: 3, deadlineMs: 1200, udpWaitMs: 180, phases }
+export const defaultWorkload = { version: 2, seed: 20261202, rounds: 3, deadlineMs: 1200, udpWaitMs: 180, phases }
 const policies = { fixed: 'select', 'url-test': 'url-test', smart: 'smart', 'smart-single': 'smart' }
 
 export function config(policy, ports, peers) {
@@ -97,11 +97,12 @@ export async function udpRequest(port, phase, id, waitMs) {
     const relay = await readBytes(socket, 10)
     if (relay[1] || relay[3] !== 1) throw new Error('SOCKS UDP association failed')
     const target = Buffer.from([0, 0, 0, 1, 192, 0, 2, 1, 0, 53])
+    const query = dnsQuery(id, phase)
     const received = once(udp, 'message', { signal: AbortSignal.timeout(waitMs) })
-    udp.send(Buffer.concat([target, Buffer.from(phase + '/' + id)]), relay.readUInt16BE(8), host)
+    udp.send(Buffer.concat([target, query]), relay.readUInt16BE(8), host)
     const [packet] = await received
-    const [exit, echoed] = packet.subarray(10).toString().split('/')
-    if (!packet.subarray(0, 10).equals(target) || echoed !== id || !['A', 'B'].includes(exit)) throw new Error('invalid UDP echo')
+    const exit = ['A', 'B'].find((member) => packet.subarray(10).equals(dnsAnswer(query, member)))
+    if (!packet.subarray(0, 10).equals(target) || !exit) throw new Error('invalid DNS response')
     row.exit = exit
     row.ok = true
     row.firstMs = roundMs(performance.now() - start)
@@ -142,13 +143,14 @@ function peakAttempts(events) {
 
 export function summarisePhase(name, rows, fixture) {
   const receipts = fixture.receipts.filter((r) => r.phase === name && r.protocol !== 'probe')
+  const probes = fixture.attempts.filter((a) => a.phase === name && a.site === healthSite)
   const phaseAttempts = fixture.attempts.filter((a) => a.phase === name && a.site !== healthSite)
   const successes = rows.filter((r) => r.ok)
   const duplicates = receipts.length - new Set(receipts.map((r) => r.id)).size
   const verified = successes.filter((r) => receipts.some((entry) => entry.id === r.id && entry.exit === r.exit))
   return {
     requested: rows.length, succeeded: successes.length, originVerified: verified.length, originReceipts: receipts.length, duplicates,
-    attempts: phaseAttempts.length, peakInFlight: peakAttempts(phaseAttempts),
+    attempts: phaseAttempts.length, probes: probes.length, peakInFlight: peakAttempts(phaseAttempts),
     extraDials: name.startsWith('udp-') ? null : Math.max(0, phaseAttempts.length - rows.length),
     firstMs: statistics(successes.map((r) => r.firstMs)),
     elapsedMs: statistics(rows.map((r) => r.elapsedMs)),
@@ -211,6 +213,34 @@ async function runRound(kernelPath, policy, round, workload) {
 
 // Freeze thresholds exclusively from control runs. Measure cold starts separately;
 // never fill unsuccessful requests into the latency distribution as zero.
+function lateRows(rows) {
+  return rows.slice(Math.floor(rows.length / 2))
+}
+
+function siteChanges(rows, site) {
+  const visits = lateRows(rows).filter((r) => r.site === site && r.ok)
+  return visits.reduce((n, r, i) => n + Number(i > 0 && visits[i - 1].exit !== r.exit), 0)
+}
+
+function recoveredViaB(run) {
+  const rows = lateRows(run.phases['udp-drop-A'].rows)
+  const successes = rows.filter((r) => r.ok && r.exit === 'B' && run.receipts.some((f) =>
+    f.protocol === 'udp' && f.phase === 'udp-drop-A' && f.exit === 'B' && f.id === r.id))
+  return successes.length / rows.length
+}
+
+export function rescuedBeforeFailure(run) {
+  const { incumbent, rows } = run.phases['hang-incumbent']
+  const row = rows[0]
+  const attempts = run.attempts.filter((a) => a.phase === 'hang-incumbent' && a.site === row.site)
+  const primary = attempts[0]
+  const backup = attempts[1]
+  return row.ok && row.exit !== incumbent && primary?.exit === incumbent && primary.behavior === 'silent' &&
+    primary.ended !== null && backup?.exit === row.exit && backup.behavior === 'connect' &&
+    backup.started >= primary.started && backup.started < primary.ended &&
+    run.receipts.some((r) => r.phase === 'hang-incumbent' && r.exit === row.exit && r.id === row.id)
+}
+
 export function freeze(runs) {
   const fixed = runs.filter((r) => r.policy === 'fixed')
   const auto = runs.filter((r) => r.policy === 'url-test')
@@ -241,6 +271,10 @@ export function freeze(runs) {
   const baselineRescue = Math.max(...auto.map((r) => r.phases['hang-A'].metrics.succeeded / r.phases['hang-A'].metrics.requested))
   return {
     controlHealthyP95Ms: noise, learnedP95BelowMs: slowLimits,
+    probeAttemptsPerRoundMax: Math.max(...runs.map((r) => r.attempts.filter((a) => a.site === healthSite).length)),
+    commonSlowLateChangesMax: Math.max(...runs.flatMap((r) => sites.map((site) => siteChanges(r.phases['common-slow'].rows, site)))),
+    udpLateHealthyExitSuccessRateMin: Math.min(...fixed.map(recoveredViaB)),
+    pendingDialRescuesRequired: fixed.length,
     healthyP95LimitMs: Math.ceil(noise.max + noise.spread), healthySuccessRate: 1,
     hangASuccessRateMustExceed: baselineRescue,
     duplicatesMax: 0, unverifiableSuccessesMax: 0, allDownOriginReceiptsMax: 0,
@@ -253,6 +287,9 @@ export function assess(runs, limits) {
   const failures = []
   for (const run of runs) {
     const fail = (what) => failures.push(run.policy + '/round-' + run.round + '/' + what)
+    if (run.attempts.filter((a) => a.site === healthSite).length > limits.probeAttemptsPerRoundMax) fail('probe-budget')
+    if (recoveredViaB(run) < limits.udpLateHealthyExitSuccessRateMin) fail('udp-drop-A/missing-recovery')
+    if (sites.some((site) => siteChanges(run.phases['common-slow'].rows, site) > limits.commonSlowLateChangesMax)) fail('common-slow/route-churn')
     for (const [phase, { rows, metrics: m }] of Object.entries(run.phases)) {
       if (m.duplicates > limits.duplicatesMax || m.succeeded - m.originVerified > limits.unverifiableSuccessesMax) fail(phase + '/delivery')
       if (m.extraDials > limits.extraDialsPerOriginalMax * rows.length) fail(phase + '/extra-work')
@@ -276,10 +313,7 @@ export function assess(runs, limits) {
     }
   }
   const smart = runs.filter((r) => r.policy === 'smart')
-  if (!smart.some((r) => {
-    const probe = r.phases['hang-incumbent']
-    return probe.rows.some((row) => row.ok && row.exit !== probe.incumbent && row.attemptedExits.includes(probe.incumbent))
-  })) failures.push('smart/missing-same-request-rescue')
+  if (smart.filter(rescuedBeforeFailure).length < limits.pendingDialRescuesRequired) failures.push('smart/missing-same-request-rescue')
   return failures
 }
 
@@ -293,7 +327,7 @@ async function cli() {
   const binary = await snapshotCandidate(build.artifact, build, executable)
   try {
     const control = values.baseline ? JSON.parse(await readFile(values.baseline, 'utf8')) : null
-    if (control && control.format !== 'billow-smart-baseline-v1') throw new Error('expected frozen control report')
+    if (control && control.format !== 'billow-smart-baseline-v2') throw new Error('expected frozen control report')
     const environment = { os: process.platform, release: release(), arch: process.arch, cpu: cpus()[0].model, node: process.version }
     if (control && JSON.stringify(control.environment) !== JSON.stringify(environment)) throw new Error('baseline environment mismatch')
     const workload = control?.workload ?? defaultWorkload
@@ -303,7 +337,7 @@ async function cli() {
       for (const policy of order) runs.push(await runRound(binary.path, policy, round, workload))
     }
     const data = {
-      format: control ? 'billow-smart-candidate-v1' : 'billow-smart-baseline-v1',
+      format: control ? 'billow-smart-candidate-v2' : 'billow-smart-baseline-v2',
       capturedAt: new Date().toISOString(), environment, workload,
       build: { commit: catalog.commit, version: catalog.version, sha256: build.sha256, target: build.target, source: build.source },
       limits: control?.limits ?? freeze(runs), runs,
