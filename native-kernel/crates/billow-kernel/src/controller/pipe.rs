@@ -54,7 +54,7 @@ async fn accept_pipe(
                 match accepted {
                     Ok(()) => {
                         let state = state.clone();
-                        connections.spawn(serve_connection(Box::new(connection), state, false));
+                        connections.spawn(serve_connection(Box::new(connection), state, false, true));
                     }
                     Err(error) => tracing::debug!("controller pipe connection failed: {error}"),
                 }
