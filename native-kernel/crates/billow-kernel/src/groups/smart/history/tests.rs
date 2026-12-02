@@ -628,3 +628,128 @@ fn smart_history_nested_evidence_evicts_by_bytes_as_well_as_count() {
             <= MAX_FILE as u64
     );
 }
+
+#[test]
+fn smart_history_directory_lock_preserves_other_members_and_fences_a_replaced_exit() {
+    for hold_profile_lock in [false, true] {
+        let d = Sandbox::new();
+        let old = routing_registry(&d.0, 2001, 2002, 2003, 2004, "B");
+        old.attach_smart_history(&d.0, PROFILE);
+        record(&old, &actual(&old));
+        let c = old
+            .resolve_dial_plan(
+                crate::config::Action::Group(old.group_index("Other").unwrap()),
+                &Target::new("unrelated.example", None),
+                true,
+                false,
+            )
+            .unwrap()
+            .primary;
+        record(&old, &c);
+        old.smart.lock().unwrap().flush_history().unwrap();
+        // A competing writer has an uncommitted old B observation.
+        record(&old, &actual(&old));
+        let global = open_private(&d.0.join(".billow-smart/profiles.lock")).unwrap();
+        global.lock().unwrap();
+        let same = routing_registry(&d.0, 2001, 2002, 2003, 2004, "B");
+        same.attach_smart_history(&d.0, PROFILE);
+        assert_eq!(same.group_status("S").unwrap().now, "B");
+        same.retire_smart();
+        let profile_lock = hold_profile_lock.then(|| guard(&folder(&d.0)).unwrap());
+        let changed = routing_registry(&d.0, 2001, 2050, 2003, 2004, "B");
+        let started = Instant::now();
+        changed.attach_smart_history(&d.0, PROFILE);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(changed.group_status("S").unwrap().now.is_empty());
+        assert_eq!(
+            changed.smart.lock().unwrap().storage_unavailable(),
+            hold_profile_lock
+        );
+        if !hold_profile_lock {
+            assert_eq!(changed.group_status("Other").unwrap().now, "C");
+        }
+        // No new traffic passes through the changed configuration.
+        changed.retire_smart();
+        drop(profile_lock);
+        drop(global);
+        old.retire_smart();
+        let rollback = routing_registry(&d.0, 2001, 2002, 2003, 2004, "B");
+        rollback.attach_smart_history(&d.0, PROFILE);
+        assert!(rollback.group_status("S").unwrap().now.is_empty());
+        if !hold_profile_lock {
+            assert_eq!(rollback.group_status("Other").unwrap().now, "C");
+        }
+    }
+}
+
+#[test]
+fn smart_history_pending_fence_does_not_invalidate_a_newer_writer_or_replacement_directory() {
+    let d = Sandbox::new();
+    let mut old = open(&d.0, PROFILE);
+    let plan_b = plan(&mut old, PRIVATE_SITE, "B", 1002);
+    learn(&mut old, &plan_b);
+    let dir = folder(&d.0);
+    let pending = PendingFence::capture(&dir, [2; 32]).unwrap().unwrap();
+    // Another legitimate update takes ownership while the old opener waits.
+    old.replace_membership([3; 32], true).unwrap();
+    let live = plan(&mut old, PRIVATE_SITE, "A", 1002);
+    learn(&mut old, &live);
+    old.flush_history().unwrap();
+    pending.apply().unwrap();
+    assert!(old.current_epoch(&live.primary));
+    // A stale preflight mapping remains attached to its own file on unlink.
+    #[cfg(unix)]
+    {
+        let retired = PendingFence::capture(&dir, [1; 32]).unwrap().unwrap();
+        drop(old);
+        fs::rename(&dir, d.0.join("retired-profile")).unwrap();
+        let mut replacement = SmartState::default();
+        replacement.attach_history(&d.0, PROFILE, [4; 32]).unwrap();
+        let new = plan(&mut replacement, PRIVATE_SITE, "B", 1002);
+        learn(&mut replacement, &new);
+        retired.apply().unwrap();
+        assert!(replacement.current_epoch(&new.primary));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn smart_history_partial_permissions_fence_known_changed_members_before_rollback() {
+    use std::os::unix::fs::PermissionsExt;
+    // A superuser can still open 0400 for writing, so it cannot exercise this
+    // specific error. The independent lock tests cover its admission paths.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    for denied in ["profiles.lock", "key", "members", "lease-v2"] {
+        let d = Sandbox::new();
+        let old = routing_registry(&d.0, 2001, 2002, 2003, 2004, "B");
+        old.attach_smart_history(&d.0, PROFILE);
+        record(&old, &actual(&old));
+        old.retire_smart();
+        let dir = folder(&d.0);
+        let f = if denied == "profiles.lock" {
+            // A pre-v2 cache needs the global lock exactly once for migration.
+            fs::remove_file(dir.join("lease-v2")).unwrap();
+            open_private(&dir.join("lease")).unwrap();
+            d.0.join(".billow-smart/profiles.lock")
+        } else {
+            dir.join(denied)
+        };
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o400)).unwrap();
+        let changed = routing_registry(&d.0, 2001, 2102, 2003, 2004, "B");
+        changed.attach_smart_history(&d.0, PROFILE);
+        assert!(
+            changed.group_status("S").unwrap().now.is_empty(),
+            "{denied}"
+        );
+        changed.retire_smart();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
+        let rollback = routing_registry(&d.0, 2001, 2002, 2003, 2004, "B");
+        rollback.attach_smart_history(&d.0, PROFILE);
+        assert!(
+            rollback.group_status("S").unwrap().now.is_empty(),
+            "{denied}"
+        );
+    }
+}

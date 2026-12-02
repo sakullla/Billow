@@ -331,41 +331,55 @@ struct Backing {
 }
 
 fn mapped_counter(map: &MmapMut) -> &AtomicU64 {
-    // SAFETY: every map is eight bytes, page-aligned at offset zero, and all
-    // access is atomic. While mapped, the profile has an active lease. Billow
-    // never replaces, unlinks or truncates this file on an active profile.
+    // SAFETY: each map is eight bytes, page-aligned at offset zero; all access
+    // is atomic. Billow never truncates an initialized epoch file. Eviction
+    // may unlink the file, but the mapping still pins the same file object.
     unsafe { &*map.as_ptr().cast::<AtomicU64>() }
 }
 
-// A process may start (or remove Smart altogether) while another host is
-// suspended holding the configuration lock. Fence a known different on-disk
-// owner before returning memory-only, even if no History was ever attached.
-fn quarantine_changed_start(dir: &Path, members: [u8; 32]) -> io::Result<()> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(dir.join("epoch"))?;
-    if file.metadata()?.len() != 8 {
-        return Ok(());
+// Capture the file *and* its observed generation before waiting for a lock.
+// A writer advancing the counter or an eviction/recreation cannot redirect
+// this operation to a newer owner, even in a legacy directory without a v2
+// lease. Nothing is created, linked, truncated or reopened on commit.
+struct PendingFence {
+    fence: MmapMut,
+    epoch: u64,
+}
+
+impl PendingFence {
+    fn capture(dir: &Path, members: [u8; 32]) -> io::Result<Option<Self>> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("epoch"))?;
+        if file.metadata()?.len() != 8 {
+            return Ok(None);
+        }
+        // SAFETY: the open file pins this incarnation; see mapped_counter.
+        let fence = unsafe { MmapOptions::new().len(8).map_mut(&file)? };
+        let epoch = mapped_counter(&fence).load(Ordering::Acquire);
+        let mut salt = [0u8; 32];
+        File::open(dir.join("key"))?.read_exact(&mut salt)?;
+        let mut owner = [0u8; 32];
+        File::open(dir.join("members"))?.read_exact(&mut owner)?;
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &salt);
+        Ok((hmac::sign(&key, &members).as_ref() != owner).then_some(Self { fence, epoch }))
     }
-    // SAFETY: the caller holds the profile lease; see mapped_counter.
-    let fence = unsafe { MmapOptions::new().len(8).map_mut(&file)? };
-    let counter = mapped_counter(&fence);
-    let epoch = counter.load(Ordering::Acquire);
-    let mut salt = [0u8; 32];
-    File::open(dir.join("key"))?.read_exact(&mut salt)?;
-    let mut owner = [0u8; 32];
-    File::open(dir.join("members"))?.read_exact(&mut owner)?;
-    let key = hmac::Key::new(hmac::HMAC_SHA256, &salt);
-    if hmac::sign(&key, &members).as_ref() != owner
-        && counter
-            .compare_exchange(
-                epoch,
-                epoch | QUARANTINED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
+
+    fn apply(self) -> io::Result<()> {
+        quarantine(&self.fence, self.epoch)
+    }
+}
+
+fn quarantine(fence: &MmapMut, epoch: u64) -> io::Result<()> {
+    if mapped_counter(fence)
+        .compare_exchange(
+            epoch,
+            epoch | QUARANTINED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
     {
         fence.flush()?;
     }
@@ -418,6 +432,17 @@ impl Backing {
         marker.set_len(0)?;
         marker.write_all(&members)?;
         marker.sync_all()
+    }
+    fn install(&self, members: [u8; 32], rows: Rows) -> io::Result<u64> {
+        let epoch = self.bump_locked(true)?;
+        if let Err(e) = self
+            .write_members(members)
+            .and_then(|()| save_rows(&self.dir, epoch, rows))
+        {
+            quarantine(&self.fence, epoch)?;
+            return Err(e);
+        }
+        Ok(epoch)
     }
     fn merge(&self, epoch: u64, updates: &Rows) -> io::Result<()> {
         let _lock = guard(&self.dir)?;
@@ -554,14 +579,23 @@ impl History {
         catalog: Option<&super::Membership>,
     ) -> io::Result<(Self, bool)> {
         let dir = super::profile_cache::path(root, profile);
-        let lease = super::profile_cache::acquire(&dir)?;
-        let _lock = match guard(&dir) {
-            Ok(lock) => lock,
-            Err(error) => {
-                let _ = quarantine_changed_start(&dir, members);
-                return Err(error);
+        let pending = PendingFence::capture(&dir, members).ok().flatten();
+        let result = Self::open_storage(dir, members, catalog);
+        if result.is_err() {
+            if let Some(pending) = pending {
+                pending.apply()?;
             }
-        };
+        }
+        result
+    }
+
+    fn open_storage(
+        dir: PathBuf,
+        members: [u8; 32],
+        catalog: Option<&super::Membership>,
+    ) -> io::Result<(Self, bool)> {
+        let lease = super::profile_cache::acquire(&dir)?;
+        let _lock = guard(&dir)?;
         let file = open_private(&dir.join("epoch"))?;
         if file.metadata()?.len() < 8 {
             file.set_len(8)?;
@@ -611,9 +645,7 @@ impl History {
             if catalog.is_none() {
                 restored.clear();
             }
-            epoch = backing.bump_locked(true)?;
-            backing.write_members(member_key)?;
-            save_rows(&dir, epoch, restored.clone())?;
+            epoch = backing.install(member_key, restored.clone())?;
         }
         let writer = Arc::new(Writer {
             backing,
@@ -765,10 +797,8 @@ impl History {
             || epoch & QUARANTINED != 0
             || (removed && old_owner == desired && epoch == self.epoch)
         {
-            self.epoch = backing.bump_locked(true)?;
-            backing.write_members(desired)?;
             prune(&mut rows, millis());
-            save_rows(&backing.dir, self.epoch, rows)?;
+            self.epoch = backing.install(desired, rows)?;
         } else {
             self.epoch = epoch;
         }
