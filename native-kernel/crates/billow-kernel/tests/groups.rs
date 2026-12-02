@@ -2259,6 +2259,84 @@ fn smart_rechecks_mature_bulk_history_when_limits_reverse() {
 }
 
 #[test]
+fn smart_adopts_confirmed_deep_reversals_and_keeps_the_winner_in_both_directions() {
+    use billow_kernel::groups::{
+        SmartObservation::{FirstResponse, Transfer},
+        SmartReason,
+    };
+    let dir = temp_dir("smart-deep-reversal");
+    let mut kernel = smart_fixture(&dir);
+    let groups = kernel.groups();
+    for (host, bulk) in [("pay.example.org", false), ("downloads.example.net", true)] {
+        for (ms_a, ms_b, winner) in [(540, 8, "B"), (8, 130, "A"), (550, 8, "B")] {
+            for i in 0..32 {
+                let flow = smart_plan(&groups, "Daily", host, false).primary;
+                if i >= 8 {
+                    assert_eq!(flow.leaf, winner, "{host} round {i}");
+                    assert_eq!(flow.smart[0].reason, SmartReason::Affinity);
+                }
+                let cost = Duration::from_millis(if flow.leaf == "A" { ms_a } else { ms_b });
+                groups.observe_smart(
+                    &flow,
+                    FirstResponse(if bulk { Duration::from_millis(3) } else { cost }),
+                );
+                if bulk {
+                    groups.observe_smart(
+                        &flow,
+                        Transfer {
+                            bytes: 1024 * 1024,
+                            elapsed: cost,
+                        },
+                    );
+                }
+            }
+        }
+        groups.reset_smart_history();
+    }
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn smart_bulk_improvement_respects_confirmed_first_response_regression() {
+    use billow_kernel::groups::{
+        SmartObservation::{FirstResponse, Transfer},
+        SmartReason,
+    };
+    let dir = temp_dir("smart-competing-stages");
+    let mut kernel = smart_fixture(&dir);
+    let groups = kernel.groups();
+    let pick = || smart_plan(&groups, "Daily", "media.example.org", false).primary;
+    for ms_a in [120, 550] {
+        let mut tried_b = false;
+        for i in 0..32 {
+            let flow = pick();
+            let (first, transfer) = if flow.leaf == "A" {
+                (4, ms_a)
+            } else {
+                assert_eq!(flow.smart[0].reason, SmartReason::Explore);
+                tried_b = true;
+                (200, 6)
+            };
+            if i >= 12 {
+                assert_eq!(flow.leaf, "A");
+            }
+            groups.observe_smart(&flow, FirstResponse(Duration::from_millis(first)));
+            groups.observe_smart(
+                &flow,
+                Transfer {
+                    bytes: 1024 * 1024,
+                    elapsed: Duration::from_millis(transfer),
+                },
+            );
+        }
+        assert!(tried_b);
+    }
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn smart_small_responses_do_not_renew_an_unfinished_bulk_comparison() {
     use billow_kernel::groups::SmartObservation::{FirstResponse, Transfer};
     let dir = temp_dir("smart-unmeasured-trial");

@@ -366,10 +366,23 @@ impl Timing {
         })
     }
 
-    fn record_business(&mut self, elapsed: Duration, now: Instant, order: u64, margin_ms: f64) {
+    fn record_business(
+        &mut self,
+        elapsed: Duration,
+        now: Instant,
+        order: u64,
+        margin_ms: f64,
+        comparison_since: Option<u64>,
+    ) {
         self.record(elapsed, now);
         self.previous_order = self.order;
         self.order = order;
+        // These two observations tested the same stage after the incumbent
+        // deteriorated. Keep their conservative estimate when this route
+        // becomes the incumbent and when history is saved and restored.
+        if comparison_since.is_some_and(|since| self.previous_order >= since) {
+            self.mean = self.recent[0].max(self.recent[1]);
+        }
         if self.known(now).is_some_and(|ms| ms > self.best * 2.0 + margin_ms) {
             self.slow_since.get_or_insert(order);
         } else {
@@ -410,7 +423,7 @@ impl Quality {
         }
     }
 
-    fn update(&mut self, observation: SmartObservation, now: Instant, order: u64) {
+    fn update(&mut self, observation: SmartObservation, now: Instant, order: u64, comparison_since: Option<u64>) {
         if now.saturating_duration_since(self.updated) >= HISTORY_TTL {
             *self = Self::new(now);
         }
@@ -419,7 +432,7 @@ impl Quality {
             SmartObservation::FirstResponse(d) => {
                 self.uses = self.recent_uses(now) + 1.0;
                 self.last_use = Some(now);
-                self.response.record_business(d, now, order, 20.0);
+                self.response.record_business(d, now, order, 20.0, comparison_since);
                 self.failures = 0;
                 self.last_failure = None;
                 self.last_silence = None;
@@ -444,7 +457,7 @@ impl Quality {
             }
             SmartObservation::Transfer { bytes, elapsed } if bytes >= 1024 * 1024 => {
                 let per_mib = elapsed.mul_f64((1024.0 * 1024.0) / bytes as f64);
-                self.transfer.record_business(per_mib, now, order, 50.0);
+                self.transfer.record_business(per_mib, now, order, 50.0, comparison_since);
             }
             SmartObservation::DialReady(d) => self.dial.record(d, now),
             SmartObservation::TargetFailure | SmartObservation::ProxyFailure => {
@@ -1165,7 +1178,7 @@ impl SmartState {
                             && !improves(current.transfer.known, r.transfer.latest);
                         (bulk_available && (confirm_shared_bulk || r.transfer.needs_trial(
                             &current.transfer, compare_transfer, current.transfer_degraded, budget,
-                        ))) || (!improves(current.transfer.known, r.transfer.known)
+                        ))) || (!improves(current.transfer.known, r.transfer.confirmed_against(&current.transfer))
                             && r.response.needs_trial(
                                 &current.response, compare_response, current.response_degraded, budget,
                             ))
@@ -1360,6 +1373,17 @@ impl SmartState {
             }
             return;
         }
+        let comparison_since = if affinity.chosen != token.route {
+            self.hosts
+                .peek(&(token.scope.clone(), token.destinations.host.clone(), affinity.chosen.clone()))
+                .and_then(|incumbent| match observation {
+                    SmartObservation::FirstResponse(_) => incumbent.response.slow_since,
+                    SmartObservation::Transfer { .. } => incumbent.transfer.slow_since,
+                    _ => None,
+                })
+        } else {
+            None
+        };
         if matches!(
             observation,
             SmartObservation::FirstResponse(_)
@@ -1388,7 +1412,7 @@ impl SmartState {
             ),
             || Quality::new(now),
         );
-        host.update(observation, now, order);
+        host.update(observation, now, order, comparison_since);
         if token.reason == SmartReason::Explore
             && matches!(observation, SmartObservation::DialReady(_) | SmartObservation::FirstResponse(_))
         {
@@ -1400,7 +1424,7 @@ impl SmartState {
                 .get_or_insert_mut((token.scope.clone(), token.route.clone()), || {
                     Quality::new(now)
                 });
-            node.update(observation, now, order);
+            node.update(observation, now, order, None);
         }
         if !matches!(observation, SmartObservation::UdpProgress) {
             self.persist_observation(token, now);
@@ -1414,10 +1438,11 @@ fn improves(other: Option<f64>, base: Option<f64>) -> bool {
 
 fn materially_faster(candidate: &Rated, current: &Rated) -> bool {
     // A faster handshake alone must not pull a known slow-transfer path back.
-    !improves(current.transfer.known, candidate.transfer.known)
-        && !improves(current.response.known, candidate.response.known)
-        && (improves(candidate.transfer.confirmed_against(&current.transfer), current.transfer.known)
-            || improves(candidate.response.confirmed_against(&current.response), current.response.known))
+    let transfer = candidate.transfer.confirmed_against(&current.transfer);
+    let response = candidate.response.confirmed_against(&current.response);
+    !improves(current.transfer.known, transfer)
+        && !improves(current.response.known, response)
+        && (improves(transfer, current.transfer.known) || improves(response, current.response.known))
 }
 
 fn measured_cost(r: &Rated) -> f64 {
