@@ -1194,7 +1194,8 @@ export function createStore(backend: Backend) {
     }
     const fast = snapshot.value.kernel_running || connected.value
     const liveView = page.value === 'home' || page.value === 'connections' || page.value === 'logs'
-    schedulePoll(session, isIos.value && !liveView && fast ? 5000 : fast ? 1000 : 3000)
+    const mobile = isIos.value || isAndroid.value
+    schedulePoll(session, mobile && !liveView && fast ? 5000 : fast ? 1000 : 3000)
   }
 
   async function initialize(session: number) {
@@ -1407,7 +1408,7 @@ export function createStore(backend: Backend) {
     // navigation cannot save an older page after the latest one.
     if (changed) {
       void saveEntry(next)
-      if (isIos.value && loaded.value && (next === 'home' || next === 'connections' || next === 'logs')) requestVisiblePoll()
+      if ((isIos.value || isAndroid.value) && loaded.value && (next === 'home' || next === 'connections' || next === 'logs')) requestVisiblePoll()
     }
   }
 

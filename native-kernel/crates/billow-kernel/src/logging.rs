@@ -9,7 +9,10 @@ pub fn install_line_logger(max_level: tracing::Level, log_bus: crate::LogBus, st
     impl tracing::field::Visit for Fields<'_> {
         fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
             use std::fmt::Write as _;
-            let _ = write!(self.0, " {}={:?}", field.name(), value);
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            let _ = write!(self.0, "{}={:?}", field.name(), value);
         }
     }
     impl tracing::Subscriber for LineLogger {
@@ -28,17 +31,19 @@ pub fn install_line_logger(max_level: tracing::Level, log_bus: crate::LogBus, st
         fn exit(&self, _span: &tracing::span::Id) {}
         fn event(&self, event: &tracing::Event<'_>) {
             let metadata = event.metadata();
-            if !self.enabled(metadata) {
+            let subscribed = self.log_bus.has_subscribers();
+            if !self.enabled(metadata) || (!self.stderr && !subscribed) {
                 return;
             }
             let mut fields = String::new();
             event.record(&mut Fields(&mut fields));
             if self.stderr {
                 eprintln!(
-                    "[{} {:<5} {}]{}",
+                    "[{} {:<5} {}]{}{}",
                     now_stamp(),
                     metadata.level(),
                     metadata.target(),
+                    if fields.is_empty() { "" } else { " " },
                     fields
                 );
             }
@@ -48,9 +53,8 @@ pub fn install_line_logger(max_level: tracing::Level, log_bus: crate::LogBus, st
                 tracing::Level::INFO => "info",
                 tracing::Level::DEBUG | tracing::Level::TRACE => "debug",
             };
-            let payload = fields.trim_start().to_string();
-            if !payload.is_empty() {
-                self.log_bus.publish(level, payload);
+            if subscribed && !fields.is_empty() {
+                self.log_bus.publish(level, fields);
             }
         }
     }

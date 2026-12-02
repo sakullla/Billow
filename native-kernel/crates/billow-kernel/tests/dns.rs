@@ -268,6 +268,10 @@ struct CertPair {
 }
 
 fn make_cert() -> Option<CertPair> {
+    make_cert_for_days("1")
+}
+
+fn make_cert_for_days(leaf_days: &str) -> Option<CertPair> {
     use std::process::{Command, Stdio};
     static NEXT_CERT: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
@@ -340,7 +344,7 @@ fn make_cert() -> Option<CertPair> {
         "-out".as_ref(),
         cert_pem.as_os_str(),
         "-days".as_ref(),
-        "1".as_ref(),
+        leaf_days.as_ref(),
         "-extfile".as_ref(),
         ext.as_os_str(),
     ]);
@@ -2852,6 +2856,43 @@ async fn fallback_geoip_code_negation_matches_the_pinned_filter() {
 }
 
 #[tokio::test]
+async fn proxy_dns_reports_the_expired_doq_server_and_uses_a_configured_alternative() {
+    use quinn::crypto::rustls::QuicServerConfig;
+
+    if std::process::Command::new("openssl").arg("version").output().is_err() {
+        return;
+    }
+    let cert = make_cert_for_days("0").expect("create short-lived DoQ certificate");
+    // The leaf is valid for just its issuance second. The signing CA stays valid.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut tls = tls_server_config(&cert);
+    tls.alpn_protocols = vec![b"doq".to_vec()];
+    let config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
+    let endpoint = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = endpoint.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let _ = incoming.await;
+        }
+    });
+
+    let expected = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9));
+    let working = spawn_udp_dns(answer_map(&[("node.test", expected)]));
+    let yaml = format!(
+        "mixed-port: {}\ntls:\n  custom-cert: ['{}']\ndns:\n  enable: true\n  ipv6: false\n  nameserver: [rcode://refused]\n  proxy-server-nameserver: ['quic://{addr}', 'udp://127.0.0.1:{}']\n  proxy-server-nameserver-policy:\n    broken.test: ['quic://{addr}']\n",
+        free_port(), cert.ca_pem.display(), working.port,
+    );
+    let mut kernel = start_kernel(&yaml);
+    let dns = kernel.dns().unwrap();
+    let error = dns.resolve_proxy_server("broken.test").await.unwrap_err().to_string();
+    assert!(error.contains("expired") && error.contains(&addr.to_string()), "{error}");
+    assert_eq!(dns.resolve_proxy_server("node.test").await.unwrap(), vec![expected]);
+    kernel.stop().unwrap();
+    peer.abort();
+    let _ = std::fs::remove_dir_all(&cert.dir);
+}
+
+#[tokio::test]
 async fn doq_sends_a_zero_dns_id_and_masks_the_edns_subnet() {
     use quinn::crypto::rustls::QuicServerConfig;
 
@@ -2908,7 +2949,11 @@ async fn named_dns_route_dials_the_selected_group_member() {
 #[tokio::test]
 async fn dns_routing_resolves_the_hop_using_the_proxy_nameserver() {
     let proxy = common::spawn_socks5_node();
-    let bootstrap = spawn_udp_dns(answer_map(&[("socks-node.test", Ipv4Addr::LOCALHOST.into())]));
+    // Only the second address has a SOCKS listener; sequential TCP must try it.
+    let bootstrap = spawn_udp_dns(HashMap::from([(
+        ("socks-node.test".to_string(), TYPE_A),
+        (vec![Ipv4Addr::new(127, 0, 0, 2).into(), Ipv4Addr::LOCALHOST.into()], 0, 60),
+    )]));
     let record: IpAddr = "192.0.2.42".parse().unwrap();
     let (upstream, _) = spawn_tcp_dns(answer_map(&[("routed.test", record)]));
     let yaml = format!(

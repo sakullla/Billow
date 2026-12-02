@@ -124,7 +124,7 @@ impl DesktopTun {
                 .to_string()
         })?;
         let physical = if tun.auto_detect_interface {
-            detect_default_route(platform)
+            detect_default_route_for_device(platform, &tun.device)
         } else {
             None
         };
@@ -512,6 +512,10 @@ fn plan_dns(
 
 /// Detect the physical default interface/gateway for `auto-detect-interface`.
 pub fn detect_default_route(platform: Platform) -> Option<DefaultRoute> {
+    detect_default_route_for_device(platform, "")
+}
+
+fn detect_default_route_for_device(platform: Platform, device: &str) -> Option<DefaultRoute> {
     match platform {
         Platform::Macos => command_output("/sbin/route", &["-n", "get", "default"])
             .and_then(|text| route_plan::parse_macos_default(&text)),
@@ -524,14 +528,14 @@ pub fn detect_default_route(platform: Platform) -> Option<DefaultRoute> {
         Platform::Windows => {
             let script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; \
                           $routes=Get-NetRoute -DestinationPrefix '0.0.0.0/0','::/0' -PolicyStore ActiveStore -ErrorAction SilentlyContinue; \
-                          $r=$routes | Sort-Object @{Expression={ $_.AddressFamily -ne 'IPv4' }}, \
-                              @{Expression={ [int]$_.RouteMetric + [int]$_.InterfaceMetric }} | Select-Object -First 1; \
-                          if ($r) { Write-Output ($r.InterfaceAlias + '|' + $r.NextHop) }";
+                          $routes | Where-Object { $_.State -ne 'Dead' } | Sort-Object @{Expression={ $_.AddressFamily -ne 'IPv4' }}, \
+                              @{Expression={ [int]$_.RouteMetric + [int]$_.InterfaceMetric }} | \
+                              ForEach-Object { Write-Output ($_.InterfaceAlias + '|' + $_.NextHop) }";
             command_output(
                 "powershell",
                 &["-NoProfile", "-NonInteractive", "-Command", script],
             )
-            .and_then(|text| route_plan::parse_windows_default(&text))
+            .and_then(|text| route_plan::windows_outbound_route(&text, device))
         }
     }
 }

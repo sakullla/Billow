@@ -910,18 +910,18 @@ where
 {
     let first_family = addrs[0].is_ipv4();
     let Some(split) = addrs.iter().position(|addr| addr.is_ipv4() != first_family) else {
-        return dial_direct_family(addrs, &connect).await;
+        return dial_tcp_in_order(addrs, &connect).await;
     };
     let (primary, secondary) = addrs.split_at(split);
     race_direct_families(
-        dial_direct_family(primary, &connect),
-        dial_direct_family(secondary, &connect),
+        dial_tcp_in_order(primary, &connect),
+        dial_tcp_in_order(secondary, &connect),
         prefer_primary,
     )
     .await
 }
 
-async fn dial_direct_family<T, Fut>(
+async fn dial_tcp_in_order<T, Fut>(
     addrs: &[SocketAddr],
     connect: &impl Fn(SocketAddr) -> Fut,
 ) -> Result<T, DialError>
@@ -1028,10 +1028,11 @@ pub(crate) async fn connect_tcp(server: &str, port: u16) -> Result<TcpStream, Di
                 .map_err(|source| DialError::Connect { addr: addr.to_string(), source })
         }
     };
+    let addresses = resolve_all(server, port).await?;
     let stream = if tcp_concurrent() {
-        race_tcp_candidates(&resolve_all(server, port).await?, &connect).await?
+        race_tcp_candidates(&addresses, &connect).await?
     } else {
-        connect(resolve(server, port).await?).await?
+        dial_tcp_in_order(&addresses, &connect).await?
     };
     let _ = stream.set_nodelay(true);
     Ok(stream)

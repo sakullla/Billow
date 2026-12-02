@@ -1075,12 +1075,21 @@ pub fn parse_linux_default(output: &str) -> Option<DefaultRoute> {
     Some(DefaultRoute { interface, gateway })
 }
 
+/// During restart, the previous Wintun default may still outrank the uplink.
+pub(super) fn windows_outbound_route(output: &str, device: &str) -> Option<DefaultRoute> {
+    let device = if device.is_empty() { "Billow" } else { device }.to_lowercase();
+    output.lines()
+        .filter(|line| line.contains('|'))
+        .filter_map(parse_windows_default)
+        .find(|route| route.interface.to_lowercase() != device)
+}
+
 /// Parse the PowerShell default-route probe on Windows. The probe emits
 /// `alias|gateway`; a two-line `route print` style answer is accepted too.
 pub fn parse_windows_default(output: &str) -> Option<DefaultRoute> {
     let mut lines = output.lines().map(str::trim).filter(|line| !line.is_empty());
     let first = lines.next()?;
-    let (interface, gateway) = match first.split_once('|') {
+    let (interface, gateway) = match first.rsplit_once('|') {
         Some((interface, gateway)) => (interface.trim(), gateway.trim()),
         None => (first, lines.next().unwrap_or("")),
     };
@@ -1096,6 +1105,14 @@ pub fn parse_windows_default(output: &str) -> Option<DefaultRoute> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_skips_its_own_default_on_restart() {
+        let routes = "Billow|198.18.0.2\r\n以太网 2|192.168.1.1\r\n";
+        assert_eq!(windows_outbound_route(routes, "").unwrap().interface, "以太网 2");
+        assert_eq!(windows_outbound_route("BÍLLOW|fd00::2", "Bíllow"), None);
+        assert_eq!(windows_outbound_route("Custom|198.18.0.2\nLTE|fe80::1", "custom").unwrap().interface, "LTE");
+    }
 
     fn base() -> TunConfig {
         TunConfig {

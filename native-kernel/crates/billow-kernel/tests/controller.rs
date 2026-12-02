@@ -1414,6 +1414,13 @@ rules:
     let loaded = billow_kernel::load_config(&config, "diagnostics").unwrap();
     let bus = billow_kernel::LogBus::new();
     billow_kernel::install_line_logger(tracing::Level::DEBUG, bus.clone(), false);
+    struct UnobservedField;
+    impl std::fmt::Debug for UnobservedField {
+        fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            panic!("formatted a log field with no active log consumer");
+        }
+    }
+    tracing::debug!(probe = ?UnobservedField);
     let (kernel, _) = Kernel::start_with_options(
         &loaded,
         None,

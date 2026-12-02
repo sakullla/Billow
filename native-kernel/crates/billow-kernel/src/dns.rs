@@ -2449,7 +2449,7 @@ pub struct DnsService {
     ipv6_timeout: Duration,
     main: Vec<NameServer>,
     fallback: Vec<NameServer>,
-    default: Vec<NameServer>,
+    default: Arc<[NameServer]>,
     proxy_server: Vec<NameServer>,
     direct: Vec<NameServer>,
     direct_follow_policy: bool,
@@ -2628,7 +2628,7 @@ impl DnsService {
             },
             main: config.nameserver.clone(),
             fallback: config.fallback.clone(),
-            default: config.default_nameserver.clone(),
+            default: Arc::from(config.default_nameserver.as_slice()),
             proxy_server: config.proxy_server_nameserver.clone(),
             direct: config.direct_nameserver.clone(),
             direct_follow_policy: config.direct_nameserver_follow_policy,
@@ -3615,7 +3615,7 @@ tokio::task_local! {
 
 #[derive(Clone)]
 struct ExchangeContext {
-    default: Vec<NameServer>,
+    default: Arc<[NameServer]>,
     general_ipv6: bool,
     ipv6_timeout: Duration,
     tls: Arc<ClientTls>,
@@ -3821,7 +3821,7 @@ impl ExchangeContext {
         // deadline. Dropping the set cancels slow exchanges, including on timeout.
         let mut pending = tokio::task::JoinSet::new();
         let context = Arc::new(self.clone());
-        for server in &self.default {
+        for server in self.default.iter() {
             let Ok(ip) = server.host.parse() else { continue };
             let addr = SocketAddr::new(ip, server.port);
             let server = server.clone();
@@ -4006,7 +4006,7 @@ impl ExchangeContext {
             DNS_TIMEOUT,
         )
         .await
-        .map_err(|e| format!("DNS QUIC handshake: {e}"))
+        .map_err(|e| format!("DNS QUIC handshake ({alpn} {addr}, server {}): {e}", server.host))
     }
 
     async fn exchange_doq(

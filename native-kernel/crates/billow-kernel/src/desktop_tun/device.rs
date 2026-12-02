@@ -498,7 +498,20 @@ mod platform {
     use super::{TunDevice, MAX_PACKET};
     use crate::config::TunConfig;
 
-    const WINTUN_RING_CAPACITY: u32 = 4 * 1024 * 1024;
+    // Wintun allocates both rings for the lifetime of a session. Leave room
+    // for a burst of 128 MTU-sized packets, including Wintun's record header.
+    fn ring_capacity(mtu: usize) -> u32 {
+        let record_size = (mtu + 4).next_multiple_of(4);
+        (record_size * 128).clamp(1 << 20, 4 << 20).next_power_of_two() as u32
+    }
+
+    #[test]
+    fn wintun_ring_scales_with_packet_size() {
+        assert_eq!(ring_capacity(1500), 1 << 20);
+        assert_eq!(ring_capacity(9000), 2 << 20);
+        assert_eq!(ring_capacity(65535), 4 << 20);
+    }
+
     const ERROR_NO_MORE_ITEMS: u32 = 259;
     const INFINITE: u32 = u32::MAX;
 
@@ -717,7 +730,7 @@ mod platform {
                 "desktop-tun: WintunCreateAdapter('{name}') failed (OS error {error}); run the kernel elevated and check the Wintun driver"
             ));
         }
-        let session = unsafe { (api.start)(adapter, WINTUN_RING_CAPACITY) };
+        let session = unsafe { (api.start)(adapter, ring_capacity(tun.effective_mtu())) };
         if session.is_null() {
             let error = unsafe { GetLastError() };
             unsafe { (api.close)(adapter) };

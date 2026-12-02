@@ -118,9 +118,9 @@ describe('store lifecycle', () => {
     },
   )
 
-  it('samples a connected iOS settings page less often and refreshes the live home view on return', async () => {
+  it.each(['ios', 'android'] as const)('samples a connected %s settings page less often and refreshes the home view on return', async (platform) => {
     const { store, state } = setup()
-    state.mockResolvedValue({ ...emptySnapshot(), platform: 'ios', connected: true, kernel_running: true,
+    state.mockResolvedValue({ ...emptySnapshot(), platform, connected: true, kernel_running: true,
       vpn: true, running_engine: 'rust', packet_session_state: 'connected', packet_controller_ready: true, ios_engines: [] })
     await store.start()
     await flushPromises()

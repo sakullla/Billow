@@ -77,6 +77,10 @@ impl LogBus {
     fn subscribe(&self) -> broadcast::Receiver<LogRecord> {
         self.sender.subscribe()
     }
+
+    pub(crate) fn has_subscribers(&self) -> bool {
+        self.sender.receiver_count() != 0
+    }
 }
 
 type BoxConn = Box<dyn ConnIo>;
