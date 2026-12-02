@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use serde::{Serialize, Serializer};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::broadcast;
@@ -715,7 +716,7 @@ impl Response {
         }
     }
 
-    fn json(status: u16, reason: &'static str, value: Value) -> Self {
+    fn json(status: u16, reason: &'static str, value: impl Serialize) -> Self {
         // Pinned `render.JSON` uses `json.Encoder`, which terminates every
         // body with a newline; keep byte-for-byte parity for clients that
         // compare lengths.
@@ -2290,36 +2291,44 @@ fn rule_providers_map(runtime: &crate::engine::RuntimeSnapshot) -> Map<String, V
 // /connections
 // ---------------------------------------------------------------------------
 
-fn connections_json(core: &ControlCore) -> Value {
-    let stats = core.counters.snapshot();
-    let dns_mode = core
-        .runtime
-        .snapshot()
-        .config
-        .dns
-        .enhanced_mode
-        .as_str()
-        .to_string();
-    let entries = core.connections.snapshot();
-    let connections = if entries.is_empty() {
-        Value::Null
-    } else {
-        Value::Array(
-            entries
-                .iter()
-                .map(|entry| connection_json(entry, &dns_mode))
-                .collect(),
-        )
-    };
-    json!({
-        "downloadTotal": stats.bytes_down,
-        "uploadTotal": stats.bytes_up,
-        "connections": connections,
-        "memory": rss_bytes(),
-    })
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectionsSnapshot {
+    connections: ConnectionRows,
+    download_total: u64,
+    memory: u64,
+    upload_total: u64,
 }
 
-fn connection_json(entry: &Arc<OpenConnection>, dns_mode: &str) -> Value {
+struct ConnectionRows {
+    entries: Vec<Arc<OpenConnection>>,
+    dns_mode: &'static str,
+}
+
+impl Serialize for ConnectionRows {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.entries.is_empty() {
+            return serializer.serialize_none();
+        }
+        // Format one row at a time without retaining a second tree of all metadata.
+        serializer.collect_seq(self.entries.iter().map(|entry| connection_json(entry, self.dns_mode)))
+    }
+}
+
+fn connections_json(core: &ControlCore) -> ConnectionsSnapshot {
+    let stats = core.counters.snapshot();
+    ConnectionsSnapshot {
+        connections: ConnectionRows {
+            entries: core.connections.snapshot(),
+            dns_mode: core.runtime.snapshot().config.dns.enhanced_mode.as_str(),
+        },
+        download_total: stats.bytes_down,
+        memory: rss_bytes(),
+        upload_total: stats.bytes_up,
+    }
+}
+
+fn connection_json(entry: &OpenConnection, dns_mode: &str) -> Value {
     let destination_ip = entry
         .destination_ip
         .map(|ip| ip.to_string())

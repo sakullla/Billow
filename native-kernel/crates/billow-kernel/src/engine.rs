@@ -2274,13 +2274,8 @@ async fn serve_request(
         counters.bytes_down.clone(),
     )
     .await;
-    let mut failed = relayed.up_error || relayed.down_error;
-    if relayed.lingering {
-        // The second direction exceeded `half_close_timeout` and was dropped.
-        failed = true;
-    }
     info!(session = id, target = %authority, bytes_up = relayed.bytes_up, bytes_down = relayed.bytes_down, "session closed");
-    if failed {
+    if relayed.failed {
         Err(SessionOutcome::Failed)
     } else {
         Ok(())
@@ -4074,9 +4069,7 @@ fn other_type(protocol: &crate::proxies::Protocol) -> &'static str {
 struct Relayed {
     bytes_up: u64,
     bytes_down: u64,
-    up_error: bool,
-    down_error: bool,
-    lingering: bool,
+    failed: bool,
 }
 
 /// Relay between the inbound client socket and its upstream transport (a direct
@@ -4115,42 +4108,28 @@ async fn relay(
     tokio::pin!(upload);
     tokio::pin!(download);
 
-    // Upload ends on the client's EOF / half-close; the download side keeps
-    // running while the client is still sending.
-    let mut download_done = false;
-    let mut down_error = false;
-    let up_error = loop {
-        tokio::select! {
-            error = &mut upload => break error,
-            error = &mut download, if !download_done => {
-                download_done = true;
-                down_error = error;
-            }
+    let failed = tokio::select! {
+        up_error = &mut upload => {
+            let down_error = tokio::time::timeout(linger, &mut download).await.unwrap_or(true);
+            up_error || down_error
         }
-    };
-    // After the first direction finished, the second one is cut once `linger`
-    // elapses: a stalled peer never keeps a session, a task and buffers alive.
-    let lingering = if download_done {
-        false
-    } else {
-        match tokio::time::timeout(linger, &mut download).await {
-            Ok(error) => {
-                down_error = error;
-                false
-            }
-            Err(_) => {
-                debug!("second direction exceeded half-close timeout");
-                down_error = true;
-                true
+        down_error = &mut download => {
+            // A server may finish its response while still receiving an upload.
+            // Release the session once the remaining direction stops making progress.
+            loop {
+                let previous = up_bytes.load(Ordering::Relaxed);
+                match tokio::time::timeout(linger, &mut upload).await {
+                    Ok(up_error) => break up_error || down_error,
+                    Err(_) if up_bytes.load(Ordering::Relaxed) != previous => continue,
+                    Err(_) => break true,
+                }
             }
         }
     };
     Relayed {
         bytes_up: up_bytes.load(Ordering::Relaxed),
         bytes_down: down_bytes.load(Ordering::Relaxed),
-        up_error,
-        down_error,
-        lingering,
+        failed,
     }
 }
 

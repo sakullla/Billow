@@ -114,8 +114,9 @@ fn real_main(args: Args) -> Result<ExitCode, String> {
         return run_android_tunnel(&args, &yaml, &base_dir, fd);
     }
     // Validate before starting threads so a rejected configuration exits non-zero with its explicit reason.
-    let loaded = billow_kernel::load_profile_config(&yaml, &args.config.display().to_string())
+    let mut loaded = billow_kernel::load_profile_config(&yaml, &args.config.display().to_string())
         .map_err(|e| format!("[{}] {e}", e.tag()))?;
+    drop(yaml);
     let max_level = match loaded.config.log_level.as_deref() {
         Some("silent") | Some("error") => tracing::Level::ERROR,
         Some("debug") => tracing::Level::DEBUG,
@@ -131,9 +132,8 @@ fn real_main(args: Args) -> Result<ExitCode, String> {
         tracing::info!("TUN is configured. This invocation has no --tun, so only the proxy listener starts.");
     }
 
-    let mut config = loaded.config.clone();
     if let Some(port) = args.port {
-        config.listen.set_port(port);
+        loaded.config.listen.set_port(port);
     }
     let options = billow_kernel::KernelOptions {
         cache_dir: args
@@ -143,15 +143,7 @@ fn real_main(args: Args) -> Result<ExitCode, String> {
         log_bus: Some(log_bus.clone()),
     };
     if args.check {
-        let (mut kernel, _) = start(
-            &billow_kernel::LoadedConfig {
-                config,
-                warnings: loaded.warnings.clone(),
-            },
-            &args,
-            &base_dir,
-            &options,
-        )?;
+        let (mut kernel, _) = start(loaded, &args, &base_dir, &options)?;
         println!("{}", kernel.identity().to_line());
         kernel.stop().map_err(|e| e.to_string())?;
         println!("configuration accepted");
@@ -159,14 +151,14 @@ fn real_main(args: Args) -> Result<ExitCode, String> {
     }
 
     #[cfg(feature = "desktop-tun")]
-    if args.tun && !config.tun.enable {
+    if args.tun && !loaded.config.tun.enable {
         return Err("desktop-tun: tun.enable is false; no device is created".to_string());
     }
     #[cfg(feature = "desktop-tun")]
     let desktop_tun_requested = args.tun;
     #[cfg(not(feature = "desktop-tun"))]
     let desktop_tun_requested = false;
-    if config.tun.enable && !desktop_tun_requested {
+    if loaded.config.tun.enable && !desktop_tun_requested {
         return Err(
             "[unsupported] tun.enable is true but this launch does not create a desktop TUN              (pass --tun on a desktop-tun build; Android uses --tun-fd and iOS uses the Packet Tunnel)"
                 .to_string(),
@@ -182,15 +174,7 @@ fn real_main(args: Args) -> Result<ExitCode, String> {
         .map_err(|e| e.to_string())?;
     let mut stop = runtime.block_on(StopSignals::install())?;
 
-    let (mut kernel, _) = start(
-        &billow_kernel::LoadedConfig {
-            config,
-            warnings: loaded.warnings.clone(),
-        },
-        &args,
-        &base_dir,
-        &options,
-    )?;
+    let (mut kernel, _) = start(loaded, &args, &base_dir, &options)?;
     #[cfg(feature = "desktop-tun")]
     kernel.configure_desktop_tun(billow_kernel::desktop_tun::DesktopTunOptions {
         tunnel: billow_kernel::tunnel::TunnelOptions {
@@ -443,7 +427,7 @@ fn json_string(value: &str) -> String {
 }
 
 fn start(
-    loaded: &billow_kernel::LoadedConfig,
+    loaded: billow_kernel::LoadedConfig,
     args: &Args,
     base_dir: &std::path::Path,
     options: &billow_kernel::KernelOptions,
@@ -454,7 +438,7 @@ fn start(
         ..Limits::default()
     };
     let (mut kernel, warnings) = Kernel::start_with_options(
-        loaded,
+        &loaded,
         args.geosite_dir.clone(),
         base_dir.to_path_buf(),
         limits,

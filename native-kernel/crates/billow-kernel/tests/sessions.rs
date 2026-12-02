@@ -374,6 +374,34 @@ async fn stalled_peer_after_half_close_is_dropped_after_linger() {
     assert!(running.kernel().stats().failed >= 1);
 }
 
+#[tokio::test]
+async fn upstream_eof_releases_an_idle_client_session() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (running, _) = Running::start(
+        &direct_config(),
+        Limits {
+            half_close_timeout: Duration::from_millis(400),
+            ..standard_limits()
+        },
+    );
+    let mut client = socks5_connect(running.proxy, "127.0.0.1", port).await.unwrap();
+    let (mut upstream, _) = listener.accept().await.unwrap();
+    upstream.shutdown().await.unwrap();
+    let mut byte = [0; 1];
+    assert_eq!(client.read(&mut byte).await.unwrap(), 0);
+    // Uploads that make progress may outlast the half-close timeout.
+    for n in 0..10 {
+        client.write_all(&[n]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), upstream.read_exact(&mut byte))
+            .await.unwrap().unwrap();
+        assert_eq!(byte, [n]);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(wait_until(Duration::from_secs(2), || running.kernel().stats().active == 0).await);
+    assert_eq!(running.kernel().stats().failed, 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn handshake_failures_are_reported_and_sessions_reclaimed() {
     let document = direct_config();

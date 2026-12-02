@@ -54,6 +54,9 @@ unsafe extern "system" {
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
     fn GetCurrentProcess() -> Handle;
     fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+    fn WaitForMultipleObjects(count: u32, handles: *const Handle, wait_all: i32, timeout: u32) -> u32;
+    fn CreateSemaphoreW(attributes: Handle, initial: i32, maximum: i32, name: *const u16) -> Handle;
+    fn ReleaseSemaphore(semaphore: Handle, count: i32, previous: *mut i32) -> i32;
     fn CreatePipe(read: *mut Handle, write: *mut Handle, attributes: Handle, size: u32) -> i32;
     fn DuplicateHandle(
         source: Handle,
@@ -76,6 +79,23 @@ unsafe extern "system" {
 
 pub fn is_admin() -> bool {
     unsafe { IsUserAnAdmin() != 0 }
+}
+
+// One signal per control record, even if several launches are queued before
+// the helper wakes. The final signal accompanies closure of the writer.
+fn command_semaphore() -> io::Result<OwnedHandle> {
+    let raw = unsafe { CreateSemaphoreW(std::ptr::null_mut(), 0, i32::MAX, std::ptr::null()) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+}
+
+fn signal_command(commands: &OwnedHandle) -> io::Result<()> {
+    if unsafe { ReleaseSemaphore(commands.as_raw_handle(), 1, std::ptr::null_mut()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn pipe() -> io::Result<(File, File)> {
@@ -123,6 +143,7 @@ fn default_engine() -> String {
 
 pub struct ElevatedKernel {
     process: OwnedHandle,
+    commands: OwnedHandle,
     input: Option<File>,
     output: Option<File>,
 }
@@ -141,14 +162,16 @@ impl ElevatedKernel {
     fn prepare_inner() -> io::Result<Self> {
         let (control_read, control_write) = pipe()?;
         let (output_read, output_write) = pipe()?;
+        let commands = command_semaphore()?;
         let exe = std::env::current_exe()?;
         let file: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
         // Paths and config never appear in the command line; the private pipe carries them.
         let args: Vec<u16> = format!(
-            "{HELPER} {} {} {}\0",
+            "{HELPER} {} {} {} {}\0",
             std::process::id(),
             control_read.as_raw_handle() as usize,
-            output_write.as_raw_handle() as usize
+            output_write.as_raw_handle() as usize,
+            commands.as_raw_handle() as usize
         )
         .encode_utf16()
         .collect();
@@ -176,6 +199,7 @@ impl ElevatedKernel {
         }
         let mut helper = Self {
             process: unsafe { OwnedHandle::from_raw_handle(info.process) },
+            commands,
             input: Some(control_write),
             output: Some(output_read),
         };
@@ -221,9 +245,15 @@ impl ElevatedKernel {
             .input
             .as_mut()
             .ok_or_else(|| io::Error::other("授权进程已关闭"))?;
-        serde_json::to_writer(&mut *input, &launch)?;
-        input.write_all(b"\n")?;
-        input.flush()
+        let mut request = serde_json::to_vec(&launch)?;
+        request.push(b'\n');
+        // Wake before writing: a long record can exceed the anonymous pipe buffer.
+        signal_command(&self.commands)?;
+        if let Err(error) = input.write_all(&request) {
+            self.input.take();
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn take_stdout(&mut self) -> Option<File> {
@@ -235,8 +265,9 @@ impl ElevatedKernel {
     }
 
     pub fn stop(&mut self) {
-        self.input.take();
-        // The helper checks the pipe and parent every 50 ms, then kills/waits its child.
+        if self.input.take().is_some() {
+            let _ = signal_command(&self.commands);
+        }
         unsafe {
             WaitForSingleObject(self.process.as_raw_handle(), 5_000);
         }
@@ -249,7 +280,7 @@ impl Drop for ElevatedKernel {
     }
 }
 
-fn duplicate(parent: &OwnedHandle, raw: usize) -> io::Result<File> {
+fn duplicate(parent: &OwnedHandle, raw: usize) -> io::Result<OwnedHandle> {
     if raw == 0 || raw == usize::MAX {
         return Err(io::Error::other("无效的管道句柄"));
     }
@@ -268,13 +299,15 @@ fn duplicate(parent: &OwnedHandle, raw: usize) -> io::Result<File> {
     {
         return Err(io::Error::last_os_error());
     }
-    Ok(unsafe { File::from_raw_handle(handle) })
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
-fn read_launch(reader: &mut BufReader<File>) -> io::Result<Launch> {
+fn read_launch(reader: &mut BufReader<File>) -> io::Result<Option<Launch>> {
     let mut line = String::new();
     // A launch contains only three paths. Bound allocation even on a malformed request.
-    (&mut *reader).take(128 * 1024).read_line(&mut line)?;
+    if (&mut *reader).take(128 * 1024).read_line(&mut line)? == 0 {
+        return Ok(None);
+    }
     let launch: Launch = serde_json::from_str(&line)?;
     if !launch.kernel.is_absolute()
         || !launch.home.is_absolute()
@@ -284,7 +317,7 @@ fn read_launch(reader: &mut BufReader<File>) -> io::Result<Launch> {
     {
         return Err(io::Error::other("内核启动路径无效"));
     }
-    Ok(launch)
+    Ok(Some(launch))
 }
 
 fn stop_child(child: &mut std::process::Child) {
@@ -292,40 +325,43 @@ fn stop_child(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-/// Runs one kernel at a time. Another launch request on the control pipe replaces the running
-/// kernel inside this elevated process, so restarting with TUN does not ask for UAC again.
-/// The helper still exits when its kernel exits, which is how the UI detects a kernel exit.
-fn supervise(parent: &OwnedHandle, input: File, output: &mut File) -> io::Result<()> {
+// The parent, child and control semaphore are all waitable kernel objects.
+fn wait_for_command(parent: Handle, commands: Handle, child: Option<Handle>) -> io::Result<bool> {
+    let handles = [parent, child.unwrap_or(commands), commands];
+    let count = if child.is_some() { 3 } else { 2 };
+    match unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, u32::MAX) } {
+        index if index < count => Ok(index == count - 1),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Runs one kernel at a time. A new command replaces it without another UAC
+/// prompt. Parent exit, child exit and control-pipe closure end the helper.
+fn supervise(
+    parent: &OwnedHandle,
+    commands: &OwnedHandle,
+    input: File,
+    output: &mut File,
+) -> io::Result<()> {
     output.write_all(READY)?;
     let mut reader = BufReader::new(input);
-    let mut launch = read_launch(&mut reader)?;
+    let mut child: Option<std::process::Child> = None;
     loop {
-        let mut child = spawn_kernel(&launch, output)?;
-        loop {
-            if child.try_wait()?.is_some() {
-                return Ok(());
-            }
-            let parent_alive =
-                unsafe { WaitForSingleObject(parent.as_raw_handle(), 50) == WAIT_TIMEOUT };
-            if !parent_alive {
-                stop_child(&mut child);
-                return Ok(());
-            }
-            match available(reader.get_ref()) {
-                // Control pipe closed: the UI stopped the kernel or went away.
-                Err(_) => {
-                    stop_child(&mut child);
-                    return Ok(());
-                }
-                Ok(0) if reader.buffer().is_empty() => {}
-                Ok(_) => {
-                    // The previous kernel must release its ports before the next one binds.
-                    stop_child(&mut child);
-                    launch = read_launch(&mut reader)?;
-                    break;
-                }
-            }
+        let command = wait_for_command(
+            parent.as_raw_handle(),
+            commands.as_raw_handle(),
+            child.as_ref().map(AsRawHandle::as_raw_handle),
+        );
+        if let Some(mut previous) = child.take() {
+            stop_child(&mut previous);
         }
+        if !command? {
+            return Ok(());
+        }
+        let Some(launch) = read_launch(&mut reader)? else {
+            return Ok(());
+        };
+        child = Some(spawn_kernel(&launch, output)?);
     }
 }
 
@@ -361,7 +397,7 @@ pub fn run_helper_if_requested() -> bool {
     }
     crate::shutdown::configure_helper_process();
     let run = || -> io::Result<()> {
-        if !is_admin() || args.len() != 5 {
+        if !is_admin() || args.len() != 6 {
             return Err(io::Error::other("授权参数无效"));
         }
         let pid: u32 = args[2].parse().map_err(io::Error::other)?;
@@ -373,9 +409,10 @@ pub fn run_helper_if_requested() -> bool {
             return Err(io::Error::last_os_error());
         }
         let parent = unsafe { OwnedHandle::from_raw_handle(raw) };
-        let input = duplicate(&parent, args[3].parse().map_err(io::Error::other)?)?;
-        let mut output = duplicate(&parent, args[4].parse().map_err(io::Error::other)?)?;
-        if let Err(error) = supervise(&parent, input, &mut output) {
+        let input = duplicate(&parent, args[3].parse().map_err(io::Error::other)?)?.into();
+        let mut output = duplicate(&parent, args[4].parse().map_err(io::Error::other)?)?.into();
+        let commands = duplicate(&parent, args[5].parse().map_err(io::Error::other)?)?;
+        if let Err(error) = supervise(&parent, &commands, input, &mut output) {
             let message =
                 serde_json::json!({"type": "error", "payload": format!("Start TUN: {error}")});
             let _ = writeln!(output, "{message}");
@@ -395,6 +432,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn queued_launches_wake_individually_and_process_exit_takes_priority() {
+        let parent = command_semaphore().unwrap();
+        let child = command_semaphore().unwrap();
+        let commands = command_semaphore().unwrap();
+        let wait = |child| wait_for_command(parent.as_raw_handle(), commands.as_raw_handle(), child).unwrap();
+
+        signal_command(&commands).unwrap();
+        signal_command(&commands).unwrap();
+        assert!(wait(None));
+        assert!(wait(Some(child.as_raw_handle())));
+        assert_eq!(unsafe { WaitForSingleObject(commands.as_raw_handle(), 0) }, WAIT_TIMEOUT);
+
+        signal_command(&commands).unwrap();
+        signal_command(&child).unwrap();
+        assert!(!wait(Some(child.as_raw_handle())));
+        signal_command(&parent).unwrap();
+        assert!(!wait(None));
+        assert!(wait(None));
+    }
+
+    #[test]
     fn pipes_have_explicit_lifetimes_and_detect_a_closed_writer() {
         let (mut read, mut write) = pipe().unwrap();
         assert_eq!(available(&read).unwrap(), 0);
@@ -405,5 +463,6 @@ mod tests {
         assert_eq!(&bytes, READY);
         drop(write);
         assert!(available(&read).is_err());
+        assert!(read_launch(&mut BufReader::new(read)).unwrap().is_none());
     }
 }
