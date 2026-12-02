@@ -79,6 +79,9 @@ impl SavedTiming {
             mean: self.mean,
             best: self.best,
             recent: self.recent,
+            order: 0,
+            previous_order: 0,
+            slow_since: None,
         })
     }
 }
@@ -123,8 +126,7 @@ impl SavedQuality {
             updated: moment(now, 0, offline_ms)?,
             dial: t(&self.dial),
             response: t(&self.response),
-            response_order: 0,
-            response_slow_since: None,
+            last_trial: 0,
             transfer: t(&self.transfer),
             failures: self.failures,
             last_failure: self.last_failure.and_then(|d| moment(now, d, offline_ms)),

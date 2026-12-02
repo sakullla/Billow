@@ -300,6 +300,9 @@ struct Timing {
     mean: f64,
     best: f64,
     recent: [f64; 3],
+    order: u64,
+    previous_order: u64,
+    slow_since: Option<u64>,
 }
 
 impl Timing {
@@ -363,8 +366,15 @@ impl Timing {
         })
     }
 
-    fn provisional(&self, now: Instant) -> Option<f64> {
-        (self.samples > 0 && self.samples < MIN_SAMPLES && self.fresh(now)).then_some(self.mean)
+    fn record_business(&mut self, elapsed: Duration, now: Instant, order: u64, margin_ms: f64) {
+        self.record(elapsed, now);
+        self.previous_order = self.order;
+        self.order = order;
+        if self.known(now).is_some_and(|ms| ms > self.best * 2.0 + margin_ms) {
+            self.slow_since.get_or_insert(order);
+        } else {
+            self.slow_since = None;
+        }
     }
 }
 
@@ -373,11 +383,10 @@ struct Quality {
     updated: Instant,
     dial: Timing,
     response: Timing,
-    // Sequence numbers order real responses even when the clock is coarse.
-    // A new run reevaluates these transient comparisons from fresh traffic.
-    response_order: u64,
-    response_slow_since: Option<u64>,
     transfer: Timing,
+    // Set by an actual exploratory connection. Further bulk comparisons need
+    // comparable downstream bytes observed after this point, on any exit.
+    last_trial: u64,
     failures: u32,
     last_failure: Option<Instant>,
     last_silence: Option<Instant>,
@@ -391,8 +400,7 @@ impl Quality {
             updated: now,
             dial: Default::default(),
             response: Default::default(),
-            response_order: 0,
-            response_slow_since: None,
+            last_trial: 0,
             transfer: Default::default(),
             failures: 0,
             last_failure: None,
@@ -411,15 +419,7 @@ impl Quality {
             SmartObservation::FirstResponse(d) => {
                 self.uses = self.recent_uses(now) + 1.0;
                 self.last_use = Some(now);
-                self.response.record(d, now);
-                self.response_order = order;
-                if self.response.known(now)
-                    .is_some_and(|ms| ms > self.response.best * 2.0 + 20.0)
-                {
-                    self.response_slow_since.get_or_insert(order);
-                } else {
-                    self.response_slow_since = None;
-                }
+                self.response.record_business(d, now, order, 20.0);
                 self.failures = 0;
                 self.last_failure = None;
                 self.last_silence = None;
@@ -443,8 +443,8 @@ impl Quality {
                 }
             }
             SmartObservation::Transfer { bytes, elapsed } if bytes >= 1024 * 1024 => {
-                self.transfer
-                    .record(elapsed.mul_f64((1024.0 * 1024.0) / bytes as f64), now);
+                let per_mib = elapsed.mul_f64((1024.0 * 1024.0) / bytes as f64);
+                self.transfer.record_business(per_mib, now, order, 50.0);
             }
             SmartObservation::DialReady(d) => self.dial.record(d, now),
             SmartObservation::TargetFailure | SmartObservation::ProxyFailure => {
@@ -491,23 +491,74 @@ pub(super) struct OptionRoute {
     pub probe_delay: u16,
 }
 
+#[derive(Default)]
+struct StageEvidence {
+    known: Option<f64>,
+    confirmed: Option<f64>,
+    recent_upper: f64,
+    latest: Option<f64>,
+    samples: u32,
+    order: u64,
+    previous_order: u64,
+    slow_since: Option<u64>,
+}
+
+impl StageEvidence {
+    fn new(timing: Option<&Timing>, now: Instant) -> Self {
+        let Some(t) = timing.filter(|t| t.fresh(now)) else {
+            return Self::default();
+        };
+        Self {
+            known: t.known(now),
+            confirmed: t.confirmed(now),
+            recent_upper: t.recent[0].max(t.recent[1]),
+            latest: Some(t.recent[0]),
+            samples: t.samples,
+            order: t.order,
+            previous_order: t.previous_order,
+            slow_since: t.slow_since,
+        }
+    }
+
+    fn confirmed_against(&self, incumbent: &Self) -> Option<f64> {
+        // Two comparable outcomes after the onset supersede measurements from
+        // before the path changed. Both must support promotion.
+        if incumbent.slow_since.is_some_and(|since| self.previous_order >= since) {
+            Some(self.recent_upper)
+        } else {
+            self.confirmed
+        }
+    }
+
+    fn needs_trial(&self, incumbent: &Self, warmup: bool, degraded: bool, budget: bool) -> bool {
+        // A deterioration invalidates comparisons taken before its onset,
+        // whether the challenger previously had one sample or a hundred.
+        if incumbent.slow_since.is_some_and(|since| {
+            self.order < since
+                || (self.previous_order < since && improves(self.latest, incumbent.known))
+        }) {
+            return true;
+        }
+        if self.known.is_some() {
+            return false;
+        }
+        match self.latest {
+            Some(_) => (budget || degraded) && improves(self.latest, incumbent.known),
+            None => warmup || degraded,
+        }
+    }
+}
+
 struct Rated {
     index: usize,
     id: RouteId,
     cooling: bool,
     retry: bool,
-    response: Option<f64>,
-    response_samples: u32,
-    response_order: u64,
-    response_slow_since: Option<u64>,
-    last_response: Option<f64>,
-    provisional_response: Option<f64>,
-    confirmed_response: Option<f64>,
-    transfer: Option<f64>,
-    provisional_transfer: Option<f64>,
-    confirmed_transfer: Option<f64>,
+    response: StageEvidence,
+    transfer: StageEvidence,
+    response_degraded: bool,
     transfer_degraded: bool,
-    degraded: bool,
+    last_trial: u64,
     prior: f64,
     dial_baseline: Option<Duration>,
 }
@@ -1017,18 +1068,14 @@ impl SmartState {
                 .peek(&(scope.clone(), dest.host.clone(), id.clone()))
                 .filter(fresh);
             let node = self.nodes.peek(&(scope.clone(), id.clone())).filter(fresh);
-            let response = host.and_then(|q| q.response.known(now));
-            let transfer = host.and_then(|q| q.transfer.known(now));
+            let response = StageEvidence::new(host.map(|q| &q.response), now);
+            let transfer = StageEvidence::new(host.map(|q| &q.transfer), now);
             let transfer_degraded = host.is_some_and(|q| {
-                transfer.is_some_and(|ms| ms > (q.transfer.best * 2.0 + 50.0).min(1000.0))
+                transfer.known.is_some_and(|ms| ms > (q.transfer.best * 2.0 + 50.0).min(1000.0))
             });
-            let degraded = transfer_degraded || host.is_some_and(|q| {
-                // Compare like measurements against the member's observed best
-                // across sites. A cold, consistently slow first route may have
-                // no comparison yet, so use a conservative exploration trigger.
+            let response_degraded = host.is_some_and(|q| {
                 let reference = node.map(|n| n.response.best).unwrap_or(q.response.best);
-                response.is_some_and(|ms| ms > (reference * 2.0 + 20.0).min(400.0))
-
+                response.known.is_some_and(|ms| ms > (reference * 2.0 + 20.0).min(400.0))
             });
             let cooling =
                 host.is_some_and(|q| q.cooling(now)) || node.is_some_and(|q| q.cooling(now));
@@ -1043,19 +1090,10 @@ impl SmartState {
                 cooling,
                 retry,
                 response,
-                provisional_response: host.and_then(|q| q.response.provisional(now)),
-                confirmed_response: host.and_then(|q| q.response.confirmed(now)),
-                response_order: host.map_or(0, |q| q.response_order),
-                response_slow_since: host.and_then(|q| q.response_slow_since),
-                last_response: host.filter(|_| response.is_some()).map(|q| q.response.recent[0]),
-                response_samples: host
-                    .filter(|_| response.is_some())
-                    .map_or(0, |q| q.response.samples),
                 transfer,
-                provisional_transfer: host.and_then(|q| q.transfer.provisional(now)),
-                confirmed_transfer: host.and_then(|q| q.transfer.confirmed(now)),
+                response_degraded,
                 transfer_degraded,
-                degraded,
+                last_trial: host.map_or(0, |q| q.last_trial),
                 prior: if opt.probe_alive {
                     prior
                 } else {
@@ -1105,44 +1143,32 @@ impl SmartState {
                     // Many short responses also say nothing about bulk throughput.
                     let budget = exploration_trials < MAX_WARMUP_TRIALS;
                     let compare_response = budget
-                        && current.response.is_some_and(|ms| ms >= PATH_CHANGE_MARGIN_MS)
-                        && current.response_samples >= WARMUP_SPACING * (exploration_trials + 1)
-                        && current.response_samples <= WARMUP_SPACING * (MAX_WARMUP_TRIALS + 1);
+                        && current.response.known.is_some_and(|ms| ms >= PATH_CHANGE_MARGIN_MS)
+                        && current.response.samples >= WARMUP_SPACING * (exploration_trials + 1)
+                        && current.response.samples <= WARMUP_SPACING * (MAX_WARMUP_TRIALS + 1);
                     let compare_transfer = budget
-                        && current.transfer.is_some_and(|ms| ms >= PATH_CHANGE_MARGIN_MS);
+                        && current.transfer.known.is_some_and(|ms| ms >= PATH_CHANGE_MARGIN_MS);
+                    // The next request's size is unknown. A completed short
+                    // flow cannot renew a bulk trial; only new bulk evidence can.
+                    let last_trial = rated.iter().map(|r| r.last_trial).max().unwrap_or(0);
+                    let latest_bulk = rated.iter().map(|r| r.transfer.order).max().unwrap_or(0);
+                    let bulk_available = last_trial == 0 || latest_bulk > last_trial;
                     if let Some(candidate) = rated.iter().find(|r| {
                         if r.cooling || r.index == current.index
                             || options[r.index].plan.primary.rejected()
                         {
                             return false;
                         }
-                        // First-response evidence cannot settle a bulk comparison.
-                        if r.transfer.is_none()
-                            && (current.transfer_degraded
-                                || (budget && improves(r.provisional_transfer, current.transfer))
-                                || (compare_transfer && r.provisional_transfer.is_none()))
-                        {
-                            return true;
-                        }
-                        if r.response.is_some() {
-                            // Recheck a formerly poor route once when genuine
-                            // deterioration makes its old comparison obsolete.
-                            // Confirm a promising result while history catches up.
-                            return current.response_slow_since.is_some_and(|since| {
-                                !improves(current.transfer, r.transfer)
-                                    && (r.response_order < since
-                                        || improves(r.last_response, current.response))
-                            });
-                        }
-                        // A single completed trial can rule out an unpromising
-                        // repeat, but cannot promote the alternative. Recompare
-                        // when the incumbent's recent performance changes.
-                        match r.provisional_response {
-                            Some(first) => {
-                                (budget || current.degraded) && improves(Some(first), current.response)
-                            }
-                            None => current.degraded || compare_response,
-                        }
+                        let confirm_shared_bulk = current.transfer_degraded
+                            && r.transfer.samples == 1
+                            && !improves(r.transfer.latest, current.transfer.known)
+                            && !improves(current.transfer.known, r.transfer.latest);
+                        (bulk_available && (confirm_shared_bulk || r.transfer.needs_trial(
+                            &current.transfer, compare_transfer, current.transfer_degraded, budget,
+                        ))) || (!improves(current.transfer.known, r.transfer.known)
+                            && r.response.needs_trial(
+                                &current.response, compare_response, current.response_degraded, budget,
+                            ))
                     }) {
                         best = candidate;
                         reason = SmartReason::Explore;
@@ -1193,14 +1219,14 @@ impl SmartState {
                 },
             );
         }
-        let shared_slow = rated.len() > 1 && rated.iter().all(|route| route.degraded && !route.cooling);
+        let shared_slow = rated.len() > 1 && rated.iter().all(|r| (r.response_degraded || r.transfer_degraded) && !r.cooling);
         let mk_token = |r: &Rated, reason| SmartToken {
             shared_slow,
             group: scope.group.clone(),
             member: r.id.member.clone(),
             reason,
             dial_baseline: r.dial_baseline,
-            response_baseline: r.response.map(|ms| Duration::from_secs_f64(ms / 1000.0)),
+            response_baseline: r.response.known.map(|ms| Duration::from_secs_f64(ms / 1000.0)),
             scope: scope.clone(),
             destinations: dest.clone(),
             route: r.id.clone(),
@@ -1349,10 +1375,10 @@ impl SmartState {
                 current.trial = None;
             }
         }
-        let order = if matches!(observation, SmartObservation::FirstResponse(_)) {
-            self.next_revision()
-        } else {
-            0
+        let order = match observation {
+            SmartObservation::FirstResponse(_) | SmartObservation::Transfer { .. } => self.next_revision(),
+            SmartObservation::DialReady(_) if token.reason == SmartReason::Explore => self.next_revision(),
+            _ => 0,
         };
         let host = self.hosts.get_or_insert_mut(
             (
@@ -1363,6 +1389,11 @@ impl SmartState {
             || Quality::new(now),
         );
         host.update(observation, now, order);
+        if token.reason == SmartReason::Explore
+            && matches!(observation, SmartObservation::DialReady(_) | SmartObservation::FirstResponse(_))
+        {
+            host.last_trial = order;
+        }
         if !matches!(observation, SmartObservation::TargetFailure | SmartObservation::UdpSilence(_)) {
             let node = self
                 .nodes
@@ -1383,12 +1414,12 @@ fn improves(other: Option<f64>, base: Option<f64>) -> bool {
 
 fn materially_faster(candidate: &Rated, current: &Rated) -> bool {
     // A faster handshake alone must not pull a known slow-transfer path back.
-    !improves(current.transfer, candidate.transfer)
-        && !improves(current.response, candidate.response)
-        && (improves(candidate.confirmed_transfer, current.transfer)
-            || improves(candidate.confirmed_response, current.response))
+    !improves(current.transfer.known, candidate.transfer.known)
+        && !improves(current.response.known, candidate.response.known)
+        && (improves(candidate.transfer.confirmed_against(&current.transfer), current.transfer.known)
+            || improves(candidate.response.confirmed_against(&current.response), current.response.known))
 }
 
 fn measured_cost(r: &Rated) -> f64 {
-    r.transfer.unwrap_or(0.0) + r.response.unwrap_or(r.prior)
+    r.transfer.known.unwrap_or(0.0) + r.response.known.unwrap_or(r.prior)
 }

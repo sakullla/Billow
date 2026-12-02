@@ -2204,6 +2204,113 @@ fn smart_rechecks_a_known_slow_alternative_when_the_incumbent_later_degrades() {
 }
 
 #[test]
+fn smart_rechecks_an_old_slow_trial_after_sustained_first_response_degradation() {
+    use billow_kernel::groups::SmartObservation::FirstResponse;
+    let dir = temp_dir("smart-stale-first-trial");
+    let mut kernel = smart_fixture(&dir);
+    let groups = kernel.groups();
+    let pick = || smart_plan(&groups, "Daily", "pay.example.org", false).primary;
+    let mut trials = 0;
+    for _ in 0..32 {
+        let flow = pick();
+        let ms = if flow.leaf == "A" {
+            50
+        } else {
+            trials += 1;
+            230
+        };
+        groups.observe_smart(&flow, FirstResponse(Duration::from_millis(ms)));
+    }
+    assert_eq!(trials, 1);
+    for _ in 0..32 {
+        let flow = pick();
+        let ms = if flow.leaf == "A" { 160 } else { 5 };
+        groups.observe_smart(&flow, FirstResponse(Duration::from_millis(ms)));
+    }
+    assert_eq!(pick().leaf, "B");
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn smart_rechecks_mature_bulk_history_when_limits_reverse() {
+    use billow_kernel::groups::SmartObservation::{FirstResponse, Transfer};
+    let dir = temp_dir("smart-bulk-reversal");
+    let mut kernel = smart_fixture(&dir);
+    let groups = kernel.groups();
+    let pick = || smart_plan(&groups, "Daily", "media.example.org", false).primary;
+    for (a, b, expected) in [(130, 10, "B"), (6, 128, "A")] {
+        for _ in 0..32 {
+            let flow = pick();
+            groups.observe_smart(&flow, FirstResponse(Duration::from_millis(2)));
+            let ms = if flow.leaf == "A" { a } else { b };
+            groups.observe_smart(
+                &flow,
+                Transfer {
+                    bytes: 1024 * 1024,
+                    elapsed: Duration::from_millis(ms),
+                },
+            );
+        }
+        assert_eq!(pick().leaf, expected);
+    }
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn smart_small_responses_do_not_renew_an_unfinished_bulk_comparison() {
+    use billow_kernel::groups::SmartObservation::{FirstResponse, Transfer};
+    let dir = temp_dir("smart-unmeasured-trial");
+    let mut kernel = smart_fixture(&dir);
+    let groups = kernel.groups();
+    let pick = || smart_plan(&groups, "Daily", "pay.example.org", false).primary;
+    for ms in [5; 12].into_iter().chain([160, 160]) {
+        let flow = pick();
+        assert_eq!(flow.leaf, "A");
+        groups.observe_smart(&flow, FirstResponse(Duration::from_millis(2)));
+        groups.observe_smart(
+            &flow,
+            Transfer {
+                bytes: 1024 * 1024,
+                elapsed: Duration::from_millis(ms),
+            },
+        );
+    }
+    let mut bulk_trials = 0;
+    for _ in 0..36 {
+        let flow = pick();
+        if flow.leaf == "B" {
+            bulk_trials += 1;
+        }
+        groups.observe_smart(&flow, FirstResponse(Duration::from_millis(2)));
+        groups.observe_smart(
+            &flow,
+            Transfer {
+                bytes: 1,
+                elapsed: Duration::from_millis(2),
+            },
+        );
+    }
+    assert_eq!(bulk_trials, 1);
+    for _ in 0..16 {
+        let flow = pick();
+        let ms = if flow.leaf == "A" { 160 } else { 5 };
+        groups.observe_smart(&flow, FirstResponse(Duration::from_millis(2)));
+        groups.observe_smart(
+            &flow,
+            Transfer {
+                bytes: 1024 * 1024,
+                elapsed: Duration::from_millis(ms),
+            },
+        );
+    }
+    assert_eq!(pick().leaf, "B");
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn smart_near_instant_login_burst_preserves_the_incumbent_for_the_following_request() {
     use billow_kernel::groups::{SmartObservation::FirstResponse, SmartReason};
     let dir = temp_dir("smart-fast-login");
