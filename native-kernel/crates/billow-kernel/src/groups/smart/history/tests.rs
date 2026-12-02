@@ -175,6 +175,113 @@ fn smart_history_clear_fences_other_process_tokens_and_queued_writes() {
     assert_eq!(plan(&mut after, PRIVATE_SITE, "B", 1002).primary.leaf, "A");
 }
 
+fn affinity_row(at: u64, trials: u32) -> Row {
+    Row {
+        revision: 0,
+        facts: vec![],
+        at,
+        value: Value::Affinity {
+            route: "0".repeat(32),
+            trials,
+        },
+    }
+}
+
+#[test]
+fn smart_history_retry_keeps_concurrent_replacement_until_its_own_commit() {
+    let d = Sandbox::new();
+    let (h, _) = History::open(&d.0, PROFILE, [1; 32]).unwrap();
+    let dir = folder(&d.0);
+    let lock = guard(&dir).unwrap();
+    let key = "b".repeat(32);
+    let now = millis();
+    h.writer.put(h.epoch, key.clone(), affinity_row(now, 1));
+    for _ in 0..2 {
+        assert_eq!(h.flush().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(h.failed());
+        assert_eq!(h.writer.batch().rows.len(), 1);
+    }
+
+    let writer = h.writer.clone();
+    let commit = thread::spawn(move || writer.flush());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Arc::strong_count(h.writer.batch().rows.peek(&key).unwrap()) == 1 {
+        assert!(
+            Instant::now() < deadline,
+            "flush never captured the first revision"
+        );
+        thread::yield_now();
+    }
+    h.writer.put(h.epoch, key.clone(), affinity_row(now, 2));
+    h.writer.put(h.epoch, key.clone(), affinity_row(now - 1, 3));
+    h.writer.put(h.epoch.wrapping_sub(1), key.clone(), affinity_row(now, 4));
+    drop(lock);
+    commit.join().unwrap().unwrap();
+    assert!(!h.failed());
+    assert_eq!(h.writer.batch().rows.len(), 1);
+    assert!(matches!(
+        read_rows(&dir, h.epoch).unwrap()[&key].value,
+        Value::Affinity { trials: 1, .. }
+    ));
+    h.flush().unwrap();
+    assert!(h.writer.batch().rows.is_empty());
+    assert!(matches!(
+        read_rows(&dir, h.epoch).unwrap()[&key].value,
+        Value::Affinity { trials: 2, .. }
+    ));
+}
+
+#[test]
+fn smart_history_failed_batch_retires_after_clear_or_new_owner() {
+    for change_owner in [false, true] {
+        let d = Sandbox::new();
+        let (old, _) = History::open(&d.0, PROFILE, [1; 32]).unwrap();
+        let key = "b".repeat(32);
+        let now = millis();
+        old.writer.put(old.epoch, key.clone(), affinity_row(now, 1));
+        let lock = guard(&folder(&d.0)).unwrap();
+        assert!(old.flush().is_err());
+        drop(lock);
+        let (mut current, _) =
+            History::open(&d.0, PROFILE, [if change_owner { 2 } else { 1 }; 32]).unwrap();
+        if !change_owner {
+            current.clear(true).unwrap();
+        }
+        current
+            .writer
+            .put(current.epoch, key.clone(), affinity_row(now - 1, 2));
+        current.flush().unwrap();
+        old.flush().unwrap();
+        assert!(!old.failed());
+        assert!(old.writer.batch().rows.is_empty());
+        assert!(matches!(
+            read_rows(&folder(&d.0), current.epoch).unwrap()[&key].value,
+            Value::Affinity { trials: 2, .. }
+        ));
+    }
+}
+
+#[test]
+fn smart_history_missing_owner_keeps_dirty_evidence_until_verified() {
+    let d = Sandbox::new();
+    let (h, _) = History::open(&d.0, PROFILE, [1; 32]).unwrap();
+    let dir = folder(&d.0);
+    let marker = dir.join("members");
+    let saved = fs::read(&marker).unwrap();
+    let key = "b".repeat(32);
+    fs::remove_file(&marker).unwrap();
+    h.writer
+        .put(h.epoch, key.clone(), affinity_row(millis(), 2));
+    assert_eq!(h.flush().unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert_eq!(h.writer.batch().rows.len(), 1);
+    fs::write(&marker, saved).unwrap();
+    h.flush().unwrap();
+    assert!(matches!(
+        read_rows(&dir, h.epoch).unwrap()[&key].value,
+        Value::Affinity { trials: 2, .. }
+    ));
+}
+
 #[test]
 fn smart_history_older_writer_merges_only_touched_keys_and_never_rolls_back_newer_records() {
     let d = Sandbox::new();
@@ -183,17 +290,15 @@ fn smart_history_older_writer_merges_only_touched_keys_and_never_rolls_back_newe
     let a = "a".repeat(32);
     let b = "b".repeat(32);
     let now = millis();
-    let entry = |at, trials| Row {
-        facts: vec![],
-        at,
-        value: Value::Affinity {
-            route: "0".repeat(32),
-            trials,
-        },
-    };
-    first.writer.put(first.epoch, a.clone(), entry(now - 3, 1));
-    first.writer.put(first.epoch, b.clone(), entry(now - 1, 3));
-    second.writer.put(second.epoch, a.clone(), entry(now, 2));
+    first
+        .writer
+        .put(first.epoch, a.clone(), affinity_row(now, 1));
+    first
+        .writer
+        .put(first.epoch, b.clone(), affinity_row(now - 1, 3));
+    second
+        .writer
+        .put(second.epoch, a.clone(), affinity_row(now, 2));
     second.flush().unwrap();
     first.flush().unwrap();
     let (reopened, _) = History::open(&d.0, PROFILE, [1; 32]).unwrap();
@@ -212,6 +317,7 @@ fn smart_history_eviction_expiration_and_damage_are_bounded() {
             epoch,
             format!("{n:032x}"),
             Row {
+                revision: 0,
                 facts: vec![],
                 at: now,
                 value: Value::Affinity {
@@ -231,6 +337,7 @@ fn smart_history_eviction_expiration_and_damage_are_bounded() {
     malformed.insert(
         malformed_key,
         Row {
+            revision: 0,
             facts: vec![],
             at: now,
             value: Value::Affinity {
@@ -608,6 +715,7 @@ fn smart_history_nested_evidence_evicts_by_bytes_as_well_as_count() {
             h.epoch,
             format!("{n:032x}"),
             Row {
+                revision: 0,
                 at: now - MAX_ROWS as u64 + n as u64,
                 facts: vec!["a".repeat(32); 64],
                 value: Value::Affinity {

@@ -23,6 +23,7 @@ const QUARANTINED: u64 = 1 << 63;
 const MAX_ROWS: usize = 512;
 const MAX_FILE: usize = 512 * 1024;
 const BATCH_DELAY: Duration = Duration::from_secs(5);
+const RETRY_DELAY: Duration = Duration::from_secs(60);
 
 type Key = String;
 type Rows = BTreeMap<Key, Row>;
@@ -143,10 +144,16 @@ struct Row {
     #[serde(default)]
     facts: Vec<Key>,
     at: u64,
+    #[serde(default)]
+    revision: u64,
     value: Value,
 }
 
 impl Row {
+    fn supersedes(&self, old: &Self) -> bool {
+        (self.at, self.revision) > (old.at, old.revision)
+    }
+
     fn offline_ms(&self, wall: u64) -> Option<u64> {
         wall.checked_sub(self.at)
             .filter(|d| *d < HISTORY_TTL.as_millis() as u64)
@@ -154,7 +161,7 @@ impl Row {
 }
 
 // Stable source time ordering prevents a delayed writer from replacing newer
-// evidence when two processes use one profile. Equal timestamps keep the
+// evidence when two processes use one profile. Equal revisions keep the
 // committed row. The cache is a recent hint, not a cross-process event log.
 #[derive(Serialize, Deserialize)]
 struct Snapshot {
@@ -458,12 +465,18 @@ impl Backing {
         }
         Ok(epoch)
     }
-    fn merge(&self, epoch: u64, updates: &Rows) -> io::Result<()> {
+    fn merge(&self, epoch: u64, updates: &[(Key, Arc<Row>)]) -> io::Result<()> {
         let _lock = guard(&self.dir)?;
         if epoch & QUARANTINED != 0 || self.current() != epoch {
             return Ok(());
         }
-        if !self.matches_members()? {
+        let owner = self.recorded_members()?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Smart history owner is unreadable",
+            )
+        })?;
+        if owner != self.member_key() {
             return Ok(());
         }
         // A corrupt snapshot cannot be trusted. Cold start with the new
@@ -473,8 +486,8 @@ impl Backing {
             result => result?,
         };
         for (k, r) in updates {
-            if rows.get(k).is_none_or(|old| old.at < r.at) {
-                rows.insert(k.clone(), r.clone());
+            if rows.get(k).is_none_or(|old| r.supersedes(old)) {
+                rows.insert(k.clone(), r.as_ref().clone());
             }
         }
         prune(&mut rows, millis());
@@ -484,7 +497,8 @@ impl Backing {
 
 struct Pending {
     epoch: u64,
-    rows: lru::LruCache<Key, Row>,
+    rows: lru::LruCache<Key, Arc<Row>>,
+    last_revision: u64,
     stop: bool,
     failed: bool,
 }
@@ -503,19 +517,34 @@ impl Writer {
     fn batch(&self) -> MutexGuard<'_, Pending> {
         self.batch.lock().unwrap_or_else(|e| e.into_inner())
     }
-    fn put(&self, epoch: u64, key: Key, row: Row) {
-        if self.disabled.load(Ordering::Acquire) {
+    fn put(&self, epoch: u64, key: Key, mut row: Row) {
+        let mut batch = self.batch();
+        if self.disabled.load(Ordering::Acquire)
+            || epoch & QUARANTINED != 0
+            || epoch != self.backing.current()
+        {
             return;
         }
-        let mut batch = self.batch();
         if batch.epoch != epoch {
             batch.rows.clear();
             batch.epoch = epoch;
+            batch.failed = false;
+        }
+        if batch.rows.peek(&key).is_some_and(|newer| newer.at > row.at) {
+            return;
         }
         if batch.rows.is_empty() {
             self.ready.notify_one();
         }
-        batch.rows.put(key, row);
+        // Distinguish updates within the same source millisecond, including
+        // replacements that arrive while an older revision is being saved.
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        batch.last_revision = nanos.max(batch.last_revision.saturating_add(1));
+        row.revision = batch.last_revision;
+        batch.rows.put(key, Arc::new(row));
     }
 
     fn flush(&self) -> io::Result<()> {
@@ -524,43 +553,66 @@ impl Writer {
         }
         let _serial = self.writing.lock().unwrap_or_else(|p| p.into_inner());
         let (epoch, rows) = {
-            let mut b = self.batch();
-            let mut rows = Rows::new();
-            while let Some((key, row)) = b.rows.pop_lru() {
-                rows.insert(key, row);
+            let b = self.batch();
+            if b.rows.is_empty() {
+                return Ok(());
             }
+            let rows: Vec<_> = b
+                .rows
+                .iter()
+                .map(|(k, r)| (k.clone(), Arc::clone(r)))
+                .collect();
             (b.epoch, rows)
         };
-        if rows.is_empty() {
-            return Ok(());
-        }
-        let res = self.backing.merge(epoch, &rows);
+        let result = self.backing.merge(epoch, &rows);
         let mut b = self.batch();
-        if res.is_err() && !b.failed {
-            tracing::warn!("Smart history could not be saved; routing continues in memory");
+        if b.epoch == epoch && !self.disabled.load(Ordering::Acquire) {
+            if result.is_ok() {
+                for (key, saved) in rows {
+                    if b.rows
+                        .peek(&key)
+                        .is_some_and(|current| Arc::ptr_eq(current, &saved))
+                    {
+                        b.rows.pop(&key);
+                    }
+                }
+            } else if !b.failed {
+                tracing::warn!("Smart history could not be saved; routing continues in memory");
+            }
+            if b.failed != result.is_err() || b.rows.is_empty() {
+                self.ready.notify_one();
+            }
+            b.failed = result.is_err();
         }
-        b.failed = res.is_err();
-        res
+        result
     }
+
     fn run(&self) {
         loop {
-            let b = self.batch();
             let b = self
                 .ready
-                .wait_while(b, |b| b.rows.is_empty() && !b.stop)
+                .wait_while(self.batch(), |b| b.rows.is_empty() && !b.stop)
                 .unwrap_or_else(|e| e.into_inner());
             if b.stop {
                 return;
             }
-            let (b, _) = self
+            // Foreground checkpoints always retry immediately. A busy store
+            // gets one periodic background attempt, even with continuous traffic.
+            let (epoch, failed) = (b.epoch, b.failed);
+            let delay = if failed { RETRY_DELAY } else { BATCH_DELAY };
+            let (b, timeout) = self
                 .ready
-                .wait_timeout_while(b, BATCH_DELAY, |b| !b.stop)
+                .wait_timeout_while(b, delay, |b| {
+                    !b.stop && !b.rows.is_empty() && b.epoch == epoch && b.failed == failed
+                })
                 .unwrap_or_else(|e| e.into_inner());
             if b.stop {
                 return;
             }
-            drop(b);
-            let _ = self.flush();
+            if timeout.timed_out() {
+                drop(b);
+                let _ = self.flush();
+            }
         }
     }
 }
@@ -739,6 +791,7 @@ impl History {
             batch: Mutex::new(Pending {
                 epoch,
                 rows: lru::LruCache::sparse(std::num::NonZeroUsize::new(MAX_ROWS).unwrap()),
+                last_revision: 0,
                 stop: false,
                 failed: false,
             }),
@@ -782,6 +835,7 @@ impl History {
         batch.rows.clear();
         batch.epoch = self.epoch;
         batch.failed = false;
+        self.writer.ready.notify_one();
         Ok(())
     }
     pub(super) fn change_catalog(
@@ -869,9 +923,9 @@ impl History {
             if pending.epoch == epoch
                 && epoch == self.epoch
                 && recorded == Some(old_owner)
-                && rows.get(&k).is_none_or(|old| old.at < r.at)
+                && rows.get(&k).is_none_or(|old| r.supersedes(old))
             {
-                rows.insert(k, r);
+                rows.insert(k, Arc::unwrap_or_clone(r));
             }
         }
         if let Some(c) = catalog {
@@ -891,6 +945,7 @@ impl History {
         *backing.member_key.lock().unwrap_or_else(|e| e.into_inner()) = desired;
         pending.epoch = self.epoch;
         pending.failed = false;
+        w.ready.notify_one();
         w.disabled.store(false, Ordering::Release);
         Ok(())
     }
@@ -1013,6 +1068,7 @@ impl History {
                 self.epoch,
                 key,
                 Row {
+                    revision: 0,
                     at: millis().saturating_sub(u64::from(updated_ms)),
                     value: Value::Quality(SavedQuality::capture(quality, quality.updated, usage)),
                     facts,
@@ -1033,6 +1089,7 @@ impl History {
                 self.epoch,
                 key,
                 Row {
+                    revision: 0,
                     at: millis().saturating_sub(u64::from(updated_ms)),
                     facts,
                     value: Value::Affinity {
