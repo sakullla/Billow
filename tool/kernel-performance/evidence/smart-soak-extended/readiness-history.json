@@ -1,0 +1,38 @@
+{
+  "commit": "c1102a8381a72f901afd2ec68c9e8b40f5026453",
+  "beforeFirstSample": [
+    {
+      "attempt": "attempt1",
+      "binarySha256": "b314d4e31f494105ecd13643d5abc84c2fda5d345df71aae364856ba19c09e9d",
+      "fixtureSha256": "485818ba73279633ec4ee19aeaa5dce32290cfaf428cd78d35f17175d0905847",
+      "samples": 0,
+      "receipts": 0,
+      "error": "ConnectionRefusedError: [Errno 61] Connect call failed ('127.0.0.1', 62434)"
+    },
+    {
+      "attempt": "attempt2",
+      "binarySha256": "b314d4e31f494105ecd13643d5abc84c2fda5d345df71aae364856ba19c09e9d",
+      "fixtureSha256": "485818ba73279633ec4ee19aeaa5dce32290cfaf428cd78d35f17175d0905847",
+      "samples": 0,
+      "receipts": 0,
+      "error": "ConnectionRefusedError: [Errno 61] Connect call failed ('127.0.0.1', 62447)"
+    },
+    {
+      "attempt": "attempt3",
+      "binarySha256": "b314d4e31f494105ecd13643d5abc84c2fda5d345df71aae364856ba19c09e9d",
+      "fixtureSha256": "485818ba73279633ec4ee19aeaa5dce32290cfaf428cd78d35f17175d0905847",
+      "samples": 0,
+      "receipts": 0,
+      "error": "ConnectionRefusedError: [Errno 61] Connect call failed ('127.0.0.1', 62457)"
+    }
+  ],
+  "readyFixtureSha256": "08bca3793ee6f761fe2209032c546daa7ff2b36198a1f62974c2841b637421e3",
+  "change": "Wait for loopback controller before the first sample, after the existing proxy check. Original workload, sampling, frozen controls and budget retained.",
+  "firstDevelopmentSnapshot": {
+    "binarySha256": "20d8a5fb43c503a333d6047c82092e1ad975e77a3406f3f46553da0c45e9c762",
+    "fixtureSha256": "485818ba73279633ec4ee19aeaa5dce32290cfaf428cd78d35f17175d0905847",
+    "samples": 0,
+    "receipts": 0,
+    "error": "ConnectionRefusedError: [Errno 61] Connect call failed ('127.0.0.1', 61316)"
+  }
+}

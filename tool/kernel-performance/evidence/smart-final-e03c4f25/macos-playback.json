@@ -1,0 +1,673 @@
+{
+  "policy": "smart",
+  "rounds": 3,
+  "binarySha256": "309369987bbd7dc674f4081b4743f8f8429e1304d8da44c88725bbd4d85b1668",
+  "mediaSha256": "67ef18e87cd47bfb182420a6a91799800166a4cf92edace2b5ec4c5fb3d46ad1",
+  "fixtureSha256": "a8110b64db62b2f8b23d87342aa5af7cb3f34779503b7e0827a33179589ac98a",
+  "platform": "macOS-27.0-arm64-arm-64bit-Mach-O",
+  "browser": "Google Chrome 158.0.8127.38",
+  "results": [
+    {
+      "round": 0,
+      "state": "cold",
+      "outcome": "ended",
+      "startupMs": 340.69999998807907,
+      "stallMs": 3577.399999976158,
+      "playedSeconds": 5,
+      "duration": 5,
+      "decodedFrames": 120,
+      "events": [
+        {
+          "event": "waiting",
+          "t": 3.300000011920929,
+          "position": 0
+        },
+        {
+          "event": "playing",
+          "t": 340.69999998807907,
+          "position": 0.0004
+        },
+        {
+          "event": "waiting",
+          "t": 552.8000000119209,
+          "position": 0.2122
+        },
+        {
+          "event": "playing",
+          "t": 1001.6999999880791,
+          "position": 0.2124
+        },
+        {
+          "event": "waiting",
+          "t": 1552.5,
+          "position": 0.7631
+        },
+        {
+          "event": "playing",
+          "t": 1997,
+          "position": 0.7633
+        },
+        {
+          "event": "waiting",
+          "t": 2584.599999964237,
+          "position": 1.3506
+        },
+        {
+          "event": "playing",
+          "t": 2997,
+          "position": 1.3508
+        },
+        {
+          "event": "waiting",
+          "t": 3535.399999976158,
+          "position": 1.8889
+        },
+        {
+          "event": "playing",
+          "t": 3995.099999964237,
+          "position": 1.8892
+        },
+        {
+          "event": "waiting",
+          "t": 4534.899999976158,
+          "position": 2.4288
+        },
+        {
+          "event": "playing",
+          "t": 4990.399999976158,
+          "position": 2.429
+        },
+        {
+          "event": "waiting",
+          "t": 5585.800000011921,
+          "position": 3.0242
+        },
+        {
+          "event": "playing",
+          "t": 5988.5,
+          "position": 3.0244
+        },
+        {
+          "event": "waiting",
+          "t": 6517.300000011921,
+          "position": 3.553
+        },
+        {
+          "event": "playing",
+          "t": 6983,
+          "position": 3.5532
+        },
+        {
+          "event": "waiting",
+          "t": 7568.699999988079,
+          "position": 4.1388
+        },
+        {
+          "event": "playing",
+          "t": 7979.699999988079,
+          "position": 4.139
+        },
+        {
+          "event": "waiting",
+          "t": 8568.800000011921,
+          "position": 4.7278
+        },
+        {
+          "event": "playing",
+          "t": 8645.800000011921,
+          "position": 4.7279
+        },
+        {
+          "event": "ended",
+          "t": 8919.599999964237,
+          "position": 5
+        }
+      ]
+    },
+    {
+      "round": 0,
+      "state": "after_8_downloads",
+      "outcome": "ended",
+      "startupMs": 20.099999964237213,
+      "stallMs": 0,
+      "playedSeconds": 5,
+      "duration": 5,
+      "decodedFrames": 120,
+      "events": [
+        {
+          "event": "waiting",
+          "t": 8.699999988079071,
+          "position": 0
+        },
+        {
+          "event": "playing",
+          "t": 20.099999964237213,
+          "position": 0
+        },
+        {
+          "event": "ended",
+          "t": 5021.199999988079,
+          "position": 5
+        }
+      ]
+    },
+    {
+      "round": 1,
+      "state": "cold",
+      "outcome": "ended",
+      "startupMs": 337.5999999642372,
+      "stallMs": 3569.2000001072884,
+      "playedSeconds": 5,
+      "duration": 5,
+      "decodedFrames": 120,
+      "events": [
+        {
+          "event": "waiting",
+          "t": 2.399999976158142,
+          "position": 0
+        },
+        {
+          "event": "playing",
+          "t": 337.5999999642372,
+          "position": 0.0001
+        },
+        {
+          "event": "waiting",
+          "t": 552.0999999642372,
+          "position": 0.2144
+        },
+        {
+          "event": "playing",
+          "t": 1001.8999999761581,
+          "position": 0.2146
+        },
+        {
+          "event": "waiting",
+          "t": 1553.8999999761581,
+          "position": 0.7664
+        },
+        {
+          "event": "playing",
+          "t": 1995.7999999523163,
+          "position": 0.7667
+        },
+        {
+          "event": "waiting",
+          "t": 2584.7999999523163,
+          "position": 1.3555
+        },
+        {
+          "event": "playing",
+          "t": 2994.899999976158,
+          "position": 1.3557
+        },
+        {
+          "event": "waiting",
+          "t": 3520.399999976158,
+          "position": 1.8809
+        },
+        {
+          "event": "playing",
+          "t": 3993.199999988079,
+          "position": 1.8813
+        },
+        {
+          "event": "waiting",
+          "t": 4537,
+          "position": 2.4246
+        },
+        {
+          "event": "playing",
+          "t": 4989.599999964237,
+          "position": 2.4249
+        },
+        {
+          "event": "waiting",
+          "t": 5586.799999952316,
+          "position": 3.0219
+        },
+        {
+          "event": "playing",
+          "t": 5986,
+          "position": 3.0221
+        },
+        {
+          "event": "waiting",
+          "t": 6519.899999976158,
+          "position": 3.5559
+        },
+        {
+          "event": "playing",
+          "t": 6982.5,
+          "position": 3.556
+        },
+        {
+          "event": "waiting",
+          "t": 7568.399999976158,
+          "position": 4.1417
+        },
+        {
+          "event": "playing",
+          "t": 7976.5,
+          "position": 4.142
+        },
+        {
+          "event": "waiting",
+          "t": 8570.099999964237,
+          "position": 4.7352
+        },
+        {
+          "event": "playing",
+          "t": 8642.199999988079,
+          "position": 4.7353
+        },
+        {
+          "event": "ended",
+          "t": 8908.599999964237,
+          "position": 5
+        }
+      ]
+    },
+    {
+      "round": 1,
+      "state": "after_8_downloads",
+      "outcome": "ended",
+      "startupMs": 13.899999976158142,
+      "stallMs": 0,
+      "playedSeconds": 5,
+      "duration": 5,
+      "decodedFrames": 120,
+      "events": [
+        {
+          "event": "waiting",
+          "t": 2.5,
+          "position": 0
+        },
+        {
+          "event": "playing",
+          "t": 13.899999976158142,
+          "position": 0.0001
+        },
+        {
+          "event": "ended",
+          "t": 5014.699999988079,
+          "position": 5
+        }
+      ]
+    },
+    {
+      "round": 2,
+      "state": "cold",
+      "outcome": "ended",
+      "startupMs": 346.89999997615814,
+      "stallMs": 3583.7000000476837,
+      "playedSeconds": 5,
+      "duration": 5,
+      "decodedFrames": 120,
+      "events": [
+        {
+          "event": "waiting",
+          "t": 8.799999952316284,
+          "position": 0
+        },
+        {
+          "event": "playing",
+          "t": 346.89999997615814,
+          "position": 0.0003
+        },
+        {
+          "event": "waiting",
+          "t": 569.3999999761581,
+          "position": 0.2224
+        },
+        {
+          "event": "playing",
+          "t": 1006,
+          "position": 0.2227
+        },
+        {
+          "event": "waiting",
+          "t": 1552.5999999642372,
+          "position": 0.7691
+        },
+        {
+          "event": "playing",
+          "t": 2001.699999988079,
+          "position": 0.7694
+        },
+        {
+          "event": "waiting",
+          "t": 2569.199999988079,
+          "position": 1.3366
+        },
+        {
+          "event": "playing",
+          "t": 3001.099999964237,
+          "position": 1.3368
+        },
+        {
+          "event": "waiting",
+          "t": 3552.2999999523163,
+          "position": 1.8877
+        },
+        {
+          "event": "playing",
+          "t": 3996.5,
+          "position": 1.888
+        },
+        {
+          "event": "waiting",
+          "t": 4536,
+          "position": 2.4272
+        },
+        {
+          "event": "playing",
+          "t": 4992.399999976158,
+          "position": 2.4274
+        },
+        {
+          "event": "waiting",
+          "t": 5585.599999964237,
+          "position": 3.0203
+        },
+        {
+          "event": "playing",
+          "t": 5988.699999988079,
+          "position": 3.0205
+        },
+        {
+          "event": "waiting",
+          "t": 6519,
+          "position": 3.5507
+        },
+        {
+          "event": "playing",
+          "t": 6984,
+          "position": 3.5509
+        },
+        {
+          "event": "waiting",
+          "t": 7585.699999988079,
+          "position": 4.1524
+        },
+        {
+          "event": "playing",
+          "t": 7975.399999976158,
+          "position": 4.1525
+        },
+        {
+          "event": "waiting",
+          "t": 8535.699999988079,
+          "position": 4.7126
+        },
+        {
+          "event": "playing",
+          "t": 8643.399999976158,
+          "position": 4.7128
+        },
+        {
+          "event": "ended",
+          "t": 8933.699999988079,
+          "position": 5
+        }
+      ]
+    },
+    {
+      "round": 2,
+      "state": "after_8_downloads",
+      "outcome": "ended",
+      "startupMs": 20.69999998807907,
+      "stallMs": 0,
+      "playedSeconds": 5,
+      "duration": 5,
+      "decodedFrames": 120,
+      "events": [
+        {
+          "event": "waiting",
+          "t": 8.699999988079071,
+          "position": 0
+        },
+        {
+          "event": "playing",
+          "t": 20.69999998807907,
+          "position": 0
+        },
+        {
+          "event": "ended",
+          "t": 5024.400000035763,
+          "position": 5
+        }
+      ]
+    }
+  ],
+  "origin": [
+    {
+      "exit": "A",
+      "path": "/watch.mp4",
+      "query": "id=0-cold",
+      "range": [
+        0,
+        1746867
+      ],
+      "bytes": 1746868
+    },
+    {
+      "exit": "A",
+      "path": "/warm.mp4",
+      "query": "id=0-0",
+      "range": null,
+      "bytes": 1746868
+    },
+    {
+      "exit": "B",
+      "path": "/warm.mp4",
+      "query": "id=0-1",
+      "range": null,
+      "bytes": 1746868
+    },
+    {
+      "exit": "B",
+      "path": "/warm.mp4",
+      "query": "id=0-2",
+      "range": null,
+      "bytes": 1746868
+    },
+    {
+      "exit": "B",
+      "path": "/warm.mp4",
+      "query": "id=0-3",
+      "range": null,
+      "bytes": 1746868
+    },
+    {
+      "exit": "B",
+      "path": "/warm.mp4",
+      "query": "id=0-4",
+      "range": null,
+      "bytes": 1746868
+    },
+    {
+      "exit": "B",
+      "path": "/warm.mp4",
+      "query": "id=0-5",
+      "range": null,
+      "bytes": 1746868
+    },
+    {
+      "exit": "B",
+      "path": "/warm.mp4",
+      "query": "id=0-6",
+      "range": null,
+      "bytes": 1746868
+    },
+    {
+      "exit": "B",
+      "path": "/warm.mp4",
+      "query": "id=0-7",
+      "range": null,
+      "bytes": 1746868
+    },
+    {
+      "exit": "B",
+      "path": "/watch.mp4",
+      "query": "id=0-after_8_downloads",
+      "range": [
+        0,
+        1746867
+      ],
+      "bytes": 1746868
+    },
+    {
+      "exit": "A",
+      "path": "/watch.mp4",
+      "query": "id=1-cold",
+      "range": [
+        0,
+        1746867
+      ],
+      "bytes": 1746868
+    },
+    {
+      "exit": "A",
+      "path": "/warm.mp4",
+      "query": "id=1-0",
+      "range": null,
+      "bytes": 1746868
+    },
+    {
+      "exit": "B",
+      "path": "/warm.mp4",
+      "query": "id=1-1",
+      "range": null,
+      "bytes": 1746868
+    },
+    {
+      "exit": "B",
+      "path": "/warm.mp4",
+      "query": "id=1-2",
+      "range": null,
+      "bytes": 1746868
+    },
+    {
+      "exit": "B",
+      "path": "/warm.mp4",
+      "query": "id=1-3",
+      "range": null,
+      "bytes": 1746868
+    },
+    {
+      "exit": "B",
+      "path": "/warm.mp4",
+      "query": "id=1-4",
+      "range": null,
+      "bytes": 1746868
+    },
+    {
+      "exit": "B",
+      "path": "/warm.mp4",
+      "query": "id=1-5",
+      "range": null,
+      "bytes": 1746868
+    },
+    {
+      "exit": "B",
+      "path": "/warm.mp4",
+      "query": "id=1-6",
+      "range": null,
+      "bytes": 1746868
+    },
+    {
+      "exit": "B",
+      "path": "/warm.mp4",
+      "query": "id=1-7",
+      "range": null,
+      "bytes": 1746868
+    },
+    {
+      "exit": "B",
+      "path": "/watch.mp4",
+      "query": "id=1-after_8_downloads",
+      "range": [
+        0,
+        1746867
+      ],
+      "bytes": 1746868
+    },
+    {
+      "exit": "A",
+      "path": "/watch.mp4",
+      "query": "id=2-cold",
+      "range": [
+        0,
+        1746867
+      ],
+      "bytes": 1746868
+    },
+    {
+      "exit": "A",
+      "path": "/warm.mp4",
+      "query": "id=2-0",
+      "range": null,
+      "bytes": 1746868
+    },
+    {
+      "exit": "B",
+      "path": "/warm.mp4",
+      "query": "id=2-1",
+      "range": null,
+      "bytes": 1746868
+    },
+    {
+      "exit": "B",
+      "path": "/warm.mp4",
+      "query": "id=2-2",
+      "range": null,
+      "bytes": 1746868
+    },
+    {
+      "exit": "B",
+      "path": "/warm.mp4",
+      "query": "id=2-3",
+      "range": null,
+      "bytes": 1746868
+    },
+    {
+      "exit": "B",
+      "path": "/warm.mp4",
+      "query": "id=2-4",
+      "range": null,
+      "bytes": 1746868
+    },
+    {
+      "exit": "B",
+      "path": "/warm.mp4",
+      "query": "id=2-5",
+      "range": null,
+      "bytes": 1746868
+    },
+    {
+      "exit": "B",
+      "path": "/warm.mp4",
+      "query": "id=2-6",
+      "range": null,
+      "bytes": 1746868
+    },
+    {
+      "exit": "B",
+      "path": "/warm.mp4",
+      "query": "id=2-7",
+      "range": null,
+      "bytes": 1746868
+    },
+    {
+      "exit": "B",
+      "path": "/watch.mp4",
+      "query": "id=2-after_8_downloads",
+      "range": [
+        0,
+        1746867
+      ],
+      "bytes": 1746868
+    }
+  ]
+}

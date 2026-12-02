@@ -6,7 +6,7 @@
 
 每轮先播放一段 5 秒的本地合成视频，再通过同一个内核从同一站点完整下载 8 次视频，最后用新浏览器配置再次播放。A 的轻量探测约 2 ms，B 约 35 ms。播放时，两个受控 SOCKS5 出口每次发 64 KiB，A 等待 330 ms 再发下一块，B 等待 7 ms。每轮结束后销毁内核和浏览器配置。三轮共包括 6 次播放及 24 次预热下载。[播放脚本](player.py)
 
-`startupMs` 是页面开始执行到首次 `playing` 的耗时。`stallMs` 累加首次播放后每对 `waiting` 至下一次 `playing` 的间隔。原始记录保留超时、播放结局、完整事件序列和服务端按请求记录的实际出口。原始字段 `decodedFrames` 取自浏览器的 `getVideoPlaybackQuality().totalVideoFrames`。冷启动和学习后的三次结果分别报告。该负载观察桌面无界面 Chrome 的媒体时钟和缓冲事件，画面呈现、声音质量、真实 CDN 与移动端体验仍需相应设备和播放器采样。
+`startupMs` 是页面开始执行到首次 `playing` 的耗时。`stallMs` 累加首次播放后每对 `waiting` 至下一次 `playing` 的间隔。原始记录保留超时、播放结局、完整事件序列和服务端按请求记录的实际出口。原始字段 `decodedFrames` 取自浏览器的 `getVideoPlaybackQuality().totalVideoFrames`，统计总帧数，包含丢弃帧。冷启动和学习后的三次结果分别报告。该负载观察桌面无界面 Chrome 的媒体时钟和缓冲事件，画面呈现、声音质量、真实 CDN 与移动端体验仍需相应设备和播放器采样。
 
 从仓库根目录运行。指定待测 release 内核的绝对路径，并确保 macOS 自带的 `ps` 和 Python 3 可用。`player.py` 默认使用标准安装路径的 Google Chrome，也支持用 `BILLOW_TEST_CHROME` 指定。冻结对照使用 Chrome 158.0.8127.38、FFmpeg 9.0.2、libx264。
 
@@ -38,3 +38,18 @@ python3 "$client/verify.py" tool/kernel-performance/evidence/smart-macos-candida
 ```
 
 最后一条命令校验归档的两个原版对照摘要、脚本和内核摘要、请求收据及播放门槛，输出逐轮播放结果和资源样本摘要。复核新采样时，将整个 `evidence/smart-client` 复制到临时目录，把 `playback.json` 和 `soak.json` 分别放到副本的 `playback/candidate.json`、`soak/candidate.json`，再用 `--records` 指定副本并传入该轮真实构建清单。
+
+## 60 波固定工作集
+
+同一内核进程按冻结负载运行约 17 分钟。先在 40 波流量中积累站点，再用 20 波相同工作集检查资源有无继续增长。全程按业务编号核验收据，累计各出口的提交总数。每波另存进程活跃、静置 RSS/CPU、连接数、状态文件及历史行数。调度目标间隔 40 ms，客户端逐笔等待完整回执。[采样脚本](soak-extended.py) · [原版协议与两代对照](../evidence/smart-soak-extended/)
+
+从仓库根目录复算，或直接采集一份新的 Smart 样本。两组准备阶段校正后的原版对照使用同一脚本，参数分别为 `fixed` 和 `url-test`。如需复现未添加控制器等待的最初两组对照，使用归档的 `original.py`。
+
+```sh
+base=tool/kernel-performance
+python3 "$base/smart-client/verify-extended.py"
+python3 "$base/smart-client/soak-extended.py" "$KERNEL" smart /tmp/billow-soak-run.json
+python3 "$base/smart-client/verify-extended.py" --candidate /tmp/billow-soak-run.json --candidate-sha256 "$KERNEL_SHA256"
+```
+
+`verify-extended.py` 核对原协议、脚本、两份初始对照的摘要，以及调整后脚本、两组重测对照和候选的身份、样本数与完整性。单文件预算以采样时全部状态文件字节总数作为上界。RSS 使用每个内核进程的 `ps`，末 20 个静置点的升降次数来自 19 次相邻比较；单次测得的增长不能证明泄漏，也不能代替 iOS 整个扩展的 Physical Footprint。

@@ -1,0 +1,21 @@
+{
+  "commit": "593eed47c331324ee3324d99e782be31eeb9b75f",
+  "buildWorkspaceBase": "277b79df4c742d0c157f9a41595f1f405c7b2d90",
+  "changedSource": "native-kernel/crates/billow-kernel/src/controller/pipe.rs",
+  "changedSourceSha256": "80b39272cfb9a9a2fd4dbdbf3d7990fc2337f560525901e6bc25bfdd324139b2",
+  "target": "x86_64-pc-windows-gnu",
+  "buildCommand": "cargo build --release --locked --target x86_64-pc-windows-gnu --manifest-path native-kernel/Cargo.toml -p billow-kernel-cli --features desktop-tun -j 3",
+  "controlledInvocation": "command:b51b1a9ab93d40ab934eaf1c335d3589",
+  "exitCode": 0,
+  "cleanup": "released",
+  "file": "PE32+ executable (console) x86-64 (stripped to external PDB), for MS Windows",
+  "sizeBytes": 19146240,
+  "sha256": "1c7e1f8bc881568db99361d1963435ae394f4f80939c5e319082ddedd94f8a09",
+  "reviewedHeaders": [
+    "MZ",
+    "PE",
+    "AMD64",
+    "PE32+"
+  ],
+  "hostRuntimeObserved": false
+}

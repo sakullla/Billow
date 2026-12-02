@@ -84,6 +84,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("candidate", type=Path, help="candidate smart-baseline JSON or build catalog")
     parser.add_argument("--records", type=Path, default=DEFAULT_RECORDS)
+    parser.add_argument("--candidate-directory", type=Path, help="read macos-playback.json and macos-soak.json here; keep original frozen controls")
     args = parser.parse_args()
     old = load(EVIDENCE / "smart-loopback-baseline.json")["build"]["sha256"]
     build = load(args.candidate)
@@ -99,6 +100,8 @@ def main():
         reference = None
         for key, policy in (("url", "url-test"), ("fixed", "fixed"), ("candidate", "smart")):
             path = directory / ("candidate.json" if key == "candidate" else f"baseline-{key}.json")
+            if key == "candidate" and args.candidate_directory:
+                path = args.candidate_directory / f"macos-{name}.json"
             if key != "candidate":
                 check(sha256(path) == frozen["controls"][key]["sha256"], f"{path} control changed")
             run = load(path)

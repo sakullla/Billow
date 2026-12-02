@@ -1,0 +1,222 @@
+{
+  "platform": "macOS-27.0-arm64-arm-64bit-Mach-O",
+  "policy": "smart",
+  "binarySha256": "309369987bbd7dc674f4081b4743f8f8429e1304d8da44c88725bbd4d85b1668",
+  "fixtureSha256": "7d0111cd653dc69e578d526e4cf1e52a08c4f73def548995d1ee58ff02dc365a",
+  "workload": {
+    "cycles": 10,
+    "perCycle": 240,
+    "interval": 0.09,
+    "expected": 2400,
+    "newSites": 1600,
+    "recurringSites": 7,
+    "activePauseSecs": 6,
+    "initialFinalIdleSecs": 12
+  },
+  "samples": [
+    {
+      "phase": "ready",
+      "elapsed": 0.11,
+      "cpuSecs": 0.07,
+      "rssBytes": 16957440,
+      "stateBytes": 72,
+      "stateFiles": 6
+    },
+    {
+      "phase": "idle",
+      "elapsed": 12.12,
+      "cpuSecs": 0.07,
+      "rssBytes": 18841600,
+      "stateBytes": 105,
+      "stateFiles": 7
+    },
+    {
+      "phase": "active",
+      "elapsed": 34.79,
+      "cpuSecs": 0.36,
+      "rssBytes": 20365312,
+      "stateBytes": 102029,
+      "stateFiles": 7
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 40.8,
+      "cpuSecs": 0.36,
+      "rssBytes": 20463616,
+      "stateBytes": 113800,
+      "stateFiles": 7
+    },
+    {
+      "phase": "active",
+      "elapsed": 63.49,
+      "cpuSecs": 0.67,
+      "rssBytes": 21037056,
+      "stateBytes": 174409,
+      "stateFiles": 7
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 69.51,
+      "cpuSecs": 0.68,
+      "rssBytes": 21037056,
+      "stateBytes": 174138,
+      "stateFiles": 7
+    },
+    {
+      "phase": "active",
+      "elapsed": 92.23,
+      "cpuSecs": 1.01,
+      "rssBytes": 21381120,
+      "stateBytes": 174832,
+      "stateFiles": 7
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 98.25,
+      "cpuSecs": 1.01,
+      "rssBytes": 21381120,
+      "stateBytes": 174598,
+      "stateFiles": 7
+    },
+    {
+      "phase": "active",
+      "elapsed": 120.82,
+      "cpuSecs": 1.24,
+      "rssBytes": 21708800,
+      "stateBytes": 173655,
+      "stateFiles": 7
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 126.83,
+      "cpuSecs": 1.24,
+      "rssBytes": 21708800,
+      "stateBytes": 174002,
+      "stateFiles": 7
+    },
+    {
+      "phase": "active",
+      "elapsed": 149.57,
+      "cpuSecs": 1.58,
+      "rssBytes": 21921792,
+      "stateBytes": 174502,
+      "stateFiles": 7
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 155.59,
+      "cpuSecs": 1.58,
+      "rssBytes": 21921792,
+      "stateBytes": 174897,
+      "stateFiles": 7
+    },
+    {
+      "phase": "active",
+      "elapsed": 178.35,
+      "cpuSecs": 1.93,
+      "rssBytes": 22167552,
+      "stateBytes": 175091,
+      "stateFiles": 7
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 184.37,
+      "cpuSecs": 1.93,
+      "rssBytes": 22167552,
+      "stateBytes": 175059,
+      "stateFiles": 7
+    },
+    {
+      "phase": "active",
+      "elapsed": 207.13,
+      "cpuSecs": 2.27,
+      "rssBytes": 22347776,
+      "stateBytes": 174600,
+      "stateFiles": 7
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 213.14,
+      "cpuSecs": 2.27,
+      "rssBytes": 22347776,
+      "stateBytes": 174750,
+      "stateFiles": 7
+    },
+    {
+      "phase": "active",
+      "elapsed": 235.9,
+      "cpuSecs": 2.61,
+      "rssBytes": 22462464,
+      "stateBytes": 174338,
+      "stateFiles": 7
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 241.92,
+      "cpuSecs": 2.62,
+      "rssBytes": 22462464,
+      "stateBytes": 174718,
+      "stateFiles": 7
+    },
+    {
+      "phase": "active",
+      "elapsed": 264.68,
+      "cpuSecs": 2.95,
+      "rssBytes": 22577152,
+      "stateBytes": 174877,
+      "stateFiles": 7
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 270.69,
+      "cpuSecs": 2.96,
+      "rssBytes": 22593536,
+      "stateBytes": 174713,
+      "stateFiles": 7
+    },
+    {
+      "phase": "active",
+      "elapsed": 293.48,
+      "cpuSecs": 3.3,
+      "rssBytes": 22708224,
+      "stateBytes": 175067,
+      "stateFiles": 7
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 299.49,
+      "cpuSecs": 3.3,
+      "rssBytes": 22708224,
+      "stateBytes": 174903,
+      "stateFiles": 7
+    },
+    {
+      "phase": "end",
+      "elapsed": 311.5,
+      "cpuSecs": 3.3,
+      "rssBytes": 22708224,
+      "stateBytes": 174903,
+      "stateFiles": 7
+    }
+  ],
+  "failures": [],
+  "receipts": 2400,
+  "duplicateIds": 0,
+  "receiptsByExit": {
+    "A": 2400
+  },
+  "healthProbeTimes": [
+    0.11993508297018707,
+    0.15072445798432454,
+    60.12416258297162,
+    60.15382424998097,
+    120.12773041595938,
+    120.15804270794615,
+    180.13066387496656,
+    180.1613693329855,
+    240.13193454098655,
+    240.16219349997118,
+    300.13437570800306,
+    300.16483491595136
+  ]
+}

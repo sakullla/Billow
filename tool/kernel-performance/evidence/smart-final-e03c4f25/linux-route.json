@@ -1,0 +1,72 @@
+{
+  "policy": "smart",
+  "cases": [
+    {
+      "state": "initial-a",
+      "default": "default dev uplinka scope link",
+      "targetRoute": "203.0.113.42 dev billow0 src 198.18.0.1 uid 0 \n    cache",
+      "tries": [
+        {
+          "id": "initial-a-0",
+          "ok": true,
+          "elapsedMs": 4.34,
+          "error": null
+        }
+      ],
+      "settled": true
+    },
+    {
+      "state": "changed-b",
+      "default": "default dev uplinkb scope link",
+      "targetRoute": "203.0.113.42 dev billow0 src 198.18.0.1 uid 0 \n    cache",
+      "tries": [
+        {
+          "id": "changed-b-0",
+          "ok": true,
+          "elapsedMs": 1.46,
+          "error": null
+        }
+      ],
+      "settled": true
+    },
+    {
+      "state": "private-route-only",
+      "default": "",
+      "targetRoute": "203.0.113.42 dev billow0 src 198.18.0.1 uid 0 \n    cache",
+      "tries": [
+        {
+          "id": "private-route-only-0",
+          "ok": true,
+          "elapsedMs": 1.49,
+          "error": null
+        }
+      ],
+      "settled": true
+    },
+    {
+      "state": "restored-a",
+      "default": "default dev uplinka scope link",
+      "targetRoute": "203.0.113.42 dev billow0 src 198.18.0.1 uid 0 \n    cache",
+      "tries": [
+        {
+          "id": "restored-a-0",
+          "ok": true,
+          "elapsedMs": 1.87,
+          "error": null
+        }
+      ],
+      "settled": true
+    }
+  ],
+  "receipts": [
+    "initial-a-0",
+    "initial-a-settled",
+    "changed-b-0",
+    "changed-b-settled",
+    "private-route-only-0",
+    "private-route-only-settled",
+    "restored-a-0",
+    "restored-a-settled"
+  ],
+  "unique": true
+}

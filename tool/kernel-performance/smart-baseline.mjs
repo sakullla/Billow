@@ -117,7 +117,7 @@ export async function udpRequest(port, phase, id, waitMs) {
   return row
 }
 
-async function ready(kernel, controller) {
+export async function ready(kernel, controller) {
   for (let i = 0; i < 200; i++) {
     if (kernel.failure()) throw new Error(JSON.stringify(kernel.failure()))
     try {

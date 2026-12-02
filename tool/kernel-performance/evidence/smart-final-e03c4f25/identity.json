@@ -1,0 +1,126 @@
+{
+  "commit": "e03c4f25c9300762b089bacf933aee7198421941",
+  "builds": {
+    "macos": {
+      "target": "aarch64-apple-darwin",
+      "sha256": "309369987bbd7dc674f4081b4743f8f8429e1304d8da44c88725bbd4d85b1668",
+      "source": "git archive e03c4f25c9300762b089bacf933aee7198421941; cargo build --release --locked -p billow-kernel-cli --features desktop-tun --target aarch64-apple-darwin",
+      "sizeBytes": 17140976
+    },
+    "linux": {
+      "target": "aarch64-unknown-linux-gnu",
+      "sha256": "e82a0ac83fa5f3cd16fcc702f7242d08e5e24ea654231c4468fc7e4513747fc1",
+      "source": "git archive e03c4f25c9300762b089bacf933aee7198421941; rustc 1.100.0 linux arm64 (rust:1-bookworm); cargo build --release --locked --manifest-path native-kernel/Cargo.toml -p billow-kernel-cli --features desktop-tun -j 2",
+      "sizeBytes": 17650016
+    },
+    "windows": {
+      "target": "x86_64-pc-windows-gnu",
+      "sha256": "482716ddf7ab7c5ffdbd65c350c79a8ea6fd2c4fe35ecda3734cc64d7fee86e5",
+      "sizeBytes": 19150336,
+      "source": "git archive e03c4f25c9300762b089bacf933aee7198421941; cargo build --release --locked -p billow-kernel-cli --features desktop-tun --target x86_64-pc-windows-gnu",
+      "file": "PE32+ executable (console) x86-64 (stripped to external PDB), for MS Windows",
+      "hostRuntimeObserved": false
+    }
+  },
+  "independentReview": {
+    "sha256": "a8fcac93ba2b43640a829007d93f4a42d0a32e60d9514047691dc32fa2fafb05",
+    "sourceManifest": "review-source-sha256.json",
+    "data": "independent-review.json",
+    "requests": 320
+  },
+  "integration": [
+    {
+      "suite": "unittests src/lib.rs",
+      "passed": 368,
+      "ignored": 1
+    },
+    {
+      "suite": "tests/android_tunnel.rs",
+      "passed": 11,
+      "ignored": 0
+    },
+    {
+      "suite": "tests/controller.rs",
+      "passed": 32,
+      "ignored": 0
+    },
+    {
+      "suite": "tests/desktop_tunnel.rs",
+      "passed": 16,
+      "ignored": 1
+    },
+    {
+      "suite": "tests/groups.rs",
+      "passed": 61,
+      "ignored": 0
+    },
+    {
+      "suite": "tests/ios_tunnel.rs",
+      "passed": 39,
+      "ignored": 0
+    },
+    {
+      "suite": "tests/protocols.rs",
+      "passed": 73,
+      "ignored": 2
+    },
+    {
+      "suite": "tests/sessions.rs",
+      "passed": 19,
+      "ignored": 0
+    }
+  ],
+  "ignoredTests": [
+    "outbound::zerotier::tests::identity_generation_satisfies_pow",
+    "real_utun_can_be_created_and_closed",
+    "gost_relay_pinned_dialer_accepts_the_controlled_peer",
+    "sudoku_codec_matches_the_pinned_implementation"
+  ],
+  "measurements": {
+    "linux-loopback.json": {
+      "sha256": "a072ae1601ad70ac4910515e97953728ec8f41fe4ea3f7977a50e68a02a022e6",
+      "binarySha256": "e82a0ac83fa5f3cd16fcc702f7242d08e5e24ea654231c4468fc7e4513747fc1"
+    },
+    "linux-jitter.json": {
+      "sha256": "73511b3f99b4a347f6d417af158e0d595150a78fe09c9f0328e5af025e9d901a",
+      "binarySha256": "e82a0ac83fa5f3cd16fcc702f7242d08e5e24ea654231c4468fc7e4513747fc1"
+    },
+    "linux-route.json": {
+      "sha256": "07b80d30b29feabd657f9ac537924f6f5d59e27e78527b492d9efa9c17f74e8d",
+      "binarySha256": "e82a0ac83fa5f3cd16fcc702f7242d08e5e24ea654231c4468fc7e4513747fc1"
+    },
+    "macos-loopback.json": {
+      "sha256": "d1ae5737409fe8bd31dc144fde35e87f94491c8b5c662518937aaac661127a82",
+      "binarySha256": "309369987bbd7dc674f4081b4743f8f8429e1304d8da44c88725bbd4d85b1668"
+    },
+    "macos-udp.json": {
+      "sha256": "ac0843295e6b8769e9036a63ccd0cd1e7b5d7756fbd8a52087037ff2612e63a1",
+      "binarySha256": "309369987bbd7dc674f4081b4743f8f8429e1304d8da44c88725bbd4d85b1668"
+    },
+    "macos-playback.json": {
+      "sha256": "93bb7918d7eb2ab5da90f0aaf2a590fae271afd1e93029254ab1d8136cb58476",
+      "binarySha256": "309369987bbd7dc674f4081b4743f8f8429e1304d8da44c88725bbd4d85b1668"
+    },
+    "macos-soak.json": {
+      "sha256": "45cbd01551ea13a37475ddb4a7ddb2149fe38aaf618d8f9a404b26e58dd9b0f7",
+      "binarySha256": "309369987bbd7dc674f4081b4743f8f8429e1304d8da44c88725bbd4d85b1668"
+    },
+    "macos-soak-extended.json": {
+      "sha256": "16b883d9c2996f865a971610ba8fd0be46833ec9dc9327b4500348d5ef12d640",
+      "binarySha256": "309369987bbd7dc674f4081b4743f8f8429e1304d8da44c88725bbd4d85b1668"
+    },
+    "macos-checkpoint-retry.json": {
+      "sha256": "40a53789258d6a3755808c64a6d31a6e61f848e379e413c0fa3495e1dba72548",
+      "binarySha256": "309369987bbd7dc674f4081b4743f8f8429e1304d8da44c88725bbd4d85b1668"
+    },
+    "macos-background-retry.json": {
+      "sha256": "ad8c4abe5425eb5c26543c87b03723da01fc0b1054bcd6abff0006944d89cbe1",
+      "binarySha256": "309369987bbd7dc674f4081b4743f8f8429e1304d8da44c88725bbd4d85b1668"
+    },
+    "macos-clear-control.json": {
+      "sha256": "8b5001fd29edc9c77501c1e7716059e6606a56abc90aeb3a8af36c785e263dd8",
+      "binarySha256": "309369987bbd7dc674f4081b4743f8f8429e1304d8da44c88725bbd4d85b1668"
+    }
+  },
+  "linuxRouteCommand": "Inside isolated Linux netns: python3 tool/kernel-performance/smart-linux-route.py /artifacts/billow-kernel-candidate smart"
+}

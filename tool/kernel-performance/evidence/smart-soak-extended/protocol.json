@@ -1,0 +1,19 @@
+{
+  "time": 1796242883.0027788,
+  "fixtureSha256": "485818ba73279633ec4ee19aeaa5dce32290cfaf428cd78d35f17175d0905847",
+  "controls": [
+    "url-test",
+    "fixed"
+  ],
+  "candidate": "smart",
+  "workload": "60 waves, 240 clients per wave, .04s between requests, 6s quiet. First 40 high-cardinality waves; final 20 waves reuse a bounded 480-id working set. 12s initial/final idle.",
+  "predeclaredChecks": {
+    "uniqueReceipts": 14400,
+    "failures": 0,
+    "duplicates": 0,
+    "quietOpenConnections": 0,
+    "smartMaxDiskRows": 512,
+    "smartMaxHistoryFileBytes": 524288
+  },
+  "memoryAnalysis": "Report all quiet RSS and CPU, change over final 20 quiet samples on fixed working set, min/max and count of rises/falls. This extends prior 5min observation. No post-hoc numeric RSS performance gate, mobile measurements remain separate."
+}

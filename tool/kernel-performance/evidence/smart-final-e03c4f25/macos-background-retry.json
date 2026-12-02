@@ -1,0 +1,20 @@
+{
+  "commit": "e03c4f25c9300762b089bacf933aee7198421941",
+  "binary_sha256": "309369987bbd7dc674f4081b4743f8f8429e1304d8da44c88725bbd4d85b1668",
+  "logs": "/var/folders/vy/lszwy3c52plgsr4_19b2pxvh0000gn/T/billow-smart-review-t6-storage-byef3hea",
+  "control": {
+    "trained": "B",
+    "first": 204,
+    "still_locked_retry": 204,
+    "writable_retry": 204,
+    "after_restart": "B"
+  },
+  "busy": {
+    "trained": "B",
+    "background_failure": true,
+    "first": 500,
+    "still_locked_retry": 500,
+    "writable_retry": 204,
+    "after_restart": "B"
+  }
+}
