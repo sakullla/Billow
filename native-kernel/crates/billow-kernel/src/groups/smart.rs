@@ -15,6 +15,10 @@ static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 const HISTORY_TTL: Duration = Duration::from_secs(3600);
 const MIN_SAMPLES: u32 = 2;
+// Spend at most four real requests on cold comparisons at one site. Space
+// trials with successful incumbent responses; never split the initial burst.
+const MAX_WARMUP_TRIALS: u32 = 4;
+const WARMUP_SPACING: u32 = 4;
 const MAX_HOST_ENTRIES: usize = 4096;
 const MAX_AFFINITIES: usize = 1024;
 const MAX_NODE_ENTRIES: usize = 512;
@@ -253,6 +257,7 @@ struct Timing {
     updated: Option<Instant>,
     mean: f64,
     best: f64,
+    recent: [f64; 3],
 }
 
 impl Timing {
@@ -266,7 +271,20 @@ impl Timing {
         }
         self.updated = Some(now);
         let ms = (elapsed.as_secs_f64() * 1000.0).max(1.0);
-        if self.samples == 0 {
+        self.recent.rotate_right(1);
+        self.recent[0] = ms;
+        // Two of the last three comparable observations must agree before a
+        // spike can move the estimate used to change a live site's exit.
+        let ms = match self.samples {
+            0 => ms,
+            1 => ms.min(self.recent[1]),
+            _ => {
+                let mut window = self.recent;
+                window.sort_unstable_by(f64::total_cmp);
+                window[1]
+            }
+        };
+        if self.samples < MIN_SAMPLES {
             self.mean = ms;
             self.best = ms;
         } else {
@@ -362,6 +380,7 @@ impl Quality {
 struct Affinity {
     chosen: RouteId,
     promoted_from: Option<u64>,
+    exploration_trials: u32,
     /// One trial per site while the incumbent continues serving concurrent flows.
     trial: Option<(RouteId, Instant)>,
     updated: Instant,
@@ -381,6 +400,7 @@ struct Rated {
     cooling: bool,
     retry: bool,
     response: Option<f64>,
+    response_samples: u32,
     transfer: Option<f64>,
     degraded: bool,
     prior: f64,
@@ -491,6 +511,9 @@ impl SmartState {
                 cooling,
                 retry,
                 response,
+                response_samples: host
+                    .filter(|_| response.is_some())
+                    .map_or(0, |q| q.response.samples),
                 transfer,
                 degraded,
                 prior: if opt.probe_alive {
@@ -513,6 +536,7 @@ impl SmartState {
             .affinity
             .peek(&site_key)
             .filter(|a| now.saturating_duration_since(a.updated) < HISTORY_TTL);
+        let exploration_trials = old.map_or(0, |a| a.exploration_trials);
         let incumbent = old.and_then(|a| rated.iter().find(|opt| opt.id == a.chosen));
         let mut best = &rated[0];
         let mut reason = SmartReason::ColdStart;
@@ -526,8 +550,8 @@ impl SmartState {
                 best = probe;
                 reason = SmartReason::Recovery;
             } else {
-                // Require materially better host measurements. An unmeasured
-                // alternative is explored only on evidence of degraded service.
+                // Compare mature measurements before spending a trial on an
+                // unknown path. The warm-up budget belongs to the whole site.
                 let better = rated
                     .iter()
                     .filter(|r| !r.cooling && r.index != current.index)
@@ -536,18 +560,24 @@ impl SmartState {
                 if let Some(candidate) = better {
                     best = candidate;
                     reason = SmartReason::Degraded;
-                } else if current.degraded {
-                    if let Some(candidate) = rated.iter().find(|r| {
-                        !r.cooling
-                            && r.index != current.index
-                            && if current.transfer.is_some() {
-                                r.transfer.is_none()
-                            } else {
-                                r.response.is_none()
-                            }
-                    }) {
-                        best = candidate;
-                        reason = SmartReason::Explore;
+                } else {
+                    let warming = exploration_trials < MAX_WARMUP_TRIALS
+                        && current.response_samples >= WARMUP_SPACING * (exploration_trials + 1)
+                        && current.response_samples <= WARMUP_SPACING * (MAX_WARMUP_TRIALS + 1);
+                    if current.degraded || warming {
+                        if let Some(candidate) = rated.iter().find(|r| {
+                            !r.cooling
+                                && r.index != current.index
+                                && !options[r.index].plan.primary.rejected()
+                                && if current.degraded && current.transfer.is_some() {
+                                    r.transfer.is_none()
+                                } else {
+                                    r.response.is_none()
+                                }
+                        }) {
+                            best = candidate;
+                            reason = SmartReason::Explore;
+                        }
                     }
                 }
             }
@@ -589,6 +619,8 @@ impl SmartState {
                     updated: now,
                     revision,
                     promoted_from,
+                    exploration_trials: exploration_trials
+                        .saturating_add(u32::from(reason == SmartReason::Explore)),
                     trial,
                 },
             );
@@ -626,10 +658,27 @@ impl SmartState {
     }
 
     pub(super) fn commit_preview(&mut self, token: &mut SmartToken, now: Instant) {
-        if token.revision != 0 || token.destinations.host.is_empty() {
+        if token.destinations.host.is_empty() {
             return;
         }
         let key = (token.scope.clone(), token.destinations.site.clone());
+        if token.revision != 0 {
+            if let Some(live) = self.affinity.get_mut(&key) {
+                live.updated = now;
+                if matches!(token.reason, SmartReason::Explore | SmartReason::Recovery) {
+                    live.trial = Some((token.route.clone(), now));
+                    live.exploration_trials = live
+                        .exploration_trials
+                        .saturating_add(u32::from(token.reason == SmartReason::Explore));
+                }
+            }
+            return;
+        }
+        let exploration_trials = self
+            .affinity
+            .peek(&key)
+            .filter(|a| now.saturating_duration_since(a.updated) < HISTORY_TTL)
+            .map_or(0, |a| a.exploration_trials);
         let revision = self.next_revision();
         self.affinity.put(
             key,
@@ -638,6 +687,7 @@ impl SmartState {
                 updated: now,
                 revision,
                 promoted_from: None,
+                exploration_trials,
                 trial: None,
             },
         );
@@ -678,6 +728,7 @@ impl SmartState {
                         updated: now,
                         revision: token.revision,
                         promoted_from: None,
+                        exploration_trials: 0,
                         trial: None,
                     },
                 );
@@ -693,6 +744,7 @@ impl SmartState {
             // Invalidate late results from the losing primary, including a
             // concurrent switch to a different winner.
             if affinity.revision == token.revision && affinity.chosen != token.route {
+                let exploration_trials = affinity.exploration_trials;
                 let revision = self.next_revision();
                 self.affinity.put(
                     sk,
@@ -701,6 +753,7 @@ impl SmartState {
                         revision,
                         updated: now,
                         promoted_from: Some(token.revision),
+                        exploration_trials,
                         trial: None,
                     },
                 );

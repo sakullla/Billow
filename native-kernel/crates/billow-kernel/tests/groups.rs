@@ -1957,3 +1957,156 @@ fn smart_nested_backup_updates_the_actual_leaf_on_every_smart_group() {
     kernel.stop().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn smart_nested_empty_group_requires_an_explicit_direct_route() {
+    use billow_kernel::{
+        groups::{GroupError, Selected},
+        rules::Target,
+    };
+
+    let dir = temp_dir("smart-implicit-direct");
+    let yaml = format!(
+        r#"mixed-port: {}
+proxies:
+  - {{name: A, type: socks5, server: 127.0.0.1, port: 12345}}
+proxy-groups:
+  - {{name: EmptyChild, type: select, proxies: [A], exclude-filter: "^A$"}}
+  - {{name: Expanded, type: select, include-all-proxies: true, filter: "^absent$"}}
+  - {{name: Explicit, type: select, proxies: [A], exclude-filter: "^A$", empty-fallback: DIRECT}}
+  - {{name: Compat, type: select, proxies: [COMPATIBLE]}}
+  - {{name: ExplicitCompat, type: select, proxies: [A], exclude-filter: "^A$", empty-fallback: COMPATIBLE}}
+  - {{name: Middle, type: fallback, proxies: [EmptyChild]}}
+  - {{name: Outer, type: smart, proxies: [Middle]}}
+  - {{name: OuterExpanded, type: smart, proxies: [Expanded]}}
+  - {{name: OuterExplicit, type: smart, proxies: [Explicit]}}
+  - {{name: OuterCompat, type: smart, proxies: [Compat]}}
+  - {{name: OuterExplicitCompat, type: smart, proxies: [ExplicitCompat]}}
+  - {{name: WithProxy, type: smart, proxies: [EmptyChild, A]}}
+rules: ['MATCH,Outer']
+"#,
+        free_port()
+    );
+    let (mut kernel, _) = start(&yaml, &dir, None);
+    let groups = kernel.groups();
+    let pick = |name: &str| {
+        groups.resolve_dial_plan(
+            Action::Group(groups.group_index(name).unwrap()),
+            &Target::new("nested.example.net", None),
+            true,
+            false,
+        )
+    };
+    for name in ["Outer", "OuterExpanded"] {
+        assert!(matches!(pick(name), Err(GroupError::Empty(_))), "{name}");
+    }
+    for name in [
+        "EmptyChild",
+        "Expanded",
+        "OuterExplicit",
+        "OuterCompat",
+        "OuterExplicitCompat",
+    ] {
+        assert!(
+            matches!(pick(name).unwrap().primary.selected, Selected::Direct),
+            "{name}"
+        );
+    }
+    let routed = pick("WithProxy").unwrap();
+    assert_eq!(routed.primary.leaf, "A");
+    assert!(routed.backup.is_none());
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn smart_learns_cross_site_choices_from_moderate_delays_on_selected_flows() {
+    use billow_kernel::groups::{SmartObservation::FirstResponse, SmartReason};
+    let dir = temp_dir("smart-warmup");
+    let mut kernel = smart_fixture(&dir);
+    let groups = kernel.groups();
+    let mut trials = [0; 2];
+    for round in 0..64 {
+        for (i, (host, a_ms, b_ms, preferred)) in [
+            ("first.example.com", 100, 300, "A"),
+            ("second.example.net", 150, 10, "B"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let selected = smart_plan(&groups, "Daily", host, false).primary;
+            if selected.smart[0].reason == SmartReason::Explore {
+                trials[i] += 1;
+            }
+            if round >= 24 {
+                assert_eq!(selected.leaf, preferred, "{host} at round {round}");
+                assert_eq!(selected.smart[0].reason, SmartReason::Affinity);
+            }
+            let ms = if selected.leaf == "A" { a_ms } else { b_ms };
+            groups.observe_smart(&selected, FirstResponse(Duration::from_millis(ms)));
+        }
+    }
+    assert!(trials.iter().all(|n| (1..=4).contains(n)), "{trials:?}");
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn smart_stable_site_requires_repeated_slow_responses_to_switch() {
+    use billow_kernel::groups::{SmartObservation::FirstResponse, SmartReason};
+    let dir = temp_dir("smart-payment");
+    let mut kernel = smart_fixture(&dir);
+    let groups = kernel.groups();
+    let pick = || smart_plan(&groups, "Daily", "pay.example.org", false).primary;
+    for _ in 0..32 {
+        groups.observe_smart(&pick(), FirstResponse(Duration::from_millis(15)));
+    }
+    let incumbent = pick();
+    assert_eq!(incumbent.smart[0].reason, SmartReason::Affinity);
+    groups.observe_smart(&incumbent, FirstResponse(Duration::from_secs(1)));
+    let next = pick();
+    assert_eq!(next.leaf, incumbent.leaf);
+    assert_eq!(next.smart[0].reason, SmartReason::Affinity);
+    groups.observe_smart(&next, FirstResponse(Duration::from_millis(15)));
+    groups.observe_smart(&pick(), FirstResponse(Duration::from_millis(15)));
+    for _ in 0..2 {
+        let candidate = pick();
+        assert_eq!(candidate.leaf, incumbent.leaf);
+        groups.observe_smart(&candidate, FirstResponse(Duration::from_secs(1)));
+    }
+    let promoted = pick();
+    assert_ne!(promoted.leaf, incumbent.leaf);
+    assert_eq!(promoted.smart[0].reason, SmartReason::Degraded);
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn smart_nested_warmup_allows_one_trial_across_concurrent_resolutions() {
+    use billow_kernel::groups::{SmartObservation::FirstResponse, SmartReason};
+    let dir = temp_dir("smart-nested-exploration");
+    let mut kernel = smart_fixture(&dir);
+    let groups = kernel.groups();
+    let pick = || smart_plan(&groups, "Outer", "login.example.com", false).primary;
+    for _ in 0..4 {
+        groups.observe_smart(&pick(), FirstResponse(Duration::from_millis(100)));
+    }
+    let barrier = std::sync::Barrier::new(13);
+    std::thread::scope(|workers| {
+        let handles: Vec<_> = (0..12)
+            .map(|_| {
+                workers.spawn(|| {
+                    barrier.wait();
+                    pick()
+                })
+            })
+            .collect();
+        barrier.wait();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|c| c.leaf == "B").count(), 1);
+        let trial = results.iter().find(|c| c.leaf == "B").unwrap();
+        assert_eq!(trial.smart[1].reason, SmartReason::Explore);
+    });
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -685,6 +685,15 @@ pub enum EmptyFallback {
     Proxy(usize),
 }
 
+/// Pinned group parsing inserts the fallback into the member list when an
+/// include-all expansion is empty. Preserve its origin across nested groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FallbackOrigin {
+    Configured,
+    Default,
+    ExpandedDefault,
+}
+
 /// One `proxy-groups` entry (T23).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProxyGroup {
@@ -724,6 +733,7 @@ pub struct ProxyGroup {
     pub hidden: bool,
     pub icon: String,
     pub empty_fallback: EmptyFallback,
+    pub(crate) fallback_origin: FallbackOrigin,
 }
 
 /// `profile` (the selection cache switch; `store-fake-ip` belongs to DNS/T22).
@@ -1991,6 +2001,7 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
             hidden: false,
             icon: String::new(),
             empty_fallback: EmptyFallback::Compatible,
+            fallback_origin: FallbackOrigin::Default,
         });
     }
 
@@ -3138,7 +3149,13 @@ fn parse_proxy_groups(
         let mut use_providers = optional_string_list(mapping, "use")?;
         let empty_fallback_name = optional_string(mapping, "empty-fallback")?
             .map(|name| name.trim().to_string())
-            .filter(|name| !name.is_empty())
+            .filter(|name| !name.is_empty());
+        let mut fallback_origin = if empty_fallback_name.is_some() {
+            FallbackOrigin::Configured
+        } else {
+            FallbackOrigin::Default
+        };
+        let empty_fallback_name = empty_fallback_name
             .unwrap_or_else(|| if kind == GroupKind::Smart { String::new() } else { "COMPATIBLE".into() });
         let include_all = optional_bool(mapping, "include-all")?.unwrap_or(false);
         let mut include_all_proxies = optional_bool(mapping, "include-all-proxies")?.unwrap_or(false);
@@ -3178,6 +3195,9 @@ fn parse_proxy_groups(
                 // configured `empty-fallback` name, not a hard-coded
                 // COMPATIBLE. `empty-fallback: REJECT` therefore blocks the
                 // group instead of turning it into a direct route.
+                if fallback_origin == FallbackOrigin::Default {
+                    fallback_origin = FallbackOrigin::ExpandedDefault;
+                }
                 proxies_list.push(empty_fallback_name.clone());
             }
         }
@@ -3331,6 +3351,7 @@ fn parse_proxy_groups(
             hidden: optional_bool(mapping, "hidden")?.unwrap_or(false),
             icon: optional_string(mapping, "icon")?.unwrap_or_default(),
             empty_fallback,
+            fallback_origin,
         });
     }
     Ok(groups)

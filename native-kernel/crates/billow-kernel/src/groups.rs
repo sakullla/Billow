@@ -32,7 +32,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
 
 use crate::config::{
-    Action, Config, ConfigError, EmptyFallback, ExpectedStatus, GroupKind, HashKey,
+    Action, Config, ConfigError, EmptyFallback, ExpectedStatus, FallbackOrigin, GroupKind, HashKey,
     LoadBalanceStrategy, ProxyGroup,
 };
 use crate::outbound::tls::ClientTls;
@@ -361,7 +361,10 @@ struct ProviderTaskDraft {
 /// speculative child routes so a diamond of nested groups costs one preview
 /// per group and transport, rather than one per path through the diamond.
 #[derive(Default)]
-struct Resolution {
+struct Resolution<'a> {
+    // Hold the learning lock from the first nested preview through commitment
+    // of the actual path, so concurrent requests cannot claim the same trial.
+    smart: Option<std::sync::MutexGuard<'a, SmartState>>,
     visiting: Vec<usize>,
     previews: BTreeMap<(usize, bool), Result<DialPlan, GroupError>>,
     probe: bool,
@@ -1188,11 +1191,11 @@ impl GroupRegistry {
         )))
     }
 
-    fn group_plan(
-        &self,
+    fn group_plan<'a>(
+        &'a self,
         position: usize,
         target: &crate::rules::Target,
-        context: &mut Resolution,
+        context: &mut Resolution<'a>,
         touch: bool,
         require_udp: bool,
     ) -> Result<DialPlan, GroupError> {
@@ -1244,7 +1247,9 @@ impl GroupRegistry {
                 })
             } else {
                 let now = self.clock_now();
-                let mut smart = self.smart.lock().unwrap_or_else(|p| p.into_inner());
+                let smart = context.smart.get_or_insert_with(|| {
+                    self.smart.lock().unwrap_or_else(|p| p.into_inner())
+                });
                 let mut plan = smart.choose(
                     &runtime.def.name,
                     target,
@@ -1254,7 +1259,7 @@ impl GroupRegistry {
                     now,
                 );
                 if touch && !context.probe {
-                    for token in &mut plan.primary.smart {
+                    for token in plan.primary.smart.iter_mut().skip(1) {
                         smart.commit_preview(token, now);
                     }
                     if let Some(backup) = &mut plan.backup {
@@ -1346,12 +1351,12 @@ impl GroupRegistry {
         Ok(plan)
     }
 
-    fn member_plan(
-        &self,
+    fn member_plan<'a>(
+        &'a self,
         position: usize,
         member: &Member,
         target: &crate::rules::Target,
-        context: &mut Resolution,
+        context: &mut Resolution<'a>,
         touch: bool,
         udp: bool,
     ) -> Result<DialPlan, GroupError> {
@@ -1370,7 +1375,18 @@ impl GroupRegistry {
                 }
                 return Ok(plan);
             }
-            MemberRef::Builtin(Builtin::Direct) => Selected::Direct,
+            MemberRef::Builtin(Builtin::Direct) => {
+                let def = &self.groups[position].def;
+                let implicit = match def.fallback_origin {
+                    FallbackOrigin::Configured => false,
+                    FallbackOrigin::Default => member.source == MemberSource::EmptyFallback,
+                    FallbackOrigin::ExpandedDefault => true,
+                };
+                if implicit && context.visiting.iter().any(|i| self.groups[*i].def.kind == GroupKind::Smart) {
+                    return Err(GroupError::Empty(def.name.clone()));
+                }
+                Selected::Direct
+            }
             MemberRef::Builtin(Builtin::Reject) => Selected::Reject,
             MemberRef::Builtin(Builtin::RejectDrop) => Selected::RejectDrop,
             MemberRef::Proxy(proxy) => {
