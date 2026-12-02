@@ -1,0 +1,84 @@
+{
+  "candidate": "d4a365d5c97dc446530e8b944dcd87db1a137dc9",
+  "observedUtc": "2026-12-02T20:07:00Z",
+  "linux": {
+    "release": "6.8.0-117-generic",
+    "benchCpuLimit": 2,
+    "arch": "arm64",
+    "benchmarkImageId": "sha256:83079001d4ca6bf276035aa1c7b819b9542fc87a858a4fdc52ccc014bbf92143",
+    "tunImageId": "sha256:701a87475918868944f16b0ac50a0f7435d1449a606b68c9f5e2c2cb4e4a765b",
+    "buildImageId": "sha256:3cf40e782b93eb83017d91a836af7b837d8577c33dd4ebd3504afd93601e8ee4",
+    "requestsPerSuite": 714,
+    "baselineFile": "linux-baseline.json",
+    "candidateFile": "linux-d4a365d.json",
+    "baselineReportSha256": "e108d0674c033b255ad13917c268067e29aa9d380fecbb10ff1cd02f297a4b46",
+    "candidateReportSha256": "3372f4287590571092709f1209807e155d1d0644e241913300d25737901e5f49",
+    "tunFile": "linux-tun.json"
+  },
+  "macos": {
+    "system": "27.0",
+    "arch": "arm64",
+    "xcode": "Xcode 27.2\nBuild version 27B52",
+    "ephemeralUtunOpen": {
+      "exitCode": 2,
+      "stderr": "ephemeral utun open: Operation not permitted"
+    },
+    "reachableCandidates": [
+      "explicit proxy"
+    ]
+  },
+  "windows": {
+    "target": "x86_64-pc-windows-gnu",
+    "cargoFeatures": [
+      "desktop-tun"
+    ],
+    "source": "d4a365d5c97dc446530e8b944dcd87db1a137dc9",
+    "buildStatus": "failed",
+    "compilerOutput": [
+      "error[E0061]: this function takes 4 arguments but 3 arguments were supplied",
+      "--> crates/billow-kernel/src/controller/pipe.rs:57:43",
+      "|                                           ^^^^^^^^^^^^^^^^------------------------------------ argument #4 of type `bool` is missing",
+      "For more information about this error, try `rustc --explain E0061`."
+    ],
+    "hostRuntimeObserved": false
+  },
+  "ios": {
+    "physical": [
+      {
+        "model": "iPhone 15 Pro Max",
+        "productType": "iPhone16,2",
+        "pairingState": "paired",
+        "rustHostInstalled": true,
+        "installedVersionLine": "Billow-Rust   app.billow.client.rust   0.1.11    13"
+      },
+      {
+        "model": "iPad Pro (11-inch) (4th generation)",
+        "productType": "iPad14,3",
+        "pairingState": "paired"
+      }
+    ],
+    "signingProfiles": {
+      "knownDirectories": [
+        "Library/MobileDevice/Provisioning Profiles",
+        "Library/Developer/Xcode/UserData/Provisioning Profiles"
+      ],
+      "hostMatching": 0,
+      "extensionMatching": 0,
+      "examined": 3,
+      "unreadable": 0
+    }
+  },
+  "android": {
+    "installedSdkPackages": "Installed packages:\n  (no installed packages)",
+    "adbOnPath": false,
+    "androidUsbMarker": false
+  },
+  "mobileAcceptance": {
+    "wholeExtensionPhysicalFootprintLimitBytes": 40000000,
+    "physicalCandidateRun": false,
+    "physicalFootprintBytes": null,
+    "wifiCellularHandover": null,
+    "deviceSleepWake": null,
+    "radioEnergyOrBackgroundWakeups": null
+  }
+}

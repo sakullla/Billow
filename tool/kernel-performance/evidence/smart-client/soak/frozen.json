@@ -1,0 +1,36 @@
+{
+  "time": 1796233520.83392,
+  "controls": {
+    "url": {
+      "sha256": "41e2a5606a7f8b83c8bfeae57d11280e34569e15a36abe247ad0980568bf907f",
+      "cpuSecs": 2.31,
+      "quietRssIntervalBytes": [
+        18513920,
+        18530304
+      ],
+      "lastMinusFirstQuietBytes": 16384
+    },
+    "fixed": {
+      "sha256": "8bfd68daf7114fc68c2335a21615e210bc1743ec6b2b38541717072ec9c00b9a",
+      "cpuSecs": 1.95,
+      "quietRssIntervalBytes": [
+        13058048,
+        18251776
+      ],
+      "lastMinusFirstQuietBytes": -5177344
+    }
+  },
+  "fixtureSha256": "7d0111cd653dc69e578d526e4cf1e52a08c4f73def548995d1ee58ff02dc365a",
+  "expected": {
+    "successfulRequests": 2400,
+    "duplicates": 0
+  },
+  "report": [
+    "process CPU seconds",
+    "RSS active and post-wave",
+    "on-disk cache bytes & files",
+    "successful receipts by exit",
+    "health probes"
+  ],
+  "limits": "Five-minute trend reported with last-half quiet samples. No evidence for a production-duration leak or mobile footprint threshold."
+}

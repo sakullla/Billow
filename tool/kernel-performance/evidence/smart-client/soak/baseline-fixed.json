@@ -1,0 +1,216 @@
+{
+  "platform": "macOS-27.0-arm64-arm-64bit-Mach-O",
+  "policy": "fixed",
+  "binarySha256": "7dd8f37bf10ac170d30a10a698911d89b01a2437eb9dc164d2f5da3096c977ef",
+  "fixtureSha256": "7d0111cd653dc69e578d526e4cf1e52a08c4f73def548995d1ee58ff02dc365a",
+  "workload": {
+    "cycles": 10,
+    "perCycle": 240,
+    "interval": 0.09,
+    "expected": 2400,
+    "newSites": 1600,
+    "recurringSites": 7,
+    "activePauseSecs": 6,
+    "initialFinalIdleSecs": 12
+  },
+  "samples": [
+    {
+      "phase": "ready",
+      "elapsed": 0.11,
+      "cpuSecs": 0.06,
+      "rssBytes": 17809408,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "idle",
+      "elapsed": 12.12,
+      "cpuSecs": 0.06,
+      "rssBytes": 17989632,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "active",
+      "elapsed": 34.86,
+      "cpuSecs": 0.36,
+      "rssBytes": 18235392,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 40.87,
+      "cpuSecs": 0.36,
+      "rssBytes": 18235392,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "active",
+      "elapsed": 63.54,
+      "cpuSecs": 0.62,
+      "rssBytes": 18251776,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 69.55,
+      "cpuSecs": 0.62,
+      "rssBytes": 18251776,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "active",
+      "elapsed": 92.22,
+      "cpuSecs": 0.87,
+      "rssBytes": 18251776,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 98.24,
+      "cpuSecs": 0.87,
+      "rssBytes": 18251776,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "active",
+      "elapsed": 120.68,
+      "cpuSecs": 1.02,
+      "rssBytes": 18251776,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 126.7,
+      "cpuSecs": 1.02,
+      "rssBytes": 18251776,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "active",
+      "elapsed": 149.44,
+      "cpuSecs": 1.31,
+      "rssBytes": 18251776,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 155.45,
+      "cpuSecs": 1.31,
+      "rssBytes": 18251776,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "active",
+      "elapsed": 177.94,
+      "cpuSecs": 1.49,
+      "rssBytes": 18251776,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 183.95,
+      "cpuSecs": 1.49,
+      "rssBytes": 18251776,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "active",
+      "elapsed": 206.75,
+      "cpuSecs": 1.74,
+      "rssBytes": 18251776,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 212.77,
+      "cpuSecs": 1.74,
+      "rssBytes": 18251776,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "active",
+      "elapsed": 235.14,
+      "cpuSecs": 1.82,
+      "rssBytes": 18251776,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 241.14,
+      "cpuSecs": 1.82,
+      "rssBytes": 18251776,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "active",
+      "elapsed": 263.37,
+      "cpuSecs": 1.88,
+      "rssBytes": 18251776,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 269.38,
+      "cpuSecs": 1.88,
+      "rssBytes": 18251776,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "active",
+      "elapsed": 291.64,
+      "cpuSecs": 1.95,
+      "rssBytes": 13058048,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 297.66,
+      "cpuSecs": 1.95,
+      "rssBytes": 13058048,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "end",
+      "elapsed": 309.67,
+      "cpuSecs": 1.95,
+      "rssBytes": 13058048,
+      "stateBytes": 0,
+      "stateFiles": 0
+    }
+  ],
+  "failures": [],
+  "receipts": 2400,
+  "duplicateIds": 0,
+  "receiptsByExit": {
+    "B": 2400
+  },
+  "healthProbeTimes": [
+    0.13104216696228832,
+    60.13326849997975,
+    120.13574158295523,
+    180.13937458297005,
+    240.1398511249572,
+    300.1592389579746
+  ]
+}

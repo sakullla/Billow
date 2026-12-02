@@ -1,0 +1,32 @@
+{
+  "time": 1796232897.460962,
+  "controls": {
+    "url": {
+      "sha256": "d9bca94493e33e037eb5842f3aaf5981e06ba9cfb1767929c01adf9116b32e98",
+      "trials": 6,
+      "learnedStallMs": [
+        3579.7999999523163,
+        3578.2999998927116,
+        3580.1000000834465
+      ]
+    },
+    "fixed": {
+      "sha256": "2e0f427a0e2dbcb2cd7bdc3f9ca44d93f45c97a8ca264d1451914ae304f7abf4",
+      "trials": 6,
+      "learnedStallMs": [
+        0,
+        0,
+        0
+      ]
+    }
+  },
+  "fixtureSha256": "a8110b64db62b2f8b23d87342aa5af7cb3f34779503b7e0827a33179589ac98a",
+  "mediaSha256": "67ef18e87cd47bfb182420a6a91799800166a4cf92edace2b5ec4c5fb3d46ad1",
+  "required": {
+    "finishedSessions": 6,
+    "minimumDecodedFramesPerSession": 100,
+    "minimumPlayedSeconds": 4.9,
+    "learnedMaxStallMsToImproveBeyondUrlTestVariation": 3576
+  },
+  "notes": "Chrome playing/waiting events, waiting before first playing counted as startup. Cold observations reported individually. Fixed B is the local lower bound. No acoustic/display quality measurement."
+}

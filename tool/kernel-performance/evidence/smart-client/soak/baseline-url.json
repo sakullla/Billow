@@ -1,0 +1,222 @@
+{
+  "platform": "macOS-27.0-arm64-arm-64bit-Mach-O",
+  "policy": "url-test",
+  "binarySha256": "7dd8f37bf10ac170d30a10a698911d89b01a2437eb9dc164d2f5da3096c977ef",
+  "fixtureSha256": "7d0111cd653dc69e578d526e4cf1e52a08c4f73def548995d1ee58ff02dc365a",
+  "workload": {
+    "cycles": 10,
+    "perCycle": 240,
+    "interval": 0.09,
+    "expected": 2400,
+    "newSites": 1600,
+    "recurringSites": 7,
+    "activePauseSecs": 6,
+    "initialFinalIdleSecs": 12
+  },
+  "samples": [
+    {
+      "phase": "ready",
+      "elapsed": 0.16,
+      "cpuSecs": 0.08,
+      "rssBytes": 18284544,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "idle",
+      "elapsed": 12.17,
+      "cpuSecs": 0.08,
+      "rssBytes": 18251776,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "active",
+      "elapsed": 34.43,
+      "cpuSecs": 0.14,
+      "rssBytes": 18513920,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 40.45,
+      "cpuSecs": 0.14,
+      "rssBytes": 18513920,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "active",
+      "elapsed": 63.92,
+      "cpuSecs": 0.23,
+      "rssBytes": 18530304,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 69.92,
+      "cpuSecs": 0.23,
+      "rssBytes": 18530304,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "active",
+      "elapsed": 92.37,
+      "cpuSecs": 0.39,
+      "rssBytes": 18530304,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 98.38,
+      "cpuSecs": 0.39,
+      "rssBytes": 18530304,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "active",
+      "elapsed": 121.07,
+      "cpuSecs": 0.66,
+      "rssBytes": 18530304,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 127.08,
+      "cpuSecs": 0.66,
+      "rssBytes": 18530304,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "active",
+      "elapsed": 149.88,
+      "cpuSecs": 0.97,
+      "rssBytes": 18530304,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 155.89,
+      "cpuSecs": 0.97,
+      "rssBytes": 18530304,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "active",
+      "elapsed": 178.44,
+      "cpuSecs": 1.18,
+      "rssBytes": 18530304,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 184.45,
+      "cpuSecs": 1.18,
+      "rssBytes": 18530304,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "active",
+      "elapsed": 207.14,
+      "cpuSecs": 1.45,
+      "rssBytes": 18530304,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 213.15,
+      "cpuSecs": 1.45,
+      "rssBytes": 18530304,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "active",
+      "elapsed": 235.85,
+      "cpuSecs": 1.72,
+      "rssBytes": 18530304,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 241.85,
+      "cpuSecs": 1.72,
+      "rssBytes": 18530304,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "active",
+      "elapsed": 264.59,
+      "cpuSecs": 2.01,
+      "rssBytes": 18530304,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 270.61,
+      "cpuSecs": 2.01,
+      "rssBytes": 18530304,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "active",
+      "elapsed": 293.35,
+      "cpuSecs": 2.31,
+      "rssBytes": 18530304,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "quiet",
+      "elapsed": 299.36,
+      "cpuSecs": 2.31,
+      "rssBytes": 18530304,
+      "stateBytes": 0,
+      "stateFiles": 0
+    },
+    {
+      "phase": "end",
+      "elapsed": 311.38,
+      "cpuSecs": 2.31,
+      "rssBytes": 18530304,
+      "stateBytes": 0,
+      "stateFiles": 0
+    }
+  ],
+  "failures": [],
+  "receipts": 2400,
+  "duplicateIds": 0,
+  "receiptsByExit": {
+    "A": 2400
+  },
+  "healthProbeTimes": [
+    0.12427037500310689,
+    0.15494008298264816,
+    60.1264457499492,
+    60.15716841700487,
+    120.12675924994983,
+    120.15609737497289,
+    180.12965579197044,
+    180.1598280419712,
+    240.13192099996377,
+    240.16247887496138,
+    300.13696024997625,
+    300.16780033300165
+  ]
+}

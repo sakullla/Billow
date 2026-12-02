@@ -1,0 +1,211 @@
+{
+  "environment": {
+    "kernel": "Linux 6.8.0-117-generic aarch64",
+    "namespace": "Docker --network none --cap-add NET_ADMIN --device /dev/net/tun",
+    "tun": "billow0",
+    "endpoint": "loopback HTTP CONNECT member",
+    "injectedInterfaces": [
+      "uplinka",
+      "uplinkb"
+    ],
+    "testTarget": "203.0.113.42/32"
+  },
+  "runs": [
+    {
+      "build": {
+        "format": "billow-performance-candidate-builds-v1",
+        "commit": "296c43e1194c2172d451736456515e4db8d587e7",
+        "version": "0.1.11",
+        "platforms": {
+          "linux": {
+            "target": "aarch64-unknown-linux-gnu",
+            "artifact": "billow-kernel-baseline",
+            "sha256": "8da11ca562922c721e1092ca58d8f8e06ac3a95fcf24e68644af38fbce0b15c0",
+            "source": "git archive 296c43e1194c2172d451736456515e4db8d587e7; rustc 1.100.0 linux arm64 (rust:1-bookworm); cargo build --release --locked --manifest-path native-kernel/Cargo.toml -p billow-kernel-cli --features desktop-tun -j 2"
+          }
+        }
+      },
+      "singleRequest": {
+        "group": "select",
+        "route": "203.0.113.42 dev billow0 src 198.18.0.1 uid 0 \n    cache",
+        "receipts": [
+          {
+            "proxyTarget": "CONNECT 203.0.113.42:8081 HTTP/1.1",
+            "applicationRequest": "GET /billow-r8-tun HTTP/1.0"
+          }
+        ],
+        "response": "HTTP/1.0 200 OK\r\nContent-Length: 7\r\n\r\nvia-tun"
+      },
+      "routeChanges": {
+        "policy": "select",
+        "cases": [
+          {
+            "state": "initial-a",
+            "default": "default dev uplinka scope link",
+            "targetRoute": "203.0.113.42 dev billow0 src 198.18.0.1 uid 0 \n    cache",
+            "tries": [
+              {
+                "id": "initial-a-0",
+                "ok": true,
+                "elapsedMs": 6.91,
+                "error": null
+              }
+            ],
+            "settled": true
+          },
+          {
+            "state": "changed-b",
+            "default": "default dev uplinkb scope link",
+            "targetRoute": "203.0.113.42 dev billow0 src 198.18.0.1 uid 0 \n    cache",
+            "tries": [
+              {
+                "id": "changed-b-0",
+                "ok": true,
+                "elapsedMs": 1.59,
+                "error": null
+              }
+            ],
+            "settled": true
+          },
+          {
+            "state": "private-route-only",
+            "default": "",
+            "targetRoute": "203.0.113.42 dev billow0 src 198.18.0.1 uid 0 \n    cache",
+            "tries": [
+              {
+                "id": "private-route-only-0",
+                "ok": true,
+                "elapsedMs": 2.04,
+                "error": null
+              }
+            ],
+            "settled": true
+          },
+          {
+            "state": "restored-a",
+            "default": "default dev uplinka scope link",
+            "targetRoute": "203.0.113.42 dev billow0 src 198.18.0.1 uid 0 \n    cache",
+            "tries": [
+              {
+                "id": "restored-a-0",
+                "ok": true,
+                "elapsedMs": 1.64,
+                "error": null
+              }
+            ],
+            "settled": true
+          }
+        ],
+        "receipts": [
+          "initial-a-0",
+          "initial-a-settled",
+          "changed-b-0",
+          "changed-b-settled",
+          "private-route-only-0",
+          "private-route-only-settled",
+          "restored-a-0",
+          "restored-a-settled"
+        ],
+        "unique": true
+      }
+    },
+    {
+      "build": {
+        "format": "billow-performance-candidate-builds-v1",
+        "commit": "d4a365d5c97dc446530e8b944dcd87db1a137dc9",
+        "version": "0.1.11",
+        "platforms": {
+          "linux": {
+            "target": "aarch64-unknown-linux-gnu",
+            "artifact": "billow-kernel-candidate",
+            "sha256": "dc29c7f91cc79a7510fec5b4069c70cfcd071b0d2f57a2e70fd61bc42c3b7897",
+            "source": "git archive d4a365d5c97dc446530e8b944dcd87db1a137dc9; rustc 1.100.0 linux arm64 (rust:1-bookworm); cargo build --release --locked --manifest-path native-kernel/Cargo.toml -p billow-kernel-cli --features desktop-tun -j 2"
+          }
+        }
+      },
+      "singleRequest": {
+        "group": "smart",
+        "route": "203.0.113.42 dev billow0 src 198.18.0.1 uid 0 \n    cache",
+        "receipts": [
+          {
+            "proxyTarget": "CONNECT 203.0.113.42:8081 HTTP/1.1",
+            "applicationRequest": "GET /billow-r8-tun HTTP/1.0"
+          }
+        ],
+        "response": "HTTP/1.0 200 OK\r\nContent-Length: 7\r\n\r\nvia-tun"
+      },
+      "routeChanges": {
+        "policy": "smart",
+        "cases": [
+          {
+            "state": "initial-a",
+            "default": "default dev uplinka scope link",
+            "targetRoute": "203.0.113.42 dev billow0 src 198.18.0.1 uid 0 \n    cache",
+            "tries": [
+              {
+                "id": "initial-a-0",
+                "ok": true,
+                "elapsedMs": 4.59,
+                "error": null
+              }
+            ],
+            "settled": true
+          },
+          {
+            "state": "changed-b",
+            "default": "default dev uplinkb scope link",
+            "targetRoute": "203.0.113.42 dev billow0 src 198.18.0.1 uid 0 \n    cache",
+            "tries": [
+              {
+                "id": "changed-b-0",
+                "ok": true,
+                "elapsedMs": 1.97,
+                "error": null
+              }
+            ],
+            "settled": true
+          },
+          {
+            "state": "private-route-only",
+            "default": "",
+            "targetRoute": "203.0.113.42 dev billow0 src 198.18.0.1 uid 0 \n    cache",
+            "tries": [
+              {
+                "id": "private-route-only-0",
+                "ok": true,
+                "elapsedMs": 1.39,
+                "error": null
+              }
+            ],
+            "settled": true
+          },
+          {
+            "state": "restored-a",
+            "default": "default dev uplinka scope link",
+            "targetRoute": "203.0.113.42 dev billow0 src 198.18.0.1 uid 0 \n    cache",
+            "tries": [
+              {
+                "id": "restored-a-0",
+                "ok": true,
+                "elapsedMs": 1.57,
+                "error": null
+              }
+            ],
+            "settled": true
+          }
+        ],
+        "receipts": [
+          "initial-a-0",
+          "initial-a-settled",
+          "changed-b-0",
+          "changed-b-settled",
+          "private-route-only-0",
+          "private-route-only-settled",
+          "restored-a-0",
+          "restored-a-settled"
+        ],
+        "unique": true
+      }
+    }
+  ]
+}
