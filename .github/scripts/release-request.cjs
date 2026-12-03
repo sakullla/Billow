@@ -6,7 +6,7 @@ const targets = [
   { os: 'macos-15', platform: 'ios', target: 'aarch64-apple-ios', mobile: 'ios', args: '' },
 ]
 
-function releaseRequest({ eventName, ref, inputs = {}, version, rustVersion }) {
+function releaseRequest({ eventName, ref, inputs = {}, version, rustVersion, sha }) {
   const requested = eventName === 'push' ? /^refs\/tags\/(.+)$/.exec(ref ?? '')?.[1] : inputs.tag
   const edition = requested?.startsWith('rust-v') ? 'rust' : 'mihomo'
   version = edition === 'rust' ? rustVersion : version
@@ -16,6 +16,10 @@ function releaseRequest({ eventName, ref, inputs = {}, version, rustVersion }) {
     if (ref !== `refs/tags/${tag}`) throw new Error('Release requires the matching version tag')
   } else if (eventName === 'workflow_dispatch') {
     if (inputs.tag !== tag) throw new Error('Recovery requires the matching existing version tag')
+    if (inputs.source_sha) {
+      if (ref !== 'refs/heads/main') throw new Error('Forwarded releases must build on main')
+      if (inputs.source_sha !== sha) throw new Error('Release tag moved before the build')
+    }
   } else throw new Error('Unsupported release event')
   const names = eventName === 'workflow_dispatch' && inputs.platforms && inputs.platforms !== 'all'
     ? [...new Set(inputs.platforms.split(',').map(value => value.trim()))]

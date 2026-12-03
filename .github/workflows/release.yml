@@ -1,4 +1,5 @@
 name: Release
+run-name: ${{ github.event_name == 'push' && format('Release {0} (tag)', github.ref_name) || format('Release {0} (build)', inputs.tag) }}
 
 on:
   push:
@@ -8,6 +9,10 @@ on:
       tag:
         description: Existing version tag to finish publishing
         required: true
+        type: string
+      source_sha:
+        description: Expected tag commit when forwarded by the tag workflow
+        required: false
         type: string
       platforms:
         description: Platforms to rebuild (all or comma-separated windows,macos,linux,android,ios)
@@ -37,7 +42,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+  group: release-${{ github.event_name == 'push' && format('trigger-{0}', github.ref_name) || format('refs/tags/{0}', inputs.tag) }}
   cancel-in-progress: false
 
 jobs:
@@ -60,7 +65,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.sha }}
           path: release-source
           persist-credentials: false
       - name: Resolve and validate release request
@@ -71,10 +76,11 @@ jobs:
             const fs = require('node:fs');
             const cp = require('node:child_process');
             const { releaseRequest } = require('./.github/scripts/release-request.cjs');
+            const sha = cp.execFileSync('git', ['-C', 'release-source', 'rev-parse', 'HEAD'], {encoding: 'utf8'}).trim();
             const version = JSON.parse(fs.readFileSync('release-source/src-tauri/tauri.conf.json')).version;
             const rustVersion = JSON.parse(fs.readFileSync('release-source/src-tauri/tauri.rust.mobile.conf.json')).version;
-            const result = releaseRequest({eventName: context.eventName, ref: context.ref, inputs: context.payload.inputs, version, rustVersion});
-            core.setOutput('sha', cp.execFileSync('git', ['-C', 'release-source', 'rev-parse', 'HEAD'], {encoding: 'utf8'}).trim());
+            const result = releaseRequest({eventName: context.eventName, ref: context.ref, inputs: context.payload.inputs, version, rustVersion, sha});
+            core.setOutput('sha', sha);
             core.setOutput('tag', result.tag);
             core.setOutput('edition', result.edition);
             core.setOutput('version', result.version);
@@ -95,8 +101,35 @@ jobs:
               }
             }
 
+  forward:
+    name: Build on main and wait for publishing
+    needs: gate
+    if: github.event_name == 'push'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 155
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/github-script@v9
+        env:
+          RELEASE_TAG: ${{ needs.gate.outputs.tag }}
+          RELEASE_SHA: ${{ needs.gate.outputs.sha }}
+        with:
+          script: |
+            const { dispatchRelease } = require('./.github/scripts/dispatch-release.cjs');
+            await dispatchRelease({
+              github, repo: context.repo, tag: process.env.RELEASE_TAG,
+              sha: process.env.RELEASE_SHA, log: core.info,
+            });
+
   prepare:
     needs: gate
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     permissions:

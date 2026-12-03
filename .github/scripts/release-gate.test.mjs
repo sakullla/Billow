@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import gate from './wait-for-main-ci.cjs';
+import forwarder from './dispatch-release.cjs';
 
 const { waitForMainCi } = gate;
 const success = {
@@ -81,4 +82,39 @@ test("default gate allows a full 60 minutes before the final check", async () =>
   options.sleep = async (ms) => { elapsed += ms; };
   assert.equal((await waitForMainCi(options)).id, 1);
   assert.equal(elapsed, 60 * 60 * 1000);
+});
+
+test('tag workflow waits for the exact build on main and propagates its outcome', async () => {
+  const repo = { owner: 'owner', repo: 'repo' };
+  const tag = 'rust-v0.1.16';
+  const sha = 'a'.repeat(40);
+  const completed = { status: 'completed', conclusion: 'success' };
+  for (const [states, id, error] of [
+    [[{ status: 'queued' }, completed], 71, null],
+    [[{ ...completed, conclusion: 'failure' }], 71, /ended with failure/],
+    [[{ status: 'in_progress' }], 71, /Timed out/],
+    [[], undefined, /Could not identify/],
+  ]) {
+    let reads = 0;
+    const promise = forwarder.dispatchRelease({
+      github: { rest: { actions: {
+        async createWorkflowDispatch(request) {
+          assert.deepEqual(request, {
+            ...repo, workflow_id: 'release.yml', ref: 'main',
+            inputs: { tag, source_sha: sha }, headers: { 'X-GitHub-Api-Version': '2026-03-10' },
+          });
+          return { data: { workflow_run_id: id } };
+        },
+        async getWorkflowRun(request) {
+          assert.deepEqual(request, { ...repo, run_id: id });
+          return { data: states[reads++] };
+        },
+      } } },
+      repo, tag, sha, log() {}, attempts: Math.max(1, states.length),
+      async sleep(ms) { assert.equal(ms, 20_000); },
+    });
+    if (error) await assert.rejects(promise, error);
+    else assert.equal(await promise, completed);
+    assert.equal(reads, states.length);
+  }
 });

@@ -42,6 +42,11 @@ test('release and recovery reject mismatched versions, untrusted events, and arb
     { inputs: { tag: 'v0.1.16', macos_runner: 'self-hosted' } },
     { inputs: { tag: 'v0.1.16', appimage_compression: 'unknown' } },
   ]) assert.throws(() => releaseRequest({ ...valid, ...change }))
+  const sha = 'a'.repeat(40)
+  const forwarded = { ...valid, sha, inputs: { ...valid.inputs, source_sha: sha } }
+  assert.equal(releaseRequest(forwarded).tag, 'v0.1.16')
+  assert.throws(() => releaseRequest({ ...forwarded, ref: 'refs/heads/other' }), /must build on main/)
+  assert.throws(() => releaseRequest({ ...forwarded, sha: 'b'.repeat(40) }), /tag moved/)
 })
 
 test('prebuilt recovery is explicit, checksummed, and limited to macOS', () => {
