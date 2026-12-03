@@ -1,11 +1,10 @@
 use std::collections::VecDeque;
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use tokio::time::Instant;
 
-use super::{NameServer, RouteStreamBox, StreamTarget};
+use super::{NameServer, RouteStreamBox, StreamTarget, UpstreamAddrs};
 
 const MAX_IDLE_STREAMS: usize = 16;
 const IDLE_LIMIT: Duration = Duration::from_secs(10);
@@ -19,13 +18,13 @@ struct TlsIdentity {
 
 #[derive(PartialEq, Eq)]
 pub(super) struct StreamKey {
-    addr: SocketAddr,
+    addrs: UpstreamAddrs,
     tls_identity: Option<TlsIdentity>,
 }
 
 impl StreamKey {
-    pub fn for_server(server: &NameServer, target: StreamTarget<'_>, tls: bool) -> Option<Self> {
-        let StreamTarget::Resolved(addr) = target else { return None };
+    pub fn for_server(server: &NameServer, target: &StreamTarget<'_>, tls: bool) -> Option<Self> {
+        let StreamTarget::Direct(addrs) = target else { return None };
         // A policy or selection may change the physical socket between queries.
         if server.respect_rules
             || server
@@ -37,7 +36,7 @@ impl StreamKey {
             return None;
         }
         Some(Self {
-            addr,
+            addrs: addrs.clone(),
             tls_identity: tls.then(|| TlsIdentity {
                 host: server.host.clone(),
                 skip_cert_verify: server.skip_cert_verify(),

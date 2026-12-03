@@ -485,7 +485,15 @@ the file's mtime/size change). `hosts` is applied to rule matching even when
   current member on each new exchange. A DIRECT or layer-3 member uses
   local bootstrap resolution. REJECT stops before bootstrap. Rule-routed TCP
   and packet transports also resolve the upstream locally. Local bootstrap
-  uses configured hosts entries or the `default-nameserver` resolver. Its A and AAAA answers have a separate cache with the configured
+  uses configured hosts entries or the `default-nameserver` resolver.
+  For ordinary direct TCP, DoT and HTTPS upstreams, both address families
+  can connect concurrently. Within a family, the dialer tries the addresses
+  in order. With `tcp-concurrent: true`, it races up to eight connections
+  at a time. Only the winning socket carries the TLS handshake or DNS
+  request. Pooled streams are keyed by the resolved address list.
+  An explicit `#DIRECT`, a rule selecting DIRECT and packet routes use
+  one resolved address, preferring IPv4 when both families are available.
+  Bootstrap A and AAAA answers have a separate cache with the configured
   capacity and eviction policy. Concurrent requests for the same upstream name
   share a lookup. An expired address remains usable while a refresh runs.
   With IPv6 enabled globally, a named upstream can be reached over IPv6 even

@@ -1778,6 +1778,35 @@ async fn tcp_transport() {
 }
 
 #[tokio::test]
+async fn pooled_tcp_fallback_stays_within_the_next_upstreams_addresses() {
+    let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53));
+    let listener = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+    let (port, accepts) = spawn_tcp_dns_on(listener, answer_map(&[
+        ("first.test", ip), ("v4-only.test", ip), ("again.test", ip),
+    ]));
+    let yaml = format!(r#"mixed-port: {}
+hosts:
+  dual.seed.test: ['127.0.0.1', '::1']
+  v4.seed.test: 127.0.0.1
+dns:
+  enable: true
+  ipv6: false
+  nameserver: ['tcp://dual.seed.test:{port}']
+  nameserver-policy:
+    v4-only.test: ['tcp://v4.seed.test:{port}']
+"#, free_port());
+    let mut kernel = start_kernel(&yaml);
+    let dns = kernel.dns().unwrap();
+    for (name, expected) in [("first.test", Some(ip)), ("v4-only.test", None), ("again.test", Some(ip))] {
+        let reply = dns.answer_query(&dns_query_packet(name, TYPE_A)).await;
+        assert_eq!(reply[3] & 15, if expected.is_some() { 0 } else { 2 }, "{name}");
+        assert_eq!(first_answer_ip(&reply), expected, "{name}");
+    }
+    assert_eq!(accepts.load(Ordering::Relaxed), 1, "the permitted upstream reused its IPv6 stream");
+    kernel.stop().unwrap();
+}
+
+#[tokio::test]
 async fn plain_http_doh_transport() {
     let port = spawn_plain_doh_dns(answer_map(&[(
         "http-doh.test",

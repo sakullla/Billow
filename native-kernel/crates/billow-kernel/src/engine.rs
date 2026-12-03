@@ -21,7 +21,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::{Action, Config, ConfigError, InType, LoadedConfig, Matcher, NetworkKind, RoutingMode};
 use crate::config::extra_inbound::{ExtraInbound, InboundKind};
-use crate::dns::{DnsPacketRoute, DnsRoute, DnsService, HostValue, HostsTable, RouteStreamBox};
+use crate::dns::{DnsDialOptions, DnsPacketRoute, DnsRoute, DnsService, HostValue, HostsTable, RouteStreamBox};
 use crate::groups::{DialCandidate, DialPlan, GroupError, GroupRegistry, Selected};
 use crate::identity::Identity;
 use crate::inbound::{self, HandshakeError, InboundAuth};
@@ -1240,9 +1240,13 @@ fn build_runtime(
         config.dns.enable && config.dns.use_system_hosts,
     )?);
     let dns = if config.dns.enable {
-        Some(Arc::new(DnsService::build(
+        Some(Arc::new(DnsService::build_with_dial_options(
             &config.dns,
-            config.ipv6,
+            DnsDialOptions {
+                ipv6: config.ipv6,
+                tcp_concurrent: config.tcp_concurrent,
+                tcp_keepalive: config.tcp_keepalive,
+            },
             hosts.clone(),
             tls.clone(),
             &providers,

@@ -89,7 +89,7 @@ impl ExchangeContext {
     async fn negotiate_doh(
         &self,
         server: &NameServer,
-        target: StreamTarget<'_>,
+        target: &StreamTarget<'_>,
     ) -> Result<Negotiated, String> {
         let stream = self.stream_for(server, target).await?;
         let settings = crate::proxies::TlsSettings {
@@ -115,7 +115,7 @@ impl ExchangeContext {
         &self,
         slot: &SessionSlot,
         server: &NameServer,
-        target: StreamTarget<'_>,
+        target: &StreamTarget<'_>,
     ) -> Result<(Negotiated, bool), String> {
         let mut state = slot.lock().await;
         match &*state {
@@ -145,7 +145,7 @@ impl ExchangeContext {
     pub(super) async fn exchange_doh(
         &self,
         server: &NameServer,
-        target: StreamTarget<'_>,
+        target: &StreamTarget<'_>,
         raw: &[u8],
     ) -> Result<Vec<u8>, String> {
         let authority = if server.host.contains(':') {

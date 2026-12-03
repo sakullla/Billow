@@ -37,6 +37,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use lru::LruCache;
+use rand::seq::SliceRandom;
 use serde_yaml::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
@@ -2463,10 +2464,17 @@ pub struct DnsService {
     fake_ip_path: Mutex<Option<PathBuf>>,
 }
 
+#[derive(Default)]
+pub(crate) struct DnsDialOptions {
+    pub ipv6: bool,
+    pub tcp_concurrent: bool,
+    pub tcp_keepalive: Option<crate::config::TcpKeepalive>,
+}
+
 struct ResolverState {
     hosts: Arc<HostsTable>,
     workers: Weak<cache::QueryGroup>,
-    general_ipv6: bool,
+    dial: DnsDialOptions,
     ipv6: bool,
     ipv6_timeout: Duration,
     main: Vec<NameServer>,
@@ -2515,7 +2523,22 @@ impl DnsService {
         warnings: &mut Vec<String>,
         fake_ip_path: Option<PathBuf>,
     ) -> Result<DnsService, ConfigError> {
-        let ipv6 = config.effective_ipv6(general_ipv6);
+        Self::build_with_dial_options(
+            config, DnsDialOptions { ipv6: general_ipv6, ..Default::default() },
+            hosts, tls, providers, warnings, fake_ip_path,
+        )
+    }
+
+    pub(crate) fn build_with_dial_options(
+        config: &DnsConfig,
+        dial: DnsDialOptions,
+        hosts: Arc<HostsTable>,
+        tls: Arc<ClientTls>,
+        providers: &Arc<crate::provider::RuleProviders>,
+        warnings: &mut Vec<String>,
+        fake_ip_path: Option<PathBuf>,
+    ) -> Result<DnsService, ConfigError> {
+        let ipv6 = config.effective_ipv6(dial.ipv6);
         let geodata = providers.geodata();
         let fallback_geoip = if config.fallback.is_empty() || !config.fallback_filter.geoip {
             None
@@ -2627,7 +2650,7 @@ impl DnsService {
             resolver: Arc::new(ResolverState {
                 hosts,
                 workers: Arc::downgrade(&workers),
-                general_ipv6,
+                dial,
                 ipv6,
                 ipv6_timeout: if config.ipv6_timeout.is_zero() {
                     DEFAULT_IPV6_TIMEOUT
@@ -2915,7 +2938,7 @@ impl DnsService {
     }
 
     pub(crate) fn general_ipv6(&self) -> bool {
-        self.resolver.general_ipv6
+        self.resolver.dial.ipv6
     }
 
     pub(crate) fn has_direct_resolver(&self) -> bool {
@@ -3063,51 +3086,54 @@ impl ResolverState {
     }
 
     async fn resolve_upstream_addr(self: &Arc<Self>, host: &str, port: u16) -> io::Result<SocketAddr> {
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            return Ok(SocketAddr::new(ip, port));
-        }
-        let ip = self.resolve_upstream_host(host).await;
-        ip.map(|ip| SocketAddr::new(ip, port))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, format!("default-nameserver returned no address for {host}")))
+        let addrs = self.resolve_upstream_addrs(host, port).await?;
+        Ok(addrs.select_one())
     }
 
-    async fn resolve_upstream_host(self: &Arc<Self>, host: &str) -> Option<IpAddr> {
-        // The dialer consults configured hosts even when the local DNS
-        // listener has use-hosts disabled.
-        if let Some((HostValue::Ips(ips), true)) = self.hosts.search(host, false) {
-            if let Some(ip) = ips.iter().find(|ip| ip.is_ipv4()).or_else(|| ips.first()) {
-                return Some(*ip);
+    async fn resolve_upstream_addrs(self: &Arc<Self>, host: &str, port: u16) -> io::Result<UpstreamAddrs> {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(UpstreamAddrs::One(SocketAddr::new(ip.to_canonical(), port)));
+        }
+        let ips = match self.hosts.search(host, false) {
+            Some((HostValue::Ips(ips), true)) => ips,
+            _ => self.bootstrap_ips(host).await,
+        };
+        let mut addrs: Vec<_> = ips.into_iter().map(|ip| SocketAddr::new(ip.to_canonical(), port)).collect();
+        match addrs.as_slice() {
+            [] => Err(io::Error::new(io::ErrorKind::AddrNotAvailable, format!("default-nameserver returned no address for {host}"))),
+            [addr] => Ok(UpstreamAddrs::One(*addr)),
+            _ => {
+                crate::outbound::order_addresses(&mut addrs, IpVersion::Dual);
+                Ok(UpstreamAddrs::Multiple(addrs.into()))
             }
         }
-        let a = self.bootstrap_ip(host, TYPE_A);
-        if !self.general_ipv6 {
+    }
+
+    async fn bootstrap_ips(self: &Arc<Self>, host: &str) -> Vec<IpAddr> {
+        let a = self.bootstrap_family(host, TYPE_A);
+        if !self.dial.ipv6 {
             return a.await;
         }
-        let aaaa = self.bootstrap_ip(host, TYPE_AAAA);
+        let aaaa = self.bootstrap_family(host, TYPE_AAAA);
         tokio::pin!(a, aaaa);
-        // Start AAAA even on a warm IPv4 hit. Mihomo waits for A and gives
-        // AAAA its configured grace period once A has completed.
-        let (ipv4, ipv6) = tokio::select! {
+        // Start AAAA even on a warm IPv4 hit. Once A completes, retain IPv6
+        // answers available within the configured grace period.
+        let (mut ipv4, ipv6) = tokio::select! {
             biased;
             ipv6 = &mut aaaa => (a.await, ipv6),
-            ipv4 = &mut a => (ipv4, tokio::time::timeout(self.ipv6_timeout, aaaa).await.ok().flatten()),
+            ipv4 = &mut a => (ipv4, tokio::time::timeout(self.ipv6_timeout, aaaa).await.unwrap_or_default()),
         };
-        ipv4.or(ipv6)
+        ipv4.extend(ipv6);
+        ipv4
     }
 
-    fn bootstrap_ip<'a>(self: &'a Arc<Self>, host: &'a str, qtype: u16) -> BoxFuture<'a, Option<IpAddr>> {
+    fn bootstrap_family<'a>(self: &'a Arc<Self>, host: &'a str, qtype: u16) -> BoxFuture<'a, Vec<IpAddr>> {
         Box::pin(async move {
-            let message = self
-                .exchange_cached(host, qtype, Resolver::Bootstrap)
-                .await
-                .ok()?;
-            if message.rcode != 0 {
-                return None;
+            match self.exchange_cached(host, qtype, Resolver::Bootstrap).await {
+                Ok(message) if message.rcode == 0 => message.ips().into_iter()
+                    .filter(|ip| ip.is_ipv4() == (qtype == TYPE_A)).collect(),
+                _ => Vec::new(),
             }
-            message
-                .ips()
-                .into_iter()
-                .find(|ip| ip.is_ipv4() == (qtype == TYPE_A))
         })
     }
 
@@ -3702,10 +3728,33 @@ tokio::task_local! {
     static DNS_QUERY_PATH: Vec<crate::dns::cache::Key>;
 }
 
-#[derive(Clone, Copy)]
+// Literal upstreams and single-answer bootstrap lookups need no shared list
+// allocation. Pools retain the complete list for a multi-address TCP peer.
+#[derive(Clone, PartialEq, Eq)]
+enum UpstreamAddrs {
+    One(SocketAddr),
+    Multiple(Arc<[SocketAddr]>),
+}
+
+impl UpstreamAddrs {
+    // Mihomo ResolveIPWithResolver picks one address in the preferred family
+    // when a packet route, rule or L3 adapter needs numeric metadata.
+    fn select_one(&self) -> SocketAddr {
+        match self {
+            Self::One(addr) => *addr,
+            Self::Multiple(addrs) => {
+                let v4 = addrs.partition_point(SocketAddr::is_ipv4);
+                let family = if v4 == 0 { addrs } else { &addrs[..v4] };
+                *family.choose(&mut rand::thread_rng()).expect("nonempty upstream address family")
+            }
+        }
+    }
+}
+
 enum StreamTarget<'a> {
     NamedProxy(&'a str),
-    Resolved(SocketAddr),
+    Rules(SocketAddr),
+    Direct(UpstreamAddrs),
 }
 
 #[derive(Clone)]
@@ -3788,7 +3837,7 @@ impl ExchangeContext {
                 NameServerNet::Rcode(_) => unreachable!("virtual RCODE uses a separate exchange"),
                 NameServerNet::Tcp | NameServerNet::Tls => {
                     let target = self.stream_target(server).await?;
-                    self.exchange_framed(server, target, raw, server.net == NameServerNet::Tls).await
+                    self.exchange_framed(server, &target, raw, server.net == NameServerNet::Tls).await
                 }
                 NameServerNet::Udp => {
                     self.exchange_udp(server, self.resolve_server(server).await?, raw).await
@@ -3800,9 +3849,10 @@ impl ExchangeContext {
                     self.exchange_doh_h3(server, self.resolve_server(server).await?, raw).await
                 }
                 NameServerNet::Https if server.prefer_h3 && !server.plain_http && !server.respect_rules && server.proxy.is_none() => {
-                    let addr = self.resolve_server(server).await?;
-                    let h3 = self.exchange_doh_h3(server, addr, raw);
-                    let https = self.exchange_doh(server, StreamTarget::Resolved(addr), raw);
+                    let addrs = self.resolve_server_addrs(server).await?;
+                    let h3 = self.exchange_doh_h3(server, addrs.select_one(), raw);
+                    let target = StreamTarget::Direct(addrs);
+                    let https = self.exchange_doh(server, &target, raw);
                     tokio::pin!(h3, https);
                     tokio::select! {
                         result = &mut h3 => match result {
@@ -3816,7 +3866,7 @@ impl ExchangeContext {
                     }
                 }
                 NameServerNet::Https => {
-                    self.exchange_doh(server, self.stream_target(server).await?, raw).await
+                    self.exchange_doh(server, &self.stream_target(server).await?, raw).await
                 }
             }
         })
@@ -3827,10 +3877,19 @@ impl ExchangeContext {
             .map_err(|error| format!("resolve upstream {}: {error}", server.address()))
     }
 
+    async fn resolve_server_addrs(&self, server: &NameServer) -> Result<UpstreamAddrs, String> {
+        self.resolver.resolve_upstream_addrs(&server.host, server.port).await
+            .map_err(|error| format!("resolve upstream {}: {error}", server.address()))
+    }
+
     async fn stream_target<'a>(&self, server: &'a NameServer) -> Result<StreamTarget<'a>, String> {
         match server.named_route() {
             Some(name) => Ok(StreamTarget::NamedProxy(name)),
-            None => self.resolve_server(server).await.map(StreamTarget::Resolved),
+            None if server.routed_by_rules() => self.resolve_server(server).await.map(StreamTarget::Rules),
+            None if server.proxy.as_deref() == Some("DIRECT") => {
+                Ok(StreamTarget::Direct(UpstreamAddrs::One(self.resolve_server(server).await?)))
+            }
+            None => Ok(StreamTarget::Direct(self.resolve_server_addrs(server).await?)),
         }
     }
 
@@ -3881,29 +3940,28 @@ impl ExchangeContext {
     async fn stream_for(
         &self,
         server: &NameServer,
-        target: StreamTarget<'_>,
+        target: &StreamTarget<'_>,
     ) -> Result<RouteStreamBox, String> {
-        let addr = match target {
+        let addrs = match target {
             StreamTarget::NamedProxy(name) => {
                 let route = self.route.as_ref().ok_or("DNS named proxy route is unavailable")?;
                 return route.connect_named(name, &server.host, server.port).await
                     .map_err(|error| format!("route upstream via {name}: {error}"));
             }
-            StreamTarget::Resolved(addr) => addr,
+            StreamTarget::Rules(addr) => {
+                let route = self.route.as_ref().ok_or("respect-rules has no rule route")?;
+                return route.connect_resolved(&server.host, *addr).await
+                    .map_err(|error| format!("route upstream: {error}"));
+            }
+            StreamTarget::Direct(addrs) => addrs,
         };
-        if server.routed_by_rules() {
-            let route = self
-                .route
-                .as_ref()
-                .ok_or_else(|| "respect-rules has no rule route".to_string())?;
-            return route
-                .connect_resolved(&server.host, addr)
-                .await
-                .map_err(|e| format!("route upstream: {e}"));
-        }
-        let stream = crate::outbound::connect_bound(addr)
-            .await
-            .map_err(|e| format!("connect {addr}: {e}"))?;
+        let dial = &self.resolver.dial;
+        let stream = crate::outbound::with_tcp_settings(dial.tcp_keepalive, dial.tcp_concurrent, async {
+            match addrs {
+                UpstreamAddrs::One(addr) => crate::outbound::connect_bound(*addr).await,
+                UpstreamAddrs::Multiple(addrs) => crate::outbound::connect_bound_candidates(addrs.to_vec()).await.map_err(io::Error::other),
+            }
+        }).await.map_err(|error| format!("connect {}: {error}", server.address()))?;
         let _ = stream.set_nodelay(true);
         Ok(Box::new(stream))
     }
@@ -3939,7 +3997,7 @@ impl ExchangeContext {
             if parse_message(response)?.truncated {
                 drop(socket);
                 let target = self.stream_target(server).await?;
-                return self.exchange_framed(server, target, raw, false).await;
+                return self.exchange_framed(server, &target, raw, false).await;
             }
             buf.truncate(read);
             return Ok(buf);
@@ -3949,7 +4007,7 @@ impl ExchangeContext {
     async fn exchange_framed(
         &self,
         server: &NameServer,
-        target: StreamTarget<'_>,
+        target: &StreamTarget<'_>,
         raw: &[u8],
         tls: bool,
     ) -> Result<Vec<u8>, String> {

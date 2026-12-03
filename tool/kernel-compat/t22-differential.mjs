@@ -260,7 +260,7 @@ function startTcpDns(handler, host = '127.0.0.1') {
   })
 }
 
-function startTlsDns(handler, tlsOptions) {
+function startTlsDns(handler, tlsOptions, host = '127.0.0.1') {
   const counters = { queries: 0, servername: '' }
   const server = tls.createServer(tlsOptions, (socket) => {
     counters.servername = socket.servername
@@ -284,7 +284,7 @@ function startTlsDns(handler, tlsOptions) {
     socket.on('error', () => socket.destroy())
   })
   return new Promise((resolveServer) => {
-    server.listen(0, '127.0.0.1', () => {
+    server.listen(0, host, () => {
       resolveServer({
         port: server.address().port,
         counters,
@@ -295,7 +295,7 @@ function startTlsDns(handler, tlsOptions) {
 }
 
 /** DoH over HTTP/1.1 + TLS (the pinned `DefaultHTTPVersions` starts with 1.1). */
-function startDohDns(handler, tlsOptions) {
+function startDohDns(handler, tlsOptions, host = '127.0.0.1') {
   const counters = { queries: 0, servername: '', authority: '', id: null }
   const server = tls.createServer(tlsOptions, (socket) => {
     counters.servername = socket.servername
@@ -346,7 +346,7 @@ function startDohDns(handler, tlsOptions) {
     socket.on('error', () => socket.destroy())
   })
   return new Promise((resolveServer) => {
-    server.listen(0, '127.0.0.1', () => {
+    server.listen(0, host, () => {
       resolveServer({
         port: server.address().port,
         counters,
@@ -358,9 +358,10 @@ function startDohDns(handler, tlsOptions) {
 
 // A TLS peer that only accepts HTTP/2. Record negotiated protocol and streams
 // independently of the DNS listener's answer and the TCP proxy's receipts.
-function startH2Dns(handler, tlsOptions) {
-  const counters = { sessions: 0, queries: 0, maxActive: 0, unavailable: 0, wrongId: 0, servername: '', authority: '', id: null, alpn: '' }
+function startH2Dns(handler, tlsOptions, host = '127.0.0.1') {
+  const counters = { tcpConnections: 0, sessions: 0, queries: 0, maxActive: 0, unavailable: 0, wrongId: 0, servername: '', authority: '', id: null, alpn: '' }
   const server = http2.createSecureServer(tlsOptions)
+  server.on('connection', () => { counters.tcpConnections += 1 })
   server.on('session', (session) => {
     counters.sessions += 1
     session.on('error', () => {})
@@ -399,7 +400,7 @@ function startH2Dns(handler, tlsOptions) {
     else respond()
   })
   return new Promise((resolveServer) => {
-    server.listen(0, '127.0.0.1', () => resolveServer({
+    server.listen(0, host, () => resolveServer({
       port: server.address().port, counters, close: () => new Promise((done) => server.close(done)),
     }))
   })
@@ -783,6 +784,7 @@ function formatDns(caseDef, fixtures, trustPem) {
     '  store-selected: false',
     '  store-fake-ip: false',
   ]
+  if (caseDef.tcpConcurrent !== undefined) lines.push(`tcp-concurrent: ${caseDef.tcpConcurrent}`)
   if (caseDef.generalIpv6 !== undefined) lines.push(`ipv6: ${caseDef.generalIpv6}`)
   if (caseDef.trustCa) lines.push('tls:', '  custom-certifactes:', '    - |',
     ...trustPem.trim().split('\n').map((line) => '      ' + line))
@@ -819,6 +821,7 @@ function formatDns(caseDef, fixtures, trustPem) {
     if (caseDef.fakeIpMode) lines.push(`  fake-ip-filter-mode: ${caseDef.fakeIpMode}`)
     if (caseDef.fakeIpFilter) lines.push(`  fake-ip-filter: [${caseDef.fakeIpFilter.map((name) => `'${name}'`).join(', ')}]`)
   }
+  if (caseDef.preferH3) lines.push('  prefer-h3: true')
   if (caseDef.ipv6 !== undefined) lines.push(`  ipv6: ${caseDef.ipv6}`)
   if (caseDef.ipv6Timeout !== undefined) lines.push(`  ipv6-timeout: ${caseDef.ipv6Timeout}`)
   if (caseDef.useHosts !== undefined) lines.push(`  use-hosts: ${caseDef.useHosts}`)
@@ -937,7 +940,65 @@ const namedStream = {
 }
 const namedTcp = (group) => (f) => [`tcp://${routedHost}:${f.tcp.port}#${group}&disable-reuse=true`]
 const usedRemoteName = (c) => c.bootstrapEmptyV4A === 0 && c.socks === 1 && c.socksTarget === routedHost
+const dualSeed = 'dual-stack.probe.invalid'
+const addressConfig = {
+  defaultNameservers: localBootstrap, generalIpv6: true, ipv6: false, queries: ['tcp.test'],
+  nameservers: (f) => [`tcp://${dualSeed}:${f.tcpV6.port}`],
+}
+const bothFamilies = (c) => c.bootstrapA === 1 && c.bootstrapAaaa === 1
 const cases = [
+  {
+    ...addressConfig, id: 'dns-address-dual-tcp',
+    expect: ([a], c) => routedTcpAnswer(a) && bothFamilies(c) && c.tcpV6 === 1,
+  },
+  ...['dotV6', 'dohV6', 'h2V6'].map((kind) => ({
+    ...addressConfig, id: 'dns-address-dual-' + kind, trustCa: true,
+    nameservers: (f) => kind === 'dotV6'
+      ? [`tls://${dualSeed}:${f.dotV6.port}#name-cert-verify=localhost`]
+      : [`https://${dualSeed}:${f[kind].port}/dns-query#name-cert-verify=localhost`],
+    expect: ([a], c) => routedTcpAnswer(a) && bothFamilies(c) && c[kind].queries === 1
+      && c[kind].servername === dualSeed && (kind === 'dotV6' || c[kind].authority.startsWith(dualSeed + ':')),
+  })),
+  {
+    ...addressConfig, id: 'dns-address-h2-session-reuse', trustCa: true,
+    nameservers: (f) => [`https://${dualSeed}:${f.h2V6.port}/dns-query#name-cert-verify=localhost`],
+    queries: ['tcp.test', 'a.test', 'dot.test'],
+    expect: (answers, c) => positiveAnswers(answers) && bothFamilies(c) && c.h2V6.queries === 3 && c.h2V6.sessions === 1,
+  },
+  {
+    ...addressConfig, id: 'dns-address-h2-prefer-h3', preferH3: true, trustCa: true,
+    nameservers: (f) => [`https://${dualSeed}:${f.h2V6.port}/dns-query#name-cert-verify=localhost`],
+    expect: ([a], c) => routedTcpAnswer(a) && bothFamilies(c) && c.h2V6.queries === 1,
+  },
+  {
+    ...addressConfig, id: 'dns-address-reject-certificate', trustCa: true,
+    nameservers: (f) => [`https://${dualSeed}:${f.h2V6.port}/dns-query#name-cert-verify=wrong.invalid`],
+    expect: ([a], c) => rcodeAnswer(a, 2) && c.h2V6.tcpConnections > 0 && c.h2V6.queries === 0,
+  },
+  ...['serial', 'concurrent'].map((mode) => ({
+    ...addressConfig, id: 'dns-address-ipv4-' + mode, generalIpv6: false, tcpConcurrent: mode === 'concurrent',
+    nameservers: (f) => [`tcp://${mode}.multi-a.test:${f.tcp.port}`],
+    expect: ([a], c) => routedTcpAnswer(a) && c.bootstrapA === 1 && c.bootstrapAaaa === 0 && c.tcp === 1,
+  })),
+  {
+    ...addressConfig, id: 'dns-address-static-host-list', hosts: { [dualSeed]: "['127.0.0.1', '::1']" },
+    expect: ([a], c) => routedTcpAnswer(a) && c.tcpV6 === 1 && c.bootstrap === 0,
+  },
+  {
+    ...addressConfig, id: 'dns-address-udp-truncated',
+    nameservers: (f) => [`udp://${dualSeed}:${f.truncatedV4.port}`],
+    expect: ([a], c) => routedTcpAnswer(a) && bothFamilies(c) && c.truncatedV4 === 1 && c.tcpV6 === 1,
+  },
+  ...['global-ipv6-off', 'explicit-direct', 'explicit-rules', 'direct-group'].map((kind) => ({
+    ...addressConfig, id: 'dns-address-single-' + kind, generalIpv6: kind !== 'global-ipv6-off',
+    groups: [{ name: 'direct-group', type: 'select', proxies: ['DIRECT'] }],
+    proxyServerNameservers: udpNameserver,
+    nameservers: (f) => [`tcp://${dualSeed}:${f.tcpV6.port}` + ({
+      'global-ipv6-off': '', 'explicit-direct': '#DIRECT', 'explicit-rules': '#RULES', 'direct-group': '#direct-group',
+    })[kind]],
+    expect: ([a], c) => rcodeAnswer(a, 2) && c.tcpV6 === 0 && c.bootstrapA >= 1
+      && (kind === 'global-ipv6-off' ? c.bootstrapAaaa === 0 : c.bootstrapAaaa >= 1),
+  })),
   ...[
     ['tcp', namedTcp('relay'), (a, c) => routedTcpAnswer(a) && c.tcp === 1],
     ['dot', (f) => [`tls://${routedHost}:${f.dot.port}#relay&name-cert-verify=localhost`],
@@ -1949,6 +2010,10 @@ async function runEngine(engine, binary, item, fixtures, dir, context, trustPem)
       socksUdp: fixtures.socks.counters.datagrams,
       socksUdpTarget: fixtures.socks.counters.udpTarget,
       truncated: fixtures.truncated.counters.queries,
+      truncatedV4: fixtures.truncatedV4.counters.queries,
+      dotV6: { ...fixtures.dotV6.counters },
+      dohV6: { ...fixtures.dohV6.counters },
+      h2V6: { ...fixtures.h2V6.counters },
     }
   } finally {
     await stopProcess(handle)
@@ -2019,6 +2084,9 @@ async function main() {
   let signalBootstrapASent
   const fixtures = {
     bootstrap: await startUdpDns((name, qtype, counters) => {
+      if (name === dualSeed) return qtype === TYPE.A ? A('127.0.0.1') : A('0:0:0:0:0:0:0:1')
+      if (name === 'serial.multi-a.test') return { ips: ['255.255.255.255', '127.0.0.1'] }
+      if (name === 'concurrent.multi-a.test') return { ips: ['127.0.0.2', '127.0.0.1'] }
       if (name.endsWith('.seed-cache.test')) {
         if (name === 'v6.seed-cache.test') return qtype === TYPE.AAAA ? A('0:0:0:0:0:0:0:1') : { ...NX, negativeTtl: 60 }
         if (qtype !== TYPE.A) return NX
@@ -2040,6 +2108,9 @@ async function main() {
     fallback: await startUdpDns(resolver(fallbackAnswers)),
     tcp: await startTcpDns(resolver(upstreamAnswers)),
     tcpV6: await startTcpDns(resolver(upstreamAnswers), '::1'),
+    dotV6: await startTlsDns(resolver(upstreamAnswers), tlsOptions, '::1'),
+    dohV6: await startDohDns(resolver(upstreamAnswers), tlsOptions, '::1'),
+    h2V6: await startH2Dns(resolver(upstreamAnswers), tlsOptions, '::1'),
     dot: await startTlsDns(resolver(upstreamAnswers), tlsOptions),
     h2: await startH2Dns((name, type) => {
       if (name === routedHost) return type === TYPE.A ? A('127.0.0.1') : { ips: [] }
@@ -2067,6 +2138,7 @@ async function main() {
     echo: await startEchoServer(),
   }
   fixtures.httpProxy = await startHttpProxy(fixtures.tcp.port)
+  fixtures.truncatedV4 = await startUdpDns(() => ({ truncated: true }), fixtures.tcpV6.port)
   fixtures.truncated = await startUdpDns(() => ({ truncated: true }), fixtures.tcp.port)
   const sandbox = await mkdtemp(join(tmpdir(), 'billow-t22-diff-'))
   const results = []

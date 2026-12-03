@@ -73,6 +73,12 @@
     "cases": ["doh-rejects-mismatched-response-id", "h3-rejects-mismatched-response-id", "doh-bootstrap-restores-transaction-id", "h3-bootstrap-restores-transaction-id", "doq-bootstrap-restores-transaction-id"]
   },
   {
+    "id": "behavior/dns-upstream-address-fallback",
+    "source": "component/dialer/dialer.go",
+    "verification": "Observe application DNS receipts on an IPv6-only listener for a dual-stack upstream. Exercise multiple IPv4 records, TCP concurrency, static hosts, TLS identity, HTTP/2 reuse and UDP truncation. Compare explicit DIRECT, rules and disabled global IPv6.",
+    "cases": ["dns-address-dual-tcp", "dns-address-dual-dotV6", "dns-address-dual-dohV6", "dns-address-dual-h2V6", "dns-address-h2-session-reuse", "dns-address-h2-prefer-h3", "dns-address-reject-certificate", "dns-address-ipv4-serial", "dns-address-ipv4-concurrent", "dns-address-static-host-list", "dns-address-udp-truncated", "dns-address-single-global-ipv6-off", "dns-address-single-explicit-direct", "dns-address-single-explicit-rules", "dns-address-single-direct-group"]
+  },
+  {
     "id": "behavior/dns-named-stream-proxy",
     "source": "tunnel/dns_dialer.go",
     "verification": "Observe the bootstrap resolver, SOCKS and HTTP CONNECT targets, DNS responses and TLS identities for a proxy-only upstream. Switch a live group between a proxy, DIRECT and REJECT, then verify the numeric-address requirements of UDP, RULES, DoQ and forced HTTP/3.",
