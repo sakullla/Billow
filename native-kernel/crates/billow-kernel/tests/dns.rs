@@ -768,6 +768,132 @@ fn dns_block(nameservers: &str, extra: &str) -> String {
     )
 }
 
+async fn upstream_question(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
+    let mut packet = [0; 512];
+    let (len, peer) = tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut packet))
+        .await
+        .expect("upstream received a DNS question")
+        .unwrap();
+    (packet[..len].to_vec(), peer)
+}
+
+#[tokio::test]
+async fn cancelled_client_leaves_the_query_available_to_other_clients() {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let mut kernel = start_kernel(&format!(
+        "mixed-port: {}\n{}",
+        free_port(),
+        dns_block(&format!("'udp://{addr}'"), "")
+    ));
+    let dns = kernel.dns().unwrap();
+    let host = "cancelled-client.test";
+    let first = tokio::spawn({
+        let dns = dns.clone();
+        async move { dns.resolve_one(host).await }
+    });
+    let (packet, peer) = upstream_question(&socket).await;
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    let second = dns.resolve_one(host);
+    tokio::pin!(second);
+    tokio::select! {
+        biased;
+        _ = &mut second => panic!("answered before upstream"),
+        _ = std::future::ready(()) => {}
+    }
+    let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 81));
+    socket
+        .send_to(&build_answer(&packet, &[ip], 0, 60), peer)
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), second)
+            .await
+            .unwrap(),
+        Some(ip)
+    );
+    assert_eq!(dns.resolve_one(host).await, Some(ip));
+    assert_eq!(
+        socket.try_recv_from(&mut [0; 512]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    kernel.stop().unwrap();
+}
+
+#[tokio::test]
+async fn cache_clear_isolates_inflight_retry_from_new_queries() {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let mut kernel = start_kernel(&format!(
+        "mixed-port: {}\n{}",
+        free_port(),
+        dns_block(&format!("'udp://{addr}'"), "")
+    ));
+    let dns = kernel.dns().unwrap();
+    let host = "retry-epoch.test";
+    let lookup = || {
+        let dns = dns.clone();
+        tokio::spawn(async move { dns.resolve_one(host).await })
+    };
+    let failed = lookup();
+    let (packet, peer) = upstream_question(&socket).await;
+    socket
+        .send_to(&build_answer(&packet, &[], 2, 0), peer)
+        .await
+        .unwrap();
+    assert_eq!(failed.await.unwrap(), None);
+    let (retry, retry_peer) = upstream_question(&socket).await;
+    let joined = dns.resolve_one(host);
+    tokio::pin!(joined);
+    tokio::select! {
+        biased;
+        _ = &mut joined => panic!("retry completed before upstream"),
+        _ = std::future::ready(()) => {}
+    }
+    dns.clear_cache();
+    let after_clear = lookup();
+    let (fresh, fresh_peer) = upstream_question(&socket).await;
+    let old_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 81));
+    let new_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 82));
+    socket
+        .send_to(&build_answer(&fresh, &[new_ip], 0, 60), fresh_peer)
+        .await
+        .unwrap();
+    assert_eq!(after_clear.await.unwrap(), Some(new_ip));
+    socket
+        .send_to(&build_answer(&retry, &[old_ip], 0, 60), retry_peer)
+        .await
+        .unwrap();
+    assert_eq!(joined.await, Some(old_ip));
+    assert_eq!(dns.resolve_one(host).await, Some(new_ip));
+    kernel.stop().unwrap();
+}
+
+#[tokio::test]
+async fn dropping_the_resolver_closes_an_abandoned_upstream_query() {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap();
+    let mut kernel = start_kernel(&format!(
+        "mixed-port: {}\n{}", free_port(), dns_block(&format!("'tcp://{addr}'"), "")
+    ));
+    let dns = kernel.dns().unwrap();
+    let weak = Arc::downgrade(&dns);
+    let first = tokio::spawn(async move { dns.resolve_one("abandoned.test").await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let (mut stream, _) = server.accept().await.unwrap();
+        let len = stream.read_u16().await.unwrap();
+        let mut packet = vec![0; usize::from(len)];
+        stream.read_exact(&mut packet).await.unwrap();
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        kernel.stop().unwrap();
+        drop(kernel);
+        assert_eq!(stream.read(&mut [0; 2]).await.unwrap(), 0);
+        assert!(weak.upgrade().is_none());
+    }).await.expect("generation shutdown released the TCP stream before the DNS timeout");
+}
+
 fn free_dns_listener_port() -> u16 {
     for _ in 0..512 {
         // Windows may allocate TCP-only ports from ranges excluded for UDP.
@@ -1180,24 +1306,24 @@ async fn routed_dns_races_bootstrap_servers_before_matching_ipv6_cidr() {
     let nxdomain_host = "route-upstream-v6-nxdomain.test";
     let answer_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42));
     let loopback_v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
-    let first = spawn_udp_dns_with_silent_type(
-        answer_map(&[(nodata_host, loopback_v6), (nxdomain_host, loopback_v6)]),
-        Some(TYPE_A),
-    );
-    let second = spawn_udp_dns_with_silent_type(
-        HashMap::from([
-            ((nodata_host.to_owned(), TYPE_A), (Vec::new(), 0, 0)),
-            ((nxdomain_host.to_owned(), TYPE_A), (Vec::new(), 3, 0)),
-        ]),
-        Some(TYPE_AAAA),
-    );
     let listener = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
     let (upstream, accepts) = spawn_tcp_dns_on(listener, answer_map(&[("routed.test", answer_ip)]));
-    for (index, (host, ipv6, expected_rcode, expected_connections)) in [
+    for (host, ipv6, expected_rcode, expected_connections) in [
         (nodata_host, false, 2, 0),
         (nodata_host, true, 0, 1),
         (nxdomain_host, true, 0, 2),
-    ].into_iter().enumerate() {
+    ] {
+        let first = spawn_udp_dns_with_silent_type(
+            answer_map(&[(nodata_host, loopback_v6), (nxdomain_host, loopback_v6)]),
+            Some(TYPE_A),
+        );
+        let second = spawn_udp_dns_with_silent_type(
+            HashMap::from([
+                ((nodata_host.to_owned(), TYPE_A), (Vec::new(), 0, 0)),
+                ((nxdomain_host.to_owned(), TYPE_A), (Vec::new(), 3, 0)),
+            ]),
+            Some(TYPE_AAAA),
+        );
         let listen = free_dns_listener_port();
         let yaml = format!(
             r#"mixed-port: {}
@@ -1221,9 +1347,15 @@ dns:
         assert_eq!(reply[3] & 0x0f, expected_rcode, "{host}, ipv6: {ipv6}");
         assert_eq!(first_answer_ip(&reply), ipv6.then_some(answer_ip));
         assert_eq!(accepts.load(Ordering::Relaxed), expected_connections);
-        assert_eq!(second.a_queries.load(Ordering::Relaxed), index as u64 + 1);
-        if !ipv6 {
-            assert_eq!(second.queries.load(Ordering::Relaxed), 1, "only queried A");
+        if ipv6 {
+            assert_eq!(second.a_queries.load(Ordering::Relaxed), 1);
+        } else {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while second.a_queries.load(Ordering::Relaxed) < 2 {
+                    tokio::task::yield_now().await;
+                }
+            }).await.expect("one background retry after rejection");
+            assert_eq!(second.queries.load(Ordering::Relaxed), 2, "only queried A");
         }
         kernel.stop().unwrap();
     }

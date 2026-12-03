@@ -2463,6 +2463,14 @@ impl PolicyGroup {
 
 /// The DNS runtime. Constructed only when `dns.enable` is true.
 pub struct DnsService {
+    resolver: Arc<ResolverState>,
+    queries: cache::QueryGroup,
+    enhancer: Mutex<Enhancer>,
+    fake_ip_path: Mutex<Option<PathBuf>>,
+    hosts: Arc<HostsTable>,
+}
+
+struct ResolverState {
     general_ipv6: bool,
     ipv6: bool,
     ipv6_timeout: Duration,
@@ -2482,9 +2490,6 @@ pub struct DnsService {
     cache: cache::Cache,
     streams: Arc<StreamPool>,
     doh_sessions: Arc<StreamPool<doh::SessionSlot>>,
-    enhancer: Mutex<Enhancer>,
-    fake_ip_path: Mutex<Option<PathBuf>>,
-    hosts: Arc<HostsTable>,
     tls: Arc<ClientTls>,
     route: RwLock<Option<Arc<dyn DnsRoute>>>,
     listen: Option<SocketAddr>,
@@ -2494,10 +2499,10 @@ pub struct DnsService {
 impl fmt::Debug for DnsService {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DnsService")
-            .field("ipv6", &self.ipv6)
-            .field("main", &self.main)
-            .field("fallback", &self.fallback)
-            .field("listen", &self.listen)
+            .field("ipv6", &self.resolver.ipv6)
+            .field("main", &self.resolver.main)
+            .field("fallback", &self.resolver.fallback)
+            .field("listen", &self.resolver.listen)
             .finish_non_exhaustive()
     }
 }
@@ -2621,51 +2626,54 @@ impl DnsService {
             use_hosts: config.use_hosts,
         };
         Ok(DnsService {
-            general_ipv6,
-            ipv6,
-            ipv6_timeout: if config.ipv6_timeout.is_zero() {
-                DEFAULT_IPV6_TIMEOUT
-            } else {
-                config.ipv6_timeout
-            },
-            main: config.nameserver.clone(),
-            fallback: config.fallback.clone(),
-            default: Arc::from(config.default_nameserver.as_slice()),
-            proxy_server: config.proxy_server_nameserver.clone(),
-            direct: config.direct_nameserver.clone(),
-            direct_follow_policy: config.direct_nameserver_follow_policy,
-            fallback_geoip,
-            fallback_cidr: config.fallback_filter.ipcidr.clone(),
-            fallback_domain,
-            domain_rules,
-            fallback_lazy: config.fallback_lazy_query,
-            policies,
-            proxy_policies,
-            cache: cache::Cache::new(config.cache_max_size),
-            streams: Arc::default(),
-            doh_sessions: Arc::default(),
+            queries: cache::QueryGroup::default(),
             enhancer: Mutex::new(enhancer),
             fake_ip_path: Mutex::new(fake_ip_path),
             hosts,
-            tls,
-            route: RwLock::new(None),
-            listen: config.listen,
-            fake_ranges: [config.fake_ip_range, config.fake_ip_range6],
+            resolver: Arc::new(ResolverState {
+                general_ipv6,
+                ipv6,
+                ipv6_timeout: if config.ipv6_timeout.is_zero() {
+                    DEFAULT_IPV6_TIMEOUT
+                } else {
+                    config.ipv6_timeout
+                },
+                main: config.nameserver.clone(),
+                fallback: config.fallback.clone(),
+                default: Arc::from(config.default_nameserver.as_slice()),
+                proxy_server: config.proxy_server_nameserver.clone(),
+                direct: config.direct_nameserver.clone(),
+                direct_follow_policy: config.direct_nameserver_follow_policy,
+                fallback_geoip,
+                fallback_cidr: config.fallback_filter.ipcidr.clone(),
+                fallback_domain,
+                domain_rules,
+                fallback_lazy: config.fallback_lazy_query,
+                policies,
+                proxy_policies,
+                cache: cache::Cache::new(config.cache_max_size),
+                streams: Arc::default(),
+                doh_sessions: Arc::default(),
+                tls,
+                route: RwLock::new(None),
+                listen: config.listen,
+                fake_ranges: [config.fake_ip_range, config.fake_ip_range6],
+            }),
         })
     }
 
     pub fn set_route(&self, route: Arc<dyn DnsRoute>) {
-        if let Ok(mut slot) = self.route.write() {
+        if let Ok(mut slot) = self.resolver.route.write() {
             *slot = Some(route);
         }
     }
 
     pub fn listen_addr(&self) -> Option<SocketAddr> {
-        self.listen
+        self.resolver.listen
     }
 
     pub fn ipv6_enabled(&self) -> bool {
-        self.ipv6
+        self.resolver.ipv6
     }
 
     pub fn enhanced_mode(&self) -> EnhancedMode {
@@ -2778,15 +2786,15 @@ impl DnsService {
     }
 
     pub(crate) fn reclaim_expired_cache(&self) {
-        self.cache.reclaim_expired();
-        self.streams.reclaim_expired();
-        self.doh_sessions.reclaim_expired();
+        self.resolver.cache.reclaim_expired();
+        self.resolver.streams.reclaim_expired();
+        self.resolver.doh_sessions.reclaim_expired();
     }
 
     pub fn clear_cache(&self) {
-        self.cache.clear();
-        self.streams.clear();
-        self.doh_sessions.clear();
+        self.resolver.cache.clear();
+        self.resolver.streams.clear();
+        self.resolver.doh_sessions.clear();
     }
 
     /// Pinned `preHandleMetadata`: rebuild the destination from a mapped IP
@@ -2842,12 +2850,12 @@ impl DnsService {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return vec![ip];
         }
-        if !self.ipv6 {
+        if !self.resolver.ipv6 {
             return self.lookup_type(host, TYPE_A).await.unwrap_or_default();
         }
         // Pinned `LookupIP`: A is awaited in full, AAAA is joined for at most
         // `ipv6-timeout` (default 100ms).
-        let ipv6_timeout = self.ipv6_timeout;
+        let ipv6_timeout = self.resolver.ipv6_timeout;
         let (a_result, aaaa_result) = tokio::join!(
             self.lookup_type(host, TYPE_A),
             async {
@@ -2890,25 +2898,15 @@ impl DnsService {
         host: &str,
         ip_version: IpVersion,
     ) -> Result<Vec<IpAddr>, DnsError> {
-        let servers = if self.direct.is_empty() {
-            // With no dedicated resolver Mihomo uses the main resolver's policy
-            // and fallback. Keep the DIRECT cache namespace for those lookups.
-            None
-        } else {
-            let policy = self.direct_follow_policy
-                .then(|| self.policy_for(&self.policies, host))
-                .flatten();
-            Some(policy.unwrap_or(&self.direct))
-        };
-        self.lookup_with(servers, host, Resolver::Direct, ip_version).await
+        self.lookup_with(host, Resolver::Direct, ip_version).await
     }
 
     pub(crate) fn general_ipv6(&self) -> bool {
-        self.general_ipv6
+        self.resolver.general_ipv6
     }
 
     pub(crate) fn has_direct_resolver(&self) -> bool {
-        !self.direct.is_empty()
+        !self.resolver.direct.is_empty()
     }
 
     /// Proxy-server resolver (`proxy-server-nameserver` when configured).
@@ -2929,16 +2927,13 @@ impl DnsService {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(vec![ip]);
         }
-        let servers = self.policy_for(&self.proxy_policies, host)
-            .or_else(|| (!self.proxy_server.is_empty()).then_some(self.proxy_server.as_slice()));
-        self.lookup_with(servers, host, Resolver::Proxy, ip_version).await
+        self.lookup_with(host, Resolver::Proxy, ip_version).await
     }
 
     /// Try both permitted families concurrently. Once one family has a usable
     /// answer, bound the wait for the other using the configured IPv6 grace.
     async fn lookup_with(
         &self,
-        servers: Option<&[NameServer]>,
         host: &str,
         resolver: Resolver,
         ip_version: IpVersion,
@@ -2946,13 +2941,13 @@ impl DnsService {
         let query = |qtype| async move {
             // The caller can already be inside a stack of proxy transports.
             // Keep independent DNS futures out of its inline dial state.
-            Box::pin(self.exchange_cached(host, qtype, resolver, servers))
+            Box::pin(self.exchange_cached(host, qtype, resolver))
                 .await.map(|answer| answer.ips())
         };
         match ip_version {
             IpVersion::V4Only => return query(TYPE_A).await,
             IpVersion::V6Only => return query(TYPE_AAAA).await,
-            _ if !self.ipv6 => return query(TYPE_A).await,
+            _ if !self.resolver.ipv6 => return query(TYPE_A).await,
             _ => {}
         }
         let v4 = query(TYPE_A);
@@ -2961,7 +2956,7 @@ impl DnsService {
         let (a, aaaa) = tokio::select! {
             a = &mut v4 => {
                 let aaaa = if a.as_ref().is_ok_and(|ips| !ips.is_empty()) {
-                    tokio::time::timeout(self.ipv6_timeout, v6).await.unwrap_or(Ok(Vec::new()))
+                    tokio::time::timeout(self.resolver.ipv6_timeout, v6).await.unwrap_or(Ok(Vec::new()))
                 } else {
                     v6.await
                 };
@@ -2969,7 +2964,7 @@ impl DnsService {
             }
             aaaa = &mut v6 => {
                 let a = if aaaa.as_ref().is_ok_and(|ips| !ips.is_empty()) {
-                    tokio::time::timeout(self.ipv6_timeout, v4).await.unwrap_or(Ok(Vec::new()))
+                    tokio::time::timeout(self.resolver.ipv6_timeout, v4).await.unwrap_or(Ok(Vec::new()))
                 } else {
                     v4.await
                 };
@@ -2990,7 +2985,7 @@ impl DnsService {
     }
 
     async fn exchange_question(&self, host: &str, qtype: u16) -> Result<Message, DnsError> {
-        self.exchange_cached(host, qtype, Resolver::Main, None).await
+        self.exchange_cached(host, qtype, Resolver::Main).await
     }
 
     async fn exchange_cached(
@@ -2998,53 +2993,106 @@ impl DnsService {
         host: &str,
         qtype: u16,
         resolver: Resolver,
-        servers: Option<&[NameServer]>,
     ) -> Result<Message, DnsError> {
         let name = host.trim_end_matches('.').to_ascii_lowercase();
         if name.is_empty() {
             return Err(DnsError::InvalidName(host.to_string()));
         }
         let key = (name, qtype, resolver);
-        if let Some(message) = self.cache.get(&key) {
-            return Ok(message);
+        let (hit, epoch) = self.resolver.cache.lookup(&key, true);
+        let path = DNS_QUERY_PATH.try_with(Clone::clone).unwrap_or_default();
+        if let Some(hit) = hit {
+            if hit.stale && path.len() < 8 && !path.contains(&key) {
+                self.queries
+                    .subscribe(&key, epoch, self.resolver.clone(), path);
+            }
+            return Ok(hit.message);
         }
-        let mut path = DNS_QUERY_PATH.try_with(Clone::clone).unwrap_or_default();
         if path.contains(&key) || path.len() >= 8 {
             return Err(DnsError::Query {
                 name: key.0,
-                reason: "recursive DNS upstream route".to_string(),
+                reason: "recursive DNS upstream route".into(),
             });
         }
-        let nested = !path.is_empty();
-        path.push(key.clone());
-        let resolve = || async {
-            if let Some(message) = self.cache.get(&key) {
-                return Ok(Arc::new(message));
+        // Nested proxy/bootstrap lookups must not wait on another root query
+        // that may itself be waiting for this route.
+        if path.is_empty() {
+            if let Some(mut waiting) =
+                self.queries
+                    .subscribe(&key, epoch, self.resolver.clone(), Vec::new())
+            {
+                let ready =
+                    waiting
+                        .wait_for(Option::is_some)
+                        .await
+                        .map_err(|_| DnsError::Query {
+                            name: key.0.clone(),
+                            reason: "DNS resolver stopped".into(),
+                        })?;
+                return ready
+                    .as_ref()
+                    .unwrap()
+                    .as_ref()
+                    .map(|msg| (**msg).clone())
+                    .map_err(Clone::clone);
             }
-            let name = &key.0;
-            let (mut message, cache) = DNS_QUERY_PATH.scope(path, async {
-                match servers {
-                    Some(servers) => self.query_servers(servers, name, qtype).await,
-                    None => self.exchange_uncached(name, qtype).await,
-                }
-            }).await?;
-            message.id = 0;
-            message.question = Some(Question { name: name.clone(), qtype });
-            let message = Arc::new(message);
-            if cache || matches!(qtype, TYPE_A | TYPE_AAAA | TYPE_CNAME) {
-                self.cache.put(key.clone(), message.clone());
-            }
-            Ok(message)
-        };
-        if nested {
-            return resolve().await.map(|message| message.as_ref().clone());
         }
-        let query = self.cache.active_query(&key);
-        query.result.get_or_init(resolve).await
-            .as_ref().map(|message| message.as_ref().clone()).map_err(Clone::clone)
+        self.resolver
+            .resolve_once(&key, epoch, path)
+            .await
+            .map(|message| (*message).clone())
+    }
+}
+
+impl ResolverState {
+    async fn resolve_once(
+        &self,
+        key: &cache::Key,
+        epoch: u64,
+        mut path: Vec<cache::Key>,
+    ) -> Result<Arc<Message>, DnsError> {
+        // A preceding flight may have populated the cache between the first
+        // lookup and registration of this worker.
+        if let (Some(hit), _) = self.cache.lookup(key, false) {
+            return Ok(Arc::new(hit.message));
+        }
+        let (name, qtype, resolver) = key;
+        let servers = match resolver {
+            Resolver::Direct if !self.direct.is_empty() => {
+                let policy = self
+                    .direct_follow_policy
+                    .then(|| self.policy_for(&self.policies, name))
+                    .flatten();
+                Some(policy.unwrap_or(&self.direct))
+            }
+            Resolver::Proxy => self.policy_for(&self.proxy_policies, name).or_else(|| {
+                (!self.proxy_server.is_empty()).then_some(self.proxy_server.as_slice())
+            }),
+            _ => None,
+        };
+        path.push(key.clone());
+        let attempt = DNS_QUERY_PATH.scope(path, async {
+            match servers {
+                Some(servers) => self.query_servers(servers, name, *qtype).await,
+                None => self.exchange_uncached(name, *qtype).await,
+            }
+        });
+        let (mut message, cacheable) = tokio::time::timeout(DNS_TIMEOUT, attempt)
+            .await
+            .map_err(|_| DnsError::Timeout(name.clone(), DNS_TIMEOUT))??;
+        message.id = 0;
+        message.question = Some(Question {
+            name: name.clone(),
+            qtype: *qtype,
+        });
+        let message = Arc::new(message);
+        if cacheable || matches!(*qtype, TYPE_A | TYPE_AAAA | TYPE_CNAME) {
+            self.cache.put(key.clone(), epoch, message.clone());
+        }
+        Ok(message)
     }
 
-    /// Pinned `Resolver.exchangeWithoutCache`: policy, IP fallback, then main.
+    /// Pinned resolver order: policy, IP fallback, then main.
     async fn exchange_uncached(&self, name: &str, qtype: u16) -> Result<(Message, bool), DnsError> {
         let is_ip_request = matches!(qtype, TYPE_A | TYPE_AAAA | TYPE_CNAME);
         if let Some(servers) = self.policy_for(&self.policies, name) {
@@ -3198,7 +3246,9 @@ impl DnsService {
             fake_ranges: self.fake_ranges,
         }
     }
+}
 
+impl DnsService {
     /// Pinned `withResolver` + `ipv6` gate: an AAAA query while IPv6 is off
     /// gets an empty successful answer.
     async fn exchange_question_via_middleware(
@@ -3207,7 +3257,7 @@ impl DnsService {
         raw: &[u8],
     ) -> Result<Message, DnsError> {
         let host = question.name.trim_end_matches('.').to_string();
-        if question.qtype == TYPE_AAAA && !self.ipv6 {
+        if question.qtype == TYPE_AAAA && !self.resolver.ipv6 {
             return Ok(Message::empty_answer(0, question));
         }
         let _ = raw;
@@ -3291,8 +3341,8 @@ impl DnsService {
                 return encode_message(&Message::empty_answer(query.id, &q), &q);
             }
             let supports_type = matches!(q.qtype, 2 | 12 | 15 | 16 | 33 | TYPE_HTTPS | TYPE_SVCB)
-                || self.policy_for(&self.policies, &q.name)
-                    .unwrap_or(&self.main)
+                || self.resolver.policy_for(&self.resolver.policies, &q.name)
+                    .unwrap_or(&self.resolver.main)
                     .iter()
                     .any(|server| matches!(server.net, NameServerNet::Rcode(_)));
             let mut message = if supports_type {
@@ -3443,7 +3493,7 @@ impl DnsService {
 
     /// `servers` for a policy key; exposed for diagnostics/tests.
     pub fn policy_servers_for(&self, host: &str) -> Vec<String> {
-        self.policy_for(&self.policies, host)
+        self.resolver.policy_for(&self.resolver.policies, host)
             .map(|servers| servers.iter().map(NameServer::address).collect())
             .unwrap_or_default()
     }

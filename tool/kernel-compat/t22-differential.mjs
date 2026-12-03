@@ -109,6 +109,8 @@ function parseMessage(message) {
       const groups = []
       for (let j = 0; j < 16; j += 2) groups.push(data.readUInt16BE(j).toString(16))
       answers.push({ type: 'AAAA', ip: groups.join(':'), ttl })
+    } else if (rtype === TYPE.TXT && rdlength === data[0] + 1) {
+      answers.push({ type: 'TXT', text: data.subarray(1).toString('utf8'), ttl })
     } else if (rtype === TYPE.CNAME) {
       // `ip` carries the CNAME target so `normalizedDns` compares it too.
       answers.push({ type: 'CNAME', ip: readName(message, rdataStart).name, ttl })
@@ -135,7 +137,7 @@ function buildAnswer(query, spec) {
   header.writeUInt16BE(query.readUInt16BE(0), 0)
   header.writeUInt16BE(0x8180 | (spec.truncated ? 0x0200 : 0) | (spec.rcode ?? 0), 2)
   header.writeUInt16BE(1, 4)
-  header.writeUInt16BE((spec.ips ?? []).length, 6)
+  header.writeUInt16BE((spec.ips ?? []).length + (spec.txt ? 1 : 0), 6)
   const answerParts = []
   for (const entry of spec.ips ?? []) {
     const type = entry.includes(':') ? TYPE.AAAA : TYPE.A
@@ -153,6 +155,13 @@ function buildAnswer(query, spec) {
     rr.writeUInt32BE(spec.ttl ?? 60, 6)
     rr.writeUInt16BE(data.length, 10)
     answerParts.push(rr, data)
+  }
+  if (spec.txt) {
+    const text = Buffer.from(spec.txt)
+    const rr = Buffer.from([0xc0, 0x0c, 0, TYPE.TXT, 0, 1, 0, 0, 0, 0, 0, 0, text.length])
+    rr.writeUInt32BE(spec.ttl ?? 60, 6)
+    rr.writeUInt16BE(text.length + 1, 10)
+    answerParts.push(rr, text)
   }
   return Buffer.concat([header, question.subarray(0, questionLength), ...answerParts])
 }
@@ -185,7 +194,7 @@ function startUdpDns(handler, port = 0) {
     }
     if (qtype === TYPE.A) counters.aQueries += 1
     if (qtype === TYPE.AAAA) counters.aaaaQueries += 1
-    const spec = handler(name, qtype)
+    const spec = handler(name, qtype, counters)
     if (spec.silent) return
     const reply = buildAnswer(message, spec)
     const send = () => socket.send(reply, peer.port, peer.address, spec.onSend)
@@ -755,6 +764,7 @@ function formatDns(caseDef, fixtures, trustPem) {
     }
   }
   lines.push('dns:')
+  if (caseDef.cacheAlgorithm) lines.push(`  cache-algorithm: ${caseDef.cacheAlgorithm}`)
   lines.push(`  enable: ${caseDef.dnsEnabled ?? true}`)
   lines.push(`  listen: 127.0.0.1:{{dns}}`)
   lines.push(`  enhanced-mode: ${caseDef.enhancedMode ?? 'normal'}`)
@@ -857,6 +867,62 @@ const h2Upstream = (f) => [`https://${routedHost}:${f.h2.port}/dns-query#name-ce
 const h2Config = { nameservers: h2Upstream, defaultNameservers: localBootstrap, trustCa: true }
 const h2Answer = (a) => rcodeAnswer(a, 0) && a.answers[0]?.ip === '192.0.2.62'
 const cases = [
+  ...['lru', 'arc'].map((algorithm) => ({
+    id: 'dns-stale-refresh-' + algorithm, cacheAlgorithm: algorithm,
+    nameservers: (f) => [`udp://127.0.0.1:${f.recovery.port}`],
+    queries: ['stale.test', { name: 'stale.test', type: TYPE.A, delayMs: 1150 },
+      { name: 'stale.test', type: TYPE.A, delayMs: 350 }],
+    expect: ([first, stale, refreshed], c) => first.answers[0]?.ip === '192.0.2.71'
+      && stale.answers[0]?.ip === '192.0.2.71' && stale.answers[0]?.ttl === 1
+      && refreshed.answers[0]?.ip === '192.0.2.72' && c.recovery === 2,
+  })),
+  {
+    id: 'dns-stale-answer-survives-failed-refresh',
+    nameservers: (f) => [`udp://127.0.0.1:${f.recovery.port}`],
+    queries: ['offline.test', { name: 'offline.test', type: TYPE.A, delayMs: 1150 },
+      { name: 'offline.test', type: TYPE.A, delayMs: 200 }], settleMs: 200,
+    expect: (answers, c) => answers.every((a) => a.answers[0]?.ip === '192.0.2.71' && a.answers[0]?.ttl === 1)
+      && c.recovery === 5,
+  },
+  {
+    id: 'dns-acme-txt-bypasses-cache',
+    nameservers: (f) => [`udp://127.0.0.1:${f.recovery.port}`],
+    queries: Array(2).fill({ name: '_acme-challenge.parity.test', type: TYPE.TXT }),
+    expect: ([first, second], c) => first.answers[0]?.text === 'proof-1'
+      && second.answers[0]?.text === 'proof-2' && c.recovery === 2,
+  },
+  {
+    id: 'dns-single-failure-retries-without-client',
+    nameservers: (f) => [`udp://127.0.0.1:${f.recovery.port}`], queries: ['failure.test'],
+    settleMs: 250,
+    expect: ([a], c) => rcodeAnswer(a, 2) && c.recovery === 2,
+  },
+  {
+    id: 'dns-retry-warms-cache-after-servfail',
+    nameservers: (f) => [`udp://127.0.0.1:${f.recovery.port}`],
+    queries: ['recovers.test', { name: 'recovers.test', type: TYPE.A, delayMs: 250 }],
+    expect: ([first, next], c) => rcodeAnswer(first, 2) && next.answers[0]?.ip === '192.0.2.70'
+      && c.beforeDelayedQuery === 2 && c.recovery === 2,
+  },
+  {
+    id: 'dns-client-joins-inflight-retry',
+    nameservers: (f) => [`udp://127.0.0.1:${f.recovery.port}`],
+    queries: ['join.test', { name: 'join.test', type: TYPE.A, delayMs: 60 }],
+    expect: ([first, next], c) => rcodeAnswer(first, 2) && next.answers[0]?.ip === '192.0.2.70'
+      && c.beforeDelayedQuery === 2 && c.recovery === 2,
+  },
+  {
+    id: 'dns-shared-failure-suppresses-retry',
+    nameservers: (f) => [`udp://127.0.0.1:${f.recovery.port}`],
+    queries: [['shared-failure.test', 'shared-failure.test', 'shared-failure.test']], settleMs: 250,
+    expect: (answers, c) => answers.every((a) => rcodeAnswer(a, 2)) && c.recovery === 1,
+  },
+  {
+    id: 'dns-negative-answer-does-not-retry',
+    nameservers: (f) => [`udp://127.0.0.1:${f.recovery.port}`], queries: ['negative.test'], settleMs: 250,
+    expect: ([a], c) => rcodeAnswer(a, 3) && c.recovery === 1,
+  },
+
   {
     id: 'doh-http1-fallback-finishes-framed-body',
     nameservers: (f) => [`https://127.0.0.1:${f.doh.port}/dns-query#skip-cert-verify=true`],
@@ -1563,6 +1629,10 @@ async function runEngine(engine, binary, item, fixtures, dir, context, trustPem)
     } else {
       const resolveQuery = async (query) => {
         const spec = typeof query === 'string' ? { name: query, type: TYPE.A } : query
+        if (spec.delayMs) {
+          await new Promise((done) => setTimeout(done, spec.delayMs))
+          result.beforeDelayedQuery = fixtures.recovery.counters.queries
+        }
         if (item.providerUpdate?.before === spec.name) {
           await writeFile(join(dir, 'policy.txt'), item.providerUpdate.next + '\n')
           const response = await fetch(`http://127.0.0.1:${context.controllerPort}/providers/rules/${item.providerUpdate.name}`, {
@@ -1578,6 +1648,7 @@ async function runEngine(engine, binary, item, fixtures, dir, context, trustPem)
         else result.dns.push(await resolveQuery(query))
       }
     }
+    if (item.settleMs) await new Promise((done) => setTimeout(done, item.settleMs))
     const receipts = item.quic ? (await readFile(fixtures.quic.receipts, 'utf8')).trim() : ''
     result.counters = {
       ...(item.quic && { quic: receipts ? receipts.split('\n').map((line) => JSON.parse(line)) : [] }),
@@ -1586,6 +1657,8 @@ async function runEngine(engine, binary, item, fixtures, dir, context, trustPem)
       bootstrapAaaa: fixtures.bootstrap.counters.aaaaQueries,
       bootstrapEmptyV4A: fixtures.bootstrapEmptyV4.counters.aQueries,
       main: fixtures.main.counters.queries,
+      recovery: fixtures.recovery.counters.queries,
+      beforeDelayedQuery: result.beforeDelayedQuery,
       policy: fixtures.policy.counters.queries,
       fallback: fixtures.fallback.counters.queries,
       tcp: fixtures.tcp.counters.queries,
@@ -1613,7 +1686,7 @@ function normalizedDns(answers) {
   return answers.map((answer) => ({
     rcode: answer.rcode,
     timeout: answer.timeout,
-    answers: (answer.answers ?? []).map((entry) => `${entry.type}:${entry.ip}:${entry.ttl}`),
+    answers: (answer.answers ?? []).map((entry) => `${entry.type}:${entry.text ?? entry.ip}:${entry.ttl}`),
   }))
 }
 
@@ -1692,6 +1765,18 @@ async function main() {
     }, tlsOptions),
     doh: await startDohDns(resolver(upstreamAnswers), tlsOptions),
     silent: await startSilentUdp(),
+    recovery: await startUdpDns((name, _type, counters) => {
+      if (name.startsWith('_acme-challenge.')) return { txt: 'proof-' + counters.queries }
+      if (name === 'stale.test' || name === 'offline.test') {
+        if (counters.queries === 1) return A('192.0.2.71', 1)
+        if (name === 'offline.test') return { rcode: 2 }
+        return { ...A('192.0.2.72', 2), delayMs: 150 }
+      }
+      if (name === 'negative.test') return { rcode: 3 }
+      if (name === 'shared-failure.test') return { rcode: 2, delayMs: 100 }
+      if (name === 'failure.test' || counters.queries === 1) return { rcode: 2 }
+      return { ...A('192.0.2.70', 2), delayMs: name === 'join.test' ? 200 : 0 }
+    }),
     stray: await startUdpDns(() => ({ ...A('10.0.0.2'), wrongIdFirst: true })),
     socks: await startSocks5(() => [fixtures.main.port, fixtures.truncated.port, fixtures.stray.port, fixtures.quic?.port]),
     echo: await startEchoServer(),

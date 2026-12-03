@@ -2243,16 +2243,19 @@ rules: ['DOMAIN,example.com,DIRECT', 'IP-CIDR,127.0.0.1/32,DIRECT,no-resolve', '
     .expect("the established DIRECT flow keeps forwarding while the DNS server is silent");
     assert_eq!(reply, b"during DNS");
 
-    // The DNS server has one IPv4 upstream and never answers. One timeout
-    // should dispose of the replay batch, even though it contains three packets.
-    tokio::select! {
-        result = silent_dns.recv_from(&mut query) => panic!("replay repeated its DNS query: {result:?}"),
-        result = tokio::time::timeout(billow_kernel::dns::DNS_TIMEOUT + Duration::from_secs(2), async {
-            while device.tunnel.stats().dropped_inbound < dropped_before + 3 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }) => result.expect("a single DNS failure discards the three replayed packets"),
-    }
+    // One timeout discards the whole batch. The resolver retries the single
+    // failed lookup independently, even after the packets have been dropped.
+    let question = query[12..read].to_vec();
+    tokio::time::timeout(billow_kernel::dns::DNS_TIMEOUT + Duration::from_secs(2), async {
+        while device.tunnel.stats().dropped_inbound < dropped_before + 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (read, peer) = silent_dns.recv_from(&mut query).await.unwrap();
+        assert_eq!(&query[12..read], question);
+        // NXDOMAIN finishes the background retry.
+        query[2..4].copy_from_slice(&0x8183u16.to_be_bytes());
+        silent_dns.send_to(&query[..read], peer).await.unwrap();
+    }).await.expect("one timeout discarded all three packets and triggered one DNS retry");
     assert!(tokio::time::timeout(Duration::from_millis(100), silent_dns.recv_from(&mut query))
         .await
         .is_err());

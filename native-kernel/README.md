@@ -502,12 +502,17 @@ the file's mtime/size change). `hosts` is applied to rule matching even when
   `dnsFallbackFilter` inverts it again), so `!CN` falls back for a CN answer
   and `CN` for a non-CN one. All servers of one list race and the first
   non-SERVFAIL/REFUSED answer wins.
-- **Cache**: LRU keyed by normalized question and resolver (main, direct or
-  proxy-server). Concurrent misses for the same key share one upstream
-  exchange. Answer and authority records keep their remaining TTL. The cache
-  holds at most `cache-max-size` entries (4096 by default).
-  `cache-algorithm: arc` is accepted but served by the same LRU (answers/TTLs
-  unchanged).
+- **DNS cache**. Main, direct and proxy-server resolvers cache answers by
+  normalized name and query type. Concurrent top-level requests share an
+  upstream exchange, which can finish after the initiating client disconnects.
+  An unshared failure starts one background retry. An expired entry returns
+  immediately with TTL 1 while a shared refresh runs. Failed refreshes leave
+  the old answer available until eviction, explicit cache clearing or memory
+  reclamation. Clearing the cache isolates subsequent queries from older writes.
+  ACME challenge TXT queries always go upstream. The LRU holds at most
+  `cache-max-size` entries (4096 by default). `cache-algorithm: arc` currently
+  uses LRU eviction. Up to 4096 distinct top-level queries share background
+  work at a time. Additional cold misses resolve within the caller.
 - **Connections**: direct TCP and DoT upstreams reuse at most 16 idle
   connections across the configuration. They expire after ten seconds and a
   closed connection is retried on a fresh socket. `#disable-reuse=true`

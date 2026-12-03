@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lru::LruCache;
-use tokio::sync::OnceCell;
+use tokio::sync::watch;
+use tokio::task::JoinSet;
 
-use super::{DnsError, Message, DEFAULT_CACHE_SIZE, SERVER_FAILURE_TTL};
+use super::{DnsError, Message, ResolverState, DEFAULT_CACHE_SIZE, SERVER_FAILURE_TTL};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Resolver {
@@ -19,34 +20,136 @@ pub(super) type Key = (String, u16, Resolver);
 
 struct Entry {
     message: Arc<Message>,
-    expires: Instant,
+    expires: SystemTime,
 }
 
-type ActiveQueries = Mutex<HashMap<Key, Weak<Query>>>;
+type Answer = Result<Arc<Message>, DnsError>;
+type Waiting = watch::Receiver<Option<Answer>>;
+type FlightKey = (Key, u64);
 
-pub(super) struct Query {
-    key: Key,
-    active: Weak<ActiveQueries>,
-    pub result: OnceCell<Result<Arc<Message>, DnsError>>,
+struct Flight {
+    waiting: Waiting,
+    shared: bool,
 }
 
-impl Drop for Query {
-    fn drop(&mut self) {
-        if let Some(active) = self.active.upgrade() {
-            let mut queries = active.lock().unwrap_or_else(|error| error.into_inner());
-            if queries
-                .get(&self.key)
-                .is_some_and(|query| std::ptr::eq(query.as_ptr(), self))
-            {
-                queries.remove(&self.key);
+type Flights = Arc<Mutex<HashMap<FlightKey, Flight>>>;
+
+/// Own the workers separately from the resolver state they use. Dropping the
+/// DNS generation aborts pending work even when all client futures have gone.
+#[derive(Default)]
+pub(super) struct QueryGroup {
+    flights: Flights,
+    workers: Mutex<JoinSet<()>>,
+}
+
+impl QueryGroup {
+    pub(super) fn subscribe(
+        &self,
+        key: &Key,
+        epoch: u64,
+        resolver: Arc<ResolverState>,
+        path: Vec<Key>,
+    ) -> Option<Waiting> {
+        const MAX_ACTIVE_KEYS: usize = 4096;
+        let key = (key.clone(), epoch);
+        let mut flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(flight) = flights.get_mut(&key) {
+            flight.shared = true;
+            return Some(flight.waiting.clone());
+        }
+        if flights.len() >= MAX_ACTIVE_KEYS {
+            return None;
+        }
+        let (first, waiting) = watch::channel(None);
+        flights.insert(
+            key.clone(),
+            Flight {
+                waiting: waiting.clone(),
+                shared: false,
+            },
+        );
+        let mut owner = Registration {
+            flights: self.flights.clone(),
+            key,
+            registered: true,
+        };
+        drop(flights);
+        let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        while workers.try_join_next().is_some() {}
+        workers.spawn(async move {
+            let answer = resolver
+                .resolve_once(&owner.key.0, epoch, path.clone())
+                .await;
+            if let Some(retry) = owner.finish(first, answer, true) {
+                let answer = resolver.resolve_once(&owner.key.0, epoch, path).await;
+                owner.finish(retry, answer, false);
             }
+        });
+        Some(waiting)
+    }
+}
+
+struct Registration {
+    flights: Flights,
+    key: FlightKey,
+    registered: bool,
+}
+
+impl Registration {
+    // Install the background flight before waking clients of the failed
+    // attempt. A subsequent client can join it without issuing a third query.
+    fn finish(
+        &mut self,
+        sender: watch::Sender<Option<Answer>>,
+        answer: Answer,
+        retry: bool,
+    ) -> Option<watch::Sender<Option<Answer>>> {
+        let mut flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
+        let next = if retry && answer.is_err() && flights.get(&self.key).is_some_and(|f| !f.shared)
+        {
+            let (sender, waiting) = watch::channel(None);
+            flights.insert(
+                self.key.clone(),
+                Flight {
+                    waiting,
+                    shared: false,
+                },
+            );
+            Some(sender)
+        } else {
+            flights.remove(&self.key);
+            self.registered = false;
+            None
+        };
+        drop(flights);
+        sender.send_replace(Some(answer));
+        next
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if self.registered {
+            self.flights
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.key);
         }
     }
 }
 
+pub(super) struct CachedAnswer {
+    pub message: Message,
+    pub stale: bool,
+}
+
 pub(super) struct Cache {
-    entries: Mutex<LruCache<Key, Entry>>,
-    active: Arc<ActiveQueries>,
+    state: Mutex<CacheState>,
+}
+
+struct CacheState {
+    entries: LruCache<Key, Entry>,
+    epoch: u64,
 }
 
 impl Cache {
@@ -54,36 +157,55 @@ impl Cache {
         let capacity =
             NonZeroUsize::new(capacity).unwrap_or(NonZeroUsize::new(DEFAULT_CACHE_SIZE).unwrap());
         Self {
-            entries: Mutex::new(LruCache::sparse(capacity)),
-            active: Arc::default(),
+            state: Mutex::new(CacheState {
+                entries: LruCache::sparse(capacity),
+                epoch: 0,
+            }),
         }
     }
 
-    pub fn get(&self, key: &Key) -> Option<Message> {
-        let now = Instant::now();
-        let (message, remaining) = {
-            let mut cache = self
-                .entries
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let entry = cache.get(key)?;
-            if entry.expires <= now {
-                cache.pop(key);
-                return None;
+    pub fn lookup(&self, key: &Key, allow_stale: bool) -> (Option<CachedAnswer>, u64) {
+        let now = SystemTime::now();
+        let (message, remaining, epoch) = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let epoch = state.epoch;
+            let Some(entry) = state.entries.get(key) else {
+                return (None, epoch);
+            };
+            let remaining = entry.expires.duration_since(now).ok();
+            if remaining.is_none() && !allow_stale {
+                return (None, epoch);
             }
-            (
-                entry.message.clone(),
-                entry.expires.duration_since(now).as_secs().max(1) as u32,
-            )
+            (entry.message.clone(), remaining, epoch)
         };
         let mut message = (*message).clone();
-        for record in message.answers.iter_mut().chain(&mut message.authority) {
-            record.ttl = record.ttl.min(remaining);
+        for records in [&mut message.answers, &mut message.authority] {
+            if let Some(remaining) = remaining {
+                let min = records.iter().map(|rr| rr.ttl).min().unwrap_or(0);
+                let elapsed = min.saturating_sub(remaining.as_secs().min(u32::MAX as u64) as u32);
+                for rr in records {
+                    rr.ttl = rr.ttl.saturating_sub(elapsed).max(1).min(rr.ttl);
+                }
+            } else {
+                for rr in records {
+                    rr.ttl = 1;
+                }
+            }
         }
-        Some(message)
+        (
+            Some(CachedAnswer {
+                message,
+                stale: remaining.is_none(),
+            }),
+            epoch,
+        )
     }
 
-    pub fn put(&self, key: Key, message: Arc<Message>) {
+    pub fn put(&self, key: Key, epoch: u64, message: Arc<Message>) {
+        // RFC 8555 DNS challenges can change between consecutive TXT queries.
+        if key.1 == 16 && key.0.starts_with("_acme-challenge.") {
+            return;
+        }
         let ttl = if message.rcode == 2 {
             SERVER_FAILURE_TTL
         } else {
@@ -98,48 +220,91 @@ impl Cache {
         if ttl > 0 && !message.truncated {
             let entry = Entry {
                 message,
-                expires: Instant::now() + Duration::from_secs(u64::from(ttl)),
+                // Both pinned cache implementations store Unix seconds.
+                expires: UNIX_EPOCH
+                    + Duration::from_secs(
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs()
+                            + u64::from(ttl),
+                    ),
             };
-            self.entries
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .put(key, entry);
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            if state.epoch == epoch {
+                state.entries.put(key, entry);
+            }
         }
-    }
-
-    /// A cancelled initializer leaves the next waiter free to start the query.
-    pub fn active_query(&self, key: &Key) -> Arc<Query> {
-        const MAX_ACTIVE_KEYS: usize = 4096;
-        let mut active = self
-            .active
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if let Some(query) = active.get(key).and_then(Weak::upgrade) {
-            return query;
-        }
-        let query = Arc::new(Query {
-            key: key.clone(),
-            active: Arc::downgrade(&self.active),
-            result: OnceCell::new(),
-        });
-        if active.len() < MAX_ACTIVE_KEYS {
-            active.insert(key.clone(), Arc::downgrade(&query));
-        }
-        query
     }
 
     pub fn reclaim_expired(&self) {
-        let now = Instant::now();
-        self.entries
+        let now = SystemTime::now();
+        self.state
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+            .entries
             .retain(|_, entry| entry.expires > now);
     }
 
     pub fn clear(&self) {
-        self.entries
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.epoch = state.epoch.wrapping_add(1);
+        state.entries.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns::{Question, Record, RrData, TYPE_A};
+
+    #[test]
+    fn cached_ttls_age_together_and_pressure_reclaims_expired_answers() {
+        let cache = Cache::new(2);
+        let key = ("ttl.test".to_string(), TYPE_A, Resolver::Main);
+        let question = Question {
+            name: key.0.clone(),
+            qtype: TYPE_A,
+        };
+        let mut message = Message::empty_answer(0, &question);
+        let record = |ttl| Record {
+            name: key.0.clone(),
+            rtype: TYPE_A,
+            ttl,
+            data: RrData::A(std::net::Ipv4Addr::LOCALHOST),
+        };
+        message.answers = vec![record(60), record(90)];
+        message.authority = vec![record(40), record(45)];
+        cache.put(key.clone(), 0, Arc::new(message));
+        let fresh = cache.lookup(&key, true).0.unwrap();
+        assert!(!fresh.stale);
+        assert_eq!(
+            fresh.message.answers[1].ttl - fresh.message.answers[0].ttl,
+            30
+        );
+        assert_eq!(
+            fresh.message.authority[1].ttl - fresh.message.authority[0].ttl,
+            5
+        );
+        assert_eq!(fresh.message.answers[0].ttl, fresh.message.authority[0].ttl);
+        cache
+            .state
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clear();
+            .unwrap()
+            .entries
+            .get_mut(&key)
+            .unwrap()
+            .expires = UNIX_EPOCH;
+        assert!(cache.lookup(&key, false).0.is_none());
+        let stale = cache.lookup(&key, true).0.unwrap();
+        assert!(stale.stale);
+        assert!(stale
+            .message
+            .answers
+            .iter()
+            .chain(&stale.message.authority)
+            .all(|rr| rr.ttl == 1));
+        cache.reclaim_expired();
+        assert!(cache.lookup(&key, true).0.is_none());
     }
 }
