@@ -1,0 +1,118 @@
+{
+  "platform": "macOS arm64 CLI",
+  "reference": "Mihomo v1.19.34",
+  "recordedAt": "2026-12-03T03:51:51.860Z",
+  "candidateCommit": "cfa33c83021aa44fd43c3749ecee593e218b591c",
+  "previousCommit": "f1f6471813e26c32b13a9b77861fe952a0fe1ad2",
+  "runner": "tool/kernel-compat/t22-differential.mjs",
+  "arguments": [
+    "--mihomo <pinned binary>",
+    "--rust <candidate or previous binary>",
+    "--quic-peer <built peers/dns-quic>",
+    "--mmdb-dir <directory containing Country.mmdb and ASN.mmdb>",
+    "--out <report.json>"
+  ],
+  "sha256": {
+    "reference": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+    "previous": "3a840541226c24cab662903badd193f1963e08ccefdd7384d8772c7c5b1ce28c",
+    "candidate": "bf352c1608200fffe26a66a4474af49d7cd4abf743ed7ee007dbdc8b730b50e5",
+    "quicPeer": "a1dd2d5789faf4b50eaacd173e1a16ec4bf938de323daa1634d56a52c0234986"
+  },
+  "summary": {
+    "previous": {
+      "cases": 152,
+      "pass": 142,
+      "differ": 7,
+      "knownDifference": 0,
+      "unexpected": 3,
+      "startupFailed": 0,
+      "skipped": 0
+    },
+    "candidate": {
+      "cases": 152,
+      "pass": 152,
+      "differ": 0,
+      "knownDifference": 0,
+      "unexpected": 0,
+      "startupFailed": 0,
+      "skipped": 0
+    }
+  },
+  "scope": "DNS listener queries on loopback with locally controlled resolvers, TCP, TLS, HTTP/2, SOCKS5, HTTP CONNECT and QUIC peers. The private name used by stream proxies receives NXDOMAIN from the default resolver. The selector uses separate questions and disables TCP reuse. Per-query receipts are cumulative. Idle or background retry counts can vary. No device VPN or physical network is exercised by this suite.",
+  "regression": {
+    "rustSuites": 11,
+    "rustPassed": 717,
+    "rustIgnored": 3,
+    "realMmdbPassedSeparately": true,
+    "iosTarget": "aarch64-apple-ios with ios-vpn, cargo check",
+    "frontendPassed": 548,
+    "frontendBuild": "pass"
+  },
+  "additionalObservation": {
+    "scenario": "Direct TCP DNS without a proxy. Enable global IPv6, disable client AAAA, return 127.0.0.1 and ::1 for the same nameserver host. Listen for TCP DNS only on ::1 at the advertised port. Query tcp.test A with disable-reuse=true.",
+    "reference": {
+      "rcode": 0,
+      "bootstrapA": 1,
+      "bootstrapAAAA": 1,
+      "ipv6UpstreamQueries": 1
+    },
+    "candidate": {
+      "rcode": 2,
+      "bootstrapA": 1,
+      "bootstrapAAAA": 1,
+      "ipv6UpstreamQueries": 0
+    }
+  },
+  "repeatability": {
+    "intermediate": {
+      "cases": 152,
+      "pass": 151,
+      "differ": 1,
+      "knownDifference": 0,
+      "unexpected": 0,
+      "startupFailed": 0,
+      "skipped": 0
+    },
+    "case": "doq-bootstrap-restores-transaction-id",
+    "mihomoRcode": 2,
+    "rustRcode": 0,
+    "mihomoQuicReceipts": 0,
+    "isolatedRepeats": {
+      "cases": 6,
+      "pass": 6,
+      "differ": 0,
+      "knownDifference": 0,
+      "unexpected": 0,
+      "startupFailed": 0,
+      "skipped": 0
+    },
+    "finalRun": {
+      "cases": 152,
+      "pass": 152,
+      "differ": 0,
+      "knownDifference": 0,
+      "unexpected": 0,
+      "startupFailed": 0,
+      "skipped": 0
+    }
+  },
+  "scenarios": [
+    {"case": "named-stream-remote-name-tcp", "previousStatus": "differ", "reference": {"answers": [{"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "bootstrapA": 0, "proxyEndpointA": 0, "socksConnections": 1, "socksTarget": "upstream.probe.invalid", "tcpQueries": 1}, "previous": {"answers": [{"name": "tcp.test", "rcode": 2, "addresses": []}], "bootstrapA": 1, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 0}, "candidate": {"answers": [{"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "bootstrapA": 0, "proxyEndpointA": 0, "socksConnections": 1, "socksTarget": "upstream.probe.invalid", "tcpQueries": 1}},
+    {"case": "named-stream-remote-name-dot", "previousStatus": "differ", "reference": {"answers": [{"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "bootstrapA": 0, "proxyEndpointA": 0, "socksConnections": 1, "socksTarget": "upstream.probe.invalid", "tcpQueries": 0, "dot": {"queries": 1, "sni": "upstream.probe.invalid"}}, "previous": {"answers": [{"name": "tcp.test", "rcode": 2, "addresses": []}], "bootstrapA": 1, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 0}, "candidate": {"answers": [{"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "bootstrapA": 0, "proxyEndpointA": 0, "socksConnections": 1, "socksTarget": "upstream.probe.invalid", "tcpQueries": 0, "dot": {"queries": 1, "sni": "upstream.probe.invalid"}}},
+    {"case": "named-stream-remote-name-doh", "previousStatus": "differ", "reference": {"answers": [{"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "bootstrapA": 0, "proxyEndpointA": 0, "socksConnections": 1, "socksTarget": "upstream.probe.invalid", "tcpQueries": 0, "http1": {"queries": 1, "sni": "upstream.probe.invalid", "authority": "upstream.probe.invalid:55562"}}, "previous": {"answers": [{"name": "tcp.test", "rcode": 2, "addresses": []}], "bootstrapA": 1, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 0}, "candidate": {"answers": [{"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "bootstrapA": 0, "proxyEndpointA": 0, "socksConnections": 1, "socksTarget": "upstream.probe.invalid", "tcpQueries": 0, "http1": {"queries": 1, "sni": "upstream.probe.invalid", "authority": "upstream.probe.invalid:55562"}}},
+    {"case": "named-stream-remote-name-h2", "previousStatus": "differ", "reference": {"answers": [{"name": "tcp.test", "rcode": 0, "addresses": ["192.0.2.62"]}], "bootstrapA": 0, "proxyEndpointA": 0, "socksConnections": 1, "socksTarget": "upstream.probe.invalid", "tcpQueries": 0, "http2": {"queries": 1, "sni": "upstream.probe.invalid", "authority": "upstream.probe.invalid:55561"}}, "previous": {"answers": [{"name": "tcp.test", "rcode": 2, "addresses": []}], "bootstrapA": 1, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 0}, "candidate": {"answers": [{"name": "tcp.test", "rcode": 0, "addresses": ["192.0.2.62"]}], "bootstrapA": 0, "proxyEndpointA": 0, "socksConnections": 1, "socksTarget": "upstream.probe.invalid", "tcpQueries": 0, "http2": {"queries": 1, "sni": "upstream.probe.invalid", "authority": "upstream.probe.invalid:55561"}}},
+    {"case": "named-stream-http-connect", "previousStatus": "differ", "reference": {"answers": [{"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "bootstrapA": 0, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 1, "httpConnect": {"connects": 1, "target": "upstream.probe.invalid:55558"}}, "previous": {"answers": [{"name": "tcp.test", "rcode": 2, "addresses": []}], "bootstrapA": 1, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 0}, "candidate": {"answers": [{"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "bootstrapA": 0, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 1, "httpConnect": {"connects": 1, "target": "upstream.probe.invalid:55558"}}},
+    {"case": "named-stream-proxy-endpoint-dns", "previousStatus": "differ", "reference": {"answers": [{"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "bootstrapA": 0, "proxyEndpointA": 1, "socksConnections": 1, "socksTarget": "upstream.probe.invalid", "tcpQueries": 1}, "previous": {"answers": [{"name": "tcp.test", "rcode": 2, "addresses": []}], "bootstrapA": 1, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 0}, "candidate": {"answers": [{"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "bootstrapA": 0, "proxyEndpointA": 1, "socksConnections": 1, "socksTarget": "upstream.probe.invalid", "tcpQueries": 1}},
+    {"case": "named-stream-policy-overrides-rules", "previousStatus": "differ", "reference": {"answers": [{"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "bootstrapA": 0, "proxyEndpointA": 0, "socksConnections": 1, "socksTarget": "upstream.probe.invalid", "tcpQueries": 1}, "previous": {"answers": [{"name": "tcp.test", "rcode": 2, "addresses": []}], "bootstrapA": 1, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 0}, "candidate": {"answers": [{"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "bootstrapA": 0, "proxyEndpointA": 0, "socksConnections": 1, "socksTarget": "upstream.probe.invalid", "tcpQueries": 1}},
+    {"case": "named-stream-local-DIRECT", "previousStatus": "pass", "reference": {"answers": [{"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "bootstrapA": 1, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 1}, "previous": {"answers": [{"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "bootstrapA": 1, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 1}, "candidate": {"answers": [{"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "bootstrapA": 1, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 1}},
+    {"case": "named-stream-local-local", "previousStatus": "pass", "reference": {"answers": [{"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "bootstrapA": 1, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 1}, "previous": {"answers": [{"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "bootstrapA": 1, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 1}, "candidate": {"answers": [{"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "bootstrapA": 1, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 1}},
+    {"case": "named-stream-selector-switch", "previousStatus": "unexpected", "reference": {"answers": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"], "afterQuery": {"socks": 1, "bootstrap": 0, "tcp": 1}}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"], "afterQuery": {"socks": 1, "bootstrap": 1, "tcp": 2}}, {"name": "dot.test", "rcode": 2, "addresses": [], "afterQuery": {"socks": 1, "bootstrap": 1, "tcp": 2}}, {"name": "doh.test", "rcode": 0, "addresses": ["10.2.0.2"], "afterQuery": {"socks": 2, "bootstrap": 1, "tcp": 3}}], "bootstrapA": 1, "proxyEndpointA": 0, "socksConnections": 2, "socksTarget": "upstream.probe.invalid", "tcpQueries": 3}, "previous": {"answers": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"], "afterQuery": {"socks": 1, "bootstrap": 1, "tcp": 1}}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"], "afterQuery": {"socks": 1, "bootstrap": 1, "tcp": 2}}, {"name": "dot.test", "rcode": 2, "addresses": [], "afterQuery": {"socks": 1, "bootstrap": 1, "tcp": 2}}, {"name": "doh.test", "rcode": 0, "addresses": ["10.2.0.2"], "afterQuery": {"socks": 2, "bootstrap": 1, "tcp": 3}}], "bootstrapA": 1, "proxyEndpointA": 0, "socksConnections": 2, "socksTarget": "upstream.probe.invalid", "tcpQueries": 3}, "candidate": {"answers": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"], "afterQuery": {"socks": 1, "bootstrap": 0, "tcp": 1}}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"], "afterQuery": {"socks": 1, "bootstrap": 1, "tcp": 2}}, {"name": "dot.test", "rcode": 2, "addresses": [], "afterQuery": {"socks": 1, "bootstrap": 1, "tcp": 2}}, {"name": "doh.test", "rcode": 0, "addresses": ["10.2.0.2"], "afterQuery": {"socks": 2, "bootstrap": 1, "tcp": 3}}], "bootstrapA": 1, "proxyEndpointA": 0, "socksConnections": 2, "socksTarget": "upstream.probe.invalid", "tcpQueries": 3}},
+    {"case": "named-stream-reject-without-bootstrap", "previousStatus": "unexpected", "reference": {"answers": [{"name": "tcp.test", "rcode": 2, "addresses": []}], "bootstrapA": 0, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 0}, "previous": {"answers": [{"name": "tcp.test", "rcode": 2, "addresses": []}], "bootstrapA": 1, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 0}, "candidate": {"answers": [{"name": "tcp.test", "rcode": 2, "addresses": []}], "bootstrapA": 0, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 0}},
+    {"case": "named-stream-reject-certificate", "previousStatus": "unexpected", "reference": {"answers": [{"name": "tcp.test", "rcode": 2, "addresses": []}], "bootstrapA": 0, "proxyEndpointA": 0, "socksConnections": 1, "socksTarget": "upstream.probe.invalid", "tcpQueries": 0}, "previous": {"answers": [{"name": "tcp.test", "rcode": 2, "addresses": []}], "bootstrapA": 1, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 0}, "candidate": {"answers": [{"name": "tcp.test", "rcode": 2, "addresses": []}], "bootstrapA": 0, "proxyEndpointA": 0, "socksConnections": 1, "socksTarget": "upstream.probe.invalid", "tcpQueries": 0}},
+    {"case": "named-stream-truncated-udp", "previousStatus": "pass", "reference": {"answers": [{"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "bootstrapA": 1, "proxyEndpointA": 0, "socksConnections": 1, "socksTarget": "upstream.probe.invalid", "tcpQueries": 1, "udp": {"datagrams": 1, "target": "127.0.0.1", "truncated": 1}}, "previous": {"answers": [{"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "bootstrapA": 1, "proxyEndpointA": 0, "socksConnections": 1, "socksTarget": "upstream.probe.invalid", "tcpQueries": 1, "udp": {"datagrams": 1, "target": "127.0.0.1", "truncated": 1}}, "candidate": {"answers": [{"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "bootstrapA": 1, "proxyEndpointA": 0, "socksConnections": 1, "socksTarget": "upstream.probe.invalid", "tcpQueries": 1, "udp": {"datagrams": 1, "target": "127.0.0.1", "truncated": 1}}},
+    {"case": "named-stream-bootstrap-required-rules", "previousStatus": "pass", "reference": {"answers": [{"name": "tcp.test", "rcode": 2, "addresses": []}], "bootstrapA": 1, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 0}, "previous": {"answers": [{"name": "tcp.test", "rcode": 2, "addresses": []}], "bootstrapA": 1, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 0}, "candidate": {"answers": [{"name": "tcp.test", "rcode": 2, "addresses": []}], "bootstrapA": 1, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 0}},
+    {"case": "named-stream-bootstrap-required-udp", "previousStatus": "pass", "reference": {"answers": [{"name": "tcp.test", "rcode": 2, "addresses": []}], "bootstrapA": 1, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 0}, "previous": {"answers": [{"name": "tcp.test", "rcode": 2, "addresses": []}], "bootstrapA": 1, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 0}, "candidate": {"answers": [{"name": "tcp.test", "rcode": 2, "addresses": []}], "bootstrapA": 1, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 0}},
+    {"case": "named-stream-bootstrap-required-doq", "previousStatus": "pass", "reference": {"answers": [{"name": "tcp.test", "rcode": 2, "addresses": []}], "bootstrapA": 2, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 0}, "previous": {"answers": [{"name": "tcp.test", "rcode": 2, "addresses": []}], "bootstrapA": 2, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 0}, "candidate": {"answers": [{"name": "tcp.test", "rcode": 2, "addresses": []}], "bootstrapA": 2, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 0}},
+    {"case": "named-stream-bootstrap-required-h3", "previousStatus": "pass", "reference": {"answers": [{"name": "tcp.test", "rcode": 2, "addresses": []}], "bootstrapA": 2, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 0}, "previous": {"answers": [{"name": "tcp.test", "rcode": 2, "addresses": []}], "bootstrapA": 2, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 0}, "candidate": {"answers": [{"name": "tcp.test", "rcode": 2, "addresses": []}], "bootstrapA": 2, "proxyEndpointA": 0, "socksConnections": 0, "socksTarget": null, "tcpQueries": 0}}
+  ]
+}
