@@ -1,0 +1,257 @@
+{
+  "implementation": "f3d708cf202021f9d8fcfe45c438aa19726140a9",
+  "reference": "Mihomo v1.19.34",
+  "upstream": [
+    "https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/log/log.go",
+    "https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/hub/route/configs.go",
+    "https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/hub/route/server.go"
+  ],
+  "sha256": {
+    "macBefore": "9f5ac65fc3b20903fa0a888687597a2c444a20f03598d21b7b935923704ec2cc",
+    "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+    "macOS": "5f421200470d16c28eb969b2b896da88974dcb8f045456c5f54e1ec7a208b72c",
+    "iosSimulator": "5bb67761927c97dabb8acac355ee314c30f1e7dba3a12af60ebb8914ccff834f",
+    "iosExtensionAbiTest": "5cecf5739698fa6fbfe097ca66a83cb489a584935f6307d2cadb3fd1dfcd50cf"
+  },
+  "commands": [
+    "node tool/kernel-compat/log-runtime.mjs <old-mac-cli>",
+    "node tool/kernel-compat/log-runtime.mjs <mihomo> --mihomo --verify",
+    "node tool/kernel-compat/log-runtime.mjs <mac-cli> --verify",
+    "node tool/kernel-compat/log-runtime.mjs <ios-sim-cli> --ios-simulator <UDID> --verify",
+    "cargo test --manifest-path native-kernel/Cargo.toml --locked --target aarch64-apple-ios-sim --release -p billow-kernel --features ios-vpn --test ios_log_stream --no-run",
+    "xcrun simctl spawn --standalone <UDID> <ios_log_stream executable> --nocapture --test-threads=1"
+  ],
+  "measurement": "Each verbosity phase requests a marker from a fresh loopback HTTP origin through the proxy. Match its destination port in console lines and in independent HTTP log streams. On macOS and iOS Simulator, lsof first verifies ownership of the controller listener, then counts CLOSE_WAIT sockets for that exact process and port. Twelve idle sockets are opened, their HTTP response heads are read, then the readers disconnect. Compare to the initial baseline after each of three rounds. Two rounds request the same debug level that the Billow Apple host uses.",
+  "beforeMacOS": {
+    "initial": "warning",
+    "phases": [
+      {
+        "setting": "startup",
+        "status": null,
+        "actual": "warning",
+        "routed": true,
+        "consoleInfo": true,
+        "liveInfo": true,
+        "consoleDebug": false,
+        "liveDebug": false
+      },
+      {
+        "setting": "DEBUG",
+        "status": 400,
+        "actual": "warning",
+        "routed": true,
+        "consoleInfo": true,
+        "liveInfo": true,
+        "consoleDebug": false,
+        "liveDebug": false
+      },
+      {
+        "setting": "silent",
+        "status": 400,
+        "actual": "warning",
+        "routed": true,
+        "consoleInfo": true,
+        "liveInfo": true,
+        "consoleDebug": false,
+        "liveDebug": false
+      },
+      {
+        "setting": "error",
+        "status": 400,
+        "actual": "warning",
+        "routed": true,
+        "consoleInfo": true,
+        "liveInfo": true,
+        "consoleDebug": false,
+        "liveDebug": false
+      },
+      {
+        "setting": "INFO",
+        "status": 400,
+        "actual": "warning",
+        "routed": true,
+        "consoleInfo": true,
+        "liveInfo": true,
+        "consoleDebug": false,
+        "liveDebug": false
+      }
+    ],
+    "invalid": 400,
+    "afterInvalid": "warning",
+    "nullPatch": 400,
+    "failedReload": 400,
+    "afterFailedReload": "warning",
+    "reload": 204,
+    "afterReload": "error",
+    "idleViews": {
+      "closed": 36,
+      "rounds": [
+        {
+          "level": "silent",
+          "extraCloseWaitSockets": 12
+        },
+        {
+          "level": "debug",
+          "extraCloseWaitSockets": 24
+        },
+        {
+          "level": "debug",
+          "extraCloseWaitSockets": 36
+        }
+      ]
+    }
+  },
+  "mihomo": {
+    "initial": "warning",
+    "phases": [
+      {
+        "setting": "startup",
+        "status": null,
+        "actual": "warning",
+        "routed": true,
+        "consoleInfo": false,
+        "liveInfo": true
+      },
+      {
+        "setting": "DEBUG",
+        "status": 204,
+        "actual": "debug",
+        "routed": true,
+        "consoleInfo": true,
+        "liveInfo": true
+      },
+      {
+        "setting": "silent",
+        "status": 204,
+        "actual": "silent",
+        "routed": true,
+        "consoleInfo": false,
+        "liveInfo": true
+      },
+      {
+        "setting": "error",
+        "status": 204,
+        "actual": "error",
+        "routed": true,
+        "consoleInfo": false,
+        "liveInfo": true
+      },
+      {
+        "setting": "INFO",
+        "status": 204,
+        "actual": "info",
+        "routed": true,
+        "consoleInfo": true,
+        "liveInfo": true
+      }
+    ],
+    "invalid": 400,
+    "afterInvalid": "info",
+    "nullPatch": 204,
+    "failedReload": 400,
+    "afterFailedReload": "info",
+    "reload": 204,
+    "afterReload": "error"
+  },
+  "rustMacOSAndIOSSimulatorIdentical": {
+    "initial": "warning",
+    "phases": [
+      {
+        "setting": "startup",
+        "status": null,
+        "actual": "warning",
+        "routed": true,
+        "consoleInfo": false,
+        "liveInfo": true,
+        "consoleDebug": false,
+        "liveDebug": true
+      },
+      {
+        "setting": "DEBUG",
+        "status": 204,
+        "actual": "debug",
+        "routed": true,
+        "consoleInfo": true,
+        "liveInfo": true,
+        "consoleDebug": true,
+        "liveDebug": true
+      },
+      {
+        "setting": "silent",
+        "status": 204,
+        "actual": "silent",
+        "routed": true,
+        "consoleInfo": false,
+        "liveInfo": true,
+        "consoleDebug": false,
+        "liveDebug": true
+      },
+      {
+        "setting": "error",
+        "status": 204,
+        "actual": "error",
+        "routed": true,
+        "consoleInfo": false,
+        "liveInfo": true,
+        "consoleDebug": false,
+        "liveDebug": true
+      },
+      {
+        "setting": "INFO",
+        "status": 204,
+        "actual": "info",
+        "routed": true,
+        "consoleInfo": true,
+        "liveInfo": true,
+        "consoleDebug": false,
+        "liveDebug": true
+      }
+    ],
+    "invalid": 400,
+    "afterInvalid": "info",
+    "nullPatch": 204,
+    "failedReload": 400,
+    "afterFailedReload": "info",
+    "reload": 204,
+    "afterReload": "error",
+    "idleViews": {
+      "closed": 36,
+      "rounds": [
+        {
+          "level": "silent",
+          "extraCloseWaitSockets": 0
+        },
+        {
+          "level": "debug",
+          "extraCloseWaitSockets": 0
+        },
+        {
+          "level": "debug",
+          "extraCloseWaitSockets": 0
+        }
+      ]
+    }
+  },
+  "extensionAbi": "arm64 iOS 27 Simulator, twice through billow_ios_vpn_start/stop in one process. A previously disabled tracing callsite becomes enabled after subscription, emits its debug record even with a silent or warning profile, then becomes disabled after the reader disconnects.",
+  "verification": {
+    "lib": 320,
+    "config": 70,
+    "controller": 36,
+    "cli": 26,
+    "androidFdTestsOnMacOS": 11,
+    "iosExtensionAbiOnSimulator": 1,
+    "controllerDifferential": {
+      "cases": 48,
+      "pass": 48,
+      "differ": 0,
+      "recordedDivergences": 0
+    },
+    "frontend": 548,
+    "frontendBuild": "passed",
+    "iosDeviceTarget": "cargo check passed"
+  },
+  "limits": [
+    "CLOSE_WAIT measures retained controller sockets. The test does not measure long-run process heap growth or physical footprint on iPhone.",
+    "No causal attribution to an end-user shutdown follows from these controller tests."
+  ]
+}
