@@ -1,6 +1,6 @@
 use std::io;
 use std::mem::size_of;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
 use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -19,7 +19,10 @@ pub(super) fn discover() -> Vec<SocketAddr> {
             // SAFETY: the visitor keeps the adapter snapshot alive.
             unsafe {
                 while let Some(server) = dns.as_ref() {
-                    if let Some(addr) = endpoint(&server.Address) {
+                    if let Some(addr) = socket_address(&server.Address).filter(|addr| {
+                        // Windows' placeholder site-local DNS addresses are not uplinks.
+                        !matches!(addr.ip(), IpAddr::V6(ip) if ip.octets().starts_with(&[0xfe, 0xc0]))
+                    }) {
                         result.push(addr);
                     }
                     dns = server.Next;
@@ -66,7 +69,7 @@ pub(in crate::dns) fn visit_adapters(
 }
 
 // The supplied address is a live node in a successful GetAdaptersAddresses snapshot.
-pub(in crate::dns) unsafe fn endpoint(address: &SOCKET_ADDRESS) -> Option<SocketAddr> {
+pub(in crate::dns) unsafe fn socket_address(address: &SOCKET_ADDRESS) -> Option<SocketAddr> {
     let ptr = address.lpSockaddr;
     if ptr.is_null() || address.iSockaddrLength < size_of::<u16>() as i32 {
         return None;
@@ -79,10 +82,6 @@ pub(in crate::dns) unsafe fn endpoint(address: &SOCKET_ADDRESS) -> Option<Socket
         AF_INET6 if address.iSockaddrLength >= size_of::<SOCKADDR_IN6>() as i32 => {
             let addr = unsafe { &*ptr.cast::<SOCKADDR_IN6>() };
             let bytes = unsafe { addr.sin6_addr.u.Byte };
-            // Windows' placeholder site-local DNS addresses are not uplinks.
-            if bytes.starts_with(&[0xfe, 0xc0]) {
-                return None;
-            }
             Some(
                 SocketAddrV6::new(Ipv6Addr::from(bytes), 53, 0, unsafe {
                     addr.Anonymous.sin6_scope_id

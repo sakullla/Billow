@@ -644,8 +644,12 @@ fn rejects_unimplemented_dns_shapes_by_name() {
         "enhanced-mode",
     );
     rejects(
-        "mixed-port: 18990\nhosts:\n  lan.test: lan\n",
-        "'lan'",
+        "mixed-port: 18990\nhosts:\n  lan.test: [lan, 192.0.2.4]\n",
+        "a value list must contain only IPs",
+    );
+    rejects(
+        "mixed-port: 18990\nhosts:\n  empty.test: []\n",
+        "empty address list",
     );
     rejects(
         "mixed-port: 18990\nhosts:\n  a.test: b.test\n  b.test: a.test\n",
@@ -655,6 +659,14 @@ fn rejects_unimplemented_dns_shapes_by_name() {
         "mixed-port: 18990\nhosts:\n  multi.test: [1.2.3.4, nope.test]\n",
         "not an IP",
     );
+}
+
+#[test]
+fn hosts_normalizes_mapped_ipv4_literals() {
+    let yaml = "hosts: {one.test: '::ffff:192.0.2.1', many.test: ['::ffff:192.0.2.2', '2001:db8::3']}";
+    let config = load_config(yaml, "hosts").unwrap().config;
+    assert_eq!(config.hosts.entries[0].1.ips(), ["192.0.2.1".parse::<IpAddr>().unwrap()]);
+    assert_eq!(config.hosts.entries[1].1.ips(), ["192.0.2.2".parse::<IpAddr>().unwrap(), "2001:db8::3".parse().unwrap()]);
 }
 
 #[test]

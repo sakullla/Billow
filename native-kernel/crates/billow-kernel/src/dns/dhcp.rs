@@ -252,33 +252,19 @@ fn discovery_socket(interface: &str) -> io::Result<UdpSocket> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn read_link(interface: &str) -> io::Result<Link> {
-    struct Addresses(*mut libc::ifaddrs);
-    impl Drop for Addresses {
-        fn drop(&mut self) {
-            // SAFETY: owned list returned by a successful getifaddrs.
-            unsafe { libc::freeifaddrs(self.0) };
-        }
-    }
-    let mut head = std::ptr::null_mut();
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let addresses = Addresses(head);
-    let mut node = addresses.0;
     let mut address = None;
     let mut hardware = None;
-    // SAFETY: getifaddrs supplies live linked nodes, names and sockaddrs until
-    // the owned list is freed. Interpret a sockaddr only for its tagged family.
-    unsafe {
-        while let Some(entry) = node.as_ref() {
-            node = entry.ifa_next;
+    super::interface_addresses::visit_unix(|entry| {
+        // SAFETY: the visitor keeps names and sockaddrs alive. Interpret a
+        // sockaddr only for its tagged family.
+        unsafe {
             if entry.ifa_name.is_null()
                 || entry.ifa_addr.is_null()
                 || entry.ifa_flags & (libc::IFF_UP | libc::IFF_RUNNING) as u32
                     != (libc::IFF_UP | libc::IFF_RUNNING) as u32
                 || std::ffi::CStr::from_ptr(entry.ifa_name).to_bytes() != interface.as_bytes()
             {
-                continue;
+                return;
             }
             let family = i32::from((*entry.ifa_addr).sa_family);
             if family == libc::AF_INET && address.is_none() {
@@ -301,7 +287,7 @@ fn read_link(interface: &str) -> io::Result<Link> {
                 let data = std::mem::offset_of!(libc::sockaddr_dl, sdl_data);
                 let length = usize::from((*link).sdl_len);
                 if length < data {
-                    continue;
+                    return;
                 }
                 let offset = data + usize::from((*link).sdl_nlen);
                 if (*link).sdl_alen == 6 && offset + 6 <= length {
@@ -311,7 +297,7 @@ fn read_link(interface: &str) -> io::Result<Link> {
                 }
             }
         }
-    }
+    })?;
     let Some((address, (index, mac))) = address.zip(hardware) else {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,

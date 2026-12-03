@@ -54,6 +54,7 @@ use crate::proxies::IpVersion;
 mod cache;
 mod dhcp;
 mod doh;
+mod interface_addresses;
 mod stream_pool;
 pub(crate) mod system;
 use cache::Resolver;
@@ -1097,6 +1098,7 @@ impl HostsConfig {
             ConfigError::InvalidValue(format!("{path}: hosts must be a mapping"))
         })?;
         let mut entries = Vec::new();
+        let mut lan_addresses: Option<Vec<IpAddr>> = None;
         for (key, item) in mapping {
             let domain = key.as_str().ok_or_else(|| {
                 ConfigError::InvalidValue(format!("{path}: hosts keys must be strings"))
@@ -1114,14 +1116,27 @@ impl HostsConfig {
                     )))
                 }
             };
-            if raw.len() == 1 && raw[0] == "lan" {
-                return Err(ConfigError::Unsupported(format!(
-                    "{path}: hosts.{domain}: 'lan' (interface addresses) is not implemented; list the addresses explicitly"
-                )));
+            if raw.is_empty() {
+                return Err(ConfigError::InvalidValue(format!("{path}: hosts.{domain}: empty address list")));
             }
-            let value = if raw.len() == 1 {
+            let value = if raw.as_slice() == ["lan"] {
+                if lan_addresses.is_none() {
+                    let addresses = interface_addresses::lan().map_err(|error| {
+                        ConfigError::InvalidValue(format!(
+                            "{path}: hosts.{domain}: cannot enumerate addresses for 'lan': {error}"
+                        ))
+                    })?;
+                    if addresses.is_empty() {
+                        return Err(ConfigError::InvalidValue(format!(
+                            "{path}: hosts.{domain}: 'lan' requires at least one non-loopback, non-link-local interface address"
+                        )));
+                    }
+                    lan_addresses = Some(addresses);
+                }
+                HostValue::Ips(lan_addresses.as_ref().expect("LAN snapshot loaded").clone())
+            } else if raw.len() == 1 {
                 match raw[0].parse::<IpAddr>() {
-                    Ok(ip) => HostValue::Ips(vec![ip]),
+                    Ok(ip) => HostValue::Ips(vec![ip.to_canonical()]),
                     Err(_) => {
                         let domain = raw[0].trim().trim_matches('.').to_ascii_lowercase();
                         if domain.split('.').count() < 2 {
@@ -1141,7 +1156,7 @@ impl HostsConfig {
                             "{path}: hosts.{domain}: '{entry}' is not an IP address (a value list must contain only IPs)"
                         ))
                     })?;
-                    ips.push(ip);
+                    ips.push(ip.to_canonical());
                 }
                 HostValue::Ips(ips)
             };

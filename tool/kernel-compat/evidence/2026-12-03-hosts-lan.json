@@ -1,0 +1,229 @@
+{
+  "baselineCommit": "7f681171f754a1602456a076de359fe114827316",
+  "reference": "Mihomo v1.19.34 (Linux arm64)",
+  "platform": "Isolated Linux arm64 namespace with Linux dummy interfaces and loopback",
+  "probe": "python3 tool/kernel-compat/hosts-lan.py BINARY [--mihomo]",
+  "sha256": {
+    "baselineLinux": "08e29467ba4375680472247eaa15d5ce8635c639b077d4161f98c462e46704f7",
+    "candidateLinux": "035a54438acf60ff5f414a858d2ac57af69bdb744148918f584102cf2b05d713",
+    "referenceLinux": "022da41e03ce70641a2f50c485b4f69ade8f1c7aeeece2cf1ec45c614a029441"
+  },
+  "baseline": "The Rust baseline rejected hosts: lan on a host with eligible interface addresses.",
+  "candidateRunsMatchingReference": 5,
+  "referenceAndCandidate": {
+    "emptyConfigRejected": true,
+    "beforeRenumber": {
+      "device.lan.test": {
+        "A": {
+          "rcode": 0,
+          "addresses": [
+            [
+              "192.0.2.10",
+              10
+            ],
+            [
+              "198.51.100.5",
+              10
+            ],
+            [
+              "203.0.113.7",
+              10
+            ]
+          ]
+        },
+        "AAAA": {
+          "rcode": 0,
+          "addresses": [
+            [
+              "2001:db8:a::2",
+              10
+            ]
+          ]
+        }
+      },
+      "list.lan.test": {
+        "A": {
+          "rcode": 0,
+          "addresses": [
+            [
+              "192.0.2.10",
+              10
+            ],
+            [
+              "198.51.100.5",
+              10
+            ],
+            [
+              "203.0.113.7",
+              10
+            ]
+          ]
+        },
+        "AAAA": {
+          "rcode": 0,
+          "addresses": [
+            [
+              "2001:db8:a::2",
+              10
+            ]
+          ]
+        }
+      },
+      "alias.lan.test": {
+        "A": {
+          "rcode": 0,
+          "addresses": [
+            [
+              "192.0.2.10",
+              10
+            ],
+            [
+              "198.51.100.5",
+              10
+            ],
+            [
+              "203.0.113.7",
+              10
+            ]
+          ]
+        },
+        "AAAA": {
+          "rcode": 0,
+          "addresses": [
+            [
+              "2001:db8:a::2",
+              10
+            ]
+          ]
+        }
+      },
+      "literal.lan.test": {
+        "A": {
+          "rcode": 0,
+          "addresses": [
+            [
+              "198.51.100.55",
+              10
+            ]
+          ]
+        },
+        "AAAA": {
+          "rcode": 0,
+          "addresses": []
+        }
+      }
+    },
+    "renumberNeedsReload": true,
+    "afterReload": {
+      "device.lan.test": {
+        "A": {
+          "rcode": 0,
+          "addresses": [
+            [
+              "192.0.2.11",
+              10
+            ],
+            [
+              "198.51.100.5",
+              10
+            ],
+            [
+              "203.0.113.7",
+              10
+            ]
+          ]
+        },
+        "AAAA": {
+          "rcode": 0,
+          "addresses": [
+            [
+              "2001:db8:a::2",
+              10
+            ]
+          ]
+        }
+      },
+      "list.lan.test": {
+        "A": {
+          "rcode": 0,
+          "addresses": [
+            [
+              "192.0.2.11",
+              10
+            ],
+            [
+              "198.51.100.5",
+              10
+            ],
+            [
+              "203.0.113.7",
+              10
+            ]
+          ]
+        },
+        "AAAA": {
+          "rcode": 0,
+          "addresses": [
+            [
+              "2001:db8:a::2",
+              10
+            ]
+          ]
+        }
+      },
+      "alias.lan.test": {
+        "A": {
+          "rcode": 0,
+          "addresses": [
+            [
+              "192.0.2.11",
+              10
+            ],
+            [
+              "198.51.100.5",
+              10
+            ],
+            [
+              "203.0.113.7",
+              10
+            ]
+          ]
+        },
+        "AAAA": {
+          "rcode": 0,
+          "addresses": [
+            [
+              "2001:db8:a::2",
+              10
+            ]
+          ]
+        }
+      },
+      "literal.lan.test": {
+        "A": {
+          "rcode": 0,
+          "addresses": [
+            [
+              "198.51.100.55",
+              10
+            ]
+          ]
+        },
+        "AAAA": {
+          "rcode": 0,
+          "addresses": []
+        }
+      }
+    },
+    "emptyReloadKeepsSnapshot": true,
+    "direct": "proxied TCP payload delivered"
+  },
+  "checks": [
+    "Scalar lan, singleton [lan], and an alias of a LAN entry return the same A and AAAA records.",
+    "The snapshot includes addresses assigned to a down interface and a non-loopback address assigned to lo. Address-level IPv4 and IPv6 loopback and link-local filtering matches Mihomo.",
+    "A configured IPv4-mapped literal yields an A record and an empty successful AAAA reply.",
+    "A mixed-listener TCP CONNECT sends payload through a no-resolve IP rule using the hosts entry.",
+    "Renumbering leaves the original snapshot until PUT /configs. After a successful reload the new address is present. Removing all eligible addresses makes a subsequent reload fail and the last good snapshot keeps serving.",
+    "The separate Linux DHCP DNS probe passes discovery on a non-default interface after renumbering with the TUN active."
+  ]
+}

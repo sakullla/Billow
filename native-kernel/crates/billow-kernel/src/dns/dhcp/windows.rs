@@ -17,7 +17,7 @@ use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::Networking::WinSock::AF_INET;
 
 use super::{append_resolvers, Link};
-use crate::dns::system::windows::{endpoint, visit_adapters};
+use crate::dns::system::windows::{socket_address, visit_adapters};
 
 pub(super) fn read_link(interface: &str) -> io::Result<Link> {
     let index = crate::outbound::windows_interface_index(interface)?;
@@ -49,7 +49,7 @@ fn adapter_link(adapter: &IP_ADAPTER_ADDRESSES_LH) -> Option<Link> {
         let mut node = adapter.FirstUnicastAddress;
         let address = loop {
             let unicast = node.as_ref()?;
-            if let Some(SocketAddr::V4(addr)) = endpoint(&unicast.Address) {
+            if let Some(SocketAddr::V4(addr)) = socket_address(&unicast.Address) {
                 if !addr.ip().is_unspecified() && !addr.ip().is_loopback() {
                     break *addr.ip();
                 }
@@ -62,7 +62,7 @@ fn adapter_link(adapter: &IP_ADAPTER_ADDRESSES_LH) -> Option<Link> {
             address,
             adapter_id,
             network_id: uuid::Uuid::from_fields(guid.data1, guid.data2, guid.data3, &guid.data4),
-            dhcp_server: match endpoint(&adapter.Dhcpv4Server) {
+            dhcp_server: match socket_address(&adapter.Dhcpv4Server) {
                 Some(SocketAddr::V4(server)) => Some(*server.ip()),
                 _ => None,
             },

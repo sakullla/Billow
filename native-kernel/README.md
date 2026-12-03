@@ -505,6 +505,11 @@ priority (exact label > `*` label > `.`/`+` suffix node): an exact name,
 `*.example.com` (one label), `.example.com` (subdomains only),
 `+.example.com` (the name and any depth) and `sub.*.example.com`. Values are
 one IP, an IP list, or a domain that is followed (cycles are rejected at load).
+The value `lan` (or `[lan]`) snapshots the machine's interface addresses
+when the profile is loaded. Loopback and link-local addresses are excluded.
+Both public and private IPv4 and IPv6 addresses can appear in the snapshot.
+Reload the profile after an address change. A `lan` entry with no eligible
+address fails validation and a failed reload preserves the previous table.
 The built-in `localhost -> 127.0.0.1` exists even without a `hosts` block, and
 `use-system-hosts: true` adds `/etc/hosts` (read with a five-second cache when
 the file's mtime/size change). `hosts` is applied to rule matching even when
