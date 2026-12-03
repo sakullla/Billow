@@ -347,7 +347,9 @@ sniffer:
             crate::sniff::Inspection::Host("known.test".into(), true)
         };
         assert_eq!(sniffer.inspect_tcp(request, 80, rules), expected);
-        assert!(session.runtime.providers.geodata().geosite_matcher(filter).is_err());
+        let (domains, inverted) = session.runtime.providers.geodata().geosite_matcher(filter).unwrap();
+        assert!(domains.is_empty());
+        assert_eq!(inverted, negated);
         tunnel.stop();
     }
     for filter in ["unknown@missing", "known/unknown@missing"] {

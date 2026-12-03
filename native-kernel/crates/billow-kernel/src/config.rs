@@ -1178,6 +1178,14 @@ impl Config {
             for rule in &self.dns.fake_ip_rules {
                 requirements.visit_matcher(&rule.matcher);
             }
+            if self.dns.enhanced_mode == crate::dns::EnhancedMode::FakeIp
+                && self.dns.fake_ip_filter_mode != crate::dns::FakeIpFilterMode::Rule
+            {
+                requirements.geosite_keys.extend(self.dns.fake_ip_filter.iter()
+                    .filter_map(|entry| crate::domain_filter::reference_names(entry, "geosite"))
+                    .flatten()
+                    .map(crate::domain_filter::normalize_geosite_key));
+            }
             let filter = &self.dns.fallback_filter;
             if !self.dns.fallback.is_empty() {
                 if filter.geoip

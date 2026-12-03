@@ -662,14 +662,6 @@ impl GeoSiteDatabase {
 
     /// Resolve `list`, `list/tag`, `!list` and `list@attr` into one matcher.
     pub fn matcher(&self, value: &str) -> Result<(DomainSet, bool), ConfigError> {
-        self.matcher_with_attributes(value, false)
-    }
-
-    fn matcher_with_attributes(
-        &self,
-        value: &str,
-        allow_empty_attribute_match: bool,
-    ) -> Result<(DomainSet, bool), ConfigError> {
         let mut text = value.trim();
         let negate = text.starts_with('!');
         if negate {
@@ -679,14 +671,14 @@ impl GeoSiteDatabase {
             Some((list, attrs)) => (
                 list,
                 attrs
-                    .split(',')
+                    .split([',', '@'])
                     .map(|a| a.trim().to_ascii_lowercase())
                     .filter(|a| !a.is_empty())
                     .collect::<Vec<_>>(),
             ),
             None => (text, Vec::new()),
         };
-        let list = list.to_ascii_lowercase();
+        let list = list.trim().to_ascii_lowercase();
         let mut set = DomainSet::default();
         let mut found = false;
         if let Some((key, tag)) = list.split_once('/') {
@@ -719,10 +711,13 @@ impl GeoSiteDatabase {
                 }
             }
         }
-        if set.is_empty() && !(allow_empty_attribute_match && found && !attrs.is_empty()) {
+        if set.is_empty() && !(found && !attrs.is_empty()) {
             return Err(ConfigError::Unsupported(format!(
                 "GEOSITE list '{value}' has no matching entry in the loaded database"
             )));
+        }
+        if set.is_empty() {
+            tracing::warn!(value, "GEOSITE attribute selector matched no domains");
         }
         Ok((set, negate))
     }
@@ -1807,12 +1802,6 @@ impl Geodata {
 
     pub fn geosite_matcher(&self, value: &str) -> Result<(DomainSet, bool), ConfigError> {
         self.geosite.matcher(value)
-    }
-
-    /// Sniffing keeps an existing GEOSITE category whose attribute selector
-    /// has no matching entries. The empty set can still be negated.
-    pub(crate) fn geosite_sniffer_matcher(&self, value: &str) -> Result<(DomainSet, bool), ConfigError> {
-        self.geosite.matcher_with_attributes(value, true)
     }
 
     pub fn geoip_matcher(&self, country: &str) -> Result<GeoIpMatcher, ConfigError> {

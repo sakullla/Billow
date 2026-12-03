@@ -14,6 +14,7 @@
 //     --mihomo tool/kernel-compat/.cache/baseline/mihomo-a55a9073f9b7 \
 //     --rust native-kernel/target/debug/billow-kernel \
 //     --out tool/kernel-compat/evidence/t24-differential.json
+import { domain, geositeDat, geoipDat } from './geodata-fixture.mjs'
 import { spawn } from 'node:child_process'
 import { mkdtemp, copyFile, mkdir, rm, writeFile } from 'node:fs/promises'
 import http from 'node:http'
@@ -33,48 +34,6 @@ const gzipRuleResourceLimit = Buffer.byteLength(httpRulePayload)
 // ---------------------------------------------------------------------------
 // Protobuf fixtures
 // ---------------------------------------------------------------------------
-
-function varint(value) {
-  const out = []
-  let current = value
-  do {
-    let byte = current & 0x7f
-    current >>>= 7
-    if (current) byte |= 0x80
-    out.push(byte)
-  } while (current)
-  return Buffer.from(out)
-}
-
-const fieldBytes = (field, bytes) => Buffer.concat([varint((field << 3) | 2), varint(bytes.length), bytes])
-const fieldVarint = (field, value) => Buffer.concat([varint(field << 3), varint(value)])
-const text = (value) => Buffer.from(value)
-
-function domain(type, value, attrs = []) {
-  let out = Buffer.concat([fieldVarint(1, type), fieldBytes(2, text(value))])
-  if (attrs.length) out = Buffer.concat([out, ...attrs.map((attr) => fieldBytes(3, fieldBytes(1, text(attr))))])
-  return out
-}
-
-function geositeDat(lists) {
-  return Buffer.concat(lists.map((list) => fieldBytes(1, Buffer.concat([
-    fieldBytes(1, text(list.code)),
-    ...list.domains.map((entry) => fieldBytes(2, entry)),
-  ]))))
-}
-
-function geoipDat(countries) {
-  return Buffer.concat(countries.map((country) => {
-    const entry = Buffer.concat([
-      fieldBytes(1, text(country.code)),
-      ...country.cidrs.map(({ bytes, prefix }) => fieldBytes(2, Buffer.concat([
-        fieldBytes(1, Buffer.from(bytes)),
-        fieldVarint(2, prefix),
-      ]))),
-    ])
-    return fieldBytes(1, entry)
-  }))
-}
 
 const ipv4 = (a, b, c, d) => [a, b, c, d]
 
@@ -471,6 +430,20 @@ const cases = [
     geodata: 'dat',
     rules: ['GEOSITE,TEST,REJECT', 'MATCH,DIRECT'],
     target: { host: 'localhost', port: 'echo' },
+  },
+  {
+    id: 'geosite-empty-attribute-negated-domain',
+    expect: 'blocked',
+    geodata: 'dat',
+    rules: ['GEOSITE,test@absent,DIRECT', 'GEOSITE,!test@absent,REJECT', 'MATCH,DIRECT'],
+    target: { host: 'localhost', port: 'echo' },
+  },
+  {
+    id: 'geosite-negation-skips-literal-ip',
+    expect: 'echoed',
+    geodata: 'dat',
+    rules: ['GEOSITE,!test,REJECT', 'MATCH,DIRECT'],
+    target: { host: '127.0.0.1', port: 'echo' },
   },
   {
     id: 'geoip-dat-hit',

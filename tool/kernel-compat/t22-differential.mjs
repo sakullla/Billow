@@ -15,6 +15,7 @@
 //     --mihomo tool/kernel-compat/.cache/baseline/mihomo-a55a9073f9b7 \
 //     --rust native-kernel/target/debug/billow-kernel \
 //     --out tool/kernel-compat/evidence/t22-dns.json
+import { domain, geositeDat, geoipDat } from './geodata-fixture.mjs'
 import { execFileSync, spawn } from 'node:child_process'
 import dgram from 'node:dgram'
 import { writeFile, mkdir, mkdtemp, rm, copyFile } from 'node:fs/promises'
@@ -579,37 +580,6 @@ const fallbackAnswers = {
   'mmdb-mapped-lan.test/AAAA': A('2001:db8:0:0:0:0:0:21'),
 }
 
-// Minimal protobuf geodata fixture: `GeoIPList { entry: GeoIP { country_code,
-// cidr } }`, the same shapes T24 generates.
-function varint(value) {
-  const out = []
-  let current = value
-  do {
-    let byte = current & 0x7f
-    current >>>= 7
-    if (current) byte |= 0x80
-    out.push(byte)
-  } while (current)
-  return Buffer.from(out)
-}
-
-const fieldBytes = (field, bytes) => Buffer.concat([varint((field << 3) | 2), varint(bytes.length), bytes])
-const fieldVarint = (field, value) => Buffer.concat([varint(field << 3), varint(value)])
-const text = (value) => Buffer.from(value)
-
-function geoipDat(countries) {
-  return Buffer.concat(countries.map((country) => {
-    const entry = Buffer.concat([
-      fieldBytes(1, text(country.code)),
-      ...country.cidrs.map(({ bytes, prefix }) => fieldBytes(2, Buffer.concat([
-        fieldBytes(1, Buffer.from(bytes)),
-        fieldVarint(2, prefix),
-      ]))),
-    ])
-    return fieldBytes(1, entry)
-  }))
-}
-
 function formatDns(caseDef, fixtures) {
   const nameserver = (specs) => `[${specs.map((spec) => `'${spec}'`).join(', ')}]`
   const lines = [
@@ -630,6 +600,13 @@ function formatDns(caseDef, fixtures) {
     lines.push('proxies:')
     for (const line of caseDef.proxies) lines.push(`  - ${line}`)
   }
+  if (caseDef.providerUpdate) lines.push('external-controller: 127.0.0.1:{{controller}}')
+  if (caseDef.providers) {
+    lines.push('rule-providers:')
+    for (const [name, provider] of Object.entries(caseDef.providers)) {
+      lines.push(`  ${name}: ${JSON.stringify(provider)}`)
+    }
+  }
   lines.push('dns:')
   lines.push(`  enable: ${caseDef.dnsEnabled ?? true}`)
   lines.push(`  listen: 127.0.0.1:{{dns}}`)
@@ -637,6 +614,7 @@ function formatDns(caseDef, fixtures) {
   if ((caseDef.enhancedMode ?? 'normal') === 'fake-ip') {
     lines.push('  fake-ip-range: 198.18.0.1/16')
     lines.push('  fake-ip-ttl: 3')
+    if (caseDef.fakeIpMode) lines.push(`  fake-ip-filter-mode: ${caseDef.fakeIpMode}`)
     if (caseDef.fakeIpFilter) lines.push(`  fake-ip-filter: [${caseDef.fakeIpFilter.map((name) => `'${name}'`).join(', ')}]`)
   }
   if (caseDef.ipv6 !== undefined) lines.push(`  ipv6: ${caseDef.ipv6}`)
@@ -716,6 +694,69 @@ function mmdbFallbackCase(id, code, au, fallbackQueries, rules) {
 }
 
 const cases = [
+  {
+    id: 'nameserver-policy-negated-geosite-and-attributes',
+    geosite: true,
+    nameservers: udpNameserver,
+    policy: () => ({
+      'geosite:CN@absent': ['rcode://server_failure'],
+      'geosite:!CN@local@keep': ['rcode://refused'],
+    }),
+    queries: ['a.test', 'filtered.test', 'only.test'],
+    expect: ([included, partial, outside]) => included.answers[0]?.ip === '1.2.3.4'
+      && rcodeAnswer(partial, 5) && rcodeAnswer(outside, 5),
+  },
+  {
+    id: 'fallback-negated-geosite',
+    geosite: true,
+    nameservers: udpNameserver,
+    fallback: (fixtures) => [`udp://127.0.0.1:${fixtures.fallback.port}`],
+    fallbackLazy: true,
+    fallbackFilter: { geoip: false, geosite: ['!CN'] },
+    queries: ['filtered.test', 'only.test'],
+    expect: ([included, outside], counts) => included.answers[0]?.ip === '1.1.1.1'
+      && outside.answers[0]?.ip === '6.6.6.6' && counts.main === 1 && counts.fallback === 1,
+  },
+  ...['blacklist', 'whitelist'].map((mode) => ({
+    id: `fake-ip-${mode}-geosite-and-rule-providers`,
+    geosite: true,
+    nameservers: udpNameserver,
+    enhancedMode: 'fake-ip',
+    fakeIpMode: mode,
+    fakeIpFilter: ['GEOSITE:CN@local@keep,CN@absent', 'RULE-SET:Classical,Domains'],
+    providers: {
+      Classical: { type: 'inline', behavior: 'classical', payload: ['DOMAIN-SUFFIX,policy.test', 'IP-CIDR,0.0.0.0/0'] },
+      Domains: { type: 'inline', behavior: 'domain', payload: ['real.test'] },
+    },
+    queries: ['a.test', 'deep.policy.test', 'real.test', 'only.test', 'filtered.test'],
+    expect: (answers) => answers.every((answer, i) => {
+      const synthetic = mode === 'whitelist' ? i < 3 : i >= 3
+      return synthetic ? answer.answers[0]?.ip?.startsWith('198.18.')
+        : answer.answers[0]?.ip === ['1.2.3.4', '10.0.0.1', '127.0.0.1', '9.9.9.9', '1.1.1.1'][i]
+    }),
+  })),
+  ...['domain', 'classical'].map((behavior) => ({
+    id: `nameserver-policy-live-${behavior}-provider`,
+    nameservers: udpNameserver,
+    providers: { LocalSites: { type: 'file', behavior, format: 'text', path: 'policy.txt' } },
+    policy: () => ({ 'RULE-SET:LocalSites': ['rcode://refused'] }),
+    providerUpdate: {
+      initial: behavior === 'domain' ? '+.policy.test' : 'DOMAIN-SUFFIX,policy.test',
+      next: behavior === 'domain' ? 'only.test' : 'DOMAIN,only.test',
+      before: 'deep.policy.test',
+    },
+    queries: ['policy.test', 'deep.policy.test', 'only.test'],
+    expect: ([before, removed, added]) => rcodeAnswer(before, 5)
+      && removed.answers[0]?.ip === '10.0.0.1' && rcodeAnswer(added, 5),
+  })),
+  {
+    id: 'fake-ip-filter-rejects-ipcidr-provider',
+    nameservers: udpNameserver,
+    enhancedMode: 'fake-ip',
+    fakeIpFilter: ['rule-set:Nets'],
+    providers: { Nets: { type: 'inline', behavior: 'ipcidr', payload: ['192.0.2.0/24'] } },
+    rejectConfig: /ipcidr/i,
+  },
   {
     id: 'a-record-udp',
     nameservers: udpNameserver,
@@ -1092,6 +1133,7 @@ function fill(template, context) {
   return template
     .replaceAll('{{mixed}}', String(context.mixedPort))
     .replaceAll('{{dns}}', String(context.dnsPort))
+    .replaceAll('{{controller}}', String(context.controllerPort))
 }
 
 function rewriteProxies(line, context) {
@@ -1108,6 +1150,12 @@ async function runEngine(engine, binary, item, fixtures, dir, context) {
     .map((line) => fill(rewriteProxies(line, context), context))
     .join('\n')
   await writeFile(join(dir, 'config.yaml'), config)
+  if (item.providerUpdate) await writeFile(join(dir, 'policy.txt'), item.providerUpdate.initial + '\n')
+  if (item.geosite) {
+    await writeFile(join(dir, 'GeoSite.dat'), geositeDat([
+      { code: 'CN', domains: [domain(3, 'a.test', ['local', 'keep']), domain(3, 'filtered.test', ['local'])] },
+    ]))
+  }
   if (item.geodata) {
     // Pinned `geodata.InitGeoIP` sanity-loads CN from the file, so keep a CN
     // entry next to the zz one the fallback filter selects.
@@ -1121,7 +1169,7 @@ async function runEngine(engine, binary, item, fixtures, dir, context) {
   }
   const args = engine === 'mihomo'
     ? ['-d', dir, '-f', join(dir, 'config.yaml')]
-    : item.geodata || item.mmdb
+    : item.geodata || item.mmdb || item.geosite
       ? [join(dir, 'config.yaml'), '--geosite-dir', dir]
       : [join(dir, 'config.yaml')]
   if (item.rejectConfig) {
@@ -1160,6 +1208,13 @@ async function runEngine(engine, binary, item, fixtures, dir, context) {
     } else {
       for (const query of item.queries) {
         const spec = typeof query === 'string' ? { name: query, type: TYPE.A } : query
+        if (item.providerUpdate?.before === spec.name) {
+          await writeFile(join(dir, 'policy.txt'), item.providerUpdate.next + '\n')
+          const response = await fetch(`http://127.0.0.1:${context.controllerPort}/providers/rules/LocalSites`, {
+            method: 'PUT', signal: AbortSignal.timeout(5000),
+          })
+          if (!response.ok) throw new Error(`${engine} rule provider update failed: ${response.status}`)
+        }
         const answer = await queryDns(context.dnsPort, spec.name, spec.type, item.queryTimeoutMs ?? 8000)
         result.dns.push({ name: spec.name, type: spec.type, ...answer })
       }
@@ -1285,6 +1340,7 @@ async function main() {
           const context = {
             mixedPort: await reserveMixedPort(),
             dnsPort: await reserveMixedPort(),
+            controllerPort: item.providerUpdate ? await reserveMixedPort() : null,
             socksPort: fixtures.socks.port,
             mmdbDir: args.mmdbDir,
           }

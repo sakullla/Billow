@@ -8,15 +8,14 @@ use std::net::IpAddr;
 #[cfg(feature = "device-vpn")]
 use std::net::SocketAddr;
 use std::ops::RangeInclusive;
-use std::sync::Arc;
 
 use serde_yaml::{Mapping, Value};
 
 use crate::config::{ConfigError, RuleBehavior, RuleProviderConfig};
 use crate::config::ipnet_like::IpNet;
-use crate::geodata::{DomainPattern, DomainSet, Geodata};
+use crate::domain_filter::{self, CompiledDomainFilter, DomainFilter};
 use crate::provider::RuleProviders;
-use crate::rules::{RuleProviderSlot, RuleSet};
+use crate::rules::RuleSet;
 
 pub(crate) const MAX_PREFIX: usize = 16 * 1024;
 
@@ -34,34 +33,10 @@ pub(crate) struct Sniffer {
     skip_dst: Vec<IpNet>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum DomainFilter {
-    Plain(String),
-    GeoSite { index: usize, key: String },
-    RuleSet { index: usize, name: String },
-}
-
-#[derive(Debug)]
-enum CompiledDomainFilter {
-    Plain(DomainPattern),
-    GeoSite(DomainSet, bool),
-    RuleSet(Arc<RuleProviderSlot>),
-}
-
 #[derive(Debug, Default)]
 pub(crate) struct DomainFilters {
     force: Vec<CompiledDomainFilter>,
     skip: Vec<CompiledDomainFilter>,
-}
-
-impl CompiledDomainFilter {
-    fn matches(&self, host: &str, rules: &RuleSet) -> bool {
-        match self {
-            Self::Plain(pattern) => !host.is_empty() && pattern.matches(host),
-            Self::GeoSite(domains, negate) => !host.is_empty() && domains.matches(host) != *negate,
-            Self::RuleSet(slot) => rules.matches_provider_domain(slot, host),
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,7 +104,7 @@ impl Sniffer {
             for filter in filters {
                 let DomainFilter::RuleSet { index, name } = filter else { continue };
                 let provider = providers.iter().find(|provider| provider.name == *name)
-                    .ok_or_else(|| missing_rule_set(field, *index, name))?;
+                    .ok_or_else(|| domain_filter::missing_rule_set(&format!("sniffer.{field}"), *index, name))?;
                 match provider.behavior {
                     RuleBehavior::Domain => {}
                     RuleBehavior::Classical => warnings.push(format!(
@@ -152,10 +127,9 @@ impl Sniffer {
     }
 
     pub(crate) fn compile_filters(&self, providers: &RuleProviders) -> Result<DomainFilters, ConfigError> {
-        let geodata = providers.geodata();
         Ok(DomainFilters {
-            force: compile_domain_filters("force-domain", &self.force, &geodata, providers)?,
-            skip: compile_domain_filters("skip-domain", &self.skip, &geodata, providers)?,
+            force: domain_filter::compile("sniffer.force-domain", &self.force, providers)?,
+            skip: domain_filter::compile("sniffer.skip-domain", &self.skip, providers)?,
         })
     }
 
@@ -225,70 +199,10 @@ impl Sniffer {
 }
 
 fn parse_domain_filters(map: &Mapping, field: &str) -> Result<Vec<DomainFilter>, ConfigError> {
-    let mut filters = Vec::new();
+    let location = format!("sniffer.{field}");
     let items = strings(map.get(field))
-        .map_err(|error| ConfigError::InvalidValue(format!("sniffer.{field}: {error}")))?;
-    for (index, item) in items.into_iter().enumerate() {
-        match item.split_once(':') {
-            Some((kind, names)) if kind.eq_ignore_ascii_case("geosite") => {
-                for key in names.split(':').next().unwrap_or_default().split(',') {
-                    let (negation, selector) = key.strip_prefix('!').map_or(("", key), |key| ("!", key));
-                    let (list, attrs) = selector.split_once('@').unwrap_or((selector, ""));
-                    let list = list.trim().to_ascii_lowercase();
-                    if list.is_empty() {
-                        return Err(ConfigError::InvalidValue(format!(
-                            "sniffer.{field}[{index}]: GEOSITE list name is empty"
-                        )));
-                    }
-                    let mut key = format!("{negation}{list}");
-                    if !attrs.is_empty() {
-                        key.push('@');
-                        key.push_str(&attrs.replace('@', ","));
-                    }
-                    filters.push(DomainFilter::GeoSite { index, key });
-                }
-            }
-            Some((kind, names)) if kind.eq_ignore_ascii_case("rule-set") => {
-                for name in names.split(':').next().unwrap_or_default().split(',') {
-                    filters.push(DomainFilter::RuleSet { index, name: name.to_string() });
-                }
-            }
-            _ => {
-                crate::dns::valid_and_split_domain(&item).map_err(|error| {
-                    ConfigError::InvalidValue(format!("sniffer.{field}[{index}] '{item}': {error}"))
-                })?;
-                filters.push(DomainFilter::Plain(item));
-            }
-        }
-    }
-    Ok(filters)
-}
-
-fn compile_domain_filters(
-    field: &str,
-    filters: &[DomainFilter],
-    geodata: &Geodata,
-    providers: &RuleProviders,
-) -> Result<Vec<CompiledDomainFilter>, ConfigError> {
-    filters.iter().map(|filter| match filter {
-        DomainFilter::Plain(pattern) => Ok(CompiledDomainFilter::Plain(DomainPattern::parse(pattern))),
-        DomainFilter::GeoSite { index, key } => {
-            let (domains, negate) = geodata.geosite_sniffer_matcher(key).map_err(|error| {
-                ConfigError::InvalidValue(format!("sniffer.{field}[{index}] 'geosite:{key}': {error}"))
-            })?;
-            if domains.is_empty() {
-                tracing::warn!(%key, "GEOSITE sniffer attribute selector matched no domains");
-            }
-            Ok(CompiledDomainFilter::GeoSite(domains, negate))
-        }
-        DomainFilter::RuleSet { index, name } => providers.rule_provider(name).cloned()
-            .map(CompiledDomainFilter::RuleSet)
-            .ok_or_else(|| missing_rule_set(field, *index, name)),
-    }).collect()
-}
-
-fn missing_rule_set(field: &str, index: usize, name: &str) -> ConfigError {
-    ConfigError::InvalidValue(format!("sniffer.{field}[{index}]: rule-set '{name}' was not found"))
+        .map_err(|error| ConfigError::InvalidValue(format!("{location}: {error}")))?;
+    crate::domain_filter::parse(&items, &location)
 }
 
 fn flag(map: &Mapping, name: &str) -> Result<Option<bool>, ConfigError> {

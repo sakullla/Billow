@@ -38,6 +38,7 @@ mod process;
 pub(crate) mod controller;
 pub mod dns;
 mod domain_index;
+mod domain_filter;
 pub mod engine;
 mod network_lifecycle;
 pub mod geodata;

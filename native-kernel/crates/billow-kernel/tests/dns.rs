@@ -2949,10 +2949,11 @@ async fn named_dns_route_dials_the_selected_group_member() {
 #[tokio::test]
 async fn dns_routing_resolves_the_hop_using_the_proxy_nameserver() {
     let proxy = common::spawn_socks5_node();
-    // Only the second address has a SOCKS listener; sequential TCP must try it.
+    // TCP cannot connect to a broadcast address. An unassigned 127/8 address
+    // can stall until the whole DNS deadline on macOS instead of refusing the dial.
     let bootstrap = spawn_udp_dns(HashMap::from([(
         ("socks-node.test".to_string(), TYPE_A),
-        (vec![Ipv4Addr::new(127, 0, 0, 2).into(), Ipv4Addr::LOCALHOST.into()], 0, 60),
+        (vec![Ipv4Addr::BROADCAST.into(), Ipv4Addr::LOCALHOST.into()], 0, 60),
     )]));
     let record: IpAddr = "192.0.2.42".parse().unwrap();
     let (upstream, _) = spawn_tcp_dns(answer_map(&[("routed.test", record)]));

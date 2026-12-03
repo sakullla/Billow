@@ -47,7 +47,9 @@ use tokio::sync::watch;
 
 use crate::config::ipnet_like::IpNet;
 use crate::config::ConfigError;
-use crate::geodata::{self, DomainSet, GeoIpMatcher, GeoIpSource};
+use crate::domain_filter::{self, CompiledDomainFilter, DomainFilter};
+use crate::geodata::{self, GeoIpMatcher, GeoIpSource};
+use crate::rules::RuleSet;
 use crate::outbound::tls::ClientTls;
 use crate::proxies::IpVersion;
 
@@ -2282,9 +2284,9 @@ struct Enhancer {
     mode: EnhancedMode,
     pool4: Option<FakeIpPool>,
     pool6: Option<FakeIpPool>,
-    filter: DomainSet,
+    filter: Vec<CompiledDomainFilter>,
     filter_mode: FakeIpFilterMode,
-    filter_rules: Option<Arc<crate::rules::RuleSet>>,
+    filter_rules: Arc<RuleSet>,
     ttl: u32,
     mapping: std::collections::VecDeque<(IpAddr, String, Instant)>,
     use_hosts: bool,
@@ -2370,15 +2372,15 @@ impl Enhancer {
     }
 
     fn should_skip(&self, host: &str) -> bool {
-        let matched = self.filter.matches(host);
+        let matched = || self.filter.iter().any(|filter| filter.matches(host, &self.filter_rules));
         match self.filter_mode {
-            FakeIpFilterMode::Whitelist => !matched,
-            FakeIpFilterMode::Blacklist => matched,
-            FakeIpFilterMode::Rule => self.filter_rules.as_ref().is_some_and(|rules| {
-                let result = rules.evaluate(&crate::rules::Target::new(host, None));
+            FakeIpFilterMode::Whitelist => !matched(),
+            FakeIpFilterMode::Blacklist => matched(),
+            FakeIpFilterMode::Rule => {
+                let result = self.filter_rules.evaluate(&crate::rules::Target::new(host, None));
                 // Treat the resolver's normal fallthrough as fake-ip.
                 result.index != usize::MAX && result.action == crate::config::Action::Direct
-            }),
+            }
         }
     }
 }
@@ -2418,7 +2420,7 @@ pub trait DnsRoute: Send + Sync {
 #[derive(Debug, Clone)]
 enum PolicyMatcher {
     Trie(DomainTrie<Vec<NameServer>>),
-    Domains(DomainSet),
+    Domain(CompiledDomainFilter),
 }
 
 struct PolicyGroup {
@@ -2428,11 +2430,11 @@ struct PolicyGroup {
 }
 
 impl PolicyGroup {
-    fn match_servers(&self, host: &str) -> Option<&[NameServer]> {
+    fn match_servers(&self, host: &str, rules: &RuleSet) -> Option<&[NameServer]> {
         match &self.matcher {
             PolicyMatcher::Trie(trie) => trie.search(host).map(Vec::as_slice),
-            PolicyMatcher::Domains(set) => {
-                if set.matches(host) {
+            PolicyMatcher::Domain(filter) => {
+                if filter.matches(host, rules) {
                     Some(self.servers.as_slice())
                 } else {
                     None
@@ -2455,7 +2457,8 @@ pub struct DnsService {
     direct_follow_policy: bool,
     fallback_geoip: Option<GeoIpMatcher>,
     fallback_cidr: Vec<IpNet>,
-    fallback_domain: DomainSet,
+    fallback_domain: Vec<CompiledDomainFilter>,
+    domain_rules: Arc<RuleSet>,
     fallback_lazy: bool,
     policies: Vec<PolicyGroup>,
     proxy_policies: Vec<PolicyGroup>,
@@ -2521,23 +2524,16 @@ impl DnsService {
             };
             Some(matcher)
         };
-        let mut fallback_domain = DomainSet::default();
-        for domain in &config.fallback_filter.domain {
-            let parts = valid_and_split_domain(domain).map_err(|e| {
-                ConfigError::InvalidValue(format!("dns.fallback-filter.domain '{domain}': {e}"))
-            })?;
-            let _ = parts;
-            fallback_domain.insert(geodata::DomainPattern::parse(domain));
-        }
-        for key in &config.fallback_filter.geosite {
-            let (set, negate) = geodata.geosite_matcher(key)?;
-            if negate {
-                return Err(ConfigError::Unsupported(format!(
-                    "dns.fallback-filter.geosite '{key}': negated geosite is not implemented"
-                )));
+        let mut fallback_domain = Vec::new();
+        if !config.fallback.is_empty() {
+            for domain in &config.fallback_filter.domain {
+                valid_and_split_domain(domain).map_err(|e| {
+                    ConfigError::InvalidValue(format!("dns.fallback-filter.domain '{domain}': {e}"))
+                })?;
+                fallback_domain.push(CompiledDomainFilter::Plain(geodata::DomainPattern::parse(domain)));
             }
-            for pattern in domain_set_patterns(&set) {
-                fallback_domain.insert(pattern);
+            for key in &config.fallback_filter.geosite {
+                fallback_domain.push(CompiledDomainFilter::geosite(key, providers)?);
             }
         }
         let policies = build_policies(&config.nameserver_policy, providers, "dns.nameserver-policy")?;
@@ -2547,32 +2543,20 @@ impl DnsService {
             "dns.proxy-server-nameserver-policy",
         )?;
 
-        let mut filter = DomainSet::default();
+        let mut filter = Vec::new();
         if config.enhanced_mode == EnhancedMode::FakeIp && config.fake_ip_filter_mode != FakeIpFilterMode::Rule {
-            for domain in &config.fake_ip_filter {
-                let lower = domain.to_ascii_lowercase();
-                let parts = valid_and_split_domain(&lower).map_err(|e| {
-                    ConfigError::InvalidValue(format!("dns.fake-ip-filter '{domain}': {e}"))
-                })?;
-                let _ = parts;
-                filter.insert(geodata::DomainPattern::parse(&lower));
-            }
-            // Pinned `parseDNS` adds hostnames of fallback nameservers to the
-            // fake-ip filter so their own lookups get real answers.
+            let entries = domain_filter::parse(&config.fake_ip_filter, "dns.fake-ip-filter")?;
+            filter = domain_filter::compile("dns.fake-ip-filter", &entries, providers)?;
             if config.fake_ip_filter_mode != FakeIpFilterMode::Whitelist {
                 for ns in &config.fallback {
                     if ns.host.parse::<IpAddr>().is_err() {
-                        filter.insert(geodata::DomainPattern::parse(&ns.host));
+                        filter.push(CompiledDomainFilter::Plain(geodata::DomainPattern::parse(&ns.host)));
                     }
                 }
             }
         }
 
-        let filter_rules = if config.fake_ip_filter_mode == FakeIpFilterMode::Rule {
-            Some(crate::rules::RuleSet::compile_rules(&config.fake_ip_rules, &Default::default(), providers.clone())?)
-        } else {
-            None
-        };
+        let domain_rules = RuleSet::compile_rules(&config.fake_ip_rules, &Default::default(), providers.clone())?;
         let mut pool4 = match config.fake_ip_range {
             Some(range) if config.enhanced_mode == EnhancedMode::FakeIp => {
                 Some(FakeIpPool::new(&range).map_err(|e| ConfigError::InvalidValue(e.to_string()))?)
@@ -2613,7 +2597,7 @@ impl DnsService {
             pool6,
             filter,
             filter_mode: config.fake_ip_filter_mode,
-            filter_rules,
+            filter_rules: domain_rules.clone(),
             ttl,
             mapping: std::collections::VecDeque::new(),
             use_hosts: config.use_hosts,
@@ -2635,6 +2619,7 @@ impl DnsService {
             fallback_geoip,
             fallback_cidr: config.fallback_filter.ipcidr.clone(),
             fallback_domain,
+            domain_rules,
             fallback_lazy: config.fallback_lazy_query,
             policies,
             proxy_policies,
@@ -3051,14 +3036,14 @@ impl DnsService {
     }
 
     fn policy_for<'a>(&self, groups: &'a [PolicyGroup], host: &str) -> Option<&'a [NameServer]> {
-        groups.iter().find_map(|group| group.match_servers(host))
+        groups.iter().find_map(|group| group.match_servers(host, &self.domain_rules))
     }
 
     /// Pinned `Resolver.ipExchange`: a domain filter sends the query to the
     /// fallback only; otherwise main and fallback race, and an answer that is
     /// not in the fallback IP filters wins without waiting for the fallback.
     async fn ip_exchange(&self, name: &str, qtype: u16) -> Result<(Message, bool), DnsError> {
-        let only_fallback = !self.fallback_domain.is_empty() && self.fallback_domain.matches(name);
+        let only_fallback = self.fallback_domain.iter().any(|filter| filter.matches(name, &self.domain_rules));
         if only_fallback {
             return self.query_servers(&self.fallback, name, qtype).await;
         }
@@ -3480,16 +3465,11 @@ fn is_global_unicast(ip: IpAddr) -> bool {
     }
 }
 
-fn domain_set_patterns(set: &DomainSet) -> Vec<geodata::DomainPattern> {
-    set.patterns().to_vec()
-}
-
 fn build_policies(
     policies: &[NameServerPolicy],
     providers: &Arc<crate::provider::RuleProviders>,
     location: &str,
 ) -> Result<Vec<PolicyGroup>, ConfigError> {
-    let geodata = providers.geodata();
     let mut groups: Vec<PolicyGroup> = Vec::new();
     let mut trie: Option<DomainTrie<Vec<NameServer>>> = None;
     let flush = |trie: &mut Option<DomainTrie<Vec<NameServer>>>, groups: &mut Vec<PolicyGroup>| {
@@ -3500,44 +3480,20 @@ fn build_policies(
             });
         }
     };
-    for policy in policies {
-        let lower = policy.key.to_ascii_lowercase();
-        if let Some(list) = lower.strip_prefix("geosite:") {
-            flush(&mut trie, &mut groups);
-            let (set, negate) = geodata.geosite_matcher(list)?;
-            if negate {
-                return Err(ConfigError::Unsupported(format!(
-                    "{location}: negated geosite key '{}' is not implemented",
-                    policy.key
-                )));
+    for (index, policy) in policies.iter().enumerate() {
+        let reference = match policy.key.split_once(':') {
+            Some((kind, key)) if kind.eq_ignore_ascii_case("geosite") => {
+                Some(DomainFilter::GeoSite { index, key: key.to_string() })
             }
-            groups.push(PolicyGroup {
-                matcher: PolicyMatcher::Domains(set),
-                servers: policy.servers.clone(),
-            });
-        } else if let Some(name) = lower.strip_prefix("rule-set:") {
-            flush(&mut trie, &mut groups);
-            let slot = providers.rule_provider(name).ok_or_else(|| {
-                ConfigError::InvalidValue(format!(
-                    "{location}: rule-set '{name}' not found"
-                ))
-            })?;
-            let snapshot = slot.snapshot();
-            match snapshot.compiled.behavior {
-                crate::config::RuleBehavior::Domain => {}
-                crate::config::RuleBehavior::IpCidr => {
-                    return Err(ConfigError::InvalidValue(format!(
-                        "{location}: rule-set '{name}' is an ipcidr provider; a domain matcher needs behavior: domain"
-                    )))
-                }
-                crate::config::RuleBehavior::Classical => {
-                    return Err(ConfigError::Unsupported(format!(
-                        "{location}: rule-set '{name}' is a classical provider; only domain-behavior providers are implemented in DNS policies"
-                    )))
-                }
+            Some((kind, name)) if kind.eq_ignore_ascii_case("rule-set") => {
+                Some(DomainFilter::RuleSet { index, name: name.to_string() })
             }
+            _ => None,
+        };
+        if let Some(reference) = reference {
+            flush(&mut trie, &mut groups);
             groups.push(PolicyGroup {
-                matcher: PolicyMatcher::Domains(snapshot.compiled.domain.clone()),
+                matcher: PolicyMatcher::Domain(reference.compile(location, providers)?),
                 servers: policy.servers.clone(),
             });
         } else {

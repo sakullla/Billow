@@ -55,6 +55,12 @@
     "history": { "status": "source-reported-gap", "refs": ["native-kernel/crates/billow-kernel/src/sniff.rs:58"] }
   },
   {
+    "id": "behavior/dns-domain-filters",
+    "source": "config/config.go",
+    "verification": "Compare DNS answers for GEOSITE negation, attributes and Fake-IP filter modes, then update a domain or classical provider through the controller and query fresh names",
+    "cases": ["nameserver-policy-negated-geosite-and-attributes", "fallback-negated-geosite", "fake-ip-blacklist-geosite-and-rule-providers", "fake-ip-whitelist-geosite-and-rule-providers", "nameserver-policy-live-domain-provider", "nameserver-policy-live-classical-provider", "fake-ip-filter-rejects-ipcidr-provider"]
+  },
+  {
     "id": "behavior/dns-respect-rules-udp",
     "source": "config/config.go",
     "verification": "Route a UDP nameserver through a proxy rule, compare the DNS answer and the peer that receives the datagram",

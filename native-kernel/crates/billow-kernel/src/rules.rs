@@ -625,7 +625,7 @@ impl CompiledMatcher {
             CompiledMatcher::DomainRegex(regex) => regex.is_match(target.rule_host()),
             CompiledMatcher::DomainWildcard(pattern) => wildcard_match(pattern, target.rule_host()),
             CompiledMatcher::GeoSite { set: domains, negate } => {
-                domains.matches(target.rule_host()) != *negate
+                !target.rule_host().is_empty() && domains.matches(target.rule_host()) != *negate
             }
             CompiledMatcher::GeoIp { matcher, source } => {
                 let ip = match resolve_ip(target, state, *source, allow_resolve) {

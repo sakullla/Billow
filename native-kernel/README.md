@@ -489,8 +489,9 @@ the file's mtime/size change). `hosts` is applied to rule matching even when
   `rcode://`, `ecs`/`ecs-override`, `name-cert-verify`, named proxy routes
   and forced HTTP/3 through `respect-rules` are rejected by name.
 - **Selection** mirrors the pinned resolver: a `nameserver-policy` match wins
-  first (plain-domain keys use the pinned trie specificity; `geosite:` and
-  domain-behavior `rule-set:` use their domain sets in declaration order), a
+  first. Plain-domain keys use trie specificity. `geosite:` supports negation
+  and attribute selectors. `rule-set:` consults the current domain or classical
+  provider on each policy lookup. Policy groups retain their declaration order. A
   matching `fallback-filter.domain`/`geosite` sends the query only to the
   fallback, and otherwise main and fallback race. A main answer that is LAN is
   never replaced; an address inside `fallback-filter.ipcidr`, or failing the
@@ -514,8 +515,9 @@ the file's mtime/size change). `hosts` is applied to rule matching even when
   wraps at the broadcast address and evicts a reused slot; the in-memory host
   store is bounded at 1000 entries (arbitrary eviction under pressure, unlike
   the pinned LRU, but the same bound); `fake-ip-ttl` is set
-  on answers and `fake-ip-filter` (blacklist/whitelist) plus the fallback
-  nameserver hostnames decide which names are real. An inbound destination
+  on answers. Both blacklist and whitelist filters accept plain domains,
+  `geosite:` selectors and case-sensitive `rule-set:` provider names. Matching
+  names receive real addresses in blacklist mode and synthetic addresses in whitelist mode. An inbound destination
   that is a fake IP is mapped back to its host before rules
   (`preHandleMetadata`), then resolved through the direct/proxy resolver; an
   unknown fake IP fails with `fake DNS record <ip> missing`. `redir-host` maps
@@ -544,8 +546,7 @@ the file's mtime/size change). `hosts` is applied to rule matching even when
 
 Named gaps: DoQ, DHCP/system/overlay/rcode nameservers, `#proxy` names, EDNS
 client subnet, `name-cert-verify`, HTTP/2/3 DoH (`prefer-h3` is recorded),
-`fake-ip-filter-mode: rule`, `profile.store-fake-ip` persistence, negated
-`fallback-filter.geosite`, and DNS-server qtypes beyond A/AAAA/CNAME.
+and DNS-server qtype differences beyond A/AAAA/CNAME.
 
 ## Proxy groups (T23)
 
