@@ -1,0 +1,140 @@
+{
+  "platform": "macOS arm64 CLI",
+  "reference": "Mihomo v1.19.34",
+  "startedAt": "2026-12-03T03:39:09.245Z",
+  "candidateCommit": "8bc32c8922d7b557dc3f9363da9364cd3df742ed",
+  "previousCommit": "9fafa1457be5701f9f30bb20008ca18bf81bac5d",
+  "runner": "tool/kernel-compat/t22-differential.mjs",
+  "arguments": [
+    "--mihomo <pinned executable>",
+    "--rust <candidate or previous executable>",
+    "--quic-peer <built peers/dns-quic>",
+    "--mmdb-dir <directory containing Country.mmdb and ASN.mmdb>",
+    "--out <report.json>"
+  ],
+  "sha256": {
+    "reference": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+    "candidate": "3a840541226c24cab662903badd193f1963e08ccefdd7384d8772c7c5b1ce28c",
+    "previous": "6ead69a3d6b652acaf641269bae715724a0262e0cf1ad48493fd8d91e24b3794",
+    "quicPeer": "a1dd2d5789faf4b50eaacd173e1a16ec4bf938de323daa1634d56a52c0234986"
+  },
+  "summary": {
+    "previous": {
+      "cases": 135,
+      "pass": 117,
+      "differ": 5,
+      "knownDifference": 0,
+      "unexpected": 13,
+      "startupFailed": 0,
+      "skipped": 0
+    },
+    "candidate": {
+      "cases": 135,
+      "pass": 135,
+      "differ": 0,
+      "knownDifference": 0,
+      "unexpected": 0,
+      "startupFailed": 0,
+      "skipped": 0
+    }
+  },
+  "scope": "Controlled loopback DNS. Disable TCP reuse to count application requests independently of bootstrap receipts. The flush and reload cases query the same user name again. The host network change tests exercise Billow controller notifications on macOS. Physical network switching on a phone was not tested.",
+  "regression": {
+    "crate": "billow-kernel",
+    "features": [
+      "ios-vpn",
+      "android-vpn",
+      "desktop-tun"
+    ],
+    "suites": [
+      "--lib",
+      "android_tunnel",
+      "config",
+      "controller",
+      "desktop_tunnel",
+      "dns",
+      "groups",
+      "ios_tunnel",
+      "l3_stack",
+      "resources",
+      "sessions"
+    ],
+    "passed": 717,
+    "ignored": 3,
+    "separatePass": "resources::real_mmdb_reads_the_bundled_geodata with BILLOW_MMDB_DIR",
+    "networkLifecycle": "tests/dns.rs::late_bootstrap_reply_cannot_replace_the_next_networks_answer",
+    "workerLifetime": "tests/dns.rs::dropping_the_resolver_closes_an_abandoned_upstream_query"
+  },
+  "outstandingNamedProxy": {
+    "config": "One SOCKS5 proxy with a literal loopback server. The TCP DNS upstream is named upstream.probe.invalid and explicitly selects that proxy. Only the SOCKS5 peer can resolve the name. The bootstrap DNS fixture returns NXDOMAIN.",
+    "observations": [
+      {
+        "case": "probe-remote-name-tcp",
+        "reference": {
+          "rcode": 0,
+          "bootstrapA": 0,
+          "socksConnections": 1,
+          "socksTarget": "upstream.probe.invalid"
+        },
+        "candidate": {
+          "rcode": 2,
+          "bootstrapA": 1,
+          "socksConnections": 0,
+          "socksTarget": null
+        }
+      },
+      {
+        "case": "probe-remote-name-dot",
+        "reference": {
+          "rcode": 0,
+          "bootstrapA": 0,
+          "socksConnections": 1,
+          "socksTarget": "upstream.probe.invalid"
+        },
+        "candidate": {
+          "rcode": 2,
+          "bootstrapA": 1,
+          "socksConnections": 0,
+          "socksTarget": null
+        }
+      },
+      {
+        "case": "probe-remote-name-h2",
+        "reference": {
+          "rcode": 0,
+          "bootstrapA": 0,
+          "socksConnections": 1,
+          "socksTarget": "upstream.probe.invalid"
+        },
+        "candidate": {
+          "rcode": 2,
+          "bootstrapA": 1,
+          "socksConnections": 0,
+          "socksTarget": null
+        }
+      }
+    ]
+  },
+  "scenarios": [
+    {"case": "bootstrap-cache-direct-reuse", "previousStatus": "unexpected", "candidateStatus": "pass", "reference": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "receipts": {"bootstrapA": 1, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0}}, "previous": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "receipts": {"bootstrapA": 2, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0}}, "candidate": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "receipts": {"bootstrapA": 1, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0}}},
+    {"case": "bootstrap-cache-direct-flush", "previousStatus": "unexpected", "candidateStatus": "pass", "reference": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}], "receipts": {"bootstrapA": 1, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0}}, "previous": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}], "receipts": {"bootstrapA": 2, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0}}, "candidate": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}], "receipts": {"bootstrapA": 1, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0}}},
+    {"case": "bootstrap-cache-direct-reload", "previousStatus": "pass", "candidateStatus": "pass", "reference": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}], "receipts": {"bootstrapA": 2, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0}}, "previous": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}], "receipts": {"bootstrapA": 2, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0}}, "candidate": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}], "receipts": {"bootstrapA": 2, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0}}},
+    {"case": "bootstrap-cache-routed-reuse", "previousStatus": "unexpected", "candidateStatus": "pass", "reference": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "receipts": {"bootstrapA": 1, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0}}, "previous": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "receipts": {"bootstrapA": 2, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0}}, "candidate": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "receipts": {"bootstrapA": 1, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0}}},
+    {"case": "bootstrap-cache-routed-flush", "previousStatus": "unexpected", "candidateStatus": "pass", "reference": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}], "receipts": {"bootstrapA": 1, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0}}, "previous": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}], "receipts": {"bootstrapA": 2, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0}}, "candidate": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}], "receipts": {"bootstrapA": 1, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0}}},
+    {"case": "bootstrap-cache-routed-reload", "previousStatus": "pass", "candidateStatus": "pass", "reference": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}], "receipts": {"bootstrapA": 2, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0}}, "previous": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}], "receipts": {"bootstrapA": 2, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0}}, "candidate": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}], "receipts": {"bootstrapA": 2, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0}}},
+    {"case": "bootstrap-cache-concurrent-questions", "previousStatus": "unexpected", "candidateStatus": "pass", "reference": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}, {"name": "public.test", "rcode": 0, "addresses": ["8.8.8.8"]}], "receipts": {"bootstrapA": 1, "bootstrapAAAA": 0, "tcp": 3, "tcp6": 0}}, "previous": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}, {"name": "public.test", "rcode": 0, "addresses": ["8.8.8.8"]}], "receipts": {"bootstrapA": 3, "bootstrapAAAA": 0, "tcp": 3, "tcp6": 0}}, "candidate": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}, {"name": "public.test", "rcode": 0, "addresses": ["8.8.8.8"]}], "receipts": {"bootstrapA": 1, "bootstrapAAAA": 0, "tcp": 3, "tcp6": 0}}},
+    {"case": "bootstrap-cache-stale-address-then-negative-answer", "previousStatus": "differ", "candidateStatus": "pass", "reference": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}, {"name": "public.test", "rcode": 2, "addresses": []}], "receipts": {"bootstrapA": 2, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0}}, "previous": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 2, "addresses": []}, {"name": "public.test", "rcode": 2, "addresses": []}], "receipts": {"bootstrapA": 5, "bootstrapAAAA": 0, "tcp": 1, "tcp6": 0}}, "candidate": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}, {"name": "public.test", "rcode": 2, "addresses": []}], "receipts": {"bootstrapA": 2, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0}}},
+    {"case": "bootstrap-cache-negative-soa", "previousStatus": "unexpected", "candidateStatus": "pass", "reference": {"dns": [{"name": "a.test", "rcode": 2, "addresses": []}, {"name": "tcp.test", "rcode": 2, "addresses": []}], "receipts": {"bootstrapA": 1, "bootstrapAAAA": 0, "tcp": 0, "tcp6": 0}}, "previous": {"dns": [{"name": "a.test", "rcode": 2, "addresses": []}, {"name": "tcp.test", "rcode": 2, "addresses": []}], "receipts": {"bootstrapA": 4, "bootstrapAAAA": 0, "tcp": 0, "tcp6": 0}}, "candidate": {"dns": [{"name": "a.test", "rcode": 2, "addresses": []}, {"name": "tcp.test", "rcode": 2, "addresses": []}], "receipts": {"bootstrapA": 1, "bootstrapAAAA": 0, "tcp": 0, "tcp6": 0}}},
+    {"case": "bootstrap-cache-disabled-ipv4", "previousStatus": "differ", "candidateStatus": "pass", "reference": {"dns": [{"name": "a.test", "rcode": 2, "addresses": []}], "receipts": {"bootstrapA": 0, "bootstrapAAAA": 0, "tcp": 0, "tcp6": 0}}, "previous": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}], "receipts": {"bootstrapA": 1, "bootstrapAAAA": 0, "tcp": 1, "tcp6": 0}}, "candidate": {"dns": [{"name": "a.test", "rcode": 2, "addresses": []}], "receipts": {"bootstrapA": 0, "bootstrapAAAA": 0, "tcp": 0, "tcp6": 0}}},
+    {"case": "bootstrap-cache-ipv6-only-direct", "previousStatus": "differ", "candidateStatus": "pass", "reference": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "receipts": {"bootstrapA": 1, "bootstrapAAAA": 1, "tcp": 0, "tcp6": 2}}, "previous": {"dns": [{"name": "a.test", "rcode": 2, "addresses": []}, {"name": "tcp.test", "rcode": 2, "addresses": []}], "receipts": {"bootstrapA": 3, "bootstrapAAAA": 0, "tcp": 0, "tcp6": 0}}, "candidate": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "receipts": {"bootstrapA": 1, "bootstrapAAAA": 1, "tcp": 0, "tcp6": 2}}},
+    {"case": "bootstrap-cache-ipv6-only-routed", "previousStatus": "unexpected", "candidateStatus": "pass", "reference": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "receipts": {"bootstrapA": 1, "bootstrapAAAA": 1, "tcp": 0, "tcp6": 2}}, "previous": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "receipts": {"bootstrapA": 2, "bootstrapAAAA": 2, "tcp": 0, "tcp6": 2}}, "candidate": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "receipts": {"bootstrapA": 1, "bootstrapAAAA": 1, "tcp": 0, "tcp6": 2}}},
+    {"case": "bootstrap-cache-static-host-direct", "previousStatus": "differ", "candidateStatus": "pass", "reference": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "receipts": {"bootstrapA": 0, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0}}, "previous": {"dns": [{"name": "a.test", "rcode": 2, "addresses": []}, {"name": "tcp.test", "rcode": 2, "addresses": []}], "receipts": {"bootstrapA": 3, "bootstrapAAAA": 0, "tcp": 0, "tcp6": 0}}, "candidate": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "receipts": {"bootstrapA": 0, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0}}},
+    {"case": "bootstrap-cache-static-host-routed", "previousStatus": "differ", "candidateStatus": "pass", "reference": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "receipts": {"bootstrapA": 0, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0}}, "previous": {"dns": [{"name": "a.test", "rcode": 2, "addresses": []}, {"name": "tcp.test", "rcode": 2, "addresses": []}], "receipts": {"bootstrapA": 3, "bootstrapAAAA": 0, "tcp": 0, "tcp6": 0}}, "candidate": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "receipts": {"bootstrapA": 0, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0}}},
+    {"case": "bootstrap-cache-eviction-lru", "previousStatus": "unexpected", "candidateStatus": "pass", "reference": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}, {"name": "rule.test", "rcode": 0, "addresses": ["127.0.0.1"]}, {"name": "public.test", "rcode": 0, "addresses": ["8.8.8.8"]}, {"name": "only.test", "rcode": 0, "addresses": ["9.9.9.9"]}], "receipts": {"bootstrapA": 4, "bootstrapAAAA": 0, "tcp": 5, "tcp6": 0}}, "previous": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}, {"name": "rule.test", "rcode": 0, "addresses": ["127.0.0.1"]}, {"name": "public.test", "rcode": 0, "addresses": ["8.8.8.8"]}, {"name": "only.test", "rcode": 0, "addresses": ["9.9.9.9"]}], "receipts": {"bootstrapA": 5, "bootstrapAAAA": 0, "tcp": 5, "tcp6": 0}}, "candidate": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}, {"name": "rule.test", "rcode": 0, "addresses": ["127.0.0.1"]}, {"name": "public.test", "rcode": 0, "addresses": ["8.8.8.8"]}, {"name": "only.test", "rcode": 0, "addresses": ["9.9.9.9"]}], "receipts": {"bootstrapA": 4, "bootstrapAAAA": 0, "tcp": 5, "tcp6": 0}}},
+    {"case": "bootstrap-cache-eviction-arc", "previousStatus": "unexpected", "candidateStatus": "pass", "reference": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}, {"name": "rule.test", "rcode": 0, "addresses": ["127.0.0.1"]}, {"name": "public.test", "rcode": 0, "addresses": ["8.8.8.8"]}, {"name": "only.test", "rcode": 0, "addresses": ["9.9.9.9"]}], "receipts": {"bootstrapA": 3, "bootstrapAAAA": 0, "tcp": 5, "tcp6": 0}}, "previous": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}, {"name": "rule.test", "rcode": 0, "addresses": ["127.0.0.1"]}, {"name": "public.test", "rcode": 0, "addresses": ["8.8.8.8"]}, {"name": "only.test", "rcode": 0, "addresses": ["9.9.9.9"]}], "receipts": {"bootstrapA": 5, "bootstrapAAAA": 0, "tcp": 5, "tcp6": 0}}, "candidate": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}, {"name": "rule.test", "rcode": 0, "addresses": ["127.0.0.1"]}, {"name": "public.test", "rcode": 0, "addresses": ["8.8.8.8"]}, {"name": "only.test", "rcode": 0, "addresses": ["9.9.9.9"]}], "receipts": {"bootstrapA": 3, "bootstrapAAAA": 0, "tcp": 5, "tcp6": 0}}},
+    {"case": "bootstrap-cache-encrypted-dot", "previousStatus": "unexpected", "candidateStatus": "pass", "reference": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "receipts": {"bootstrapA": 0, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0, "tls": 1}}, "previous": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "receipts": {"bootstrapA": 0, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0, "tls": 2}}, "candidate": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "receipts": {"bootstrapA": 0, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0, "tls": 1}}},
+    {"case": "bootstrap-cache-encrypted-h2", "previousStatus": "unexpected", "candidateStatus": "pass", "reference": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "receipts": {"bootstrapA": 0, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0, "h2": 1}}, "previous": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "receipts": {"bootstrapA": 0, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0, "h2": 2}}, "candidate": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "receipts": {"bootstrapA": 0, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0, "h2": 1}}},
+    {"case": "bootstrap-cache-encrypted-h3", "previousStatus": "unexpected", "candidateStatus": "pass", "reference": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "receipts": {"bootstrapA": 0, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0, "quic": [{"type": "h3", "qname": "upstream.probe.invalid.", "id": 0}]}}, "previous": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "receipts": {"bootstrapA": 0, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0, "quic": [{"type": "h3", "qname": "upstream.probe.invalid.", "id": 0}, {"type": "h3", "qname": "upstream.probe.invalid.", "id": 0}]}}, "candidate": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "receipts": {"bootstrapA": 0, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0, "quic": [{"type": "h3", "qname": "upstream.probe.invalid.", "id": 0}]}}},
+    {"case": "bootstrap-cache-encrypted-doq", "previousStatus": "unexpected", "candidateStatus": "pass", "reference": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "receipts": {"bootstrapA": 0, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0, "quic": [{"type": "doq", "qname": "upstream.probe.invalid.", "id": 0}]}}, "previous": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "receipts": {"bootstrapA": 0, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0, "quic": [{"type": "doq", "qname": "upstream.probe.invalid.", "id": 0}, {"type": "doq", "qname": "upstream.probe.invalid.", "id": 0}]}}, "candidate": {"dns": [{"name": "a.test", "rcode": 0, "addresses": ["1.2.3.4"]}, {"name": "tcp.test", "rcode": 0, "addresses": ["10.0.0.2"]}], "receipts": {"bootstrapA": 0, "bootstrapAAAA": 0, "tcp": 2, "tcp6": 0, "quic": [{"type": "doq", "qname": "upstream.probe.invalid.", "id": 0}]}}}
+  ]
+}
