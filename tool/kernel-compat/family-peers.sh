@@ -99,7 +99,7 @@ KC_SSR_PEER_BIN="$peer_bin" KC_SSR_PLUGINS_BIN="$plugins_bin" cargo test \
 echo "== CLI process: SSR plugin tunnel =="
 KC_SSR_PLUGINS_BIN="$plugins_bin" cargo test \
     --manifest-path "$root/native-kernel/Cargo.toml" --locked \
-    --test family_cli -- --ignored --test-threads=1
+    --test cli -- --ignored --test-threads=1 family::cli_process_tunnels_through_an_ssr_plugin
 
 echo "== pinned gost relay dialer against the controlled peer =="
 gost_bin=$(mktemp "${TMPDIR:-/tmp}/billow-gost-harness.XXXXXX")

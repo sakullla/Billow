@@ -19,7 +19,7 @@
 // fails loudly instead of letting the extension build an unlinked binary.
 
 import { execFileSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -64,15 +64,33 @@ function parseArgs(argv) {
 /** Whether the archive exports the data-plane entry point. */
 function exportsKernel(archive) {
   // `nm` from a newer LLVM often cannot read the archive's index; a grep over
-  // the symbol table is enough for this presence check (same approach as
-  // resolve-mihomo.sh).
-  const text = readFileSync(archive).toString('latin1')
-  return text.includes('billow_ios_vpn_start_batch') && text.includes('billow_ios_vpn_drain')
+  // the symbol table is enough for this presence check. Keep only a chunk
+  // and the bytes needed to match names spanning two reads.
+  let missing = ['billow_ios_vpn_start_batch', 'billow_ios_vpn_drain'].map(name => Buffer.from(name))
+  const overlap = Math.max(...missing.map(name => name.length)) - 1
+  const chunk = Buffer.alloc(128 * 1024)
+  const fd = openSync(archive, 'r')
+  try {
+    let retained = 0
+    while (missing.length > 0) {
+      const count = readSync(fd, chunk, retained, chunk.length - retained)
+      if (count === 0) return false
+      const end = retained + count
+      const bytes = chunk.subarray(0, end)
+      missing = missing.filter(name => !bytes.includes(name))
+      retained = Math.min(end, overlap)
+      chunk.copyWithin(0, end - retained, end)
+    }
+    return true
+  } finally {
+    closeSync(fd)
+  }
 }
 
 function build(target, profile, out) {
   const args = [
     'build',
+    '--locked',
     '--manifest-path',
     join(workspace, 'Cargo.toml'),
     '--package',

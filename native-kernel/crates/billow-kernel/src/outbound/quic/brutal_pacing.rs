@@ -20,6 +20,7 @@ pub(in crate::outbound) struct BrutalSendRate {
     negotiated: AtomicU64,
     pacing: AtomicU64,
     bbr: AtomicBool,
+    budget: Mutex<SendBudget>,
 }
 
 impl BrutalSendRate {
@@ -99,7 +100,6 @@ pub(super) struct BrutalPacedSocket {
     inner: Arc<dyn AsyncUdpSocket>,
     runtime: Arc<dyn Runtime>,
     rate: Arc<BrutalSendRate>,
-    budget: Mutex<SendBudget>,
 }
 
 impl BrutalPacedSocket {
@@ -112,7 +112,6 @@ impl BrutalPacedSocket {
             inner,
             runtime,
             rate,
-            budget: Mutex::default(),
         }
     }
 }
@@ -134,7 +133,7 @@ impl AsyncUdpSocket for BrutalPacedSocket {
         if rate == 0 {
             return self.inner.try_send(transmit);
         }
-        let mut budget = self.budget.lock().expect("Brutal send budget");
+        let mut budget = self.rate.budget.lock().expect("Brutal send budget");
         let bytes = transmit.contents.len();
         if !budget.may_send(self.runtime.now(), rate, bytes) {
             return Err(io::ErrorKind::WouldBlock.into());
@@ -192,6 +191,7 @@ impl UdpPoller for PacedPoller {
         if this.socket.rate.pacing() != 0 {
             let deadline = this
                 .socket
+                .rate
                 .budget
                 .lock()
                 .expect("Brutal send budget")

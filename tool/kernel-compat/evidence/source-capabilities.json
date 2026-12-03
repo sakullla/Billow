@@ -1832,7 +1832,7 @@
           "tests/desktop_tunnel.rs::dns_plans_construct_and_restore",
           "tests/desktop_tunnel.rs::a_failed_route_command_rolls_the_plan_back",
           "tests/desktop_tunnel.rs::real_utun_can_be_created_and_closed",
-          "tests/desktop_cli.rs::check_validates_a_tun_configuration_without_creating_a_device",
+          "tests/cli/desktop.rs::check_validates_a_tun_configuration_without_creating_a_device",
           "src/desktop_tun/route_plan.rs::tests::macos_auto_ranges_use_pinned_subranges",
           "src/desktop_tun/route_plan.rs::tests::route_address_replaces_auto_ranges",
           "src/desktop_tun/route_plan.rs::tests::exclude_addresses_are_subtracted_from_the_ranges",
@@ -2731,7 +2731,7 @@
         "udp": "implemented: `udp: true` opens the pinned association (IV || cipher(protocol packet), SOCKS5 address inside, no obfs). Every protocol is verified against the Go peer and a wrong password is rejected. Limit inherited from the pinned client: `auth_aes128_*` datagrams are sealed with the derived user key but opened with the cipher key, so a `protocol-param` breaks the UDP path in both directions; the UDP tests therefore use no protocol-param (TCP with `protocol-param` is covered).",
         "notImplemented": [],
         "evidence": [
-          "crates/billow-kernel-cli/tests/family_cli.rs::cli_process_tunnels_through_an_ssr_plugin",
+          "crates/billow-kernel-cli/tests/cli/family.rs::cli_process_tunnels_through_an_ssr_plugin",
           "src/outbound/ssr/obfs.rs::tests::random_head_length_picks_the_real_boundary",
           "src/outbound/ssr.rs::tests::stream_ciphers_match_the_pinned_go_vectors",
           "src/outbound/ssr.rs::dial_wire_tests::origin_plain_writes_the_iv_then_the_address_and_payload",
@@ -2752,7 +2752,7 @@
           "tests/independent_peers.rs::ssr_plugin_protocol_param_and_large_payloads",
           "tests/independent_peers.rs::ssr_udp_reaches_the_echo_for_every_protocol",
           "tests/independent_peers.rs::ssr_udp_wrong_password_never_reaches_the_echo",
-          "crates/billow-kernel-cli/tests/family_cli.rs::cli_process_tunnels_through_ssr",
+          "crates/billow-kernel-cli/tests/cli/family.rs::cli_process_tunnels_through_ssr",
           "tests/protocols.rs::basic_dialer_options_are_applied_to_the_proxy_connection",
           "tests/config.rs::t27_tls_identity_options_are_parsed"
         ],
@@ -5090,7 +5090,7 @@
       ],
       "rustMapping": {
         "status": "partial",
-        "reason": "Hysteria v1 over QUIC: TCP with the binary control hello (auth/auth-str, up/down) and one stream per session. TCP and UDP reuse the same authenticated QUIC carrier per route. The peer receive rate selects the Brutal QUIC send rate, with the configured upload rate as a fallback for a zero reply. A UDP request stream can close its own association without closing the carrier, and unfragmented replies skip the intermediate payload allocation. The recv-window-conn/recv-window and disable-mtu-discovery options are applied to quinn's transport config. T32 implements port hopping (`ports`/`hop-interval`, comma/range expansion with the pinned default 10 s), the XPlus obfuscator (`obfs` as the key; 16-byte salt + SHA-256(key||salt)), the `wechat[-video]` transport (13-byte header, optional XPlus inside) and `fast-open` (the response is replayed on the first read). `faketcp` loads like the pinned decoder but needs a raw-socket TCP stack (CAP_NET_RAW + iptables + a gopacket TCP implementation; the pinned Linux-only build) and is refused by name at dial time on every platform. The `udp=1` session (server-assigned session id plus session|host|port|msg/frag|data datagrams with message-id fragmentation) is implemented for both the mixed inbound and the TUN data plane. The QUIC server connection can use packet-capable `dialer-proxy` hops for TCP and UDP traffic. Port hopping requires a direct socket.",
+        "reason": "Hysteria v1 over QUIC: TCP with the binary control hello (auth/auth-str, up/down) and one stream per session. TCP and UDP reuse the same authenticated QUIC carrier per route. The peer receive rate selects the Brutal QUIC send rate, with the configured upload rate as a fallback for a zero reply. A UDP request stream can close its own association without closing the carrier, and unfragmented replies skip the intermediate payload allocation. The recv-window-conn/recv-window and disable-mtu-discovery options are applied to quinn's transport config. T32 implements port hopping (`ports`/`hop-interval`, comma/range expansion with the pinned default 10 s), the XPlus obfuscator (`obfs` as the key; 16-byte salt + SHA-256(key||salt)), the `wechat[-video]` transport (13-byte header, optional XPlus inside) and `fast-open` (the response is replayed on the first read). `faketcp` loads like the pinned decoder but needs a raw-socket TCP stack (CAP_NET_RAW + iptables + a gopacket TCP implementation; the pinned Linux-only build) and is refused by name at dial time on every platform. The `udp=1` session (server-assigned session id plus session|host|port|msg/frag|data datagrams with message-id fragmentation) is implemented for both the mixed inbound and the TUN data plane. The QUIC server connection can use packet-capable `dialer-proxy` hops for TCP and UDP traffic. Port hopping opens a new direct socket or relay association per tick, retains the current socket on a failed replacement and preserves the authenticated QUIC carrier and its pacing budget.",
         "options": [
           "alpn",
           "auth",
@@ -5407,7 +5407,7 @@
       ],
       "rustMapping": {
         "status": "partial",
-        "reason": "Hysteria2 over QUIC: HTTP/3 authentication (`/auth`, status 233), one TCP stream per session with the 0x401 request frame and a response parsed on the first read. Concurrent TCP and UDP sessions share an authenticated carrier for the same outbound and route. UDP replies are dispatched by session ID, without copying unfragmented payloads into intermediate buffers. QUIC tuning includes BBR with `cwnd` as the initial window (pinned default 32 packets), the initial/max stream/connection receive windows mapped to quinn, `up` as a Brutal sender with the pinned window and ACK-rate formulas plus QUIC send pacing. After HTTP/3 authentication, a positive `Hysteria-CC-RX` caps the local upload rate, and `auto` keeps BBR, `bbr-profile` mapped to the BBR initial window (quinn has no profile selector; the profile now takes precedence over `cwnd`), `udp-mtu` mapped to the QUIC initial path MTU, Salamander and Gecko obfuscation, `ports`/`hop-interval` port hopping on a wrapped `quinn::AsyncUdpSocket`, and the realm rendezvous client (HTTP control `/connect`, STUN discovery, HYRLMv1 hole punching, then QUIC over the punched socket). The realm control TLS block keeps its `fingerprint` (SHA-256 certificate DER pin, enforced even with `skip-cert-verify`) and presents `certificate`/`private-key` as the control mTLS identity; both are validated at load, and `realm-opts` with a non-empty `ports` pool is the pinned `realm and port hopping are mutually exclusive` error. UDP is implemented as the pinned QUIC datagram session (`udp.rs::Hysteria2Udp`: session/packet/fragment header, `host:port` address field, fragmentation at `udp-mtu`, packet-id reassembly with the pinned 10 s age on incomplete messages) and is relayed on both the mixed SOCKS5 and TUN paths; the pinned outbound enables UDP unconditionally, so `udp: true|false` is a tolerated no-op. The QUIC server connection can use packet-capable `dialer-proxy` hops for TCP and UDP traffic. Realm and port hopping require a direct QUIC socket. `ech-opts` stays rejected by name, unchanged from T30.",
+        "reason": "Hysteria2 over QUIC: HTTP/3 authentication (`/auth`, status 233), one TCP stream per session with the 0x401 request frame and a response parsed on the first read. Concurrent TCP and UDP sessions share an authenticated carrier for the same outbound and route. UDP replies are dispatched by session ID, without copying unfragmented payloads into intermediate buffers. QUIC tuning includes BBR with `cwnd` as the initial window (pinned default 32 packets), the initial/max stream/connection receive windows mapped to quinn, `up` as a Brutal sender with the pinned window and ACK-rate formulas plus QUIC send pacing. After HTTP/3 authentication, a positive `Hysteria-CC-RX` caps the local upload rate, and `auto` keeps BBR, `bbr-profile` mapped to the BBR initial window (quinn has no profile selector; the profile now takes precedence over `cwnd`), `udp-mtu` mapped to the QUIC initial path MTU, Salamander and Gecko obfuscation, `ports`/`hop-interval` port hopping on a wrapped `quinn::AsyncUdpSocket`, and the realm rendezvous client (HTTP control `/connect`, STUN discovery, HYRLMv1 hole punching, then QUIC over the punched socket). The realm control TLS block keeps its `fingerprint` (SHA-256 certificate DER pin, enforced even with `skip-cert-verify`) and presents `certificate`/`private-key` as the control mTLS identity; both are validated at load, and `realm-opts` with a non-empty `ports` pool is the pinned `realm and port hopping are mutually exclusive` error. UDP is implemented as the pinned QUIC datagram session (`udp.rs::Hysteria2Udp`: session/packet/fragment header, `host:port` address field, fragmentation at `udp-mtu`, packet-id reassembly with the pinned 10 s age on incomplete messages) and is relayed on both the mixed SOCKS5 and TUN paths; the pinned outbound enables UDP unconditionally, so `udp: true|false` is a tolerated no-op. The QUIC server connection can use packet-capable `dialer-proxy` hops for TCP and UDP traffic. Port hopping changes only the destination port on the existing socket or UDP association. A multi-port pool requires an addressed relay; plain VMess UDP and Gost Relay are bound to one destination. Realm still requires its own direct QUIC socket. `ech-opts` stays rejected by name, unchanged from T30.",
         "options": [
           "server",
           "port",
@@ -5455,16 +5455,14 @@
           "src/outbound/h3.rs::tests::huffman_decodes_a_known_string",
           "src/outbound/hysteria2.rs::tests::tcp_request_frame_has_the_pinned_layout",
           "tests/mihomo_peers.rs::hysteria2_outbound_reaches_the_receiving_side_through_mihomo",
-          "tests/mihomo_peers.rs::hysteria2_wrong_password_never_reaches_the_sink",
+          "tests/mihomo_peers.rs::hysteria2_wrong_password_blocks_tcp_and_udp",
           "tests/protocols.rs::basic_dialer_options_are_applied_to_the_proxy_connection",
           "tests/config.rs::t27_tls_identity_options_are_parsed",
           "tests/protocols.rs::fingerprint_pins_the_leaf_certificate",
           "tests/protocols.rs::name_cert_verify_checks_the_configured_name",
           "tests/config.rs::t27_quic_transport_tuning_is_parsed",
           "tests/mihomo_peers.rs::hysteria2_obfs_and_negotiated_congestion_reach_mihomo",
-          "tests/mihomo_peers.rs::hysteria2_port_pool_selects_the_listed_port_through_mihomo",
           "src/outbound/quic.rs::tests::layered_socket_obfuscates_and_rewrites_the_hop_port",
-          "src/outbound/quic.rs::tests::hop_interval_is_clamped_and_randomised",
           "tests/quic_peers.rs::hysteria2_transport_options_are_parsed",
           "src/outbound/quic.rs::tests::bbr_profile_selects_the_initial_window",
           "src/outbound/quic.rs::tests::gecko_fragments_long_headers_and_reassembles_them",
@@ -5482,7 +5480,6 @@
           "src/outbound/udp.rs::tests::hysteria2_fragments_reassemble_by_packet_id",
           "src/outbound/udp.rs::tests::hysteria2_authority_round_trips_ipv4_and_ipv6",
           "tests/config.rs::t31_hysteria2_udp_is_always_enabled_and_a_chain_loads",
-          "tests/mihomo_peers.rs::hysteria2_udp_wrong_password_never_reaches_the_echo",
           "src/outbound/udp.rs::tests::hysteria2_fragments_expire_incomplete_messages_like_the_pinned_lru",
           "src/outbound/udp.rs::tests::hysteria2_udp_through_a_hop_is_a_named_chain_error",
           "tool/kernel-compat/evidence/2026-12-04-hysteria2-pool.json",
@@ -6136,7 +6133,7 @@
           "ech-opts"
         ],
         "evidence": [
-          "crates/billow-kernel-cli/tests/family_cli.rs::cli_process_tunnels_through_tuic",
+          "crates/billow-kernel-cli/tests/cli/family.rs::cli_process_tunnels_through_tuic",
           "src/outbound/blake3.rs::tests::chunk_boundaries_follow_the_tree_mode",
           "src/outbound/tuic.rs::tests::address_encoding_uses_tuic_type_numbers",
           "src/outbound/tuic.rs::tests::bbr_profile_maps_to_the_initial_window",
@@ -6367,7 +6364,7 @@
           "quic-versions: v2"
         ],
         "evidence": [
-          "crates/billow-kernel-cli/tests/cli.rs::process_loads_t15_shadowquic",
+          "crates/billow-kernel-cli/tests/cli.rs::process_loads_outbounds_and_reports_a_failed_dial",
           "src/outbound/jls.rs::tests::replay_returns_recorded_bytes_and_the_override",
           "src/outbound/jls.rs::tests::verifies_locked_jls_client_and_server_hellos",
           "src/outbound/shadowquic.rs::tests::address_round_trip_and_invalid_frames",
@@ -6559,7 +6556,7 @@
         "udp": "implemented: `udp: true` opens the pinned association (command 0x81, network feature 1, address feature = the bound target); a server that refuses it produces no reply and no DIRECT fallback",
         "notImplemented": [],
         "evidence": [
-          "crates/billow-kernel-cli/tests/family_cli.rs::cli_process_tunnels_through_gost_relay_mux",
+          "crates/billow-kernel-cli/tests/cli/family.rs::cli_process_tunnels_through_gost_relay_mux",
           "tests/protocols.rs::gost_relay_pinned_dialer_accepts_the_controlled_peer",
           "src/outbound/gost_relay.rs::tests::ipv4_request_layout_matches_the_pinned_encoder",
           "src/outbound/gost_relay.rs::tests::domain_and_auth_features_follow_the_pinned_order",
@@ -6576,7 +6573,7 @@
           "tests/protocols.rs::gost_relay_mux_relays_over_one_smux_stream",
           "tests/protocols.rs::gost_relay_mux_and_udp_share_the_smux_session",
           "tests/config.rs::gost_relay_options_are_strict",
-          "crates/billow-kernel-cli/tests/family_cli.rs::cli_process_tunnels_through_gost_relay",
+          "crates/billow-kernel-cli/tests/cli/family.rs::cli_process_tunnels_through_gost_relay",
           "tests/protocols.rs::basic_dialer_options_are_applied_to_the_proxy_connection",
           "tests/config.rs::t27_tls_identity_options_are_parsed",
           "tests/protocols.rs::fingerprint_pins_the_leaf_certificate",
@@ -7086,7 +7083,7 @@
           "tests/protocols.rs::ssh_outbound_public_key_auth_relays_direct_tcpip",
           "tests/protocols.rs::ssh_outbound_pinned_host_key_must_match_the_server",
           "tests/config.rs::ssh_options_are_strict",
-          "crates/billow-kernel-cli/tests/family_cli.rs::cli_process_tunnels_through_ssh",
+          "crates/billow-kernel-cli/tests/cli/family.rs::cli_process_tunnels_through_ssh",
           "tests/protocols.rs::basic_dialer_options_are_applied_to_the_proxy_connection",
           "tests/config.rs::t27_tls_identity_options_are_parsed",
           "tests/protocols.rs::ssh_outbound_basic_options_use_the_shared_dialer",
@@ -7255,7 +7252,7 @@
           "tests/mihomo_peers.rs::mieru_closed_peer_port_never_reaches_the_sink",
           "src/outbound/mieru.rs::tests::key_derivation_matches_the_pinned_protocol",
           "tests/config.rs::t28_tcp_basic_options_reach_the_shared_dialer_families",
-          "crates/billow-kernel-cli/tests/cli.rs::process_loads_t13_outbounds"
+          "crates/billow-kernel-cli/tests/cli.rs::process_loads_outbounds_and_reports_a_failed_dial"
         ]
       }
     },
@@ -7749,7 +7746,7 @@
           "src/outbound/sudoku/table.rs::pinned_vectors::the_pinned_encoder_output_decodes_with_our_table",
           "src/outbound/sudoku/mux.rs::tests::frames_are_demultiplexed_and_half_closed",
           "tests/config.rs::t28_tcp_basic_options_reach_the_shared_dialer_families",
-          "crates/billow-kernel-cli/tests/cli.rs::process_loads_t13_outbounds",
+          "crates/billow-kernel-cli/tests/cli.rs::process_loads_outbounds_and_reports_a_failed_dial",
           "tests/mihomo_peers.rs::sudoku_udp_reaches_the_echo_through_mihomo",
           "src/outbound/udp.rs::tests::sudoku_uot_frame_round_trips_over_a_stream",
           "tests/config.rs::sudoku_options_are_strict"
@@ -7981,7 +7978,7 @@
           "DATA frames larger than 2 KiB, capsules larger than 1536 bytes and more than 32 UDP flows per association (local bounds)",
           "TCP retransmission is go-back-N on the oldest unacked segment with a fixed 1 s initial RTO (no RTT estimation), a 64 KiB send/receive buffer and no persist timer on a zero window"
         ],
-        "notes": "the client is written from RFC 9484, 9298, 9297, 9220, 9114 and 793/1122/6298 plus the pinned adapter's recorded configuration shape; no pinned Go code (metacubex/connect-ip-go, mipstack, gVisor, quic-go, metacubex/http) is vendored, linked or copied. DER/base64/calendar helpers, the IP/UDP codec and the TCP state machine are original code; the ECDSA signature comes from `ring`, already the TLS provider,the controlled CONNECT-IP peer in tests/quic_peers.rs is an independent quinn HTTP/3 server with its own IPv4/IPv6 TCP and UDP codecs; it requires the WARP client certificate, advertises 0x08/0x33/0x276, answers `cf-connect-ip`, assigns addresses and echoes tunnelled TCP (SYN-ACK, data, FIN) and UDP,no pinned-binary masque interop is claimed: the pinned adapter has no listener and a WARP registration endpoint is not reachable offline,T7 memory: a UDP association is ~5.14 MB decimal and a TCP dial (one tunnel + one connection) ~5.2 MB decimal analytic worst case, both dominated by T10's 4.7 MB of QUIC windows; see t18-feasibility.json and t21-feasibility.json. The engine opens one tunnel per UDP ASSOCIATE and one per TCP dial, so T7 must cap concurrent masque sessions,`name-cert-verify` is a pinned placeholder that verifies nothing, so it is accepted as a no-op; `skip-cert-verify` drops the endpoint-key pin exactly like the pinned option,the shipped CLI process is covered: cli.rs::process_loads_t18_masque_connect_ip, family_cli.rs::cli_process_tunnels_udp_through_masque_connect_ip and family_cli.rs::cli_process_tunnels_tcp_through_masque_connect_ip T33: bbr-profile and congestion-controller bbr_meta_v1 load; both select quinn BBR (the profile maps to the initial window, the T32 approximation). network h2/h3-l4proxy and ip-stack.mode gvisor stay named residuals.",
+        "notes": "the client is written from RFC 9484, 9298, 9297, 9220, 9114 and 793/1122/6298 plus the pinned adapter's recorded configuration shape; no pinned Go code (metacubex/connect-ip-go, mipstack, gVisor, quic-go, metacubex/http) is vendored, linked or copied. DER/base64/calendar helpers, the IP/UDP codec and the TCP state machine are original code; the ECDSA signature comes from `ring`, already the TLS provider,the controlled CONNECT-IP peer in tests/quic_peers.rs is an independent quinn HTTP/3 server with its own IPv4/IPv6 TCP and UDP codecs; it requires the WARP client certificate, advertises 0x08/0x33/0x276, answers `cf-connect-ip`, assigns addresses and echoes tunnelled TCP (SYN-ACK, data, FIN) and UDP,no pinned-binary masque interop is claimed: the pinned adapter has no listener and a WARP registration endpoint is not reachable offline,T7 memory: a UDP association is ~5.14 MB decimal and a TCP dial (one tunnel + one connection) ~5.2 MB decimal analytic worst case, both dominated by T10's 4.7 MB of QUIC windows; see t18-feasibility.json and t21-feasibility.json. The engine opens one tunnel per UDP ASSOCIATE and one per TCP dial, so T7 must cap concurrent masque sessions,`name-cert-verify` is a pinned placeholder that verifies nothing, so it is accepted as a no-op; `skip-cert-verify` drops the endpoint-key pin exactly like the pinned option,the shipped CLI process is covered: cli.rs::process_loads_outbounds_and_reports_a_failed_dial, cli/family.rs::cli_process_tunnels_udp_through_masque_connect_ip and cli/family.rs::cli_process_tunnels_tcp_through_masque_connect_ip T33: bbr-profile and congestion-controller bbr_meta_v1 load; both select quinn BBR (the profile maps to the initial window, the T32 approximation). network h2/h3-l4proxy and ip-stack.mode gvisor stay named residuals.",
         "evidence": [
           "src/outbound/ipstack.rs::tests::prefix_parsing_matches_the_pinned_defaults",
           "src/outbound/ipstack.rs::tests::ipv4_udp_packet_matches_an_independent_vector",
@@ -8022,10 +8019,9 @@
           "tests/quic_peers.rs::masque_tcp_dial_is_refused_by_name",
           "tests/quic_peers.rs::masque_reopens_a_request_stream_the_peer_ended",
           "tests/quic_peers.rs::masque_reclaims_peer_closed_flows_for_new_destinations",
-          "crates/billow-kernel-cli/tests/cli.rs::process_loads_t18_masque_connect_ip",
-          "crates/billow-kernel-cli/tests/cli.rs::process_loads_t14_masque",
-          "crates/billow-kernel-cli/tests/family_cli.rs::cli_process_tunnels_udp_through_masque_connect_ip",
-          "crates/billow-kernel-cli/tests/family_cli.rs::cli_process_tunnels_udp_through_masque",
+          "crates/billow-kernel-cli/tests/cli.rs::process_loads_outbounds_and_reports_a_failed_dial",
+          "crates/billow-kernel-cli/tests/cli/family.rs::cli_process_tunnels_udp_through_masque_connect_ip",
+          "crates/billow-kernel-cli/tests/cli/family.rs::cli_process_tunnels_udp_through_masque",
           "src/outbound/tcp.rs::tests::segment_codec_round_trips_and_validates_the_checksum",
           "src/outbound/tcp.rs::tests::handshake_and_bidirectional_data",
           "src/outbound/tcp.rs::tests::data_is_clamped_by_the_peer_mss_and_window",
@@ -8039,7 +8035,7 @@
           "tests/quic_peers.rs::masque_connect_ip_tcp_refusal_is_a_502",
           "tests/quic_peers.rs::masque_connect_ip_tcp_timeout_is_reported",
           "tests/quic_peers.rs::masque_connect_ip_tcp_half_close_delivers_eof",
-          "crates/billow-kernel-cli/tests/family_cli.rs::cli_process_tunnels_tcp_through_masque_connect_ip",
+          "crates/billow-kernel-cli/tests/cli/family.rs::cli_process_tunnels_tcp_through_masque_connect_ip",
           "tests/quic_peers.rs::masque_connect_ip_tcp_rejects_a_wrong_endpoint_pin",
           "src/outbound/tuic.rs::tests::cwnd_only_applies_to_bbr",
           "tests/config.rs::t28_masque_quic_controller_and_trojan_ss_opts_are_parsed",

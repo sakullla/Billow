@@ -38,9 +38,3 @@ rustls.workspace = true
 rustls-pemfile.workspace = true
 rustls-pki-types.workspace = true
 tokio = { workspace = true, features = ["full"] }
-
-[[test]]
-# `--check` on a tun-enabled configuration must validate without creating a
-# device; `--tun --check` keeps that meaning too.
-name = "desktop_cli"
-required-features = ["desktop-tun"]

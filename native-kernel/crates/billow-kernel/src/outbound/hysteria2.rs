@@ -348,11 +348,12 @@ fn quic_options(option: &Hysteria2Outbound) -> Result<QuicOptions, DialError> {
         quic_options.udp_mtu = Some(option.udp_mtu);
     }
     if !option.ports.is_empty() {
-        quic_options.hop = Some(HopConfig {
-            ports: option.ports.clone(),
-            interval: Duration::from_secs(option.hop_interval.0),
-            interval_max: Duration::from_secs(option.hop_interval.1),
-        });
+        quic_options.hop = Some(HopConfig::new(
+            &option.ports,
+            Duration::from_secs(option.hop_interval.0),
+            Duration::from_secs(option.hop_interval.1),
+            false,
+        ));
     }
     if let (Some(kind), Some(password)) = (option.obfs.as_deref(), &option.obfs_password) {
         let password = password.expose().as_bytes().to_vec();

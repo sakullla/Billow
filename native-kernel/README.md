@@ -21,9 +21,13 @@ remaining TUIC/ShadowQUIC/Hysteria-v1 options: TUIC v4 (`token`/BLAKE3), both
 UDP relay carriers, `udp-over-stream`, datagram sizing, `fast-open` and
 `bbr-profile`; ShadowQUIC's private Brutal negotiation plus its
 `congestion-controller`/`cwnd`/`bbr-profile`; and Hysteria v1 port hopping, the
-XPlus obfuscator, the `wechat` transport, `fast-open` and the `udp=1` session
-(its `dialer-proxy` chain loads like Hysteria2's and is refused by name only
-when the association is dialled).
+XPlus obfuscator, the `wechat` transport, `fast-open` and the `udp=1` session.
+Hysteria v1 and Hysteria2 support port hopping through packet-capable
+`dialer-proxy` routes. V1 replaces the direct UDP socket or relay association
+and retains the existing QUIC connection. V2 changes the destination port
+on the same socket or association. A relay that binds to one destination,
+such as plain VMess UDP or Gost Relay, cannot carry a multi-port Hysteria2
+session.
 The residuals are `shadowquic zero-rtt`/QUIC v2 and Hysteria v1 `faketcp` at
 dial time (see `tool/kernel-compat/evidence/t32-option-closure.md`).
 T33 closed the masque/mieru/sudoku/trojan/trusttunnel/gost option rows it
@@ -225,7 +229,7 @@ device. The host writes `tun.enable` from its TUN switch and launches the Rust
 process with `--tun`; `--check` validates the configuration and never creates a
 device. Configuration strictness, utun framing, the fd pump over a
 `UnixDatagram` pair, DNS-hijack targeting, route and DNS planning/rollback are
-covered by `tests/desktop_tunnel.rs`; `tests/desktop_cli.rs` proves `--check`/
+covered by `tests/desktop_tunnel.rs`; `tests/cli/desktop.rs` proves `--check`/
 `--tun --check` do not create a device. Real `utun` creation needs root or the
 `TunGrant` setuid authorization and is an `#[ignore]`d test here; Linux and
 Windows device/DNS/route execution compiles by `cfg` but has no run on this
@@ -1620,7 +1624,7 @@ group differential runs the same pinned binary with loopback CONNECT nodes:
   recorded under `controlledPeers` in
   `tool/kernel-compat/evidence/protocol-peers.json`. The
   CLI crate also drives a real success tunnel through each of the three
-  (`crates/billow-kernel-cli/tests/family_cli.rs`), not only a config load; the
+  (`crates/billow-kernel-cli/tests/cli/family.rs`), not only a config load; the
   same file now drives TUIC, Hysteria v1 and Hysteria2 through the real
   `billow-kernel` process as well.
 

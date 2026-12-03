@@ -308,7 +308,7 @@ jobs:
         if: matrix.edition == 'mihomo' && matrix.platform != 'android' && matrix.platform != 'ios' && !matrix.prebuiltMacos
         env:
           BILLOW_TEST_RESOURCES: ${{ github.workspace }}/src-tauri/resources/runtime
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked desktop_packaged_runtime_starts_offline -- --ignored --nocapture
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib desktop_packaged_runtime_starts_offline -- --ignored --nocapture
       - name: Verify edition-specific desktop resources
         if: matrix.platform != 'android' && matrix.platform != 'ios' && !matrix.prebuiltMacos
         run: node tool/verify_release_runtime.mjs

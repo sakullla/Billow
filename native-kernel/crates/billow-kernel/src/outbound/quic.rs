@@ -29,7 +29,7 @@ use quinn::{
     AsyncUdpSocket, ClientConfig, Connection, Endpoint, RecvStream, SendStream, TransportConfig,
     UdpPoller, VarInt,
 };
-use rand::RngCore;
+use rand::{seq::SliceRandom, RngCore};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::tls::{self, ClientTls};
@@ -674,17 +674,15 @@ const WECHAT_HEADER: [u8; WECHAT_HEADER_LEN] = [
 
 /// `XPlusObfuscator.Obfuscate`: a fresh 16-byte salt followed by the payload
 /// XORed with `SHA-256(key || salt)`.
-fn xplus_frame(key: &[u8], salt: &[u8; XPLUS_SALT_LEN], plain: &[u8]) -> Vec<u8> {
+fn append_xplus_frame(out: &mut Vec<u8>, key: &[u8], salt: &[u8; XPLUS_SALT_LEN], plain: &[u8]) {
     let mut hasher = Sha256::new();
     hasher.update(key);
     hasher.update(salt);
     let digest = hasher.finalize();
-    let mut out = Vec::with_capacity(XPLUS_SALT_LEN + plain.len());
     out.extend_from_slice(salt);
     for (index, byte) in plain.iter().enumerate() {
         out.push(byte ^ digest[index % digest.len()]);
     }
-    out
 }
 
 /// In-place `XPlusObfuscator.Deobfuscate`; returns the plaintext length
@@ -723,18 +721,38 @@ fn wechat_unframe(key: Option<&[u8]>, buffer: &mut [u8]) -> usize {
     payload_len
 }
 
-/// Hysteria2 port hopping: every `interval` the next datagram is sent to a
-/// random port from `ports`. Replies from that port are mapped back to the
-/// configured base address so quinn (which drops packets from an unrecognised
-/// remote address for client connections) keeps the single connection alive.
+/// Hysteria port policy. V1 replaces the UDP socket on each tick. V2 keeps
+/// the socket and updates only its destination port.
 #[derive(Clone, Debug)]
 pub struct HopConfig {
-    pub ports: Vec<u16>,
-    pub interval: Duration,
-    pub interval_max: Duration,
+    ports: Arc<[u16]>,
+    interval: Duration,
+    interval_max: Duration,
+    replace_socket: bool,
 }
 
 impl HopConfig {
+    pub(super) fn new(
+        ports: &[u16],
+        interval: Duration,
+        interval_max: Duration,
+        replace_socket: bool,
+    ) -> Self {
+        let mut ports = ports.to_vec();
+        ports.sort_unstable();
+        ports.dedup();
+        Self {
+            ports: ports.into(),
+            interval,
+            interval_max,
+            replace_socket,
+        }
+    }
+
+    fn choose_port(&self) -> u16 {
+        *self.ports.choose(&mut rand::thread_rng()).expect("nonempty port pool")
+    }
+
     fn next_interval(&self) -> Duration {
         if self.interval_max <= self.interval {
             return self.interval;
@@ -751,16 +769,37 @@ impl HopConfig {
 
 #[derive(Debug)]
 struct HopState {
-    port: AtomicU16,
+    ports: Arc<[u16]>,
+    port: Arc<AtomicU16>,
+    timer: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl HopState {
-    fn next(&self, ports: &[u16]) {
-        if ports.is_empty() {
-            return;
+    fn new(policy: &HopConfig, first_port: u16) -> Self {
+        let port = Arc::new(AtomicU16::new(first_port));
+        let timer = (!policy.replace_socket && policy.ports.len() > 1).then(|| {
+            let policy = policy.clone();
+            let port = port.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(policy.next_interval()).await;
+                    port.store(policy.choose_port(), Ordering::Relaxed);
+                }
+            })
+        });
+        Self {
+            ports: policy.ports.clone(),
+            port,
+            timer,
         }
-        let index = (rand::random::<u32>() as usize) % ports.len();
-        self.port.store(ports[index], Ordering::Relaxed);
+    }
+}
+
+impl Drop for HopState {
+    fn drop(&mut self) {
+        if let Some(timer) = &self.timer {
+            timer.abort();
+        }
     }
 }
 
@@ -772,7 +811,7 @@ struct LayeredSocket {
     inner: Arc<dyn AsyncUdpSocket>,
     base: SocketAddr,
     obfs: Option<Obfs>,
-    hop: Option<Arc<HopState>>,
+    hop: Option<HopState>,
     /// Wenxin-style sequence number for `protocol: wechat`.
     wechat_sn: AtomicU32,
 }
@@ -788,6 +827,12 @@ impl std::fmt::Debug for LayeredSocket {
 }
 
 impl LayeredSocket {
+    fn accepts(&self, from: SocketAddr) -> bool {
+        self.hop.as_ref().is_none_or(|hop| {
+            from.ip() == self.base.ip() && hop.ports.binary_search(&from.port()).is_ok()
+        })
+    }
+
     fn destination(&self, original: SocketAddr) -> SocketAddr {
         match &self.hop {
             Some(hop) => SocketAddr::new(original.ip(), hop.port.load(Ordering::Relaxed)),
@@ -825,19 +870,22 @@ impl LayeredSocket {
                 (out, segment_size.map(|size| size + 8))
             }
             Some(Obfs::XPlus(xplus)) => {
-                let mut out = Vec::with_capacity(contents.len() + XPLUS_SALT_LEN);
+                let segments = contents.len().div_ceil(stride);
+                let mut out = Vec::with_capacity(contents.len() + segments * XPLUS_SALT_LEN);
                 let mut offset = 0;
                 while offset < contents.len() {
                     let end = (offset + stride).min(contents.len());
                     let mut salt = [0u8; XPLUS_SALT_LEN];
                     rand::thread_rng().fill_bytes(&mut salt);
-                    out.extend_from_slice(&xplus_frame(&xplus.key, &salt, &contents[offset..end]));
+                    append_xplus_frame(&mut out, &xplus.key, &salt, &contents[offset..end]);
                     offset = end;
                 }
                 (out, segment_size.map(|size| size + XPLUS_SALT_LEN))
             }
             Some(Obfs::WeChat(wechat)) => {
-                let mut out = Vec::with_capacity(contents.len() + WECHAT_HEADER_LEN);
+                let overhead = WECHAT_HEADER_LEN + usize::from(wechat.key.is_some()) * XPLUS_SALT_LEN;
+                let segments = contents.len().div_ceil(stride);
+                let mut out = Vec::with_capacity(contents.len() + segments * overhead);
                 let mut offset = 0;
                 while offset < contents.len() {
                     let end = (offset + stride).min(contents.len());
@@ -849,13 +897,13 @@ impl LayeredSocket {
                         Some(key) => {
                             let mut salt = [0u8; XPLUS_SALT_LEN];
                             rand::thread_rng().fill_bytes(&mut salt);
-                            out.extend_from_slice(&xplus_frame(key, &salt, &contents[offset..end]));
+                            append_xplus_frame(&mut out, key, &salt, &contents[offset..end]);
                         }
                         None => out.extend_from_slice(&contents[offset..end]),
                     }
                     offset = end;
                 }
-                (out, None)
+                (out, segment_size.map(|size| size + overhead))
             }
             _ => (contents.to_vec(), segment_size),
         }
@@ -864,8 +912,11 @@ impl LayeredSocket {
     /// Remove the framing per GRO segment in place and compact the buffer.
     fn deobfuscate(&self, buffer: &mut [u8], meta: &mut RecvMeta) {
         let framed = match &self.obfs {
-            Some(Obfs::Salamander(_)) => 8,
-            Some(Obfs::XPlus(_)) | Some(Obfs::WeChat(_)) => 1,
+            Some(Obfs::Salamander(_)) => SALAMANDER_SALT_LEN,
+            Some(Obfs::XPlus(_)) => XPLUS_SALT_LEN,
+            Some(Obfs::WeChat(wechat)) => {
+                WECHAT_HEADER_LEN + usize::from(wechat.key.is_some()) * XPLUS_SALT_LEN
+            }
             _ => return,
         };
         let stride = if meta.stride == 0 {
@@ -899,14 +950,7 @@ impl LayeredSocket {
             read = end;
         }
         meta.len = write;
-        meta.stride = if framed == 8 {
-            stride.saturating_sub(8).max(1)
-        } else {
-            // The framing length is not fixed for XPlus/WeChat (the salt is
-            // always present, the header may not be), so report the compacted
-            // length as one message.
-            write.max(1)
-        };
+        meta.stride = stride.saturating_sub(framed).max(1);
     }
 
     /// Gecko reads may consume several fragments before one message is
@@ -938,6 +982,9 @@ impl LayeredSocket {
                 }
             };
             let from = meta[0].addr;
+            if !self.accepts(from) {
+                continue;
+            }
             let plain_len = {
                 let buffer = &mut bufs[0][..read];
                 salamander_unframe(&gecko.password, buffer)
@@ -1021,6 +1068,12 @@ impl AsyncUdpSocket for LayeredSocket {
         match self.inner.poll_recv(cx, bufs, meta) {
             Poll::Ready(Ok(count)) => {
                 for index in 0..count.min(bufs.len()).min(meta.len()) {
+                    if !self.accepts(meta[index].addr) {
+                        // Quinn skips zero-length metadata slots, so other
+                        // datagrams in this receive batch stay in place.
+                        meta[index].len = 0;
+                        continue;
+                    }
                     let buffer = &mut bufs[index];
                     let buffer = &mut buffer[..meta[index].len];
                     self.deobfuscate(buffer, &mut meta[index]);
@@ -1060,8 +1113,9 @@ impl AsyncUdpSocket for LayeredSocket {
 #[derive(Debug)]
 struct RelayedSocket {
     peer: SocketAddr,
-    outgoing: tokio::sync::mpsc::Sender<Vec<u8>>,
-    incoming: Mutex<tokio::sync::mpsc::Receiver<io::Result<Vec<u8>>>>,
+    changing_port: bool,
+    outgoing: tokio::sync::mpsc::Sender<(u16, Vec<u8>)>,
+    incoming: Mutex<tokio::sync::mpsc::Receiver<io::Result<(SocketAddr, Vec<u8>)>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -1070,25 +1124,39 @@ impl RelayedSocket {
         peer: SocketAddr,
         mut association: super::udp::PacketTransport,
         timeout: Duration,
+        changing_port: bool,
     ) -> Self {
-        let (outgoing, mut tx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+        let (outgoing, mut tx) = tokio::sync::mpsc::channel::<(u16, Vec<u8>)>(32);
         let (rx, incoming) = tokio::sync::mpsc::channel(32);
         let task = tokio::spawn(async move {
             let mut buffer = vec![0u8; super::udp::MAX_DATAGRAM];
             let error = loop {
                 tokio::select! {
                     data = tx.recv() => {
-                        let Some(data) = data else { return };
-                        match tokio::time::timeout(timeout, association.send(&data)).await {
+                        let Some((port, data)) = data else { return };
+                        let send = async {
+                            if changing_port {
+                                association.send_to_port(port, &data).await
+                            } else {
+                                association.send(&data).await
+                            }
+                        };
+                        match tokio::time::timeout(timeout, send).await {
                             Ok(Ok(())) => {}
                             Ok(Err(error)) => break error,
                             Err(error) => break io::Error::new(io::ErrorKind::TimedOut, error),
                         }
                     }
-                    result = association.recv(&mut buffer) => match result {
-                        Ok(read) => {
+                    result = async {
+                        if changing_port {
+                            association.recv_from_peer(&mut buffer, peer.ip()).await
+                        } else {
+                            association.recv(&mut buffer).await.map(|read| (read, peer))
+                        }
+                    } => match result {
+                        Ok((read, from)) => {
                             if let Ok(slot) = rx.try_reserve() {
-                                slot.send(Ok(buffer[..read].to_vec()));
+                                slot.send(Ok((from, buffer[..read].to_vec())));
                             }
                         }
                         Err(error) => break error,
@@ -1100,6 +1168,7 @@ impl RelayedSocket {
         });
         Self {
             peer,
+            changing_port,
             outgoing,
             incoming: Mutex::new(incoming),
             task,
@@ -1122,7 +1191,10 @@ impl AsyncUdpSocket for RelayedSocket {
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        if transmit.destination != self.peer || transmit.segment_size.is_some() {
+        if transmit.destination.ip() != self.peer.ip()
+            || (!self.changing_port && transmit.destination.port() != self.peer.port())
+            || transmit.segment_size.is_some()
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid relayed QUIC destination or segmentation",
@@ -1134,7 +1206,7 @@ impl AsyncUdpSocket for RelayedSocket {
                 tokio::sync::mpsc::error::TrySendError::Full(()) => io::ErrorKind::WouldBlock,
                 tokio::sync::mpsc::error::TrySendError::Closed(()) => io::ErrorKind::BrokenPipe,
             })?
-            .send(transmit.contents.to_vec());
+            .send((transmit.destination.port(), transmit.contents.to_vec()));
         Ok(())
     }
 
@@ -1149,13 +1221,13 @@ impl AsyncUdpSocket for RelayedSocket {
             let Some(result) = std::task::ready!(incoming.poll_recv(cx)) else {
                 return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
             };
-            let data = result?;
+            let (from, data) = result?;
             if data.len() > bufs[0].len() {
                 continue;
             }
             bufs[0][..data.len()].copy_from_slice(&data);
             meta[0] = RecvMeta {
-                addr: self.peer,
+                addr: from,
                 len: data.len(),
                 stride: data.len(),
                 ecn: None,
@@ -1178,7 +1250,7 @@ impl AsyncUdpSocket for RelayedSocket {
 type WaitWritable = Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send>>;
 
 struct RelayedPoller {
-    sender: tokio::sync::mpsc::Sender<Vec<u8>>,
+    sender: tokio::sync::mpsc::Sender<(u16, Vec<u8>)>,
     waiting: Mutex<Option<WaitWritable>>,
 }
 
@@ -1502,19 +1574,35 @@ async fn connect_crypto_via(
         return connect_with_crypto(server, address, port, settings, options, timeout, crypto)
             .await;
     };
-    if options.hop.is_some() {
-        return Err(DialError::Chain(
-            "QUIC port hopping over a dialer-proxy is unsupported".into(),
-        ));
-    }
     let target = super::with_dialer(last.dialer.clone(), super::resolve(address, port)).await?;
-    let association =
-        super::udp::PacketTransport::connect_resolved(vec![target], hops, timeout, tls).await?;
-    let socket = Arc::new(RelayedSocket::new(target, association, timeout));
+    let mut wire_peer = target;
+    let changing_port = options.hop.as_ref().is_some_and(|hop| {
+        wire_peer.set_port(hop.choose_port());
+        !hop.replace_socket && hop.ports.len() > 1
+    });
+    let socket = relayed_socket(wire_peer, hops, timeout, tls, changing_port).await?;
     Box::pin(connect_with_async_socket(
-        socket, target, server, settings, options, timeout, crypto,
+        socket, target, server, settings, options, timeout, crypto, wire_peer.port(),
     ))
     .await
+}
+
+async fn relayed_socket(
+    peer: SocketAddr,
+    hops: &[&Proxy],
+    timeout: Duration,
+    tls: &ClientTls,
+    changing_port: bool,
+) -> Result<Arc<dyn AsyncUdpSocket>, DialError> {
+    let association =
+        super::udp::PacketTransport::connect_resolved(vec![peer], hops, timeout, tls).await?;
+    if changing_port && !association.can_change_peer_port() {
+        return Err(DialError::Chain(format!(
+            "Hysteria2 port hopping needs a relay that can change UDP destinations ({} is bound to one destination)",
+            hops[0].name,
+        )));
+    }
+    Ok(Arc::new(RelayedSocket::new(peer, association, timeout, changing_port)))
 }
 
 /// Establish one QUIC connection with a caller-built TLS client configuration
@@ -1624,6 +1712,15 @@ async fn connect_with_crypto(
     crypto: Arc<dyn quinn::crypto::ClientConfig>,
 ) -> Result<(Connection, Endpoint), DialError> {
     let target = super::resolve(address, port).await?;
+    let dialer = super::current_dialer().unwrap_or_default();
+    let socket = direct_socket(target, &dialer)?;
+    connect_with_socket(socket, target, server, settings, options, timeout, crypto).await
+}
+
+fn direct_socket(
+    target: SocketAddr,
+    dialer: &DialerOptions,
+) -> Result<std::net::UdpSocket, DialError> {
     let bind: SocketAddr = if target.is_ipv4() {
         SocketAddr::new(IpAddr::from([0, 0, 0, 0]), 0)
     } else {
@@ -1631,12 +1728,10 @@ async fn connect_with_crypto(
     };
     // The endpoint owns the UDP socket; create it here so interface-name and
     // routing-mark are applied before QUIC sends anything.
-    let dialer_options = super::current_dialer().unwrap_or_default();
-    let socket = super::udp_socket_std(bind, &dialer_options).map_err(|source| DialError::Connect {
+    super::udp_socket_std(bind, dialer).map_err(|source| DialError::Connect {
         addr: bind.to_string(),
         source,
-    })?;
-    connect_with_socket(socket, target, server, settings, options, timeout, crypto).await
+    })
 }
 
 /// Establish one QUIC connection over an already bound UDP socket (the realm
@@ -1703,6 +1798,7 @@ async fn connect_with_socket(
             addr: bind.clone(),
             source,
         })?;
+    let wire_port = options.hop.as_ref().map_or(target.port(), HopConfig::choose_port);
     connect_with_async_socket(
         abstract_socket,
         target,
@@ -1711,8 +1807,121 @@ async fn connect_with_socket(
         options,
         timeout,
         crypto,
+        wire_port,
     )
     .await
+}
+
+fn layer_socket(
+    socket: Arc<dyn AsyncUdpSocket>,
+    target: SocketAddr,
+    runtime: &Arc<dyn quinn::Runtime>,
+    options: &QuicOptions,
+    wire_port: u16,
+) -> Arc<dyn AsyncUdpSocket> {
+    let socket = if options.obfs.is_some() || options.hop.is_some() {
+        Arc::new(LayeredSocket {
+            inner: socket,
+            base: target,
+            obfs: options.obfs.clone(),
+            hop: options.hop.as_ref().map(|hop| HopState::new(hop, wire_port)),
+            wechat_sn: AtomicU32::new(rand::random()),
+        }) as Arc<dyn AsyncUdpSocket>
+    } else {
+        socket
+    };
+    match &options.brutal_send_rate {
+        Some(rate) => Arc::new(BrutalPacedSocket::new(
+            socket,
+            Arc::clone(runtime),
+            Arc::clone(rate),
+        )),
+        None => socket,
+    }
+}
+
+pub(super) fn start_socket_hopping<T: Send + Sync + 'static>(
+    carrier: &Arc<super::quic_pool::Carrier<T>>,
+    options: QuicOptions,
+    hops: &[&Proxy],
+    tls: &ClientTls,
+    timeout: Duration,
+) {
+    let Some(policy) = options.hop.as_ref().filter(|hop| hop.replace_socket).cloned() else {
+        return;
+    };
+    let Some(runtime) = quinn::default_runtime() else {
+        return;
+    };
+    let carrier_ref = Arc::downgrade(carrier);
+    // Carrier::drop closes the connection. This handle wakes the worker on
+    // release without keeping the carrier or its endpoint alive.
+    let connection = carrier.connection.clone();
+    let target = connection.remote_address();
+    let hops: Vec<_> = hops.iter().map(|hop| (*hop).clone()).collect();
+    let tls = tls.clone();
+    let dialer = super::current_dialer().unwrap_or_default();
+    let dns = super::PROXY_DNS.try_with(Arc::clone).ok();
+    let hosts = super::DIRECT_HOSTS.try_with(Arc::clone).ok();
+    let ipv6 = super::DIAL_IPV6.try_with(Clone::clone).ok();
+    let keepalive = super::TCP_KEEPALIVE.try_with(|settings| *settings).ok().flatten();
+    let concurrent = super::tcp_concurrent();
+    let worker = async move {
+        let hops: Vec<_> = hops.iter().collect();
+        loop {
+            let replace = async {
+                tokio::time::sleep(policy.next_interval()).await;
+                let mut peer = target;
+                peer.set_port(policy.choose_port());
+                let socket = if hops.is_empty() {
+                    direct_socket(peer, &dialer).and_then(|socket| {
+                        runtime.wrap_udp_socket(socket).map_err(|source| DialError::Connect {
+                            addr: peer.to_string(),
+                            source,
+                        })
+                    })
+                } else {
+                    relayed_socket(peer, &hops, timeout, &tls, false).await
+                };
+                socket.map(|socket| layer_socket(socket, target, &runtime, &options, peer.port()))
+            };
+            let socket = tokio::select! {
+                _ = connection.closed() => return,
+                socket = replace => socket,
+            };
+            let Some(carrier) = carrier_ref.upgrade() else {
+                return;
+            };
+            let result = socket.and_then(|socket| {
+                carrier.endpoint.rebind_abstract(socket).map_err(|source| DialError::Connect {
+                    addr: target.to_string(),
+                    source,
+                })
+            });
+            if let Err(error) = result {
+                tracing::debug!(%target, %error, "Hysteria kept its current UDP socket");
+            }
+        }
+    };
+    let worker = super::with_tcp_settings(keepalive, concurrent, worker);
+    let worker = async move {
+        match ipv6 {
+            Some(ipv6) => super::with_dial_ipv6(ipv6, worker).await,
+            None => worker.await,
+        }
+    };
+    let worker = async move {
+        match hosts {
+            Some(hosts) => super::with_direct_hosts(hosts, worker).await,
+            None => worker.await,
+        }
+    };
+    tokio::spawn(async move {
+        match dns {
+            Some(dns) => super::with_proxy_dns(dns, worker).await,
+            None => worker.await,
+        }
+    });
 }
 
 async fn connect_with_async_socket(
@@ -1723,6 +1932,7 @@ async fn connect_with_async_socket(
     options: &QuicOptions,
     timeout: Duration,
     crypto: Arc<dyn quinn::crypto::ClientConfig>,
+    wire_port: u16,
 ) -> Result<(Connection, Endpoint), DialError> {
     let bind = abstract_socket
         .local_addr()
@@ -1731,31 +1941,7 @@ async fn connect_with_async_socket(
         addr: bind.clone(),
         source: io::Error::other("quinn has no default async runtime"),
     })?;
-    let hop_state = options.hop.as_ref().map(|hop| {
-        Arc::new(HopState {
-            port: AtomicU16::new(hop.ports[0]),
-        })
-    });
-    let socket: Arc<dyn AsyncUdpSocket> =
-        if options.obfs.is_some() || hop_state.is_some() {
-            Arc::new(LayeredSocket {
-                inner: abstract_socket,
-                base: target,
-                obfs: options.obfs.clone(),
-                hop: hop_state.clone(),
-                wechat_sn: AtomicU32::new(rand::random()),
-            })
-        } else {
-            abstract_socket
-        };
-    let socket = match &options.brutal_send_rate {
-        Some(rate) => Arc::new(BrutalPacedSocket::new(
-            socket,
-            Arc::clone(&runtime),
-            Arc::clone(rate),
-        )) as Arc<dyn AsyncUdpSocket>,
-        None => socket,
-    };
+    let socket = layer_socket(abstract_socket, target, &runtime, options, wire_port);
     let endpoint = Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
         None,
@@ -1883,20 +2069,6 @@ async fn connect_with_async_socket(
             protocol: "quic",
             source: io::Error::other(e.to_string()),
         })?;
-    if let (Some(hop), Some(state)) = (&options.hop, hop_state) {
-        let ports = hop.ports.clone();
-        let hop = hop.clone();
-        let connection = connection.clone();
-        tokio::spawn(async move {
-            loop {
-                let delay = hop.next_interval();
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => state.next(&ports),
-                    _ = connection.closed() => break,
-                }
-            }
-        });
-    }
     Ok((connection, endpoint))
 }
 
@@ -1996,10 +2168,17 @@ mod tests {
         let local = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let runtime = quinn::default_runtime().unwrap();
         let inner = runtime.wrap_udp_socket(local).unwrap();
-        let hop = Arc::new(HopState {
-            port: AtomicU16::new(server_addr.port()),
-        });
-        let socket = Arc::new(LayeredSocket {
+        let policy = HopConfig::new(
+            &[server_addr.port()],
+            Duration::from_secs(5),
+            Duration::from_secs(7),
+            false,
+        );
+        for _ in 0..8 {
+            assert!((policy.interval..=policy.interval_max).contains(&policy.next_interval()));
+        }
+        let hop = HopState::new(&policy, server_addr.port());
+        let mut socket = Arc::new(LayeredSocket {
             inner,
             base,
             obfs: Some(Obfs::Salamander(Salamander {
@@ -2035,29 +2214,49 @@ mod tests {
         // The server replies from the hop port; the layer must decode it and
         // report the configured base address so quinn keeps one connection.
         let reply = salamander_bytes(&password, &[9u8; 8], b"server-reply");
+        let wrong_source = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let wrong_reply = salamander_bytes(&password, &[10u8; 8], b"wrong-source");
+        wrong_source.send_to(&wrong_reply, from).unwrap();
         server.send_to(&reply, from).unwrap();
         let mut received = [0u8; 128];
         let mut bufs = [IoSliceMut::new(&mut received)];
         let mut meta = [RecvMeta::default()];
-        let count = std::future::poll_fn(|cx| socket.poll_recv(cx, &mut bufs, &mut meta))
-            .await
-            .unwrap();
-        assert_eq!(count, 1);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let count = std::future::poll_fn(|cx| socket.poll_recv(cx, &mut bufs, &mut meta))
+                    .await
+                    .unwrap();
+                if count != 0 && meta[0].len != 0 {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("valid reply");
         assert_eq!(meta[0].addr, base);
         assert_eq!(&received[..meta[0].len], b"server-reply");
-    }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn hop_interval_is_clamped_and_randomised() {
-        let hop = HopConfig {
-            ports: vec![1, 2],
-            interval: Duration::from_secs(5),
-            interval_max: Duration::from_secs(7),
-        };
-        for _ in 0..50 {
-            let next = hop.next_interval();
-            assert!(next >= Duration::from_secs(5));
-            assert!(next <= Duration::from_secs(7));
+        let socket = Arc::get_mut(&mut socket).unwrap();
+        let frames = b"firstlast";
+        for (obfs, overhead) in [
+            (Obfs::XPlus(XPlus { key: password.clone() }), XPLUS_SALT_LEN),
+            (Obfs::WeChat(WeChat { key: None }), WECHAT_HEADER_LEN),
+            (
+                Obfs::WeChat(WeChat { key: Some(password.clone()) }),
+                WECHAT_HEADER_LEN + XPLUS_SALT_LEN,
+            ),
+        ] {
+            socket.obfs = Some(obfs);
+            let (mut encoded, stride) = socket.obfuscate(frames, Some(5));
+            assert_eq!(stride, Some(5 + overhead));
+            let mut batch = RecvMeta {
+                len: encoded.len(),
+                stride: stride.unwrap(),
+                ..RecvMeta::default()
+            };
+            socket.deobfuscate(&mut encoded, &mut batch);
+            assert_eq!(batch.stride, 5);
+            assert_eq!(&encoded[..batch.len], frames);
         }
     }
 

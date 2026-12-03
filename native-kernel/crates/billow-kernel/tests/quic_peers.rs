@@ -974,11 +974,12 @@ async fn hysteria_v1_tcp_and_udp_share_a_carrier_and_recover_after_close() {
     use billow_kernel::outbound::{
         DialSetup, Target, dial_chain, tls::ClientTls, udp::HysteriaUdp,
     };
+    use std::sync::atomic::Ordering;
 
     let (port, log, mut streams) = spawn_hysteria_peer(b"hustle", make_cert("hysteria"));
     let hop = common::UdpHop::start(SocketAddr::from(([127, 0, 0, 1], port))).await;
     let loaded = billow_kernel::load_config(
-        &format!("proxies:\n  - {{name: h1, type: hysteria, server: 127.0.0.1, port: {}, up: 50 Mbps, down: 50 Mbps, auth: aHVzdGxl, skip-cert-verify: true, fast-open: true, dialer-proxy: hop}}\n  - {{name: hop, type: socks5, server: 127.0.0.1, port: {}}}\nrules: ['MATCH,h1']\n", hop.advertised.port(), hop.address.port()),
+        &format!("proxies:\n  - {{name: h1, type: hysteria, server: 127.0.0.1, port: 1, ports: '{}', hop-interval: 1, up: 50 Mbps, down: 50 Mbps, auth: aHVzdGxl, skip-cert-verify: true, fast-open: true, dialer-proxy: hop}}\n  - {{name: hop, type: socks5, server: 127.0.0.1, port: {}}}\nrules: ['MATCH,h1']\n", hop.advertised.port(), hop.address.port()),
         "hysteria-pool.yaml",
     ).unwrap();
     let billow_kernel::proxies::Protocol::Hysteria(option) = &loaded.config.proxies[0].protocol
@@ -998,7 +999,7 @@ async fn hysteria_v1_tcp_and_udp_share_a_carrier_and_recover_after_close() {
     let chain: Vec<_> = loaded.config.proxies.iter().collect();
     let dial = || dial_chain(&chain, &tcp_target, timeout, &tls);
     let packets = || HysteriaUdp::connect(option, &chain, timeout, &tls);
-    tokio::time::timeout(timeout, async {
+    tokio::time::timeout(Duration::from_secs(8), async {
         let (tcp, udp) = tokio::join!(dial(), packets());
         let mut tcp = tcp.unwrap();
         let mut first = udp.unwrap();
@@ -1006,10 +1007,8 @@ async fn hysteria_v1_tcp_and_udp_share_a_carrier_and_recover_after_close() {
         let mut second = packets().await.unwrap();
         let (second_carrier, mut second_request) = streams.recv().await.unwrap();
         assert_eq!(carrier.stable_id(), second_carrier.stable_id());
-        assert_eq!(
-            hop.associations.load(std::sync::atomic::Ordering::Relaxed),
-            1
-        );
+        assert_eq!(hop.associations.load(Ordering::Relaxed), 1);
+        hop.refuse_next.store(true, Ordering::Relaxed);
 
         tcp.stream.write_all(b"early").await.unwrap();
         let mut echoed = [0; 5];
@@ -1051,6 +1050,26 @@ async fn hysteria_v1_tcp_and_udp_share_a_carrier_and_recover_after_close() {
         let (_, len) = first.recv(&mut buffer).await.unwrap().unwrap();
         assert_eq!(&buffer[..len], b"alive");
 
+        while hop.refusals.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(hop.associations.load(Ordering::Relaxed), 1);
+        tcp.stream.write_all(b"retry").await.unwrap();
+        tcp.stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"retry");
+
+        while hop.associations.load(Ordering::Relaxed) == 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tcp.stream.write_all(b"hopped").await.unwrap();
+        let mut hopped = [0; 6];
+        tcp.stream.read_exact(&mut hopped).await.unwrap();
+        assert_eq!(&hopped, b"hopped");
+        first.send(&udp_target, b"same UDP session after hopping").await.unwrap();
+        let (_, len) = first.recv(&mut buffer).await.unwrap().unwrap();
+        assert_eq!(&buffer[..len], b"same UDP session after hopping");
+        assert_eq!(detail(&log).iter().filter(|entry| *entry == "auth-ok").count(), 1);
+
         carrier.close(0u32.into(), b"test carrier shutdown");
         assert!(first.recv(&mut buffer).await.unwrap().is_none());
         let mut recovered = dial().await.unwrap();
@@ -1058,10 +1077,8 @@ async fn hysteria_v1_tcp_and_udp_share_a_carrier_and_recover_after_close() {
         recovered.stream.write_all(b"fresh").await.unwrap();
         recovered.stream.read_exact(&mut echoed).await.unwrap();
         assert_eq!(&echoed, b"fresh");
-        assert_eq!(
-            hop.associations.load(std::sync::atomic::Ordering::Relaxed),
-            2
-        );
+        assert_eq!(hop.associations.load(Ordering::Relaxed), 3);
+        hop.assert_no_direct_datagrams();
         assert_eq!(
             detail(&log)
                 .iter()

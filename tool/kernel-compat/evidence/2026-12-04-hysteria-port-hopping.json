@@ -1,0 +1,110 @@
+{
+  "baselineRustCommit": "85070bb5abc923589cca328a0a15602bdd1a7422",
+  "referenceMihomo": "v1.19.34",
+  "platform": "macOS-27.0-arm64-arm-64bit-Mach-O",
+  "binarySha256": {
+    "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+    "before": "3a4a146454f9734824776b0eee23a0d5e0f278ccda61c82871e9c8cdc9dbdddf",
+    "after": "9e1c9bcb5b15d52a06375616150728c7ed2ed85610389e3471e156a5ebb4e0ea"
+  },
+  "method": [
+    "Release CLI clients connected via a SOCKS5 UDP relay translating two reserved loopback ports to one peer. The Hysteria v1 server used the pinned Go protocol codec, and Hysteria2 used a pinned Mihomo listener.",
+    "One application TCP stream exchanged data through the port change, then a separate SOCKS5 UDP association round-tripped a datagram. Neither advertised port received direct datagrams.",
+    "Associations were sampled after application echoes. For the candidate, all application sockets were closed while the CLI was kept running and the relay was observed until its active association count reached zero.",
+    "The regular Hysteria v1 peer test uses a SOCKS5 relay that rejects the first replacement association. Existing TCP and UDP sessions survive both that refusal and the subsequent successful rebind."
+  ],
+  "samples": {
+    "hysteria": {
+      "mihomo": {
+        "tcpEcho": true,
+        "udpEcho": true,
+        "associations": 3,
+        "activeAssociations": 3,
+        "peakActiveAssociations": 3,
+        "directDatagrams": 0,
+        "advertisedPortsObserved": [
+          49399,
+          60592
+        ]
+      },
+      "before": {
+        "tcpEcho": false,
+        "udpEcho": false,
+        "tcpError": "bytearray(b'\\x05\\x01\\x00\\x01')",
+        "udpError": "timed out",
+        "associations": 0,
+        "activeAssociations": 0,
+        "peakActiveAssociations": 0,
+        "directDatagrams": 0,
+        "advertisedPortsObserved": []
+      },
+      "after": {
+        "tcpEcho": true,
+        "udpEcho": true,
+        "associations": 2,
+        "activeAssociations": 1,
+        "peakActiveAssociations": 2,
+        "idleDrainSeconds": 39.0,
+        "activeAfterDrain": 0,
+        "stillRunningAfterDrain": true,
+        "directDatagrams": 0,
+        "advertisedPortsObserved": [
+          55358,
+          60142
+        ]
+      }
+    },
+    "hysteria2": {
+      "mihomo": {
+        "tcpEcho": true,
+        "udpEcho": true,
+        "associations": 1,
+        "activeAssociations": 1,
+        "peakActiveAssociations": 1,
+        "directDatagrams": 0,
+        "advertisedPortsObserved": [
+          53932,
+          64090
+        ]
+      },
+      "before": {
+        "tcpEcho": false,
+        "udpEcho": false,
+        "tcpError": "bytearray(b'\\x05\\x01\\x00\\x01')",
+        "udpError": "timed out",
+        "associations": 0,
+        "activeAssociations": 0,
+        "peakActiveAssociations": 0,
+        "directDatagrams": 0,
+        "advertisedPortsObserved": []
+      },
+      "after": {
+        "tcpEcho": true,
+        "udpEcho": true,
+        "associations": 1,
+        "activeAssociations": 1,
+        "peakActiveAssociations": 1,
+        "idleDrainSeconds": 34.7,
+        "activeAfterDrain": 0,
+        "stillRunningAfterDrain": true,
+        "directDatagrams": 0,
+        "advertisedPortsObserved": [
+          49723,
+          52462
+        ]
+      }
+    }
+  },
+  "iosArchiveVerification": {
+    "method": "Run each symbol check in its own Node process on the same 127 MiB release archive, using macOS time -l. Also verify a symbol spanning two chunks, and an archive missing one symbol.",
+    "maximumResidentBytes": {
+      "old": 320634880,
+      "new": 53182464
+    }
+  },
+  "limitations": [
+    "The CLI hopping experiment measured relay association lifetimes on macOS loopback. It does not measure total kernel RSS, mobile VPN behavior, or unstable WAN paths.",
+    "The release CLI for the hopping probe predates the independent XPlus/WeChat batching change in the same patch. Batched framing is exercised by the LayeredSocket regression.",
+    "Archive RSS measures the symbol check, not the Xcode archive or total release duration."
+  ]
+}

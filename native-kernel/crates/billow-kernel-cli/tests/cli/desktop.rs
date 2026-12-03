@@ -5,18 +5,11 @@
 //! exercises by running the real binary; a successful `--tun` launch is
 //! covered by the ignored, privilege-dependent test in the library suite.
 
-#![cfg(feature = "desktop-tun")]
-
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    drop(listener);
-    port
-}
+use super::free_port;
 
 fn config_dir(tag: &str, yaml: &str) -> PathBuf {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);

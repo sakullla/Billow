@@ -7,6 +7,12 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "desktop-tun")]
+#[path = "cli/desktop.rs"]
+mod desktop;
+#[path = "cli/family.rs"]
+mod family;
+
 fn free_port() -> u16 {
     // Kernel listener ports come from a range the OS does not use for
     // ephemeral binds (macOS and Linux pick `bind(0)` ports above 32,000), so a
@@ -567,164 +573,55 @@ fn process_forwards_through_a_protocol_outbound() {
     assert!(output.status.success());
 }
 
-/// T9 families in the shipped process: the CLI loads VMess, Snell and
-/// TrustTunnel outbounds, names them in its identity line, and a tunnel routed
-/// to the first one fails with the inbound failure reply when the server is
-/// absent (it never falls back to DIRECT). The successful path through each
-/// family is exercised against the pinned Mihomo listener in
-/// `mihomo_peers.rs`.
+/// One process checks the shared configuration path for the outbounds whose
+/// protocol behavior is exercised separately against controlled peers.
 #[test]
-fn process_loads_t9_outbounds() {
-    let vmess_port = free_port();
-    let snell_port = free_port();
-    let port = free_port();
-    let kernel = KernelProcess::start_body(
-        &format!(
-            "proxies:\n  - {{name: vm, type: vmess, server: 127.0.0.1, port: {vmess_port}, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, alterId: 0, cipher: auto}}\n  - {{name: sn, type: snell, server: 127.0.0.1, port: {snell_port}, psk: p, version: 2}}\n  - {{name: tt, type: trusttunnel, server: 127.0.0.1, port: {snell_port}, username: u, password: p}}\n  - {{name: gr, type: gost-relay, server: 127.0.0.1, port: {snell_port}, forward: true, username: u, password: p}}\n  - {{name: sh, type: ssh, server: 127.0.0.1, port: {snell_port}, username: u, password: p}}\n  - {{name: sr, type: ssr, server: 127.0.0.1, port: {snell_port}, cipher: aes-256-cfb, password: p, protocol: origin, obfs: plain}}\nrules:\n  - 'MATCH,vm'\n"
-        ),
-        port,
-    );
-    let proxy: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    let (mut tunnel, status) = http_connect(proxy, "127.0.0.1:9").unwrap();
-    assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
-    let _ = tunnel.write_all(b"unused");
-    drop(tunnel);
-    let mut kernel = kernel;
-    let output = kernel.sigint();
-    assert!(output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("vm=vmess"), "{stdout}");
-    assert!(stdout.contains("sn=snell"), "{stdout}");
-    assert!(stdout.contains("tt=trusttunnel"), "{stdout}");
-    assert!(stdout.contains("gr=gost-relay"), "{stdout}");
-    assert!(stdout.contains("sh=ssh"), "{stdout}");
-    assert!(stdout.contains("sr=ssr"), "{stdout}");
-}
-
-/// T13 families in the shipped process: mieru and sudoku load from the same
-/// configuration surface as the library, appear in the identity line, and a
-/// tunnel routed to them fails with the inbound reply when the server port is
-/// closed (they never fall back to DIRECT). The successful paths run against
-/// the pinned Mihomo listeners in `mihomo_peers.rs`.
-#[test]
-fn process_loads_t13_outbounds() {
-    let mieru_port = free_port();
-    let sudoku_port = free_port();
-    let port = free_port();
-    let kernel = KernelProcess::start_body(
-        &format!(
-            "proxies:\n  - {{name: mi, type: mieru, server: 127.0.0.1, port: {mieru_port}, transport: TCP, username: u, password: p}}\n  - {{name: su, type: sudoku, server: 127.0.0.1, port: {sudoku_port}, key: \"cli-key\"}}\nrules:\n  - 'MATCH,mi'\n"
-        ),
-        port,
-    );
-    let proxy: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    let (mut tunnel, status) = http_connect(proxy, "127.0.0.1:9").unwrap();
-    assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
-    let _ = tunnel.write_all(b"unused");
-    drop(tunnel);
-    let mut kernel = kernel;
-    let output = kernel.sigint();
-    assert!(output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("mi=mieru"), "{stdout}");
-    assert!(stdout.contains("su=sudoku"), "{stdout}");
-}
-
-/// T14 family in the shipped process: a masque CONNECT-UDP outbound loads from
-/// the same configuration surface as the library and appears in the identity
-/// line. A TCP tunnel routed to it is refused by name (CONNECT-IP needs an IP
-/// stack), and the process stays up; the UDP path is exercised in
-/// `tests/quic_peers.rs` against the controlled HTTP/3 peer.
-#[test]
-fn process_loads_t15_shadowquic() {
-    let port = free_port();
-    let mut kernel = KernelProcess::start_body(
-        "proxies:\n  - {name: sq, type: shadowquic, server: 127.0.0.1, port: 1, username: alice, password: secret, sni: localhost, udp-over-stream: false}\nrules:\n  - 'MATCH,sq'\n",
-        port,
-    );
-    let output = kernel.sigint();
-    assert!(output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("sq=shadowquic"), "{stdout}");
-}
-
-/// T18/T21: the pinned Cloudflare WARP CONNECT-IP shape loads in the shipped
-/// process (keys, local addresses, URI, MTU, resolver options); a TCP tunnel
-/// with no reachable CONNECT-IP endpoint fails as a 502 and the process stays
-/// up. The UDP and TCP data paths are exercised against CONNECT-IP peers in
-/// `tests/family_cli.rs` and `tests/quic_peers.rs`.
-#[test]
-fn process_loads_t18_masque_connect_ip() {
-    // Throwaway P-256 SEC1 key and endpoint SPKI (base64), as the pinned
-    // adapter's x509 parsers read them.
-    let key = "MHcCAQEEIDKh56LbUI7PTfKO5ojiPkNrK2H8jcLrmfdlhv3TsqRzoAoGCCqGSM49AwEHoUQDQgAEMAUkhPqJXQGTsDj6a3yC7F2zxIWXs6UJCc/Mwr6wL3GWgqbrP6tvB52ZUbnalrJXSxMwUFXDTHNqxPhpzzUawA==";
-    let endpoint_key = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEMAUkhPqJXQGTsDj6a3yC7F2zxIWXs6UJCc/Mwr6wL3GWgqbrP6tvB52ZUbnalrJXSxMwUFXDTHNqxPhpzzUawA==";
-    let masque_port = free_port();
-    let port = free_port();
-    let kernel = KernelProcess::start_body(
-        &format!(
-            "proxies:\n  - {{name: mq, type: masque, server: 127.0.0.1, port: {masque_port}, udp: true, private-key: '{key}', public-key: '{endpoint_key}', ip: 172.16.0.2, ipv6: fd00::2, uri: https://cloudflareaccess.com, mtu: 1280, ip-stack: {{mode: auto}}, remote-dns-resolve: true, dns: [1.1.1.1]}}\nrules:\n  - 'MATCH,mq'\n"
-        ),
-        port,
-    );
-    let proxy: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    let (mut tunnel, status) = http_connect(proxy, "127.0.0.1:9").unwrap();
-    assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
-    let _ = tunnel.write_all(b"unused");
-    drop(tunnel);
-    let mut kernel = kernel;
-    let output = kernel.sigint();
-    assert!(output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("mq=masque"), "{stdout}");
-}
-
-/// T16/T19/T20 mesh adapters in the shipped process: every control-plane
-/// adapter loads from the same configuration surface as the library and
-/// appears in the identity line. Their `dial()` needs the T6/T7 device layer,
-/// so no tunnel is started here; the protocol layers are exercised against
-/// pinned/controlled peers in `mesh_peers.rs`, `wireguard_peer.rs` and
-/// `openvpn_peer.rs`.
-#[test]
-fn process_loads_mesh_adapters() {
+fn process_loads_outbounds_and_reports_a_failed_dial() {
     let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-    let ca = "-----BEGIN CERTIFICATE-----\\nMIIB\\n-----END CERTIFICATE-----";
+    let warp_key = "MHcCAQEEIDKh56LbUI7PTfKO5ojiPkNrK2H8jcLrmfdlhv3TsqRzoAoGCCqGSM49AwEHoUQDQgAEMAUkhPqJXQGTsDj6a3yC7F2zxIWXs6UJCc/Mwr6wL3GWgqbrP6tvB52ZUbnalrJXSxMwUFXDTHNqxPhpzzUawA==";
+    let endpoint_key = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEMAUkhPqJXQGTsDj6a3yC7F2zxIWXs6UJCc/Mwr6wL3GWgqbrP6tvB52ZUbnalrJXSxMwUFXDTHNqxPhpzzUawA==";
+    let ca = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----";
     let port = free_port();
-    let kernel = KernelProcess::start_body(
+    let closed = free_port();
+    let echo = spawn_echo();
+    let mut kernel = KernelProcess::start_body(
         &format!(
-            "proxies:\n  - {{name: wg, type: wireguard, private-key: {key}, ip: 10.13.13.2, peers: [{{server: 127.0.0.1, port: 51820, public-key: {key}, allowed-ips: [0.0.0.0/0]}}]}}\n  - {{name: ov, type: openvpn, server: 127.0.0.1, port: 1194, ca: \"{ca}\"}}\n  - {{name: ts, type: tailscale, server: 127.0.0.1, port: 1}}\n  - {{name: zt, type: zerotier, network: 8056c2e21c000001}}\n  - {{name: et, type: easytier, network-name: billow-test, network-secret: s, peers: ['udp://127.0.0.1:11010']}}\nrules:\n  - 'MATCH,wg'\n"
+            r#"proxies:
+  - {{name: vm, type: vmess, server: 127.0.0.1, port: {closed}, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, alterId: 0, cipher: auto}}
+  - {{name: sn, type: snell, server: 127.0.0.1, port: {closed}, psk: p, version: 2}}
+  - {{name: tt, type: trusttunnel, server: 127.0.0.1, port: {closed}, username: u, password: p}}
+  - {{name: gr, type: gost-relay, server: 127.0.0.1, port: {closed}, forward: true, username: u, password: p}}
+  - {{name: sh, type: ssh, server: 127.0.0.1, port: {closed}, username: u, password: p}}
+  - {{name: sr, type: ssr, server: 127.0.0.1, port: {closed}, cipher: aes-256-cfb, password: p, protocol: origin, obfs: plain}}
+  - {{name: mi, type: mieru, server: 127.0.0.1, port: {closed}, transport: TCP, username: u, password: p}}
+  - {{name: su, type: sudoku, server: 127.0.0.1, port: {closed}, key: cli-key}}
+  - {{name: sq, type: shadowquic, server: 127.0.0.1, port: {closed}, username: alice, password: secret, sni: localhost, udp-over-stream: false}}
+  - {{name: mq-ip, type: masque, server: 127.0.0.1, port: {closed}, udp: true, private-key: '{warp_key}', public-key: '{endpoint_key}', ip: 172.16.0.2, ipv6: fd00::2, uri: https://cloudflareaccess.com, mtu: 1280, ip-stack: {{mode: auto}}, remote-dns-resolve: true, dns: [1.1.1.1]}}
+  - {{name: mq-udp, type: masque, server: 127.0.0.1, port: {closed}, udp: true, skip-cert-verify: true}}
+  - {{name: wg, type: wireguard, private-key: {key}, ip: 10.13.13.2, peers: [{{server: 127.0.0.1, port: 51820, public-key: {key}, allowed-ips: [0.0.0.0/0]}}]}}
+  - {{name: ov, type: openvpn, server: 127.0.0.1, port: 1194, ca: "{ca}"}}
+  - {{name: ts, type: tailscale, server: 127.0.0.1, port: 1}}
+  - {{name: zt, type: zerotier, network: 8056c2e21c000001}}
+  - {{name: et, type: easytier, network-name: billow-test, network-secret: s, peers: ['udp://127.0.0.1:11010']}}
+rules: ['MATCH,vm']
+"#
         ),
         port,
     );
-    let mut kernel = kernel;
-    let output = kernel.sigint();
-    assert!(output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for name in ["wg=wireguard", "ov=openvpn", "ts=tailscale", "zt=zerotier", "et=easytier"] {
-        assert!(stdout.contains(name), "{name}: {stdout}");
-    }
-}
-
-#[test]
-fn process_loads_t14_masque() {
-    let masque_port = free_port();
-    let port = free_port();
-    let kernel = KernelProcess::start_body(
-        &format!(
-            "proxies:\n  - {{name: mq, type: masque, server: 127.0.0.1, port: {masque_port}, udp: true, skip-cert-verify: true}}\nrules:\n  - 'MATCH,mq'\n"
-        ),
-        port,
-    );
-    let proxy: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    let (mut tunnel, status) = http_connect(proxy, "127.0.0.1:9").unwrap();
+    let proxy = SocketAddr::from(([127, 0, 0, 1], port));
+    let (_, status) = http_connect(proxy, &format!("127.0.0.1:{echo}")).unwrap();
     assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
-    let _ = tunnel.write_all(b"unused");
-    drop(tunnel);
-    let mut kernel = kernel;
     let output = kernel.sigint();
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("mq=masque"), "{stdout}");
+    for entry in [
+        "vm=vmess", "sn=snell", "tt=trusttunnel", "gr=gost-relay", "sh=ssh",
+        "sr=ssr", "mi=mieru", "su=sudoku", "sq=shadowquic", "mq-ip=masque",
+        "mq-udp=masque", "wg=wireguard", "ov=openvpn", "ts=tailscale",
+        "zt=zerotier", "et=easytier",
+    ] {
+        assert!(stdout.contains(entry), "missing {entry}: {stdout}");
+    }
 }
 
 /// T23 group entry: `--select` fixes a group, `--print-groups` exposes the

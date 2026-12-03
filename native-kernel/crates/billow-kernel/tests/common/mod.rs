@@ -2,7 +2,7 @@
 //! Everything here runs against real loopback sockets.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -623,33 +623,49 @@ pub struct UdpHop {
     pub address: SocketAddr,
     pub advertised: SocketAddr,
     pub associations: std::sync::Arc<AtomicU64>,
-    _unused_port: std::net::UdpSocket,
+    pub refusals: std::sync::Arc<AtomicU64>,
+    pub refuse_next: std::sync::Arc<AtomicBool>,
+    unused_port: std::net::UdpSocket,
     accept: tokio::task::JoinHandle<()>,
 }
 
 impl UdpHop {
     pub async fn start(peer: SocketAddr) -> Self {
         let unused_port = bind_loopback_udp();
+        unused_port.set_nonblocking(true).unwrap();
         let advertised = unused_port.local_addr().unwrap();
         let listener = bind_loopback();
         let address = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
         let listener = TcpListener::from_std(listener).unwrap();
         let associations = std::sync::Arc::new(AtomicU64::new(0));
+        let refusals = std::sync::Arc::new(AtomicU64::new(0));
+        let refuse_next = std::sync::Arc::new(AtomicBool::new(false));
         let accept_count = associations.clone();
+        let accept_refusals = refusals.clone();
+        let should_refuse = refuse_next.clone();
         let accept = tokio::spawn(async move {
             while let Ok((control, _)) = listener.accept().await {
                 let count = accept_count.clone();
-                tokio::spawn(serve_udp_hop(control, advertised, peer, count));
+                let refused = should_refuse.swap(false, Ordering::Relaxed)
+                    .then(|| accept_refusals.clone());
+                tokio::spawn(serve_udp_hop(control, advertised, peer, count, refused));
             }
         });
         Self {
             address,
             advertised,
             associations,
-            _unused_port: unused_port,
+            refusals,
+            refuse_next,
+            unused_port,
             accept,
         }
+    }
+
+    pub fn assert_no_direct_datagrams(&self) {
+        let error = self.unused_port.recv(&mut [0; 1]).expect_err("direct UDP datagram");
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
     }
 }
 
@@ -664,6 +680,7 @@ async fn serve_udp_hop(
     advertised: SocketAddr,
     peer: SocketAddr,
     count: std::sync::Arc<AtomicU64>,
+    refuse: Option<std::sync::Arc<AtomicU64>>,
 ) -> std::io::Result<()> {
     let mut greeting = [0; 2];
     control.read_exact(&mut greeting).await?;
@@ -675,6 +692,11 @@ async fn serve_udp_hop(
     let mut request = [0; 10];
     control.read_exact(&mut request).await?;
     assert_eq!(&request[..4], &[5, 3, 0, 1]);
+    if let Some(refused) = refuse {
+        control.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+        refused.fetch_add(1, Ordering::Relaxed);
+        return Ok(());
+    }
 
     let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
     let [hi, lo] = udp.local_addr()?.port().to_be_bytes();

@@ -175,11 +175,7 @@ fn transport_options(option: &HysteriaOutbound) -> Result<QuicOptions, DialError
     // `faketcp` ignore `ports` (the transport selects its own socket).
     if option.protocol == HysteriaProtocol::Udp && !option.ports.is_empty() {
         let interval = Duration::from_secs(option.hop_interval.max(1));
-        quic_options.hop = Some(HopConfig {
-            ports: option.ports.clone(),
-            interval,
-            interval_max: interval,
-        });
+        quic_options.hop = Some(HopConfig::new(&option.ports, interval, interval, true));
     }
     Ok(quic_options)
 }
@@ -223,13 +219,15 @@ async fn connect_control(
         "Hysteria upload congestion configured"
     );
     let udp_enabled = connection.max_datagram_size().is_some();
-    Ok(hysteria_pool::authenticated(
+    let carrier = hysteria_pool::authenticated(
         "hysteria",
         connection,
         endpoint,
         Vec::new(),
         udp_enabled,
-    ))
+    );
+    quic::start_socket_hopping(&carrier, quic_options, hops, tls, timeout);
+    Ok(carrier)
 }
 
 async fn exchange_hello(

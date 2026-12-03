@@ -230,7 +230,7 @@ Two checked-in files describe what the Rust kernel does with the pinned version:
   h3/qpack/WireGuard/mesh crates), the device/TUN ownership (T6/T7) and
   the memory note T7 uses for the 40 MB budget. The TUIC/Hysteria2 wrong
   password cases are in the same matrix; the `quic_peers` cases are part of the
-  default suite. `crates/billow-kernel-cli/tests/family_cli.rs` drives a real
+  default suite. `crates/billow-kernel-cli/tests/cli/family.rs` drives a real
   `billow-kernel` process tunnel through TUIC, Hysteria v1 and Hysteria2. The
   option matrix includes the three T10 families (184 no-op / 215 enabled,
   problems 0), including the Hysteria2 `up` rejection and the TUIC
@@ -268,6 +268,12 @@ Two checked-in files describe what the Rust kernel does with the pinned version:
   client traffic. The differential probe translates a loopback port only at
   the SOCKS5 UDP hop, with the advertised port held by a dummy socket.
   See [the relay and round-trip observations](evidence/2026-12-04-quic-dialer-chains.json).
+
+  The Hysteria port-hopping comparison sends TCP and UDP through two advertised
+  ports on the same relay. V1 replaces its UDP association, and V2 keeps one
+  association while changing its destination port. The Rust CLI releases those
+  associations after the application sessions go idle. See
+  [the port and association observations](evidence/2026-12-04-hysteria-port-hopping.json).
 
   T13 removed the first `sudoku` port, an unlabelled GPL-3.0 derivative of the
   pinned `transport/sudoku`, and kept the clean-room `mieru` client.

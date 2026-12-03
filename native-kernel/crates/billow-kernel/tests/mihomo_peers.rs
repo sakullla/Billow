@@ -2841,7 +2841,7 @@ fn hysteria2_outbound_reaches_the_receiving_side_through_mihomo() {
         "MATCH,sink-direct",
         |sink, _mihomo| {
             let (running, _) = start_kernel(&format!(
-                "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: {port}, password: \"{HYSTERIA2_PASSWORD}\", skip-cert-verify: true, udp-mtu: 1200}}\n"
+                "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: 1, ports: '{port}', password: \"{HYSTERIA2_PASSWORD}\", skip-cert-verify: true, udp-mtu: 1200}}\n"
             ));
             let marker = "marker-hysteria2-through-mihomo";
             let payload = format!("{marker}\r\n\r\n");
@@ -2945,44 +2945,21 @@ fn hysteria2_obfs_and_negotiated_congestion_reach_mihomo() {
 
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
 #[test]
-fn hysteria2_port_pool_selects_the_listed_port_through_mihomo() {
+fn hysteria2_wrong_password_blocks_tcp_and_udp() {
     let port = free_port();
     let listeners = format!(
         "  - {{name: in-hysteria2, type: hysteria2, listen: 127.0.0.1, port: {port}, certificate: CERT, private-key: KEY, users: {{alice: \"{HYSTERIA2_PASSWORD}\"}}}}\n"
     );
-    with_quic_peer("hysteria2-ports", &listeners, |sink, _mihomo| {
-        // The pinned listener does not share one QUIC transport across several
-        // ports, so the end-to-end case uses a single-port pool: it proves the
-        // random selection path dials the listed port. Multi-port rewriting is
-        // covered by the `LayeredSocket` unit test (the server side of a real
-        // hop needs a shared-transport listener the pinned engine does not
-        // expose).
+    with_quic_peer("hysteria2-wrong", &listeners, |sink, _mihomo| {
         let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: 1, ports: \"{port}\", hop-interval: 30, password: \"{HYSTERIA2_PASSWORD}\", skip-cert-verify: true}}\n"
+            "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: {port}, password: \"wrong-password\", skip-cert-verify: true}}\n"
         ));
-        let marker = "marker-hysteria2-ports-through-mihomo";
-        let status = connect_while(
+        let (status, _) = connect(
             running.proxy,
             &format!("127.0.0.1:{}", sink.port),
-            marker.as_bytes(),
-            || expect_marker("hysteria2-ports", sink, marker),
+            b"must-not-arrive",
         );
-        assert_eq!(status, "HTTP/1.1 200 Connection Established");
-    });
-}
-
-#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
-#[test]
-fn hysteria2_udp_wrong_password_never_reaches_the_echo() {
-    let port = free_port();
-    let listeners = format!(
-        "  - {{name: in-hysteria2, type: hysteria2, listen: 127.0.0.1, port: {port}, certificate: CERT, private-key: KEY, users: {{alice: \"{HYSTERIA2_PASSWORD}\"}}}}\n"
-    );
-    with_udp_quic_peer("hysteria2-udp-wrong", &listeners, |_mihomo, ports| {
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: {}, password: \"wrong-password\", skip-cert-verify: true}}\n",
-            ports[0]
-        ));
+        assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
         let echo = UdpEcho::start();
         let target = SocketAddr::from(([127, 0, 0, 1], echo.port));
         let (_control, relay) = udp_associate(running.proxy);
@@ -3010,29 +2987,6 @@ fn hysteria2_udp_wrong_password_never_reaches_the_echo() {
         assert!(
             echo.received().is_empty(),
             "a wrong hysteria2 password must not deliver the datagram to the echo"
-        );
-    });
-}
-
-#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
-#[test]
-fn hysteria2_wrong_password_never_reaches_the_sink() {
-    let port = free_port();
-    let listeners = format!(
-        "  - {{name: in-hysteria2, type: hysteria2, listen: 127.0.0.1, port: {port}, certificate: CERT, private-key: KEY, users: {{alice: \"{HYSTERIA2_PASSWORD}\"}}}}\n"
-    );
-    with_quic_peer("hysteria2-wrong", &listeners, |sink, _mihomo| {
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: {port}, password: \"wrong-password\", skip-cert-verify: true}}\n"
-        ));
-        let (status, _) = connect(
-            running.proxy,
-            &format!("127.0.0.1:{}", sink.port),
-            b"must-not-arrive",
-        );
-        assert_eq!(
-            status, "HTTP/1.1 502 Bad Gateway",
-            "HTTP/3 auth is a request/response, so the kernel reports the failure before the tunnel reply"
         );
         expect_not_reached("hysteria2-wrong-password", sink);
     });

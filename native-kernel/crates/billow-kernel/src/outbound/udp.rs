@@ -272,6 +272,59 @@ impl PacketTransport {
         }
     }
 
+    /// The peer IP stays fixed when Hysteria2 changes its destination port.
+    pub(super) async fn send_to_port(&mut self, port: u16, payload: &[u8]) -> io::Result<()> {
+        match &mut self.0 {
+            PacketSocket::Direct { socket, server } => {
+                let mut destination = *server;
+                destination.set_port(port);
+                socket.send_to(payload, destination).await.map(|_| ())
+            }
+            PacketSocket::Via { relay, target, .. } => {
+                let original = std::mem::replace(&mut target.port, port);
+                let result = Box::pin(relay.send(target, payload)).await;
+                target.port = original;
+                result
+            }
+        }
+    }
+
+    pub(super) async fn recv_from_peer(
+        &mut self,
+        buffer: &mut [u8],
+        peer: IpAddr,
+    ) -> io::Result<(usize, SocketAddr)> {
+        loop {
+            let (read, from) = match &mut self.0 {
+                PacketSocket::Direct { socket, .. } => socket.recv_from(buffer).await?,
+                PacketSocket::Via { relay, .. } => {
+                    let (from, read) = Box::pin(relay.recv(buffer)).await?;
+                    let Ok(ip) = from.host.parse::<IpAddr>() else {
+                        continue;
+                    };
+                    (read, SocketAddr::new(ip, from.port))
+                }
+            };
+            if from.ip() == peer {
+                return Ok((read, from));
+            }
+        }
+    }
+
+    pub(super) fn can_change_peer_port(&self) -> bool {
+        match &self.0 {
+            PacketSocket::Direct { .. } => true,
+            PacketSocket::Via { relay, .. } => match relay.as_ref() {
+                PacketRelay::GostRelay(_) => false,
+                PacketRelay::Stream(stream) => !matches!(
+                    stream.writer,
+                    StreamWriter::Vmess(VmessUdpWriter { mode: VmessUdpMode::Plain, .. })
+                ),
+                _ => true,
+            },
+        }
+    }
+
     pub(crate) async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         match &mut self.0 {
             PacketSocket::Direct { socket, server } => loop {

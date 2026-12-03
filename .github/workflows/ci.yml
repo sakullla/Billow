@@ -46,7 +46,7 @@ jobs:
           workspaces: |
             src-tauri -> target
             native-kernel -> target
-      - run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+      - run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib
       - name: Smoke test Windows DHCP and system hosts
         if: runner.os == 'Windows'
         run: cargo test --manifest-path native-kernel/Cargo.toml --locked -p billow-kernel --lib windows_dns_ -- --include-ignored --test-threads=1 --nocapture

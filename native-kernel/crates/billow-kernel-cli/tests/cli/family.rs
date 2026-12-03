@@ -15,26 +15,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener as TokioListener;
 
-fn free_port() -> u16 {
-    // Kernel listener ports come from a range the OS does not use for
-    // ephemeral binds (macOS and Linux pick `bind(0)` ports above 32,000), so a
-    // peer's `bind(0)` cannot grab a just-released port before the kernel
-    // binds it. The registry keeps the number unique within this process; a
-    // busy slot is skipped.
-    static PORTS: std::sync::Mutex<Option<std::collections::BTreeSet<u16>>> =
-        std::sync::Mutex::new(None);
-    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(24_000);
-    loop {
-        let slot = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let port = 24_000 + slot.wrapping_sub(24_000) % 8_000;
-        let mut ports = PORTS.lock().unwrap_or_else(|p| p.into_inner());
-        let ports = ports.get_or_insert_with(std::collections::BTreeSet::new);
-        if !ports.contains(&port) && TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            ports.insert(port);
-            return port;
-        }
-    }
-}
+use super::free_port;
 
 fn spawn_echo() -> (u16, Arc<AtomicU64>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
