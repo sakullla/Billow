@@ -211,6 +211,18 @@ pub struct GrpcSettings {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpMaskSettings {
+    pub method: http::Method,
+    pub paths: Vec<String>,
+    pub headers: Vec<(http::HeaderName, Vec<http::HeaderValue>)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct H2MaskSettings {
+    pub uris: Vec<http::Uri>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Socks5Outbound {
     pub server: String,
     pub port: u16,
@@ -320,6 +332,8 @@ pub enum VlessNetwork {
     Tcp,
     Ws(WsSettings),
     Grpc(Arc<GrpcSettings>),
+    Http(Arc<HttpMaskSettings>),
+    H2(Arc<H2MaskSettings>),
 }
 
 /// The TLS-layer security mode shared by the outbounds whose pinned type
@@ -415,6 +429,8 @@ pub enum VmessNetwork {
     Tcp,
     Ws(WsSettings),
     Grpc(Arc<GrpcSettings>),
+    Http(Arc<HttpMaskSettings>),
+    H2(Arc<H2MaskSettings>),
     /// `network: mkcp` / `kcp` plus the `mkcp-opts` block.
     Mkcp(MkcpOptions),
     /// `network: mekya` plus the `mekya-opts` block (whose KCP settings run
@@ -2533,6 +2549,81 @@ impl<'a> Entry<'a> {
         }))
     }
 
+    fn http_mask_settings(&mut self) -> Result<Arc<HttpMaskSettings>, ConfigError> {
+        const KEY: &str = "http-opts";
+        let empty = serde_yaml::Mapping::new();
+        let block = self.block(KEY)?.unwrap_or(&empty);
+        let method = block_string(self, KEY, block, "method")?;
+        let method = if method.is_empty() {
+            http::Method::GET
+        } else {
+            method
+                .parse()
+                .map_err(|err| self.invalid(format!("option 'http-opts.method': {err}")))?
+        };
+        let paths = block_string_list(self, KEY, block, "path")?
+            .iter()
+            .map(|path| crate::outbound::http_mask::escape_path(path))
+            .collect();
+        let mut headers = Vec::new();
+        if let Some(value) = block
+            .get(serde_yaml::Value::String("headers".into()))
+            .filter(|v| !v.is_null())
+        {
+            let mapping = value
+                .as_mapping()
+                .ok_or_else(|| self.invalid("option 'http-opts.headers' must be a mapping"))?;
+            for name in mapping.keys() {
+                let name = name.as_str().ok_or_else(|| {
+                    self.invalid("option 'http-opts.headers' names must be strings")
+                })?;
+                let key = http::HeaderName::from_bytes(name.as_bytes()).map_err(|err| {
+                    self.invalid(format!("option 'http-opts.headers.{name}': {err}"))
+                })?;
+                let values = block_string_list(self, "http-opts.headers", mapping, name)?
+                    .into_iter()
+                    .map(|value| {
+                        http::HeaderValue::from_str(&value).map_err(|err| {
+                            self.invalid(format!("option 'http-opts.headers.{name}': {err}"))
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                headers.push((key, values));
+            }
+        }
+        Ok(Arc::new(HttpMaskSettings {
+            method,
+            paths,
+            headers,
+        }))
+    }
+
+    fn h2_mask_settings(&mut self) -> Result<Arc<H2MaskSettings>, ConfigError> {
+        const KEY: &str = "h2-opts";
+        let empty = serde_yaml::Mapping::new();
+        let block = self.block(KEY)?.unwrap_or(&empty);
+        let mut hosts = block_string_list(self, KEY, block, "host")?;
+        if hosts.is_empty() {
+            hosts.push("www.example.com".to_owned());
+        }
+        let path =
+            crate::outbound::http_mask::escape_path(&block_string(self, KEY, block, "path")?);
+        let uris = hosts
+            .into_iter()
+            .map(|host| {
+                http::Uri::builder()
+                    .scheme("https")
+                    .authority(host)
+                    .path_and_query(path.as_str())
+                    .build()
+                    .map_err(|err| {
+                        self.invalid(format!("option 'h2-opts.host' or 'h2-opts.path': {err}"))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Arc::new(H2MaskSettings { uris }))
+    }
+
     /// Reject every key this proxy's parser did not honour.
     ///
     /// `mihomo_options` is the option table of the pinned type: a key that is
@@ -3574,8 +3665,10 @@ fn parse_vless(entry: &mut Entry<'_>) -> Result<VlessOutbound, ConfigError> {
     let network = match network.as_str() {
         "tcp" => VlessNetwork::Tcp,
         "ws" => VlessNetwork::Ws(ws),
+        "http" => VlessNetwork::Http(entry.http_mask_settings()?),
+        "h2" => VlessNetwork::H2(entry.h2_mask_settings()?),
         "grpc" => VlessNetwork::Grpc(entry.grpc_settings(&server, port, tls_settings.sni.as_deref())?),
-        other => return Err(entry.unsupported(format!("option 'network' value '{other}' is not implemented (tcp, ws, grpc)"))),
+        other => return Err(entry.unsupported(format!("option 'network' value '{other}' is not implemented (tcp, ws, http, h2, grpc)"))),
     };
     if flow.is_some() && (!tls || !matches!(network, VlessNetwork::Tcp)) {
         return Err(entry.unsupported("option 'flow' value 'xtls-rprx-vision' requires TCP with tls: true"));
@@ -4219,12 +4312,14 @@ fn parse_vmess(entry: &mut Entry<'_>) -> Result<VmessOutbound, ConfigError> {
     let network = match network_name.as_str() {
         "tcp" => VmessNetwork::Tcp,
         "ws" => VmessNetwork::Ws(ws),
+        "http" => VmessNetwork::Http(entry.http_mask_settings()?),
+        "h2" => VmessNetwork::H2(entry.h2_mask_settings()?),
         "grpc" => VmessNetwork::Grpc(entry.grpc_settings(&server, port, tls_settings.sni.as_deref())?),
         "mkcp" | "kcp" => VmessNetwork::Mkcp(parse_mkcp_options(entry)?),
         "mekya" => VmessNetwork::Mekya(parse_mekya_options(entry)?),
         other => {
             return Err(entry.unsupported(format!(
-                "option 'network' value '{other}' is not implemented (tcp, ws, grpc, mkcp, mekya)"
+                "option 'network' value '{other}' is not implemented (tcp, ws, http, h2, grpc, mkcp, mekya)"
             )))
         }
     };

@@ -284,6 +284,13 @@ Two checked-in files describe what the Rust kernel does with the pinned version:
   rejection, plus inline ECH with Hysteria2. See
   [the loopback measurements](evidence/2026-12-04-ech-client.json).
 
+  `tool/kernel-compat/peer-tests.sh legacy_http_transports` uses a controlled
+  HTTP front to compare Rust and Mihomo VLESS/VMess requests and forwards the
+  bodies to the pinned inbounds. Both clients carry TCP and UDP in the HTTP/1.1
+  cases. The HTTP/2 cases compare TCP requests and verify one PUT for each Rust
+  UDP association. In the reference UDP experiment the pinned client opened
+  two PUT streams for one association and the return datagram timed out.
+
   T13 removed the first `sudoku` port, an unlabelled GPL-3.0 derivative of the
   pinned `transport/sudoku`, and kept the clean-room `mieru` client.
   `evidence/t13-a3-sudoku-removal.md` records the deletion inventory, the grep

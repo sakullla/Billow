@@ -35,6 +35,8 @@ use billow_kernel::{Kernel, Limits};
 
 #[allow(dead_code)]
 mod common;
+#[path = "mihomo_peers/http_transports.rs"]
+mod http_transports;
 
 /// Set `KC_KERNEL_LOG=1` to see the kernel's own warnings (an outbound dial
 /// failure is logged there, which is what a failing case needs).
@@ -157,14 +159,6 @@ fn start_mihomo(
     rule: &str,
     socks_port: Option<u16>,
 ) -> Option<Mihomo> {
-    let dir = std::env::temp_dir().join(format!(
-        "billow-peers-{}-{}",
-        std::process::id(),
-        free_port()
-    ));
-    std::fs::create_dir_all(&dir).ok()?;
-    std::fs::copy(certs.join("cert.pem"), dir.join("cert.pem")).ok()?;
-    std::fs::copy(certs.join("key.pem"), dir.join("key.pem")).ok()?;
     let listeners = listeners
         .replace("CERT", "cert.pem")
         .replace("KEY", "key.pem");
@@ -175,6 +169,19 @@ fn start_mihomo(
         "mixed-port: {}\n{socks_line}log-level: debug\nproxies:\n  - {{name: sink-http, type: http, server: 127.0.0.1, port: {sink_port}}}\n  - {{name: sink-direct, type: direct}}\nrules:\n  - {rule}\nlisteners:\n{listeners}",
         free_port()
     );
+    let expected = listener_ports(listeners.as_str());
+    spawn_mihomo(bin, certs, config, &expected)
+}
+
+fn spawn_mihomo(bin: PathBuf, certs: PathBuf, config: String, expected: &[u16]) -> Option<Mihomo> {
+    let dir = std::env::temp_dir().join(format!(
+        "billow-peers-{}-{}",
+        std::process::id(),
+        free_port()
+    ));
+    std::fs::create_dir_all(&dir).ok()?;
+    std::fs::copy(certs.join("cert.pem"), dir.join("cert.pem")).ok()?;
+    std::fs::copy(certs.join("key.pem"), dir.join("key.pem")).ok()?;
     std::fs::write(dir.join("config.yaml"), &config).ok()?;
     // The peer's own output is kept next to its config; a failing case prints
     // it, so a mismatch is diagnosed from the peer's view instead of guessing.
@@ -189,12 +196,11 @@ fn start_mihomo(
         .stderr(Stdio::from(stderr))
         .spawn()
         .ok()?;
-    let mihomo = Mihomo {
+    let mut mihomo = Mihomo {
         child,
         dir,
-        config: config.clone(),
+        config,
     };
-    let expected = listener_ports(listeners.as_str());
     for _ in 0..200 {
         if expected
             .iter()
@@ -202,8 +208,12 @@ fn start_mihomo(
         {
             return Some(mihomo);
         }
+        if mihomo.child.try_wait().ok().flatten().is_some() {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(25));
     }
+    eprintln!("Mihomo failed to open listeners {expected:?}:\n{}", mihomo.log());
     None
 }
 

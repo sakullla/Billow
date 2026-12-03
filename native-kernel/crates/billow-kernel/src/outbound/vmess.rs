@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::tls::ClientTls;
-use super::{connect_tcp, grpc, handshake, tls, ws, BoxStream, DialError, DialSetup, Dialed, Target};
+use super::{connect_tcp, grpc, handshake, http_mask, tls, ws, BoxStream, DialError, DialSetup, Dialed, Target};
 use crate::keys::md5;
 use crate::proxies::{VmessCipher, VmessNetwork, VmessOutbound};
 
@@ -995,78 +995,85 @@ async fn dial_command(
             ),
         }
     };
-    let stream: BoxStream = match &option.network {
-        VmessNetwork::Grpc(_) => unreachable!("gRPC opens its own carrier"),
-        VmessNetwork::Mekya(_) => stream,
-        VmessNetwork::Mkcp(_) | VmessNetwork::Ws(_) => {
-            if option.tls {
-                Box::new(
-                    tls::wrap_stream(stream, &option.server, &option.tls_settings, tls)
-                        .await
-                        .map_err(|e| handshake("vmess tls", e))?,
-                )
-            } else {
-                stream
-            }
-        }
-        VmessNetwork::Tcp => {
-            if let Some(mirror) = &option.tlsmirror {
-                Box::new(
-                    super::tlsmirror::wrap(
-                        stream,
-                        &option.server,
-                        &option.tls_settings,
-                        tls,
-                        mirror,
-                    )
-                    .await
-                    .map_err(|e| handshake("vmess tlsmirror", e))?,
-                )
-            } else if option.tls {
-                Box::new(
-                    tls::wrap_stream(stream, &option.server, &option.tls_settings, tls)
-                        .await
-                        .map_err(|e| handshake("vmess tls", e))?,
-                )
-            } else {
-                stream
-            }
-        }
-    };
+    let stream = open_transport(stream, option, tls).await?;
 
-    let setup =
-        if via.len() <= 1 && matches!(option.network, VmessNetwork::Tcp | VmessNetwork::Ws(_)) {
-            DialSetup::Fresh
-        } else {
-            DialSetup::Unknown
-        };
+    let setup = if via.len() <= 1
+        && !matches!(
+            option.network,
+            VmessNetwork::Mkcp(_) | VmessNetwork::Mekya(_)
+        ) {
+        DialSetup::Fresh
+    } else {
+        DialSetup::Unknown
+    };
     let (stream, response) = start_session(stream, option, target, command).await?;
     Ok((stream, server, response, setup))
 }
 
-pub(super) async fn connect_over_grpc(
+pub(super) async fn connect_stream(
     stream: BoxStream,
     option: &VmessOutbound,
     target: &Target,
     tls: &ClientTls,
 ) -> Result<BoxStream, DialError> {
-    let VmessNetwork::Grpc(settings) = &option.network else {
-        unreachable!("gRPC hop")
-    };
-    let address = Target {
-        host: option.server.clone(),
-        port: option.port,
-    };
-    let stream = grpc::over_stream(
-        settings,
-        &address,
-        option.tls.then_some(&option.tls_settings),
-        stream,
-        tls,
-    )
-    .await?;
+    let stream = open_transport(stream, option, tls).await?;
     let (stream, _) = start_session(stream, option, target, COMMAND_TCP).await?;
     Ok(Box::new(stream))
+}
+
+async fn open_transport(
+    stream: BoxStream,
+    option: &VmessOutbound,
+    tls: &ClientTls,
+) -> Result<BoxStream, DialError> {
+    let secure = option.tls.then_some(&option.tls_settings);
+    if let Some(mirror) = option.tlsmirror.as_ref().filter(|_| {
+        matches!(
+            &option.network,
+            VmessNetwork::Tcp | VmessNetwork::Http(_) | VmessNetwork::H2(_)
+        )
+    }) {
+        let mut h2_tls;
+        let settings = if matches!(&option.network, VmessNetwork::H2(_)) {
+            h2_tls = option.tls_settings.clone();
+            h2_tls.alpn = vec!["h2".into()];
+            &h2_tls
+        } else {
+            &option.tls_settings
+        };
+        let stream: BoxStream = Box::new(
+            super::tlsmirror::wrap(stream, &option.server, settings, tls, mirror)
+                .await
+                .map_err(|e| handshake("vmess tlsmirror", e))?,
+        );
+        if let VmessNetwork::H2(settings) = &option.network {
+            return http_mask::h2(stream, &option.server, settings, None, tls).await;
+        }
+        return Ok(stream);
+    }
+    match &option.network {
+        VmessNetwork::Grpc(settings) => {
+            let address = Target {
+                host: option.server.clone(),
+                port: option.port,
+            };
+            return grpc::over_stream(settings, &address, secure, stream, tls).await;
+        }
+        VmessNetwork::Mekya(_) => return Ok(stream),
+        VmessNetwork::H2(settings) => {
+            return http_mask::h2(stream, &option.server, settings, secure, tls).await;
+        }
+        _ => {}
+    }
+    if let Some(settings) = secure {
+        Ok(Box::new(
+            tls::wrap_stream(stream, &option.server, settings, tls)
+                .await
+                .map_err(|e| handshake("vmess tls", e))?,
+        ))
+    } else {
+        Ok(stream)
+    }
 }
 
 async fn start_session(
@@ -1095,19 +1102,25 @@ async fn start_session(
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     let sealed = seal_header(&key, &header, unix);
-    if let VmessNetwork::Ws(settings) = &option.network {
-        let host = option.tls_settings.sni.as_deref().unwrap_or(&option.server);
-        stream = Box::new(
-            ws::connect_with_prefix(stream, host, settings, &sealed)
+    match &option.network {
+        VmessNetwork::Ws(settings) => {
+            let host = option.tls_settings.sni.as_deref().unwrap_or(&option.server);
+            stream = Box::new(
+                ws::connect_with_prefix(stream, host, settings, &sealed)
+                    .await
+                    .map_err(|e| handshake("vmess ws", e))?,
+            );
+        }
+        VmessNetwork::Http(settings) => {
+            stream = http_mask::http(stream, &option.server, settings, &sealed).await?;
+        }
+        _ => {
+            stream
+                .write_all(&sealed)
                 .await
-                .map_err(|e| handshake("vmess ws", e))?,
-        );
-    } else {
-        stream
-            .write_all(&sealed)
-            .await
-            .map_err(|e| handshake("vmess", e))?;
-        stream.flush().await.map_err(|e| handshake("vmess", e))?;
+                .map_err(|e| handshake("vmess", e))?;
+            stream.flush().await.map_err(|e| handshake("vmess", e))?;
+        }
     }
     // TCP reads the response header now (the pinned client does it on its
     // first read, and the header precedes the first payload byte). The packet

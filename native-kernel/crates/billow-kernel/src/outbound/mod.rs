@@ -15,8 +15,10 @@ pub mod blake3;
 pub mod easytier;
 pub mod gost_relay;
 pub(crate) mod grpc;
+mod h2_stream;
 pub mod h3;
 pub mod http;
+pub(crate) mod http_mask;
 pub(crate) mod http_probe;
 pub mod hysteria;
 pub mod hysteria2;
@@ -406,6 +408,10 @@ fn supports_stream_transport(proxy: &Proxy) -> bool {
             | Protocol::Snell(_)
             | Protocol::Anytls(_)
             | Protocol::Vless(_)
+            | Protocol::Vmess(crate::proxies::VmessOutbound {
+                network: crate::proxies::VmessNetwork::Http(_) | crate::proxies::VmessNetwork::H2(_),
+                ..
+            })
     )
 }
 
@@ -432,8 +438,8 @@ async fn dial_over(
         Protocol::Trojan(option) if proxy.protocol.grpc().is_some() => {
             trojan::start(stream, option, target, 1, tls).await?
         }
-        Protocol::Vmess(option) if proxy.protocol.grpc().is_some() => {
-            vmess::connect_over_grpc(stream, option, target, tls).await?
+        Protocol::Vmess(option) if supports_stream_transport(proxy) => {
+            vmess::connect_stream(stream, option, target, tls).await?
         }
         _ => return Err(exit_over_stream_error(proxy)),
     };
@@ -2022,8 +2028,11 @@ mod tests {
         assert_eq!(v6.len(), 19);
     }
 
+    static DEFAULT_INTERFACE_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn default_interface_can_be_installed_and_cleared() {
+        let _guard = DEFAULT_INTERFACE_TEST.lock().await;
         let interface = "billow-missing";
         set_default_interface(Some(interface.to_string()));
         assert_eq!(default_interface().as_deref(), Some(interface));
@@ -2056,6 +2065,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn direct_loopback_dial_bypasses_the_process_interface() {
+        let _guard = DEFAULT_INTERFACE_TEST.lock().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         set_default_interface(Some("en0".to_string()));
@@ -2067,30 +2077,23 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn blocking_udp_helper_stays_blocking_and_binds_the_interface() {
+    fn blocking_socket_helpers_use_the_process_interface() {
+        let _guard = DEFAULT_INTERFACE_TEST.blocking_lock();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
         set_default_interface(Some("lo0".to_string()));
         let socket = udp_socket_std_blocking(
             "0.0.0.0:0".parse().unwrap(),
             &DialerOptions::default(),
         );
+        let stream = tcp_stream_std_blocking(addr, Duration::from_secs(2));
         set_default_interface(None);
         let socket = socket.expect("blocking UDP bind with the interface");
         use std::os::fd::AsRawFd;
         let flags = unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_GETFL) };
         assert!(flags >= 0);
         assert_eq!(flags & libc::O_NONBLOCK, 0, "mKCP needs blocking reads");
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn blocking_tcp_helper_connects_on_the_process_interface() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let accept = std::thread::spawn(move || listener.accept().unwrap().0);
-        set_default_interface(Some("lo0".to_string()));
-        let stream = tcp_stream_std_blocking(addr, Duration::from_secs(2));
-        set_default_interface(None);
-        let _peer = accept.join().unwrap();
-        assert!(stream.is_ok(), "{stream:?}");
+        let _stream = stream.expect("blocking TCP connect with the interface");
+        let _peer = listener.accept().unwrap();
     }
 }

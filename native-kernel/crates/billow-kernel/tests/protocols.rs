@@ -355,15 +355,22 @@ fn start_kernel(
     limits: Limits,
 ) -> Result<(Kernel, String), (billow_kernel::StartError, String)> {
     let path = config_dir.join("kernel.yaml");
-    let yaml = format!(
-        "mixed-port: {}\nlog-level: warn\nproxies:\n{proxies}rules:\n  - 'MATCH,{rule_target}'\n",
-        free_port()
-    );
-    std::fs::write(&path, &yaml).unwrap();
-    match Kernel::start(&path, None, limits) {
-        Ok((kernel, _)) => Ok((kernel, yaml)),
-        Err(e) => Err((e, yaml)),
+    for attempt in 1..=3 {
+        let port = free_port();
+        let yaml = format!(
+            "mixed-port: {port}\nlog-level: warn\nproxies:\n{proxies}rules:\n  - 'MATCH,{rule_target}'\n",
+        );
+        std::fs::write(&path, &yaml).unwrap();
+        match Kernel::start(&path, None, limits) {
+            Ok((kernel, _)) => return Ok((kernel, yaml)),
+            Err(billow_kernel::StartError::Bind { addr, source })
+                if addr.port() == port
+                    && source.kind() == io::ErrorKind::AddrInUse
+                    && attempt < 3 => {}
+            Err(error) => return Err((error, yaml)),
+        }
     }
+    unreachable!("the last listener bind attempt returns its result")
 }
 
 fn scratch(name: &str) -> PathBuf {

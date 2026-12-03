@@ -1201,6 +1201,21 @@ records each family at the status the kernel actually reaches: `implemented`,
 `partial` (with the missing options named) or `unimplemented`; none can be
 reported as compatible.
 
+### HTTP/1.1 and HTTP/2 transports
+
+VLESS and VMess support `network: http` and `network: h2` for TCP and
+UDP, including through `dialer-proxy`. Both work over TLS or cleartext.
+The HTTP/1.1 transport puts the first proxy request in the HTTP body and
+then forwards raw bytes. `http-opts` selects the method, request paths and
+header values. If several paths or values are supplied, one is chosen
+per connection.
+
+The HTTP/2 transport uses a PUT stream with `Accept-Encoding: identity`.
+`h2-opts.host` supplies the list of request authorities, with
+`www.example.com` as the default, and `h2-opts.path` defaults to `/`.
+TLS uses ALPN `h2` and keeps the configured certificate verification and
+ECH behavior. The HTTP/2 connection is released with the tunnel.
+
 ### gRPC transport
 
 Trojan, VLESS and VMess support `network: grpc` for TCP and UDP. Trojan
@@ -1267,7 +1282,7 @@ Every option a proxy entry contains must be one this kernel honours: the
 loader reads only implemented keys and rejects the rest with the key named.
 With the pinned option tables that means the trojan/vless `smux` block,
 `restls-opts`, `reality-opts`,
-`http-opts`, `h2-opts`, `xhttp-opts`, a non-AEAD `ss-opts.method`, `plugin`/`plugin-opts`,
+`xhttp-opts`, a non-AEAD `ss-opts.method`, `plugin`/`plugin-opts`,
 `client-fingerprint` (accepted as a documented rustls approximation, counted as
 a residual rather than parity), vless `flow`/`reality-opts`/`shadow-tls-opts`/
 `restls-opts`/`jls-opts`, anytls `shadow-tls-opts: version 3`/`restls-opts`
@@ -1405,7 +1420,7 @@ passes `*-param` to the plugin that defines it (`protocol-param` names the user
 id/key for `auth_aes128_*`/`auth_chain_*`, `obfs-param` the HTTP host/body and
 the TLS SNI). Their
 unimplemented options (`udp: true`, `packet-addr`, `xudp`, `packet-encoding`,
-`global-padding`, `authenticated-length`, `h2-opts`/`http-opts`,
+`global-padding`, `authenticated-length`,
 `reality-opts`/`shadow-tls-opts`/`restls-opts`/`jls-opts`,
 snell `version: 4-6`/`reuse`/`mode`,
 and the snell obfs `tls` mode) are rejected with the key named. Keys the pinned type does not declare at all
@@ -1419,10 +1434,8 @@ same keys are ignored on a type whose option table does not declare them
 default) as security modes, while ShadowTLS version 3 stays a registered
 rejection with the field named.
 
-A transport block for a transport the configuration did not select
-(`grpc-opts`, `http-opts`, `h2-opts`, `xhttp-opts` with `network: tcp|ws`) is
-ignored by Mihomo even when it has content, so it is accepted here too; the
-selected transport itself (`network: grpc|http|h2|xhttp`) is rejected.
+A transport block for a transport the configuration did not select is ignored
+even when it has content. VLESS `network: xhttp` is still rejected by name.
 
 `tool/kernel-compat/option-probe.mjs` runs the matrix against the pinned
 Mihomo `-t`: every no-op form (including unknown keys and disabled switches

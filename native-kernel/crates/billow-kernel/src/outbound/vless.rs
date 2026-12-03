@@ -13,7 +13,7 @@ use std::{net::SocketAddr, time::Duration};
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use super::{connect_tcp, grpc, handshake, tls, ws, BoxStream, DialError, DialSetup, Dialed, Target};
+use super::{connect_tcp, grpc, handshake, http_mask, tls, ws, BoxStream, DialError, DialSetup, Dialed, Target};
 use crate::proxies::{GrpcSettings, Proxy, VlessNetwork, VlessOutbound};
 
 use super::tls::ClientTls;
@@ -145,6 +145,17 @@ pub(super) async fn open_transport(
         .await?;
         return send_header(stream, header).await;
     }
+    if let VlessNetwork::H2(settings) = &option.network {
+        let stream = http_mask::h2(
+            stream,
+            &option.server,
+            settings,
+            option.tls.then_some(&option.tls_settings),
+            tls,
+        )
+        .await?;
+        return send_header(stream, header).await;
+    }
     let stream: BoxStream = if option.tls {
         Box::new(
             tls::wrap_stream(stream, &option.server, &option.tls_settings, tls)
@@ -154,14 +165,19 @@ pub(super) async fn open_transport(
     } else {
         stream
     };
-    let VlessNetwork::Ws(ws_settings) = &option.network else {
-        return send_header(stream, header).await;
-    };
-    let host = option.tls_settings.sni.as_deref().unwrap_or(&option.server);
-    let tunnel = ws::connect_with_prefix(stream, host, ws_settings, header)
-        .await
-        .map_err(|e| handshake("vless ws", e))?;
-    Ok(Box::new(tunnel))
+    match &option.network {
+        VlessNetwork::Ws(settings) => {
+            let host = option.tls_settings.sni.as_deref().unwrap_or(&option.server);
+            let tunnel = ws::connect_with_prefix(stream, host, settings, header)
+                .await
+                .map_err(|e| handshake("vless ws", e))?;
+            Ok(Box::new(tunnel))
+        }
+        VlessNetwork::Http(settings) => {
+            http_mask::http(stream, &option.server, settings, header).await
+        }
+        _ => send_header(stream, header).await,
+    }
 }
 
 pub(super) async fn dial_grpc(

@@ -1037,6 +1037,7 @@ fn noop_option_forms_mihomo_accepts_are_loaded() {
         ("trojan", "server: 127.0.0.1, port: 1, password: p", "grpc-opts: {grpc-service-name: svc}"),
         ("trojan", "server: 127.0.0.1, port: 1, password: p, network: ws, ws-opts: {path: /ws}", "http-opts: {path: [/x]}"),
         ("vless", "server: 127.0.0.1, port: 1, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68", "h2-opts: {host: [h.example]}"),
+        ("vless", "server: 127.0.0.1, port: 1, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, network: h2", "h2-opts: {url: /ignored}"),
         ("trojan", "server: 127.0.0.1, port: 1, password: p", "ech-opts: {enable: false}"),
         ("trojan", "server: 127.0.0.1, port: 1, password: p", "smux: {enabled: false}"),
         ("trojan", "server: 127.0.0.1, port: 1, password: p", "ss-opts: {}"),
