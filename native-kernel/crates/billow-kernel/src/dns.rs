@@ -13,7 +13,7 @@
 //!   `nameserver-policy`, `proxy-server-nameserver`, `direct-nameserver` and
 //!   their policies; `respect-rules` routes UDP, TCP, TLS, QUIC and HTTPS through
 //!   the rule/proxy path.
-//! - UDP, TCP, DoT, DoQ, and DoH over HTTP/1.1 or HTTP/3. TLS upstreams
+//! - UDP, TCP, DoT, DoQ, and DoH over HTTP/1.1, HTTP/2 or HTTP/3. TLS upstreams
 //!   keep SNI separate from the optional certificate verification name.
 //! - `enhanced-mode` normal / redir-host / fake-ip, `fake-ip-range`(6),
 //!   `fake-ip-filter`(mode blacklist/whitelist), `fake-ip-ttl`, fake-ip pool
@@ -51,6 +51,7 @@ use crate::outbound::tls::ClientTls;
 use crate::proxies::IpVersion;
 
 mod cache;
+mod doh;
 mod stream_pool;
 mod system;
 use cache::Resolver;
@@ -2480,6 +2481,7 @@ pub struct DnsService {
     proxy_policies: Vec<PolicyGroup>,
     cache: cache::Cache,
     streams: Arc<StreamPool>,
+    doh_sessions: Arc<StreamPool<doh::SessionSlot>>,
     enhancer: Mutex<Enhancer>,
     fake_ip_path: Mutex<Option<PathBuf>>,
     hosts: Arc<HostsTable>,
@@ -2641,6 +2643,7 @@ impl DnsService {
             proxy_policies,
             cache: cache::Cache::new(config.cache_max_size),
             streams: Arc::default(),
+            doh_sessions: Arc::default(),
             enhancer: Mutex::new(enhancer),
             fake_ip_path: Mutex::new(fake_ip_path),
             hosts,
@@ -2777,11 +2780,13 @@ impl DnsService {
     pub(crate) fn reclaim_expired_cache(&self) {
         self.cache.reclaim_expired();
         self.streams.reclaim_expired();
+        self.doh_sessions.reclaim_expired();
     }
 
     pub fn clear_cache(&self) {
         self.cache.clear();
         self.streams.clear();
+        self.doh_sessions.clear();
     }
 
     /// Pinned `preHandleMetadata`: rebuild the destination from a mapped IP
@@ -3187,6 +3192,7 @@ impl DnsService {
             ipv6_timeout: self.ipv6_timeout,
             tls: self.tls.clone(),
             streams: self.streams.clone(),
+            doh_sessions: self.doh_sessions.clone(),
             route: self.route.read().ok().and_then(|slot| slot.clone()),
             listen: self.listen,
             fake_ranges: self.fake_ranges,
@@ -3592,6 +3598,7 @@ struct ExchangeContext {
     ipv6_timeout: Duration,
     tls: Arc<ClientTls>,
     streams: Arc<StreamPool>,
+    doh_sessions: Arc<StreamPool<doh::SessionSlot>>,
     route: Option<Arc<dyn DnsRoute>>,
     listen: Option<SocketAddr>,
     fake_ranges: [Option<IpNet>; 2],
@@ -4050,51 +4057,7 @@ impl ExchangeContext {
         restore_dns_id(body, raw, "DoH")
     }
 
-    async fn exchange_doh(
-        &self,
-        server: &NameServer,
-        addr: SocketAddr,
-        raw: &[u8],
-    ) -> Result<Vec<u8>, String> {
-        let stream = self.stream_for(server, addr).await?;
-        let mut stream: RouteStreamBox = if server.plain_http {
-            stream
-        } else {
-            let settings = crate::proxies::TlsSettings {
-                alpn: vec!["http/1.1".to_string()],
-                ..server.tls_settings()
-            };
-            Box::new(
-                crate::outbound::tls::wrap_stream(
-                    WrapStream(stream),
-                    &server.host,
-                    &settings,
-                    &self.tls,
-                )
-                .await
-                .map_err(|e| format!("TLS to {}: {e}", server.address()))?,
-            )
-        };
-        let host_header = if server.port == if server.plain_http { 80 } else { 443 } {
-            server.host.clone()
-        } else {
-            format!("{}:{}", server.host, server.port)
-        };
-        let path = doh_request_path(server, raw);
-        let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/dns-message\r\nUser-Agent:\r\nConnection: close\r\n\r\n"
-        );
-        stream
-            .write_all(request.as_bytes())
-            .await
-            .map_err(|e| format!("DoH request: {e}"))?;
-        let mut response = Vec::new();
-        stream
-            .read_to_end(&mut response)
-            .await
-            .map_err(|e| format!("DoH response: {e}"))?;
-        restore_dns_id(parse_http_body(&response)?, raw, "DoH")
-    }
+
 }
 
 async fn framed_round_trip(stream: &mut RouteStreamBox, query: &[u8]) -> Result<Vec<u8>, String> {
@@ -4275,69 +4238,6 @@ fn base64_url(input: &[u8]) -> String {
         }
     }
     out
-}
-
-fn parse_http_body(response: &[u8]) -> Result<Vec<u8>, String> {
-    let head_end = response
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .ok_or_else(|| "DoH response has no header terminator".to_string())?;
-    let head = String::from_utf8_lossy(&response[..head_end]);
-    let mut lines = head.split("\r\n");
-    let status = lines
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| "DoH response has no status line".to_string())?;
-    if status != 200 {
-        return Err(format!("DoH server answered HTTP {status}"));
-    }
-    let mut chunked = false;
-    let mut content_length = None;
-    for line in lines {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        match name.trim().to_ascii_lowercase().as_str() {
-            "transfer-encoding" if value.trim().eq_ignore_ascii_case("chunked") => chunked = true,
-            "content-length" => content_length = value.trim().parse::<usize>().ok(),
-            _ => {}
-        }
-    }
-    let body = &response[head_end + 4..];
-    if chunked {
-        return decode_chunked(body);
-    }
-    match content_length {
-        Some(length) if body.len() >= length => Ok(body[..length].to_vec()),
-        Some(_) => Err("DoH response body is shorter than Content-Length".to_string()),
-        None => Ok(body.to_vec()),
-    }
-}
-
-fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    let mut cursor = 0usize;
-    loop {
-        let line_end = body[cursor..]
-            .windows(2)
-            .position(|window| window == b"\r\n")
-            .ok_or_else(|| "chunked body has no size line".to_string())?
-            + cursor;
-        let line = std::str::from_utf8(&body[cursor..line_end])
-            .map_err(|_| "chunked size is not ASCII".to_string())?;
-        let size = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)
-            .map_err(|e| format!("bad chunk size: {e}"))?;
-        cursor = line_end + 2;
-        if size == 0 {
-            return Ok(out);
-        }
-        if cursor + size + 2 > body.len() {
-            return Err("chunked body is truncated".to_string());
-        }
-        out.extend_from_slice(&body[cursor..cursor + size]);
-        cursor += size + 2;
-    }
 }
 
 // ---------------------------------------------------------------------------

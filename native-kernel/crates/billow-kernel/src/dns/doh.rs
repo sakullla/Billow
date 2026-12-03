@@ -1,0 +1,350 @@
+//! DNS-over-HTTPS on the already selected TCP route.
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use h2::client::SendRequest;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::Mutex;
+
+use super::{
+    doh_request_path, restore_dns_id, ExchangeContext, NameServer, RouteStreamBox, StreamKey,
+    WrapStream, DNS_MAX_MESSAGE,
+};
+
+pub(super) type SessionSlot = Arc<Mutex<SessionState>>;
+
+#[derive(Default)]
+pub(super) enum SessionState {
+    #[default]
+    Unknown,
+    Http1,
+    H2(Arc<H2Session>),
+}
+
+enum Negotiated {
+    Http1(RouteStreamBox),
+    H2(Arc<H2Session>),
+}
+
+pub(super) struct H2Session {
+    sender: SendRequest<Bytes>,
+    driver: tokio::task::JoinHandle<Result<(), h2::Error>>,
+}
+
+impl Drop for H2Session {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+
+impl H2Session {
+    async fn open(stream: RouteStreamBox) -> Result<Arc<Self>, String> {
+        let (sender, connection) = h2::client::Builder::new()
+            .max_header_list_size(64 * 1024)
+            .handshake(stream)
+            .await
+            .map_err(|e| format!("DoH HTTP/2 handshake: {e}"))?;
+        Ok(Arc::new(Self {
+            sender,
+            driver: tokio::spawn(connection),
+        }))
+    }
+
+    async fn exchange(&self, request: http::Request<()>) -> Result<Vec<u8>, H2Error> {
+        let mut sender = self.sender.clone().ready().await?;
+        let (response, _) = sender.send_request(request, true)?;
+        let response = response.await?;
+        if response.status() != http::StatusCode::OK {
+            return Err(H2Error::Response(format!(
+                "DoH HTTP/2 status {}",
+                response.status()
+            )));
+        }
+        let mut stream = response.into_body();
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.data().await {
+            let chunk = chunk?;
+            if chunk.len() > DNS_MAX_MESSAGE - body.len() {
+                return Err(H2Error::Response("DoH HTTP/2 DNS message too large".into()));
+            }
+            body.extend_from_slice(&chunk);
+            stream.flow_control().release_capacity(chunk.len())?;
+        }
+        Ok(body)
+    }
+}
+
+enum H2Error {
+    Transport(h2::Error),
+    Response(String),
+}
+
+impl From<h2::Error> for H2Error {
+    fn from(error: h2::Error) -> Self {
+        Self::Transport(error)
+    }
+}
+
+impl ExchangeContext {
+    async fn negotiate_doh(
+        &self,
+        server: &NameServer,
+        addr: SocketAddr,
+    ) -> Result<Negotiated, String> {
+        let stream = self.stream_for(server, addr).await?;
+        let settings = crate::proxies::TlsSettings {
+            alpn: vec!["h2".into(), "http/1.1".into()],
+            ..server.tls_settings()
+        };
+        let tls = crate::outbound::tls::wrap_stream(
+            WrapStream(stream),
+            &server.host,
+            &settings,
+            &self.tls,
+        )
+        .await
+        .map_err(|e| format!("TLS to {}: {e}", server.address()))?;
+        if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
+            H2Session::open(Box::new(tls)).await.map(Negotiated::H2)
+        } else {
+            Ok(Negotiated::Http1(Box::new(tls)))
+        }
+    }
+
+    async fn doh_connection(
+        &self,
+        slot: &SessionSlot,
+        server: &NameServer,
+        addr: SocketAddr,
+    ) -> Result<(Negotiated, bool), String> {
+        let mut state = slot.lock().await;
+        match &*state {
+            SessionState::H2(session) if !session.driver.is_finished() => {
+                return Ok((Negotiated::H2(session.clone()), true));
+            }
+            SessionState::Http1 => {
+                // HTTP/1 queries need separate connections. Avoid serializing
+                // their handshakes once the peer's preference is known.
+                drop(state);
+                let conn = self.negotiate_doh(server, addr).await?;
+                if let Negotiated::H2(session) = &conn {
+                    *slot.lock().await = SessionState::H2(session.clone());
+                }
+                return Ok((conn, false));
+            }
+            _ => {}
+        }
+        let conn = self.negotiate_doh(server, addr).await?;
+        *state = match &conn {
+            Negotiated::H2(session) => SessionState::H2(session.clone()),
+            Negotiated::Http1(_) => SessionState::Http1,
+        };
+        Ok((conn, false))
+    }
+
+    pub(super) async fn exchange_doh(
+        &self,
+        server: &NameServer,
+        addr: SocketAddr,
+        raw: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let authority = if server.host.contains(':') {
+            format!("[{}]:{}", server.host, server.port)
+        } else {
+            format!("{}:{}", server.host, server.port)
+        };
+        let path = doh_request_path(server, raw);
+        if server.plain_http {
+            return exchange_http1(self.stream_for(server, addr).await?, &authority, &path, raw)
+                .await;
+        }
+        // Routed upstreams must consult the current rule/group selection for
+        // each exchange. An unpooled slot releases its driver with the query.
+        let slot = StreamKey::for_server(server, addr, true)
+            .map(|key| self.doh_sessions.shared(key))
+            .unwrap_or_default();
+        let mut retried = false;
+        loop {
+            let (conn, reused) = self.doh_connection(&slot, server, addr).await?;
+            let session = match conn {
+                Negotiated::Http1(stream) => {
+                    return exchange_http1(stream, &authority, &path, raw).await
+                }
+                Negotiated::H2(session) => session,
+            };
+            let request = http::Request::get(format!("https://{authority}{path}"))
+                .version(http::Version::HTTP_2)
+                .header(http::header::ACCEPT, "application/dns-message")
+                .body(())
+                .map_err(|e| format!("DoH HTTP/2 request: {e}"))?;
+            let result = match session.exchange(request).await {
+                Ok(body) => restore_dns_id(body, raw, "DoH").map_err(H2Error::Response),
+                Err(error) => Err(error),
+            };
+            let failure = match result {
+                Ok(body) => return Ok(body),
+                Err(failure) => failure,
+            };
+            let mut state = slot.lock().await;
+            if matches!(&*state, SessionState::H2(old) if Arc::ptr_eq(old, &session)) {
+                *state = SessionState::Unknown;
+            }
+            match failure {
+                H2Error::Transport(err)
+                    if reused
+                        && !retried
+                        && (err.is_io()
+                            || err.is_go_away()
+                            || err.reason() == Some(h2::Reason::REFUSED_STREAM)) =>
+                {
+                    retried = true;
+                }
+                H2Error::Transport(err) => return Err(format!("DoH HTTP/2 exchange: {err}")),
+                H2Error::Response(message) => return Err(message),
+            }
+        }
+    }
+}
+
+async fn exchange_http1(
+    mut stream: RouteStreamBox,
+    authority: &str,
+    path: &str,
+    raw: &[u8],
+) -> Result<Vec<u8>, String> {
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nAccept: application/dns-message\r\nUser-Agent:\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|e| format!("DoH request: {e}"))?;
+    let body = read_http1_body(BufReader::new(stream)).await?;
+    restore_dns_id(body, raw, "DoH")
+}
+
+async fn http_line(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    let mut line = Vec::new();
+    let len = reader
+        .take(limit as u64 + 1)
+        .read_until(b'\n', &mut line)
+        .await
+        .map_err(|e| format!("DoH HTTP line: {e}"))?;
+    if len > limit || !line.ends_with(b"\r\n") {
+        return Err("DoH HTTP line is too large or incomplete".into());
+    }
+    line.truncate(len - 2);
+    Ok(line)
+}
+
+async fn read_http1_body(mut reader: impl AsyncBufRead + Unpin) -> Result<Vec<u8>, String> {
+    const HEAD_LIMIT: usize = 64 * 1024;
+    let status = http_line(&mut reader, HEAD_LIMIT).await?;
+    let mut remaining = HEAD_LIMIT - status.len() - 2;
+    let status = String::from_utf8_lossy(&status);
+    if status.split_whitespace().nth(1) != Some("200") {
+        return Err(format!("DoH server answered {status}"));
+    }
+    let mut length = None;
+    let mut chunked = false;
+    loop {
+        let line = http_line(&mut reader, remaining).await?;
+        if line.is_empty() {
+            break;
+        }
+        remaining -= line.len() + 2;
+        let line = String::from_utf8_lossy(&line);
+        if let Some((key, value)) = line.split_once(':') {
+            if key.eq_ignore_ascii_case("content-length") {
+                length = Some(
+                    value
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|_| "invalid DoH Content-Length")?,
+                );
+            } else if key.eq_ignore_ascii_case("transfer-encoding") {
+                chunked = value
+                    .split(',')
+                    .any(|encoding| encoding.trim().eq_ignore_ascii_case("chunked"));
+            }
+        }
+    }
+    let mut body = Vec::new();
+    if chunked {
+        loop {
+            let line = http_line(&mut reader, HEAD_LIMIT).await?;
+            let line = std::str::from_utf8(&line).map_err(|_| "invalid DoH chunk size")?;
+            let digits = line.split(';').next().unwrap_or("").trim();
+            let chunk = usize::from_str_radix(digits, 16).map_err(|_| "bad DoH chunk size")?;
+            if chunk == 0 {
+                return Ok(body);
+            }
+            if chunk > DNS_MAX_MESSAGE - body.len() {
+                return Err("DoH DNS message too large".into());
+            }
+            let start = body.len();
+            body.resize(start + chunk, 0);
+            reader
+                .read_exact(&mut body[start..])
+                .await
+                .map_err(|e| format!("DoH chunk: {e}"))?;
+            let mut end = [0; 2];
+            reader
+                .read_exact(&mut end)
+                .await
+                .map_err(|e| format!("DoH chunk delimiter: {e}"))?;
+            if end != *b"\r\n" {
+                return Err("invalid DoH chunk delimiter".into());
+            }
+        }
+    }
+    if length.is_some_and(|len| len > DNS_MAX_MESSAGE) {
+        return Err("DoH DNS message too large".into());
+    }
+    let limit = length.unwrap_or(DNS_MAX_MESSAGE + 1);
+    reader
+        .take(limit as u64)
+        .read_to_end(&mut body)
+        .await
+        .map_err(|e| format!("DoH response: {e}"))?;
+    if length.is_some_and(|len| len != body.len()) {
+        return Err("incomplete DoH response body".into());
+    }
+    if body.len() > DNS_MAX_MESSAGE {
+        return Err("DoH DNS message too large".into());
+    }
+    Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn http1_body_enforces_dns_wire_limit_across_body_encodings() {
+        let header = |size| format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n");
+        let mut largest = header(DNS_MAX_MESSAGE).into_bytes();
+        largest.resize(largest.len() + DNS_MAX_MESSAGE, 0);
+        assert_eq!(
+            read_http1_body(largest.as_slice()).await.unwrap().len(),
+            DNS_MAX_MESSAGE
+        );
+
+        let mut until_close = b"HTTP/1.0 200 OK\r\n\r\n".to_vec();
+        until_close.resize(until_close.len() + DNS_MAX_MESSAGE + 1, 0);
+        for response in [
+            header(DNS_MAX_MESSAGE + 1).into_bytes(),
+            until_close,
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\nffff\r\n".to_vec(),
+        ] {
+            assert!(read_http1_body(response.as_slice())
+                .await
+                .unwrap_err()
+                .contains("too large"));
+        }
+    }
+}

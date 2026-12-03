@@ -73,6 +73,12 @@
     "cases": ["doh-rejects-mismatched-response-id", "h3-rejects-mismatched-response-id", "doh-bootstrap-restores-transaction-id", "h3-bootstrap-restores-transaction-id", "doq-bootstrap-restores-transaction-id"]
   },
   {
+    "id": "behavior/dns-https-transport",
+    "source": "dns/doh.go",
+    "verification": "Check HTTP/2 ALPN, concurrent streams on one connection, SOCKS destination, certificate isolation, HTTP errors, wire IDs, GOAWAY recovery, bootstrap and HTTP/1.1 response framing",
+    "cases": ["doh-h2-negotiates-and-multiplexes", "doh-h2-routed-domain", "doh-h2-isolates-certificate-policy", "doh-h2-status-and-transaction-id", "doh-h2-reconnects-after-goaway", "doh-h2-bootstrap-restores-id", "doh-http1-fallback-finishes-framed-body"]
+  },
+  {
     "id": "behavior/dns-respect-rules-udp",
     "source": "tunnel/dns_dialer.go",
     "verification": "Check DNS answers, SOCKS5 UDP receipts, fallback to fresh TCP rules on truncation, and the numeric-IP data route of DoQ and forced HTTP/3",

@@ -3,7 +3,7 @@
 // v1.19.34 binary.
 //
 // Every DNS upstream is a loopback fixture started here with fixed answers:
-// UDP, TCP, DoT, DoH (HTTP/1.1 over TLS) and
+// UDP, TCP, DoT, DoH (HTTP/1.1 and HTTP/2 over TLS) and
 // a silent UDP port for the timeout case. Both engines run the same effective
 // configuration, answer queries on `dns.listen`, and the answers (rcode,
 // address, TTL) are compared. The last cases drive real CONNECT sessions
@@ -20,6 +20,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import dgram from 'node:dgram'
 import { writeFile, readFile, mkdir, mkdtemp, rm, copyFile } from 'node:fs/promises'
 import net from 'node:net'
+import http2 from 'node:http2'
 import { once } from 'node:events'
 import { createInterface } from 'node:readline'
 import { tmpdir } from 'node:os'
@@ -284,22 +285,39 @@ function startDohDns(handler, tlsOptions) {
       buffered = Buffer.concat([buffered, chunk])
       const headEnd = buffered.indexOf('\r\n\r\n')
       if (headEnd < 0) return
-      socket.off('data', onData)
       const head = buffered.subarray(0, headEnd).toString('latin1')
+      buffered = buffered.subarray(headEnd + 4)
       counters.authority = /^host: *([^\r\n]+)/im.exec(head)?.[1] ?? ''
       const path = head.split('\r\n')[0].split(/\s+/)[1] ?? ''
       const encoded = new URL(path, 'https://example.invalid').searchParams.get('dns') ?? ''
       const query = Buffer.from(encoded.replace(/-/g, '+').replace(/_/g, '/'), 'base64')
       counters.queries += 1
       let reply = Buffer.alloc(0)
+      let name
       try {
         counters.id = query.readUInt16BE(0)
         const question = readName(query, 12)
         const qtype = query.readUInt16BE(question.end)
+        name = question.name
         reply = buildAnswer(query, handler(question.name, qtype))
         if (question.name === 'wrong-response-id.test') reply.writeUInt16BE(1, 0)
       } catch {
         reply = buildAnswer(query, { rcode: 1, ips: [] })
+      }
+      if (name === 'keep-open-chunked.test' || name === 'keep-open-length.test') {
+        if (name === 'keep-open-chunked.test') {
+          socket.write('HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nTransfer-Encoding: chunked\r\n\r\n')
+          for (const chunk of [reply.subarray(0, 8), reply.subarray(8)]) {
+            socket.write(chunk.length.toString(16) + '\r\n')
+            socket.write(chunk)
+            socket.write('\r\n')
+          }
+          socket.write('0\r\n\r\n')
+        } else {
+          socket.write(`HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: ${reply.length}\r\n\r\n`)
+          socket.write(reply)
+        }
+        return
       }
       socket.write(`HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: ${reply.length}\r\nConnection: close\r\n\r\n`)
       socket.write(reply)
@@ -316,6 +334,55 @@ function startDohDns(handler, tlsOptions) {
         close: () => new Promise((done) => server.close(done)),
       })
     })
+  })
+}
+
+// A TLS peer that only accepts HTTP/2. Record negotiated protocol and streams
+// independently of the DNS listener's answer and the TCP proxy's receipts.
+function startH2Dns(handler, tlsOptions) {
+  const counters = { sessions: 0, queries: 0, maxActive: 0, unavailable: 0, wrongId: 0, servername: '', authority: '', id: null, alpn: '' }
+  const server = http2.createSecureServer(tlsOptions)
+  server.on('session', (session) => {
+    counters.sessions += 1
+    session.on('error', () => {})
+  })
+  server.on('stream', (stream, headers) => {
+    stream.on('error', () => {})
+    const session = stream.session
+    const url = new URL(headers[':path'], 'https://probe.invalid')
+    if (headers[':method'] !== 'GET' || headers.accept !== 'application/dns-message' || url.pathname !== '/dns-query') {
+      stream.respond({ ':status': 400 })
+      stream.end()
+      return
+    }
+    const query = Buffer.from(url.searchParams.get('dns'), 'base64url')
+    const question = readName(query, 12)
+    counters.queries += 1
+    counters.servername = session.socket.servername
+    counters.authority = headers[':authority']
+    counters.alpn = session.socket.alpnProtocol
+    counters.id = query.readUInt16BE(0)
+    if (question.name === 'unavailable.test') counters.unavailable += 1
+    if (question.name === 'wrong-response-id.test') counters.wrongId += 1
+    session.activeQueries = (session.activeQueries ?? 0) + 1
+    counters.maxActive = Math.max(counters.maxActive, session.activeQueries)
+    const respond = () => {
+      session.activeQueries -= 1
+      if (stream.destroyed) return
+      const reply = buildAnswer(query, handler(question.name, query.readUInt16BE(question.end)))
+      if (question.name === 'wrong-response-id.test') reply.writeUInt16BE(1)
+      if (question.name === 'goaway.test') session.goaway()
+      stream.respond({ ':status': question.name === 'unavailable.test' ? 503 : 200, 'content-type': 'application/dns-message' })
+      stream.write(reply.subarray(0, 9))
+      stream.end(reply.subarray(9))
+    }
+    if (question.name.startsWith('parallel-')) setTimeout(respond, 100)
+    else respond()
+  })
+  return new Promise((resolveServer) => {
+    server.listen(0, '127.0.0.1', () => resolveServer({
+      port: server.address().port, counters, close: () => new Promise((done) => server.close(done)),
+    }))
   })
 }
 
@@ -614,6 +681,8 @@ const upstreamAnswers = {
   'fake.test/A': A('127.0.0.1'),
   'real.test/A': A('127.0.0.1'),
   'host-only.test/A': A('5.5.5.5'),
+  'keep-open-length.test/A': A('192.0.2.61'),
+  'keep-open-chunked.test/A': A('192.0.2.61'),
   'tcp.test/A': A('10.0.0.2'),
   [`${routedHost}/A`]: A('127.0.0.1'),
   'dot.test/A': A('10.2.0.1'),
@@ -784,7 +853,50 @@ const packetConfig = {
   proxies: [packetProxy],
 }
 const relayedUdp = (c) => c.socksUdp > 0 && c.socksUdpTarget === '127.0.0.1'
+const h2Upstream = (f) => [`https://${routedHost}:${f.h2.port}/dns-query#name-cert-verify=localhost`]
+const h2Config = { nameservers: h2Upstream, defaultNameservers: localBootstrap, trustCa: true }
+const h2Answer = (a) => rcodeAnswer(a, 0) && a.answers[0]?.ip === '192.0.2.62'
 const cases = [
+  {
+    id: 'doh-http1-fallback-finishes-framed-body',
+    nameservers: (f) => [`https://127.0.0.1:${f.doh.port}/dns-query#skip-cert-verify=true`],
+    queries: ['keep-open-length.test', 'keep-open-chunked.test'],
+    expect: (answers, c) => answers.every((a) => a.answers[0]?.ip === '192.0.2.61') && c.doh === 2,
+  },
+  {
+    ...h2Config, id: 'doh-h2-negotiates-and-multiplexes',
+    queries: ['warm.test', ['parallel-a.test', 'parallel-b.test', 'parallel-c.test']],
+    expect: (answers, c) => answers.every(h2Answer) && c.h2.queries === 4 && c.h2.sessions === 1
+      && c.h2.maxActive === 3 && c.h2.alpn === 'h2' && c.h2.id === 0 && c.h2.servername === routedHost
+      && c.h2.authority.startsWith(routedHost + ':'),
+  },
+  {
+    ...h2Config, id: 'doh-h2-routed-domain', respectRules: true, proxyServerNameservers: localBootstrap,
+    proxies: [socksProxy], rules: [`DOMAIN,${routedHost},RULES`, 'MATCH,REJECT'], queries: ['routed.test'],
+    expect: ([a], c) => h2Answer(a) && c.socks === 1 && c.socksTarget === routedHost && c.h2.queries === 1,
+  },
+  {
+    ...h2Config, id: 'doh-h2-isolates-certificate-policy', queries: ['warm.test', 'denied.test', 'after.test'],
+    policy: (f) => ({ 'denied.test': [`https://${routedHost}:${f.h2.port}/dns-query#skip-cert-verify=true&name-cert-verify=wrong.invalid`] }),
+    expect: ([first, denied, last], c) => h2Answer(first) && rcodeAnswer(denied, 2) && h2Answer(last)
+      && c.h2.queries === 2 && c.h2.sessions === 1,
+  },
+  {
+    ...h2Config, id: 'doh-h2-status-and-transaction-id', queries: ['unavailable.test', 'wrong-response-id.test', 'after.test'],
+    expect: ([badStatus, badId, good], c) => rcodeAnswer(badStatus, 2) && rcodeAnswer(badId, 2)
+      && h2Answer(good) && c.h2.unavailable >= 1 && c.h2.wrongId >= 1 && c.h2.sessions >= 3 && c.h2.id === 0,
+  },
+  {
+    ...h2Config, id: 'doh-h2-reconnects-after-goaway', queries: ['goaway.test', 'after.test'],
+    expect: (answers, c) => answers.every(h2Answer) && c.h2.queries === 2 && c.h2.sessions === 2,
+  },
+  {
+    ...h2Config, id: 'doh-h2-bootstrap-restores-id',
+    nameservers: (f) => [`tcp://${routedHost}:${f.tcp.port}`],
+    defaultNameservers: (f) => [`https://127.0.0.1:${f.h2.port}/dns-query#name-cert-verify=localhost`],
+    queries: ['tcp.test'],
+    expect: ([a], c) => routedTcpAnswer(a) && c.tcp > 0 && c.h2.queries > 0 && c.h2.id === 0,
+  },
   {
     ...packetConfig, id: 'udp-dns-domain-inner-relay',
     rules: [`AND,((IN-TYPE,INNER),(DOMAIN,${routedHost}),(NETWORK,UDP)),relay`, 'MATCH,REJECT'],
@@ -1449,7 +1561,7 @@ async function runEngine(engine, binary, item, fixtures, dir, context, trustPem)
     } else if (item.connect) {
       result.connect = await attempt(context.mixedPort, item.connect, fixtures.echo.port, 't22-probe')
     } else {
-      for (const query of item.queries) {
+      const resolveQuery = async (query) => {
         const spec = typeof query === 'string' ? { name: query, type: TYPE.A } : query
         if (item.providerUpdate?.before === spec.name) {
           await writeFile(join(dir, 'policy.txt'), item.providerUpdate.next + '\n')
@@ -1459,7 +1571,11 @@ async function runEngine(engine, binary, item, fixtures, dir, context, trustPem)
           if (!response.ok) throw new Error(`${engine} rule provider update failed: ${response.status}`)
         }
         const answer = await queryDns(context.dnsPort, spec.name, spec.type, item.queryTimeoutMs ?? 8000)
-        result.dns.push({ name: spec.name, type: spec.type, ...answer })
+        return { name: spec.name, type: spec.type, ...answer }
+      }
+      for (const query of item.queries) {
+        if (Array.isArray(query)) result.dns.push(...await Promise.all(query.map(resolveQuery)))
+        else result.dns.push(await resolveQuery(query))
       }
     }
     const receipts = item.quic ? (await readFile(fixtures.quic.receipts, 'utf8')).trim() : ''
@@ -1476,6 +1592,7 @@ async function runEngine(engine, binary, item, fixtures, dir, context, trustPem)
       tcpV6: fixtures.tcpV6.counters.queries,
       dot: fixtures.dot.counters.queries,
       dotServername: fixtures.dot.counters.servername,
+      h2: { ...fixtures.h2.counters },
       doh: fixtures.doh.counters.queries,
       dohServername: fixtures.doh.counters.servername,
       dohAuthority: fixtures.doh.counters.authority,
@@ -1569,6 +1686,10 @@ async function main() {
     tcp: await startTcpDns(resolver(upstreamAnswers)),
     tcpV6: await startTcpDns(resolver(upstreamAnswers), '::1'),
     dot: await startTlsDns(resolver(upstreamAnswers), tlsOptions),
+    h2: await startH2Dns((name, type) => {
+      if (name === routedHost) return type === TYPE.A ? A('127.0.0.1') : { ips: [] }
+      return A('192.0.2.62')
+    }, tlsOptions),
     doh: await startDohDns(resolver(upstreamAnswers), tlsOptions),
     silent: await startSilentUdp(),
     stray: await startUdpDns(() => ({ ...A('10.0.0.2'), wrongIdFirst: true })),
@@ -1689,6 +1810,7 @@ async function main() {
       notes: [
         'Both engines answer on their own dns.listen with the same effective configuration; answers are compared as rcode + A/AAAA address + TTL.',
         'The rcode cases also validate the query ID, response bit, question count, first bare rcode priority and wrapped refusal fallback.',
+        'HTTP/2 cases record negotiated ALPN, session and stream counts, request authority and DNS ID. Failure cases compare client errors and recovery; asynchronous background retry counts are recorded separately.',
         'DoT/DoH use a local signing CA. Verification cases compare answers and upstream identity with and without the configured trust anchor.',
         'The timeout case compares the failure rcode, not elapsed time: both resolvers use the pinned 5s timeout.',
         'Routed DNS cases record bootstrap, DNS traffic, SOCKS destination and TLS/HTTPS identity through local fixtures.',

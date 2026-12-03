@@ -46,24 +46,33 @@ impl StreamKey {
     }
 }
 
-struct IdleStream {
+struct IdleStream<T> {
     key: StreamKey,
-    stream: RouteStreamBox,
+    stream: T,
     expires: Instant,
 }
 
-#[derive(Default)]
-pub(super) struct StreamPool {
-    state: Mutex<PoolState>,
+pub(super) struct StreamPool<T = RouteStreamBox> {
+    state: Mutex<PoolState<T>>,
 }
 
-#[derive(Default)]
-struct PoolState {
-    streams: VecDeque<IdleStream>,
+struct PoolState<T> {
+    streams: VecDeque<IdleStream<T>>,
     expiry_running: bool,
 }
 
-impl PoolState {
+impl<T> Default for StreamPool<T> {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(PoolState {
+                streams: VecDeque::new(),
+                expiry_running: false,
+            }),
+        }
+    }
+}
+
+impl<T> PoolState<T> {
     fn discard_expired(&mut self, now: Instant) {
         // put() assigns each deadline under the lock, so the front is oldest.
         while self.streams.front().is_some_and(|idle| idle.expires <= now) {
@@ -72,8 +81,8 @@ impl PoolState {
     }
 }
 
-impl StreamPool {
-    pub fn take(&self, key: &StreamKey) -> Option<RouteStreamBox> {
+impl<T: Send + 'static> StreamPool<T> {
+    pub fn take(&self, key: &StreamKey) -> Option<T> {
         let now = Instant::now();
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.discard_expired(now);
@@ -81,8 +90,31 @@ impl StreamPool {
         state.streams.remove(index).map(|idle| idle.stream)
     }
 
-    pub fn put(self: &Arc<Self>, key: StreamKey, stream: RouteStreamBox) {
+    pub fn put(self: &Arc<Self>, key: StreamKey, stream: T) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        self.put_locked(&mut state, key, stream);
+    }
+
+    // HTTP/2 queries share a slot, including concurrent first handshakes.
+    // An active stream holds its own session reference across eviction.
+    pub fn shared(self: &Arc<Self>, key: StreamKey) -> T
+    where
+        T: Default + Clone,
+    {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.discard_expired(Instant::now());
+        let slot = state
+            .streams
+            .iter()
+            .position(|idle| idle.key == key)
+            .and_then(|index| state.streams.remove(index))
+            .map(|idle| idle.stream)
+            .unwrap_or_default();
+        self.put_locked(&mut state, key, slot.clone());
+        slot
+    }
+
+    fn put_locked(self: &Arc<Self>, state: &mut PoolState<T>, key: StreamKey, stream: T) {
         if state.streams.len() == MAX_IDLE_STREAMS {
             state.streams.pop_front();
         }
@@ -98,7 +130,11 @@ impl StreamPool {
     }
 
     pub fn clear(&self) {
-        self.state.lock().unwrap_or_else(|error| error.into_inner()).streams.clear();
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .streams
+            .clear();
     }
 
     pub fn reclaim_expired(&self) {

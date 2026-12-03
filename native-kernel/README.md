@@ -480,15 +480,16 @@ the file's mtime/size change). `hosts` is applied to rule matching even when
 
 - **Upstreams** include UDP, TCP, DoT (`tls://`), DoQ (`quic://`) and DoH
   (`http://` or `https://`). Truncated UDP responses are retried over TCP.
-  Nameserver hostnames are resolved through `default-nameserver`. Direct
-  HTTPS upstreams use HTTP/3 with `#h3=true`. With `prefer-h3: true`, HTTP/3
-  and HTTP/1.1 can race. DoH queries use GET with a zero DNS transaction ID.
+  Nameserver hostnames are resolved through `default-nameserver`. HTTPS
+  negotiates HTTP/2 or HTTP/1.1 over the selected TCP route. `#h3=true`
+  selects HTTP/3. Direct HTTPS upstreams with `prefer-h3: true` race HTTP/3
+  with HTTPS over TCP. DoH queries use GET with a zero DNS transaction ID.
 - **Certificate verification** uses the upstream hostname by default. A
   nonempty `#name-cert-verify=resolver.example` verifies the certificate chain
   for that name, even when combined with `skip-cert-verify=true`. SNI and
   HTTP authority still identify the configured upstream. The Mihomo key
   `tls.custom-certifactes` accepts a list of inline PEM trust anchors.
-  DoT connection reuse respects the verification name and skip setting.
+  DoT and HTTP/2 connection reuse respects the verification name and skip setting.
 - **Selection** mirrors the pinned resolver: a `nameserver-policy` match wins
   first. Plain-domain keys use trie specificity. `geosite:` supports negation
   and attribute selectors. `rule-set:` consults the current domain or classical
@@ -510,8 +511,11 @@ the file's mtime/size change). `hosts` is applied to rule matching even when
 - **Connections**: direct TCP and DoT upstreams reuse at most 16 idle
   connections across the configuration. They expire after ten seconds and a
   closed connection is retried on a fresh socket. `#disable-reuse=true`
-  disables pooling for an upstream. Named and rule-routed upstreams use a
-  fresh route for each query.
+  disables pooling for an upstream. Direct HTTP/2 queries can share one TLS
+  connection concurrently. Its separate pool holds up to 16 upstream entries
+  for ten seconds after access. Clearing the DNS cache releases idle sessions.
+  Active exchanges retain their session until they finish. Named and rule-routed
+  upstreams select a fresh route for each query.
 - **Fake-ip** allocates gateway+3 onward (`198.18.0.4` for the default range),
   wraps at the broadcast address and evicts a reused slot; the in-memory host
   store is bounded at 1000 entries (arbitrary eviction under pressure, unlike
@@ -549,7 +553,7 @@ the file's mtime/size change). `hosts` is applied to rule matching even when
   configured, otherwise the main list. Without `dns.enable` the OS resolver is
   the pinned `SystemResolver` equivalent.
 
-DNS gaps include DHCP and overlay nameservers, HTTP/2 DoH, named-interface
+DNS gaps include DHCP and overlay nameservers, named-interface
 fragments, and automatic HTTP/3 preference on rule-routed DoH upstreams.
 
 ## Proxy groups (T23)

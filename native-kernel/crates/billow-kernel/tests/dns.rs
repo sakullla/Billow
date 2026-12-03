@@ -1693,6 +1693,79 @@ async fn dot_pool_isolates_policies_with_different_certificate_names() {
 }
 
 #[tokio::test]
+async fn doh_h2_cache_clear_releases_idle_sessions_and_finishes_active_streams() {
+    let Some(cert) = make_cert() else { return };
+    let mut tls = tls_server_config(&cert);
+    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (requests, mut received) = tokio::sync::mpsc::channel(4);
+    let (closed, mut closures) = tokio::sync::mpsc::channel(2);
+    let peer = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        for id in 1..=3 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let tls = acceptor.clone();
+            let requests = requests.clone();
+            let closed = closed.clone();
+            connections.spawn(async move {
+                let stream = tls.accept(stream).await.unwrap();
+                let mut session = h2::server::handshake(stream).await.unwrap();
+                while let Some(Ok((request, respond))) = session.accept().await {
+                    let query = request.uri().query().unwrap().strip_prefix("dns=").unwrap();
+                    let wire = base64_url_decode(query).unwrap();
+                    requests.send((id, wire, respond)).await.unwrap();
+                }
+                closed.send(id).await.unwrap();
+            });
+        }
+        while let Some(result) = connections.join_next().await { result.unwrap(); }
+    });
+    let yaml = format!("mixed-port: {}\ntls:\n  custom-cert: ['{}']\n{}", free_port(), cert.ca_pem.display(),
+        dns_block(&format!("'https://127.0.0.1:{port}/dns-query'"), ""));
+    let mut kernel = start_kernel(&yaml);
+    let dns = kernel.dns().unwrap();
+    let resolve = |name: &'static str| {
+        let dns = dns.clone();
+        tokio::spawn(async move { dns.resolve_one(name).await })
+    };
+    let expected = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 62));
+    let respond = |query: Vec<u8>, mut response: h2::server::SendResponse<bytes::Bytes>| {
+        let body = build_answer(&query, &[expected], 0, 60);
+        response.send_response(http::Response::new(()), false).unwrap()
+            .send_data(body.into(), true).unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let first = resolve("first.h2.test");
+        let (id, query, reply) = received.recv().await.unwrap();
+        assert_eq!(id, 1);
+        dns.clear_cache();
+        let second = resolve("second.h2.test");
+        let (id, fresh, fresh_reply) = received.recv().await.unwrap();
+        assert_eq!(id, 2);
+        respond(fresh, fresh_reply);
+        assert_eq!(second.await.unwrap(), Some(expected));
+        respond(query, reply);
+        assert_eq!(first.await.unwrap(), Some(expected));
+        assert_eq!(closures.recv().await, Some(1));
+        dns.clear_cache();
+        assert_eq!(closures.recv().await, Some(2));
+        let third = resolve("idle.h2.test");
+        let (id, idle, idle_reply) = received.recv().await.unwrap();
+        assert_eq!(id, 3);
+        respond(idle, idle_reply);
+        assert_eq!(third.await.unwrap(), Some(expected));
+    }).await.expect("active query completed and cache clear closed both HTTP/2 transports");
+    tokio::time::timeout(Duration::from_secs(15), async {
+        assert_eq!(closures.recv().await, Some(3));
+        peer.await.unwrap();
+    }).await.expect("an idle HTTP/2 session closed while the resolver was still running");
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(cert.dir).unwrap();
+}
+
+#[tokio::test]
 async fn forced_doh_http3_carries_dns_and_verifies_the_certificate() {
     use billow_kernel::outbound::h3;
     use quinn::crypto::rustls::QuicServerConfig;
