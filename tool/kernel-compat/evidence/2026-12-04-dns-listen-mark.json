@@ -1,0 +1,32 @@
+{
+  "reference": "Mihomo v1.19.34",
+  "platform": "Linux arm64 isolated network namespace with a veth DNS client",
+  "probe": "tool/kernel-compat/linux-dns-listen-mark.py",
+  "positiveRuns": 3,
+  "startupMark": "0x201",
+  "replacementMark": "0x80000202 (signed decimal in YAML)",
+  "bothEngines": {
+    "startup": {
+      "udp": "timeout",
+      "tcp": "timeout"
+    },
+    "sameAddressOldMark": {
+      "udp": "timeout",
+      "tcp": "timeout"
+    },
+    "sameAddressNewMark": {
+      "udp": "203.0.113.11",
+      "tcp": "203.0.113.11"
+    },
+    "newAddressOldMark": {
+      "udp": "203.0.113.12",
+      "tcp": "203.0.113.12"
+    },
+    "newAddressNewMark": {
+      "udp": "timeout",
+      "tcp": "timeout"
+    }
+  },
+  "baseline": "The older Rust binary rejected the nonzero DNS listener mark at config validation.",
+  "withoutSocketMarkCapability": "Rust refused to start the requested marked DNS listener with EPERM."
+}

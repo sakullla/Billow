@@ -52,3 +52,6 @@ jobs:
         env:
           BILLOW_TEST_WINDOWS_DHCP: '1'
         run: cargo test --manifest-path native-kernel/Cargo.toml --locked -p billow-kernel --lib dns::dhcp -- --test-threads=1 --nocapture
+      - name: Test the Windows system hosts file
+        if: runner.os == 'Windows'
+        run: cargo test --manifest-path native-kernel/Cargo.toml --locked -p billow-kernel --test dns windows_system_hosts_answers_real_dns_queries -- --ignored --exact

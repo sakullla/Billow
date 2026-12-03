@@ -681,6 +681,18 @@ fn system_nameserver_aliases_work_as_upstream_and_bootstrap() {
 }
 
 #[test]
+fn dns_listener_routing_mark_accepts_the_full_socket_mark_range() {
+    for (value, mark) in [("0", 0), ("0x901", 2305), ("-1", u32::MAX), ("4294967295", u32::MAX)] {
+        let yaml = format!("dns: {{enable: true, listen-routing-mark: {value}}}");
+        let config = load_config(&yaml, "listener routing mark").unwrap().config;
+        assert_eq!(config.dns.listen_routing_mark, mark);
+    }
+    let yaml = "dns: {enable: true, listen-routing-mark: 4294967296}";
+    let error = load_config(yaml, "listener routing mark").expect_err("outside u32 range");
+    assert!(error.to_string().contains("listen-routing-mark"));
+}
+
+#[test]
 fn named_dhcp_is_distinct_from_system_dns() {
     let yaml = "dns: {enable: true, nameserver: ['dhcp://en0'], fallback: ['dhcp://en1']}";
     if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
@@ -2999,6 +3011,60 @@ async fn expect_listener(
             panic!("query {name}/{qtype} timed out (DNS listener deadlock)")
         }
     }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "writes a temporary system hosts entry on an isolated Windows runner"]
+async fn windows_system_hosts_answers_real_dns_queries() {
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    struct RestoreHosts {
+        path: PathBuf,
+        original: Vec<u8>,
+    }
+
+    impl Drop for RestoreHosts {
+        fn drop(&mut self) {
+            std::fs::write(&self.path, &self.original).expect("restore the Windows hosts file");
+        }
+    }
+
+    let path = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join("System32/drivers/etc/hosts");
+    let restore = RestoreHosts { original: std::fs::read(&path).unwrap(), path };
+    let name = format!("billow-hosts-{}.test", std::process::id());
+    let alias = format!("alias-{name}");
+    writeln!(
+        std::fs::OpenOptions::new().append(true).open(&restore.path).unwrap(),
+        "\r\n192.0.2.41\t{} {alias}. # Billow test\r\n2001:db8::41 {name}\r",
+        name.to_ascii_uppercase(),
+    ).unwrap();
+    let upstream = spawn_udp_dns(HashMap::new());
+
+    for enabled in [true, false] {
+        let listen = free_dns_listener_port();
+        let yaml = format!(
+            "mixed-port: {}\nipv6: true\ndns:\n  enable: true\n  ipv6: true\n  listen: 127.0.0.1:{listen}\n  use-system-hosts: {enabled}\n  nameserver: ['udp://127.0.0.1:{}']\n",
+            free_port(), upstream.port,
+        );
+        let kernel = start_kernel(&yaml);
+        let addr = SocketAddr::from(([127, 0, 0, 1], listen));
+        let (mut kernel, a) = expect_listener(addr, kernel, &alias, TYPE_A).await;
+        if enabled {
+            assert_eq!(first_answer_ip(&a), Some("192.0.2.41".parse().unwrap()));
+            let (next, aaaa) = expect_listener(addr, kernel, &name, TYPE_AAAA).await;
+            kernel = next;
+            assert_eq!(first_answer_ip(&aaaa), Some("2001:db8::41".parse().unwrap()));
+            assert_eq!(upstream.queries.load(Ordering::Relaxed), 0);
+        } else {
+            assert_eq!(a[3] & 15, 3, "disabled system hosts must use the NXDOMAIN upstream");
+            assert_eq!(upstream.queries.load(Ordering::Relaxed), 1);
+        }
+        kernel.stop().unwrap();
+    }
+    drop(restore);
 }
 
 #[tokio::test]

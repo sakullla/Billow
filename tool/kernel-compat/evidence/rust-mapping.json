@@ -292,6 +292,7 @@
         "tests/dns.rs::fake_ip_pool_ttl_filter_and_dns_server",
         "tests/dns.rs::fallback_geoip_code_negation_matches_the_pinned_filter",
         "tests/dns.rs::hosts_answers_on_the_listener_in_every_enhanced_mode",
+        "tests/dns.rs::windows_system_hosts_answers_real_dns_queries",
         "tool/kernel-compat/evidence/t22-dns.json",
         "tests/dns.rs::forced_doh_http3_carries_dns_and_verifies_the_certificate"
       ]
@@ -2190,6 +2191,7 @@
     },
     "server": {
       "listen": "UDP and TCP on dns.listen; middleware order hosts -> fake-ip -> mapping -> resolver in every enhanced mode. A hosts IP entry answers directly (TTL 10 and a 10s mapping) and a domain-valued entry replaces Question[0].Name with the target, resolves it through the remaining middleware and prepends a CNAME (TTL 10), like pinned withHosts",
+      "listen-routing-mark": "Linux and Android apply SO_MARK to both listener sockets. A reload on the same address retains the current socket mark. Platforms without SO_MARK accept the setting without a socket effect.",
       "qtypes": "A/AAAA/CNAME are answered; other qtypes get NOTIMP (the pinned server forwards every type)"
     },
     "engineIntegration": {
@@ -2218,6 +2220,8 @@
       "tests/dns.rs (18 cases)",
       "tests/dns.rs::hosts_answers_on_the_listener_in_every_enhanced_mode",
       "tests/dns.rs::listener_follows_a_domain_valued_hosts_entry",
+      "tool/kernel-compat/linux-dns-listen-mark.py",
+      "tool/kernel-compat/evidence/2026-12-04-dns-listen-mark.json",
       "tests/dns.rs::fallback_geoip_code_negation_matches_the_pinned_filter",
       "tool/kernel-compat/t22-differential.mjs",
       "tool/kernel-compat/evidence/t22-dns.json"

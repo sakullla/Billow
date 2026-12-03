@@ -1542,7 +1542,7 @@ fn dns_addr(runtime: &RuntimeSnapshot) -> Option<SocketAddr> {
 
 fn prepare_dns(runtime: &RuntimeSnapshot) -> Result<Option<DnsListeners>, StartError> {
     dns_addr(runtime).map(|addr| {
-        crate::dns::bind_dns_listeners(addr)
+        crate::dns::bind_dns_listeners_marked(addr, runtime.config.dns.listen_routing_mark)
             .and_then(|(udp, tcp)| Ok((
                 Arc::new(tokio::net::UdpSocket::from_std(udp)?),
                 Arc::new(TcpListener::from_std(tcp)?),

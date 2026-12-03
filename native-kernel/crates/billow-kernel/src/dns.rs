@@ -309,6 +309,7 @@ pub struct DnsConfig {
     pub fallback_filter: FallbackFilter,
     pub fallback_lazy_query: bool,
     pub listen: Option<SocketAddr>,
+    pub listen_routing_mark: u32,
     pub enhanced_mode: EnhancedMode,
     pub fake_ip_range: Option<IpNet>,
     pub fake_ip_range6: Option<IpNet>,
@@ -343,6 +344,7 @@ impl Default for DnsConfig {
             fallback_filter: FallbackFilter::default_pinned(),
             fallback_lazy_query: false,
             listen: None,
+            listen_routing_mark: 0,
             enhanced_mode: EnhancedMode::RedirHost,
             fake_ip_range: Some("198.18.0.1/16".parse().expect("valid default fake-ip range")),
             fake_ip_range6: None,
@@ -515,16 +517,13 @@ impl DnsConfig {
                 "direct-nameserver-follow-policy" => {
                     cfg.direct_nameserver_follow_policy = yaml_bool(item, &at)?
                 }
-                // Pinned `RawDNS` declares these; the DNS listener implements
-                // the policy they name, and a binding route mark is
-                // `iptables`-level (not a proxy-engine capability).
                 "listen-routing-mark" => {
-                    let mark = yaml_u64(item, &at)?;
-                    if mark != 0 {
-                        return Err(ConfigError::Unsupported(format!(
-                            "{at}: non-zero listen-routing-mark is not implemented"
-                        )));
-                    }
+                    let mark = item.as_i64().filter(|mark| {
+                        (i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(mark)
+                    }).ok_or_else(|| {
+                        ConfigError::InvalidValue(format!("{at}: expected a 32-bit socket mark"))
+                    })?;
+                    cfg.listen_routing_mark = mark as u32;
                 }
                 other => warnings.push(format!(
                     "ignored unknown dns key '{other}' (the pinned RawDNS type does not declare it)"
@@ -1287,17 +1286,47 @@ impl HostsTable {
             *cache = Some((now, read_system_hosts()));
         }
         let table = &cache.as_ref().expect("filled above").1;
-        table.get(&domain.to_ascii_lowercase()).cloned()
+        table.get(&system_hosts_name(domain)).cloned()
     }
 }
 
-/// Minimal `/etc/hosts` reader matching Go's `net` package rules: comments,
+fn system_hosts_name(name: &str) -> String {
+    name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase()
+}
+
+#[cfg(windows)]
+fn system_hosts_path() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut path = vec![0u16; 260];
+    loop {
+        // The API writes at most the supplied number of UTF-16 code units.
+        let len = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
+        if len == 0 {
+            return None;
+        }
+        if len < path.len() {
+            return Some(PathBuf::from(OsString::from_wide(&path[..len])).join("drivers/etc/hosts"));
+        }
+        path.resize(len, 0);
+    }
+}
+
+#[cfg(not(windows))]
+fn system_hosts_path() -> Option<PathBuf> {
+    Some(PathBuf::from("/etc/hosts"))
+}
+
+/// Minimal system hosts reader matching Go's `net` package rules: comments,
 /// whitespace-separated fields, literal IP first, names case-insensitive.
 fn read_system_hosts() -> HashMap<String, Vec<IpAddr>> {
     let mut table: HashMap<String, Vec<IpAddr>> = HashMap::new();
-    let Ok(text) = std::fs::read_to_string("/etc/hosts") else {
+    let Some(bytes) = system_hosts_path().and_then(|path| std::fs::read(path).ok()) else {
         return table;
     };
+    let text = String::from_utf8_lossy(&bytes);
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or("");
         let mut fields = line.split_whitespace();
@@ -1305,7 +1334,7 @@ fn read_system_hosts() -> HashMap<String, Vec<IpAddr>> {
         let Ok(ip) = addr.parse::<IpAddr>() else { continue };
         for name in fields {
             table
-                .entry(name.to_ascii_lowercase())
+                .entry(system_hosts_name(name))
                 .or_default()
                 .push(ip);
         }
@@ -4338,6 +4367,32 @@ pub fn bind_dns_listeners(addr: SocketAddr) -> io::Result<(std::net::UdpSocket, 
     let tcp = std::net::TcpListener::bind(udp.local_addr()?)?;
     tcp.set_nonblocking(true)?;
     Ok((udp, tcp))
+}
+
+pub(crate) fn bind_dns_listeners_marked(
+    addr: SocketAddr,
+    mark: u32,
+) -> io::Result<(std::net::UdpSocket, std::net::TcpListener)> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if mark != 0 {
+        use socket2::{Domain, Protocol, Socket, Type};
+
+        let domain = Domain::for_address(addr);
+        let udp = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+        udp.set_mark(mark)?;
+        udp.bind(&addr.into())?;
+        udp.set_nonblocking(true)?;
+
+        let tcp = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+        tcp.set_mark(mark)?;
+        tcp.set_reuse_address(true)?;
+        tcp.bind(&udp.local_addr()?)?;
+        tcp.listen(128)?;
+        tcp.set_nonblocking(true)?;
+        return Ok((udp.into(), tcp.into()));
+    }
+    let _ = mark;
+    bind_dns_listeners(addr)
 }
 
 /// Serve DNS until the stop channel fires. Queries with more than one question

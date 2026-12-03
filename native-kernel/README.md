@@ -510,12 +510,13 @@ when the profile is loaded. Loopback and link-local addresses are excluded.
 Both public and private IPv4 and IPv6 addresses can appear in the snapshot.
 Reload the profile after an address change. A `lan` entry with no eligible
 address fails validation and a failed reload preserves the previous table.
-The built-in `localhost -> 127.0.0.1` exists even without a `hosts` block, and
-`use-system-hosts: true` adds `/etc/hosts` (read with a five-second cache when
-the file's mtime/size change). `hosts` is applied to rule matching even when
+The built-in `localhost -> 127.0.0.1` exists even without a `hosts` block.
+`use-system-hosts: true` reads the Windows system directory's
+`drivers/etc/hosts` or `/etc/hosts` on Unix, with a five-second cache.
+`hosts` is applied to rule matching even when
 `dns.enable` is false, exactly like the pinned `updateHosts`.
 
-**dns** supports `enable`, `listen`, `ipv6` (+`ipv6-timeout`), `use-hosts`,
+**dns** supports `enable`, `listen`, `listen-routing-mark`, `ipv6` (+`ipv6-timeout`), `use-hosts`,
 `use-system-hosts`, `respect-rules`, `nameserver`, `default-nameserver`,
 `fallback`, `fallback-filter` (`geoip`, `geoip-code`, `ipcidr`, `domain`,
 `geosite`), `fallback-lazy-query`, `nameserver-policy`, `proxy-server-nameserver`
@@ -523,6 +524,11 @@ the file's mtime/size change). `hosts` is applied to rule matching even when
 `fake-ip-range`/`fake-ip-range6`, `fake-ip-filter`/`-mode`/`-ttl`,
 `cache-algorithm`/`cache-max-size` and `prefer-h3`.
 
+- **DNS listener marks** on Linux and Android apply to TCP and UDP replies
+  from a newly bound listener. Reloading on the same address reuses its
+  sockets and their existing mark. Changing the listen address or restarting
+  applies the new mark. Platforms without `SO_MARK` accept the setting as a
+  no-op. A marked bind requires permission to set the socket option.
 - **Upstreams** include UDP, TCP, DoT (`tls://`), DoQ (`quic://`) and DoH
   (`http://` or `https://`). Truncated UDP responses are retried over TCP.
   An explicitly selected stream proxy receives the nameserver hostname with
