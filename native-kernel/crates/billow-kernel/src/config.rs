@@ -1784,15 +1784,12 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
             }
             "log-level" => {
                 let s = parse_string(value, path, key)?;
-                if !matches!(
-                    s.as_str(),
-                    "silent" | "error" | "warn" | "warning" | "info" | "debug"
-                ) {
-                    return Err(ConfigError::Unsupported(format!(
-                        "log-level '{s}' (supported: silent, error, warn, info, debug)"
-                    )));
-                }
-                log_level = Some(s);
+                // Older Billow profiles use the tracing spelling "warn".
+                let text = if s.eq_ignore_ascii_case("warn") { "warning" } else { &s };
+                let level = crate::logging::LogLevel::parse(text).ok_or_else(|| {
+                    ConfigError::Unsupported(format!("log-level '{s}' (supported: silent, error, warning, info, debug)"))
+                })?;
+                log_level = Some(level.as_str().into());
             }
             "rules" => rules_value = Some(value),
             "proxies" => proxies_value = Some(value),

@@ -35,54 +35,8 @@ mod pipe;
 mod storage;
 mod ui;
 
-/// A log line published to `/logs` subscribers.
-#[derive(Debug, Clone)]
-pub struct LogRecord {
-    pub level: &'static str,
-    pub payload: String,
-}
-
-/// Broadcast ring for the `/logs` stream. The kernel publishes lifecycle and
-/// control events here; hosts that want the tracing log forwarded as well can
-/// call [`LogBus::publish`] from their logger (the CLI does).
-#[derive(Clone)]
-pub struct LogBus {
-    sender: broadcast::Sender<LogRecord>,
-}
-
-impl std::fmt::Debug for LogBus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("LogBus")
-    }
-}
-
-impl Default for LogBus {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl LogBus {
-    pub fn new() -> Self {
-        let (sender, _) = broadcast::channel(1024);
-        LogBus { sender }
-    }
-
-    pub fn publish(&self, level: &'static str, payload: impl Into<String>) {
-        let _ = self.sender.send(LogRecord {
-            level,
-            payload: payload.into(),
-        });
-    }
-
-    fn subscribe(&self) -> broadcast::Receiver<LogRecord> {
-        self.sender.subscribe()
-    }
-
-    pub(crate) fn has_subscribers(&self) -> bool {
-        self.sender.receiver_count() != 0
-    }
-}
+pub use crate::logging::{LogBus, LogRecord};
+use crate::logging::LogLevel;
 
 type BoxConn = Box<dyn ConnIo>;
 
@@ -890,7 +844,7 @@ async fn write_stream_head(
     conn.write_all(head.as_bytes()).await
 }
 
-async fn write_chunk(conn: &mut BoxConn, bytes: &[u8]) -> io::Result<()> {
+async fn write_chunk(conn: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {
     conn.write_all(format!("{:x}\r\n", bytes.len()).as_bytes())
         .await?;
     conn.write_all(bytes).await?;
@@ -974,10 +928,10 @@ async fn handle_request(
         write_response(&mut conn, &request, &state, Response::message(403, "Forbidden", "Local host required")).await;
         return;
     }
-    if let Some((stream, response)) = route.stream(&request, &state).await {
-        match response {
-            Some(response) => write_response(&mut conn, &request, &state, response).await,
-            None => run_stream(&mut conn, &request, &state, stream).await,
+    if let Some(stream) = route.stream(&request) {
+        match stream {
+            Err(response) => write_response(&mut conn, &request, &state, response).await,
+            Ok(kind) => run_stream(&mut conn, &request, &state, kind).await,
         }
         return;
     }
@@ -1076,40 +1030,17 @@ enum Route {
 }
 
 impl Route {
-    async fn stream(
-        &self,
-        request: &Request,
-        _state: &ControlState,
-    ) -> Option<(StreamKind, Option<Response>)> {
+    fn stream(&self, request: &Request) -> Option<Result<StreamKind, Response>> {
         match self {
-            Route::Logs => match requested_log_level(request) {
-                Ok(_) => Some((StreamKind::Logs, None)),
-                Err(response) => Some((StreamKind::Logs, Some(response))),
-            },
-            Route::Traffic => Some((StreamKind::Traffic, None)),
-            Route::Memory => Some((StreamKind::Memory, None)),
-            Route::Connections => {
-                if request.is_websocket() {
-                    let interval = match request.query("interval") {
-                        Some(value) => match value.parse::<u64>() {
-                            Ok(value) if value > 0 => value,
-                            _ => {
-                                return Some((
-                                    StreamKind::Connections { interval: 1000 },
-                                    Some(Response::message(
-                                        400,
-                                        "Bad Request",
-                                        "Body invalid",
-                                    )),
-                                ))
-                            }
-                        },
-                        None => 1000,
-                    };
-                    Some((StreamKind::Connections { interval }, None))
-                } else {
-                    None
-                }
+            Route::Logs => Some(requested_log_level(request).map(StreamKind::Logs)),
+            Route::Traffic => Some(Ok(StreamKind::Traffic)),
+            Route::Memory => Some(Ok(StreamKind::Memory)),
+            Route::Connections if request.is_websocket() => {
+                let interval = request.query("interval").unwrap_or("1000").parse::<u64>();
+                Some(match interval {
+                    Ok(interval) if interval > 0 => Ok(StreamKind::Connections { interval }),
+                    _ => Err(Response::message(400, "Bad Request", "Body invalid")),
+                })
             }
             _ => None,
         }
@@ -1126,7 +1057,7 @@ impl Route {
             ),
             Route::ConfigsGet => {
                 let runtime = core.runtime.snapshot();
-                Response::json(200, "OK", configs_json(&runtime, core.tun_enabled()))
+                Response::json(200, "OK", configs_json(&runtime, core.tun_enabled(), core.log_bus.output_level()))
             }
             Route::ConfigsPatch => patch_configs(request, state).await,
             Route::ConfigsPut => put_configs(request, state).await,
@@ -1608,7 +1539,7 @@ async fn update_storage(state: &ControlState, key: &str, json: Option<String>) -
 // /configs
 // ---------------------------------------------------------------------------
 
-fn configs_json(runtime: &crate::engine::RuntimeSnapshot, tun_enabled: bool) -> Value {
+fn configs_json(runtime: &crate::engine::RuntimeSnapshot, tun_enabled: bool, log_level: LogLevel) -> Value {
     let config = &runtime.config;
     let mut object = Map::new();
     object.insert("port".into(), json!(config.http_port));
@@ -1663,7 +1594,7 @@ fn configs_json(runtime: &crate::engine::RuntimeSnapshot, tun_enabled: bool) -> 
     object.insert("unified-delay".into(), json!(runtime.groups.unified_delay()));
     object.insert("tcp-concurrent".into(), json!(config.tcp_concurrent));
     object.insert("find-process-mode".into(), json!(config.find_process_mode.as_str()));
-    object.insert("log-level".into(), json!(config.log_level.clone().unwrap_or_else(|| "info".to_string())));
+    object.insert("log-level".into(), json!(log_level.as_str()));
     object.insert("ipv6".into(), json!(config.ipv6));
     object.insert("geodata-mode".into(), json!(config.geodata_mode));
     object.insert("geodata-loader".into(), json!(config.geodata_loader));
@@ -1811,23 +1742,12 @@ async fn patch_configs(request: &Request, state: &ControlState) -> Response {
                     }
                 }
             }
+            "log-level" if value.is_null() => {}
             "log-level" => {
-                let Some(level) = value.as_str() else {
-                    return unsupported("log-level must be a string".to_string());
+                let Some(level) = value.as_str().and_then(LogLevel::parse) else {
+                    return Response::message(400, "Bad Request", "Body invalid");
                 };
-                if !matches!(
-                    level,
-                    "silent" | "error" | "warn" | "warning" | "info" | "debug"
-                ) {
-                    return unsupported(format!("log-level '{level}' is not a pinned value"));
-                }
-                let current = config.log_level.as_deref().unwrap_or("info");
-                if level != current {
-                    return unsupported(
-                        "log-level cannot change at runtime; restart the kernel with the new log-level"
-                            .to_string(),
-                    );
-                }
+                patch.log_level = Some(level);
             }
             "port" | "socks-port" | "mixed-port" => {
                 let Some(port) = value.as_u64().and_then(|n| u16::try_from(n).ok()) else {
@@ -2716,7 +2636,7 @@ async fn measure_delay(
 // ---------------------------------------------------------------------------
 
 enum StreamKind {
-    Logs,
+    Logs(LogLevel),
     Traffic,
     Memory,
     Connections { interval: u64 },
@@ -2728,61 +2648,40 @@ async fn run_stream(
     state: &ControlState,
     kind: StreamKind,
 ) {
-    if request.is_websocket() {
-        if !write_websocket_upgrade(conn, request, state).await {
-            return;
-        }
-        match kind {
-            StreamKind::Logs => websocket_logs(conn, request, state).await,
-            StreamKind::Traffic => websocket_traffic(conn, state).await,
-            StreamKind::Memory => websocket_memory(conn, state).await,
-            StreamKind::Connections { interval } => {
-                websocket_connections(conn, state, interval).await
-            }
-        }
-        return;
-    }
-    if write_stream_head(conn, request, state).await.is_err() {
+    // Subscribe before the successful response head reaches the client.
+    let subscription = match kind {
+        StreamKind::Logs(level) => Some(state.core.log_bus.subscribe(level)),
+        _ => None,
+    };
+    let websocket = request.is_websocket();
+    if websocket {
+        if !write_websocket_upgrade(conn, request, state).await { return }
+    } else if write_stream_head(conn, request, state).await.is_err() {
         return;
     }
     match kind {
-        StreamKind::Logs => ndjson_logs(conn, request, state).await,
-        StreamKind::Traffic => ndjson_traffic(conn, state).await,
-        StreamKind::Memory => ndjson_memory(conn, state).await,
-        StreamKind::Connections { .. } => {
-            // A plain `/connections` request is not a stream; the router
-            // returns the one-shot snapshot instead.
-            let _ = write_chunk(conn, &serde_json::to_vec(&connections_json(&state.core)).unwrap_or_default()).await;
+        StreamKind::Logs(level) => {
+            log_stream(conn, request, level, subscription.expect("log subscription")).await;
         }
+        StreamKind::Traffic if websocket => websocket_traffic(conn, state).await,
+        StreamKind::Traffic => ndjson_traffic(conn, state).await,
+        StreamKind::Memory if websocket => websocket_memory(conn, state).await,
+        StreamKind::Memory => ndjson_memory(conn, state).await,
+        StreamKind::Connections { interval } => websocket_connections(conn, state, interval).await,
     }
 }
 
-fn log_level_rank(level: &str) -> u8 {
-    match level {
-        "debug" => 0,
-        "info" => 1,
-        "warning" | "warn" => 2,
-        "error" => 3,
-        "silent" => 4,
-        _ => 1,
-    }
-}
-
-fn requested_log_level(request: &Request) -> Result<u8, Response> {
-    // Pinned `getLogs` defaults an empty/missing `level` to info and rejects
-    // anything outside `log.LogLevelMapping` before switching to stream mode
-    // (`warn` is not a key there; the emitted type is `warning`).
+fn requested_log_level(request: &Request) -> Result<LogLevel, Response> {
     let level = match request.query("level") {
         None | Some("") => "info",
         Some(level) => level,
     };
-    match level {
-        "debug" | "info" | "warning" | "error" | "silent" => Ok(log_level_rank(level)),
-        _ => Err(Response::message(400, "Bad Request", "Body invalid")),
-    }
+    LogLevel::parse(level)
+        .filter(|parsed| parsed.as_str() == level)
+        .ok_or_else(|| Response::message(400, "Bad Request", "Body invalid"))
 }
 
-fn log_record_json(request: &Request, record: &LogRecord, structured: bool) -> Vec<u8> {
+fn log_record_json(record: &LogRecord, structured: bool) -> Vec<u8> {
     if structured {
         let level = match record.level {
             "warning" => "warn",
@@ -2798,7 +2697,6 @@ fn log_record_json(request: &Request, record: &LogRecord, structured: bool) -> V
         bytes.push(b'\n');
         bytes
     } else {
-        let _ = request;
         let value = json!({"type": record.level, "payload": record.payload});
         let mut bytes = serde_json::to_vec(&value).unwrap_or_default();
         bytes.push(b'\n');
@@ -2806,48 +2704,110 @@ fn log_record_json(request: &Request, record: &LogRecord, structured: bool) -> V
     }
 }
 
-async fn ndjson_logs(conn: &mut BoxConn, request: &Request, state: &ControlState) {
-    let Ok(level) = requested_log_level(request) else {
-        return;
-    };
+// Log streams may stay quiet indefinitely. Observe the peer independently of
+// the next matching record so closing the GUI releases the socket and receiver.
+async fn log_stream(
+    conn: &mut BoxConn,
+    request: &Request,
+    level: LogLevel,
+    mut subscription: crate::logging::LogSubscription<'_>,
+) {
+    let websocket = request.is_websocket();
     let structured = request.query("format") == Some("structured");
-    let mut receiver = state.core.log_bus.subscribe();
+    let (mut reader, mut writer) = tokio::io::split(conn);
+    let mut probe_delay = None;
     loop {
-        match receiver.recv().await {
-            Ok(record) => {
-                if log_level_rank(record.level) < level {
-                    continue;
-                }
-                let bytes = log_record_json(request, &record, structured);
-                if write_chunk(conn, &bytes).await.is_err() {
+        let delay = probe_delay;
+        let inbound = async {
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+                Ok(LogPeerEvent::HttpEof)
+            } else {
+                log_peer_event(&mut reader, websocket).await
+            }
+        };
+        tokio::pin!(inbound);
+        loop {
+            tokio::select! {
+                control = &mut inbound => {
+                    match control {
+                        Ok(LogPeerEvent::HttpEof) => {
+                            // A client can half-close its request and keep reading.
+                            // Whitespace is legal between JSON records. A second
+                            // small write detects a fully closed TCP peer.
+                            if write_chunk(&mut writer, b" ").await.is_err() { return }
+                            probe_delay = Some(if probe_delay.is_none() {
+                                Duration::from_millis(100)
+                            } else { Duration::from_secs(30) });
+                        }
+                        Ok(LogPeerEvent::Ping(bytes)) => {
+                            if write_ws_frame(&mut writer, 0xA, &bytes).await.is_err() { return }
+                        }
+                        Ok(LogPeerEvent::Close(bytes)) => {
+                            let _ = write_ws_frame(&mut writer, 0x8, &bytes).await;
+                            return;
+                        }
+                        Err(_) => return,
+                    }
                     break;
                 }
+                record = subscription.records.recv() => {
+                    let record = match record {
+                        Ok(record) if level.includes_record(record.level) => record,
+                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => return,
+                    };
+                    let bytes = log_record_json(&record, structured);
+                    let sent = if websocket {
+                        write_ws_frame(&mut writer, 1, &bytes).await
+                    } else {
+                        write_chunk(&mut writer, &bytes).await
+                    };
+                    if sent.is_err() { return }
+                }
             }
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(broadcast::error::RecvError::Closed) => break,
         }
     }
 }
 
-async fn websocket_logs(conn: &mut BoxConn, request: &Request, state: &ControlState) {
-    let Ok(level) = requested_log_level(request) else {
-        return;
-    };
-    let structured = request.query("format") == Some("structured");
-    let mut receiver = state.core.log_bus.subscribe();
+enum LogPeerEvent {
+    HttpEof,
+    Ping(Vec<u8>),
+    Close(Vec<u8>),
+}
+
+async fn log_peer_event(reader: &mut (impl AsyncRead + Unpin), websocket: bool) -> io::Result<LogPeerEvent> {
+    if !websocket {
+        // HTTP/1.1 response uses Connection: close. There is no next request.
+        let mut discard = [0u8; 64];
+        while reader.read(&mut discard).await? != 0 {}
+        return Ok(LogPeerEvent::HttpEof);
+    }
     loop {
-        match receiver.recv().await {
-            Ok(record) => {
-                if log_level_rank(record.level) < level {
-                    continue;
-                }
-                let bytes = log_record_json(request, &record, structured);
-                if write_ws_text(conn, &bytes).await.is_err() {
-                    break;
-                }
-            }
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(broadcast::error::RecvError::Closed) => break,
+        let header = reader.read_u16().await?;
+        let opcode = ((header >> 8) & 15) as u8;
+        let short = header & 127;
+        let control = opcode >= 8;
+        if header & 0x7080 != 0x0080 || (control && (header & 0x8000 == 0 || short > 125)) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let len = match short {
+            126 => u64::from(reader.read_u16().await?),
+            127 => reader.read_u64().await?,
+            n => u64::from(n),
+        };
+        let mut mask = [0; 4];
+        reader.read_exact(&mut mask).await?;
+        if matches!(opcode, 8 | 9) {
+            let mut bytes = vec![0; len as usize]; // control frames are at most 125 bytes
+            reader.read_exact(&mut bytes).await?;
+            for (i, byte) in bytes.iter_mut().enumerate() { *byte ^= mask[i % 4]; }
+            return Ok(if opcode == 8 { LogPeerEvent::Close(bytes) } else { LogPeerEvent::Ping(bytes) });
+        }
+        // This endpoint only sends log messages. Discard application data and
+        // pong frames without allocating a client-sized payload buffer.
+        if tokio::io::copy(&mut reader.take(len), &mut tokio::io::sink()).await? < len {
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
     }
 }
@@ -2976,8 +2936,12 @@ async fn write_websocket_upgrade(
 }
 
 async fn write_ws_text(conn: &mut BoxConn, payload: &[u8]) -> io::Result<()> {
+    write_ws_frame(conn, 1, payload).await
+}
+
+async fn write_ws_frame(conn: &mut (impl AsyncWrite + Unpin), opcode: u8, payload: &[u8]) -> io::Result<()> {
     let mut frame = Vec::with_capacity(payload.len() + 10);
-    frame.push(0x81);
+    frame.push(0x80 | opcode);
     match payload.len() {
         length @ 0..=125 => frame.push(length as u8),
         length @ 126..=65535 => {

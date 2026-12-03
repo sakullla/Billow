@@ -74,9 +74,11 @@
     },
     "log-level": {
       "status": "implemented",
+      "reason": "The console level applies at startup and after PATCH or profile reload. An open /logs subscription has its own threshold. YAML also accepts the Billow warn alias.",
       "evidence": [
-        "tests/config.rs",
-        "crates/billow-kernel-cli/tests/cli.rs"
+        "crates/billow-kernel/tests/controller.rs::log_level_patch_is_per_kernel_and_only_committed_with_a_valid_patch",
+        "crates/billow-kernel/tests/ios_log_stream.rs",
+        "tool/kernel-compat/log-runtime.mjs"
       ]
     },
     "rules": {

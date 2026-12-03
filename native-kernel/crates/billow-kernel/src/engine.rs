@@ -476,6 +476,7 @@ impl DesktopTunControl {
 
 #[derive(Default)]
 pub(crate) struct ConfigPatch {
+    pub log_level: Option<crate::logging::LogLevel>,
     pub mode: Option<RoutingMode>,
     pub unified_delay: Option<bool>,
     pub tun: Option<bool>,
@@ -606,6 +607,7 @@ impl ControlCore {
             current.groups.retire_smart();
             self.options.attach_smart_history(&next);
         }
+        self.log_bus.set_output_level(crate::logging::LogLevel::from_config(&next.config));
         let old = self.runtime.replace(next.clone());
         installed_caches.commit();
         drop(provider_commit);
@@ -747,6 +749,9 @@ impl ControlCore {
             }
         }
         let runtime = next.as_ref().map_or(&current, |(next, _)| next);
+        if let Some(level) = patch.log_level {
+            self.log_bus.set_output_level(level);
+        }
         if let Some(unified) = patch.unified_delay {
             runtime.groups.set_unified_delay(unified);
         }
@@ -959,6 +964,7 @@ impl Kernel {
                 .clone()
                 .unwrap_or_else(crate::controller::LogBus::new),
         });
+        control.log_bus.set_output_level(crate::logging::LogLevel::from_config(&config));
         let mut kernel = Kernel {
             control,
             controller: None,

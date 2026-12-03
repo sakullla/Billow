@@ -75,6 +75,8 @@ thread_local! {
 /// Tunables shared by the device tunnel hosts.
 #[derive(Debug, Clone)]
 pub struct TunnelOptions {
+    /// Optional logger installed by a host that owns the process.
+    pub log_bus: Option<crate::LogBus>,
     /// Stable path for standalone clients. Billow mobile hosts supply their local ID in the staged profile.
     pub smart_profile_id: Option<String>,
     /// Tunnel MTU used for the advertised TCP MSS (never for receiving).
@@ -113,6 +115,7 @@ pub struct TunnelOptions {
 impl Default for TunnelOptions {
     fn default() -> Self {
         TunnelOptions {
+            log_bus: None,
             smart_profile_id: None,
             mtu: DEFAULT_MTU,
             max_tcp_flows: 128,
@@ -459,23 +462,16 @@ impl Tunnel {
     ) -> Result<Tunnel, String> {
         let loaded = crate::config::load_profile_config(config_yaml, &config_path.display().to_string())
             .map_err(|error| format!("configuration: {error}"))?;
-        #[cfg(any(target_os = "ios", all(target_os = "macos", feature = "ios-vpn")))]
-        let log_bus = {
+        let log_bus = options.log_bus.clone();
+        #[cfg(any(target_os = "android", target_os = "ios", all(target_os = "macos", feature = "ios-vpn")))]
+        let log_bus = log_bus.or_else(|| {
             static BUS: std::sync::OnceLock<crate::LogBus> = std::sync::OnceLock::new();
             Some(BUS.get_or_init(|| {
                 let bus = crate::LogBus::new();
-                let level = match loaded.config.log_level.as_deref() {
-                    Some("debug") => tracing::Level::DEBUG,
-                    Some("warning") => tracing::Level::WARN,
-                    Some("silent" | "error") => tracing::Level::ERROR,
-                    _ => tracing::Level::INFO,
-                };
-                crate::install_line_logger(level, bus.clone(), false);
+                bus.install_config_logger(&loaded.config, cfg!(target_os = "android"));
                 bus
             }).clone())
-        };
-        #[cfg(not(any(target_os = "ios", all(target_os = "macos", feature = "ios-vpn"))))]
-        let log_bus = None;
+        });
         let (kernel, warnings) = Kernel::start_with_options(
             &loaded,
             Some(options.geodata_dir.clone().unwrap_or_else(|| base_dir.clone())),

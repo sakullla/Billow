@@ -111,20 +111,14 @@ fn real_main(mut args: Args) -> Result<ExitCode, String> {
         if args.tun {
             return Err("--tun-fd and --tun cannot be combined".to_string());
         }
-        billow_kernel::install_line_logger(tracing::Level::INFO, billow_kernel::LogBus::new(), true);
         return run_android_tunnel(&args, &yaml, &base_dir, fd);
     }
     // Validate before starting threads so a rejected configuration exits non-zero with its explicit reason.
     let mut loaded = billow_kernel::load_profile_config(&yaml, &args.config.display().to_string())
         .map_err(|e| format!("[{}] {e}", e.tag()))?;
     drop(yaml);
-    let max_level = match loaded.config.log_level.as_deref() {
-        Some("silent") | Some("error") => tracing::Level::ERROR,
-        Some("debug") => tracing::Level::DEBUG,
-        _ => tracing::Level::INFO,
-    };
     let log_bus = billow_kernel::LogBus::new();
-    billow_kernel::install_line_logger(max_level, log_bus.clone(), true);
+    log_bus.install_config_logger(&loaded.config, true);
     for warning in &loaded.warnings {
         tracing::warn!("{warning}");
     }
@@ -270,8 +264,11 @@ fn run_android_tunnel(
     use billow_kernel::android_vpn::{AndroidVpn, AndroidVpnOptions};
     use billow_kernel::tunnel::TunnelOptions;
 
+    let log_bus = billow_kernel::LogBus::new();
+    billow_kernel::install_line_logger(tracing::Level::INFO, log_bus.clone(), true);
     let options = AndroidVpnOptions {
         tunnel: TunnelOptions {
+            log_bus: Some(log_bus),
             smart_profile_id: standalone_profile_id(args),
             cache_dir: args.cache_dir.clone(),
             geodata_dir: args.geosite_dir.clone(),

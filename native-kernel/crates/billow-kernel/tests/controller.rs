@@ -1337,6 +1337,78 @@ fn connections_are_listed_with_metadata_and_can_be_closed() {
 }
 
 #[test]
+fn log_level_patch_is_per_kernel_and_only_committed_with_a_valid_patch() {
+    let yaml = sample_yaml(free_port(), 0);
+    let first = Harness::start(&yaml.replace("log-level: info", "log-level: WARN"));
+    let second = Harness::start(&sample_yaml(free_port(), 0));
+    let level = |h: &Harness| h.authed("GET", "/configs", "", SECRET).json()["log-level"].clone();
+    let patch = |body: &str| first.authed("PATCH", "/configs", body, SECRET).status;
+    assert_eq!(level(&first), "warning");
+    assert_eq!(patch(r#"{"log-level":"DEBUG"}"#), 204);
+    assert_eq!(level(&first), "debug");
+    assert_eq!(level(&second), "info");
+    // Upstream uses the full profile's debug flag when constructing routes.
+    // Raising verbosity at runtime must not also enable diagnostic endpoints.
+    assert_eq!(first.authed("PUT", "/debug/gc", "", SECRET).status, 404);
+    let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = busy.local_addr().unwrap().port();
+    assert_eq!(patch(&format!(r#"{{"port":{port},"log-level":"silent"}}"#)), 400);
+    assert_eq!(patch(r#"{"log-level":"warn"}"#), 400);
+    assert_eq!(patch(r#"{"log-level":3}"#), 400);
+    assert_eq!(patch(r#"{"log-level":null}"#), 204);
+    assert_eq!(level(&first), "debug");
+    assert_eq!(put_reload_resources(&first, "log-level: bogus").status, 400);
+    assert_eq!(level(&first), "debug");
+    assert_eq!(put_reload_resources(&first, &yaml).status, 204);
+    assert_eq!(level(&first), "info");
+}
+
+#[test]
+fn quiet_websocket_logs_reply_to_ping_and_close_between_log_records() {
+    let harness = Harness::start(&sample_yaml(free_port(), 0));
+    let auth = format!("Bearer {SECRET}");
+    let (mut stream, response) = open_stream(harness.addr, "/logs?level=error", &[
+        ("Authorization", &auth), ("Upgrade", "websocket"), ("Connection", "Upgrade"),
+        ("Sec-WebSocket-Version", "13"), ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+    ]);
+    assert_eq!(response.status, 101);
+    // Split a masked ping around a log record. Reading that record must not
+    // cancel and restart the half-consumed control frame.
+    stream.write_all(&[0x89, 0x81, 1, 2]).unwrap();
+    harness.kernel.log_bus().publish("error", "between");
+    let mut header = [0u8; 2];
+    stream.read_exact(&mut header).unwrap();
+    assert_eq!(header[0], 0x81);
+    let mut data = vec![0; usize::from(header[1])];
+    stream.read_exact(&mut data).unwrap();
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&data).unwrap()["payload"], "between");
+    stream.write_all(&[3, 4, b'x' ^ 1]).unwrap();
+    let mut pong = [0; 3];
+    stream.read_exact(&mut pong).unwrap();
+    assert_eq!(pong, [0x8a, 1, b'x']);
+    stream.write_all(&[0x88, 0x80, 1, 2, 3, 4]).unwrap();
+    stream.read_exact(&mut header).unwrap();
+    assert_eq!(header, [0x88, 0]);
+    assert_eq!(stream.read(&mut header).unwrap(), 0);
+}
+
+#[test]
+fn log_reader_can_half_close_its_request_and_still_receive_later_events() {
+    let harness = Harness::start(&sample_yaml(free_port(), 0));
+    let auth = format!("Bearer {SECRET}");
+    let (mut stream, response) = open_stream(harness.addr, "/logs?level=warning", &[("Authorization", &auth)]);
+    assert_eq!(response.status, 200);
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    harness.kernel.log_bus().publish("warning", "half-closed reader");
+    loop {
+        let frame = read_frame(&mut stream);
+        if frame.trim().is_empty() { continue }
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&frame).unwrap()["payload"], "half-closed reader");
+        break;
+    }
+}
+
+#[test]
 fn traffic_and_logs_stream_frames() {
     let harness = Harness::start(&sample_yaml(free_port(), 0));
     let bearer = format!("Bearer {SECRET}");
