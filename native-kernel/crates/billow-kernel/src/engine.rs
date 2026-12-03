@@ -475,6 +475,8 @@ pub(crate) struct ConfigPatch {
     pub unified_delay: Option<bool>,
     pub tun: Option<bool>,
     pub mixed_port: Option<u16>,
+    pub http_port: Option<u16>,
+    pub socks_port: Option<u16>,
     pub allow_lan: Option<bool>,
     pub bind_ip: Option<Option<IpAddr>>,
     pub skip_auth_prefixes: Option<Vec<crate::config::ipnet_like::IpNet>>,
@@ -554,7 +556,7 @@ impl ControlCore {
         let _runtime = handle.enter();
         let next_context = self.session_for(next.clone());
         let next_listeners = InboundListeners::prepare(next_context, self.listener_updates.borrow().as_deref())?;
-        let next_addr = next_listeners.primary.local_addr().expect("bound listener");
+        let next_addr = next_listeners.listen_addr();
         let controllers = crate::controller::TcpControllers::prepare(
             &next.config.controller, &self, &self.controller_updates.borrow(), false,
         )?;
@@ -707,7 +709,8 @@ impl ControlCore {
         let handle = self.runtime_handle.lock().unwrap_or_else(|error| error.into_inner()).clone()
             .ok_or_else(|| StartError::Limits("listener runtime has stopped".into()))?;
         let current = self.runtime.snapshot();
-        let move_listener = patch.mixed_port.is_some() || patch.allow_lan.is_some() || patch.bind_ip.is_some();
+        let move_listener = patch.mixed_port.is_some() || patch.http_port.is_some() || patch.socks_port.is_some()
+            || patch.allow_lan.is_some() || patch.bind_ip.is_some();
         let config = &current.config;
         let next = if move_listener {
             let mut next = (**config).clone();
@@ -718,7 +721,10 @@ impl ControlCore {
             } else {
                 next.bind_ip.filter(|ip| ip.is_loopback()).unwrap_or(IpAddr::from([127, 0, 0, 1]))
             };
-            next.listen = SocketAddr::new(ip, patch.mixed_port.unwrap_or(config.listen.port()));
+            next.listen.set_ip(ip);
+            if let Some(port) = patch.mixed_port { next.set_mixed_port(port); }
+            next.http_port = patch.http_port.unwrap_or(config.http_port);
+            next.socks_port = patch.socks_port.unwrap_or(config.socks_port);
             let next = Arc::new(current.with_config(next));
             let _runtime = handle.enter();
             let listeners = InboundListeners::prepare(self.session_for(next.clone()), self.listener_updates.borrow().as_deref())?;
@@ -748,7 +754,7 @@ impl ControlCore {
         }
         if let Some((next, listeners)) = next {
             let mut identity = self.identity();
-            identity.listen = listeners.primary.local_addr().expect("bound listener");
+            identity.listen = listeners.listen_addr();
             self.runtime.replace(next);
             self.listener_updates.send_replace(Some(Arc::new(listeners)));
             self.set_identity(identity);
@@ -889,7 +895,7 @@ impl Kernel {
                 return Err(error);
             }
         };
-        let local = listeners.primary.local_addr().expect("bound listener");
+        let local = listeners.listen_addr();
         options.attach_smart_history(&runtime);
         if std::env::var_os("BILLOW_NETWORK_OFFLINE").as_deref() == Some(std::ffi::OsStr::new("1")) {
             runtime.groups.set_smart_network(false);
@@ -989,7 +995,7 @@ impl Kernel {
         self.control.identity()
     }
 
-    /// Actually bound address.
+    /// First proxy TCP listener, or the configured bind IP with port zero if all are disabled.
     pub fn listen_addr(&self) -> SocketAddr {
         self.control.identity().listen
     }
@@ -1349,13 +1355,18 @@ fn validate_limits(limits: &Limits) -> Result<(), StartError> {
 /// session tasks) and drops it only after every session has been joined.
 struct InboundListeners {
     context: Arc<SessionContext>,
-    requested: SocketAddr,
-    primary: Arc<TcpListener>,
-    extra: Vec<(Arc<TcpListener>, Arc<ExtraInbound>)>,
+    tcp: Vec<(Arc<TcpListener>, Arc<ExtraInbound>)>,
     forward_udp: Vec<forward_udp::Listener>,
 }
 
 impl InboundListeners {
+    fn listen_addr(&self) -> SocketAddr {
+        self.tcp.first().map_or_else(
+            || SocketAddr::new(self.context.runtime.config.listen.ip(), 0),
+            |(socket, _)| socket.local_addr().expect("bound listener"),
+        )
+    }
+
     /// An established SOCKS control connection has already authenticated to
     /// one listener. Re-evaluate its admission, UDP capability and credentials
     /// before adopting that listener's current forced route. Closing the
@@ -1364,9 +1375,9 @@ impl InboundListeners {
         &self,
         local: SocketAddr,
         peer: SocketAddr,
-        original: Option<&ExtraInbound>,
+        original: &ExtraInbound,
         authenticated: &InboundAuth,
-    ) -> Result<Option<&ExtraInbound>, SessionOutcome> {
+    ) -> Result<&ExtraInbound, SessionOutcome> {
         let runtime = &self.context.runtime;
         if !runtime.config.allows_inbound(peer.ip()) {
             return Err(SessionOutcome::Rejected);
@@ -1377,24 +1388,13 @@ impl InboundListeners {
                     && (addr.ip().is_unspecified() || addr.ip() == local.ip())
             })
         };
-        let entry = match original {
-            None if matches_socket(&self.primary) => None,
-            Some(original) => Some(
-                self.extra
-                    .iter()
-                    .find(|(socket, entry)| {
-                        matches_socket(socket)
-                            && entry.name == original.name
-                            && entry.udp
-                            && matches!(entry.kind, InboundKind::Socks | InboundKind::Mixed)
-                    })
-                    .ok_or(SessionOutcome::Rejected)?
-                    .1
-                    .as_ref(),
-            ),
-            None => return Err(SessionOutcome::Rejected),
-        };
-        let required = entry.and_then(|e| e.auth.as_ref()).unwrap_or(&runtime.auth);
+        let (_, entry) = self.tcp.iter().find(|(socket, entry)| {
+            matches_socket(socket)
+                && entry.name == original.name
+                && entry.udp
+                && matches!(entry.kind, InboundKind::Socks | InboundKind::Mixed)
+        }).ok_or(SessionOutcome::Rejected)?;
+        let required = entry.auth.as_ref().unwrap_or(&runtime.auth);
         if !runtime.skip_inbound_auth(peer.ip())
             && required.is_enabled()
             && required != authenticated
@@ -1406,14 +1406,16 @@ impl InboundListeners {
 
     fn prepare(context: Arc<SessionContext>, previous: Option<&Self>) -> Result<Self, StartError> {
         let config = &context.runtime.config;
-        let mut available = HashMap::new();
-        if let Some(previous) = previous {
-            available.insert(previous.requested, previous.primary.clone());
-            available.extend(previous.extra.iter().map(|(socket, entry)| (entry.addr, socket.clone())));
-        }
-        let mut bind = |addr| {
-            if let Some(listener) = available.remove(&addr) {
-                return Ok(listener);
+        let mut available = previous.map(|set| set.tcp.clone()).unwrap_or_default();
+        let mut bind = |entry: &ExtraInbound| {
+            let addr = entry.addr;
+            // A nonzero address can switch protocol without disrupting its
+            // clients. Ephemeral listeners also need their name to distinguish
+            // multiple requests for the same address and port zero.
+            if let Some(index) = available.iter().position(|(_, old)| {
+                old.addr == addr && (addr.port() != 0 || old.name == entry.name)
+            }) {
+                return Ok(available.swap_remove(index).0);
             }
             std::net::TcpListener::bind(addr)
                 .and_then(|listener| {
@@ -1423,17 +1425,16 @@ impl InboundListeners {
                 .map(Arc::new)
                 .map_err(|source| StartError::Bind { addr, source: Arc::new(source) })
         };
-        let primary = bind(config.listen)?;
-        let mut extra = Vec::with_capacity(config.extra_inbounds.len());
+        let mut tcp_listeners = Vec::new();
         let mut udp = previous.into_iter().flat_map(|previous| &previous.forward_udp)
             .map(|listener| (listener.entry.addr, listener.socket.clone()))
             .collect::<HashMap<_, _>>();
         let mut forward_udp = Vec::new();
-        for entry in &config.extra_inbounds {
-            let entry = Arc::new(entry.clone());
+        for entry in config.standard_inbounds().chain(config.extra_inbounds.iter().cloned()) {
+            let entry = Arc::new(entry);
             let tcp = if entry.tcp {
-                let socket = bind(entry.addr)?;
-                extra.push((socket.clone(), entry.clone()));
+                let socket = bind(&entry)?;
+                tcp_listeners.push((socket.clone(), entry.clone()));
                 Some(socket)
             } else {
                 None
@@ -1447,7 +1448,7 @@ impl InboundListeners {
                 forward_udp.push(forward_udp::Listener { socket, entry });
             }
         }
-        Ok(Self { requested: config.listen, context, primary, extra, forward_udp })
+        Ok(Self { context, tcp: tcp_listeners, forward_udp })
     }
 }
 
@@ -1532,6 +1533,7 @@ async fn listen_loop(
     let Some(mut listeners) = listener_updates.borrow_and_update().clone() else { return Ok(()); };
     let mut set: JoinSet<()> = JoinSet::new();
     let mut session_id: u64 = 0;
+    let mut next_listener = 0;
     loop {
         tokio::select! {
             biased;
@@ -1550,7 +1552,7 @@ async fn listen_loop(
                     warn!("session task panicked: {e}");
                 }
             }
-            accepted = accept_inbound(&listeners.primary, &listeners.extra), if has_session_slot(&listeners.context) => {
+            accepted = accept_inbound(&listeners.tcp, &mut next_listener), if has_session_slot(&listeners.context) => {
                 let (stream, peer, entry) = accepted?;
                 let session = listeners.context.clone();
                 if !session.runtime.config.allows_inbound(peer.ip()) {
@@ -1591,24 +1593,20 @@ async fn listen_loop(
 }
 
 async fn accept_inbound(
-    primary: &TcpListener,
-    extra: &[(Arc<TcpListener>, Arc<ExtraInbound>)],
-) -> io::Result<(TcpStream, SocketAddr, Option<Arc<ExtraInbound>>)> {
-    if extra.is_empty() {
-        return primary.accept().await.map(|(stream, peer)| (stream, peer, None));
-    }
-    let accept_extra = std::future::poll_fn(|cx| {
-        for (listener, config) in extra {
+    listeners: &[(Arc<TcpListener>, Arc<ExtraInbound>)],
+    next: &mut usize,
+) -> io::Result<(TcpStream, SocketAddr, Arc<ExtraInbound>)> {
+    std::future::poll_fn(|cx| {
+        for offset in 0..listeners.len() {
+            let index = (*next + offset) % listeners.len();
+            let (listener, entry) = &listeners[index];
             if let std::task::Poll::Ready(result) = listener.poll_accept(cx) {
-                return std::task::Poll::Ready(result.map(|(stream, peer)| (stream, peer, Some(config.clone()))));
+                *next = index + 1;
+                return std::task::Poll::Ready(result.map(|(stream, peer)| (stream, peer, entry.clone())));
             }
         }
         std::task::Poll::Pending
-    });
-    tokio::select! {
-        result = primary.accept() => result.map(|(stream, peer)| (stream, peer, None)),
-        result = accept_extra => result,
-    }
+    }).await
 }
 
 async fn serve(
@@ -1617,20 +1615,20 @@ async fn serve(
     id: u64,
     context: Arc<SessionContext>,
     mut stop: watch::Receiver<bool>,
-    entry: Option<Arc<ExtraInbound>>,
+    entry: Arc<ExtraInbound>,
     listeners: watch::Receiver<Option<Arc<InboundListeners>>>,
 ) {
     // The inbound request is read before the stop-aware select: the bytes
     // arrive with the accept, and reading them here keeps the relay framed by
     // the select below, where a stop request cuts live tunnels too.
     let no_auth = InboundAuth::none();
-    let configured_auth = entry.as_ref().and_then(|entry| entry.auth.as_ref()).unwrap_or(&context.runtime.auth);
+    let configured_auth = entry.auth.as_ref().unwrap_or(&context.runtime.auth);
     let auth = if context.runtime.skip_inbound_auth(peer.ip()) {
         &no_auth
     } else {
         configured_auth
     };
-    let kind = entry.as_ref().map_or(&InboundKind::Mixed, |entry| &entry.kind);
+    let kind = &entry.kind;
     let request = match kind {
         InboundKind::Forward { host, port } => Ok(inbound::Request {
             host: host.clone(),
@@ -1661,7 +1659,7 @@ async fn serve(
             debug!(session = id, "closed by the control API");
             None
         }
-        outcome = serve_request(stream, peer, id, request, &context, &closed, auth, entry.as_deref(), listeners) => Some(outcome),
+        outcome = serve_request(stream, peer, id, request, &context, &closed, auth, &entry, listeners) => Some(outcome),
     };
     let Some(outcome) = outcome else {
         context.counters.active.fetch_sub(1, Ordering::Relaxed);
@@ -2246,7 +2244,7 @@ async fn serve_request(
     context: &SessionContext,
     closed: &Arc<tokio::sync::Notify>,
     auth: &InboundAuth,
-    entry: Option<&ExtraInbound>,
+    entry: &ExtraInbound,
     listeners: watch::Receiver<Option<Arc<InboundListeners>>>,
 ) -> Result<(), SessionOutcome> {
     let limits = context.limits;
@@ -2276,7 +2274,7 @@ async fn serve_request(
         };
     }
     if request.command == inbound::Command::UdpAssociate {
-        if entry.is_some_and(|entry| !entry.udp) {
+        if !entry.udp {
             inbound::reply_failure(&mut client, protocol, 0x07).await;
             return Err(SessionOutcome::Rejected);
         }
@@ -2309,10 +2307,10 @@ async fn serve_request(
                 inbound::Protocol::Forward => InType::Tunnel,
             },
         );
-    target.in_name = entry.and_then(|entry| entry.route_name.clone());
+    target.in_name = entry.route_name.clone();
     target.in_user = request.auth_user.take();
     let resolve = async {
-        match entry.and_then(|entry| entry.proxy) {
+        match entry.proxy {
             Some(action) => {
                 if crate::process::available() && config.find_process_mode == crate::config::FindProcessMode::Always {
                     lookup_process(&mut target).await;
@@ -2477,7 +2475,7 @@ async fn serve_udp_associate(
     peer: SocketAddr,
     id: u64,
     context: &SessionContext,
-    entry: Option<&ExtraInbound>,
+    entry: &ExtraInbound,
     authenticated: &InboundAuth,
     mut listeners: watch::Receiver<Option<Arc<InboundListeners>>>,
 ) -> Result<(), SessionOutcome> {
@@ -2524,7 +2522,7 @@ async fn serve_udp_associate(
                         id,
                         context,
                         local.port(),
-                        current_entry,
+                        Some(current_entry),
                         &mut association,
                     ),
                 ),

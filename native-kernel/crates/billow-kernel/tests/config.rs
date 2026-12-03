@@ -32,9 +32,9 @@ fn accepts_the_implemented_subset() {
 }
 
 #[test]
-fn defaults_to_mihomo_port_and_loopback() {
+fn omitted_ports_leave_proxy_listeners_disabled() {
     let loaded = load_config("rules: ['MATCH,DIRECT']\n", "t").unwrap();
-    assert_eq!(loaded.config.listen.port(), 7890);
+    assert_eq!(loaded.config.listen.port(), 0);
     assert!(loaded.config.listen.ip().is_loopback());
 }
 
@@ -695,10 +695,7 @@ fn validates_modes_and_levels() {
     }
     assert!(err_tag("mode: unknown\n").starts_with("invalid_value"));
     assert!(err_tag("log-level: trace\n").starts_with("unsupported"));
-    // Port 0 is valid Mihomo syntax (disabled); a configuration with no other
-    // listener fails by name rather than binding an ephemeral port.
-    assert!(err_tag("mixed-port: 0\n").starts_with("unsupported"));
-    assert!(err_tag("mixed-port: 0\n").contains("no listener"));
+    assert_eq!(load_config("mixed-port: 0\n", "routing.yaml").unwrap().config.listen.port(), 0);
     assert!(err_tag("mixed-port: 70000\n").starts_with("invalid_value"));
     assert!(err_tag("bind-address: 0.0.0.0\n").starts_with("invalid_value"));
     assert!(err_tag("bind-address: 0.0.0.0\nallow-lan: true\n").starts_with("ok"));

@@ -40,7 +40,7 @@ export async function describeKernel(path, engine) {
 // - mihomo: `-v`, `-t -d <dir> -f <config>`, `-d <dir> -f <config>`; SIGTERM stops it.
 // - rust (billow-kernel CLI, native-kernel/crates/billow-kernel-cli): `<config>` positional,
 //   `--check` validates, `--port <n>` overrides the listener port, `--version` identifies;
-//   SIGTERM stops it. The runner passes `--port` as well because the CLI rejects `mixed-port: 0`.
+//   SIGTERM stops it. The runner uses `--port` to select its mixed listener independently of the fixture.
 export const CLI_PROFILES = {
   mihomo: {
     identityArgs: ['-v'],

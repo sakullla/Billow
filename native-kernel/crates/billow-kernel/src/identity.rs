@@ -12,7 +12,7 @@ pub struct Identity {
     pub uuid: String,
     pub pid: u32,
     pub version: String,
-    /// Actual bound listener.
+    /// First bound proxy TCP listener. Port zero means all proxy TCP listeners are disabled.
     pub listen: SocketAddr,
     /// `--port` override, when one was used.
     pub port_override: Option<u16>,

@@ -2219,6 +2219,48 @@ fn hostless_controller_address_binds_all_interfaces() {
     assert_eq!(response.status, 200, "{}", response.body);
 }
 
+#[test]
+fn standard_ports_can_be_enabled_and_disabled_without_losing_the_controller() {
+    let harness = Harness::start("external-controller: 127.0.0.1:0\n");
+    assert_eq!(harness.kernel.listen_addr().port(), 0);
+    let patch = |body: serde_json::Value| harness.request("PATCH", "/configs", &[], &body.to_string());
+    let port_state = || {
+        let body = harness.request("GET", "/configs", &[], "").json();
+        [body["mixed-port"].as_u64().unwrap(), body["port"].as_u64().unwrap(), body["socks-port"].as_u64().unwrap()]
+    };
+    let http = TcpListener::bind("127.0.0.1:0").unwrap();
+    let socks = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_port = http.local_addr().unwrap().port();
+    let socks_port = socks.local_addr().unwrap().port();
+    drop(http);
+    drop(socks);
+    let response = patch(serde_json::json!({"port": http_port, "socks-port": socks_port}));
+    assert_eq!(response.status, 204, "{}", response.body);
+    assert_eq!(port_state(), [0, u64::from(http_port), u64::from(socks_port)]);
+    let check_socks = |port| {
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        client.write_all(&[5, 1, 0]).unwrap();
+        let mut reply = [0; 2];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(reply, [5, 0]);
+    };
+    check_socks(socks_port);
+    let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let failed = patch(serde_json::json!({"port": 0, "socks-port": busy.local_addr().unwrap().port()}));
+    assert_eq!(failed.status, 400);
+    assert_eq!(port_state(), [0, u64::from(http_port), u64::from(socks_port)]);
+    check_socks(socks_port);
+    let response = patch(serde_json::json!({"port": socks_port, "socks-port": http_port}));
+    assert_eq!(response.status, 204, "{}", response.body);
+    check_socks(http_port);
+    let response = patch(serde_json::json!({"port": 0, "socks-port": 0}));
+    assert_eq!(response.status, 204, "{}", response.body);
+    assert_eq!(port_state(), [0; 3]);
+    assert_eq!(harness.kernel.listen_addr().port(), 0);
+    assert_eq!(harness.request("GET", "/version", &[], "").status, 200);
+}
+
 /// A busy control port logs and skips that listener (pinned `start` returns
 /// after `External controller listen error`); the mixed inbound still starts.
 #[test]

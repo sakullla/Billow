@@ -1611,8 +1611,8 @@ async fn update_storage(state: &ControlState, key: &str, json: Option<String>) -
 fn configs_json(runtime: &crate::engine::RuntimeSnapshot, tun_enabled: bool) -> Value {
     let config = &runtime.config;
     let mut object = Map::new();
-    object.insert("port".into(), json!(0));
-    object.insert("socks-port".into(), json!(0));
+    object.insert("port".into(), json!(config.http_port));
+    object.insert("socks-port".into(), json!(config.socks_port));
     object.insert("redir-port".into(), json!(0));
     object.insert("tproxy-port".into(), json!(0));
     object.insert("mixed-port".into(), json!(config.listen.port()));
@@ -1826,12 +1826,15 @@ async fn patch_configs(request: &Request, state: &ControlState) -> Response {
                     );
                 }
             }
-            "mixed-port" => {
-                let port = value.as_u64().and_then(|port| u16::try_from(port).ok());
-                if port.is_none_or(|port| port == 0) {
-                    return unsupported("mixed-port must be between 1 and 65535".into());
+            "port" | "socks-port" | "mixed-port" => {
+                let Some(port) = value.as_u64().and_then(|n| u16::try_from(n).ok()) else {
+                    return unsupported(format!("{key} must be between 0 and 65535"));
+                };
+                match key.as_str() {
+                    "port" => patch.http_port = Some(port),
+                    "socks-port" => patch.socks_port = Some(port),
+                    _ => patch.mixed_port = Some(port),
                 }
-                patch.mixed_port = port;
             }
             "bind-address" => {
                 patch.bind_ip = match value.as_str() {

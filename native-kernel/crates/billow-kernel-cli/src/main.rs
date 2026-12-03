@@ -133,7 +133,7 @@ fn real_main(args: Args) -> Result<ExitCode, String> {
     }
 
     if let Some(port) = args.port {
-        loaded.config.listen.set_port(port);
+        loaded.config.override_mixed_port(port);
     }
     let limits = Limits {
         buffer_size: args.buffer_bytes,

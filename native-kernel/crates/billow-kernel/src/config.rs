@@ -119,8 +119,8 @@ pub const SUPPORTED_RULE_TYPES: &[&str] = &[
 /// Outbound names understood by the first slice.
 pub const SUPPORTED_OUTBOUNDS: &[&str] = &["DIRECT", "REJECT"];
 
-/// Default listen port when the YAML has none (Mihomo defaults to 7890).
-pub const DEFAULT_PORT: u16 = 7890;
+/// Mihomo leaves each unspecified standard listener disabled.
+pub const DEFAULT_PORT: u16 = 0;
 
 /// Error returned by [`load_config`]. Each variant maps to a stable string tag
 /// in [`ConfigError::tag`] so hosts can map failures to UI states.
@@ -1071,14 +1071,18 @@ impl Default for TcpKeepalive {
 /// Parsed, validated configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
+    /// Configured mixed address. Port zero disables it in a profile.
     pub listen: SocketAddr,
+    ephemeral_mixed: bool,
+    pub(crate) http_port: u16,
+    pub(crate) socks_port: u16,
     pub(crate) allow_lan: bool,
     pub(crate) bind_ip: Option<IpAddr>,
     pub(crate) extra_inbounds: Vec<extra_inbound::ExtraInbound>,
     lan_allowed_ips: Option<Vec<ipnet_like::IpNet>>,
     lan_disallowed_ips: Vec<ipnet_like::IpNet>,
     pub(crate) skip_auth_prefixes: Option<Vec<ipnet_like::IpNet>>,
-    /// First port that asked to be rebound on a clash-style port key, if any.
+    /// Retained for API compatibility. Each standard port now binds independently.
     pub port_rebound_from: Option<u16>,
     pub mode: Option<String>,
     pub unified_delay: bool,
@@ -1213,6 +1217,40 @@ impl Config {
         requirements
     }
 
+    /// The CLI accepts zero here to ask the OS for an ephemeral mixed port.
+    pub fn override_mixed_port(&mut self, port: u16) {
+        self.listen.set_port(port);
+        self.ephemeral_mixed = port == 0;
+    }
+
+    pub(crate) fn set_mixed_port(&mut self, port: u16) {
+        self.listen.set_port(port);
+        self.ephemeral_mixed = false;
+    }
+
+    pub(crate) fn standard_inbounds(&self) -> impl Iterator<Item = extra_inbound::ExtraInbound> + '_ {
+        use extra_inbound::{ExtraInbound, InboundKind};
+        [
+            ("DEFAULT-MIXED", self.listen.port(), InboundKind::Mixed),
+            ("DEFAULT-HTTP", self.http_port, InboundKind::Http),
+            ("DEFAULT-SOCKS", self.socks_port, InboundKind::Socks),
+        ].into_iter().filter_map(|(name, port, kind)| {
+            if port == 0 && !(kind == InboundKind::Mixed && self.ephemeral_mixed) {
+                return None;
+            }
+            Some(ExtraInbound {
+                addr: SocketAddr::new(self.listen.ip(), port),
+                name: name.to_owned(),
+                route_name: Some(name.into()),
+                udp: kind != InboundKind::Http,
+                kind,
+                auth: None,
+                proxy: None,
+                tcp: true,
+            })
+        })
+    }
+
     /// Honest label of what this configuration enables; used by identity output.
     pub fn feature_summary(&self) -> String {
         let protocols = if self.proxies.is_empty() {
@@ -1242,8 +1280,17 @@ impl Config {
         } else {
             "dns=off".to_string()
         };
+        let mut listeners = Vec::new();
+        if self.listen.port() != 0 || self.ephemeral_mixed {
+            listeners.push("mixed-inbound(tcp,http-connect,http-forward,socks5)");
+        }
+        if self.http_port != 0 { listeners.push("http-inbound"); }
+        if self.socks_port != 0 { listeners.push("socks-inbound"); }
+        if !self.extra_inbounds.is_empty() { listeners.push("configured-inbounds"); }
+        if listeners.is_empty() { listeners.push("proxy-listeners=off"); }
+        let listeners = listeners.join(",");
         format!(
-            "mixed-inbound(tcp,http-connect,http-forward,socks5); rules=inline({} entries); rule-providers={}; proxy-providers={}; proxy-groups={}; sub-rules={}; outbounds=DIRECT,REJECT; protocols={protocols}; hosts={}; {dns}",
+            "{listeners}; rules=inline({} entries); rule-providers={}; proxy-providers={}; proxy-groups={}; sub-rules={}; outbounds=DIRECT,REJECT; protocols={protocols}; hosts={}; {dns}",
             self.rules.len(),
             self.rule_providers.len(),
             self.proxy_providers.len(),
@@ -1599,12 +1646,9 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
     let mut sub_rules_value = None;
     let mut authentication = Vec::new();
     let mut tls_roots: Vec<rustls_pki_types::CertificateDer<'static>> = Vec::new();
-    let mut listen_port: Option<u16> = None;
-    let mut requested_port: Option<u16> = None;
-    // Mihomo treats port 0 as "this listener is disabled". Remember that so a
-    // configuration whose only ports are 0 fails by name instead of binding an
-    // ephemeral port the app never saw.
-    let mut listener_disabled = false;
+    let mut mixed_port = DEFAULT_PORT;
+    let mut http_port = DEFAULT_PORT;
+    let mut socks_port = DEFAULT_PORT;
     let mut allow_lan: Option<bool> = None;
     let mut lan_allowed_ips = None;
     let mut lan_disallowed_ips = Vec::new();
@@ -1638,42 +1682,9 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
         match key {
             "listeners" => listener_configs = Some(value),
             "tunnels" => tunnel_configs = Some(value),
-            "mixed-port" => {
-                let port = parse_port(value, path, key)?;
-                if port == 0 {
-                    listener_disabled = true;
-                    listen_port = None;
-                    warnings.push("mixed-port 0 disables the listener".to_string());
-                } else {
-                    listen_port = Some(port);
-                }
-            }
-            "port" => {
-                let port = parse_port(value, path, key)?;
-                if port == 0 {
-                    listener_disabled = true;
-                } else {
-                    requested_port.get_or_insert(port);
-                }
-            }
-            "socks-port" => {
-                // Legacy alias is only honoured when nothing else set the listener.
-                let port = parse_port(value, path, key)?;
-                if port == 0 {
-                    listener_disabled = true;
-                } else if listen_port.is_none() {
-                    listen_port = Some(port);
-                    warnings.push(
-                        "socks-port alias used: the mixed listener also accepts HTTP CONNECT"
-                            .to_string(),
-                    );
-                } else {
-                    warnings.push(
-                        "socks-port ignored because mixed-port already set the listener"
-                            .to_string(),
-                    );
-                }
-            }
+            "mixed-port" => mixed_port = parse_port(value, path, key)?,
+            "port" => http_port = parse_port(value, path, key)?,
+            "socks-port" => socks_port = parse_port(value, path, key)?,
             "redir-port" | "tproxy-port" => {
                 // Billow's Android artifact disables the legacy listeners with
                 // `0`; the kernel has no redir/tproxy path (T6/T7 own device
@@ -1916,16 +1927,6 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
         }
     }
 
-    let port = match listen_port {
-        Some(port) => port,
-        None if listener_disabled => {
-            return Err(ConfigError::Unsupported(
-                "no listener port is enabled: mixed-port/port/socks-port are 0 or unset while a 0 value disabled the default (the mixed listener is always started; TUN does not replace it)"
-                    .to_string(),
-            ))
-        }
-        None => DEFAULT_PORT,
-    };
     let host = match bind.as_deref() {
         None | Some("*") if allow_lan == Some(true) => IpAddr::from([0, 0, 0, 0]),
         None | Some("") | Some("*") => IpAddr::from([127, 0, 0, 1]),
@@ -2081,14 +2082,17 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
     };
 
     let config = Config {
-        listen: SocketAddr::new(host, port),
+        listen: SocketAddr::new(host, mixed_port),
+        ephemeral_mixed: false,
+        http_port,
+        socks_port,
         allow_lan: allow_lan.unwrap_or_default(),
         bind_ip: bind.as_deref().and_then(|ip| ip.parse().ok()),
         extra_inbounds: extra_inbound::parse(listener_configs, tunnel_configs, &context)?,
         lan_allowed_ips,
         lan_disallowed_ips,
         skip_auth_prefixes,
-        port_rebound_from: requested_port.filter(|p| Some(*p) != listen_port),
+        port_rebound_from: None,
         mode,
         unified_delay,
         tcp_concurrent,

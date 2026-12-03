@@ -1300,16 +1300,15 @@ fn billow_effective_configuration_registers_cross_task_keys_explicitly() {
         "a rule target must resolve to the group"
     );
 
-    // `port: 0`/`socks-port: 0` are disabled listener aliases, not ephemeral
-    // binds; `mixed-port` still selects the listener. A file whose only ports
-    // are 0 has no listener and is named instead of binding an unseen port.
+    // Disabling HTTP and SOCKS leaves the mixed listener available.
     let loaded = billow_kernel::load_config(
         &format!("mixed-port: {}\nport: 0\nsocks-port: 0\n", free_port()),
         "effective.yaml",
     )
     .expect("zero aliases are inert");
     assert_ne!(loaded.config.listen.port(), 0);
-    assert!(billow_kernel::load_config("mixed-port: 0\n", "effective.yaml").is_err());
+    let disabled = billow_kernel::load_config("mixed-port: 0\n", "effective.yaml").unwrap();
+    assert_eq!(disabled.config.listen.port(), 0);
 }
 
 #[test]

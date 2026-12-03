@@ -290,8 +290,8 @@ native-kernel/
 
 ## Supported configuration
 
-Top-level keys: `mixed-port`, `port` (recorded, does not bind a separate
-listener), `socks-port` (legacy alias for `mixed-port`), `allow-lan`,
+Top-level keys: `mixed-port` (HTTP and SOCKS5), `port` (HTTP),
+`socks-port` (SOCKS5), `allow-lan`,
 `bind-address`, `mode: rule`, `log-level`, `authentication`, `tls` (extra
 trust roots, plus `certificate`/`private-key` for the controller TLS listener),
 `external-controller`, `external-controller-unix`, `external-controller-tls`,
@@ -301,9 +301,11 @@ trust roots, plus `certificate`/`private-key` for the controller TLS listener),
 `geosite-matcher`, `geo-auto-update` (`false` only), `geo-update-interval`
 (parsed), `hosts` and `dns` (T22), `tun` (T34, desktop), and `ipv6` (general
 switch, default `true`).
-A listener
-port of `0` means disabled (Mihomo's meaning); if every listener key is 0 the
-load fails by name instead of binding an ephemeral port.
+Each standard TCP listener has its own port, authentication follows the profile,
+and routing exposes the names `DEFAULT-MIXED`, `DEFAULT-HTTP` and `DEFAULT-SOCKS`.
+An omitted or zero YAML port disables that listener. A profile can run only DNS,
+a controller, named listeners or TUN. The CLI's explicit `--port 0` still requests
+an ephemeral mixed port. `PATCH /configs` can enable, move or disable each port.
 
 Billow's `profile.rs` effective YAML (`prepare`/`apply_settings`/
 `strip_launcher_tun`/`ensure_tun_dns`/`finish_yaml_for`) is the input shape this
