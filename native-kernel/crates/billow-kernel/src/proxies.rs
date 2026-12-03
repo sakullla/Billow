@@ -1271,7 +1271,7 @@ impl TuicRelayMode {
 
 /// One enabled proxy entry. `DIRECT` and `REJECT` are built in and cannot be
 /// redefined (Mihomo rejects the duplicate name).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Proxy {
     instance: ProxyInstance,
     pub name: String,
@@ -1279,6 +1279,18 @@ pub struct Proxy {
     /// `BasicOption` socket-shaping options (tfo/mptcp/interface-name/
     /// routing-mark/ip-version), parsed once for every outbound type.
     pub dialer: DialerOptions,
+}
+
+impl fmt::Debug for Proxy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Smart derives persistent fingerprints from the node configuration.
+        // The connection pool's instance ID changes every time a node is cloned.
+        f.debug_struct("Proxy")
+            .field("name", &self.name)
+            .field("protocol", &self.protocol)
+            .field("dialer", &self.dialer)
+            .finish()
+    }
 }
 
 /// A cloned configuration can be modified independently. Give each concrete
