@@ -188,7 +188,9 @@ pub(crate) fn is_dialer_closed(error: &io::Error) -> bool {
 
 /// A UDP transport pinned to a proxy server or a SOCKS5 relay. Both direct
 /// sockets and chained associations verify the source of incoming packets.
-pub(super) enum PacketTransport {
+pub(crate) struct PacketTransport(PacketSocket);
+
+enum PacketSocket {
     Direct {
         socket: UdpSocket,
         server: SocketAddr,
@@ -216,7 +218,7 @@ impl PacketTransport {
         Self::connect_resolved(addresses, hops, timeout, tls).await
     }
 
-    pub(super) async fn connect_resolved(
+    pub(crate) async fn connect_resolved(
         server_addrs: Vec<SocketAddr>,
         hops: &[&Proxy],
         timeout: Duration,
@@ -239,11 +241,11 @@ impl PacketTransport {
             Box::pin(PacketRelay::connect(hops, &target, timeout, tls)),
         )
         .await?;
-        Ok(Self::Via {
+        Ok(Self(PacketSocket::Via {
             relay: Box::new(relay),
             target,
             server_addrs,
-        })
+        }))
     }
 
     async fn direct(server: SocketAddr) -> Result<Self, DialError> {
@@ -258,25 +260,25 @@ impl PacketTransport {
                 addr: bind.to_string(),
                 source,
             })?;
-        Ok(Self::Direct { socket, server })
+        Ok(Self(PacketSocket::Direct { socket, server }))
     }
 
-    pub(super) async fn send(&mut self, payload: &[u8]) -> io::Result<()> {
-        match self {
-            Self::Direct { socket, server } => socket.send_to(payload, *server).await.map(|_| ()),
-            Self::Via { relay, target, .. } => Box::pin(relay.send(target, payload)).await,
+    pub(crate) async fn send(&mut self, payload: &[u8]) -> io::Result<()> {
+        match &mut self.0 {
+            PacketSocket::Direct { socket, server } => socket.send_to(payload, *server).await.map(|_| ()),
+            PacketSocket::Via { relay, target, .. } => Box::pin(relay.send(target, payload)).await,
         }
     }
 
-    pub(super) async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Self::Direct { socket, server } => loop {
+    pub(crate) async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match &mut self.0 {
+            PacketSocket::Direct { socket, server } => loop {
                 let (read, from) = socket.recv_from(buffer).await?;
                 if from == *server {
                     return Ok(read);
                 }
             },
-            Self::Via {
+            PacketSocket::Via {
                 relay,
                 server_addrs,
                 ..

@@ -638,10 +638,6 @@ fn rejects_unimplemented_dns_shapes_by_name() {
         "proxy-server-nameserver",
     );
     rejects(
-        "mixed-port: 18990\ndns:\n  enable: true\n  nameserver: [1.1.1.1]\n  respect-rules: true\n  proxy-server-nameserver: [1.0.0.1]\n",
-        "UDP nameserver",
-    );
-    rejects(
         "mixed-port: 18990\ndns:\n  enable: true\n  nameserver: [1.1.1.1]\n  enhanced-mode: fake-ip\n  fake-ip-range:\n",
         "fake-ip-range",
     );
@@ -1134,6 +1130,48 @@ dns:
         assert_eq!(accepts.load(Ordering::Relaxed), 1, "{action}");
         kernel.stop().unwrap();
     }
+}
+
+#[tokio::test]
+async fn routed_udp_fallback_follows_live_mode_across_listener_rebind() {
+    let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53));
+    let fallback = spawn_udp_dns(answer_map(&[("allowed.route.test", ip)]));
+    let listen = free_dns_listener_port();
+    let upstream = fallback.port;
+    let yaml = format!(
+        r#"mixed-port: {}
+external-controller: 127.0.0.1:0
+rules: ['IN-TYPE,INNER,REJECT', 'MATCH,DIRECT']
+dns:
+  enable: true
+  listen: 127.0.0.1:{listen}
+  respect-rules: true
+  nameserver: [rcode://refused]
+  proxy-server-nameserver: ['udp://127.0.0.1:{upstream}']
+  fallback: ['udp://127.0.0.1:{upstream}']
+  fallback-filter:
+    geoip: false
+    domain: ['+.route.test']
+"#, free_port());
+    let mut kernel = start_kernel(&yaml);
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, listen));
+    let blocked = listener_query(addr, "blocked.route.test", TYPE_A).await.unwrap();
+    assert_eq!(blocked[3] & 0x0f, 2);
+    assert_eq!(fallback.queries.load(Ordering::Relaxed), 0);
+
+    let controller = kernel.controller_addrs().0.unwrap();
+    let mut client = tokio::net::TcpStream::connect(controller).await.unwrap();
+    let patch = serde_json::json!({ "mode": "direct", "mixed-port": free_port() }).to_string();
+    let request = format!("PATCH /configs HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{patch}", patch.len());
+    client.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(3), client.read_to_string(&mut response)).await.unwrap().unwrap();
+    assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+
+    let allowed = listener_query(addr, "allowed.route.test", TYPE_A).await.unwrap();
+    assert_eq!(first_answer_ip(&allowed), Some(ip));
+    assert_eq!(fallback.queries.load(Ordering::Relaxed), 1);
+    kernel.stop().unwrap();
 }
 
 #[tokio::test]

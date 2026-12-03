@@ -186,6 +186,7 @@ pub enum InType {
     /// HTTP CONNECT (`listener/http` reports `C.HTTPS` for it).
     Https,
     Socks5,
+    Inner,
     Tunnel,
     /// A device TUN / Packet Tunnel (the pinned `C.TUN`, matched by the
     /// `device-vpn` iOS Packet Tunnel and Android VpnService data planes;
@@ -200,6 +201,7 @@ impl InType {
             InType::Https => "HTTPS",
             InType::Socks5 => "SOCKS5",
             InType::Tunnel => "TUNNEL",
+            InType::Inner => "INNER",
             InType::Tun => "TUN",
         }
     }
@@ -2741,6 +2743,7 @@ fn parse_in_types(payload: &str) -> Result<Vec<InType>, ConfigError> {
                 types.push(InType::Socks5);
             }
             "TUN" => types.push(InType::Tun),
+            "INNER" => types.push(InType::Inner),
             "TUNNEL" => types.push(InType::Tunnel),
             other => {
                 return Err(ConfigError::Unsupported(format!(

@@ -1306,7 +1306,7 @@ pub async fn connect(
     connect_via(server, address, port, settings, tls, options, timeout, &[]).await
 }
 
-pub(super) async fn connect_via(
+pub(crate) async fn connect_via(
     server: &str,
     address: &str,
     port: u16,

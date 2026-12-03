@@ -132,7 +132,7 @@ function buildAnswer(query, spec) {
   const questionLength = offset + 1 + 4 - 12
   const header = Buffer.alloc(12)
   header.writeUInt16BE(query.readUInt16BE(0), 0)
-  header.writeUInt16BE(0x8180 | (spec.rcode ?? 0), 2)
+  header.writeUInt16BE(0x8180 | (spec.truncated ? 0x0200 : 0) | (spec.rcode ?? 0), 2)
   header.writeUInt16BE(1, 4)
   header.writeUInt16BE((spec.ips ?? []).length, 6)
   const answerParts = []
@@ -168,7 +168,7 @@ function resolver(answers) {
   }
 }
 
-function startUdpDns(handler) {
+function startUdpDns(handler, port = 0) {
   const socket = dgram.createSocket('udp4')
   const counters = { queries: 0, aQueries: 0, aaaaQueries: 0 }
   socket.on('message', (message, peer) => {
@@ -188,12 +188,16 @@ function startUdpDns(handler) {
     if (spec.silent) return
     const reply = buildAnswer(message, spec)
     const send = () => socket.send(reply, peer.port, peer.address, spec.onSend)
-    if (spec.waitFor) spec.waitFor.then(() => setTimeout(send, spec.delayMs))
+    if (spec.wrongIdFirst) {
+      const stray = buildAnswer(message, { truncated: true })
+      stray.writeUInt16BE(message.readUInt16BE(0) ^ 1)
+      socket.send(stray, peer.port, peer.address, send)
+    } else if (spec.waitFor) spec.waitFor.then(() => setTimeout(send, spec.delayMs))
     else if (spec.delayMs) setTimeout(send, spec.delayMs)
     else send()
   })
   return new Promise((resolveServer) => {
-    socket.bind(0, '127.0.0.1', () => {
+    socket.bind(port, '127.0.0.1', () => {
       resolveServer({
         port: socket.address().port,
         counters,
@@ -358,9 +362,42 @@ const routedHost = 'upstream.probe.invalid'
 const routedHostV6 = 'upstream-v6.probe.invalid'
 const delayedRoutedHostV6 = 'upstream-delayed-v6.probe.invalid'
 
-/** Local SOCKS5 CONNECT peer that records the target before resolving it. */
-function startSocks5() {
-  const counters = { connects: 0, target: '' }
+// Relay only to the explicit local fixtures. Each association lives exactly
+// as long as its TCP control socket and accepts packets from one client port.
+function associateUdp(control, allowedPorts, counters) {
+  const relay = dgram.createSocket('udp4')
+  let clientPort
+  let upstreamPort
+  relay.on('message', (frame, peer) => {
+    if (peer.address !== '127.0.0.1') return
+    if (peer.port === upstreamPort) {
+      const header = Buffer.from([0, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+      header.writeUInt16BE(peer.port, 8)
+      relay.send(Buffer.concat([header, frame]), clientPort, peer.address)
+      return
+    }
+    if (clientPort && clientPort !== peer.port) return
+    if (frame.length < 10 || frame.readUInt32BE(0) !== 1 || frame.readUInt32BE(4) !== 0x7f000001) return
+    const port = frame.readUInt16BE(8)
+    if (!allowedPorts().includes(port)) return
+    clientPort = peer.port
+    upstreamPort = port
+    counters.datagrams += 1
+    counters.udpTarget = '127.0.0.1'
+    relay.send(frame.subarray(10), port, peer.address)
+  })
+  relay.on('error', () => control.destroy())
+  relay.bind(0, '127.0.0.1', () => {
+    const reply = Buffer.from([5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+    reply.writeUInt16BE(relay.address().port, 8)
+    control.write(reply)
+  })
+  control.once('close', () => relay.close())
+}
+
+/** Local SOCKS5 peer that records the destination for CONNECT and UDP. */
+function startSocks5(allowedPorts) {
+  const counters = { connects: 0, target: '', datagrams: 0, udpTarget: '' }
   const server = net.createServer((socket) => {
     let stage = 'greeting'
     let buffered = Buffer.alloc(0)
@@ -395,6 +432,12 @@ function startSocks5() {
         if (!target) return
         const targetPort = buffered.readUInt16BE(offset)
         const rest = buffered.subarray(offset + 2)
+        if (buffered[1] === 3) {
+          socket.off('data', onData)
+          associateUdp(socket, allowedPorts, counters)
+          return
+        }
+        if (buffered[1] !== 1) return socket.destroy()
         const address = target === routedHost ? '127.0.0.1' : target === routedHostV6 ? '::1' : target
         if (!['127.0.0.1', '::1', '0:0:0:0:0:0:0:1'].includes(address)) {
           socket.destroy()
@@ -613,7 +656,7 @@ function formatDns(caseDef, fixtures, trustPem) {
   const nameserver = (specs) => `[${specs.map((spec) => `'${spec}'`).join(', ')}]`
   const lines = [
     `mixed-port: {{mixed}}`,
-    'mode: rule',
+    `mode: ${caseDef.mode ?? 'rule'}`,
     'log-level: warning',
     'profile:',
     '  store-selected: false',
@@ -630,6 +673,10 @@ function formatDns(caseDef, fixtures, trustPem) {
   if (caseDef.proxies) {
     lines.push('proxies:')
     for (const line of caseDef.proxies) lines.push(`  - ${line}`)
+  }
+  if (caseDef.groups) {
+    lines.push('proxy-groups:')
+    for (const group of caseDef.groups) lines.push(`  - ${JSON.stringify(group)}`)
   }
   if (caseDef.providerUpdate) lines.push('external-controller: 127.0.0.1:{{controller}}')
   if (caseDef.providers) {
@@ -730,7 +777,75 @@ function mmdbFallbackCase(id, code, au, fallbackQueries, rules) {
   }
 }
 
+const packetProxy = '{name: relay, type: socks5, server: 127.0.0.1, port: {{socks}}, udp: true}'
+const packetConfig = {
+  ...routedConfig,
+  nameservers: (f) => [`udp://${routedHost}:${f.main.port}`],
+  proxies: [packetProxy],
+}
+const relayedUdp = (c) => c.socksUdp > 0 && c.socksUdpTarget === '127.0.0.1'
 const cases = [
+  {
+    ...packetConfig, id: 'udp-dns-domain-inner-relay',
+    rules: [`AND,((IN-TYPE,INNER),(DOMAIN,${routedHost}),(NETWORK,UDP)),relay`, 'MATCH,REJECT'],
+    expect: ([a], c) => routedTcpAnswer(a) && relayedUdp(c) && c.main > 0 && c.bootstrap > 0,
+  },
+  {
+    ...packetConfig, id: 'udp-dns-policy-named-group', respectRules: false, nameservers: () => ['rcode://refused'],
+    policy: (f) => ({ 'tcp.test': [`udp://${routedHost}:${f.main.port}#packet-group`] }),
+    groups: [{ name: 'packet-group', type: 'select', proxies: ['relay'] }],
+    rules: ['MATCH,REJECT'],
+    expect: ([a], c) => routedTcpAnswer(a) && relayedUdp(c) && c.main > 0,
+  },
+  {
+    ...packetConfig, id: 'udp-dns-explicit-rules',
+    respectRules: false, nameservers: (f) => [`udp://${routedHost}:${f.main.port}#RULES`],
+    rules: ['NETWORK,UDP,relay', 'MATCH,REJECT'],
+    expect: ([a], c) => routedTcpAnswer(a) && relayedUdp(c),
+  },
+  ...['direct', 'reject', 'mode-direct', 'skip-tcp-only', 'forced-tcp-only'].map((kind) => ({
+    ...packetConfig, id: 'udp-dns-' + kind,
+    mode: kind === 'mode-direct' ? 'direct' : 'rule',
+    nameservers: (f) => [`udp://127.0.0.1:${f.main.port}` + ({ direct: '#DIRECT', 'forced-tcp-only': '#tcp-only' }[kind] ?? '')],
+    proxies: [packetProxy, '{name: tcp-only, type: socks5, server: 127.0.0.1, port: {{socks}}, udp: false}'],
+    rules: kind === 'skip-tcp-only' ? ['NETWORK,UDP,tcp-only', 'MATCH,relay'] : ['MATCH,REJECT'],
+    expect: ([a], c) => ['reject', 'forced-tcp-only'].includes(kind)
+      ? rcodeAnswer(a, 2) && c.main === 0 && c.socksUdp === 0
+      : routedTcpAnswer(a) && c.main > 0 && (kind === 'skip-tcp-only' ? relayedUdp(c) : c.socksUdp === 0),
+  })),
+  ...['DIRECT', 'REJECT', 'relay'].map((action) => ({
+    ...packetConfig, id: 'udp-dns-truncated-tcp-' + action.toLowerCase(),
+    nameservers: (f) => [`udp://${routedHost}:${f.tcp.port}`],
+    rules: ['NETWORK,UDP,relay', `NETWORK,TCP,${action}`, 'MATCH,REJECT'],
+    expect: ([a], c) => relayedUdp(c) && c.truncated > 0 && (action === 'REJECT'
+      ? rcodeAnswer(a, 2) && c.tcp === 0 && c.socks === 0
+      : routedTcpAnswer(a) && c.tcp > 0 && (action === 'DIRECT' ? c.socks === 0 : c.socks > 0 && c.socksTarget === routedHost)),
+  })),
+  {
+    ...packetConfig, id: 'udp-dns-stray-id-before-answer',
+    nameservers: (f) => [`udp://127.0.0.1:${f.stray.port}`],
+    rules: ['NETWORK,UDP,relay', 'MATCH,REJECT'],
+    expect: ([a], c) => routedTcpAnswer(a) && relayedUdp(c) && c.tcp === 0,
+  },
+  ...['doq', 'h3'].flatMap((transport) => ['allow-name-reject-ip', 'reject-name-relay-ip'].map((kind) => ({
+    ...packetConfig, id: transport + '-dns-' + kind, quic: true, trustCa: true,
+    nameservers: (f) => [quicNameserver(f, transport, 'localhost')],
+    rules: kind === 'allow-name-reject-ip'
+      ? [`DOMAIN,${routedHost},DIRECT`, 'MATCH,REJECT']
+      : [`DOMAIN,${routedHost},REJECT`, 'MATCH,relay'],
+    queries: ['encrypted.test'],
+    expect: ([a], c) => kind === 'allow-name-reject-ip'
+      ? rcodeAnswer(a, 2) && !c.quic.length && c.socksUdp === 0
+      : a.answers[0]?.ip === '192.0.2.53' && relayedUdp(c)
+        && c.quic.some((r) => r.transport === transport && r.sni === routedHost && r.id === 0),
+  }))),
+  ...['doq', 'h3'].map((transport) => ({
+    ...packetConfig, id: transport + '-dns-rule-relay', quic: true, trustCa: true,
+    nameservers: (f) => [quicNameserver(f, transport, 'localhost')],
+    rules: ['NETWORK,UDP,relay', 'MATCH,REJECT'], queries: ['encrypted.test'],
+    expect: ([a], c) => a.answers[0]?.ip === '192.0.2.53' && relayedUdp(c)
+      && c.quic.some((r) => r.transport === transport && r.sni === routedHost && r.id === 0),
+  })),
   {
     id: 'nameserver-policy-negated-geosite-and-attributes',
     geosite: true,
@@ -1367,6 +1482,9 @@ async function runEngine(engine, binary, item, fixtures, dir, context, trustPem)
       dohId: fixtures.doh.counters.id,
       socks: fixtures.socks.counters.connects,
       socksTarget: fixtures.socks.counters.target,
+      socksUdp: fixtures.socks.counters.datagrams,
+      socksUdpTarget: fixtures.socks.counters.udpTarget,
+      truncated: fixtures.truncated.counters.queries,
     }
   } finally {
     await stopProcess(handle)
@@ -1453,9 +1571,11 @@ async function main() {
     dot: await startTlsDns(resolver(upstreamAnswers), tlsOptions),
     doh: await startDohDns(resolver(upstreamAnswers), tlsOptions),
     silent: await startSilentUdp(),
-    socks: await startSocks5(),
+    stray: await startUdpDns(() => ({ ...A('10.0.0.2'), wrongIdFirst: true })),
+    socks: await startSocks5(() => [fixtures.main.port, fixtures.truncated.port, fixtures.stray.port, fixtures.quic?.port]),
     echo: await startEchoServer(),
   }
+  fixtures.truncated = await startUdpDns(() => ({ truncated: true }), fixtures.tcp.port)
   const sandbox = await mkdtemp(join(tmpdir(), 'billow-t22-diff-'))
   const results = []
   try {
@@ -1573,7 +1693,7 @@ async function main() {
         'The timeout case compares the failure rcode, not elapsed time: both resolvers use the pinned 5s timeout.',
         'Routed DNS cases record bootstrap, DNS traffic, SOCKS destination and TLS/HTTPS identity through local fixtures.',
         'CONNECT cases normalize Mihomo\'s 200-then-close rejection to `blocked`; the Rust inbound answers 403.',
-        'Not covered here (named gaps, see evidence): DHCP/system/Tailscale/EasyTier upstreams, fake-ip-filter rule mode, profile.store-fake-ip persistence, nameserver #proxy names, and EDNS client subnet.',
+        'Packet cases distinguish an empty QUIC address probe from the subsequent numeric-IP data route. SOCKS UDP receipts only count datagrams addressed to the controlled local peers.',
       ],
       results,
       exitOk: summary.differ === 0 && summary.unexpected === 0 && summary.startupFailed === 0,

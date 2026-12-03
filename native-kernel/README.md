@@ -533,10 +533,14 @@ the file's mtime/size change). `hosts` is applied to rule matching even when
   question name with the target, resolves it through the remaining middleware
   and prepends a CNAME (TTL 10), as pinned `withHosts` does. It answers
   A/AAAA/CNAME; other qtypes get NOTIMP (a named gap).
-- **respect-rules** routes TCP/TLS/HTTPS upstreams through the rule set and
-  proxy groups (the same `DnsRoute` the engine uses for sessions). A UDP
-  upstream with `respect-rules` is rejected by name because proxy UDP routing
-  is not implemented.
+- **respect-rules** applies rule and mode selection to UDP, TCP, TLS, DoQ
+  and HTTPS upstreams, including forced HTTP/3. UDP rules see the original
+  upstream name and its bootstrapped IP. Packet relays receive the numeric
+  destination. A matching truncated UDP reply triggers fresh TCP selection.
+  DoQ and forced HTTP/3 open a probe for the name and separately select the
+  data route for the IP. A domain-only REJECT can match the empty probe while
+  an IP or MATCH rule still permits the actual QUIC datagrams. A named
+  upstream proxy or group takes precedence over the routing mode.
 - **Engine integration**: IP-based rules (`GEOIP`, `IP-ASN`, `IP-CIDR`,
   `IP-SUFFIX`, IP/CIDR `RULE-SET`s and their logic combinations) resolve
   lazily in first-match order and honour `no-resolve`; a failed resolution is
@@ -545,8 +549,8 @@ the file's mtime/size change). `hosts` is applied to rule matching even when
   configured, otherwise the main list. Without `dns.enable` the OS resolver is
   the pinned `SystemResolver` equivalent.
 
-DNS gaps include DHCP and overlay nameservers, HTTP/2 DoH, and
-`respect-rules` for UDP, DoQ and forced HTTP/3.
+DNS gaps include DHCP and overlay nameservers, HTTP/2 DoH, named-interface
+fragments, and automatic HTTP/3 preference on rule-routed DoH upstreams.
 
 ## Proxy groups (T23)
 

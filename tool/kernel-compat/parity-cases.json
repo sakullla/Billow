@@ -74,9 +74,9 @@
   },
   {
     "id": "behavior/dns-respect-rules-udp",
-    "source": "config/config.go",
-    "verification": "Route a UDP nameserver through a proxy rule, compare the DNS answer and the peer that receives the datagram",
-    "history": { "status": "source-reported-gap", "refs": ["native-kernel/crates/billow-kernel/src/dns.rs:545"] }
+    "source": "tunnel/dns_dialer.go",
+    "verification": "Check DNS answers, SOCKS5 UDP receipts, fallback to fresh TCP rules on truncation, and the numeric-IP data route of DoQ and forced HTTP/3",
+    "cases": ["udp-dns-domain-inner-relay", "udp-dns-policy-named-group", "udp-dns-explicit-rules", "udp-dns-direct", "udp-dns-reject", "udp-dns-mode-direct", "udp-dns-skip-tcp-only", "udp-dns-forced-tcp-only", "udp-dns-truncated-tcp-direct", "udp-dns-truncated-tcp-reject", "udp-dns-truncated-tcp-relay", "udp-dns-stray-id-before-answer", "doq-dns-allow-name-reject-ip", "doq-dns-reject-name-relay-ip", "h3-dns-allow-name-reject-ip", "h3-dns-reject-name-relay-ip", "doq-dns-rule-relay", "h3-dns-rule-relay"]
   },
   {
     "id": "behavior/mixed-http-connect",

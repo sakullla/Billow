@@ -11,7 +11,7 @@
 //!   `resolver.LookupIPWithResolver` does the same).
 //! - `nameserver`, `default-nameserver`, `fallback`, `fallback-filter`,
 //!   `nameserver-policy`, `proxy-server-nameserver`, `direct-nameserver` and
-//!   their policies; `respect-rules` routes TCP/TLS/HTTPS upstreams through
+//!   their policies; `respect-rules` routes UDP, TCP, TLS, QUIC and HTTPS through
 //!   the rule/proxy path.
 //! - UDP, TCP, DoT, DoQ, and DoH over HTTP/1.1 or HTTP/3. TLS upstreams
 //!   keep SNI separate from the optional certificate verification name.
@@ -178,6 +178,14 @@ impl NameServer {
             NameServerNet::System => "system://".to_string(),
             other => format!("{}://{}:{}", other.scheme(), self.host, self.port),
         }
+    }
+
+    fn routed_by_rules(&self) -> bool {
+        self.proxy.as_deref() == Some("RULES") || (self.respect_rules && self.proxy.is_none())
+    }
+
+    fn named_route(&self) -> Option<&str> {
+        self.proxy.as_deref().filter(|name| !matches!(*name, "DIRECT" | "RULES"))
     }
 
     fn param(&self, key: &str) -> Option<&str> {
@@ -592,29 +600,6 @@ impl DnsConfig {
                         .to_string(),
                 ));
             }
-            if cfg.respect_rules {
-                for ns in cfg
-                    .nameserver
-                    .iter()
-                    .chain(cfg.fallback.iter())
-                    .filter(|ns| ns.respect_rules)
-                {
-                    if ns.net == NameServerNet::Udp {
-                        return Err(ConfigError::Unsupported(format!(
-                            "dns.respect-rules with the UDP nameserver '{}' is not implemented: UDP upstream traffic cannot be routed through a proxy yet; use tcp://, tls:// or https:// for respect-rules",
-                            ns.address()
-                        )));
-                    }
-                }
-                for policy in &cfg.nameserver_policy {
-                    if policy.servers.iter().any(|ns| ns.net == NameServerNet::Udp) {
-                        return Err(ConfigError::Unsupported(format!(
-                            "dns.respect-rules with the UDP nameserver in dns.nameserver-policy '{}' is not implemented; use tcp://, tls:// or https://",
-                            policy.key
-                        )));
-                    }
-                }
-            }
             if cfg.cache_algorithm != "lru" && cfg.cache_algorithm != "arc" {
                 return Err(ConfigError::InvalidValue(format!(
                     "dns.cache-algorithm '{}' (lru and arc are accepted)",
@@ -802,22 +787,8 @@ pub(crate) fn parse_nameserver(
             )));
         }
     }
-    if net == NameServerNet::Https && params.get("h3").is_some_and(|value| value == "true") {
-        if scheme != "https" {
-            return Err(ConfigError::InvalidValue(format!("{at}: h3=true requires https://")));
-        }
-        if respect_rules {
-            return Err(ConfigError::Unsupported(format!(
-                "{at}: h3=true with respect-rules requires a QUIC-capable rule route"
-            )));
-        }
-    }
-    if (matches!(net, NameServerNet::Udp | NameServerNet::Quic) || params.get("h3").is_some_and(|v| v == "true"))
-        && proxy.as_deref().is_some_and(|name| name != "DIRECT")
-    {
-        return Err(ConfigError::Unsupported(format!(
-            "{at}: this DNS transport requires a packet-capable route through the named proxy"
-        )));
+    if scheme == "http" && params.get("h3").is_some_and(|value| value == "true") {
+        return Err(ConfigError::InvalidValue(format!("{at}: h3=true requires https://")));
     }
     if let Some(value) = params.get("ecs") {
         ecs_option(value).map_err(|error| ConfigError::InvalidValue(format!("{at}: {error}")))?;
@@ -2392,6 +2363,42 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// One established stream to a DNS upstream (DIRECT or through a proxy).
 pub type RouteStreamBox = crate::outbound::BoxStream;
 
+/// Packet egress selected for a single upstream exchange. The resolver is
+/// retained only during this dial, so reloading can release the old generation.
+pub enum DnsPacketRoute {
+    Direct,
+    Reject,
+    Proxy { hops: Vec<Arc<crate::proxies::Proxy>>, dns: Arc<DnsService> },
+}
+
+impl DnsPacketRoute {
+    fn hops(&self) -> Vec<&crate::proxies::Proxy> {
+        match self {
+            Self::Proxy { hops, .. } => hops.iter().map(Arc::as_ref).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    async fn connect_udp(
+        &self, addr: SocketAddr, tls: &ClientTls,
+    ) -> Result<crate::outbound::udp::PacketTransport, String> {
+        let hops = self.hops();
+        self.dial(crate::outbound::udp::PacketTransport::connect_resolved(
+            vec![addr], &hops, DNS_TIMEOUT, tls,
+        )).await.map_err(|e| format!("connect UDP {addr}: {e}"))
+    }
+
+    async fn dial<T>(
+        &self, operation: impl Future<Output = Result<T, crate::outbound::DialError>>,
+    ) -> Result<T, crate::outbound::DialError> {
+        match self {
+            Self::Direct => operation.await,
+            Self::Proxy { dns, .. } => crate::outbound::with_proxy_dns(dns.clone(), operation).await,
+            Self::Reject => Err(crate::outbound::DialError::Chain("DNS upstream rejected by route".into())),
+        }
+    }
+}
+
 /// The rule/proxy path used by `respect-rules`: the engine evaluates the
 /// upstream destination and returns the outbound stream (DIRECT or a proxy).
 pub trait DnsRoute: Send + Sync {
@@ -2405,6 +2412,18 @@ pub trait DnsRoute: Send + Sync {
         addr: SocketAddr,
     ) -> BoxFuture<'a, io::Result<RouteStreamBox>> {
         Box::pin(async move { self.connect(&addr.ip().to_string(), addr.port()).await })
+    }
+
+    fn connect_named_resolved<'a>(
+        &'a self, name: &'a str, _host: &'a str, addr: SocketAddr,
+    ) -> BoxFuture<'a, io::Result<RouteStreamBox>> {
+        Box::pin(async move { self.connect_named(name, &addr.ip().to_string(), addr.port()).await })
+    }
+
+    fn packet_route<'a>(
+        &'a self, _host: &'a str, _addr: SocketAddr, _name: Option<&'a str>,
+    ) -> BoxFuture<'a, io::Result<DnsPacketRoute>> {
+        Box::pin(async { Err(io::Error::new(io::ErrorKind::Unsupported, "DNS route has no packet transport")) })
     }
 
     fn connect_named<'a>(&'a self, name: &'a str, host: &'a str, port: u16) -> BoxFuture<'a, io::Result<RouteStreamBox>>;
@@ -3653,36 +3672,42 @@ impl ExchangeContext {
             .resolve_server(server)
             .await
             .map_err(|e| format!("resolve upstream {}: {e}", server.address()))?;
-        Box::pin(self.exchange_to(server, addr, raw)).await
+        self.exchange_to(server, addr, raw).await
     }
 
-    async fn exchange_to(&self, server: &NameServer, addr: SocketAddr, raw: &[u8]) -> Result<Vec<u8>, String> {
-        match server.net {
-            NameServerNet::Udp => self.exchange_udp(server, addr, raw).await,
-            NameServerNet::Tcp => self.exchange_tcp(server, addr, raw).await,
-            NameServerNet::Tls => self.exchange_tls(server, addr, raw).await,
-            NameServerNet::Quic => self.exchange_doq(server, addr, raw).await,
-            NameServerNet::Https if server.param("h3") == Some("true") => {
-                self.exchange_doh_h3(server, addr, raw).await
-            }
-            NameServerNet::Https if server.prefer_h3 && !server.plain_http && !server.respect_rules && server.proxy.is_none() => {
-                let h3 = self.exchange_doh_h3(server, addr, raw);
-                let https = self.exchange_doh(server, addr, raw);
-                tokio::pin!(h3, https);
-                tokio::select! {
-                    result = &mut h3 => match result {
-                        Ok(answer) => Ok(answer),
-                        Err(_) => https.await,
-                    },
-                    result = &mut https => match result {
-                        Ok(answer) => Ok(answer),
-                        Err(_) => h3.await,
-                    },
+    // A proxy hop can itself require a DNS exchange. Erase this recursive
+    // future at the exchange boundary; DNS_QUERY_PATH guards logical loops.
+    fn exchange_to<'a>(
+        &'a self, server: &'a NameServer, addr: SocketAddr, raw: &'a [u8],
+    ) -> BoxFuture<'a, Result<Vec<u8>, String>> {
+        Box::pin(async move {
+            match server.net {
+                NameServerNet::Udp => self.exchange_udp(server, addr, raw).await,
+                NameServerNet::Tcp => self.exchange_tcp(server, addr, raw).await,
+                NameServerNet::Tls => self.exchange_tls(server, addr, raw).await,
+                NameServerNet::Quic => self.exchange_doq(server, addr, raw).await,
+                NameServerNet::Https if server.param("h3") == Some("true") => {
+                    self.exchange_doh_h3(server, addr, raw).await
                 }
+                NameServerNet::Https if server.prefer_h3 && !server.plain_http && !server.respect_rules && server.proxy.is_none() => {
+                    let h3 = self.exchange_doh_h3(server, addr, raw);
+                    let https = self.exchange_doh(server, addr, raw);
+                    tokio::pin!(h3, https);
+                    tokio::select! {
+                        result = &mut h3 => match result {
+                            Ok(answer) => Ok(answer),
+                            Err(_) => https.await,
+                        },
+                        result = &mut https => match result {
+                            Ok(answer) => Ok(answer),
+                            Err(_) => h3.await,
+                        },
+                    }
+                }
+                NameServerNet::Https => self.exchange_doh(server, addr, raw).await,
+                NameServerNet::System | NameServerNet::Rcode(_) => unreachable!("virtual resolvers use a separate exchange"),
             }
-            NameServerNet::Https => self.exchange_doh(server, addr, raw).await,
-            NameServerNet::System | NameServerNet::Rcode(_) => unreachable!("virtual resolvers use a separate exchange"),
-        }
+        })
     }
 
     async fn exchange_system(&self, raw: &[u8]) -> Result<Vec<u8>, String> {
@@ -3733,9 +3758,8 @@ impl ExchangeContext {
         if let Ok(ip) = server.host.parse::<IpAddr>() {
             return Ok(SocketAddr::new(ip, server.port));
         }
-        let ip = if server.respect_rules
-            && server.proxy.is_none()
-            && matches!(server.net, NameServerNet::Tcp | NameServerNet::Tls | NameServerNet::Https)
+        let ip = if server.routed_by_rules() || matches!(server.net, NameServerNet::Udp | NameServerNet::Quic)
+            || server.param("h3") == Some("true")
         {
             self.resolve_routed_server(&server.host).await
         } else {
@@ -3782,7 +3806,7 @@ impl ExchangeContext {
             let context = context.clone();
             let path = DNS_QUERY_PATH.try_with(Clone::clone).unwrap_or_default();
             pending.spawn(DNS_QUERY_PATH.scope(path, async move {
-                let bytes = Box::pin(context.exchange_to(&server, addr, &raw)).await.ok()?;
+                let bytes = context.exchange_to(&server, addr, &raw).await.ok()?;
                 let message = parse_message(&bytes).ok()?;
                 (message.id == id).then_some(message)
             }));
@@ -3809,12 +3833,12 @@ impl ExchangeContext {
         server: &NameServer,
         addr: SocketAddr,
     ) -> Result<RouteStreamBox, String> {
-        if let Some(name) = server.proxy.as_deref().filter(|name| *name != "DIRECT") {
+        if let Some(name) = server.named_route() {
             let route = self.route.as_ref().ok_or_else(|| "DNS named proxy route is unavailable".to_string())?;
-            return route.connect_named(name, &addr.ip().to_string(), addr.port())
+            return route.connect_named_resolved(name, &server.host, addr)
                 .await.map_err(|error| format!("route upstream via {name}: {error}"));
         }
-        if server.respect_rules && server.proxy.is_none() {
+        if server.routed_by_rules() {
             let route = self
                 .route
                 .as_ref()
@@ -3831,35 +3855,42 @@ impl ExchangeContext {
         Ok(Box::new(stream))
     }
 
+    async fn packet_route(&self, server: &NameServer, host: &str, addr: SocketAddr) -> Result<DnsPacketRoute, String> {
+        if !server.routed_by_rules() && server.named_route().is_none() {
+            return Ok(DnsPacketRoute::Direct);
+        }
+        let route = self.route.as_ref().ok_or("DNS upstream packet route is unavailable")?;
+        route.packet_route(host, addr, server.named_route()).await
+            .map_err(|error| format!("route DNS packets to {addr}: {error}"))
+    }
+
     async fn exchange_udp(
         &self,
         server: &NameServer,
         addr: SocketAddr,
         raw: &[u8],
     ) -> Result<Vec<u8>, String> {
-        let bind = if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
-        let socket = crate::outbound::bind_udp_str(bind)
-            .await
-            .map_err(|e| format!("bind UDP: {e}"))?;
-        socket
-            .connect(addr)
-            .await
-            .map_err(|e| format!("connect UDP {addr}: {e}"))?;
-        socket
-            .send(raw)
-            .await
-            .map_err(|e| format!("send UDP: {e}"))?;
-        let mut buf = vec![0u8; 4096];
-        let read = socket
-            .recv(&mut buf)
-            .await
-            .map_err(|e| format!("receive UDP: {e}"))?;
-        let message = parse_message(&buf[..read])?;
-        if message.truncated {
-            // Pinned retries a truncated UDP reply over TCP.
-            return self.exchange_tcp(server, addr, raw).await;
+        let route = self.packet_route(server, &server.host, addr).await?;
+        let mut socket = route.connect_udp(addr, &self.tls).await?;
+        socket.send(raw).await.map_err(|e| format!("send UDP: {e}"))?;
+        // Some relays read their framing into the caller's buffer before
+        // stripping it. Leave room for a full datagram on encapsulated paths.
+        let size = if matches!(route, DnsPacketRoute::Direct) { 4096 } else { crate::outbound::udp::MAX_DATAGRAM };
+        let mut buf = vec![0u8; size];
+        loop {
+            let read = socket.recv(&mut buf).await.map_err(|e| format!("receive UDP: {e}"))?;
+            let response = &buf[..read];
+            if response.get(..2) != raw.get(..2) {
+                continue;
+            }
+            if parse_message(response)?.truncated {
+                drop(socket);
+                let tcp_addr = self.resolve_server(server).await?;
+                return self.exchange_tcp(server, tcp_addr, raw).await;
+            }
+            buf.truncate(read);
+            return Ok(buf);
         }
-        Ok(buf[..read].to_vec())
     }
 
     async fn exchange_tcp(
@@ -3934,21 +3965,22 @@ impl ExchangeContext {
         use crate::outbound::quic;
         let settings = server.tls_settings();
         let options = quic::QuicOptions::new(vec![alpn.to_string()]);
-        let bind = if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
-        let socket = crate::outbound::bind_udp_str(bind)
-            .await
-            .and_then(tokio::net::UdpSocket::into_std)
-            .map_err(|e| format!("bind DNS QUIC socket: {e}"))?;
-        quic::connect_over_socket(
-            socket,
-            addr,
-            &server.host,
-            &settings,
-            &self.tls,
-            &options,
-            DNS_TIMEOUT,
-        )
-        .await
+        // Mihomo probes the configured name first. The QUIC socket is routed
+        // separately using the numeric remote address returned by that probe.
+        if server.routed_by_rules() || server.named_route().is_some() {
+            let probe = self.packet_route(server, &server.host, addr).await?;
+            // The pinned Reject adapter opens a no-op association. The probe
+            // never writes any data, even when the selected adapter is Reject.
+            if !matches!(probe, DnsPacketRoute::Reject) {
+                drop(probe.connect_udp(addr, &self.tls).await?);
+            }
+        }
+        let route = self.packet_route(server, &addr.ip().to_string(), addr).await?;
+        let hops = route.hops();
+        route.dial(quic::connect_via(
+            &server.host, &addr.ip().to_string(), addr.port(),
+            &settings, &self.tls, &options, DNS_TIMEOUT, &hops,
+        )).await
         .map_err(|e| format!("DNS QUIC handshake ({alpn} {addr}, server {}): {e}", server.host))
     }
 

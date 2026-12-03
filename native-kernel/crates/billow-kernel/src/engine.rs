@@ -21,7 +21,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::{Action, Config, ConfigError, InType, LoadedConfig, Matcher, NetworkKind, RoutingMode};
 use crate::config::extra_inbound::{ExtraInbound, InboundKind};
-use crate::dns::{DnsRoute, DnsService, HostValue, HostsTable, RouteStreamBox};
+use crate::dns::{DnsPacketRoute, DnsRoute, DnsService, HostValue, HostsTable, RouteStreamBox};
 use crate::groups::{DialCandidate, DialPlan, GroupError, GroupRegistry, Selected};
 use crate::identity::Identity;
 use crate::inbound::{self, HandshakeError, InboundAuth};
@@ -270,7 +270,7 @@ impl Drop for ConnectionGuard {
 /// their rules, providers and DNS objects are reclaimed exactly then (R4).
 pub(crate) struct RuntimeSnapshot {
     pub config: Arc<Config>,
-    mode: AtomicU8,
+    mode: Arc<AtomicU8>,
     pub rules: Arc<RuleSet>,
     pub providers: Arc<crate::provider::RuleProviders>,
     pub groups: Arc<GroupRegistry>,
@@ -287,6 +287,14 @@ pub(crate) struct RuntimeSnapshot {
     /// `authentication` users for the mixed inbound (SOCKS5 RFC 1929 / HTTP 407).
     pub auth: InboundAuth,
     pub(crate) skip_auth_prefixes: std::sync::RwLock<Option<Vec<crate::config::ipnet_like::IpNet>>>,
+}
+
+fn current_mode(mode: &AtomicU8) -> RoutingMode {
+    match mode.load(Ordering::Relaxed) {
+        mode if mode == RoutingMode::Direct as u8 => RoutingMode::Direct,
+        mode if mode == RoutingMode::Global as u8 => RoutingMode::Global,
+        _ => RoutingMode::Rule,
+    }
 }
 
 struct PreparedReload {
@@ -307,11 +315,7 @@ impl RuntimeSnapshot {
     }
 
     pub(crate) fn mode(&self) -> RoutingMode {
-        match self.mode.load(Ordering::Relaxed) {
-            mode if mode == RoutingMode::Direct as u8 => RoutingMode::Direct,
-            mode if mode == RoutingMode::Global as u8 => RoutingMode::Global,
-            _ => RoutingMode::Rule,
-        }
+        current_mode(&self.mode)
     }
 
     pub(crate) fn set_mode(&self, mode: RoutingMode) {
@@ -321,7 +325,7 @@ impl RuntimeSnapshot {
     fn with_config(&self, config: Config) -> Self {
         Self {
             config: Arc::new(config),
-            mode: AtomicU8::new(self.mode.load(Ordering::Relaxed)),
+            mode: self.mode.clone(),
             rules: self.rules.clone(),
             providers: self.providers.clone(),
             groups: self.groups.clone(),
@@ -1274,10 +1278,14 @@ fn build_runtime(
         hosts.clone(),
     )?;
     let rules = RuleSet::compile(&config, providers.clone())?;
+    let mode = config.mode.as_deref().and_then(RoutingMode::parse).unwrap_or(RoutingMode::Rule);
+    let mode = Arc::new(AtomicU8::new(mode as u8));
     if let Some(dns) = &dns {
         // `respect-rules`: DNS upstreams follow the rule set and proxy groups
         // through the same engine path as client sessions.
         dns.set_route(Arc::new(EngineRoute {
+            mode: mode.clone(),
+            hosts: hosts.clone(),
             config: config.clone(),
             rules: rules.clone(),
             groups: Arc::downgrade(&groups),
@@ -1286,11 +1294,10 @@ fn build_runtime(
             timeout: limits.dial_timeout,
         }));
     }
-    let mode = config.mode.as_deref().and_then(RoutingMode::parse).unwrap_or(RoutingMode::Rule);
     let snapshot = Arc::new(RuntimeSnapshot {
         skip_auth_prefixes: std::sync::RwLock::new(config.skip_auth_prefixes.clone()),
         config,
-        mode: AtomicU8::new(mode as u8),
+        mode,
         rules,
         providers,
         groups,
@@ -1661,6 +1668,8 @@ enum SessionOutcome {
 /// `respect-rules` routing for DNS upstreams: evaluate the upstream address
 /// through the same rule set and group selection as a client session.
 struct EngineRoute {
+    mode: Arc<AtomicU8>,
+    hosts: Arc<HostsTable>,
     config: Arc<Config>,
     rules: Arc<RuleSet>,
     // GroupRegistry holds this DNS service for health probes. Keep the
@@ -1692,17 +1701,32 @@ impl DnsRoute for EngineRoute {
         &'a self, name: &'a str, host: &'a str, port: u16,
     ) -> crate::dns::BoxFuture<'a, io::Result<RouteStreamBox>> {
         Box::pin(async move {
-            let target = Target::new(host, host.parse().ok())
-                .with_port(port).with_network(NetworkKind::Tcp);
-            let action = if let Some(index) = self.config.proxy_groups.iter().position(|group| group.name == name) {
-                Action::Group(index)
-            } else if let Some(index) = self.config.proxies.iter().position(|proxy| proxy.name == name) {
-                Action::Proxy(index)
-            } else {
-                return Err(io::Error::new(io::ErrorKind::NotFound, format!("DNS proxy or group '{name}' does not exist")));
-            };
-            let selected = self.groups()?.resolve_action(action, &target, true).map_err(io::Error::other)?;
+            let selected = self.select(host, port, host.parse().ok(), NetworkKind::Tcp, Some(name)).await?;
             self.connect_selected(selected, host, port, None).await
+        })
+    }
+
+    fn connect_named_resolved<'a>(
+        &'a self, name: &'a str, host: &'a str, addr: SocketAddr,
+    ) -> crate::dns::BoxFuture<'a, io::Result<RouteStreamBox>> {
+        Box::pin(async move {
+            let selected = self.select(host, addr.port(), Some(addr.ip()), NetworkKind::Tcp, Some(name)).await?;
+            self.connect_selected(selected, host, addr.port(), Some(addr)).await
+        })
+    }
+
+    fn packet_route<'a>(
+        &'a self, host: &'a str, addr: SocketAddr, name: Option<&'a str>,
+    ) -> crate::dns::BoxFuture<'a, io::Result<DnsPacketRoute>> {
+        Box::pin(async move {
+            match self.select(host, addr.port(), Some(addr.ip()), NetworkKind::Udp, name).await? {
+                Selected::Direct => Ok(DnsPacketRoute::Direct),
+                Selected::Proxy { proxy, .. } => {
+                    let hops = self.groups()?.proxy_chain(&proxy, NetworkKind::Udp).map_err(io::Error::other)?;
+                    Ok(DnsPacketRoute::Proxy { hops, dns: self.dns()? })
+                }
+                Selected::Reject | Selected::RejectDrop => Ok(DnsPacketRoute::Reject),
+            }
         })
     }
 }
@@ -1712,17 +1736,44 @@ impl EngineRoute {
         self.groups.upgrade().ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "DNS route generation expired"))
     }
 
+    fn dns(&self) -> io::Result<Arc<DnsService>> {
+        self.dns.upgrade().ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "DNS route generation expired"))
+    }
+
+    async fn select(
+        &self, host: &str, port: u16, ip: Option<IpAddr>, network: NetworkKind, name: Option<&str>,
+    ) -> io::Result<Selected> {
+        let mut target = Target::new(host, ip)
+            .with_port(port).with_network(network).with_inbound(0, InType::Inner)
+            .with_process(None, None);
+        let groups = self.groups()?;
+        let plan = if let Some(name) = name {
+            let action = match name {
+                "REJECT" => Action::Reject,
+                "REJECT-DROP" => Action::RejectDrop,
+                _ => self.config.outbound_name(name).ok_or_else(|| io::Error::new(
+                    io::ErrorKind::NotFound, format!("DNS proxy or group '{name}' does not exist"),
+                ))?,
+            };
+            groups.resolve_dial_plan(action, &target, true, network == NetworkKind::Udp)
+        } else {
+            let dns = self.dns()?;
+            let policy = RuleDialPolicy {
+                config: &self.config, mode: current_mode(&self.mode), groups: &groups,
+                rules: &self.rules, hosts: &self.hosts, dns: Some(&dns),
+            };
+            policy.evaluate(&mut target).await.1
+        };
+        plan.map(|plan| plan.primary.selected).map_err(io::Error::other)
+    }
+
     async fn connect_via_rules(
         &self,
         host: &str,
         port: u16,
         addr: Option<SocketAddr>,
     ) -> io::Result<RouteStreamBox> {
-        let target = Target::new(host, addr.map(|addr| addr.ip()))
-            .with_port(port)
-            .with_network(NetworkKind::Tcp);
-        let decision = self.rules.evaluate(&target);
-        let selected = self.groups()?.resolve_action(decision.action, &target, true).map_err(io::Error::other)?;
+        let selected = self.select(host, port, addr.map(|addr| addr.ip()), NetworkKind::Tcp, None).await?;
         self.connect_selected(selected, host, port, addr).await
     }
 
@@ -1759,8 +1810,7 @@ impl EngineRoute {
                             | Protocol::Easytier(_)) => addr.ip().to_string(),
                         _ => host.to_owned(),
                     };
-                    let dns = self.dns.upgrade()
-                        .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "DNS route generation expired"))?;
+                    let dns = self.dns()?;
                     let destination = outbound::Target { host, port };
                     let dialed = outbound::with_proxy_dns(
                         dns,
@@ -1802,95 +1852,114 @@ pub(crate) async fn pre_handle_destination(
     }
 }
 
-/// Resolve `host` for rule matching (pinned `resolver.ResolveIP`): the DNS
-/// runtime when configured, otherwise the OS resolver.
-async fn resolve_for_rules(context: &SessionContext, host: &str) -> Option<IpAddr> {
-    if host.is_empty() {
-        return None;
-    }
-    // Pinned `resolver.LookupIPWithResolver` consults the configured hosts
-    // before any resolver, with or without `dns.enable`.
-    let hosted = context.runtime.hosts.lookup_ips(host);
-    if let Some(ip) = hosted.iter().find(|ip| ip.is_ipv4()).or_else(|| hosted.first()) {
-        return Some(*ip);
-    }
-    if let Some(dns) = &context.runtime.dns {
-        return dns.resolve_one(host).await;
-    }
-    let addrs = outbound::lookup_direct_system(host, 0, context.runtime.config.ipv6)
-        .await
-        .ok()?;
-    addrs.iter().find(|addr| addr.is_ipv4()).or_else(|| addrs.first()).map(SocketAddr::ip)
-}
-
 /// Retain the original candidate and its eligible backup through the dial.
 /// Evaluating the same group twice would advance exploration/round-robin twice.
 pub(crate) async fn rule_dial_plan(
     context: &SessionContext,
     target: &mut Target,
 ) -> (RuleMatch, Result<DialPlan, GroupError>) {
-    use crate::config::FindProcessMode;
-    let process_mode = context.runtime.config.find_process_mode;
-    let process_available = crate::process::available();
-    let groups = &context.runtime.groups;
-    if process_available && process_mode == FindProcessMode::Always && !target.process_checked {
-        lookup_process(target).await;
-    }
-    let action = match context.runtime.mode() {
-        RoutingMode::Rule => None,
-        RoutingMode::Direct => Some(Action::Direct),
-        RoutingMode::Global => Some(context.runtime.config.proxy_groups.iter()
-            .position(|group| group.name == "GLOBAL").map_or(Action::Direct, Action::Group)),
-    };
-    if let Some(action) = action {
-        let mut decision = RuleSet::fallthrough_match();
-        decision.action = action;
-        decision.rule.action = action;
-        let require_udp = target.network == Some(NetworkKind::Udp);
-        return (decision, groups.resolve_dial_plan(action, target, true, require_udp));
+    let runtime = &context.runtime;
+    RuleDialPolicy {
+        config: &runtime.config, mode: runtime.mode(), groups: &runtime.groups,
+        rules: &runtime.rules, hosts: &runtime.hosts, dns: runtime.dns.as_ref(),
+    }.evaluate(target).await
+}
+
+struct RuleDialPolicy<'a> {
+    config: &'a Config,
+    mode: RoutingMode,
+    groups: &'a GroupRegistry,
+    rules: &'a RuleSet,
+    hosts: &'a HostsTable,
+    dns: Option<&'a Arc<DnsService>>,
+}
+
+impl RuleDialPolicy<'_> {
+    /// Resolve `host` for rule matching (pinned `resolver.ResolveIP`): the DNS
+    /// runtime when configured, otherwise the OS resolver.
+    async fn resolve_for_rules(&self, host: &str) -> Option<IpAddr> {
+        if host.is_empty() {
+            return None;
+        }
+        // Pinned `resolver.LookupIPWithResolver` consults the configured hosts
+        // before any resolver, with or without `dns.enable`.
+        let hosted = self.hosts.lookup_ips(host);
+        if let Some(ip) = hosted.iter().find(|ip| ip.is_ipv4()).or_else(|| hosted.first()) {
+            return Some(*ip);
+        }
+        if let Some(dns) = self.dns {
+            return dns.resolve_one(host).await;
+        }
+        let addrs = outbound::lookup_direct_system(host, 0, self.config.ipv6)
+            .await
+            .ok()?;
+        addrs.iter().find(|addr| addr.is_ipv4()).or_else(|| addrs.first()).map(SocketAddr::ip)
     }
 
-    // Pinned `resolveMetadata` applies a hosts entry to `DstIP` before the
-    // first rule runs, independently of `no-resolve`.
-    if target.ip.is_none() && !target.host.is_empty() {
-        let hosted = context.runtime.hosts.lookup_ips(&target.host);
-        if let Some(ip) = hosted.iter().find(|ip| ip.is_ipv4()).or_else(|| hosted.first()) {
-            target.ip = Some(*ip);
+    async fn evaluate(&self, target: &mut Target) -> (RuleMatch, Result<DialPlan, GroupError>) {
+        use crate::config::FindProcessMode;
+        let process_mode = self.config.find_process_mode;
+        let process_available = crate::process::available();
+        let groups = self.groups;
+        if process_available && process_mode == FindProcessMode::Always && !target.process_checked {
+            lookup_process(target).await;
         }
-    }
-    let mut input = MatchInput::default();
-    let mut start = 0;
-    let udp = target.network == Some(NetworkKind::Udp);
-    let mut skipped_smart = None;
-    loop {
-        let find_process = process_available && process_mode == FindProcessMode::Strict && !target.process_checked;
-        match context.runtime.rules.evaluate_with_process(target, input, start, find_process) {
-            MatchStep::Matched(found) => {
-                let selected = groups.resolve_dial_plan(found.action, target, true, udp);
-                // Explicit later rules may handle UDP. A Smart group without
-                // a usable UDP member must never introduce implicit DIRECT.
-                start = found.index + 1;
-                match selected {
-                    Err(crate::groups::GroupError::UdpDisabled) => {}
-                    Err(error @ crate::groups::GroupError::SmartUdpDisabled(_)) => {
-                        skipped_smart = Some((found, Err(error)));
+        let action = match self.mode {
+            RoutingMode::Rule => None,
+            RoutingMode::Direct => Some(Action::Direct),
+            RoutingMode::Global => Some(self.config.proxy_groups.iter()
+                .position(|group| group.name == "GLOBAL").map_or(Action::Direct, Action::Group)),
+        };
+        if let Some(action) = action {
+            let mut decision = RuleSet::fallthrough_match();
+            decision.action = action;
+            decision.rule.action = action;
+            let require_udp = target.network == Some(NetworkKind::Udp);
+            return (decision, groups.resolve_dial_plan(action, target, true, require_udp));
+        }
+
+        // Pinned `resolveMetadata` applies a hosts entry to `DstIP` before the
+        // first rule runs, independently of `no-resolve`.
+        if target.ip.is_none() && !target.host.is_empty() {
+            let hosted = self.hosts.lookup_ips(&target.host);
+            if let Some(ip) = hosted.iter().find(|ip| ip.is_ipv4()).or_else(|| hosted.first()) {
+                target.ip = Some(*ip);
+            }
+        }
+        let mut input = MatchInput::default();
+        let mut start = 0;
+        let udp = target.network == Some(NetworkKind::Udp);
+        let mut skipped_smart = None;
+        loop {
+            let find_process = process_available && process_mode == FindProcessMode::Strict && !target.process_checked;
+            match self.rules.evaluate_with_process(target, input, start, find_process) {
+                MatchStep::Matched(found) => {
+                    let selected = groups.resolve_dial_plan(found.action, target, true, udp);
+                    // Explicit later rules may handle UDP. A Smart group without
+                    // a usable UDP member must never introduce implicit DIRECT.
+                    start = found.index + 1;
+                    match selected {
+                        Err(crate::groups::GroupError::UdpDisabled) => {}
+                        Err(error @ crate::groups::GroupError::SmartUdpDisabled(_)) => {
+                            skipped_smart = Some((found, Err(error)));
+                        }
+                        result => return (found, result),
                     }
-                    result => return (found, result),
                 }
-            }
-            MatchStep::Fallthrough => {
-                return skipped_smart.unwrap_or_else(|| (
-                    RuleSet::fallthrough_match(),
-                    groups.resolve_dial_plan(Action::Direct, target, true, udp),
-                ));
-            }
-            MatchStep::NeedProcess => lookup_process(target).await,
-            MatchStep::NeedResolve => {
-                let host = target.host.clone();
-                input.ip = resolve_for_rules(context, &host).await;
-                input.resolved = true;
-                if let Some(ip) = input.ip {
-                    target.ip = Some(ip);
+                MatchStep::Fallthrough => {
+                    return skipped_smart.unwrap_or_else(|| (
+                        RuleSet::fallthrough_match(),
+                        groups.resolve_dial_plan(Action::Direct, target, true, udp),
+                    ));
+                }
+                MatchStep::NeedProcess => lookup_process(target).await,
+                MatchStep::NeedResolve => {
+                    let host = target.host.clone();
+                    input.ip = self.resolve_for_rules(&host).await;
+                    input.resolved = true;
+                    if let Some(ip) = input.ip {
+                        target.ip = Some(ip);
+                    }
                 }
             }
         }
