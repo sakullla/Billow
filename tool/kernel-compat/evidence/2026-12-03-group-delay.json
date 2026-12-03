@@ -1,0 +1,119 @@
+{
+  "baselineCommit": "cce81d5e30983c5094a7f4aae519a6e6566a4da6",
+  "reference": "Mihomo v1.19.34",
+  "platform": "macOS arm64, loopback HTTP origin and local file provider",
+  "probe": "tool/kernel-compat/t25-differential.mjs",
+  "runs": 3,
+  "resultsPerRun": {
+    "cases": 50,
+    "pass": 49,
+    "differ": 0,
+    "recordedDivergences": 1
+  },
+  "baseline": "Batch delay and DELETE /proxies/{name} left the auto-group fixed member set in memory and on disk.",
+  "batchDelayAndDelete": {
+    "checks": [
+      {
+        "name": "Fast",
+        "action": "invalid",
+        "put": 204,
+        "before": "n1",
+        "status": 400,
+        "body": {
+          "message": "Body invalid"
+        },
+        "fixed": ""
+      },
+      {
+        "name": "Fast",
+        "action": "batch",
+        "put": 204,
+        "before": "n1",
+        "status": 504,
+        "body": {
+          "message": "get delay: all proxies timeout"
+        },
+        "fixed": ""
+      },
+      {
+        "name": "Fast",
+        "action": "delete",
+        "put": 204,
+        "before": "n1",
+        "status": 204,
+        "body": null,
+        "fixed": ""
+      },
+      {
+        "name": "Backup",
+        "action": "invalid",
+        "put": 204,
+        "before": "DIRECT",
+        "status": 400,
+        "body": {
+          "message": "Body invalid"
+        },
+        "fixed": ""
+      },
+      {
+        "name": "Backup",
+        "action": "batch",
+        "put": 204,
+        "before": "DIRECT",
+        "status": 200,
+        "body": [
+          "DIRECT"
+        ],
+        "fixed": ""
+      },
+      {
+        "name": "Backup",
+        "action": "delete",
+        "put": 204,
+        "before": "DIRECT",
+        "status": 204,
+        "body": null,
+        "fixed": ""
+      }
+    ],
+    "manual": "n1",
+    "expanded": 200,
+    "members": [
+      "FileDirect",
+      "Sel"
+    ],
+    "requests": [
+      "HEAD",
+      "HEAD"
+    ]
+  },
+  "restartOnBothEngines": {
+    "Fast": [
+      "",
+      "DIRECT"
+    ],
+    "Backup": [
+      "",
+      "DIRECT"
+    ],
+    "Manual": [
+      null,
+      "DIRECT"
+    ]
+  },
+  "knownDivergence": {
+    "id": "group-batch-health-readback",
+    "equal": false,
+    "knownDivergence": true,
+    "mihomo": {
+      "status": 200,
+      "alive": false,
+      "delay": 0
+    },
+    "rust": {
+      "status": 200,
+      "alive": null,
+      "delay": null
+    }
+  }
+}

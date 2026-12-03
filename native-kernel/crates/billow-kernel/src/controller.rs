@@ -23,7 +23,7 @@ use serde_json::{json, Map, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::broadcast;
 
-use crate::config::{Action, ControllerConfig, GroupKind, NetworkKind, ProviderVehicle};
+use crate::config::{Action, ControllerConfig, NetworkKind, ProviderVehicle};
 use crate::engine::{
     rule_payload_text, rule_type_name, ControlCore, Kernel, OpenConnection, VERSION,
 };
@@ -1150,14 +1150,14 @@ impl Route {
                 }
             }
             Route::GroupDelay(name) => {
-                let runtime = core.runtime.snapshot();
-                let Some(position) = runtime.groups.group_index(name) else {
+                let group = core.update_group_selection(|runtime| {
+                    let position = runtime.groups.group_index(name)?;
+                    runtime.groups.clear_fixed_selection(position);
+                    Some((runtime, position))
+                });
+                let Some((runtime, position)) = group else {
                     return Response::message(404, "Not Found", "Resource not found");
                 };
-                let definition = &runtime.config.proxy_groups[position];
-                if matches!(definition.kind, GroupKind::UrlTest | GroupKind::Fallback) {
-                    let _ = runtime.groups.select(name, "");
-                }
                 let timeout = request.query("timeout").and_then(|text| text.parse::<i32>().ok());
                 let expected = crate::config::ExpectedStatus::parse(request.query("expected").unwrap_or_default());
                 let (Some(timeout), Ok(expected)) = (timeout, expected) else {
@@ -2030,8 +2030,8 @@ fn put_selection(request: &Request, state: &ControlState, group: &str) -> Respon
     let Some(name) = body.get("name").and_then(Value::as_str) else {
         return Response::message(400, "Bad Request", "Body invalid");
     };
-    let runtime = state.core.runtime.snapshot();
-    match runtime.groups.select(group, name) {
+    let selection = state.core.update_group_selection(|runtime| runtime.groups.select(group, name));
+    match selection {
         Ok(true) => {
             state.core.log_bus.publish(
                 "info",
@@ -2057,29 +2057,16 @@ fn put_selection(request: &Request, state: &ControlState, group: &str) -> Respon
 }
 
 fn delete_selection(group: &str, state: &ControlState) -> Response {
-    let runtime = state.core.runtime.snapshot();
-    let Some(definition) = runtime
-        .config
-        .proxy_groups
-        .iter()
-        .find(|definition| definition.name == group)
-    else {
-        return Response::message(404, "Not Found", "Resource not found");
-    };
-    // Pinned `unfixedProxy` only clears `url-test`/`fallback`; a Selector has
-    // no `fixed` state and answers 400.
-    if !matches!(definition.kind, GroupKind::UrlTest | GroupKind::Fallback) {
-        return Response::message(400, "Bad Request", "Body invalid");
-    }
-    if let Some(status) = runtime.groups.group_status(group) {
-        if status.now.is_empty() {
-            return Response::message(400, "Bad Request", "Body invalid");
+    state.core.update_group_selection(|runtime| {
+        if let Some(position) = runtime.groups.group_index(group) {
+            if runtime.groups.clear_fixed_selection(position) {
+                return Response::empty(204, "No Content");
+            }
+        } else if proxy_value(&runtime, group).is_none() {
+            return Response::message(404, "Not Found", "Resource not found");
         }
-    }
-    match runtime.groups.select(group, "") {
-        Ok(_) => Response::empty(204, "No Content"),
-        Err(_) => Response::empty(204, "No Content"),
-    }
+        Response::message(400, "Bad Request", "Body invalid")
+    })
 }
 
 // ---------------------------------------------------------------------------

@@ -77,7 +77,9 @@ function startHeldServer(reply = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok
 }
 
 function startDelayServer() {
+  const requests = []
   const server = http.createServer((request, response) => {
+    requests.push([request.method, request.url])
     request.resume()
     request.on('end', () => {
       response.writeHead(204)
@@ -88,6 +90,7 @@ function startDelayServer() {
     server.listen(0, '127.0.0.1', () => {
       done({
         port: server.address().port,
+        requests,
         close: () => new Promise((closed) => server.close(closed)),
       })
     })
@@ -221,9 +224,11 @@ async function freePort() {
   return reservePort()
 }
 
-function engineConfig({ mixed, controller, localPath, tlsPort, certPath, keyPath, rejectPort }) {
+function engineConfig({ mixed, controller, localPath, tlsPort, certPath, keyPath, rejectPort, delayPort }) {
   return `mixed-port: ${mixed}
 mode: rule
+unified-delay: false
+profile: {store-selected: true}
 log-level: info
 ipv6: true
 external-controller: 127.0.0.1:${controller}
@@ -240,6 +245,8 @@ proxies:
 proxy-groups:
   - {name: Sel, type: select, proxies: [n1, n2, DIRECT]}
   - {name: Fast, type: url-test, proxies: [n1, n2], url: "http://127.0.0.1:9/", interval: 3600, lazy: true}
+  - {name: Backup, type: fallback, proxies: [DIRECT, REJECT], url: "http://127.0.0.1:${delayPort}/scheduled", interval: 3600}
+  - {name: Batch, type: select, proxies: [Sel, REJECT], use: [pp]}
 rule-providers:
   rp:
     type: file
@@ -254,6 +261,8 @@ rules:
   - MATCH,Sel
 `
 }
+
+const providerYaml = 'proxies:\n  - {name: pn1, type: socks5, server: 127.0.0.1, port: 3}\n  - {name: FileDirect, type: direct}\n'
 
 async function startEngine(name, binary, dir, args) {
   const log = join(dir, `${name}.log`)
@@ -331,6 +340,7 @@ async function main() {
   }
   const root = await mkdtemp(join(tmpdir(), 'billow-t25-'))
   const rejectingProxy = await startHeldServer(Buffer.from([5, 255]))
+  const delay = await startDelayServer()
 
   const engines = {}
   for (const engine of ['mihomo', 'rust']) {
@@ -354,6 +364,7 @@ async function main() {
       controller: await freePort(),
       tlsPort: await freePort(),
       rejectPort: rejectingProxy.port,
+      delayPort: delay.port,
       localPath: localTransport === 'pipe'
         ? `\\\\.\\pipe\\billow-t25-${randomUUID()}`
         : join(root, `${engine}.sock`),
@@ -361,10 +372,7 @@ async function main() {
       keyPath,
     }
     await writeFile(join(dir, 'rules.yaml'), 'payload:\n  - DOMAIN,example.com\n')
-    await writeFile(
-      join(dir, 'proxies.yaml'),
-      'proxies:\n  - {name: pn1, type: socks5, server: 127.0.0.1, port: 3}\n'
-    )
+    await writeFile(join(dir, 'proxies.yaml'), providerYaml)
     const yaml = engineConfig(config)
     await writeFile(join(dir, 'config.yaml'), yaml)
     const spawned =
@@ -382,7 +390,6 @@ async function main() {
 
   const held = await startHeldServer()
   const stalled = await startHeldServer(null)
-  const delay = await startDelayServer()
   const auth = { Authorization: `Bearer ${SECRET}` }
   const results = []
 
@@ -711,7 +718,7 @@ async function main() {
         await writeFile(join(state.dir, 'rules.yaml'), 'payload:\n  - DOMAIN,example.com\n')
         await writeFile(
           join(state.dir, 'proxies.yaml'),
-          'proxies:\n  - {name: pn1, type: socks5, server: 127.0.0.1, port: 3}\n'
+          providerYaml
         )
         state.reloadYaml = state.yaml.replace('  - MATCH,Sel\n', '  - MATCH,DIRECT\n')
       }
@@ -922,6 +929,73 @@ async function main() {
           stable(pick(jsonOf(leftGroup))) === stable(pick(jsonOf(rightGroup))),
         mihomo: { status: leftGroup.status },
         rust: { status: rightGroup.status },
+      })
+    }
+
+    {
+      const expandedUrl = `http://127.0.0.1:${delay.port}/batch-expanded`
+      const run = async (engine) => {
+        const fixed = async (name) => jsonOf(await engine.authed('GET', `/group/${name}`))?.fixed
+        const batch = (name, path, timeout, expected = 204) => {
+          const url = `http://127.0.0.1:${delay.port}${path}`
+          return engine.authed('GET', `/group/${name}/delay?timeout=${timeout}&expected=${expected}&url=${encodeURIComponent(url)}`)
+        }
+        const pin = (name, member) => engine.authed('PUT', `/proxies/${name}`, JSON.stringify({ name: member }))
+        const checks = []
+        for (const [name, member] of [['Fast', 'n1'], ['Backup', 'DIRECT']]) {
+          for (const action of ['invalid', 'batch', 'delete']) {
+            const put = await pin(name, member)
+            const before = await fixed(name)
+            const response = action === 'delete'
+              ? await engine.authed('DELETE', `/proxies/${name}`)
+              : await batch(name, `/batch-${name}`, action === 'invalid' ? 'invalid' : 2000)
+            const body = jsonOf(response)
+            checks.push({
+              name, action, put: put.status, before, status: response.status,
+              body: response.status === 200 ? Object.keys(body).sort() : body,
+              fixed: await fixed(name),
+            })
+          }
+        }
+        await pin('Sel', 'n1')
+        await batch('Sel', '/batch-manual', 2000)
+        const manual = jsonOf(await engine.authed('GET', '/group/Sel'))?.now
+        await pin('Sel', 'DIRECT')
+        const start = delay.requests.length
+        const expanded = await batch('Batch', '/batch-expanded', 2000, 404)
+        const members = Object.keys(jsonOf(expanded) ?? {}).sort()
+        const requests = delay.requests.slice(start).filter(([, path]) => path === '/batch-expanded').map(([method]) => method)
+        return { checks, manual, expanded: expanded.status, members, requests }
+      }
+      const left = await run(engines.mihomo)
+      const right = await run(engines.rust)
+      results.push({
+        id: 'group-batch-and-unpin',
+        equal: left.checks.every((check) => check.put === 204 && check.before && check.fixed === '') &&
+          left.manual === 'n1' && left.expanded === 200 &&
+          stable(left.members) === stable(['FileDirect', 'Sel']) &&
+          stable(left.requests) === stable(['HEAD', 'HEAD']) &&
+          stable(left) === stable(right),
+        mihomo: left,
+        rust: right,
+      })
+
+      const readback = async (engine) => {
+        const response = await engine.authed('GET', '/providers/proxies/pp')
+        const member = jsonOf(response)?.proxies?.find(({ name }) => name === 'FileDirect')
+        const sample = member?.extra?.[expandedUrl]
+        return { status: response.status, alive: sample?.alive ?? null, delay: sample?.history?.at(-1)?.delay ?? null }
+      }
+      const leftHealth = await readback(engines.mihomo)
+      const rightHealth = await readback(engines.rust)
+      results.push({
+        id: 'group-batch-health-readback',
+        equal: stable(leftHealth) === stable(rightHealth),
+        knownDivergence: leftHealth.status === 200 && rightHealth.status === 200 &&
+          leftHealth.alive === false && leftHealth.delay === 0 &&
+          rightHealth.alive === null && rightHealth.delay === null,
+        mihomo: leftHealth,
+        rust: rightHealth,
       })
     }
 

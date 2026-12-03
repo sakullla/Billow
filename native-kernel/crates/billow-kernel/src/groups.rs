@@ -221,23 +221,21 @@ impl SelectionCache {
     /// Store one selection and rewrite the file. A write failure is returned so
     /// hosts can log it; the in-memory selection is still applied.
     pub fn set(&self, group: &str, member: Option<&str>) -> std::io::Result<()> {
-        let snapshot = {
-            let mut map = self
-                .selected
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match member {
-                Some(member) => map.insert(group.to_string(), member.to_string()),
-                None => map.remove(group),
-            };
-            map.clone()
+        // Keep the map and its on-disk replacement in the same write order.
+        let mut map = self
+            .selected
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match member {
+            Some(member) => map.insert(group.to_string(), member.to_string()),
+            None => map.remove(group),
         };
         let mut value = serde_yaml::Mapping::new();
         let mut entries = serde_yaml::Mapping::new();
-        for (group, member) in snapshot {
+        for (group, member) in map.iter() {
             entries.insert(
-                serde_yaml::Value::String(group),
-                serde_yaml::Value::String(member),
+                serde_yaml::Value::String(group.clone()),
+                serde_yaml::Value::String(member.clone()),
             );
         }
         value.insert(
@@ -568,26 +566,7 @@ impl GroupRegistry {
             fast_cache_window: Mutex::new(FAST_CACHE_WINDOW),
         };
 
-        // A cached selection wins over `default-selected` (`ForceSet` in the
-        // pinned `patchSelectGroup`); `default-selected` only exists for
-        // `select` groups (the pinned SelectorOption).
-        for position in 0..registry.groups.len() {
-            let def = &registry.groups[position].def;
-            let name = def.name.clone();
-            let default = if def.kind == GroupKind::Select {
-                def.default_selected.clone()
-            } else {
-                None
-            };
-            let cached = registry.cache.as_ref().and_then(|cache| cache.get(&name));
-            let mut state = registry.groups[position]
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if def.kind != GroupKind::Smart {
-                state.selected = cached.or(default);
-            }
-        }
+        registry.restore_selections();
 
         // Validate member references and build the initial caches so a broken
         // nested reference fails at start, not on the first packet.
@@ -598,6 +577,34 @@ impl GroupRegistry {
         let registry = Arc::new(registry);
         if registry.has_smart() { registry.providers.watch_smart_members(&registry); }
         Ok(registry)
+    }
+
+    fn restore_selections(&self) {
+        // The saved selection wins over the selector's configured default.
+        for runtime in &self.groups {
+            if runtime.def.kind == GroupKind::Smart {
+                continue;
+            }
+            let cached = self.cache.as_ref().and_then(|cache| cache.get(&runtime.def.name));
+            let mut state = runtime.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.selected = cached.or_else(|| {
+                if runtime.def.kind == GroupKind::Select {
+                    runtime.def.default_selected.clone()
+                } else {
+                    None
+                }
+            });
+            state.fast_cache = None;
+        }
+    }
+
+    /// Keep choices made while the replacement configuration was being built.
+    pub(crate) fn inherit_selections(&self, current: &Self) {
+        if let (Some(cache), Some(previous)) = (&self.cache, &current.cache) {
+            let selected = previous.selected.lock().unwrap_or_else(|error| error.into_inner()).clone();
+            *cache.selected.lock().unwrap_or_else(|error| error.into_inner()) = selected;
+            self.restore_selections();
+        }
     }
 
     pub fn group_defs(&self) -> Vec<&ProxyGroup> {
@@ -1684,19 +1691,31 @@ impl GroupRegistry {
                 member.to_string(),
             ));
         }
-        {
-            let mut state = runtime
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.selected = Some(member.to_string());
-            // Pinned `URLTest.ForceSet` only resets `fastSingle`; `fastNode`
-            // (the tolerance baseline, `urltest.go` fast()) survives, so a
-            // selection that stays unavailable still compares against it.
-            state.fast_cache = None;
-        }
+        let mut state = runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.selected = Some(member.to_string());
+        // Reset fastSingle while retaining the URLTest tolerance baseline.
+        state.fast_cache = None;
         self.persist(group, Some(member));
         Ok(true)
+    }
+
+    /// Restore automatic selection and remove the persisted override.
+    pub(crate) fn clear_fixed_selection(&self, position: usize) -> bool {
+        let runtime = &self.groups[position];
+        if !matches!(runtime.def.kind, GroupKind::UrlTest | GroupKind::Fallback) {
+            return false;
+        }
+        let mut state = runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.selected = None;
+        state.fast_cache = None;
+        self.persist(&runtime.def.name, None);
+        true
     }
 
     fn persist(&self, group: &str, member: Option<&str>) {

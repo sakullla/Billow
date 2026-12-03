@@ -493,6 +493,11 @@ pub(crate) struct ConfigPatch {
 }
 
 impl ControlCore {
+    pub(crate) fn update_group_selection<T>(&self, update: impl FnOnce(Arc<RuntimeSnapshot>) -> T) -> T {
+        let _guard = self.reload_lock.lock().unwrap_or_else(|error| error.into_inner());
+        update(self.runtime.snapshot())
+    }
+
     #[cfg(feature = "desktop-tun")]
     pub(crate) fn auto_tun_binding(&self) -> Option<(String, Option<String>)> {
         let tun = self.desktop_tun.lock().unwrap_or_else(|p| p.into_inner());
@@ -603,6 +608,7 @@ impl ControlCore {
         }
         current.geo_update.retire();
         provider_commit.retired = true;
+        next.groups.inherit_selections(&current.groups);
         let same_profile = self.options.smart_profile(&current.config) == self.options.smart_profile(&next.config);
         next.groups.inherit_smart_network(&current.groups);
         if same_profile && current.groups.has_smart() && next.groups.has_smart() {
@@ -1124,7 +1130,7 @@ impl Kernel {
 
     /// Fix a group's selection; `Ok(false)` means the member does not exist.
     pub fn select_group(&self, group: &str, member: &str) -> Result<bool, crate::groups::GroupError> {
-        self.groups().select(group, member)
+        self.control.update_group_selection(|runtime| runtime.groups.select(group, member))
     }
 
     /// Re-read one rule provider. On failure the old snapshot stays in use.

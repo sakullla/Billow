@@ -2256,6 +2256,16 @@
           "tests/controller.rs::selection_delay_and_patch"
         ]
       },
+      "/group": {
+        "status": "implemented",
+        "reason": "List, detail, and batch delay. Batch delay clears persisted URLTest and Fallback overrides before validating parameters, retains manual Selector choices, and tests nested groups and provider-expanded members. Per-URL probe history in controller readbacks is still incomplete.",
+        "evidence": [
+          "tests/controller.rs::group_routes_list_groups_and_measure_all_reachable_members",
+          "tests/controller.rs::automatic_group_pins_clear_on_batch_delay_and_delete_and_stay_cleared",
+          "tool/kernel-compat/t25-differential.mjs",
+          "tool/kernel-compat/evidence/2026-12-03-group-delay.json"
+        ]
+      },
       "/rules": {
         "status": "partial",
         "reason": "index/type/payload/proxy/size match; pinned `extra` hit counters are not tracked and omitted",
@@ -2326,13 +2336,6 @@
       }
     },
     "notImplemented": {
-      "/group": {
-        "status": "unimplemented",
-        "reason": "explicit 404; group data is available under /proxies",
-        "evidence": [
-          "tool/kernel-compat/t25-differential.mjs"
-        ]
-      },
       "/cache": {
         "status": "unimplemented",
         "reason": "explicit 404",

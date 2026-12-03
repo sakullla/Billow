@@ -5,13 +5,13 @@
 //! HTTP/1.1 client so the exact bytes (status, headers, NDJSON/chunked stream)
 //! are what the pinned API returns.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use billow_kernel::{Kernel, Limits};
+use billow_kernel::{Kernel, KernelOptions, Limits};
 
 fn free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -492,6 +492,120 @@ fn group_routes_list_groups_and_measure_all_reachable_members() {
     assert!(json["DIRECT"].as_u64().unwrap() >= 1);
     assert_eq!(json.as_object().unwrap().len(), 1);
     server.join().unwrap();
+}
+
+#[test]
+fn automatic_group_pins_clear_on_batch_delay_and_delete_and_stay_cleared() {
+    let dir = std::env::temp_dir().join(format!(
+        "billow-t25-group-pins-{}-{}",
+        std::process::id(),
+        free_port()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin_addr = origin.local_addr().unwrap();
+    origin.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut batch_requests = 0;
+        while batch_requests < 2 && Instant::now() < deadline {
+            let (mut stream, _) = match origin.accept() {
+                Ok(peer) => peer,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(error) => panic!("{error}"),
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut request_line = String::new();
+            let mut reader = BufReader::new(&stream);
+            reader.read_line(&mut request_line).unwrap();
+            match request_line.trim_end() {
+                "HEAD /batch HTTP/1.1" => batch_requests += 1,
+                "HEAD /scheduled HTTP/1.1" => {}
+                other => panic!("unexpected probe request: {other}"),
+            }
+            let mut header = String::new();
+            loop {
+                if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
+                    break;
+                }
+                header.clear();
+            }
+            stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").unwrap();
+        }
+        assert_eq!(batch_requests, 2);
+    });
+    let yaml = format!(
+        "mixed-port: {}\nexternal-controller: 127.0.0.1:0\nsecret: {SECRET}\n\
+         profile: {{store-selected: true}}\n\
+         proxy-groups:\n\
+         - {{name: Fast, type: url-test, proxies: [DIRECT, REJECT], url: 'http://{origin_addr}/scheduled'}}\n\
+         - {{name: Backup, type: fallback, proxies: [DIRECT, REJECT], url: 'http://{origin_addr}/scheduled'}}\n\
+         - {{name: Manual, type: select, proxies: [DIRECT, REJECT]}}\n\
+         rules: ['MATCH,DIRECT']\n",
+        free_port()
+    );
+    let start = || {
+        let config = billow_kernel::config::load_profile_config(&yaml, "<test>").unwrap();
+        let options = KernelOptions { cache_dir: Some(dir.clone()), ..Default::default() };
+        let (kernel, _) = Kernel::start_with_options(
+            &config, None, dir.clone(), Limits::default(), &options,
+        ).unwrap();
+        let addr = kernel.controller_addrs().0.unwrap();
+        Harness { kernel, addr, _dir: None }
+    };
+    let harness = start();
+    let group = |name| harness.authed("GET", &format!("/group/{name}"), "", SECRET).json();
+    let pin = |name, member| {
+        let body = serde_json::json!({ "name": member }).to_string();
+        assert_eq!(harness.authed("PUT", &format!("/proxies/{name}"), &body, SECRET).status, 204);
+    };
+    for name in ["Fast", "Backup"] {
+        pin(name, "DIRECT");
+        assert_eq!(group(name)["fixed"], "DIRECT");
+        assert_eq!(
+            harness.authed("GET", &format!("/group/{name}/delay?timeout=invalid"), "", SECRET).status,
+            400,
+        );
+        assert_eq!(group(name)["fixed"], "");
+
+        pin(name, "DIRECT");
+        let path = format!("/proxies/{name}");
+        assert_eq!(harness.authed("DELETE", &path, "", SECRET).status, 204);
+        assert_eq!(harness.authed("DELETE", &path, "", SECRET).status, 204);
+        assert_eq!(group(name)["fixed"], "");
+    }
+    pin("Fast", "DIRECT");
+    pin("Manual", "REJECT");
+    let url = format!("http://{origin_addr}/batch");
+    for name in ["Fast", "Manual"] {
+        let path = format!("/group/{name}/delay?timeout=2000&expected=204&url={url}");
+        let response = harness.authed("GET", &path, "", SECRET);
+        assert_eq!(response.status, 200, "{response:?}");
+        assert!(response.json()["DIRECT"].as_u64().is_some_and(|delay| delay > 0));
+    }
+    server.join().unwrap();
+    assert_eq!(group("Fast")["fixed"], "");
+    assert_eq!(group("Manual")["now"], "REJECT");
+
+    let body = serde_json::json!({ "payload": yaml }).to_string();
+    assert_eq!(harness.authed("PUT", "/configs", &body, SECRET).status, 204);
+    assert_eq!(group("Fast")["fixed"], "");
+    assert_eq!(group("Backup")["fixed"], "");
+    assert_eq!(group("Manual")["now"], "REJECT");
+    drop(harness);
+
+    let restarted = start();
+    for name in ["Fast", "Backup"] {
+        let group = restarted.authed("GET", &format!("/group/{name}"), "", SECRET).json();
+        assert_eq!(group["fixed"], "");
+    }
+    assert_eq!(restarted.authed("GET", "/group/Manual", "", SECRET).json()["now"], "REJECT");
+    drop(restarted);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
