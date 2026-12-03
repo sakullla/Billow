@@ -54,7 +54,7 @@ use crate::proxies::IpVersion;
 mod cache;
 mod doh;
 mod stream_pool;
-mod system;
+pub(crate) mod system;
 use cache::Resolver;
 use stream_pool::{StreamKey, StreamPool};
 
@@ -362,6 +362,15 @@ impl Default for DnsConfig {
 }
 
 impl DnsConfig {
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    pub(crate) fn uses_system(&self) -> bool {
+        let lists = [&self.nameserver, &self.default_nameserver, &self.fallback,
+            &self.direct_nameserver, &self.proxy_server_nameserver];
+        let policies = self.nameserver_policy.iter().chain(&self.proxy_server_nameserver_policy);
+        self.enable && lists.into_iter().flatten().chain(policies.flat_map(|p| &p.servers))
+            .any(|s| s.net == NameServerNet::System)
+    }
+
     /// Effective IPv6 switch: pinned `ipv6 := c.IPv6 && generalIPv6`.
     pub fn effective_ipv6(&self, general_ipv6: bool) -> bool {
         self.ipv6 && general_ipv6

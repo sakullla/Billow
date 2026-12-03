@@ -126,6 +126,21 @@ mod desktop {
     }
 
     #[derive(Default)]
+    struct SystemDnsChanges(Option<Vec<SocketAddr>>);
+
+    impl SystemDnsChanges {
+        fn observe(&mut self, mut next: Vec<SocketAddr>) -> bool {
+            next.retain(|addr| !addr.ip().is_loopback() && !addr.ip().is_unspecified());
+            // System DNS races all usable endpoints. Enumeration order has no routing meaning.
+            next.sort_unstable();
+            next.dedup();
+            let changed = self.0.as_ref().is_some_and(|old| old != &next);
+            self.0 = Some(next);
+            changed
+        }
+    }
+
+    #[derive(Default)]
     struct DesktopPath {
         previous: Option<Path>,
     }
@@ -197,11 +212,12 @@ mod desktop {
     }
 
     impl Kernel {
-        /// Listen for route changes while a Smart group is installed. The timed
-        /// local check also detects sleep gaps and supplies a fallback when OS registration fails.
+        /// Watch the path for Smart groups and configured system DNS upstreams.
+        /// The timer also detects wake and resolver changes without a route signal.
         pub async fn monitor_desktop_smart_network(&self) {
             let core = self.control();
             let mut state = DesktopPath::default();
+            let mut system = SystemDnsChanges::default();
             let mut previous = SystemTime::now();
             let mut reloads = core.controller_updates.subscribe();
             let mut signals = None;
@@ -214,7 +230,12 @@ mod desktop {
                 previous = now;
                 reloads.borrow_and_update();
                 let snapshot = core.runtime.snapshot();
-                if !snapshot.groups.has_smart() {
+                let smart = snapshot.groups.has_smart();
+                let system_dns = snapshot.config.dns.uses_system();
+                if !system_dns {
+                    system = SystemDnsChanges::default();
+                }
+                if !smart && !system_dns {
                     drop(snapshot);
                     signals = None;
                     #[cfg(feature = "desktop-tun")]
@@ -248,8 +269,13 @@ mod desktop {
                 };
                 #[cfg(not(feature = "desktop-tun"))]
                 let _ = native_signal;
-                if let Some(event) = event {
-                    core.network_event(event);
+                let dns_changed = system_dns && system.observe(crate::dns::system::discover_now().await);
+                if std::sync::Arc::ptr_eq(&snapshot, &core.runtime.snapshot()) {
+                    if let Some(event) = event {
+                        core.network_event(if smart { event } else { NetworkEvent::Dns });
+                    } else if dns_changed {
+                        core.network_event(NetworkEvent::Dns);
+                    }
                 }
                 drop(snapshot);
                 let changed = async {
@@ -280,6 +306,34 @@ mod desktop {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn system_dns_monitor_includes_bootstrap_and_policy_only_configurations() {
+            for section in ["nameserver", "default-nameserver", "direct-nameserver", "proxy-server-nameserver", "fallback"] {
+                let yaml = format!("dns: {{enable: true, {section}: [system]}}");
+                assert!(crate::load_config(&yaml, "test").unwrap().config.dns.uses_system(), "{section}");
+            }
+            for section in ["nameserver-policy", "proxy-server-nameserver-policy"] {
+                let yaml = format!("dns: {{enable: true, proxy-server-nameserver: [192.0.2.53], {section}: {{example.org: [system]}}}}");
+                assert!(crate::load_config(&yaml, "test").unwrap().config.dns.uses_system(), "{section}");
+            }
+            for yaml in ["dns: {enable: false, nameserver: [system]}", "dns: {enable: true, nameserver: [192.0.2.53]}"] {
+                assert!(!crate::load_config(yaml, "test").unwrap().config.dns.uses_system());
+            }
+        }
+
+        #[test]
+        fn system_dns_changes_ignore_order_and_detect_loss_and_recovery() {
+            let mut system = SystemDnsChanges::default();
+            let a = "192.0.2.1:53".parse().unwrap();
+            let b = "192.0.2.2:53".parse().unwrap();
+            assert!(!system.observe(vec![a, b]));
+            assert!(!system.observe(vec![b, a, a]));
+            assert!(system.observe(vec![b]));
+            assert!(system.observe(vec![]));
+            assert!(!system.observe(vec![]));
+            assert!(system.observe(vec![a]));
+        }
 
         #[test]
         fn desktop_preserves_flows_on_wake_and_never_turns_unknown_into_outage() {

@@ -27,12 +27,7 @@ impl Uplinks {
     }
 
     pub(super) async fn servers(&self) -> Vec<SocketAddr> {
-        self.load_with(|| async {
-            tokio::task::spawn_blocking(discover)
-                .await
-                .unwrap_or_default()
-        })
-        .await
+        self.load_with(discover_now).await
     }
 
     async fn load_with<F, Fut>(&self, discover: F) -> Vec<SocketAddr>
@@ -65,6 +60,10 @@ impl Uplinks {
             .await;
         value.servers.clone()
     }
+}
+
+pub(crate) async fn discover_now() -> Vec<SocketAddr> {
+    tokio::task::spawn_blocking(discover).await.unwrap_or_default()
 }
 
 #[cfg(target_os = "macos")]
