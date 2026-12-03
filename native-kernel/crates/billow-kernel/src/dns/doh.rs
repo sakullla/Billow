@@ -101,7 +101,7 @@ impl ExchangeContext {
             WrapStream(stream),
             &server.host,
             &settings,
-            &self.tls,
+            &self.resolver.tls,
         )
         .await
         .map_err(|e| format!("TLS to {}: {e}", server.address()))?;
@@ -162,7 +162,7 @@ impl ExchangeContext {
         // Routed upstreams must consult the current rule/group selection for
         // each exchange. An unpooled slot releases its driver with the query.
         let slot = StreamKey::for_server(server, addr, true)
-            .map(|key| self.doh_sessions.shared(key))
+            .map(|key| self.resolver.doh_sessions.shared(key))
             .unwrap_or_default();
         let mut retried = false;
         loop {

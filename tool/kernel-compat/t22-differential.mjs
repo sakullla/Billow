@@ -163,6 +163,15 @@ function buildAnswer(query, spec) {
     rr.writeUInt16BE(text.length + 1, 10)
     answerParts.push(rr, text)
   }
+  if (spec.negativeTtl) {
+    header.writeUInt16BE(1, 8)
+    // SOA with the root as MNAME and RNAME, followed by five uint32 fields.
+    const rr = Buffer.from([0xc0, 0x0c, 0, 6, 0, 1, 0, 0, 0, 0, 0, 22])
+    rr.writeUInt32BE(spec.negativeTtl, 6)
+    const soa = Buffer.alloc(22)
+    soa.writeUInt32BE(spec.negativeTtl, 18)
+    answerParts.push(rr, soa)
+  }
   return Buffer.concat([header, question.subarray(0, questionLength), ...answerParts])
 }
 
@@ -730,6 +739,10 @@ const fallbackAnswers = {
   'mmdb-mapped-lan.test/AAAA': A('2001:db8:0:0:0:0:0:21'),
 }
 
+function needsController(item) {
+  return item.providerUpdate || item.queries?.some((q) => q.cacheOperation)
+}
+
 function formatDns(caseDef, fixtures, trustPem) {
   const nameserver = (specs) => `[${specs.map((spec) => `'${spec}'`).join(', ')}]`
   const lines = [
@@ -757,7 +770,7 @@ function formatDns(caseDef, fixtures, trustPem) {
     lines.push('proxy-groups:')
     for (const group of caseDef.groups) lines.push(`  - ${JSON.stringify(group)}`)
   }
-  if (caseDef.providerUpdate) lines.push('external-controller: 127.0.0.1:{{controller}}')
+  if (needsController(caseDef)) lines.push('external-controller: 127.0.0.1:{{controller}}')
   if (caseDef.providers) {
     lines.push('rule-providers:')
     for (const [name, provider] of Object.entries(caseDef.providers)) {
@@ -882,7 +895,83 @@ function evictionCase(label, cacheAlgorithm, cacheSize, sequence, receipts) {
   }
 }
 
+const bootstrapCache = {
+  defaultNameservers: localBootstrap, generalIpv6: false, ipv6: false,
+  nameservers: (f) => [`tcp://${routedHost}:${f.tcp.port}#disable-reuse=true`],
+}
+const tcpWithSeed = (f, host) => [`tcp://${host}:${f.tcp.port}#disable-reuse=true`]
+const positiveAnswers = (answers) => answers.every((a) => rcodeAnswer(a, 0) && a.answers.length === 1)
 const cases = [
+  ...[false, true].flatMap((routed) => ['reuse', 'flush', 'reload'].map((operation) => ({
+    ...bootstrapCache,
+    id: 'bootstrap-cache-' + (routed ? 'routed-' : 'direct-') + operation,
+    ...(routed && { respectRules: true, proxyServerNameservers: udpNameserver }),
+    queries: ['a.test', operation === 'reuse' ? 'tcp.test' : { name: 'a.test', type: TYPE.A, cacheOperation: operation }],
+    expect: (answers, c) => positiveAnswers(answers) && c.tcp === 2 && c.bootstrapA === (operation === 'reload' ? 2 : 1),
+  }))),
+  {
+    ...bootstrapCache, id: 'bootstrap-cache-concurrent-questions',
+    nameservers: (f) => tcpWithSeed(f, 'slow.seed-cache.test'),
+    queries: [['a.test', 'tcp.test', 'public.test']],
+    expect: (answers, c) => positiveAnswers(answers) && c.tcp === 3 && c.bootstrapA === 1,
+  },
+  {
+    ...bootstrapCache, id: 'bootstrap-cache-stale-address-then-negative-answer',
+    nameservers: (f) => tcpWithSeed(f, 'changing.seed-cache.test'),
+    queries: ['a.test', { name: 'tcp.test', type: TYPE.A, delayMs: 1150 },
+      { name: 'public.test', type: TYPE.A, delayMs: 350 }], settleMs: 150,
+    expect: ([initial, stale, updated], c) => positiveAnswers([initial, stale])
+      && rcodeAnswer(updated, 2) && c.bootstrapA === 2 && c.tcp === 2,
+  },
+  {
+    ...bootstrapCache, id: 'bootstrap-cache-negative-soa',
+    nameservers: (f) => tcpWithSeed(f, 'negative.seed-cache.test'),
+    queries: ['a.test', 'tcp.test'], settleMs: 120,
+    expect: (answers, c) => answers.every((a) => rcodeAnswer(a, 2)) && c.bootstrapA === 1 && c.tcp === 0,
+  },
+  {
+    ...bootstrapCache, id: 'bootstrap-cache-disabled-ipv4',
+    defaultNameservers: (f) => [`udp://127.0.0.1:${f.bootstrap.port}#disable-ipv4=true`],
+    queries: ['a.test'], settleMs: 120,
+    expect: ([a], c) => rcodeAnswer(a, 2) && c.bootstrapA === 0 && c.tcp === 0,
+  },
+  ...[false, true].map((routed) => ({
+    ...bootstrapCache, id: 'bootstrap-cache-ipv6-only-' + (routed ? 'routed' : 'direct'),
+    generalIpv6: true,
+    ...(routed && { respectRules: true, proxyServerNameservers: udpNameserver }),
+    nameservers: (f) => [`tcp://v6.seed-cache.test:${f.tcpV6.port}#disable-reuse=true`],
+    queries: ['a.test', 'tcp.test'],
+    expect: (answers, c) => positiveAnswers(answers) && c.tcpV6 === 2 && c.bootstrapA === 1 && c.bootstrapAaaa === 1,
+  })),
+  ...[false, true].map((routed) => ({
+    ...bootstrapCache, id: 'bootstrap-cache-static-host-' + (routed ? 'routed' : 'direct'),
+    useHosts: false, hosts: { 'static-upstream.invalid': 'alias-upstream.invalid', 'alias-upstream.invalid': '127.0.0.1' },
+    ...(routed && { respectRules: true, proxyServerNameservers: udpNameserver }),
+    nameservers: (f) => tcpWithSeed(f, 'static-upstream.invalid'),
+    queries: ['a.test', 'tcp.test'],
+    expect: (answers, c) => positiveAnswers(answers) && c.tcp === 2 && c.bootstrap === 0,
+  })),
+  ...['lru', 'arc'].map((cacheAlgorithm) => ({
+    ...bootstrapCache, id: 'bootstrap-cache-eviction-' + cacheAlgorithm, cacheSize: 2, cacheAlgorithm,
+    policy: (f) => Object.fromEntries(['a.test', 'tcp.test', 'rule.test', 'public.test', 'only.test']
+      .map((name, i) => [name, tcpWithSeed(f, 'aabca'[i] + '.seed-cache.test')])),
+    queries: ['a.test', 'tcp.test', 'rule.test', 'public.test', 'only.test'],
+    expect: (answers, c) => positiveAnswers(answers) && c.tcp === 5 && c.bootstrapA === (cacheAlgorithm === 'arc' ? 3 : 4),
+  })),
+  ...['dot', 'h2', 'h3', 'doq'].map((transport) => ({
+    ...bootstrapCache, id: 'bootstrap-cache-encrypted-' + transport,
+    trustCa: true, quic: transport === 'doq' || transport === 'h3',
+    defaultNameservers: (f) => {
+      if (transport === 'dot') return [`tls://127.0.0.1:${f.dot.port}#skip-cert-verify=true`]
+      if (transport === 'h2') return [`https://127.0.0.1:${f.h2.port}/dns-query#skip-cert-verify=true`]
+      if (transport === 'h3') return [`https://127.0.0.1:${f.quic.port}/dns-query#h3=true&skip-cert-verify=true`]
+      return [`quic://127.0.0.1:${f.quic.port}#skip-cert-verify=true`]
+    },
+    queries: ['a.test', 'tcp.test'],
+    expect: (answers, c) => positiveAnswers(answers) && c.tcp === 2
+      && (transport === 'dot' ? c.dot : transport === 'h2' ? c.h2.queries
+        : c.quic.filter((r) => r.transport === transport && r.qname === routedHost + '.').length) === 1,
+  })),
   evictionCase('arc-scan', 'arc', 2, 'aabca', [1, 1, 2, 3, 1]),
   ...[['lru', 'lru'], ['default', undefined], ['uppercase', 'ARC'], ['unknown', 'other'],
     ['null', null], ['boolean', true]]
@@ -1683,6 +1772,15 @@ async function runEngine(engine, binary, item, fixtures, dir, context, trustPem)
           await new Promise((done) => setTimeout(done, spec.delayMs))
           result.beforeDelayedQuery = fixtures.recovery.counters.queries
         }
+        if (spec.cacheOperation) {
+          const reload = spec.cacheOperation === 'reload'
+          const path = reload ? '/configs?force=true' : '/cache/dns/flush'
+          const response = await fetch(`http://127.0.0.1:${context.controllerPort}${path}`, {
+            method: reload ? 'PUT' : 'POST', signal: AbortSignal.timeout(6000),
+            ...(reload && { headers: { 'content-type': 'application/json' }, body: JSON.stringify({ payload: config }) }),
+          })
+          if (!response.ok) throw new Error(`${engine} ${path} returned ${response.status}`)
+        }
         if (item.providerUpdate?.before === spec.name) {
           await writeFile(join(dir, 'policy.txt'), item.providerUpdate.next + '\n')
           const response = await fetch(`http://127.0.0.1:${context.controllerPort}/providers/rules/${item.providerUpdate.name}`, {
@@ -1801,7 +1899,15 @@ async function main() {
   let bootstrapASent
   let signalBootstrapASent
   const fixtures = {
-    bootstrap: await startUdpDns((name, qtype) => {
+    bootstrap: await startUdpDns((name, qtype, counters) => {
+      if (name.endsWith('.seed-cache.test')) {
+        if (name === 'v6.seed-cache.test') return qtype === TYPE.AAAA ? A('0:0:0:0:0:0:0:1') : { ...NX, negativeTtl: 60 }
+        if (qtype !== TYPE.A) return NX
+        if (name === 'negative.seed-cache.test') return { ...NX, negativeTtl: 60 }
+        if (name === 'changing.seed-cache.test') return counters.aQueries === 1
+          ? A('127.0.0.1', 1) : { ...NX, negativeTtl: 60, delayMs: 150 }
+        return { ...A('127.0.0.1'), delayMs: name === 'slow.seed-cache.test' ? 100 : 0 }
+      }
       if (name !== delayedRoutedHostV6) return bootstrapAnswers(name, qtype)
       if (qtype !== TYPE.AAAA) return { silent: true }
       return { ...A('0:0:0:0:0:0:0:1'), waitFor: bootstrapASent, delayMs: 50 }
@@ -1869,7 +1975,7 @@ async function main() {
           const context = {
             mixedPort: await reserveMixedPort(),
             dnsPort: await reserveMixedPort(),
-            controllerPort: item.providerUpdate ? await reserveMixedPort() : null,
+            controllerPort: needsController(item) ? await reserveMixedPort() : null,
             socksPort: fixtures.socks.port,
             mmdbDir: args.mmdbDir,
           }

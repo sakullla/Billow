@@ -16,6 +16,7 @@ pub(super) enum Resolver {
     Main,
     Direct,
     Proxy,
+    Bootstrap,
 }
 
 pub(super) type Key = (String, u16, Resolver);
@@ -147,6 +148,7 @@ pub(super) struct CachedAnswer {
 
 pub(super) struct ResolverCaches {
     main: Cache,
+    pub(super) bootstrap: Cache,
     direct: Option<Cache>,
     proxy: Option<Cache>,
 }
@@ -156,6 +158,7 @@ impl ResolverCaches {
         let new = || Cache::new(config.cache_max_size, &config.cache_algorithm);
         Self {
             main: new(),
+            bootstrap: new(),
             direct: (!config.direct_nameserver.is_empty()).then(new),
             proxy: (!config.proxy_server_nameserver.is_empty()).then(new),
         }
@@ -164,6 +167,7 @@ impl ResolverCaches {
     pub fn select(&self, resolver: Resolver) -> (Resolver, &Cache) {
         let cache = match resolver {
             Resolver::Main => Some(&self.main),
+            Resolver::Bootstrap => Some(&self.bootstrap),
             Resolver::Direct => self.direct.as_ref(),
             Resolver::Proxy => self.proxy.as_ref(),
         };
@@ -173,7 +177,7 @@ impl ResolverCaches {
         }
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &Cache> {
+    pub fn client_caches(&self) -> impl Iterator<Item = &Cache> {
         std::iter::once(&self.main)
             .chain(&self.direct)
             .chain(&self.proxy)

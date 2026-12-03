@@ -33,7 +33,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use lru::LruCache;
@@ -2456,13 +2456,16 @@ impl PolicyGroup {
 /// The DNS runtime. Constructed only when `dns.enable` is true.
 pub struct DnsService {
     resolver: Arc<ResolverState>,
-    queries: cache::QueryGroup,
+    // The generation owns pending workers. Workers can register nested lookups
+    // through the resolver without keeping their own task group alive.
+    _workers: Arc<cache::QueryGroup>,
     enhancer: Mutex<Enhancer>,
     fake_ip_path: Mutex<Option<PathBuf>>,
-    hosts: Arc<HostsTable>,
 }
 
 struct ResolverState {
+    hosts: Arc<HostsTable>,
+    workers: Weak<cache::QueryGroup>,
     general_ipv6: bool,
     ipv6: bool,
     ipv6_timeout: Duration,
@@ -2617,12 +2620,13 @@ impl DnsService {
             mapping: std::collections::VecDeque::new(),
             use_hosts: config.use_hosts,
         };
+        let workers = Arc::new(cache::QueryGroup::default());
         Ok(DnsService {
-            queries: cache::QueryGroup::default(),
             enhancer: Mutex::new(enhancer),
             fake_ip_path: Mutex::new(fake_ip_path),
-            hosts,
             resolver: Arc::new(ResolverState {
+                hosts,
+                workers: Arc::downgrade(&workers),
                 general_ipv6,
                 ipv6,
                 ipv6_timeout: if config.ipv6_timeout.is_zero() {
@@ -2651,6 +2655,7 @@ impl DnsService {
                 listen: config.listen,
                 fake_ranges: [config.fake_ip_range, config.fake_ip_range6],
             }),
+            _workers: workers,
         })
     }
 
@@ -2778,15 +2783,23 @@ impl DnsService {
     }
 
     pub(crate) fn reclaim_expired_cache(&self) {
-        for cache in self.resolver.caches.iter() {
+        for cache in self.resolver.caches.client_caches() {
             cache.reclaim_expired();
         }
+        self.resolver.caches.bootstrap.reclaim_expired();
         self.resolver.streams.reclaim_expired();
         self.resolver.doh_sessions.reclaim_expired();
     }
 
+    // A host network transition invalidates the addresses of the upstreams
+    // themselves. The user-facing cache flush only clears client resolvers.
+    pub(crate) fn reset_network(&self) {
+        self.resolver.caches.bootstrap.clear();
+        self.clear_cache();
+    }
+
     pub fn clear_cache(&self) {
-        for cache in self.resolver.caches.iter() {
+        for cache in self.resolver.caches.client_caches() {
             cache.clear();
         }
         self.resolver.streams.clear();
@@ -2822,15 +2835,15 @@ impl DnsService {
             let mapped = current_ip.and_then(|ip| enhancer.find_redirect_host(ip));
             if let Some(mapped) = mapped {
                 host = mapped;
-                if let Some((HostValue::Ips(ips), true)) = self.hosts.search(&host, false) {
+                if let Some((HostValue::Ips(ips), true)) = self.resolver.hosts.search(&host, false) {
                     if let Some(chosen) = ips.first() {
                         ip = Some(*chosen);
                     }
-                } else if let Some((HostValue::Domain(domain), _)) = self.hosts.search(&host, true) {
+                } else if let Some((HostValue::Domain(domain), _)) = self.resolver.hosts.search(&host, true) {
                     host = domain;
                 }
             }
-        } else if let Some((HostValue::Domain(domain), _)) = self.hosts.search(&host, true) {
+        } else if let Some((HostValue::Domain(domain), _)) = self.resolver.hosts.search(&host, true) {
             host = domain;
         }
         Ok((host, ip))
@@ -2838,7 +2851,7 @@ impl DnsService {
 
     /// Pinned `resolver.LookupIPWithResolver` (hosts first, then main).
     pub async fn lookup_ip(&self, host: &str) -> Vec<IpAddr> {
-        if let Some((HostValue::Ips(ips), true)) = self.hosts.search(host, false) {
+        if let Some((HostValue::Ips(ips), true)) = self.resolver.hosts.search(host, false) {
             if !ips.is_empty() {
                 return ips;
             }
@@ -2876,7 +2889,7 @@ impl DnsService {
 
     /// Direct-outbound resolver (`direct-nameserver` when configured).
     pub async fn resolve_direct(&self, host: &str) -> Result<Vec<IpAddr>, DnsError> {
-        if let Some((HostValue::Ips(ips), true)) = self.hosts.search(host, false) {
+        if let Some((HostValue::Ips(ips), true)) = self.resolver.hosts.search(host, false) {
             if !ips.is_empty() {
                 return Ok(ips);
             }
@@ -2915,7 +2928,7 @@ impl DnsService {
         host: &str,
         ip_version: IpVersion,
     ) -> Result<Vec<IpAddr>, DnsError> {
-        if let Some((HostValue::Ips(ips), true)) = self.hosts.search(host, false) {
+        if let Some((HostValue::Ips(ips), true)) = self.resolver.hosts.search(host, false) {
             if !ips.is_empty() {
                 return Ok(ips);
             }
@@ -2937,7 +2950,7 @@ impl DnsService {
         let query = |qtype| async move {
             // The caller can already be inside a stack of proxy transports.
             // Keep independent DNS futures out of its inline dial state.
-            Box::pin(self.exchange_cached(host, qtype, resolver))
+            Box::pin(self.resolver.exchange_cached(host, qtype, resolver))
                 .await.map(|answer| answer.ips())
         };
         match ip_version {
@@ -2981,11 +2994,13 @@ impl DnsService {
     }
 
     async fn exchange_question(&self, host: &str, qtype: u16) -> Result<Message, DnsError> {
-        self.exchange_cached(host, qtype, Resolver::Main).await
+        self.resolver.exchange_cached(host, qtype, Resolver::Main).await
     }
+}
 
+impl ResolverState {
     async fn exchange_cached(
-        &self,
+        self: &Arc<Self>,
         host: &str,
         qtype: u16,
         resolver: Resolver,
@@ -2994,14 +3009,15 @@ impl DnsService {
         if name.is_empty() {
             return Err(DnsError::InvalidName(host.to_string()));
         }
-        let (resolver, cache) = self.resolver.caches.select(resolver);
+        let (resolver, cache) = self.caches.select(resolver);
         let key = (name, qtype, resolver);
         let (hit, epoch) = cache.lookup(&key, true);
         let path = DNS_QUERY_PATH.try_with(Clone::clone).unwrap_or_default();
         if let Some(hit) = hit {
             if hit.stale && path.len() < 8 && !path.contains(&key) {
-                self.queries
-                    .subscribe(&key, epoch, self.resolver.clone(), path);
+                if let Some(workers) = self.workers.upgrade() {
+                    workers.subscribe(&key, epoch, self.clone(), path);
+                }
             }
             return Ok(hit.message);
         }
@@ -3011,13 +3027,16 @@ impl DnsService {
                 reason: "recursive DNS upstream route".into(),
             });
         }
-        // Nested proxy/bootstrap lookups must not wait on another root query
-        // that may itself be waiting for this route.
-        if path.is_empty() {
-            if let Some(mut waiting) =
-                self.queries
-                    .subscribe(&key, epoch, self.resolver.clone(), Vec::new())
-            {
+        // Bootstrap lookups can share a flight across unrelated top-level
+        // questions. A bootstrap transport routed through a named proxy may
+        // require DNS itself. Keep its nested misses inline to avoid cycles.
+        let share_bootstrap = resolver == Resolver::Bootstrap
+            && !path.iter().any(|entry| entry.2 == Resolver::Bootstrap);
+        if path.is_empty() || share_bootstrap {
+            let waiting = self.workers.upgrade().and_then(|workers| {
+                workers.subscribe(&key, epoch, self.clone(), path.clone())
+            });
+            if let Some(mut waiting) = waiting {
                 let ready =
                     waiting
                         .wait_for(Option::is_some)
@@ -3034,16 +3053,13 @@ impl DnsService {
                     .map_err(Clone::clone);
             }
         }
-        self.resolver
-            .resolve_once(&key, epoch, path)
+        self.resolve_once(&key, epoch, path)
             .await
             .map(|message| (*message).clone())
     }
-}
 
-impl ResolverState {
     async fn resolve_once(
-        &self,
+        self: &Arc<Self>,
         key: &cache::Key,
         epoch: u64,
         mut path: Vec<cache::Key>,
@@ -3056,6 +3072,7 @@ impl ResolverState {
         }
         let (name, qtype, resolver) = key;
         let servers = match resolver {
+            Resolver::Bootstrap => Some(self.default.as_ref()),
             Resolver::Direct if !self.direct.is_empty() => {
                 let policy = self
                     .direct_follow_policy
@@ -3091,7 +3108,7 @@ impl ResolverState {
     }
 
     /// Pinned resolver order: policy, IP fallback, then main.
-    async fn exchange_uncached(&self, name: &str, qtype: u16) -> Result<(Message, bool), DnsError> {
+    async fn exchange_uncached(self: &Arc<Self>, name: &str, qtype: u16) -> Result<(Message, bool), DnsError> {
         let is_ip_request = matches!(qtype, TYPE_A | TYPE_AAAA | TYPE_CNAME);
         if let Some(servers) = self.policy_for(&self.policies, name) {
             self.query_servers(servers, name, qtype).await
@@ -3109,7 +3126,7 @@ impl ResolverState {
     /// Pinned `Resolver.ipExchange`: a domain filter sends the query to the
     /// fallback only; otherwise main and fallback race, and an answer that is
     /// not in the fallback IP filters wins without waiting for the fallback.
-    async fn ip_exchange(&self, name: &str, qtype: u16) -> Result<(Message, bool), DnsError> {
+    async fn ip_exchange(self: &Arc<Self>, name: &str, qtype: u16) -> Result<(Message, bool), DnsError> {
         let only_fallback = self.fallback_domain.iter().any(|filter| filter.matches(name, &self.domain_rules));
         if only_fallback {
             return self.query_servers(&self.fallback, name, qtype).await;
@@ -3175,7 +3192,7 @@ impl ResolverState {
     /// Pinned `batchExchange`: an unwrapped RCODE server takes priority over
     /// the upstream race. The flag indicates whether the batch allows caching.
     async fn query_servers(
-        &self,
+        self: &Arc<Self>,
         servers: &[NameServer],
         name: &str,
         qtype: u16,
@@ -3231,17 +3248,10 @@ impl ResolverState {
         }))
     }
 
-    fn exchange_context(&self) -> ExchangeContext {
+    fn exchange_context(self: &Arc<Self>) -> ExchangeContext {
         ExchangeContext {
-            default: self.default.clone(),
-            general_ipv6: self.general_ipv6,
-            ipv6_timeout: self.ipv6_timeout,
-            tls: self.tls.clone(),
-            streams: self.streams.clone(),
-            doh_sessions: self.doh_sessions.clone(),
+            resolver: self.clone(),
             route: self.route.read().ok().and_then(|slot| slot.clone()),
-            listen: self.listen,
-            fake_ranges: self.fake_ranges,
         }
     }
 }
@@ -3367,7 +3377,7 @@ impl DnsService {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .use_hosts;
         if use_hosts {
-            match self
+            match self.resolver
                 .hosts
                 .search(&host, q.qtype != TYPE_A && q.qtype != TYPE_AAAA)
             {
@@ -3641,15 +3651,8 @@ tokio::task_local! {
 
 #[derive(Clone)]
 struct ExchangeContext {
-    default: Arc<[NameServer]>,
-    general_ipv6: bool,
-    ipv6_timeout: Duration,
-    tls: Arc<ClientTls>,
-    streams: Arc<StreamPool>,
-    doh_sessions: Arc<StreamPool<doh::SessionSlot>>,
+    resolver: Arc<ResolverState>,
     route: Option<Arc<dyn DnsRoute>>,
-    listen: Option<SocketAddr>,
-    fake_ranges: [Option<IpNet>; 2],
 }
 
 impl ExchangeContext {
@@ -3769,16 +3772,16 @@ impl ExchangeContext {
         let mut servers = system::servers().await;
         servers.retain(|addr| {
             let ip = addr.ip();
-            Some(*addr) != self.listen && !self.fake_ranges.iter().flatten().any(|range| range.contains(ip))
+            Some(*addr) != self.resolver.listen && !self.resolver.fake_ranges.iter().flatten().any(|range| range.contains(ip))
         });
         if servers.is_empty() {
             // As in Mihomo, use configured bootstrap servers when the OS only
             // exposes the tunnel's own resolver or supplies no addresses.
-            return self.race_system_exchanges(self.default.iter().filter_map(|server| {
+            return self.race_system_exchanges(self.resolver.default.iter().filter_map(|server| {
                 let ip = server.host.parse::<IpAddr>().ok()?;
                 let addr = SocketAddr::new(ip, server.port);
                 matches!(server.net, NameServerNet::Udp | NameServerNet::Tcp).then_some((server.net, addr))
-                    .filter(|(_, addr)| Some(*addr) != self.listen && !self.fake_ranges.iter().flatten().any(|range| range.contains(ip)))
+                    .filter(|(_, addr)| Some(*addr) != self.resolver.listen && !self.resolver.fake_ranges.iter().flatten().any(|range| range.contains(ip)))
             }), raw).await;
         }
         self.race_system_exchanges(servers.into_iter().map(|addr| (NameServerNet::Udp, addr)), raw).await
@@ -3813,74 +3816,50 @@ impl ExchangeContext {
         if let Ok(ip) = server.host.parse::<IpAddr>() {
             return Ok(SocketAddr::new(ip, server.port));
         }
-        let ip = if server.routed_by_rules() || matches!(server.net, NameServerNet::Udp | NameServerNet::Quic)
-            || server.param("h3") == Some("true")
-        {
-            self.resolve_routed_server(&server.host).await
-        } else {
-            self.race_bootstrap_servers(&server.host, TYPE_A, false).await
-        };
+        let ip = self.resolve_upstream_host(&server.host).await;
         ip.map(|ip| SocketAddr::new(ip, server.port))
             .ok_or_else(|| "default-nameserver returned no address".to_string())
     }
 
-    async fn resolve_routed_server(&self, host: &str) -> Option<IpAddr> {
-        let a = self.race_bootstrap_servers(host, TYPE_A, true);
-        // The rules dialer uses global IPv6 independently of client AAAA replies.
-        if !self.general_ipv6 {
+    async fn resolve_upstream_host(&self, host: &str) -> Option<IpAddr> {
+        // The dialer consults configured hosts even when the local DNS
+        // listener has use-hosts disabled.
+        if let Some((HostValue::Ips(ips), true)) = self.resolver.hosts.search(host, false) {
+            if let Some(ip) = ips.iter().find(|ip| ip.is_ipv4()).or_else(|| ips.first()) {
+                return Some(*ip);
+            }
+        }
+        let a = self.bootstrap_ip(host, TYPE_A);
+        if !self.resolver.general_ipv6 {
             return a.await;
         }
-        let aaaa = self.race_bootstrap_servers(host, TYPE_AAAA, true);
+        let aaaa = self.bootstrap_ip(host, TYPE_AAAA);
         tokio::pin!(a, aaaa);
-        tokio::select! {
-            ip = &mut a => match ip {
-                Some(ip) => Some(ip),
-                None => tokio::time::timeout(self.ipv6_timeout, aaaa).await.ok().flatten(),
-            },
-            ip = &mut aaaa => a.await.or(ip),
-        }
+        // Start AAAA even on a warm IPv4 hit. Mihomo waits for A and gives
+        // AAAA its configured grace period once A has completed.
+        let (ipv4, ipv6) = tokio::select! {
+            biased;
+            ipv6 = &mut aaaa => (a.await, ipv6),
+            ipv4 = &mut a => (ipv4, tokio::time::timeout(self.resolver.ipv6_timeout, aaaa).await.ok().flatten()),
+        };
+        ipv4.or(ipv6)
     }
 
-    async fn race_bootstrap_servers(
-        &self,
-        host: &str,
-        qtype: u16,
-        finish_without_address: bool,
-    ) -> Option<IpAddr> {
-        let id = rand::random();
-        let raw: Arc<[u8]> = build_query(id, &Question { name: host.to_owned(), qtype }).into();
-        // One exchange per configured endpoint, all under the outer DNS
-        // deadline. Dropping the set cancels slow exchanges, including on timeout.
-        let mut pending = tokio::task::JoinSet::new();
-        let context = Arc::new(self.clone());
-        for server in self.default.iter() {
-            let Ok(ip) = server.host.parse() else { continue };
-            let addr = SocketAddr::new(ip, server.port);
-            let server = server.clone();
-            let raw = raw.clone();
-            let context = context.clone();
-            let path = DNS_QUERY_PATH.try_with(Clone::clone).unwrap_or_default();
-            pending.spawn(DNS_QUERY_PATH.scope(path, async move {
-                let bytes = context.exchange_to(&server, addr, &raw).await.ok()?;
-                let message = parse_message(&bytes).ok()?;
-                (message.id == id).then_some(message)
-            }));
-        }
-        while let Some(joined) = pending.join_next().await {
-            let Ok(Some(message)) = joined else { continue };
-            if !message.completes_upstream_race() {
-                continue;
+    fn bootstrap_ip<'a>(&'a self, host: &'a str, qtype: u16) -> BoxFuture<'a, Option<IpAddr>> {
+        Box::pin(async move {
+            let message = self
+                .resolver
+                .exchange_cached(host, qtype, Resolver::Bootstrap)
+                .await
+                .ok()?;
+            if message.rcode != 0 {
+                return None;
             }
-            let address = if message.rcode == 0 {
-                message.ips().into_iter().find(|ip| ip.is_ipv4() == (qtype == TYPE_A))
-            } else {
-                None
-            };
-            if address.is_some() || finish_without_address {
-                return address;
-            }
-        }
-        None
+            message
+                .ips()
+                .into_iter()
+                .find(|ip| ip.is_ipv4() == (qtype == TYPE_A))
+        })
     }
 
     async fn stream_for(
@@ -3926,7 +3905,7 @@ impl ExchangeContext {
         raw: &[u8],
     ) -> Result<Vec<u8>, String> {
         let route = self.packet_route(server, &server.host, addr).await?;
-        let mut socket = route.connect_udp(addr, &self.tls).await?;
+        let mut socket = route.connect_udp(addr, &self.resolver.tls).await?;
         socket.send(raw).await.map_err(|e| format!("send UDP: {e}"))?;
         // Some relays read their framing into the caller's buffer before
         // stripping it. Leave room for a full datagram on encapsulated paths.
@@ -3974,11 +3953,11 @@ impl ExchangeContext {
         tls: bool,
     ) -> Result<Vec<u8>, String> {
         let key = StreamKey::for_server(server, addr, tls);
-        if let Some(mut stream) = key.as_ref().and_then(|key| self.streams.take(key)) {
+        if let Some(mut stream) = key.as_ref().and_then(|key| self.resolver.streams.take(key)) {
             // A peer may have closed a previously idle connection.
             if let Ok(response) = framed_round_trip(&mut stream, raw).await {
                 if let Some(key) = key {
-                    self.streams.put(key, stream);
+                    self.resolver.streams.put(key, stream);
                 }
                 return Ok(response);
             }
@@ -3989,7 +3968,7 @@ impl ExchangeContext {
         }
         let response = framed_round_trip(&mut stream, raw).await?;
         if let Some(key) = key {
-            self.streams.put(key, stream);
+            self.resolver.streams.put(key, stream);
         }
         Ok(response)
     }
@@ -4004,7 +3983,7 @@ impl ExchangeContext {
             WrapStream(stream),
             &server.host,
             &settings,
-            &self.tls,
+            &self.resolver.tls,
         )
         .await
         .map_err(|e| format!("TLS to {}: {e}", server.address()))?;
@@ -4027,14 +4006,14 @@ impl ExchangeContext {
             // The pinned Reject adapter opens a no-op association. The probe
             // never writes any data, even when the selected adapter is Reject.
             if !matches!(probe, DnsPacketRoute::Reject) {
-                drop(probe.connect_udp(addr, &self.tls).await?);
+                drop(probe.connect_udp(addr, &self.resolver.tls).await?);
             }
         }
         let route = self.packet_route(server, &addr.ip().to_string(), addr).await?;
         let hops = route.hops();
         route.dial(quic::connect_via(
             &server.host, &addr.ip().to_string(), addr.port(),
-            &settings, &self.tls, &options, DNS_TIMEOUT, &hops,
+            &settings, &self.resolver.tls, &options, DNS_TIMEOUT, &hops,
         )).await
         .map_err(|e| format!("DNS QUIC handshake ({alpn} {addr}, server {}): {e}", server.host))
     }

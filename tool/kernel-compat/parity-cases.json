@@ -73,6 +73,12 @@
     "cases": ["doh-rejects-mismatched-response-id", "h3-rejects-mismatched-response-id", "doh-bootstrap-restores-transaction-id", "h3-bootstrap-restores-transaction-id", "doq-bootstrap-restores-transaction-id"]
   },
   {
+    "id": "behavior/dns-bootstrap-cache",
+    "source": "dns/resolver.go",
+    "verification": "Count bootstrap and application DNS requests during reuse, flush, reload, concurrent misses, stale refresh, negative caching, LRU and ARC eviction, IPv6-only lookup, hosts overrides and encrypted bootstrap transports",
+    "cases": ["bootstrap-cache-direct-reuse", "bootstrap-cache-direct-flush", "bootstrap-cache-direct-reload", "bootstrap-cache-routed-reuse", "bootstrap-cache-routed-flush", "bootstrap-cache-routed-reload", "bootstrap-cache-concurrent-questions", "bootstrap-cache-stale-address-then-negative-answer", "bootstrap-cache-negative-soa", "bootstrap-cache-disabled-ipv4", "bootstrap-cache-ipv6-only-direct", "bootstrap-cache-ipv6-only-routed", "bootstrap-cache-static-host-direct", "bootstrap-cache-static-host-routed", "bootstrap-cache-eviction-lru", "bootstrap-cache-eviction-arc", "bootstrap-cache-encrypted-dot", "bootstrap-cache-encrypted-h2", "bootstrap-cache-encrypted-h3", "bootstrap-cache-encrypted-doq"]
+  },
+  {
     "id": "behavior/dns-cache-eviction",
     "source": "common/arc/arc.go",
     "verification": "Compare upstream receipt numbers in DNS replies for scans, changing working sets, empty negative answers after a history hit, size one, size zero, and scalar cache algorithm selection",

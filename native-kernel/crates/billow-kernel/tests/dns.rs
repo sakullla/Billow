@@ -872,26 +872,122 @@ async fn cache_clear_isolates_inflight_retry_from_new_queries() {
 
 #[tokio::test]
 async fn dropping_the_resolver_closes_an_abandoned_upstream_query() {
-    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = server.local_addr().unwrap();
-    let mut kernel = start_kernel(&format!(
-        "mixed-port: {}\n{}", free_port(), dns_block(&format!("'tcp://{addr}'"), "")
-    ));
-    let dns = kernel.dns().unwrap();
-    let weak = Arc::downgrade(&dns);
-    let first = tokio::spawn(async move { dns.resolve_one("abandoned.test").await });
-    tokio::time::timeout(Duration::from_secs(2), async {
-        let (mut stream, _) = server.accept().await.unwrap();
-        let len = stream.read_u16().await.unwrap();
-        let mut packet = vec![0; usize::from(len)];
-        stream.read_exact(&mut packet).await.unwrap();
-        first.abort();
-        assert!(first.await.unwrap_err().is_cancelled());
+    for bootstrap in [false, true] {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let (upstream, default_servers) = if bootstrap {
+            (
+                "'tcp://upstream.test:53'".to_owned(),
+                format!("  default-nameserver: ['tcp://{addr}']\n"),
+            )
+        } else {
+            (format!("'tcp://{addr}'"), String::new())
+        };
+        let mut kernel = start_kernel(&format!(
+            "mixed-port: {}\n{}",
+            free_port(),
+            dns_block(&upstream, &default_servers)
+        ));
+        let dns = kernel.dns().unwrap();
+        let weak = Arc::downgrade(&dns);
+        let first = tokio::spawn(async move { dns.resolve_one("abandoned.test").await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (mut stream, _) = server.accept().await.unwrap();
+            let len = stream.read_u16().await.unwrap();
+            let mut packet = vec![0; usize::from(len)];
+            stream.read_exact(&mut packet).await.unwrap();
+            first.abort();
+            assert!(first.await.unwrap_err().is_cancelled());
+            kernel.stop().unwrap();
+            drop(kernel);
+            assert_eq!(stream.read(&mut [0; 2]).await.unwrap(), 0);
+            assert!(weak.upgrade().is_none());
+        })
+        .await
+        .expect("generation shutdown released the TCP stream before the DNS timeout");
+    }
+}
+
+#[tokio::test]
+async fn late_bootstrap_reply_cannot_replace_the_next_networks_answer() {
+    for event in ["dns", "changed", "resume", "reload"] {
+        let seed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 82));
+        let (tcp, accepts) = spawn_tcp_dns(answer_map(&[("old.test", ip), ("later.test", ip)]));
+        let config = format!(
+            "mixed-port: {}\nipv6: false\nexternal-controller: 127.0.0.1:0\n{}",
+            free_port(),
+            dns_block(
+                &format!("'tcp://upstream.test:{tcp}#disable-reuse=true'"),
+                &format!(
+                    "  default-nameserver: ['udp://{}']\n",
+                    seed.local_addr().unwrap()
+                )
+            )
+        );
+        let mut kernel = start_kernel(&config);
+        let old = tokio::spawn({
+            let dns = kernel.dns().unwrap();
+            async move { dns.resolve_one("old.test").await }
+        });
+        let (pending, old_peer) = upstream_question(&seed).await;
+        if event == "reload" {
+            kernel
+                .reload(&format!("{config}# changed generation\n"))
+                .unwrap();
+        } else {
+            let mut controller =
+                tokio::net::TcpStream::connect(kernel.controller_addrs().0.unwrap())
+                    .await
+                    .unwrap();
+            controller.write_all(format!("POST /network/{event} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            let mut response = String::new();
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                controller.read_to_string(&mut response),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(response.starts_with("HTTP/1.1 204"), "{event}: {response}");
+        }
+        let dns = kernel.dns().unwrap();
+        let new = tokio::spawn({
+            let dns = dns.clone();
+            async move { dns.resolve_one("new.test").await }
+        });
+        let (fresh, new_peer) = upstream_question(&seed).await;
+        let mut negative = build_answer(&fresh, &[], 3, 0);
+        negative[8..10].copy_from_slice(&1u16.to_be_bytes());
+        // SOA, TTL 60, root MNAME and RNAME, five 32-bit fields.
+        negative.extend_from_slice(&[0xc0, 0x0c, 0, 6, 0, 1, 0, 0, 0, 60, 0, 22]);
+        negative.extend_from_slice(&[0; 18]);
+        negative.extend_from_slice(&60u32.to_be_bytes());
+        seed.send_to(&negative, new_peer).await.unwrap();
+        assert_eq!(new.await.unwrap(), None);
+        seed.send_to(
+            &build_answer(&pending, &[Ipv4Addr::LOCALHOST.into()], 0, 60),
+            old_peer,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            old.await.unwrap(),
+            Some(ip),
+            "{event}: original client completes"
+        );
+        assert_eq!(
+            dns.resolve_one("later.test").await,
+            None,
+            "{event}: retained new negative answer"
+        );
+        assert_eq!(accepts.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            seed.try_recv_from(&mut [0; 512]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
         kernel.stop().unwrap();
-        drop(kernel);
-        assert_eq!(stream.read(&mut [0; 2]).await.unwrap(), 0);
-        assert!(weak.upgrade().is_none());
-    }).await.expect("generation shutdown released the TCP stream before the DNS timeout");
+    }
 }
 
 fn free_dns_listener_port() -> u16 {

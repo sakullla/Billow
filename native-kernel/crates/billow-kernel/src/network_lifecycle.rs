@@ -47,7 +47,7 @@ impl ControlCore {
             NetworkEvent::Dns => {}
         }
         if let Some(dns) = &self.runtime.snapshot().dns {
-            dns.clear_cache();
+            dns.reset_network();
         }
         // A wake or resolver change on the same path can preserve a live call.
         if matches!(event, NetworkEvent::Changed | NetworkEvent::Offline) {

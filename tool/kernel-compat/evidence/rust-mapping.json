@@ -235,7 +235,7 @@
     },
     "dns": {
       "status": "partial",
-      "reason": "The encrypted DNS transports support name-cert-verify, custom trust roots, DoT pool isolation, and zero wire IDs for DoH and DoQ. Domain policies and Fake-IP filters can reference GEOSITE and live rule providers. DNS upstreams follow routing mode and rules across UDP, TCP, DoT, DoQ and forced HTTP/3. Truncated UDP replies retry under TCP rules, and QUIC routes its payload using the resolved IP. HTTPS negotiates HTTP/2 or HTTP/1.1 on the selected TCP route. Direct HTTP/2 sessions multiplex queries, isolate certificate policies and release idle connections. Concurrent top-level DNS misses share an exchange. Unshared failures retry once in the background, expired answers are served during refresh and ACME challenge TXT queries bypass the cache. The main, dedicated direct and dedicated proxy-server resolvers each apply their configured LRU or ARC capacity. Unconfigured roles share the main cache. Remaining gaps include caching bootstrap resolver answers, routed automatic HTTP/3 preference, interface-name fragments, DHCP and overlay nameservers.",
+      "reason": "The encrypted DNS transports support name-cert-verify, custom trust roots, DoT pool isolation, and zero wire IDs for DoH and DoQ. Domain policies and Fake-IP filters can reference GEOSITE and live rule providers. DNS upstreams follow routing mode and rules across UDP, TCP, DoT, DoQ and forced HTTP/3. Truncated UDP replies retry under TCP rules, and QUIC routes its payload using the resolved IP. HTTPS negotiates HTTP/2 or HTTP/1.1 on the selected TCP route. Direct HTTP/2 sessions multiplex queries, isolate certificate policies and release idle connections. Concurrent top-level DNS misses share an exchange. Unshared failures retry once in the background, expired answers are served during refresh and ACME challenge TXT queries bypass the cache. The main, dedicated direct and dedicated proxy-server resolvers each apply their configured LRU or ARC capacity. Unconfigured roles share the main cache. Bootstrap A and AAAA lookups share a dedicated cache with stale refresh and negative answers. Client cache flush preserves bootstrap answers, while a configuration reload or Billow network invalidation starts fresh. Remaining gaps include remote-only upstream names through named TCP proxies, routed automatic HTTP/3 preference, interface-name fragments, DHCP and overlay nameservers.",
       "evidence": [
         "tests/dns.rs::parses_dns_and_hosts_like_the_pinned_defaults",
         "tests/dns.rs::rejects_unimplemented_dns_shapes_by_name",
@@ -2124,17 +2124,17 @@
       "udp": "implemented (default port 53; a TC=1 reply is retried over TCP, like the pinned client)",
       "tcp": "implemented (default port 53, length-prefixed)",
       "dot": "implemented (default port 853; SNI is the nameserver host, platform+custom roots, `skip-cert-verify`)",
-      "doh": "HTTP/1.1 and direct HTTP/3 GET ?dns=<base64url> with Accept: application/dns-message; #h3=true requires HTTP/3 and prefer-h3 adds a concurrent HTTP/3 attempt.",
-      "doq": "not implemented: quic:// is rejected by name",
-      "others": "system://, dhcp://, ts://, et://, rcode:// are rejected by name"
+      "doh": "DNS GET over negotiated HTTP/2 or HTTP/1.1. #h3=true requires HTTP/3 and direct prefer-h3 adds a concurrent HTTP/3 attempt.",
+      "doq": "Length-prefixed DNS over QUIC with zero wire ID, TLS verification and rule-based UDP routing",
+      "others": "System and synthetic RCODE nameservers are implemented. DHCP and overlay resolvers remain outstanding."
     },
     "resolverSemantics": {
       "batch": "all servers of a list race and the first successful message wins; SERVFAIL/REFUSED answers count as failures (pinned batchExchange)",
       "fallback": "nameserver-policy wins first; a matching fallback-filter.domain or fallback-filter.geosite sends only the fallback; otherwise main and fallback race and a main answer whose IP is LAN is never replaced, while an IP in fallback-filter.ipcidr or failing the fallback-filter.geoip matcher falls back. fallback-filter.geoip-code keeps a leading `!`: the pinned LoadGeoIPMatcher builds a not-matcher and dnsFallbackFilter inverts it, so `!CN` falls back for a CN answer and `CN` for a non-CN answer",
       "cache": "question-keyed cache with the minimal TTL over answer+authority records (negative NXDOMAIN/NODATA answers cache through their SOA), synthetic SERVFAIL cached for 5s, `cache-max-size` per configured resolver, LRU by default and adaptive replacement for the literal value `arc`",
       "policies": "plain-domain keys use the pinned trie (specificity within a contiguous group), `geosite:` and `rule-set:` (domain behavior) use their domain sets in declaration order",
-      "respectRules": "TCP/TLS/HTTPS upstreams follow the rule set and proxy groups (T23); UDP upstreams are rejected by name because proxy UDP routing is not implemented",
-      "defaultNameserver": "used only to bootstrap a nameserver's hostname and validated as pure IPs, like the pinned parse"
+      "respectRules": "UDP, TCP, TLS, DoH, DoQ and forced HTTP/3 upstreams use the applicable rule or proxy route. Truncated UDP responses re-evaluate the route for TCP.",
+      "defaultNameserver": "Literal-IP bootstrap servers resolve named upstreams after a hosts lookup. They share a generation-local LRU or ARC, independent of the client cache flush. Negative answers use authority TTLs and expired answers trigger a background refresh."
     },
     "fakeIp": {
       "pool": "gateway = network+1, first allocation = network+4, wrap at the broadcast address, reused slots evicted (pinned component/fakeip); the in-memory host store is bounded at 1000 entries (arbitrary eviction under pressure vs the pinned LRU)",

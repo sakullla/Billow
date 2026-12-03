@@ -480,7 +480,12 @@ the file's mtime/size change). `hosts` is applied to rule matching even when
 
 - **Upstreams** include UDP, TCP, DoT (`tls://`), DoQ (`quic://`) and DoH
   (`http://` or `https://`). Truncated UDP responses are retried over TCP.
-  Nameserver hostnames are resolved through `default-nameserver`. HTTPS
+  Nameserver hostnames use configured hosts entries or the `default-nameserver`
+  resolver. Its A and AAAA answers have a separate cache with the configured
+  capacity and eviction policy. Concurrent requests for the same upstream name
+  share a lookup. An expired address remains usable while a refresh runs.
+  With IPv6 enabled globally, a named upstream can be reached over IPv6 even
+  when `dns.ipv6` disables AAAA responses to clients. HTTPS
   negotiates HTTP/2 or HTTP/1.1 over the selected TCP route. `#h3=true`
   selects HTTP/3. Direct HTTPS upstreams with `prefer-h3: true` race HTTP/3
   with HTTPS over TCP. DoH queries use GET with a zero DNS transaction ID.
@@ -517,7 +522,10 @@ the file's mtime/size change). `hosts` is applied to rule matching even when
   used names. The cache drops the answer when it evicts a name. Resident
   entries and retained history together occupy at most twice the configured
   number of keys. Cache clearing also resets the eviction history.
-  Up to 4096 distinct top-level queries share background work at a time.
+  `POST /cache/dns/flush` retains bootstrap addresses. A configuration reload
+  starts with a new bootstrap cache. Billow host notifications for a changed
+  network, DNS settings, offline state or resume invalidate bootstrap answers
+  as well as client answers. Up to 4096 distinct queries share background work at a time.
   Additional cold misses resolve within the caller.
 - **Connections**: direct TCP and DoT upstreams reuse at most 16 idle
   connections across the configuration. They expire after ten seconds and a
