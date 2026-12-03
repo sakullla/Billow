@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -23,7 +24,7 @@ import (
 
 var receipts *os.File
 
-func answer(raw []byte, transport, sni, authority string) ([]byte, error) {
+func answer(raw []byte, transport, sni, authority, remote string) ([]byte, error) {
 	var m dnsmessage.Message
 	if err := m.Unpack(raw); err != nil {
 		return nil, err
@@ -33,8 +34,13 @@ func answer(raw []byte, transport, sni, authority string) ([]byte, error) {
 	}
 	q := m.Questions[0]
 	if err := json.NewEncoder(receipts).Encode(map[string]any{"transport": transport, "sni": sni,
-		"authority": authority, "qname": q.Name.String(), "id": m.ID}); err != nil {
+		"authority": authority, "remote": remote, "qname": q.Name.String(), "id": m.ID}); err != nil {
 		return nil, err
+	}
+	// Keep both transports open long enough to observe duplicate submissions
+	// independently of which handshake finishes first.
+	if transport == "h3" && strings.HasPrefix(q.Name.String(), "parallel-") {
+		time.Sleep(100 * time.Millisecond)
 	}
 	m.Response, m.RecursionAvailable = true, true
 	m.Additionals = nil
@@ -71,7 +77,7 @@ func serveDoQ(c *quic.Conn) {
 			if _, err := io.ReadFull(s, raw); err != nil {
 				return
 			}
-			reply, err := answer(raw, "doq", c.ConnectionState().TLS.ServerName, "")
+			reply, err := answer(raw, "doq", c.ConnectionState().TLS.ServerName, "", c.RemoteAddr().String())
 			if err == nil {
 				binary.Write(s, binary.BigEndian, uint16(len(reply)))
 				s.Write(reply)
@@ -90,7 +96,7 @@ func serveHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad DNS encoding", http.StatusBadRequest)
 		return
 	}
-	reply, err := answer(raw, "h3", r.TLS.ServerName, r.Host)
+	reply, err := answer(raw, "h3", r.TLS.ServerName, r.Host, r.RemoteAddr)
 	if err != nil {
 		http.Error(w, "bad DNS packet", http.StatusBadRequest)
 		return

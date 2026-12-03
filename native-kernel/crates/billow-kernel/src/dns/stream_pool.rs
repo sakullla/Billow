@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use super::{NameServer, RouteStreamBox, StreamTarget, UpstreamAddrs};
+use super::{doh::Http3Mode, NameServer, RouteStreamBox, StreamTarget, UpstreamAddrs};
 
 const MAX_IDLE_STREAMS: usize = 16;
 const IDLE_LIMIT: Duration = Duration::from_secs(10);
@@ -13,6 +13,7 @@ const IDLE_LIMIT: Duration = Duration::from_secs(10);
 struct TlsIdentity {
     host: String,
     skip_cert_verify: bool,
+    http3: Http3Mode,
     name_cert_verify: Option<String>,
 }
 
@@ -40,6 +41,7 @@ impl StreamKey {
             tls_identity: tls.then(|| TlsIdentity {
                 host: server.host.clone(),
                 skip_cert_verify: server.skip_cert_verify(),
+                http3: server.http3_mode(),
                 name_cert_verify: server.name_cert_verify().map(str::to_owned),
             }),
         })

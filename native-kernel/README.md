@@ -499,8 +499,10 @@ the file's mtime/size change). `hosts` is applied to rule matching even when
   With IPv6 enabled globally, a named upstream can be reached over IPv6 even
   when `dns.ipv6` disables AAAA responses to clients. HTTPS
   negotiates HTTP/2 or HTTP/1.1 over the selected TCP route. `#h3=true`
-  selects HTTP/3. Direct HTTPS upstreams with `prefer-h3: true` race HTTP/3
-  with HTTPS over TCP. DoH queries use GET with a zero DNS transaction ID.
+  selects HTTP/3. With `prefer-h3: true`, a direct, named or rule-routed
+  HTTPS upstream can negotiate TCP/TLS and QUIC concurrently. Each transport
+  follows its own egress policy. The first usable session carries the DNS GET
+  with a zero transaction ID. Handshakes carry no DNS query.
 - **Certificate verification** uses the upstream hostname by default. A
   nonempty `#name-cert-verify=resolver.example` verifies the certificate chain
   for that name, even when combined with `skip-cert-verify=true`. SNI and
@@ -542,8 +544,9 @@ the file's mtime/size change). `hosts` is applied to rule matching even when
 - **Connections**: direct TCP and DoT upstreams reuse at most 16 idle
   connections across the configuration. They expire after ten seconds and a
   closed connection is retried on a fresh socket. `#disable-reuse=true`
-  disables pooling for an upstream. Direct HTTP/2 queries can share one TLS
-  connection concurrently. Its separate pool holds up to 16 upstream entries
+  disables pooling for an upstream. Direct HTTP/2 and HTTP/3 sessions
+  multiplex concurrent queries. The HTTPS pool isolates the certificate
+  and HTTP/3 settings and holds up to 16 upstream entries
   for ten seconds after access. Clearing the DNS cache releases idle sessions.
   Active exchanges retain their session until they finish. Named and rule-routed
   upstreams select a fresh route for each query.
@@ -572,7 +575,7 @@ the file's mtime/size change). `hosts` is applied to rule matching even when
   and HTTPS upstreams, including forced HTTP/3. UDP rules see the original
   upstream name and its bootstrapped IP. Packet relays receive the numeric
   destination. A matching truncated UDP reply triggers fresh TCP selection.
-  DoQ and forced HTTP/3 open a probe for the name and separately select the
+  DoQ and HTTP/3 open a probe for the name and separately select the
   data route for the IP. A domain-only REJECT can match the empty probe while
   an IP or MATCH rule still permits the actual QUIC datagrams. A named
   upstream proxy or group takes precedence over the routing mode.
@@ -584,8 +587,7 @@ the file's mtime/size change). `hosts` is applied to rule matching even when
   configured, otherwise the main list. Without `dns.enable` the OS resolver is
   the pinned `SystemResolver` equivalent.
 
-DNS gaps include DHCP and overlay nameservers, named-interface
-fragments, and automatic HTTP/3 preference on rule-routed DoH upstreams.
+DNS gaps include DHCP and overlay nameservers and named-interface fragments.
 
 ## Proxy groups (T23)
 

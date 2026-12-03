@@ -1,6 +1,7 @@
-//! DNS-over-HTTPS on the already selected TCP route.
+//! DNS-over-HTTPS transport negotiation and exchanges.
 use std::sync::Arc;
 
+use crate::outbound::h3;
 use bytes::Bytes;
 use h2::client::SendRequest;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -19,11 +20,40 @@ pub(super) enum SessionState {
     Unknown,
     Http1,
     H2(Arc<H2Session>),
+    H3(Arc<H3Session>),
 }
 
 enum Negotiated {
     Http1(RouteStreamBox),
     H2(Arc<H2Session>),
+    H3(Arc<H3Session>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Http3Mode {
+    Disabled,
+    Prefer,
+    Require,
+}
+
+impl NameServer {
+    pub(super) fn http3_mode(&self) -> Http3Mode {
+        if self.param("h3") == Some("true") {
+            Http3Mode::Require
+        } else if self.prefer_h3 {
+            Http3Mode::Prefer
+        } else {
+            Http3Mode::Disabled
+        }
+    }
+}
+
+pub(super) struct H3Session(h3::Session);
+
+impl Drop for H3Session {
+    fn drop(&mut self) {
+        self.0.close(0x100, "DNS session released");
+    }
 }
 
 pub(super) struct H2Session {
@@ -86,7 +116,7 @@ impl From<h2::Error> for H2Error {
 }
 
 impl ExchangeContext {
-    async fn negotiate_doh(
+    async fn negotiate_tcp(
         &self,
         server: &NameServer,
         target: &StreamTarget<'_>,
@@ -111,6 +141,36 @@ impl ExchangeContext {
         }
     }
 
+    async fn negotiate_h3(&self, server: &NameServer, target: &StreamTarget<'_>) -> Result<Negotiated, String> {
+        let addr = match target {
+            StreamTarget::NamedProxy(_) => self.resolve_server(server).await?,
+            StreamTarget::Rules(addr) => *addr,
+            StreamTarget::Direct(addrs) => addrs.select_one(),
+        };
+        let (connection, endpoint) = self.connect_quic(server, addr, "h3").await?;
+        let session = h3::Session::open_with_settings(connection, endpoint, &[])
+            .await.map_err(|error| format!("DoH HTTP/3 settings: {error}"))?;
+        Ok(Negotiated::H3(Arc::new(H3Session(session))))
+    }
+
+    async fn negotiate_doh(&self, server: &NameServer, target: &StreamTarget<'_>) -> Result<Negotiated, String> {
+        match server.http3_mode() {
+            Http3Mode::Disabled => self.negotiate_tcp(server, target).await,
+            Http3Mode::Require => self.negotiate_h3(server, target).await,
+            Http3Mode::Prefer => {
+                // Only transport setup participates in the race. The winning
+                // connection carries the query after the other future drops.
+                let tcp = self.negotiate_tcp(server, target);
+                let quic = self.negotiate_h3(server, target);
+                tokio::pin!(tcp, quic);
+                tokio::select! {
+                    result = &mut tcp => match result { Ok(conn) => Ok(conn), Err(_) => quic.await },
+                    result = &mut quic => match result { Ok(conn) => Ok(conn), Err(_) => tcp.await },
+                }
+            }
+        }
+    }
+
     async fn doh_connection(
         &self,
         slot: &SessionSlot,
@@ -122,21 +182,34 @@ impl ExchangeContext {
             SessionState::H2(session) if !session.driver.is_finished() => {
                 return Ok((Negotiated::H2(session.clone()), true));
             }
+            SessionState::H3(session) if session.0.connection().close_reason().is_none() => {
+                return Ok((Negotiated::H3(session.clone()), true));
+            }
             SessionState::Http1 => {
                 // HTTP/1 queries need separate connections. Avoid serializing
                 // their handshakes once the peer's preference is known.
                 drop(state);
-                let conn = self.negotiate_doh(server, target).await?;
-                if let Negotiated::H2(session) = &conn {
-                    *slot.lock().await = SessionState::H2(session.clone());
+                let conn = match self.negotiate_tcp(server, target).await {
+                    Err(_) if server.http3_mode() == Http3Mode::Prefer => self.negotiate_h3(server, target).await,
+                    result => result,
+                };
+                let mut state = slot.lock().await;
+                if matches!(*state, SessionState::Http1) {
+                    match &conn {
+                        Ok(Negotiated::H2(session)) => *state = SessionState::H2(session.clone()),
+                        Ok(Negotiated::H3(session)) => *state = SessionState::H3(session.clone()),
+                        Err(_) => *state = SessionState::Unknown,
+                        _ => {}
+                    }
                 }
-                return Ok((conn, false));
+                return conn.map(|conn| (conn, false));
             }
             _ => {}
         }
         let conn = self.negotiate_doh(server, target).await?;
         *state = match &conn {
             Negotiated::H2(session) => SessionState::H2(session.clone()),
+            Negotiated::H3(session) => SessionState::H3(session.clone()),
             Negotiated::Http1(_) => SessionState::Http1,
         };
         Ok((conn, false))
@@ -169,6 +242,16 @@ impl ExchangeContext {
             let session = match conn {
                 Negotiated::Http1(stream) => {
                     return exchange_http1(stream, &authority, &path, raw).await
+                }
+                Negotiated::H3(session) => {
+                    let result = exchange_h3(&session.0, &authority, &path, raw).await;
+                    if result.is_err() {
+                        let mut state = slot.lock().await;
+                        if matches!(&*state, SessionState::H3(old) if Arc::ptr_eq(old, &session)) {
+                            *state = SessionState::Unknown;
+                        }
+                    }
+                    return result;
                 }
                 Negotiated::H2(session) => session,
             };
@@ -204,6 +287,41 @@ impl ExchangeContext {
             }
         }
     }
+}
+
+async fn exchange_h3(session: &h3::Session, authority: &str, path: &str, raw: &[u8]) -> Result<Vec<u8>, String> {
+    let (mut send, mut recv) = session
+        .open_request(&[
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", authority),
+            (":path", path),
+            ("accept", "application/dns-message"),
+        ])
+        .await
+        .map_err(|e| format!("DoH HTTP/3 request: {e}"))?;
+    send.finish().map_err(|e| format!("DoH HTTP/3 request: {e}"))?;
+    let response = h3::read_response(&mut recv)
+        .await
+        .map_err(|e| format!("DoH HTTP/3 response: {e}"))?;
+    if response.status != 200 {
+        return Err(format!("DoH HTTP/3 status {}", response.status));
+    }
+
+    let mut body = Vec::new();
+    let limit = usize::from(u16::MAX);
+    while let Some((frame_type, payload)) = h3::read_frame_limited(&mut recv, limit as u64)
+        .await
+        .map_err(|e| format!("DoH HTTP/3 body: {e}"))?
+    {
+        if frame_type == 0 {
+            if body.len() + payload.len() > limit {
+                return Err("DoH HTTP/3 DNS message too large".to_string());
+            }
+            body.extend(payload);
+        }
+    }
+    restore_dns_id(body, raw, "DoH")
 }
 
 async fn exchange_http1(

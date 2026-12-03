@@ -2068,29 +2068,37 @@ async fn forced_doh_http3_carries_dns_and_verifies_the_certificate() {
     let config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server_config).unwrap()));
     let endpoint = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
     let port = endpoint.local_addr().unwrap().port();
+    let (observed, mut requests) = tokio::sync::mpsc::channel(2);
+    let (disconnected, mut closures) = tokio::sync::mpsc::channel(2);
     let peer = tokio::spawn(async move {
-        let client = endpoint.accept().await.unwrap().await.unwrap();
-        let mut control = client.open_uni().await.unwrap();
-        control.write_all(&[0, 4, 0]).await.unwrap(); // control stream, empty SETTINGS
-        let (mut send, mut recv) = client.accept_bi().await.unwrap();
-        let (frame_type, payload) = h3::read_frame(&mut recv).await.unwrap().unwrap();
-        assert_eq!(frame_type, 1);
-        let headers = h3::decode_field_section(&payload).unwrap();
-        let path = headers.iter().find(|(key, _)| key == ":path").unwrap().1.as_str();
-        let query = base64_url_decode(path.strip_prefix("/dns-query?dns=").unwrap()).unwrap();
-        assert_eq!(&query[..2], &[0, 0]);
-        assert_eq!(parse_question(&query).unwrap().0, "doh3.test");
-        let headers = h3::encode_field_section(&[(":status", "200"), ("content-type", "application/dns-message")]);
-        let answer = build_answer(&query, &[IpAddr::V4(reply)], 0, 60);
-        let mut response = Vec::new();
-        for (kind, payload) in [(1, headers), (0, answer[..12].to_vec()), (0, answer[12..].to_vec())] {
-            h3::encode_varint(kind, &mut response);
-            h3::encode_varint(payload.len() as u64, &mut response);
-            response.extend(payload);
+        for name in ["doh3.test", "fresh.test"] {
+            let client = endpoint.accept().await.unwrap().await.unwrap();
+            let mut control = client.open_uni().await.unwrap();
+            control.write_all(&[0, 4, 0]).await.unwrap(); // control stream, empty SETTINGS
+            let (mut send, mut recv) = client.accept_bi().await.unwrap();
+            let (frame_type, payload) = h3::read_frame(&mut recv).await.unwrap().unwrap();
+            assert_eq!(frame_type, 1);
+            let headers = h3::decode_field_section(&payload).unwrap();
+            let path = headers.iter().find(|(key, _)| key == ":path").unwrap().1.as_str();
+            let query = base64_url_decode(path.strip_prefix("/dns-query?dns=").unwrap()).unwrap();
+            assert_eq!(&query[..2], &[0, 0]);
+            assert_eq!(parse_question(&query).unwrap().0, name);
+            let (release, wait) = tokio::sync::oneshot::channel();
+            observed.send(release).await.unwrap();
+            wait.await.unwrap();
+            let headers = h3::encode_field_section(&[(":status", "200"), ("content-type", "application/dns-message")]);
+            let answer = build_answer(&query, &[IpAddr::V4(reply)], 0, 60);
+            let mut response = Vec::new();
+            for (kind, payload) in [(1, headers), (0, answer[..12].to_vec()), (0, answer[12..].to_vec())] {
+                h3::encode_varint(kind, &mut response);
+                h3::encode_varint(payload.len() as u64, &mut response);
+                response.extend(payload);
+            }
+            send.write_all(&response).await.unwrap();
+            send.finish().unwrap();
+            client.closed().await;
+            disconnected.send(name).await.unwrap();
         }
-        send.write_all(&response).await.unwrap();
-        send.finish().unwrap();
-        let _ = send.stopped().await;
     });
     let ca = cert.ca_pem.display();
     let yaml = format!("mixed-port: {}
@@ -2099,8 +2107,24 @@ tls:
 {}", free_port(),
         dns_block(&format!("'https://127.0.0.1:{port}/dns-query#h3=true'"), ""));
     let mut kernel = start_kernel(&yaml);
-    assert_eq!(kernel.dns().unwrap().resolve_one("doh3.test").await, Some(IpAddr::V4(reply)));
-    peer.await.unwrap();
+    let dns = kernel.dns().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for name in ["doh3.test", "fresh.test"] {
+            let service = dns.clone();
+            let query = tokio::spawn(async move { service.resolve_one(name).await });
+            let release = requests.recv().await.unwrap();
+            if name == "doh3.test" {
+                dns.clear_cache(); // Keep the active stream until the response arrives.
+            }
+            release.send(()).unwrap();
+            assert_eq!(query.await.unwrap(), Some(IpAddr::V4(reply)));
+            if name == "fresh.test" {
+                dns.clear_cache(); // This session is now idle.
+            }
+            assert_eq!(closures.recv().await, Some(name));
+        }
+        peer.await.unwrap();
+    }).await.expect("active HTTP/3 queries finish and detached sessions close");
     kernel.stop().unwrap();
     let _ = std::fs::remove_dir_all(&cert.dir);
 }

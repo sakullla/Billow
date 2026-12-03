@@ -3845,26 +3845,6 @@ impl ExchangeContext {
                 NameServerNet::Quic => {
                     self.exchange_doq(server, self.resolve_server(server).await?, raw).await
                 }
-                NameServerNet::Https if server.param("h3") == Some("true") => {
-                    self.exchange_doh_h3(server, self.resolve_server(server).await?, raw).await
-                }
-                NameServerNet::Https if server.prefer_h3 && !server.plain_http && !server.respect_rules && server.proxy.is_none() => {
-                    let addrs = self.resolve_server_addrs(server).await?;
-                    let h3 = self.exchange_doh_h3(server, addrs.select_one(), raw);
-                    let target = StreamTarget::Direct(addrs);
-                    let https = self.exchange_doh(server, &target, raw);
-                    tokio::pin!(h3, https);
-                    tokio::select! {
-                        result = &mut h3 => match result {
-                            Ok(answer) => Ok(answer),
-                            Err(_) => https.await,
-                        },
-                        result = &mut https => match result {
-                            Ok(answer) => Ok(answer),
-                            Err(_) => h3.await,
-                        },
-                    }
-                }
                 NameServerNet::Https => {
                     self.exchange_doh(server, &self.stream_target(server).await?, raw).await
                 }
@@ -4090,60 +4070,6 @@ impl ExchangeContext {
         let bytes = read_dns_stream(&mut recv).await?;
         restore_dns_id(bytes, raw, "DoQ")
     }
-
-    async fn exchange_doh_h3(
-        &self,
-        server: &NameServer,
-        addr: SocketAddr,
-        raw: &[u8],
-    ) -> Result<Vec<u8>, String> {
-        use crate::outbound::h3;
-
-        let (connection, endpoint) = self.connect_quic(server, addr, "h3").await?;
-        let session = h3::Session::open_with_settings(connection, endpoint, &[])
-            .await
-            .map_err(|e| format!("DoH HTTP/3 settings: {e}"))?;
-        let path = doh_request_path(server, raw);
-        let authority = if server.host.contains(':') {
-            format!("[{}]:{}", server.host, server.port)
-        } else {
-            format!("{}:{}", server.host, server.port)
-        };
-        let (mut send, mut recv) = session
-            .open_request(&[
-                (":method", "GET"),
-                (":scheme", "https"),
-                (":authority", &authority),
-                (":path", &path),
-                ("accept", "application/dns-message"),
-            ])
-            .await
-            .map_err(|e| format!("DoH HTTP/3 request: {e}"))?;
-        send.finish().map_err(|e| format!("DoH HTTP/3 request: {e}"))?;
-        let response = h3::read_response(&mut recv)
-            .await
-            .map_err(|e| format!("DoH HTTP/3 response: {e}"))?;
-        if response.status != 200 {
-            return Err(format!("DoH HTTP/3 status {}", response.status));
-        }
-
-        let mut body = Vec::new();
-        let limit = usize::from(u16::MAX);
-        while let Some((frame_type, payload)) = h3::read_frame_limited(&mut recv, limit as u64)
-            .await
-            .map_err(|e| format!("DoH HTTP/3 body: {e}"))?
-        {
-            if frame_type == 0 {
-                if body.len() + payload.len() > limit {
-                    return Err("DoH HTTP/3 DNS message too large".to_string());
-                }
-                body.extend(payload);
-            }
-        }
-        restore_dns_id(body, raw, "DoH")
-    }
-
-
 }
 
 async fn framed_round_trip(stream: &mut RouteStreamBox, query: &[u8]) -> Result<Vec<u8>, String> {

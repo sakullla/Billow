@@ -358,8 +358,8 @@ function startDohDns(handler, tlsOptions, host = '127.0.0.1') {
 
 // A TLS peer that only accepts HTTP/2. Record negotiated protocol and streams
 // independently of the DNS listener's answer and the TCP proxy's receipts.
-function startH2Dns(handler, tlsOptions, host = '127.0.0.1') {
-  const counters = { tcpConnections: 0, sessions: 0, queries: 0, maxActive: 0, unavailable: 0, wrongId: 0, servername: '', authority: '', id: null, alpn: '' }
+function startH2Dns(handler, tlsOptions, host = '127.0.0.1', port = 0) {
+  const counters = { names: [], requestPeers: [], tcpConnections: 0, sessions: 0, queries: 0, maxActive: 0, unavailable: 0, wrongId: 0, servername: '', authority: '', id: null, alpn: '' }
   const server = http2.createSecureServer(tlsOptions)
   server.on('connection', () => { counters.tcpConnections += 1 })
   server.on('session', (session) => {
@@ -377,6 +377,8 @@ function startH2Dns(handler, tlsOptions, host = '127.0.0.1') {
     }
     const query = Buffer.from(url.searchParams.get('dns'), 'base64url')
     const question = readName(query, 12)
+    counters.names.push(question.name)
+    counters.requestPeers.push(session.socket.remotePort)
     counters.queries += 1
     counters.servername = session.socket.servername
     counters.authority = headers[':authority']
@@ -400,7 +402,7 @@ function startH2Dns(handler, tlsOptions, host = '127.0.0.1') {
     else respond()
   })
   return new Promise((resolveServer) => {
-    server.listen(0, host, () => resolveServer({
+    server.listen(port, host, () => resolveServer({
       port: server.address().port, counters, close: () => new Promise((done) => server.close(done)),
     }))
   })
@@ -946,7 +948,67 @@ const addressConfig = {
   nameservers: (f) => [`tcp://${dualSeed}:${f.tcpV6.port}`],
 }
 const bothFamilies = (c) => c.bootstrapA === 1 && c.bootstrapAaaa === 1
+const preferHttp3 = {
+  quic: true, preferH3: true, defaultNameservers: localBootstrap,
+  nameservers: (f) => [`https://${routedHost}:${f.quic.port}/dns-query#skip-cert-verify=true`],
+  queries: ['parallel-transport.test'], settleMs: 200,
+}
+const http3Answer = (a) => rcodeAnswer(a, 0) && a.answers[0]?.ip === '192.0.2.53'
+function submissions(c) {
+  return [...c.dualHttp.names, ...c.quic.map((r) => r.qname.replace(/\.$/, ''))].sort()
+}
+function eachSubmittedOnce(answers, c) {
+  return answers.every(http3Answer)
+    && JSON.stringify(submissions(c)) === JSON.stringify(answers.map((a) => a.name).sort())
+}
 const cases = [
+  ...['UDP', 'TCP'].map((network) => ({
+    ...preferHttp3, id: 'doh-prefer-h3-routed-' + network.toLowerCase(), respectRules: true,
+    proxyServerNameservers: localBootstrap, proxies: [packetProxy], rules: [`NETWORK,${network},relay`, 'MATCH,REJECT'],
+    expect: (answers, c) => eachSubmittedOnce(answers, c) && (network === 'UDP'
+      ? c.socksUdp > 0 && c.quic.length === 1 && c.quic[0].sni === routedHost && c.quic[0].id === 0
+      : c.socks > 0 && c.socksTarget === routedHost && c.dualHttp.queries === 1 && c.socksUdp === 0),
+  })),
+  {
+    ...preferHttp3, id: 'doh-prefer-h3-direct-single-submission',
+    queries: ['parallel-warm.test', ['parallel-a.test', 'parallel-b.test', 'parallel-c.test']],
+    expect: (answers, c) => eachSubmittedOnce(answers, c)
+      && (c.dualHttp.queries === 4 && new Set(c.dualHttp.requestPeers).size === 1
+        || c.quic.length === 4 && new Set(c.quic.map((r) => r.remote)).size === 1),
+  },
+  {
+    ...preferHttp3, id: 'doh-prefer-h3-named-group', proxies: [packetProxy],
+    groups: [{ name: 'choice', type: 'select', proxies: ['relay'] }],
+    nameservers: (f) => [`https://${routedHost}:${f.quic.port}/dns-query#choice&skip-cert-verify=true`],
+    expect: (answers, c) => eachSubmittedOnce(answers, c) && (c.dualHttp.queries === 1
+      ? c.socks > 0 && c.socksTarget === routedHost : relayedUdp(c)),
+  },
+  {
+    ...preferHttp3, id: 'doh-prefer-h3-remote-only-host', proxies: [packetProxy],
+    defaultNameservers: (f) => [`udp://127.0.0.1:${f.bootstrapEmptyV4.port}`],
+    nameservers: (f) => [`https://${routedHost}:${f.quic.port}/dns-query#relay&skip-cert-verify=true`],
+    expect: (answers, c) => eachSubmittedOnce(answers, c) && c.dualHttp.queries === 1
+      && c.socksTarget === routedHost && c.socksUdp === 0 && c.bootstrapEmptyV4A > 0,
+  },
+  {
+    ...preferHttp3, id: 'doh-h3-forced-multiplex',
+    nameservers: (f) => [`https://${routedHost}:${f.quic.port}/dns-query#h3=true&skip-cert-verify=true`],
+    queries: ['parallel-warm.test', ['parallel-a.test', 'parallel-b.test', 'parallel-c.test']],
+    expect: (answers, c) => eachSubmittedOnce(answers, c) && c.quic.length === 4
+      && new Set(c.quic.map((r) => r.remote)).size === 1 && c.dualHttp.tcpConnections === 0,
+  },
+  {
+    ...preferHttp3, id: 'doh-h3-forced-and-tcp-sessions-isolated', preferH3: false,
+    policy: (f) => ({ 'forced.test': [`https://${routedHost}:${f.quic.port}/dns-query#h3=true&skip-cert-verify=true`] }),
+    queries: ['ordinary.test', 'forced.test', 'again.test'],
+    expect: (answers, c) => eachSubmittedOnce(answers, c) && c.dualHttp.queries === 2
+      && c.quic.length === 1 && c.quic[0].qname === 'forced.test.',
+  },
+  {
+    ...preferHttp3, id: 'doh-prefer-h3-certificate-rejection', trustCa: true,
+    nameservers: (f) => [`https://${routedHost}:${f.quic.port}/dns-query#name-cert-verify=wrong.invalid`],
+    expect: ([a], c) => rcodeAnswer(a, 2) && !submissions(c).length,
+  },
   {
     ...addressConfig, id: 'dns-address-dual-tcp',
     expect: ([a], c) => routedTcpAnswer(a) && bothFamilies(c) && c.tcpV6 === 1,
@@ -1982,7 +2044,7 @@ async function runEngine(engine, binary, item, fixtures, dir, context, trustPem)
     if (item.settleMs) await new Promise((done) => setTimeout(done, item.settleMs))
     const receipts = item.quic ? (await readFile(fixtures.quic.receipts, 'utf8')).trim() : ''
     result.counters = {
-      ...(item.quic && { quic: receipts ? receipts.split('\n').map((line) => JSON.parse(line)) : [] }),
+      ...(item.quic && { dualHttp: { ...fixtures.dualHttp.counters }, quic: receipts ? receipts.split('\n').map((line) => JSON.parse(line)) : [] }),
       bootstrap: fixtures.bootstrap.counters.queries,
       bootstrapA: fixtures.bootstrap.counters.aQueries,
       bootstrapAaaa: fixtures.bootstrap.counters.aaaaQueries,
@@ -2145,6 +2207,7 @@ async function main() {
   try {
     if (args.quicPeer) {
       fixtures.quic = await startQuicDns(args.quicPeer, certPath, keyPath, join(sandbox, 'quic-receipts.jsonl'))
+      fixtures.dualHttp = await startH2Dns(() => A('192.0.2.53'), tlsOptions, '127.0.0.1', fixtures.quic.port)
     }
     for (const item of cases) {
       if (item.quic && !fixtures.quic) {
@@ -2174,7 +2237,7 @@ async function main() {
           }
           // Counters are per-run for the cases that depend on them.
           for (const fixture of Object.values(fixtures).filter((fixture) => fixture.counters)) {
-            for (const key of Object.keys(fixture.counters)) fixture.counters[key] = 0
+            for (const key of Object.keys(fixture.counters)) fixture.counters[key] = Array.isArray(fixture.counters[key]) ? [] : 0
           }
           // Delay this case's AAAA from the second fixture's A response,
           // independent of the first fixture's silent A query.
