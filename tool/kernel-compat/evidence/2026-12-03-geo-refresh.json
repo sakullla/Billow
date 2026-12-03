@@ -1,0 +1,195 @@
+{
+  "implementation": "b330ae781442c6185f7913b88e36fe62d2bc391a",
+  "reference": "Mihomo v1.19.34",
+  "upstream": [
+    "https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/component/updater/update_geo.go",
+    "https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/hub/route/configs.go"
+  ],
+  "sha256": {
+    "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+    "previousMacOS": "c17525aeb6b9d7a77a611cf9472be4f2d83067b18bae4fd897b50a534f81def0",
+    "macOS": "9f5ac65fc3b20903fa0a888687597a2c444a20f03598d21b7b935923704ec2cc",
+    "iOSSimulator": "58321b8e9397cfc98b966ba112b6306a066d67ef324c9ca25022a80bb3bcb837"
+  },
+  "commands": [
+    "node tool/kernel-compat/geodata-update.mjs <mihomo> --mihomo",
+    "node tool/kernel-compat/geodata-update.mjs <macOS Rust CLI> --lifecycle",
+    "node tool/kernel-compat/geodata-update.mjs <iOS Simulator Rust CLI> --ios-simulator <UDID> --lifecycle"
+  ],
+  "platforms": "Mihomo and Rust CLI on macOS arm64. Rust CLI on iOS 27 arm64 Simulator via simctl spawn --standalone.",
+  "previousRust": {
+    "manualStatus": 404,
+    "expiredReady": false
+  },
+  "identicalResultsOnAllThree": {
+    "missing": {
+      "ready": true,
+      "intervalHours": 1,
+      "sourcesMatch": true,
+      "routes": {
+        "old": true,
+        "next": false,
+        "ip": true
+      },
+      "startupFetches": [
+        "/geoip",
+        "/geosite"
+      ]
+    },
+    "corrupt": {
+      "ready": true,
+      "intervalHours": 1,
+      "sourcesMatch": true,
+      "routes": {
+        "old": true,
+        "next": false,
+        "ip": true
+      },
+      "startupFetches": [
+        "/geosite"
+      ]
+    },
+    "manual": {
+      "ready": true,
+      "intervalHours": 1,
+      "sourcesMatch": true,
+      "routes": {
+        "old": true,
+        "next": false,
+        "ip": true
+      },
+      "startupFetches": [],
+      "next": {
+        "status": 204,
+        "hits": [
+          "/geoip",
+          "/geosite"
+        ],
+        "routes": {
+          "old": false,
+          "next": true,
+          "ip": true
+        },
+        "file": "next"
+      },
+      "bad": {
+        "status": 500,
+        "hits": [
+          "/geoip",
+          "/geosite"
+        ],
+        "routes": {
+          "old": false,
+          "next": true,
+          "ip": true
+        },
+        "file": "next"
+      },
+      "old": {
+        "status": 204,
+        "hits": [
+          "/geoip",
+          "/geosite"
+        ],
+        "routes": {
+          "old": true,
+          "next": false,
+          "ip": true
+        },
+        "file": "old"
+      }
+    },
+    "expired": {
+      "ready": true,
+      "intervalHours": 1,
+      "sourcesMatch": true,
+      "routes": {
+        "old": false,
+        "next": true,
+        "ip": true
+      },
+      "startupFetches": [
+        "/geoip",
+        "/geosite"
+      ]
+    }
+  },
+  "lifecycle": {
+    "macOS": {
+      "ready": true,
+      "intervalHours": 1,
+      "sourcesMatch": true,
+      "routes": {
+        "old": false,
+        "next": false,
+        "ip": true
+      },
+      "startupFetches": [],
+      "preserved": {
+        "tunnel": true,
+        "selection": "DIRECT",
+        "patchedListener": true
+      },
+      "identicalFile": true,
+      "partialUpdateRolledBack": true,
+      "whileDownloading": {
+        "controller": 200,
+        "duplicate": 500,
+        "existingRoute": true
+      },
+      "noDependenciesFetches": [],
+      "stopMs": 1,
+      "temporaryFiles": []
+    },
+    "iOSSimulator": {
+      "ready": true,
+      "intervalHours": 1,
+      "sourcesMatch": true,
+      "routes": {
+        "old": false,
+        "next": false,
+        "ip": true
+      },
+      "startupFetches": [],
+      "preserved": {
+        "tunnel": true,
+        "selection": "DIRECT",
+        "patchedListener": true
+      },
+      "identicalFile": true,
+      "partialUpdateRolledBack": true,
+      "whileDownloading": {
+        "controller": 200,
+        "duplicate": 500,
+        "existingRoute": true
+      },
+      "noDependenciesFetches": [],
+      "stopMs": 4,
+      "temporaryFiles": []
+    }
+  },
+  "lifecycleDetails": "File-backed classical rule provider uses GEOSITE with a select group. Change the selection and add an HTTP listener with PATCH. Send echo bytes on an existing CONNECT tunnel after updating. Repeat with identical bytes and compare inode and modification time. Stage a valid site and a damaged country file together. Hold the site response open, probe the controller and route, send duplicate POST, and reload a profile with no GEO rules. Verify the cancelled operation returns 500, the disk bytes survive, and a subsequent update issues zero HTTP requests. Reload the GEO profile, pause a response, send SIGTERM and await child exit and upstream socket close.",
+  "controllerDifferential": {
+    "cases": 48,
+    "pass": 48,
+    "differ": 0,
+    "recordedDivergences": 0
+  },
+  "verification": {
+    "rustKernel": 610,
+    "additionalDatabaseReleaseTest": 1,
+    "additionalBundledMmdbTests": 2,
+    "cliTests": 26,
+    "frontendTests": 548,
+    "frontendProductionBuild": "passed",
+    "parityInventoryTests": 10,
+    "iosDeviceTarget": "cargo check for aarch64-apple-ios with ios-vpn passed",
+    "dns": "A cached name switches between two real loopback DNS upstreams after updating the site list. The already allocated fake address still resolves to its original hostname.",
+    "lifetime": "128 in-process replacements verified that the old raw database was dropped and deduplicated temporary selectors were removed after their last handle dropped."
+  },
+  "limits": [
+    "The scheduled case backdates database files to exercise the first overdue update. Elapsed hours between subsequent timer ticks were not observed.",
+    "Routing and cancellation were exercised in CLI processes. iPhone Packet Tunnel memory limits and system termination require device evidence.",
+    "Replacement preparation can temporarily retain old and new parsed DAT data. The lifetime assertion does not measure full production DAT peak memory."
+  ]
+}
