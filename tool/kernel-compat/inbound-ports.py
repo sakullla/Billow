@@ -4,6 +4,8 @@ import argparse
 from contextlib import ExitStack, closing
 import http.client
 import json
+import os
+import signal
 from pathlib import Path
 import socket
 import subprocess
@@ -22,8 +24,9 @@ def api(port, path, method="GET", body=None):
         connection.close()
 
 
-def ready(process, controller):
-    for _ in range(100):
+def ready(process, controller, timeout=3):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         if process.poll() is not None:
             return False
         try:
@@ -111,7 +114,8 @@ def udp_round_trip(port, origin, associate):
             client.settimeout(0.6)
             packet = bytes([0, 0, 0, 1, 127, 0, 0, 1]) + origin.to_bytes(2, "big") + b"udp-ping"
             client.sendto(packet, ("127.0.0.1", relay_port))
-            return client.recv(1500) == packet
+            reply, source = client.recvfrom(1500)
+            return reply == packet and source == ("127.0.0.1", relay_port)
     except OSError:
         return False
 
@@ -121,21 +125,58 @@ def open_fds(pid):
     return sum(line[1:].isdigit() for line in result.stdout.splitlines() if line.startswith("f"))
 
 
-def toggle_ports(controller, ports, pid, cycles):
+def toggle_ports(controller, ports, pid, cycles, origin):
+    def patch(value):
+        code, detail = api(controller, "/configs", "PATCH", value)
+        if code != 204:
+            raise RuntimeError(f"port toggle returned {code}: {detail}")
+
+    def sample():
+        return {"fds": open_fds(pid), "rssKiB": int(subprocess.check_output(
+            ["ps", "-p", str(pid), "-o", "rss="], text=True).strip())}
+
     closed = dict.fromkeys(ports, 0)
+    patch(closed)
+    time.sleep(0.2)
+    before = sample()
     samples = []
     for i in range(cycles):
-        for patch in (closed, ports):
-            code, detail = api(controller, "/configs", "PATCH", patch)
-            if code != 204:
-                raise RuntimeError(f"cycle {i + 1} returned {code}: {detail}")
+        patch(ports)
+        for kind in ("mixed-port", "socks-port"):
+            if not udp_round_trip(ports[kind], origin, False):
+                raise RuntimeError(f"no UDP reply on {kind} at cycle {i + 1}")
         if i in (0, cycles // 2, cycles - 1):
-            time.sleep(0.1)
-            samples.append({"cycle": i + 1, "fds": open_fds(pid)})
-    return samples
+            samples.append({"cycle": i + 1, **sample()})
+        patch(closed)
+    time.sleep(0.2)
+    after = sample()
+    patch(ports)
+    return {"closedBefore": before, "active": samples, "closedAfter": after}
 
 
-def probe(binary, mihomo, cycles):
+def udp_policies(controller, ports, origin):
+    # The default mixed listener passes UDP to Mihomo's SOCKS receiver.
+    # A named mixed listener keeps its own routing name.
+    base = f"""mixed-port: {ports['mixed-port']}
+socks-port: {ports['socks-port']}
+external-controller: 127.0.0.1:{controller}
+listeners: [{{name: Office, type: mixed, listen: 127.0.0.1, port: {ports['port']}, udp: true}}]
+"""
+    observed = {}
+    for name in ["DEFAULT-SOCKS", "Office"]:
+        yaml = base + f"rules: ['IN-NAME,{name},DIRECT','MATCH,REJECT']\n"
+        status, response = api(controller, "/configs?force=true", "PUT", {"payload": yaml})
+        if status != 204:
+            raise RuntimeError(f"UDP routing config returned {status}: {response}")
+        time.sleep(0.15)
+        observed[name] = {
+            label: udp_round_trip(port, origin, False)
+            for label, port in [("mixed", ports["mixed-port"]), ("socks", ports["socks-port"]), ("named", ports["port"])]
+        }
+    return observed
+
+
+def probe(binary, mihomo, cycles, simulator=None):
     report = {}
     with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         directory = Path(directory)
@@ -165,9 +206,13 @@ def probe(binary, mihomo, cycles):
                 f"external-controller: 127.0.0.1:{controller}", "rules: ['MATCH,DIRECT']"]
             config.write_text("\n".join(yaml) + "\n")
             args = ["-d", directory, "-f", config] if mihomo else [config]
-            process = subprocess.Popen([binary, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            command = [binary, *args]
+            if simulator:
+                command = ["xcrun", "simctl", "spawn", "--standalone", simulator, *command]
+            process = subprocess.Popen(command, start_new_session=bool(simulator), cwd=directory,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
-                result = report[case] = {"ready": ready(process, controller)}
+                result = report[case] = {"ready": ready(process, controller, timeout=15 if simulator else 3)}
                 if not result["ready"]:
                     continue
                 # The reference exposes its controller before its data listeners.
@@ -193,9 +238,18 @@ def probe(binary, mihomo, cycles):
                         result["establishedConnectionSurvived"] = remote.recv(1) == b"y"
                         result["afterSwap"] = matrix(controller, ports, peer)
                 if case == "all" and cycles:
-                    result["portToggleFds"] = toggle_ports(controller, ports, process.pid, cycles)
+                    pid = process.pid
+                    if simulator:
+                        pid = int(subprocess.check_output(["lsof", "-nP", "-t", f"-iTCP:{controller}",
+                                                           "-sTCP:LISTEN"], text=True).strip())
+                    result["udpPortToggles"] = toggle_ports(controller, ports, pid, cycles, udp.getsockname()[1])
+                if case == "all":
+                    result["udpRuleMatches"] = udp_policies(controller, ports, udp.getsockname()[1])
             finally:
-                process.terminate()
+                if simulator and process.poll() is None:
+                    os.killpg(process.pid, signal.SIGTERM)
+                else:
+                    process.terminate()
                 process.wait(timeout=5)
     return report
 
@@ -205,5 +259,6 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--mihomo", action="store_true")
     parser.add_argument("--cycles", type=int, default=0, help="additional disable/enable cycles and lsof samples")
+    parser.add_argument("--ios-simulator", metavar="UDID")
     args = parser.parse_args()
-    print(json.dumps(probe(args.binary.resolve(), args.mihomo, args.cycles), indent=2))
+    print(json.dumps(probe(args.binary.resolve(), args.mihomo, args.cycles, args.ios_simulator), indent=2))

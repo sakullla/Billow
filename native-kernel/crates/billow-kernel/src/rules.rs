@@ -112,6 +112,7 @@ impl Target {
     pub(crate) fn inbound_name(&self) -> &str {
         self.in_name.as_deref().unwrap_or(match self.in_type {
             Some(InType::Tun) => "DEFAULT-TUN",
+            Some(InType::Socks5) if self.network == Some(NetworkKind::Udp) => "DEFAULT-SOCKS",
             Some(InType::Socks5 | InType::Http | InType::Https) => "DEFAULT-MIXED",
             _ => "",
         })

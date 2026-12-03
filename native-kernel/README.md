@@ -307,6 +307,13 @@ An omitted or zero YAML port disables that listener. A profile can run only DNS,
 a controller, named listeners or TUN. The CLI's explicit `--port 0` still requests
 an ephemeral mixed port. `PATCH /configs` can enable, move or disable each port.
 
+The mixed and SOCKS ports also accept SOCKS5-framed UDP on their TCP port
+number. Standard UDP requests use the `DEFAULT-SOCKS` rule name. A named
+mixed or SOCKS listener keeps its own name and honors `udp: false`.
+Clients subject to inbound authentication obtain a private UDP relay through
+an authenticated TCP `UDP ASSOCIATE`. Source admission and configured
+authentication exemptions also apply to datagrams on the shared port.
+
 Billow's `profile.rs` effective YAML (`prepare`/`apply_settings`/
 `strip_launcher_tun`/`ensure_tun_dns`/`finish_yaml_for`) is the input shape this
 loader is tested against. T5 generates that artifact from the real

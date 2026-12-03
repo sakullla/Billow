@@ -1356,7 +1356,7 @@ fn validate_limits(limits: &Limits) -> Result<(), StartError> {
 struct InboundListeners {
     context: Arc<SessionContext>,
     tcp: Vec<(Arc<TcpListener>, Arc<ExtraInbound>)>,
-    forward_udp: Vec<forward_udp::Listener>,
+    udp: Vec<forward_udp::Listener>,
 }
 
 impl InboundListeners {
@@ -1426,29 +1426,45 @@ impl InboundListeners {
                 .map_err(|source| StartError::Bind { addr, source: Arc::new(source) })
         };
         let mut tcp_listeners = Vec::new();
-        let mut udp = previous.into_iter().flat_map(|previous| &previous.forward_udp)
-            .map(|listener| (listener.entry.addr, listener.socket.clone()))
-            .collect::<HashMap<_, _>>();
-        let mut forward_udp = Vec::new();
+        let mut previous_udp: Vec<_> = previous.into_iter().flat_map(|set| &set.udp).collect();
+        let mut bind_udp = |entry: &ExtraInbound, addr: SocketAddr| {
+            let previous = previous_udp.iter().position(|old| {
+                if addr.port() == 0 {
+                    old.entry.addr == addr && old.entry.name == entry.name
+                } else {
+                    old.socket.local_addr().ok() == Some(addr)
+                }
+            });
+            match previous {
+                Some(index) => Ok(previous_udp.swap_remove(index).socket.clone()),
+                None => forward_udp::bind(addr).map(Arc::new),
+            }
+        };
+        let mut udp = Vec::new();
         for entry in config.standard_inbounds().chain(config.extra_inbounds.iter().cloned()) {
             let entry = Arc::new(entry);
-            let tcp = if entry.tcp {
-                let socket = bind(&entry)?;
-                tcp_listeners.push((socket.clone(), entry.clone()));
-                Some(socket)
-            } else {
-                None
-            };
-            if entry.udp && matches!(entry.kind, InboundKind::Forward { .. }) {
-                let addr = tcp.as_ref().and_then(|socket| socket.local_addr().ok()).unwrap_or(entry.addr);
-                let socket = match udp.remove(&entry.addr) {
-                    Some(socket) if socket.local_addr().is_ok_and(|old| addr.port() == 0 || old == addr) => socket,
-                    _ => Arc::new(forward_udp::bind(addr)?),
-                };
-                forward_udp.push(forward_udp::Listener { socket, entry });
+            let mut retries = 0;
+            loop {
+                let tcp = entry.tcp.then(|| bind(&entry)).transpose()?;
+                if entry.udp && entry.kind != InboundKind::Http {
+                    let addr = tcp.as_ref().map(|socket| socket.local_addr().expect("bound listener")).unwrap_or(entry.addr);
+                    match bind_udp(&entry, addr) {
+                        Ok(socket) => udp.push(forward_udp::Listener { socket, entry: entry.clone() }),
+                        // TCP port zero can choose a port already occupied on UDP.
+                        // Drop this attempt and let the OS select another pair.
+                        Err(StartError::Bind { source, .. }) if entry.addr.port() == 0 && tcp.is_some()
+                            && source.kind() == io::ErrorKind::AddrInUse && retries < 8 => {
+                            retries += 1;
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                if let Some(socket) = tcp { tcp_listeners.push((socket, entry)); }
+                break;
             }
         }
-        Ok(Self { context, tcp: tcp_listeners, forward_udp })
+        Ok(Self { context, tcp: tcp_listeners, udp })
     }
 }
 
@@ -2553,10 +2569,10 @@ enum UdpSource {
         relay: Arc<tokio::net::UdpSocket>,
         peer: SocketAddr,
     },
-    Forward {
+    Listener {
         relay: Arc<tokio::net::UdpSocket>,
         peer: SocketAddr,
-        target: outbound::Target,
+        fixed_target: Option<outbound::Target>,
         queue: tokio::sync::mpsc::Receiver<forward_udp::Packet>,
     },
     Pinned {
@@ -2566,35 +2582,36 @@ enum UdpSource {
 }
 
 impl UdpSource {
-    async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+    async fn recv<'a>(&mut self, scratch: &'a mut Vec<u8>) -> io::Result<(std::borrow::Cow<'a, [u8]>, SocketAddr)> {
+        use std::borrow::Cow;
         match self {
-            Self::Socks { relay, .. } => relay.recv_from(buffer).await,
+            Self::Socks { relay, .. } => {
+                scratch.resize(outbound::udp::MAX_DATAGRAM, 0);
+                let (size, peer) = relay.recv_from(scratch).await?;
+                Ok((Cow::Borrowed(&scratch[..size]), peer))
+            }
             Self::Pinned { route, queue } => {
                 let packet = queue.recv().await.ok_or(io::ErrorKind::UnexpectedEof)?;
                 route.packet_target = packet.transfer;
-                let len = packet.payload.len();
-                buffer[..len].copy_from_slice(&packet.payload);
-                Ok((len, route.peer))
+                Ok((Cow::Owned(packet.payload), route.peer))
             }
-            Self::Forward { queue, peer, .. } => {
+            Self::Listener { queue, peer, .. } => {
                 let packet = queue.recv().await.ok_or(io::ErrorKind::UnexpectedEof)?;
-                let len = packet.payload.len();
-                buffer[..len].copy_from_slice(&packet.payload);
-                Ok((len, *peer))
+                Ok((Cow::Owned(packet.payload), *peer))
             }
         }
     }
 
     fn peer(&self) -> SocketAddr {
         match self {
-            Self::Socks { peer, .. } | Self::Forward { peer, .. } => *peer,
+            Self::Socks { peer, .. } | Self::Listener { peer, .. } => *peer,
             Self::Pinned { route, .. } => route.peer,
         }
     }
 
     fn datagram(&self, bytes: &[u8]) -> Option<outbound::udp::Datagram> {
         match self {
-            Self::Socks { .. } => outbound::udp::parse_datagram(bytes),
+            Self::Socks { .. } | Self::Listener { fixed_target: None, .. } => outbound::udp::parse_datagram(bytes),
             Self::Pinned { route, .. } => Some(outbound::udp::Datagram {
                 target: route
                     .packet_target
@@ -2603,7 +2620,7 @@ impl UdpSource {
                     .clone(),
                 offset: 0,
             }),
-            Self::Forward { target, .. } => Some(outbound::udp::Datagram {
+            Self::Listener { fixed_target: Some(target), .. } => Some(outbound::udp::Datagram {
                 target: target.clone(),
                 offset: 0,
             }),
@@ -2698,7 +2715,7 @@ impl UdpSource {
     ) {
         let (relay, socks) = match self {
             Self::Socks { relay, .. } => (relay, true),
-            Self::Forward { relay, .. } => (relay, false),
+            Self::Listener { relay, fixed_target, .. } => (relay, fixed_target.is_none()),
             Self::Pinned { route, .. } => {
                 if !route.flow.is_current() {
                     return;
@@ -2978,7 +2995,7 @@ fn start_pinned_udp(
     let packet = PinnedUdpPacket::reserve(payload, None, &budget.bytes)?;
     let (relay, socks) = match source {
         UdpSource::Socks { relay, .. } => (relay.clone(), true),
-        UdpSource::Forward { relay, .. } => (relay.clone(), false),
+        UdpSource::Listener { relay, fixed_target, .. } => (relay.clone(), fixed_target.is_none()),
         UdpSource::Pinned { .. } => return None,
     };
     let mut chains = vec![candidate.leaf.clone()];
@@ -3205,10 +3222,10 @@ async fn serve_udp_associate_inner(
     let peer = udp.peer();
     let relay_addr = match udp {
         UdpSource::Socks { relay, .. } => relay.local_addr().ok(),
-        UdpSource::Forward { relay, .. } => relay.local_addr().ok(),
+        UdpSource::Listener { relay, .. } => relay.local_addr().ok(),
         UdpSource::Pinned { route, .. } => route.relay.local_addr().ok(),
     };
-    let forwarding = matches!(udp, UdpSource::Forward { .. });
+    let forwarding = matches!(udp, UdpSource::Listener { fixed_target: Some(_), .. });
     let in_type = if forwarding { InType::Tunnel } else { InType::Socks5 };
     let forced_proxy = entry.and_then(|entry| entry.proxy);
     macro_rules! resolve_chain {
@@ -3280,7 +3297,7 @@ async fn serve_udp_associate_inner(
     // One datagram buffer for the client, plus one reply buffer per transport
     // that is actually used: a direct-only association never allocates the ss
     // or trojan buffer.
-    let mut client_buf = vec![0u8; outbound::udp::MAX_DATAGRAM];
+    let mut client_buf = Vec::new();
     let mut direct_buf: Option<Vec<u8>> = None;
     let mut socks5_buf: Option<Vec<u8>> = None;
     let mut ss_buf: Option<Vec<u8>> = None;
@@ -3462,13 +3479,17 @@ async fn serve_udp_associate_inner(
                 }
             }
             received = udp.recv(&mut client_buf) => {
-                let (read, source) = match received {
+                let (packet, source) = match received {
                     Ok(pair) => pair,
                     Err(e) => {
                         debug!(session = id, "UDP relay read failed: {e}");
                         failed = true;
                         break 'associate;
                     }
+                };
+                let Some(datagram) = udp.datagram(&packet) else {
+                    debug!(session = id, "UDP datagram dropped: malformed or fragmented");
+                    continue;
                 };
                 // RFC 1928: only the client that created the association may use
                 // it. The first datagram teaches the port, then it must match.
@@ -3479,11 +3500,7 @@ async fn serve_udp_associate_inner(
                     _ => {}
                 }
                 client_state.idle_deadline = tokio::time::Instant::now() + limits.udp_idle_timeout;
-                let Some(datagram) = udp.datagram(&client_buf[..read]) else {
-                    debug!(session = id, "UDP datagram dropped: malformed or fragmented");
-                    continue;
-                };
-                let payload = &client_buf[datagram.offset..read];
+                let payload = &packet[datagram.offset..];
                 let (host, ip, proxy) = if let Some(route) = udp.pinned() {
                     if !route.flow.is_current() {
                         break;

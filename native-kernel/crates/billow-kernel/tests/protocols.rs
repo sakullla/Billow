@@ -3117,6 +3117,60 @@ fn udp_exchange(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_port_udp_uses_the_inbound_rule_and_retires_flows_on_reload() {
+    let mixed = free_port();
+    let named = free_port();
+    let limits = Limits { max_sessions: 1, udp_idle_timeout: Duration::from_millis(250), ..limits() };
+    let yaml = format!("mixed-port: {mixed}\nlisteners: [{{name: Office, type: mixed, listen: 127.0.0.1, port: {named}}}]\nrules: ['IN-NAME,DEFAULT-SOCKS,DIRECT','IN-NAME,Office,DIRECT','MATCH,REJECT']\n");
+    let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, limits).unwrap();
+    let (port, received) = udp_echo().await;
+    let local = |p| SocketAddr::from(([127, 0, 0, 1], p));
+    let sender = std::net::UdpSocket::bind(local(0)).unwrap();
+    let other = std::net::UdpSocket::bind(local(0)).unwrap();
+    let exchange = |client, inbound, data: &[u8]| udp_exchange(client, local(inbound), local(port), data, Duration::from_millis(120));
+
+    // The fixed socket carries address-framed packets. A malformed header
+    // cannot consume the only flow slot before another client arrives.
+    let mut malformed = vec![0, 1, 0, 1, 127, 0, 0, 1];
+    malformed.extend(port.to_be_bytes());
+    malformed.push(0);
+    other.send_to(&malformed, local(mixed)).unwrap();
+    assert_eq!(exchange(&sender, mixed, b"first"), Some(b"first".to_vec()));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(exchange(&other, named, b"next"), Some(b"next".to_vec()));
+
+    let blocked = yaml.replace("IN-NAME,Office,DIRECT", "IN-NAME,Office,REJECT");
+    kernel.reload(&blocked).unwrap();
+    assert_eq!(exchange(&other, named, b"drop"), None);
+    let secured = format!("{yaml}authentication: ['alice:secret']\nskip-auth-prefixes: []\n");
+    kernel.reload(&secured).unwrap();
+    assert_eq!(exchange(&sender, mixed, b"auth"), None);
+    kernel.reload(&secured.replace("skip-auth-prefixes: []", "skip-auth-prefixes: [127.0.0.1/32]")).unwrap();
+    assert_eq!(exchange(&sender, mixed, b"ok"), Some(b"ok".to_vec()));
+    assert_eq!(received.load(Ordering::Relaxed), 11);
+    kernel.stop().unwrap();
+    std::net::UdpSocket::bind(local(mixed)).unwrap();
+    std::net::UdpSocket::bind(local(named)).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn occupied_udp_port_rejects_listener_change_without_losing_the_active_route() {
+    let port = free_port();
+    let occupied = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let other = occupied.local_addr().unwrap();
+    let (target_port, _) = udp_echo().await;
+    let target = SocketAddr::from(([127, 0, 0, 1], target_port));
+    let yaml = format!("socks-port: {port}\nrules: ['MATCH,DIRECT']\n");
+    let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, limits()).unwrap();
+    let error = kernel.reload(&format!("{yaml}mixed-port: {}\n", other.port())).unwrap_err();
+    assert_eq!(error.tag(), "bind");
+    assert_eq!(udp_roundtrip(kernel.listen_addr(), target, b"up", Duration::from_secs(1)), Some(b"up".to_vec()));
+    // The TCP half of the failed bind was released.
+    std::net::TcpListener::bind(other).unwrap();
+    kernel.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn named_direct_forwards_tcp_and_udp_through_rule_and_selector() {
     let (tcp_port, tcp_received) = echo_target().await;
     let (udp_port, udp_received) = udp_echo().await;
@@ -6419,6 +6473,12 @@ async fn smart_udp_rechecks_a_live_authentication_exemption_patch() {
         udp_exchange(&sender, relay, target, b"a", Duration::from_secs(2)),
         Some(vec![b'a'])
     );
+    let shared = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let shared_addr = shared.local_addr().unwrap();
+    let shared_relay = kernel.listen_addr();
+    assert_eq!(udp_exchange(&shared, shared_relay, target, b"x", Duration::from_secs(2)), Some(vec![b'x']));
+    let shared_connection = explicit_udp_connection(&kernel, shared_addr).await;
+    assert_eq!(shared_connection["metadata"]["inboundName"], "DEFAULT-SOCKS");
     let id = explicit_udp_connection(&kernel, sender.local_addr().unwrap()).await["id"].clone();
     let patch = async |body: &str| {
         let mut stream = tokio::net::TcpStream::connect(kernel.controller_addrs().0.unwrap())
@@ -6438,9 +6498,12 @@ async fn smart_udp_rechecks_a_live_authentication_exemption_patch() {
         explicit_udp_connection(&kernel, sender.local_addr().unwrap()).await["id"],
         id
     );
+    assert_eq!(udp_exchange(&shared, shared_relay, target, b"y", Duration::from_secs(2)), Some(vec![b'y']));
+    assert_eq!(explicit_udp_connection(&kernel, shared_addr).await["id"], shared_connection["id"]);
     patch(r#"{"skip-auth-prefixes":[]}"#).await;
     assert_eq!(control.read(&mut [0; 1]).unwrap(), 0);
     assert!(udp_exchange(&sender, relay, target, b"c", Duration::from_millis(100)).is_none());
-    assert_eq!(received.load(Ordering::Relaxed), 2);
+    assert!(udp_exchange(&shared, shared_relay, target, b"z", Duration::from_millis(100)).is_none());
+    assert_eq!(received.load(Ordering::Relaxed), 4);
     kernel.stop().unwrap();
 }

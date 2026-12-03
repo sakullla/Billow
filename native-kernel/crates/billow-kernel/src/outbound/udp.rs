@@ -48,7 +48,7 @@ pub struct Datagram {
 /// Parse the SOCKS5 UDP request header. `None` when the datagram is malformed
 /// or fragmented (this kernel does not reassemble fragments).
 pub fn parse_datagram(bytes: &[u8]) -> Option<Datagram> {
-    if bytes.len() < 4 || bytes[2] != 0 {
+    if bytes.len() < 4 || bytes[..3] != [0, 0, 0] {
         return None;
     }
     let atyp = bytes[3];

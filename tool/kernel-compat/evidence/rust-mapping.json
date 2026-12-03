@@ -28,7 +28,7 @@
   "configFields": {
     "mixed-port": {
       "status": "partial",
-      "reason": "Mixed TCP accepts HTTP and SOCKS5, including negotiated UDP ASSOCIATE. Direct SOCKS datagrams to the configured listener port are pending.",
+      "reason": "Mixed TCP accepts HTTP and SOCKS5. SOCKS5 datagrams use the configured UDP port or a negotiated relay. SOCKS4 remains pending.",
       "evidence": [
         "tests/sessions.rs",
         "tests/protocols.rs",
@@ -45,7 +45,7 @@
     },
     "socks-port": {
       "status": "partial",
-      "reason": "An independent SOCKS5 TCP listener supports CONNECT and negotiated UDP ASSOCIATE with DEFAULT-SOCKS routing identity. Direct datagrams to the configured port and SOCKS4 are pending.",
+      "reason": "SOCKS5 CONNECT, UDP ASSOCIATE and address-framed UDP on the configured port use DEFAULT-SOCKS routing identity. SOCKS4 remains pending.",
       "evidence": [
         "tests/controller.rs",
         "tests/protocols.rs",

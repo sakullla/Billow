@@ -1241,7 +1241,8 @@ impl Config {
             Some(ExtraInbound {
                 addr: SocketAddr::new(self.listen.ip(), port),
                 name: name.to_owned(),
-                route_name: Some(name.into()),
+                // The standard mixed socket uses the protocol-specific default name.
+                route_name: (kind != InboundKind::Mixed).then(|| name.into()),
                 udp: kind != InboundKind::Http,
                 kind,
                 auth: None,
