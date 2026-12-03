@@ -36,10 +36,10 @@ use super::tls::{self, ClientTls};
 use super::DialError;
 use crate::proxies::{DialerOptions, Proxy, TlsSettings};
 
-mod hysteria2_pacing;
+mod hysteria_pacing;
 
-use hysteria2_pacing::Hysteria2PacedSocket;
-pub(super) use hysteria2_pacing::Hysteria2SendRate;
+use hysteria_pacing::HysteriaPacedSocket;
+pub(super) use hysteria_pacing::HysteriaSendRate;
 
 /// Socket and trust inputs that must agree before a carrier can be reused.
 pub(super) struct DialRoute {
@@ -229,9 +229,9 @@ pub struct QuicOptions {
     pub initial_congestion_window: Option<u64>,
     /// Fixed Brutal sender rate in bytes/second for ShadowQUIC.
     pub brutal_bps: Option<u64>,
-    /// Hysteria2's per-carrier rate in bytes/second, published after HTTP/3
-    /// authentication. Zero keeps BBR.
-    pub(super) hysteria2_send_rate: Option<Arc<Hysteria2SendRate>>,
+    /// Hysteria's per-carrier rate in bytes/second, published after
+    /// authentication. Zero keeps the initial congestion controller.
+    pub(super) hysteria_send_rate: Option<Arc<HysteriaSendRate>>,
     /// Hysteria2 `bbr-profile`: `conservative`/`standard`/`aggressive`.
     /// quinn's BBR has no profile selector, so the profile is mapped to the
     /// initial window (a documented approximation, not wire-visible) and takes
@@ -267,7 +267,7 @@ impl QuicOptions {
             congestion_controller: CongestionController::Default,
             initial_congestion_window: None,
             brutal_bps: None,
-            hysteria2_send_rate: None,
+            hysteria_send_rate: None,
             bbr_profile: None,
             udp_mtu: None,
             obfs: None,
@@ -1336,31 +1336,31 @@ impl ControllerFactory for BrutalConfig {
     }
 }
 
-struct Hysteria2CongestionConfig {
-    rate: Arc<Hysteria2SendRate>,
-    bbr: Arc<quinn::congestion::BbrConfig>,
+struct HysteriaCongestionConfig {
+    rate: Arc<HysteriaSendRate>,
+    fallback: Arc<dyn ControllerFactory + Send + Sync>,
 }
 
-impl ControllerFactory for Hysteria2CongestionConfig {
+impl ControllerFactory for HysteriaCongestionConfig {
     fn build(self: Arc<Self>, now: Instant, mtu: u16) -> Box<dyn Controller> {
-        Box::new(Hysteria2Congestion {
+        Box::new(HysteriaCongestion {
             rate: Arc::clone(&self.rate),
-            bbr: Arc::clone(&self.bbr).build(now, mtu),
+            fallback: Arc::clone(&self.fallback).build(now, mtu),
             brutal: Brutal::new(0, mtu, now),
         })
     }
 }
 
-/// Quinn installs its controller at connect time. Keep BBR during
+/// Quinn installs its controller at connect time. Keep the initial controller during
 /// authentication and use the published Brutal rate once it is negotiated.
 /// Cloned path controllers keep the same carrier's decision during migration.
-struct Hysteria2Congestion {
-    rate: Arc<Hysteria2SendRate>,
-    bbr: Box<dyn Controller>,
+struct HysteriaCongestion {
+    rate: Arc<HysteriaSendRate>,
+    fallback: Box<dyn Controller>,
     brutal: Brutal,
 }
 
-impl Hysteria2Congestion {
+impl HysteriaCongestion {
     fn update_pacing(&self, previous_ack_rate: f64) {
         if self.brutal.ack_rate != previous_ack_rate {
             self.rate.account_for_loss(self.brutal.ack_rate);
@@ -1368,10 +1368,10 @@ impl Hysteria2Congestion {
     }
 }
 
-impl Controller for Hysteria2Congestion {
+impl Controller for HysteriaCongestion {
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
         if self.rate.negotiated() == 0 {
-            self.bbr.on_sent(now, bytes, last_packet_number);
+            self.fallback.on_sent(now, bytes, last_packet_number);
         }
     }
 
@@ -1385,7 +1385,7 @@ impl Controller for Hysteria2Congestion {
     ) {
         if self.rate.negotiated() == 0 {
             self.brutal.smoothed_rtt = Some(rtt.get());
-            self.bbr.on_ack(now, sent, bytes, app_limited, rtt);
+            self.fallback.on_ack(now, sent, bytes, app_limited, rtt);
         } else {
             let previous_ack_rate = self.brutal.ack_rate;
             self.brutal.on_ack(now, sent, bytes, app_limited, rtt);
@@ -1401,7 +1401,7 @@ impl Controller for Hysteria2Congestion {
         largest_packet_num_acked: Option<u64>,
     ) {
         if self.rate.negotiated() == 0 {
-            self.bbr.on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+            self.fallback.on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
         }
     }
 
@@ -1413,7 +1413,7 @@ impl Controller for Hysteria2Congestion {
         lost_bytes: u64,
     ) {
         if self.rate.negotiated() == 0 {
-            self.bbr.on_congestion_event(now, sent, persistent, lost_bytes);
+            self.fallback.on_congestion_event(now, sent, persistent, lost_bytes);
         } else {
             let previous_ack_rate = self.brutal.ack_rate;
             self.brutal.on_congestion_event(now, sent, persistent, lost_bytes);
@@ -1422,27 +1422,27 @@ impl Controller for Hysteria2Congestion {
     }
 
     fn on_mtu_update(&mut self, mtu: u16) {
-        self.bbr.on_mtu_update(mtu);
+        self.fallback.on_mtu_update(mtu);
         self.brutal.on_mtu_update(mtu);
     }
 
     fn window(&self) -> u64 {
         match self.rate.negotiated() {
-            0 => self.bbr.window(),
+            0 => self.fallback.window(),
             rate => self.brutal.window_at_rate(rate as f64),
         }
     }
 
     fn initial_window(&self) -> u64 {
         match self.rate.negotiated() {
-            0 => self.bbr.initial_window(),
+            0 => self.fallback.initial_window(),
             rate => self.brutal.window_at_rate(rate as f64),
         }
     }
 
     fn metrics(&self) -> ControllerMetrics {
         match self.rate.negotiated() {
-            0 => self.bbr.metrics(),
+            0 => self.fallback.metrics(),
             rate => {
                 let mut metrics = ControllerMetrics::default();
                 metrics.congestion_window = self.brutal.window_at_rate(rate as f64);
@@ -1454,7 +1454,7 @@ impl Controller for Hysteria2Congestion {
     fn clone_box(&self) -> Box<dyn Controller> {
         Box::new(Self {
             rate: Arc::clone(&self.rate),
-            bbr: self.bbr.clone_box(),
+            fallback: self.fallback.clone_box(),
             brutal: self.brutal.clone(),
         })
     }
@@ -1753,8 +1753,8 @@ async fn connect_with_async_socket(
         } else {
             abstract_socket
         };
-    let socket = match &options.hysteria2_send_rate {
-        Some(rate) => Arc::new(Hysteria2PacedSocket::new(
+    let socket = match &options.hysteria_send_rate {
+        Some(rate) => Arc::new(HysteriaPacedSocket::new(
             socket,
             Arc::clone(&runtime),
             Arc::clone(rate),
@@ -1825,49 +1825,49 @@ async fn connect_with_async_socket(
             options.datagram_send_buffer.unwrap_or(64 * 1024).max(1200),
         );
     }
-    if let Some(bps) = options.brutal_bps.filter(|bps| *bps > 0) {
-        transport.congestion_controller_factory(Arc::new(BrutalConfig { bps }));
-    } else {
-    match options.congestion_controller {
-        CongestionController::Default => {
-            // quinn's default is CUBIC; only an explicit initial window needs
-            // a factory.
-            if let Some(window) = options.initial_congestion_window {
-                let mut config = quinn::congestion::CubicConfig::default();
-                config.initial_window(window);
-                transport.congestion_controller_factory(Arc::new(config));
+    let congestion: Option<Arc<dyn ControllerFactory + Send + Sync>> =
+        if let Some(bps) = options.brutal_bps.filter(|bps| *bps > 0) {
+            Some(Arc::new(BrutalConfig { bps }))
+        } else {
+            match options.congestion_controller {
+                CongestionController::Default
+                    if options.initial_congestion_window.is_none()
+                        && options.hysteria_send_rate.is_none() =>
+                {
+                    None
+                }
+                CongestionController::Default | CongestionController::Cubic => {
+                    let mut config = quinn::congestion::CubicConfig::default();
+                    if let Some(window) = options.initial_congestion_window {
+                        config.initial_window(window);
+                    }
+                    Some(Arc::new(config))
+                }
+                CongestionController::NewReno => {
+                    let mut config = quinn::congestion::NewRenoConfig::default();
+                    if let Some(window) = options.initial_congestion_window {
+                        config.initial_window(window);
+                    }
+                    Some(Arc::new(config))
+                }
+                CongestionController::Bbr => {
+                    let mut config = quinn::congestion::BbrConfig::default();
+                    if let Some(window) = bbr_initial_window(options) {
+                        config.initial_window(window);
+                    }
+                    Some(Arc::new(config))
+                }
             }
-        }
-        CongestionController::Cubic => {
-            let mut config = quinn::congestion::CubicConfig::default();
-            if let Some(window) = options.initial_congestion_window {
-                config.initial_window(window);
-            }
-            transport.congestion_controller_factory(Arc::new(config));
-        }
-        CongestionController::NewReno => {
-            let mut config = quinn::congestion::NewRenoConfig::default();
-            if let Some(window) = options.initial_congestion_window {
-                config.initial_window(window);
-            }
-            transport.congestion_controller_factory(Arc::new(config));
-        }
-        CongestionController::Bbr => {
-            let mut config = quinn::congestion::BbrConfig::default();
-            if let Some(window) = bbr_initial_window(options) {
-                config.initial_window(window);
-            }
-            let bbr = Arc::new(config);
-            if let Some(rate) = &options.hysteria2_send_rate {
-                transport.congestion_controller_factory(Arc::new(Hysteria2CongestionConfig {
-                    rate: Arc::clone(rate),
-                    bbr,
-                }));
-            } else {
-                transport.congestion_controller_factory(bbr);
-            }
-        }
-    }
+        };
+    if let Some(fallback) = congestion {
+        let factory = match &options.hysteria_send_rate {
+            Some(rate) => Arc::new(HysteriaCongestionConfig {
+                rate: Arc::clone(rate),
+                fallback,
+            }),
+            None => fallback,
+        };
+        transport.congestion_controller_factory(factory);
     }
     client_config.transport_config(Arc::new(transport));
 
@@ -2087,12 +2087,12 @@ mod tests {
 
         // Hysteria2 keeps the profile during authentication and if the peer
         // selects auto. A negotiated rate also reaches cloned path controllers.
-        let rate = Arc::new(Hysteria2SendRate::default());
+        let rate = Arc::new(HysteriaSendRate::default());
         let mut brutal = Brutal::new(0, 1200, Instant::now());
         brutal.smoothed_rtt = Some(Duration::from_millis(50));
-        let hysteria2 = Hysteria2Congestion {
+        let hysteria2 = HysteriaCongestion {
             rate: Arc::clone(&rate),
-            bbr: controller,
+            fallback: controller,
             brutal,
         };
         let migrated = hysteria2.clone_box();

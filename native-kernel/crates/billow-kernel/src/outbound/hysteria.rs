@@ -16,27 +16,28 @@
 //! `auth`/`auth-str`, `sni`/`skip-cert-verify`/`alpn`, `up`/`down` validation,
 //! port hopping (`ports`/`hop-interval`), the XPlus obfuscator (`obfs`), the
 //! `wechat[-video]` transport and `fast-open`. `faketcp` is refused by name at
-//! dial time (raw-socket TCP stack). The pinned client pools one connection;
-//! this client dials one connection per session (same wire format, no pooling).
+//! dial time (raw-socket TCP stack). TCP and UDP reuse an authenticated
+//! connection and share the upload rate selected by the peer.
 
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use bytes::Bytes;
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf, join};
 
-use super::quic::{self, HopConfig, Obfs, QuicOptions, QuicStream, WeChat, XPlus};
+use super::hysteria_pool::{Authenticated, Lease, PacketSession};
+use super::quic::{
+    self, HopConfig, HysteriaSendRate, Obfs, QuicOptions, QuicStream, WeChat, XPlus,
+};
 use super::tls::ClientTls;
-use super::{DialError, DialSetup, Dialed, Target};
+use super::{DialError, Dialed, Target};
 
 use crate::proxies::{HysteriaOutbound, HysteriaProtocol};
 
 const PROTOCOL_VERSION: u8 = 3;
-
-fn timeout_error(timeout: Duration) -> DialError {
-    DialError::Timeout(timeout)
-}
 
 /// Decode standard base64 (the `auth` option is `base64.StdEncoding` in the
 /// pinned client). Padding is required, as Go's decoder requires it by default.
@@ -168,7 +169,7 @@ fn transport_options(option: &HysteriaOutbound) -> Result<QuicOptions, DialError
                     io::ErrorKind::Unsupported,
                     "protocol 'faketcp' needs a raw-socket TCP stack (CAP_NET_RAW + iptables + a gopacket-based TCP implementation); the pinned engine implements it on Linux only and returns 'faketcp is not supported on this platform' elsewhere",
                 ),
-            })
+            });
         }
         HysteriaProtocol::Udp => obfs_key.map(|key| Obfs::XPlus(XPlus { key })),
     };
@@ -191,8 +192,10 @@ async fn connect_control(
     hops: &[&crate::proxies::Proxy],
     tls: &ClientTls,
     timeout: Duration,
-) -> Result<(quinn::Connection, quinn::Endpoint), DialError> {
-    let quic_options = transport_options(option)?;
+) -> Result<Authenticated, DialError> {
+    let rate = Arc::new(HysteriaSendRate::default());
+    let mut quic_options = transport_options(option)?;
+    quic_options.hysteria_send_rate = Some(Arc::clone(&rate));
     let (connection, endpoint) = quic::connect_via(
         &option.server,
         &option.server,
@@ -205,14 +208,42 @@ async fn connect_control(
     )
     .await?;
 
-    // Control stream: hello and the server's verdict.
-    let (mut control_send, mut control_recv) = tokio::time::timeout(timeout, connection.open_bi())
+    let peer_rate = tokio::time::timeout(timeout, exchange_hello(option, &connection))
         .await
-        .map_err(|_| timeout_error(timeout))?
-        .map_err(|e| DialError::Handshake {
-            protocol: "hysteria",
-            source: io::Error::other(format!("open control stream: {e}")),
-        })?;
+        .map_err(|_| DialError::Timeout(timeout))??;
+    // A successful server normally supplies its receive rate. Retain the
+    // configured upload rate if an older peer supplies a zero placeholder.
+    let send_bps = if peer_rate == 0 {
+        option.send_bps
+    } else {
+        peer_rate
+    };
+    rate.select(send_bps);
+    tracing::debug!(
+        server = %connection.remote_address(),
+        send_bps,
+        "Hysteria upload congestion configured"
+    );
+    Ok(Authenticated {
+        udp_enabled: connection.max_datagram_size().is_some(),
+        connection,
+        endpoint,
+        _hold: Vec::new(),
+    })
+}
+
+async fn exchange_hello(
+    option: &HysteriaOutbound,
+    connection: &quinn::Connection,
+) -> Result<u64, DialError> {
+    let (mut control_send, mut control_recv) =
+        connection
+            .open_bi()
+            .await
+            .map_err(|e| DialError::Handshake {
+                protocol: "hysteria",
+                source: io::Error::other(format!("open control stream: {e}")),
+            })?;
     let mut hello = Vec::with_capacity(19 + option.auth.len());
     hello.push(PROTOCOL_VERSION);
     hello.extend_from_slice(&option.send_bps.to_be_bytes());
@@ -252,8 +283,9 @@ async fn connect_control(
     }
     // The control stream is not used after the hello.
     let _ = control_send.finish();
-    drop(control_recv);
-    Ok((connection, endpoint))
+    Ok(u64::from_be_bytes(
+        head[9..17].try_into().expect("server receive rate"),
+    ))
 }
 
 /// Dial `target` through a Hysteria v1 server.
@@ -263,16 +295,12 @@ pub async fn dial(
     tls: &ClientTls,
     timeout: Duration,
 ) -> Result<Dialed, DialError> {
-    let (connection, endpoint) = connect_control(option, &[], tls, timeout).await?;
-
-    // One bidirectional stream per TCP session.
-    let (mut send, recv) = tokio::time::timeout(timeout, connection.open_bi())
-        .await
-        .map_err(|_| timeout_error(timeout))?
-        .map_err(|e| DialError::Handshake {
-            protocol: "hysteria",
-            source: io::Error::other(format!("open stream: {e}")),
-        })?;
+    let (lease, setup, mut send, recv) = option
+        .pool
+        .open_stream(&[], tls, timeout, || {
+            connect_control(option, &[], tls, timeout)
+        })
+        .await?;
     let mut request = Vec::with_capacity(5 + target.host.len());
     request.push(0); // TCP, not UDP
     write_u16(&mut request, target.host.len())?;
@@ -285,24 +313,40 @@ pub async fn dial(
             source: io::Error::other(format!("client request: {e}")),
         })?;
 
-    let server = connection.remote_address();
-    let stream = QuicStream::new(send, recv, connection, endpoint);
-    if option.fast_open {
-        // The pinned `DialTCP` returns the stream before reading the server
-        // response and replays the verdict on the first read.
-        return Ok(Dialed {
-            setup: DialSetup::Fresh,
-            stream: Box::new(EarlyResponse::new(stream)),
-            server,
-        });
-    }
-    let mut stream = stream;
-    let _ = read_response(&mut stream).await?;
+    let server = lease.connection().remote_address();
+    let mut reader = TcpReader {
+        recv,
+        _lease: lease,
+    };
+    let stream: super::BoxStream = if option.fast_open {
+        // Read the server verdict on the first read, after sending early data.
+        Box::new(join(EarlyResponse::new(reader), send))
+    } else {
+        tokio::time::timeout(timeout, read_response(&mut reader))
+            .await
+            .map_err(|_| DialError::Timeout(timeout))??;
+        Box::new(join(reader, send))
+    };
     Ok(Dialed {
-        setup: DialSetup::Fresh,
-        stream: Box::new(stream),
+        setup,
+        stream,
         server,
     })
+}
+
+struct TcpReader {
+    recv: quinn::RecvStream,
+    _lease: Lease,
+}
+
+impl AsyncRead for TcpReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.recv).poll_read(cx, buf)
+    }
 }
 
 /// A Hysteria v1 UDP session: the control connection, the UDP request stream
@@ -312,6 +356,24 @@ pub struct HysteriaUdpSession {
     pub endpoint: quinn::Endpoint,
     pub stream: QuicStream,
     pub session_id: u32,
+    packets: PacketSession,
+}
+
+impl HysteriaUdpSession {
+    pub async fn recv_datagram(&mut self) -> Option<Bytes> {
+        // The peer can close this request stream independently of the carrier.
+        let mut discarded = [0; 64];
+        loop {
+            tokio::select! {
+                biased;
+                result = self.stream.read(&mut discarded) => match result {
+                    Ok(n) if n > 0 => {}
+                    _ => return None,
+                },
+                packet = self.packets.incoming.recv() => return packet,
+            }
+        }
+    }
 }
 
 /// Open a Hysteria v1 UDP session (`core.Client.DialUDP`): `udp=1` request on a
@@ -331,14 +393,12 @@ pub(super) async fn dial_udp_via(
     tls: &ClientTls,
     timeout: Duration,
 ) -> Result<HysteriaUdpSession, DialError> {
-    let (connection, endpoint) = connect_control(option, hops, tls, timeout).await?;
-    let (mut send, recv) = tokio::time::timeout(timeout, connection.open_bi())
-        .await
-        .map_err(|_| timeout_error(timeout))?
-        .map_err(|e| DialError::Handshake {
-            protocol: "hysteria",
-            source: io::Error::other(format!("open UDP stream: {e}")),
-        })?;
+    let (lease, _, mut send, recv) = option
+        .pool
+        .open_stream(hops, tls, timeout, || {
+            connect_control(option, hops, tls, timeout)
+        })
+        .await?;
     // `WriteClientRequest{UDP: true}`: flag, empty host, port 0.
     send.write_all(&[1, 0, 0, 0, 0])
         .await
@@ -346,13 +406,19 @@ pub(super) async fn dial_udp_via(
             protocol: "hysteria",
             source: io::Error::other(format!("UDP request: {e}")),
         })?;
+    let connection = lease.connection().clone();
+    let endpoint = lease.endpoint().clone();
     let mut stream = QuicStream::new(send, recv, connection.clone(), endpoint.clone());
-    let session_id = read_response(&mut stream).await?;
+    let session_id = tokio::time::timeout(timeout, read_response(&mut stream))
+        .await
+        .map_err(|_| DialError::Timeout(timeout))??;
+    let packets = lease.register_udp(Some(session_id))?;
     Ok(HysteriaUdpSession {
         connection,
         endpoint,
         stream,
         session_id,
+        packets,
     })
 }
 
@@ -449,24 +515,6 @@ impl<S: AsyncRead + Unpin> AsyncRead for EarlyResponse<S> {
             this.pending = None;
         }
         Pin::new(&mut this.inner).poll_read(cx, buf)
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for EarlyResponse<S> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }
 

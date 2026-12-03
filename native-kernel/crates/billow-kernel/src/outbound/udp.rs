@@ -2071,19 +2071,15 @@ impl HysteriaUdp {
             })
     }
 
-    /// Receive one reassembled datagram. `Ok(None)` when the connection ended.
+    /// Receive one reassembled datagram. `Ok(None)` when the association ends.
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
         loop {
-            let datagram = match self.session.connection.read_datagram().await {
-                Ok(datagram) => datagram,
-                Err(_) => return Ok(None),
+            let Some(datagram) = self.session.recv_datagram().await else {
+                return Ok(None);
             };
             let Some(message) = decode_hysteria_message(&datagram) else {
                 continue;
             };
-            if message.session != self.session.session_id {
-                continue;
-            }
             let Some((target, payload)) = self.fragments.feed(message) else {
                 continue;
             };
@@ -2097,23 +2093,21 @@ impl HysteriaUdp {
 }
 
 /// One decoded Hysteria v1 UDP datagram.
-struct HysteriaMessage {
-    session: u32,
-    host: String,
+struct HysteriaMessage<'a> {
+    host: &'a str,
     port: u16,
     msg_id: u16,
     fragment: u8,
     total: u8,
-    data: Vec<u8>,
+    data: &'a [u8],
 }
 
-fn decode_hysteria_message(datagram: &[u8]) -> Option<HysteriaMessage> {
-    let mut cursor = 0usize;
-    let session = u32::from_be_bytes(datagram.get(cursor..cursor + 4)?.try_into().ok()?);
-    cursor += 4;
+fn decode_hysteria_message(datagram: &[u8]) -> Option<HysteriaMessage<'_>> {
+    // The carrier already used the first four bytes to route this frame.
+    let mut cursor = 4;
     let host_len = u16::from_be_bytes(datagram.get(cursor..cursor + 2)?.try_into().ok()?) as usize;
     cursor += 2;
-    let host = String::from_utf8(datagram.get(cursor..cursor + host_len)?.to_vec()).ok()?;
+    let host = std::str::from_utf8(datagram.get(cursor..cursor + host_len)?).ok()?;
     cursor += host_len;
     let port = u16::from_be_bytes(datagram.get(cursor..cursor + 2)?.try_into().ok()?);
     cursor += 2;
@@ -2125,12 +2119,11 @@ fn decode_hysteria_message(datagram: &[u8]) -> Option<HysteriaMessage> {
     cursor += 1;
     let data_len = u16::from_be_bytes(datagram.get(cursor..cursor + 2)?.try_into().ok()?) as usize;
     cursor += 2;
-    let data = datagram.get(cursor..cursor + data_len)?.to_vec();
+    let data = datagram.get(cursor..cursor + data_len)?;
     if cursor + data_len != datagram.len() {
         return None;
     }
     Some(HysteriaMessage {
-        session,
         host,
         port,
         msg_id,
@@ -2152,14 +2145,17 @@ struct HysteriaDefragger {
 }
 
 impl HysteriaDefragger {
-    fn feed(&mut self, message: HysteriaMessage) -> Option<(Target, Vec<u8>)> {
+    fn feed<'a>(
+        &mut self,
+        message: HysteriaMessage<'a>,
+    ) -> Option<(Target, std::borrow::Cow<'a, [u8]>)> {
         if message.total <= 1 {
             return Some((
                 Target {
-                    host: message.host,
+                    host: message.host.to_owned(),
                     port: message.port,
                 },
-                message.data,
+                message.data.into(),
             ));
         }
         if message.fragment >= message.total {
@@ -2167,7 +2163,8 @@ impl HysteriaDefragger {
         }
         if message.msg_id != self.msg_id {
             self.msg_id = message.msg_id;
-            self.host = message.host.clone();
+            self.host.clear();
+            self.host.push_str(message.host);
             self.port = message.port;
             self.frags = vec![None; message.total as usize];
             self.count = 0;
@@ -2176,7 +2173,7 @@ impl HysteriaDefragger {
         }
         match self.frags.get_mut(message.fragment as usize) {
             Some(slot @ None) => {
-                *slot = Some(message.data);
+                *slot = Some(message.data.to_vec());
                 self.count += 1;
             }
             _ => return None,
@@ -2184,7 +2181,8 @@ impl HysteriaDefragger {
         if self.count as usize != self.frags.len() {
             return None;
         }
-        let mut payload = Vec::new();
+        let payload_len = self.frags.iter().flatten().map(Vec::len).sum();
+        let mut payload = Vec::with_capacity(payload_len);
         for fragment in self.frags.drain(..).flatten() {
             payload.extend_from_slice(&fragment);
         }
@@ -2194,7 +2192,7 @@ impl HysteriaDefragger {
                 host: std::mem::take(&mut self.host),
                 port: self.port,
             },
-            payload,
+            payload.into(),
         ))
     }
 }
@@ -2220,7 +2218,7 @@ const HYSTERIA2_MAX_UDP: usize = 4096;
 /// Payloads larger than `udp-mtu` (pinned default 1197) are split into
 /// `fragment count` datagrams that the peer reassembles by `packet id`.
 pub struct Hysteria2Udp {
-    session: super::hysteria2::PacketSession,
+    session: super::hysteria_pool::PacketSession,
     packet_id: u16,
     udp_mtu: usize,
     fragments: Hysteria2Fragments,
@@ -2233,9 +2231,9 @@ impl Hysteria2Udp {
         timeout: std::time::Duration,
         tls: &ClientTls,
     ) -> Result<Hysteria2Udp, DialError> {
-        let session = option.pool
-            .packets(option, via.get(1..).unwrap_or_default(), tls, timeout)
-            .await?;
+        let session =
+            super::hysteria2::dial_udp(option, via.get(1..).unwrap_or_default(), tls, timeout)
+                .await?;
         let udp_mtu = super::hysteria2::udp_session_mtu(option);
         Ok(Hysteria2Udp {
             session,
@@ -2875,22 +2873,26 @@ mod tests {
             message
         };
         let mut defragger = HysteriaDefragger::default();
-        let second = decode_hysteria_message(&encode(9, 1, 2, b"world")).expect("decode");
-        assert_eq!(second.session, 7);
+        let second_frame = encode(9, 1, 2, b"world");
+        let second = decode_hysteria_message(&second_frame).expect("decode");
         assert!(defragger.feed(second).is_none(), "the first half is missing");
-        let first = decode_hysteria_message(&encode(9, 0, 2, b"hello ")).expect("decode");
+        let first_frame = encode(9, 0, 2, b"hello ");
+        let first = decode_hysteria_message(&first_frame).expect("decode");
         let (target, payload) = defragger.feed(first).expect("both halves now");
         assert_eq!(target.host, "127.0.0.1");
         assert_eq!(target.port, 53);
-        assert_eq!(payload, b"hello world");
+        assert_eq!(payload.as_ref(), b"hello world");
         // A new message id discards an incomplete one instead of joining it.
-        let stale = decode_hysteria_message(&encode(10, 1, 2, b"b")).expect("decode");
+        let stale_frame = encode(10, 1, 2, b"b");
+        let stale = decode_hysteria_message(&stale_frame).expect("decode");
         assert!(defragger.feed(stale).is_none());
-        let fresh = decode_hysteria_message(&encode(11, 0, 2, b"a")).expect("decode");
+        let fresh_frame = encode(11, 0, 2, b"a");
+        let fresh = decode_hysteria_message(&fresh_frame).expect("decode");
         assert!(defragger.feed(fresh).is_none());
-        let other_half = decode_hysteria_message(&encode(11, 1, 2, b"c")).expect("decode");
+        let other_half_frame = encode(11, 1, 2, b"c");
+        let other_half = decode_hysteria_message(&other_half_frame).expect("decode");
         let (_, payload) = defragger.feed(other_half).expect("fresh message completes");
-        assert_eq!(payload, b"ac");
+        assert_eq!(payload.as_ref(), b"ac");
     }
 
     /// A tiny block_on so the unit tests do not need a tokio test runtime.

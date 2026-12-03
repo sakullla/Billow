@@ -20,6 +20,7 @@ pub(crate) mod http_probe;
 pub mod hysteria;
 pub mod hysteria2;
 pub mod hysteria2_realm;
+pub(crate) mod hysteria_pool;
 pub mod ipstack;
 pub mod jls;
 pub mod l3;

@@ -1288,7 +1288,7 @@
     },
     "hysteria": {
       "status": "partial",
-      "reason": "Hysteria v1 over QUIC: TCP with the binary control hello (auth/auth-str, up/down) and one stream per session; recv-window-conn/recv-window and disable-mtu-discovery are applied to quinn's transport config. T32 implements port hopping (`ports`/`hop-interval`, comma/range expansion with the pinned default 10 s), the XPlus obfuscator (`obfs` as the key; 16-byte salt + SHA-256(key||salt)), the `wechat[-video]` transport (13-byte header, optional XPlus inside) and `fast-open` (the response is replayed on the first read). `faketcp` loads like the pinned decoder but needs a raw-socket TCP stack (CAP_NET_RAW + iptables + a gopacket TCP implementation; the pinned Linux-only build) and is refused by name at dial time on every platform. The `udp=1` session (server-assigned session id plus session|host|port|msg/frag|data datagrams with message-id fragmentation) is implemented for both the mixed inbound and the TUN data plane. A `dialer-proxy` chain is accepted at load exactly like Hysteria2's (T32-A3 exempts Hysteria v1 in `validate_udp_chains`): the pinned client accepts the file, only the QUIC association refuses the hop by name (`DialError::Chain`), and a chained TCP exit is still refused by `dial_chain` at dial time as before.",
+      "reason": "Hysteria v1 over QUIC: TCP with the binary control hello (auth/auth-str, up/down) and one stream per session. TCP and UDP reuse the same authenticated QUIC carrier per route. The peer receive rate selects the Brutal QUIC send rate, with the configured upload rate as a fallback for a zero reply. A UDP request stream can close its own association without closing the carrier, and unfragmented replies skip the intermediate payload allocation. The recv-window-conn/recv-window and disable-mtu-discovery options are applied to quinn's transport config. T32 implements port hopping (`ports`/`hop-interval`, comma/range expansion with the pinned default 10 s), the XPlus obfuscator (`obfs` as the key; 16-byte salt + SHA-256(key||salt)), the `wechat[-video]` transport (13-byte header, optional XPlus inside) and `fast-open` (the response is replayed on the first read). `faketcp` loads like the pinned decoder but needs a raw-socket TCP stack (CAP_NET_RAW + iptables + a gopacket TCP implementation; the pinned Linux-only build) and is refused by name at dial time on every platform. The `udp=1` session (server-assigned session id plus session|host|port|msg/frag|data datagrams with message-id fragmentation) is implemented for both the mixed inbound and the TUN data plane. A `dialer-proxy` chain is accepted at load. UDP can use packet-capable hops, while TCP still refuses a chained exit through `dial_chain`. Port hopping requires a direct socket.",
       "options": [
         "alpn",
         "auth",
@@ -1321,7 +1321,7 @@
         "up",
         "up-speed"
       ],
-      "udp": "implemented: the pinned Hysteria v1 `udp=1` session (one bidi stream for the session id, QUIC datagrams for session|host|port|msg/frag|data) in the mixed and TUN paths; always enabled like the pinned outbound, and a `dialer-proxy` chain loads but the association refuses it by name (never dialled around the chain)",
+      "udp": "implemented: the pinned Hysteria v1 `udp=1` session (one bidi stream for the session id, QUIC datagrams for session|host|port|msg/frag|data) in the mixed and TUN paths; enabled like the pinned outbound, with server-assigned association IDs demultiplexed on a shared carrier",
       "notImplemented": [
         "ech-opts"
       ],
@@ -1335,21 +1335,17 @@
         "tests/protocols.rs::basic_dialer_options_are_applied_to_the_proxy_connection",
         "tests/protocols.rs::fingerprint_pins_the_leaf_certificate",
         "tests/protocols.rs::name_cert_verify_checks_the_configured_name",
-        "tests/quic_peers.rs::hysteria_v1_base64_auth_roundtrip",
-        "tests/quic_peers.rs::hysteria_v1_fast_open_defers_the_response",
         "tests/quic_peers.rs::hysteria_v1_requires_valid_rates",
-        "tests/quic_peers.rs::hysteria_v1_tcp_roundtrip_and_target",
         "tests/quic_peers.rs::hysteria_v1_transport_options_load",
-        "tests/quic_peers.rs::hysteria_v1_unsupported_options_are_named",
         "tests/quic_peers.rs::hysteria_v1_wrong_auth_fails_without_forwarding",
-        "tests/quic_peers.rs::hysteria_v1_udp_session_roundtrips_through_the_peer",
         "tests/ios_tunnel.rs::hysteria_udp_session_crosses_the_tunnel",
         "src/outbound/udp.rs::tests::hysteria_udp_fragments_reassemble_by_message_id",
         "tests/config.rs::t32_hysteria_udp_chain_loads_like_hysteria2_and_tcp_is_unchanged",
-        "src/outbound/udp.rs::tests::hysteria_udp_through_a_hop_is_a_named_chain_error",
-        "src/outbound/udp.rs::tests::hysteria_tcp_through_a_hop_still_refuses_the_exit_at_dial_time"
+        "src/outbound/udp.rs::tests::hysteria_tcp_through_a_hop_still_refuses_the_exit_at_dial_time",
+        "tests/quic_peers.rs::hysteria_v1_tcp_and_udp_share_a_carrier_and_recover_after_close",
+        "tool/kernel-compat/evidence/2026-12-04-hysteria1-pool-and-rate.json"
       ],
-      "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). T32: the pinned v1.19.34 binary has no Hysteria v1 listener, so the transport features are verified by the pinned Go XPlus algorithm (frames generated and cross-checked with the pinned `Deobfuscate`), the local protocol peer for TCP, and load tests; no end-to-end pinned v1 listener exists; the UDP session is covered by a local protocol peer and TUN/mixed execution tests instead. T32-A3: the `dialer-proxy` load exemption is covered for a non-socks5 hop and a multi-hop chain, and the runtime association reports a named `DialError::Chain`; TCP still refuses the chained exit at dial time through `outbound::dial_chain`."
+      "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). T32: the pinned v1.19.34 binary has no Hysteria v1 listener, so the transport features are verified by the pinned Go XPlus algorithm (frames generated and cross-checked with the pinned `Deobfuscate`), the local protocol peer for TCP, and load tests; no end-to-end pinned v1 listener exists; the UDP session is covered by a local protocol peer and TUN/mixed execution tests instead. The controlled Go listener uses the pinned Mihomo Hysteria codec to compare both clients on the same delayed loopback link. TCP chained exits remain a named dial-time error."
     },
     "hysteria2": {
       "status": "partial",

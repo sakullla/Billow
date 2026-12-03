@@ -1,0 +1,93 @@
+{
+  "baselineRustCommit": "c6ad9a177d0436fdc135d7a0c28788ff919652ed",
+  "referenceMihomo": "v1.19.34",
+  "platform": "macOS-27.0-arm64-arm-64bit-Mach-O",
+  "binarySha256": {
+    "before": "fadab9a6a6eb6b1b367449268e04dc0a3e19b6e9a9d3986eddbad25a7655750a",
+    "after": "b6f48b101251581bbe5e1a0077e1744f32660b13ddb67018ba7abe0981f5e1ab",
+    "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
+  },
+  "method": [
+    "Run both optimized Rust binaries and the pinned Mihomo binary against the same Go QUIC loopback listener, which uses the pinned Mihomo Hysteria v1 codec and echoes UDP only for live session IDs.",
+    "Each client requests 100 Mbps up and down. The peer returns an 8 Mbps receive cap. A UDP relay keeps a separate forwarding socket per source and adds 25 ms in each direction, with no injected loss.",
+    "Open an equal number of SOCKS5 TCP flows and UDP associations, keep them open, and verify per-flow markers. Count upstream UDP file descriptors relative to the established local relay sockets and count successful peer authentications.",
+    "Sample resident memory growth with ps before and after forwarding the markers. These are single-process snapshots that include allocator and runtime effects.",
+    "Time one TCP upload of 2 MiB and verify it using the SHA-256 echoed by the destination. Rates are application throughput measured through the SOCKS5 ingress.",
+    "In a separate pooled-client run, close the local traffic sockets, then poll until the UDP socket count is back to startup."
+  ],
+  "samples": {
+    "before": [
+      {
+        "tcp": 2,
+        "udp": 2,
+        "addedQuicSockets": 4,
+        "auth": 4,
+        "residentGrowthKiB": 2800,
+        "validatedUploadBytes": 2097152,
+        "uploadMbps": 33.74
+      },
+      {
+        "tcp": 16,
+        "udp": 16,
+        "addedQuicSockets": 32,
+        "auth": 32,
+        "residentGrowthKiB": 5536,
+        "validatedUploadBytes": 2097152,
+        "uploadMbps": 34.51
+      }
+    ],
+    "after": [
+      {
+        "tcp": 2,
+        "udp": 2,
+        "addedQuicSockets": 1,
+        "auth": 1,
+        "residentGrowthKiB": 2560,
+        "validatedUploadBytes": 2097152,
+        "uploadMbps": 7.71
+      },
+      {
+        "tcp": 16,
+        "udp": 16,
+        "addedQuicSockets": 1,
+        "auth": 1,
+        "residentGrowthKiB": 3840,
+        "validatedUploadBytes": 2097152,
+        "uploadMbps": 7.7
+      }
+    ],
+    "mihomo": [
+      {
+        "tcp": 2,
+        "udp": 2,
+        "addedQuicSockets": 1,
+        "auth": 1,
+        "residentGrowthKiB": 2688,
+        "validatedUploadBytes": 2097152,
+        "uploadMbps": 7.67
+      },
+      {
+        "tcp": 16,
+        "udp": 16,
+        "addedQuicSockets": 1,
+        "auth": 1,
+        "residentGrowthKiB": 3792,
+        "validatedUploadBytes": 2097152,
+        "uploadMbps": 7.68
+      }
+    ]
+  },
+  "pooledClientIdleSample": {
+    "tcp": 2,
+    "udp": 2,
+    "addedQuicSockets": 1,
+    "auth": 1,
+    "residentGrowthKiB": 2640,
+    "validatedUploadBytes": 2097152,
+    "uploadMbps": 7.7,
+    "idleSeconds": 37.97,
+    "udpSocketsAtStart": 1,
+    "udpSocketsAfterIdle": 1
+  },
+  "fixtureSourceSha256": "ee5d8207ea4e3f86cc61a8f9e025aeb31195a1342f3163b51199e0d118c58ce8"
+}

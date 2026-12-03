@@ -36,21 +36,16 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, ReadBuf, join};
 
 use super::h3;
+use super::hysteria_pool::{Authenticated, Lease, PacketSession};
 use super::quic::{
-    self, BbrProfile, CongestionController, Gecko, HopConfig, Hysteria2SendRate, Obfs, QuicOptions,
+    self, BbrProfile, CongestionController, Gecko, HopConfig, HysteriaSendRate, Obfs, QuicOptions,
     Salamander,
 };
 use super::tls::ClientTls;
-use super::{DialError, DialSetup, Dialed, Target};
-use quinn::{Connection, Endpoint, RecvStream, SendStream};
+use super::{DialError, Dialed, Target};
+use quinn::{Connection, Endpoint, RecvStream};
 
 use crate::proxies::Hysteria2Outbound;
-
-mod pool;
-
-pub(crate) use pool::Hysteria2Pool;
-use pool::Lease;
-pub(super) use pool::PacketSession;
 
 const AUTH_STATUS: u16 = 233;
 const TCP_REQUEST: u64 = 0x401;
@@ -169,16 +164,6 @@ impl AsyncRead for TcpReader {
     }
 }
 
-/// A Hysteria2 QUIC connection after the HTTP/3 authentication succeeded.
-/// The `hold` streams are the client control/QPACK streams the HTTP/3 session
-/// opened; they must stay alive while the connection carries TCP or UDP.
-struct Authenticated {
-    connection: Connection,
-    _endpoint: Endpoint,
-    _hold: Vec<SendStream>,
-    udp_enabled: bool,
-}
-
 /// Establish the QUIC connection and perform the Hysteria2 HTTP/3
 /// authentication. Shared by the TCP dial and the UDP association.
 async fn connect_authenticated(
@@ -257,7 +242,7 @@ async fn connect_authenticated(
         });
     }
     let send_bps = negotiated_send_rate(option.send_bps, response.get("hysteria-cc-rx"));
-    if let Some(rate) = &quic_options.hysteria2_send_rate {
+    if let Some(rate) = &quic_options.hysteria_send_rate {
         rate.select(send_bps);
     }
     tracing::debug!(
@@ -269,7 +254,7 @@ async fn connect_authenticated(
     let hold = session.into_hold();
     Ok(Authenticated {
         connection,
-        _endpoint: endpoint,
+        endpoint,
         _hold: hold,
         udp_enabled: matches!(
             response.get("hysteria-udp"),
@@ -285,20 +270,12 @@ pub async fn dial(
     tls: &ClientTls,
     timeout: Duration,
 ) -> Result<Dialed, DialError> {
-    let (mut lease, mut setup) = option.pool.acquire(option, &[], tls, timeout).await?;
-    let mut opened = tokio::time::timeout(timeout, lease.connection().open_bi())
-        .await
-        .map_err(|_| timeout_error(timeout))?;
-    if opened.is_err() && setup == DialSetup::Reused {
-        // The carrier closed before any bytes from this dial were written.
-        drop(lease);
-        (lease, setup) = option.pool.acquire(option, &[], tls, timeout).await?;
-        opened = tokio::time::timeout(timeout, lease.connection().open_bi())
-            .await
-            .map_err(|_| timeout_error(timeout))?;
-    }
-    let (mut send, recv) =
-        opened.map_err(|e| handshake("hysteria2", format!("open stream: {e}")))?;
+    let (lease, setup, mut send, recv) = option
+        .pool
+        .open_stream(&[], tls, timeout, || {
+            connect_authenticated(option, &[], tls, timeout)
+        })
+        .await?;
     let mut request = Vec::with_capacity(target.host.len() + 20);
     h3::encode_varint(TCP_REQUEST, &mut request);
     h3::encode_varint(target.authority().len() as u64, &mut request);
@@ -317,6 +294,21 @@ pub async fn dial(
         stream: Box::new(join(reader, send)),
         server,
     })
+}
+
+pub(super) async fn dial_udp(
+    option: &Hysteria2Outbound,
+    hops: &[&crate::proxies::Proxy],
+    tls: &ClientTls,
+    timeout: Duration,
+) -> Result<PacketSession, DialError> {
+    let (lease, _) = option
+        .pool
+        .acquire(hops, tls, timeout, || {
+            connect_authenticated(option, hops, tls, timeout)
+        })
+        .await?;
+    lease.register_udp(None)
 }
 
 /// The Hysteria UDP session payload MTU: `udp-mtu`, or the pinned default
@@ -363,15 +355,15 @@ fn quic_options(option: &Hysteria2Outbound) -> Result<QuicOptions, DialError> {
                 return Err(handshake(
                     "hysteria2",
                     format!("obfs '{other}' is not implemented"),
-                ))
+                ));
             }
         };
     }
     if let Some(profile) = option.bbr_profile.as_deref().and_then(BbrProfile::parse) {
         quic_options.bbr_profile = Some(profile);
     }
-    quic_options.hysteria2_send_rate =
-        (option.send_bps != 0).then(|| Arc::new(Hysteria2SendRate::default()));
+    quic_options.hysteria_send_rate =
+        (option.send_bps != 0).then(|| Arc::new(HysteriaSendRate::default()));
     // The BBR fallback uses `cwnd` packets (default 32) as its initial
     // window. `bbr-profile` is
     // the pinned BBR gain profile; quinn has no gain selector, so

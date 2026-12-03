@@ -1141,7 +1141,7 @@ pub struct Hysteria2Outbound {
     /// `realm-opts`: realm rendezvous configuration.
     pub realm: Option<Hysteria2Realm>,
     pub dialer_proxy: Option<String>,
-    pub(crate) pool: Arc<crate::outbound::hysteria2::Hysteria2Pool>,
+    pub(crate) pool: Arc<crate::outbound::hysteria_pool::HysteriaPool>,
 }
 
 /// `realm-opts` as the pinned `Hysteria2RealmOption` declares it.
@@ -1182,6 +1182,7 @@ pub struct HysteriaOutbound {
     pub connection_receive_window: Option<u32>,
     pub disable_mtu_discovery: bool,
     pub dialer_proxy: Option<String>,
+    pub(crate) pool: Arc<crate::outbound::hysteria_pool::HysteriaPool>,
 }
 
 /// Hysteria v1 packet transport (`HysteriaOption.Protocol`).
@@ -5060,7 +5061,7 @@ fn parse_hysteria2(entry: &mut Entry<'_>) -> Result<Hysteria2Outbound, ConfigErr
         bbr_profile,
         realm,
         dialer_proxy,
-        pool: Arc::default(),
+        pool: Arc::new(crate::outbound::hysteria_pool::HysteriaPool::new("hysteria2")),
     })
 }
 
@@ -5326,6 +5327,7 @@ fn parse_hysteria(entry: &mut Entry<'_>) -> Result<HysteriaOutbound, ConfigError
         connection_receive_window,
         disable_mtu_discovery,
         dialer_proxy,
+        pool: Arc::new(crate::outbound::hysteria_pool::HysteriaPool::new("hysteria")),
     })
 }
 

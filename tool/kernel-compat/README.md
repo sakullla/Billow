@@ -237,6 +237,11 @@ Two checked-in files describe what the Rust kernel does with the pinned version:
   `request-timeout` use; `t10-feasibility.json` also records the Hysteria v1
   peer gap (no pinned Mihomo listener).
 
+  The current Hysteria v1 comparison uses a controlled Go listener with the pinned
+  protocol codec. At 16 TCP flows and 16 UDP associations, the Rust client used one
+  authenticated carrier and matched Mihomo's upload rate under an 8 Mbps peer cap.
+  See [the socket, memory and upload measurements](evidence/2026-12-04-hysteria1-pool-and-rate.json).
+
   T15 added `shadowquic` to the pinned-Mihomo matrix: TCP, UDP over QUIC
   datagrams, UDP over `udp-over-stream`, and a wrong-password case. JLS has no
   Rust crate, so `src/outbound/jls.rs` implements the seal in-tree and

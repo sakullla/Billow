@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry as MapEntry};
+use std::future::Future;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -8,36 +9,37 @@ use bytes::Bytes;
 use tokio::sync::mpsc;
 use tokio::time::{self, Instant};
 
-use crate::proxies::{Hysteria2Outbound, Proxy};
+use crate::proxies::Proxy;
 
-use super::super::quic::DialRoute;
-use super::super::tls::ClientTls;
-use super::super::{DialError, DialSetup};
-use super::{Authenticated, connect_authenticated};
+use super::quic::DialRoute;
+use super::tls::ClientTls;
+use super::{DialError, DialSetup};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(10);
 
 /// One authenticated carrier per route for both TCP streams and UDP sessions.
-#[derive(Default)]
-pub(crate) struct Hysteria2Pool {
+pub(crate) struct HysteriaPool {
+    protocol: &'static str,
     connecting: tokio::sync::Mutex<()>,
     state: Mutex<State>,
 }
 
-impl std::fmt::Debug for Hysteria2Pool {
+impl std::fmt::Debug for HysteriaPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Hysteria2Pool").finish_non_exhaustive()
+        f.debug_struct("HysteriaPool")
+            .field("protocol", &self.protocol)
+            .finish_non_exhaustive()
     }
 }
 
-impl PartialEq for Hysteria2Pool {
+impl PartialEq for HysteriaPool {
     fn eq(&self, _other: &Self) -> bool {
         true
     }
 }
 
-impl Eq for Hysteria2Pool {}
+impl Eq for HysteriaPool {}
 
 #[derive(Default)]
 struct State {
@@ -53,7 +55,16 @@ struct Entry {
     idle_since: Instant,
 }
 
+pub(super) struct Authenticated {
+    pub(super) connection: quinn::Connection,
+    pub(super) endpoint: quinn::Endpoint,
+    /// Hysteria2 keeps its HTTP/3 control and QPACK streams open.
+    pub(super) _hold: Vec<quinn::SendStream>,
+    pub(super) udp_enabled: bool,
+}
+
 struct Carrier {
+    protocol: &'static str,
     authenticated: Authenticated,
     udp: Mutex<UdpRoutes>,
     draining: AtomicBool,
@@ -65,14 +76,71 @@ struct UdpRoutes {
     inboxes: HashMap<u32, mpsc::Sender<Bytes>>,
 }
 
-pub(in crate::outbound) struct Lease {
+pub(super) struct Lease {
     carrier: Arc<Carrier>,
-    pool: Weak<Hysteria2Pool>,
+    pool: Weak<HysteriaPool>,
 }
 
 impl Lease {
-    pub(in crate::outbound) fn connection(&self) -> &quinn::Connection {
+    pub(super) fn connection(&self) -> &quinn::Connection {
         &self.carrier.authenticated.connection
+    }
+
+    pub(super) fn endpoint(&self) -> &quinn::Endpoint {
+        &self.carrier.authenticated.endpoint
+    }
+
+    pub(super) fn register_udp(self, assigned_id: Option<u32>) -> Result<PacketSession, DialError> {
+        let id;
+        let incoming;
+        {
+            let carrier = &self.carrier;
+            let mut udp = carrier.udp.lock().expect("Hysteria UDP routes");
+            let reject = |kind, message| DialError::Handshake {
+                protocol: carrier.protocol,
+                source: io::Error::new(kind, message),
+            };
+            if self.connection().close_reason().is_some() {
+                return Err(reject(
+                    io::ErrorKind::ConnectionAborted,
+                    "carrier closed during UDP setup",
+                ));
+            }
+            if !carrier.authenticated.udp_enabled || self.connection().max_datagram_size().is_none()
+            {
+                return Err(reject(io::ErrorKind::Unsupported, "UDP disabled by server"));
+            }
+            id = if let Some(id) = assigned_id {
+                id
+            } else {
+                let id = u32::try_from(udp.next_id).map_err(|_| {
+                    reject(
+                        io::ErrorKind::ConnectionAborted,
+                        "UDP session IDs exhausted",
+                    )
+                })?;
+                udp.next_id += 1;
+                if id == u32::MAX {
+                    // Delayed datagrams must never match a new session after wrap.
+                    carrier.draining.store(true, Ordering::Relaxed);
+                }
+                id
+            };
+            let MapEntry::Vacant(entry) = udp.inboxes.entry(id) else {
+                return Err(reject(
+                    io::ErrorKind::InvalidData,
+                    "peer assigned an active UDP session ID",
+                ));
+            };
+            let (sender, receiver) = mpsc::channel(32);
+            entry.insert(sender);
+            incoming = receiver;
+        }
+        Ok(PacketSession {
+            lease: self,
+            id,
+            incoming,
+        })
     }
 }
 
@@ -81,7 +149,7 @@ impl Drop for Lease {
         let Some(pool) = self.pool.upgrade() else {
             return;
         };
-        let mut state = pool.state.lock().expect("Hysteria2 pool");
+        let mut state = pool.state.lock().expect("Hysteria pool");
         let Some(index) = state
             .entries
             .iter()
@@ -106,28 +174,28 @@ impl Drop for Lease {
     }
 }
 
-pub(in crate::outbound) struct PacketSession {
-    pub(in crate::outbound) lease: Lease,
-    pub(in crate::outbound) id: u32,
-    pub(in crate::outbound) incoming: mpsc::Receiver<Bytes>,
+pub(super) struct PacketSession {
+    pub(super) lease: Lease,
+    pub(super) id: u32,
+    pub(super) incoming: mpsc::Receiver<Bytes>,
 }
 
 impl Drop for PacketSession {
     fn drop(&mut self) {
-        // Hysteria2 peers expire UDP sessions after their own idle timeout.
         self.lease
             .carrier
             .udp
             .lock()
-            .expect("Hysteria2 UDP routes")
+            .expect("Hysteria UDP routes")
             .inboxes
             .remove(&self.id);
     }
 }
 
 impl Carrier {
-    fn new(authenticated: Authenticated) -> Arc<Self> {
+    fn new(protocol: &'static str, authenticated: Authenticated) -> Arc<Self> {
         let carrier = Arc::new(Self {
+            protocol,
             authenticated,
             udp: Mutex::default(),
             draining: AtomicBool::new(false),
@@ -143,7 +211,7 @@ impl Carrier {
                     let Some(carrier) = owner.upgrade() else {
                         return;
                     };
-                    let routes = carrier.udp.lock().expect("Hysteria2 UDP routes");
+                    let routes = carrier.udp.lock().expect("Hysteria UDP routes");
                     if let Some(sender) = routes.inboxes.get(&id) {
                         let _ = sender.try_send(frame);
                     }
@@ -152,7 +220,7 @@ impl Carrier {
                     carrier
                         .udp
                         .lock()
-                        .expect("Hysteria2 UDP routes")
+                        .expect("Hysteria UDP routes")
                         .inboxes
                         .clear();
                 }
@@ -171,7 +239,7 @@ impl Drop for Carrier {
     fn drop(&mut self) {
         self.authenticated
             .connection
-            .close(0u32.into(), b"Hysteria2 carrier released");
+            .close(0u32.into(), b"Hysteria carrier released");
     }
 }
 
@@ -191,28 +259,37 @@ impl State {
         });
     }
 
-    fn check_generation(&self, generation: u64) -> Result<(), DialError> {
+    fn check_generation(&self, generation: u64, protocol: &'static str) -> Result<(), DialError> {
         if self.generation == generation {
             return Ok(());
         }
         Err(DialError::Handshake {
-            protocol: "hysteria2",
-            source: io::Error::new(
-                io::ErrorKind::Interrupted,
-                "network changed during Hysteria2 dial",
-            ),
+            protocol,
+            source: io::Error::new(io::ErrorKind::Interrupted, "network changed during dial"),
         })
     }
 }
 
-impl Hysteria2Pool {
-    pub(in crate::outbound) async fn acquire(
+impl HysteriaPool {
+    pub(crate) fn new(protocol: &'static str) -> Self {
+        Self {
+            protocol,
+            connecting: tokio::sync::Mutex::new(()),
+            state: Mutex::default(),
+        }
+    }
+
+    pub(super) async fn acquire<F, Fut>(
         self: &Arc<Self>,
-        option: &Hysteria2Outbound,
         hops: &[&Proxy],
         tls: &ClientTls,
         timeout: Duration,
-    ) -> Result<(Lease, DialSetup), DialError> {
+        connect: F,
+    ) -> Result<(Lease, DialSetup), DialError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Authenticated, DialError>>,
+    {
         let route = DialRoute::current(hops, tls);
         let reuse = |state: &mut State| {
             state.sweep();
@@ -230,7 +307,7 @@ impl Hysteria2Pool {
             ))
         };
         let generation = {
-            let mut state = self.state.lock().expect("Hysteria2 pool");
+            let mut state = self.state.lock().expect("Hysteria pool");
             if let Some(reused) = reuse(&mut state) {
                 return Ok(reused);
             }
@@ -242,16 +319,16 @@ impl Hysteria2Pool {
             .await
             .map_err(|_| DialError::Timeout(timeout))?;
         {
-            let mut state = self.state.lock().expect("Hysteria2 pool");
-            state.check_generation(generation)?;
+            let mut state = self.state.lock().expect("Hysteria pool");
+            state.check_generation(generation, self.protocol)?;
             if let Some(reused) = reuse(&mut state) {
                 return Ok(reused);
             }
         }
 
-        let carrier = Carrier::new(connect_authenticated(option, hops, tls, timeout).await?);
-        let mut state = self.state.lock().expect("Hysteria2 pool");
-        state.check_generation(generation)?;
+        let carrier = Carrier::new(self.protocol, connect().await?);
+        let mut state = self.state.lock().expect("Hysteria pool");
+        state.check_generation(generation, self.protocol)?;
         state.entries.push(Entry {
             route,
             carrier: Arc::clone(&carrier),
@@ -268,7 +345,7 @@ impl Hysteria2Pool {
                 loop {
                     time::sleep(SWEEP_INTERVAL).await;
                     let Some(pool) = owner.upgrade() else { return };
-                    let mut state = pool.state.lock().expect("Hysteria2 pool");
+                    let mut state = pool.state.lock().expect("Hysteria pool");
                     state.sweep();
                     if state.entries.is_empty() {
                         state.sweeper = None;
@@ -286,59 +363,40 @@ impl Hysteria2Pool {
         ))
     }
 
-    pub(in crate::outbound) async fn packets(
+    /// Both versions open session streams on the cached carrier. If the peer
+    /// closes between checkout and open, reacquire before sending a request.
+    pub(super) async fn open_stream<F, Fut>(
         self: &Arc<Self>,
-        option: &Hysteria2Outbound,
         hops: &[&Proxy],
         tls: &ClientTls,
         timeout: Duration,
-    ) -> Result<PacketSession, DialError> {
-        let (lease, _) = self.acquire(option, hops, tls, timeout).await?;
-        let id;
-        let incoming;
-        {
-            let carrier = &lease.carrier;
-            let mut udp = carrier.udp.lock().expect("Hysteria2 UDP routes");
-            let reject = |kind, message| DialError::Handshake {
-                protocol: "hysteria2",
-                source: io::Error::new(kind, message),
-            };
-            if lease.connection().close_reason().is_some() {
-                return Err(reject(
-                    io::ErrorKind::ConnectionAborted,
-                    "carrier closed during UDP setup",
-                ));
-            }
-            if !carrier.authenticated.udp_enabled
-                || lease.connection().max_datagram_size().is_none()
-            {
-                return Err(reject(io::ErrorKind::Unsupported, "UDP disabled by server"));
-            }
-            id = u32::try_from(udp.next_id).map_err(|_| {
-                reject(
-                    io::ErrorKind::ConnectionAborted,
-                    "UDP session IDs exhausted",
-                )
-            })?;
-            udp.next_id += 1;
-            if id == u32::MAX {
-                // Delayed datagrams must never match a new session after wrap.
-                carrier.draining.store(true, Ordering::Relaxed);
-            }
-            let (sender, receiver) = mpsc::channel(32);
-            udp.inboxes.insert(id, sender);
-            incoming = receiver;
+        connect: F,
+    ) -> Result<(Lease, DialSetup, quinn::SendStream, quinn::RecvStream), DialError>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Authenticated, DialError>>,
+    {
+        let (mut lease, mut setup) = self.acquire(hops, tls, timeout, &connect).await?;
+        let mut opened = time::timeout(timeout, lease.connection().open_bi())
+            .await
+            .map_err(|_| DialError::Timeout(timeout))?;
+        if opened.is_err() && setup == DialSetup::Reused {
+            drop(lease);
+            (lease, setup) = self.acquire(hops, tls, timeout, connect).await?;
+            opened = time::timeout(timeout, lease.connection().open_bi())
+                .await
+                .map_err(|_| DialError::Timeout(timeout))?;
         }
-        Ok(PacketSession {
-            lease,
-            id,
-            incoming,
-        })
+        let (send, recv) = opened.map_err(|source| DialError::Handshake {
+            protocol: self.protocol,
+            source: io::Error::other(source),
+        })?;
+        Ok((lease, setup, send, recv))
     }
 
     #[cfg(feature = "device-vpn")]
     pub(crate) fn invalidate(&self) {
-        let mut state = self.state.lock().expect("Hysteria2 pool");
+        let mut state = self.state.lock().expect("Hysteria pool");
         state.generation += 1;
         for entry in state.entries.drain(..) {
             entry

@@ -14,7 +14,6 @@
 mod common;
 
 use std::io;
-use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Command;
@@ -835,253 +834,128 @@ async fn tuic_udp_options_load_and_reduce_rtt_parses() {
 // Hysteria v1 peer (`transport/hysteria/core/protocol.go`).
 // ---------------------------------------------------------------------------
 
-async fn spawn_hysteria_peer(auth: Vec<u8>, cert: Cert) -> (u16, Log) {
-    let port = free_udp_port();
+type HysteriaUdpStreams =
+    tokio::sync::mpsc::UnboundedReceiver<(quinn::Connection, quinn::SendStream)>;
+
+fn spawn_hysteria_peer(auth: &'static [u8], cert: Cert) -> (u16, Log, HysteriaUdpStreams) {
     let endpoint = quinn::Endpoint::server(
         server_config(&cert, b"hysteria"),
-        SocketAddr::from(([127, 0, 0, 1], port)),
+        SocketAddr::from(([127, 0, 0, 1], 0)),
     )
     .expect("QUIC server endpoint");
+    let port = endpoint.local_addr().unwrap().port();
     let log: Log = Arc::new(Mutex::new(Vec::new()));
     let log_task = log.clone();
-    let auth = Arc::new(auth);
+    let (sessions, open_streams) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
             let log = log_task.clone();
-            let auth = auth.clone();
+            let sessions = sessions.clone();
             tokio::spawn(async move {
-                let connection = match incoming.await {
-                    Ok(connection) => connection,
-                    Err(e) => {
-                        push(
-                            &log,
-                            Attempt {
-                                details: vec![format!("handshake-failed={e}")],
-                                forwarded: false,
-                            },
-                        );
-                        return;
-                    }
+                let Ok(connection) = incoming.await else {
+                    return;
                 };
-                let (mut control_send, mut control_recv) = match connection.accept_bi().await {
-                    Ok(pair) => pair,
-                    Err(_) => return,
+                let Ok((mut send, mut recv)) = connection.accept_bi().await else {
+                    return;
                 };
-                let mut head = [0u8; 19];
-                if control_recv.read_exact(&mut head).await.is_err() {
+                let mut hello = [0u8; 19];
+                if recv.read_exact(&mut hello).await.is_err() {
                     return;
                 }
-                let version = head[0];
-                let send_bps = u64::from_be_bytes(head[1..9].try_into().unwrap());
-                let recv_bps = u64::from_be_bytes(head[9..17].try_into().unwrap());
-                let auth_len = u16::from_be_bytes([head[17], head[18]]) as usize;
-                let mut client_auth = vec![0u8; auth_len];
-                if control_recv.read_exact(&mut client_auth).await.is_err() {
+                let mut provided = vec![0; u16::from_be_bytes([hello[17], hello[18]]) as usize];
+                if recv.read_exact(&mut provided).await.is_err() {
                     return;
                 }
-                let mut hello = Vec::new();
-                if version != 3 {
-                    push(
-                        &log,
-                        Attempt {
-                            details: vec![format!("bad-version={version}")],
-                            forwarded: false,
-                        },
-                    );
-                    hello.push(0);
-                    hello.extend_from_slice(&0u64.to_be_bytes());
-                    hello.extend_from_slice(&0u64.to_be_bytes());
-                    hello.extend_from_slice(&b"unsupported client version".len().to_be_bytes());
-                    hello.extend_from_slice(b"unsupported client version");
-                    let _ = control_send.write_all(&hello).await;
-                    let _ = control_send.finish();
-                    return;
-                }
-                if client_auth != *auth {
-                    push(
-                        &log,
-                        Attempt {
-                            details: vec!["auth-failed".into()],
-                            forwarded: false,
-                        },
-                    );
-                    hello.push(0);
-                    hello.extend_from_slice(&send_bps.to_be_bytes());
-                    hello.extend_from_slice(&recv_bps.to_be_bytes());
-                    hello.extend_from_slice(&b"auth error".len().to_be_bytes());
-                    hello.extend_from_slice(b"auth error");
-                    let _ = control_send.write_all(&hello).await;
-                    let _ = control_send.finish();
-                    return;
-                }
+                let accepted = hello[0] == 3 && provided == auth;
                 push(
                     &log,
                     Attempt {
-                        details: vec!["auth-ok".into()],
+                        details: vec![if accepted { "auth-ok" } else { "auth-failed" }.into()],
                         forwarded: false,
                     },
                 );
-                hello.push(1);
-                hello.extend_from_slice(&send_bps.to_be_bytes());
-                hello.extend_from_slice(&recv_bps.to_be_bytes());
-                hello.extend_from_slice(&0u16.to_be_bytes());
-                let _ = control_send.write_all(&hello).await;
-                let _ = control_send.finish();
+                let message: &[u8] = if accepted { b"" } else { b"auth error" };
+                let mut response = vec![u8::from(accepted)];
+                response.extend_from_slice(&hello[9..17]);
+                response.extend_from_slice(&hello[1..9]);
+                response.extend_from_slice(&(message.len() as u16).to_be_bytes());
+                response.extend_from_slice(message);
+                if send.write_all(&response).await.is_err() || send.finish().is_err() || !accepted {
+                    return;
+                }
 
-                let (mut send, mut recv) = match connection.accept_bi().await {
-                    Ok(pair) => pair,
-                    Err(_) => return,
-                };
-                let mut udp = [0u8; 1];
-                if recv.read_exact(&mut udp).await.is_err() {
-                    return;
-                }
-                let mut host_len = [0u8; 2];
-                if recv.read_exact(&mut host_len).await.is_err() {
-                    return;
-                }
-                let mut host = vec![0u8; u16::from_be_bytes(host_len) as usize];
-                if recv.read_exact(&mut host).await.is_err() {
-                    return;
-                }
-                let mut port = [0u8; 2];
-                if recv.read_exact(&mut port).await.is_err() {
-                    return;
-                }
-                let target = format!(
-                    "{}:{}",
-                    String::from_utf8_lossy(&host),
-                    u16::from_be_bytes(port)
-                );
-                if udp[0] != 0 {
-                    // Hysteria v1 UDP session: `ok | u32 session id | u16 0`,
-                    // then datagrams are echoed on the connection.
-                    push(
-                        &log,
-                        Attempt {
-                            details: vec![format!("udp-target={target}")],
-                            forwarded: true,
-                        },
-                    );
-                    let session = 7u32;
-                    let mut response = vec![1u8];
-                    response.extend_from_slice(&session.to_be_bytes());
-                    response.extend_from_slice(&0u16.to_be_bytes());
-                    let _ = send.write_all(&response).await;
-                    let echo = connection.clone();
-                    let echo_log = log.clone();
-                    tokio::spawn(async move {
-                        while let Ok(datagram) = echo.read_datagram().await {
-                            if let Some((host, port)) = hysteria_datagram_target(&datagram) {
-                                push(
-                                    &echo_log,
-                                    Attempt {
-                                        details: vec![format!("udp-echo={host}:{port}")],
-                                        forwarded: true,
-                                    },
-                                );
-                            }
-                            if echo.send_datagram(datagram).is_err() {
-                                break;
-                            }
-                        }
-                    });
-                    // Hold the request stream open until the session closes.
-                    let mut buffer = [0u8; 1024];
-                    loop {
-                        match recv.read(&mut buffer).await {
-                            Ok(Some(0)) | Ok(None) | Err(_) => break,
-                            Ok(Some(_)) => {}
-                        }
-                    }
-                    return;
-                }
-                push(
-                    &log,
-                    Attempt {
-                        details: vec![format!("target={target}")],
-                        forwarded: true,
-                    },
-                );
-                let _ = send.write_all(&[1, 0, 0, 0, 0, 0, 0]).await;
-                let mut buffer = [0u8; 4096];
+                let mut session = 0u32;
                 loop {
-                    match recv.read(&mut buffer).await {
-                        Ok(Some(0)) | Ok(None) | Err(_) => break,
-                        Ok(Some(n)) => {
-                            if send.write_all(&buffer[..n]).await.is_err() {
-                                break;
-                            }
+                    tokio::select! {
+                        stream = connection.accept_bi() => {
+                            let Ok((send, recv)) = stream else { break };
+                            session += 1;
+                            tokio::spawn(serve_hysteria_session(
+                                send, recv, session, connection.clone(), log.clone(), sessions.clone(),
+                            ));
+                        }
+                        datagram = connection.read_datagram() => {
+                            let Ok(datagram) = datagram else { break };
+                            let _ = connection.send_datagram(datagram);
                         }
                     }
                 }
-                let _ = send.finish();
             });
         }
     });
-    (port, log)
+    (port, log, open_streams)
 }
 
-/// `session id | host length | host | ...` prefix of a Hysteria v1 datagram.
-fn hysteria_datagram_target(datagram: &[u8]) -> Option<(String, u16)> {
-    let mut cursor = 4usize;
-    let host_len =
-        u16::from_be_bytes([*datagram.get(cursor)?, *datagram.get(cursor + 1)?]) as usize;
-    cursor += 2;
-    let host = String::from_utf8(datagram.get(cursor..cursor + host_len)?.to_vec()).ok()?;
-    cursor += host_len;
-    let port = u16::from_be_bytes([*datagram.get(cursor)?, *datagram.get(cursor + 1)?]);
-    Some((host, port))
-}
+async fn serve_hysteria_session(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    session: u32,
+    connection: quinn::Connection,
+    log: Log,
+    sessions: tokio::sync::mpsc::UnboundedSender<(quinn::Connection, quinn::SendStream)>,
+) -> io::Result<()> {
+    let mut header = [0u8; 3];
+    recv.read_exact(&mut header)
+        .await
+        .map_err(io::Error::other)?;
+    let mut host = vec![0; u16::from_be_bytes([header[1], header[2]]) as usize];
+    recv.read_exact(&mut host).await.map_err(io::Error::other)?;
+    let mut port = [0u8; 2];
+    recv.read_exact(&mut port).await.map_err(io::Error::other)?;
+    let port = u16::from_be_bytes(port);
+    let target = format!("{}:{port}", String::from_utf8_lossy(&host));
+    push(
+        &log,
+        Attempt {
+            details: vec![format!("target={target}")],
+            forwarded: true,
+        },
+    );
 
-fn udp_associate(proxy: SocketAddr) -> (std::net::TcpStream, SocketAddr) {
-    let mut stream = std::net::TcpStream::connect_timeout(&proxy, Duration::from_secs(5))
-        .expect("control");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    stream.write_all(&[0x05, 0x01, 0x00]).unwrap();
-    let mut selection = [0u8; 2];
-    stream.read_exact(&mut selection).unwrap();
-    assert_eq!(selection, [0x05, 0x00]);
-    stream
-        .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-        .unwrap();
-    let mut reply = [0u8; 10];
-    stream.read_exact(&mut reply).unwrap();
-    assert_eq!(reply[1], 0x00, "UDP associate refused: {reply:02x?}");
-    let ip = std::net::Ipv4Addr::new(reply[4], reply[5], reply[6], reply[7]);
-    let port = u16::from_be_bytes([reply[8], reply[9]]);
-    (stream, SocketAddr::from((ip, port)))
-}
-
-fn udp_exchange(relay: SocketAddr, target: SocketAddr, payload: &[u8]) -> Vec<u8> {
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let mut buffer = [0u8; 65535];
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while std::time::Instant::now() < deadline {
-        let mut packet = vec![0u8, 0u8, 0u8, 0x01];
-        packet.extend_from_slice(&[127, 0, 0, 1]);
-        packet.extend_from_slice(&target.port().to_be_bytes());
-        packet.extend_from_slice(payload);
-        socket.send_to(&packet, relay).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_millis(250)))
-            .unwrap();
-        match socket.recv_from(&mut buffer) {
-            Ok((read, _)) => {
-                // reply header: RSV(2) FRAG(1) ATYP(1) IPv4(4) port(2)
-                return buffer[10..read].to_vec();
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {}
-            Err(error) => panic!("UDP association error: {error}"),
-        }
+    let mut response = [0u8; 7];
+    response[0] = 1;
+    if header[0] != 0 {
+        response[1..5].copy_from_slice(&session.to_be_bytes());
+        send.write_all(&response).await?;
+        let _ = sessions.send((connection, send));
+        // Keep the read half until the client finishes or drops the stream.
+        let _ = recv.read_to_end(0).await;
+        return Ok(());
     }
-    panic!("no UDP reply through the kernel after 10 s (target {target})");
+
+    // This target requires early client data before sending the verdict.
+    if port == 8443 {
+        let mut early = [0u8; 1];
+        recv.read_exact(&mut early)
+            .await
+            .map_err(io::Error::other)?;
+        send.write_all(&response).await?;
+        send.write_all(&early).await?;
+    } else {
+        send.write_all(&response).await?;
+    }
+    tokio::io::copy(&mut recv, &mut send).await?;
+    Ok(())
 }
 
 fn start_hysteria_kernel(peer_port: u16, auth: &str, extra: &str) -> Kernel {
@@ -1096,53 +970,102 @@ fn start_hysteria_kernel(peer_port: u16, auth: &str, extra: &str) -> Kernel {
 }
 
 #[tokio::test]
-async fn hysteria_v1_tcp_roundtrip_and_target() {
-    let cert = make_cert("hysteria");
-    let (peer_port, log) = spawn_hysteria_peer(b"hysteria-secret".to_vec(), cert).await;
-    let mut kernel = start_hysteria_kernel(peer_port, "hysteria-secret", "");
-    let echoed = roundtrip(&kernel, "example.com", 8443, b"hysteria-payload")
-        .await
-        .expect("hysteria TCP roundtrip");
-    assert_eq!(echoed, b"hysteria-payload");
-    assert!(wait_for_detail(&log, "auth-ok").await, "{:?}", detail(&log));
-    assert!(
-        detail(&log).iter().any(|d| d == "target=example.com:8443"),
-        "{:?}",
-        detail(&log)
-    );
-    kernel.stop().unwrap();
-}
+async fn hysteria_v1_tcp_and_udp_share_a_carrier_and_recover_after_close() {
+    use billow_kernel::outbound::{DialSetup, Target, hysteria, tls::ClientTls, udp::HysteriaUdp};
 
-#[tokio::test]
-async fn hysteria_v1_udp_session_roundtrips_through_the_peer() {
-    // T32: the pinned Hysteria v1 outbound always reports UDP support; the
-    // `udp=1` session requests a server session id and carries
-    // `session | host | port | msg/frag | data` on QUIC datagrams.
-    let cert = make_cert("hysteria-udp");
-    let (peer_port, log) = spawn_hysteria_peer(b"hysteria-secret".to_vec(), cert).await;
-    let mut kernel = start_hysteria_kernel(peer_port, "hysteria-secret", "");
-    let (_control, relay) = udp_associate(kernel.listen_addr());
-    let target = SocketAddr::from(([127, 0, 0, 1], 9));
-    let payload = b"marker-hysteria-v1-udp";
-    // The peer and the kernel's UDP association both need the async runtime to
-    // make progress, so the blocking SOCKS relay socket runs on a worker.
-    let reply = tokio::task::spawn_blocking(move || udp_exchange(relay, target, payload))
-        .await
-        .expect("UDP exchange task");
-    assert_eq!(reply, payload);
-    assert!(wait_for_detail(&log, "udp-target=").await, "{:?}", detail(&log));
-    assert!(
-        detail(&log).iter().any(|d| d == "udp-echo=127.0.0.1:9"),
-        "{:?}",
-        detail(&log)
-    );
-    kernel.stop().unwrap();
+    let (port, log, mut streams) = spawn_hysteria_peer(b"hustle", make_cert("hysteria"));
+    let loaded = billow_kernel::load_config(
+        &format!("proxies:\n  - {{name: h1, type: hysteria, server: 127.0.0.1, port: {port}, up: 50 Mbps, down: 50 Mbps, auth: aHVzdGxl, skip-cert-verify: true, fast-open: true}}\nrules: ['MATCH,h1']\n"),
+        "hysteria-pool.yaml",
+    ).unwrap();
+    let billow_kernel::proxies::Protocol::Hysteria(option) = &loaded.config.proxies[0].protocol
+    else {
+        panic!("expected Hysteria");
+    };
+    let tls = ClientTls::new(&[]);
+    let timeout = Duration::from_secs(3);
+    let tcp_target = Target {
+        host: "example.com".into(),
+        port: 8443,
+    };
+    let udp_target = Target {
+        host: "127.0.0.1".into(),
+        port: 9,
+    };
+    let dial = || hysteria::dial(option, &tcp_target, &tls, timeout);
+    let packets = || HysteriaUdp::connect(option, &[], timeout, &tls);
+    tokio::time::timeout(timeout, async {
+        let (tcp, udp) = tokio::join!(dial(), packets());
+        let mut tcp = tcp.unwrap();
+        let mut first = udp.unwrap();
+        let (carrier, _first_request) = streams.recv().await.unwrap();
+        let mut second = packets().await.unwrap();
+        let (second_carrier, mut second_request) = streams.recv().await.unwrap();
+        assert_eq!(carrier.stable_id(), second_carrier.stable_id());
+
+        tcp.stream.write_all(b"early").await.unwrap();
+        let mut echoed = [0; 5];
+        tcp.stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"early");
+
+        // Both associations use the same address, and replies may arrive in
+        // either order. Reading the second first must not take the first reply.
+        let fragmented = vec![0xa5; 2048];
+        first.send(&udp_target, &fragmented).await.unwrap();
+        second.send(&udp_target, b"short").await.unwrap();
+        let mut buffer = [0; 4096];
+        for (session, payload) in [(&mut second, &b"short"[..]), (&mut first, &fragmented[..])] {
+            let (target, len) = session.recv(&mut buffer).await.unwrap().unwrap();
+            assert_eq!(target.authority(), "127.0.0.1:9");
+            assert_eq!(&buffer[..len], payload);
+        }
+        assert_eq!(
+            detail(&log)
+                .iter()
+                .filter(|entry| *entry == "auth-ok")
+                .count(),
+            1
+        );
+        assert!(
+            detail(&log)
+                .iter()
+                .any(|entry| entry == "target=example.com:8443")
+        );
+
+        second_request.finish().unwrap();
+        assert!(second.recv(&mut buffer).await.unwrap().is_none());
+        let mut reused = dial().await.unwrap();
+        assert_eq!(reused.setup, DialSetup::Reused);
+        reused.stream.write_all(b"again").await.unwrap();
+        reused.stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"again");
+        first.send(&udp_target, b"alive").await.unwrap();
+        let (_, len) = first.recv(&mut buffer).await.unwrap().unwrap();
+        assert_eq!(&buffer[..len], b"alive");
+
+        carrier.close(0u32.into(), b"test carrier shutdown");
+        assert!(first.recv(&mut buffer).await.unwrap().is_none());
+        let mut recovered = dial().await.unwrap();
+        assert_eq!(recovered.setup, DialSetup::Fresh);
+        recovered.stream.write_all(b"fresh").await.unwrap();
+        recovered.stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"fresh");
+        assert_eq!(
+            detail(&log)
+                .iter()
+                .filter(|entry| *entry == "auth-ok")
+                .count(),
+            2
+        );
+    })
+    .await
+    .expect("Hysteria mixed sessions and recovery");
 }
 
 #[tokio::test]
 async fn hysteria_v1_wrong_auth_fails_without_forwarding() {
     let cert = make_cert("hysteria-wrong");
-    let (peer_port, log) = spawn_hysteria_peer(b"hysteria-secret".to_vec(), cert).await;
+    let (peer_port, log, _) = spawn_hysteria_peer(b"hysteria-secret", cert);
     let mut kernel = start_hysteria_kernel(peer_port, "wrong-secret", "");
     let result = roundtrip(&kernel, "example.com", 8443, b"must-not-arrive").await;
     assert!(
@@ -1155,41 +1078,6 @@ async fn hysteria_v1_wrong_auth_fails_without_forwarding() {
         detail(&log)
     );
     assert_eq!(forwarded_count(&log), 0);
-    kernel.stop().unwrap();
-}
-
-#[tokio::test]
-async fn hysteria_v1_base64_auth_roundtrip() {
-    // `auth` is base64("aHVzdGxl") = "hustle"; the peer checks the decoded bytes.
-    let cert = make_cert("hysteria-b64");
-    let (peer_port, log) = spawn_hysteria_peer(b"hustle".to_vec(), cert).await;
-    let yaml = format!(
-        "mixed-port: {}\nlog-level: warn\nproxies:\n  - {{name: h1, type: hysteria, server: 127.0.0.1, port: {peer_port}, up: 50 Mbps, down: 50 Mbps, auth: aHVzdGxl, skip-cert-verify: true}}\nrules:\n  - MATCH,h1\n",
-        free_port()
-    );
-    let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, limits()).expect("kernel starts");
-    let echoed = roundtrip(&kernel, "127.0.0.1", 80, b"b64-payload")
-        .await
-        .expect("hysteria base64 auth roundtrip");
-    assert_eq!(echoed, b"b64-payload");
-    assert!(wait_for_detail(&log, "auth-ok").await, "{:?}", detail(&log));
-    kernel.stop().unwrap();
-}
-
-#[tokio::test]
-async fn hysteria_v1_fast_open_defers_the_response() {
-    let cert = make_cert("hysteria-fast-open");
-    let (peer_port, log) = spawn_hysteria_peer(b"hysteria-secret".to_vec(), cert).await;
-    let yaml = format!(
-        "mixed-port: {}\nlog-level: warn\nproxies:\n  - {{name: h1, type: hysteria, server: 127.0.0.1, port: {peer_port}, up: 50 Mbps, down: 50 Mbps, auth-str: hysteria-secret, skip-cert-verify: true, fast-open: true}}\nrules:\n  - MATCH,h1\n",
-        free_port()
-    );
-    let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, limits()).expect("kernel starts");
-    let echoed = roundtrip(&kernel, "127.0.0.1", 80, b"fast-open-payload")
-        .await
-        .expect("fast-open roundtrip");
-    assert_eq!(echoed, b"fast-open-payload");
-    assert!(wait_for_detail(&log, "auth-ok").await, "{:?}", detail(&log));
     kernel.stop().unwrap();
 }
 
