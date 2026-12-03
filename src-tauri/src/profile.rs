@@ -1577,8 +1577,8 @@ enum PacketIntent {
 
 /// Spawns the already installed kernel. Tests inject [`KernelLaunch`] instead.
 pub struct ProcessRuntime {
-    #[cfg(target_os = "macos")]
-    pub(crate) mac_staging: Option<Result<crate::PacketStaging, crate::ios_vpn::IosVpnError>>,
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    pub(crate) packet_staging: Option<Result<crate::PacketStaging, crate::ios_vpn::IosVpnError>>,
     #[cfg(any(target_os = "ios", target_os = "macos", test))]
     packet_tunnel_attached: bool,
     #[cfg(any(target_os = "ios", target_os = "macos", test))]
@@ -1674,8 +1674,8 @@ impl ProcessRuntime {
         #[cfg(not(target_os = "android"))]
         let home_dir = crate::resources::kernel_home().unwrap_or_else(|| work_dir.clone());
         Self {
-            #[cfg(target_os = "macos")]
-            mac_staging: None,
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            packet_staging: None,
             #[cfg(any(target_os = "ios", target_os = "macos", test))]
             packet_tunnel_attached: false,
             #[cfg(any(target_os = "ios", target_os = "macos", test))]
@@ -2109,7 +2109,7 @@ impl ProcessRuntime {
     #[cfg(target_os = "macos")]
     fn apply_mac_tunnel(&mut self, yaml: &str, intent: PacketIntent) -> Result<(), String> {
         use crate::ios_vpn::{apply_rust_tunnel, PlatformTransport};
-        let staging = self.mac_staging.as_ref().ok_or("Packet Tunnel 资源目录不可用")?
+        let staging = self.packet_staging.as_ref().ok_or("Packet Tunnel 资源目录不可用")?
             .as_ref().map_err(ToString::to_string)?;
         let live = crate::ios_vpn::engine_states().map_err(|e| e.to_string())?
             .into_iter().find(|row| row.engine == "rust" && row.connected);
@@ -2541,9 +2541,24 @@ impl KernelLaunch for ProcessRuntime {
         self.apply_mac_tunnel(yaml, PacketIntent::SelectProfile)
     }
 
+    #[cfg(target_os = "ios")]
+    fn select_packet_profile(&mut self, yaml: &str) -> Result<(), String> {
+        let staging = self.packet_staging.as_ref().ok_or("Packet Tunnel 资源目录不可用")?
+            .as_ref().map_err(ToString::to_string)?;
+        staging.prepare_ios(yaml, None, Some(self.engine.as_str()), self.engine == Engine::Rust)
+            .map(|_| ()).map_err(|error| error.to_string())
+    }
+
     #[cfg(target_os = "macos")]
     fn refresh_packet_status(&mut self) -> Result<(), String> {
         self.refresh_mac_tunnel()
+    }
+
+    #[cfg(target_os = "ios")]
+    fn refresh_packet_status(&mut self) -> Result<(), String> {
+        let rows = crate::ios_vpn::engine_states().map_err(|error| error.to_string())?;
+        self.attach_packet_tunnel(rows.iter().find(|row| row.connected));
+        Ok(())
     }
 
     fn disconnect_packet_tunnel(&mut self) -> Result<(), String> {
@@ -4746,17 +4761,13 @@ impl ProfileBook {
     /// While a kernel config is loaded this is exactly that YAML (with rules
     /// disabled at runtime removed); otherwise it previews the next launch.
     pub fn effective_config(&self) -> Result<String, String> {
-        if let Some(base) = &self.runtime_base {
-            if self.disabled_rules.is_empty() {
-                return Ok(base.clone());
-            }
-            return diagnostics::filter_disabled_rules(base, &self.disabled_rules);
-        }
-        self.kernel_yaml(self.takeover.tun, None)
-            .map(|(yaml, _)| yaml)
-            .map_err(|error| match error {
-                StartError::Idle(message) | StartError::Failed(message) => message,
-            })
+        let base = match &self.runtime_base {
+            Some(yaml) => Cow::Borrowed(yaml.as_str()),
+            None => Cow::Owned(self.kernel_yaml(self.takeover.tun, None)
+                .map_err(|error| match error { StartError::Idle(message) | StartError::Failed(message) => message })?.0),
+        };
+        if self.disabled_rules.is_empty() { Ok(base.into_owned()) }
+        else { diagnostics::filter_disabled_rules(&base, &self.disabled_rules) }
     }
 
     /// Structured summary of [`Self::effective_config`], with the profile and its 覆写
@@ -7209,6 +7220,50 @@ impl ProfileBook {
         (urls, local_proxy, controller, effective)
     }
 
+    /// A system-initiated iOS connection starts from the App Group even when a
+    /// live controller already accepted the change. Publish that version last
+    /// so a rejected save can restore the previous settings and live listener.
+    fn save_ios_lan_settings(&mut self, settings: KernelSettings, kernel: &mut dyn KernelLaunch) -> ProfileSnapshot {
+        if let Err(error) = kernel.refresh_packet_status() {
+            self.input_error = Some(error);
+            return self.snapshot();
+        }
+        let previous = std::mem::replace(&mut self.settings, settings);
+        let mut saved = false;
+        let mut reloaded = false;
+        let reason = |error| match error { StartError::Idle(e) | StartError::Failed(e) => e };
+        let result = (|| -> Result<(), String> {
+            self.persist_checked()?;
+            saved = true;
+            if kernel.running() {
+                self.reload(kernel, self.takeover.tun, None).map_err(reason)?;
+                reloaded = true;
+            } else {
+                self.runtime_base = None;
+            }
+            kernel.set_engine(self.engine);
+            kernel.select_packet_profile(&self.effective_config()?)?;
+            Ok(())
+        })();
+        if let Err(mut error) = result {
+            self.settings = previous;
+            if saved {
+                if let Err(restore) = self.persist_checked() {
+                    error.push_str(&format!("；恢复设置失败：{restore}"));
+                }
+            }
+            if reloaded {
+                if let Err(StartError::Idle(restore) | StartError::Failed(restore)) = self.reload(kernel, self.takeover.tun, None) {
+                    error.push_str(&format!("；恢复运行配置失败：{restore}"));
+                }
+            }
+            self.input_error = Some(error);
+        }
+        nodes::set_probe(&self.settings.test_url, self.settings.test_timeout_ms_or_default());
+        self.recompute_effective();
+        self.publish(kernel)
+    }
+
     pub fn save_settings(
         &mut self,
         settings: KernelSettings,
@@ -7244,6 +7299,9 @@ impl ProfileBook {
         let mut settings = settings.normalized();
         settings.subscription_user_agent = user_agent;
         self.input_error = None;
+        if self.platform == ClientPlatform::Ios && self.active_id.is_some() && self.settings.allow_lan != settings.allow_lan {
+            return self.save_ios_lan_settings(settings, kernel);
+        }
         let restart = settings.kernel_part() != self.settings.kernel_part();
         let proxy_changed = settings.system_proxy != self.settings.system_proxy;
         self.settings = settings;
@@ -9153,6 +9211,65 @@ proxy-groups:
         assert!(selected.failure.is_none());
         assert_eq!(kernel.calls, 0);
         assert!(book.effective_config().is_ok());
+    }
+
+    #[test]
+    fn ios_allow_lan_save_updates_the_next_system_launch_and_rolls_back_a_failed_publish() {
+        #[derive(Default)]
+        struct PacketKernel {
+            connected: bool,
+            reject_prepare: bool,
+            live: Option<Value>,
+            prepared: Vec<Value>,
+        }
+        impl KernelLaunch for PacketKernel {
+            fn running(&mut self) -> bool { self.connected }
+            fn start_or_reload(&mut self, yaml: &str) -> Result<(), String> {
+                assert!(self.connected);
+                self.live = Some(serde_yaml::from_str(yaml).unwrap());
+                Ok(())
+            }
+            fn select_packet_profile(&mut self, yaml: &str) -> Result<(), String> {
+                if self.reject_prepare { return Err("App Group unavailable".into()); }
+                self.prepared.push(serde_yaml::from_str(yaml).unwrap());
+                Ok(())
+            }
+        }
+        let dir = temp_dir("ios-allow-lan-save");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Ios);
+        let mut kernel = PacketKernel::default();
+        let save = |book: &mut ProfileBook, kernel: &mut PacketKernel, flag| {
+            let settings = KernelSettings { allow_lan: flag, ..book.settings.clone() };
+            book.save_settings(settings, kernel, &mut MemoryProxy::default(), &mut MemoryTun::default(), &mut MemoryVpn::default())
+        };
+        save(&mut book, &mut kernel, Some(false));
+        assert!(kernel.prepared.is_empty());
+        let id = book.add_local("lan.yaml", "mixed-port: 7890\nallow-lan: false\nbind-address: 127.0.0.1\nrules: ['DOMAIN,x.example,DIRECT', 'MATCH,DIRECT']\n").profiles[0].id.clone();
+        book.enable(&id, &RejectSource, &mut kernel);
+        book.disabled_rules.insert(book.active_config_rules()[0].key.clone());
+        assert!(save(&mut book, &mut kernel, Some(true)).input_error.is_none());
+        assert_eq!(kernel.prepared[0]["bind-address"].as_str(), Some("*"));
+        assert_eq!(kernel.prepared[0]["rules"].as_sequence().unwrap().len(), 1);
+        assert_eq!(serde_yaml::from_str::<Value>(&book.effective_config().unwrap()).unwrap(), kernel.prepared[0]);
+        save(&mut book, &mut kernel, Some(true));
+        assert_eq!(kernel.prepared.len(), 1);
+
+        kernel.connected = true;
+        kernel.live = kernel.prepared.last().cloned();
+        kernel.reject_prepare = true;
+        let failed = save(&mut book, &mut kernel, Some(false));
+        assert_eq!(failed.input_error.as_deref(), Some("App Group unavailable"));
+        assert_eq!(failed.settings.allow_lan, Some(true));
+        assert_eq!(ProfileBook::open(&dir.0).settings.allow_lan, Some(true));
+        assert_eq!(kernel.live.as_ref().unwrap()["bind-address"].as_str(), Some("*"));
+        assert_eq!(kernel.prepared.len(), 1);
+        kernel.reject_prepare = false;
+        assert!(save(&mut book, &mut kernel, Some(false)).input_error.is_none());
+        assert_eq!(kernel.live, kernel.prepared.last().cloned());
+        assert_eq!(serde_yaml::from_str::<Value>(book.runtime_base.as_ref().unwrap()).unwrap()["rules"].as_sequence().unwrap().len(), 2);
+        assert_eq!(kernel.prepared[1]["bind-address"].as_str(), Some("127.0.0.1"));
+        assert_eq!(ProfileBook::open(&dir.0).settings.allow_lan, Some(false));
     }
 
     #[test]
