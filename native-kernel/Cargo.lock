@@ -251,6 +251,7 @@ dependencies = [
  "tracing",
  "typenum",
  "uuid",
+ "windows-sys 0.61.2",
  "x25519-dalek",
  "zip",
 ]

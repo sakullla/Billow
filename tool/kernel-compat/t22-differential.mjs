@@ -998,6 +998,19 @@ const cases = [
     expect: ([a], c) => routedTcpAnswer(a) && bothFamilies(c) && c.tcpV6 === 1,
   },
   ...[['bare', 'system'], ['url', 'system://'], ['dhcp-alias', 'dhcp://system']].map(([id, alias]) => ({
+    id: 'dns-system-no-uplink-' + id, noSystemUplink: true, useHosts: false, generalIpv6: false,
+    nameservers: () => [alias],
+    defaultNameservers: (f) => [`tcp://127.0.0.1:${f.tcp.port}`, `udp://127.0.0.1:${f.truncated.port}`],
+    queries: ['tcp.test'],
+    expect: ([a], c) => rcodeAnswer(a, 2) && c.tcp === 0 && c.truncated === 0,
+  })),
+  {
+    id: 'dns-system-no-uplink-explicit-alternative', noSystemUplink: true, useHosts: false,
+    nameservers: (f) => ['system', `udp://127.0.0.1:${f.main.port}`],
+    defaultNameservers: (f) => [`tcp://127.0.0.1:${f.tcp.port}`], queries: ['tcp.test'],
+    expect: ([a], c) => routedTcpAnswer(a) && c.main === 1 && c.tcp === 0,
+  },
+  ...[['bare', 'system'], ['url', 'system://'], ['dhcp-alias', 'dhcp://system']].map(([id, alias]) => ({
     id: 'dns-system-bootstrap-' + id, defaultNameservers: () => [alias], hosts: { [routedHost]: '127.0.0.1' },
     nameservers: (f) => [`tcp://${routedHost}:${f.tcp.port}`], queries: ['tcp.test'],
     expect: ([a], c) => routedTcpAnswer(a) && c.tcp === 1,
@@ -2014,7 +2027,13 @@ async function runEngine(engine, binary, item, fixtures, dir, context, trustPem)
     }
   }
   if (item.quic) await writeFile(fixtures.quic.receipts, '')
-  const handle = startProcess(binary, args, dir)
+  // Deny only this child access to OS resolver discovery. Its loopback DNS
+  // peers are still reachable and record any unintended bootstrap queries.
+  const profile = '(version 1)(allow default)(deny process-exec (literal "/usr/sbin/scutil"))'
+    + '(deny file-read-data (literal "/private/var/run/resolv.conf") (literal "/private/etc/resolv.conf") (literal "/etc/resolv.conf"))'
+  const handle = item.noSystemUplink
+    ? startProcess('/usr/bin/sandbox-exec', ['-p', profile, binary, ...args], dir)
+    : startProcess(binary, args, dir)
   // Readiness is a TCP/port check: a query-based probe would wait for the
   // 5s resolver timeout in the silent-upstream case.
   const dnsEnabled = item.dnsEnabled ?? true
@@ -2250,6 +2269,10 @@ async function main() {
       fixtures.dualHttp = await startH2Dns(() => A('192.0.2.53'), tlsOptions, '127.0.0.1', fixtures.quic.port)
     }
     for (const item of cases) {
+      if (item.noSystemUplink && process.platform !== 'darwin') {
+        results.push({ id: item.id, status: 'skipped', reason: 'resolver isolation fixture requires macOS sandbox-exec' })
+        continue
+      }
       if (item.requiresLoopback && !loopbackInterface) {
         results.push({ id: item.id, status: 'skipped', reason: 'no IPv4 loopback interface found' })
         continue

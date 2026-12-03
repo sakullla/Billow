@@ -507,10 +507,14 @@ the file's mtime/size change). `hosts` is applied to rule matching even when
   follows its own egress policy. The first usable session carries the DNS GET
   with a zero transaction ID. Handshakes carry no DNS query.
 - **System resolvers** accept `system`, `system://` and `dhcp://system` in
-  upstream and bootstrap lists. Uplink discovery reads macOS and Linux
-  resolver settings. Where no usable uplink is available, the kernel tries
-  literal UDP/TCP bootstrap servers and fails if none respond. DHCP discovery
-  for a specific interface remains unsupported.
+  upstream and bootstrap lists. A configured system resolver sends queries
+  only to discovered OS DNS servers. With no usable uplink it fails; an
+  explicitly configured alternative in the same list can still answer.
+  Network-change events invalidate both cached answers and the discovered
+  endpoints. macOS reads scoped DNS settings, Linux and iOS read resolver
+  files, and Windows enumerates active adapters with a gateway. On iOS the
+  packet tunnel's own DNS address is excluded. Android uplink discovery and
+  DHCP discovery for a specific interface remain open.
 - **Certificate verification** uses the upstream hostname by default. A
   nonempty `#name-cert-verify=resolver.example` verifies the certificate chain
   for that name, even when combined with `skip-cert-verify=true`. SNI and

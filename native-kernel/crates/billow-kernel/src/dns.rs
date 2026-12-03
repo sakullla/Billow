@@ -2496,6 +2496,7 @@ struct ResolverState {
     fallback_lazy: bool,
     policies: Vec<PolicyGroup>,
     proxy_policies: Vec<PolicyGroup>,
+    system_uplinks: system::Uplinks,
     caches: cache::ResolverCaches,
     streams: Arc<StreamPool>,
     doh_sessions: Arc<StreamPool<doh::SessionSlot>>,
@@ -2676,6 +2677,7 @@ impl DnsService {
                 fallback_lazy: config.fallback_lazy_query,
                 policies,
                 proxy_policies,
+                system_uplinks: system::Uplinks::default(),
                 caches: cache::ResolverCaches::new(config),
                 streams: Arc::default(),
                 doh_sessions: Arc::default(),
@@ -2827,6 +2829,7 @@ impl DnsService {
     // A host network transition invalidates the addresses of the upstreams
     // themselves. The user-facing cache flush only clears client resolvers.
     pub(crate) fn reset_network(&self) {
+        self.resolver.system_uplinks.reset();
         self.resolver.caches.bootstrap.clear();
         self.clear_cache();
     }
@@ -3888,38 +3891,19 @@ impl ExchangeContext {
     }
 
     async fn exchange_system(&self, raw: &[u8]) -> Result<Vec<u8>, String> {
-        let mut servers = system::servers().await;
-        servers.retain(|addr| {
-            let ip = addr.ip();
-            Some(*addr) != self.resolver.listen && !self.resolver.fake_ranges.iter().flatten().any(|range| range.contains(ip))
-        });
-        if servers.is_empty() {
-            // As in Mihomo, use configured bootstrap servers when the OS only
-            // exposes the tunnel's own resolver or supplies no addresses.
-            return self.race_system_exchanges(self.resolver.default.iter().filter_map(|server| {
-                let ip = server.host.parse::<IpAddr>().ok()?;
-                let addr = SocketAddr::new(ip, server.port);
-                matches!(server.net, NameServerNet::Udp | NameServerNet::Tcp).then_some((server.net, addr))
-                    .filter(|(_, addr)| Some(*addr) != self.resolver.listen && !self.resolver.fake_ranges.iter().flatten().any(|range| range.contains(ip)))
-            }), raw).await;
-        }
-        self.race_system_exchanges(servers.into_iter().map(|addr| (NameServerNet::Udp, addr)), raw).await
-    }
-
-    async fn race_system_exchanges(
-        &self,
-        servers: impl IntoIterator<Item = (NameServerNet, SocketAddr)>,
-        raw: &[u8],
-    ) -> Result<Vec<u8>, String> {
+        let servers = self.resolver.system_uplinks.servers().await;
         let raw: Arc<[u8]> = raw.into();
         let mut pending = tokio::task::JoinSet::new();
-        for (net, addr) in servers {
+        for addr in servers {
+            if Some(addr) == self.resolver.listen || self.resolver.fake_ranges.iter().flatten().any(|range| range.contains(addr.ip())) {
+                continue;
+            }
             let query = raw.clone();
             pending.spawn(async move {
-                let mut reply = bootstrap_exchange(net, addr, &query).await.ok()?;
+                let mut reply = system_exchange_packet(NameServerNet::Udp, addr, &query).await.ok()?;
                 if reply.get(..2) != query.get(..2) { return None; }
-                if net == NameServerNet::Udp && reply.get(2).is_some_and(|flags| flags & 2 != 0) {
-                    reply = bootstrap_exchange(NameServerNet::Tcp, addr, &query).await.ok()?;
+                if reply.get(2).is_some_and(|flags| flags & 2 != 0) {
+                    reply = system_exchange_packet(NameServerNet::Tcp, addr, &query).await.ok()?;
                 }
                 let message = parse_message(&reply).ok()?;
                 (reply.get(..2) == query.get(..2) && message.completes_upstream_race()).then_some(reply)
@@ -4099,8 +4083,8 @@ async fn framed_round_trip(stream: &mut RouteStreamBox, query: &[u8]) -> Result<
     Ok(response)
 }
 
-/// Bootstrap UDP query to a `default-nameserver` (always a literal IP).
-async fn bootstrap_exchange(
+/// Query one discovered system DNS endpoint; a truncated UDP reply is retried on TCP.
+async fn system_exchange_packet(
     net: NameServerNet,
     addr: SocketAddr,
     raw: &[u8],
@@ -4122,11 +4106,13 @@ async fn bootstrap_exchange(
         .map_err(|e| format!("connect UDP {addr}: {e}"))?;
     socket.send(raw).await.map_err(|e| format!("send UDP: {e}"))?;
     let mut buf = vec![0u8; 4096];
-    let read = socket
-        .recv(&mut buf)
-        .await
-        .map_err(|e| format!("receive UDP: {e}"))?;
-    Ok(buf[..read].to_vec())
+    loop {
+        let read = socket.recv(&mut buf).await.map_err(|e| format!("receive UDP: {e}"))?;
+        if buf[..read].get(..2) == raw.get(..2) {
+            buf.truncate(read);
+            return Ok(buf);
+        }
+    }
 }
 
 /// Adapter so a boxed route stream can be passed to `wrap_stream`.
