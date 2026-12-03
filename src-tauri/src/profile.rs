@@ -167,9 +167,8 @@ impl NodeMetadata {
                 sniff_override_destination: mapping_get(value, "sniffer")
                     .and_then(|s| mapping_get(s, "override-destination"))
                     .and_then(Value::as_bool),
-                tun_route_address: mapping_get(value, "tun").and_then(|t| yaml_strings(mapping_get(t, "route-address"))),
-                tun_route_exclude_address: mapping_get(value, "tun")
-                    .and_then(|t| yaml_strings(mapping_get(t, "route-exclude-address"))),
+                tun_route_address: tun_config_prefixes(value, "route-address"),
+                tun_route_exclude_address: tun_config_prefixes(value, "route-exclude-address"),
             },
         }
     }
@@ -6659,11 +6658,13 @@ fn apply_settings(
             tun.insert(key("device"), Value::String(tun_settings.device.clone()));
         }
         let strings = |items: &[String]| Value::Sequence(items.iter().map(|item| Value::String(item.clone())).collect());
-        if let Some(items) = &tun_settings.route_address {
-            tun.insert(key("route-address"), strings(items));
-        }
-        if let Some(items) = &tun_settings.route_exclude_address {
-            tun.insert(key("route-exclude-address"), strings(items));
+        for (field, overrides) in [("route-address", &tun_settings.route_address),
+                                   ("route-exclude-address", &tun_settings.route_exclude_address)] {
+            if let Some(items) = overrides {
+                tun.remove(key(&format!("inet4-{field}")));
+                tun.remove(key(&format!("inet6-{field}")));
+                tun.insert(key(field), strings(items));
+            }
         }
         map.insert(key("tun"), Value::Mapping(tun));
     }
@@ -8364,6 +8365,16 @@ fn yaml_strings(value: Option<&Value>) -> Option<Vec<String>> {
         Value::Sequence(items) => Some(items.iter().filter_map(scalar).collect()),
         other => scalar(other).map(|text| vec![text]),
     }
+}
+
+fn tun_config_prefixes(value: &Value, key: &str) -> Option<Vec<String>> {
+    let tun = mapping_get(value, "tun")?;
+    let v4 = format!("inet4-{key}");
+    let v6 = format!("inet6-{key}");
+    let mut lists = [key, &v4, &v6].into_iter().filter_map(|name| yaml_strings(mapping_get(tun, name)));
+    let mut prefixes = lists.next()?;
+    prefixes.extend(lists.flatten());
+    Some(prefixes)
 }
 
 fn sniff_config_ports(value: &Value, protocol: &str) -> Option<Vec<String>> {
@@ -10141,6 +10152,24 @@ proxy-groups:
         assert!(!android.contains("route-address"), "{android}");
         let (desktop, _) = apply_settings("mixed-port: 7890\n", &settings, true).unwrap();
         assert!(desktop.contains("route-address"), "{desktop}");
+    }
+
+    #[test]
+    fn desktop_route_override_replaces_legacy_prefixes_and_follow_restores_them() {
+        let profile = "tun: {inet4-route-address: [10.0.0.0/8], inet6-route-address: ['2001:db8::/48'], inet4-route-exclude-address: [10.2.0.0/16]}";
+        let read = |yaml: &str| serde_yaml::from_str::<Value>(yaml).unwrap();
+        let merged = |items| {
+            let tun = TunSettings { route_address: items, ..TunSettings::default() };
+            let (yaml, _) = apply_settings(profile, &KernelSettings { tun, ..Default::default() }, true).unwrap();
+            read(&yaml)
+        };
+        let followed = merged(None);
+        assert_eq!(tun_config_prefixes(&followed, "route-address").unwrap(), ["10.0.0.0/8", "2001:db8::/48"]);
+        for items in [vec!["192.0.2.0/24".into()], vec![]] {
+            let overridden = merged(Some(items.clone()));
+            assert_eq!(tun_config_prefixes(&overridden, "route-address"), Some(items));
+            assert_eq!(tun_config_prefixes(&overridden, "route-exclude-address").unwrap(), ["10.2.0.0/16"]);
+        }
     }
 
     #[test]

@@ -942,11 +942,8 @@ impl GeodataRequirements {
 /// `tun:` block. The desktop runner (feature `desktop-tun`) creates the device
 /// and routes from it; the config loader only records and validates the shape.
 ///
-/// `stack: mips`, `mixed` and `gvisor` are all served by the in-tree userspace
-/// IP stack in [`crate::tunnel`]. The field keeps the requested name so evidence
-/// can state plainly that this is not the pinned MipsSoft/gVisor implementation;
-/// `system` (the OS stack) is rejected by name because this kernel terminates
-/// TCP/UDP itself.
+/// All accepted stack names use the in-tree userspace IP stack in
+/// [`crate::tunnel`]. The controller reports `system` as `mixed`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunConfig {
     pub enable: bool,
@@ -973,6 +970,10 @@ pub struct TunConfig {
     pub iproute2_rule_index: u32,
     pub route_address: Vec<String>,
     pub route_exclude_address: Vec<String>,
+    pub inet4_route_address: Vec<String>,
+    pub inet6_route_address: Vec<String>,
+    pub inet4_route_exclude_address: Vec<String>,
+    pub inet6_route_exclude_address: Vec<String>,
 }
 
 /// Pinned `tun.dns-mode`.
@@ -1021,6 +1022,10 @@ impl Default for TunConfig {
             iproute2_rule_index: 9000,
             route_address: Vec::new(),
             route_exclude_address: Vec::new(),
+            inet4_route_address: Vec::new(),
+            inet6_route_address: Vec::new(),
+            inet4_route_exclude_address: Vec::new(),
+            inet6_route_exclude_address: Vec::new(),
         }
     }
 }
@@ -1505,6 +1510,10 @@ fn parse_tun(
             "route-exclude-address" => {
                 tun.route_exclude_address = parse_tun_prefix_list(item, path, &label)?;
             }
+            "inet4-route-address" => tun.inet4_route_address = parse_tun_prefix_list(item, path, &label)?,
+            "inet6-route-address" => tun.inet6_route_address = parse_tun_prefix_list(item, path, &label)?,
+            "inet4-route-exclude-address" => tun.inet4_route_exclude_address = parse_tun_prefix_list(item, path, &label)?,
+            "inet6-route-exclude-address" => tun.inet6_route_exclude_address = parse_tun_prefix_list(item, path, &label)?,
             "file-descriptor" => {
                 return Err(ConfigError::Unsupported(format!(
                     "{path}: tun.file-descriptor is a Mihomo launch parameter; the Android host hands the VpnService fd as --tun-fd and desktop TUN is created by the kernel itself"
@@ -1512,7 +1521,7 @@ fn parse_tun(
             }
             other => {
                 return Err(ConfigError::Unsupported(format!(
-                    "{path}: tun.{other} is not implemented (accepted keys: enable, device, stack, mtu, auto-route, auto-detect-interface, strict-route, dns-hijack, dns-mode, inet6-address, iproute2-table-index, iproute2-rule-index, route-address, route-exclude-address)"
+                    "{path}: tun.{other} is not implemented (accepted keys: enable, device, stack, mtu, auto-route, auto-detect-interface, strict-route, dns-hijack, dns-mode, inet6-address, iproute2-table-index, iproute2-rule-index, route-address, route-exclude-address, inet4-route-address, inet6-route-address, inet4-route-exclude-address, inet6-route-exclude-address)"
                 )))
             }
         }

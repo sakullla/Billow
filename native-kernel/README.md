@@ -159,11 +159,16 @@ CLI's `--tun`. The kernel parses `tun` strictly (`enable`, `device`, `stack`,
 `mtu`, `auto-route`, `auto-detect-interface`, `strict-route`, `dns-hijack`,
 `dns-mode`, `inet6-address`, `iproute2-table-index` (default 2022; 0 and
 reserved 253/254/255 rejected), `iproute2-rule-index` (default 9000; 0
-rejected), `route-address`, `route-exclude-address`);
-`stack: mips|mixed|gvisor` is **recorded but served by this kernel's in-tree
-userspace IP stack** (not the pinned MipsSoft/gVisor implementation),
-`system`, unknown keys, non-53 `dns-hijack` entries and other unsupported
-values are named rejections, and an enabled block is no longer stripped for
+rejected), `route-address`, `route-exclude-address`, and the legacy
+`inet4-route-address`, `inet6-route-address`, `inet4-route-exclude-address` and
+`inet6-route-exclude-address`). The desktop runner combines all configured
+prefixes and applies inclusions and exclusions by actual IP family. The
+controller preserves the individual list keys. Billow's desktop settings show
+the combined profile ranges. An explicit settings override replaces all three
+spellings for that list.
+The kernel uses its in-tree userspace IP stack for `mips`, `mixed`, `gvisor`
+and `system`. The controller reports `system` as `mixed`. Unknown keys and
+non-53 `dns-hijack` entries are rejected. An enabled block is retained for
 desktop `Engine::Rust`. `dns-hijack` is parsed into an address-port set with
 pinned `ShouldHijackDns` matching (exact target, or an unspecified entry for
 any target on port 53); the device DNS addresses (`tun4+1:53`, `tun6+1:53`)

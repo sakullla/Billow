@@ -27,10 +27,12 @@ def read_headers(stream):
 
 
 class OriginProxy(socketserver.StreamRequestHandler):
+    connect_requests = {f"CONNECT {TARGET}:8081 HTTP/1.1"}
+
     def handle(self):
         self.connection.settimeout(3)
         first = self.rfile.readline(8192).decode().strip()
-        if first != f"CONNECT {TARGET}:8081 HTTP/1.1":
+        if first not in self.connect_requests:
             return
         read_headers(self.rfile)
         self.wfile.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
@@ -44,8 +46,8 @@ class OriginProxy(socketserver.StreamRequestHandler):
         self.wfile.write(f"HTTP/1.0 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
 
 
-def request(marker):
-    with socket.create_connection((TARGET, 8081), timeout=0.7) as client:
+def request(marker, target=TARGET):
+    with socket.create_connection((target, 8081), timeout=0.7) as client:
         client.sendall(f"GET /{marker} HTTP/1.0\r\nHost: local.r8.test\r\n\r\n".encode())
         with client.makefile("rb") as response:
             status = response.readline()

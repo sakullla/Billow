@@ -644,6 +644,21 @@ fn route_plan_follows_pinned_auto_route_and_exclusion() {
 }
 
 #[test]
+fn legacy_route_keys_plan_the_same_routes_and_cleanup_on_all_desktops() {
+    let parse = |fields: &str| load_config(&format!("tun:\n  enable: true\n{fields}"), "routes").unwrap().config.tun;
+    let legacy = parse("  inet6-route-address: [10.0.0.0/24]\n  route-address: [10.0.0.0/25]\n  inet4-route-address: ['2001:db8::/120']\n  inet4-route-exclude-address: [10.0.0.1/32]\n  inet6-route-exclude-address: ['2001:db8::1/128']");
+    let modern = parse("  route-address: [10.0.0.0/24, '2001:db8::/120']\n  route-exclude-address: [10.0.0.1/32, '2001:db8::1/128']");
+    for platform in [Platform::Linux, Platform::Macos, Platform::Windows] {
+        let plan = |tun| route_plan::plan(platform, "test0", tun, &addresses(), Some(&physical()), 1500).unwrap();
+        assert_eq!(plan(&legacy), plan(&modern), "{platform:?}");
+    }
+    for key in ["inet4-route-address", "inet6-route-address", "inet4-route-exclude-address", "inet6-route-exclude-address"] {
+        let error = load_config(&format!("tun: {{{key}: ['2001:db8::/129']}}"), "test").unwrap_err();
+        assert!(error.to_string().contains(key));
+    }
+}
+
+#[test]
 fn ipv6_false_and_custom_inet6_addresses_change_the_plan() {
     let yaml = format!(
         "mixed-port: {}\nipv6: false\ntun: {{enable: true, route-address: ['10.0.0.0/8']}}\nrules: ['MATCH,DIRECT']\n",

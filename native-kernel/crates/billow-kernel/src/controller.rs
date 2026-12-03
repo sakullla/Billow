@@ -1547,19 +1547,29 @@ fn configs_json(runtime: &crate::engine::RuntimeSnapshot, tun_enabled: bool, log
     object.insert("redir-port".into(), json!(0));
     object.insert("tproxy-port".into(), json!(0));
     object.insert("mixed-port".into(), json!(config.listen.port()));
-    object.insert(
-        "tun".into(),
-        json!({
-            "enable": tun_enabled,
-            "device": config.tun.device,
-            "stack": config.tun.stack,
-            "mtu": config.tun.mtu,
-            "auto-route": config.tun.auto_route,
-            "auto-detect-interface": config.tun.auto_detect_interface,
-            "strict-route": config.tun.strict_route,
-            "dns-hijack": config.tun.dns_hijack,
-        }),
-    );
+    let mut tun = json!({
+        "enable": tun_enabled,
+        "device": config.tun.device,
+        "stack": config.tun.stack,
+        "mtu": config.tun.mtu,
+        "auto-route": config.tun.auto_route,
+        "auto-detect-interface": config.tun.auto_detect_interface,
+        "strict-route": config.tun.strict_route,
+        "dns-hijack": config.tun.dns_hijack,
+    });
+    for (key, prefixes) in [
+        ("route-address", &config.tun.route_address),
+        ("route-exclude-address", &config.tun.route_exclude_address),
+        ("inet4-route-address", &config.tun.inet4_route_address),
+        ("inet6-route-address", &config.tun.inet6_route_address),
+        ("inet4-route-exclude-address", &config.tun.inet4_route_exclude_address),
+        ("inet6-route-exclude-address", &config.tun.inet6_route_exclude_address),
+    ] {
+        if !prefixes.is_empty() {
+            tun[key] = json!(prefixes);
+        }
+    }
+    object.insert("tun".into(), tun);
     object.insert(
         "tuic-server".into(),
         json!({"enable": false, "listen": "", "certificate": "", "private-key": ""}),

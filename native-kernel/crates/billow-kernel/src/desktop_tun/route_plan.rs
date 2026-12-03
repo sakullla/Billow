@@ -181,11 +181,12 @@ pub fn plan(
         Platform::Windows => plan_addresses_windows(&mut plan, &mut down, device, tun, addresses, mtu),
     }
     if tun.auto_route {
-        let mut v4 = route_ranges(&tun.route_address, false);
+        let includes: [&[String]; 3] = [&tun.route_address, &tun.inet4_route_address, &tun.inet6_route_address];
+        let mut v4 = route_ranges(includes, false);
         let mut v6 = if addresses.v6.is_empty() {
             Vec::new()
         } else {
-            route_ranges(&tun.route_address, true)
+            route_ranges(includes, true)
         };
         let v4_route_nonnempty = !v4.is_empty();
         let v6_route_nonempty = !v6.is_empty();
@@ -205,8 +206,11 @@ pub fn plan(
                 }
             }
         }
-        let v4_excludes = route_ranges(&tun.route_exclude_address, false);
-        let v6_excludes = route_ranges(&tun.route_exclude_address, true);
+        let excludes: [&[String]; 3] = [
+            &tun.route_exclude_address, &tun.inet4_route_exclude_address, &tun.inet6_route_exclude_address,
+        ];
+        let v4_excludes = route_ranges(excludes, false);
+        let v6_excludes = route_ranges(excludes, true);
         v4 = subtract_prefixes(&v4, &v4_excludes);
         v6 = subtract_prefixes(&v6, &v6_excludes);
         match platform {
@@ -234,9 +238,11 @@ fn push_unique(list: &mut Vec<String>, value: String) {
     }
 }
 
-fn route_ranges(prefixes: &[String], ipv6: bool) -> Vec<String> {
-    prefixes
-        .iter()
+// Mihomo combines the three lists before filtering by address family. A
+// valid IPv6 prefix in the legacy inet4 list still goes into the IPv6 table.
+fn route_ranges(lists: [&[String]; 3], ipv6: bool) -> Vec<String> {
+    lists.into_iter()
+        .flatten()
         .filter(|prefix| prefix.contains(':') == ipv6)
         .cloned()
         .collect()
@@ -602,34 +608,38 @@ fn mask_string(prefix: &IpNet) -> String {
 
 /// Subtract every exclude prefix from every range and return minimal CIDRs.
 pub fn subtract_prefixes(ranges: &[String], excludes: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    for range in ranges {
-        let Ok(prefix) = range.parse::<IpNet>() else {
-            continue;
-        };
-        let mut pieces = vec![prefix_range(&prefix)];
-        for exclude in excludes {
-            let Ok(exclude) = exclude.parse::<IpNet>() else {
-                continue;
-            };
-            let exclude = prefix_range(&exclude);
+    let mut pieces: Vec<_> = ranges.iter().filter_map(|r| r.parse::<IpNet>().ok())
+        .map(|net| prefix_range(&net)).collect();
+    if !excludes.is_empty() {
+        // sing-tun subtracts from the union, including overlaps between
+        // modern and legacy keys. Otherwise Linux may add the same route twice.
+        pieces.sort_unstable();
+        let mut merged = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            match (merged.last_mut(), piece) {
+                (Some(IntRange::V4(_, end)), IntRange::V4(lo, hi)) if lo <= end.saturating_add(1) => {
+                    *end = (*end).max(hi);
+                }
+                (Some(IntRange::V6(_, end)), IntRange::V6(lo, hi)) if lo <= end.saturating_add(1) => {
+                    *end = (*end).max(hi);
+                }
+                _ => merged.push(piece),
+            }
+        }
+        pieces = merged;
+        for exclude in excludes.iter().filter_map(|r| r.parse::<IpNet>().ok()) {
             let mut next = Vec::new();
+            let excluded = prefix_range(&exclude);
             for piece in pieces {
-                subtract_range(piece, exclude, &mut next);
+                subtract_range(piece, excluded, &mut next);
             }
             pieces = next;
-            if pieces.is_empty() {
-                break;
-            }
-        }
-        for piece in pieces {
-            out.extend(range_to_prefixes(piece));
         }
     }
-    out
+    pieces.into_iter().flat_map(range_to_prefixes).collect()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum IntRange {
     V4(u32, u32),
     V6(u128, u128),
