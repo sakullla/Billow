@@ -1755,14 +1755,9 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
             "tcp-concurrent" => tcp_concurrent = parse_bool(value, path, key)?,
             "find-process-mode" => {
                 let mode = parse_string(value, path, key)?;
-                find_process_mode = match mode.as_str() {
-                    "strict" => FindProcessMode::Strict,
-                    "always" => FindProcessMode::Always,
-                    "off" => FindProcessMode::Off,
-                    _ => return Err(ConfigError::InvalidValue(format!(
-                        "{path}: find-process-mode '{mode}' must be strict, always or off"
-                    ))),
-                };
+                find_process_mode = FindProcessMode::parse(&mode).ok_or_else(|| ConfigError::InvalidValue(format!(
+                    "{path}: find-process-mode '{mode}' must be strict, always or off"
+                )))?;
                 if !cfg!(any(windows, target_os = "macos", target_os = "android")) && find_process_mode != FindProcessMode::Off {
                     warnings.push(format!("find-process-mode '{mode}': system process lookup is currently available on Windows, macOS and the Android VPN host"));
                 }

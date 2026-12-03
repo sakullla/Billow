@@ -28,6 +28,7 @@ use crate::inbound::{self, HandshakeError, InboundAuth};
 use crate::outbound::tls::ClientTls;
 use crate::outbound::{self, DialError, DirectStage};
 use crate::proxies::{IpVersion, Protocol, Proxy};
+use crate::process::{FindProcessMode, LiveProcessMode};
 use crate::rules::{MatchInput, MatchStep, RuleMatch, RuleSet, Target};
 use crate::smart_udp::{TftpRequest, UdpFlow};
 
@@ -274,6 +275,7 @@ pub(crate) struct RuntimeSnapshot {
     pub(crate) geo_update: Arc<crate::geodata::update::GeoUpdater>,
     pub config: Arc<Config>,
     mode: Arc<AtomicU8>,
+    pub(crate) process_mode: Arc<LiveProcessMode>,
     pub rules: Arc<RuleSet>,
     pub providers: Arc<crate::provider::RuleProviders>,
     pub groups: Arc<GroupRegistry>,
@@ -332,6 +334,7 @@ impl RuntimeSnapshot {
         Self {
             config: Arc::new(config),
             mode: self.mode.clone(),
+            process_mode: self.process_mode.clone(),
             rules: self.rules.clone(),
             geo_update: self.geo_update.clone(),
             providers: self.providers.clone(),
@@ -479,6 +482,7 @@ pub(crate) struct ConfigPatch {
     pub ipv6: Option<bool>,
     pub log_level: Option<crate::logging::LogLevel>,
     pub mode: Option<RoutingMode>,
+    pub process_mode: Option<FindProcessMode>,
     pub unified_delay: Option<bool>,
     pub tun: Option<bool>,
     pub mixed_port: Option<u16>,
@@ -758,6 +762,9 @@ impl ControlCore {
         }
         if let Some(unified) = patch.unified_delay {
             runtime.groups.set_unified_delay(unified);
+        }
+        if let Some(process_mode) = patch.process_mode {
+            runtime.process_mode.set(process_mode);
         }
         if let Some(mode) = patch.mode {
             runtime.set_mode(mode);
@@ -1335,11 +1342,13 @@ fn build_runtime(
     let rules = RuleSet::compile(&config, providers.clone())?;
     let mode = config.mode.as_deref().and_then(RoutingMode::parse).unwrap_or(RoutingMode::Rule);
     let mode = Arc::new(AtomicU8::new(mode as u8));
+    let process_mode = Arc::new(LiveProcessMode::new(config.find_process_mode));
     if let Some(dns) = &dns {
         // `respect-rules`: DNS upstreams follow the rule set and proxy groups
         // through the same engine path as client sessions.
         dns.set_route(Arc::new(EngineRoute {
             mode: mode.clone(),
+            process_mode: process_mode.clone(),
             hosts: hosts.clone(),
             config: config.clone(),
             rules: rules.clone(),
@@ -1354,6 +1363,7 @@ fn build_runtime(
         skip_auth_prefixes: std::sync::RwLock::new(config.skip_auth_prefixes.clone()),
         config,
         mode,
+        process_mode,
         rules,
         providers,
         groups,
@@ -1738,6 +1748,7 @@ enum SessionOutcome {
 /// through the same rule set and group selection as a client session.
 struct EngineRoute {
     mode: Arc<AtomicU8>,
+    process_mode: Arc<LiveProcessMode>,
     hosts: Arc<HostsTable>,
     config: Arc<Config>,
     rules: Arc<RuleSet>,
@@ -1832,6 +1843,7 @@ impl EngineRoute {
         } else {
             let dns = self.dns()?;
             let policy = RuleDialPolicy {
+                process_mode: self.process_mode.get(),
                 config: &self.config, mode: current_mode(&self.mode), groups: &groups,
                 rules: &self.rules, hosts: &self.hosts, dns: Some(&dns),
             };
@@ -1932,12 +1944,14 @@ pub(crate) async fn rule_dial_plan(
 ) -> (RuleMatch, Result<DialPlan, GroupError>) {
     let runtime = &context.runtime;
     RuleDialPolicy {
+        process_mode: runtime.process_mode.get(),
         config: &runtime.config, mode: runtime.mode(), groups: &runtime.groups,
         rules: &runtime.rules, hosts: &runtime.hosts, dns: runtime.dns.as_ref(),
     }.evaluate(target).await
 }
 
 struct RuleDialPolicy<'a> {
+    process_mode: FindProcessMode,
     config: &'a Config,
     mode: RoutingMode,
     groups: &'a GroupRegistry,
@@ -1969,8 +1983,7 @@ impl RuleDialPolicy<'_> {
     }
 
     async fn evaluate(&self, target: &mut Target) -> (RuleMatch, Result<DialPlan, GroupError>) {
-        use crate::config::FindProcessMode;
-        let process_mode = self.config.find_process_mode;
+        let process_mode = self.process_mode;
         let process_available = crate::process::available();
         let groups = self.groups;
         if process_available && process_mode == FindProcessMode::Always && !target.process_checked {
@@ -2352,12 +2365,8 @@ async fn serve_request(
     target.in_user = request.auth_user.take();
     let resolve = async {
         match entry.proxy {
-            Some(action) => {
-                if crate::process::available() && config.find_process_mode == crate::config::FindProcessMode::Always {
-                    lookup_process(&mut target).await;
-                }
-                (forced_action(action), context.runtime.groups.resolve_dial_plan(action, &target, true, false))
-            }
+            // A listener with an explicit proxy bypasses rule and process lookup.
+            Some(action) => (forced_action(action), context.runtime.groups.resolve_dial_plan(action, &target, true, false)),
             None => rule_dial_plan(context, &mut target).await,
         }
     };

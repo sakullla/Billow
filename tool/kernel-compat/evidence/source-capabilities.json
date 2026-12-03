@@ -29,10 +29,11 @@
       "source": "config/config.go:405",
       "nested": null,
       "rustMapping": {
-        "status": "partial",
-        "reason": "recorded; 0 disables the alias (Mihomo meaning), and an all-zero listener set fails by name instead of binding an ephemeral port",
+        "status": "implemented",
+        "reason": "An independent HTTP listener accepts CONNECT and forward requests with DEFAULT-HTTP routing identity. Zero disables the listener, including through PATCH /configs.",
         "evidence": [
-          "tests/config.rs"
+          "tests/controller.rs",
+          "tool/kernel-compat/inbound-ports.py"
         ]
       }
     },
@@ -44,9 +45,11 @@
       "nested": null,
       "rustMapping": {
         "status": "implemented",
-        "reason": "legacy alias for mixed-port with a warning",
+        "reason": "SOCKS4/4a and SOCKS5 CONNECT, UDP ASSOCIATE and address-framed UDP on the configured port use DEFAULT-SOCKS routing identity.",
         "evidence": [
-          "tests/config.rs"
+          "tests/controller.rs",
+          "tests/protocols.rs",
+          "tool/kernel-compat/inbound-ports.py"
         ]
       }
     },
@@ -80,10 +83,11 @@
       "nested": null,
       "rustMapping": {
         "status": "implemented",
+        "reason": "Mixed TCP accepts HTTP, SOCKS4/4a CONNECT and SOCKS5. SOCKS5 datagrams use the configured UDP port or a negotiated relay.",
         "evidence": [
-          "tests/config.rs",
           "tests/sessions.rs",
-          "tests/mihomo_peers.rs"
+          "tests/protocols.rs",
+          "tool/kernel-compat/inbound-ports.py"
         ]
       }
     },
@@ -265,9 +269,11 @@
       "nested": null,
       "rustMapping": {
         "status": "implemented",
+        "reason": "The console level applies at startup and after PATCH or profile reload. An open /logs subscription has its own threshold. YAML also accepts the Billow warn alias.",
         "evidence": [
-          "tests/config.rs",
-          "crates/billow-kernel-cli/tests/cli.rs"
+          "crates/billow-kernel/tests/controller.rs::log_level_patch_is_per_kernel_and_only_committed_with_a_valid_patch",
+          "crates/billow-kernel/tests/ios_log_stream.rs",
+          "tool/kernel-compat/log-runtime.mjs"
         ]
       }
     },
@@ -515,10 +521,11 @@
       },
       "nested": null,
       "rustMapping": {
-        "status": "partial",
-        "reason": "false accepted; true is rejected by name because no geodata download scheduler is implemented (provider updates are available through the API)",
+        "status": "implemented",
+        "reason": "Opt-in scheduler refreshes referenced databases, checks their age on start and cancels retired downloads on reload or stop.",
         "evidence": [
-          "tests/config.rs"
+          "tests/config.rs",
+          "tool/kernel-compat/geodata-update.mjs"
         ]
       }
     },
@@ -533,10 +540,11 @@
       },
       "nested": null,
       "rustMapping": {
-        "status": "partial",
-        "reason": "parsed; only has an effect with geo-auto-update, which is rejected when true",
+        "status": "implemented",
+        "reason": "Hours between updates, default 24. Zero disables the timer. Expired files can refresh immediately.",
         "evidence": [
-          "tests/config.rs"
+          "tests/config.rs",
+          "tool/kernel-compat/geodata-update.mjs"
         ]
       }
     },
@@ -618,8 +626,12 @@
       },
       "nested": null,
       "rustMapping": {
-        "status": "unimplemented",
-        "reason": "not recorded by the Rust kernel; treat as unimplemented (T4/T5 scope)"
+        "status": "partial",
+        "reason": "Profile loading and PATCH /configs support strict, always and off. Windows, macOS and the Android VPN host can identify local socket owners. Linux and iOS do not implement socket-owner lookup.",
+        "evidence": [
+          "tool/kernel-compat/process-mode.py",
+          "tests/controller.rs::process_mode_survives_listener_replacement_and_failed_patches"
+        ]
       }
     },
     {
@@ -2177,10 +2189,12 @@
         ]
       },
       "rustMapping": {
-        "status": "partial",
-        "reason": "mapping is accepted with a warning; no downloader runs and geo-auto-update: true is rejected",
+        "status": "implemented",
+        "reason": "Four source URLs cover bootstrap, reload repair, and manual or scheduled refresh. Validation precedes disk and live matcher replacement.",
         "evidence": [
-          "tests/config.rs::unknown_top_level_keys_are_ignored_like_mihomo"
+          "tests/resources.rs::geo_repair_commits_validated_files_only_after_successful_start_or_reload",
+          "tests/resources.rs::downloaded_country_and_asn_route_from_committed_files",
+          "tool/kernel-compat/geodata-update.mjs"
         ]
       }
     },
@@ -14162,9 +14176,9 @@
     "note": "rustMapping on each entry comes from that file; partial entries name the options they reject, unimplemented entries are rejected at load time and are never compatible."
   },
   "coverage": {
-    "mapped": 60,
-    "partial": 39,
-    "unimplemented": 56,
+    "mapped": 64,
+    "partial": 36,
+    "unimplemented": 55,
     "total": 155,
     "note": "mapped counts only entries the Rust kernel implements and tests observe; partial and unimplemented entries are not compatibility claims."
   }

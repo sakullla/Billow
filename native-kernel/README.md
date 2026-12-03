@@ -334,9 +334,9 @@ are handled explicitly: for the desktop Rust engine the `tun` block is kept
 it stripped and the Android fd arrives as `--tun-fd`; a `tun` block that reaches
 the loader is validated strictly, and only a launch with `--tun` (feature
 `desktop-tun`) creates a device, `geox-url` selects the database sources, `port: 0`/`socks-port: 0`/`redir-port: 0`/
-`tproxy-port: 0` are inert disabled listeners,
-`tcp-concurrent`, `find-process-mode: off` and the global keep-alive keys are
-accepted with a warning that their tuning is not applied, the controller keys
+`tproxy-port: 0` are inert disabled listeners.
+`tcp-concurrent` and the global keep-alive keys configure outbound TCP.
+`find-process-mode` controls socket-owner lookup. The controller keys
 load (T25), and `hosts`/`dns` load through the T22 runtime (see
 [DNS and hosts](#dns-and-hosts-t22)). `proxy-groups` is implemented by T23
 (see [Proxy groups](#proxy-groups-t23)); `tests/resources.rs` keeps the
@@ -429,9 +429,13 @@ private-CA case is covered
 by `tests/protocols.rs::custom_ca_roots_are_installed_for_outbound_tls`; the
 T27 identity cases are `fingerprint_pins_the_leaf_certificate` and
 `name_cert_verify_checks_the_configured_name`.
-Process rules match metadata supplied by the embedding host
-(`Target::with_process`); the mixed inbound has no process lookup, and
-`find-process-mode` remains T6/T22 scope.
+Process rules accept metadata supplied by the embedding host (`Target::with_process`).
+Windows, macOS and the Android VPN host can also look up the owner of a local socket.
+`find-process-mode: strict` performs that lookup when a process rule needs it.
+`always` requests it before routing and `off` disables lookup. Listeners
+with a fixed `proxy` bypass this lookup. A controller
+`PATCH /configs` changes the policy for new routing decisions. Existing TCP
+connections keep their route.
 
 Example:
 
@@ -762,7 +766,7 @@ Implemented endpoints (statuses and JSON shapes follow pinned v1.19.34):
 | --- | --- | --- |
 | `/` | GET | `{"hello":"mihomo"}` |
 | `/version` | GET | `{"meta":false,"version":"<crate version>"}` (the boolean shape is pinned; the string is this kernel's version, not an upstream claim) |
-| `/configs` | GET/PATCH/PUT | GET reports `mixed-port`, `tun.enable`, `mode`, `log-level`, `ipv6`, `authentication`, and geodata fields. PATCH updates the routing mode, log level, IPv6 dial policy, unified delay, inbound auth exceptions, HTTP/SOCKS/mixed listeners and desktop `tun.enable`. PUT with `payload` reloads the profile and its DNS listener settings |
+| `/configs` | GET/PATCH/PUT | GET reports `mixed-port`, `tun.enable`, `mode`, `log-level`, `ipv6`, `authentication`, and geodata fields. PATCH updates routing and process lookup modes, log level, IPv6 dial policy, unified delay, inbound auth exceptions, HTTP/SOCKS/mixed listeners and desktop `tun.enable`. PUT with `payload` reloads the profile and its DNS listener settings |
 | `/proxies` | GET | `proxies` map: `DIRECT`/`REJECT`/`REJECT-DROP`, inline proxies, groups; provider nodes stay under `/providers/proxies` |
 | `/proxies/:name` | GET/PUT/DELETE | detail, selector update, clear `url-test`/`fallback` fixed member (a Selector answers 400 like pinned) |
 | `/proxies/:name/delay` | GET | `timeout` required, `url`/`expected` parsed; 400/404/503/504 match pinned |
@@ -1134,7 +1138,7 @@ reported as compatible.
 ### Not implemented
 
 Configuration-plane gaps not claimed by T24 (each is rejected with the key or
-value named): `find-process-mode` (T22/T6 process lookup),
+value named):
 `external-controller-pipe`/`external-controller-routing-mark`, `external-ui*`,
 `listeners`/`tunnels`, the top-level `interface-name` and `routing-mark`,
 `geo-auto-update: true`,

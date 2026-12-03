@@ -1,8 +1,10 @@
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::config::NetworkKind;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
 pub enum FindProcessMode {
     #[default]
     Strict,
@@ -11,12 +13,39 @@ pub enum FindProcessMode {
 }
 
 impl FindProcessMode {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        [Self::Strict, Self::Always, Self::Off]
+            .into_iter()
+            .find(|mode| value.eq_ignore_ascii_case(mode.as_str()))
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Strict => "strict",
             Self::Always => "always",
             Self::Off => "off",
         }
+    }
+}
+
+/// Shared by the listener and DNS routing paths of one configuration generation.
+pub(crate) struct LiveProcessMode(AtomicU8);
+
+impl LiveProcessMode {
+    pub(crate) fn new(mode: FindProcessMode) -> Self {
+        Self(AtomicU8::new(mode as u8))
+    }
+
+    pub(crate) fn get(&self) -> FindProcessMode {
+        match self.0.load(Ordering::Relaxed) {
+            n if n == FindProcessMode::Always as u8 => FindProcessMode::Always,
+            n if n == FindProcessMode::Off as u8 => FindProcessMode::Off,
+            _ => FindProcessMode::Strict,
+        }
+    }
+
+    pub(crate) fn set(&self, mode: FindProcessMode) {
+        self.0.store(mode as u8, Ordering::Relaxed);
     }
 }
 

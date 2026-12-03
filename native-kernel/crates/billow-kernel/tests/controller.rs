@@ -2320,6 +2320,28 @@ fn hostless_controller_address_binds_all_interfaces() {
 }
 
 #[test]
+fn process_mode_survives_listener_replacement_and_failed_patches() {
+    let harness = Harness::start("external-controller: 127.0.0.1:0\nfind-process-mode: OfF\n");
+    let setting = || harness.request("GET", "/configs", &[], "").json()["find-process-mode"].clone();
+    let patch = |body: serde_json::Value| harness.request("PATCH", "/configs", &[], &body.to_string()).status;
+
+    assert_eq!(setting(), "off");
+    assert_eq!(patch(serde_json::json!({"find-process-mode": "AlWaYs"})), 204);
+    assert_eq!(patch(serde_json::json!({"port": free_port()})), 204);
+    assert_eq!(setting(), "always");
+
+    let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy_port = busy.local_addr().unwrap().port();
+    assert_eq!(patch(serde_json::json!({"find-process-mode": "off", "port": busy_port})), 400);
+    assert_eq!(patch(serde_json::json!({"find-process-mode": false})), 400);
+    assert_eq!(patch(serde_json::json!({"find-process-mode": null})), 204);
+    assert_eq!(setting(), "always");
+
+    assert_eq!(patch(serde_json::json!({"port": 0, "find-process-mode": "Strict"})), 204);
+    assert_eq!(setting(), "strict");
+}
+
+#[test]
 fn standard_ports_can_be_enabled_and_disabled_without_losing_the_controller() {
     let harness = Harness::start("external-controller: 127.0.0.1:0\n");
     assert_eq!(harness.kernel.listen_addr().port(), 0);
