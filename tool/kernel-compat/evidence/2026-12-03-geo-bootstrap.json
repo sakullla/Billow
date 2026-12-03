@@ -1,0 +1,366 @@
+{
+  "implementation": "a317f932d9b2fcee5b854293d200a62e91614783",
+  "previousImplementation": "c8c4ad9",
+  "reference": "Mihomo v1.19.34",
+  "upstream": [
+    "https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/component/geodata/init.go",
+    "https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/component/updater/update_geo.go"
+  ],
+  "sha256": {
+    "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+    "previousRust": "a6e3d1cba7818f6f255b875181b562320dee31cdb210c87dd9b9a33db036ea72",
+    "macOS": "c17525aeb6b9d7a77a611cf9472be4f2d83067b18bae4fd897b50a534f81def0",
+    "iOSSimulator": "c8f5f7403a84f6fc96fbbaa18b30b627268ddacb41b26a335bef6fc83b90b47b"
+  },
+  "command": "node tool/kernel-compat/geodata-update.mjs <binary> [--mihomo | --ios-simulator <UDID>]",
+  "platforms": "Mihomo and the prior Rust CLI ran on macOS arm64. Both current Rust CLIs are optimized. iOS 27 arm64 used simctl spawn --standalone.",
+  "scenarios": "Loopback HTTP origin and geox-url upstream. Observe actual proxied HTTP payloads reached by a GEOSITE domain and GEOIP IP. Start with missing, corrupted, or valid databases. POST manual updates with valid, malformed and valid bytes, checking disk and routes. Separately backdate the on-disk files with geo-auto-update enabled. SourceMatches verifies all four controller URLs.",
+  "results": {
+    "mihomo": {
+      "missing": {
+        "ready": true,
+        "intervalHours": 1,
+        "sourcesMatch": true,
+        "routes": {
+          "old": true,
+          "next": false,
+          "ip": true
+        },
+        "startupFetches": [
+          "/geoip",
+          "/geosite"
+        ]
+      },
+      "corrupt": {
+        "ready": true,
+        "intervalHours": 1,
+        "sourcesMatch": true,
+        "routes": {
+          "old": true,
+          "next": false,
+          "ip": true
+        },
+        "startupFetches": [
+          "/geosite"
+        ]
+      },
+      "manual": {
+        "ready": true,
+        "intervalHours": 1,
+        "sourcesMatch": true,
+        "routes": {
+          "old": true,
+          "next": false,
+          "ip": true
+        },
+        "startupFetches": [],
+        "next": {
+          "status": 204,
+          "hits": [
+            "/geoip",
+            "/geosite"
+          ],
+          "routes": {
+            "old": false,
+            "next": true,
+            "ip": true
+          },
+          "file": "next"
+        },
+        "bad": {
+          "status": 500,
+          "hits": [
+            "/geoip",
+            "/geosite"
+          ],
+          "routes": {
+            "old": false,
+            "next": true,
+            "ip": true
+          },
+          "file": "next"
+        },
+        "old": {
+          "status": 204,
+          "hits": [
+            "/geoip",
+            "/geosite"
+          ],
+          "routes": {
+            "old": true,
+            "next": false,
+            "ip": true
+          },
+          "file": "old"
+        }
+      },
+      "expired": {
+        "ready": true,
+        "intervalHours": 1,
+        "sourcesMatch": true,
+        "routes": {
+          "old": false,
+          "next": true,
+          "ip": true
+        },
+        "startupFetches": [
+          "/geoip",
+          "/geosite"
+        ]
+      }
+    },
+    "previousRust": {
+      "missing": {
+        "ready": false,
+        "hits": []
+      },
+      "corrupt": {
+        "ready": false,
+        "hits": []
+      },
+      "manual": {
+        "ready": true,
+        "intervalHours": null,
+        "sourcesMatch": false,
+        "routes": {
+          "old": true,
+          "next": false,
+          "ip": true
+        },
+        "startupFetches": [],
+        "next": {
+          "status": 404,
+          "hits": [],
+          "routes": {
+            "old": true,
+            "next": false,
+            "ip": true
+          },
+          "file": "old"
+        },
+        "bad": {
+          "status": 404,
+          "hits": [],
+          "routes": {
+            "old": true,
+            "next": false,
+            "ip": true
+          },
+          "file": "old"
+        },
+        "old": {
+          "status": 404,
+          "hits": [],
+          "routes": {
+            "old": true,
+            "next": false,
+            "ip": true
+          },
+          "file": "old"
+        }
+      },
+      "expired": {
+        "ready": false,
+        "hits": []
+      }
+    },
+    "macOS": {
+      "missing": {
+        "ready": true,
+        "intervalHours": 1,
+        "sourcesMatch": true,
+        "routes": {
+          "old": true,
+          "next": false,
+          "ip": true
+        },
+        "startupFetches": [
+          "/geoip",
+          "/geosite"
+        ]
+      },
+      "corrupt": {
+        "ready": true,
+        "intervalHours": 1,
+        "sourcesMatch": true,
+        "routes": {
+          "old": true,
+          "next": false,
+          "ip": true
+        },
+        "startupFetches": [
+          "/geosite"
+        ]
+      },
+      "manual": {
+        "ready": true,
+        "intervalHours": 1,
+        "sourcesMatch": true,
+        "routes": {
+          "old": true,
+          "next": false,
+          "ip": true
+        },
+        "startupFetches": [],
+        "next": {
+          "status": 404,
+          "hits": [],
+          "routes": {
+            "old": true,
+            "next": false,
+            "ip": true
+          },
+          "file": "old"
+        },
+        "bad": {
+          "status": 404,
+          "hits": [],
+          "routes": {
+            "old": true,
+            "next": false,
+            "ip": true
+          },
+          "file": "old"
+        },
+        "old": {
+          "status": 404,
+          "hits": [],
+          "routes": {
+            "old": true,
+            "next": false,
+            "ip": true
+          },
+          "file": "old"
+        }
+      },
+      "expired": {
+        "ready": false,
+        "hits": []
+      }
+    },
+    "iOSSimulator": {
+      "missing": {
+        "ready": true,
+        "intervalHours": 1,
+        "sourcesMatch": true,
+        "routes": {
+          "old": true,
+          "next": false,
+          "ip": true
+        },
+        "startupFetches": [
+          "/geoip",
+          "/geosite"
+        ]
+      },
+      "corrupt": {
+        "ready": true,
+        "intervalHours": 1,
+        "sourcesMatch": true,
+        "routes": {
+          "old": true,
+          "next": false,
+          "ip": true
+        },
+        "startupFetches": [
+          "/geosite"
+        ]
+      },
+      "manual": {
+        "ready": true,
+        "intervalHours": 1,
+        "sourcesMatch": true,
+        "routes": {
+          "old": true,
+          "next": false,
+          "ip": true
+        },
+        "startupFetches": [],
+        "next": {
+          "status": 404,
+          "hits": [],
+          "routes": {
+            "old": true,
+            "next": false,
+            "ip": true
+          },
+          "file": "old"
+        },
+        "bad": {
+          "status": 404,
+          "hits": [],
+          "routes": {
+            "old": true,
+            "next": false,
+            "ip": true
+          },
+          "file": "old"
+        },
+        "old": {
+          "status": 404,
+          "hits": [],
+          "routes": {
+            "old": true,
+            "next": false,
+            "ip": true
+          },
+          "file": "old"
+        }
+      },
+      "expired": {
+        "ready": false,
+        "hits": []
+      }
+    }
+  },
+  "mmdb": {
+    "fixture": "Packaged Country.mmdb and ASN.mmdb, real gzip downloads from local HTTP origins. Repair a geoip.metadb alias, commit both files and check byte equality and routing of 1.1.1.1 (ASN), 223.5.5.5 (country) and 127.0.0.1 (fallthrough).",
+    "validation": "BILLOW_MMDB_DIR=<unpacked databases> cargo test --manifest-path native-kernel/Cargo.toml --locked -p billow-kernel --test resources -- --ignored"
+  },
+  "memory": {
+    "method": "macOS arm64 /usr/bin/time -l <release CLI> config.yaml --wait-ms 50 --print-groups. GEOIP,CN selects the packaged Country.mmdb. First start fetches gzip via local HTTP, second uses the verified file. Repeat with 64 MiB of zero padding before the metadata marker, keeping its lookup tree and data records. Verify SHA-256 of the installed file after each run. One measurement per case.",
+    "observations": [
+      {
+        "source": "download",
+        "databaseBytes": 8505514,
+        "gzipBytes": 4218388,
+        "maxRssBytes": 18186240,
+        "peakFootprintBytes": 7553576
+      },
+      {
+        "source": "local",
+        "databaseBytes": 8505514,
+        "gzipBytes": 4218388,
+        "maxRssBytes": 17989632,
+        "peakFootprintBytes": 7537168
+      },
+      {
+        "source": "download",
+        "databaseBytes": 75614378,
+        "gzipBytes": 4284284,
+        "maxRssBytes": 18104320,
+        "peakFootprintBytes": 7438864
+      },
+      {
+        "source": "local",
+        "databaseBytes": 75614378,
+        "gzipBytes": 4284284,
+        "maxRssBytes": 17891328,
+        "peakFootprintBytes": 7422480
+      }
+    ]
+  },
+  "validation": {
+    "rustKernelTestsPassed": 512,
+    "packagedMmdbTestsPassed": 2,
+    "cliTestsPassed": 26,
+    "frontendTestsPassed": 548,
+    "frontendProductionBuild": "passed",
+    "inventoryTestsPassed": 10,
+    "targetCheck": "aarch64-apple-ios with ios-vpn"
+  },
+  "limits": [
+    "Scheduled updates of already-valid GEO files and POST /configs/geo remain open. Only startup and configuration reload repair are implemented.",
+    "The memory workload measures file-backed MMDB download in an optimized standalone desktop CLI. It does not measure DAT matcher compilation or a physical iPhone Packet Tunnel."
+  ]
+}
