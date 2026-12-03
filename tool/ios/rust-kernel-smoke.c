@@ -60,6 +60,15 @@ static int64_t on_write(void *ctx, void *packet, uint32_t length) {
     return 0;
 }
 
+static int64_t on_write_batch(void *ctx, const void *const *packets,
+                              const uint32_t *lengths, uint32_t count) {
+    if (!packets || !lengths || count == 0 || count > 32) return -1;
+    for (uint32_t i = 0; i < count; ++i) {
+        on_write(ctx, (void *)packets[i], lengths[i]);
+    }
+    return 0;
+}
+
 static uint16_t ip_checksum(const uint8_t *bytes, size_t length) {
     uint32_t sum = 0;
     for (size_t index = 0; index + 1 < length; index += 2) {
@@ -187,7 +196,7 @@ int main(int argc, char **argv) {
     port.stop = NULL;
     billow_ios_vpn_set_home(dir);
     home = strdup(dir);
-    rc = billow_ios_vpn_start(&port, (void *)1, home, &error);
+    rc = billow_ios_vpn_start_batch(on_write_batch, (void *)1, home, &error);
     CHECK(rc == 0, "start with a real configuration");
     if (rc != 0) {
         printf("start failed: %s\n", error != NULL ? error : "(no error)");

@@ -19,6 +19,9 @@ extern "C" {
 // Returns 0 on success; on failure *errOut is a Go-allocated message released
 // with billow_mihomo_free.
 int GoMihomoStart(char *home, uintptr_t writeCB, uintptr_t checkCB, void *ctx, char **errOut);
+// Batch callback signature: (ctx, const void *const *packets, const uint32_t
+// *lengths, uint32_t count) -> int64_t. Return 0 for whole-batch success.
+int GoMihomoStartBatch(char *home, uintptr_t writeCB, uintptr_t checkCB, void *ctx, char **errOut);
 int GoMihomoVersion(char *buf, int size);
 int GoMihomoReload(char **errOut);
 int GoMihomoNetworkChanged(void);

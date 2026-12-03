@@ -31,7 +31,7 @@ int32_t billow_rust_kernel_version(char *buf, int size) {
     return 0;
 }
 void billow_rust_kernel_set_home(const char *home) { (void)home; }
-int32_t billow_rust_kernel_start(void *ctx, char *home, billow_rust_write_fn write, char **error) {
+int32_t billow_rust_kernel_start(void *ctx, char *home, billow_write_batch_fn write, char **error) {
     (void)ctx; (void)home; (void)write;
     if (error != NULL) {
         // Caller releases with free().
@@ -92,12 +92,8 @@ int32_t billow_rust_kernel_version(char *buf, int size) {
 
 void billow_rust_kernel_set_home(const char *home) { billow_ios_vpn_set_home(home); }
 
-int32_t billow_rust_kernel_start(void *ctx, char *home, billow_rust_write_fn write, char **error) {
-    rust_tunnel_port_t port;
-    port.start = 0;
-    port.write = (int64_t (*)(void *, void *, uint32_t))write;
-    port.stop = 0;
-    return billow_ios_vpn_start(&port, ctx, home, error);
+int32_t billow_rust_kernel_start(void *ctx, char *home, billow_write_batch_fn write, char **error) {
+    return billow_ios_vpn_start_batch(write, ctx, home, error);
 }
 
 int32_t billow_rust_kernel_write(const void *packet, uint32_t length) {

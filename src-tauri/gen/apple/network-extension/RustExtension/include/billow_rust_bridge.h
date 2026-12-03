@@ -14,9 +14,6 @@ extern "C" {
 
 // The libapp.a entry points (billow_ios_vpn_*) are declared there.
 
-// C-side egress callback type (RustKernelBridge.c).
-typedef int64_t (*billow_rust_write_fn)(void *ctx, void *packet, uint32_t length);
-
 // Shims implemented by RustKernelBridge.c (linked path calls libapp.a, the
 // unlinked path reports the kernel as absent). Declared here so Swift sees
 // them through the bridging header as ordinary C functions.
@@ -26,7 +23,7 @@ int32_t billow_rust_kernel_ipv6_enabled(void);
 int32_t billow_rust_kernel_version(char *buf, int size);
 // Records the App Group version directory for billow_rust_kernel_selected.
 void billow_rust_kernel_set_home(const char *home);
-int32_t billow_rust_kernel_start(void *ctx, char *home, billow_rust_write_fn write, char **error);
+int32_t billow_rust_kernel_start(void *ctx, char *home, billow_write_batch_fn write, char **error);
 // Feeds one bare IP packet (legacy framing is supported by the Rust kernel).
 int32_t billow_rust_kernel_write(const void *packet, uint32_t length);
 int32_t billow_rust_kernel_write_batch(const void *batch, billow_ios_visit_batch_fn visit);

@@ -6261,6 +6261,135 @@ async fn anytls_setup_tracks_two_pool_hits_and_reconnect_after_carrier_loss() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anytls_chain_reuses_one_carrier_for_tcp_and_uot_only_on_the_same_route() {
+    use billow_kernel::outbound::{anytls, dial_chain, tls::ClientTls, udp::AnytlsUot, DialSetup, Target};
+    use billow_kernel::proxies::{parse_proxies, Protocol, Proxy};
+
+    let (listener, address) = spawn_tcp().await;
+    let acceptor = tls_acceptor(&require_cert("anytls-route"));
+    let handshakes = Arc::new(AtomicU64::new(0));
+    let count = handshakes.clone();
+    let target = Target { host: "example.test".into(), port: 443 };
+    let destination = anytls::write_destination(&target);
+    let magic = anytls::write_destination(&Target { host: anytls::UOT_MAGIC.into(), port: 0 });
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let (count, destination, magic) = (count.clone(), destination.clone(), magic.clone());
+            tokio::spawn(async move {
+                let mut carrier = acceptor.accept(tcp).await.unwrap();
+                let mut opening = [0; 34];
+                carrier.read_exact(&mut opening).await.unwrap();
+                assert_eq!(opening.as_slice(), anytls::hello("route-test"));
+                count.fetch_add(1, Ordering::SeqCst);
+                let mut need_destination = false;
+                let mut need_uot_request = false;
+                while let Ok(cmd) = carrier.read_u8().await {
+                    let sid = carrier.read_u32().await.unwrap();
+                    let len = carrier.read_u16().await.unwrap();
+                    let mut bytes = vec![0; usize::from(len)];
+                    carrier.read_exact(&mut bytes).await.unwrap();
+                    match cmd {
+                        1 => need_destination = true, // SYN
+                        2 if need_destination => {
+                            need_destination = false;
+                            need_uot_request = bytes == magic;
+                            assert!(need_uot_request || bytes == destination);
+                        }
+                        2 if need_uot_request => {
+                            need_uot_request = false;
+                            assert_eq!(bytes[0], 1);
+                            assert_eq!(&bytes[1..], destination);
+                        }
+                        2 if bytes == b"close-carrier" => return,
+                        2 => {
+                            carrier.write_u8(cmd).await.unwrap();
+                            carrier.write_u32(sid).await.unwrap();
+                            carrier.write_u16(len).await.unwrap();
+                            carrier.write_all(&bytes).await.unwrap();
+                            carrier.flush().await.unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+
+    let (hop_a, log_a) = socks5_peer("user", "pwd").await;
+    let (hop_b, log_b) = socks5_peer("user", "pwd").await;
+    let nodes = format!(
+        "- {{name: exit, type: anytls, server: 127.0.0.1, port: {}, password: route-test, udp: true, skip-cert-verify: true}}\n\
+         - {{name: A, type: socks5, server: 127.0.0.1, port: {hop_a}, username: user, password: pwd}}\n\
+         - {{name: B, type: socks5, server: 127.0.0.1, port: {hop_b}, username: user, password: pwd}}",
+        address.port()
+    );
+    let parse = |yaml: &str| parse_proxies(&serde_yaml::from_str(yaml).unwrap()).unwrap();
+    let proxies = parse(&nodes);
+    let (exit, a, b) = (&proxies[0], &proxies[1], &proxies[2]);
+    let tls = ClientTls::new(&[]);
+    let timeout = Duration::from_secs(3);
+    async fn echo(chain: &[&Proxy], target: &Target, tls: &ClientTls, expected: DialSetup) {
+        let mut stream = dial_chain(chain, target, Duration::from_secs(3), tls).await.unwrap();
+        assert_eq!(stream.setup, expected);
+        stream.stream.write_all(b"tcp").await.unwrap();
+        stream.stream.flush().await.unwrap();
+        let mut bytes = [0; 3];
+        stream.stream.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"tcp");
+    }
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        echo(&[exit, a], &target, &tls, DialSetup::Unknown).await;
+        let Protocol::Anytls(option) = &exit.protocol else { unreachable!() };
+        let (mut reader, mut writer) = AnytlsUot::connect(option, &target, &[exit, a], timeout, &tls)
+            .await.unwrap().into_halves();
+        writer.send(b"uot").await.unwrap();
+        let mut bytes = [0; 8];
+        let (received, len) = reader.recv(&mut bytes).await.unwrap().unwrap();
+        assert_eq!(received, target);
+        assert_eq!(&bytes[..len], b"uot");
+        drop((reader, writer));
+        echo(&[exit, a], &target, &tls, DialSetup::Reused).await;
+        assert_eq!(handshakes.load(Ordering::SeqCst), 1);
+        assert_eq!(log_a.lock().unwrap().len(), 1);
+
+        echo(&[exit, b, a], &target, &tls, DialSetup::Unknown).await;
+        echo(&[exit, a, b], &target, &tls, DialSetup::Unknown).await;
+        echo(&[exit], &target, &tls, DialSetup::Fresh).await;
+        let refreshed = parse(&nodes);
+        echo(&[exit, &refreshed[1]], &target, &tls, DialSetup::Unknown).await;
+        echo(&[exit, a], &target, &tls, DialSetup::Reused).await;
+        assert_eq!(handshakes.load(Ordering::SeqCst), 5);
+        assert_eq!(log_a.lock().unwrap().len(), 4);
+        assert_eq!(log_b.lock().unwrap().len(), 2);
+
+        let dedicated = parse(&nodes.replace("udp: true", "udp: true, disable-reuse: true"));
+        for _ in 0..2 {
+            echo(&[&dedicated[0], a], &target, &tls, DialSetup::Unknown).await;
+        }
+        assert_eq!(handshakes.load(Ordering::SeqCst), 7);
+        assert_eq!(log_a.lock().unwrap().len(), 6);
+
+        let mut lost = dial_chain(&[exit, a], &target, timeout, &tls).await.unwrap();
+        assert_eq!(lost.setup, DialSetup::Reused);
+        lost.stream.write_all(b"close-carrier").await.unwrap();
+        lost.stream.flush().await.unwrap();
+        assert!(lost.stream.read_u8().await.is_err());
+        drop(lost);
+        echo(&[exit, a], &target, &tls, DialSetup::Unknown).await;
+        assert_eq!(handshakes.load(Ordering::SeqCst), 8);
+        assert_eq!(log_a.lock().unwrap().len(), 7);
+
+        // The cloned exit still holds the original session_pool Arc.
+        let cloned_exit = exit.clone();
+        echo(&[&cloned_exit, a], &target, &tls, DialSetup::Unknown).await;
+        assert_eq!(handshakes.load(Ordering::SeqCst), 9);
+        assert_eq!(log_a.lock().unwrap().len(), 8);
+    }).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn smart_udp_association_adopts_new_routes_and_discards_retired_transports() {
     let (port, first_log) = socks5_udp_peer().await;
     let (new_port, next_log) = socks5_udp_peer().await;

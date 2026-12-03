@@ -354,9 +354,9 @@ fn prepare_profiles(app: &tauri::App) {
     if let Ok(resources) = app.path().resource_dir() {
         runtime.set_bundled_resources(resources.join("runtime"));
     }
-    #[cfg(target_os = "macos")]
-    if ios_vpn::mac_packet_tunnel() {
-        runtime.mac_staging = Some(PacketStaging::new(app.handle()));
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    if cfg!(target_os = "ios") || ios_vpn::mac_packet_tunnel() {
+        runtime.packet_staging = Some(PacketStaging::new(app.handle()));
     }
     runtime.set_rust_kernel_path(rust_kernel_path(app.handle()));
     runtime.set_engine(book.engine());
@@ -1395,21 +1395,15 @@ async fn ios_vpn_prepare_active(
     }
     let rust_tunnel = engine.as_deref() == Some("rust") || Engine::packaged() == Some(Engine::Rust);
     tauri::async_runtime::spawn_blocking(move || {
-        let (version, directory) = stage_ios_config(&app, version.as_deref(), rust_tunnel)?;
-        ios_vpn::prepare_staged(&version, &directory.path().to_string_lossy(), engine.as_deref())
+        // A settings save can publish a newer config. Hold the profile lock
+        // from the YAML read through the App Group's current.json commit.
+        with_profile(&app, |session| {
+            let yaml = session.book.effective_config().map_err(ios_vpn::IosVpnError::host)?;
+            PacketStaging::new(&app)?.prepare_ios(&yaml, version.as_deref(), engine.as_deref(), rust_tunnel)
+        })
     })
     .await
     .map_err(|error| ios_vpn::IosVpnError::host(format!("staging task failed: {error}")))?
-}
-
-fn stage_ios_config(
-    app: &AppHandle,
-    version: Option<&str>,
-    rust_tunnel: bool,
-) -> Result<(String, tempfile::TempDir), ios_vpn::IosVpnError> {
-    let yaml = with_profile(app, |session| session.book.effective_config())
-        .map_err(ios_vpn::IosVpnError::host)?;
-    PacketStaging::new(app)?.stage(&yaml, version, rust_tunnel)
 }
 
 struct PacketStaging {
@@ -1419,6 +1413,12 @@ struct PacketStaging {
 }
 
 impl PacketStaging {
+    fn prepare_ios(&self, yaml: &str, version: Option<&str>, engine: Option<&str>, rust_tunnel: bool)
+        -> Result<ios_vpn::IosPrepareResult, ios_vpn::IosVpnError> {
+        let (version, directory) = self.stage(yaml, version, rust_tunnel)?;
+        ios_vpn::prepare_staged(&version, &directory.path().to_string_lossy(), engine)
+    }
+
     fn new(app: &AppHandle) -> Result<Self, ios_vpn::IosVpnError> {
         Ok(Self {
             home: kernel_home(app).ok_or_else(|| ios_vpn::IosVpnError::host("Packet Tunnel 资源目录不可用"))?,

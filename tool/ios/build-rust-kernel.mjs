@@ -15,7 +15,7 @@
 // stack and exports the billow_ios_vpn_* C ABI. Nothing is downloaded: the
 // workspace's Cargo.lock is the source of truth, so this works offline.
 //
-// The script verifies the archive really exports billow_ios_vpn_start and
+// The script verifies the archive really exports billow_ios_vpn_start_batch and
 // fails loudly instead of letting the extension build an unlinked binary.
 
 import { execFileSync } from 'node:child_process'
@@ -67,7 +67,7 @@ function exportsKernel(archive) {
   // the symbol table is enough for this presence check (same approach as
   // resolve-mihomo.sh).
   const text = readFileSync(archive).toString('latin1')
-  return text.includes('billow_ios_vpn_start') && text.includes('billow_ios_vpn_drain')
+  return text.includes('billow_ios_vpn_start_batch') && text.includes('billow_ios_vpn_drain')
 }
 
 function build(target, profile, out) {

@@ -46,7 +46,7 @@ for binary in (provider, bridge):
         require(build_info[build_info.index(key) + 1] == value, f"{binary}: unexpected {key}")
 
 symbols = inspect("nm", provider)
-for name in ("_billow_ios_vpn_start", "_billow_ios_vpn_write", "_billow_ios_vpn_stats"):
+for name in ("_billow_ios_vpn_start_batch", "_billow_ios_vpn_write", "_billow_ios_vpn_stats"):
     require(any(line.endswith(" " + name) and " T " in line.upper() for line in symbols.splitlines()),
             f"{provider}: missing linked kernel function {name}")
 require(" U _NSExtensionMain" in symbols, f"{provider}: missing NetworkExtension entry point")

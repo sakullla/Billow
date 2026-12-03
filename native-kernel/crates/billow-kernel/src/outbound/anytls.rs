@@ -26,7 +26,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::PollSender;
 
 use super::{connect_tcp, handshake, tls, BoxStream, DialError, DialSetup, Dialed, Target};
-use crate::proxies::AnytlsOutbound;
+use crate::proxies::{AnytlsOutbound, Proxy};
 
 use super::tls::ClientTls;
 
@@ -146,6 +146,9 @@ struct WriteCommand {
 }
 
 struct Session {
+    /// Chained carriers include the exit and every resolved dialer instance.
+    /// Direct carriers use the outbound's original empty route.
+    route: Box<[u64]>,
     writes: mpsc::Sender<WriteCommand>,
     streams: Mutex<HashMap<u32, Arc<StreamState>>>,
     next_sid: AtomicU32,
@@ -158,8 +161,9 @@ struct Session {
 }
 
 impl Session {
-    fn new(writes: mpsc::Sender<WriteCommand>) -> Self {
+    fn new(writes: mpsc::Sender<WriteCommand>, route: Box<[u64]>) -> Self {
         Self {
+            route,
             writes,
             streams: Mutex::new(HashMap::new()),
             next_sid: AtomicU32::new(0),
@@ -585,19 +589,16 @@ impl AnytlsPool {
         for entry in idle.drain(..) { entry.session.close(); }
     }
 
-    fn take(&self) -> Option<(Arc<Session>, std::net::SocketAddr)> {
+    fn take(&self, route: &[&Proxy]) -> Option<(Arc<Session>, std::net::SocketAddr)> {
         self.sweep();
         let mut idle = self.idle.lock().expect("anytls pool");
-        loop {
-            if idle.is_empty() {
-                return None;
-            }
-            // Newest idle session first, as the pinned `getIdleSession`.
-            let session = idle.remove(0);
-            if !session.session.is_closed() {
-                return Some((session.session, session.server));
-            }
-        }
+        // sweep sorts newest first. Other routes' carriers remain available.
+        let index = idle.iter().position(|entry| {
+            !entry.session.is_closed()
+                && entry.session.route.iter().copied().eq(route.iter().map(|node| node.instance_id()))
+        })?;
+        let entry = idle.remove(index);
+        Some((entry.session, entry.server))
     }
 
     fn put(self: &Arc<Self>, session: Arc<Session>, server: std::net::SocketAddr, generation: u64) {
@@ -666,34 +667,12 @@ impl Drop for AnytlsPool {
     }
 }
 
-async fn open_session(
-    option: &AnytlsOutbound,
-    tls: &ClientTls,
-    via: &[&crate::proxies::Proxy],
-    timeout: Duration,
-) -> Result<(Arc<Session>, std::net::SocketAddr), DialError> {
-    if via.len() > 1 {
-        let stream =
-            super::udp::server_stream(&option.server, option.port, via, timeout, tls).await?;
-        let server = super::peer_of(via[0]);
-        return start_session(option, tls, stream, server, None)
-            .await
-            .map(|session| (session, server));
-    }
-    let reuse = (!option.disable_reuse).then(|| option.session_pool.generation.load(Ordering::Acquire));
-    let stream = connect_tcp(&option.server, option.port).await?;
-    let server = stream.peer_addr().map_err(|e| handshake("anytls", e))?;
-    start_session(option, tls, Box::new(stream), server, reuse)
-        .await
-        .map(|session| (session, server))
-}
-
 async fn start_session(
     option: &AnytlsOutbound,
     tls: &ClientTls,
     stream: BoxStream,
     server: std::net::SocketAddr,
-    reuse: Option<u64>,
+    reuse: Option<(u64, Box<[u64]>)>,
 ) -> Result<Arc<Session>, DialError> {
     let mut stream: BoxStream = match &option.security {
         crate::proxies::TlsSecurity::None => Box::new(
@@ -747,11 +726,15 @@ async fn start_session(
     let (reader, writer) = tokio::io::split(stream);
     // One queued frame plus the frame being written per carrier.
     let (tx, rx) = mpsc::channel(1);
-    let session = Arc::new(Session::new(tx));
+    let (generation, route) = reuse.map_or_else(
+        || (None, Box::default()),
+        |(generation, route)| (Some(generation), route),
+    );
+    let session = Arc::new(Session::new(tx, route));
     tokio::spawn(run_session(reader, writer, rx, session.clone()));
     // Install the return/close hook once the session exists.
     let weak_session = Arc::downgrade(&session);
-    let hook: Arc<dyn Fn() + Send + Sync> = if let Some(generation) = reuse {
+    let hook: Arc<dyn Fn() + Send + Sync> = if let Some(generation) = generation {
         let weak_pool = Arc::downgrade(&option.session_pool);
         Arc::new(move || {
             if let Some(session) = weak_session.upgrade() {
@@ -773,18 +756,26 @@ async fn start_session(
 async fn acquire_session(
     option: &AnytlsOutbound,
     tls: &ClientTls,
-    via: &[&crate::proxies::Proxy],
+    via: &[&Proxy],
     timeout: Duration,
 ) -> Result<(Arc<Session>, std::net::SocketAddr, DialSetup), DialError> {
-    // The direct pool has no chain identity. A selected dialer may change
-    // with group selection or provider refresh, so chained sessions are dedicated.
-    if via.len() <= 1 && !option.disable_reuse {
-        if let Some((session, server)) = option.session_pool.take() {
+    let route = if via.len() > 1 { via } else { &[] };
+    let reuse = if option.disable_reuse { None } else {
+        if let Some((session, server)) = option.session_pool.take(route) {
             return Ok((session, server, DialSetup::Reused));
         }
-    }
-    let (session, server) = open_session(option, tls, via, timeout).await?;
-    let setup = if via.len() <= 1 { DialSetup::Fresh } else { DialSetup::Unknown };
+        let generation = option.session_pool.generation.load(Ordering::Acquire);
+        Some((generation, route.iter().map(|node| node.instance_id()).collect()))
+    };
+    let (stream, server, setup): (BoxStream, _, _) = if route.is_empty() {
+        let stream = connect_tcp(&option.server, option.port).await?;
+        let server = stream.peer_addr().map_err(|e| handshake("anytls", e))?;
+        (Box::new(stream), server, DialSetup::Fresh)
+    } else {
+        let stream = super::udp::server_stream(&option.server, option.port, via, timeout, tls).await?;
+        (stream, super::peer_of(via[0]), DialSetup::Unknown)
+    };
+    let session = start_session(option, tls, stream, server, reuse).await?;
     Ok((session, server, setup))
 }
 
@@ -844,7 +835,17 @@ pub async fn dial(
     tls: &ClientTls,
     timeout: Duration,
 ) -> Result<Dialed, DialError> {
-    let (session, server, setup) = acquire_session(option, tls, &[], timeout).await?;
+    dial_via(option, target, tls, timeout, &[]).await
+}
+
+pub(super) async fn dial_via(
+    option: &AnytlsOutbound,
+    target: &Target,
+    tls: &ClientTls,
+    timeout: Duration,
+    via: &[&Proxy],
+) -> Result<Dialed, DialError> {
+    let (session, server, setup) = acquire_session(option, tls, via, timeout).await?;
     let stream = open_stream(session, target).await?;
     Ok(Dialed {
         setup,
@@ -893,7 +894,7 @@ mod tests {
         let (client, peer) = tokio::io::duplex(capacity);
         let (reader, writer) = tokio::io::split(client);
         let (tx, rx) = mpsc::channel(1);
-        let session = Arc::new(Session::new(tx));
+        let session = Arc::new(Session::new(tx, Box::default()));
         let worker = tokio::spawn(run_session(reader, writer, rx, session.clone()));
         (session, peer, worker)
     }
@@ -916,7 +917,7 @@ mod tests {
     #[tokio::test]
     async fn dropped_stream_closes_carrier_when_its_fin_cannot_be_queued() {
         let (writes, mut commands) = mpsc::channel(1);
-        let session = Arc::new(Session::new(writes));
+        let session = Arc::new(Session::new(writes, Box::default()));
         let target = Target { host: "account.test".into(), port: 443 };
         let acknowledge_open = async {
             let opening = commands.recv().await.unwrap();

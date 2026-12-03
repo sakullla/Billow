@@ -729,6 +729,76 @@ pub fn put_config(endpoint: &ControllerEndpoint, config_yaml: &str) -> Result<()
     }
 }
 
+/// Rust prepares new sockets before releasing the old generation. Moving a
+/// standard listener between loopback and wildcard on the same port requires
+/// releasing the overlapping socket first, including inside a Packet Tunnel
+/// where the host has no child process to respawn.
+pub fn put_rust_config(endpoint: &ControllerEndpoint, yaml: &str) -> Result<(), String> {
+    let error = match put_config(endpoint, yaml) {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    let failed: std::net::SocketAddr = match error.strip_prefix("bind ")
+        .and_then(|message| message.split_once(" failed: "))
+        .and_then(|(addr, _)| addr.parse().ok()) {
+        Some(addr) => addr,
+        None => return Err(error),
+    };
+    let url = format!("http://{}:{}/configs", endpoint.host, endpoint.port);
+    let http = agent(Duration::from_secs(2));
+    let authorization = format!("Bearer {}", endpoint.secret);
+    let live = http.get(&url).set("Authorization", &authorization).call().ok()
+        .and_then(|response| read_body(response).ok())
+        .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok());
+    let Some(live) = live else { return Err(error); };
+    let old_ip = live["bind-address"].as_str().and_then(|ip| ip.parse::<std::net::IpAddr>().ok());
+    if old_ip.is_none_or(|ip| ip == failed.ip() || !(ip.is_unspecified() || failed.ip().is_unspecified())) {
+        return Err(error);
+    }
+    let next: Value = serde_yaml::from_str(yaml).map_err(|_| error.clone())?;
+    let next_ip = match next["bind-address"].as_str() {
+        None | Some("*") if next["allow-lan"].as_bool() == Some(true) => Some(std::net::Ipv4Addr::UNSPECIFIED.into()),
+        None | Some("*") => Some(std::net::Ipv4Addr::LOCALHOST.into()),
+        Some(addr) => addr.parse::<std::net::IpAddr>().ok(),
+    };
+    if next_ip != Some(failed.ip()) { return Err(error); }
+    let keys = ["mixed-port", "port", "socks-port"];
+    let next_ports = keys.map(|key| next[key].as_u64());
+    let mut pause = serde_json::Map::new();
+    let mut restore = serde_json::Map::new();
+    for key in keys {
+        if let Some(port) = live[key].as_u64().filter(|p| *p > 0 && next_ports.contains(&Some(*p))) {
+            pause.insert(key.into(), 0.into());
+            restore.insert(key.into(), port.into());
+        }
+    }
+    if !restore.values().any(|port| port.as_u64() == Some(u64::from(failed.port()))) {
+        return Err(error);
+    }
+    let patch = |ports: serde_json::Map<String, serde_json::Value>| {
+        http.patch(&url).set("Authorization", &authorization).set("Content-Type", "application/json")
+            .send_string(&serde_json::Value::Object(ports).to_string())
+            .map(|_| ()).map_err(|e| e.to_string())
+    };
+    patch(pause)?;
+    // PATCH publishes a listener update. TCP and UDP workers release the
+    // previous sockets on their next turn, so a very fast PUT can still race
+    // them. Retry only the original binding failure within this hand-off.
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    loop {
+        match put_config(endpoint, yaml) {
+            Ok(()) => return Ok(()),
+            Err(reload) if reload == error && std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(reload) => {
+                patch(restore).map_err(|rollback| format!("{reload}；恢复代理监听失败：{rollback}"))?;
+                return Err(reload);
+            }
+        }
+    }
+}
+
 /// Best-effort request for the running kernel to close its TUN adapter and routes
 /// cleanly before the process is stopped. Waits briefly for `tun.enable: false`
 /// to take effect so Wintun ring buffers finish detaching before `TerminateProcess`.
@@ -868,14 +938,24 @@ pub fn listeners_ready(endpoint: &ControllerEndpoint, port: Option<u16>, tun: bo
     let Ok(body) = read_body(response) else { return false; };
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) else { return false; };
     let port_ready = port.is_none_or(|port| {
+        let ip = if value.get("allow-lan").and_then(|v| v.as_bool()) == Some(true) {
+            value.get("bind-address").and_then(|v| v.as_str())
+                .and_then(|ip| ip.trim_start_matches('[').trim_end_matches(']').parse().ok())
+        } else { None };
+        let addr = proxy_probe_addr(std::net::SocketAddr::new(ip.unwrap_or(std::net::Ipv4Addr::LOCALHOST.into()), port));
         value.get("mixed-port").and_then(|p| p.as_u64()) == Some(u64::from(port))
-            && std::net::TcpStream::connect_timeout(
-                &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-                Duration::from_millis(150),
-            ).is_ok()
+            && std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
     });
     let tun_ready = value.get("tun").and_then(|t| t.get("enable")).and_then(|v| v.as_bool()) == Some(tun);
     port_ready && tun_ready
+}
+
+/// A wildcard is a bind address. Windows requires a concrete destination for connect().
+pub fn proxy_probe_addr(mut addr: std::net::SocketAddr) -> std::net::SocketAddr {
+    if addr.ip().is_unspecified() {
+        addr.set_ip(if addr.is_ipv4() { std::net::Ipv4Addr::LOCALHOST.into() } else { std::net::Ipv6Addr::LOCALHOST.into() });
+    }
+    addr
 }
 
 #[cfg(test)]
@@ -1067,6 +1147,35 @@ mod tests {
         inline.merge_providers(&providers);
         assert!(inline.providers.is_empty());
         assert_eq!(inline.types["HK/1"], "VLESS");
+    }
+
+    #[test]
+    fn allow_lan_rebind_releases_overlapping_rust_ports_and_restores_them_on_failure() {
+        let conflict = r#"{"message":"bind 0.0.0.0:7890 failed: Address already in use"}"#;
+        let current = r#"{"bind-address":"127.0.0.1","allow-lan":false,"mixed-port":7890,"socks-port":1080,"port":9091}"#;
+        let yaml = "allow-lan: true\nbind-address: '*'\nmixed-port: 7890\nsocks-port: 1080\n";
+        for fail in [false, true] {
+            let mut responses = vec![
+                http_response("400 Bad Request", conflict),
+                http_response("200 OK", current),
+                http_response("204 No Content", ""),
+                if fail { http_response("400 Bad Request", r#"{"message":"another port is busy"}"#) }
+                else { http_response("204 No Content", "") },
+            ];
+            if fail { responses.push(http_response("204 No Content", "")); }
+            let (port, server) = serve(responses);
+            let endpoint = ControllerEndpoint { host: "127.0.0.1".into(), port, secret: "test".into() };
+            let result = put_rust_config(&endpoint, yaml);
+            assert_eq!(result.err().as_deref(), fail.then_some("another port is busy"));
+            let requests = server.join().unwrap();
+            let patch = |i: usize| {
+                assert!(requests[i].starts_with("PATCH /configs "));
+                serde_json::from_str::<serde_json::Value>(requests[i].split_once("\r\n\r\n").unwrap().1).unwrap()
+            };
+            assert_eq!(patch(2), serde_json::json!({"mixed-port": 0, "socks-port": 0}));
+            assert!(requests[3].starts_with("PUT /configs?force=true "));
+            if fail { assert_eq!(patch(4), serde_json::json!({"mixed-port": 7890, "socks-port": 1080})); }
+        }
     }
 
     #[test]

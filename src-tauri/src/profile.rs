@@ -1599,8 +1599,8 @@ enum PacketIntent {
 
 /// Spawns the already installed kernel. Tests inject [`KernelLaunch`] instead.
 pub struct ProcessRuntime {
-    #[cfg(target_os = "macos")]
-    pub(crate) mac_staging: Option<Result<crate::PacketStaging, crate::ios_vpn::IosVpnError>>,
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    pub(crate) packet_staging: Option<Result<crate::PacketStaging, crate::ios_vpn::IosVpnError>>,
     #[cfg(any(target_os = "ios", target_os = "macos", test))]
     packet_tunnel_attached: bool,
     #[cfg(any(target_os = "ios", target_os = "macos", test))]
@@ -1696,8 +1696,8 @@ impl ProcessRuntime {
         #[cfg(not(target_os = "android"))]
         let home_dir = crate::resources::kernel_home().unwrap_or_else(|| work_dir.clone());
         Self {
-            #[cfg(target_os = "macos")]
-            mac_staging: None,
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            packet_staging: None,
             #[cfg(any(target_os = "ios", target_os = "macos", test))]
             packet_tunnel_attached: false,
             #[cfg(any(target_os = "ios", target_os = "macos", test))]
@@ -2104,7 +2104,7 @@ fn parse_kernel_identity(message: &str) -> Option<(String, Option<String>, std::
 }
 
 fn listener_accepts(addr: std::net::SocketAddr) -> bool {
-    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
+    std::net::TcpStream::connect_timeout(&nodes::proxy_probe_addr(addr), Duration::from_millis(150)).is_ok()
 }
 
 impl Drop for ProcessRuntime {
@@ -2131,7 +2131,7 @@ impl ProcessRuntime {
     #[cfg(target_os = "macos")]
     fn apply_mac_tunnel(&mut self, yaml: &str, intent: PacketIntent) -> Result<(), String> {
         use crate::ios_vpn::{apply_rust_tunnel, PlatformTransport};
-        let staging = self.mac_staging.as_ref().ok_or("Packet Tunnel 资源目录不可用")?
+        let staging = self.packet_staging.as_ref().ok_or("Packet Tunnel 资源目录不可用")?
             .as_ref().map_err(ToString::to_string)?;
         let live = crate::ios_vpn::engine_states().map_err(|e| e.to_string())?
             .into_iter().find(|row| row.engine == "rust" && row.connected);
@@ -2228,7 +2228,8 @@ impl ProcessRuntime {
                     .as_nanos();
                 let next_path = self.work_dir.join(format!("runtime-{nanos}.yaml"));
                 let _ = fs::write(&next_path, &effective_yaml);
-                match nodes::put_config(&endpoint, &effective_yaml) {
+                let put = if self.engine == Engine::Rust { nodes::put_rust_config } else { nodes::put_config };
+                match put(&endpoint, &effective_yaml) {
                     Ok(()) => {
                         let deadline = Instant::now() + Duration::from_secs(5);
                         let mut ready = false;
@@ -2562,9 +2563,24 @@ impl KernelLaunch for ProcessRuntime {
         self.apply_mac_tunnel(yaml, PacketIntent::SelectProfile)
     }
 
+    #[cfg(target_os = "ios")]
+    fn select_packet_profile(&mut self, yaml: &str) -> Result<(), String> {
+        let staging = self.packet_staging.as_ref().ok_or("Packet Tunnel 资源目录不可用")?
+            .as_ref().map_err(ToString::to_string)?;
+        staging.prepare_ios(yaml, None, Some(self.engine.as_str()), self.engine == Engine::Rust)
+            .map(|_| ()).map_err(|error| error.to_string())
+    }
+
     #[cfg(target_os = "macos")]
     fn refresh_packet_status(&mut self) -> Result<(), String> {
         self.refresh_mac_tunnel()
+    }
+
+    #[cfg(target_os = "ios")]
+    fn refresh_packet_status(&mut self) -> Result<(), String> {
+        let rows = crate::ios_vpn::engine_states().map_err(|error| error.to_string())?;
+        self.attach_packet_tunnel(rows.iter().find(|row| row.connected));
+        Ok(())
     }
 
     fn disconnect_packet_tunnel(&mut self) -> Result<(), String> {
@@ -2755,7 +2771,8 @@ impl KernelLaunch for ProcessRuntime {
             return Err(KERNEL_DOWN.to_string());
         };
         let effective_yaml = nodes::rewrite_controller_endpoint(config_yaml, &endpoint);
-        nodes::put_config(&endpoint, &effective_yaml)?;
+        let put = if self.engine == Engine::Rust { nodes::put_rust_config } else { nodes::put_config };
+        put(&endpoint, &effective_yaml)?;
         self.last_requested_yaml = Some(config_yaml.to_string());
         self.cached_catalog = nodes::RuntimeCatalog::default();
         self.invalidate_node_catalog();
@@ -4778,17 +4795,13 @@ impl ProfileBook {
     /// While a kernel config is loaded this is exactly that YAML (with rules
     /// disabled at runtime removed); otherwise it previews the next launch.
     pub fn effective_config(&self) -> Result<String, String> {
-        if let Some(base) = &self.runtime_base {
-            if self.disabled_rules.is_empty() {
-                return Ok(base.clone());
-            }
-            return diagnostics::filter_disabled_rules(base, &self.disabled_rules);
-        }
-        self.kernel_yaml(self.takeover.tun, None)
-            .map(|(yaml, _)| yaml)
-            .map_err(|error| match error {
-                StartError::Idle(message) | StartError::Failed(message) => message,
-            })
+        let base = match &self.runtime_base {
+            Some(yaml) => Cow::Borrowed(yaml.as_str()),
+            None => Cow::Owned(self.kernel_yaml(self.takeover.tun, None)
+                .map_err(|error| match error { StartError::Idle(message) | StartError::Failed(message) => message })?.0),
+        };
+        if self.disabled_rules.is_empty() { Ok(base.into_owned()) }
+        else { diagnostics::filter_disabled_rules(&base, &self.disabled_rules) }
     }
 
     /// Structured summary of [`Self::effective_config`], with the profile and its 覆写
@@ -6511,6 +6524,16 @@ fn apply_settings(
     }
     if let Some(flag) = settings.allow_lan {
         map.insert(key("allow-lan"), Value::Bool(flag));
+        let bind = map.get("bind-address").and_then(Value::as_str);
+        if !flag {
+            map.insert(key("bind-address"), Value::String("127.0.0.1".into()));
+        } else if bind.is_none_or(|host| {
+            let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+            host.eq_ignore_ascii_case("localhost")
+                || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.to_canonical().is_loopback())
+        }) {
+            map.insert(key("bind-address"), Value::String("*".into()));
+        }
     }
     if let Some(flag) = settings.ipv6 {
         map.insert(key("ipv6"), Value::Bool(flag));
@@ -7241,6 +7264,50 @@ impl ProfileBook {
         (urls, local_proxy, controller, effective)
     }
 
+    /// A system-initiated iOS connection starts from the App Group even when a
+    /// live controller already accepted the change. Publish that version last
+    /// so a rejected save can restore the previous settings and live listener.
+    fn save_ios_lan_settings(&mut self, settings: KernelSettings, kernel: &mut dyn KernelLaunch) -> ProfileSnapshot {
+        if let Err(error) = kernel.refresh_packet_status() {
+            self.input_error = Some(error);
+            return self.snapshot();
+        }
+        let previous = std::mem::replace(&mut self.settings, settings);
+        let mut saved = false;
+        let mut reloaded = false;
+        let reason = |error| match error { StartError::Idle(e) | StartError::Failed(e) => e };
+        let result = (|| -> Result<(), String> {
+            self.persist_checked()?;
+            saved = true;
+            if kernel.running() {
+                self.reload(kernel, self.takeover.tun, None).map_err(reason)?;
+                reloaded = true;
+            } else {
+                self.runtime_base = None;
+            }
+            kernel.set_engine(self.engine);
+            kernel.select_packet_profile(&self.effective_config()?)?;
+            Ok(())
+        })();
+        if let Err(mut error) = result {
+            self.settings = previous;
+            if saved {
+                if let Err(restore) = self.persist_checked() {
+                    error.push_str(&format!("；恢复设置失败：{restore}"));
+                }
+            }
+            if reloaded {
+                if let Err(StartError::Idle(restore) | StartError::Failed(restore)) = self.reload(kernel, self.takeover.tun, None) {
+                    error.push_str(&format!("；恢复运行配置失败：{restore}"));
+                }
+            }
+            self.input_error = Some(error);
+        }
+        nodes::set_probe(&self.settings.test_url, self.settings.test_timeout_ms_or_default());
+        self.recompute_effective();
+        self.publish(kernel)
+    }
+
     pub fn save_settings(
         &mut self,
         settings: KernelSettings,
@@ -7276,6 +7343,9 @@ impl ProfileBook {
         let mut settings = settings.normalized();
         settings.subscription_user_agent = user_agent;
         self.input_error = None;
+        if self.platform == ClientPlatform::Ios && self.active_id.is_some() && self.settings.allow_lan != settings.allow_lan {
+            return self.save_ios_lan_settings(settings, kernel);
+        }
         let restart = settings.kernel_part() != self.settings.kernel_part();
         let proxy_changed = settings.system_proxy != self.settings.system_proxy;
         self.settings = settings;
@@ -9237,6 +9307,65 @@ proxy-groups:
     }
 
     #[test]
+    fn ios_allow_lan_save_updates_the_next_system_launch_and_rolls_back_a_failed_publish() {
+        #[derive(Default)]
+        struct PacketKernel {
+            connected: bool,
+            reject_prepare: bool,
+            live: Option<Value>,
+            prepared: Vec<Value>,
+        }
+        impl KernelLaunch for PacketKernel {
+            fn running(&mut self) -> bool { self.connected }
+            fn start_or_reload(&mut self, yaml: &str) -> Result<(), String> {
+                assert!(self.connected);
+                self.live = Some(serde_yaml::from_str(yaml).unwrap());
+                Ok(())
+            }
+            fn select_packet_profile(&mut self, yaml: &str) -> Result<(), String> {
+                if self.reject_prepare { return Err("App Group unavailable".into()); }
+                self.prepared.push(serde_yaml::from_str(yaml).unwrap());
+                Ok(())
+            }
+        }
+        let dir = temp_dir("ios-allow-lan-save");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Ios);
+        let mut kernel = PacketKernel::default();
+        let save = |book: &mut ProfileBook, kernel: &mut PacketKernel, flag| {
+            let settings = KernelSettings { allow_lan: flag, ..book.settings.clone() };
+            book.save_settings(settings, kernel, &mut MemoryProxy::default(), &mut MemoryTun::default(), &mut MemoryVpn::default())
+        };
+        save(&mut book, &mut kernel, Some(false));
+        assert!(kernel.prepared.is_empty());
+        let id = book.add_local("lan.yaml", "mixed-port: 7890\nallow-lan: false\nbind-address: 127.0.0.1\nrules: ['DOMAIN,x.example,DIRECT', 'MATCH,DIRECT']\n").profiles[0].id.clone();
+        book.enable(&id, &RejectSource, &mut kernel);
+        book.disabled_rules.insert(book.active_config_rules()[0].key.clone());
+        assert!(save(&mut book, &mut kernel, Some(true)).input_error.is_none());
+        assert_eq!(kernel.prepared[0]["bind-address"].as_str(), Some("*"));
+        assert_eq!(kernel.prepared[0]["rules"].as_sequence().unwrap().len(), 1);
+        assert_eq!(serde_yaml::from_str::<Value>(&book.effective_config().unwrap()).unwrap(), kernel.prepared[0]);
+        save(&mut book, &mut kernel, Some(true));
+        assert_eq!(kernel.prepared.len(), 1);
+
+        kernel.connected = true;
+        kernel.live = kernel.prepared.last().cloned();
+        kernel.reject_prepare = true;
+        let failed = save(&mut book, &mut kernel, Some(false));
+        assert_eq!(failed.input_error.as_deref(), Some("App Group unavailable"));
+        assert_eq!(failed.settings.allow_lan, Some(true));
+        assert_eq!(ProfileBook::open(&dir.0).settings.allow_lan, Some(true));
+        assert_eq!(kernel.live.as_ref().unwrap()["bind-address"].as_str(), Some("*"));
+        assert_eq!(kernel.prepared.len(), 1);
+        kernel.reject_prepare = false;
+        assert!(save(&mut book, &mut kernel, Some(false)).input_error.is_none());
+        assert_eq!(kernel.live, kernel.prepared.last().cloned());
+        assert_eq!(serde_yaml::from_str::<Value>(book.runtime_base.as_ref().unwrap()).unwrap()["rules"].as_sequence().unwrap().len(), 2);
+        assert_eq!(kernel.prepared[1]["bind-address"].as_str(), Some("127.0.0.1"));
+        assert_eq!(ProfileBook::open(&dir.0).settings.allow_lan, Some(false));
+    }
+
+    #[test]
     fn mac_packet_tunnel_selects_offline_and_never_requests_desktop_takeover_on_denial() {
         let dir = temp_dir("mac-packet-tunnel");
         let mut book = ProfileBook::open(&dir.0);
@@ -10022,6 +10151,94 @@ proxy-groups:
         assert_eq!(read_i64(&running, "mixed-port"), Some(7999));
         assert_eq!(mapping_get(&running, "allow-lan").and_then(Value::as_bool), Some(true));
         assert_eq!(ProfileBook::open(&dir.0).snapshot().settings.mixed_port, Some(7999));
+    }
+
+    #[test]
+    fn allow_lan_overrides_loopback_but_respects_an_explicit_interface_and_inheritance() {
+        for desktop in [false, true] {
+            for (binding, enabled) in [
+                (None, "*"),
+                (Some("127.0.0.1"), "*"),
+                (Some("127.1.2.3"), "*"),
+                (Some("::1"), "*"),
+                (Some("[::1]"), "*"),
+                (Some("::ffff:127.0.0.1"), "*"),
+                (Some("localhost"), "*"),
+                (Some("*"), "*"),
+                (Some("0.0.0.0"), "0.0.0.0"),
+                (Some("192.168.1.8"), "192.168.1.8"),
+            ] {
+                let mut source = String::from("allow-lan: false\nexternal-controller: 127.0.0.1:9090\n");
+                if let Some(binding) = binding {
+                    source.push_str(&format!("bind-address: '{binding}'\n"));
+                }
+                for (setting, expected) in [(Some(true), Some(enabled)), (Some(false), Some("127.0.0.1")), (None, binding)] {
+                    let settings = KernelSettings { allow_lan: setting, ..Default::default() };
+                    let (yaml, _) = apply_settings(&source, &settings, desktop).unwrap();
+                    let effective: Value = serde_yaml::from_str(&yaml).unwrap();
+                    assert_eq!(effective["allow-lan"].as_bool(), Some(setting.unwrap_or(false)));
+                    assert_eq!(effective["bind-address"].as_str(), expected);
+                    assert!(effective["external-controller"].as_str().unwrap().starts_with("127.0.0.1:"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[ignore = "requires BILLOW_TEST_KERNEL, BILLOW_TEST_RUST_KERNEL and BILLOW_TEST_LAN_IP; opens a temporary mixed proxy"]
+    fn allow_lan_live_switch_serves_a_lan_client_on_both_kernels() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+        let lan_ip: IpAddr = std::env::var("BILLOW_TEST_LAN_IP").unwrap().parse().unwrap();
+        assert!(!lan_ip.is_loopback() && !lan_ip.is_unspecified());
+        let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        for (engine, binary) in [(Engine::Mihomo, "BILLOW_TEST_KERNEL"), (Engine::Rust, "BILLOW_TEST_RUST_KERNEL")] {
+            let dir = temp_dir("allow-lan-live");
+            let origin = TcpListener::bind((local, 0)).unwrap();
+            let mixed = TcpListener::bind((local, 0)).unwrap();
+            let mixed_port = mixed.local_addr().unwrap().port();
+            let api = TcpListener::bind((local, 0)).unwrap();
+            let api_port = api.local_addr().unwrap().port();
+            let source = format!("mixed-port: {mixed_port}\nallow-lan: false\nbind-address: 127.0.0.1\nexternal-controller: 127.0.0.1:{api_port}\nrules: ['MATCH,DIRECT']\n");
+            drop((mixed, api));
+            let path = PathBuf::from(std::env::var_os(binary).unwrap());
+            let mut runtime = ProcessRuntime::new(&dir.0);
+            runtime.home_dir = dir.0.clone();
+            runtime.set_engine(engine);
+            runtime.set_kernel_path(Some(path.clone()));
+            runtime.set_rust_kernel_path(Some(path));
+            for setting in [None, Some(true), Some(false), Some(true), None] {
+                let settings = KernelSettings { allow_lan: setting, ..Default::default() };
+                let (yaml, _) = apply_settings(&source, &settings, true).unwrap();
+                runtime.start_or_reload(&yaml).unwrap();
+                let remote = TcpStream::connect_timeout(&SocketAddr::new(lan_ip, mixed_port), Duration::from_secs(1));
+                let mut client = if setting == Some(true) {
+                    remote.expect("LAN client should reach the enabled proxy")
+                } else {
+                    assert!(remote.is_err(), "LAN client reached disabled sharing");
+                    TcpStream::connect((local, mixed_port)).unwrap()
+                };
+                client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                client.write_all(&[5, 1, 0]).unwrap();
+                let mut greeting = [0; 2];
+                client.read_exact(&mut greeting).unwrap();
+                assert_eq!(greeting, [5, 0]);
+                let mut connect = vec![5, 1, 0, 1, 127, 0, 0, 1];
+                connect.extend_from_slice(&origin.local_addr().unwrap().port().to_be_bytes());
+                client.write_all(&connect).unwrap();
+                let mut reply = [0; 4];
+                client.read_exact(&mut reply).unwrap();
+                assert_eq!(&reply[..3], &[5, 0, 0]);
+                let size = match reply[3] { 1 => 6, 4 => 18, other => panic!("unexpected SOCKS address type {other}") };
+                client.read_exact(&mut vec![0; size]).unwrap();
+                let (mut upstream, _) = origin.accept().unwrap();
+                upstream.write_all(b"Billow").unwrap();
+                let mut data = [0; 6];
+                client.read_exact(&mut data).unwrap();
+                assert_eq!(&data, b"Billow");
+            }
+            runtime.shutdown();
+        }
     }
 
     #[test]
@@ -13830,7 +14047,7 @@ proxy-groups:
         let dir = temp_dir("android-save-allow-lan");
         let mut book = ProfileBook::open(&dir.0);
         book.set_platform(ClientPlatform::Android);
-        book.add_local("a.yaml", "mixed-port: 7890\nallow-lan: false\nmode: rule\n");
+        book.add_local("a.yaml", "mixed-port: 7890\nallow-lan: false\nbind-address: 127.0.0.1\nmode: rule\n");
         let mut kernel = RestartKernel::default();
         let mut proxy = MemoryProxy::default();
         let mut tun = MemoryTun::default();
@@ -13850,6 +14067,7 @@ proxy-groups:
         assert!(*forced);
         let parsed: Value = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(parsed.get("allow-lan").and_then(Value::as_bool), Some(true));
+        assert_eq!(parsed["bind-address"].as_str(), Some("*"));
         assert_eq!(parsed["tun"].get("enable").and_then(Value::as_bool), Some(true));
     }
 

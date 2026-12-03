@@ -66,21 +66,39 @@ final class PacketPump {
     }
 }
 
+typealias PacketBatchWrite = @convention(c) (
+    UnsafeMutableRawPointer?, UnsafePointer<UnsafeRawPointer?>?, UnsafePointer<UInt32>?, UInt32
+) -> Int64
+
+let writePacketBatch: PacketBatchWrite = { ctx, packets, lengths, count in
+    guard let ctx, let packets, let lengths else { return -1 }
+    let provider = Unmanaged<NEPacketTunnelProvider>.fromOpaque(ctx).takeUnretainedValue()
+    return ProviderSupport.writePackets(to: provider.packetFlow, packets: packets, lengths: lengths, count: count)
+}
+
 extension ProviderSupport {
-    /// The native engine lends the bytes only for the duration of its callback.
-    static func writePacket(to flow: NEPacketTunnelFlow, bytes: UnsafeRawPointer, length: UInt32) -> Int64 {
-        guard length > 0 else { return -1 }
-        let family: Int32
-        switch bytes.load(as: UInt8.self) >> 4 {
-        case 4: family = AF_INET
-        case 6: family = AF_INET6
-        default: return -1
-        }
-        // Native worker threads can live for the entire tunnel. Drain each
-        // packet's Foundation and NetworkExtension temporaries on return.
+    /// Native callers lend up to 32 packets for this synchronous write. Drain
+    /// Foundation temporaries here because tunnel worker threads are long-lived.
+    static func writePackets(to flow: NEPacketTunnelFlow, packets: UnsafePointer<UnsafeRawPointer?>,
+                             lengths: UnsafePointer<UInt32>, count: UInt32) -> Int64 {
+        guard (1...32).contains(count) else { return -1 }
         return autoreleasepool {
-            let packet = Data(bytes: bytes, count: Int(length))
-            return flow.writePackets([packet], withProtocols: [NSNumber(value: family)]) ? 0 : -1
+            var data: [Data] = []
+            var protocols: [NSNumber] = []
+            data.reserveCapacity(Int(count))
+            protocols.reserveCapacity(Int(count))
+            for index in 0..<Int(count) {
+                guard let bytes = packets[index], lengths[index] > 0 else { return -1 }
+                let family: Int32
+                switch bytes.load(as: UInt8.self) >> 4 {
+                case 4: family = AF_INET
+                case 6: family = AF_INET6
+                default: return -1
+                }
+                data.append(Data(bytes: bytes, count: Int(lengths[index])))
+                protocols.append(NSNumber(value: family))
+            }
+            return flow.writePackets(data, withProtocols: protocols) ? 0 : -1
         }
     }
 }

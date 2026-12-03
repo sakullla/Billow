@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::tunnel::stage::{stage_config, Staged};
-use crate::tunnel::{PacketSink, Tunnel, TunnelOptions};
+use crate::tunnel::{PacketSink, Tunnel, TunnelOptions, EGRESS_BATCH};
 
 /// The kernel version string the extension reports (`billow-rust 0.1.0`).
 pub const VERSION_PREFIX: &str = "billow-rust";
@@ -63,6 +63,49 @@ impl PacketSink for CallbackSink {
             )
         };
         rc >= 0
+    }
+}
+
+/// Synchronous callback. Both arrays and all packet bytes are borrowed only
+/// until return. Zero means the host accepted the whole batch.
+pub type WriteBatch = unsafe extern "C" fn(*mut c_void, *const *const u8, *const u32, u32) -> i64;
+
+struct BatchSink {
+    ctx: *mut c_void,
+    write: WriteBatch,
+}
+
+// Same provider lifetime and synchronous packetFlow contract as CallbackSink.
+unsafe impl Send for BatchSink {}
+unsafe impl Sync for BatchSink {}
+
+impl PacketSink for BatchSink {
+    fn emit(&self, packet: &[u8]) -> bool {
+        let Ok(len) = u32::try_from(packet.len()) else { return false };
+        len > 0 && unsafe { (self.write)(self.ctx, &packet.as_ptr(), &len, 1) == 0 }
+    }
+
+    fn emit_batch(&self, packets: &mut [Vec<u8>]) -> (usize, usize) {
+        if let [single] = packets {
+            return if self.emit(single) { (1, single.len()) } else { (0, 0) };
+        }
+        let mut pointers = [std::ptr::null(); EGRESS_BATCH];
+        let mut lengths = [0u32; EGRESS_BATCH];
+        let mut accepted = (0, 0);
+        for batch in packets.chunks(EGRESS_BATCH) {
+            let mut bytes = 0;
+            for (index, packet) in batch.iter().enumerate() {
+                // Tunnel egress consists of bare IP packets bounded by its MTU.
+                pointers[index] = packet.as_ptr();
+                lengths[index] = packet.len() as u32;
+                bytes += packet.len();
+            }
+            if unsafe { (self.write)(self.ctx, pointers.as_ptr(), lengths.as_ptr(), batch.len() as u32) } == 0 {
+                accepted.0 += batch.len();
+                accepted.1 += bytes;
+            }
+        }
+        accepted
     }
 }
 
@@ -179,6 +222,38 @@ pub unsafe extern "C" fn billow_ios_vpn_start(
     home: *mut c_char,
     error: *mut *mut c_char,
 ) -> i32 {
+    let sink: Option<Arc<dyn PacketSink>> = if !port.is_null() && !ctx.is_null() {
+        let write = (*port).write;
+        match write {
+            Some(write) => Some(Arc::new(CallbackSink { ctx, write })),
+            None => None,
+        }
+    } else {
+        None
+    };
+    start_with_sink(sink, home, error)
+}
+
+/// Start with an ordered batch callback. The legacy port layout stays stable.
+#[no_mangle]
+pub unsafe extern "C" fn billow_ios_vpn_start_batch(
+    write: Option<WriteBatch>,
+    ctx: *mut c_void,
+    home: *mut c_char,
+    error: *mut *mut c_char,
+) -> i32 {
+    let Some(write) = write.filter(|_| !ctx.is_null()) else {
+        set_error(error, "billow_ios_vpn_start_batch: missing packet callback or context");
+        return 2;
+    };
+    start_with_sink(Some(Arc::new(BatchSink { ctx, write })), home, error)
+}
+
+unsafe fn start_with_sink(
+    sink: Option<Arc<dyn PacketSink>>,
+    home: *mut c_char,
+    error: *mut *mut c_char,
+) -> i32 {
     if !error.is_null() {
         *error = std::ptr::null_mut();
     }
@@ -225,15 +300,6 @@ pub unsafe extern "C" fn billow_ios_vpn_start(
         }
     };
     drop(yaml);
-    let sink: Option<Arc<dyn PacketSink>> = if !port.is_null() && !ctx.is_null() {
-        let write = (*port).write;
-        match write {
-            Some(write) => Some(Arc::new(CallbackSink { ctx, write })),
-            None => None,
-        }
-    } else {
-        None
-    };
     match Tunnel::start_at(&staged.yaml, staged.path, home.clone(), tunnel_options(&home), sink) {
         Ok(tunnel) => {
             let mut guard = lock();
@@ -616,6 +682,30 @@ mod tests {
         let text = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap();
         assert_eq!(text, format!("{VERSION_PREFIX} {}", crate::engine::VERSION));
         assert_eq!(length as usize, text.len());
+    }
+
+    #[test]
+    fn egress_batch_preserves_order_and_counts_refused_packets() {
+        unsafe extern "C" fn write(
+            ctx: *mut c_void,
+            packets: *const *const u8,
+            lengths: *const u32,
+            count: u32,
+        ) -> i64 {
+            let batches = &mut *ctx.cast::<Vec<Vec<Vec<u8>>>>();
+            let batch: Vec<_> = (0..count as usize).map(|i| {
+                std::slice::from_raw_parts(*packets.add(i), *lengths.add(i) as usize).to_vec()
+            }).collect();
+            batches.push(batch);
+            if batches.len() == 2 { -1 } else { 0 }
+        }
+        let mut seen: Vec<Vec<Vec<u8>>> = Vec::new();
+        let sink = BatchSink { ctx: std::ptr::from_mut(&mut seen).cast(), write };
+        let mut packets: Vec<_> = (0..65u8).map(|i| vec![if i % 2 == 0 { 0x45 } else { 0x60 }, i]).collect();
+        let (accepted, bytes) = sink.emit_batch(&mut packets);
+        assert_eq!((accepted, bytes), (33, 66));
+        assert_eq!(seen.iter().map(Vec::len).collect::<Vec<_>>(), [32, 32, 1]);
+        assert_eq!(seen.into_iter().flatten().collect::<Vec<_>>(), packets);
     }
 
     #[test]
