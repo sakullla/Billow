@@ -607,13 +607,7 @@ fn omitted_main_nameservers_use_pinned_defaults_when_dns_is_enabled() {
 
 #[test]
 fn rejects_unimplemented_dns_shapes_by_name() {
-    let cases = [
-        (
-            "dhcp://en0",
-            "dhcp://",
-        ),
-    ];
-    for (nameserver, needle) in cases {
+    for (nameserver, needle) in [("tailscale://peer", "overlay nameservers"), ("easytier://peer", "overlay nameservers")] {
         for key in ["nameserver", "fallback"] {
             let yaml = format!(
                 "mixed-port: 18990\ndns:\n  enable: true\n  {key}: ['{nameserver}']\n"
@@ -672,7 +666,25 @@ fn system_nameserver_aliases_work_as_upstream_and_bootstrap() {
         assert_eq!(dns.default_nameserver, dns.direct_nameserver);
         assert_eq!(dns.default_nameserver, dns.nameserver);
     }
-    assert!(load_config("dns: {enable: true, nameserver: ['dhcp://en0']}", "t").is_err());
+}
+
+#[test]
+fn named_dhcp_is_distinct_from_system_dns() {
+    let yaml = "dns: {enable: true, nameserver: ['dhcp://en0'], fallback: ['dhcp://en1']}";
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        let config = load_config(yaml, "t").unwrap().config.dns;
+        assert_eq!(config.nameserver[0].address(), "dhcp://en0");
+        assert_eq!(config.fallback[0].address(), "dhcp://en1");
+    } else {
+        let error = load_config(yaml, "t").expect_err("named DHCP needs a supported platform");
+        assert!(error.to_string().contains("named-interface DHCP DNS"));
+    }
+    for server in ["dhcp://", "dhcp://en0#PROXY", "dhcp://en0/path"] {
+        let yaml = format!("dns: {{enable: true, nameserver: ['{server}']}}");
+        let error = load_config(&yaml, "t").expect_err(server);
+        assert!(error.to_string().contains("requires one interface name"));
+    }
+    assert!(load_config("dns: {enable: true, default-nameserver: ['dhcp://en0']}", "t").is_err());
 }
 
 #[test]

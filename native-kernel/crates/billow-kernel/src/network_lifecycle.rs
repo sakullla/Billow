@@ -212,7 +212,7 @@ mod desktop {
     }
 
     impl Kernel {
-        /// Watch the path for Smart groups and configured system DNS upstreams.
+        /// Watch the path for Smart groups and network-dependent DNS upstreams.
         /// The timer also detects wake and resolver changes without a route signal.
         pub async fn monitor_desktop_smart_network(&self) {
             let core = self.control();
@@ -232,10 +232,11 @@ mod desktop {
                 let snapshot = core.runtime.snapshot();
                 let smart = snapshot.groups.has_smart();
                 let system_dns = snapshot.config.dns.uses_system();
+                let dhcp_dns = snapshot.config.dns.dhcp_interfaces().next().is_some();
                 if !system_dns {
                     system = SystemDnsChanges::default();
                 }
-                if !smart && !system_dns {
+                if !smart && !system_dns && !dhcp_dns {
                     drop(snapshot);
                     signals = None;
                     #[cfg(feature = "desktop-tun")]
@@ -270,10 +271,12 @@ mod desktop {
                 #[cfg(not(feature = "desktop-tun"))]
                 let _ = native_signal;
                 let dns_changed = system_dns && system.observe(crate::dns::system::discover_now().await);
+                let dhcp_changed = dhcp_dns && snapshot.dns.as_ref()
+                    .is_some_and(|dns| dns.dhcp_links_changed(snapshot.config.dns.dhcp_interfaces()));
                 if std::sync::Arc::ptr_eq(&snapshot, &core.runtime.snapshot()) {
                     if let Some(event) = event {
                         core.network_event(if smart { event } else { NetworkEvent::Dns });
-                    } else if dns_changed {
+                    } else if dns_changed || dhcp_changed {
                         core.network_event(NetworkEvent::Dns);
                     }
                 }

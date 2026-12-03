@@ -1307,7 +1307,7 @@ fn mptcp_protocol(enabled: bool) -> socket2::Protocol {
 }
 
 #[cfg(target_os = "linux")]
-fn apply_interface(
+pub(crate) fn apply_interface(
     socket: &socket2::Socket,
     _addr: SocketAddr,
     name: Option<&str>,
@@ -1333,7 +1333,7 @@ fn apply_interface(
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-fn apply_interface(
+pub(crate) fn apply_interface(
     socket: &socket2::Socket,
     addr: SocketAddr,
     name: Option<&str>,

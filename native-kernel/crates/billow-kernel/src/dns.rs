@@ -22,7 +22,7 @@
 //! - the optional DNS server on `dns.listen` (UDP and TCP) implements the
 //!   pinned middleware order hosts → fake-ip → mapping → resolver.
 //!
-//! DHCP and overlay upstreams remain unsupported. See `native-kernel/README.md`
+//! See `native-kernel/README.md`
 //! for the DNS configuration and transport coverage.
 
 use std::collections::{BTreeMap, HashMap};
@@ -52,6 +52,7 @@ use crate::outbound::tls::ClientTls;
 use crate::proxies::IpVersion;
 
 mod cache;
+mod dhcp;
 mod doh;
 mod stream_pool;
 pub(crate) mod system;
@@ -133,6 +134,7 @@ pub enum NameServerNet {
     Https,
     Quic,
     System,
+    Dhcp,
     Rcode(u8),
 }
 
@@ -145,6 +147,7 @@ impl NameServerNet {
             NameServerNet::Https => "https",
             NameServerNet::Quic => "quic",
             NameServerNet::System => "system",
+            NameServerNet::Dhcp => "dhcp",
             NameServerNet::Rcode(_) => "rcode",
         }
     }
@@ -178,6 +181,7 @@ impl NameServer {
             NameServerNet::Https => format!("https://{}:{}{}", self.host, self.port, self.path),
             NameServerNet::Rcode(_) => format!("rcode://{}", self.host),
             NameServerNet::System => "system://".to_string(),
+            NameServerNet::Dhcp => format!("dhcp://{}", self.host),
             other => format!("{}://{}:{}", other.scheme(), self.host, self.port),
         }
     }
@@ -363,12 +367,22 @@ impl Default for DnsConfig {
 
 impl DnsConfig {
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    pub(crate) fn uses_system(&self) -> bool {
+    fn upstreams(&self) -> impl Iterator<Item = &NameServer> {
         let lists = [&self.nameserver, &self.default_nameserver, &self.fallback,
             &self.direct_nameserver, &self.proxy_server_nameserver];
         let policies = self.nameserver_policy.iter().chain(&self.proxy_server_nameserver_policy);
-        self.enable && lists.into_iter().flatten().chain(policies.flat_map(|p| &p.servers))
-            .any(|s| s.net == NameServerNet::System)
+        lists.into_iter().flatten().chain(policies.flat_map(|p| &p.servers))
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    pub(crate) fn uses_system(&self) -> bool {
+        self.enable && self.upstreams().any(|s| s.net == NameServerNet::System)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    pub(crate) fn dhcp_interfaces(&self) -> impl Iterator<Item = &str> {
+        self.upstreams().filter(|server| self.enable && server.net == NameServerNet::Dhcp)
+            .map(|server| server.host.as_str())
     }
 
     /// Effective IPv6 switch: pinned `ipv6 := c.IPv6 && generalIPv6`.
@@ -709,6 +723,21 @@ pub(crate) fn parse_nameserver(
     let (scheme, rest) = with_scheme
         .split_once("://")
         .expect("scheme inserted above");
+    if scheme == "dhcp" {
+        if rest.is_empty() || rest.contains(['/', '#', '\0']) {
+            return Err(ConfigError::InvalidValue(format!("{at}: dhcp:// requires one interface name")));
+        }
+        if !dhcp::SUPPORTED {
+            return Err(ConfigError::Unsupported(format!(
+                "{at}: named-interface DHCP DNS is unavailable on this platform"
+            )));
+        }
+        return Ok(NameServer {
+            net: NameServerNet::Dhcp,
+            host: rest.to_owned(), port: 0, path: String::new(), params: BTreeMap::new(),
+            proxy: None, plain_http: false, respect_rules: false, prefer_h3: false,
+        });
+    }
     let (rest, fragment) = rest.split_once('#').unwrap_or((rest, ""));
     if scheme.eq_ignore_ascii_case("rcode") {
         return parse_rcode_nameserver(rest, fragment, respect_rules, prefer_h3, at);
@@ -732,11 +761,6 @@ pub(crate) fn parse_nameserver(
         "tls" => NameServerNet::Tls,
         "http" | "https" => NameServerNet::Https,
         "quic" => NameServerNet::Quic,
-        "dhcp" => {
-            return Err(ConfigError::Unsupported(format!(
-                "{at}: dhcp:// nameservers are not implemented"
-            )))
-        }
         "ts" | "tailscale" | "et" | "easytier" => {
             return Err(ConfigError::Unsupported(format!(
                 "{at}: {scheme}:// overlay nameservers are not implemented"
@@ -765,7 +789,7 @@ pub(crate) fn parse_nameserver(
         NameServerNet::Tls | NameServerNet::Quic => 853,
         NameServerNet::Https if scheme == "http" => 80,
         NameServerNet::Https => 443,
-        NameServerNet::System | NameServerNet::Rcode(_) => unreachable!("virtual resolvers have no port"),
+        NameServerNet::System | NameServerNet::Dhcp | NameServerNet::Rcode(_) => unreachable!("virtual resolvers have no port"),
     };
     let port = port.unwrap_or(default_port);
     let path = if net == NameServerNet::Https {
@@ -2506,6 +2530,7 @@ struct ResolverState {
     policies: Vec<PolicyGroup>,
     proxy_policies: Vec<PolicyGroup>,
     system_uplinks: system::Uplinks,
+    dhcp_uplinks: dhcp::Cache,
     caches: cache::ResolverCaches,
     streams: Arc<StreamPool>,
     doh_sessions: Arc<StreamPool<doh::SessionSlot>>,
@@ -2641,6 +2666,11 @@ impl DnsService {
             use_hosts: config.use_hosts,
         };
         let workers = Arc::new(cache::QueryGroup::default());
+        let dhcp_uplinks = dhcp::Cache::default();
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        // A query can arrive before the desktop monitor has finished its first
+        // route check. Record the initial links before exposing the listeners.
+        dhcp_uplinks.links_changed(config.dhcp_interfaces());
         Ok(DnsService {
             enhancer: Mutex::new(enhancer),
             fake_ip_path: Mutex::new(fake_ip_path),
@@ -2668,6 +2698,7 @@ impl DnsService {
                 policies,
                 proxy_policies,
                 system_uplinks: system::Uplinks::default(),
+                dhcp_uplinks,
                 caches: cache::ResolverCaches::new(config),
                 streams: Arc::default(),
                 doh_sessions: Arc::default(),
@@ -2820,8 +2851,14 @@ impl DnsService {
     // themselves. The user-facing cache flush only clears client resolvers.
     pub(crate) fn reset_network(&self) {
         self.resolver.system_uplinks.reset();
+        self.resolver.dhcp_uplinks.reset();
         self.resolver.caches.bootstrap.clear();
         self.clear_cache();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    pub(crate) fn dhcp_links_changed<'a>(&self, interfaces: impl Iterator<Item = &'a str>) -> bool {
+        self.resolver.dhcp_uplinks.links_changed(interfaces)
     }
 
     pub fn clear_cache(&self) {
@@ -3838,6 +3875,11 @@ impl ExchangeContext {
         Box::pin(async move {
             match server.net {
                 NameServerNet::System => self.exchange_system(raw).await,
+                NameServerNet::Dhcp => {
+                    let endpoints = self.resolver.dhcp_uplinks.servers(&server.host).await?;
+                    self.exchange_local_resolvers(&endpoints, Some(&server.host), raw).await
+                        .ok_or_else(|| format!("no DHCP DNS resolver on {} responded", server.host))
+                }
                 NameServerNet::Rcode(_) => unreachable!("virtual RCODE uses a separate exchange"),
                 NameServerNet::Tcp | NameServerNet::Tls => {
                     let target = self.stream_target(server).await?;
@@ -3890,27 +3932,39 @@ impl ExchangeContext {
             return result;
         }
         let servers = self.resolver.system_uplinks.servers().await;
+        self.exchange_local_resolvers(&servers, None, raw).await
+            .ok_or_else(|| "no usable system DNS resolver responded".to_string())
+    }
+
+    async fn exchange_local_resolvers(
+        &self,
+        servers: &[SocketAddr],
+        interface: Option<&str>,
+        raw: &[u8],
+    ) -> Option<Vec<u8>> {
         let raw: Arc<[u8]> = raw.into();
+        let options = interface.map(interface_options);
         let mut pending = tokio::task::JoinSet::new();
-        for addr in servers {
+        for &addr in servers {
             if Some(addr) == self.resolver.listen || self.resolver.fake_ranges.iter().flatten().any(|range| range.contains(addr.ip())) {
                 continue;
             }
             let query = raw.clone();
+            let options = options.clone();
             pending.spawn(async move {
-                let mut reply = system_exchange_packet(NameServerNet::Udp, addr, &query).await.ok()?;
+                let mut reply = local_exchange_packet(NameServerNet::Udp, addr, &query, options.as_ref()).await.ok()?;
                 if reply.get(..2) != query.get(..2) { return None; }
                 if reply.get(2).is_some_and(|flags| flags & 2 != 0) {
-                    reply = system_exchange_packet(NameServerNet::Tcp, addr, &query).await.ok()?;
+                    reply = local_exchange_packet(NameServerNet::Tcp, addr, &query, options.as_ref()).await.ok()?;
                 }
                 let message = parse_message(&reply).ok()?;
                 (reply.get(..2) == query.get(..2) && message.completes_upstream_race()).then_some(reply)
             });
         }
         while let Some(result) = pending.join_next().await {
-            if let Ok(Some(reply)) = result { return Ok(reply); }
+            if let Ok(Some(reply)) = result { return Some(reply); }
         }
-        Err("no usable system DNS resolver responded".to_string())
+        None
     }
 
     async fn stream_for(
@@ -4081,23 +4135,26 @@ async fn framed_round_trip(stream: &mut RouteStreamBox, query: &[u8]) -> Result<
     Ok(response)
 }
 
-/// Query one discovered system DNS endpoint; a truncated UDP reply is retried on TCP.
-async fn system_exchange_packet(
+/// Query a discovered DNS endpoint, optionally on its configured interface.
+async fn local_exchange_packet(
     net: NameServerNet,
     addr: SocketAddr,
     raw: &[u8],
+    options: Option<&crate::proxies::DialerOptions>,
 ) -> Result<Vec<u8>, String> {
     if net == NameServerNet::Tcp {
-        let mut stream = crate::outbound::connect_bound(addr)
-            .await
-            .map_err(|e| format!("connect {addr}: {e}"))?;
+        let mut stream = match options {
+            Some(options) => crate::outbound::connect_resolved(addr, options).await,
+            None => crate::outbound::connect_bound(addr).await,
+        }.map_err(|e| format!("connect {addr}: {e}"))?;
         write_dns_stream(&mut stream, raw).await?;
         return read_dns_stream(&mut stream).await;
     }
-    let bind = if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
-    let socket = crate::outbound::bind_udp_str(bind)
-        .await
-        .map_err(|e| format!("bind UDP: {e}"))?;
+    let bind: SocketAddr = if addr.is_ipv4() { ([0; 4], 0).into() } else { ([0; 8], 0).into() };
+    let socket = match options {
+        Some(options) => crate::outbound::udp_socket_std(bind, options).and_then(UdpSocket::from_std),
+        None => crate::outbound::bind_udp(bind).await,
+    }.map_err(|e| format!("bind UDP: {e}"))?;
     socket
         .connect(addr)
         .await

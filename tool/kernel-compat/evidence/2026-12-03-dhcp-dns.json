@@ -1,0 +1,124 @@
+{
+  "baselineCommit": "f661095ff12502280f6a694a345f107b787403dd",
+  "reference": "Mihomo v1.19.34 (Linux arm64)",
+  "platform": "Linux arm64 with two disposable namespaces on a private veth link and a separate dummy default route",
+  "probe": "python3 tool/kernel-compat/dhcp-dns.py BINARY [--mihomo] [--non-default] [--renumber] [--tun]",
+  "sha256": {
+    "candidateLinux": "ae35192d3bcfe2364cf2cabd31f1d92b187536648b523e6f1abbc875f3902c8e",
+    "referenceLinux": "022da41e03ce70641a2f50c485b4f69ade8f1c7aeeece2cf1ec45c614a029441"
+  },
+  "observedOnBothWhenDhcpInterfaceIsDefault": {
+    "answers": {
+      "first.test": {
+        "rcode": 0,
+        "answer": "203.0.113.53"
+      },
+      "second.test": {
+        "rcode": 0,
+        "answer": "203.0.113.53"
+      },
+      "truncated.test": {
+        "rcode": 0,
+        "answer": "203.0.113.53"
+      }
+    },
+    "peer": {
+      "dhcp": [
+        {
+          "source": "203.0.113.1"
+        }
+      ],
+      "udp": [
+        {
+          "name": "first.test",
+          "source": "203.0.113.1"
+        },
+        {
+          "name": "second.test",
+          "source": "203.0.113.1"
+        },
+        {
+          "name": "truncated.test",
+          "source": "203.0.113.1"
+        }
+      ],
+      "tcp": [
+        {
+          "name": "truncated.test",
+          "source": "203.0.113.1"
+        }
+      ]
+    }
+  },
+  "referenceWhenDhcpInterfaceIsNotDefault": {
+    "nonDefaultInterface": {
+      "rcode": 2,
+      "answer": null
+    },
+    "peerReceivedDhcpDiscover": false
+  },
+  "candidateWhenDhcpInterfaceIsNotDefault": {
+    "answers": {
+      "first.test": {
+        "rcode": 0,
+        "answer": "203.0.113.53"
+      },
+      "second.test": {
+        "rcode": 0,
+        "answer": "203.0.113.53"
+      },
+      "truncated.test": {
+        "rcode": 0,
+        "answer": "203.0.113.53"
+      }
+    },
+    "peer": {
+      "dhcp": [
+        {
+          "source": "203.0.113.1"
+        }
+      ],
+      "udp": [
+        {
+          "name": "first.test",
+          "source": "203.0.113.1"
+        },
+        {
+          "name": "second.test",
+          "source": "203.0.113.1"
+        },
+        {
+          "name": "truncated.test",
+          "source": "203.0.113.1"
+        }
+      ],
+      "tcp": [
+        {
+          "name": "truncated.test",
+          "source": "203.0.113.1"
+        }
+      ]
+    },
+    "afterRenumber": {
+      "dhcp": {
+        "source": "203.0.113.5"
+      },
+      "dns": {
+        "name": "first.test",
+        "source": "203.0.113.5"
+      }
+    },
+    "alternateResolverOnMissingInterface": {
+      "rcode": 0,
+      "answer": "203.0.113.53"
+    }
+  },
+  "candidateTunRenumberRuns": 5,
+  "checks": [
+    "The peer sees a DISCOVER and sends an offer with DNS Option 6. A different transaction advertises a different resolver and is ignored. The client retains its original IPv4 configuration.",
+    "Three distinct lookup names reuse one discovery. The truncated UDP response for the third name is retried over TCP on the same interface.",
+    "Renumbering the named interface makes the kernel discover again and send the same previously cached question from the new address. The unrelated default route stays set.",
+    "An explicit alternate resolver still answers after replacing the configured DHCP interface with an absent interface.",
+    "The final Linux build passed both default and non-default runs, including five non-default renumbering runs with the TUN active. The native macOS build passed cargo check; live DHCP verification used Linux."
+  ]
+}
