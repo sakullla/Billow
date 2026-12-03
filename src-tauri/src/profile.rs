@@ -2587,8 +2587,8 @@ impl KernelLaunch for ProcessRuntime {
                 command.arg("-t").arg("-d").arg(&self.home_dir).arg("-f").arg(&config_path);
             }
             Engine::Rust => {
-                // `--check` binds its listener before exiting; port 0 keeps the
-                // validation off the live session's port.
+                // Older standalone kernels bind their primary listener during
+                // --check. Keep port 0 for those installed binaries.
                 command.env("BILLOW_MANAGED_PROFILE", "1");
                 command.arg(&config_path).arg("--geosite-dir").arg(&self.home_dir);
                 command.arg("--check").arg("--port").arg("0");

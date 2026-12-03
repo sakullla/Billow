@@ -31,6 +31,8 @@ use crate::proxies::{IpVersion, Protocol, Proxy};
 use crate::rules::{MatchInput, MatchStep, RuleMatch, RuleSet, Target};
 use crate::smart_udp::{TftpRequest, UdpFlow};
 
+use crate::provider::{Preparation, ReloadCaches};
+
 mod forward_udp;
 
 /// Version of this kernel (crate version).
@@ -527,15 +529,13 @@ impl ControlCore {
         // generation at install time. A disk snapshot is only for cold start.
         let base_providers = current.providers.clone();
         let base_cache_revision = base_providers.lock_commits().revision;
-        let mut caches = crate::provider::ReloadCaches::default();
-        let (next, _) = build_runtime(
+        let (next, _, caches) = build_runtime(
             loaded,
             &self.geodata_dir,
             &self.base_dir,
             self.limits,
             &self.options,
-            None,
-            Some(&mut caches),
+            Preparation::Reload,
         )?;
         Ok(PreparedReload { next, caches, base_providers, base_cache_revision })
     }
@@ -819,6 +819,25 @@ impl Kernel {
         Kernel::start_with_options(loaded, geodata_dir, base_dir, limits, &KernelOptions::default())
     }
 
+    /// Compile the configuration using local inputs only. Remote providers
+    /// contribute their declared fallback until the kernel is started.
+    pub fn check_config(
+        loaded: &LoadedConfig,
+        geodata_dir: Option<PathBuf>,
+        base_dir: PathBuf,
+        limits: Limits,
+    ) -> Result<(), StartError> {
+        build_runtime(
+            loaded,
+            &geodata_dir,
+            &base_dir,
+            limits,
+            &KernelOptions::default(),
+            Preparation::Check,
+        )?;
+        Ok(())
+    }
+
     /// Start with host options (selection cache location).
     pub fn start_with_options(
         loaded: &LoadedConfig,
@@ -827,15 +846,13 @@ impl Kernel {
         limits: Limits,
         options: &KernelOptions,
     ) -> Result<(Kernel, Vec<String>), StartError> {
-        validate_limits(&limits)?;
-        let (runtime, warnings) = build_runtime(
+        let (runtime, warnings, _) = build_runtime(
             loaded,
             &geodata_dir,
             &base_dir,
             limits,
             options,
-            options.fake_ip_cache_path(&loaded.config),
-            None,
+            Preparation::Start,
         )?;
         let config = runtime.config.clone();
         let counters = Arc::new(Counters::default());
@@ -1184,9 +1201,9 @@ fn build_runtime(
     base_dir: &PathBuf,
     limits: Limits,
     options: &KernelOptions,
-    fake_ip_cache_path: Option<PathBuf>,
-    reload_caches: Option<&mut crate::provider::ReloadCaches>,
-) -> Result<(Arc<RuntimeSnapshot>, Vec<String>), StartError> {
+    mode: Preparation,
+) -> Result<(Arc<RuntimeSnapshot>, Vec<String>, ReloadCaches), StartError> {
+    validate_limits(&limits)?;
     let config = Arc::new(loaded.config.clone());
     let mut warnings = loaded.warnings.clone();
     // The configuration's own anchors are part of the kernel instance: they
@@ -1197,13 +1214,7 @@ fn build_runtime(
 
     // 1. Read every provider vehicle. The payloads decide which geodata files
     //    are needed (a classical provider may use GEOSITE/GEOIP).
-    let prepared = if let Some(caches) = reload_caches {
-        let (prepared, staged) = crate::provider::prepare_reload(&config, base_dir, &tls)?;
-        *caches = staged;
-        prepared
-    } else {
-        crate::provider::prepare(&config, base_dir, &tls)?
-    };
+    let (prepared, caches) = crate::provider::prepare_for(&config, base_dir, &tls, mode)?;
     warnings.extend(prepared.warnings.iter().cloned());
     let requirements = prepared.requirements.clone();
     // 2. Load only the referenced geodata. A missing file is a named error.
@@ -1254,7 +1265,7 @@ fn build_runtime(
             tls.clone(),
             &providers,
             &mut warnings,
-            fake_ip_cache_path,
+            if mode == Preparation::Start { options.fake_ip_cache_path(&config) } else { None },
         )?))
     } else {
         if config.dns.listen.is_some() {
@@ -1315,7 +1326,7 @@ fn build_runtime(
             users: loaded.config.inbound_users.clone(),
         },
     });
-    Ok((snapshot, warnings))
+    Ok((snapshot, warnings, caches))
 }
 
 fn validate_limits(limits: &Limits) -> Result<(), StartError> {

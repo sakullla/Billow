@@ -467,6 +467,86 @@ fn check_rejects_a_provider_path_outside_the_configuration_root() {
 }
 
 #[test]
+fn check_accepts_live_ports_without_contacting_providers_or_writing_state() {
+    let dir = std::env::temp_dir().join(format!("billow-cli-preflight-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("profile.yaml");
+    let primary = TcpListener::bind("127.0.0.1:0").unwrap();
+    let extra = TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    upstream.set_nonblocking(true).unwrap();
+    let addr = upstream.local_addr().unwrap();
+    let yaml = format!(
+        "mixed-port: {}\nlisteners: [{{name: other, type: socks, listen: 127.0.0.1, port: {}}}]\n\
+         profile: {{store-selected: true, store-fake-ip: true}}\n\
+         dns: {{enable: true, enhanced-mode: fake-ip, nameserver: [1.1.1.1]}}\n\
+         rule-providers: {{rp: {{type: http, behavior: domain, url: 'http://{addr}/rp', path: rules.yaml}}}}\n\
+         proxy-providers: {{pp: {{type: http, url: 'http://{addr}/pp', path: proxies.yaml}}}}\n\
+         proxy-groups: [{{name: Selection, type: select, use: [pp]}}]\n\
+         rules: ['RULE-SET,rp,Selection','MATCH,DIRECT']\n",
+        primary.local_addr().unwrap().port(),
+        extra.local_addr().unwrap().port(),
+    );
+    std::fs::write(&config, yaml).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_billow-kernel"))
+        .arg(&config)
+        .arg("--check")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "configuration accepted");
+    assert_eq!(upstream.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn check_preserves_an_existing_unix_controller() {
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    // Keep the socket pathname within sockaddr_un even when TMPDIR is long.
+    let dir = PathBuf::from("/tmp").join(format!("billow-cli-check-unix-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let socket = dir.join("control.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let config = dir.join("profile.yaml");
+    std::fs::write(&config, format!("external-controller-unix: '{}'\n", socket.display())).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_billow-kernel"))
+        .arg(&config)
+        .args(["--check", "--port", "0"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let _connection = UnixStream::connect(&socket).unwrap();
+    listener.accept().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn check_compiles_http_fallback_and_local_rule_payloads() {
+    let dir = std::env::temp_dir().join(format!("billow-cli-check-payload-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("profile.yaml");
+    std::fs::write(dir.join("rules.yaml"), "payload: ['INVALID-RULE,host']\n").unwrap();
+    for vehicle in ["type: file, path: rules.yaml", "type: http, url: 'http://127.0.0.1:1/r', payload: ['INVALID-RULE,host']"] {
+        std::fs::write(&config, format!(
+            "rule-providers: {{local: {{behavior: classical, {vehicle}}}}}\nrules: ['RULE-SET,local,REJECT']\n"
+        )).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_billow-kernel"))
+            .arg(&config)
+            .arg("--check")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("INVALID-RULE"), "{error}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn process_forwards_through_a_protocol_outbound() {
     let (peer_port, seen) = spawn_socks5_peer();
     let echo_port = spawn_echo();

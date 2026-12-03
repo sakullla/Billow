@@ -1309,8 +1309,10 @@ cargo run -p billow-kernel-cli -- <config.yaml> [--port N] [--geosite-dir DIR] \
 `--geosite-dir` (alias `--geodata-dir`) is the geodata directory. Relative
 provider paths resolve against the configuration file's directory (and must
 stay under it or `SAFE_PATHS`), never the process cwd. `--check` validates the
-configuration and rule set, starts the listener to prove
-the bind, prints the identity and exits. `--cache-dir` holds the T23 selection
+configuration, local providers, geodata, DNS policies and proxy groups. It
+compiles the declared fallback for HTTP providers offline. A successful check
+prints `configuration accepted` and exits. Only a running kernel binds
+listeners, fetches subscriptions and starts health checks. `--cache-dir` holds the T23 selection
 cache (`profile.store-selected`; the default is the configuration directory),
 `--select GROUP=MEMBER` fixes a selection before traffic, `--probe-groups` runs
 every health check once, and `--wait-ms N --print-groups` waits and prints one

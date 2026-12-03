@@ -135,7 +135,17 @@ fn real_main(args: Args) -> Result<ExitCode, String> {
     if let Some(port) = args.port {
         loaded.config.listen.set_port(port);
     }
-    if args.check { loaded.config.profile.smart_profile_id = None; }
+    let limits = Limits {
+        buffer_size: args.buffer_bytes,
+        max_sessions: args.max_sessions,
+        ..Limits::default()
+    };
+    if args.check {
+        Kernel::check_config(&loaded, args.geosite_dir, base_dir, limits)
+            .map_err(|e| format!("[{}] {e}", e.tag()))?;
+        println!("configuration accepted");
+        return Ok(ExitCode::SUCCESS);
+    }
     let options = billow_kernel::KernelOptions {
         smart_profile_id: standalone_profile_id(&args),
         cache_dir: args
@@ -144,14 +154,6 @@ fn real_main(args: Args) -> Result<ExitCode, String> {
             .or_else(|| Some(base_dir.clone())),
         log_bus: Some(log_bus.clone()),
     };
-    if args.check {
-        let (mut kernel, _) = start(loaded, &args, &base_dir, &options)?;
-        println!("{}", kernel.identity().to_line());
-        kernel.stop().map_err(|e| e.to_string())?;
-        println!("configuration accepted");
-        return Ok(ExitCode::SUCCESS);
-    }
-
     #[cfg(feature = "desktop-tun")]
     if args.tun && !loaded.config.tun.enable {
         return Err("desktop-tun: tun.enable is false; no device is created".to_string());
@@ -176,7 +178,7 @@ fn real_main(args: Args) -> Result<ExitCode, String> {
         .map_err(|e| e.to_string())?;
     let mut stop = runtime.block_on(StopSignals::install())?;
 
-    let (mut kernel, _) = start(loaded, &args, &base_dir, &options)?;
+    let (mut kernel, _) = start(loaded, &args, &base_dir, &options, limits)?;
     #[cfg(feature = "desktop-tun")]
     kernel.configure_desktop_tun(billow_kernel::desktop_tun::DesktopTunOptions {
         tunnel: billow_kernel::tunnel::TunnelOptions {
@@ -226,7 +228,7 @@ fn real_main(args: Args) -> Result<ExitCode, String> {
 }
 
 fn standalone_profile_id(args: &Args) -> Option<String> {
-    if args.check || std::env::var_os("BILLOW_MANAGED_PROFILE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+    if std::env::var_os("BILLOW_MANAGED_PROFILE").as_deref() == Some(std::ffi::OsStr::new("1")) {
         return None;
     }
     std::fs::canonicalize(&args.config).ok().map(|p| p.to_string_lossy().into_owned())
@@ -448,12 +450,8 @@ fn start(
     args: &Args,
     base_dir: &std::path::Path,
     options: &billow_kernel::KernelOptions,
+    limits: Limits,
 ) -> Result<(Kernel, Vec<String>), String> {
-    let limits = Limits {
-        buffer_size: args.buffer_bytes,
-        max_sessions: args.max_sessions,
-        ..Limits::default()
-    };
     let (mut kernel, warnings) = Kernel::start_with_options(
         &loaded,
         args.geosite_dir.clone(),

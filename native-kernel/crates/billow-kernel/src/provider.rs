@@ -385,7 +385,7 @@ pub fn prepare(
     base_dir: &Path,
     tls: &Arc<ClientTls>,
 ) -> Result<PreparedProviders, ConfigError> {
-    prepare_with_cache_mode(config, base_dir, tls, false).map(|(prepared, _)| prepared)
+    prepare_for(config, base_dir, tls, Preparation::Start).map(|(prepared, _)| prepared)
 }
 
 #[derive(Default)]
@@ -400,19 +400,18 @@ impl ReloadCaches {
     }
 }
 
-pub(crate) fn prepare_reload(
-    config: &Config,
-    base_dir: &Path,
-    tls: &Arc<ClientTls>,
-) -> Result<(PreparedProviders, ReloadCaches), ConfigError> {
-    prepare_with_cache_mode(config, base_dir, tls, true)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Preparation {
+    Start,
+    Reload,
+    Check,
 }
 
-fn prepare_with_cache_mode(
+pub(crate) fn prepare_for(
     config: &Config,
     base_dir: &Path,
     tls: &Arc<ClientTls>,
-    stage_caches: bool,
+    mode: Preparation,
 ) -> Result<(PreparedProviders, ReloadCaches), ConfigError> {
     let mut prepared = PreparedProviders {
         refreshes: BTreeMap::new(),
@@ -436,7 +435,7 @@ fn prepare_with_cache_mode(
     let mut caches = ReloadCaches::default();
     // Packet Tunnel has a separate memory budget. Bound simultaneous MRS
     // decompression and YAML parsing buffers during extension startup.
-    if parallel.len() > 1 {
+    if mode != Preparation::Check && parallel.len() > 1 {
         let concurrency = if cfg!(target_os = "ios") { 2 } else { 4 };
         let next = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|scope| {
@@ -444,7 +443,7 @@ fn prepare_with_cache_mode(
                 scope.spawn(|| {
                     let mut results = Vec::new();
                     while let Some(index) = parallel.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                        results.push((*index, inputs[*index].read(base_dir, tls, stage_caches)));
+                        results.push((*index, inputs[*index].read(base_dir, tls, mode)));
                     }
                     results
                 })
@@ -459,7 +458,7 @@ fn prepare_with_cache_mode(
     }
     for (index, input) in inputs.into_iter().enumerate() {
         let LoadedProvider { data: payload, warnings, cache, refresh } = completed.remove(&index)
-            .unwrap_or_else(|| input.read(base_dir, tls, stage_caches))?;
+            .unwrap_or_else(|| input.read(base_dir, tls, mode))?;
         if let Some((key, refresh)) = refresh {
             prepared.refreshes.insert(key, refresh);
         }
@@ -519,7 +518,7 @@ impl ProviderInput<'_> {
         self,
         base_dir: &Path,
         tls: &Arc<ClientTls>,
-        stage_caches: bool,
+        mode: Preparation,
     ) -> Result<LoadedProvider, ConfigError> {
         let (kind, name, vehicle, interval, headers, limit) = match self {
             Self::Rule(p) => (Kind::Rule, &p.name, &p.vehicle, p.interval, &p.header, p.size_limit),
@@ -533,15 +532,6 @@ impl ProviderInput<'_> {
             Self::Proxy(p) => read_proxy_payload(p, base_dir, tls, fallback, &mut warnings, preload)
                 .map(|(nodes, download)| (ProviderData::Proxy(nodes), download)),
         };
-        // A configured timer can refresh an expired cache after startup. If the
-        // on-disk format is unreadable, give the upstream a chance to repair it.
-        let cached = if let (Some(_), ProviderVehicle::Http { url, path }) = (interval, vehicle) {
-            let cache = http_cache_path(base_dir, url, path.as_deref(), headers)
-                .map_err(ConfigError::Unsupported)?;
-            read_cached(&cache, limit).map(|bytes| VehiclePayload::cached(bytes, cache))
-        } else {
-            None
-        };
         let (data, download, refresh) = if let ProviderVehicle::File { path } = vehicle {
             let path = resolve_provider_path(base_dir, path)
                 .map_err(|e| ConfigError::Unsupported(format!("{}-provider '{name}': {e}", kind.label())))?;
@@ -549,13 +539,29 @@ impl ProviderInput<'_> {
                 Ok(Some((source, stamp))) => (source, Some(stamp)),
                 // A cold start can subscribe before a sync client creates the file.
                 // A reload with no usable replacement must keep the active policy.
-                Ok(None) if stage_caches => (Source::Failed(format!("provider file {} does not exist", path.display())), None),
+                Ok(None) if mode == Preparation::Reload => (Source::Failed(format!("provider file {} does not exist", path.display())), None),
                 Ok(None) => (Source::Missing(path.clone()), None),
                 Err(e) => (Source::Failed(e), None),
             };
             let (data, download) = read(Some(source), true)?;
             (data, download, Some(Refresh::new(Trigger::File(path), stamp)))
+        } else if mode == Preparation::Check && matches!(vehicle, ProviderVehicle::Http { .. }) {
+            // A remote response and its mutable cache belong to a running
+            // session. Compile the declared fallback and validate the same
+            // path, filters and fetch options as a cold start.
+            let deferred = Source::Failed("HTTP fetch deferred until start".into());
+            let (data, _) = read(Some(deferred), true)?;
+            (data, None, None)
         } else {
+            // A configured timer can refresh an expired cache after startup. If the
+            // on-disk format is unreadable, give the upstream a chance to repair it.
+            let cached = if let (Some(_), ProviderVehicle::Http { url, path }) = (interval, vehicle) {
+                let cache = http_cache_path(base_dir, url, path.as_deref(), headers)
+                    .map_err(ConfigError::Unsupported)?;
+                read_cached(&cache, limit).map(|bytes| VehiclePayload::cached(bytes, cache))
+            } else {
+                None
+            };
             let (data, download) = match cached {
                 Some(cache) => read(Some(Source::Body(cache)), false).or_else(|_| read(None, false))?,
                 None => read(None, true)?,
@@ -565,7 +571,7 @@ impl ProviderInput<'_> {
         };
         let refresh = refresh.map(|value| ((kind, name.clone()), value));
         let cache = match download {
-            Some(download) if stage_caches => download.stage(),
+            Some(download) if mode == Preparation::Reload => download.stage(),
             Some(download) => download.save(GeneratedCachePolicy::BestEffort).map(|()| None),
             None => Ok(None),
         }.map_err(|error| ConfigError::Unsupported(format!("{}-provider '{name}': {error}", kind.label())))?;
