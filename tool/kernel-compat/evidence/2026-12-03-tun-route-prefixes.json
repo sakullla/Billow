@@ -1,0 +1,87 @@
+{
+  "implementation": "f3c10672351ecacb14cc9d317b543e46d964a58b",
+  "previousRelease": "rust-v0.1.16",
+  "reference": "Mihomo v1.19.34",
+  "sources": [
+    "https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/listener/sing_tun/server.go",
+    "https://github.com/MetaCubeX/sing-tun/blob/v0.4.29/tun_rules.go"
+  ],
+  "sha256": {
+    "priorMacReleaseCLI": "ad1dd72c0a8680d9c664e5291e8721cd0dae849b46e2ec9303255e62f9b63dfe",
+    "candidateLinuxCLI": "a79e79a84bded5bb5d79182d725ceec804e470aad537b81ee028eac37189a23b",
+    "referenceLinuxCLI": "022da41e03ce70641a2f50c485b4f69ade8f1c7aeeece2cf1ec45c614a029441"
+  },
+  "before": {
+    "profile": {
+      "mixed-port": 0,
+      "tun": {
+        "enable": false,
+        "inet4-route-address": [
+          "192.0.2.0/24"
+        ]
+      }
+    },
+    "rust016": "--check exit 1: tun.inet4-route-address is not implemented",
+    "mihomo11934": "-t exit 0"
+  },
+  "probe": "python3 tool/kernel-compat/tun-route-prefixes.py <binary> [--mihomo] in separate disposable Linux arm64 network namespaces with /dev/net/tun, NET_ADMIN, IPv6 enabled and only loopback. Both CLIs install routes themselves. Each actual TCP request must return the marker from the loopback HTTP proxy.",
+  "observedOnBoth": {
+    "captured": {
+      "203.0.113.42": true,
+      "198.51.100.4": true,
+      "198.51.100.5": false,
+      "192.0.3.4": true,
+      "192.0.3.5": false,
+      "192.0.4.1": false,
+      "2001:db8:1::4": true,
+      "2001:db8:2::4": true,
+      "2001:db8:2::5": false,
+      "2001:db8:3::4": true,
+      "2001:db8:4::1": false
+    },
+    "controller": {
+      "inet6-route-address": [
+        "2001:db8:2::/120",
+        "203.0.113.0/24"
+      ],
+      "inet4-route-exclude-address": [
+        "198.51.100.5/32"
+      ],
+      "route-address": [
+        "198.51.100.0/24",
+        "2001:db8:1::/120"
+      ],
+      "inet6-route-exclude-address": [
+        "2001:db8:2::5/128"
+      ],
+      "inet4-route-address": [
+        "192.0.3.0/24",
+        "198.51.100.0/24",
+        "2001:db8:3::/120"
+      ],
+      "route-exclude-address": [
+        "192.0.3.5/32"
+      ]
+    },
+    "reloads": [
+      {
+        "status": 204,
+        "captured": false,
+        "delivered": false
+      },
+      {
+        "status": 204,
+        "captured": true,
+        "delivered": true
+      }
+    ],
+    "invalidReload": 400,
+    "origin": [
+      "route-alias",
+      "ipv6-alias",
+      "reload",
+      "after-rejected-config"
+    ]
+  },
+  "coverage": "Linux dual-stack route lookups, TCP receipts, controller fields, in-session changes and rejection of invalid reload. macOS and Windows additionally use command-plan tests for route installation and removal. Their privileged system routing and mobile VPN route setup were not exercised."
+}
