@@ -15,8 +15,10 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
+mod files;
 mod refresh;
-use refresh::{Kind, Refresh, Stamp, Transfer};
+use files::Source;
+use refresh::{Kind, Refresh, Stamp, Transfer, Trigger};
 
 use self::cache_io::{InstalledCaches, StagedCache, write_http_cache};
 use flate2::read::MultiGzDecoder;
@@ -199,11 +201,14 @@ impl RuleProviders {
     /// dropped when the last `Arc` (a session evaluation) releases it.
     pub fn update_rule_provider(&self, name: &str) -> Result<ProviderUpdate, ConfigError> {
         let refresh = self.refreshes.get(&(Kind::Rule, name.to_owned()));
+        if let Some(Trigger::File(path)) = refresh.map(|r| &r.trigger) {
+            return self.update_file(Kind::Rule, name, path, false);
+        }
         let _guard = refresh.map(|entry| entry.gate.lock().unwrap_or_else(|e| e.into_inner()));
         self.update_rule_inner(name, None)
     }
 
-    fn update_rule_inner(&self, name: &str, preload: Option<VehiclePayload>) -> Result<ProviderUpdate, ConfigError> {
+    fn update_rule_inner(&self, name: &str, preload: Option<Source>) -> Result<ProviderUpdate, ConfigError> {
         let slot = self.slots.get(name).ok_or_else(|| {
             ConfigError::InvalidValue(format!("unknown rule-provider '{name}'"))
         })?;
@@ -295,11 +300,14 @@ impl RuleProviders {
 
     pub fn update_proxy_provider(&self, name: &str) -> Result<ProviderUpdate, ConfigError> {
         let refresh = self.refreshes.get(&(Kind::Proxy, name.to_owned()));
+        if let Some(Trigger::File(path)) = refresh.map(|r| &r.trigger) {
+            return self.update_file(Kind::Proxy, name, path, false);
+        }
         let _guard = refresh.map(|entry| entry.gate.lock().unwrap_or_else(|e| e.into_inner()));
         self.update_proxy_inner(name, None)
     }
 
-    fn update_proxy_inner(&self, name: &str, preload: Option<VehiclePayload>) -> Result<ProviderUpdate, ConfigError> {
+    fn update_proxy_inner(&self, name: &str, preload: Option<Source>) -> Result<ProviderUpdate, ConfigError> {
         let slot = self.proxy_slots.get(name).ok_or_else(|| {
             ConfigError::InvalidValue(format!("unknown proxy-provider '{name}'"))
         })?;
@@ -534,13 +542,28 @@ impl ProviderInput<'_> {
         } else {
             None
         };
-        let (data, download) = match cached {
-            Some(cache) => read(Some(cache), false).or_else(|_| read(None, false))?,
-            None => read(None, true)?,
+        let (data, download, refresh) = if let ProviderVehicle::File { path } = vehicle {
+            let path = resolve_provider_path(base_dir, path)
+                .map_err(|e| ConfigError::Unsupported(format!("{}-provider '{name}': {e}", kind.label())))?;
+            let (source, stamp) = match files::open(self, &path) {
+                Ok(Some((source, stamp))) => (source, Some(stamp)),
+                // A cold start can subscribe before a sync client creates the file.
+                // A reload with no usable replacement must keep the active policy.
+                Ok(None) if stage_caches => (Source::Failed(format!("provider file {} does not exist", path.display())), None),
+                Ok(None) => (Source::Missing(path.clone()), None),
+                Err(e) => (Source::Failed(e), None),
+            };
+            let (data, download) = read(Some(source), true)?;
+            (data, download, Some(Refresh::new(Trigger::File(path), stamp)))
+        } else {
+            let (data, download) = match cached {
+                Some(cache) => read(Some(Source::Body(cache)), false).or_else(|_| read(None, false))?,
+                None => read(None, true)?,
+            };
+            let refresh = interval.map(|ttl| Refresh::new(Trigger::Http(ttl), download.as_ref().map(Stamp::from_payload)));
+            (data, download, refresh)
         };
-        let refresh = interval.map(|ttl| {
-            ((kind, name.clone()), Refresh::new(ttl, download.as_ref().map(Stamp::from_payload)))
-        });
+        let refresh = refresh.map(|value| ((kind, name.clone()), value));
         let cache = match download {
             Some(download) if stage_caches => download.stage(),
             Some(download) => download.save(GeneratedCachePolicy::BestEffort).map(|()| None),
@@ -862,7 +885,7 @@ fn read_rule_payload(
     tls: &Arc<ClientTls>,
     warnings: &mut Vec<String>,
     allow_fallback: bool,
-    preload: Option<VehiclePayload>,
+    preload: Option<Source>,
 ) -> Result<RulePayloadRead, ConfigError> {
     if matches!(provider.vehicle, ProviderVehicle::Inline) {
         let payload = ProviderPayload {
@@ -876,38 +899,25 @@ fn read_rule_payload(
     // A path outside the root is a configuration error, not a reason to use
     // the payload fallback: pinned `ParseRuleProvider` rejects it up front.
     validate_vehicle_path(&provider.name, "rule-provider", &provider.vehicle, base_dir)?;
-    if provider.behavior == RuleBehavior::Classical
-        && matches!(provider.format, RuleFormat::Text | RuleFormat::Yaml)
-    {
-        if let ProviderVehicle::File { path } = &provider.vehicle {
-            let path = resolve_provider_path(base_dir, path).map_err(ConfigError::Unsupported)?;
-            if let Ok(file) = std::fs::File::open(&path) {
-                if file.metadata().is_ok_and(|metadata| {
-                    metadata.len() >= 1024 * 1024
-                        && provider.size_limit.is_none_or(|limit| metadata.len() <= limit)
-                }) {
-                    let indexed = domain_index::index_file(file, provider.format).map_err(|error| {
-                        ConfigError::Unsupported(format!(
-                            "rule-provider '{}' could not build its domain index: {error}",
-                            provider.name
-                        ))
-                    })?;
-                    if let Some(indexed) = indexed {
-                        return Ok(RulePayloadRead::without_cache(ProviderPayload {
-                            entries: indexed.other_rules,
-                            format: provider.format,
-                            vehicle: provider.vehicle.as_str(),
-                            indexed: Some(IndexedProvider {
-                                domains: indexed.domains,
-                                other_positions: indexed.other_positions.into(),
-                                count: indexed.count,
-                            }),
-                        }));
-                    }
-                }
-            }
+    let preload = if let Some(Source::Indexable(mut file, identity)) = preload {
+        if let Some(indexed) = domain_index::index_file(&mut file, provider.format).map_err(|error|
+            ConfigError::Unsupported(format!("rule-provider '{}' could not build its domain index: {error}", provider.name)))? {
+            identity.check(&file).map_err(ConfigError::Unsupported)?;
+            return Ok(RulePayloadRead::without_cache(ProviderPayload {
+                entries: indexed.other_rules,
+                format: provider.format,
+                vehicle: provider.vehicle.as_str(),
+                indexed: Some(IndexedProvider {
+                    domains: indexed.domains,
+                    other_positions: indexed.other_positions.into(),
+                    count: indexed.count,
+                }),
+            }));
         }
-    }
+        Some(Source::Indexable(file, identity))
+    } else {
+        preload
+    };
     if matches!(provider.vehicle, ProviderVehicle::Http { .. }) {
         if let Some(proxy) = &provider.proxy {
             if !proxy.is_empty() {
@@ -918,6 +928,7 @@ fn read_rule_payload(
             }
         }
     }
+    let missing_file = matches!(preload, Some(Source::Missing(_)));
     let download = match preload.map_or_else(|| read_vehicle(
         &provider.vehicle,
         provider.header.as_slice(),
@@ -925,7 +936,7 @@ fn read_rule_payload(
         base_dir,
         tls,
         Fetch::for_load(allow_fallback, provider.interval),
-    ), Ok) {
+    ), |source| source.bytes(provider.size_limit)) {
         Ok(bytes) => bytes,
         Err(error) => {
             if allow_fallback && !provider.payload.is_empty() {
@@ -940,7 +951,7 @@ fn read_rule_payload(
                     indexed: None,
                 }));
             }
-            if allow_fallback && matches!(provider.vehicle, ProviderVehicle::Http { .. }) {
+            if allow_fallback && (missing_file || matches!(provider.vehicle, ProviderVehicle::Http { .. })) {
                 // Mihomo keeps the provider registered when its initial fetch fails.
                 warnings.push(format!(
                     "rule-provider '{}' could not be read ({error}); no rules are available yet",
@@ -1051,7 +1062,7 @@ fn read_proxy_payload(
     tls: &Arc<ClientTls>,
     allow_fallback: bool,
     warnings: &mut Vec<String>,
-    preload: Option<VehiclePayload>,
+    preload: Option<Source>,
 ) -> Result<(Vec<Proxy>, Option<VehiclePayload>), ConfigError> {
     let filter = compile_provider_filters(provider, provider.filter.as_deref(), "filter")?;
     let exclude_filter =
@@ -1071,6 +1082,7 @@ fn read_proxy_payload(
                 }
             }
         }
+        let missing_file = matches!(preload, Some(Source::Missing(_)));
         match preload.map_or_else(|| read_vehicle(
             &provider.vehicle,
             &provider.header,
@@ -1078,7 +1090,7 @@ fn read_proxy_payload(
             base_dir,
             tls,
             Fetch::for_load(allow_fallback, provider.interval),
-        ), Ok) {
+        ), |source| source.bytes(provider.size_limit)) {
             Ok(payload) => {
                 let text = std::str::from_utf8(&payload.bytes).map_err(|e| {
                     ConfigError::Unsupported(format!(
@@ -1115,7 +1127,7 @@ fn read_proxy_payload(
                 ));
                 serde_yaml::Value::Sequence(provider.payload.clone())
             }
-            Err(error) if allow_fallback && matches!(provider.vehicle, ProviderVehicle::Http { .. }) => {
+            Err(error) if allow_fallback && (missing_file || matches!(provider.vehicle, ProviderVehicle::Http { .. })) => {
                 warnings.push(format!(
                     "proxy-provider '{}' could not be read ({error}); no proxies are available yet",
                     provider.name

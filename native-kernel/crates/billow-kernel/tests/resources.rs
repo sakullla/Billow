@@ -1445,3 +1445,88 @@ fn periodic_refresh_recovers_from_empty_start_and_preserves_unchanged_generation
     kernel.stop().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn file_writes_refresh_shared_rules_once_and_retire_with_the_config() {
+    use std::time::Instant;
+    let dir = temp_dir("watched-files");
+    let path = dir.join("policy.yaml");
+    let first = "payload:\n  - first.example\n";
+    let second = "payload:\n  - second.example\n";
+    std::fs::write(&path, first).unwrap();
+    let port = free_port();
+    let yaml = format!("mixed-port: {port}\nrule-providers:\n  a: {{type: file, behavior: domain, path: policy.yaml}}\n  b: {{type: file, behavior: domain, path: policy.yaml, interval: 3600}}\nrules: ['RULE-SET,a,REJECT', 'MATCH,DIRECT']\n");
+    let mut kernel = start_with_base(&yaml, None, dir.clone());
+    let providers = kernel.providers();
+    let a = providers.rule_provider("a").unwrap().clone();
+    let b = providers.rule_provider("b").unwrap().clone();
+    assert_eq!(domain_eval(&kernel, "first.example"), Action::Reject);
+    // Both names subscribe to the same path. Repeated editor writes within
+    // the debounce window should publish the final file once to each slot.
+    let tmp = dir.join("replacement.yaml");
+    std::fs::write(&tmp, second).unwrap();
+    std::fs::rename(&tmp, &path).unwrap();
+    for _ in 0..3 {
+        std::fs::write(&path, second).unwrap();
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    let wait = |predicate: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !predicate() {
+            assert!(Instant::now() < deadline, "file update did not finish");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait(&|| a.snapshot().generation == 2 && b.snapshot().generation == 2);
+    assert_eq!(domain_eval(&kernel, "second.example"), Action::Reject);
+    assert_eq!(domain_eval(&kernel, "first.example"), Action::Direct);
+    let active = b.snapshot();
+    std::fs::write(&path, second).unwrap();
+    let manual = kernel.update_rule_provider("a").unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(a.snapshot().generation, manual.generation);
+    assert!(Arc::ptr_eq(&active, &b.snapshot()));
+
+    std::fs::remove_file(&path).unwrap();
+    assert!(kernel.reload(&yaml).is_err());
+    assert_eq!(domain_eval(&kernel, "second.example"), Action::Reject);
+    let retired = Arc::downgrade(&providers);
+    kernel.reload(&format!("mixed-port: {port}\nrules: ['MATCH,DIRECT']\n")).unwrap();
+    drop(providers);
+    wait(&|| retired.strong_count() == 0);
+    std::fs::write(&path, first).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(Arc::ptr_eq(&active, &b.snapshot()));
+    assert_eq!(domain_eval(&kernel, "first.example"), Action::Direct);
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn missing_file_subscription_joins_the_group_after_sync_and_keeps_unchanged_nodes() {
+    use std::time::Instant;
+    let dir = temp_dir("synced-proxy-file");
+    let path = dir.join("nodes.yaml");
+    let yaml = format!("mixed-port: {}\nproxy-providers:\n  subscription: {{type: file, path: nodes.yaml, interval: 0}}\nproxy-groups:\n  - {{name: selected, type: select, use: [subscription]}}\nrules: ['MATCH,selected']\n", free_port());
+    let mut kernel = start_with_base(&yaml, None, dir.clone());
+    let providers = kernel.providers();
+    let slot = providers.proxy_provider("subscription").unwrap();
+    assert!(slot.snapshot().proxies.is_empty());
+    let valid = b"proxies:\n  - {name: synced, type: socks5, server: 127.0.0.1, port: 9}\n";
+    std::fs::write(&path, valid).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while slot.snapshot().proxies.is_empty() {
+        assert!(Instant::now() < deadline, "first synced file was not published");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let snapshot = slot.snapshot();
+    assert_eq!(snapshot.proxies[0].name, "synced");
+    std::fs::write(&path, valid).unwrap();
+    std::thread::sleep(Duration::from_millis(350));
+    assert!(Arc::ptr_eq(&snapshot, &slot.snapshot()));
+    std::fs::write(&path, "proxies: [").unwrap();
+    std::thread::sleep(Duration::from_millis(350));
+    assert!(Arc::ptr_eq(&snapshot, &slot.snapshot()));
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}

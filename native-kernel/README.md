@@ -813,6 +813,15 @@ preserving the active snapshot. Zero or omitted intervals disable polling.
 The controller can also request an update. When the initial download fails,
 a provider can start with its configured fallback or an empty set.
 
+File rule and proxy providers watch their configured paths, including when
+`interval` is zero or absent. A write or atomic replacement is debounced for
+100 ms. Identical bytes keep the current snapshot. If the file is removed or
+an update fails validation, the previous snapshot continues serving traffic.
+A cold start with a missing file uses its fallback or waits with an empty
+provider. A full reload that lacks both the file and a fallback keeps the
+running configuration. The watcher also rechecks metadata when native events
+are unavailable.
+
 ## Protocol outbounds
 
 Every proxy establishes a real TCP connection to the configured server

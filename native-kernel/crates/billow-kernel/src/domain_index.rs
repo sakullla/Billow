@@ -229,7 +229,7 @@ fn domain_rule(line: &str) -> Option<(bool, &str)> {
 /// Stream text or YAML's common single block of plain rule strings. Complex
 /// YAML uses the existing loader so tags, aliases and merges retain their
 /// established behavior.
-pub(crate) fn index_file(file: File, format: RuleFormat) -> io::Result<Option<IndexedFile>> {
+pub(crate) fn index_file(file: &mut File, format: RuleFormat) -> io::Result<Option<IndexedFile>> {
     let directory = IndexDirectory::create()?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut writers = buckets(&directory.0, "bucket", BUCKET_BITS)?;

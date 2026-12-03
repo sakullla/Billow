@@ -21,8 +21,9 @@ impl Kind {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Stamp {
-    digest: [u8; 32],
-    at: SystemTime,
+    pub(super) digest: [u8; 32],
+    pub(super) file: Option<files::FileIdentity>,
+    pub(super) at: SystemTime,
 }
 
 impl Stamp {
@@ -32,6 +33,7 @@ impl Stamp {
             _ => None,
         };
         Self {
+            file: None,
             digest: Sha256::digest(&payload.bytes).into(),
             at: modified.unwrap_or_else(SystemTime::now),
         }
@@ -39,22 +41,28 @@ impl Stamp {
 }
 
 #[derive(Debug)]
+pub(super) enum Trigger {
+    Http(Duration),
+    File(PathBuf),
+}
+
+#[derive(Debug)]
 pub(super) struct Refresh {
-    interval: Duration,
+    pub(super) trigger: Trigger,
     pub(super) gate: Mutex<()>,
     stamp: Mutex<Option<Stamp>>,
 }
 
 impl Refresh {
-    pub(super) fn new(interval: Duration, stamp: Option<Stamp>) -> Self {
+    pub(super) fn new(trigger: Trigger, stamp: Option<Stamp>) -> Self {
         Self {
-            interval,
+            trigger,
             gate: Mutex::default(),
             stamp: Mutex::new(stamp),
         }
     }
 
-    fn stamp(&self) -> Option<Stamp> {
+    pub(super) fn stamp(&self) -> Option<Stamp> {
         *self.stamp.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -113,9 +121,13 @@ static WORKERS: Semaphore = Semaphore::const_new(CONCURRENCY);
 
 impl RuleProviders {
     pub(crate) fn spawn_refreshes(self: &Arc<Self>, stop: watch::Receiver<bool>) {
+        self.spawn_file_watcher(stop.clone());
         for ((kind, name), refresh) in &self.refreshes {
+            let Trigger::Http(interval) = refresh.trigger else {
+                continue;
+            };
             let registry = self.clone();
-            let (kind, name, interval) = (*kind, name.clone(), refresh.interval);
+            let (kind, name) = (*kind, name.clone());
             let mut stop = stop.clone();
             let remaining = refresh.stamp().map_or(Duration::ZERO, |stamp| {
                 interval.saturating_sub(stamp.at.elapsed().unwrap_or_default())
@@ -227,8 +239,8 @@ impl RuleProviders {
             return Ok(());
         }
         match kind {
-            Kind::Rule => self.update_rule_inner(name, Some(payload))?,
-            Kind::Proxy => self.update_proxy_inner(name, Some(payload))?,
+            Kind::Rule => self.update_rule_inner(name, Some(Source::Body(payload)))?,
+            Kind::Proxy => self.update_proxy_inner(name, Some(Source::Body(payload)))?,
         };
         Ok(())
     }
