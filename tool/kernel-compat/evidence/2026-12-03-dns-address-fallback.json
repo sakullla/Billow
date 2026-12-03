@@ -1,0 +1,141 @@
+{
+  "platform": "macOS arm64 CLI",
+  "reference": "Mihomo v1.19.34",
+  "completedAt": "2026-12-03T04:03:36.765Z",
+  "candidateCommit": "97a65bcc1b7d8e996eb8e277f324105bef016b79",
+  "previousCommit": "2aa60a017fe9799f9dd266d702e9d7b18e431d50",
+  "runner": "tool/kernel-compat/t22-differential.mjs",
+  "arguments": [
+    "--mihomo <pinned binary>",
+    "--rust <candidate or previous binary>",
+    "--mmdb-dir <directory containing Country.mmdb and ASN.mmdb>",
+    "--quic-peer <built peers/dns-quic>",
+    "--out <report.json>"
+  ],
+  "sha256": {
+    "reference": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+    "previous": "bf352c1608200fffe26a66a4474af49d7cd4abf743ed7ee007dbdc8b730b50e5",
+    "candidate": "9b8df0312e18fcb86a456a38128489ce5fa5efed208c4abefc485d7491645ec3",
+    "quicPeer": "a1dd2d5789faf4b50eaacd173e1a16ec4bf938de323daa1634d56a52c0234986"
+  },
+  "summary": {
+    "previous": {
+      "cases": 167,
+      "pass": 156,
+      "differ": 10,
+      "knownDifference": 0,
+      "unexpected": 1,
+      "startupFailed": 0,
+      "skipped": 0
+    },
+    "candidate": {
+      "cases": 167,
+      "pass": 167,
+      "differ": 0,
+      "knownDifference": 0,
+      "unexpected": 0,
+      "startupFailed": 0,
+      "skipped": 0
+    }
+  },
+  "scope": "Local resolvers supply both 127.0.0.1 and ::1. Only IPv6 accepts stream connections at the relevant ports. The IPv4 serial case returns 255.255.255.255 followed by 127.0.0.1. The concurrent case uses 127.0.0.2 followed by 127.0.0.1. The truncated UDP case accepts the datagram on IPv4 and the subsequent TCP query on IPv6. TLS fixtures validate the request host and HTTP authority. No physical network, phone tunnel or installer session was tested by this suite.",
+  "regression": {
+    "rustSuites": 11,
+    "rustPassed": 718,
+    "rustIgnored": 3,
+    "realMmdbPassedSeparately": true,
+    "poolBoundary": "tests/dns.rs::pooled_tcp_fallback_stays_within_the_next_upstreams_addresses",
+    "frontendPassed": 548,
+    "frontendBuild": "pass",
+    "iosCompile": "aarch64-apple-ios / ios-vpn",
+    "tauriHostPassed": 393,
+    "tauriHostIgnored": 12
+  },
+  "additionalObservation": {
+    "setting": "dns.prefer-h3: true; HTTP/2 and HTTP/3 servers on the same loopback address and port",
+    "routed": "Nameserver is upstream.probe.invalid. Bootstrap returns 127.0.0.1. NETWORK,UDP,relay uses a SOCKS5 UDP relay and MATCH,REJECT denies TCP.",
+    "direct": "One A request to a literal-IP HTTPS upstream. Both peers accept the query, record it and wait 100 ms before responding. Count requests with that name on each transport.",
+    "peerSha256": "a8bd8952d4d70c4a210a1b64fd6ebafd60f99270e55936271911482d93df98ba",
+    "results": [
+      {
+        "case": "routed-prefer-h3",
+        "reference": {
+          "rcode": 0,
+          "socksUdpDatagrams": 9,
+          "http2Queries": 0,
+          "http3Queries": 1
+        },
+        "candidate": {
+          "rcode": 2,
+          "socksUdpDatagrams": 0,
+          "http2Queries": 0,
+          "http3Queries": 0
+        }
+      },
+      {
+        "case": "direct-prefer-h3-single-query",
+        "reference": {
+          "rcode": 0,
+          "socksUdpDatagrams": 0,
+          "http2Queries": 1,
+          "http3Queries": 0
+        },
+        "candidate": {
+          "rcode": 0,
+          "socksUdpDatagrams": 0,
+          "http2Queries": 1,
+          "http3Queries": 1
+        }
+      }
+    ],
+    "repeat": [
+      {
+        "case": "routed-prefer-h3",
+        "reference": {
+          "rcode": 0,
+          "socksUdpDatagrams": 9,
+          "http2Queries": 0,
+          "http3Queries": 1
+        },
+        "candidate": {
+          "rcode": 2,
+          "socksUdpDatagrams": 0,
+          "http2Queries": 0,
+          "http3Queries": 0
+        }
+      },
+      {
+        "case": "direct-prefer-h3-single-query",
+        "reference": {
+          "rcode": 0,
+          "socksUdpDatagrams": 0,
+          "http2Queries": 0,
+          "http3Queries": 1
+        },
+        "candidate": {
+          "rcode": 0,
+          "socksUdpDatagrams": 0,
+          "http2Queries": 1,
+          "http3Queries": 1
+        }
+      }
+    ]
+  },
+  "scenarios": [
+    {"case": "dns-address-dual-tcp", "previousStatus": "differ", "reference": {"dns": [{"name": "tcp.test", "rcode": 0, "answers": ["10.0.0.2"]}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 1}, "previous": {"dns": [{"name": "tcp.test", "rcode": 2, "answers": []}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 0}, "candidate": {"dns": [{"name": "tcp.test", "rcode": 0, "answers": ["10.0.0.2"]}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 1}},
+    {"case": "dns-address-dual-dotV6", "previousStatus": "differ", "reference": {"dns": [{"name": "tcp.test", "rcode": 0, "answers": ["10.0.0.2"]}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 0, "dotV6": {"queries": 1, "servername": "dual-stack.probe.invalid"}}, "previous": {"dns": [{"name": "tcp.test", "rcode": 2, "answers": []}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 0}, "candidate": {"dns": [{"name": "tcp.test", "rcode": 0, "answers": ["10.0.0.2"]}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 0, "dotV6": {"queries": 1, "servername": "dual-stack.probe.invalid"}}},
+    {"case": "dns-address-dual-dohV6", "previousStatus": "differ", "reference": {"dns": [{"name": "tcp.test", "rcode": 0, "answers": ["10.0.0.2"]}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 0, "dohV6": {"queries": 1, "servername": "dual-stack.probe.invalid", "authority": "dual-stack.probe.invalid:50961"}}, "previous": {"dns": [{"name": "tcp.test", "rcode": 2, "answers": []}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 0}, "candidate": {"dns": [{"name": "tcp.test", "rcode": 0, "answers": ["10.0.0.2"]}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 0, "dohV6": {"queries": 1, "servername": "dual-stack.probe.invalid", "authority": "dual-stack.probe.invalid:50961"}}},
+    {"case": "dns-address-dual-h2V6", "previousStatus": "differ", "reference": {"dns": [{"name": "tcp.test", "rcode": 0, "answers": ["10.0.0.2"]}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 0, "h2V6": {"tcpConnections": 1, "sessions": 1, "queries": 1, "servername": "dual-stack.probe.invalid", "authority": "dual-stack.probe.invalid:50962", "alpn": "h2"}}, "previous": {"dns": [{"name": "tcp.test", "rcode": 2, "answers": []}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 0}, "candidate": {"dns": [{"name": "tcp.test", "rcode": 0, "answers": ["10.0.0.2"]}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 0, "h2V6": {"tcpConnections": 1, "sessions": 1, "queries": 1, "servername": "dual-stack.probe.invalid", "authority": "dual-stack.probe.invalid:50962", "alpn": "h2"}}},
+    {"case": "dns-address-h2-session-reuse", "previousStatus": "differ", "reference": {"dns": [{"name": "tcp.test", "rcode": 0, "answers": ["10.0.0.2"]}, {"name": "a.test", "rcode": 0, "answers": ["1.2.3.4"]}, {"name": "dot.test", "rcode": 0, "answers": ["10.2.0.1"]}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 0, "h2V6": {"tcpConnections": 1, "sessions": 1, "queries": 3, "servername": "dual-stack.probe.invalid", "authority": "dual-stack.probe.invalid:50962", "alpn": "h2"}}, "previous": {"dns": [{"name": "tcp.test", "rcode": 2, "answers": []}, {"name": "a.test", "rcode": 2, "answers": []}, {"name": "dot.test", "rcode": 2, "answers": []}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 0}, "candidate": {"dns": [{"name": "tcp.test", "rcode": 0, "answers": ["10.0.0.2"]}, {"name": "a.test", "rcode": 0, "answers": ["1.2.3.4"]}, {"name": "dot.test", "rcode": 0, "answers": ["10.2.0.1"]}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 0, "h2V6": {"tcpConnections": 1, "sessions": 1, "queries": 3, "servername": "dual-stack.probe.invalid", "authority": "dual-stack.probe.invalid:50962", "alpn": "h2"}}},
+    {"case": "dns-address-h2-prefer-h3", "previousStatus": "differ", "reference": {"dns": [{"name": "tcp.test", "rcode": 0, "answers": ["10.0.0.2"]}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 0, "h2V6": {"tcpConnections": 2, "sessions": 2, "queries": 1, "servername": "dual-stack.probe.invalid", "authority": "dual-stack.probe.invalid:50962", "alpn": "h2"}}, "previous": {"dns": [{"name": "tcp.test", "rcode": 2, "answers": []}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 0}, "candidate": {"dns": [{"name": "tcp.test", "rcode": 0, "answers": ["10.0.0.2"]}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 0, "h2V6": {"tcpConnections": 1, "sessions": 1, "queries": 1, "servername": "dual-stack.probe.invalid", "authority": "dual-stack.probe.invalid:50962", "alpn": "h2"}}},
+    {"case": "dns-address-reject-certificate", "previousStatus": "unexpected", "reference": {"dns": [{"name": "tcp.test", "rcode": 2, "answers": []}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 0, "h2V6": {"tcpConnections": 1, "sessions": 0, "queries": 0, "servername": 0, "authority": 0, "alpn": 0}}, "previous": {"dns": [{"name": "tcp.test", "rcode": 2, "answers": []}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 0}, "candidate": {"dns": [{"name": "tcp.test", "rcode": 2, "answers": []}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 0, "h2V6": {"tcpConnections": 1, "sessions": 0, "queries": 0, "servername": 0, "authority": 0, "alpn": 0}}},
+    {"case": "dns-address-ipv4-serial", "previousStatus": "differ", "reference": {"dns": [{"name": "tcp.test", "rcode": 0, "answers": ["10.0.0.2"]}], "bootstrapA": 1, "bootstrapAAAA": 0, "tcp4": 1, "tcp6": 0}, "previous": {"dns": [{"name": "tcp.test", "rcode": 2, "answers": []}], "bootstrapA": 1, "bootstrapAAAA": 0, "tcp4": 0, "tcp6": 0}, "candidate": {"dns": [{"name": "tcp.test", "rcode": 0, "answers": ["10.0.0.2"]}], "bootstrapA": 1, "bootstrapAAAA": 0, "tcp4": 1, "tcp6": 0}},
+    {"case": "dns-address-ipv4-concurrent", "previousStatus": "differ", "reference": {"dns": [{"name": "tcp.test", "rcode": 0, "answers": ["10.0.0.2"]}], "bootstrapA": 1, "bootstrapAAAA": 0, "tcp4": 1, "tcp6": 0}, "previous": {"dns": [{"name": "tcp.test", "rcode": 2, "answers": []}], "bootstrapA": 1, "bootstrapAAAA": 0, "tcp4": 0, "tcp6": 0}, "candidate": {"dns": [{"name": "tcp.test", "rcode": 0, "answers": ["10.0.0.2"]}], "bootstrapA": 1, "bootstrapAAAA": 0, "tcp4": 1, "tcp6": 0}},
+    {"case": "dns-address-static-host-list", "previousStatus": "differ", "reference": {"dns": [{"name": "tcp.test", "rcode": 0, "answers": ["10.0.0.2"]}], "bootstrapA": 0, "bootstrapAAAA": 0, "tcp4": 0, "tcp6": 1}, "previous": {"dns": [{"name": "tcp.test", "rcode": 2, "answers": []}], "bootstrapA": 0, "bootstrapAAAA": 0, "tcp4": 0, "tcp6": 0}, "candidate": {"dns": [{"name": "tcp.test", "rcode": 0, "answers": ["10.0.0.2"]}], "bootstrapA": 0, "bootstrapAAAA": 0, "tcp4": 0, "tcp6": 1}},
+    {"case": "dns-address-udp-truncated", "previousStatus": "differ", "reference": {"dns": [{"name": "tcp.test", "rcode": 0, "answers": ["10.0.0.2"]}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 1, "udpTruncated": 1}, "previous": {"dns": [{"name": "tcp.test", "rcode": 2, "answers": []}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 0, "udpTruncated": 1}, "candidate": {"dns": [{"name": "tcp.test", "rcode": 0, "answers": ["10.0.0.2"]}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 1, "udpTruncated": 1}},
+    {"case": "dns-address-single-global-ipv6-off", "previousStatus": "pass", "reference": {"dns": [{"name": "tcp.test", "rcode": 2, "answers": []}], "bootstrapA": 1, "bootstrapAAAA": 0, "tcp4": 0, "tcp6": 0}, "previous": {"dns": [{"name": "tcp.test", "rcode": 2, "answers": []}], "bootstrapA": 1, "bootstrapAAAA": 0, "tcp4": 0, "tcp6": 0}, "candidate": {"dns": [{"name": "tcp.test", "rcode": 2, "answers": []}], "bootstrapA": 1, "bootstrapAAAA": 0, "tcp4": 0, "tcp6": 0}},
+    {"case": "dns-address-single-explicit-direct", "previousStatus": "pass", "reference": {"dns": [{"name": "tcp.test", "rcode": 2, "answers": []}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 0}, "previous": {"dns": [{"name": "tcp.test", "rcode": 2, "answers": []}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 0}, "candidate": {"dns": [{"name": "tcp.test", "rcode": 2, "answers": []}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 0}},
+    {"case": "dns-address-single-explicit-rules", "previousStatus": "pass", "reference": {"dns": [{"name": "tcp.test", "rcode": 2, "answers": []}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 0}, "previous": {"dns": [{"name": "tcp.test", "rcode": 2, "answers": []}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 0}, "candidate": {"dns": [{"name": "tcp.test", "rcode": 2, "answers": []}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 0}},
+    {"case": "dns-address-single-direct-group", "previousStatus": "pass", "reference": {"dns": [{"name": "tcp.test", "rcode": 2, "answers": []}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 0}, "previous": {"dns": [{"name": "tcp.test", "rcode": 2, "answers": []}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 0}, "candidate": {"dns": [{"name": "tcp.test", "rcode": 2, "answers": []}], "bootstrapA": 1, "bootstrapAAAA": 1, "tcp4": 0, "tcp6": 0}}
+  ]
+}
