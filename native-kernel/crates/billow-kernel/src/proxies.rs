@@ -22,6 +22,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::config::ConfigError;
@@ -1272,12 +1273,35 @@ impl TuicRelayMode {
 /// redefined (Mihomo rejects the duplicate name).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Proxy {
+    instance: ProxyInstance,
     pub name: String,
     pub protocol: Protocol,
     /// `BasicOption` socket-shaping options (tfo/mptcp/interface-name/
     /// routing-mark/ip-version), parsed once for every outbound type.
     pub dialer: DialerOptions,
 }
+
+/// A cloned configuration can be modified independently. Give each concrete
+/// node its own route identity, while comparing configurations by their fields.
+#[derive(Debug)]
+struct ProxyInstance(u64);
+
+impl Default for ProxyInstance {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl Clone for ProxyInstance {
+    fn clone(&self) -> Self { Self::default() }
+}
+
+impl PartialEq for ProxyInstance {
+    fn eq(&self, _: &Self) -> bool { true }
+}
+
+impl Eq for ProxyInstance {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Protocol {
@@ -1376,6 +1400,12 @@ impl Protocol {
 }
 
 impl Proxy {
+    pub fn new(name: String, protocol: Protocol, dialer: DialerOptions) -> Self {
+        Self { instance: ProxyInstance::default(), name, protocol, dialer }
+    }
+
+    pub(crate) fn instance_id(&self) -> u64 { self.instance.0 }
+
     pub fn unavailable_reason(&self) -> Option<&'static str> {
         match self.protocol {
             Protocol::Unavailable(reason) => Some(reason),
@@ -1699,7 +1729,7 @@ fn parse_proxy_list(value: &serde_yaml::Value, importing: bool) -> Result<Vec<Pr
                     "Incomplete or invalid node configuration"
                 };
                 tracing::warn!(proxy = name, index, "{reason}");
-                Proxy { name: name.to_string(), protocol: Protocol::Unavailable(reason), dialer: DialerOptions::default() }
+                Proxy::new(name.to_string(), Protocol::Unavailable(reason), DialerOptions::default())
             }
             Err(error) => return Err(error),
         };
@@ -2470,11 +2500,7 @@ fn parse_proxy(mapping: &serde_yaml::Mapping, index: usize) -> Result<Proxy, Con
             )))
         }
     };
-    Ok(Proxy {
-        name,
-        protocol,
-        dialer,
-    })
+    Ok(Proxy::new(name, protocol, dialer))
 }
 
 /// Basic options shared by every outbound. The mesh adapters dial their own

@@ -218,15 +218,14 @@ pub(crate) enum TcpDestination {
 pub(crate) async fn dial_chain_for(
     chain: &[&Proxy], target: &Target, timeout: Duration, tls: &ClientTls, destination: TcpDestination,
 ) -> Result<Dialed, DialError> {
-    let Some((exit, hops)) = chain.split_first() else {
+    let Some(local) = chain.last() else {
         return Err(DialError::Chain("empty dialer-proxy chain".to_string()));
     };
     // The transport holds the state of every supported protocol. Keep it
     // out of the enclosing timeout and task-local scope's inline state.
-    let inner = Box::pin(dial_through(exit, hops, target, timeout, tls, destination));
+    let inner = Box::pin(dial_through(chain, target, timeout, tls, destination));
     // The last hop is the only one dialled locally; its BasicOption knobs own
     // the socket. A chain with no hops is the exit itself.
-    let local = chain.last().copied().unwrap_or(exit);
     with_dialer(local.dialer.clone(), with_dial_timeout(timeout, inner)).await?
 }
 
@@ -289,13 +288,16 @@ pub(crate) async fn with_direct_stage<F: Future>(stage: DirectStage, future: F) 
 
 /// Establish `exit` over `hops`, then run the exit protocol toward `target`.
 async fn dial_through(
-    exit: &Proxy,
-    hops: &[&Proxy],
+    chain: &[&Proxy],
     target: &Target,
     timeout: Duration,
     tls: &ClientTls,
     destination: TcpDestination,
 ) -> Result<Dialed, DialError> {
+    let (exit, hops) = chain.split_first().expect("nonempty dialer chain");
+    if let Protocol::Anytls(option) = &exit.protocol {
+        return anytls::dial_via(option, target, tls, timeout, chain).await;
+    }
     if hops.is_empty() {
         return dial_inner(&exit.protocol, target, &[], timeout, tls, destination).await;
     }
