@@ -19,7 +19,7 @@
 // fails loudly instead of letting the extension build an unlinked binary.
 
 import { execFileSync } from 'node:child_process'
-import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readSync } from 'node:fs'
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -127,7 +127,7 @@ function build(target, profile, out) {
   }
   mkdirSync(dirname(out), { recursive: true })
   copyFileSync(archive, out)
-  const size = readFileSync(out).length
+  const size = statSync(out).size
   console.log(`rust kernel: ${out} (${(size / 1024 / 1024).toFixed(1)} MiB, ${target}, ${profile})`)
   return out
 }
