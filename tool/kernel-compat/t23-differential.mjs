@@ -58,7 +58,7 @@ function startEchoServer() {
  * HTTP CONNECT node. `delayMs`/`status` configure the health-check HEAD reply;
  * other tunnels are forwarded to their CONNECT target.
  */
-function startNode({ delayMs = 0, headDelays = null, status = 204 } = {}) {
+function startNode({ delayMs = 0, headDelays = null, status = 204, echoPort = null } = {}) {
   const counters = { connects: 0, heads: 0 }
   const server = net.createServer((socket) => {
     let head = Buffer.alloc(0)
@@ -76,7 +76,6 @@ function startNode({ delayMs = 0, headDelays = null, status = 204 } = {}) {
         socket.end('HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n')
         return
       }
-      counters.connects += 1
       target = authority
       socket.write('HTTP/1.1 200 Connection Established\r\nX-T23-Node: yes\r\n\r\n')
       if (rest.length) handleTunnel(rest)
@@ -107,7 +106,9 @@ function startNode({ delayMs = 0, headDelays = null, status = 204 } = {}) {
         return
       }
       const [host, port] = splitAuthority(target)
-      const upstream = net.connect({ host, port }, () => {
+      counters.connects += 1
+      // Synthetic destination names reach only the local echo server.
+      const upstream = net.connect({ host: port === echoPort ? '127.0.0.1' : host, port }, () => {
         upstream.write(chunk)
         socket.pipe(upstream)
         upstream.pipe(socket)
@@ -178,12 +179,13 @@ async function stopProcess(handle) {
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
 
-async function attempt(mixedPort, host, targetPort, marker) {
+async function attempt(mixedPort, host, targetPort, marker, credentials) {
   const exchange = await openTunnel({
     host: '127.0.0.1',
     port: mixedPort,
     target: { host, port: targetPort },
     connectTimeoutMs: 4000,
+    credentials,
   })
   if (exchange.error) {
     return { category: exchange.error.name === 'TimeoutError' ? 'timeout' : 'closed', connectStatus: 0, error: exchange.error.message }
@@ -218,6 +220,7 @@ const normalizeType = (type) => ({
 function buildConfig(item, context, engine) {
   const lines = ['mixed-port: ' + context.mixedPort, 'mode: rule', 'log-level: info']
   lines.push('profile: {store-selected: true}')
+  if (item.users) lines.push('authentication: ' + JSON.stringify(item.users.map(user => user + ':fixture')))
   // The control API is T25: only the pinned engine is configured with it.
   if (context.controllerPort && engine === 'mihomo') lines.push(`external-controller: 127.0.0.1:${context.controllerPort}`)
   lines.push('proxies:')
@@ -358,13 +361,15 @@ async function trafficObservation(engine, item, root, context, echo) {
   if (item.waitMs) await sleep(item.waitMs)
   const schedule = item.attemptAtMs ?? null
   const started = performance.now()
-  for (let index = 0; index < (schedule?.length ?? item.requests ?? 1); index += 1) {
+  for (let index = 0; index < (schedule?.length ?? item.flows?.length ?? item.requests ?? 1); index += 1) {
     if (schedule) {
       const remaining = schedule[index] - (performance.now() - started)
       if (remaining > 0) await sleep(remaining)
     }
     const before = item.nodes.map((node) => node.connects())
-    const observation = await attempt(context.mixedPort, echo.host, echo.port, item.marker ?? 't23ok')
+    const flow = item.flows?.[index]
+    const observation = await attempt(context.mixedPort, flow?.host ?? echo.host, echo.port,
+      item.marker ?? 't23ok', flow?.user && flow.user + ':fixture')
     const served = item.nodes
       .map((node, nodeIndex) => ({ name: item.nodeNames[nodeIndex], delta: node.connects() - before[nodeIndex] }))
       .filter((entry) => entry.delta > 0)
@@ -414,8 +419,8 @@ async function main() {
   const results = []
   try {
     // Shared node pool. Each case rebuilds configs around these ports.
-    const nodeSlow = await startNode({ delayMs: 300, status: 204 })
-    const nodeFast = await startNode({ delayMs: 10, status: 204 })
+    const nodeSlow = await startNode({ delayMs: 300, status: 204, echoPort: echo.port })
+    const nodeFast = await startNode({ delayMs: 10, status: 204, echoPort: echo.port })
     const nodeHttpError = await startNode({ delayMs: 5, status: 500 })
     const nodeMid = await startNode({ delayMs: 100, status: 204 })
     // First HEAD 200 ms, every later HEAD 90 ms: used to establish a previous
@@ -728,6 +733,30 @@ async function main() {
           waitMs: 300,
           compareAll: true,
         },
+        ...['consistent-hashing', 'sticky-sessions'].flatMap(strategy =>
+          [true, false].map(authenticated => {
+            const keys = Array.from({ length: 24 }, (_, i) => 'tenant' + i)
+            const flows = [0, 1, 2].flatMap(round => keys.map(key => ({
+              key,
+              user: authenticated ? key : null,
+              // With credentials every account visits the same three sites.
+              // Without credentials each tenant has its own registrable domain.
+              host: authenticated ? `s${round}.example${round}.com` : `s${round}.${key}.co.uk`,
+            })))
+            return {
+              id: `load-balance-${strategy}-${authenticated ? 'in-user' : 'anonymous'}`,
+              reason: 'The same key keeps one exit across destinations or subdomains, and independent keys distribute across members.',
+              users: authenticated ? keys : null,
+              flows,
+              group: 'LB',
+              proxies: [nodeLine('A', nodeFast.port), nodeLine('B', nodeSlow.port)],
+              groups: [`{name: LB, type: load-balance, proxies: [A, B], strategy: ${strategy}, hash-key: in-user, url: http://127.0.0.1:${echo.port}/generate_204}`],
+              rules: ['MATCH,LB'],
+              traffic: true,
+              nodeNames: ['A', 'B'],
+              nodeServers: [nodeFast, nodeSlow],
+            }
+          })),
         {
           id: 'load-balance-round-robin',
           reason: 'round-robin cycles members in order',
@@ -791,6 +820,22 @@ async function main() {
               && (!item.expectNow || now(mihomo) === item.expectNow)
               ? 'pass'
               : 'differ'
+          } else if (item.flows) {
+            function affinity(observation) {
+              const pins = new Map()
+              let stable = observation.ready && observation.attempts.length === item.flows.length
+              for (const [i, attempt] of observation.attempts.entries()) {
+                const key = item.flows[i].key
+                const [leaf] = attempt.served
+                if (attempt.category !== 'echoed' || attempt.served.length !== 1
+                  || (pins.has(key) && pins.get(key) !== leaf)) stable = false
+                pins.set(key, leaf)
+              }
+              return { stable, keys: pins.size, members: new Set(pins.values()).size }
+            }
+            entry.observed = { mihomo: affinity(mihomo), rust: affinity(rust) }
+            entry.status = Object.values(entry.observed).every(x => x.stable && x.keys === 24 && x.members === 2)
+              ? 'pass' : 'differ'
           } else if (item.expectBlocked) {
             // A rejected CONNECT can surface as a 403 (`blocked`), a close
             // before the head (`closed`) or no answer at all (`timeout`); the
@@ -941,7 +986,7 @@ async function main() {
           'The two tolerance cases serve traffic at 300 ms and 10.5 s: pinned `URLTest.fastSingle` caches the first computation for 10 s, so the second attempt is the first recomputation that can apply `tolerance`. Their served-node sequence is compared.',
           'url-test-cache-window serves traffic at 0.9 s, 9 s and 12.5 s: the health data changes at the 7 s probe, so at 9 s both engines must still serve the cached member, and only the post-window 12.5 s attempt may switch (scheduled away from the 14 s probe boundary so a probe connection cannot pollute the served-node detection).',
           'The `empty-fallback: REJECT` traffic case compares the blocked outcome class: a rejected CONNECT surfaces as 403, a close before the head or a timeout depending on the race, and no echo is accepted.',
-          'Pinned load-balance consistent-hashing uses a per-process random maphash seed, so only the round-robin strategy is compared as an ordered sequence; consistent-hashing/sticky-sessions are covered by unit semantics (stable pin per key, dead-member retry).',
+          'Pinned load-balance consistent-hashing uses a per-process random maphash seed, so hash strategies compare per-account and per-domain affinity plus member distribution within each process. Round-robin compares the exact sequence.',
           'The Rust selection cache is `<cache-dir>/cache.yaml` (the selected map); pinned stores the same map in bbolt `cache.db`. Only the persistence effect is compared.',
           'Relay is rejected by both engines: pinned v1.19.34 removed the type ("please using dialer-proxy instead") and the Rust kernel reproduces that named rejection.',
         ],

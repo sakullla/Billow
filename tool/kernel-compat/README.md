@@ -299,6 +299,14 @@ re-checks, the url-test computation-cache window, nested lazy re-probing,
 disabled-provider URL registration, empty-fallback blocking and
 probe-through-dialer-proxy) and the unit suite.
 
+The updated group runner also measures load-balance affinity. For each hash
+strategy it drives 24 accounts across unrelated sites, then 24 anonymous sites
+under `co.uk` across subdomains. Each request must echo through one local
+member. The comparison checks that a key keeps its exit and that independent
+keys distribute across both members. The process-local seeds can assign
+different member names in each engine. See
+[`2026-12-03-load-balance-affinity.json`](evidence/2026-12-03-load-balance-affinity.json).
+
 `evidence/option-matrix.txt` is the probe's output, one line per option with the
 Rust and Mihomo verdicts. `noop` rows must be accepted by both (a valid Mihomo
 configuration that the kernel rejects is a compatibility failure), `impl` rows

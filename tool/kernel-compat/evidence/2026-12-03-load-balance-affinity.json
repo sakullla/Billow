@@ -1,0 +1,263 @@
+{
+  "reference": "Mihomo v1.19.34",
+  "implementation": "2c4bf5be6baf3844575deb60c5098a369b15b6cd",
+  "platform": "macOS arm64",
+  "source": [
+    "adapter/outboundgroup/loadbalance.go (hashKey, getKey, strategyRoundRobin, strategyConsistentHashing, strategyStickySessions)",
+    "common/lru/lrucache.go (get, setWithExpire)",
+    "common/utils/global_id.go (MapHash)"
+  ],
+  "sha256": {
+    "reference": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+    "publishedRust014": "685b48409f1778b687e0d7354b61727906fb071c041e2afe52e89ee3b2619cb4",
+    "localBefore": "a8fcac93ba2b43640a829007d93f4a42d0a32e60d9514047691dc32fa2fafb05",
+    "candidate": "0eff9251c770e37677afd02d74c77d7d82c3fdea68e605484d8d95378fbf5286"
+  },
+  "binaryConfigCheck": {
+    "consistent-user": {
+      "reference": true,
+      "published": false,
+      "candidate": true
+    },
+    "sticky-user": {
+      "reference": true,
+      "published": false,
+      "candidate": true
+    },
+    "round-robin-user": {
+      "reference": false,
+      "published": false,
+      "candidate": false
+    },
+    "unknown-key": {
+      "reference": false,
+      "published": false,
+      "candidate": false
+    },
+    "select-options": {
+      "reference": true,
+      "published": false,
+      "candidate": true
+    },
+    "url-test-options": {
+      "reference": true,
+      "published": false,
+      "candidate": true
+    },
+    "fallback-options": {
+      "reference": true,
+      "published": false,
+      "candidate": true
+    }
+  },
+  "runner": "node tool/kernel-compat/t23-differential.mjs --mihomo <pinned-binary> --rust <rust-binary> --out <report.json>",
+  "startedAt": "2026-12-03T06:54:13.263Z",
+  "previousLocalSuite": {
+    "cases": 31,
+    "persistence": 1,
+    "pass": 28,
+    "differ": 4,
+    "unexpected": 0
+  },
+  "previousLocalStartupFailures": [
+    "load-balance-consistent-hashing-in-user",
+    "load-balance-consistent-hashing-anonymous",
+    "load-balance-sticky-sessions-in-user",
+    "load-balance-sticky-sessions-anonymous"
+  ],
+  "candidateSuite": {
+    "cases": 31,
+    "persistence": 1,
+    "pass": 32,
+    "differ": 0,
+    "unexpected": 0
+  },
+  "affinity": {
+    "load-balance-consistent-hashing-in-user": {
+      "verdict": "pass",
+      "observed": {
+        "mihomo": {
+          "stable": true,
+          "keys": 24,
+          "members": 2
+        },
+        "rust": {
+          "stable": true,
+          "keys": 24,
+          "members": 2
+        }
+      },
+      "leafResponseCounts": {
+        "mihomo": {
+          "A": 48,
+          "B": 24
+        },
+        "rust": {
+          "A": 33,
+          "B": 39
+        }
+      }
+    },
+    "load-balance-consistent-hashing-anonymous": {
+      "verdict": "pass",
+      "observed": {
+        "mihomo": {
+          "stable": true,
+          "keys": 24,
+          "members": 2
+        },
+        "rust": {
+          "stable": true,
+          "keys": 24,
+          "members": 2
+        }
+      },
+      "leafResponseCounts": {
+        "mihomo": {
+          "A": 39,
+          "B": 33
+        },
+        "rust": {
+          "A": 27,
+          "B": 45
+        }
+      }
+    },
+    "load-balance-sticky-sessions-in-user": {
+      "verdict": "pass",
+      "observed": {
+        "mihomo": {
+          "stable": true,
+          "keys": 24,
+          "members": 2
+        },
+        "rust": {
+          "stable": true,
+          "keys": 24,
+          "members": 2
+        }
+      },
+      "leafResponseCounts": {
+        "mihomo": {
+          "A": 27,
+          "B": 45
+        },
+        "rust": {
+          "A": 33,
+          "B": 39
+        }
+      }
+    },
+    "load-balance-sticky-sessions-anonymous": {
+      "verdict": "pass",
+      "observed": {
+        "mihomo": {
+          "stable": true,
+          "keys": 24,
+          "members": 2
+        },
+        "rust": {
+          "stable": true,
+          "keys": 24,
+          "members": 2
+        }
+      },
+      "leafResponseCounts": {
+        "mihomo": {
+          "A": 42,
+          "B": 30
+        },
+        "rust": {
+          "A": 36,
+          "B": 36
+        }
+      }
+    }
+  },
+  "crossProtocol": {
+    "procedure": "24 local test accounts per case each connect to three different .invalid domains, first through authenticated HTTP CONNECT, then authenticated SOCKS5, then HTTP CONNECT. Two loopback HTTP proxy members return their own A/B identity after the inner HTTP request. Every echo and the identity per account are checked. The Smart parent case uses Billow only.",
+    "runs": [
+      {
+        "engine": "mihomo",
+        "strategy": "consistent-hashing",
+        "smartParent": false,
+        "users": 24,
+        "requests": 72,
+        "verified": 72,
+        "usersWithSingleExit": 24,
+        "members": [
+          "A",
+          "B"
+        ],
+        "passAll": true
+      },
+      {
+        "engine": "rust",
+        "strategy": "consistent-hashing",
+        "smartParent": false,
+        "users": 24,
+        "requests": 72,
+        "verified": 72,
+        "usersWithSingleExit": 24,
+        "members": [
+          "A",
+          "B"
+        ],
+        "passAll": true
+      },
+      {
+        "engine": "mihomo",
+        "strategy": "sticky-sessions",
+        "smartParent": false,
+        "users": 24,
+        "requests": 72,
+        "verified": 72,
+        "usersWithSingleExit": 24,
+        "members": [
+          "A",
+          "B"
+        ],
+        "passAll": true
+      },
+      {
+        "engine": "rust",
+        "strategy": "sticky-sessions",
+        "smartParent": false,
+        "users": 24,
+        "requests": 72,
+        "verified": 72,
+        "usersWithSingleExit": 24,
+        "members": [
+          "A",
+          "B"
+        ],
+        "passAll": true
+      },
+      {
+        "engine": "rust",
+        "strategy": "sticky-sessions",
+        "smartParent": true,
+        "users": 24,
+        "requests": 72,
+        "verified": 72,
+        "usersWithSingleExit": 24,
+        "members": [
+          "A",
+          "B"
+        ],
+        "passAll": true
+      }
+    ]
+  },
+  "unitCoverage": [
+    "default_destination_key_uses_public_suffixes_or_destination_ip",
+    "sticky_reuse_preserves_expiry_and_promotes_only_committed_selections",
+    "load_balance_options_only_apply_to_load_balance_groups"
+  ],
+  "limits": [
+    "The two kernels choose their own process-local seeds. Compare affinity within each process, not a specific leaf across processes or restarts.",
+    "These tests cover TCP ingress. SOCKS5 UDP packets and TUN traffic carry no verified inbound account and take the strategy default.",
+    "Billow ignores unverified HTTP proxy credentials for user metadata. The pinned HTTP listener can retain a supplied username when authentication is disabled.",
+    "The Rust PSL snapshot can differ from the list shipped in the pinned Go dependency."
+  ]
+}

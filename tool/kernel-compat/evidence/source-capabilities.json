@@ -896,9 +896,10 @@
       "nested": null,
       "rustMapping": {
         "status": "implemented",
-        "reason": "T23: select/url-test/fallback/load-balance with nested groups, `proxies` (inline/DIRECT/REJECT/REJECT-DROP/COMPATIBLE), `use` providers, include-all/include-all-proxies/include-all-providers (an empty include-all-proxies expansion uses the configured empty-fallback name (REJECT blocks instead of dialing COMPATIBLE, and DIRECT keeps the DIRECT member name; the default is COMPATIBLE)), backtick-separated filter/exclude-filter, `|`-separated exclude-type compared against the pinned adapter name, interval/timeout/lazy/max-failed-times/expected-status/tolerance, default-selected, disable-udp/hidden/icon and empty-fallback. Health checks probe once at startup and again after a provider snapshot swap regardless of lazy; group tasks use the group lastTouch, provider tasks use the provider's own lazy/lastTouch, real dials touch every group on the path (including nested groups) and their use providers. An explicit group URL registers on each `use` provider's single `HealthCheck` (one interval/ticker per provider, extra URLs deduped by URL with merged filters); registration activates a provider whose `health-check.enable` is false and the same check also probes the provider's own `hc.url`. `relay` is rejected with the pinned v1.19.34 removal message. load-balance strategies: consistent-hashing (deterministic FNV-1a key; pinned maphash uses a per-process random seed), round-robin, sticky-sessions. hash-key `in-user` is named as unimplemented. Rule targets may name a group.",
+        "reason": "T23: select/url-test/fallback/load-balance with nested groups, `proxies` (inline/DIRECT/REJECT/REJECT-DROP/COMPATIBLE), `use` providers, include-all/include-all-proxies/include-all-providers (an empty include-all-proxies expansion uses the configured empty-fallback name (REJECT blocks instead of dialing COMPATIBLE, and DIRECT keeps the DIRECT member name; the default is COMPATIBLE)), backtick-separated filter/exclude-filter, `|`-separated exclude-type compared against the pinned adapter name, interval/timeout/lazy/max-failed-times/expected-status/tolerance, default-selected, disable-udp/hidden/icon and empty-fallback. Health checks probe once at startup and again after a provider snapshot swap regardless of lazy; group tasks use the group lastTouch, provider tasks use the provider's own lazy/lastTouch, real dials touch every group on the path (including nested groups) and their use providers. An explicit group URL registers on each `use` provider's single `HealthCheck` (one interval/ticker per provider, extra URLs deduped by URL with merged filters); registration activates a provider whose `health-check.enable` is false and the same check also probes the provider's own `hc.url`. `relay` is rejected with the pinned v1.19.34 removal message. Load-balance supports round-robin, consistent hashing and sticky sessions. Verified inbound users can pin their exit across destinations with hash-key: in-user. Anonymous flows use the default key for their strategy. Rule targets may name a group.",
         "evidence": [
           "tests/groups.rs",
+          "tool/kernel-compat/evidence/2026-12-03-load-balance-affinity.json",
           "evidence/t23-differential.json",
           "native-kernel/README.md#t23-proxy-groups-selection-and-health-checks"
         ]
@@ -12914,10 +12915,11 @@
       ],
       "rustMapping": {
         "status": "partial",
-        "reason": "consistent-hashing/round-robin/sticky-sessions implemented with pinned jumpHash; retry on dead members and full traversal fallback. The consistent-hashing bucket mapping is not byte-identical to pinned because pinned hashes with a per-process random maphash seed; `hash-key: in-user` is rejected by name.",
+        "reason": "Consistent hashing and sticky sessions accept hash-key: in-user and fall back to their destination or source-plus-destination key when no verified inbound user is present. Keys use registrable domains and a per-process seed. Sticky sessions retain up to 1,000 entries by recent use for ten minutes from assignment. Round-robin skips dead members and rejects a nonempty hash key. Bucket identities are process-local. The Rust inbound only uses verified credentials for user metadata.",
         "evidence": [
           "tests/groups.rs::load_balance_round_robin_cycles_the_alive_members",
           "tests/groups.rs::load_balance_consistent_hashing_pins_one_destination",
+          "tool/kernel-compat/evidence/2026-12-03-load-balance-affinity.json",
           "evidence/t23-differential.json"
         ]
       }

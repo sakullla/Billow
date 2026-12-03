@@ -89,7 +89,7 @@ function probePort(host, port, timeoutMs) {
 // A single HTTP CONNECT request through a proxy. The returned handle waits for the tunnel
 // response head, then writes one tagged request and waits for a complete response before
 // closing. Payload bytes pass through untouched; the caller decides what they mean.
-export function openTunnel({ method = 'CONNECT', host, port, target, connectTimeoutMs = 5000, connectHeadPattern = null }) {
+export function openTunnel({ method = 'CONNECT', host, port, target, connectTimeoutMs = 5000, connectHeadPattern = null, credentials = null }) {
   return new Promise((resolveExchange) => {
     let socket = net.connect({ host, port })
     let buffered = ''
@@ -122,7 +122,8 @@ export function openTunnel({ method = 'CONNECT', host, port, target, connectTime
     })
     const authority = `${target.host}:${target.port}`
     socket.once('connect', () => {
-      socket.write(`${method} ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`)
+      const authorization = credentials ? `Proxy-Authorization: Basic ${Buffer.from(credentials).toString('base64')}\r\n` : ''
+      socket.write(`${method} ${authority} HTTP/1.1\r\nHost: ${authority}\r\n${authorization}\r\n`)
     })
     const headPattern = connectHeadPattern ?? /\r\n\r\n/
     waitUntil(() => matchIndex(buffered, headPattern), () => buffered, connectTimeoutMs).then((match) => {
