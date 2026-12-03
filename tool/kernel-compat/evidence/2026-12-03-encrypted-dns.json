@@ -1,0 +1,55 @@
+{
+  "platform": "macOS arm64",
+  "candidateCommit": "00679c1b26b369029207fdb20a582d75a47c2336",
+  "reference": "Mihomo v1.19.34",
+  "previous": "rust-v0.1.13",
+  "runner": "tool/kernel-compat/t22-differential.mjs",
+  "arguments": [
+    "--mihomo <pinned Mihomo>",
+    "--rust <candidate or published kernel>",
+    "--quic-peer <built peers/dns-quic>",
+    "--mmdb-dir <decompressed Country.mmdb and ASN.mmdb>",
+    "--out <report.json>"
+  ],
+  "sha256": {
+    "reference": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+    "candidate": "f47b20540b3ed620862444822ea61efc6eadafccf08d01ff70cdbda57ef4406a",
+    "previous": "4136c632cf151d3da54330fec3074901fcd05cc3e5d9106de471e6a1f71fcad7",
+    "quicPeer": "a1dd2d5789faf4b50eaacd173e1a16ec4bf938de323daa1634d56a52c0234986"
+  },
+  "summary": {
+    "previous": {
+      "cases": 66,
+      "pass": 54,
+      "differ": 2,
+      "knownDifference": 0,
+      "unexpected": 3,
+      "startupFailed": 7,
+      "skipped": 0
+    },
+    "candidate": {
+      "cases": 66,
+      "pass": 66,
+      "differ": 0,
+      "knownDifference": 0,
+      "unexpected": 0,
+      "startupFailed": 0,
+      "skipped": 0
+    }
+  },
+  "scenarios": [
+    {"case": "dot-verify-name-preserves-sni", "previousStatus": "startup-failed", "candidateStatus": "pass", "reference": {"dns": [{"name": "dot.test", "id": 8738, "rcode": 0, "answers": ["A:10.2.0.1:60"]}], "receipts": {"dot": 1, "dotSni": "upstream.probe.invalid"}}, "candidate": {"dns": [{"name": "dot.test", "id": 8738, "rcode": 0, "answers": ["A:10.2.0.1:60"]}], "receipts": {"dot": 1, "dotSni": "upstream.probe.invalid"}}, "previous": {"ready": false}},
+    {"case": "doh-verify-ip-preserves-authority", "previousStatus": "startup-failed", "candidateStatus": "pass", "reference": {"dns": [{"name": "doh.test", "id": 8738, "rcode": 0, "answers": ["A:10.2.0.2:60"]}], "receipts": {"doh": 1, "dohSni": "upstream.probe.invalid", "dohAuthority": "upstream.probe.invalid:64654", "dohId": 0}}, "candidate": {"dns": [{"name": "doh.test", "id": 8738, "rcode": 0, "answers": ["A:10.2.0.2:60"]}], "receipts": {"doh": 1, "dohSni": "upstream.probe.invalid", "dohAuthority": "upstream.probe.invalid:64654", "dohId": 0}}, "previous": {"ready": false}},
+    {"case": "dot-pooled-stream-keeps-verification-name", "previousStatus": "startup-failed", "candidateStatus": "pass", "reference": {"dns": [{"name": "dot.test", "id": 8738, "rcode": 0, "answers": ["A:10.2.0.1:60"]}, {"name": "only.test", "id": 8738, "rcode": 2, "answers": []}, {"name": "a.test", "id": 8738, "rcode": 0, "answers": ["A:1.2.3.4:60"]}], "receipts": {"dot": 2}}, "candidate": {"dns": [{"name": "dot.test", "id": 8738, "rcode": 0, "answers": ["A:10.2.0.1:60"]}, {"name": "only.test", "id": 8738, "rcode": 2, "answers": []}, {"name": "a.test", "id": 8738, "rcode": 0, "answers": ["A:1.2.3.4:60"]}], "receipts": {"dot": 2}}, "previous": {"ready": false}},
+    {"case": "doh-verify-name-requires-trusted-chain", "previousStatus": "startup-failed", "candidateStatus": "pass", "reference": {"dns": [{"name": "doh.test", "id": 8738, "rcode": 2, "answers": []}], "receipts": {}}, "candidate": {"dns": [{"name": "doh.test", "id": 8738, "rcode": 2, "answers": []}], "receipts": {}}, "previous": {"ready": false}},
+    {"case": "dot-empty-verify-name-keeps-default", "previousStatus": "startup-failed", "candidateStatus": "pass", "reference": {"dns": [{"name": "dot.test", "id": 8738, "rcode": 2, "answers": []}], "receipts": {}}, "candidate": {"dns": [{"name": "dot.test", "id": 8738, "rcode": 2, "answers": []}], "receipts": {}}, "previous": {"ready": false}},
+    {"case": "tls-invalid-verify-name-escape", "previousStatus": "unexpected", "candidateStatus": "pass", "reference": {"accepted": false, "urlEscapeDiagnostic": true}, "candidate": {"accepted": false, "urlEscapeDiagnostic": true}, "previous": {"accepted": false, "urlEscapeDiagnostic": false}},
+    {"case": "doq-verify-name-and-enforce-mismatch", "previousStatus": "startup-failed", "candidateStatus": "pass", "reference": {"dns": [{"name": "encrypted.test", "id": 8738, "rcode": 0, "answers": ["A:192.0.2.53:60"]}, {"name": "denied.test", "id": 8738, "rcode": 2, "answers": []}], "receipts": {"quic": [{"authority": "", "id": 0, "qname": "encrypted.test.", "sni": "upstream.probe.invalid", "transport": "doq"}]}}, "candidate": {"dns": [{"name": "encrypted.test", "id": 8738, "rcode": 0, "answers": ["A:192.0.2.53:60"]}, {"name": "denied.test", "id": 8738, "rcode": 2, "answers": []}], "receipts": {"quic": [{"authority": "", "id": 0, "qname": "encrypted.test.", "sni": "upstream.probe.invalid", "transport": "doq"}]}}, "previous": {"ready": false}},
+    {"case": "h3-verify-name-and-enforce-mismatch", "previousStatus": "startup-failed", "candidateStatus": "pass", "reference": {"dns": [{"name": "encrypted.test", "id": 8738, "rcode": 0, "answers": ["A:192.0.2.53:60"]}, {"name": "denied.test", "id": 8738, "rcode": 2, "answers": []}], "receipts": {"quic": [{"authority": "upstream.probe.invalid:51074", "id": 0, "qname": "encrypted.test.", "sni": "upstream.probe.invalid", "transport": "h3"}]}}, "candidate": {"dns": [{"name": "encrypted.test", "id": 8738, "rcode": 0, "answers": ["A:192.0.2.53:60"]}, {"name": "denied.test", "id": 8738, "rcode": 2, "answers": []}], "receipts": {"quic": [{"authority": "upstream.probe.invalid:51074", "id": 0, "qname": "encrypted.test.", "sni": "upstream.probe.invalid", "transport": "h3"}]}}, "previous": {"ready": false}},
+    {"case": "doh-rejects-mismatched-response-id", "previousStatus": "differ", "candidateStatus": "pass", "reference": {"dns": [{"name": "wrong-response-id.test", "id": 8738, "rcode": 2, "answers": []}], "receipts": {"doh": 1, "dohSni": null, "dohAuthority": "127.0.0.1:64654", "dohId": 0}}, "candidate": {"dns": [{"name": "wrong-response-id.test", "id": 8738, "rcode": 2, "answers": []}], "receipts": {"doh": 1, "dohSni": null, "dohAuthority": "127.0.0.1:64654", "dohId": 0}}, "previous": {"dns": [{"name": "wrong-response-id.test", "id": 8738, "rcode": 3, "answers": []}], "receipts": {"doh": 1, "dohSni": null, "dohAuthority": "127.0.0.1:62046", "dohId": 32586}}},
+    {"case": "h3-rejects-mismatched-response-id", "previousStatus": "differ", "candidateStatus": "pass", "reference": {"dns": [{"name": "wrong-response-id.test", "id": 8738, "rcode": 2, "answers": []}], "receipts": {"quic": [{"authority": "127.0.0.1:51074", "id": 0, "qname": "wrong-response-id.test.", "sni": "", "transport": "h3"}]}}, "candidate": {"dns": [{"name": "wrong-response-id.test", "id": 8738, "rcode": 2, "answers": []}], "receipts": {"quic": [{"authority": "127.0.0.1:51074", "id": 0, "qname": "wrong-response-id.test.", "sni": "", "transport": "h3"}]}}, "previous": {"dns": [{"name": "wrong-response-id.test", "id": 8738, "rcode": 0, "answers": ["A:192.0.2.53:60"]}], "receipts": {"quic": [{"authority": "127.0.0.1:59160", "id": 12695, "qname": "wrong-response-id.test.", "sni": "", "transport": "h3"}]}}},
+    {"case": "doh-bootstrap-restores-transaction-id", "previousStatus": "unexpected", "candidateStatus": "pass", "reference": {"dns": [{"name": "tcp.test", "id": 8738, "rcode": 0, "answers": ["A:10.0.0.2:60"]}], "receipts": {"doh": 2, "tcp": 1, "dohSni": null, "dohAuthority": "127.0.0.1:64654", "dohId": 0}}, "candidate": {"dns": [{"name": "tcp.test", "id": 8738, "rcode": 0, "answers": ["A:10.0.0.2:60"]}], "receipts": {"doh": 1, "tcp": 1, "dohSni": null, "dohAuthority": "127.0.0.1:64654", "dohId": 0}}, "previous": {"dns": [{"name": "tcp.test", "id": 8738, "rcode": 0, "answers": ["A:10.0.0.2:60"]}], "receipts": {"doh": 1, "tcp": 1, "dohSni": null, "dohAuthority": "127.0.0.1:62046", "dohId": 33315}}},
+    {"case": "h3-bootstrap-restores-transaction-id", "previousStatus": "unexpected", "candidateStatus": "pass", "reference": {"dns": [{"name": "tcp.test", "id": 8738, "rcode": 0, "answers": ["A:10.0.0.2:60"]}], "receipts": {"tcp": 1, "quic": [{"authority": "127.0.0.1:51074", "id": 0, "qname": "upstream.probe.invalid.", "sni": "", "transport": "h3"}, {"authority": "127.0.0.1:51074", "id": 0, "qname": "upstream.probe.invalid.", "sni": "", "transport": "h3"}]}}, "candidate": {"dns": [{"name": "tcp.test", "id": 8738, "rcode": 0, "answers": ["A:10.0.0.2:60"]}], "receipts": {"tcp": 1, "quic": [{"authority": "127.0.0.1:51074", "id": 0, "qname": "upstream.probe.invalid.", "sni": "", "transport": "h3"}]}}, "previous": {"dns": [{"name": "tcp.test", "id": 8738, "rcode": 0, "answers": ["A:10.0.0.2:60"]}], "receipts": {"tcp": 1, "quic": [{"authority": "127.0.0.1:59160", "id": 40737, "qname": "upstream.probe.invalid.", "sni": "", "transport": "h3"}]}}},
+    {"case": "doq-bootstrap-restores-transaction-id", "previousStatus": "pass", "candidateStatus": "pass", "reference": {"dns": [{"name": "tcp.test", "id": 8738, "rcode": 0, "answers": ["A:10.0.0.2:60"]}], "receipts": {"tcp": 1, "quic": [{"authority": "", "id": 0, "qname": "upstream.probe.invalid.", "sni": "", "transport": "doq"}, {"authority": "", "id": 0, "qname": "upstream.probe.invalid.", "sni": "", "transport": "doq"}]}}, "candidate": {"dns": [{"name": "tcp.test", "id": 8738, "rcode": 0, "answers": ["A:10.0.0.2:60"]}], "receipts": {"tcp": 1, "quic": [{"authority": "", "id": 0, "qname": "upstream.probe.invalid.", "sni": "", "transport": "doq"}]}}, "previous": {"dns": [{"name": "tcp.test", "id": 8738, "rcode": 0, "answers": ["A:10.0.0.2:60"]}], "receipts": {"tcp": 1, "quic": [{"authority": "", "id": 0, "qname": "upstream.probe.invalid.", "sni": "", "transport": "doq"}]}}}
+  ]
+}

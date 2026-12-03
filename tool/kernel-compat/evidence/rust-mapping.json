@@ -98,10 +98,11 @@
       ]
     },
     "tls": {
-      "status": "implemented",
-      "reason": "tls.custom-cert/certificate directories build the client trust anchors; tls.certificate as a file or inline PEM and tls.private-key provide the controller TLS server key pair. Other pinned tls keys are rejected by name.",
+      "status": "partial",
+      "reason": "Inline PEM entries in tls.custom-certifactes extend client trust. The Rust custom-cert input also accepts PEM files. tls.certificate and tls.private-key configure the controller identity. The pinned client-auth and ECH server fields remain unsupported.",
       "evidence": [
         "tests/config.rs::tls_roots_are_loaded_and_unknown_tls_keys_fail",
+        "tool/kernel-compat/evidence/2026-12-03-encrypted-dns.json",
         "tool/kernel-compat/t25-differential.mjs"
       ]
     },
@@ -234,7 +235,7 @@
     },
     "dns": {
       "status": "partial",
-      "reason": "Implemented for the shapes a pinned v1.19.34 configuration can observe: nameserver/default-nameserver/fallback/fallback-filter/nameserver-policy/proxy-server-nameserver(+policy)/direct-nameserver, respect-rules, ipv6/ipv6-timeout, enhanced-mode normal/redir-host/fake-ip, fake-ip-range(6)/fake-ip-filter(blacklist|whitelist)/fake-ip-ttl, use-hosts/use-system-hosts, cache-algorithm lru|arc (arc served by the LRU cache), cache-max-size, listen (UDP+TCP A/AAAA/CNAME only) and direct DoH over HTTP/1.1 or HTTP/3 (including #h3=true and prefer-h3). `fallback-filter.geoip-code` keeps a leading `!` exactly like the pinned not-matcher plus the fallback filter's inversion. Unimplemented upstream forms are rejected by name: quic:// DoQ, system://, dhcp://, ts/et overlay DNS, rcode://, forced HTTP/3 with respect-rules, EDNS client subnet, name-cert-verify, #proxy names and fake-ip-filter-mode rule.",
+      "reason": "The encrypted DNS transports support name-cert-verify, custom trust roots, DoT pool isolation, and zero wire IDs for DoH and DoQ. Domain policies and Fake-IP filters can reference GEOSITE and live rule providers. TCP-based upstreams support respect-rules. Remaining gaps include UDP policy routing, rule-routed QUIC, HTTP/2 DoH, DHCP and overlay nameservers.",
       "evidence": [
         "tests/dns.rs::parses_dns_and_hosts_like_the_pinned_defaults",
         "tests/dns.rs::rejects_unimplemented_dns_shapes_by_name",
@@ -243,6 +244,7 @@
         "tests/dns.rs::nameserver_policy_selects_the_configured_server",
         "tests/dns.rs::tcp_transport",
         "tests/dns.rs::dot_and_doh_transports_verify_the_server_certificate",
+        "tool/kernel-compat/evidence/2026-12-03-encrypted-dns.json",
         "tests/dns.rs::timeout_is_reported_and_the_call_returns",
         "tests/dns.rs::fake_ip_pool_ttl_filter_and_dns_server",
         "tests/dns.rs::fallback_geoip_code_negation_matches_the_pinned_filter",
