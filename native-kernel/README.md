@@ -633,14 +633,21 @@ the computation cache and keeps `fastNode` as the tolerance baseline) and a
 dial-failure-triggered health check reset it, the periodic probe does not),
 `fallback` (first alive member; a
 fixed member that died is cleared and scanning continues) and `load-balance`
-(`consistent-hashing` default, `round-robin`, `sticky-sessions`, all using the
-pinned `jumpHash`; a dead bucket is retried up to five times and then the list
-is traversed). Pinned v1.19.34 removed `relay` ("please using dialer-proxy
-instead"), so the Rust kernel rejects that type with the same named reason
-instead of implementing a shape the pinned engine refuses. `hash-key: in-user`
-is rejected (the mixed inbound does not propagate the authenticated user to the
-outbound), and `routing-mark`/`interface-name`/`dialer-proxy` on a group are
-recorded as warnings exactly as pinned logs them.
+(`consistent-hashing` by default, `round-robin` or `sticky-sessions`).
+Consistent hashing uses jump hash, retries dead members and then scans for a
+live member. Sticky sessions cache up to 1,000 keys per group for ten minutes.
+A healthy hit updates recency while preserving its original expiry. Selecting
+a replacement records the new member. Round-robin cycles through live members.
+
+With `hash-key: in-user`, both hash strategies pin an authenticated inbound
+user across destinations. For traffic without a verified user, consistent
+hashing uses the registrable domain or destination IP, and sticky sessions
+add the source IP. Public suffixes include multi-label and private suffixes.
+Round-robin rejects a nonempty hash key. The other Mihomo group types ignore
+load-balance options. Native Smart rejects options that override automatic
+selection and can route through a nested load-balance group. Pinned v1.19.34
+removed `relay`; the Rust kernel reports that removal. Group-level
+`routing-mark`, `interface-name` and `dialer-proxy` produce warnings.
 
 Health checks: `interval`, `timeout` (milliseconds, default 5000),
 `max-failed-times` (default 5), `lazy` (default true), `url` (default
@@ -701,11 +708,10 @@ carries `type`, `now`, the ordered `all` list, `fixed`/`default-selected`,
 alive/delay, which is what pinned `/proxies` exposes.
 
 Not claimed: `dialer-proxy` still resolves only inline proxy names (a group or
-provider proxy as the dialer target is rejected at load), consistent-hashing
-buckets are not byte-identical to pinned (pinned `maphash` is seeded per
-process; the Rust key is deterministic FNV-1a over the effective domain), the
-public-suffix approximation for the hash key is the last two labels (no PSL
-table in the kernel), and `load-balance.Now()` is empty exactly as pinned.
+provider proxy as the dialer target is rejected at load). Both load-balance
+implementations seed their hashes per process. The assigned member can
+change on restart, and a given key can select different members in the two
+engines. `load-balance.Now()` is empty in both.
 Evidence: `tests/groups.rs` (parsing, filters/include-all and the configured
 empty fallback, nesting, selection, startup probes under the default lazy
 config, probing a nested group touching its lazy tick, the ten-second url-test

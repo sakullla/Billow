@@ -23,11 +23,13 @@ pub use smart::{DialCandidate, DialPlan, SmartObservation, SmartReason, SmartTok
 use smart::{OptionRoute, SmartState};
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{BuildHasher, RandomState};
 use std::net::IpAddr;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fancy_regex::Regex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -263,6 +265,36 @@ struct HealthState {
 }
 
 #[derive(Debug, Default)]
+struct StickySessions {
+    // Most groups never select a sticky member.
+    pins: Option<Box<lru::LruCache<u64, (usize, Instant)>>>,
+}
+
+impl StickySessions {
+    fn lookup(&self, key: u64, now: Instant) -> Option<usize> {
+        let &(index, created) = self.pins.as_ref()?.peek(&key)?;
+        (now.saturating_duration_since(created) < Duration::from_secs(600)).then_some(index)
+    }
+
+    fn set(&mut self, key: u64, index: usize, now: Instant) {
+        self.pins.get_or_insert_with(|| {
+            Box::new(lru::LruCache::sparse(NonZeroUsize::new(1000).unwrap()))
+        }).put(key, (index, now));
+    }
+
+    fn remember(&mut self, key: u64, index: usize, now: Instant) {
+        if self.lookup(key, now) == Some(index) {
+            // Refresh LRU order while keeping the original expiry.
+            if let Some(pins) = &mut self.pins {
+                pins.promote(&key);
+            }
+        } else {
+            self.set(key, index, now);
+        }
+    }
+}
+
+#[derive(Debug, Default)]
 struct GroupState {
     /// Explicit selection (API or cache).
     selected: Option<String>,
@@ -272,7 +304,7 @@ struct GroupState {
     fast_cache: Option<(Member, Instant)>,
     /// Round-robin cursor and sticky-sessions cache for load-balance.
     round_robin: usize,
-    sticky: BTreeMap<u64, (usize, Instant)>,
+    sticky: StickySessions,
     /// Failed dial accounting (`onDialFailed`).
     failed_times: usize,
     failed_since: Option<Instant>,
@@ -1057,7 +1089,6 @@ impl GroupRegistry {
             LoadBalanceStrategy::RoundRobin => {
                 let length = members.len();
                 let mut index = state.round_robin % length;
-                let start = index;
                 for _ in 0..length {
                     let member = &members[index];
                     if self.alive_for(member, &def.url) {
@@ -1068,11 +1099,10 @@ impl GroupRegistry {
                     }
                     index = (index + 1) % length;
                 }
-                state.round_robin = (start + 1) % length;
                 members.first().cloned()
             }
             LoadBalanceStrategy::ConsistentHashing => {
-                let key = map_hash(&hash_key(target, def.hash_key));
+                let key = balance_hash(target, def);
                 let buckets = members.len() as i64;
                 for retry in 0..5 {
                     let index = jump_hash(key.wrapping_add(retry), buckets) as usize;
@@ -1089,40 +1119,32 @@ impl GroupRegistry {
                 members.first().cloned()
             }
             LoadBalanceStrategy::StickySessions => {
-                let key = map_hash(&sticky_key(target));
+                let key = balance_hash(target, def);
+                let now = self.clock_now();
                 let length = members.len();
-                let ttl = Duration::from_secs(600);
-                let now = Instant::now();
-                state.sticky.retain(|_, (_, at)| now.duration_since(*at) < ttl);
-                while state.sticky.len() > 1000 {
-                    let Some(oldest) = state
-                        .sticky
-                        .iter()
-                        .min_by_key(|(_, (_, at))| *at)
-                        .map(|(key, _)| *key)
-                    else {
-                        break;
-                    };
-                    state.sticky.remove(&oldest);
-                }
-                let (mut index, cached) = match state.sticky.get(&key) {
-                    Some((index, _)) if *index < length => (*index, true),
-                    _ => (jump_hash(key.wrapping_add(now.elapsed().as_nanos() as u64), length as i64) as usize, false),
+                let pick = || {
+                    let nanos = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos() as u64;
+                    jump_hash(key.wrapping_add(nanos), length as i64) as usize
                 };
+                let mut index = state.sticky.lookup(key, now)
+                    .filter(|&i| i < length)
+                    .unwrap_or_else(pick);
                 for _ in 1..5 {
                     let member = &members[index];
                     if self.alive_for(member, &def.url) {
-                        if !cached && touch {
-                            state.sticky.insert(key, (index, now));
+                        if touch {
+                            state.sticky.remember(key, index, now);
                         }
                         return Some(member.clone());
                     }
-                    index = jump_hash(
-                        key.wrapping_add(now.elapsed().as_nanos() as u64),
-                        length as i64,
-                    ) as usize;
+                    index = pick();
                 }
-                if touch { state.sticky.entry(key).or_insert((0, now)); }
+                if touch {
+                    state.sticky.set(key, 0, now);
+                }
                 members.first().cloned()
             }
         }
@@ -1367,9 +1389,10 @@ impl GroupRegistry {
                                     state.round_robin = (chosen + 1) % members.len()
                                 }
                                 LoadBalanceStrategy::StickySessions => {
-                                    state.sticky.insert(
-                                        map_hash(&sticky_key(target)),
-                                        (chosen, Instant::now()),
+                                    state.sticky.remember(
+                                        balance_hash(target, &child.def),
+                                        chosen,
+                                        self.clock_now(),
                                     );
                                 }
                                 LoadBalanceStrategy::ConsistentHashing => {}
@@ -2588,53 +2611,34 @@ impl ParsedUrl {
     }
 }
 
-/// The `load-balance` key for consistent hashing: the destination host's
-/// effective second-level domain when it is a name, or the IP itself.
-fn hash_key(target: &crate::rules::Target, key: HashKey) -> String {
-    // `hash-key: in-user` is rejected at load; `Default` is the only variant.
-    let _ = key;
-    host_key(target)
+fn balance_hash(target: &crate::rules::Target, def: &ProxyGroup) -> u64 {
+    // Every load-balance group in this process shares the seed, as in Mihomo.
+    static HASH: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    if def.hash_key == HashKey::InUser {
+        if let Some(user) = target.in_user.as_deref().filter(|user| !user.is_empty()) {
+            return HASH.hash_one(user);
+        }
+    }
+    let dst = host_key(target);
+    if def.strategy == LoadBalanceStrategy::StickySessions {
+        let src = target.source_ip.map(|ip| ip.to_string()).unwrap_or_else(|| "invalid IP".into());
+        HASH.hash_one(format!("{src}{dst}"))
+    } else {
+        HASH.hash_one(dst)
+    }
 }
 
 fn host_key(target: &crate::rules::Target) -> String {
-    if !target.host.is_empty() {
-        if target.host.parse::<IpAddr>().is_ok() {
-            return target.host.clone();
-        }
-        // No public-suffix list in this kernel: the last two labels are the
-        // documented approximation of pinned `EffectiveTLDPlusOne`.
-        let labels = target.host.split('.').collect::<Vec<_>>();
-        if labels.len() >= 2 {
-            return labels[labels.len() - 2..].join(".");
-        }
-        return target.host.clone();
+    let host = target.host.as_str();
+    if host.parse::<IpAddr>().is_ok() {
+        return host.to_owned();
     }
-    target
-        .ip
-        .map(|ip| ip.to_string())
-        .unwrap_or_default()
-}
-
-fn sticky_key(target: &crate::rules::Target) -> String {
-    format!(
-        "{}{}",
-        target
-            .source_ip
-            .map(|ip| ip.to_string())
-            .unwrap_or_default(),
-        host_key(target)
-    )
-}
-
-/// FNV-1a 64: deterministic across processes (pinned `utils.MapHash` uses a
-/// per-process random seed, so its bucket assignment is not byte-comparable).
-fn map_hash(material: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in material.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    if !host.is_empty() && !host.split('.').any(str::is_empty) {
+        if let Some(domain) = psl::domain_str(host) {
+            return domain.to_owned();
+        }
     }
-    hash
+    target.ip.map(|ip| ip.to_string()).unwrap_or_default()
 }
 
 /// Pinned `jumpHash` (used by consistent-hashing and sticky-sessions).
@@ -2648,4 +2652,46 @@ fn jump_hash(key: u64, buckets: i64) -> i64 {
         j = ((b + 1) as f64 * ((1u64 << 31) as f64 / ((key >> 33) + 1) as f64)) as i64;
     }
     b
+}
+
+#[cfg(test)]
+mod load_balance_tests {
+    use super::*;
+    use crate::rules::Target;
+
+    #[test]
+    fn default_destination_key_uses_public_suffixes_or_destination_ip() {
+        let ip = "192.0.2.18".parse().unwrap();
+        for (name, expected) in [
+            ("static.shop.example.co.uk", "example.co.uk"),
+            ("static.tenant.github.io", "tenant.github.io"),
+            ("192.0.2.18", "192.0.2.18"),
+            ("co.uk", "192.0.2.18"),
+            ("printer", "192.0.2.18"),
+            ("host.example.org.", "192.0.2.18"),
+            ("invalid..example.org", "192.0.2.18"),
+        ] {
+            assert_eq!(host_key(&Target::new(name, Some(ip))), expected);
+        }
+        assert_eq!(host_key(&Target::new("printer", None)), "");
+    }
+
+    #[test]
+    fn sticky_reuse_preserves_expiry_and_promotes_only_committed_selections() {
+        let mut pins = StickySessions::default();
+        let start = Instant::now();
+        for key in 0..1000 {
+            pins.remember(key, 1, start);
+        }
+        let later = start + Duration::from_secs(590);
+        pins.remember(0, 1, later);
+        assert_eq!(pins.lookup(1, later), Some(1)); // speculative preview
+        pins.remember(1000, 2, later);
+        assert_eq!(pins.lookup(1, later), None);
+        assert_eq!(pins.lookup(0, later), Some(1));
+        pins.remember(2, 3, later); // replacement after the cached member failed
+        let expired = start + Duration::from_secs(600);
+        assert_eq!(pins.lookup(0, expired), None);
+        assert_eq!(pins.lookup(2, expired), Some(3));
+    }
 }

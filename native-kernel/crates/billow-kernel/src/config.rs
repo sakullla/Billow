@@ -3301,36 +3301,11 @@ fn parse_proxy_groups(
             )));
         }
         let tolerance = tolerance as u16;
-        let strategy = match optional_string(mapping, "strategy")?.as_deref() {
-            None | Some("") | Some("consistent-hashing") => {
-                LoadBalanceStrategy::ConsistentHashing
-            }
-            Some("round-robin") => LoadBalanceStrategy::RoundRobin,
-            Some("sticky-sessions") => LoadBalanceStrategy::StickySessions,
-            Some(other) => {
-                return Err(ConfigError::Unsupported(format!(
-                    "{location}: unsupported strategy: {other}"
-                )))
-            }
+        let (strategy, hash_key) = if kind == GroupKind::LoadBalance {
+            load_balance_options(mapping, &location)?
+        } else {
+            (LoadBalanceStrategy::ConsistentHashing, HashKey::Default)
         };
-        let hash_key = match optional_string(mapping, "hash-key")?.as_deref() {
-            None | Some("") => HashKey::Default,
-            Some("in-user") => {
-                return Err(ConfigError::Unsupported(format!(
-                    "{location}: hash-key 'in-user' is not implemented (the authenticated inbound user is not propagated to the outbound in this kernel)"
-                )))
-            }
-            Some(other) => {
-                return Err(ConfigError::Unsupported(format!(
-                    "{location}: unsupported hash-key: {other}"
-                )))
-            }
-        };
-        if strategy == LoadBalanceStrategy::RoundRobin && hash_key != HashKey::Default {
-            return Err(ConfigError::Unsupported(format!(
-                "{location}: hash-key with round-robin is not implemented (round-robin does not hash)"
-            )));
-        }
         let default_selected = optional_string(mapping, "default-selected")?;
         let empty_fallback = match empty_fallback_name.as_str() {
             "" if kind == GroupKind::Smart => EmptyFallback::Fail,
@@ -3390,6 +3365,39 @@ fn split_backtick(raw: Option<String>) -> Vec<String> {
             }
         }
     }
+}
+
+fn load_balance_options(
+    mapping: &serde_yaml::Mapping,
+    location: &str,
+) -> Result<(LoadBalanceStrategy, HashKey), ConfigError> {
+    let strategy = match optional_string(mapping, "strategy")?.as_deref() {
+        None | Some("") | Some("consistent-hashing") => {
+            LoadBalanceStrategy::ConsistentHashing
+        }
+        Some("round-robin") => LoadBalanceStrategy::RoundRobin,
+        Some("sticky-sessions") => LoadBalanceStrategy::StickySessions,
+        Some(other) => {
+            return Err(ConfigError::Unsupported(format!(
+                "{location}: unsupported strategy: {other}"
+            )))
+        }
+    };
+    let hash_key = match optional_string(mapping, "hash-key")?.as_deref() {
+        None | Some("") => HashKey::Default,
+        Some("in-user") => HashKey::InUser,
+        Some(other) => {
+            return Err(ConfigError::Unsupported(format!(
+                "{location}: unsupported hash-key: {other}"
+            )))
+        }
+    };
+    if strategy == LoadBalanceStrategy::RoundRobin && hash_key != HashKey::Default {
+        return Err(ConfigError::Unsupported(format!(
+            "{location}: unsupported hash-key: round-robin does not hash"
+        )));
+    }
+    Ok((strategy, hash_key))
 }
 
 /// Reject group cycles (including self references) with the pinned "loop"

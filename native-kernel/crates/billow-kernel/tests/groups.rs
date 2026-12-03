@@ -152,6 +152,14 @@ fn relay_is_rejected_with_the_pinned_removal_message() {
 }
 
 #[test]
+fn load_balance_options_only_apply_to_load_balance_groups() {
+    for kind in ["select", "fallback", "url-test"] {
+        let yaml = format!("mixed-port: 1\nproxy-groups:\n  - {{name: G, type: {kind}, proxies: [DIRECT], strategy: unused, hash-key: unused}}\nrules: ['MATCH,G']\n");
+        billow_kernel::load_config(&yaml, "group.yaml").unwrap();
+    }
+}
+
+#[test]
 fn unknown_types_missing_members_and_duplicates_fail_by_name() {
     for (yaml, needle) in [
         (
@@ -183,8 +191,12 @@ fn unknown_types_missing_members_and_duplicates_fail_by_name() {
             "unsupported strategy",
         ),
         (
-            "mixed-port: 1\nproxy-groups:\n  - {name: g, type: load-balance, proxies: [DIRECT], hash-key: in-user}\nrules: ['MATCH,DIRECT']\n",
-            "hash-key 'in-user'",
+            "mixed-port: 1\nproxy-groups:\n  - {name: g, type: load-balance, proxies: [DIRECT], hash-key: unknown}\nrules: ['MATCH,DIRECT']\n",
+            "unsupported hash-key: unknown",
+        ),
+        (
+            "mixed-port: 1\nproxy-groups:\n  - {name: g, type: load-balance, proxies: [DIRECT], strategy: round-robin, hash-key: in-user}\nrules: ['MATCH,DIRECT']\n",
+            "round-robin does not hash",
         ),
         (
             "mixed-port: 1\nproxy-groups:\n  - {name: g, type: select, proxies: [DIRECT], expected-status: '2xx'}\nrules: ['MATCH,DIRECT']\n",
