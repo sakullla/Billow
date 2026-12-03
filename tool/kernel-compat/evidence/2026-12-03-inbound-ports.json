@@ -1,0 +1,388 @@
+{
+  "implementation": "96b46d280fbc11b2f16c61a4d8d67f44f1cb7ed9",
+  "reference": "Mihomo v1.19.34",
+  "source": "https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/listener/listener.go",
+  "platform": "macOS arm64, loopback listeners and echo peers, distinct OS-selected ports",
+  "probe": "python3 tool/kernel-compat/inbound-ports.py <binary> [--mihomo] [--cycles 100]",
+  "sha256": {
+    "reference": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+    "previousRust": "1473b61afc17516b329b7b8698c6d57c2e61fe1ee07c402544871b97fe68c6a7",
+    "candidate": "6f66d218bdd8adfe4b6443e66d106b378f26351965e828e642d761ae1b1e69d5"
+  },
+  "notes": [
+    "Each connection cell names the inbound on a live tunnel observed in /connections after data reached the destination. False means the handshake or relay did not succeed. Reported ports marked configured equal the requested numeric port.",
+    "afterSwap keys refer to the original port numbers. Rust successfully exchanged both protocols on existing sockets. In this run Mihomo recreated SOCKS on the requested port but the new HTTP listener did not accept a tunnel.",
+    "Same-port UDP and SOCKS4 remain compatibility gaps. Each portToggleFds cycle disables and re-enables three TCP listeners using two PATCH requests. lsof counts numeric descriptors of the kernel process."
+  ],
+  "referenceResults": {
+    "all": {
+      "ready": true,
+      "reported": {
+        "mixed-port": "configured",
+        "port": "configured",
+        "socks-port": "configured"
+      },
+      "connections": {
+        "mixed-port": {
+          "http": "DEFAULT-MIXED",
+          "socks": "DEFAULT-MIXED"
+        },
+        "port": {
+          "http": "DEFAULT-HTTP",
+          "socks": false
+        },
+        "socks-port": {
+          "http": false,
+          "socks": "DEFAULT-SOCKS"
+        }
+      },
+      "udp": {
+        "mixed-port": {
+          "associate": true,
+          "samePortDatagram": true
+        },
+        "socks-port": {
+          "associate": true,
+          "samePortDatagram": true
+        }
+      },
+      "patchStatus": 204,
+      "establishedConnectionSurvived": true,
+      "afterSwap": {
+        "mixed-port": {
+          "http": false,
+          "socks": false
+        },
+        "port": {
+          "http": false,
+          "socks": "DEFAULT-SOCKS"
+        },
+        "socks-port": {
+          "http": false,
+          "socks": false
+        }
+      }
+    },
+    "httpOnly": {
+      "ready": true,
+      "reported": {
+        "mixed-port": 0,
+        "port": "configured",
+        "socks-port": 0
+      },
+      "connections": {
+        "mixed-port": {
+          "http": false,
+          "socks": false
+        },
+        "port": {
+          "http": "DEFAULT-HTTP",
+          "socks": false
+        },
+        "socks-port": {
+          "http": false,
+          "socks": false
+        }
+      }
+    },
+    "socksOnly": {
+      "ready": true,
+      "reported": {
+        "mixed-port": 0,
+        "port": 0,
+        "socks-port": "configured"
+      },
+      "connections": {
+        "mixed-port": {
+          "http": false,
+          "socks": false
+        },
+        "port": {
+          "http": false,
+          "socks": false
+        },
+        "socks-port": {
+          "http": false,
+          "socks": "DEFAULT-SOCKS"
+        }
+      }
+    },
+    "allZero": {
+      "ready": true,
+      "reported": {
+        "mixed-port": 0,
+        "port": 0,
+        "socks-port": 0
+      },
+      "connections": {
+        "mixed-port": {
+          "http": false,
+          "socks": false
+        },
+        "port": {
+          "http": false,
+          "socks": false
+        },
+        "socks-port": {
+          "http": false,
+          "socks": false
+        }
+      }
+    },
+    "omitted": {
+      "ready": true,
+      "reported": {
+        "mixed-port": 0,
+        "port": 0,
+        "socks-port": 0
+      }
+    }
+  },
+  "previousResults": {
+    "all": {
+      "ready": true,
+      "reported": {
+        "mixed-port": "configured",
+        "port": 0,
+        "socks-port": 0
+      },
+      "connections": {
+        "mixed-port": {
+          "http": "DEFAULT-MIXED",
+          "socks": "DEFAULT-MIXED"
+        },
+        "port": {
+          "http": false,
+          "socks": false
+        },
+        "socks-port": {
+          "http": false,
+          "socks": false
+        }
+      },
+      "udp": {
+        "mixed-port": {
+          "associate": true,
+          "samePortDatagram": false
+        },
+        "socks-port": {
+          "associate": false,
+          "samePortDatagram": false
+        }
+      },
+      "patchStatus": 400,
+      "establishedConnectionSurvived": true,
+      "afterSwap": {
+        "mixed-port": {
+          "http": "DEFAULT-MIXED",
+          "socks": "DEFAULT-MIXED"
+        },
+        "port": {
+          "http": false,
+          "socks": false
+        },
+        "socks-port": {
+          "http": false,
+          "socks": false
+        }
+      }
+    },
+    "httpOnly": {
+      "ready": false
+    },
+    "socksOnly": {
+      "ready": true,
+      "reported": {
+        "mixed-port": 57757,
+        "port": 0,
+        "socks-port": 0
+      },
+      "connections": {
+        "mixed-port": {
+          "http": false,
+          "socks": false
+        },
+        "port": {
+          "http": false,
+          "socks": false
+        },
+        "socks-port": {
+          "http": "DEFAULT-MIXED",
+          "socks": "DEFAULT-MIXED"
+        }
+      }
+    },
+    "allZero": {
+      "ready": false
+    },
+    "omitted": {
+      "ready": true,
+      "reported": {
+        "mixed-port": 7890,
+        "port": 0,
+        "socks-port": 0
+      }
+    }
+  },
+  "candidateResults": {
+    "all": {
+      "ready": true,
+      "reported": {
+        "mixed-port": "configured",
+        "port": "configured",
+        "socks-port": "configured"
+      },
+      "connections": {
+        "mixed-port": {
+          "http": "DEFAULT-MIXED",
+          "socks": "DEFAULT-MIXED"
+        },
+        "port": {
+          "http": "DEFAULT-HTTP",
+          "socks": false
+        },
+        "socks-port": {
+          "http": false,
+          "socks": "DEFAULT-SOCKS"
+        }
+      },
+      "udp": {
+        "mixed-port": {
+          "associate": true,
+          "samePortDatagram": false
+        },
+        "socks-port": {
+          "associate": true,
+          "samePortDatagram": false
+        }
+      },
+      "patchStatus": 204,
+      "establishedConnectionSurvived": true,
+      "afterSwap": {
+        "mixed-port": {
+          "http": false,
+          "socks": false
+        },
+        "port": {
+          "http": false,
+          "socks": "DEFAULT-SOCKS"
+        },
+        "socks-port": {
+          "http": "DEFAULT-HTTP",
+          "socks": false
+        }
+      },
+      "portToggleFds": [
+        {
+          "cycle": 1,
+          "fds": 17
+        },
+        {
+          "cycle": 51,
+          "fds": 17
+        },
+        {
+          "cycle": 100,
+          "fds": 17
+        }
+      ]
+    },
+    "httpOnly": {
+      "ready": true,
+      "reported": {
+        "mixed-port": 0,
+        "port": "configured",
+        "socks-port": 0
+      },
+      "connections": {
+        "mixed-port": {
+          "http": false,
+          "socks": false
+        },
+        "port": {
+          "http": "DEFAULT-HTTP",
+          "socks": false
+        },
+        "socks-port": {
+          "http": false,
+          "socks": false
+        }
+      }
+    },
+    "socksOnly": {
+      "ready": true,
+      "reported": {
+        "mixed-port": 0,
+        "port": 0,
+        "socks-port": "configured"
+      },
+      "connections": {
+        "mixed-port": {
+          "http": false,
+          "socks": false
+        },
+        "port": {
+          "http": false,
+          "socks": false
+        },
+        "socks-port": {
+          "http": false,
+          "socks": "DEFAULT-SOCKS"
+        }
+      }
+    },
+    "allZero": {
+      "ready": true,
+      "reported": {
+        "mixed-port": 0,
+        "port": 0,
+        "socks-port": 0
+      },
+      "connections": {
+        "mixed-port": {
+          "http": false,
+          "socks": false
+        },
+        "port": {
+          "http": false,
+          "socks": false
+        },
+        "socks-port": {
+          "http": false,
+          "socks": false
+        }
+      }
+    },
+    "omitted": {
+      "ready": true,
+      "reported": {
+        "mixed-port": 0,
+        "port": 0,
+        "socks-port": 0
+      }
+    }
+  },
+  "validation": {
+    "nativeRustPassed": 565,
+    "suites": {
+      "tests": 465,
+      "mmdb": 1,
+      "protocols": 73,
+      "cli": 26
+    },
+    "ignored": [
+      "ZeroTier proof-of-work",
+      "pinned Gost dialer peer",
+      "pinned Sudoku peer",
+      "external SSR plugin peer"
+    ],
+    "frontendTests": 548,
+    "frontendBuild": "passed",
+    "nodeTests": 48,
+    "crossChecks": [
+      "iOS arm64 ios-vpn",
+      "Windows x86_64 GNU desktop-tun",
+      "Android arm64 android-vpn (release cargo check with cached native dependency objects)"
+    ]
+  }
+}
