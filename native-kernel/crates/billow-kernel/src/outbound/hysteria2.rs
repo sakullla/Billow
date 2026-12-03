@@ -14,6 +14,8 @@
 //!
 //! and the server answers `status (0=ok,1=error) || message length (varint) ||
 //! message || padding length (varint) || padding`, then the byte stream.
+//! The client reads that answer on the first read so the application can
+//! send before a server that prefixes its answer to the first reply.
 //!
 //! Implemented: TCP, UDP (QUIC datagram sessions, see `outbound::udp::
 //! Hysteria2Udp`), `password`, `sni`/`skip-cert-verify`/`alpn`, `up`/`down`
@@ -23,13 +25,17 @@
 //!
 //! A new QUIC connection is created per dial; the pinned client pools one.
 
+use std::future::Future;
 use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
+
+use tokio::io::{AsyncRead, ReadBuf, join};
 
 use super::h3;
 use super::quic::{
-    self, BbrProfile, CongestionController, Gecko, HopConfig, Obfs, QuicOptions, QuicStream,
-    Salamander,
+    self, BbrProfile, CongestionController, Gecko, HopConfig, Obfs, QuicOptions, Salamander,
 };
 use super::tls::ClientTls;
 use super::{DialError, DialSetup, Dialed, Target};
@@ -51,44 +57,91 @@ fn handshake(protocol: &'static str, message: impl std::fmt::Display) -> DialErr
     }
 }
 
-async fn read_varint(recv: &mut RecvStream) -> Result<u64, DialError> {
-    h3::read_varint_async(recv)
-        .await
-        .map_err(|e| handshake("hysteria2", e))?
-        .ok_or_else(|| handshake("hysteria2", "stream ended inside a varint"))
+async fn read_varint(recv: &mut RecvStream) -> io::Result<u64> {
+    h3::read_varint_async(recv).await?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Hysteria2 TCP response is incomplete",
+        )
+    })
 }
 
-async fn read_tcp_response(recv: &mut RecvStream) -> Result<(), DialError> {
+async fn read_tcp_response(mut recv: RecvStream) -> io::Result<RecvStream> {
     let mut status = [0u8; 1];
     recv.read_exact(&mut status)
         .await
-        .map_err(|e| handshake("hysteria2", format!("TCP response: {e}")))?;
-    let message_len = read_varint(recv).await?;
+        .map_err(io::Error::other)?;
+    let message_len = read_varint(&mut recv).await?;
     if message_len > 2048 {
-        return Err(handshake("hysteria2", "TCP response message too long"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Hysteria2 TCP response message too long",
+        ));
     }
     let mut message = vec![0u8; message_len as usize];
     recv.read_exact(&mut message)
         .await
-        .map_err(|e| handshake("hysteria2", format!("TCP response message: {e}")))?;
-    let padding_len = read_varint(recv).await?;
+        .map_err(io::Error::other)?;
+    let padding_len = read_varint(&mut recv).await?;
     if padding_len > 4096 {
-        return Err(handshake("hysteria2", "TCP response padding too long"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Hysteria2 TCP response padding too long",
+        ));
     }
     let mut padding = vec![0u8; padding_len as usize];
     recv.read_exact(&mut padding)
         .await
-        .map_err(|e| handshake("hysteria2", format!("TCP response padding: {e}")))?;
+        .map_err(io::Error::other)?;
     if status[0] == 0 {
-        Ok(())
+        Ok(recv)
     } else {
-        Err(DialError::Handshake {
-            protocol: "hysteria2",
-            source: io::Error::new(
-                io::ErrorKind::ConnectionRefused,
-                format!("remote error: {}", String::from_utf8_lossy(&message)),
+        Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!(
+                "Hysteria2 remote error: {}",
+                String::from_utf8_lossy(&message)
             ),
-        })
+        ))
+    }
+}
+
+enum Receive {
+    Answer(Pin<Box<dyn Future<Output = io::Result<RecvStream>> + Send>>),
+    Data(RecvStream),
+    Closed,
+}
+
+/// A server can prefix its response to the first upstream payload. Keep the
+/// write direction available while the initial read is still waiting for it.
+struct TcpReader {
+    recv: Receive,
+    _authenticated: Authenticated,
+}
+
+impl AsyncRead for TcpReader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let state = &mut self.get_mut().recv;
+        if buffer.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if let Receive::Answer(answer) = state {
+            match ready!(answer.as_mut().poll(cx)) {
+                Ok(recv) => *state = Receive::Data(recv),
+                Err(error) => {
+                    *state = Receive::Closed;
+                    return Poll::Ready(Err(error));
+                }
+            }
+        }
+        match state {
+            Receive::Data(recv) => Pin::new(recv).poll_read(cx, buffer),
+            _ => Poll::Ready(Ok(())),
+        }
     }
 }
 
@@ -191,14 +244,11 @@ pub async fn dial(
     tls: &ClientTls,
     timeout: Duration,
 ) -> Result<Dialed, DialError> {
-    let Authenticated {
-        connection,
-        endpoint,
-        hold,
-    } = connect_authenticated(option, &[], tls, timeout).await?;
+    let authenticated = connect_authenticated(option, &[], tls, timeout).await?;
+    let connection = &authenticated.connection;
 
     // One bidirectional stream per TCP session.
-    let (mut send, mut recv) = tokio::time::timeout(timeout, connection.open_bi())
+    let (mut send, recv) = tokio::time::timeout(timeout, connection.open_bi())
         .await
         .map_err(|_| timeout_error(timeout))?
         .map_err(|e| handshake("hysteria2", format!("open stream: {e}")))?;
@@ -210,13 +260,14 @@ pub async fn dial(
     send.write_all(&request)
         .await
         .map_err(|e| handshake("hysteria2", format!("TCP request: {e}")))?;
-    read_tcp_response(&mut recv).await?;
-
     let server = connection.remote_address();
-    let stream = QuicStream::with_hold(send, recv, connection, endpoint, hold);
+    let reader = TcpReader {
+        recv: Receive::Answer(Box::pin(read_tcp_response(recv))),
+        _authenticated: authenticated,
+    };
     Ok(Dialed {
         setup: DialSetup::Fresh,
-        stream: Box::new(stream),
+        stream: Box::new(join(reader, send)),
         server,
     })
 }

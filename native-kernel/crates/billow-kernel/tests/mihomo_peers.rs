@@ -2771,18 +2771,42 @@ fn hysteria2_outbound_reaches_the_receiving_side_through_mihomo() {
     let listeners = format!(
         "  - {{name: in-hysteria2, type: hysteria2, listen: 127.0.0.1, port: {port}, certificate: CERT, private-key: KEY, users: {{alice: \"{HYSTERIA2_PASSWORD}\"}}}}\n"
     );
-    with_quic_peer("hysteria2", &listeners, |sink, _mihomo| {
+    // The direct sink stays silent until the application sends its request.
+    with_quic_peer_rule("hysteria2", &listeners, "MATCH,sink-direct", |sink, _mihomo| {
         let (running, _) = start_kernel(&format!(
             "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: {port}, password: \"{HYSTERIA2_PASSWORD}\", skip-cert-verify: true}}\n"
         ));
         let marker = "marker-hysteria2-through-mihomo";
-        let status = connect_while(
+        let payload = format!("{marker}\r\n\r\n");
+        let (status, mut back, stream) = connect_keep(
             running.proxy,
             &format!("127.0.0.1:{}", sink.port),
-            marker.as_bytes(),
-            || expect_marker("hysteria2", sink, marker),
+            payload.as_bytes(),
         );
         assert_eq!(status, "HTTP/1.1 200 Connection Established");
+        let expected = b"HTTP/1.1 200 Connection Established\r\n\r\nsink-ack";
+        let mut stream = stream.unwrap();
+        if back.len() < expected.len() {
+            let received = back.len();
+            back.resize(expected.len(), 0);
+            stream.read_exact(&mut back[received..]).unwrap();
+        }
+        assert_eq!(back, expected);
+        expect_marker("hysteria2", sink, marker);
+        close_gracefully(stream);
+
+        // Hysteria2 reports a destination refusal on the stream after the
+        // local CONNECT reply. No upstream application bytes can follow it.
+        let (status, back, stream) = connect_keep(running.proxy, "127.0.0.1:1", b"must-not-arrive");
+        assert_eq!(status, "HTTP/1.1 200 Connection Established");
+        assert!(back.is_empty(), "data from a refused destination: {back:02x?}");
+        let mut stream = stream.unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        match stream.read(&mut [0u8; 1]) {
+            Ok(0) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("the refused Hysteria2 stream did not close: {other:?}"),
+        }
     });
 }
 
@@ -2965,25 +2989,6 @@ fn hysteria2_wrong_password_never_reaches_the_sink() {
             "HTTP/3 auth is a request/response, so the kernel reports the failure before the tunnel reply"
         );
         expect_not_reached("hysteria2-wrong-password", sink);
-    });
-}
-
-#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
-#[test]
-fn hysteria2_unreachable_target_is_refused() {
-    let port = free_port();
-    let listeners = format!(
-        "  - {{name: in-hysteria2, type: hysteria2, listen: 127.0.0.1, port: {port}, certificate: CERT, private-key: KEY, users: {{alice: \"{HYSTERIA2_PASSWORD}\"}}}}\n"
-    );
-    with_quic_peer_rule("hysteria2-unreachable", &listeners, "MATCH,sink-direct", |_sink, _mihomo| {
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: {port}, password: \"{HYSTERIA2_PASSWORD}\", skip-cert-verify: true}}\n"
-        ));
-        // Port 1 on loopback has no listener. With a DIRECT rule the listener
-        // itself dials the target, fails and returns a TCPResponse error, which
-        // the kernel reports as a 502 instead of a tunnel.
-        let (status, _) = connect(running.proxy, "127.0.0.1:1", b"must-not-arrive");
-        assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
     });
 }
 
