@@ -1,0 +1,87 @@
+{
+  "reference": "Mihomo v1.19.34",
+  "platform": "Linux arm64 isolated network namespace with a veth client",
+  "probe": "tool/kernel-compat/linux-dns-listen-mark.py",
+  "referenceBinarySha256": "022da41e03ce70641a2f50c485b4f69ade8f1c7aeeece2cf1ec45c614a029441",
+  "rustBinarySha256": "877df0153d6dc237855708d98de6be906f1e8c83326788251f772af1f382f112",
+  "positiveRuns": 2,
+  "startupMark": "0x201",
+  "replacementMark": "0x80000202 (signed decimal in YAML)",
+  "bothEngines": {
+    "startup": {
+      "dns": {
+        "udp": "timeout",
+        "tcp": "timeout"
+      },
+      "controller": {
+        "http": "timeout",
+        "https": "timeout"
+      }
+    },
+    "sameAddressOldMark": {
+      "dns": {
+        "udp": "timeout",
+        "tcp": "timeout"
+      },
+      "controller": {
+        "http": "timeout",
+        "https": "timeout"
+      }
+    },
+    "sameAddressNewMark": {
+      "dns": {
+        "udp": "203.0.113.11",
+        "tcp": "203.0.113.11"
+      },
+      "controller": {
+        "http": "ok",
+        "https": "ok"
+      }
+    },
+    "newAddressOldMark": {
+      "dns": {
+        "udp": "203.0.113.12",
+        "tcp": "203.0.113.12"
+      },
+      "controller": {
+        "http": "timeout",
+        "https": "timeout"
+      }
+    },
+    "newAddressNewMark": {
+      "dns": {
+        "udp": "timeout",
+        "tcp": "timeout"
+      },
+      "controller": {
+        "http": "ok",
+        "https": "ok"
+      }
+    },
+    "restartOldMark": {
+      "dns": {
+        "udp": "203.0.113.12",
+        "tcp": "203.0.113.12"
+      },
+      "controller": {
+        "http": "ok",
+        "https": "ok"
+      }
+    },
+    "restartNewMark": {
+      "dns": {
+        "udp": "timeout",
+        "tcp": "timeout"
+      },
+      "controller": {
+        "http": "timeout",
+        "https": "timeout"
+      }
+    }
+  },
+  "bothEnginesWithoutSocketMarkCapability": {
+    "controller": "EPERM and connection refused",
+    "mixed": "SOCKS5 greeting succeeded"
+  },
+  "macosArm64": "Both engines returned HTTP 200 from /version with the same nonzero mark configured."
+}

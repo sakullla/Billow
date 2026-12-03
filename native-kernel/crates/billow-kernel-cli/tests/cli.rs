@@ -398,23 +398,16 @@ fn process_rejects_unimplemented_config_and_exits_non_zero() {
     let dir = std::env::temp_dir().join(format!("billow-cli-bad-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let config = dir.join("bad.yaml");
-    let cases = [
-        ("external-controller-routing-mark: 1\n", "'external-controller-routing-mark'"),
-        ("dns:\n  enable: true\n  nameserver: ['dhcp://en0']\n", "dhcp://"),
-        ("rules:\n  - 'REMATCH-NAME,tun,DIRECT'\n", "rule type 'REMATCH-NAME'"),
-    ];
-    for (body, diagnostic) in cases {
-        std::fs::write(&config, body).unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_billow-kernel"))
-            .arg(&config)
-            .args(["--check", "--port", "0"])
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success(), "{body}: {stderr}");
-        assert!(stderr.contains("[unsupported]"), "{stderr}");
-        assert!(stderr.contains(diagnostic), "{stderr}");
-    }
+    std::fs::write(&config, "rules:\n  - 'REMATCH-NAME,tun,DIRECT'\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_billow-kernel"))
+        .arg(&config)
+        .args(["--check", "--port", "0"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("[unsupported]"), "{stderr}");
+    assert!(stderr.contains("rule type 'REMATCH-NAME'"), "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

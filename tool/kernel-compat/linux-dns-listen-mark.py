@@ -1,11 +1,13 @@
-"""Compare UDP and TCP DNS replies under Linux socket-mark routing rules."""
+"""Compare DNS and HTTP(S) controller replies under Linux socket-mark routing rules."""
 
 import argparse
 from contextlib import contextmanager
+import http.client
 import json
 from pathlib import Path
 import runpy
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -65,6 +67,21 @@ def recv_exact(sock, size):
 def query(port, transport):
     request = struct.pack("!6H", 541, 0x100, 1, 0, 0, 0) + b"\x04mark\x04test\0\x00\x01\x00\x01"
     try:
+        if transport in ("http", "https"):
+            if transport == "https":
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                context.check_hostname = False
+                context.verify_mode = ssl.CERT_NONE
+                conn = http.client.HTTPSConnection(SERVER, port, timeout=0.45, context=context)
+            else:
+                conn = http.client.HTTPConnection(SERVER, port, timeout=0.45)
+            try:
+                conn.request("GET", "/version")
+                response = conn.getresponse()
+                assert response.status == 200 and json.loads(response.read())["version"]
+                return "ok"
+            finally:
+                conn.close()
         kind = socket.SOCK_DGRAM if transport == "udp" else socket.SOCK_STREAM
         with socket.socket(socket.AF_INET, kind) as sock:
             sock.settimeout(0.45)
@@ -95,11 +112,15 @@ def query_peer(port, transport):
 
 def run(binary, reference):
     controller, mixed, old_port, new_port = 19041, 19042, 19553, 19554
+    tls_port = 19043
 
     def config(port, mark, address):
         signed_mark = mark if mark < 2**31 else mark - 2**32
         return f"""mixed-port: {mixed}
-external-controller: 127.0.0.1:{controller}
+external-controller: 0.0.0.0:{controller}
+external-controller-tls: {SERVER}:{tls_port}
+external-controller-routing-mark: {signed_mark}
+tls: {{certificate: {cert}, private-key: {key}}}
 hosts: {{mark.test: {address}}}
 dns:
   enable: true
@@ -125,7 +146,21 @@ rules: ['MATCH,DIRECT']
 
     def observe(port, mark):
         with block_mark(mark):
-            return {kind: query_peer(port, kind) for kind in ("udp", "tcp")}
+            return {
+                "dns": {kind: query_peer(port, kind) for kind in ("udp", "tcp")},
+                "controller": {
+                    "http": query_peer(controller, "http"),
+                    "https": query_peer(tls_port, "https"),
+                },
+            }
+
+    def wait_controller():
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            if (query_peer(controller, "http"), query_peer(tls_port, "https")) == ("ok", "ok"):
+                return
+            time.sleep(0.1)
+        raise RuntimeError("Controller HTTP and HTTPS did not answer /version")
 
     def reload(port, mark, address):
         status, _ = control["api"](
@@ -137,10 +172,16 @@ rules: ['MATCH,DIRECT']
 
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "config.yaml"
+        cert, key = Path(tmp) / "cert.pem", Path(tmp) / "key.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
+                        "ec_paramgen_curve:prime256v1", "-nodes", "-days", "1",
+                        "-subj", "/CN=billow-mark-probe", "-keyout", key, "-out", cert],
+                       check=True, stderr=subprocess.DEVNULL)
         path.write_text(config(old_port, OLD_MARK, "203.0.113.10"))
         command = [binary, "-d", tmp, "-f", str(path)] if reference else [binary, str(path)]
         with control["child"](command) as kernel:
             wait_listener(old_port, "203.0.113.10")
+            wait_controller()
             rows = {"startup": observe(old_port, OLD_MARK)}
             reload(old_port, NEW_MARK, "203.0.113.11")
             rows["sameAddressOldMark"] = observe(old_port, OLD_MARK)
@@ -149,7 +190,14 @@ rules: ['MATCH,DIRECT']
             rows["newAddressOldMark"] = observe(new_port, OLD_MARK)
             rows["newAddressNewMark"] = observe(new_port, NEW_MARK)
             assert kernel.poll() is None
-            return rows
+        path.write_text(config(new_port, NEW_MARK, "203.0.113.12"))
+        with control["child"](command) as kernel:
+            wait_listener(new_port, "203.0.113.12")
+            wait_controller()
+            rows["restartOldMark"] = observe(new_port, OLD_MARK)
+            rows["restartNewMark"] = observe(new_port, NEW_MARK)
+            assert kernel.poll() is None
+        return rows
 
 
 if __name__ == "__main__":
@@ -167,11 +215,16 @@ if __name__ == "__main__":
         reference = run(args.mihomo, True)
         candidate = run(args.rust, False)
     print(json.dumps({"mihomo": reference, "rust": candidate}, indent=2))
-    both = lambda value: {"udp": value, "tcp": value}
+    def both(dns, controller):
+        return {"dns": {"udp": dns, "tcp": dns},
+                "controller": {"http": controller, "https": controller}}
+
     assert reference == candidate == {
-        "startup": both("timeout"),
-        "sameAddressOldMark": both("timeout"),
-        "sameAddressNewMark": both("203.0.113.11"),
-        "newAddressOldMark": both("203.0.113.12"),
-        "newAddressNewMark": both("timeout"),
+        "startup": both("timeout", "timeout"),
+        "sameAddressOldMark": both("timeout", "timeout"),
+        "sameAddressNewMark": both("203.0.113.11", "ok"),
+        "newAddressOldMark": both("203.0.113.12", "timeout"),
+        "newAddressNewMark": both("timeout", "ok"),
+        "restartOldMark": both("203.0.113.12", "ok"),
+        "restartNewMark": both("timeout", "timeout"),
     }

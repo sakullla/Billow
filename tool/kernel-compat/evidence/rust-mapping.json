@@ -375,10 +375,12 @@
       ]
     },
     "external-controller-routing-mark": {
-      "status": "unimplemented",
-      "reason": "socket routing mark is not applied; rejected by name",
+      "status": "implemented",
+      "reason": "TCP and TLS controllers apply the mark when binding on Linux and Android. Reloads that retain the socket keep its mark. Other platforms accept the setting without modifying their sockets.",
       "evidence": [
-        "tests/config.rs::rejects_every_unimplemented_top_level_key"
+        "tests/config.rs::controller_listeners_secret_and_cors_are_parsed",
+        "tool/kernel-compat/linux-dns-listen-mark.py",
+        "tool/kernel-compat/evidence/2026-12-04-controller-listen-mark.json"
       ]
     },
     "external-ui": {

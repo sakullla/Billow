@@ -806,8 +806,11 @@ binds every interface (`[::]:9090`, IPv4 wildcard fallback), like the pinned
 `net.Listen`. A control listener that cannot bind is logged
 (`External controller listen error …`) and skipped without failing the kernel
 (the mixed inbound and the other listeners keep running), matching pinned
-`hub/route.start*`. The TLS listener speaks HTTP/1.1 only and advertises only
-`http/1.1` in ALPN: pinned also serves h2 through Go's http server, but this
+`hub/route.start*`. `external-controller-routing-mark` sets the socket mark on
+new TCP and TLS control listeners on Linux and Android. A reload that keeps the
+same listening socket retains its mark. Other platforms accept the setting
+without applying a socket mark. The TLS listener speaks HTTP/1.1 only and
+advertises only `http/1.1` in ALPN: pinned also serves h2 through Go's http server, but this
 router has no HTTP/2 frame layer, so an h2 offer would negotiate a protocol
 that never sends SETTINGS. `external-controller-cors` defaults to the pinned
 `allow-origins: ["*"]`, `allow-private-network: true`.
@@ -1197,7 +1200,7 @@ reported as compatible.
 
 Configuration-plane gaps not claimed by T24 (each is rejected with the key or
 value named):
-`external-controller-pipe`/`external-controller-routing-mark`, `external-ui*`,
+`external-controller-pipe`, `external-ui*`,
 `listeners`/`tunnels`, the top-level `interface-name` and `routing-mark`,
 `geo-auto-update: true`,
 an HTTP provider fetched through a configured `proxy`, compressed provider

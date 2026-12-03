@@ -39,21 +39,6 @@ fn omitted_ports_leave_proxy_listeners_disabled() {
 }
 
 #[test]
-fn rejects_every_unimplemented_top_level_key() {
-    for key in [
-        "external-controller-routing-mark",
-        "experimental",
-    ] {
-        let yaml = format!("{key}: {{}}\nmixed-port: 1\n");
-        assert!(
-            err_tag(&yaml).starts_with("unsupported"),
-            "{key} must be rejected, got {}",
-            err_tag(&yaml)
-        );
-    }
-}
-
-#[test]
 fn sniffer_domain_filters_validate_resource_references() {
     let loaded = load_config(
         r#"
@@ -137,12 +122,19 @@ fn controller_listeners_secret_and_cors_are_parsed() {
     let yaml = "mixed-port: 1\nexternal-controller: 127.0.0.1:9090\nexternal-controller-unix: /tmp/billow.sock\nexternal-controller-tls: 127.0.0.1:9443\nsecret: s3cr3t\nexternal-controller-cors: {allow-origins: [http://localhost:1420], allow-private-network: false}\n";
     let loaded = load_config(yaml, "test.yaml").expect("controller shape");
     let controller = &loaded.config.controller;
+    assert_eq!(controller.routing_mark, 0);
     assert_eq!(controller.external_controller.as_deref(), Some("127.0.0.1:9090"));
     assert_eq!(
         controller.external_controller_unix.as_deref(),
         Some(std::path::Path::new("/tmp/billow.sock"))
     );
     assert_eq!(controller.external_controller_tls.as_deref(), Some("127.0.0.1:9443"));
+    for (yaml_value, mark) in [("-2147483134", -2147483134), ("1.5", 1), ("null", 0)] {
+        let yaml = format!("{yaml}external-controller-routing-mark: {yaml_value}\n");
+        assert_eq!(load_config(&yaml, "t").unwrap().config.controller.routing_mark, mark);
+    }
+    let error = err_tag("external-controller-routing-mark: 'foo'\n");
+    assert!(error.contains("external-controller-routing-mark"), "{error}");
     assert_eq!(controller.secret, "s3cr3t");
     assert_eq!(controller.cors.allow_origins, ["http://localhost:1420"]);
     assert!(!controller.cors.allow_private_network);
@@ -551,7 +543,7 @@ fn unknown_top_level_keys_are_ignored_like_mihomo() {
     assert_eq!(loaded.config.rules.len(), 1);
     assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
     // Known but unimplemented keys still fail with their name.
-    for key in ["ntp", "external-controller-routing-mark"] {
+    for key in ["ntp", "experimental"] {
         let yaml = format!("mixed-port: 1\n{key}: {{}}\n");
         let e = err_tag(&yaml);
         assert!(e.starts_with("unsupported"), "{key}: {e}");

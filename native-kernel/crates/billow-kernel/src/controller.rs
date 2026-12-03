@@ -163,8 +163,23 @@ struct ControlState {
     storage: Arc<storage::Storage>,
 }
 
-fn bind_tcp(spec: &str) -> io::Result<std::net::TcpListener> {
+fn bind_tcp(spec: &str, routing_mark: isize) -> io::Result<std::net::TcpListener> {
     use std::net::ToSocketAddrs;
+    let bind = |addr: SocketAddr| -> io::Result<std::net::TcpListener> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if routing_mark != 0 {
+            use socket2::{Domain, Protocol, Socket, Type};
+
+            let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+            socket.set_mark(routing_mark as u32)?;
+            socket.set_reuse_address(true)?;
+            socket.bind(&addr.into())?;
+            socket.listen(128)?;
+            return Ok(socket.into());
+        }
+        let _ = routing_mark;
+        std::net::TcpListener::bind(addr)
+    };
     // Pinned passes the string straight to `net.Listen("tcp", addr)`, so a
     // hostless `:9090` binds every interface (`[::]` with the platform's
     // dual-stack default). `to_socket_addrs` rejects that form, so resolve it
@@ -176,10 +191,8 @@ fn bind_tcp(spec: &str) -> io::Result<std::net::TcpListener> {
                 format!("external-controller '{spec}' has an invalid port"),
             )
         })?;
-        match std::net::TcpListener::bind((std::net::Ipv6Addr::UNSPECIFIED, port)) {
-            Ok(listener) => listener,
-            Err(_) => std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port))?,
-        }
+        bind((std::net::Ipv6Addr::UNSPECIFIED, port).into())
+            .or_else(|_| bind((std::net::Ipv4Addr::UNSPECIFIED, port).into()))?
     } else {
         let mut addrs = spec.to_socket_addrs()?;
         let addr = addrs.next().ok_or_else(|| {
@@ -188,7 +201,7 @@ fn bind_tcp(spec: &str) -> io::Result<std::net::TcpListener> {
                 format!("external-controller '{spec}' resolved to no address"),
             )
         })?;
-        std::net::TcpListener::bind(addr)?
+        bind(addr)?
     };
     listener.set_nonblocking(true)?;
     Ok(listener)
@@ -299,15 +312,16 @@ impl TcpControllers {
                     ))
                 }).and_then(Option::take);
                 let listener = if let Some(old) = existing {
+                    // The pinned /configs reload leaves existing controller sockets alone.
                     Ok(old.listener.clone())
                 } else {
-                    let listener = bind_tcp(spec);
+                    let listener = bind_tcp(spec, config.routing_mark);
                     #[cfg(any(target_os = "ios", all(target_os = "macos", feature = "ios-vpn")))]
                     let listener = listener.or_else(|error| {
                         if startup && !secure && error.kind() == io::ErrorKind::AddrInUse
                             && spec.parse::<SocketAddr>().is_ok_and(|addr| addr.ip().is_loopback())
                         {
-                            return bind_tcp("127.0.0.1:0");
+                            return bind_tcp("127.0.0.1:0", config.routing_mark);
                         }
                         Err(error)
                     });

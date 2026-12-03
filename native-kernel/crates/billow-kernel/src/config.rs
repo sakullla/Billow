@@ -51,6 +51,7 @@ pub const SUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
     "dns",
     "ipv6",
     "external-controller",
+    "external-controller-routing-mark",
     "external-controller-unix",
     "external-controller-pipe",
     "external-ui",
@@ -70,7 +71,6 @@ pub const SUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
 /// a valid configuration must load).
 pub const KNOWN_UNSUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
     "ss-config", "vmess-config", "inbound-tfo", "inbound-mptcp",
-    "external-controller-routing-mark",
     "interface-name", "routing-mark",
     "global-ua", "etag-support",
     "ntp", "tuic-server",
@@ -782,7 +782,8 @@ impl Default for CorsConfig {
 }
 
 /// `external-controller`, `external-controller-unix`,
-/// `external-controller-tls`, `external-controller-cors` and `secret` (T25).
+/// `external-controller-tls`, `external-controller-routing-mark`,
+/// `external-controller-cors` and `secret`.
 ///
 /// Addresses stay as written so a host name resolves at bind time exactly like
 /// the pinned `net.Listen` call. A controller listener is optional; when none
@@ -795,6 +796,7 @@ pub struct ControllerConfig {
     pub external_controller_unix: Option<std::path::PathBuf>,
     pub external_controller_pipe: Option<String>,
     pub external_controller_tls: Option<String>,
+    pub routing_mark: isize,
     pub external_doh_server: Option<String>,
     pub external_ui: Option<std::path::PathBuf>,
     pub external_ui_name: Option<String>,
@@ -1902,6 +1904,9 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
             }
             "external-controller-tls" => {
                 controller.external_controller_tls = Some(parse_controller_addr(value, path, key)?)
+            }
+            "external-controller-routing-mark" => {
+                controller.routing_mark = parse_controller_mark(value, path)?;
             }
             "external-controller-pipe" => {
                 let name = parse_string(value, path, key)?;
@@ -3958,6 +3963,27 @@ fn parse_tls(
         roots,
         server_certificate,
         server_private_key,
+    })
+}
+
+fn parse_controller_mark(value: &serde_yaml::Value, path: &str) -> Result<isize, ConfigError> {
+    use serde_yaml::Value;
+
+    // Mihomo decodes a Go int, including numeric YAML floats and null.
+    let float_range = isize::MIN as f64..(isize::MAX as f64 + 1.0);
+    let mark = match value {
+        Value::Null => Some(0),
+        Value::Number(number) if number.is_f64() => number
+            .as_f64()
+            .filter(|mark| float_range.contains(mark))
+            .map(|mark| mark as isize),
+        Value::Number(number) => number.as_i64().and_then(|mark| isize::try_from(mark).ok()),
+        _ => None,
+    };
+    mark.ok_or_else(|| {
+        ConfigError::InvalidValue(format!(
+            "{path}: external-controller-routing-mark must be a numeric socket mark"
+        ))
     })
 }
 
