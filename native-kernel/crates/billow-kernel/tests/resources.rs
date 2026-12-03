@@ -1383,6 +1383,7 @@ fn overdue_http_cache_serves_while_refreshing_and_cancels_on_reload_or_stop() {
         let port = free_port();
         let yaml = format!("mixed-port: {port}\nrule-providers:\n  p: {{type: http, behavior: domain, path: rules.yaml, interval: 600, url: 'http://{addr}/rules'}}\nrules: ['RULE-SET,p,REJECT', 'MATCH,DIRECT']\n");
         let mut kernel = start_with_base(&yaml, None, dir.clone());
+        let retired = Arc::downgrade(&kernel.providers());
         assert_eq!(domain_eval(&kernel, "keep.example"), Action::Reject);
         request.recv_timeout(Duration::from_secs(3)).expect("overdue refresh");
         let started = Instant::now();
@@ -1396,6 +1397,14 @@ fn overdue_http_cache_serves_while_refreshing_and_cancels_on_reload_or_stop() {
         assert!(started.elapsed() < Duration::from_secs(3));
         assert_eq!(std::fs::read(&cache).unwrap(), cached);
         kernel.stop().unwrap();
+        drop(kernel);
+        // The timer and blocking worker must release their Arc to the old
+        // provider registry (including its rule data and TLS trust store).
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while retired.strong_count() != 0 {
+            assert!(Instant::now() < deadline, "retired provider registry is still retained");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
