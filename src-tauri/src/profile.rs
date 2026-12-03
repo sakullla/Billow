@@ -1354,7 +1354,10 @@ fn friendly_listen_error_parts(message: &str) -> (String, Option<FailureHint>) {
         );
         return (text, Some(FailureHint::Port));
     }
-    if message.contains("Start TUN") || lower.contains("configure tun") {
+    if message.contains("Start TUN")
+        || lower.contains("configure tun")
+        || lower.starts_with("invalid kernel limits: desktop-tun:")
+    {
         if lower.contains("access is denied")
             || lower.contains("operation not permitted")
             || lower.contains("permission denied")
@@ -2256,13 +2259,13 @@ impl ProcessRuntime {
                     }
                     Err(err) => {
                         let _ = fs::remove_file(&next_path);
-                        let lower = err.to_ascii_lowercase();
-                        if self.running()
-                            && (err.contains("Start TUN")
-                                || lower.contains("configure tun")
-                                || err.contains("listen tcp ") || friendly_listen_error_parts(&err).1 == Some(FailureHint::Port))
-                        {
-                            let (message, hint) = friendly_listen_error_parts(&err);
+                        let (message, hint) = friendly_listen_error_parts(&err);
+                        let keep_running = match hint {
+                            Some(FailureHint::Tun) => !err.contains("TUN restore failed:"),
+                            Some(FailureHint::Port) => true,
+                            _ => err.contains("listen tcp "),
+                        };
+                        if keep_running && self.running() {
                             self.pending_failure_hint = hint;
                             return Err(message);
                         }
@@ -11343,6 +11346,66 @@ rules:\n  - MATCH,pick\n",
             assert!(runtime.start_or_reload(&config(1)).unwrap_err().contains("退出码 1"));
             runtime.stop();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rust_tun_reload_conflict_keeps_the_running_child_and_config() {
+        use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+
+        let dir = temp_dir("rust-tun-hot-reload-conflict");
+        let path = dir.0.join("core.sh");
+        fs::write(&path, "#!/bin/sh\necho 'unexpected kernel restart' >&2\nexit 7\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let original = format!("mixed-port: 7890\nexternal-controller: 127.0.0.1:{port}\ntun: {{enable: true, mtu: 1400}}\n");
+        let next = original.replace("mtu: 1400", "mtu: 1400, iproute2-rule-index: 9200");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") && reader.read_line(&mut headers).unwrap() > 0 {}
+            assert!(headers.starts_with("PUT /configs?force=true "));
+            let length: usize = headers.to_ascii_lowercase().lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .unwrap().parse().unwrap();
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            assert!(String::from_utf8(body).unwrap().contains("iproute2-rule-index: 9200"));
+            let body = r#"{"message":"invalid kernel limits: desktop-tun: Linux strict-route IPv6 policy priority 9200 is already in use; refusing to overwrite it"}"#;
+            write!(stream, "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        runtime.set_rust_kernel_path(Some(path.clone()));
+        runtime.set_engine(Engine::Rust);
+        runtime.launched_kernel = Some(path);
+        runtime.launched_engine = Some(Engine::Rust);
+        runtime.controller = Some(ControllerEndpoint {
+            host: "127.0.0.1".into(),
+            port,
+            secret: "fixture".into(),
+        });
+        fs::create_dir_all(&runtime.work_dir).unwrap();
+        let config_path = runtime.work_dir.join("runtime-0.yaml");
+        fs::write(&config_path, &original).unwrap();
+        runtime.config_path = Some(config_path.clone());
+        runtime.last_requested_yaml = Some(original.clone());
+        runtime.tun_active = true;
+        let child = Command::new("/bin/sleep").arg("30").process_group(0).spawn().unwrap();
+        let pid = child.id();
+        runtime.child = Some(child);
+
+        let error = runtime.start_or_reload(&next).unwrap_err();
+        server.join().unwrap();
+        assert_eq!(runtime.child.as_ref().map(std::process::Child::id), Some(pid), "{error}");
+        assert!(runtime.running() && runtime.tun_active);
+        assert_eq!(runtime.take_failure_hint(), Some(FailureHint::Tun));
+        assert!(error.contains("9200"), "{error}");
+        assert_eq!(runtime.last_requested_yaml.as_deref(), Some(original.as_str()));
+        assert_eq!(fs::read_to_string(config_path).unwrap(), original);
     }
 
     #[cfg(unix)]
