@@ -694,8 +694,7 @@ fn send_datagrams(relay: SocketAddr, target: SocketAddr, payloads: &[&[u8]]) {
 
 /// Send datagrams to two different destinations from one SOCKS5 association
 /// socket and assert both replies come back on that same socket. This is the
-/// per-destination shape the pinned anytls UoT / ss UoT v2 / vmess plain
-/// outbounds use: one packet conn per destination, read concurrently.
+/// same relay also preserves the source address carried by each reply.
 fn send_two_targets(
     relay: SocketAddr,
     first: (SocketAddr, &[u8]),
@@ -4364,58 +4363,6 @@ fn anytls_udp_uot_reaches_the_echo_through_mihomo() {
 
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
 #[test]
-fn shadowsocks_uot_reaches_the_echo_through_mihomo() {
-    let port = free_port();
-    let listeners = listener(
-        "shadowsocks",
-        port,
-        &format!(", cipher: aes-256-gcm, password: \"{SS_PASSWORD}\""),
-    );
-    with_udp_peer("ss-uot", &listeners, |_mihomo, _| {
-        let echo = UdpEcho::start();
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: ss, server: 127.0.0.1, port: {port}, cipher: aes-256-gcm, password: \"{SS_PASSWORD}\", udp-over-tcp: true}}\n"
-        ));
-        let (_control, relay) = udp_associate(running.proxy);
-        let target: SocketAddr = format!("127.0.0.1:{}", echo.port).parse().unwrap();
-        let payload = b"marker-ss-uot-through-mihomo";
-        send_datagram(relay, target, payload);
-        assert_eq!(
-            echo.received(),
-            vec![payload.to_vec()],
-            "the UDP echo must receive the UoT datagram through the ss listener"
-        );
-    });
-}
-
-#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
-#[test]
-fn shadowsocks_uot_v1_reaches_the_echo_through_mihomo() {
-    let port = free_port();
-    let listeners = listener(
-        "shadowsocks",
-        port,
-        &format!(", cipher: aes-256-gcm, password: \"{SS_PASSWORD}\""),
-    );
-    with_udp_peer("ss-uot-v1", &listeners, |_mihomo, _| {
-        let echo = UdpEcho::start();
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: ss, server: 127.0.0.1, port: {port}, cipher: aes-256-gcm, password: \"{SS_PASSWORD}\", udp-over-tcp: true, udp-over-tcp-version: 1}}\n"
-        ));
-        let (_control, relay) = udp_associate(running.proxy);
-        let target: SocketAddr = format!("127.0.0.1:{}", echo.port).parse().unwrap();
-        let payload = b"marker-ss-uot-v1-through-mihomo";
-        send_datagram(relay, target, payload);
-        assert_eq!(
-            echo.received(),
-            vec![payload.to_vec()],
-            "the legacy UoT framing must still reach the echo"
-        );
-    });
-}
-
-#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
-#[test]
 fn vmess_udp_modes_reach_the_echo_through_mihomo() {
     // Plain command-2 UDP, packet-addr and XUDP against the pinned vmess
     // listener. Each mode gets its own kernel so the association is fresh.
@@ -4477,31 +4424,32 @@ fn anytls_udp_reaches_two_destinations_from_one_association() {
 
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
 #[test]
-fn shadowsocks_uot_v2_reaches_two_destinations_from_one_association() {
-    // ss UoT v2 binds its request to one destination; the pinned outbound
-    // opens one stream per destination, so both targets must answer.
+fn shadowsocks_uot_versions_share_one_stream_between_destinations() {
     let port = free_port();
     let listeners = listener(
         "shadowsocks",
         port,
-        &format!(", cipher: aes-256-gcm, password: \"{SS_PASSWORD}\""),
+        &format!(", cipher: aes-256-gcm, password: '{SS_PASSWORD}'"),
     );
-    with_udp_peer("ss-uot-v2-two-targets", &listeners, |_mihomo, _| {
-        let first = UdpEcho::start();
-        let second = UdpEcho::start();
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: ss, server: 127.0.0.1, port: {port}, cipher: aes-256-gcm, password: \"{SS_PASSWORD}\", udp-over-tcp: true}}\n"
-        ));
-        let (_control, relay) = udp_associate(running.proxy);
-        let first_target: SocketAddr = format!("127.0.0.1:{}", first.port).parse().unwrap();
-        let second_target: SocketAddr = format!("127.0.0.1:{}", second.port).parse().unwrap();
-        send_two_targets(
-            relay,
-            (first_target, b"marker-ss-uot-target-a"),
-            (second_target, b"marker-ss-uot-target-b"),
-        );
-        assert_eq!(first.received(), vec![b"marker-ss-uot-target-a".to_vec()]);
-        assert_eq!(second.received(), vec![b"marker-ss-uot-target-b".to_vec()]);
+    with_udp_peer("ss-uot-shared-stream", &listeners, |_mihomo, _| {
+        for version in ["", ", udp-over-tcp-version: 2"] {
+            let hop = Socks5Hop::start();
+            let first = UdpEcho::start();
+            let second = UdpEcho::start();
+            let (running, _) = start_kernel(&format!(
+                "  - {{name: p0, type: ss, server: 127.0.0.1, port: {port}, cipher: aes-256-gcm, password: '{SS_PASSWORD}', udp: true, udp-over-tcp: true{version}, dialer-proxy: hop}}\n  - {{name: hop, type: socks5, server: 127.0.0.1, port: {}}}\n",
+                hop.port,
+            ));
+            let (_control, relay) = udp_associate(running.proxy);
+            send_two_targets(
+                relay,
+                (SocketAddr::from(([127, 0, 0, 1], first.port)), b"marker-ss-uot-target-a"),
+                (SocketAddr::from(([127, 0, 0, 1], second.port)), b"marker-ss-uot-target-b"),
+            );
+            assert_eq!(first.received(), vec![b"marker-ss-uot-target-a".to_vec()]);
+            assert_eq!(second.received(), vec![b"marker-ss-uot-target-b".to_vec()]);
+            assert_eq!(hop.targets(), [format!("127.0.0.1:{port}")]);
+        }
     });
 }
 
@@ -4638,7 +4586,8 @@ fn device_tunnel_udp_streams_round_trip_through_mihomo() {
             format!("type: vmess, port: {vmess}, uuid: {UUID}, alterId: 0, cipher: auto, udp: true"),
             format!("type: vmess, port: {vmess}, uuid: {UUID}, alterId: 0, cipher: auto, udp: true, packet-encoding: packetaddr"),
             format!("type: vmess, port: {vmess}, uuid: {UUID}, alterId: 0, cipher: auto, udp: true, packet-encoding: xudp"),
-            format!("type: ss, port: {ss}, cipher: aes-256-gcm, password: '{SS_PASSWORD}', udp-over-tcp: true"),
+            format!("type: ss, port: {ss}, cipher: aes-256-gcm, password: '{SS_PASSWORD}', udp: true, udp-over-tcp: true"),
+            format!("type: ss, port: {ss}, cipher: aes-256-gcm, password: '{SS_PASSWORD}', udp: true, udp-over-tcp: true, udp-over-tcp-version: 2"),
         ];
         for (case, proxy) in cases.iter().enumerate() {
             let echo = UdpEcho::start();

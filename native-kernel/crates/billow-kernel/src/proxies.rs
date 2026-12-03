@@ -233,7 +233,7 @@ pub struct ShadowsocksOutbound {
     /// Shadowsocks AEAD UDP datagrams to the server (Mihomo's SS UDP).
     pub udp: bool,
     /// `udp-over-tcp`: carry UDP datagrams as UoT inside the Shadowsocks TCP
-    /// stream (`sing` UoT v2 by default, `udp-over-tcp-version: 1` legacy).
+    /// stream (`sing` UoT v1 by default, with optional `udp-over-tcp-version: 2`).
     pub udp_over_tcp: bool,
     pub udp_over_tcp_version: u8,
     pub dialer_proxy: Option<String>,
@@ -3221,8 +3221,8 @@ fn parse_shadowsocks(entry: &mut Entry<'_>) -> Result<ShadowsocksOutbound, Confi
     let udp_over_tcp = entry.bool("udp-over-tcp")?.unwrap_or(false);
     let version = entry.int("udp-over-tcp-version")?.unwrap_or(0);
     let udp_over_tcp_version = match version {
-        0 | 2 => 2,
-        1 => 1,
+        0 | 1 => 1,
+        2 => 2,
         other => {
             return Err(entry.unsupported(format!(
                 "option 'udp-over-tcp-version' value {other} is not implemented (1 or 2)"
@@ -3261,8 +3261,7 @@ fn parse_shadowsocks(entry: &mut Entry<'_>) -> Result<ShadowsocksOutbound, Confi
         port,
         cipher,
         password,
-        // Pinned `NewShadowSocks`: UoT implies UDP.
-        udp: udp || udp_over_tcp,
+        udp,
         udp_over_tcp,
         udp_over_tcp_version,
         dialer_proxy,

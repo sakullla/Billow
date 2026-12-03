@@ -3207,11 +3207,10 @@ async fn route_udp(
     }
 }
 
-/// One live per-destination UDP association. The pinned anytls UoT / ss UoT v2
-/// / vmess plain outbounds open a packet conn or UoT stream per destination, so
-/// the relay keeps one writer and one reader task per (proxy, target).
+/// One UDP association with a writer and a reader task.
 struct UotEntry {
     id: u64,
+    proxy_id: u64,
     writer: outbound::udp::UotWriter,
     abort: tokio::task::AbortHandle,
 }
@@ -3234,6 +3233,7 @@ fn install_uot(
     next_id: &mut u64,
     events: &tokio::sync::mpsc::Sender<outbound::udp::UotEvent>,
     key: outbound::udp::UotKey,
+    proxy_id: u64,
     reader: outbound::udp::UotReader,
     writer: outbound::udp::UotWriter,
 ) {
@@ -3244,30 +3244,30 @@ fn install_uot(
         key,
         UotEntry {
             id: assoc_id,
+            proxy_id,
             writer,
             abort,
         },
     );
 }
 
-/// Send on an existing per-target association; a failed write retires it so
+/// Send on an existing association; a failed write retires it so
 /// the next datagram opens a fresh one instead of losing traffic silently.
 async fn send_on_uot(
     map: &mut HashMap<outbound::udp::UotKey, UotEntry>,
     key: &outbound::udp::UotKey,
+    target: &outbound::Target,
     payload: &[u8],
 ) -> io::Result<()> {
     let result = match map.get_mut(key) {
-        Some(entry) => entry.writer.send(payload).await,
+        Some(entry) => entry.writer.send(target, payload).await,
         None => Err(io::Error::new(
             io::ErrorKind::NotFound,
             "no association for this destination",
         )),
     };
     if result.is_err() {
-        if let Some(entry) = map.remove(key) {
-            entry.abort.abort();
-        }
+        map.remove(key);
     }
     result
 }
@@ -3350,10 +3350,8 @@ async fn serve_udp_associate_inner(
     // The stack owns one unconnected smoltcp UDP socket per association; the
     // association carries every destination of this client flow.
     let mut l3: Option<outbound::l3::L3UdpSocket> = None;
-    // Destination-bound UoT / plain-UDP associations (anytls, ss UoT v2/v1,
-    // vmess plain). The pinned outbound opens one packet conn per destination
-    // and reads every one of them concurrently; the relay mirrors that with a
-    // writer map plus one reader task per association.
+    // Stream-backed UDP associations share a relay event queue and each has a
+    // reader task. Shadowsocks carries addresses and reuses a stream per proxy.
     let (uot_tx, mut uot_events) =
         tokio::sync::mpsc::channel::<outbound::udp::UotEvent>(32);
     let mut uot_map: HashMap<outbound::udp::UotKey, UotEntry> = HashMap::new();
@@ -3535,10 +3533,8 @@ async fn serve_udp_associate_inner(
                     }
                     Some(outbound::udp::UotEvent::Closed { key, id: assoc_id }) => {
                         if uot_map.get(&key).is_some_and(|entry| entry.id == assoc_id) {
-                            if let Some(entry) = uot_map.remove(&key) {
-                                entry.abort.abort();
-                                udp.transport_closed();
-                            }
+                            uot_map.remove(&key);
+                            udp.transport_closed();
                         }
                     }
                     None => {}
@@ -3794,9 +3790,12 @@ async fn serve_udp_associate_inner(
                         {
                             let key = outbound::udp::UotKey {
                                 proxy: proxy.name.clone(),
-                                target: outgoing.clone(),
+                                target: None,
                             };
-                            if !uot_map.contains_key(&key) {
+                            let proxy_id = proxy.instance_id();
+                            if uot_map.get(&key).is_none_or(|entry| entry.proxy_id != proxy_id) {
+                                // A provider may replace the definition under the same name.
+                                uot_map.remove(&key);
                                 let chain = resolve_chain!(proxy, failed);
                                 let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                 match outbound::with_dialer(
@@ -3818,6 +3817,7 @@ async fn serve_udp_associate_inner(
                                             &mut uot_next_id,
                                             &uot_tx,
                                             key.clone(),
+                                            proxy_id,
                                             outbound::udp::UotReader::SsUot(reader),
                                             outbound::udp::UotWriter::SsUot(writer),
                                         );
@@ -3830,7 +3830,7 @@ async fn serve_udp_associate_inner(
                                     }
                                 }
                             }
-                            send_on_uot(&mut uot_map, &key, payload).await
+                            send_on_uot(&mut uot_map, &key, &outgoing, payload).await
                         }
                         crate::proxies::Protocol::Vless(option) if option.udp => {
                             reset_on_proxy_change!(vless, proxy);
@@ -3891,7 +3891,7 @@ async fn serve_udp_associate_inner(
                         crate::proxies::Protocol::Anytls(option) if option.udp => {
                             let key = outbound::udp::UotKey {
                                 proxy: proxy.name.clone(),
-                                target: outgoing.clone(),
+                                target: Some(outgoing.clone()),
                             };
                             if !uot_map.contains_key(&key) {
                                 let chain = resolve_chain!(proxy, failed);
@@ -3915,6 +3915,7 @@ async fn serve_udp_associate_inner(
                                             &mut uot_next_id,
                                             &uot_tx,
                                             key.clone(),
+                                            proxy.instance_id(),
                                             outbound::udp::UotReader::Anytls(reader),
                                             outbound::udp::UotWriter::Anytls(writer),
                                         );
@@ -3927,7 +3928,7 @@ async fn serve_udp_associate_inner(
                                     }
                                 }
                             }
-                            send_on_uot(&mut uot_map, &key, payload).await
+                            send_on_uot(&mut uot_map, &key, &outgoing, payload).await
                         }
                         crate::proxies::Protocol::Vmess(option) if option.udp => {
                             if option.xudp || option.packet_addr {
@@ -3971,7 +3972,7 @@ async fn serve_udp_associate_inner(
                                 // mirror the pinned per-destination packet conn.
                                 let key = outbound::udp::UotKey {
                                     proxy: proxy.name.clone(),
-                                    target: outgoing.clone(),
+                                    target: Some(outgoing.clone()),
                                 };
                                 if !uot_map.contains_key(&key) {
                                     let chain = resolve_chain!(proxy, failed);
@@ -3995,6 +3996,7 @@ async fn serve_udp_associate_inner(
                                                 &mut uot_next_id,
                                                 &uot_tx,
                                                 key.clone(),
+                                                proxy.instance_id(),
                                                 outbound::udp::UotReader::Vmess {
                                                     reader,
                                                     bound: outgoing.clone(),
@@ -4010,7 +4012,7 @@ async fn serve_udp_associate_inner(
                                         }
                                     }
                                 }
-                                send_on_uot(&mut uot_map, &key, payload).await
+                                send_on_uot(&mut uot_map, &key, &outgoing, payload).await
                             }
                         }
                         crate::proxies::Protocol::Shadowsocks(option) if option.udp => {
@@ -4397,7 +4399,7 @@ async fn serve_udp_associate_inner(
                             if option.udp_over_stream {
                                 let key = outbound::udp::UotKey {
                                     proxy: proxy.name.clone(),
-                                    target: outgoing.clone(),
+                                    target: Some(outgoing.clone()),
                                 };
                                 if !uot_map.contains_key(&key) {
                                     let chain = resolve_chain!(proxy, failed);
@@ -4421,6 +4423,7 @@ async fn serve_udp_associate_inner(
                                                 &mut uot_next_id,
                                                 &uot_tx,
                                                 key.clone(),
+                                                proxy.instance_id(),
                                                 outbound::udp::UotReader::Tuic(reader),
                                                 outbound::udp::UotWriter::Tuic(writer),
                                             );
@@ -4433,7 +4436,7 @@ async fn serve_udp_associate_inner(
                                         }
                                     }
                                 }
-                                send_on_uot(&mut uot_map, &key, payload).await
+                                send_on_uot(&mut uot_map, &key, &outgoing, payload).await
                             } else {
                                 reset_on_proxy_change!(tuic, proxy);
                                 if tuic.is_none() {

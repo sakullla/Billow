@@ -1186,8 +1186,7 @@ pub(crate) fn vmess_address(target: &Target) -> Vec<u8> {
 
 /// UoT `AddrParser` (`sing/common/uot`): family byte 0 IPv4, 1 IPv6, 2 FQDN,
 /// then the address and the port (different from SOCKS5's 1/4/3).
-fn uot_address(target: &Target) -> Vec<u8> {
-    let mut out = Vec::with_capacity(target.host.len() + 9);
+fn push_uot_address(out: &mut Vec<u8>, target: &Target) {
     if let Ok(ip) = target.host.parse::<std::net::IpAddr>() {
         match ip {
             std::net::IpAddr::V4(v4) => {
@@ -1205,34 +1204,6 @@ fn uot_address(target: &Target) -> Vec<u8> {
         out.extend_from_slice(&target.host.as_bytes()[..target.host.len().min(255)]);
     }
     out.extend_from_slice(&target.port.to_be_bytes());
-    out
-}
-
-fn parse_uot_address(bytes: &[u8], offset: usize) -> Option<(Target, usize)> {
-    let family = *bytes.get(offset)?;
-    let mut cursor = offset + 1;
-    let host = match family {
-        0 => {
-            let octets = bytes.get(cursor..cursor + 4)?;
-            cursor += 4;
-            std::net::Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]).to_string()
-        }
-        1 => {
-            let octets = bytes.get(cursor..cursor + 16)?;
-            cursor += 16;
-            std::net::Ipv6Addr::from(<[u8; 16]>::try_from(octets).ok()?).to_string()
-        }
-        2 => {
-            let len = *bytes.get(cursor)? as usize;
-            cursor += 1;
-            let name = bytes.get(cursor..cursor + len)?;
-            cursor += len;
-            String::from_utf8_lossy(name).to_string()
-        }
-        _ => return None,
-    };
-    let port = u16::from_be_bytes([*bytes.get(cursor)?, *bytes.get(cursor + 1)?]);
-    Some((Target { host, port }, cursor + 2 - offset))
 }
 
 /// Packet-addr serializer (`sing-vmess/packetaddr`): ATYP 1 IPv4, 2 IPv6,/// then the address and port. No domain form exists, so the caller resolves.
@@ -1596,12 +1567,9 @@ impl VmessUdpReader {
 }
 
 
-/// UoT magic destination, then v2 (`u16 length`) or legacy v1 (address +
-/// `u16 length`) frames.
+/// One Shadowsocks UoT stream carrying datagrams for multiple destinations.
 pub struct SsUot {
     stream: BoxStream,
-    version: u8,
-    bound: Target,
 }
 
 impl SsUot {
@@ -1626,8 +1594,9 @@ impl SsUot {
         .await
         .map_err(|e| handshake("ss-uot", e))?;
         if option.udp_over_tcp_version != 1 {
-            // v2 request: isConnect=1 plus the bound destination.
-            let mut request = vec![1u8];
+            // Mihomo sends a v2 request with isConnect=0 and the initial
+            // destination. Both versions carry the address in each frame.
+            let mut request = vec![0u8];
             request.extend_from_slice(&SocksAddr::encode(target));
             stream
                 .write_all(&request)
@@ -1635,38 +1604,22 @@ impl SsUot {
                 .map_err(|e| handshake("ss-uot", e))?;
             stream.flush().await.map_err(|e| handshake("ss-uot", e))?;
         }
-        Ok(SsUot {
-            stream,
-            version: option.udp_over_tcp_version,
-            bound: target.clone(),
-        })
+        Ok(Self { stream })
     }
 
-    /// Split into independent read/write halves. The engine keeps one
-    /// association per destination (v2 is bound; v1 still sends each
-    /// destination in its frame, so per-target is correct and simpler).
+    /// Split into independent read/write halves for interleaved datagrams.
     pub fn into_halves(self) -> (SsUotReader, SsUotWriter) {
         let (read, write) = tokio::io::split(self.stream);
         (
-            SsUotReader {
-                read,
-                version: self.version,
-                bound: self.bound.clone(),
-            },
-            SsUotWriter {
-                write,
-                version: self.version,
-                bound: self.bound,
-            },
+            SsUotReader { read },
+            SsUotWriter { write, frame: Vec::new() },
         )
     }
 }
 
-/// Read half of one destination-bound ss UoT association.
+/// Read half of a Shadowsocks UoT association.
 pub struct SsUotReader {
     read: tokio::io::ReadHalf<BoxStream>,
-    version: u8,
-    bound: Target,
 }
 
 impl SsUotReader {
@@ -1675,48 +1628,11 @@ impl SsUotReader {
     }
 
     async fn read_frame<B: DatagramBuffer + ?Sized>(&mut self, buffer: &mut B) -> io::Result<Option<(Target, usize)>> {
-        let mut target = self.bound.clone();
-        // v1 frames start with the UoT `AddrParser` source address.
-        if self.version == 1 {
-            let mut family = [0u8; 1];
-            if self.read.read_exact(&mut family).await.is_err() {
-                return Ok(None);
-            }
-            let mut address = vec![family[0]];
-            match family[0] {
-                0 => {
-                    let mut rest = [0u8; 6];
-                    if self.read.read_exact(&mut rest).await.is_err() {
-                        return Ok(None);
-                    }
-                    address.extend_from_slice(&rest);
-                }
-                1 => {
-                    let mut rest = [0u8; 18];
-                    if self.read.read_exact(&mut rest).await.is_err() {
-                        return Ok(None);
-                    }
-                    address.extend_from_slice(&rest);
-                }
-                2 => {
-                    let mut length = [0u8; 1];
-                    if self.read.read_exact(&mut length).await.is_err() {
-                        return Ok(None);
-                    }
-                    address.push(length[0]);
-                    let mut rest = vec![0u8; length[0] as usize + 2];
-                    if self.read.read_exact(&mut rest).await.is_err() {
-                        return Ok(None);
-                    }
-                    address.extend_from_slice(&rest);
-                }
-                _ => return Ok(None),
-            }
-            match parse_uot_address(&address, 0) {
-                Some((parsed, _)) => target = parsed,
-                None => return Ok(None),
-            }
-        }
+        let target = match read_uot_address(&mut self.read).await {
+            Ok(target) => target,
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(error) => return Err(error),
+        };
         let mut length = [0u8; 2];
         if self.read.read_exact(&mut length).await.is_err() {
             return Ok(None);
@@ -1730,34 +1646,33 @@ impl SsUotReader {
     }
 }
 
-/// Write half of one destination-bound ss UoT association.
+/// Write half of a Shadowsocks UoT association.
 pub struct SsUotWriter {
     write: tokio::io::WriteHalf<BoxStream>,
-    version: u8,
-    bound: Target,
+    frame: Vec<u8>,
 }
 
 impl SsUotWriter {
-    pub async fn send(&mut self, payload: &[u8]) -> io::Result<()> {
-        let mut frame = Vec::with_capacity(self.bound.host.len() + 4 + payload.len());
-        if self.version == 1 {
-            frame.extend_from_slice(&uot_address(&self.bound));
-        }
-        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-        frame.extend_from_slice(payload);
-        self.write.write_all(&frame).await?;
+    pub async fn send(&mut self, target: &Target, payload: &[u8]) -> io::Result<()> {
+        let length = u16::try_from(payload.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "UDP payload exceeds the UoT frame size")
+        })?;
+        self.frame.clear();
+        self.frame.reserve(payload.len() + target.host.len().clamp(19, 255) + 6);
+        push_uot_address(&mut self.frame, target);
+        self.frame.extend_from_slice(&length.to_be_bytes());
+        self.frame.extend_from_slice(payload);
+        self.write.write_all(&self.frame).await?;
         self.write.flush().await
     }
 }
 
-/// Identity of one destination-bound association: the selected proxy plus the
-/// destination. The pinned outbound opens a packet conn / UoT stream per
-/// destination; the engine reuses that association for every datagram to the
-/// same target and proxy.
+/// Identity of a UDP association inside one inbound relay. A destination is
+/// present when the transport is bound to it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct UotKey {
     pub proxy: String,
-    pub target: Target,
+    pub target: Option<Target>,
 }
 
 /// TUIC `udp-over-stream` association: a TUIC Connect stream to the pinned
@@ -1885,7 +1800,7 @@ async fn read_uot_address<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> io
         other => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("tuic UoT address family {other} is invalid"),
+                format!("UoT address family {other} is invalid"),
             ))
         }
     };
@@ -1918,7 +1833,7 @@ pub(crate) enum StreamWriter {
 impl StreamWriter {
     pub(crate) async fn send(&mut self, target: &Target, payload: &[u8]) -> io::Result<()> {
         match self {
-            Self::Bound(writer) => writer.send(payload).await,
+            Self::Bound(writer) => writer.send(target, payload).await,
             Self::Vless(writer) => writer.send(target, payload).await,
             Self::Vmess(writer) => writer.send(target, payload).await,
         }
@@ -2059,14 +1974,13 @@ impl Drop for StreamRelay {
     }
 }
 
-/// Events from a per-target association reader task back to the relay.
+/// Events from an association reader task back to the relay.
 pub enum UotEvent {
     Datagram { from: Target, payload: Vec<u8> },
     Closed { key: UotKey, id: u64 },
 }
 
-/// Write half of a per-target association, dispatched across the three
-/// families whose pinned outbound binds one packet conn per destination.
+/// Write half of a UDP association carried over a stream.
 pub enum UotWriter {
     Anytls(AnyUotWriter),
     SsUot(SsUotWriter),
@@ -2075,17 +1989,17 @@ pub enum UotWriter {
 }
 
 impl UotWriter {
-    pub async fn send(&mut self, payload: &[u8]) -> io::Result<()> {
+    pub async fn send(&mut self, target: &Target, payload: &[u8]) -> io::Result<()> {
         match self {
             UotWriter::Anytls(writer) => writer.send(payload).await,
-            UotWriter::SsUot(writer) => writer.send(payload).await,
+            UotWriter::SsUot(writer) => writer.send(target, payload).await,
             UotWriter::Tuic(writer) => writer.send(payload).await,
             UotWriter::Vmess(writer) => writer.send(payload).await,
         }
     }
 }
 
-/// Read half of a per-target association.
+/// Read half of a UDP association carried over a stream.
 pub enum UotReader {
     Anytls(AnyUotReader),
     SsUot(SsUotReader),
@@ -2117,7 +2031,7 @@ impl UotReader {
     }
 }
 
-/// Spawn a reader task for one per-target association. Replies are forwarded
+/// Spawn a reader task for an association. Replies are forwarded
 /// to the relay through `events`; a closed stream sends `Closed` so the engine
 /// can retire the writer instead of silently losing datagrams.
 pub fn spawn_uot_reader(
@@ -2755,19 +2669,20 @@ mod tests {
     async fn stream_scratch_grows_with_the_datagram_and_accepts_the_full_u16_range() {
         let (stream, mut peer) = tokio::io::duplex(1024);
         let (read, _) = tokio::io::split(Box::new(stream) as BoxStream);
-        let bound = Target { host: "127.0.0.1".into(), port: 53 };
-        let mut reader = StreamReader::Bound(UotReader::SsUot(SsUotReader {
-            read, version: 2, bound: bound.clone(),
-        }));
+        let mut reader = StreamReader::Bound(UotReader::SsUot(SsUotReader { read }));
         let mut scratch = Vec::new();
-        for len in [0u16, 128, u16::MAX] {
+        for (host, port, len) in [("127.0.0.1", 53, 0), ("::1", 853, 128), ("echo.test", 443, u16::MAX)] {
+            let from = Target { host: host.into(), port };
             let data = vec![0xa5; usize::from(len)];
+            let mut address = Vec::new();
+            push_uot_address(&mut address, &from);
             let send = async {
+                peer.write_all(&address).await.unwrap();
                 peer.write_u16(len).await.unwrap();
                 peer.write_all(&data).await.unwrap();
             };
             let (_, result) = tokio::join!(send, reader.recv(&mut scratch));
-            assert_eq!(result.unwrap().unwrap(), (bound.clone(), usize::from(len)));
+            assert_eq!(result.unwrap().unwrap(), (from, usize::from(len)));
             assert_eq!(&scratch[..usize::from(len)], data);
             if len < 1024 { assert!(scratch.capacity() < 1024); }
         }

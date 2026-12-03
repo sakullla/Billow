@@ -484,7 +484,7 @@
         "udp-over-tcp",
         "udp-over-tcp-version: 1|2"
       ],
-      "udp": "AEAD 2017 and 2022 datagrams; udp-over-tcp selects sing UoT v1/v2. A single SOCKS5 dialer hop can carry native UDP.",
+      "udp": "AEAD 2017 and 2022 datagrams require udp: true. udp-over-tcp selects sing UoT (v1 by default, optional v2). Ordinary SOCKS5 UDP routing shares one stream for destinations using the same selected Shadowsocks outbound. A single SOCKS5 dialer hop can carry native UDP.",
       "cipherNamedRejections": "Unsupported methods are rejected by name, including stream ciphers, none, extra AEADs, Shadowsocks 2022 ChaCha8 and AES-CCM.",
       "notImplemented": [
         "plugin",
@@ -504,9 +504,8 @@
         "tests/protocols.rs::basic_dialer_options_are_applied_to_the_proxy_connection",
         "tests/config.rs::t27_tls_identity_options_are_parsed",
         "tests/config.rs::t28_masque_quic_controller_and_trojan_ss_opts_are_parsed",
-        "tests/mihomo_peers.rs::shadowsocks_uot_reaches_the_echo_through_mihomo",
-        "tests/mihomo_peers.rs::shadowsocks_uot_v1_reaches_the_echo_through_mihomo",
-        "tests/mihomo_peers.rs::shadowsocks_uot_v2_reaches_two_destinations_from_one_association",
+        "tests/mihomo_peers.rs::shadowsocks_uot_versions_share_one_stream_between_destinations",
+        "tool/kernel-compat/evidence/2026-12-04-ss-uot-reuse.json",
         "tests/mihomo_peers.rs::subscription_transport_ss2022_tcp_through_mihomo",
         "tests/mihomo_peers.rs::subscription_transport_ss2022_udp_through_mihomo"
       ],

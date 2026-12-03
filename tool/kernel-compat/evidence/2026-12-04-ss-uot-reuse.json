@@ -1,0 +1,139 @@
+{
+  "platform": "macOS arm64, locked Rust release builds with desktop-tun",
+  "beforeCommit": "78f9c7a5800e6ede815d7de653e360d829ec729d",
+  "beforeBinarySha256": "01f96a87de120bca3d4fbb7d6e8831dc1e42dee6c4ebaa9a2615d2f2cf3e3a08",
+  "candidateBinarySha256": "c92d83c595d51701b410d32ffa994f01fd84166aba785195f7da110f84703679",
+  "reference": "Mihomo v1.19.34",
+  "referenceBinarySha256": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+  "workload": "One SOCKS5 UDP association, 64 loopback echo destinations through one selected Shadowsocks outbound. All destination addresses and payloads were checked in three rounds per revision and explicit UoT version. The shared synthetic Mihomo receiver disables loopback detection to avoid port collisions from co-located clients.",
+  "counters": "lsof counted established TCP streams to the Shadowsocks receiver. ps measured client process RSS before traffic and after all 64 replies while the association was open.",
+  "measurements": {
+    "v1": {
+      "before": {
+        "rustStreams": [
+          64,
+          64,
+          64
+        ],
+        "mihomoStreams": [
+          1,
+          1,
+          1
+        ],
+        "rustActiveRssGrowthKiB": [
+          896,
+          848,
+          848
+        ],
+        "rustStreamsAfterSocksClose": [
+          0,
+          0,
+          0
+        ]
+      },
+      "candidate": {
+        "rustStreams": [
+          1,
+          1,
+          1
+        ],
+        "mihomoStreams": [
+          1,
+          1,
+          1
+        ],
+        "rustActiveRssGrowthKiB": [
+          688,
+          672,
+          656
+        ],
+        "rustStreamsAfterSocksClose": [
+          0,
+          0,
+          0
+        ]
+      }
+    },
+    "v2": {
+      "before": {
+        "rustStreams": [
+          64,
+          64,
+          64
+        ],
+        "mihomoStreams": [
+          1,
+          1,
+          1
+        ],
+        "rustActiveRssGrowthKiB": [
+          912,
+          912,
+          848
+        ],
+        "rustStreamsAfterSocksClose": [
+          0,
+          0,
+          0
+        ]
+      },
+      "candidate": {
+        "rustStreams": [
+          1,
+          1,
+          1
+        ],
+        "mihomoStreams": [
+          1,
+          1,
+          1
+        ],
+        "rustActiveRssGrowthKiB": [
+          704,
+          704,
+          672
+        ],
+        "rustStreamsAfterSocksClose": [
+          0,
+          0,
+          0
+        ]
+      }
+    }
+  },
+  "restartAndOutboundIsolation": {
+    "sameSocksAssociation": true,
+    "verifiedReplies": 4,
+    "streamsByOutbound": [
+      [
+        1,
+        0
+      ],
+      [
+        1,
+        1
+      ],
+      [
+        0,
+        0
+      ],
+      [
+        0,
+        1
+      ],
+      [
+        1,
+        1
+      ],
+      [
+        0,
+        0
+      ]
+    ]
+  },
+  "udpCapabilityWithUotConfigured": {
+    "omitted": false,
+    "disabled": false,
+    "enabled": true
+  }
+}

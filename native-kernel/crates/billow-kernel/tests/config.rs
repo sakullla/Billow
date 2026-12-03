@@ -870,13 +870,11 @@ fn unimplemented_protocol_and_option_name_the_field() {
     let e = proxy_err("proxies:\n  - {name: v, type: vless, server: x, port: 1, uuid: 9d0cb9d0964f4ef6897d6c6b3ccf9e68, flow: xtls-rprx-vision}\nrules: ['MATCH,DIRECT']\n");
     assert!(e.contains("option 'flow' value 'xtls-rprx-vision'"), "{e}");
     // `udp-over-tcp` belongs to ss, not socks5: Mihomo ignores it there, so
-    // the same file must load (the ss case above still rejects it when set).
+    // the same file must load.
     assert_eq!(
         proxy_err("proxies:\n  - {name: s, type: socks5, server: x, port: 1, udp-over-tcp: true}\nrules: ['MATCH,DIRECT']\n"),
         "ok"
     );
-    let e = proxy_err("proxies:\n  - {name: s, type: ss, server: x, port: 1, cipher: aes-256-gcm, password: p, udp-over-tcp: true}\nrules: ['MATCH,DIRECT']\n");
-    assert_eq!(e, "ok", "ss UoT is implemented and loads");
 }
 
 
@@ -1442,15 +1440,21 @@ fn t30_datagram_and_fingerprint_options_are_accepted() {
         other => panic!("expected vmess, got {other:?}"),
     }
 
-    for option in ["udp-over-tcp: true", "udp-over-tcp: true, udp-over-tcp-version: 1"] {
+    for (options, udp, version) in [
+        ("", false, 1),
+        (", udp: false, udp-over-tcp-version: 2", false, 2),
+        (", udp: true, udp-over-tcp-version: 0", true, 1),
+        (", udp: true, udp-over-tcp-version: 2", true, 2),
+    ] {
         let yaml = format!(
-            "proxies:\n  - {{name: s, type: ss, server: 127.0.0.1, port: 1, cipher: aes-256-gcm, password: p, {option}}}\nrules: ['MATCH,s']\n"
+            "proxies:\n  - {{name: s, type: ss, server: 127.0.0.1, port: 1, cipher: aes-256-gcm, password: p, udp-over-tcp: true{options}}}\nrules: ['MATCH,s']\n"
         );
         let loaded = load_config(&yaml, "t").expect("ss UoT loads");
         match &loaded.config.proxies[0].protocol {
             Protocol::Shadowsocks(p) => {
                 assert!(p.udp_over_tcp);
-                assert!(p.udp);
+                assert_eq!(p.udp, udp);
+                assert_eq!(p.udp_over_tcp_version, version);
             }
             other => panic!("expected ss, got {other:?}"),
         }

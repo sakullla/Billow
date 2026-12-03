@@ -996,7 +996,7 @@ is evaluated by the same rule set as TCP before it is forwarded. Per family:
 | `vmess` with `udp: true` | plain `command 2` (one association per destination), packet-addr or XUDP, one record per datagram; the server connection follows the single-SOCKS5 `dialer-proxy` hop like TCP |
 | `hysteria` / `hysteria2` | QUIC datagram session (pinned `udp=1` session id / HTTP/3 session and fragment headers), always enabled like the pinned outbound (a config's `udp` flag is a tolerated no-op); a `dialer-proxy` chain loads but the association refuses it by name |
 | `tuic` | QUIC datagram session (`native` Packet / `quic` uni-stream relay) or `udp-over-stream`, always enabled like the pinned outbound; a `dialer-proxy` chain loads but the association (or UoT stream) refuses it by name |
-| `ss` with `udp-over-tcp: true` | sing UoT v2 (or legacy v1) inside the Shadowsocks AEAD stream, one stream per destination |
+| `ss` with `udp: true, udp-over-tcp: true` | sing UoT v1 by default or explicit v2, with the packet address carried in each frame. Ordinary SOCKS5 UDP routing shares a stream for destinations using the same selected outbound |
 | `http` | **no association**: `udp: true` is not an http option |
 
 `vless`, `anytls`, `vmess`, `hysteria` and `hysteria2` UDP are implemented as
