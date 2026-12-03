@@ -1390,12 +1390,6 @@ fn apply_interface(
     const IP_UNICAST_IF: i32 = 31;
     const IPV6_UNICAST_IF: i32 = 31;
 
-    #[link(name = "iphlpapi")]
-    unsafe extern "system" {
-        fn if_nametoindex(name: *const i8) -> u32;
-        fn ConvertInterfaceAliasToLuid(name: *const u16, luid: *mut u64) -> u32;
-        fn ConvertInterfaceLuidToIndex(luid: *const u64, index: *mut u32) -> u32;
-    }
     #[link(name = "ws2_32")]
     unsafe extern "system" {
         fn setsockopt(
@@ -1407,25 +1401,7 @@ fn apply_interface(
         ) -> i32;
     }
 
-    let c_name = std::ffi::CString::new(name)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interface name has a NUL"))?;
-    let mut index = unsafe { if_nametoindex(c_name.as_ptr()) };
-    if index == 0 {
-        // Get-NetRoute and the user-facing interface list return Unicode
-        // aliases, while if_nametoindex accepts system interface names.
-        let alias: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut luid = 0;
-        let result = unsafe { ConvertInterfaceAliasToLuid(alias.as_ptr(), &mut luid) };
-        if result != 0 {
-            return Err(io::Error::new(io::ErrorKind::NotFound, format!(
-                "interface-name {name:?}: {}", io::Error::from_raw_os_error(result as i32)
-            )));
-        }
-        let result = unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) };
-        if result != 0 {
-            return Err(io::Error::from_raw_os_error(result as i32));
-        }
-    }
+    let index = windows_interface_index(name)?;
     let (level, option, value) = if addr.is_ipv4() {
         (IPPROTO_IP, IP_UNICAST_IF, index.to_be())
     } else {
@@ -1444,6 +1420,33 @@ fn apply_interface(
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_interface_index(name: &str) -> io::Result<u32> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex, if_nametoindex,
+    };
+    let c_name = std::ffi::CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interface name has a NUL"))?;
+    let mut index = unsafe { if_nametoindex(c_name.as_ptr().cast()) };
+    if index != 0 {
+        return Ok(index);
+    }
+    // The app and Get-NetRoute use Unicode aliases such as "Wi-Fi".
+    let alias: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut luid = Default::default();
+    let result = unsafe { ConvertInterfaceAliasToLuid(alias.as_ptr(), &mut luid) };
+    if result != 0 {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!(
+            "interface-name {name:?}: {}", io::Error::from_raw_os_error(result as i32)
+        )));
+    }
+    let result = unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) };
+    if result != 0 {
+        return Err(io::Error::from_raw_os_error(result as i32));
+    }
+    Ok(index)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "windows")))]

@@ -671,7 +671,7 @@ fn system_nameserver_aliases_work_as_upstream_and_bootstrap() {
 #[test]
 fn named_dhcp_is_distinct_from_system_dns() {
     let yaml = "dns: {enable: true, nameserver: ['dhcp://en0'], fallback: ['dhcp://en1']}";
-    if cfg!(any(target_os = "linux", target_os = "macos")) {
+    if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         let config = load_config(yaml, "t").unwrap().config.dns;
         assert_eq!(config.nameserver[0].address(), "dhcp://en0");
         assert_eq!(config.fallback[0].address(), "dhcp://en1");

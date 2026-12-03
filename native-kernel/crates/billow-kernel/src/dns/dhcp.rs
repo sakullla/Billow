@@ -2,16 +2,26 @@ use std::collections::HashMap;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::net::SocketAddrV4;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
-pub(super) const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::{discover, read_link};
 
+pub(super) const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos", windows));
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 const COOKIE: [u8; 4] = [99, 130, 83, 99];
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const SERVER: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::BROADCAST, 67);
 const LINK_CHECK: Duration = Duration::from_secs(20);
 const DNS_TTL: Duration = Duration::from_secs(3600);
@@ -38,7 +48,14 @@ struct InterfaceCache {
 struct Link {
     index: u32,
     address: Ipv4Addr,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     mac: [u8; 6],
+    #[cfg(windows)]
+    adapter_id: String,
+    #[cfg(windows)]
+    network_id: uuid::Uuid,
+    #[cfg(windows)]
+    dhcp_server: Option<Ipv4Addr>,
 }
 
 impl Cache {
@@ -73,8 +90,7 @@ impl Cache {
             .entry(interface.to_owned())
             .or_default()
             .clone();
-        // One discovery socket per configured interface. If the query is
-        // cancelled the socket closes and a later query can retry.
+        // Serialize discovery and cache updates for this interface.
         let mut cache = entry.lock().await;
         let now = Instant::now();
         if cache.check_after.is_none_or(|deadline| now >= deadline) {
@@ -93,7 +109,7 @@ impl Cache {
         }
         if let Some(link) = &cache.link {
             if cache.refresh_after.is_none_or(|deadline| now >= deadline) {
-                let result = discover(interface, link.mac)
+                let result = discover(interface, link)
                     .await
                     .map(Arc::from)
                     .map_err(|error| format!("dhcp://{interface}: {error}"));
@@ -113,7 +129,9 @@ impl Cache {
     }
 }
 
-async fn discover(interface: &str, mac: [u8; 6]) -> io::Result<Vec<SocketAddr>> {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn discover(interface: &str, link: &Link) -> io::Result<Vec<SocketAddr>> {
+    let mac = link.mac;
     let socket = discovery_socket(interface)?;
     let xid: [u8; 4] = rand::random();
     let request = discover_packet(xid, mac);
@@ -145,6 +163,7 @@ async fn discover(interface: &str, mac: [u8; 6]) -> io::Result<Vec<SocketAddr>> 
     ))
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn discover_packet(xid: [u8; 4], mac: [u8; 6]) -> [u8; 300] {
     let mut packet = [0; 300];
     packet[..3].copy_from_slice(&[1, 1, 6]); // BOOTREQUEST, Ethernet, hardware length
@@ -158,6 +177,7 @@ fn discover_packet(xid: [u8; 4], mac: [u8; 6]) -> [u8; 300] {
     packet
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn offer_resolvers(mut packet: &[u8], xid: [u8; 4], mac: [u8; 6]) -> Option<Vec<SocketAddr>> {
     if packet.len() < 240
         || packet[..3] != [2, 1, 6]
@@ -182,26 +202,30 @@ fn offer_resolvers(mut packet: &[u8], xid: [u8; 4], mac: [u8; 6]) -> Option<Vec<
         packet = remainder;
         match kind {
             53 => offer = option == [2],
-            6 => {
-                if option.len() % 4 != 0 {
-                    return None;
-                }
-                for chunk in option.chunks_exact(4) {
-                    let address = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
-                    let endpoint = SocketAddr::from((address, 53));
-                    if !address.is_unspecified()
-                        && !address.is_broadcast()
-                        && !address.is_multicast()
-                        && !endpoints.contains(&endpoint)
-                    {
-                        endpoints.push(endpoint);
-                    }
-                }
-            }
+            6 => append_resolvers(option, &mut endpoints)?,
             _ => {}
         }
     }
     None
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+fn append_resolvers(option: &[u8], endpoints: &mut Vec<SocketAddr>) -> Option<()> {
+    if option.len() % 4 != 0 {
+        return None;
+    }
+    for chunk in option.chunks_exact(4) {
+        let address = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
+        let endpoint = SocketAddr::from((address, 53));
+        if !address.is_unspecified()
+            && !address.is_broadcast()
+            && !address.is_multicast()
+            && !endpoints.contains(&endpoint)
+        {
+            endpoints.push(endpoint);
+        }
+    }
+    Some(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -301,7 +325,7 @@ fn read_link(interface: &str) -> io::Result<Link> {
     })
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn read_link(_: &str) -> io::Result<Link> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -309,8 +333,8 @@ fn read_link(_: &str) -> io::Result<Link> {
     ))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn discovery_socket(_: &str) -> io::Result<UdpSocket> {
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+async fn discover(_: &str, _: &Link) -> io::Result<Vec<SocketAddr>> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "named-interface DHCP is unavailable on this platform",

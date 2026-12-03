@@ -560,16 +560,19 @@ the file's mtime/size change). `hosts` is applied to rule matching even when
   app UID's default network. This supports arbitrary query types and honors
   Private DNS. The VPN service watches the selected non-VPN Internet network
   for route and resolver changes. Android 7–9 system DNS remains open.
-- **DHCP resolvers on Linux and macOS** use `dhcp://<interface>` to discover
-  the IPv4 DNS servers advertised on that interface. The kernel sends
-  DHCPDISCOVER from UDP port 68 and reads the DNS option in a matching offer.
-  It does not request or install a lease. Discovery and DNS queries use the
-  specified interface, including DNS retries over TCP. Link or IPv4 address
-  changes invalidate the discovered servers and DNS answer cache. Discovery
-  needs permission to bind UDP port 68 and to use the interface. An explicitly
-  configured alternate resolver can still answer when discovery fails.
-  Named-interface DHCP is unavailable on Windows and mobile. For their
-  system resolvers, use `system` or the `dhcp://system` alias.
+- **DHCP resolvers** use `dhcp://<interface>` to discover the IPv4 DNS
+  servers advertised on a named Linux, macOS, or Windows interface. On
+  Linux and macOS, discovery reads DHCP option 6 from an offer on UDP port
+  68 and needs permission to bind the port and the interface. On Windows,
+  the DHCP Client API reads that option by adapter GUID using the configured
+  interface name or alias. A Windows request has a three-second query
+  deadline, with at most one outstanding SDK call per adapter. The OS can
+  finish the call after the caller times out. Discovery leaves the lease
+  and system DNS settings intact.
+  DNS requests and TCP retries use the named interface. Link changes
+  invalidate discovered servers and cached answers. An explicitly configured
+  alternate resolver can still answer when discovery fails. Mobile retains
+  the `system` and `dhcp://system` spellings for the system resolver.
 - **Certificate verification** uses the upstream hostname by default. A
   nonempty `#name-cert-verify=resolver.example` verifies the certificate chain
   for that name, even when combined with `skip-cert-verify=true`. SNI and
