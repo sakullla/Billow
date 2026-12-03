@@ -971,11 +971,14 @@ fn start_hysteria_kernel(peer_port: u16, auth: &str, extra: &str) -> Kernel {
 
 #[tokio::test]
 async fn hysteria_v1_tcp_and_udp_share_a_carrier_and_recover_after_close() {
-    use billow_kernel::outbound::{DialSetup, Target, hysteria, tls::ClientTls, udp::HysteriaUdp};
+    use billow_kernel::outbound::{
+        DialSetup, Target, dial_chain, tls::ClientTls, udp::HysteriaUdp,
+    };
 
     let (port, log, mut streams) = spawn_hysteria_peer(b"hustle", make_cert("hysteria"));
+    let hop = common::UdpHop::start(SocketAddr::from(([127, 0, 0, 1], port))).await;
     let loaded = billow_kernel::load_config(
-        &format!("proxies:\n  - {{name: h1, type: hysteria, server: 127.0.0.1, port: {port}, up: 50 Mbps, down: 50 Mbps, auth: aHVzdGxl, skip-cert-verify: true, fast-open: true}}\nrules: ['MATCH,h1']\n"),
+        &format!("proxies:\n  - {{name: h1, type: hysteria, server: 127.0.0.1, port: {}, up: 50 Mbps, down: 50 Mbps, auth: aHVzdGxl, skip-cert-verify: true, fast-open: true, dialer-proxy: hop}}\n  - {{name: hop, type: socks5, server: 127.0.0.1, port: {}}}\nrules: ['MATCH,h1']\n", hop.advertised.port(), hop.address.port()),
         "hysteria-pool.yaml",
     ).unwrap();
     let billow_kernel::proxies::Protocol::Hysteria(option) = &loaded.config.proxies[0].protocol
@@ -992,8 +995,9 @@ async fn hysteria_v1_tcp_and_udp_share_a_carrier_and_recover_after_close() {
         host: "127.0.0.1".into(),
         port: 9,
     };
-    let dial = || hysteria::dial(option, &tcp_target, &tls, timeout);
-    let packets = || HysteriaUdp::connect(option, &[], timeout, &tls);
+    let chain: Vec<_> = loaded.config.proxies.iter().collect();
+    let dial = || dial_chain(&chain, &tcp_target, timeout, &tls);
+    let packets = || HysteriaUdp::connect(option, &chain, timeout, &tls);
     tokio::time::timeout(timeout, async {
         let (tcp, udp) = tokio::join!(dial(), packets());
         let mut tcp = tcp.unwrap();
@@ -1002,6 +1006,10 @@ async fn hysteria_v1_tcp_and_udp_share_a_carrier_and_recover_after_close() {
         let mut second = packets().await.unwrap();
         let (second_carrier, mut second_request) = streams.recv().await.unwrap();
         assert_eq!(carrier.stable_id(), second_carrier.stable_id());
+        assert_eq!(
+            hop.associations.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
 
         tcp.stream.write_all(b"early").await.unwrap();
         let mut echoed = [0; 5];
@@ -1050,6 +1058,10 @@ async fn hysteria_v1_tcp_and_udp_share_a_carrier_and_recover_after_close() {
         recovered.stream.write_all(b"fresh").await.unwrap();
         recovered.stream.read_exact(&mut echoed).await.unwrap();
         assert_eq!(&echoed, b"fresh");
+        assert_eq!(
+            hop.associations.load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
         assert_eq!(
             detail(&log)
                 .iter()

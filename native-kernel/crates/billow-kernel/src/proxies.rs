@@ -607,6 +607,7 @@ pub struct ShadowQuicOutbound {
     pub max_datagram_frame_size: usize,
     pub max_open_streams: u64,
     pub(crate) pool: Arc<crate::outbound::shadowquic::ShadowQuicPool>,
+    pub dialer_proxy: Option<String>,
 }
 
 /// One `peers:` entry of the pinned WireGuard outbound
@@ -1388,8 +1389,8 @@ impl Protocol {
             Protocol::Hysteria2(p) => p.dialer_proxy = value,
             Protocol::Mieru(p) => p.dialer_proxy = value,
             Protocol::Sudoku(p) => p.dialer_proxy = value,
+            Protocol::ShadowQuic(p) => p.dialer_proxy = value,
             Protocol::Masque(_)
-            | Protocol::ShadowQuic(_)
             | Protocol::Wireguard(_)
             | Protocol::OpenVpn(_)
             | Protocol::Tailscale(_)
@@ -1420,7 +1421,7 @@ impl Protocol {
             Protocol::Mieru(p) => p.dialer_proxy.as_deref(),
             Protocol::Sudoku(p) => p.dialer_proxy.as_deref(),
             Protocol::Masque(_) => None,
-            Protocol::ShadowQuic(_) => None,
+            Protocol::ShadowQuic(p) => p.dialer_proxy.as_deref(),
             Protocol::Wireguard(_) => None,
             Protocol::OpenVpn(_) => None,
             Protocol::Tailscale(_) => None,
@@ -6732,15 +6733,7 @@ fn parse_shadowquic(entry: &mut Entry<'_>) -> Result<ShadowQuicOutbound, ConfigE
         Some(value) if value > 0 => value as u64,
         _ => 1024,
     };
-    if entry
-        .string("dialer-proxy")?
-        .filter(|value| !value.is_empty())
-        .is_some()
-    {
-        return Err(entry.unsupported(
-            "option 'dialer-proxy' is not implemented for shadowquic: a QUIC endpoint cannot be reached through the supported socks5 TCP hop, so the server is always dialled locally",
-        ));
-    }
+    let dialer_proxy = entry.string("dialer-proxy")?.filter(|value| !value.is_empty());
 
     let allowed = [
         "name",
@@ -6765,6 +6758,7 @@ fn parse_shadowquic(entry: &mut Entry<'_>) -> Result<ShadowQuicOutbound, ConfigE
         "disable-mtu-discovery",
         "max-datagram-frame-size",
         "max-open-streams",
+        "dialer-proxy",
     ];
     entry.reject_unknown(&allowed, true, None)?;
     Ok(ShadowQuicOutbound {
@@ -6786,6 +6780,7 @@ fn parse_shadowquic(entry: &mut Entry<'_>) -> Result<ShadowQuicOutbound, ConfigE
         disable_mtu_discovery,
         max_datagram_frame_size,
         max_open_streams,
+        dialer_proxy,
         pool: Arc::new(crate::outbound::shadowquic::ShadowQuicPool::new("shadowquic")),
     })
 }

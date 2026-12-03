@@ -1,0 +1,187 @@
+{
+  "baselineRustCommit": "7123f526c0ed72b87d960618b37545a7244ac952",
+  "referenceMihomo": "v1.19.34",
+  "platform": "macOS-27.0-arm64-arm-64bit-Mach-O",
+  "binarySha256": {
+    "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+    "before": "1b7ffc3564342d7b1ebf2a41b40507f20c906311d09f24b156fac419b00facca",
+    "after": "3a4a146454f9734824776b0eee23a0d5e0f278ccda61c82871e9c8cdc9dbdddf"
+  },
+  "method": [
+    "Run release CLI clients via the same local SOCKS5 UDP relay. Each client is configured with an advertised port that has a dummy UDP socket, and the relay translates that port to the actual listener. Direct datagrams are counted at the dummy socket.",
+    "Use the pinned Mihomo listeners for ShadowQUIC, Hysteria2 and TUIC. Hysteria v1 uses a separate controlled Go listener with the pinned Mihomo Hysteria codec.",
+    "For each case, verify TCP in both directions, hold the TCP stream open, then verify a UDP round trip on a new SOCKS5 association. Count SOCKS5 UDP ASSOCIATEs on the hop and QUIC datagrams on each side of it.",
+    "TUIC native UDP and TCP intentionally use two connections, as in Mihomo. TUIC UoT and the other tested variants share one connection."
+  ],
+  "samples": {
+    "shadowquic": {
+      "mihomo": {
+        "tcpEcho": true,
+        "udpEcho": true,
+        "associations": 1,
+        "packetsToPeer": 7,
+        "packetsFromPeer": 6,
+        "directDatagrams": 0
+      },
+      "before": {
+        "tcpEcho": false,
+        "udpEcho": false,
+        "tcpError": "bytearray(b'\\x05\\x01\\x00\\x01')",
+        "udpError": "timed out",
+        "associations": 0,
+        "packetsToPeer": 0,
+        "packetsFromPeer": 0,
+        "directDatagrams": 0
+      },
+      "after": {
+        "tcpEcho": true,
+        "udpEcho": true,
+        "associations": 1,
+        "packetsToPeer": 7,
+        "packetsFromPeer": 5,
+        "directDatagrams": 0
+      }
+    },
+    "shadowquicStream": {
+      "mihomo": {
+        "tcpEcho": true,
+        "udpEcho": true,
+        "associations": 1,
+        "packetsToPeer": 7,
+        "packetsFromPeer": 6,
+        "directDatagrams": 0
+      },
+      "before": {
+        "tcpEcho": false,
+        "udpEcho": false,
+        "tcpError": "bytearray(b'\\x05\\x01\\x00\\x01')",
+        "udpError": "timed out",
+        "associations": 0,
+        "packetsToPeer": 0,
+        "packetsFromPeer": 0,
+        "directDatagrams": 0
+      },
+      "after": {
+        "tcpEcho": true,
+        "udpEcho": true,
+        "associations": 1,
+        "packetsToPeer": 8,
+        "packetsFromPeer": 6,
+        "directDatagrams": 0
+      }
+    },
+    "hysteria2": {
+      "mihomo": {
+        "tcpEcho": true,
+        "udpEcho": true,
+        "associations": 1,
+        "packetsToPeer": 18,
+        "packetsFromPeer": 16,
+        "directDatagrams": 0
+      },
+      "before": {
+        "tcpEcho": false,
+        "udpEcho": true,
+        "tcpError": "bytearray(b'\\x05\\x01\\x00\\x01')",
+        "associations": 1,
+        "packetsToPeer": 9,
+        "packetsFromPeer": 9,
+        "directDatagrams": 0
+      },
+      "after": {
+        "tcpEcho": true,
+        "udpEcho": true,
+        "associations": 1,
+        "packetsToPeer": 11,
+        "packetsFromPeer": 8,
+        "directDatagrams": 0
+      }
+    },
+    "hysteria": {
+      "mihomo": {
+        "tcpEcho": true,
+        "udpEcho": true,
+        "associations": 1,
+        "packetsToPeer": 10,
+        "packetsFromPeer": 8,
+        "directDatagrams": 0
+      },
+      "before": {
+        "tcpEcho": false,
+        "udpEcho": true,
+        "tcpError": "bytearray(b'\\x05\\x01\\x00\\x01')",
+        "associations": 1,
+        "packetsToPeer": 9,
+        "packetsFromPeer": 6,
+        "directDatagrams": 0
+      },
+      "after": {
+        "tcpEcho": true,
+        "udpEcho": true,
+        "associations": 1,
+        "packetsToPeer": 11,
+        "packetsFromPeer": 8,
+        "directDatagrams": 0
+      }
+    },
+    "tuic": {
+      "mihomo": {
+        "tcpEcho": true,
+        "udpEcho": true,
+        "associations": 2,
+        "packetsToPeer": 12,
+        "packetsFromPeer": 10,
+        "directDatagrams": 0
+      },
+      "before": {
+        "tcpEcho": false,
+        "udpEcho": true,
+        "tcpError": "bytearray(b'\\x05\\x01\\x00\\x01')",
+        "associations": 1,
+        "packetsToPeer": 6,
+        "packetsFromPeer": 4,
+        "directDatagrams": 0
+      },
+      "after": {
+        "tcpEcho": true,
+        "udpEcho": true,
+        "associations": 2,
+        "packetsToPeer": 14,
+        "packetsFromPeer": 10,
+        "directDatagrams": 0
+      }
+    },
+    "tuicUot": {
+      "mihomo": {
+        "tcpEcho": true,
+        "udpEcho": true,
+        "associations": 1,
+        "packetsToPeer": 8,
+        "packetsFromPeer": 7,
+        "directDatagrams": 0
+      },
+      "before": {
+        "tcpEcho": false,
+        "udpEcho": true,
+        "tcpError": "bytearray(b'\\x05\\x01\\x00\\x01')",
+        "associations": 1,
+        "packetsToPeer": 8,
+        "packetsFromPeer": 4,
+        "directDatagrams": 0
+      },
+      "after": {
+        "tcpEcho": true,
+        "udpEcho": true,
+        "associations": 1,
+        "packetsToPeer": 9,
+        "packetsFromPeer": 7,
+        "directDatagrams": 0
+      }
+    }
+  },
+  "regressionCases": [
+    "Controlled Hysteria v1 peer with a translated SOCKS5 UDP port verifies carrier reuse, explicit control-stream close and reconnect.",
+    "Pinned ShadowQUIC listener via a UDP-capable dialer group verifies both UDP modes, association isolation and refusal when the group disables UDP. The feature-enabled run also exercises the TUN packet path.",
+    "Hysteria2, TUIC and ShadowQUIC run TCP and UDP through the pinned AnyTLS listener. The nested SOCKS5 exit over Hysteria2 over AnyTLS verifies both directions across stream and packet layers."
+  ]
+}

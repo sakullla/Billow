@@ -263,6 +263,12 @@ Two checked-in files describe what the Rust kernel does with the pinned version:
   rejected optional extension. See the
   [socket, memory and upload measurements](evidence/2026-12-04-shadowquic-pool-and-rate.json).
 
+  TUIC, Hysteria v1, Hysteria2 and ShadowQUIC can establish their QUIC server
+  connection through a packet-capable `dialer-proxy`, for either TCP or UDP
+  client traffic. The differential probe translates a loopback port only at
+  the SOCKS5 UDP hop, with the advertised port held by a dummy socket.
+  See [the relay and round-trip observations](evidence/2026-12-04-quic-dialer-chains.json).
+
   T13 removed the first `sudoku` port, an unlabelled GPL-3.0 derivative of the
   pinned `transport/sudoku`, and kept the clean-room `mieru` client.
   `evidence/t13-a3-sudoku-removal.md` records the deletion inventory, the grep

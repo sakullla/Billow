@@ -23,8 +23,10 @@
 //! dialer, including stream-framed protocols such as AnyTLS. Stream-framed
 //! exits use the chain's TCP dialer to reach their server.
 
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -238,7 +240,7 @@ impl PacketTransport {
         };
         let relay = super::with_dialer(
             hop.dialer.clone(),
-            Box::pin(PacketRelay::connect(hops, &target, timeout, tls)),
+            PacketRelay::connect(hops, &target, timeout, tls),
         )
         .await?;
         Ok(Self(PacketSocket::Via {
@@ -310,8 +312,14 @@ pub(super) enum PacketRelay {
     Stream(StreamRelay),
 }
 
-/// Transport required from the next dialer of an outbound carrying UDP.
-pub(crate) fn dialer_network(protocol: &Protocol) -> NetworkKind {
+/// Network required from the next hop for this outbound's server connection.
+pub(crate) fn dialer_network(protocol: &Protocol, requested: NetworkKind) -> NetworkKind {
+    if super::uses_quic_relay(protocol) {
+        return NetworkKind::Udp;
+    }
+    if requested == NetworkKind::Tcp {
+        return NetworkKind::Tcp;
+    }
     match protocol {
         Protocol::Trojan(_)
         | Protocol::Anytls(_)
@@ -355,102 +363,105 @@ pub(crate) fn supports_packet_relay(proxy: &Proxy) -> bool {
 }
 
 impl PacketRelay {
-    async fn connect(
-        hops: &[&Proxy],
-        target: &Target,
+    fn connect<'a>(
+        hops: &'a [&'a Proxy],
+        target: &'a Target,
         timeout: Duration,
-        tls: &ClientTls,
-    ) -> Result<Self, DialError> {
-        let hop = hops[0];
-        match &hop.protocol {
-            // A named SOCKS5 dialer has historically attempted UDP ASSOCIATE
-            // even when UDP is not advertised for rule/group selection.
-            Protocol::Socks5(option) => {
-                super::socks5::Socks5Udp::connect_via(option, hops, timeout, tls)
+        tls: &'a ClientTls,
+    ) -> Pin<Box<dyn Future<Output = Result<Self, DialError>> + Send + 'a>> {
+        // A packet hop may dial another QUIC server through a packet hop.
+        Box::pin(async move {
+            let hop = hops[0];
+            match &hop.protocol {
+                // A named SOCKS5 dialer has historically attempted UDP ASSOCIATE
+                // even when UDP is not advertised for rule/group selection.
+                Protocol::Socks5(option) => {
+                    super::socks5::Socks5Udp::connect_via(option, hops, timeout, tls)
+                        .await
+                        .map(Self::Socks5)
+                }
+                Protocol::Shadowsocks(option) if option.udp && !option.udp_over_tcp => {
+                    SsUdp::connect(option, hops, timeout, tls)
+                        .await
+                        .map(Self::Ss)
+                }
+                Protocol::Ssr(option) if option.udp => SsrUdp::connect(option, hops, timeout, tls)
                     .await
-                    .map(Self::Socks5)
-            }
-            Protocol::Shadowsocks(option) if option.udp && !option.udp_over_tcp => {
-                SsUdp::connect(option, hops, timeout, tls)
+                    .map(Self::Ssr),
+                Protocol::Trojan(option) if option.udp => {
+                    TrojanUdp::connect(option, hops, timeout, tls)
+                        .await
+                        .map(Self::Trojan)
+                }
+                Protocol::Sudoku(option) if option.udp => {
+                    SudokuUdp::connect(option, hops, timeout, tls)
+                        .await
+                        .map(Self::Sudoku)
+                }
+                Protocol::Hysteria(option) => HysteriaUdp::connect(option, hops, timeout, tls)
                     .await
-                    .map(Self::Ss)
-            }
-            Protocol::Ssr(option) if option.udp => SsrUdp::connect(option, hops, timeout, tls)
-                .await
-                .map(Self::Ssr),
-            Protocol::Trojan(option) if option.udp => {
-                TrojanUdp::connect(option, hops, timeout, tls)
+                    .map(Self::Hysteria),
+                Protocol::Hysteria2(option) => Hysteria2Udp::connect(option, hops, timeout, tls)
                     .await
-                    .map(Self::Trojan)
-            }
-            Protocol::Sudoku(option) if option.udp => {
-                SudokuUdp::connect(option, hops, timeout, tls)
+                    .map(Self::Hysteria2),
+                Protocol::Tuic(option) if !option.udp_over_stream => {
+                    super::tuic::TuicUdp::connect(option, hops, tls, timeout)
+                        .await
+                        .map(Self::Tuic)
+                }
+                Protocol::Snell(option) if option.udp => {
+                    super::snell_v6::SnellUdp::connect_via(option, hops, timeout, tls)
+                        .await
+                        .map(Self::Snell)
+                }
+                Protocol::TrustTunnel(option) if option.udp => {
+                    super::trusttunnel::TrustTunnelUdp::connect(option, hops, timeout, tls)
+                        .await
+                        .map(Self::TrustTunnel)
+                }
+                Protocol::GostRelay(option) if option.udp => {
+                    super::gost_relay::GostRelayUdp::connect_via(option, target, hops, timeout, tls)
+                        .await
+                        .map(Self::GostRelay)
+                }
+                Protocol::Masque(option) if option.udp => {
+                    super::masque::MasqueUdpAssociation::connect(option, tls, timeout)
+                        .await
+                        .map(Self::Masque)
+                }
+                Protocol::ShadowQuic(option) => {
+                    super::shadowquic::ShadowQuicUdp::connect_via(option, &hops[1..], tls, timeout)
+                        .await
+                        .map(Self::ShadowQuic)
+                }
+                Protocol::Wireguard(option) if option.udp => {
+                    let stack = super::wireguard::connect_stack(option, timeout)
+                        .await
+                        .map_err(|error| handshake("wireguard UDP", io::Error::other(error)))?;
+                    stack
+                        .udp_socket()
+                        .map(Self::L3)
+                        .map_err(|error| handshake("wireguard UDP", error))
+                }
+                Protocol::OpenVpn(option) => {
+                    let stack = super::openvpn::connect_stack(option, timeout)
+                        .await
+                        .map_err(|error| handshake("openvpn UDP", io::Error::other(error)))?;
+                    stack
+                        .udp_socket()
+                        .map(Self::L3)
+                        .map_err(|error| handshake("openvpn UDP", error))
+                }
+                _ if stream_udp(&hop.protocol) => StreamRelay::connect(hop, target, hops, timeout, tls)
                     .await
-                    .map(Self::Sudoku)
+                    .map(Self::Stream),
+                _ => Err(DialError::Chain(format!(
+                    "UDP through {}({}): the hop cannot relay UDP",
+                    hop.name,
+                    hop.type_name()
+                ))),
             }
-            Protocol::Hysteria(option) => HysteriaUdp::connect(option, hops, timeout, tls)
-                .await
-                .map(Self::Hysteria),
-            Protocol::Hysteria2(option) => Hysteria2Udp::connect(option, hops, timeout, tls)
-                .await
-                .map(Self::Hysteria2),
-            Protocol::Tuic(option) if !option.udp_over_stream => {
-                super::tuic::TuicUdp::connect(option, hops, tls, timeout)
-                    .await
-                    .map(Self::Tuic)
-            }
-            Protocol::Snell(option) if option.udp => {
-                super::snell_v6::SnellUdp::connect_via(option, hops, timeout, tls)
-                    .await
-                    .map(Self::Snell)
-            }
-            Protocol::TrustTunnel(option) if option.udp => {
-                super::trusttunnel::TrustTunnelUdp::connect(option, hops, timeout, tls)
-                    .await
-                    .map(Self::TrustTunnel)
-            }
-            Protocol::GostRelay(option) if option.udp => {
-                super::gost_relay::GostRelayUdp::connect_via(option, target, hops, timeout, tls)
-                    .await
-                    .map(Self::GostRelay)
-            }
-            Protocol::Masque(option) if option.udp => {
-                super::masque::MasqueUdpAssociation::connect(option, tls, timeout)
-                    .await
-                    .map(Self::Masque)
-            }
-            Protocol::ShadowQuic(option) => {
-                super::shadowquic::ShadowQuicUdp::connect(option, tls, timeout)
-                    .await
-                    .map(Self::ShadowQuic)
-            }
-            Protocol::Wireguard(option) if option.udp => {
-                let stack = super::wireguard::connect_stack(option, timeout)
-                    .await
-                    .map_err(|error| handshake("wireguard UDP", io::Error::other(error)))?;
-                stack
-                    .udp_socket()
-                    .map(Self::L3)
-                    .map_err(|error| handshake("wireguard UDP", error))
-            }
-            Protocol::OpenVpn(option) => {
-                let stack = super::openvpn::connect_stack(option, timeout)
-                    .await
-                    .map_err(|error| handshake("openvpn UDP", io::Error::other(error)))?;
-                stack
-                    .udp_socket()
-                    .map(Self::L3)
-                    .map_err(|error| handshake("openvpn UDP", error))
-            }
-            _ if stream_udp(&hop.protocol) => StreamRelay::connect(hop, target, hops, timeout, tls)
-                .await
-                .map(Self::Stream),
-            _ => Err(DialError::Chain(format!(
-                "UDP through {}({}): the hop cannot relay UDP",
-                hop.name,
-                hop.type_name()
-            ))),
-        }
+        })
     }
 
     async fn send(&mut self, target: &Target, payload: &[u8]) -> io::Result<()> {
@@ -2784,77 +2795,32 @@ mod tests {
     }
 
     #[test]
-    fn hysteria_tcp_through_a_hop_still_refuses_the_exit_at_dial_time() {
-        // Before T32 enabled Hysteria v1 UDP the chained file loaded and TCP
-        // was refused by `dial_chain` when the rule selected the proxy; the
-        // load-time exemption must not change that, and must not let TCP dial
-        // the server directly around the hop.
-        let yaml: serde_yaml::Value = serde_yaml::from_str(
-            "proxies:\n  - {name: q, type: hysteria, server: 127.0.0.1, port: 443, up: 50 Mbps, down: 50 Mbps, auth-str: p, dialer-proxy: hop}\n  - {name: hop, type: vless, server: 127.0.0.1, port: 2, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, tls: true}\n",
-        )
-        .expect("yaml");
-        let proxies = crate::proxies::parse_proxies(yaml.get("proxies").expect("proxies"))
-            .expect("a hysteria chain still loads");
-        let chain: Vec<&crate::proxies::Proxy> = proxies.iter().collect();
-        let target = Target {
-            host: "example.org".into(),
-            port: 443,
-        };
-        let error = match futures_block_on(crate::outbound::dial_chain(
-            &chain,
-            &target,
-            std::time::Duration::from_secs(1),
-            &crate::outbound::tls::ClientTls::new(&[]),
-        )) {
-            Ok(_) => panic!("the TCP exit must be refused"),
-            Err(error) => error,
-        };
-        assert!(
-            matches!(error, crate::outbound::DialError::Chain(_)),
-            "{error:?}"
-        );
-        let text = error.to_string();
-        assert!(
-            text.contains("dialer-proxy exit q(hysteria) is not supported"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn tuic_tcp_through_a_hop_still_refuses_the_exit_at_dial_time() {
-        // Before T32 enabled TUIC UDP the chained file loaded and TCP was
-        // refused by `dial_chain` when the rule selected the proxy; the
-        // load-time exemption must not change that, and must not let TCP dial
-        // the server directly around the hop.
-        let yaml: serde_yaml::Value = serde_yaml::from_str(
-            "proxies:\n  - {name: q, type: tuic, server: 127.0.0.1, port: 8443, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, password: p, dialer-proxy: hop}\n  - {name: hop, type: vless, server: 127.0.0.1, port: 2, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, tls: true}\n",
-        )
-        .expect("yaml");
-        let proxies = crate::proxies::parse_proxies(yaml.get("proxies").expect("proxies"))
-            .expect("a tuic chain still loads");
-        let chain: Vec<&crate::proxies::Proxy> = proxies.iter().collect();
-        let target = Target {
-            host: "example.org".into(),
-            port: 443,
-        };
-        let error = match futures_block_on(crate::outbound::dial_chain(
-            &chain,
-            &target,
-            std::time::Duration::from_secs(1),
-            &crate::outbound::tls::ClientTls::new(&[]),
-        )) {
-            Ok(_) => panic!("the TCP exit must be refused"),
-            Err(error) => error,
-        };
-        assert!(
-            matches!(error, crate::outbound::DialError::Chain(_)),
-            "{error:?}"
-        );
-        let text = error.to_string();
-        assert!(
-            text.contains("dialer-proxy exit q(tuic) is not supported"),
-            "{text}"
-        );
+    fn quic_tcp_exits_require_a_packet_capable_dialer() {
+        for options in [
+            "type: hysteria, up: 50 Mbps, down: 50 Mbps, auth-str: p",
+            "type: hysteria2, password: p",
+            "type: tuic, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, password: p",
+            "type: shadowquic, username: u, password: p",
+        ] {
+            let yaml = format!(
+                "proxies:\n  - {{name: q, {options}, server: 127.0.0.1, port: 443, dialer-proxy: hop}}\n  - {{name: hop, type: http, server: 127.0.0.1, port: 2}}\n"
+            );
+            let yaml: serde_yaml::Value = serde_yaml::from_str(&yaml).expect("yaml");
+            let proxies = crate::proxies::parse_proxies(&yaml["proxies"]).expect("chain loads");
+            let chain: Vec<_> = proxies.iter().collect();
+            let target = Target { host: "example.org".into(), port: 443 };
+            let error = match futures_block_on(crate::outbound::dial_chain(
+                &chain,
+                &target,
+                Duration::from_secs(1),
+                &ClientTls::new(&[]),
+            )) {
+                Ok(_) => panic!("QUIC cannot use a TCP-only HTTP hop"),
+                Err(error) => error,
+            };
+            let DialError::Chain(message) = error else { panic!("{error:?}") };
+            assert_eq!(message, "UDP through hop(http): the hop cannot relay UDP");
+        }
     }
 
     #[test]

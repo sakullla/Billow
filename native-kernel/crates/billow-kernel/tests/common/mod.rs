@@ -616,3 +616,93 @@ async fn serve_proxy_node(
     }
     Ok(())
 }
+
+/// SOCKS5 UDP ASSOCIATE to an alternate loopback port. The advertised port
+/// has no QUIC listener, so a direct dial cannot reach the real peer.
+pub struct UdpHop {
+    pub address: SocketAddr,
+    pub advertised: SocketAddr,
+    pub associations: std::sync::Arc<AtomicU64>,
+    _unused_port: std::net::UdpSocket,
+    accept: tokio::task::JoinHandle<()>,
+}
+
+impl UdpHop {
+    pub async fn start(peer: SocketAddr) -> Self {
+        let unused_port = bind_loopback_udp();
+        let advertised = unused_port.local_addr().unwrap();
+        let listener = bind_loopback();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let listener = TcpListener::from_std(listener).unwrap();
+        let associations = std::sync::Arc::new(AtomicU64::new(0));
+        let accept_count = associations.clone();
+        let accept = tokio::spawn(async move {
+            while let Ok((control, _)) = listener.accept().await {
+                let count = accept_count.clone();
+                tokio::spawn(serve_udp_hop(control, advertised, peer, count));
+            }
+        });
+        Self {
+            address,
+            advertised,
+            associations,
+            _unused_port: unused_port,
+            accept,
+        }
+    }
+}
+
+impl Drop for UdpHop {
+    fn drop(&mut self) {
+        self.accept.abort();
+    }
+}
+
+async fn serve_udp_hop(
+    mut control: TcpStream,
+    advertised: SocketAddr,
+    peer: SocketAddr,
+    count: std::sync::Arc<AtomicU64>,
+) -> std::io::Result<()> {
+    let mut greeting = [0; 2];
+    control.read_exact(&mut greeting).await?;
+    let mut methods = vec![0; greeting[1] as usize];
+    control.read_exact(&mut methods).await?;
+    assert_eq!(greeting[0], 5);
+    assert!(methods.contains(&0));
+    control.write_all(&[5, 0]).await?;
+    let mut request = [0; 10];
+    control.read_exact(&mut request).await?;
+    assert_eq!(&request[..4], &[5, 3, 0, 1]);
+
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let [hi, lo] = udp.local_addr()?.port().to_be_bytes();
+    control
+        .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, hi, lo])
+        .await?;
+    count.fetch_add(1, Ordering::Relaxed);
+
+    let [hi, lo] = advertised.port().to_be_bytes();
+    let header = [0, 0, 0, 1, 127, 0, 0, 1, hi, lo];
+    let mut frame = vec![0; 65_535];
+    let mut udp_client = None;
+    let mut byte = [0];
+    loop {
+        let (len, source) = tokio::select! {
+            _ = control.read(&mut byte) => return Ok(()),
+            received = udp.recv_from(&mut frame[header.len()..]) => received?,
+        };
+        let start = header.len();
+        let end = start + len;
+        if source == peer {
+            if let Some(client) = udp_client {
+                frame[..start].copy_from_slice(&header);
+                udp.send_to(&frame[..end], client).await?;
+            }
+        } else if frame[start..end].starts_with(&header) {
+            udp_client = Some(source);
+            udp.send_to(&frame[start + header.len()..end], peer).await?;
+        }
+    }
+}

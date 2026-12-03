@@ -1568,9 +1568,7 @@ impl GroupRegistry {
         let mut hops = vec![proxy.clone()];
         let mut network = network;
         while let Some(current) = hops.last() {
-            if network == crate::config::NetworkKind::Udp {
-                network = outbound::udp::dialer_network(&current.protocol);
-            }
+            network = outbound::udp::dialer_network(&current.protocol, network);
             if let Some(reason) = current.unavailable_reason() {
                 return Err(outbound::DialError::Chain(format!("{}: {reason}", current.name)));
             }

@@ -654,7 +654,7 @@ pub(super) async fn association_task(
                     .await
                     .map(Transport::Masque)
             }
-            Protocol::ShadowQuic(option) => ShadowQuicUdp::connect(option, &tls, timeout)
+            Protocol::ShadowQuic(option) => ShadowQuicUdp::connect_via(option, &hops[1..], &tls, timeout)
                 .await
                 .map(Transport::ShadowQuic),
             Protocol::Hysteria(option) => HysteriaUdp::connect(option, &hops, timeout, &tls)

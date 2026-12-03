@@ -1847,7 +1847,6 @@ fn shadowquic_transport_options_are_parsed_and_jls_gaps_named() {
     for (extra, field) in [
         ("zero-rtt: true", "zero-rtt"),
         ("quic-versions: [v2]", "quic-versions"),
-        ("dialer-proxy: p2", "dialer-proxy"),
     ] {
         let yaml = format!(
             "proxies:\n  - {{name: sq, type: shadowquic, server: x, port: 1, {extra}}}\n  - {{name: p2, type: socks5, server: 127.0.0.1, port: 2}}\nrules: ['MATCH,sq']\n"
@@ -2526,99 +2525,26 @@ fn t31_hysteria2_udp_is_always_enabled_and_a_chain_loads() {
             "hysteria2 UDP is unconditionally enabled ({flag})"
         );
     }
-    // A QUIC UDP session cannot be carried through a hop, but the pinned
-    // client accepts the configuration and the runtime refuses only the
-    // association (a named `DialError::Chain`). The rule is DIRECT, so the
-    // chained proxy is unused: rejecting the whole file would take down every
-    // unrelated proxy with it.
-    let chained = load_config(
-        "proxies:\n  - {name: q, type: hysteria2, server: 127.0.0.1, port: 8443, password: p, dialer-proxy: hop}\n  - {name: hop, type: socks5, server: 127.0.0.1, port: 1081}\nrules: ['MATCH,DIRECT']\n",
-        "t",
-    )
-    .expect("a hysteria2 chain loads");
-    assert_eq!(chained.config.proxies[0].dialer_proxy(), Some("hop"));
 }
 
 #[test]
-fn t32_hysteria_udp_chain_loads_like_hysteria2_and_tcp_is_unchanged() {
-    // T32-A3: `Proxy::udp_enabled()` reports true for Hysteria v1, so the UDP
-    // chain rule applies. Like Hysteria2, its association is a QUIC socket
-    // that cannot ride a hop, and the pinned client accepts the file: a
-    // load-time rejection would take down every unrelated proxy (and TCP)
-    // even when the chained proxy is never used. The association refuses a
-    // hop by name instead (`src/outbound/udp.rs` tests).
-    let cases: &[(&str, &str)] = &[
-        (
-            "non-socks5 hop",
-            "  - {name: hop, type: vless, server: 127.0.0.1, port: 2, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, tls: true}\n",
-        ),
-        (
-            "multi-hop",
-            "  - {name: hop, type: socks5, server: 127.0.0.1, port: 2, dialer-proxy: hop2}\n  - {name: hop2, type: socks5, server: 127.0.0.1, port: 3}\n",
-        ),
-    ];
-    for (label, hops) in cases {
-        // Both the unused rule (nothing selects the chained proxy) and a rule
-        // that selects it for TCP must load: the TCP dial decision belongs to
-        // `outbound::dial_chain`, which refuses this exit by name at dial time
-        // exactly as it did before Hysteria reported UDP support.
-        for rule in ["MATCH,DIRECT", "MATCH,h1"] {
-            let yaml = format!(
-                "proxies:\n  - {{name: h1, type: hysteria, server: 127.0.0.1, port: 443, up: 50 Mbps, down: 50 Mbps, auth-str: p, dialer-proxy: hop}}\n{hops}rules: ['{rule}']\n"
-            );
-            let loaded = load_config(&yaml, "t").unwrap_or_else(|e| {
-                panic!("hysteria chain ({label}, rule {rule}) must load: {e}\n{yaml}")
-            });
-            assert!(loaded.config.proxies[0].udp_enabled(), "{label}");
-            assert_eq!(
-                loaded.config.proxies[0].dialer_proxy(),
-                Some("hop"),
-                "{label}"
-            );
-        }
-    }
-}
-
-#[test]
-fn t32_tuic_udp_chain_loads_like_hysteria_and_tcp_is_unchanged() {
-    // T32-A4: `Proxy::udp_enabled()` reports true for TUIC, so the UDP chain
-    // rule applies. Like Hysteria, its association is a QUIC socket that
-    // cannot ride a hop, and the pinned client accepts the file: a load-time
-    // rejection would take down every unrelated proxy (and TCP) even when the
-    // chained proxy is never used. `TuicUdp`/`TuicUot` refuse a hop by name
-    // instead (`src/outbound/udp.rs` tests).
-    let cases: &[(&str, &str)] = &[
-        (
-            "non-socks5 hop",
-            "  - {name: hop, type: vless, server: 127.0.0.1, port: 2, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, tls: true}\n",
-        ),
-        (
-            "multi-hop",
-            "  - {name: hop, type: socks5, server: 127.0.0.1, port: 2, dialer-proxy: hop2}\n  - {name: hop2, type: socks5, server: 127.0.0.1, port: 3}\n",
-        ),
-    ];
-    for (label, hops) in cases {
-        // Both the unused rule and a rule that selects the proxy for TCP must
-        // load: the TCP dial decision belongs to `outbound::dial_chain`, which
-        // refuses this exit by name at dial time exactly as it did before TUIC
-        // reported UDP support.
-        for rule in ["MATCH,DIRECT", "MATCH,t1"] {
-            for stream in [false, true] {
-                let uot = if stream { ", udp-over-stream: true" } else { "" };
-                let yaml = format!(
-                    "proxies:\n  - {{name: t1, type: tuic, server: 127.0.0.1, port: 8443, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, password: p{uot}, dialer-proxy: hop}}\n{hops}rules: ['{rule}']\n"
-                );
-                let loaded = load_config(&yaml, "t").unwrap_or_else(|e| {
-                    panic!("tuic chain ({label}, rule {rule}) must load: {e}\n{yaml}")
-                });
-                assert!(loaded.config.proxies[0].udp_enabled(), "{label}");
-                assert_eq!(
-                    loaded.config.proxies[0].dialer_proxy(),
-                    Some("hop"),
-                    "{label}"
-                );
-            }
-        }
+fn quic_tcp_and_udp_dialer_chains_load() {
+    // Fixed references load, including UDP framed on a QUIC stream and
+    // mixed stream/packet hops. Runtime validates the selected path.
+    for options in [
+        "type: hysteria, up: 50 Mbps, down: 50 Mbps, auth-str: p",
+        "type: hysteria2, password: p",
+        "type: tuic, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, password: p",
+        "type: tuic, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, password: p, udp-over-stream: true",
+        "type: shadowquic, username: u, password: p, udp-over-stream: true",
+    ] {
+        let yaml = format!(
+            "proxies:\n  - {{name: q, {options}, server: 127.0.0.1, port: 443, dialer-proxy: hop}}\n  - {{name: hop, type: socks5, server: 127.0.0.1, port: 1080, dialer-proxy: relay}}\n  - {{name: relay, type: socks5, server: 127.0.0.1, port: 1081}}\nrules: ['MATCH,q']\n"
+        );
+        let loaded = load_config(&yaml, "t").expect("QUIC dialer chain loads");
+        assert!(loaded.config.proxies[0].udp_enabled());
+        assert_eq!(loaded.config.proxies[0].dialer_proxy(), Some("hop"));
+        assert_eq!(loaded.config.proxies[1].dialer_proxy(), Some("relay"));
     }
 }
 

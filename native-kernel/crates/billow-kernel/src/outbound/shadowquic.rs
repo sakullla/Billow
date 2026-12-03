@@ -160,6 +160,7 @@ async fn read_address<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Target
 
 async fn connect_carrier(
     option: &ShadowQuicOutbound,
+    hops: &[&crate::proxies::Proxy],
     tls: &ClientTls,
     timeout: Duration,
 ) -> Result<Arc<Carrier<Router>>, DialError> {
@@ -212,7 +213,7 @@ async fn connect_carrier(
         username: option.username.clone(),
         password: option.password.clone(),
     };
-    let (connection, endpoint) = quic::connect_jls(
+    let (connection, endpoint) = quic::connect_jls_via(
         &option.server,
         &option.server,
         option.port,
@@ -221,6 +222,7 @@ async fn connect_carrier(
         &quic_options,
         timeout,
         &credentials,
+        hops,
     )
     .await?;
     if let Some(rate) = rate {
@@ -266,9 +268,19 @@ pub async fn dial(
     tls: &ClientTls,
     timeout: Duration,
 ) -> Result<Dialed, DialError> {
+    dial_via(option, target, &[], tls, timeout).await
+}
+
+pub(super) async fn dial_via(
+    option: &ShadowQuicOutbound,
+    target: &Target,
+    hops: &[&crate::proxies::Proxy],
+    tls: &ClientTls,
+    timeout: Duration,
+) -> Result<Dialed, DialError> {
     let (lease, setup, mut send, recv) = option
         .pool
-        .open_stream(&[], tls, timeout, || connect_carrier(option, tls, timeout))
+        .open_stream(hops, tls, timeout, || connect_carrier(option, hops, tls, timeout))
         .await?;
     let server = lease.connection().remote_address();
     let mut request = Vec::with_capacity(1 + target.host.len() + 8);
@@ -302,9 +314,18 @@ impl ShadowQuicUdp {
         tls: &ClientTls,
         timeout: Duration,
     ) -> Result<Self, DialError> {
+        Self::connect_via(option, &[], tls, timeout).await
+    }
+
+    pub(crate) async fn connect_via(
+        option: &ShadowQuicOutbound,
+        hops: &[&crate::proxies::Proxy],
+        tls: &ClientTls,
+        timeout: Duration,
+    ) -> Result<Self, DialError> {
         let (lease, _, send, recv) = option
             .pool
-            .open_stream(&[], tls, timeout, || connect_carrier(option, tls, timeout))
+            .open_stream(hops, tls, timeout, || connect_carrier(option, hops, tls, timeout))
             .await?;
         Self::open(
             lease,

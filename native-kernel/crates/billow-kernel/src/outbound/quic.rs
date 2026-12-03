@@ -54,7 +54,11 @@ impl DialRoute {
     pub(super) fn current(hops: &[&Proxy], tls: &ClientTls) -> Self {
         use super::{PROXY_DNS, current_dialer, default_interface, dial_ipv6};
 
-        let dialer = current_dialer().unwrap_or_default();
+        let dialer = hops
+            .last()
+            .map(|hop| hop.dialer.clone())
+            .or_else(current_dialer)
+            .unwrap_or_default();
         let default_interface = dialer
             .interface_name
             .is_none()
@@ -1190,6 +1194,15 @@ impl UdpPoller for RelayedPoller {
     fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         let waiting = this.waiting.get_mut().expect("QUIC relay readiness");
+        if waiting.is_none() {
+            match this.sender.try_reserve() {
+                Ok(_) => return Poll::Ready(Ok(())),
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {
+                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {}
+            }
+        }
         let future = waiting.get_or_insert_with(|| {
             let sender = this.sender.clone();
             Box::pin(async move {
@@ -1469,17 +1482,32 @@ pub(crate) async fn connect_via(
             protocol: "quic tls",
             source: io::Error::new(io::ErrorKind::InvalidInput, e.to_string()),
         })?;
-    let crypto = Arc::new(quic_crypto);
-    if hops.is_empty() {
+    connect_crypto_via(
+        server, address, port, settings, options, timeout, Arc::new(quic_crypto), tls, hops,
+    ).await
+}
+
+async fn connect_crypto_via(
+    server: &str,
+    address: &str,
+    port: u16,
+    settings: &TlsSettings,
+    options: &QuicOptions,
+    timeout: Duration,
+    crypto: Arc<dyn quinn::crypto::ClientConfig>,
+    tls: &ClientTls,
+    hops: &[&Proxy],
+) -> Result<(Connection, Endpoint), DialError> {
+    let Some(last) = hops.last() else {
         return connect_with_crypto(server, address, port, settings, options, timeout, crypto)
             .await;
-    }
-    let target = super::resolve(address, port).await?;
+    };
     if options.hop.is_some() {
         return Err(DialError::Chain(
             "QUIC port hopping over a dialer-proxy is unsupported".into(),
         ));
     }
+    let target = super::with_dialer(last.dialer.clone(), super::resolve(address, port)).await?;
     let association =
         super::udp::PacketTransport::connect_resolved(vec![target], hops, timeout, tls).await?;
     let socket = Arc::new(RelayedSocket::new(target, association, timeout));
@@ -1545,6 +1573,20 @@ pub async fn connect_jls(
     timeout: Duration,
     credentials: &super::jls::JlsCredentials,
 ) -> Result<(Connection, Endpoint), DialError> {
+    connect_jls_via(server, address, port, settings, tls, options, timeout, credentials, &[]).await
+}
+
+pub(super) async fn connect_jls_via(
+    server: &str,
+    address: &str,
+    port: u16,
+    settings: &TlsSettings,
+    tls: &ClientTls,
+    options: &QuicOptions,
+    timeout: Duration,
+    credentials: &super::jls::JlsCredentials,
+    hops: &[&Proxy],
+) -> Result<(Connection, Endpoint), DialError> {
     if options.alpn.is_empty() {
         return Err(DialError::Handshake {
             protocol: "quic",
@@ -1567,16 +1609,9 @@ pub async fn connect_jls(
             source: io::Error::new(io::ErrorKind::InvalidInput, e.to_string()),
         })?;
     let crypto = super::jls::JlsClientConfig::new(quic_crypto, credentials.clone(), state);
-    connect_with_crypto(
-        server,
-        address,
-        port,
-        settings,
-        options,
-        timeout,
-        Arc::new(crypto),
-    )
-    .await
+    connect_crypto_via(
+        server, address, port, settings, options, timeout, Arc::new(crypto), tls, hops,
+    ).await
 }
 
 async fn connect_with_crypto(

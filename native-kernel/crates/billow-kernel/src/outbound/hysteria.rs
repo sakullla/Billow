@@ -295,10 +295,20 @@ pub async fn dial(
     tls: &ClientTls,
     timeout: Duration,
 ) -> Result<Dialed, DialError> {
+    dial_via(option, target, &[], tls, timeout).await
+}
+
+pub(super) async fn dial_via(
+    option: &HysteriaOutbound,
+    target: &Target,
+    hops: &[&crate::proxies::Proxy],
+    tls: &ClientTls,
+    timeout: Duration,
+) -> Result<Dialed, DialError> {
     let (lease, setup, mut send, recv) = option
         .pool
-        .open_stream(&[], tls, timeout, || {
-            connect_control(option, &[], tls, timeout)
+        .open_stream(hops, tls, timeout, || {
+            connect_control(option, hops, tls, timeout)
         })
         .await?;
     let mut request = Vec::with_capacity(5 + target.host.len());

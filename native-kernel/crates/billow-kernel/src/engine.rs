@@ -4251,10 +4251,16 @@ async fn serve_udp_associate_inner(
                         crate::proxies::Protocol::ShadowQuic(option) => {
                             reset_on_proxy_change!(shadowquic, proxy);
                             if shadowquic.is_none() {
-                                match outbound::shadowquic::ShadowQuicUdp::connect(
-                                    option,
-                                    &context.runtime.tls,
-                                    limits.dial_timeout,
+                                let chain = resolve_chain!(proxy, failed);
+                                let hops: Vec<_> = chain.iter().skip(1).map(Arc::as_ref).collect();
+                                match outbound::with_dialer(
+                                    proxy.dialer.clone(),
+                                    outbound::shadowquic::ShadowQuicUdp::connect_via(
+                                        option,
+                                        &hops,
+                                        &context.runtime.tls,
+                                        limits.dial_timeout,
+                                    ),
                                 )
                                 .await
                                 {

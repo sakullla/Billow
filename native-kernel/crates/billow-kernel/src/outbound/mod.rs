@@ -198,7 +198,7 @@ pub async fn dial(
 /// `chain[0]` is the exit the rule selected; the exit is never dropped:
 /// its server connection is tunnelled through `chain[1..]` (the last hop is
 /// dialled locally, every earlier hop is entered through the hop after it),
-/// then the exit protocol runs over that stream toward `target`. The total is
+/// then the exit protocol runs over that transport toward `target`. The total is
 /// bounded by the caller's timeout.
 pub async fn dial_chain(
     chain: &[&Proxy],
@@ -300,8 +300,8 @@ async fn dial_through(
     if let Protocol::Anytls(option) = &exit.protocol {
         return anytls::dial_via(option, target, tls, timeout, chain).await;
     }
-    if hops.is_empty() {
-        return dial_inner(&exit.protocol, target, &[], timeout, tls, destination).await;
+    if hops.is_empty() || uses_quic_relay(&exit.protocol) {
+        return dial_inner(&exit.protocol, target, hops, timeout, tls, destination).await;
     }
     if let Protocol::Sudoku(option) = &exit.protocol {
         // Sudoku owns the hop stream: with `multiplex: on` a cached session is
@@ -326,8 +326,14 @@ async fn dial_through(
     dial_over(exit, stream, target, tls).await
 }
 
-/// Only protocols whose handshake can run over a stream someone else produced
-/// can be an exit with a `dialer-proxy`; the exit is never dropped or bypassed.
+/// The QUIC protocols whose server transport can use a packet relay.
+pub(crate) fn uses_quic_relay(protocol: &Protocol) -> bool {
+    matches!(
+        protocol,
+        Protocol::Tuic(_) | Protocol::Hysteria(_) | Protocol::Hysteria2(_) | Protocol::ShadowQuic(_)
+    )
+}
+
 fn exit_over_stream_error(exit: &Proxy) -> DialError {
     DialError::Chain(format!(
         "dialer-proxy exit {}({}) is not supported: its protocol cannot run over a connection established through a hop",
@@ -345,10 +351,15 @@ pub(crate) async fn connect_via_hops(
     timeout: Duration,
     tls: &ClientTls,
 ) -> Result<BoxStream, DialError> {
-    let Some((last, inner)) = hops.split_last() else {
+    let Some(last) = hops.last() else {
         return Err(DialError::Chain("empty dialer-proxy hop list".to_string()));
     };
-    // Validate stream layers before opening the socket to the outermost hop.
+    // At the first QUIC hop, its server transport is UDP. Let it establish
+    // the suffix through the packet path, then wrap the preceding TCP layers.
+    let base = hops.iter()
+        .position(|hop| uses_quic_relay(&hop.protocol))
+        .unwrap_or(hops.len() - 1);
+    let (inner, suffix) = hops.split_at(base);
     for hop in inner {
         if !supports_stream_transport(hop) {
             return Err(exit_over_stream_error(hop));
@@ -357,8 +368,17 @@ pub(crate) async fn connect_via_hops(
     let target = inner.last().map(|hop| server_target(hop));
     let mut stream = with_dialer(
         last.dialer.clone(),
-        Box::pin(dial_inner(&last.protocol, target.as_ref().unwrap_or(destination), &[], timeout, tls, TcpDestination::Internal)),
-    ).await?.stream;
+        Box::pin(dial_inner(
+            &suffix[0].protocol,
+            target.as_ref().unwrap_or(destination),
+            &suffix[1..],
+            timeout,
+            tls,
+            TcpDestination::Internal,
+        )),
+    )
+    .await?
+    .stream;
     for (index, hop) in inner.iter().enumerate().rev() {
         let target = index.checked_sub(1).map(|previous| server_target(inner[previous]));
         stream = dial_over(hop, stream, target.as_ref().unwrap_or(destination), tls).await?.stream;
@@ -477,18 +497,9 @@ async fn dial_inner(
             refuse_chain(via, "ssr")?;
             ssr::dial(p, target).await
         }
-        Protocol::Tuic(p) => {
-            refuse_chain(via, "tuic")?;
-            tuic::dial(p, target, tls, timeout).await
-        }
-        Protocol::Hysteria(p) => {
-            refuse_chain(via, "hysteria")?;
-            hysteria::dial(p, target, tls, timeout).await
-        }
-        Protocol::Hysteria2(p) => {
-            refuse_chain(via, "hysteria2")?;
-            hysteria2::dial(p, target, tls, timeout).await
-        }
+        Protocol::Tuic(p) => tuic::dial_via(p, target, via, tls, timeout).await,
+        Protocol::Hysteria(p) => hysteria::dial_via(p, target, via, tls, timeout).await,
+        Protocol::Hysteria2(p) => hysteria2::dial_via(p, target, via, tls, timeout).await,
         Protocol::Mieru(p) => {
             refuse_chain(via, "mieru")?;
             mieru::dial(p, target).await
@@ -501,10 +512,7 @@ async fn dial_inner(
             refuse_chain(via, "masque")?;
             masque::dial(p, target, tls, timeout).await
         }
-        Protocol::ShadowQuic(p) => {
-            refuse_chain(via, "shadowquic")?;
-            shadowquic::dial(p, target, tls, timeout).await
-        }
+        Protocol::ShadowQuic(p) => shadowquic::dial_via(p, target, via, tls, timeout).await,
         Protocol::OpenVpn(p) => {
             refuse_chain(via, "openvpn")?;
             openvpn::dial(p, target, timeout).await

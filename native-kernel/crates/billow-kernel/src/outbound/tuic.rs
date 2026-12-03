@@ -522,7 +522,17 @@ pub async fn dial(
     tls: &ClientTls,
     timeout: Duration,
 ) -> Result<Dialed, DialError> {
-    let (mut stream, server, setup) = connect_and_open(option, target, &[], tls, timeout).await?;
+    dial_via(option, target, &[], tls, timeout).await
+}
+
+pub(super) async fn dial_via(
+    option: &TuicOutbound,
+    target: &Target,
+    hops: &[&crate::proxies::Proxy],
+    tls: &ClientTls,
+    timeout: Duration,
+) -> Result<Dialed, DialError> {
+    let (mut stream, server, setup) = connect_and_open(option, target, hops, tls, timeout).await?;
     if option.token.is_some() {
         if option.fast_open {
             return Ok(Dialed {

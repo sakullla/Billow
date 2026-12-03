@@ -5090,7 +5090,7 @@
       ],
       "rustMapping": {
         "status": "partial",
-        "reason": "Hysteria v1 over QUIC: TCP with the binary control hello (auth/auth-str, up/down) and one stream per session. TCP and UDP reuse the same authenticated QUIC carrier per route. The peer receive rate selects the Brutal QUIC send rate, with the configured upload rate as a fallback for a zero reply. A UDP request stream can close its own association without closing the carrier, and unfragmented replies skip the intermediate payload allocation. The recv-window-conn/recv-window and disable-mtu-discovery options are applied to quinn's transport config. T32 implements port hopping (`ports`/`hop-interval`, comma/range expansion with the pinned default 10 s), the XPlus obfuscator (`obfs` as the key; 16-byte salt + SHA-256(key||salt)), the `wechat[-video]` transport (13-byte header, optional XPlus inside) and `fast-open` (the response is replayed on the first read). `faketcp` loads like the pinned decoder but needs a raw-socket TCP stack (CAP_NET_RAW + iptables + a gopacket TCP implementation; the pinned Linux-only build) and is refused by name at dial time on every platform. The `udp=1` session (server-assigned session id plus session|host|port|msg/frag|data datagrams with message-id fragmentation) is implemented for both the mixed inbound and the TUN data plane. A `dialer-proxy` chain is accepted at load. UDP can use packet-capable hops, while TCP still refuses a chained exit through `dial_chain`. Port hopping requires a direct socket.",
+        "reason": "Hysteria v1 over QUIC: TCP with the binary control hello (auth/auth-str, up/down) and one stream per session. TCP and UDP reuse the same authenticated QUIC carrier per route. The peer receive rate selects the Brutal QUIC send rate, with the configured upload rate as a fallback for a zero reply. A UDP request stream can close its own association without closing the carrier, and unfragmented replies skip the intermediate payload allocation. The recv-window-conn/recv-window and disable-mtu-discovery options are applied to quinn's transport config. T32 implements port hopping (`ports`/`hop-interval`, comma/range expansion with the pinned default 10 s), the XPlus obfuscator (`obfs` as the key; 16-byte salt + SHA-256(key||salt)), the `wechat[-video]` transport (13-byte header, optional XPlus inside) and `fast-open` (the response is replayed on the first read). `faketcp` loads like the pinned decoder but needs a raw-socket TCP stack (CAP_NET_RAW + iptables + a gopacket TCP implementation; the pinned Linux-only build) and is refused by name at dial time on every platform. The `udp=1` session (server-assigned session id plus session|host|port|msg/frag|data datagrams with message-id fragmentation) is implemented for both the mixed inbound and the TUN data plane. The QUIC server connection can use packet-capable `dialer-proxy` hops for TCP and UDP traffic. Port hopping requires a direct socket.",
         "options": [
           "alpn",
           "auth",
@@ -5142,12 +5142,13 @@
           "tests/quic_peers.rs::hysteria_v1_wrong_auth_fails_without_forwarding",
           "tests/ios_tunnel.rs::hysteria_udp_session_crosses_the_tunnel",
           "src/outbound/udp.rs::tests::hysteria_udp_fragments_reassemble_by_message_id",
-          "tests/config.rs::t32_hysteria_udp_chain_loads_like_hysteria2_and_tcp_is_unchanged",
-          "src/outbound/udp.rs::tests::hysteria_tcp_through_a_hop_still_refuses_the_exit_at_dial_time",
           "tests/quic_peers.rs::hysteria_v1_tcp_and_udp_share_a_carrier_and_recover_after_close",
-          "tool/kernel-compat/evidence/2026-12-04-hysteria1-pool-and-rate.json"
+          "tool/kernel-compat/evidence/2026-12-04-hysteria1-pool-and-rate.json",
+          "tests/config.rs::quic_tcp_and_udp_dialer_chains_load",
+          "src/outbound/udp.rs::tests::quic_tcp_exits_require_a_packet_capable_dialer",
+          "tool/kernel-compat/evidence/2026-12-04-quic-dialer-chains.json"
         ],
-        "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). T32: the pinned v1.19.34 binary has no Hysteria v1 listener, so the transport features are verified by the pinned Go XPlus algorithm (frames generated and cross-checked with the pinned `Deobfuscate`), the local protocol peer for TCP, and load tests; no end-to-end pinned v1 listener exists; the UDP session is covered by a local protocol peer and TUN/mixed execution tests instead. The controlled Go listener uses the pinned Mihomo Hysteria codec to compare both clients on the same delayed loopback link. TCP chained exits remain a named dial-time error."
+        "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). T32: the pinned v1.19.34 binary has no Hysteria v1 listener, so the transport features are verified by the pinned Go XPlus algorithm (frames generated and cross-checked with the pinned `Deobfuscate`), the local protocol peer for TCP, and load tests; no end-to-end pinned v1 listener exists; the UDP session is covered by a local protocol peer and TUN/mixed execution tests instead. The controlled Go listener uses the pinned Mihomo Hysteria codec to compare both clients on the same delayed loopback link."
       }
     },
     {
@@ -5406,7 +5407,7 @@
       ],
       "rustMapping": {
         "status": "partial",
-        "reason": "Hysteria2 over QUIC: HTTP/3 authentication (`/auth`, status 233), one TCP stream per session with the 0x401 request frame and a response parsed on the first read. Concurrent TCP and UDP sessions share an authenticated carrier for the same outbound and route. UDP replies are dispatched by session ID, without copying unfragmented payloads into intermediate buffers. QUIC tuning includes BBR with `cwnd` as the initial window (pinned default 32 packets), the initial/max stream/connection receive windows mapped to quinn, `up` as a Brutal sender with the pinned window and ACK-rate formulas plus QUIC send pacing. After HTTP/3 authentication, a positive `Hysteria-CC-RX` caps the local upload rate, and `auto` keeps BBR, `bbr-profile` mapped to the BBR initial window (quinn has no profile selector; the profile now takes precedence over `cwnd`), `udp-mtu` mapped to the QUIC initial path MTU, Salamander and Gecko obfuscation, `ports`/`hop-interval` port hopping on a wrapped `quinn::AsyncUdpSocket`, and the realm rendezvous client (HTTP control `/connect`, STUN discovery, HYRLMv1 hole punching, then QUIC over the punched socket). The realm control TLS block keeps its `fingerprint` (SHA-256 certificate DER pin, enforced even with `skip-cert-verify`) and presents `certificate`/`private-key` as the control mTLS identity; both are validated at load, and `realm-opts` with a non-empty `ports` pool is the pinned `realm and port hopping are mutually exclusive` error. UDP is implemented as the pinned QUIC datagram session (`udp.rs::Hysteria2Udp`: session/packet/fragment header, `host:port` address field, fragmentation at `udp-mtu`, packet-id reassembly with the pinned 10 s age on incomplete messages) and is relayed on both the mixed SOCKS5 and TUN paths; the pinned outbound enables UDP unconditionally, so `udp: true|false` is a tolerated no-op. A dialer-proxy chain loads. TCP refuses a chained exit, while UDP can use packet-capable hops. Realm and port hopping require a direct QUIC socket. `ech-opts` stays rejected by name, unchanged from T30.",
+        "reason": "Hysteria2 over QUIC: HTTP/3 authentication (`/auth`, status 233), one TCP stream per session with the 0x401 request frame and a response parsed on the first read. Concurrent TCP and UDP sessions share an authenticated carrier for the same outbound and route. UDP replies are dispatched by session ID, without copying unfragmented payloads into intermediate buffers. QUIC tuning includes BBR with `cwnd` as the initial window (pinned default 32 packets), the initial/max stream/connection receive windows mapped to quinn, `up` as a Brutal sender with the pinned window and ACK-rate formulas plus QUIC send pacing. After HTTP/3 authentication, a positive `Hysteria-CC-RX` caps the local upload rate, and `auto` keeps BBR, `bbr-profile` mapped to the BBR initial window (quinn has no profile selector; the profile now takes precedence over `cwnd`), `udp-mtu` mapped to the QUIC initial path MTU, Salamander and Gecko obfuscation, `ports`/`hop-interval` port hopping on a wrapped `quinn::AsyncUdpSocket`, and the realm rendezvous client (HTTP control `/connect`, STUN discovery, HYRLMv1 hole punching, then QUIC over the punched socket). The realm control TLS block keeps its `fingerprint` (SHA-256 certificate DER pin, enforced even with `skip-cert-verify`) and presents `certificate`/`private-key` as the control mTLS identity; both are validated at load, and `realm-opts` with a non-empty `ports` pool is the pinned `realm and port hopping are mutually exclusive` error. UDP is implemented as the pinned QUIC datagram session (`udp.rs::Hysteria2Udp`: session/packet/fragment header, `host:port` address field, fragmentation at `udp-mtu`, packet-id reassembly with the pinned 10 s age on incomplete messages) and is relayed on both the mixed SOCKS5 and TUN paths; the pinned outbound enables UDP unconditionally, so `udp: true|false` is a tolerated no-op. The QUIC server connection can use packet-capable `dialer-proxy` hops for TCP and UDP traffic. Realm and port hopping require a direct QUIC socket. `ech-opts` stays rejected by name, unchanged from T30.",
         "options": [
           "server",
           "port",
@@ -5484,7 +5485,11 @@
           "tests/mihomo_peers.rs::hysteria2_udp_wrong_password_never_reaches_the_echo",
           "src/outbound/udp.rs::tests::hysteria2_fragments_expire_incomplete_messages_like_the_pinned_lru",
           "src/outbound/udp.rs::tests::hysteria2_udp_through_a_hop_is_a_named_chain_error",
-          "tool/kernel-compat/evidence/2026-12-04-hysteria2-pool.json"
+          "tool/kernel-compat/evidence/2026-12-04-hysteria2-pool.json",
+          "tests/config.rs::quic_tcp_and_udp_dialer_chains_load",
+          "src/outbound/udp.rs::tests::quic_tcp_exits_require_a_packet_capable_dialer",
+          "tool/kernel-compat/evidence/2026-12-04-quic-dialer-chains.json",
+          "tests/mihomo_peers.rs::quic_tcp_and_udp_use_an_anytls_dialer"
         ],
         "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name)."
       }
@@ -6086,7 +6091,7 @@
       ],
       "rustMapping": {
         "status": "partial",
-        "reason": "TUIC over QUIC. v5 (`uuid`/`password`, TLS-exporter token) and v4 (`token`, BLAKE3 TKN) authentication, one TCP stream per session, the v4 connect response (`0x04 0xff rep`) and `fast-open`'s lazy response are implemented. The UDP relay is implemented in both pinned carriers (`udp-relay-mode: native` QUIC datagrams with v5 fragmentation, `udp-relay-mode: quic` one packet per uni stream), and `udp-over-stream` uses addressed frames in both UoT versions. UoT v2 starts with an unconnected request and a SOCKS-encoded initial destination. Datagram sizing follows the pinned `NewTuic` derivation; congestion-controller/cwnd/bbr-profile map onto quinn; client-fingerprint is a rustls approximation. `reduce-rtt` is parsed: the pinned adapter passes quic-go `DialEarly` but never sets `tls.Config.ClientSessionCache`, so it always falls back to a full handshake (shadowquic sets the cache explicitly). `congestion-controller` accepts `bbr_meta_v1`/`bbr_meta_v2` as aliases of quinn's BBR sender. `udp-over-stream` also works in the TUN data plane, and both UoT paths refuse a `dialer-proxy` chain by name. A `dialer-proxy` file loads (T32-A4 exemption in `validate_udp_chains`); `TuicUdp`/`TuicUot` refuse the hop at association time with a named `DialError::Chain`, and TCP still refuses the chained exit at dial time. Ordinary SOCKS5 UDP routing shares a UoT stream for destinations using the same selected outbound. Independent TCP and UoT sessions reuse authenticated QUIC connections per outbound. Native UDP and QUIC uni-stream associations use a separate pool and demultiplex by association ID. Closed carriers are replaced, and idle carriers expire.",
+        "reason": "TUIC over QUIC. v5 (`uuid`/`password`, TLS-exporter token) and v4 (`token`, BLAKE3 TKN) authentication, one TCP stream per session, the v4 connect response (`0x04 0xff rep`) and `fast-open`'s lazy response are implemented. The UDP relay is implemented in both pinned carriers (`udp-relay-mode: native` QUIC datagrams with v5 fragmentation, `udp-relay-mode: quic` one packet per uni stream), and `udp-over-stream` uses addressed frames in both UoT versions. UoT v2 starts with an unconnected request and a SOCKS-encoded initial destination. Datagram sizing follows the pinned `NewTuic` derivation; congestion-controller/cwnd/bbr-profile map onto quinn; client-fingerprint is a rustls approximation. `reduce-rtt` is parsed: the pinned adapter passes quic-go `DialEarly` but never sets `tls.Config.ClientSessionCache`, so it always falls back to a full handshake (shadowquic sets the cache explicitly). `congestion-controller` accepts `bbr_meta_v1`/`bbr_meta_v2` as aliases of quinn's BBR sender. `udp-over-stream` also works in the TUN data plane. TCP, both UDP relay modes and UoT can connect to the TUIC server via a packet-capable `dialer-proxy` hop. Ordinary SOCKS5 UDP routing shares a UoT stream for destinations using the same selected outbound. Independent TCP and UoT sessions reuse authenticated QUIC connections per outbound. Native UDP and QUIC uni-stream associations use a separate pool and demultiplex by association ID. Closed carriers are replaced, and idle carriers expire.",
         "options": [
           "alpn",
           "bbr-profile",
@@ -6126,7 +6131,7 @@
           "udp-relay-mode",
           "uuid"
         ],
-        "udp": "Native QUIC datagrams, QUIC uni-stream relay and addressed UDP-over-stream v1/v2 are verified against the pinned TUIC listener. UoT uses one stream per selected outbound for ordinary SOCKS5 UDP traffic. A configured dialer-proxy chain is refused by name at dial time.",
+        "udp": "Native QUIC datagrams, QUIC uni-stream relay and addressed UDP-over-stream v1/v2 are verified against the pinned TUIC listener. UoT uses one stream per selected outbound for ordinary SOCKS5 UDP traffic. All modes use the configured packet-capable dialer chain.",
         "notImplemented": [
           "ech-opts"
         ],
@@ -6156,7 +6161,11 @@
           "tests/mihomo_peers.rs::tuic_tcp_and_udp_modes_reach_mihomo",
           "tests/quic_peers.rs::tuic_v5_streams_reuse_a_carrier_until_capacity_and_reconnect_after_close",
           "tests/quic_peers.rs::tuic_udp_dissociates_one_peer_session_and_reconnects_after_loss",
-          "tool/kernel-compat/evidence/2026-12-04-tuic-pool.json"
+          "tool/kernel-compat/evidence/2026-12-04-tuic-pool.json",
+          "tests/config.rs::quic_tcp_and_udp_dialer_chains_load",
+          "src/outbound/udp.rs::tests::quic_tcp_exits_require_a_packet_capable_dialer",
+          "tool/kernel-compat/evidence/2026-12-04-quic-dialer-chains.json",
+          "tests/mihomo_peers.rs::quic_tcp_and_udp_use_an_anytls_dialer"
         ],
         "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). T32: BLAKE3 vectors were generated with the pinned `github.com/metacubex/blake3` v0.1.1 module; v4 packet layout (u32 assoc, u16 length) and the 3-byte connect response are covered by the pinned listener tests."
       }
@@ -6325,12 +6334,13 @@
       ],
       "rustMapping": {
         "status": "partial",
-        "reason": "TCP and UDP (QUIC datagrams and `udp-over-stream`) are implemented against the pinned listener with an independent JLS random seal and a protocol-level transport; provenance is in tool/kernel-compat/evidence/t15-cleanroom.md. TCP streams and both UDP modes share one authenticated QUIC carrier per route. The optional mihomo extension negotiates Brutal on a background stream and applies the peer receive cap with QUIC send pacing. The client selects cubic/new_reno/bbr (with `bbr_meta_v1` and `bbr_meta_v2` mapped onto quinn's one BBR sender), applies `cwnd` and maps `bbr-profile` onto the BBR initial window. `zero-rtt` and QUIC `v2` remain named residuals (no JLS session-ticket cache / quinn 0.11 supports v1 only). `dialer-proxy` remains a named residual. T28: the QUIC endpoint applies `interface-name`/`routing-mark`/`ip-version`; `tfo`/`mptcp` are accepted no-ops because the pinned packet dialer cannot apply TCP options to a QUIC UDP socket.",
+        "reason": "TCP and UDP (QUIC datagrams and `udp-over-stream`) are implemented against the pinned listener with an independent JLS random seal and a protocol-level transport; provenance is in tool/kernel-compat/evidence/t15-cleanroom.md. TCP streams and both UDP modes share one authenticated QUIC carrier per route. The optional mihomo extension negotiates Brutal on a background stream and applies the peer receive cap with QUIC send pacing. The client selects cubic/new_reno/bbr (with `bbr_meta_v1` and `bbr_meta_v2` mapped onto quinn's one BBR sender), applies `cwnd` and maps `bbr-profile` onto the BBR initial window. `zero-rtt` and QUIC `v2` remain named residuals (no JLS session-ticket cache / quinn 0.11 supports v1 only). The QUIC server connection can use packet-capable `dialer-proxy` hops for TCP and both UDP modes. T28: the QUIC endpoint applies `interface-name`/`routing-mark`/`ip-version`; `tfo`/`mptcp` are accepted no-ops because the pinned packet dialer cannot apply TCP options to a QUIC UDP socket.",
         "options": [
           "alpn",
           "bbr-profile",
           "congestion-controller",
           "cwnd",
+          "dialer-proxy",
           "disable-mtu-discovery",
           "down",
           "interface-name",
@@ -6354,8 +6364,7 @@
         ],
         "notImplemented": [
           "zero-rtt: true",
-          "quic-versions: v2",
-          "dialer-proxy"
+          "quic-versions: v2"
         ],
         "evidence": [
           "crates/billow-kernel-cli/tests/cli.rs::process_loads_t15_shadowquic",
@@ -6369,7 +6378,11 @@
           "tool/kernel-compat/evidence/2026-12-04-shadowquic-pool-and-rate.json",
           "tests/mihomo_peers.rs::shadowquic_wrong_password_never_reaches_the_sink",
           "tests/shadowquic_stream.rs::udp_over_stream_reopens_a_stopped_uni_stream_and_control",
-          "tool/kernel-compat/evidence/t15-cleanroom.md"
+          "tool/kernel-compat/evidence/t15-cleanroom.md",
+          "tests/config.rs::quic_tcp_and_udp_dialer_chains_load",
+          "src/outbound/udp.rs::tests::quic_tcp_exits_require_a_packet_capable_dialer",
+          "tool/kernel-compat/evidence/2026-12-04-quic-dialer-chains.json",
+          "tests/mihomo_peers.rs::quic_tcp_and_udp_use_an_anytls_dialer"
         ],
         "notes": "recv-window defaults follow the kernel T7 budget (512 KiB stream / 2 MiB connection) rather than the pinned 1.57 MiB / 6.4 MiB initial windows; those are local flow-control choices, not wire fields. max-datagram-frame-size sizes the datagram buffers; the usable datagram payload is also path-MTU-bound, so larger UDP packets use udp-over-stream. The configured congestion controller stays active during negotiation and after an extension failure. A successful reply selects the configured positive upload rate capped by the peer, or BBR on auto/no transmit rate. Receive IDs are dispatched independently of association lifetimes, including packets or streams that reach the carrier ahead of their address mapping.",
         "license": "JLS vectors: BSD-3-Clause (Copyright 2009 The Go Authors), full text in native-kernel/THIRD_PARTY_NOTICES.md. ShadowQUIC transport: no GPL-3.0 source copied; provenance and the residual source-consultation caveat are recorded in tool/kernel-compat/evidence/t15-cleanroom.md."

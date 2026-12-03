@@ -1806,34 +1806,97 @@ fn verify_tun_udp_chain(yaml: &str, target: SocketAddr) {
 
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
 #[test]
-fn quic_udp_uses_an_anytls_dialer() {
+fn quic_tcp_and_udp_use_an_anytls_dialer() {
     let hop = free_port();
     let port = free_port();
     let tuic = free_port();
+    let shadowquic = free_port();
+    let upstream = common::bind_loopback_udp();
     let anytls = listener(
         "anytls",
         hop,
         &format!(", certificate: CERT, private-key: KEY, users: {{user1: '{ANYTLS_PASSWORD}'}}"),
     );
-    let quic = format!(
+    let mut quic = format!(
         "  - {{name: hy2, type: hysteria2, listen: 127.0.0.1, port: {port}, certificate: CERT, private-key: KEY, users: {{alice: '{HYSTERIA2_PASSWORD}'}}}}\n  - {{name: tuic, type: tuic, listen: 127.0.0.1, port: {tuic}, certificate: CERT, private-key: KEY, users: {{{TUIC_UUID}: '{TUIC_PASSWORD}'}}}}\n"
     );
-    with_udp_peer("quic-udp-anytls-hop", &anytls, |_mihomo, _| {
-        with_udp_quic_peer("quic-udp-anytls-exit", &quic, |_mihomo, ports| {
+    quic.push_str(&shadowquic_listener(
+        shadowquic,
+        upstream.local_addr().unwrap().port(),
+    ));
+    with_udp_peer("quic-anytls-hop", &anytls, |_mihomo, _| {
+        with_udp_quic_peer("quic-anytls-exit", &quic, |_mihomo, ports| {
             for exit in [
-                format!("type: hysteria2, port: {}, password: '{HYSTERIA2_PASSWORD}'", ports[0]),
-                format!("type: tuic, port: {}, uuid: {TUIC_UUID}, password: '{TUIC_PASSWORD}'", ports[1]),
-                format!("type: tuic, port: {}, uuid: {TUIC_UUID}, password: '{TUIC_PASSWORD}', udp-over-stream: true", ports[1]),
+                format!(
+                    "type: hysteria2, port: {}, password: '{HYSTERIA2_PASSWORD}', skip-cert-verify: true",
+                    ports[0]
+                ),
+                format!(
+                    "type: tuic, port: {}, uuid: {TUIC_UUID}, password: '{TUIC_PASSWORD}', skip-cert-verify: true",
+                    ports[1]
+                ),
+                format!(
+                    "type: tuic, port: {}, uuid: {TUIC_UUID}, password: '{TUIC_PASSWORD}', udp-over-stream: true, skip-cert-verify: true",
+                    ports[1]
+                ),
+                format!(
+                    "type: shadowquic, port: {}, username: '{SHADOWQUIC_USER}', password: '{SHADOWQUIC_PASSWORD}', udp-over-stream: true",
+                    ports[2]
+                ),
             ] {
                 let (running, _) = start_kernel(&format!(
-                    "  - {{name: p0, {exit}, server: 127.0.0.1, skip-cert-verify: true, dialer-proxy: hop}}\n  - {{name: hop, type: anytls, server: 127.0.0.1, port: {hop}, password: '{ANYTLS_PASSWORD}', sni: localhost, skip-cert-verify: true, udp: true}}\n"
+                    "  - {{name: p0, {exit}, server: 127.0.0.1, sni: localhost, dialer-proxy: hop}}\n  - {{name: hop, type: anytls, server: 127.0.0.1, port: {hop}, password: '{ANYTLS_PASSWORD}', sni: localhost, skip-cert-verify: true, udp: true}}\n"
                 ));
+                let sink = Sink::start();
+                let marker = format!("tcp-via-anytls: {exit}");
+                let status = connect_while(
+                    running.proxy,
+                    &format!("127.0.0.1:{}", sink.port),
+                    marker.as_bytes(),
+                    || expect_marker("quic-anytls-tcp", &sink, &marker),
+                );
+                assert_eq!(status, "HTTP/1.1 200 Connection Established");
                 let echo = UdpEcho::start();
                 let target = SocketAddr::from(([127, 0, 0, 1], echo.port));
                 let (_control, relay) = udp_associate(running.proxy);
                 let payload = vec![0xa5; 2000];
-                assert_eq!(udp_exchange_retry(relay, target, &payload), payload, "{exit}");
+                assert_eq!(
+                    udp_exchange_retry(relay, target, &payload),
+                    payload,
+                    "{exit}"
+                );
             }
+
+            // The QUIC protocol can itself carry the TCP and UDP transport
+            // of a SOCKS5 exit, with AnyTLS carrying QUIC packets underneath.
+            let (mut socks_exit, _) = Kernel::start_from_yaml(
+                &format!("mixed-port: {}\nrules: ['MATCH,DIRECT']\n", free_port()),
+                None,
+                Limits::default(),
+            )
+            .unwrap();
+            let (client, _) = start_kernel(&format!(
+                "  - {{name: p0, type: socks5, server: 127.0.0.1, port: {}, udp: true, dialer-proxy: quic}}\n  - {{name: quic, type: hysteria2, server: 127.0.0.1, port: {}, password: '{HYSTERIA2_PASSWORD}', skip-cert-verify: true, dialer-proxy: hop}}\n  - {{name: hop, type: anytls, server: 127.0.0.1, port: {hop}, password: '{ANYTLS_PASSWORD}', sni: localhost, skip-cert-verify: true, udp: true}}\n",
+                socks_exit.listen_addr().port(),
+                ports[0],
+            ));
+            let sink = Sink::start();
+            let status = connect_while(
+                client.proxy,
+                &format!("127.0.0.1:{}", sink.port),
+                b"nested-quic-tcp",
+                || expect_marker("nested-quic-tcp", &sink, "nested-quic-tcp"),
+            );
+            assert_eq!(status, "HTTP/1.1 200 Connection Established");
+            let echo = UdpEcho::start();
+            let target = SocketAddr::from(([127, 0, 0, 1], echo.port));
+            let (_control, relay) = udp_associate(client.proxy);
+            assert_eq!(
+                udp_exchange_retry(relay, target, b"nested-quic-udp"),
+                b"nested-quic-udp"
+            );
+            drop(client);
+            socks_exit.stop().unwrap();
         });
     });
 }
@@ -3314,14 +3377,28 @@ fn shadowquic_tcp_and_both_udp_modes_roundtrip_through_mihomo() {
     let listeners = shadowquic_listener(port, upstream.local_addr().unwrap().port());
     let echo = UdpEcho::start();
     let target = SocketAddr::from(([127, 0, 0, 1], echo.port));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
     with_quic_peer_rule(
         "shadowquic-mixed",
         &listeners,
         "MATCH,sink-direct",
         |sink, _mihomo| {
+            let hop = runtime.block_on(common::UdpHop::start(SocketAddr::from((
+                [127, 0, 0, 1],
+                port,
+            ))));
+            let proxy = format!(
+                "  - {{name: udp-hop, type: socks5, server: 127.0.0.1, port: {}, udp: true, ip-version: ipv4}}\nproxy-groups:\n  - {{name: via, type: select, proxies: [udp-hop]}}\n",
+                hop.address.port(),
+            );
             for (over_stream, size) in [(false, 1000), (true, 4000)] {
-                let (running, _) = start_kernel(&format!(
-                    "  - {{name: p0, type: shadowquic, server: 127.0.0.1, port: {port}, username: {SHADOWQUIC_USER}, password: \"{SHADOWQUIC_PASSWORD}\", sni: localhost, udp-over-stream: {over_stream}, congestion-controller: bbr, cwnd: 64, bbr-profile: aggressive, up: 50 Mbps, down: 20 Mbps}}\n"
+                let (running, _yaml) = start_kernel(&format!(
+                    "  - {{name: p0, type: shadowquic, server: 127.0.0.1, port: {}, username: {SHADOWQUIC_USER}, password: \"{SHADOWQUIC_PASSWORD}\", sni: localhost, udp-over-stream: {over_stream}, congestion-controller: bbr, cwnd: 64, bbr-profile: aggressive, up: 50 Mbps, down: 20 Mbps, dialer-proxy: via}}\n{proxy}",
+                    hop.advertised.port()
                 ));
                 let marker = format!("shadowquic-tcp-{over_stream}");
                 let (status, _, tcp) = connect_keep(
@@ -3347,7 +3424,38 @@ fn shadowquic_tcp_and_both_udp_modes_roundtrip_through_mihomo() {
                 close_gracefully(first_control);
                 udp_exchange_associations(target, &[(&second, second_relay, b"second survives")]);
                 close_gracefully(tcp.expect("active TCP session"));
+                drop(running);
+                #[cfg(feature = "device-vpn")]
+                if over_stream {
+                    verify_tun_udp_chain(&_yaml, target);
+                }
             }
+            assert_eq!(
+                hop.associations.load(Ordering::Relaxed),
+                2 + u64::from(cfg!(feature = "device-vpn")),
+                "one per outbound kernel or TUN run"
+            );
+
+            // The application sends TCP, but the group is selected for UDP
+            // because ShadowQUIC's server connection needs QUIC packets.
+            let disabled = proxy.replace(
+                "proxies: [udp-hop]",
+                "proxies: [udp-hop], disable-udp: true",
+            );
+            let (blocked, _) = start_kernel(&format!(
+                "  - {{name: p0, type: shadowquic, server: 127.0.0.1, port: {}, username: {SHADOWQUIC_USER}, password: '{SHADOWQUIC_PASSWORD}', sni: localhost, dialer-proxy: via}}\n{disabled}",
+                hop.advertised.port(),
+            ));
+            let (status, _) = connect(
+                blocked.proxy,
+                &format!("127.0.0.1:{}", sink.port),
+                b"must-not-bypass",
+            );
+            assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
+            assert_eq!(
+                hop.associations.load(Ordering::Relaxed),
+                2 + u64::from(cfg!(feature = "device-vpn")),
+            );
         },
     );
 }
