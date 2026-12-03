@@ -1,5 +1,4 @@
 //! DNS-over-HTTPS on the already selected TCP route.
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -8,7 +7,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufR
 use tokio::sync::Mutex;
 
 use super::{
-    doh_request_path, restore_dns_id, ExchangeContext, NameServer, RouteStreamBox, StreamKey,
+    doh_request_path, restore_dns_id, ExchangeContext, NameServer, RouteStreamBox, StreamKey, StreamTarget,
     WrapStream, DNS_MAX_MESSAGE,
 };
 
@@ -90,9 +89,9 @@ impl ExchangeContext {
     async fn negotiate_doh(
         &self,
         server: &NameServer,
-        addr: SocketAddr,
+        target: StreamTarget<'_>,
     ) -> Result<Negotiated, String> {
-        let stream = self.stream_for(server, addr).await?;
+        let stream = self.stream_for(server, target).await?;
         let settings = crate::proxies::TlsSettings {
             alpn: vec!["h2".into(), "http/1.1".into()],
             ..server.tls_settings()
@@ -116,7 +115,7 @@ impl ExchangeContext {
         &self,
         slot: &SessionSlot,
         server: &NameServer,
-        addr: SocketAddr,
+        target: StreamTarget<'_>,
     ) -> Result<(Negotiated, bool), String> {
         let mut state = slot.lock().await;
         match &*state {
@@ -127,7 +126,7 @@ impl ExchangeContext {
                 // HTTP/1 queries need separate connections. Avoid serializing
                 // their handshakes once the peer's preference is known.
                 drop(state);
-                let conn = self.negotiate_doh(server, addr).await?;
+                let conn = self.negotiate_doh(server, target).await?;
                 if let Negotiated::H2(session) = &conn {
                     *slot.lock().await = SessionState::H2(session.clone());
                 }
@@ -135,7 +134,7 @@ impl ExchangeContext {
             }
             _ => {}
         }
-        let conn = self.negotiate_doh(server, addr).await?;
+        let conn = self.negotiate_doh(server, target).await?;
         *state = match &conn {
             Negotiated::H2(session) => SessionState::H2(session.clone()),
             Negotiated::Http1(_) => SessionState::Http1,
@@ -146,7 +145,7 @@ impl ExchangeContext {
     pub(super) async fn exchange_doh(
         &self,
         server: &NameServer,
-        addr: SocketAddr,
+        target: StreamTarget<'_>,
         raw: &[u8],
     ) -> Result<Vec<u8>, String> {
         let authority = if server.host.contains(':') {
@@ -156,17 +155,17 @@ impl ExchangeContext {
         };
         let path = doh_request_path(server, raw);
         if server.plain_http {
-            return exchange_http1(self.stream_for(server, addr).await?, &authority, &path, raw)
+            return exchange_http1(self.stream_for(server, target).await?, &authority, &path, raw)
                 .await;
         }
         // Routed upstreams must consult the current rule/group selection for
         // each exchange. An unpooled slot releases its driver with the query.
-        let slot = StreamKey::for_server(server, addr, true)
+        let slot = StreamKey::for_server(server, target, true)
             .map(|key| self.resolver.doh_sessions.shared(key))
             .unwrap_or_default();
         let mut retried = false;
         loop {
-            let (conn, reused) = self.doh_connection(&slot, server, addr).await?;
+            let (conn, reused) = self.doh_connection(&slot, server, target).await?;
             let session = match conn {
                 Negotiated::Http1(stream) => {
                     return exchange_http1(stream, &authority, &path, raw).await

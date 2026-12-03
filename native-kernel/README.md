@@ -480,8 +480,12 @@ the file's mtime/size change). `hosts` is applied to rule matching even when
 
 - **Upstreams** include UDP, TCP, DoT (`tls://`), DoQ (`quic://`) and DoH
   (`http://` or `https://`). Truncated UDP responses are retried over TCP.
-  Nameserver hostnames use configured hosts entries or the `default-nameserver`
-  resolver. Its A and AAAA answers have a separate cache with the configured
+  An explicitly selected stream proxy receives the nameserver hostname with
+  TCP, DoT and DoH over HTTP/1.1 or HTTP/2. Selecting a group applies the
+  current member on each new exchange. A DIRECT or layer-3 member uses
+  local bootstrap resolution. REJECT stops before bootstrap. Rule-routed TCP
+  and packet transports also resolve the upstream locally. Local bootstrap
+  uses configured hosts entries or the `default-nameserver` resolver. Its A and AAAA answers have a separate cache with the configured
   capacity and eviction policy. Concurrent requests for the same upstream name
   share a lookup. An expired address remains usable while a refresh runs.
   With IPv6 enabled globally, a named upstream can be reached over IPv6 even

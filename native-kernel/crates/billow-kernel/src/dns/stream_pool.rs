@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use super::{NameServer, RouteStreamBox};
+use super::{NameServer, RouteStreamBox, StreamTarget};
 
 const MAX_IDLE_STREAMS: usize = 16;
 const IDLE_LIMIT: Duration = Duration::from_secs(10);
@@ -24,7 +24,8 @@ pub(super) struct StreamKey {
 }
 
 impl StreamKey {
-    pub fn for_server(server: &NameServer, addr: SocketAddr, tls: bool) -> Option<Self> {
+    pub fn for_server(server: &NameServer, target: StreamTarget<'_>, tls: bool) -> Option<Self> {
+        let StreamTarget::Resolved(addr) = target else { return None };
         // A policy or selection may change the physical socket between queries.
         if server.respect_rules
             || server

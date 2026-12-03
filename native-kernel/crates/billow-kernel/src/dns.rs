@@ -2659,6 +2659,10 @@ impl DnsService {
         })
     }
 
+    pub(crate) async fn resolve_upstream_addr(&self, host: &str, port: u16) -> io::Result<SocketAddr> {
+        self.resolver.resolve_upstream_addr(host, port).await
+    }
+
     pub fn set_route(&self, route: Arc<dyn DnsRoute>) {
         if let Ok(mut slot) = self.resolver.route.write() {
             *slot = Some(route);
@@ -3056,6 +3060,55 @@ impl ResolverState {
         self.resolve_once(&key, epoch, path)
             .await
             .map(|message| (*message).clone())
+    }
+
+    async fn resolve_upstream_addr(self: &Arc<Self>, host: &str, port: u16) -> io::Result<SocketAddr> {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(SocketAddr::new(ip, port));
+        }
+        let ip = self.resolve_upstream_host(host).await;
+        ip.map(|ip| SocketAddr::new(ip, port))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, format!("default-nameserver returned no address for {host}")))
+    }
+
+    async fn resolve_upstream_host(self: &Arc<Self>, host: &str) -> Option<IpAddr> {
+        // The dialer consults configured hosts even when the local DNS
+        // listener has use-hosts disabled.
+        if let Some((HostValue::Ips(ips), true)) = self.hosts.search(host, false) {
+            if let Some(ip) = ips.iter().find(|ip| ip.is_ipv4()).or_else(|| ips.first()) {
+                return Some(*ip);
+            }
+        }
+        let a = self.bootstrap_ip(host, TYPE_A);
+        if !self.general_ipv6 {
+            return a.await;
+        }
+        let aaaa = self.bootstrap_ip(host, TYPE_AAAA);
+        tokio::pin!(a, aaaa);
+        // Start AAAA even on a warm IPv4 hit. Mihomo waits for A and gives
+        // AAAA its configured grace period once A has completed.
+        let (ipv4, ipv6) = tokio::select! {
+            biased;
+            ipv6 = &mut aaaa => (a.await, ipv6),
+            ipv4 = &mut a => (ipv4, tokio::time::timeout(self.ipv6_timeout, aaaa).await.ok().flatten()),
+        };
+        ipv4.or(ipv6)
+    }
+
+    fn bootstrap_ip<'a>(self: &'a Arc<Self>, host: &'a str, qtype: u16) -> BoxFuture<'a, Option<IpAddr>> {
+        Box::pin(async move {
+            let message = self
+                .exchange_cached(host, qtype, Resolver::Bootstrap)
+                .await
+                .ok()?;
+            if message.rcode != 0 {
+                return None;
+            }
+            message
+                .ips()
+                .into_iter()
+                .find(|ip| ip.is_ipv4() == (qtype == TYPE_A))
+        })
     }
 
     async fn resolve_once(
@@ -3649,6 +3702,12 @@ tokio::task_local! {
     static DNS_QUERY_PATH: Vec<crate::dns::cache::Key>;
 }
 
+#[derive(Clone, Copy)]
+enum StreamTarget<'a> {
+    NamedProxy(&'a str),
+    Resolved(SocketAddr),
+}
+
 #[derive(Clone)]
 struct ExchangeContext {
     resolver: Arc<ResolverState>,
@@ -3722,34 +3781,28 @@ impl ExchangeContext {
         Ok(message)
     }
 
-    async fn exchange_once(&self, server: &NameServer, raw: &[u8]) -> Result<Vec<u8>, String> {
-        if server.net == NameServerNet::System {
-            return self.exchange_system(raw).await;
-        }
-        let addr = self
-            .resolve_server(server)
-            .await
-            .map_err(|e| format!("resolve upstream {}: {e}", server.address()))?;
-        self.exchange_to(server, addr, raw).await
-    }
-
-    // A proxy hop can itself require a DNS exchange. Erase this recursive
-    // future at the exchange boundary; DNS_QUERY_PATH guards logical loops.
-    fn exchange_to<'a>(
-        &'a self, server: &'a NameServer, addr: SocketAddr, raw: &'a [u8],
-    ) -> BoxFuture<'a, Result<Vec<u8>, String>> {
+    fn exchange_once<'a>(&'a self, server: &'a NameServer, raw: &'a [u8]) -> BoxFuture<'a, Result<Vec<u8>, String>> {
         Box::pin(async move {
             match server.net {
-                NameServerNet::Udp => self.exchange_udp(server, addr, raw).await,
-                NameServerNet::Tcp => self.exchange_tcp(server, addr, raw).await,
-                NameServerNet::Tls => self.exchange_tls(server, addr, raw).await,
-                NameServerNet::Quic => self.exchange_doq(server, addr, raw).await,
+                NameServerNet::System => self.exchange_system(raw).await,
+                NameServerNet::Rcode(_) => unreachable!("virtual RCODE uses a separate exchange"),
+                NameServerNet::Tcp | NameServerNet::Tls => {
+                    let target = self.stream_target(server).await?;
+                    self.exchange_framed(server, target, raw, server.net == NameServerNet::Tls).await
+                }
+                NameServerNet::Udp => {
+                    self.exchange_udp(server, self.resolve_server(server).await?, raw).await
+                }
+                NameServerNet::Quic => {
+                    self.exchange_doq(server, self.resolve_server(server).await?, raw).await
+                }
                 NameServerNet::Https if server.param("h3") == Some("true") => {
-                    self.exchange_doh_h3(server, addr, raw).await
+                    self.exchange_doh_h3(server, self.resolve_server(server).await?, raw).await
                 }
                 NameServerNet::Https if server.prefer_h3 && !server.plain_http && !server.respect_rules && server.proxy.is_none() => {
+                    let addr = self.resolve_server(server).await?;
                     let h3 = self.exchange_doh_h3(server, addr, raw);
-                    let https = self.exchange_doh(server, addr, raw);
+                    let https = self.exchange_doh(server, StreamTarget::Resolved(addr), raw);
                     tokio::pin!(h3, https);
                     tokio::select! {
                         result = &mut h3 => match result {
@@ -3762,10 +3815,23 @@ impl ExchangeContext {
                         },
                     }
                 }
-                NameServerNet::Https => self.exchange_doh(server, addr, raw).await,
-                NameServerNet::System | NameServerNet::Rcode(_) => unreachable!("virtual resolvers use a separate exchange"),
+                NameServerNet::Https => {
+                    self.exchange_doh(server, self.stream_target(server).await?, raw).await
+                }
             }
         })
+    }
+
+    async fn resolve_server(&self, server: &NameServer) -> Result<SocketAddr, String> {
+        self.resolver.resolve_upstream_addr(&server.host, server.port).await
+            .map_err(|error| format!("resolve upstream {}: {error}", server.address()))
+    }
+
+    async fn stream_target<'a>(&self, server: &'a NameServer) -> Result<StreamTarget<'a>, String> {
+        match server.named_route() {
+            Some(name) => Ok(StreamTarget::NamedProxy(name)),
+            None => self.resolve_server(server).await.map(StreamTarget::Resolved),
+        }
     }
 
     async fn exchange_system(&self, raw: &[u8]) -> Result<Vec<u8>, String> {
@@ -3812,66 +3878,19 @@ impl ExchangeContext {
         Err("no usable system DNS resolver responded".to_string())
     }
 
-    async fn resolve_server(&self, server: &NameServer) -> Result<SocketAddr, String> {
-        if let Ok(ip) = server.host.parse::<IpAddr>() {
-            return Ok(SocketAddr::new(ip, server.port));
-        }
-        let ip = self.resolve_upstream_host(&server.host).await;
-        ip.map(|ip| SocketAddr::new(ip, server.port))
-            .ok_or_else(|| "default-nameserver returned no address".to_string())
-    }
-
-    async fn resolve_upstream_host(&self, host: &str) -> Option<IpAddr> {
-        // The dialer consults configured hosts even when the local DNS
-        // listener has use-hosts disabled.
-        if let Some((HostValue::Ips(ips), true)) = self.resolver.hosts.search(host, false) {
-            if let Some(ip) = ips.iter().find(|ip| ip.is_ipv4()).or_else(|| ips.first()) {
-                return Some(*ip);
-            }
-        }
-        let a = self.bootstrap_ip(host, TYPE_A);
-        if !self.resolver.general_ipv6 {
-            return a.await;
-        }
-        let aaaa = self.bootstrap_ip(host, TYPE_AAAA);
-        tokio::pin!(a, aaaa);
-        // Start AAAA even on a warm IPv4 hit. Mihomo waits for A and gives
-        // AAAA its configured grace period once A has completed.
-        let (ipv4, ipv6) = tokio::select! {
-            biased;
-            ipv6 = &mut aaaa => (a.await, ipv6),
-            ipv4 = &mut a => (ipv4, tokio::time::timeout(self.resolver.ipv6_timeout, aaaa).await.ok().flatten()),
-        };
-        ipv4.or(ipv6)
-    }
-
-    fn bootstrap_ip<'a>(&'a self, host: &'a str, qtype: u16) -> BoxFuture<'a, Option<IpAddr>> {
-        Box::pin(async move {
-            let message = self
-                .resolver
-                .exchange_cached(host, qtype, Resolver::Bootstrap)
-                .await
-                .ok()?;
-            if message.rcode != 0 {
-                return None;
-            }
-            message
-                .ips()
-                .into_iter()
-                .find(|ip| ip.is_ipv4() == (qtype == TYPE_A))
-        })
-    }
-
     async fn stream_for(
         &self,
         server: &NameServer,
-        addr: SocketAddr,
+        target: StreamTarget<'_>,
     ) -> Result<RouteStreamBox, String> {
-        if let Some(name) = server.named_route() {
-            let route = self.route.as_ref().ok_or_else(|| "DNS named proxy route is unavailable".to_string())?;
-            return route.connect_named_resolved(name, &server.host, addr)
-                .await.map_err(|error| format!("route upstream via {name}: {error}"));
-        }
+        let addr = match target {
+            StreamTarget::NamedProxy(name) => {
+                let route = self.route.as_ref().ok_or("DNS named proxy route is unavailable")?;
+                return route.connect_named(name, &server.host, server.port).await
+                    .map_err(|error| format!("route upstream via {name}: {error}"));
+            }
+            StreamTarget::Resolved(addr) => addr,
+        };
         if server.routed_by_rules() {
             let route = self
                 .route
@@ -3919,40 +3938,22 @@ impl ExchangeContext {
             }
             if parse_message(response)?.truncated {
                 drop(socket);
-                let tcp_addr = self.resolve_server(server).await?;
-                return self.exchange_tcp(server, tcp_addr, raw).await;
+                let target = self.stream_target(server).await?;
+                return self.exchange_framed(server, target, raw, false).await;
             }
             buf.truncate(read);
             return Ok(buf);
         }
     }
 
-    async fn exchange_tcp(
-        &self,
-        server: &NameServer,
-        addr: SocketAddr,
-        raw: &[u8],
-    ) -> Result<Vec<u8>, String> {
-        self.exchange_framed(server, addr, raw, false).await
-    }
-
-    async fn exchange_tls(
-        &self,
-        server: &NameServer,
-        addr: SocketAddr,
-        raw: &[u8],
-    ) -> Result<Vec<u8>, String> {
-        self.exchange_framed(server, addr, raw, true).await
-    }
-
     async fn exchange_framed(
         &self,
         server: &NameServer,
-        addr: SocketAddr,
+        target: StreamTarget<'_>,
         raw: &[u8],
         tls: bool,
     ) -> Result<Vec<u8>, String> {
-        let key = StreamKey::for_server(server, addr, tls);
+        let key = StreamKey::for_server(server, target, tls);
         if let Some(mut stream) = key.as_ref().and_then(|key| self.resolver.streams.take(key)) {
             // A peer may have closed a previously idle connection.
             if let Ok(response) = framed_round_trip(&mut stream, raw).await {
@@ -3962,7 +3963,7 @@ impl ExchangeContext {
                 return Ok(response);
             }
         }
-        let mut stream = self.stream_for(server, addr).await?;
+        let mut stream = self.stream_for(server, target).await?;
         if tls {
             stream = self.wrap_dns_tls(stream, server).await?;
         }

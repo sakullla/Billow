@@ -1784,13 +1784,18 @@ impl EngineRoute {
         port: u16,
         addr: Option<SocketAddr>,
     ) -> io::Result<RouteStreamBox> {
+        // DNSDialer lets stream proxies resolve a domain remotely. A direct
+        // or L3 leaf needs a numeric destination from the bootstrap resolver.
+        let resolve = || async {
+            match addr {
+                Some(addr) => Ok(addr),
+                None => self.dns()?.resolve_upstream_addr(host, port).await,
+            }
+        };
         outbound::with_tcp_settings(self.config.tcp_keepalive, self.config.tcp_concurrent, async {
             match selected {
                 Selected::Direct => {
-                    let stream = match addr {
-                        Some(addr) => outbound::connect_bound(addr).await?,
-                        None => outbound::connect_bound_str(host, port).await?,
-                    };
+                    let stream = outbound::connect_bound(resolve().await?).await?;
                     let _ = stream.set_nodelay(true);
                     let stream: RouteStreamBox = Box::new(stream);
                     Ok(stream)
@@ -1798,16 +1803,10 @@ impl EngineRoute {
                 Selected::Proxy { proxy, .. } => {
                     let chain = self.groups()?.proxy_chain(&proxy, NetworkKind::Tcp).map_err(io::Error::other)?;
                     let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
-                    // Mihomo's DNSDialer clears the hostname for L3 outbounds
-                    // so their local resolver cannot re-enter the main DNS path.
-                    let host = match (addr, &proxy.protocol) {
-                        (Some(addr), Protocol::Direct
-                            | Protocol::Masque(_)
-                            | Protocol::Wireguard(_)
-                            | Protocol::OpenVpn(_)
-                            | Protocol::Tailscale(_)
-                            | Protocol::Zerotier(_)
-                            | Protocol::Easytier(_)) => addr.ip().to_string(),
+                    let host = match &proxy.protocol {
+                        Protocol::Direct | Protocol::Masque(_) | Protocol::Wireguard(_)
+                        | Protocol::OpenVpn(_) | Protocol::Tailscale(_) | Protocol::Zerotier(_)
+                        | Protocol::Easytier(_) => resolve().await?.ip().to_string(),
                         _ => host.to_owned(),
                     };
                     let dns = self.dns()?;

@@ -20,6 +20,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import dgram from 'node:dgram'
 import { writeFile, readFile, mkdir, mkdtemp, rm, copyFile } from 'node:fs/promises'
 import net from 'node:net'
+import http from 'node:http'
 import http2 from 'node:http2'
 import { once } from 'node:events'
 import { createInterface } from 'node:readline'
@@ -483,7 +484,10 @@ function associateUdp(control, allowedPorts, counters) {
 /** Local SOCKS5 peer that records the destination for CONNECT and UDP. */
 function startSocks5(allowedPorts) {
   const counters = { connects: 0, target: '', datagrams: 0, udpTarget: '' }
+  const clients = new Set()
   const server = net.createServer((socket) => {
+    clients.add(socket)
+    socket.once('close', () => clients.delete(socket))
     let stage = 'greeting'
     let buffered = Buffer.alloc(0)
     const onData = (chunk) => {
@@ -538,6 +542,8 @@ function startSocks5(allowedPorts) {
           upstream.pipe(socket)
           socket.pipe(upstream)
         })
+        socket.once('close', () => upstream.destroy())
+        upstream.once('close', () => socket.destroy())
         upstream.on('error', () => socket.destroy())
         socket.on('error', () => upstream.destroy())
       }
@@ -550,10 +556,34 @@ function startSocks5(allowedPorts) {
       resolveServer({
         port: server.address().port,
         counters,
-        close: () => new Promise((done) => { server.close(done) }),
+        close: () => new Promise((done) => {
+          server.close(done)
+          for (const socket of clients) socket.destroy()
+        }),
       })
     })
   })
+}
+
+async function startHttpProxy(dnsPort) {
+  const counters = { connects: 0, target: '' }
+  const server = http.createServer()
+  server.on('connect', (request, client, head) => {
+    if (request.url !== `${routedHost}:${dnsPort}`) return client.destroy()
+    counters.connects += 1
+    counters.target = request.url
+    const upstream = net.connect(dnsPort, '127.0.0.1', () => {
+      client.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+      if (head.length) upstream.write(head)
+      client.pipe(upstream).pipe(client)
+    })
+    upstream.on('error', () => client.destroy())
+    client.on('error', () => upstream.destroy())
+    client.once('close', () => upstream.destroy())
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  return { port: server.address().port, counters, close: () => new Promise((done) => server.close(done)) }
 }
 
 /// HTTP echo with a fixed Content-Length, matching `openTunnel.write` (which
@@ -740,7 +770,7 @@ const fallbackAnswers = {
 }
 
 function needsController(item) {
-  return item.providerUpdate || item.queries?.some((q) => q.cacheOperation)
+  return item.providerUpdate || item.queries?.some((q) => q.cacheOperation || q.selectGroup)
 }
 
 function formatDns(caseDef, fixtures, trustPem) {
@@ -901,7 +931,84 @@ const bootstrapCache = {
 }
 const tcpWithSeed = (f, host) => [`tcp://${host}:${f.tcp.port}#disable-reuse=true`]
 const positiveAnswers = (answers) => answers.every((a) => rcodeAnswer(a, 0) && a.answers.length === 1)
+const namedStream = {
+  ...bootstrapCache, proxies: [packetProxy], queries: ['tcp.test'],
+  defaultNameservers: (f) => [`udp://127.0.0.1:${f.bootstrapEmptyV4.port}`],
+}
+const namedTcp = (group) => (f) => [`tcp://${routedHost}:${f.tcp.port}#${group}&disable-reuse=true`]
+const usedRemoteName = (c) => c.bootstrapEmptyV4A === 0 && c.socks === 1 && c.socksTarget === routedHost
 const cases = [
+  ...[
+    ['tcp', namedTcp('relay'), (a, c) => routedTcpAnswer(a) && c.tcp === 1],
+    ['dot', (f) => [`tls://${routedHost}:${f.dot.port}#relay&name-cert-verify=localhost`],
+      (a, c) => routedTcpAnswer(a) && c.dot === 1 && c.dotServername === routedHost],
+    ['doh', (f) => [`https://${routedHost}:${f.doh.port}/dns-query#relay&name-cert-verify=localhost`],
+      (a, c) => routedTcpAnswer(a) && c.doh === 1 && c.dohServername === routedHost && c.dohAuthority.startsWith(routedHost + ':')],
+    ['h2', (f) => [`https://${routedHost}:${f.h2.port}/dns-query#relay&name-cert-verify=localhost`],
+      (a, c) => h2Answer(a) && c.h2.queries === 1 && c.h2.servername === routedHost && c.h2.authority.startsWith(routedHost + ':')],
+  ].map(([kind, nameservers, received]) => ({
+    ...namedStream, id: 'named-stream-remote-name-' + kind, trustCa: true, nameservers,
+    expect: ([a], c) => usedRemoteName(c) && received(a, c),
+  })),
+  {
+    ...namedStream, id: 'named-stream-http-connect', nameservers: namedTcp('http-relay'),
+    proxies: ['{name: http-relay, type: http, server: 127.0.0.1, port: {{httpProxy}}}'],
+    expect: ([a], c) => routedTcpAnswer(a) && c.bootstrapEmptyV4A === 0 && c.httpProxy.connects === 1
+      && c.httpProxy.target.startsWith(routedHost + ':') && c.tcp === 1,
+  },
+  {
+    ...namedStream, id: 'named-stream-proxy-endpoint-dns', nameservers: namedTcp('relay'),
+    proxies: [packetProxy.replace('127.0.0.1', 'loop.test')], proxyServerNameservers: udpNameserver,
+    expect: ([a], c) => routedTcpAnswer(a) && usedRemoteName(c) && c.mainA === 1,
+  },
+  {
+    ...namedStream, id: 'named-stream-policy-overrides-rules', respectRules: true, rules: ['MATCH,REJECT'],
+    nameservers: udpNameserver, policy: (f) => ({ 'tcp.test': namedTcp('outer')(f) }),
+    groups: [{ name: 'outer', type: 'select', proxies: ['inner'] }, { name: 'inner', type: 'select', proxies: ['relay'] }],
+    proxyServerNameservers: udpNameserver,
+    expect: ([a], c) => routedTcpAnswer(a) && usedRemoteName(c) && c.main === 0,
+  },
+  ...['DIRECT', 'local'].map((leaf) => ({
+    ...namedStream, id: 'named-stream-local-' + leaf, defaultNameservers: localBootstrap,
+    proxies: ['{name: local, type: direct}'], nameservers: namedTcp('choice'),
+    groups: [{ name: 'choice', type: 'select', proxies: [leaf] }],
+    expect: ([a], c) => routedTcpAnswer(a) && c.bootstrapA === 1 && c.tcp === 1 && c.socks === 0,
+  })),
+  {
+    ...namedStream, id: 'named-stream-selector-switch', defaultNameservers: localBootstrap, nameservers: namedTcp('choice'),
+    groups: [{ name: 'choice', type: 'select', proxies: ['relay', 'DIRECT', 'REJECT'] }],
+    queries: [['a.test', 'relay'], ['tcp.test', 'DIRECT'], ['dot.test', 'REJECT'], ['doh.test', 'relay']]
+      .map(([name, leaf]) => ({ name, type: TYPE.A, selectGroup: { group: 'choice', leaf } })),
+    expect: (answers) => answers.length === 4 && answers.every((a, i) =>
+      rcodeAnswer(a, [0, 0, 2, 0][i]) && a.route.socks === [1, 1, 1, 2][i]
+      && a.route.bootstrap === [0, 1, 1, 1][i] && a.route.tcp === [1, 2, 2, 3][i]),
+  },
+  {
+    ...namedStream, id: 'named-stream-reject-without-bootstrap', nameservers: namedTcp('REJECT'),
+    expect: ([a], c) => rcodeAnswer(a, 2) && c.bootstrapEmptyV4A === 0 && c.socks === 0 && c.tcp === 0,
+  },
+  {
+    ...namedStream, id: 'named-stream-reject-certificate', trustCa: true,
+    nameservers: (f) => [`https://${routedHost}:${f.h2.port}/dns-query#relay&name-cert-verify=wrong.invalid`],
+    expect: ([a], c) => rcodeAnswer(a, 2) && c.bootstrapEmptyV4A === 0 && c.socks > 0
+      && c.socksTarget === routedHost && c.h2.queries === 0,
+  },
+  {
+    ...namedStream, id: 'named-stream-truncated-udp', defaultNameservers: localBootstrap,
+    nameservers: (f) => [`udp://${routedHost}:${f.tcp.port}#relay`],
+    expect: ([a], c) => routedTcpAnswer(a) && c.bootstrapA === 1 && relayedUdp(c) && c.truncated === 1
+      && c.socks === 1 && c.socksTarget === routedHost && c.tcp === 1,
+  },
+  ...[
+    ['rules', namedTcp('RULES')],
+    ['udp', (f) => [`udp://${routedHost}:${f.main.port}#relay`]],
+    ['doq', (f) => [`quic://${routedHost}:${f.quic.port}#relay`]],
+    ['h3', (f) => [`https://${routedHost}:${f.quic.port}/dns-query#relay&h3=true`]],
+  ].map(([kind, nameservers]) => ({
+    ...namedStream, id: 'named-stream-bootstrap-required-' + kind, nameservers, quic: kind === 'doq' || kind === 'h3',
+    rules: ['MATCH,relay'], proxyServerNameservers: udpNameserver,
+    expect: ([a], c) => rcodeAnswer(a, 2) && c.bootstrapEmptyV4A > 0 && c.socks === 0 && c.socksUdp === 0,
+  })),
   ...[false, true].flatMap((routed) => ['reuse', 'flush', 'reload'].map((operation) => ({
     ...bootstrapCache,
     id: 'bootstrap-cache-' + (routed ? 'routed-' : 'direct-') + operation,
@@ -1692,6 +1799,7 @@ function fill(template, context) {
   return template
     .replaceAll('{{mixed}}', String(context.mixedPort))
     .replaceAll('{{dns}}', String(context.dnsPort))
+    .replaceAll('{{httpProxy}}', String(context.httpProxyPort))
     .replaceAll('{{controller}}', String(context.controllerPort))
 }
 
@@ -1772,6 +1880,14 @@ async function runEngine(engine, binary, item, fixtures, dir, context, trustPem)
           await new Promise((done) => setTimeout(done, spec.delayMs))
           result.beforeDelayedQuery = fixtures.recovery.counters.queries
         }
+        if (spec.selectGroup) {
+          const { group, leaf } = spec.selectGroup
+          const response = await fetch(`http://127.0.0.1:${context.controllerPort}/proxies/${encodeURIComponent(group)}`, {
+            method: 'PUT', signal: AbortSignal.timeout(5000), headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ name: leaf }),
+          })
+          if (!response.ok) throw new Error(`${engine} select ${group}/${leaf} returned ${response.status}`)
+        }
         if (spec.cacheOperation) {
           const reload = spec.cacheOperation === 'reload'
           const path = reload ? '/configs?force=true' : '/cache/dns/flush'
@@ -1789,7 +1905,9 @@ async function runEngine(engine, binary, item, fixtures, dir, context, trustPem)
           if (!response.ok) throw new Error(`${engine} rule provider update failed: ${response.status}`)
         }
         const answer = await queryDns(context.dnsPort, spec.name, spec.type, item.queryTimeoutMs ?? 8000)
-        return { name: spec.name, type: spec.type, ...answer }
+        return { name: spec.name, type: spec.type, ...answer, ...(spec.selectGroup && { route: {
+          socks: fixtures.socks.counters.connects, bootstrap: fixtures.bootstrap.counters.aQueries, tcp: fixtures.tcp.counters.queries,
+        } }) }
       }
       for (const query of item.queries) {
         if (query.connectHost) {
@@ -1825,6 +1943,7 @@ async function runEngine(engine, binary, item, fixtures, dir, context, trustPem)
       dohServername: fixtures.doh.counters.servername,
       dohAuthority: fixtures.doh.counters.authority,
       dohId: fixtures.doh.counters.id,
+      httpProxy: { ...fixtures.httpProxy.counters },
       socks: fixtures.socks.counters.connects,
       socksTarget: fixtures.socks.counters.target,
       socksUdp: fixtures.socks.counters.datagrams,
@@ -1947,6 +2066,7 @@ async function main() {
     socks: await startSocks5(() => [fixtures.main.port, fixtures.truncated.port, fixtures.stray.port, fixtures.quic?.port]),
     echo: await startEchoServer(),
   }
+  fixtures.httpProxy = await startHttpProxy(fixtures.tcp.port)
   fixtures.truncated = await startUdpDns(() => ({ truncated: true }), fixtures.tcp.port)
   const sandbox = await mkdtemp(join(tmpdir(), 'billow-t22-diff-'))
   const results = []
@@ -1977,6 +2097,7 @@ async function main() {
             dnsPort: await reserveMixedPort(),
             controllerPort: needsController(item) ? await reserveMixedPort() : null,
             socksPort: fixtures.socks.port,
+            httpProxyPort: fixtures.httpProxy.port,
             mmdbDir: args.mmdbDir,
           }
           // Counters are per-run for the cases that depend on them.
@@ -2075,7 +2196,7 @@ async function main() {
     console.log(JSON.stringify(summary))
     process.exitCode = report.exitOk ? 0 : 1
   } finally {
-    for (const fixture of Object.values(fixtures)) await fixture.close()
+    await Promise.all(Object.values(fixtures).map((fixture) => fixture.close()))
     await rm(sandbox, { recursive: true, force: true }).catch(() => null)
     await rm(certDir, { recursive: true, force: true }).catch(() => null)
   }

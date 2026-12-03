@@ -73,6 +73,12 @@
     "cases": ["doh-rejects-mismatched-response-id", "h3-rejects-mismatched-response-id", "doh-bootstrap-restores-transaction-id", "h3-bootstrap-restores-transaction-id", "doq-bootstrap-restores-transaction-id"]
   },
   {
+    "id": "behavior/dns-named-stream-proxy",
+    "source": "tunnel/dns_dialer.go",
+    "verification": "Observe the bootstrap resolver, SOCKS and HTTP CONNECT targets, DNS responses and TLS identities for a proxy-only upstream. Switch a live group between a proxy, DIRECT and REJECT, then verify the numeric-address requirements of UDP, RULES, DoQ and forced HTTP/3.",
+    "cases": ["named-stream-remote-name-tcp", "named-stream-remote-name-dot", "named-stream-remote-name-doh", "named-stream-remote-name-h2", "named-stream-http-connect", "named-stream-proxy-endpoint-dns", "named-stream-policy-overrides-rules", "named-stream-local-DIRECT", "named-stream-local-local", "named-stream-selector-switch", "named-stream-reject-without-bootstrap", "named-stream-reject-certificate", "named-stream-truncated-udp", "named-stream-bootstrap-required-rules", "named-stream-bootstrap-required-udp", "named-stream-bootstrap-required-doq", "named-stream-bootstrap-required-h3"]
+  },
+  {
     "id": "behavior/dns-bootstrap-cache",
     "source": "dns/resolver.go",
     "verification": "Count bootstrap and application DNS requests during reuse, flush, reload, concurrent misses, stale refresh, negative caching, LRU and ARC eviction, IPv6-only lookup, hosts overrides and encrypted bootstrap transports",
