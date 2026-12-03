@@ -16,12 +16,12 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
 mod files;
+mod http_body;
 mod refresh;
 use files::Source;
 use refresh::{Kind, Refresh, Stamp, Transfer, Trigger};
 
 use self::cache_io::{InstalledCaches, StagedCache, write_http_cache};
-use flate2::read::MultiGzDecoder;
 
 use crate::config::{
     Config, ConfigError, GeodataRequirements, ProviderVehicle, ProxyOverride,
@@ -395,6 +395,14 @@ pub(crate) struct ReloadCaches {
 }
 
 impl ReloadCaches {
+    pub(crate) fn download_geo(&mut self, path: PathBuf, url: &str, tls: &Arc<ClientTls>) -> Result<PathBuf, ConfigError> {
+        let (stage, temporary) = StagedCache::download_geo(path, url, tls)
+            .map_err(|e| ConfigError::Unsupported(format!("cannot prepare GEO database: {e}")))?;
+        self.writes.push(stage);
+        self.uses_cache = true;
+        Ok(temporary)
+    }
+
     pub(crate) fn install(self) -> Result<InstalledCaches, ConfigError> {
         InstalledCaches::install(self.writes).map_err(ConfigError::Unsupported)
     }
@@ -1520,10 +1528,23 @@ fn http_get_inner(
     size_limit: Option<u64>,
     transfer: Option<&Transfer>,
 ) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    http_get_into(url, headers, tls, size_limit, transfer, &mut body)?;
+    Ok(body)
+}
+
+fn http_get_into(
+    url: &str,
+    headers: &[(String, String)],
+    tls: &Arc<ClientTls>,
+    size_limit: Option<u64>,
+    transfer: Option<&Transfer>,
+    destination: &mut dyn Write,
+) -> Result<(), String> {
     let mut current = url.to_string();
     for _ in 0..6 {
         let parsed = parse_url(&current)?;
-        let (status, response_headers, body) = http_request(&parsed, headers, tls, size_limit, transfer)?;
+        let (status, response_headers) = http_request(&parsed, headers, tls, size_limit, transfer, destination)?;
         if (300..400).contains(&status) {
             let location = response_headers
                 .iter()
@@ -1552,7 +1573,7 @@ fn http_get_inner(
         if status != 200 {
             return Err(format!("provider url {current} returned HTTP {status}"));
         }
-        return Ok(body);
+        return Ok(());
     }
     Err(format!("provider url {url} redirected more than 5 times"))
 }
@@ -1563,8 +1584,9 @@ fn http_request(
     tls: &Arc<ClientTls>,
     size_limit: Option<u64>,
     transfer: Option<&Transfer>,
-) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
-    const DEFAULT_BODY_BUDGET: u64 = 64 * 1024 * 1024;
+    destination: &mut dyn Write,
+) -> Result<(u16, Vec<(String, String)>), String> {
+    use http_body::DEFAULT_BODY_BUDGET;
 
     let addr = format!("{}:{}", url.host, url.port);
     let socket: SocketAddr = addr
@@ -1650,7 +1672,7 @@ fn http_request(
         }
     }
     if status != 200 {
-        return Ok((status, response_headers, Vec::new()));
+        return Ok((status, response_headers));
     }
     let header = |name: &str| {
         response_headers
@@ -1666,7 +1688,7 @@ fn http_request(
     };
     let decode_gzip = automatic_gzip && gzip;
     // A negotiated gzip body is decoded before the provider's size-limit is
-    // applied. Bound the separate compressed transfer before allocating it.
+    // applied. Bound the compressed transfer independently of the output.
     let wire_limit = if decode_gzip {
         Some(DEFAULT_BODY_BUDGET)
     } else if gzip {
@@ -1674,62 +1696,19 @@ fn http_request(
     } else {
         size_limit
     };
-    let check_wire_limit = |len, limit| {
-        if decode_gzip && len as u64 > DEFAULT_BODY_BUDGET {
-            return Err(format!("{addr}: gzip transfer exceeds {DEFAULT_BODY_BUDGET} bytes"));
-        }
-        check_limit(len, limit)
+    let chunked = header("transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked"));
+    let length = header("content-length");
+    let mut write_body = |destination: &mut dyn Write| {
+        http_body::copy(&mut conn, destination, &addr, chunked, length.as_deref(), wire_limit, decode_gzip)
     };
-    let mut body = Vec::new();
-    if header("transfer-encoding").is_some_and(|value| value.eq_ignore_ascii_case("chunked")) {
-        loop {
-            let size_line = read_line(&mut conn, &addr)?;
-            let size = usize::from_str_radix(size_line.split(';').next().unwrap_or("").trim(), 16)
-                .map_err(|e| format!("{addr}: chunk size {size_line:?}: {e}"))?;
-            if size == 0 {
-                // Trailer lines end with an empty line.
-                while !read_line(&mut conn, &addr)?.is_empty() {}
-                break;
-            }
-            let start = body.len();
-            let end = start.checked_add(size).ok_or_else(|| format!("{addr}: invalid chunk size"))?;
-            check_wire_limit(end, wire_limit)?;
-            body.resize(end, 0);
-            conn.read_exact(&mut body[start..])
-                .map_err(|e| format!("{addr}: chunk body: {e}"))?;
-            let mut crlf = [0u8; 2];
-            conn.read_exact(&mut crlf)
-                .map_err(|e| format!("{addr}: chunk terminator: {e}"))?;
-            if crlf != *b"\r\n" {
-                return Err(format!("{addr}: invalid chunk terminator"));
-            }
-        }
-    } else if let Some(length) = header("content-length") {
-        let length = length
-            .parse::<usize>()
-            .map_err(|e| format!("{addr}: content-length {length:?}: {e}"))?;
-        check_wire_limit(length, wire_limit)?;
-        body.resize(length, 0);
-        conn.read_exact(&mut body)
-            .map_err(|e| format!("{addr}: body: {e}"))?;
-    } else {
-        let budget = wire_limit.unwrap_or(DEFAULT_BODY_BUDGET);
-        conn.take(budget.saturating_add(1))
-            .read_to_end(&mut body)
-            .map_err(|e| format!("{addr}: body: {e}"))?;
-        check_wire_limit(body.len(), Some(budget))?;
-    }
     if decode_gzip {
-        let budget = size_limit.unwrap_or(DEFAULT_BODY_BUDGET);
-        let mut decoded = Vec::new();
-        MultiGzDecoder::new(body.as_slice())
-            .take(budget.saturating_add(1))
-            .read_to_end(&mut decoded)
-            .map_err(|e| format!("{addr}: decode provider gzip body: {e}"))?;
-        check_limit(decoded.len(), Some(budget))?;
-        body = decoded;
+        let mut gzip = http_body::gzip_writer(destination, size_limit.unwrap_or(DEFAULT_BODY_BUDGET));
+        write_body(&mut gzip).map_err(|e| format!("{addr}: decode provider gzip body: {e}"))?;
+        gzip.finish().map_err(|e| format!("{addr}: decode provider gzip body: {e}"))?;
+    } else {
+        write_body(destination)?;
     }
-    Ok((status, response_headers, body))
+    Ok((status, response_headers))
 }
 
 fn read_line(conn: &mut Conn, addr: &str) -> Result<String, String> {
@@ -1943,7 +1922,7 @@ mod cache_io {
             Self(path.with_extension(uuid::Uuid::new_v4().to_string()))
         }
 
-        fn write(path: &Path, bytes: &[u8]) -> io::Result<Self> {
+        fn create(path: &Path) -> io::Result<(Self, fs::File)> {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -1955,7 +1934,7 @@ mod cache_io {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(0o600);
             }
-            let mut file = match options.open(&temporary.0) {
+            let file = match options.open(&temporary.0) {
                 Ok(file) => file,
                 Err(error) => {
                     // No file was created by us.
@@ -1963,6 +1942,11 @@ mod cache_io {
                     return Err(error);
                 }
             };
+            Ok((temporary, file))
+        }
+
+        fn write(path: &Path, bytes: &[u8]) -> io::Result<Self> {
+            let (temporary, mut file) = Self::create(path)?;
             file.write_all(bytes)?;
             Ok(temporary)
         }
@@ -2039,6 +2023,21 @@ mod cache_io {
     }
 
     impl StagedCache {
+        pub(super) fn download_geo(
+            path: PathBuf,
+            url: &str,
+            tls: &std::sync::Arc<super::ClientTls>,
+        ) -> io::Result<(Self, PathBuf)> {
+            let (temporary, mut file) = TemporaryCache::create(&path)?;
+            super::http_get_into(url, &[], tls, Some(128 * 1024 * 1024), None, &mut file)
+                .map_err(io::Error::other)?;
+            drop(file);
+            let mut hash = Sha256::new();
+            io::copy(&mut fs::File::open(&temporary.0)?, &mut hash)?;
+            let location = temporary.0.clone();
+            Ok((Self { path, replacement: Some(Ok(temporary)), digest: hash.finalize().into(), required: true }, location))
+        }
+
         pub(crate) fn new(path: PathBuf, bytes: &[u8], required: bool) -> io::Result<Self> {
             let replacement = match TemporaryCache::write(&path, bytes) {
                 Err(error) if required => return Err(error),

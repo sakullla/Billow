@@ -1669,6 +1669,9 @@ fn configs_json(runtime: &crate::engine::RuntimeSnapshot, tun_enabled: bool) -> 
     object.insert("geodata-loader".into(), json!(config.geodata_loader));
     object.insert("geosite-matcher".into(), json!(config.geosite_matcher));
     object.insert("geo-auto-update".into(), json!(config.geo_auto_update));
+    object.insert("geo-update-interval".into(), json!(config.geo_update_interval));
+    let urls = &config.geox_url;
+    object.insert("geox-url".into(), json!({"geo-ip": urls.geoip, "geo-site": urls.geosite, "mmdb": urls.mmdb, "asn": urls.asn}));
     Value::Object(object)
 }
 

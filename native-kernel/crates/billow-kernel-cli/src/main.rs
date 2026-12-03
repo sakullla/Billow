@@ -24,7 +24,7 @@ struct Args {
     /// Override the mixed listener port (diagnostic; recorded in the identity).
     #[arg(long)]
     port: Option<u16>,
-    /// Directory with geodata (GeoSite.dat, GeoIP.dat or Country.mmdb, ASN.mmdb).
+    /// Directory with GeoSite.dat, GeoIP.dat or Country.mmdb, and ASN.mmdb. Defaults to the configuration directory.
     #[arg(long, alias = "geodata-dir")]
     geosite_dir: Option<PathBuf>,
     /// Per-direction copy buffer in bytes.
@@ -81,7 +81,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn real_main(args: Args) -> Result<ExitCode, String> {
+fn real_main(mut args: Args) -> Result<ExitCode, String> {
     let yaml = std::fs::read_to_string(&args.config)
         .map_err(|e| format!("[invalid_yaml] {}: {e}", args.config.display()))?;
     // Relative provider paths resolve against the configuration file's
@@ -93,6 +93,7 @@ fn real_main(args: Args) -> Result<ExitCode, String> {
         .filter(|parent| !parent.as_os_str().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
+    args.geosite_dir.get_or_insert_with(|| base_dir.clone());
     #[cfg(unix)]
     if !args.check {
         raise_open_file_limit(args.max_sessions);

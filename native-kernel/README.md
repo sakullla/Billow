@@ -333,8 +333,7 @@ are handled explicitly: for the desktop Rust engine the `tun` block is kept
 (T34 creates the device) and loads with `--check`; the Android/iOS artifact has
 it stripped and the Android fd arrives as `--tun-fd`; a `tun` block that reaches
 the loader is validated strictly, and only a launch with `--tun` (feature
-`desktop-tun`) creates a device, `geox-url` is
-recorded with a warning, `port: 0`/`socks-port: 0`/`redir-port: 0`/
+`desktop-tun`) creates a device, `geox-url` selects the database sources, `port: 0`/`socks-port: 0`/`redir-port: 0`/
 `tproxy-port: 0` are inert disabled listeners,
 `tcp-concurrent`, `find-process-mode: off` and the global keep-alive keys are
 accepted with a warning that their tuning is not applied, the controller keys
@@ -1322,7 +1321,13 @@ cargo run -p billow-kernel-cli -- <config.yaml> [--port N] [--geosite-dir DIR] \
     [--select GROUP=MEMBER]... [--probe-groups] [--wait-ms N] [--print-groups] [--check]
 ```
 
-`--geosite-dir` (alias `--geodata-dir`) is the geodata directory. Relative
+The standalone CLI uses the configuration directory for geodata by default.
+`--geosite-dir` (alias `--geodata-dir`) selects a separate directory. At startup
+and on profile reload, the kernel fetches missing or unreadable databases used
+by the configuration. The `geoip`, `geosite`, `mmdb` and `asn` entries in
+`geox-url` override their respective Mihomo default URLs. Downloads stream to
+temporary files and the runtime validates the replacements before committing them.
+Existing usable databases support offline starts. `--check` uses local data. Relative
 provider paths resolve against the configuration file's directory (and must
 stay under it or `SAFE_PATHS`), never the process cwd. `--check` validates the
 configuration, local providers, geodata, DNS policies and proxy groups. It

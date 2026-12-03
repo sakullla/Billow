@@ -855,7 +855,7 @@ impl Kernel {
         limits: Limits,
         options: &KernelOptions,
     ) -> Result<(Kernel, Vec<String>), StartError> {
-        let (runtime, warnings, _) = build_runtime(
+        let (runtime, warnings, caches) = build_runtime(
             loaded,
             &geodata_dir,
             &base_dir,
@@ -896,6 +896,13 @@ impl Kernel {
             Err(error) => {
                 supervisor_runtime.shutdown_background();
                 return Err(error);
+            }
+        };
+        let installed_caches = match caches.install() {
+            Ok(installed) => installed,
+            Err(error) => {
+                supervisor_runtime.shutdown_background();
+                return Err(error.into());
             }
         };
         let local = listeners.listen_addr();
@@ -961,6 +968,7 @@ impl Kernel {
             instance = %identity.uuid, pid = identity.pid, version = VERSION, listen = %local,
             "billow-kernel started; {}", config.feature_summary()
         );
+        installed_caches.commit();
         Ok((kernel, warnings))
     }
 
@@ -1223,7 +1231,7 @@ fn build_runtime(
 
     // 1. Read every provider vehicle. The payloads decide which geodata files
     //    are needed (a classical provider may use GEOSITE/GEOIP).
-    let (prepared, caches) = crate::provider::prepare_for(&config, base_dir, &tls, mode)?;
+    let (prepared, mut caches) = crate::provider::prepare_for(&config, base_dir, &tls, mode)?;
     warnings.extend(prepared.warnings.iter().cloned());
     let requirements = prepared.requirements.clone();
     // 2. Load only the referenced geodata. A missing file is a named error.
@@ -1239,13 +1247,16 @@ fn build_runtime(
                     .to_string(),
             ))
         })?;
-        Arc::new(crate::geodata::Geodata::load(
+        Arc::new(crate::geodata::Geodata::load_resources(
             dir,
             crate::provider::geodata_source(&config),
             !requirements.geosite_keys.is_empty(),
             requirements.geoip,
             requirements.asn,
             &requirements.geosite_keys,
+            (mode != Preparation::Check).then_some(crate::geodata::GeoDownload {
+                urls: &config.geox_url, tls: &tls, caches: &mut caches,
+            }),
         )?)
     };
     // 3. Compile provider snapshots, then the rule list that references them.

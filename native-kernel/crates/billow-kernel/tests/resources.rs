@@ -382,6 +382,7 @@ fn classical_provider_names_unsupported_rule_types_instead_of_dropping_them() {
 // ---------------------------------------------------------------------------
 
 struct ServerState {
+    requests: usize,
     status: u16,
     body: Vec<u8>,
     encoding: Option<&'static str>,
@@ -397,6 +398,7 @@ impl TestServer {
         let listener = TcpListener::bind("127.0.0.1:0").expect("server bind");
         let port = listener.local_addr().unwrap().port();
         let state = Arc::new(Mutex::new(ServerState {
+            requests: 0,
             status: 200,
             body: body.as_bytes().to_vec(),
             encoding: None,
@@ -410,7 +412,8 @@ impl TestServer {
                     let mut buffer = [0u8; 8192];
                     let _ = stream.read(&mut buffer);
                     let (status, body, encoding) = {
-                        let state = state.lock().unwrap();
+                        let mut state = state.lock().unwrap();
+                        state.requests += 1;
                         (state.status, state.body.clone(), state.encoding)
                     };
                     let reason = if status == 200 { "OK" } else { "FAIL" };
@@ -1130,6 +1133,80 @@ rules:
     assert_eq!(eval(&source_kernel, &from_loopback), Action::Reject);
     assert_eq!(eval(&source_kernel, &from_private), Action::Direct);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn geo_repair_commits_validated_files_only_after_successful_start_or_reload() {
+    let dir = temp_dir("geo-repair");
+    let site = dir.join("geosite.dat");
+    std::fs::write(&site, b"damaged").unwrap();
+    let sites = TestServer::start("");
+    sites.set_gzip(gzip_bytes(&geosite_dat()));
+    let countries = TestServer::start("invalid");
+    let yaml = format!("mixed-port: {}\ngeodata-mode: true\ngeox-url: {{geosite: http://127.0.0.1:{}/sites, geoip: http://127.0.0.1:{}/ip}}\nrules: ['GEOSITE,test,REJECT','GEOIP,zz,REJECT','MATCH,DIRECT']\n",
+        free_port(), sites.port, countries.port);
+    let loaded = billow_kernel::load_config(&yaml, "test").unwrap();
+    let start = || Kernel::start_with_dir(&loaded, Some(dir.clone()), dir.clone(), Limits::default());
+    assert!(start().is_err());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    assert_eq!(std::fs::read(&site).unwrap(), b"damaged");
+
+    countries.set_gzip(gzip_bytes(&geoip_dat()));
+    let requests = || (sites.state.lock().unwrap().requests, countries.state.lock().unwrap().requests);
+    let before = requests();
+    assert!(Kernel::check_config(&loaded, Some(dir.clone()), dir.clone(), Limits::default()).is_err());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    assert_eq!(requests(), before);
+    let (mut kernel, _) = start().unwrap();
+    assert_eq!(domain_eval(&kernel, "only.test"), Action::Reject);
+    assert_eq!(ip_eval(&kernel, "10.1.2.3"), Action::Reject);
+    assert_eq!(std::fs::read(&site).unwrap(), geosite_dat());
+    let geoip = dir.join("GeoIP.dat");
+    assert_eq!(std::fs::read(&geoip).unwrap(), geoip_dat());
+
+    std::fs::remove_file(&geoip).unwrap();
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let blocked = format!("{yaml}port: {}\n", occupied.local_addr().unwrap().port());
+    assert!(kernel.reload(&blocked).is_err());
+    assert!(!geoip.exists());
+    assert_eq!(domain_eval(&kernel, "only.test"), Action::Reject);
+    kernel.reload(&yaml).unwrap();
+    assert_eq!(std::fs::read(&geoip).unwrap(), geoip_dat());
+    drop(kernel);
+    // An offline restart reuses both validated files.
+    countries.set(503, "");
+    sites.set(503, "");
+    let before = requests();
+    drop(start().unwrap());
+    assert_eq!(requests(), before);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires unpacked Country.mmdb and ASN.mmdb in BILLOW_MMDB_DIR"]
+fn downloaded_country_and_asn_route_from_committed_files() {
+    let packaged = PathBuf::from(std::env::var_os("BILLOW_MMDB_DIR").unwrap());
+    let directory = temp_dir("geo-mmdb-repair");
+    let country_bytes = std::fs::read(packaged.join("Country.mmdb")).unwrap();
+    let asn_bytes = std::fs::read(packaged.join("ASN.mmdb")).unwrap();
+    let country = TestServer::start("");
+    let asn = TestServer::start("");
+    country.set_gzip(gzip_bytes(&country_bytes));
+    asn.set_gzip(gzip_bytes(&asn_bytes));
+    let alias = directory.join("geoip.metadb");
+    std::fs::write(&alias, b"broken").unwrap();
+    let yaml = format!("mixed-port: {}\ngeox-url: {{mmdb: http://127.0.0.1:{}/country, asn: http://127.0.0.1:{}/asn}}\nrules: ['IP-ASN,13335,REJECT,no-resolve','GEOIP,CN,REJECT,no-resolve','MATCH,DIRECT']",
+        free_port(), country.port, asn.port);
+    let kernel = start(&yaml, Some(directory.clone()));
+    for ip in ["1.1.1.1", "223.5.5.5"] {
+        assert_eq!(ip_eval(&kernel, ip), Action::Reject);
+    }
+    assert_eq!(ip_eval(&kernel, "127.0.0.1"), Action::Direct);
+    assert_eq!(std::fs::read(&alias).unwrap(), country_bytes);
+    assert!(!directory.join("Country.mmdb").exists());
+    assert_eq!(std::fs::read(directory.join("ASN.mmdb")).unwrap(), asn_bytes);
+    drop(kernel);
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]

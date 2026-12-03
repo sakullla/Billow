@@ -227,9 +227,11 @@
     },
     "geox-url": {
       "status": "partial",
-      "reason": "mapping is accepted with a warning; no downloader runs and geo-auto-update: true is rejected",
+      "reason": "Per-database sources and defaults apply on startup and profile reload. Missing or unreadable referenced files are fetched, validated and staged. Periodic and manual refresh of valid files remain pending.",
       "evidence": [
-        "tests/config.rs::unknown_top_level_keys_are_ignored_like_mihomo"
+        "tests/resources.rs::geo_repair_commits_validated_files_only_after_successful_start_or_reload",
+        "tests/resources.rs::downloaded_country_and_asn_route_from_committed_files",
+        "tool/kernel-compat/geodata-update.mjs"
       ]
     },
     "external-controller": {
@@ -2340,7 +2342,7 @@
     "knownDivergences": [
       "PUT /configs moving mixed-port/bind-address/dns.listen or the controller listener/secret: pinned recreates them; the Rust kernel answers 400 and requires a restart.",
       "PATCH /configs {\"tun\":{\"enable\":true}}: pinned answers 204 and attempts a TUN device; the Rust kernel rejects it by name (no device layer before T6/T7).",
-      "GET /configs reports only fields this kernel honours; pinned General keys with no equivalent (unified-delay, routing-mark, geox-url, sniffing, find-process-mode, tcp-concurrent, keep-alive) are omitted rather than fabricated.",
+      "GET /configs reports only fields this kernel honours; pinned General keys with no equivalent (unified-delay, routing-mark, sniffing, find-process-mode, tcp-concurrent, keep-alive) are omitted rather than fabricated.",
       "The /proxies map omits pinned's GLOBAL/PASS/COMPATIBLE builtins; the kernel's routing has no such adapters.",
       "Rule hit statistics (`extra` in /rules) are not tracked.",
       "external-controller-tls advertises http/1.1 only and serves HTTP/1.1 only; pinned also offers h2 and serves it through Go's http server.",

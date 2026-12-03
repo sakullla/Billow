@@ -576,7 +576,7 @@ impl GeoSiteDatabase {
             site.message_fields(|field, wire, value, _at| {
                 match (field, wire) {
                     (1, 2) => code = String::from_utf8_lossy(value).to_string(),
-                    (2, 2) => domains.push(value.to_vec()),
+                    (2, 2) => domains.push(value),
                     _ => {}
                 }
                 Ok(None)
@@ -587,7 +587,7 @@ impl GeoSiteDatabase {
             }
             found += 1;
             for domain in domains {
-                let reader = ProtoReader::new(&domain);
+                let reader = ProtoReader::new(domain);
                 let mut kind = 0u64;
                 let mut text = String::new();
                 let mut attrs = Vec::new();
@@ -822,54 +822,56 @@ impl GeoSiteDatabase {
         dir: &Path,
         keys: &std::collections::BTreeSet<String>,
     ) -> Result<Self, ConfigError> {
-        let dat = find_case_insensitive(dir, &["GeoSite.dat", "geosite.dat"]);
-        if let Some(path) = dat {
-            let bytes = std::fs::read(&path).map_err(|e| {
-                ConfigError::Unsupported(format!("cannot read {}: {e}", path.display()))
-            })?;
-            let mut db = GeoSiteDatabase::default();
-            db.merge_dat(&bytes)?;
-            // A requested key that the dat does not contain is a load error,
-            // exactly as Mihomo's `LoadGeoSiteMatcher` reports it.
-            for key in keys {
-                let list = key.trim_start_matches('!');
-                let list = list.split_once('/').map(|(list, _)| list).unwrap_or(list);
-                let list = list.split_once('@').map(|(list, _)| list).unwrap_or(list);
-                // Pinned `LoadGeoSiteMatcher` lowercases the tag; the dat
-                // stores lowercase codes, so `GEOSITE,CN` must resolve too.
-                let list = list.to_ascii_lowercase();
-                if !db.entries.keys().any(|(candidate, _)| candidate == &list) {
-                    return Err(ConfigError::Unsupported(format!(
-                        "geosite database {} does not contain key '{key}'",
-                        path.display()
-                    )));
-                }
-            }
+        if let Some(path) = find_case_insensitive(dir, &["GeoSite.dat"]) {
+            let db = Self::read_dat(&path)?;
+            db.validate_keys(keys, &path)?;
             return Ok(db);
         }
+        Self::load_text(dir, keys)
+    }
+
+    fn read_dat(path: &Path) -> Result<Self, ConfigError> {
+        let bytes = std::fs::read(path).map_err(|e| ConfigError::Unsupported(format!("cannot read {}: {e}", path.display())))?;
+        let mut db = Self::default();
+        db.merge_dat(&bytes)?;
+        Ok(db)
+    }
+
+    fn validate_keys(&self, keys: &std::collections::BTreeSet<String>, path: &Path) -> Result<(), ConfigError> {
+        for key in keys {
+            let list = site_list_name(key).to_ascii_lowercase();
+            if !self.entries.keys().any(|(candidate, _)| candidate == &list) {
+                return Err(ConfigError::Unsupported(format!(
+                    "geosite database {} does not contain key '{key}'", path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn load_text(dir: &Path, keys: &std::collections::BTreeSet<String>) -> Result<Self, ConfigError> {
         let mut db = GeoSiteDatabase::default();
         for key in keys {
-            let name = key.trim_start_matches('!');
-            let name = name.split_once('/').map(|(list, _)| list).unwrap_or(name);
-            let name = name.split_once('@').map(|(list, _)| list).unwrap_or(name);
-            let candidates = [
-                dir.join(name),
-                dir.join(format!("{name}.yaml")),
-                dir.join(format!("{name}.json")),
-            ];
-            let path = candidates.iter().find(|p| p.is_file()).ok_or_else(|| {
-                ConfigError::Unsupported(format!(
-                    "GEOSITE database '{key}' not found in {} (looked for GeoSite.dat, {key}, {key}.yaml)",
-                    dir.display()
-                ))
-            })?;
-            let text = std::fs::read_to_string(path).map_err(|e| {
+            let path = site_text_path(dir, key).ok_or_else(|| ConfigError::Unsupported(format!(
+                "GEOSITE database '{key}' not found in {} (looked for GeoSite.dat, {key}, {key}.yaml)", dir.display()
+            )))?;
+            let text = std::fs::read_to_string(&path).map_err(|e| {
                 ConfigError::Unsupported(format!("cannot read {}: {e}", path.display()))
             })?;
             db.merge_yaml(&text)?;
         }
         Ok(db)
     }
+}
+
+fn site_list_name(key: &str) -> &str {
+    key.trim_start_matches('!').split(['/', '@']).next().unwrap_or_default()
+}
+
+fn site_text_path(dir: &Path, key: &str) -> Option<std::path::PathBuf> {
+    let name = site_list_name(key);
+    [dir.join(name), dir.join(format!("{name}.yaml")), dir.join(format!("{name}.json"))]
+        .into_iter().find(|path| path.is_file())
 }
 
 #[derive(serde::Deserialize)]
@@ -930,7 +932,7 @@ impl GeoIpDatabase {
                 .message_fields(|field, wire, value, _at| {
                     match (field, wire) {
                         (1, 2) => code = String::from_utf8_lossy(value).to_string(),
-                        (2, 2) => nets.push(value.to_vec()),
+                        (2, 2) => nets.push(value),
                         _ => {}
                     }
                     Ok(None)
@@ -944,12 +946,12 @@ impl GeoIpDatabase {
             found += 1;
             let mut parsed = Vec::new();
             for cidr in nets {
-                let mut ip = Vec::new();
+                let mut ip: &[u8] = &[];
                 let mut prefix = 0u64;
-                ProtoReader::new(&cidr)
+                ProtoReader::new(cidr)
                     .message_fields(|field, wire, value, _at| {
                         match (field, wire) {
-                            (1, 2) => ip = value.to_vec(),
+                            (1, 2) => ip = value,
                             (2, 0) => prefix = read_varint(value).unwrap_or(0),
                             _ => {}
                         }
@@ -959,15 +961,18 @@ impl GeoIpDatabase {
                         ConfigError::Unsupported(format!("GeoIP.dat CIDR is not readable: {e}"))
                     })?;
                 let addr: IpAddr = match ip.len() {
-                    4 => IpAddr::from(<[u8; 4]>::try_from(ip.as_slice()).expect("4 bytes")),
-                    16 => IpAddr::from(<[u8; 16]>::try_from(ip.as_slice()).expect("16 bytes")),
+                    4 => IpAddr::from(<[u8; 4]>::try_from(ip).expect("4 bytes")),
+                    16 => IpAddr::from(<[u8; 16]>::try_from(ip).expect("16 bytes")),
                     other => {
                         return Err(ConfigError::Unsupported(format!(
                             "GeoIP.dat {code} CIDR has {other}-byte address"
                         )))
                     }
                 };
-                let net = IpNet::new(addr, prefix as u8).map_err(|e| {
+                let prefix = u8::try_from(prefix).map_err(|_| {
+                    ConfigError::Unsupported(format!("GeoIP.dat {code} CIDR prefix {prefix} is out of range"))
+                })?;
+                let net = IpNet::new(addr, prefix).map_err(|e| {
                     ConfigError::Unsupported(format!("GeoIP.dat {code} CIDR: {e}"))
                 })?;
                 parsed.push(net);
@@ -1753,49 +1758,62 @@ impl Geodata {
         need_asn: bool,
         geosite_keys: &std::collections::BTreeSet<String>,
     ) -> Result<Geodata, ConfigError> {
-        let mut data = Geodata {
-            mode: Some(mode),
-            ..Geodata::default()
-        };
+        Self::load_resources(dir, mode, need_geosite, need_geoip, need_asn, geosite_keys, None)
+    }
+
+    pub(crate) fn load_resources(
+        dir: &Path,
+        mode: GeoIpSource,
+        need_geosite: bool,
+        need_geoip: bool,
+        need_asn: bool,
+        geosite_keys: &std::collections::BTreeSet<String>,
+        mut download: Option<GeoDownload<'_>>,
+    ) -> Result<Self, ConfigError> {
+        let mut data = Self { mode: Some(mode), ..Self::default() };
         if need_geosite {
-            data.geosite = GeoSiteDatabase::load_from_dir(dir, geosite_keys)?;
+            let local = find_case_insensitive(dir, &["GeoSite.dat"]);
+            if local.is_none() && geosite_keys.iter().any(|key| site_text_path(dir, key).is_some()) {
+                data.geosite = GeoSiteDatabase::load_text(dir, geosite_keys)?;
+            } else {
+                let path = local.unwrap_or_else(|| dir.join("GeoSite.dat"));
+                data.geosite = load_geo_file(&path, &mut download, |u| &u.geosite, GeoSiteDatabase::read_dat)?;
+                data.geosite.validate_keys(geosite_keys, &path)?;
+            }
         }
         if need_geoip {
             match mode {
                 GeoIpSource::Dat => {
-                    let path = find_case_insensitive(dir, &["GeoIP.dat", "geoip.dat"]).ok_or_else(
-                        || {
-                            ConfigError::Unsupported(format!(
-                                "geodata-mode: true needs GeoIP.dat in {} (GEOIP rules are configured)",
-                                dir.display()
-                            ))
-                        },
-                    )?;
-                    let bytes = std::fs::read(&path).map_err(|e| {
-                        ConfigError::Unsupported(format!("cannot read {}: {e}", path.display()))
+                    let path = find_case_insensitive(dir, &["GeoIP.dat"]).unwrap_or_else(|| dir.join("GeoIP.dat"));
+                    data.geoip_dat = load_geo_file(&path, &mut download, |u| &u.geoip, |file| {
+                        let bytes = std::fs::read(file).map_err(|e| ConfigError::Unsupported(format!("cannot read {}: {e}", file.display())))?;
+                        let mut db = GeoIpDatabase::default();
+                        db.merge_dat(&bytes)?;
+                        Ok(db)
                     })?;
-                    data.geoip_dat.merge_dat(&bytes)?;
                 }
                 GeoIpSource::Mmdb => {
                     let path = find_case_insensitive(dir, &["Country.mmdb", "geoip.db", "geoip.metadb"])
-                        .ok_or_else(|| {
-                            ConfigError::Unsupported(format!(
-                                "geodata-mode: false needs Country.mmdb, geoip.db or geoip.metadb in {} (GEOIP rules are configured)",
-                                dir.display()
-                            ))
-                        })?;
-                    data.mmdb = Some(std::sync::Arc::new(Mmdb::open(&path)?));
+                        .unwrap_or_else(|| dir.join("Country.mmdb"));
+                    data.mmdb = Some(Arc::new(load_geo_file(&path, &mut download, |u| &u.mmdb, |file| {
+                        let db = Mmdb::open(file)?;
+                        if !db.supports_country() {
+                            return Err(ConfigError::Unsupported(format!("Country.mmdb database type '{}' is not a country database", db.database_type())));
+                        }
+                        Ok(db)
+                    })?));
                 }
             }
         }
         if need_asn {
-            let path = find_case_insensitive(dir, &["ASN.mmdb", "asn.mmdb"]).ok_or_else(|| {
-                ConfigError::Unsupported(format!(
-                    "IP-ASN rules need ASN.mmdb in {}",
-                    dir.display()
-                ))
-            })?;
-            data.asn = Some(std::sync::Arc::new(Mmdb::open(&path)?));
+            let path = find_case_insensitive(dir, &["ASN.mmdb"]).unwrap_or_else(|| dir.join("ASN.mmdb"));
+            data.asn = Some(Arc::new(load_geo_file(&path, &mut download, |u| &u.asn, |file| {
+                let db = Mmdb::open(file)?;
+                if !db.supports_asn() {
+                    return Err(ConfigError::Unsupported(format!("ASN.mmdb database type '{}' is not an ASN database", db.database_type())));
+                }
+                Ok(db)
+            })?));
         }
         Ok(data)
     }
@@ -1851,6 +1869,29 @@ impl Geodata {
     /// `ASN.mmdb` for IP-ASN matchers (compiled once, shared through `Arc`).
     pub fn asn_db(&self) -> Option<std::sync::Arc<Mmdb>> {
         self.asn.clone()
+    }
+}
+
+pub(crate) struct GeoDownload<'a> {
+    pub urls: &'a crate::config::GeoUrls,
+    pub tls: &'a Arc<crate::outbound::tls::ClientTls>,
+    pub caches: &'a mut crate::provider::ReloadCaches,
+}
+
+fn load_geo_file<T>(
+    path: &Path,
+    download: &mut Option<GeoDownload<'_>>,
+    url: impl FnOnce(&crate::config::GeoUrls) -> &str,
+    read: impl Fn(&Path) -> Result<T, ConfigError>,
+) -> Result<T, ConfigError> {
+    match read(path) {
+        Ok(value) => Ok(value),
+        Err(local_error) => {
+            let Some(download) = download else { return Err(local_error) };
+            let temporary = download.caches.download_geo(path.to_owned(), url(download.urls), download.tls)
+                .map_err(|e| ConfigError::Unsupported(format!("{}: {local_error}; download failed: {e}", path.display())))?;
+            read(&temporary).map_err(|e| ConfigError::Unsupported(format!("invalid replacement for {}: {e}", path.display())))
+        }
     }
 }
 

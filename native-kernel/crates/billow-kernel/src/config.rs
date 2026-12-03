@@ -44,6 +44,7 @@ pub const SUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
     "geodata-mode",
     "geodata-loader",
     "geosite-matcher",
+    "geox-url",
     "geo-auto-update",
     "geo-update-interval",
     "hosts",
@@ -73,7 +74,7 @@ pub const KNOWN_UNSUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
     "interface-name", "routing-mark",
     "global-ua", "etag-support",
     "ntp", "tuic-server",
-    "iptables", "experimental", "geox-url", "sniffer"
+    "iptables", "experimental", "sniffer"
 ];
 
 /// Rule types understood by the kernel. `IP-ASN` needs `ASN.mmdb`; the other
@@ -871,6 +872,27 @@ pub struct ProxyOverride {
     pub proxy_name: Vec<ProxyNameRewrite>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+pub struct GeoUrls {
+    pub geoip: String,
+    pub geosite: String,
+    pub mmdb: String,
+    pub asn: String,
+}
+
+impl Default for GeoUrls {
+    fn default() -> Self {
+        let base = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest";
+        Self {
+            geoip: format!("{base}/geoip.dat"),
+            geosite: format!("{base}/geosite.dat"),
+            mmdb: format!("{base}/geoip.metadb"),
+            asn: format!("{base}/GeoLite2-ASN.mmdb"),
+        }
+    }
+}
+
 /// Geodata files that the configured rules need. Computed from inline rules,
 /// sub-rules and inline rule-provider payloads; file/http provider entries add
 /// their own references before the geodata directory is read.
@@ -1117,6 +1139,8 @@ pub struct Config {
     pub geodata_loader: String,
     pub geosite_matcher: String,
     pub geo_auto_update: bool,
+    pub geo_update_interval: u64,
+    pub geox_url: GeoUrls,
     /// Global `authentication: ["user:pass", ...]` accepted by the inbound.
     pub inbound_users: Vec<(String, String)>,
     /// Extra root certificates (`tls.custom-cert` or the `custom-cert` directory
@@ -1671,6 +1695,8 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
     let mut geodata_loader = "memconservative".to_string();
     let mut geosite_matcher = "succinct".to_string();
     let mut geo_auto_update = false;
+    let mut geo_update_interval = 24;
+    let mut geox_url = GeoUrls::default();
     let mut dns = crate::dns::DnsConfig::default();
     let mut hosts = crate::dns::HostsConfig::default();
     let mut general_ipv6 = true;
@@ -1809,14 +1835,14 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
                 }
             }
             "geo-update-interval" => {
-                let interval = value
+                geo_update_interval = value
                     .as_u64()
                     .ok_or_else(|| {
                         ConfigError::InvalidValue(format!(
                             "{path}: geo-update-interval must be a non-negative integer"
                         ))
                     })?;
-                if interval > 0 && !geo_auto_update {
+                if geo_update_interval > 0 && !geo_auto_update {
                     warnings.push(
                         "geo-update-interval has no effect while geo-auto-update is false"
                             .to_string(),
@@ -1905,17 +1931,9 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
             }
             "sniffer" => sniffer = crate::sniff::Sniffer::parse(value, &mut warnings)?,
             "geox-url" => {
-                let mapping = value.as_mapping().ok_or_else(|| {
-                    ConfigError::InvalidValue(format!("{path}: geox-url must be a mapping"))
+                geox_url = serde_yaml::from_value(value.clone()).map_err(|e| {
+                    ConfigError::InvalidValue(format!("{path}: geox-url must be a mapping of database URLs: {e}"))
                 })?;
-                if mapping.is_empty() {
-                    warnings.push("geox-url is empty and inert".to_string());
-                } else {
-                    warnings.push(
-                        "geox-url is recorded but no downloader runs (geo-auto-update: true is rejected by name)"
-                            .to_string(),
-                    );
-                }
             }
             _ => {
                 if KNOWN_UNSUPPORTED_TOP_LEVEL_KEYS.contains(&key) {
@@ -2119,6 +2137,8 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
         geodata_loader,
         geosite_matcher,
         geo_auto_update,
+        geo_update_interval,
+        geox_url,
         inbound_users: authentication,
         tls_roots,
         dns,

@@ -561,21 +561,17 @@ fn unknown_top_level_keys_are_ignored_like_mihomo() {
     let loaded = load_config("mixed-port: 1\ndns: {}\nhosts: {}\n", "t").expect("empty blocks load");
     assert!(!loaded.config.dns.enable);
     assert!(loaded.config.hosts.entries.is_empty());
-    // Disabled TUN and inert geox-url are reported. Sniffer is a supported
-    // option, so its disabled form is accepted without a warning.
+    // A custom GeoIP source overrides only that database.
     let loaded = load_config(
         "mixed-port: 1\ntun: {enable: false}\nsniffer: {enable: false}\ngeox-url: {geoip: 'https://example.invalid/GeoIP.dat'}\n",
         "t",
     )
     .expect("disabled tun/sniffer and geox-url load");
     assert!(!loaded.warnings.iter().any(|warning| warning.contains("sniffer")));
-    for needle in ["tun", "geox-url"] {
-        assert!(
-            loaded.warnings.iter().any(|warning| warning.contains(needle)),
-            "{needle}: {:?}",
-            loaded.warnings
-        );
-    }
+    assert!(loaded.warnings.iter().any(|warning| warning.contains("tun")));
+    assert_eq!(loaded.config.geox_url.geoip, "https://example.invalid/GeoIP.dat");
+    assert_eq!(loaded.config.geox_url.mmdb, billow_kernel::config::GeoUrls::default().mmdb);
+    assert!(err_tag("geox-url: {asn: []}\n").contains("geox-url"));
     assert!(err_tag("sniffer: {enable: true}\n").starts_with("ok"));
 
     // T34: `tun` is parsed strictly. The pinned default stack name is accepted
