@@ -804,10 +804,14 @@ inbound server protocols and the controller's GEO updater, core updater,
 restart and profiling handlers remain compatibility gaps.
 
 HTTP providers without a YAML `path` use a cache under the profile directory.
-A cached payload within its configured `interval` is loaded during startup.
-Manual provider updates fetch the latest payload. If an initial download
-fails, startup uses the cached data or the configured fallback when available. A provider
-without either stays registered with no entries, so a later update can load it.
+For rule and proxy providers with a positive `interval` (seconds), startup
+loads a usable cache immediately. The first background check uses the remaining
+cache lifetime, or runs immediately if overdue. Failed refreshes keep the
+active rules or nodes and retry with backoff capped at the configured interval.
+An identical response advances `updatedAt` and the cache timestamp while
+preserving the active snapshot. Zero or omitted intervals disable polling.
+The controller can also request an update. When the initial download fails,
+a provider can start with its configured fallback or an empty set.
 
 ## Protocol outbounds
 

@@ -612,9 +612,10 @@ impl ControlCore {
             .scheduler_stop
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(scheduler_stop);
-        let groups = next.groups.clone();
+        let active = next.clone();
         handle.spawn(async move {
-            groups.spawn_scheduler(scheduler_rx);
+            active.providers.spawn_refreshes(scheduler_rx.clone());
+            active.groups.spawn_scheduler(scheduler_rx);
         });
         self.set_identity({
             let mut identity = self.identity();
@@ -1121,7 +1122,9 @@ impl Kernel {
         {
             let _guard = self.control.reload_lock.lock().unwrap_or_else(|error| error.into_inner());
             self.control.runtime_handle.lock().unwrap_or_else(|error| error.into_inner()).take();
-            self.control.runtime.snapshot().groups.retire_smart();
+            let current = self.control.runtime.snapshot();
+            current.providers.lock_commits().retired = true;
+            current.groups.retire_smart();
             #[cfg(feature = "desktop-tun")]
             drop(self.control.desktop_tun.lock().unwrap_or_else(|error| error.into_inner()).take());
             self.control.listener_updates.send_replace(None);
@@ -1487,7 +1490,11 @@ fn supervisor_thread(
     dns_updates: watch::Receiver<Option<DnsListeners>>,
 ) {
     let result = runtime.block_on(async {
-        shared.snapshot().groups.clone().spawn_scheduler(scheduler_stop);
+        {
+            let current = shared.snapshot();
+            current.providers.spawn_refreshes(scheduler_stop.clone());
+            current.groups.spawn_scheduler(scheduler_stop);
+        }
         let provider: crate::dns::DnsProvider = {
             let shared = shared.clone();
             Arc::new(move || shared.snapshot().dns.clone())

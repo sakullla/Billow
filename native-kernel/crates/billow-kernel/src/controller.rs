@@ -2189,7 +2189,7 @@ fn proxy_provider_value(
             "proxies": provider_nodes(runtime, provider),
             "testUrl": slot.config.health_check.url.clone().unwrap_or_default(),
             "expectedStatus": slot.config.health_check.expected_status.clone(),
-            "updatedAt": system_time_rfc3339(snapshot.updated_at),
+            "updatedAt": system_time_rfc3339(runtime.providers.last_proxy_check(provider, snapshot.updated_at)),
         }));
     }
     if let Some(status) = runtime.groups.group_status(provider) {
@@ -2336,7 +2336,7 @@ fn rule_providers_map(runtime: &crate::engine::RuntimeSnapshot) -> Map<String, V
         object.insert("vehicleType".into(), json!(provider_vehicle(&slot.config.vehicle)));
         object.insert(
             "updatedAt".into(),
-            json!(system_time_rfc3339(snapshot.updated_at)),
+            json!(system_time_rfc3339(runtime.providers.last_rule_check(name, snapshot.updated_at))),
         );
         if matches!(slot.config.vehicle, ProviderVehicle::Inline) {
             object.insert("payload".into(), json!(snapshot.payload.entries));

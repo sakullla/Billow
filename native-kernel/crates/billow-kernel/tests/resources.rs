@@ -1347,3 +1347,92 @@ fn billow_effective_configuration_rule_subset_keeps_override_order() {
     // and selection, which this subset does not evaluate past.
     assert_eq!(domain_eval(&kernel, "profile.example"), Action::Group(0));
 }
+
+#[test]
+fn overdue_http_cache_serves_while_refreshing_and_cancels_on_reload_or_stop() {
+    use std::time::{Instant, SystemTime};
+    for reload in [false, true] {
+        let dir = temp_dir("periodic-cancel");
+        let cache = dir.join("rules.yaml");
+        let cached = b"payload:\n  - keep.example\n";
+        std::fs::write(&cache, cached).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&cache).unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (began, request) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(tcp.try_clone().unwrap());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" { break; }
+            }
+            tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\npayload:\n").unwrap();
+            began.send(()).unwrap();
+            let mut byte = [0];
+            match tcp.read(&mut byte) {
+                Ok(0) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+                result => panic!("retired provider kept its connection: {result:?}"),
+            }
+        });
+        let port = free_port();
+        let yaml = format!("mixed-port: {port}\nrule-providers:\n  p: {{type: http, behavior: domain, path: rules.yaml, interval: 600, url: 'http://{addr}/rules'}}\nrules: ['RULE-SET,p,REJECT', 'MATCH,DIRECT']\n");
+        let mut kernel = start_with_base(&yaml, None, dir.clone());
+        assert_eq!(domain_eval(&kernel, "keep.example"), Action::Reject);
+        request.recv_timeout(Duration::from_secs(3)).expect("overdue refresh");
+        let started = Instant::now();
+        if reload {
+            kernel.reload(&format!("mixed-port: {port}\nrules: ['MATCH,DIRECT']\n")).unwrap();
+            assert_eq!(domain_eval(&kernel, "keep.example"), Action::Direct);
+        } else {
+            kernel.stop().unwrap();
+        }
+        server.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(std::fs::read(&cache).unwrap(), cached);
+        kernel.stop().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn periodic_refresh_recovers_from_empty_start_and_preserves_unchanged_generation() {
+    use std::time::Instant;
+    let wait_for = |predicate: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !predicate() {
+            assert!(Instant::now() < deadline, "provider did not reach the expected state");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let server = TestServer::start("");
+    server.set(503, "");
+    let dir = temp_dir("initial-periodic-recovery");
+    let cache = dir.join("rules.yaml");
+    let yaml = format!("mixed-port: {}\nrule-providers:\n  p: {{type: http, behavior: classical, path: rules.yaml, interval: 1, url: 'http://127.0.0.1:{}/rules'}}\nrules: ['RULE-SET,p,REJECT', 'MATCH,DIRECT']\n", free_port(), server.port);
+    let mut kernel = start_with_base(&yaml, None, dir.clone());
+    let providers = kernel.providers();
+    let slot = providers.rule_provider("p").unwrap();
+    assert_eq!(domain_eval(&kernel, "one.example"), Action::Direct);
+    let valid = "payload:\n  - DOMAIN,one.example\n";
+    server.set(200, valid);
+    wait_for(&|| domain_eval(&kernel, "one.example") == Action::Reject);
+    let snapshot = slot.snapshot();
+    let first_write = cache.metadata().unwrap().modified().unwrap();
+    wait_for(&|| cache.metadata().unwrap().modified().unwrap() > first_write);
+    assert!(Arc::ptr_eq(&slot.snapshot(), &snapshot));
+    server.set(200, "payload: invalid");
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(Arc::ptr_eq(&slot.snapshot(), &snapshot));
+    assert_eq!(std::fs::read_to_string(&cache).unwrap(), valid);
+    server.set(200, "payload:\n  - DOMAIN,two.example\n");
+    wait_for(&|| domain_eval(&kernel, "two.example") == Action::Reject);
+    assert_eq!(slot.snapshot().generation, snapshot.generation + 1);
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
