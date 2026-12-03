@@ -2413,6 +2413,10 @@ fn app_info(app: AppHandle) -> AppInfo {
 #[cfg(desktop)]
 fn autostart_enabled(app: &AppHandle) -> Option<bool> {
     use tauri_plugin_autostart::ManagerExt;
+    #[cfg(target_os = "macos")]
+    if ios_vpn::mac_packet_tunnel() {
+        return ios_vpn::mac_login_item("loginItemStatus").ok();
+    }
     app.autolaunch().is_enabled().ok()
 }
 
@@ -2427,6 +2431,19 @@ fn set_autostart(app: AppHandle, enabled: bool) -> Result<AppInfo, String> {
     {
         use tauri_plugin_autostart::ManagerExt;
         let manager = app.autolaunch();
+        #[cfg(target_os = "macos")]
+        if ios_vpn::mac_packet_tunnel() {
+            // Retire the container-local LaunchAgent once its intent is migrated.
+            if !enabled && manager.is_enabled().unwrap_or(false) {
+                manager.disable().map_err(|error| error.to_string())?;
+            }
+            let command = if enabled { "enableLoginItem" } else { "disableLoginItem" };
+            ios_vpn::mac_login_item(command).map_err(|error| error.to_string())?;
+            if enabled && manager.is_enabled().unwrap_or(false) {
+                manager.disable().map_err(|error| error.to_string())?;
+            }
+            return Ok(app_info(app));
+        }
         let result = if enabled {
             manager.enable()
         } else {
@@ -3807,6 +3824,19 @@ pub fn run() {
                     lock(&store.state).silent_start
                 };
                 let autostarted = std::env::args().any(|arg| arg == "--autostart");
+                #[cfg(target_os = "macos")]
+                let autostarted = autostarted || (ios_vpn::mac_packet_tunnel()
+                    && ios_vpn::mac_login_item("launchedAtLogin").unwrap_or(false));
+                #[cfg(target_os = "macos")]
+                if ios_vpn::mac_packet_tunnel() {
+                    use tauri_plugin_autostart::ManagerExt;
+                    let legacy = app.autolaunch();
+                    if legacy.is_enabled().unwrap_or(false)
+                        && ios_vpn::mac_login_item("enableLoginItem").unwrap_or(false)
+                    {
+                        let _ = legacy.disable();
+                    }
+                }
                 if silent && autostarted {
                     if let Some(window) = app.get_webview_window("main") {
                         let _ = window.hide();

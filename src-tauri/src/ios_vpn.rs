@@ -340,6 +340,11 @@ pub(crate) fn dispatch<T: HostTransport>(
     })
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn mac_login_item(command: &str) -> Result<bool, IosVpnError> {
+    decode(dispatch(&PlatformTransport, &HostRequest::new(command))?)
+}
+
 fn decode<T: for<'de> Deserialize<'de>>(value: Value) -> Result<T, IosVpnError> {
     serde_json::from_value(value)
         .map_err(|error| IosVpnError::bad_response(format!("host response shape: {error}")))

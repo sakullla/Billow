@@ -40,9 +40,8 @@ const LANGUAGES = computed<{ id: LanguagePreference; label: string }[]>(() => [
   { id: 'en', label: 'English' },
 ])
 
-/** Desktop-only window behaviour exists once the shell reports autostart support. */
 const isMobile = computed(() => store.isAndroid.value || store.isIos.value)
-const desktopWindow = computed(() => Boolean(app.value && app.value.autostart != null && !isMobile.value))
+const desktopWindow = computed(() => Boolean(app.value && !isMobile.value))
 </script>
 
 <template>
@@ -127,7 +126,7 @@ const desktopWindow = computed(() => Boolean(app.value && app.value.autostart !=
         @update:model-value="(on) => save({ auto_connect: on })"
       />
     </SettingsRow>
-    <template v-if="desktopWindow && app">
+    <template v-if="desktopWindow && app && app.autostart != null">
       <SettingsRow :title="tr('开机自启')" :description="tr('登录系统后自动运行 Billow')" setting="autostart">
         <Toggle :model-value="Boolean(app.autostart)" :busy="store.busy.autostart" :label="tr('开机自启')" @update:model-value="store.setAutostart" />
       </SettingsRow>

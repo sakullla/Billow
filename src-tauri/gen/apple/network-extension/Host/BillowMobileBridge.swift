@@ -1,5 +1,10 @@
 import Foundation
 import NetworkExtension
+#if os(macOS)
+import AppKit
+import Carbon
+import ServiceManagement
+#endif
 #if os(iOS)
 import UIKit
 import WebKit
@@ -429,6 +434,40 @@ enum BillowMobileHost {
             return encode(errorResponse(BillowVPNError.make(.unsupportedCommand,
                                                             "request is not a JSON object with a command")))
         }
+        #if os(macOS)
+        // Tauri setup calls this on the main thread during applicationDidFinishLaunching.
+        // The open-application Apple event is only available during that callback.
+        if command == "launchedAtLogin" {
+            let event = NSAppleEventManager.shared().currentAppleEvent
+            let login = event?.eventID == kAEOpenApplication
+                && event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+            return encode(success(login))
+        }
+        if ["loginItemStatus", "enableLoginItem", "disableLoginItem"].contains(command) {
+            guard #available(macOS 13, *) else {
+                return encode(errorResponse(BillowVPNError.make(.unsupportedCommand,
+                    "请在系统偏好设置的登录项中添加 Billow-Rust。")))
+            }
+            let item = SMAppService.mainApp
+            do {
+                if command == "enableLoginItem" {
+                    if item.status == .notRegistered { try item.register() }
+                    guard item.status == .enabled else {
+                        throw BillowVPNError.make(.providerFailed, "请在系统设置 → 通用 → 登录项与扩展中允许 Billow-Rust 登录时打开。")
+                    }
+                } else if command == "disableLoginItem", item.status != .notRegistered {
+                    try item.unregister()
+                }
+                return encode(success(item.status == .enabled))
+            } catch {
+                if item.status == .requiresApproval {
+                    return encode(errorResponse(BillowVPNError.make(.providerFailed,
+                        "请在系统设置 → 通用 → 登录项与扩展中允许 Billow-Rust 登录时打开。")))
+                }
+                return encode(errorResponse(error))
+            }
+        }
+        #endif
         let semaphore = DispatchSemaphore(value: 0)
         var response: [String: Any] = [:]
         Task {

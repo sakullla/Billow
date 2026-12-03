@@ -59,6 +59,16 @@ describe('settings catalog', () => {
 })
 
 describe('settings page', () => {
+  it('keeps desktop window controls when the system login item status is unavailable', async () => {
+    const { wrapper } = await mountApp({ os: 'macos' })
+    const store = storeOf(wrapper)
+    store.app.value = { ...store.app.value!, autostart: null }
+    store.go('settings')
+    await flushPromises()
+    expect(wrapper.find('[data-setting="autostart"]').exists()).toBe(false)
+    expect(wrapper.find('[data-setting="close-to-tray"]').exists()).toBe(true)
+  })
+
   it('opens on 通用 with top category tabs, and switches 系统代理 / TUN via sub-tabs without accordions', async () => {
     const { wrapper } = await mountApp()
     storeOf(wrapper).go('settings')
