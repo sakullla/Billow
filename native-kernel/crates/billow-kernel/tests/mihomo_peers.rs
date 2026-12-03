@@ -1285,7 +1285,7 @@ fn vless_over_websocket_reaches_the_receiving_side_through_mihomo() {
     );
     with_peer("vless-ws", &listeners, |sink, _mihomo, _| {
         let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, tls: true, skip-cert-verify: true, network: ws, ws-opts: {{path: /vlws}}}}\n"
+            "  - {{name: p0, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, tls: true, skip-cert-verify: true, network: ws, ws-opts: {{path: '/vlws?ed=2048', headers: {{Host: cdn.example}}}}}}\n"
         ));
         let marker = "marker-vless-ws-through-mihomo";
         let status = connect_while(
@@ -1296,7 +1296,7 @@ fn vless_over_websocket_reaches_the_receiving_side_through_mihomo() {
                 expect_marker("vless-ws", sink, marker);
             },
         );
-        let _ = status;
+        assert_eq!(status, "HTTP/1.1 200 Connection Established");
     });
 }
 
@@ -1314,7 +1314,7 @@ fn vless_over_v2ray_http_upgrade_reaches_the_receiving_side_through_mihomo() {
     );
     with_peer("vless-ws-raw", &listeners, |sink, _mihomo, _| {
         let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, tls: true, skip-cert-verify: true, network: ws, ws-opts: {{path: /vlraw, v2ray-http-upgrade: true}}}}\n"
+            "  - {{name: p0, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, tls: true, skip-cert-verify: true, network: ws, ws-opts: {{path: /vlraw, v2ray-http-upgrade: true, v2ray-http-upgrade-fast-open: true}}}}\n"
         ));
         let marker = "marker-vless-raw-through-mihomo";
         let status = connect_while(
@@ -1322,32 +1322,6 @@ fn vless_over_v2ray_http_upgrade_reaches_the_receiving_side_through_mihomo() {
             &format!("127.0.0.1:{}", sink.port),
             marker.as_bytes(),
             || expect_marker("vless-ws-raw", sink, marker),
-        );
-        assert_eq!(status, "HTTP/1.1 200 Connection Established");
-    });
-}
-
-#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
-#[test]
-fn vless_over_websocket_with_a_host_override_reaches_the_receiving_side_through_mihomo() {
-    // The Host override changes only the upgrade request; the tunnel must still
-    // reach the sink, which is what a CDN front needs.
-    let port = free_port();
-    let listeners = listener(
-        "vless",
-        port,
-        &format!(", ws-path: /vlhost, certificate: CERT, private-key: KEY, users: [{{username: u1, uuid: {UUID}}}]"),
-    );
-    with_peer("vless-ws-host", &listeners, |sink, _mihomo, _| {
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, tls: true, skip-cert-verify: true, network: ws, ws-opts: {{path: /vlhost, headers: {{Host: cdn.example}}}}}}\n"
-        ));
-        let marker = "marker-vless-ws-host-through-mihomo";
-        let status = connect_while(
-            running.proxy,
-            &format!("127.0.0.1:{}", sink.port),
-            marker.as_bytes(),
-            || expect_marker("vless-ws-host", sink, marker),
         );
         assert_eq!(status, "HTTP/1.1 200 Connection Established");
     });
@@ -1716,20 +1690,20 @@ fn shadowsocks_udp_wrong_password_never_reaches_the_echo() {
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
 #[test]
 fn trojan_udp_reaches_the_receiving_side_through_mihomo() {
-    // The trojan listener accepts command 3 and carries `addr|len|CRLF|payload`
-    // frames over TLS; the kernel's association uses the same framing.
+    // The first WS bytes belong to the SS layer. The inner Trojan header
+    // carries command 3 and frames each addressed datagram.
     let port = free_port();
     let listeners = listener(
         "trojan",
         port,
         &format!(
-            ", certificate: CERT, private-key: KEY, users: [{{password: \"{TROJAN_PASSWORD}\"}}]"
+            ", ws-path: /tj, ss-option: {{enabled: true, password: layer}}, certificate: CERT, private-key: KEY, users: [{{password: \"{TROJAN_PASSWORD}\"}}]"
         ),
     );
     with_udp_peer("trojan-udp", &listeners, |_mihomo, _| {
         let echo = UdpEcho::start();
         let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: trojan, server: 127.0.0.1, port: {port}, password: \"{TROJAN_PASSWORD}\", sni: localhost, skip-cert-verify: true, udp: true}}\n"
+            "  - {{name: p0, type: trojan, server: 127.0.0.1, port: {port}, password: \"{TROJAN_PASSWORD}\", sni: localhost, skip-cert-verify: true, udp: true, network: ws, ws-opts: {{path: '/tj?ed=12'}}, ss-opts: {{enabled: true, password: layer}}}}\n"
         ));
         let (_control, relay) = udp_associate(running.proxy);
         let target: SocketAddr = format!("127.0.0.1:{}", echo.port).parse().unwrap();
@@ -2343,7 +2317,7 @@ fn vmess_over_websocket_reaches_the_receiving_side_through_mihomo() {
     );
     with_peer("vmess-ws", &listeners, |sink, _mihomo, _| {
         let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: vmess, server: 127.0.0.1, port: {port}, uuid: {UUID}, alterId: 0, cipher: auto, tls: true, skip-cert-verify: true, network: ws, ws-opts: {{path: /vm}}}}\n"
+            "  - {{name: p0, type: vmess, server: 127.0.0.1, port: {port}, uuid: {UUID}, alterId: 0, cipher: auto, tls: true, skip-cert-verify: true, network: ws, ws-opts: {{path: /vm, max-early-data: 21, early-data-header-name: Sec-WebSocket-Protocol}}}}\n"
         ));
         let marker = "marker-vmess-ws-through-mihomo";
         let status = connect_while(

@@ -93,21 +93,18 @@ pub(super) async fn connect_stream(
     if option.flow.as_deref() == Some(VISION_FLOW) || option.reality.is_some() {
         return protected_client(stream, option, Some(target), CMD_TCP, tls).await;
     }
-    let mut stream = wrap_transport(stream, option, tls).await?;
-    stream
-        .write_all(&request_header(&option.uuid, target))
-        .await
-        .map_err(|e| handshake("vless", e))?;
-    stream.flush().await.map_err(|e| handshake("vless", e))?;
+    let header = request_header(&option.uuid, target);
+    let stream = open_transport(stream, option, tls, &header).await?;
     Ok(strip_response(stream))
 }
 
-pub(super) async fn wrap_transport(
+pub(super) async fn open_transport(
     stream: BoxStream,
     option: &VlessOutbound,
     tls: &ClientTls,
+    header: &[u8],
 ) -> Result<BoxStream, DialError> {
-    let stream: BoxStream = if option.tls {
+    let mut stream: BoxStream = if option.tls {
         Box::new(
             tls::wrap_stream(stream, &option.server, &option.tls_settings, tls)
                 .await
@@ -117,16 +114,12 @@ pub(super) async fn wrap_transport(
         stream
     };
     let crate::proxies::VlessNetwork::Ws(ws_settings) = &option.network else {
+        stream.write_all(header).await.map_err(|e| handshake("vless", e))?;
+        stream.flush().await.map_err(|e| handshake("vless", e))?;
         return Ok(stream);
     };
     let host = option.tls_settings.sni.as_deref().unwrap_or(&option.server);
-    let tunnel = ws::connect(
-        stream,
-        host,
-        &ws_settings.path,
-        &ws_settings.headers,
-        ws_settings.v2ray_http_upgrade,
-    )
+    let tunnel = ws::connect_with_prefix(stream, host, ws_settings, header)
     .await
     .map_err(|e| handshake("vless ws", e))?;
     Ok(Box::new(tunnel))

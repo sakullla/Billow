@@ -196,6 +196,7 @@ pub struct WsSettings {
     /// Key-less `Upgrade: websocket` handshake followed by raw bytes, as the
     /// pinned client/server do for Xray's HTTP upgrade.
     pub v2ray_http_upgrade: bool,
+    pub v2ray_http_upgrade_fast_open: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2394,12 +2395,8 @@ impl<'a> Entry<'a> {
                     }
                 },
                 "v2ray-http-upgrade-fast-open" => match v {
-                    serde_yaml::Value::Bool(false) | serde_yaml::Value::Null => {}
-                    serde_yaml::Value::Bool(true) => {
-                        return Err(self.unsupported(
-                            "option 'ws-opts.v2ray-http-upgrade-fast-open' is not implemented",
-                        ))
-                    }
+                    serde_yaml::Value::Bool(b) => ws.v2ray_http_upgrade_fast_open = *b,
+                    serde_yaml::Value::Null => {}
                     other => {
                         return Err(self.invalid(format!(
                         "option 'ws-opts.v2ray-http-upgrade-fast-open' must be a boolean, found {}",
@@ -2414,16 +2411,32 @@ impl<'a> Entry<'a> {
                 }
             }
         }
-        if ws.max_early_data > 0
-            || ws
-                .early_data_header_name
-                .as_deref()
-                .is_some_and(|name| !name.is_empty())
-        {
-            return Err(self.unsupported("ws early data ('ws-opts.max-early-data' / 'ws-opts.early-data-header-name') is not implemented"));
-        }
         if !ws.path.starts_with('/') {
             return Err(self.invalid("option 'ws-opts.path' must start with '/'"));
+        }
+        // The pinned client expands the share-link shorthand before opening
+        // the socket. Only a parseable first 'ed' overrides explicit options.
+        if let Some((path, query)) = ws.path.split_once('?') {
+            let params = form_urlencoded::parse(query.as_bytes());
+            if let Some(limit) = params.clone().find(|(key, _)| key == "ed")
+                .and_then(|(_, value)| value.parse::<i64>().ok())
+            {
+                ws.max_early_data = limit.max(0) as u64;
+                ws.early_data_header_name = Some("Sec-WebSocket-Protocol".into());
+                let mut params: Vec<_> = params.filter(|(key, _)| key != "ed").collect();
+                params.sort_by(|left, right| left.0.cmp(&right.0));
+                let query = form_urlencoded::Serializer::new(String::new())
+                    .extend_pairs(params).finish();
+                ws.path = if query.is_empty() { path.to_owned() } else { format!("{path}?{query}") };
+            }
+        }
+        if let Some(name) = ws.early_data_header_name.as_deref().filter(|name| !name.is_empty()) {
+            if ws.max_early_data > 0 && (http::header::HeaderName::from_bytes(name.as_bytes()).is_err()
+                || ["host", "upgrade", "connection", "sec-websocket-key", "sec-websocket-version"]
+                    .iter().any(|reserved| name.eq_ignore_ascii_case(reserved)))
+            {
+                return Err(self.invalid("option 'ws-opts.early-data-header-name' must be a non-reserved HTTP header name"));
+            }
         }
         Ok(ws)
     }

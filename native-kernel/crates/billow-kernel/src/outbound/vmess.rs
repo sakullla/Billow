@@ -973,7 +973,7 @@ async fn dial_command(
     };
     let mut stream: BoxStream = match &option.network {
         VmessNetwork::Mekya(_) => stream,
-        VmessNetwork::Mkcp(_) => {
+        VmessNetwork::Mkcp(_) | VmessNetwork::Ws(_) => {
             if option.tls {
                 Box::new(
                     tls::wrap_stream(stream, &option.server, &option.tls_settings, tls)
@@ -1007,32 +1007,6 @@ async fn dial_command(
                 stream
             }
         }
-        VmessNetwork::Ws(ws_settings) => {
-            let stream: BoxStream = if option.tls {
-                Box::new(
-                    tls::wrap_stream(stream, &option.server, &option.tls_settings, tls)
-                        .await
-                        .map_err(|e| handshake("vmess tls", e))?,
-                )
-            } else {
-                stream
-            };
-            let host = option
-                .tls_settings
-                .sni
-                .clone()
-                .unwrap_or_else(|| option.server.clone());
-            let tunnel = ws::connect(
-                stream,
-                &host,
-                &ws_settings.path,
-                &ws_settings.headers,
-                ws_settings.v2ray_http_upgrade,
-            )
-            .await
-            .map_err(|e| handshake("vmess ws", e))?;
-            Box::new(tunnel)
-        }
     };
 
     let mut random = [0u8; 33];
@@ -1055,11 +1029,14 @@ async fn dial_command(
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     let sealed = seal_header(&key, &header, unix);
-    stream
-        .write_all(&sealed)
-        .await
-        .map_err(|e| handshake("vmess", e))?;
-    stream.flush().await.map_err(|e| handshake("vmess", e))?;
+    if let VmessNetwork::Ws(settings) = &option.network {
+        let host = option.tls_settings.sni.as_deref().unwrap_or(&option.server);
+        stream = Box::new(ws::connect_with_prefix(stream, host, settings, &sealed)
+            .await.map_err(|e| handshake("vmess ws", e))?);
+    } else {
+        stream.write_all(&sealed).await.map_err(|e| handshake("vmess", e))?;
+        stream.flush().await.map_err(|e| handshake("vmess", e))?;
+    }
     // TCP reads the response header now (the pinned client does it on its
     // first read, and the header precedes the first payload byte). The packet
     // connections must defer it: the server writes it with the first reply.

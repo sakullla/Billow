@@ -539,7 +539,11 @@
         "shadow-tls-opts (version 1/2 implemented; version 3 rejected by name)",
         "jls-opts (shared T31 JLS client)",
         "client-fingerprint (rustls approximation)",
-        "ech-opts"
+        "ech-opts",
+        "ws-opts.max-early-data",
+        "ws-opts.early-data-header-name",
+        "ws-opts.path ?ed=",
+        "ws-opts.v2ray-http-upgrade-fast-open"
       ],
       "udp": "implemented: command 3 over TLS with `addr|length|CRLF|payload` frames; the server connection is established through the `dialer-proxy` chain exactly like TCP (one socks5 hop)",
       "ssOptsCipherNamedRejections": "Pinned `core.PickCipher` accepts 21 method names for `ss-opts.method`: the five implemented AEADs, `chacha8-ietf-poly1305`, `xchacha8-ietf-poly1305`, `aes-128/192/256-ccm`, the ten shadowstream ciphers and the `DUMMY` passthrough. The other 16 are rejected by name: chacha8-ietf-poly1305, xchacha8-ietf-poly1305, aes-128/192/256-ccm, shadowstream (aes-128/192/256-ctr, aes-128/192/256-cfb, rc4-md5, chacha20-ietf, xchacha20, chacha20) and `DUMMY` (case-insensitive). `core.PickCipher` also rejects rabbit128-poly1305, aes-128/256-gcm-siv, aegis-128l, aegis-256, aez-384, deoxys-ii-256-128, lea-128/192/256-gcm, ascon128 and ascon128a (`mihomo -t` reports `cipher not supported` for each), as well as `none` and the six 2022-blake3-* methods; this kernel rejects those too. The full value matrix is in evidence/t28-option-parity.{md,json}.",
@@ -547,8 +551,6 @@
         "grpc-opts",
         "reality-opts",
         "restls-opts",
-        "ws-opts.v2ray-http-upgrade-fast-open",
-        "ws early data",
         "ech-opts with ShadowTLS or JLS"
       ],
       "evidence": [
@@ -568,7 +570,8 @@
         "tests/mihomo_peers.rs::trojan_over_shadow_tls_v2_reaches_the_receiving_side_through_mihomo",
         "tests/config.rs::trojan_shadow_tls_jls_and_client_fingerprint_load",
         "tests/mihomo_peers.rs::anytls_uses_ech_discovery_and_refuses_an_unaccepted_config",
-        "tool/kernel-compat/evidence/2026-12-04-ech-client.json"
+        "tool/kernel-compat/evidence/2026-12-04-ech-client.json",
+        "src/outbound/ws.rs::tests::upgrade_sends_each_prefix_byte_once_and_keeps_coalesced_payload"
       ],
       "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). T33: shadow-tls-opts/jls-opts reuse the T31 anytls security layer (parse_tls_security, shadow_tls::wrap, tls_io::connect_jls) and are verified against the pinned trojan listener with jls-config and shadow-tls; client-fingerprint is the T30 rustls approximation. ECH cannot be combined with ShadowTLS or JLS.",
       "reason": "T28 adds `ss-opts` (a bare Shadowsocks AEAD layer over the TLS/WS stream, method/password validated; AES-128-GCM, AES-192-GCM, AES-256-GCM, CHACHA20-IETF-POLY1305 and XCHACHA20-IETF-POLY1305 are implemented). The other 16 names `core.PickCipher` accepts, including `DUMMY`, are rejected by name and enumerated in evidence/t28-option-parity.{md,json}; the 12 legacy AEAD names it no longer accepts are rejected by both engines. The remaining named gaps are the uTLS fingerprint, ECH/REALITY/ShadowTLS/Restls/JLS handshakes and the gRPC transport."
@@ -602,7 +605,11 @@
         "udp (XUDP default, packet-addr via packet-encoding)",
         "packet-encoding: packetaddr|packet|xudp",
         "client-fingerprint (approximation: closest rustls profile, counted as residual)",
-        "ech-opts"
+        "ech-opts",
+        "ws-opts.max-early-data",
+        "ws-opts.early-data-header-name",
+        "ws-opts.path ?ed=",
+        "ws-opts.v2ray-http-upgrade-fast-open"
       ],
       "udp": "implemented: `udp: true` uses XUDP by default (pinned `NewVless`), `packet-encoding: packetaddr|packet` selects packet-addr framing; tested against the pinned vless listener (XUDP and packet-addr)",
       "notImplemented": [
@@ -619,11 +626,9 @@
       ],
       "evidence": [
         "tests/protocols.rs::vless_over_tls_sends_uuid_target_and_payload",
-        "tests/protocols.rs::vless_over_websocket_honours_the_host_header_override",
         "tests/protocols.rs::vless_over_v2ray_http_upgrade_tunnels_raw_bytes",
         "tests/mihomo_peers.rs::vless_over_websocket_reaches_the_receiving_side_through_mihomo",
         "tests/mihomo_peers.rs::vless_over_v2ray_http_upgrade_reaches_the_receiving_side_through_mihomo",
-        "tests/mihomo_peers.rs::vless_over_websocket_with_a_host_override_reaches_the_receiving_side_through_mihomo",
         "tests/protocols.rs::basic_dialer_options_are_applied_to_the_proxy_connection",
         "tests/config.rs::t27_tls_identity_options_are_parsed",
         "tests/protocols.rs::fingerprint_pins_the_leaf_certificate",
@@ -632,7 +637,8 @@
         "tests/mihomo_peers.rs::vless_udp_xudp_reaches_the_echo_through_mihomo",
         "tests/mihomo_peers.rs::vless_udp_packet_addr_reaches_the_echo_through_mihomo",
         "tests/mihomo_peers.rs::anytls_uses_ech_discovery_and_refuses_an_unaccepted_config",
-        "tool/kernel-compat/evidence/2026-12-04-ech-client.json"
+        "tool/kernel-compat/evidence/2026-12-04-ech-client.json",
+        "src/outbound/ws.rs::tests::upgrade_sends_each_prefix_byte_once_and_keeps_coalesced_payload"
       ],
       "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). `ws-headers` is declared by the pinned VlessOption but never read (WSOpts.Headers is the applied map), so it is accepted as the same inert key. ECH cannot be combined with REALITY."
     },
@@ -730,7 +736,12 @@
         "mkcp-opts",
         "mekya-opts",
         "tlsmirror-opts (primary-key)",
-        "ech-opts"
+        "ech-opts",
+        "ws-opts.v2ray-http-upgrade",
+        "ws-opts.max-early-data",
+        "ws-opts.early-data-header-name",
+        "ws-opts.path ?ed=",
+        "ws-opts.v2ray-http-upgrade-fast-open"
       ],
       "udp": "implemented: `command 2` UDP with one record per datagram, plus packet-addr (magic destination) and XUDP (mux frames); plain `command 2` opens one association per destination (pinned packet conn), and the server connection honours the TCP `dialer-proxy` chain; tested against the pinned vmess listener",
       "notImplemented": [
@@ -770,7 +781,8 @@
         "src/outbound/tlsmirror.rs::tests::xor_nonce_encryptor_and_decryptor_share_the_counter",
         "src/outbound/tlsmirror.rs::tests::primary_key_decodes_standard_base64",
         "tests/mihomo_peers.rs::anytls_uses_ech_discovery_and_refuses_an_unaccepted_config",
-        "tool/kernel-compat/evidence/2026-12-04-ech-client.json"
+        "tool/kernel-compat/evidence/2026-12-04-ech-client.json",
+        "src/outbound/ws.rs::tests::upgrade_sends_each_prefix_byte_once_and_keeps_coalesced_payload"
       ],
       "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name).",
       "reason": " `network: mkcp`/`kcp` (KCP over UDP, seed AES-128-GCM or FNV-1a auth and all six camouflage headers) and `network: mekya` (KCP over HTTP/2 bundle requests; `mekya-opts` including nested `kcp`) are implemented; `tlsmirror-opts` is implemented as the pinned carrier-TLS + hidden AES-GCM record layer (primary-key; TLS 1.3; padding/enrollment/traffic-generation extras stay named)."
@@ -2143,9 +2155,6 @@
         "shadow-tls-opts",
         "restls-opts",
         "jls-opts"
-      ],
-      "trojan": [
-        "ws early data"
       ],
       "vless": [
         "flow (xtls-rprx-vision)"

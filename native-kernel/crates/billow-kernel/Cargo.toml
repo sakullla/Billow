@@ -57,6 +57,7 @@ memmap2 = "0.9"
 notify = "8.2"
 lru = { version = "0.19", default-features = false }
 http.workspace = true
+form_urlencoded.workspace = true
 quinn.workspace = true
 quinn-proto.workspace = true
 rand.workspace = true

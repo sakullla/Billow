@@ -35,7 +35,6 @@ use tokio::net::UdpSocket;
 use super::tls::ClientTls;
 use super::{connect_tcp, handshake, BoxStream, DialError, SocksAddr, Target};
 use crate::config::NetworkKind;
-use crate::keys::trojan_password_key;
 use crate::proxies::{Protocol, Proxy, ShadowsocksCipher, ShadowsocksOutbound, TrojanOutbound};
 
 /// Upper bound for one UDP datagram (the IPv4/IPv6 payload limit).
@@ -882,47 +881,10 @@ impl TrojanUdp {
         tls: &ClientTls,
     ) -> Result<TrojanUdp, DialError> {
         let server_stream = server_stream(&option.server, option.port, via, timeout, tls).await?;
-        let stream = super::trojan::wrap_security(server_stream, option, tls).await?;
-        let stream: BoxStream = match &option.network {
-            crate::proxies::TrojanNetwork::Tcp => stream,
-            crate::proxies::TrojanNetwork::Ws(ws_settings) => {
-                let host = option
-                    .tls_settings
-                    .sni
-                    .clone()
-                    .unwrap_or_else(|| option.server.clone());
-                let tunnel = super::ws::connect(
-                    stream,
-                    &host,
-                    &ws_settings.path,
-                    &ws_settings.headers,
-                    ws_settings.v2ray_http_upgrade,
-                )
-                .await
-                .map_err(|e| handshake("trojan-udp ws", e))?;
-                Box::new(tunnel)
-            }
-        };
-        let mut stream = super::trojan::wrap_ss(stream, option).await?;
-        // The pinned server reads a command, an address and a CRLF even for the
-        // UDP command; the frames carry the real destinations.
-        let dummy = Target {
-            host: "0.0.0.0".to_string(),
-            port: 0,
-        };
-        let mut header = trojan_password_key(option.password.expose());
-        header.extend_from_slice(b"\r\n");
-        header.push(3);
-        header.extend_from_slice(&address_header(&dummy));
-        header.extend_from_slice(b"\r\n");
-        stream
-            .write_all(&header)
-            .await
-            .map_err(|e| handshake("trojan-udp", e))?;
-        stream
-            .flush()
-            .await
-            .map_err(|e| handshake("trojan-udp", e))?;
+        // The request includes a dummy address; the UDP frames carry the
+        // actual destinations.
+        let dummy = Target { host: "0.0.0.0".into(), port: 0 };
+        let stream = super::trojan::start(server_stream, option, &dummy, 3, tls).await?;
         Ok(TrojanUdp {
             stream,
             read_buf: Vec::new(),
@@ -1064,34 +1026,13 @@ impl VlessUdp {
                 },
             ));
         }
-        let mut stream = super::vless::wrap_transport(stream, option, tls).await?;
-        let mode = if option.xudp {
-            let header = super::vless::request_header_command(&option.uuid, None, super::vless::CMD_MUX);
-            stream
-                .write_all(&header)
-                .await
-                .map_err(|e| handshake("vless-udp", e))?;
-            VlessUdpMode::Xudp
+        let (mode, command, target) = if option.xudp {
+            (VlessUdpMode::Xudp, super::vless::CMD_MUX, None)
         } else {
-            let magic = Target {
-                host: PACKETADDR_MAGIC.to_string(),
-                port: 443,
-            };
-            let header = super::vless::request_header_command(
-                &option.uuid,
-                Some(&magic),
-                super::vless::CMD_UDP,
-            );
-            stream
-                .write_all(&header)
-                .await
-                .map_err(|e| handshake("vless-udp", e))?;
-            VlessUdpMode::PacketAddr
+            (VlessUdpMode::PacketAddr, super::vless::CMD_UDP, Some(Target { host: PACKETADDR_MAGIC.into(), port: 443 }))
         };
-        stream
-            .flush()
-            .await
-            .map_err(|e| handshake("vless-udp", e))?;
+        let header = super::vless::request_header_command(&option.uuid, target.as_ref(), command);
+        let stream = super::vless::open_transport(stream, option, tls, &header).await?;
         let (read, write) = tokio::io::split(super::vless::strip_response(stream));
         Ok(VlessUdp(
             VlessUdpReader {

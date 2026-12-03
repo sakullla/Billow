@@ -13,15 +13,17 @@
 //!   byte tunnel after the `101` (Mihomo detects it as `IsV2rayHttpUpdate`).
 //!
 //! `ws-opts.headers` may override `Host` (a CDN front often needs that while
-//! the TLS name stays the `sni`); the other fixed header names are refused by
-//! the configuration parser.
+//! the TLS name stays the `sni`). The upgrade owns the protocol headers.
 
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+
+use crate::proxies::WsSettings;
 
 const OP_CONT: u8 = 0x0;
 const OP_BINARY: u8 = 0x2;
@@ -32,12 +34,17 @@ const OP_PONG: u8 = 0xA;
 const MAX_FRAME: usize = 1 << 20;
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 
+enum UpgradeMode {
+    Framed,
+    Raw { fast_open: bool },
+}
+
 /// Upgrade an established stream to a WebSocket tunnel.
 ///
 /// `host_header` is the `Host` of the upgrade request (the TLS name / server),
 /// `path` the request target, `headers` extra request headers.
 pub async fn connect<S>(
-    mut stream: S,
+    stream: S,
     host_header: &str,
     path: &str,
     headers: &[(String, String)],
@@ -46,18 +53,88 @@ pub async fn connect<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let mode = if v2ray_http_upgrade {
+        UpgradeMode::Raw { fast_open: false }
+    } else {
+        UpgradeMode::Framed
+    };
+    upgrade(stream, host_header, path, headers, mode, None, &[]).await
+}
+
+/// Complete the upgrade and send the initial proxy request exactly once.
+pub(super) async fn connect_with_prefix<S>(
+    stream: S,
+    host_header: &str,
+    options: &WsSettings,
+    prefix: &[u8],
+) -> io::Result<Tunnel<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let limit = usize::try_from(options.max_early_data).unwrap_or(usize::MAX);
+    let sent = prefix.len().min(limit);
+    let early = (sent > 0).then(|| {
+        let name = options
+            .early_data_header_name
+            .as_deref()
+            .filter(|name| !name.is_empty());
+        (name, URL_SAFE_NO_PAD.encode(&prefix[..sent]))
+    });
+    let mode = if options.v2ray_http_upgrade {
+        UpgradeMode::Raw {
+            fast_open: options.v2ray_http_upgrade_fast_open,
+        }
+    } else {
+        UpgradeMode::Framed
+    };
+    upgrade(
+        stream,
+        host_header,
+        &options.path,
+        &options.headers,
+        mode,
+        early,
+        &prefix[sent..],
+    )
+    .await
+}
+
+async fn upgrade<S>(
+    mut stream: S,
+    host_header: &str,
+    path: &str,
+    headers: &[(String, String)],
+    mode: UpgradeMode,
+    early: Option<(Option<&str>, String)>,
+    prefix: &[u8],
+) -> io::Result<Tunnel<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // A `headers` entry named Host overrides the TLS/SNI-derived value, as in
-    // the pinned client; every other fixed name was rejected at load time.
+    // the pinned client. The upgrade owns the other protocol headers.
     let host = headers
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("host"))
         .map(|(_, value)| value.as_str())
         .unwrap_or(host_header);
     let mut key = String::new();
-    let mut request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-    );
-    if !v2ray_http_upgrade {
+    let mut request = String::from("GET ");
+    if let Some((None, encoded)) = &early {
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
+        request.push_str(path);
+        request.push_str(encoded);
+        if !query.is_empty() {
+            request.push('?');
+            request.push_str(query);
+        }
+    } else {
+        request.push_str(path);
+    }
+    request.push_str(&format!(
+        " HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    ));
+    if matches!(mode, UpgradeMode::Framed) {
         let mut key_bytes = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut key_bytes);
         key = super::base64(&key_bytes);
@@ -72,36 +149,65 @@ where
             || name.eq_ignore_ascii_case("sec-websocket-key")
             || name.eq_ignore_ascii_case("sec-websocket-version")
             || name.eq_ignore_ascii_case("sec-websocket-protocol")
+            || early
+                .as_ref()
+                .and_then(|(name, _)| *name)
+                .is_some_and(|early_name| name.eq_ignore_ascii_case(early_name))
         {
             continue;
         }
         request.push_str(&format!("{name}: {value}\r\n"));
     }
+    if let Some((Some(name), encoded)) = early {
+        request.push_str(&format!("{name}: {encoded}\r\n"));
+    }
     request.push_str("\r\n");
-    stream.write_all(request.as_bytes()).await?;
+    let mut request = request.into_bytes();
+    let prefix = if matches!(mode, UpgradeMode::Raw { fast_open: true }) {
+        request.extend_from_slice(prefix);
+        &[]
+    } else {
+        prefix
+    };
+    stream.write_all(&request).await?;
     stream.flush().await?;
+    drop(request);
 
-    let mut head = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
-        if head.len() >= MAX_HEAD_BYTES {
+    let mut head = Vec::with_capacity(512);
+    // Keep raw tunnels unbuffered. The framed transport already retains
+    // incoming bytes, so it can keep the first frame from the same read.
+    let read_size = if matches!(mode, UpgradeMode::Framed) {
+        512
+    } else {
+        1
+    };
+    let head_end = loop {
+        let allowed = read_size.min(MAX_HEAD_BYTES - head.len());
+        if allowed == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "WebSocket response head too large",
             ));
         }
-        if head.ends_with(b"\r\n\r\n") {
-            break;
-        }
-        if stream.read(&mut byte).await? == 0 {
+        let scan = head.len().saturating_sub(3);
+        let read = (&mut stream)
+            .take(allowed as u64)
+            .read_buf(&mut head)
+            .await?;
+        if read == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "WebSocket upgrade closed without a response",
             ));
         }
-        head.push(byte[0]);
-    }
-    let text = String::from_utf8_lossy(&head);
+        if let Some(offset) = head[scan..]
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+        {
+            break scan + offset + 4;
+        }
+    };
+    let text = String::from_utf8_lossy(&head[..head_end]);
     let mut lines = text.split('\n').map(|l| l.trim_end_matches('\r'));
     let status = lines.next().unwrap_or_default();
     let code = status
@@ -129,7 +235,7 @@ where
             }
         }
     }
-    if v2ray_http_upgrade {
+    if matches!(mode, UpgradeMode::Raw { .. }) {
         // The pinned server answers a key-less upgrade with the same header
         // pair and then treats the stream as raw bytes.
         if !upgrade
@@ -144,6 +250,10 @@ where
                 "v2ray HTTP upgrade: response is not a websocket upgrade",
             ));
         }
+        if !prefix.is_empty() {
+            stream.write_all(prefix).await?;
+            stream.flush().await?;
+        }
         return Ok(Tunnel::Raw(stream));
     }
     let expected = base64_sha1(format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes());
@@ -153,9 +263,14 @@ where
             "WebSocket upgrade: bad Sec-WebSocket-Accept",
         ));
     }
-    Ok(Tunnel::Framed(WebSocketStream {
+    let raw = if head_end < head.len() {
+        head.split_off(head_end)
+    } else {
+        Vec::new()
+    };
+    let mut stream = WebSocketStream {
         inner: stream,
-        raw: Vec::new(),
+        raw,
         read_buf: Vec::new(),
         read_pos: 0,
         fragment: Vec::new(),
@@ -165,7 +280,12 @@ where
         control: Vec::new(),
         control_pos: 0,
         closed: false,
-    }))
+    };
+    if !prefix.is_empty() {
+        stream.write_all(prefix).await?;
+        stream.flush().await?;
+    }
+    Ok(Tunnel::Framed(stream))
 }
 
 /// The transport a `network: ws` dial ends up with.
@@ -435,7 +555,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WebSocketStream<S> {
             this.write_pos = 0;
             this.pending_len = len;
         }
-        match flush_queue(&mut this.inner, &this.pending_write, &mut this.write_pos, cx) {
+        match flush_queue(
+            &mut this.inner,
+            &this.pending_write,
+            &mut this.write_pos,
+            cx,
+        ) {
             Poll::Ready(Ok(())) => {
                 this.pending_write.clear();
                 this.write_pos = 0;
@@ -458,7 +583,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WebSocketStream<S> {
                 Poll::Pending => return Poll::Pending,
             }
         }
-        match flush_queue(&mut this.inner, &this.pending_write, &mut this.write_pos, cx) {
+        match flush_queue(
+            &mut this.inner,
+            &this.pending_write,
+            &mut this.write_pos,
+            cx,
+        ) {
             Poll::Ready(Ok(())) => {
                 this.pending_write.clear();
                 this.write_pos = 0;
@@ -548,6 +678,80 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WebSocketStream<S> {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn upgrade_sends_each_prefix_byte_once_and_keeps_coalesced_payload() {
+        for raw in [false, true] {
+            let (stream, mut peer) = tokio::io::duplex(4096);
+            let options = WsSettings {
+                path: "/test?retained=yes".into(),
+                headers: vec![("X-Early".into(), "replaced".into())],
+                max_early_data: 2,
+                early_data_header_name: Some("X-Early".into()),
+                v2ray_http_upgrade: raw,
+                v2ray_http_upgrade_fast_open: raw,
+            };
+            let server = async {
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(peer.read_u8().await.unwrap());
+                }
+                let text = std::str::from_utf8(&request).unwrap();
+                assert!(text.starts_with("GET /test?retained=yes HTTP/1.1\r\n"));
+                assert_eq!(
+                    text.lines()
+                        .filter_map(|line| line.strip_prefix("X-Early: "))
+                        .collect::<Vec<_>>(),
+                    ["YWI"]
+                );
+                let mut response = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n".to_vec();
+                if raw {
+                    let mut prefix = [0; 4];
+                    peer.read_exact(&mut prefix).await.unwrap();
+                    assert_eq!(&prefix, b"cdef");
+                    response.extend_from_slice(b"\r\nok");
+                } else {
+                    let key = text
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+                        .unwrap();
+                    let accept = base64_sha1(
+                        format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
+                    );
+                    response.extend_from_slice(
+                        format!("Sec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes(),
+                    );
+                    response.extend_from_slice(b"\x82\x02ok");
+                }
+                peer.write_all(&response).await.unwrap();
+                if !raw {
+                    let mut frame = [0; 10];
+                    peer.read_exact(&mut frame).await.unwrap();
+                    assert_eq!(frame[..2], [0x82, 0x84]);
+                    let decoded = std::array::from_fn::<_, 4, _>(|i| frame[i + 6] ^ frame[i + 2]);
+                    assert_eq!(&decoded, b"cdef");
+                }
+            };
+            let client = async {
+                let mut tunnel = connect_with_prefix(stream, "example.test", &options, b"abcdef")
+                    .await
+                    .unwrap();
+                let mut response = [0; 2];
+                tunnel.read_exact(&mut response).await.unwrap();
+                assert_eq!(&response, b"ok");
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                tokio::join!(client, server);
+            })
+            .await
+            .expect("upgrade stalled");
         }
     }
 }

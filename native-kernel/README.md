@@ -1201,6 +1201,18 @@ records each family at the status the kernel actually reaches: `implemented`,
 `partial` (with the missing options named) or `unimplemented`; none can be
 reported as compatible.
 
+### WebSocket early data
+
+Trojan, VLESS and VMess support `ws-opts.max-early-data` with an optional
+`early-data-header-name`. The client puts up to that many bytes of the
+initial proxy request in the header, or appends the Base64-url encoded
+bytes to the path when the header name is empty. A numeric `?ed=` option
+selects `Sec-WebSocket-Protocol` and is removed from the request query.
+The remaining bytes follow the upgrade in normal binary frames. With
+`v2ray-http-upgrade` and `v2ray-http-upgrade-fast-open` enabled, the client
+sends the remaining initial bytes with the HTTP request and checks for a
+valid `101` response before returning the tunnel.
+
 ### Encrypted Client Hello
 
 Trojan, VLESS, AnyTLS, VMess, TrustTunnel, Hysteria, Hysteria2 and TUIC
@@ -1237,8 +1249,8 @@ Every option a proxy entry contains must be one this kernel honours: the
 loader reads only implemented keys and rejects the rest with the key named.
 With the pinned option tables that means the trojan/vless `smux` block,
 `restls-opts`, `reality-opts`, `grpc-opts`,
-`http-opts`, `h2-opts`, `xhttp-opts`, a non-AEAD `ss-opts.method`, `plugin`/`plugin-opts`, ws
-early data and `v2ray-http-upgrade-fast-open`, `client-fingerprint` (accepted as a documented rustls approximation, counted as
+`http-opts`, `h2-opts`, `xhttp-opts`, a non-AEAD `ss-opts.method`, `plugin`/`plugin-opts`,
+`client-fingerprint` (accepted as a documented rustls approximation, counted as
 a residual rather than parity), vless `flow`/`reality-opts`/`shadow-tls-opts`/
 `restls-opts`/`jls-opts`, anytls `shadow-tls-opts: version 3`/`restls-opts`
 (trojan shares the same JLS/ShadowTLS layer; JLS and ShadowTLS versions 1 and 2 are implemented: the JLS

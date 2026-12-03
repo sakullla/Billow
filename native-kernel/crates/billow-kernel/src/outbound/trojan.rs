@@ -11,7 +11,7 @@ use tokio::io::AsyncWriteExt;
 
 use super::{connect_tcp, handshake, tls, ws, BoxStream, DialError, DialSetup, Dialed, SocksAddr, Target};
 use crate::keys::trojan_password_key;
-use crate::proxies::{TlsSecurity, TrojanOutbound};
+use crate::proxies::{TlsSecurity, TrojanNetwork, TrojanOutbound};
 
 use super::tls::ClientTls;
 
@@ -22,36 +22,45 @@ pub async fn dial(
 ) -> Result<Dialed, DialError> {
     let tcp = connect_tcp(&option.server, option.port).await?;
     let server = tcp.peer_addr().map_err(|e| handshake("trojan", e))?;
-    let stream = wrap_security(Box::new(tcp), option, tls).await?;
+    let stream = start(Box::new(tcp), option, target, 1, tls).await?;
+    Ok(Dialed { stream, server, setup: DialSetup::Fresh })
+}
+
+pub(super) async fn start(
+    stream: BoxStream,
+    option: &TrojanOutbound,
+    target: &Target,
+    command: u8,
+    tls: &ClientTls,
+) -> Result<BoxStream, DialError> {
+    let stream = wrap_security(stream, option, tls).await?;
+    let header = request_command(option.password.expose(), target, command);
     let mut stream: BoxStream = match &option.network {
-        crate::proxies::TrojanNetwork::Tcp => stream,
-        crate::proxies::TrojanNetwork::Ws(ws_settings) => {
-            let host = option
-                .tls_settings
-                .sni
-                .clone()
-                .unwrap_or_else(|| option.server.clone());
-            let tunnel = ws::connect(
-                stream,
-                &host,
-                &ws_settings.path,
-                &ws_settings.headers,
-                ws_settings.v2ray_http_upgrade,
-            )
-            .await
-            .map_err(|e| handshake("trojan ws", e))?;
-            Box::new(tunnel)
+        TrojanNetwork::Tcp => wrap_ss(stream, option).await?,
+        TrojanNetwork::Ws(settings) => {
+            let host = option.tls_settings.sni.as_deref().unwrap_or(&option.server);
+            if let Some(ss) = &option.ss_opts {
+                // The WS carrier sees the SS salt first. Keep the Trojan
+                // command inside the AEAD layer even when the salt is early.
+                let salt = super::shadowsocks::random_bytes(ss.cipher.key_len());
+                let tunnel = ws::connect_with_prefix(stream, host, settings, &salt)
+                    .await.map_err(|e| handshake("trojan ws", e))?;
+                Box::new(super::shadowsocks::layer_with_sent_salt(
+                    tunnel, ss.cipher, ss.password.expose(), &salt,
+                ))
+            } else {
+                let tunnel = ws::connect_with_prefix(stream, host, settings, &header)
+                    .await.map_err(|e| handshake("trojan ws", e))?;
+                return Ok(Box::new(tunnel));
+            }
         }
     };
-    stream = wrap_ss(stream, option).await?;
-    let mut header = trojan_password_key(option.password.expose());
-    header.extend_from_slice(&request_tail(target));
     stream
         .write_all(&header)
         .await
         .map_err(|e| handshake("trojan", e))?;
     stream.flush().await.map_err(|e| handshake("trojan", e))?;
-    Ok(Dialed { stream, server, setup: DialSetup::Fresh })
+    Ok(stream)
 }
 
 /// The TLS layer of the pinned `Trojan.StreamConnContext`: a plain rustls
@@ -125,20 +134,18 @@ pub async fn wrap_ss(
 
 /// `CRLF cmd SOCKS5-addr CRLF`, exactly as Mihomo's `transport/trojan.WriteHeader`
 /// writes it (the address uses the RFC 1928 ATYP forms, not `host:port` text).
-fn request_tail(target: &Target) -> Vec<u8> {
-    let mut tail = Vec::with_capacity(3 + 2 + target.host.len() + 2);
-    tail.extend_from_slice(b"\r\n");
-    tail.push(0x01);
-    tail.extend_from_slice(&SocksAddr::encode(target));
-    tail.extend_from_slice(b"\r\n");
-    tail
+fn request_command(password: &str, target: &Target, command: u8) -> Vec<u8> {
+    let mut header = trojan_password_key(password);
+    header.extend_from_slice(b"\r\n");
+    header.push(command);
+    header.extend_from_slice(&SocksAddr::encode(target));
+    header.extend_from_slice(b"\r\n");
+    header
 }
 
 /// The exact request prefix for `target`, exposed for tests and diagnostics.
 pub fn request_header(password: &str, target: &Target) -> Vec<u8> {
-    let mut header = trojan_password_key(password);
-    header.extend_from_slice(&request_tail(target));
-    header
+    request_command(password, target, 1)
 }
 
 /// Split one Trojan header the way the server does; used by the loopback

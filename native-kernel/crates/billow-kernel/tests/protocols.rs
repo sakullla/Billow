@@ -1102,6 +1102,8 @@ async fn trojan_peer_with(acceptor: TlsAcceptor, password: &'static str) -> (u16
 /// target, then echoes the payload frames. Covers `network: ws` for trojan,
 /// which has no other test.
 async fn trojan_ws_peer(cert: &Cert, password: &'static str) -> (u16, Log) {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+
     let acceptor = tls_acceptor(cert);
     let (listener, addr) = spawn_tcp().await;
     let log: Log = Arc::new(Mutex::new(Vec::new()));
@@ -1148,9 +1150,16 @@ async fn trojan_ws_peer(cert: &Cert, password: &'static str) -> (u16, Log) {
                         forwarded: true,
                     },
                 );
-                // The trojan header arrives as a byte stream over frames: the
-                // password line, then the command and address, each CRLF-ended.
-                let mut bytes = Vec::new();
+                let target = text.lines().next().unwrap_or_default()
+                    .split_whitespace().nth(1).unwrap_or_default();
+                let Some(encoded) = target.strip_prefix("/tj")
+                    .and_then(|path| path.strip_suffix("?key=kept")) else { return };
+                let Ok(mut bytes) = URL_SAFE_NO_PAD.decode(encoded) else { return };
+                push(&log, Attempt {
+                    details: vec![format!("early-path-bytes={}", bytes.len())],
+                    forwarded: true,
+                });
+                // The rest of the Trojan command follows in masked frames.
                 let header_end = loop {
                     if let Some(frame) = read_ws_frame(&mut stream).await {
                         bytes.extend_from_slice(&frame);
@@ -2086,7 +2095,7 @@ async fn trojan_over_websocket_tunnels_with_a_host_override() {
     let dir = scratch("trojan-ws");
     let (mut kernel, _) = start_kernel(
         &dir,
-        &format!("  - {{name: tjw, type: trojan, server: 127.0.0.1, port: {peer_port}, password: trojan-ws-pw, sni: localhost, skip-cert-verify: true, network: ws, ws-opts: {{path: /tj, headers: {{Host: front.example}}}}}}\n"),
+        &format!("  - {{name: tjw, type: trojan, server: 127.0.0.1, port: {peer_port}, password: trojan-ws-pw, sni: localhost, skip-cert-verify: true, network: ws, ws-opts: {{path: '/tj?key=kept', max-early-data: 27, headers: {{Host: front.example}}}}}}\n"),
         "tjw",
         limits(),
     )
@@ -2097,6 +2106,7 @@ async fn trojan_over_websocket_tunnels_with_a_host_override() {
     assert_eq!(back, b"trojan-ws-payload");
     let details = detail(&log);
     assert!(details.contains(&"ws-host=front.example".to_string()), "{details:?}");
+    assert!(details.contains(&"early-path-bytes=27".to_string()), "{details:?}");
     assert!(details.contains(&"password-hash-ok".to_string()), "{details:?}");
     assert!(
         details.contains(&format!("target=127.0.0.1:{target_port}")),
@@ -2294,54 +2304,19 @@ async fn vless_over_tls_and_websocket_tunnels_the_header_frame() {
     let dir = scratch("vless-ws");
     let (mut kernel, _) = start_kernel(
         &dir,
-        &format!("  - {{name: vlw, type: vless, server: 127.0.0.1, port: {peer_port}, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, tls: true, skip-cert-verify: true, network: ws, ws-opts: {{path: /vless-ws}}}}\n"),
-        "vlw",
-        limits(),
-    )
-    .unwrap();
-    let (mut stream, status) =
-        http_connect(kernel.listen_addr(), &format!("127.0.0.1:{target_port}"))
-            .await
-            .unwrap();
-    assert_eq!(status, "HTTP/1.1 200 Connection Established");
-    stream.write_all(b"ws-payload").await.unwrap();
-    let mut back = vec![0u8; b"ws-payload".len()];
-    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut back))
-        .await
-        .expect("ws reply")
-        .unwrap();
-    assert_eq!(&back, b"ws-payload");
-    let details = detail(&log);
-    assert!(
-        details.contains(&"ws-upgrade=GET".to_string()),
-        "{details:?}"
-    );
-    assert!(details.contains(&"uuid-ok".to_string()), "{details:?}");
-    kernel.stop().unwrap();
-}
-
-/// `ws-opts.headers: {Host: ...}` overrides the upgrade request's Host while
-/// the tunnel still carries the VLESS request.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn vless_over_websocket_honours_the_host_header_override() {
-    let cert = require_cert("vless-ws-host");
-    let (peer_port, log) = vless_peer(&cert, VLESS_UUID, Some("/vless-ws")).await;
-    let (target_port, _) = echo_target().await;
-    let dir = scratch("vless-ws-host");
-    let (mut kernel, _) = start_kernel(
-        &dir,
         &format!("  - {{name: vlw, type: vless, server: 127.0.0.1, port: {peer_port}, uuid: {VLESS_UUID_TEXT}, tls: true, skip-cert-verify: true, network: ws, ws-opts: {{path: /vless-ws, headers: {{Host: cdn.example}}}}}}\n"),
         "vlw",
         limits(),
     )
     .unwrap();
-    let back = roundtrip(kernel.listen_addr(), "127.0.0.1", target_port, b"host-override")
+    let back = roundtrip(kernel.listen_addr(), "127.0.0.1", target_port, b"ws-payload")
         .await
         .expect("roundtrip");
-    assert_eq!(back, b"host-override");
+    assert_eq!(back, b"ws-payload");
     let details = detail(&log);
-    assert!(details.contains(&"ws-host=cdn.example".to_string()), "{details:?}");
-    assert!(details.contains(&"ws-mode=framed".to_string()), "{details:?}");
+    for key in ["ws-upgrade=GET", "ws-host=cdn.example", "ws-mode=framed", "uuid-ok"] {
+        assert!(details.iter().any(|value| value == key), "{details:?}");
+    }
     kernel.stop().unwrap();
 }
 
@@ -3156,17 +3131,19 @@ async fn same_port_udp_uses_the_inbound_rule_and_retires_flows_on_reload() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn occupied_udp_port_rejects_listener_change_without_losing_the_active_route() {
     let port = free_port();
-    let occupied = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let other = occupied.local_addr().unwrap();
+    let reserved = common::bind_loopback();
+    let other = reserved.local_addr().unwrap();
+    let _occupied = std::net::UdpSocket::bind(other).unwrap();
     let (target_port, _) = udp_echo().await;
     let target = SocketAddr::from(([127, 0, 0, 1], target_port));
     let yaml = format!("socks-port: {port}\nrules: ['MATCH,DIRECT']\n");
     let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, limits()).unwrap();
+    drop(reserved);
     let error = kernel.reload(&format!("{yaml}mixed-port: {}\n", other.port())).unwrap_err();
     assert_eq!(error.tag(), "bind");
-    assert_eq!(udp_roundtrip(kernel.listen_addr(), target, b"up", Duration::from_secs(1)), Some(b"up".to_vec()));
     // The TCP half of the failed bind was released.
-    std::net::TcpListener::bind(other).unwrap();
+    let _released = std::net::TcpListener::bind(other).unwrap();
+    assert_eq!(udp_roundtrip(kernel.listen_addr(), target, b"up", Duration::from_secs(1)), Some(b"up".to_vec()));
     kernel.stop().unwrap();
 }
 

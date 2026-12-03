@@ -133,7 +133,7 @@ fn increment(nonce: &mut [u8]) {
     }
 }
 
-fn random_bytes(len: usize) -> Vec<u8> {
+pub(super) fn random_bytes(len: usize) -> Vec<u8> {
     let mut out = vec![0u8; len];
     rand::thread_rng().fill_bytes(&mut out);
     out
@@ -656,11 +656,25 @@ where
     inner.write_all(&salt).await?;
     let _ = flash(&mut inner).await;
 
+    let mut stream = layer_with_sent_salt(inner, cipher, password, &salt);
+    if let Some(address) = address {
+        stream.queue_address(address);
+    }
+    Ok(stream)
+}
+
+/// Initialize the AEAD layer after the carrier has sent the client salt.
+pub(super) fn layer_with_sent_salt<S>(
+    inner: S,
+    cipher: SsCipher,
+    password: &str,
+    salt: &[u8],
+) -> SsStream<S> {
     let psk = crate::keys::evp_bytes_to_key(password.as_bytes(), cipher.psk_len());
-    let mut stream = SsStream {
+    SsStream {
         inner,
         cipher,
-        write_aead: session_aead(cipher, password, &salt),
+        write_aead: session_aead(cipher, password, salt),
         psk,
         read_aead: None,
         read_salt: vec![0u8; cipher.key_len()],
@@ -672,11 +686,7 @@ where
         pending_len: 0,
         read_pending: Vec::new(),
         read_pos: 0,
-    };
-    if let Some(address) = address {
-        stream.queue_address(address);
     }
-    Ok(stream)
 }
 
 /// Push queued bytes to the transport before the caller continues. For TLS
