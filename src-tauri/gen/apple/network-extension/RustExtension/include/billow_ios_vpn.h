@@ -39,6 +39,12 @@ typedef struct rust_tunnel_port {
 // returns output through billow_ios_vpn_drain instead.
 int32_t billow_ios_vpn_start(rust_tunnel_port_t *port, void *ctx, char *home, char **error);
 
+// Ordered bare IP packets. Both arrays and the bytes are borrowed for this
+// synchronous call only. Return 0 for a successful write of the whole batch.
+typedef int64_t (*billow_write_batch_fn)(void *ctx, const void *const *packets,
+                                         const uint32_t *lengths, uint32_t count);
+int32_t billow_ios_vpn_start_batch(billow_write_batch_fn write, void *ctx, char *home, char **error);
+
 // Copies up to max_count IP packets into packets as
 // [4-byte big-endian length][IP packet] records and returns 0 with
 // *packet_count; -1 when no tunnel runs, -2 on a null argument.

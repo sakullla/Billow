@@ -37,7 +37,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{ready, Poll};
 use std::time::{Duration, Instant};
 
@@ -152,6 +152,9 @@ impl TunnelOptions {
     }
 }
 
+/// Maximum number of already-ready packets in one callback.
+pub(crate) const EGRESS_BATCH: usize = 32;
+
 /// Where emitted packets go. The iOS extension installs a callback that writes
 /// to `packetFlow`; tests and polling hosts leave it unset and drain.
 pub trait PacketSink: Send + Sync {
@@ -162,6 +165,20 @@ pub trait PacketSink: Send + Sync {
     /// Queue-based sinks can take ownership of the packet without copying it.
     fn emit_owned(&self, packet: Vec<u8>) -> bool {
         self.emit(&packet)
+    }
+
+    /// Deliver a ready burst, returning the accepted packet and byte counts.
+    /// Queue-based implementations can keep ownership of each packet.
+    fn emit_batch(&self, packets: &mut [Vec<u8>]) -> (usize, usize) {
+        let mut accepted = (0, 0);
+        for packet in packets {
+            let len = packet.len();
+            if self.emit_owned(std::mem::take(packet)) {
+                accepted.0 += 1;
+                accepted.1 += len;
+            }
+        }
+        accepted
     }
 }
 
@@ -312,7 +329,7 @@ pub(crate) struct Inner {
     options: TunnelOptions,
     /// Egress callback. A TUN pump installs the device sink after the engine
     /// has started; polling hosts leave it unset and drain the queue.
-    sink: Mutex<Option<Arc<dyn PacketSink>>>,
+    sink: RwLock<Option<Arc<dyn PacketSink>>>,
     queue: Mutex<VecDeque<Vec<u8>>>,
     tcp: Mutex<HashMap<FlowKey, TcpFlowEntry>>,
     udp: Mutex<Option<mpsc::Sender<UdpCommand>>>,
@@ -377,39 +394,31 @@ impl Inner {
     /// Emit one packet: the host callback when installed, the bounded queue
     /// otherwise.
     fn emit(&self, packet: Vec<u8>) {
-        if packet.is_empty() {
-            return;
+        if !packet.is_empty() {
+            self.emit_batch(&mut [packet]);
         }
-        let bytes = packet.len() as u64;
-        let sink = self
-            .sink
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        match sink {
-            Some(sink) => {
-                if sink.emit_owned(packet) {
-                    self.stats.out_packets.fetch_add(1, Ordering::Relaxed);
-                    self.stats.out_bytes.fetch_add(bytes, Ordering::Relaxed);
-                } else {
-                    self.stats.dropped_egress.fetch_add(1, Ordering::Relaxed);
-                }
+    }
+
+    fn emit_batch(&self, packets: &mut [Vec<u8>]) {
+        let sink = self.sink.read().unwrap_or_else(|error| error.into_inner());
+        if self.closed.load(Ordering::Relaxed) { return; }
+        let (count, bytes) = if let Some(sink) = sink.as_ref() {
+            sink.emit_batch(packets)
+        } else {
+            let mut queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
+            let count = packets.len().min(self.options.packet_queue.saturating_sub(queue.len()));
+            let mut bytes = 0;
+            for packet in &mut packets[..count] {
+                bytes += packet.len();
+                queue.push_back(std::mem::take(packet));
             }
-            None => {
-                let mut queue = self
-                    .queue
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if queue.len() >= self.options.packet_queue {
-                    self.stats.dropped_egress.fetch_add(1, Ordering::Relaxed);
-                    return;
-                }
-                queue.push_back(packet);
-                let len = queue.len();
-                self.stats.queue_high.fetch_max(len, Ordering::Relaxed);
-                self.stats.out_packets.fetch_add(1, Ordering::Relaxed);
-                self.stats.out_bytes.fetch_add(bytes, Ordering::Relaxed);
-            }
+            self.stats.queue_high.fetch_max(queue.len(), Ordering::Relaxed);
+            (count, bytes)
+        };
+        self.stats.out_packets.fetch_add(count as u64, Ordering::Relaxed);
+        self.stats.out_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        if count < packets.len() {
+            self.stats.dropped_egress.fetch_add((packets.len() - count) as u64, Ordering::Relaxed);
         }
     }
 
@@ -519,7 +528,7 @@ impl Tunnel {
             core,
             config_path,
             options,
-            sink: Mutex::new(sink),
+            sink: RwLock::new(sink),
             queue: Mutex::new(VecDeque::new()),
             tcp: Mutex::new(HashMap::new()),
             udp: Mutex::new(None),
@@ -801,7 +810,7 @@ impl Tunnel {
         *self
             .inner
             .sink
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sink);
     }
 
@@ -949,6 +958,8 @@ impl Tunnel {
     /// released before this returns.
     pub fn stop(&self) {
         self.inner.closed.store(true, Ordering::Relaxed);
+        // Drain in-flight native callbacks before releasing the provider context.
+        self.inner.sink.write().unwrap_or_else(|error| error.into_inner()).take();
         self.inner.udp_flows.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.inner
             .tcp
@@ -1158,9 +1169,26 @@ fn reset_for(segment: &crate::outbound::tcp::TcpSegment<'_>) -> Option<Vec<u8>> 
 }
 
 fn flush(inner: &Inner, tcp: &mut ServerTcp) {
-    while let Some(packet) = tcp.poll_transmit(Instant::now()) {
-        inner.emit(packet);
+    let ready = std::iter::from_fn(|| tcp.poll_transmit(Instant::now()));
+    emit_ready(ready, |packets| inner.emit_batch(packets));
+}
+
+fn emit_ready(mut ready: impl Iterator<Item = Vec<u8>>, mut emit: impl FnMut(&mut [Vec<u8>])) {
+    let Some(first) = ready.next() else { return };
+    let Some(second) = ready.next() else {
+        emit(&mut [first]);
+        return;
+    };
+    let mut batch = Vec::with_capacity(EGRESS_BATCH);
+    batch.extend([first, second]);
+    for packet in ready {
+        batch.push(packet);
+        if batch.len() == EGRESS_BATCH {
+            emit(&mut batch);
+            batch.clear();
+        }
     }
+    if !batch.is_empty() { emit(&mut batch); }
 }
 
 /// One device TCP flow: answer the handshake, route the connection through the

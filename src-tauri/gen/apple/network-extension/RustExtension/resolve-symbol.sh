@@ -9,8 +9,15 @@
 # Prints the absolute path, or nothing when absent.
 # XcodeUserDefaultOverrides.plist (dev only): BILLOW_RUST_KERNEL_ARCHIVE
 # overrides the search so a libapp.a built elsewhere can be exercised.
+compatible_archive() {
+  [ -f "$1" ] && LC_ALL=C grep -aq "billow_ios_vpn_start_batch" "$1"
+}
 if [ -n "${BILLOW_RUST_KERNEL_ARCHIVE:-}" ] && [ -f "$BILLOW_RUST_KERNEL_ARCHIVE" ]; then
-  printf '%s' "$BILLOW_RUST_KERNEL_ARCHIVE"
+  if compatible_archive "$BILLOW_RUST_KERNEL_ARCHIVE"; then
+    printf '%s' "$BILLOW_RUST_KERNEL_ARCHIVE"
+  else
+    echo "BillowRust: override archive lacks billow_ios_vpn_start_batch; rebuild it with tool/ios/build-rust-kernel.mjs" >&2
+  fi
   exit 0
 fi
 if [ -z "${SRCROOT:-}" ] || [ -z "${SDKROOT:-}" ]; then
@@ -23,7 +30,7 @@ esac
 for candidate in \
   "$SRCROOT/Externals/arm64/rust/libapp.a" \
   "$SRCROOT/Externals/arm64/$platform_dir/rust/libapp.a"; do
-  if [ -f "$candidate" ]; then
+  if compatible_archive "$candidate"; then
     printf '%s' "$candidate"
     exit 0
   fi

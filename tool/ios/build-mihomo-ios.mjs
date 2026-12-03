@@ -91,6 +91,9 @@ async function installModule(archive, platform) {
   if (!existsSync(header)) {
     throw new Error(`go build did not produce ${header}`)
   }
+  if (!readFileSync(header, 'utf8').includes('GoMihomoStartBatch(')) {
+    throw new Error('built Go archive lacks the packet batch callback entry point')
+  }
   const name = pin.moduleName
   const modDir = path.join(path.dirname(archive), 'include', name)
   mkdirSync(modDir, { recursive: true })

@@ -87,7 +87,7 @@ final class BillowRustEngine {
         let ctx = Unmanaged.passUnretained(provider).toOpaque()
         let home = strdup(dir.path)!
         var error: UnsafeMutablePointer<CChar>?
-        let rc = billow_rust_kernel_start(ctx, home, rustKernelWrite, &error)
+        let rc = billow_rust_kernel_start(ctx, home, writePacketBatch, &error)
         free(home)
         guard rc == 0 else {
             let text = error.map { String(cString: $0) } ?? "billow_ios_vpn_start failed (\(rc))"
@@ -201,15 +201,6 @@ final class BillowRustEngine {
             stats: Self.statsSnapshot()
         )
     }
-}
-
-/// Egress callback registered with libapp.a (billow_ios_vpn_start(port, ctx)):
-/// Rust hands each packet back here and it is written to packetFlow. It is a
-/// global C function so Rust never holds a Swift closure.
-let rustKernelWrite: @convention(c) (UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, UInt32) -> Int64 = { ctx, packet, length in
-    guard let ctx, let packet else { return -1 }
-    let provider = Unmanaged<NEPacketTunnelProvider>.fromOpaque(ctx).takeUnretainedValue()
-    return ProviderSupport.writePacket(to: provider.packetFlow, bytes: packet, length: length)
 }
 
 /// Feed one batch without retaining individual packet pointers or copying Data.

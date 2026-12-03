@@ -3,8 +3,8 @@ import NetworkExtension
 
 // Go exports (include/billow_mihomo_bridge.h). Kept in the global namespace so
 // Swift never emits a $s-prefixed symbol for them.
-@_silgen_name("GoMihomoStart")
-func GoMihomoStart(_ home: UnsafeMutablePointer<CChar>, _ writeCB: UInt, _ checkCB: UInt,
+@_silgen_name("GoMihomoStartBatch")
+func GoMihomoStartBatch(_ home: UnsafeMutablePointer<CChar>, _ writeCB: UInt, _ checkCB: UInt,
                    _ ctx: UnsafeMutableRawPointer?, _ errOut: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> Int32
 @_silgen_name("GoMihomoVersion")
 func GoMihomoVersion(_ buf: UnsafeMutablePointer<CChar>, _ size: Int32) -> Int32
@@ -25,14 +25,13 @@ func GoMihomoLoopbackStop()
 @_silgen_name("billow_mihomo_free")
 func billowMihomoFree(_ p: UnsafeMutablePointer<CChar>)
 
-typealias MihomoWriteCallback = @convention(c) (UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, UInt32) -> Int64
 typealias MihomoCheckCallback = @convention(c) (UnsafeMutableRawPointer?) -> Int64
 
 /// Glue between the Packet Tunnel provider and libmihomo_ios.a (Go).
 ///
 /// Read side: PacketPump calls packetFlow.readPackets and injects each packet
 /// through GoMihomoReadPacket. Write side: the gVisor stack calls
-/// mihomoWriteCallback (a Swift C function, not a closure over self) which
+/// writePacketBatch (a Swift C function, not a closure over self) which
 /// resolves the provider from the Go-owned context pointer.
 final class BillowMihomoEngine {
     private weak var provider: NEPacketTunnelProvider?
@@ -70,11 +69,11 @@ final class BillowMihomoEngine {
             throw BillowVPNError.make(.tunnelSetupFailed, "provider deallocated")
         }
         let ctx = Unmanaged.passUnretained(provider).toOpaque()
-        let writeCB = unsafeBitCast(mihomoWriteCallback as MihomoWriteCallback, to: UInt.self)
+        let writeCB = unsafeBitCast(writePacketBatch as PacketBatchWrite, to: UInt.self)
         let checkCB = unsafeBitCast(mihomoCheckCallback as MihomoCheckCallback, to: UInt.self)
         var errOut: UnsafeMutablePointer<CChar>?
         let rc = dir.path.withCString { home in
-            GoMihomoStart(UnsafeMutablePointer(mutating: home), writeCB, checkCB, ctx, &errOut)
+            GoMihomoStartBatch(UnsafeMutablePointer(mutating: home), writeCB, checkCB, ctx, &errOut)
         }
         defer { if let errOut { billowMihomoFree(errOut) } }
         guard rc == 0 else {
@@ -158,13 +157,6 @@ final class BillowMihomoEngine {
 }
 
 // MARK: - Packet port callbacks (Go -> Swift)
-
-/// Egress: one IP packet produced by the gVisor stack.
-let mihomoWriteCallback: MihomoWriteCallback = { ctx, packet, length in
-    guard let ctx, let packet else { return -1 }
-    let provider = Unmanaged<NEPacketTunnelProvider>.fromOpaque(ctx).takeUnretainedValue()
-    return ProviderSupport.writePacket(to: provider.packetFlow, bytes: packet, length: length)
-}
 
 /// Path check used by GoMihomoNetworkChanged.
 let mihomoCheckCallback: MihomoCheckCallback = { _ in 0 }

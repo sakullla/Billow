@@ -17,6 +17,17 @@ __attribute__((unused)) static int64_t billowMihomoCallWrite(uintptr_t fn, void 
 	return ((int64_t (*)(void *, void *, uint32_t))fn)(ctx, packet, length);
 }
 
+typedef int64_t (*billow_batch_write)(void *, const void *const *, const uint32_t *, uint32_t);
+
+__attribute__((unused)) static int64_t billowMihomoCallBatch(uintptr_t fn, void *ctx, void **packets, uint32_t *lengths, uint32_t count) {
+    return ((billow_batch_write)fn)(ctx, (const void *const *)packets, lengths, count);
+}
+
+__attribute__((unused)) static int64_t billowMihomoCallSingleBatch(uintptr_t fn, void *ctx, void *packet, uint32_t length) {
+    const void *packets[] = {packet};
+    return ((billow_batch_write)fn)(ctx, packets, &length, 1);
+}
+
 __attribute__((unused)) static int64_t billowMihomoCallCheck(uintptr_t fn, void *ctx) {
 	return ((int64_t (*)(void *))fn)(ctx);
 }
@@ -31,6 +42,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -72,6 +84,7 @@ type instance struct {
 	closed           chan struct{}
 	portMu           sync.RWMutex
 	writeCB, checkCB C.uintptr_t
+	batchWrites      bool
 	ctx              unsafe.Pointer
 }
 
@@ -164,7 +177,16 @@ func getCurrent() *instance {
 // caller must free.
 //
 //export GoMihomoStart
-func GoMihomoStart(home *C.char, writeCB C.uintptr_t, checkNetworkCB C.uintptr_t, userCtx unsafe.Pointer, errOut **C.char) (rc C.int) {
+func GoMihomoStart(home *C.char, writeCB C.uintptr_t, checkNetworkCB C.uintptr_t, userCtx unsafe.Pointer, errOut **C.char) C.int {
+	return start(home, writeCB, checkNetworkCB, userCtx, errOut, false)
+}
+
+//export GoMihomoStartBatch
+func GoMihomoStartBatch(home *C.char, writeCB C.uintptr_t, checkNetworkCB C.uintptr_t, userCtx unsafe.Pointer, errOut **C.char) C.int {
+	return start(home, writeCB, checkNetworkCB, userCtx, errOut, true)
+}
+
+func start(home *C.char, writeCB, checkNetworkCB C.uintptr_t, userCtx unsafe.Pointer, errOut **C.char, batchWrites bool) (rc C.int) {
 	currentMu.Lock()
 	defer currentMu.Unlock()
 	defer func() {
@@ -195,7 +217,7 @@ func GoMihomoStart(home *C.char, writeCB C.uintptr_t, checkNetworkCB C.uintptr_t
 	if err := loadConfig(); err != nil {
 		return fail(errOut, "mihomo: %v", err)
 	}
-	current = &instance{closed: make(chan struct{}), ctx: userCtx, writeCB: writeCB, checkCB: checkNetworkCB}
+	current = &instance{closed: make(chan struct{}), ctx: userCtx, writeCB: writeCB, checkCB: checkNetworkCB, batchWrites: batchWrites}
 	if err := current.start(); err != nil {
 		current.close()
 		current = nil
@@ -355,6 +377,9 @@ func (in *instance) writePacket(packet unsafe.Pointer, length uint32) int {
 	defer in.portMu.RUnlock()
 	if in.writeCB == 0 {
 		return -1
+	}
+	if in.batchWrites {
+		return int(C.billowMihomoCallSingleBatch(in.writeCB, in.ctx, packet, C.uint32_t(length)))
 	}
 	if C.billowMihomoCallWrite(in.writeCB, in.ctx, packet, C.uint32_t(length)) != 0 {
 		return -1
@@ -673,14 +698,50 @@ func (e *packetEndpoint) AddHeader(*stack.PacketBuffer) {}
 func (e *packetEndpoint) ParseHeader(*stack.PacketBuffer) bool { return true }
 
 func (e *packetEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
-	n := 0
-	for _, pkt := range pkts.AsSlice() {
-		if _, err := e.tun.WritePacket(pkt); err != nil {
-			return n, &tcpip.ErrClosedForSend{}
+	packets := pkts.AsSlice()
+	if len(packets) == 1 || !e.tun.in.batchWrites {
+		for i, pkt := range packets {
+			if _, err := e.tun.WritePacket(pkt); err != nil {
+				return i, &tcpip.ErrClosedForSend{}
+			}
 		}
-		n++
+		return len(packets), nil
 	}
-	return n, nil
+	const batchSize = 32
+	for offset := 0; offset < len(packets); offset += batchSize {
+		batch := packets[offset:min(offset+batchSize, len(packets))]
+		if !e.tun.in.writeBatch(batch) {
+			return offset, &tcpip.ErrClosedForSend{}
+		}
+	}
+	return len(packets), nil
+}
+
+// Hold gVisor views and explicitly pin the Go byte arrays referenced by the
+// descriptor array until Swift returns. No Go pointers escape the C call.
+func (in *instance) writeBatch(packets []*stack.PacketBuffer) bool {
+	var pinned runtime.Pinner
+	defer pinned.Unpin()
+	pointers := make([]unsafe.Pointer, 0, len(packets))
+	lengths := make([]C.uint32_t, 0, len(packets))
+	for _, pkt := range packets {
+		view := pkt.ToView()
+		defer view.Release()
+		data := view.AsSlice()
+		if len(data) == 0 {
+			continue
+		}
+		pinned.Pin(&data[0])
+		pointers = append(pointers, unsafe.Pointer(&data[0]))
+		lengths = append(lengths, C.uint32_t(len(data)))
+	}
+	if len(pointers) == 0 {
+		return true
+	}
+	in.portMu.RLock()
+	defer in.portMu.RUnlock()
+	return in.writeCB != 0 && C.billowMihomoCallBatch(
+		in.writeCB, in.ctx, &pointers[0], &lengths[0], C.uint32_t(len(pointers))) == 0
 }
 
 var (

@@ -11,7 +11,7 @@
 #    probe binary for the selected SDK, together with its header.
 # 3. simulator: the probe runs on a booted iPhone simulator and asserts
 #      - GoMihomoVersion returns v1.19.34,
-#      - GoMihomoStart(home=NULL, write, check, ctx, &err) is the five-argument
+#      - GoMihomoStartBatch(home=NULL, write, check, ctx, &err) is the five-argument
 #        entry used by BillowMihomoEngine.swift and refuses an empty home,
 #      - GoMihomoReadPacket returns -1 without an engine,
 #      - the Swift write callback reaches Go through the port (GoMihomoWritePackets).
@@ -47,10 +47,15 @@ if [[ ! -f "$archive" ]]; then
   exit 2
 fi
 
+if ! LC_ALL=C grep -aq 'GoMihomoStartBatch' "$archive"; then
+  echo "archive lacks GoMihomoStartBatch; rebuild with node tool/ios/build-mihomo-ios.mjs --platform $platform" >&2
+  exit 2
+fi
+
 cat > "$work/probe.swift" <<'SWIFT'
 import Foundation
 
-@_silgen_name("GoMihomoStart") func GoMihomoStart(_ home: UnsafeMutablePointer<CChar>?, _ writeCB: UInt, _ checkCB: UInt,
+@_silgen_name("GoMihomoStartBatch") func GoMihomoStartBatch(_ home: UnsafeMutablePointer<CChar>?, _ writeCB: UInt, _ checkCB: UInt,
                                                  _ ctx: UnsafeMutableRawPointer?, _ errOut: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> Int32
 @_silgen_name("GoMihomoVersion") func GoMihomoVersion(_ buf: UnsafeMutablePointer<CChar>, _ size: Int32) -> Int32
 @_silgen_name("GoMihomoReadPacket") func GoMihomoReadPacket(_ record: UnsafeMutableRawPointer?, _ size: UInt32) -> Int32
@@ -59,16 +64,19 @@ import Foundation
 @_silgen_name("GoMihomoShutdown") func GoMihomoShutdown()
 @_silgen_name("free") func cFree(_ p: UnsafeMutablePointer<CChar>)
 
-typealias WriteCallback = @convention(c) (UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, UInt32) -> Int64
+typealias WriteCallback = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<UnsafeRawPointer?>?, UnsafePointer<UInt32>?, UInt32) -> Int64
 typealias CheckCallback = @convention(c) (UnsafeMutableRawPointer?) -> Int64
 
 let replies = DispatchSemaphore(value: 0)
-let writeCallback: WriteCallback = { _, packet, length in
-    guard let packet, length == 32 else { return 0 }
-    let bytes = packet.assumingMemoryBound(to: UInt8.self)
-    if bytes[9] == 17 && bytes[22] == 0xc3 && bytes[23] == 0x50 &&
-       Data(bytes: bytes + 28, count: 4) == Data("ping".utf8) {
-        replies.signal()
+let writeCallback: WriteCallback = { _, packets, lengths, count in
+    guard let packets, let lengths, (1...32).contains(count) else { return -1 }
+    for index in 0..<Int(count) {
+        guard let packet = packets[index], lengths[index] == 32 else { continue }
+        let bytes = packet.assumingMemoryBound(to: UInt8.self)
+        if bytes[9] == 17 && bytes[22] == 0xc3 && bytes[23] == 0x50 &&
+           Data(bytes: bytes + 28, count: 4) == Data("ping".utf8) {
+            replies.signal()
+        }
     }
     return 0
 }
@@ -90,7 +98,7 @@ print("version=\(version) length=\(versionLength)")
 
 var error: UnsafeMutablePointer<CChar>?
 // Five arguments, exactly as billow_mihomo_bridge.h declares them.
-let start = GoMihomoStart(nil, UInt(bitPattern: unsafeBitCast(writeCallback, to: UnsafeRawPointer.self)),
+let start = GoMihomoStartBatch(nil, UInt(bitPattern: unsafeBitCast(writeCallback, to: UnsafeRawPointer.self)),
                           UInt(bitPattern: unsafeBitCast(checkCallback, to: UnsafeRawPointer.self)), ctx, &error)
 let message = error.map { String(cString: $0) } ?? ""
 if let error { cFree(error) }
@@ -119,7 +127,7 @@ try "mode: rule\nlog-level: debug\nrules: ['MATCH,DIRECT']\n".write(
     to: home.appendingPathComponent("config.yaml"), atomically: true, encoding: .utf8)
 error = nil
 let live = home.path.withCString {
-    GoMihomoStart(UnsafeMutablePointer(mutating: $0), UInt(bitPattern: unsafeBitCast(writeCallback, to: UnsafeRawPointer.self)),
+    GoMihomoStartBatch(UnsafeMutablePointer(mutating: $0), UInt(bitPattern: unsafeBitCast(writeCallback, to: UnsafeRawPointer.self)),
                   UInt(bitPattern: unsafeBitCast(checkCallback, to: UnsafeRawPointer.self)), ctx, &error)
 }
 guard live == 0 else {

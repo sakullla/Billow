@@ -439,6 +439,22 @@ fn udp_flow_limit_drops_new_flows() {
 }
 
 #[test]
+fn egress_flush_groups_only_ready_packets_in_order() {
+    for (count, sizes) in [(0u8, vec![]), (1, vec![1]), (65, vec![32, 32, 1])] {
+        let mut calls = Vec::new();
+        let mut next = 0;
+        emit_ready((0..count).map(|n| vec![n]), |packets| {
+            calls.push(packets.len());
+            for packet in packets {
+                assert_eq!(packet.as_slice(), &[next]);
+                next += 1;
+            }
+        });
+        assert_eq!(calls, sizes);
+    }
+}
+
+#[test]
 fn egress_callback_receives_packets() {
     struct Collector(Mutex<Vec<Vec<u8>>>);
     impl PacketSink for Collector {
@@ -461,6 +477,8 @@ fn egress_callback_receives_packets() {
     assert_eq!(tunnel.queued(), 0, "the callback path does not queue");
     assert_eq!(tunnel.stats().out_packets, 1);
     tunnel.stop();
+    tunnel.inner.emit(vec![0x45; 20]);
+    assert_eq!(sink.0.lock().unwrap().len(), 1, "the stopped callback is detached");
 }
 
 #[test]

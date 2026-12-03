@@ -6,13 +6,13 @@ enum ProviderSupport {}
 @main
 enum PacketPumpSmoke {
     static func main() {
-        let released = packet_smoke_run { flow, bytes, length in
-            ProviderSupport.writePacket(to: flow, bytes: bytes, length: length)
+        let released = packet_smoke_run { flow, packets, lengths, count in
+            ProviderSupport.writePackets(to: flow, packets: packets, lengths: lengths, count: count)
         }
         guard released else {
-            fputs("packet pump retained bridged packet data across writes\n", stderr)
+            fputs("packet batch contents, write count, error propagation or lifetime check failed\n", stderr)
             exit(1)
         }
-        print("ok: packet data is released after each native egress callback")
+        print("ok: ordered IPv4/IPv6 bursts use one write and release all packet data")
     }
 }
