@@ -509,10 +509,16 @@ the file's mtime/size change). `hosts` is applied to rule matching even when
   immediately with TTL 1 while a shared refresh runs. Failed refreshes leave
   the old answer available until eviction, explicit cache clearing or memory
   reclamation. Clearing the cache isolates subsequent queries from older writes.
-  ACME challenge TXT queries always go upstream. The LRU holds at most
-  `cache-max-size` entries (4096 by default). `cache-algorithm: arc` currently
-  uses LRU eviction. Up to 4096 distinct top-level queries share background
-  work at a time. Additional cold misses resolve within the caller.
+  ACME challenge TXT queries always go upstream. DIRECT and proxy-server
+  lookups share the main cache unless dedicated nameservers are configured.
+  Each configured resolver has its own `cache-max-size` (default 4096).
+  The default eviction policy is LRU. The exact value `cache-algorithm: arc`
+  selects adaptive replacement, which balances recently seen and frequently
+  used names. The cache drops the answer when it evicts a name. Resident
+  entries and retained history together occupy at most twice the configured
+  number of keys. Cache clearing also resets the eviction history.
+  Up to 4096 distinct top-level queries share background work at a time.
+  Additional cold misses resolve within the caller.
 - **Connections**: direct TCP and DoT upstreams reuse at most 16 idle
   connections across the configuration. They expire after ten seconds and a
   closed connection is retried on a fresh socket. `#disable-reuse=true`

@@ -1,3 +1,5 @@
+mod adaptive;
+
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
@@ -143,22 +145,66 @@ pub(super) struct CachedAnswer {
     pub stale: bool,
 }
 
+pub(super) struct ResolverCaches {
+    main: Cache,
+    direct: Option<Cache>,
+    proxy: Option<Cache>,
+}
+
+impl ResolverCaches {
+    pub fn new(config: &super::DnsConfig) -> Self {
+        let new = || Cache::new(config.cache_max_size, &config.cache_algorithm);
+        Self {
+            main: new(),
+            direct: (!config.direct_nameserver.is_empty()).then(new),
+            proxy: (!config.proxy_server_nameserver.is_empty()).then(new),
+        }
+    }
+
+    pub fn select(&self, resolver: Resolver) -> (Resolver, &Cache) {
+        let cache = match resolver {
+            Resolver::Main => Some(&self.main),
+            Resolver::Direct => self.direct.as_ref(),
+            Resolver::Proxy => self.proxy.as_ref(),
+        };
+        match cache {
+            Some(cache) => (resolver, cache),
+            None => (Resolver::Main, &self.main),
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Cache> {
+        std::iter::once(&self.main)
+            .chain(&self.direct)
+            .chain(&self.proxy)
+    }
+}
+
 pub(super) struct Cache {
     state: Mutex<CacheState>,
 }
 
 struct CacheState {
-    entries: LruCache<Key, Entry>,
+    entries: Entries,
     epoch: u64,
 }
 
+enum Entries {
+    Lru(LruCache<Key, Entry>),
+    Adaptive(Box<adaptive::AdaptiveCache>),
+}
+
 impl Cache {
-    pub fn new(capacity: usize) -> Self {
+    fn new(capacity: usize, algorithm: &str) -> Self {
         let capacity =
             NonZeroUsize::new(capacity).unwrap_or(NonZeroUsize::new(DEFAULT_CACHE_SIZE).unwrap());
         Self {
             state: Mutex::new(CacheState {
-                entries: LruCache::sparse(capacity),
+                entries: if algorithm == "arc" {
+                    Entries::Adaptive(Box::new(adaptive::AdaptiveCache::new(capacity)))
+                } else {
+                    Entries::Lru(LruCache::sparse(capacity))
+                },
                 epoch: 0,
             }),
         }
@@ -169,7 +215,15 @@ impl Cache {
         let (message, remaining, epoch) = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             let epoch = state.epoch;
-            let Some(entry) = state.entries.get(key) else {
+            // Only an actual client access changes admission/eviction order.
+            // The worker recheck does not count as another use of the name.
+            let entry = match &mut state.entries {
+                Entries::Adaptive(cache) if allow_stale => cache.get(key),
+                Entries::Adaptive(cache) => cache.peek(key),
+                Entries::Lru(cache) if allow_stale => cache.get(key),
+                Entries::Lru(cache) => cache.peek(key),
+            };
+            let Some(entry) = entry else {
                 return (None, epoch);
             };
             let remaining = entry.expires.duration_since(now).ok();
@@ -232,24 +286,32 @@ impl Cache {
             };
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             if state.epoch == epoch {
-                state.entries.put(key, entry);
+                match &mut state.entries {
+                    Entries::Lru(cache) => {
+                        cache.put(key, entry);
+                    }
+                    Entries::Adaptive(cache) => cache.put(key, entry),
+                }
             }
         }
     }
 
     pub fn reclaim_expired(&self) {
         let now = SystemTime::now();
-        self.state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .entries
-            .retain(|_, entry| entry.expires > now);
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        match &mut state.entries {
+            Entries::Lru(cache) => cache.retain(|_, entry| entry.expires > now),
+            Entries::Adaptive(cache) => cache.reclaim_expired(now),
+        }
     }
 
     pub fn clear(&self) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.epoch = state.epoch.wrapping_add(1);
-        state.entries.clear();
+        match &mut state.entries {
+            Entries::Lru(cache) => cache.clear(),
+            Entries::Adaptive(cache) => cache.clear(),
+        }
     }
 }
 
@@ -260,7 +322,7 @@ mod tests {
 
     #[test]
     fn cached_ttls_age_together_and_pressure_reclaims_expired_answers() {
-        let cache = Cache::new(2);
+        let cache = Cache::new(2, "lru");
         let key = ("ttl.test".to_string(), TYPE_A, Resolver::Main);
         let question = Question {
             name: key.0.clone(),
@@ -287,14 +349,13 @@ mod tests {
             5
         );
         assert_eq!(fresh.message.answers[0].ttl, fresh.message.authority[0].ttl);
-        cache
-            .state
-            .lock()
-            .unwrap()
-            .entries
-            .get_mut(&key)
-            .unwrap()
-            .expires = UNIX_EPOCH;
+        {
+            let mut state = cache.state.lock().unwrap();
+            let Entries::Lru(entries) = &mut state.entries else {
+                unreachable!()
+            };
+            entries.get_mut(&key).unwrap().expires = UNIX_EPOCH;
+        }
         assert!(cache.lookup(&key, false).0.is_none());
         let stale = cache.lookup(&key, true).0.unwrap();
         assert!(stale.stale);

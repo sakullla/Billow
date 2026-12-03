@@ -461,7 +461,11 @@ impl DnsConfig {
                         parse_nameserver_list(item, &at, false, cfg.prefer_h3)?;
                 }
                 "cache-algorithm" => {
-                    cfg.cache_algorithm = yaml_string(item, &at)?.to_ascii_lowercase()
+                    cfg.cache_algorithm = match item {
+                        Value::Null => String::new(),
+                        Value::Bool(value) => value.to_string(),
+                        _ => yaml_string(item, &at)?,
+                    }
                 }
                 "cache-max-size" => {
                     cfg.cache_max_size = usize::try_from(yaml_u64(item, &at)?)
@@ -600,18 +604,6 @@ impl DnsConfig {
                     "dns.fake-ip-range and dns.fake-ip-range6 are both empty with enhanced-mode fake-ip"
                         .to_string(),
                 ));
-            }
-            if cfg.cache_algorithm != "lru" && cfg.cache_algorithm != "arc" {
-                return Err(ConfigError::InvalidValue(format!(
-                    "dns.cache-algorithm '{}' (lru and arc are accepted)",
-                    cfg.cache_algorithm
-                )));
-            }
-            if cfg.cache_algorithm == "arc" {
-                warnings.push(
-                    "dns.cache-algorithm: arc is served by the LRU cache; the eviction order differs but answers and TTLs are unchanged"
-                        .to_string(),
-                );
             }
         }
         Ok(cfg)
@@ -2487,7 +2479,7 @@ struct ResolverState {
     fallback_lazy: bool,
     policies: Vec<PolicyGroup>,
     proxy_policies: Vec<PolicyGroup>,
-    cache: cache::Cache,
+    caches: cache::ResolverCaches,
     streams: Arc<StreamPool>,
     doh_sessions: Arc<StreamPool<doh::SessionSlot>>,
     tls: Arc<ClientTls>,
@@ -2651,7 +2643,7 @@ impl DnsService {
                 fallback_lazy: config.fallback_lazy_query,
                 policies,
                 proxy_policies,
-                cache: cache::Cache::new(config.cache_max_size),
+                caches: cache::ResolverCaches::new(config),
                 streams: Arc::default(),
                 doh_sessions: Arc::default(),
                 tls,
@@ -2786,13 +2778,17 @@ impl DnsService {
     }
 
     pub(crate) fn reclaim_expired_cache(&self) {
-        self.resolver.cache.reclaim_expired();
+        for cache in self.resolver.caches.iter() {
+            cache.reclaim_expired();
+        }
         self.resolver.streams.reclaim_expired();
         self.resolver.doh_sessions.reclaim_expired();
     }
 
     pub fn clear_cache(&self) {
-        self.resolver.cache.clear();
+        for cache in self.resolver.caches.iter() {
+            cache.clear();
+        }
         self.resolver.streams.clear();
         self.resolver.doh_sessions.clear();
     }
@@ -2998,8 +2994,9 @@ impl DnsService {
         if name.is_empty() {
             return Err(DnsError::InvalidName(host.to_string()));
         }
+        let (resolver, cache) = self.resolver.caches.select(resolver);
         let key = (name, qtype, resolver);
-        let (hit, epoch) = self.resolver.cache.lookup(&key, true);
+        let (hit, epoch) = cache.lookup(&key, true);
         let path = DNS_QUERY_PATH.try_with(Clone::clone).unwrap_or_default();
         if let Some(hit) = hit {
             if hit.stale && path.len() < 8 && !path.contains(&key) {
@@ -3053,7 +3050,8 @@ impl ResolverState {
     ) -> Result<Arc<Message>, DnsError> {
         // A preceding flight may have populated the cache between the first
         // lookup and registration of this worker.
-        if let (Some(hit), _) = self.cache.lookup(key, false) {
+        let (_, cache) = self.caches.select(key.2);
+        if let (Some(hit), _) = cache.lookup(key, false) {
             return Ok(Arc::new(hit.message));
         }
         let (name, qtype, resolver) = key;
@@ -3087,7 +3085,7 @@ impl ResolverState {
         });
         let message = Arc::new(message);
         if cacheable || matches!(*qtype, TYPE_A | TYPE_AAAA | TYPE_CNAME) {
-            self.cache.put(key.clone(), epoch, message.clone());
+            cache.put(key.clone(), epoch, message.clone());
         }
         Ok(message)
     }

@@ -1552,6 +1552,37 @@ async fn udp_resolution_and_cache_ttl() {
 }
 
 #[tokio::test]
+async fn cache_clear_invalidates_main_direct_and_proxy_answers() {
+    let name = "split-view.test";
+    let ips = [1, 2, 3].map(|n| IpAddr::V4(Ipv4Addr::new(192, 0, 2, n)));
+    for algorithm in ["arc", "lru"] {
+        let [main, direct, proxy] = ips.map(|ip| spawn_udp_dns(answer_map(&[(name, ip)])));
+        let yaml = format!(
+            "mixed-port: {}\nipv6: false\n{}",
+            free_port(),
+            dns_block(&format!("udp://127.0.0.1:{}", main.port), &format!(
+                "  cache-max-size: 1\n  cache-algorithm: {algorithm}\n  direct-nameserver: ['udp://127.0.0.1:{}']\n  proxy-server-nameserver: ['udp://127.0.0.1:{}']\n",
+                direct.port, proxy.port,
+            )),
+        );
+        let mut kernel = start_kernel(&yaml);
+        let dns = kernel.dns().unwrap();
+        for expected in [1, 1, 2] {
+            if expected == 2 {
+                dns.clear_cache();
+            }
+            assert_eq!(dns.resolve_one(name).await, Some(ips[0]));
+            assert_eq!(dns.resolve_direct(name).await.unwrap(), vec![ips[1]]);
+            assert_eq!(dns.resolve_proxy_server(name).await.unwrap(), vec![ips[2]]);
+            for upstream in [&main, &direct, &proxy] {
+                assert_eq!(upstream.a_queries.load(Ordering::Relaxed), expected);
+            }
+        }
+        kernel.stop().unwrap();
+    }
+}
+
+#[tokio::test]
 async fn concurrent_dns_misses_share_a_query_and_cache_keeps_recent_names() {
     let ip = IpAddr::V4(Ipv4Addr::new(10, 9, 8, 7));
     let upstream = spawn_udp_dns(answer_map(&[

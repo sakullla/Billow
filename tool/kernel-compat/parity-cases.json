@@ -73,6 +73,18 @@
     "cases": ["doh-rejects-mismatched-response-id", "h3-rejects-mismatched-response-id", "doh-bootstrap-restores-transaction-id", "h3-bootstrap-restores-transaction-id", "doq-bootstrap-restores-transaction-id"]
   },
   {
+    "id": "behavior/dns-cache-eviction",
+    "source": "common/arc/arc.go",
+    "verification": "Compare upstream receipt numbers in DNS replies for scans, changing working sets, empty negative answers after a history hit, size one, size zero, and scalar cache algorithm selection",
+    "cases": ["dns-eviction-arc-scan", "dns-eviction-lru-scan", "dns-eviction-default-scan", "dns-eviction-uppercase-scan", "dns-eviction-unknown-scan", "dns-eviction-null-scan", "dns-eviction-boolean-scan", "dns-eviction-arc-capacity-one", "dns-eviction-arc-default-size", "dns-eviction-arc-changing-working-set", "dns-eviction-arc-negative-after-history-hit"]
+  },
+  {
+    "id": "behavior/dns-resolver-cache-sharing",
+    "source": "hub/executor/executor.go",
+    "verification": "Interleave listener queries and real CONNECT echo sessions. Count upstream A queries and SOCKS connections with dedicated or shared DIRECT and proxy-server resolution at capacity one",
+    "cases": ["dns-cache-direct-shares-main", "dns-cache-direct-own-capacity", "dns-cache-proxy-shares-main", "dns-cache-proxy-own-capacity"]
+  },
+  {
     "id": "behavior/dns-cache-recovery",
     "source": "dns/resolver.go",
     "verification": "Compare client replies and upstream packet counts after expiry, offline refresh, transient and shared failures, background recovery, and consecutive ACME challenge TXT queries",

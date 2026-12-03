@@ -740,6 +740,7 @@ function formatDns(caseDef, fixtures, trustPem) {
     '  store-selected: false',
     '  store-fake-ip: false',
   ]
+  if (caseDef.generalIpv6 !== undefined) lines.push(`ipv6: ${caseDef.generalIpv6}`)
   if (caseDef.trustCa) lines.push('tls:', '  custom-certifactes:', '    - |',
     ...trustPem.trim().split('\n').map((line) => '      ' + line))
   if (caseDef.geodata) lines.push('geodata-mode: true')
@@ -764,7 +765,8 @@ function formatDns(caseDef, fixtures, trustPem) {
     }
   }
   lines.push('dns:')
-  if (caseDef.cacheAlgorithm) lines.push(`  cache-algorithm: ${caseDef.cacheAlgorithm}`)
+  if (caseDef.cacheAlgorithm !== undefined) lines.push(`  cache-algorithm: ${JSON.stringify(caseDef.cacheAlgorithm)}`)
+  if (caseDef.cacheSize !== undefined) lines.push(`  cache-max-size: ${caseDef.cacheSize}`)
   lines.push(`  enable: ${caseDef.dnsEnabled ?? true}`)
   lines.push(`  listen: 127.0.0.1:{{dns}}`)
   lines.push(`  enhanced-mode: ${caseDef.enhancedMode ?? 'normal'}`)
@@ -795,8 +797,9 @@ function formatDns(caseDef, fixtures, trustPem) {
       lines.push(`    '${key}': ${nameserver(values)}`)
     }
   }
-  if (caseDef.respectRules) {
-    lines.push('  respect-rules: true')
+  if (caseDef.respectRules) lines.push('  respect-rules: true')
+  if (caseDef.directNameservers) lines.push(`  direct-nameserver: ${nameserver(caseDef.directNameservers(fixtures))}`)
+  if (caseDef.proxyServerNameservers) {
     lines.push(`  proxy-server-nameserver: ${nameserver(caseDef.proxyServerNameservers(fixtures))}`)
   }
   lines.push('rules:')
@@ -866,7 +869,54 @@ const relayedUdp = (c) => c.socksUdp > 0 && c.socksUdpTarget === '127.0.0.1'
 const h2Upstream = (f) => [`https://${routedHost}:${f.h2.port}/dns-query#name-cert-verify=localhost`]
 const h2Config = { nameservers: h2Upstream, defaultNameservers: localBootstrap, trustCa: true }
 const h2Answer = (a) => rcodeAnswer(a, 0) && a.answers[0]?.ip === '192.0.2.62'
+// The upstream puts its receipt number in the address. Every reply shows
+// which earlier lookup populated the cache, including when two policies make
+// the same number of upstream requests but evict different entries.
+function evictionCase(label, cacheAlgorithm, cacheSize, sequence, receipts) {
+  return {
+    id: 'dns-eviction-' + label, cacheAlgorithm, cacheSize,
+    nameservers: (f) => [`udp://127.0.0.1:${f.recovery.port}`],
+    queries: [...sequence].map((key) => key + '.eviction.test'),
+    expect: (answers, c) => c.recovery === Math.max(...receipts) && answers.every((a, i) =>
+      rcodeAnswer(a, 0) && a.answers[0]?.ip === '192.0.2.' + receipts[i]),
+  }
+}
+
 const cases = [
+  evictionCase('arc-scan', 'arc', 2, 'aabca', [1, 1, 2, 3, 1]),
+  ...[['lru', 'lru'], ['default', undefined], ['uppercase', 'ARC'], ['unknown', 'other'],
+    ['null', null], ['boolean', true]]
+    .map(([label, algorithm]) => evictionCase(label + '-scan', algorithm, 2, 'aabca', [1, 1, 2, 3, 4])),
+  evictionCase('arc-capacity-one', 'arc', 1, 'aababb', [1, 1, 2, 3, 4, 4]),
+  evictionCase('arc-default-size', 'arc', 0, 'aabca', [1, 1, 2, 3, 1]),
+  evictionCase('arc-changing-working-set', 'arc', 3, 'aabbcdbacebdfbacdeab', [1, 1, 2, 2, 3, 4, 2, 1, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
+  {
+    id: 'dns-eviction-arc-negative-after-history-hit', cacheSize: 2, cacheAlgorithm: 'arc',
+    nameservers: (f) => [`udp://127.0.0.1:${f.recovery.port}`],
+    queries: [...'aabcbabc'].map((key) => key + '.negative.eviction.test'),
+    expect: (answers, c) => c.recovery === 7 && answers.every((a, i) => {
+      const receipt = [1, 1, 2, 3, null, 5, 6, 7][i]
+      return receipt === null ? rcodeAnswer(a, 3)
+        : rcodeAnswer(a, 0) && a.answers[0]?.ip === '192.0.2.' + receipt
+    }),
+  },
+  ...['direct', 'proxy'].flatMap((role) => [false, true].map((dedicated) => ({
+    id: 'dns-cache-' + role + (dedicated ? '-own-capacity' : '-shares-main'),
+    cacheAlgorithm: 'arc', cacheSize: 1, generalIpv6: false, ipv6: false, nameservers: udpNameserver,
+    normalizeTtl: (ttl) => ttl > 0 && ttl < 60 ? 'cached' : ttl,
+    ...(dedicated && { [role === 'direct' ? 'directNameservers' : 'proxyServerNameservers']:
+      (f) => [`udp://127.0.0.1:${f.recovery.port}`] }),
+    ...(role === 'proxy' && {
+      proxies: ['{name: LOCAL, type: socks5, server: loop.test, port: {{socks}}, ip-version: ipv4}'],
+      rules: ['MATCH,LOCAL'],
+    }),
+    queries: [dedicated ? 'real.test' : 'loop.test', { connectHost: role === 'direct' ? 'loop.test' : '127.0.0.1' },
+      { connectHost: role === 'direct' ? 'loop.test' : '127.0.0.1' }, dedicated ? 'real.test' : 'loop.test'],
+    expect: (answers, c) => answers.every((a) => rcodeAnswer(a, 0) && a.answers[0]?.ip === '127.0.0.1')
+      && answers[0].answers[0].ttl === 60 && answers[1].answers[0].ttl < 60
+      && c.echoes === 2 && c.mainA === 1 && c.recoveryA === (dedicated ? 1 : 0)
+      && c.socks === (role === 'proxy' ? 2 : 0),
+  }))),
   ...['lru', 'arc'].map((algorithm) => ({
     id: 'dns-stale-refresh-' + algorithm, cacheAlgorithm: algorithm,
     nameservers: (f) => [`udp://127.0.0.1:${f.recovery.port}`],
@@ -1644,7 +1694,11 @@ async function runEngine(engine, binary, item, fixtures, dir, context, trustPem)
         return { name: spec.name, type: spec.type, ...answer }
       }
       for (const query of item.queries) {
-        if (Array.isArray(query)) result.dns.push(...await Promise.all(query.map(resolveQuery)))
+        if (query.connectHost) {
+          const echo = await attempt(context.mixedPort, query.connectHost, fixtures.echo.port, 'cache-scope')
+          result.cacheConnections ??= []
+          result.cacheConnections.push(echo)
+        } else if (Array.isArray(query)) result.dns.push(...await Promise.all(query.map(resolveQuery)))
         else result.dns.push(await resolveQuery(query))
       }
     }
@@ -1657,7 +1711,10 @@ async function runEngine(engine, binary, item, fixtures, dir, context, trustPem)
       bootstrapAaaa: fixtures.bootstrap.counters.aaaaQueries,
       bootstrapEmptyV4A: fixtures.bootstrapEmptyV4.counters.aQueries,
       main: fixtures.main.counters.queries,
+      mainA: fixtures.main.counters.aQueries,
+      echoes: result.cacheConnections?.filter((conn) => conn.category === 'echoed').length,
       recovery: fixtures.recovery.counters.queries,
+      recoveryA: fixtures.recovery.counters.aQueries,
       beforeDelayedQuery: result.beforeDelayedQuery,
       policy: fixtures.policy.counters.queries,
       fallback: fixtures.fallback.counters.queries,
@@ -1682,11 +1739,11 @@ async function runEngine(engine, binary, item, fixtures, dir, context, trustPem)
   return result
 }
 
-function normalizedDns(answers) {
+function normalizedDns(answers, normalizeTtl = (ttl) => ttl) {
   return answers.map((answer) => ({
     rcode: answer.rcode,
     timeout: answer.timeout,
-    answers: (answer.answers ?? []).map((entry) => `${entry.type}:${entry.text ?? entry.ip}:${entry.ttl}`),
+    answers: (answer.answers ?? []).map((entry) => `${entry.type}:${entry.text ?? entry.ip}:${normalizeTtl(entry.ttl)}`),
   }))
 }
 
@@ -1766,6 +1823,9 @@ async function main() {
     doh: await startDohDns(resolver(upstreamAnswers), tlsOptions),
     silent: await startSilentUdp(),
     recovery: await startUdpDns((name, _type, counters) => {
+      if (name === 'b.negative.eviction.test' && counters.queries === 4) return NX
+      if (name.endsWith('.eviction.test')) return A('192.0.2.' + counters.queries, 2)
+      if (name === 'loop.test') return _type === TYPE.A ? A('127.0.0.1') : NX
       if (name.startsWith('_acme-challenge.')) return { txt: 'proof-' + counters.queries }
       if (name === 'stale.test' || name === 'offline.test') {
         if (counters.queries === 1) return A('192.0.2.71', 1)
@@ -1851,8 +1911,8 @@ async function main() {
           if (mihomo.fakeIp !== rust.fakeIp) status = 'differ'
         }
       } else {
-        const left = normalizedDns(mihomo.dns)
-        const right = normalizedDns(rust.dns)
+        const left = normalizedDns(mihomo.dns, item.normalizeTtl)
+        const right = normalizedDns(rust.dns, item.normalizeTtl)
         entry.observed = { mihomo: left, rust: right }
         const same = JSON.stringify(left) === JSON.stringify(right)
         const expectation = item.expect(mihomo.dns, mihomo.counters) && item.expect(rust.dns, rust.counters)
