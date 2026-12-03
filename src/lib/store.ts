@@ -373,7 +373,7 @@ export function createStore(backend: Backend) {
     const installed = isIos.value ? ios?.installed : info?.available ?? (id === 'mihomo' ? kernel.value.ready : null)
     const version = (running ? current.engine_version : null) ?? (isIos.value ? ios?.engineVersion : info?.version)
       ?? (id === 'mihomo' && !isIos.value ? kernel.value.version : null)
-    return { label: id === 'rust' ? 'Rust' : 'Mihomo', ready: running || (installed ?? null), version: formatKernelVersion(version) }
+    return { id, label: id === 'rust' ? 'Rust' : 'Mihomo', ready: running || (installed ?? null), version: formatKernelVersion(version) }
   })
   const connecting = computed(() => Boolean(busy.connect))
   const connectStage = ref('')
@@ -1544,7 +1544,8 @@ export function createStore(backend: Backend) {
   }
 
   function disconnect() {
-    if (connecting.value || !connected.value) return Promise.resolve(undefined)
+    if (connecting.value || (!connected.value && !snapshot.value.kernel_running && !lastActionError.value && !snapshot.value.failure)) return Promise.resolve(undefined)
+    const previousFailure = snapshot.value.failure
     return act('connect', async () => {
       if (!isIos.value) return backend.disconnect()
       haptic('light')
@@ -1555,7 +1556,7 @@ export function createStore(backend: Backend) {
       return next
     }, tr('已断开'), {
       action: { kind: 'disconnect' },
-      done: (next) => isIos.value ? !connected.value : !next.connected && !next.kernel_running,
+      done: (next) => (!next.failure || next.failure === previousFailure) && (isIos.value ? !connected.value : !next.connected && !next.kernel_running),
     })
   }
 

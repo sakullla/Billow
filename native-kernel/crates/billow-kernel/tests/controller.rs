@@ -1243,7 +1243,7 @@ fn connections_identify_an_external_macos_application() {
 fn connections_are_listed_with_metadata_and_can_be_closed() {
     let image = std::env::current_exe().unwrap();
     let image_name = image.file_name().unwrap().to_str().unwrap();
-    let rules = if cfg!(any(windows, target_os = "macos")) {
+    let rules = if cfg!(any(windows, target_os = "macos", target_os = "linux")) {
         format!("  - PROCESS-NAME,{image_name},DIRECT\n  - MATCH,REJECT\n")
     } else {
         "  - MATCH,DIRECT\n".into()
@@ -1300,7 +1300,7 @@ fn connections_are_listed_with_metadata_and_can_be_closed() {
     );
     assert_eq!(row["metadata"]["inboundName"], "DEFAULT-MIXED");
     assert_eq!(row["chains"][0], "DIRECT");
-    if cfg!(any(windows, target_os = "macos")) {
+    if cfg!(any(windows, target_os = "macos", target_os = "linux")) {
         assert_eq!(row["rule"], "ProcessName");
         assert_eq!(row["rulePayload"], image_name);
         assert_eq!(row["metadata"]["process"], image_name);
@@ -2317,6 +2317,28 @@ fn hostless_controller_address_binds_all_interfaces() {
         "",
     );
     assert_eq!(response.status, 200, "{}", response.body);
+}
+
+#[test]
+fn process_mode_survives_listener_replacement_and_failed_patches() {
+    let harness = Harness::start("external-controller: 127.0.0.1:0\nfind-process-mode: OfF\n");
+    let setting = || harness.request("GET", "/configs", &[], "").json()["find-process-mode"].clone();
+    let patch = |body: serde_json::Value| harness.request("PATCH", "/configs", &[], &body.to_string()).status;
+
+    assert_eq!(setting(), "off");
+    assert_eq!(patch(serde_json::json!({"find-process-mode": "AlWaYs"})), 204);
+    assert_eq!(patch(serde_json::json!({"port": free_port()})), 204);
+    assert_eq!(setting(), "always");
+
+    let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy_port = busy.local_addr().unwrap().port();
+    assert_eq!(patch(serde_json::json!({"find-process-mode": "off", "port": busy_port})), 400);
+    assert_eq!(patch(serde_json::json!({"find-process-mode": false})), 400);
+    assert_eq!(patch(serde_json::json!({"find-process-mode": null})), 204);
+    assert_eq!(setting(), "always");
+
+    assert_eq!(patch(serde_json::json!({"port": 0, "find-process-mode": "Strict"})), 204);
+    assert_eq!(setting(), "strict");
 }
 
 #[test]

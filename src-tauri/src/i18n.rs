@@ -171,6 +171,7 @@ pub enum Key {
     PortRedir,
     PortTproxy,
     PortBusy,
+    ListenerBusy,
     TunDeniedMac,
     TunDeniedLinux,
     TunDeniedOther,
@@ -340,6 +341,10 @@ impl Key {
             Self::PortSocks => ("SOCKS 端口", Some("SOCKS port")),
             Self::PortRedir => ("redir 端口", Some("redir port")),
             Self::PortTproxy => ("tproxy 端口", Some("tproxy port")),
+            Self::ListenerBusy => (
+                "监听地址 {address} 已被占用，请检查占用该端口的程序，或修改对应的监听端口后重试",
+                Some("The listen address {address} is in use. Check which program owns the port or change the corresponding listener port and retry"),
+            ),
             Self::PortBusy => (
                 "端口 {address} 已被其他程序占用，内核无法启动。请关闭占用它的程序（例如另一个 Clash / mihomo 客户端），或在设置中更换{kind}后重试",
                 Some("Port {address} is already used by another program, so the kernel cannot start. Close it (for example another Clash / mihomo client), or change the {kind} in settings and retry"),

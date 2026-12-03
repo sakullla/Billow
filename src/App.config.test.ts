@@ -302,6 +302,20 @@ describe('options aligned with mihomo v1.19.34', () => {
     expect(body().find('.cfg-row[data-path="global-client-fingerprint"]').text()).toContain('内核已移除，不生效')
   })
 
+  it('shows the fixed Rust TUN stack and its routing behavior with an old stack preference', async () => {
+    const { wrapper } = await mountApp()
+    const store = storeOf(wrapper)
+    store.snapshot.value = { ...store.snapshot.value, engine: 'rust' }
+    store.snapshot.value.settings.tun.stack = 'gvisor'
+    await openPane(wrapper, 'tun')
+    expect(wrapper.find('[data-testid="tun-stack"]').exists()).toBe(false)
+    expect(rowWith(wrapper, '协议栈').text()).toContain('内置用户态 IP 协议栈')
+    expect(rowWith(wrapper, '严格路由').text()).toContain('物理出口')
+    store.openConfig('overview')
+    await settle(300)
+    expect(body().find('.cfg-row[data-path="tun.stack"]').text()).toContain('Rust 内置用户态 IP 协议栈')
+  })
+
   it('R26: DNS offers the rule filter mode with its own hint', async () => {
     const { wrapper, saved } = await mountApp()
     storeOf(wrapper).openSettings('dns')

@@ -1,0 +1,475 @@
+{
+  "implementation": "1905413bbd452bb97a7279e299203de705f37c47",
+  "priorImplementation": "74baa113392acc8b86425bbddd577f155cee7a7c",
+  "platform": "Linux 6.8.0-117-generic aarch64 GNU/Linux",
+  "reference": "Mihomo v1.19.34 linux-aarch64, compressed archive verified against src-tauri/desktop-kernel.json",
+  "sources": [
+    "https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/component/process/process_linux.go",
+    "https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/rules/common/uid.go",
+    "https://man7.org/linux/man-pages/man7/sock_diag.7.html"
+  ],
+  "sha256": {
+    "priorRust": "ad731b66c8a428da40ce39cbebb5e971350b1bf189f97433620ab9e3aeba5d67",
+    "candidateRust": "be74ef5ac0db3143b246c7bc00896d183b371ba38ef187d791438cfc787ba01a",
+    "mihomo": "022da41e03ce70641a2f50c485b4f69ade8f1c7aeeece2cf1ec45c614a029441"
+  },
+  "method": {
+    "tcp": "process-mode.py <binary> [--mihomo] --owner-rule name|path|uid --verify, uid 1000 with no added capabilities. Repeat uid rule as uid 0. Each row is [phase, HTTP status, GET setting, port-rule metadata, owner-rule metadata or no-origin-request, fixed-inbound metadata]. Every PATCH also carries bytes on a previously established TCP tunnel.",
+    "udp": "linux-process-udp.py <binary> [--mihomo], uid 1000. Rows list the configured rule and mode, PUT status, echo via UDP ASSOCIATE and echo via a datagram to the mixed port.",
+    "tun": "linux-process-tun.py <binary> [--mihomo], in an isolated network namespace with /dev/net/tun, NET_ADMIN and SYS_PTRACE for the root kernel to read the unprivileged clients. The same Python executable runs as uid 1000 or 1001. Origin receipts require AND(PROCESS-NAME, PROCESS-PATH, UID).",
+    "fdObservation": "Final Rust CLI at uid 1000 with strict PROCESS-PATH for the initiating Python executable, MATCH,REJECT fallback. Eleven batches of 50 sequential HTTP CONNECT sessions each send and echo a unique marker. Wait for /connections to drain, allow 100 ms to settle, count /proc/<pid>/fd and read VmRSS from status. This is a short targeted socket-lookup run."
+  },
+  "priorRustNameRule": [
+    [
+      "initial",
+      200,
+      "strict",
+      "unidentified",
+      "no-origin-request",
+      "unidentified"
+    ],
+    [
+      "OFF",
+      204,
+      "off",
+      "unidentified",
+      "no-origin-request",
+      "unidentified"
+    ],
+    [
+      "AlWaYs",
+      204,
+      "always",
+      "unidentified",
+      "no-origin-request",
+      "unidentified"
+    ],
+    [
+      "invalid",
+      400,
+      "always",
+      "unidentified",
+      "no-origin-request",
+      "unidentified"
+    ],
+    [
+      2,
+      400,
+      "always",
+      "unidentified",
+      "no-origin-request",
+      "unidentified"
+    ],
+    [
+      null,
+      204,
+      "always",
+      "unidentified",
+      "no-origin-request",
+      "unidentified"
+    ],
+    [
+      "STRICT",
+      204,
+      "strict",
+      "unidentified",
+      "no-origin-request",
+      "unidentified"
+    ],
+    [
+      "reload",
+      204,
+      "off",
+      "unidentified",
+      "no-origin-request",
+      "unidentified"
+    ]
+  ],
+  "matchingCandidateAndReference": {
+    "tcp-name": [
+      [
+        "initial",
+        200,
+        "strict",
+        "unidentified",
+        "curl",
+        "unidentified"
+      ],
+      [
+        "OFF",
+        204,
+        "off",
+        "unidentified",
+        "no-origin-request",
+        "unidentified"
+      ],
+      [
+        "AlWaYs",
+        204,
+        "always",
+        "curl",
+        "curl",
+        "unidentified"
+      ],
+      [
+        "invalid",
+        400,
+        "always",
+        "curl",
+        "curl",
+        "unidentified"
+      ],
+      [
+        2,
+        400,
+        "always",
+        "curl",
+        "curl",
+        "unidentified"
+      ],
+      [
+        null,
+        204,
+        "always",
+        "curl",
+        "curl",
+        "unidentified"
+      ],
+      [
+        "STRICT",
+        204,
+        "strict",
+        "unidentified",
+        "curl",
+        "unidentified"
+      ],
+      [
+        "reload",
+        204,
+        "off",
+        "unidentified",
+        "no-origin-request",
+        "unidentified"
+      ]
+    ],
+    "tcp-path": [
+      [
+        "initial",
+        200,
+        "strict",
+        "unidentified",
+        "curl",
+        "unidentified"
+      ],
+      [
+        "OFF",
+        204,
+        "off",
+        "unidentified",
+        "no-origin-request",
+        "unidentified"
+      ],
+      [
+        "AlWaYs",
+        204,
+        "always",
+        "curl",
+        "curl",
+        "unidentified"
+      ],
+      [
+        "invalid",
+        400,
+        "always",
+        "curl",
+        "curl",
+        "unidentified"
+      ],
+      [
+        2,
+        400,
+        "always",
+        "curl",
+        "curl",
+        "unidentified"
+      ],
+      [
+        null,
+        204,
+        "always",
+        "curl",
+        "curl",
+        "unidentified"
+      ],
+      [
+        "STRICT",
+        204,
+        "strict",
+        "unidentified",
+        "curl",
+        "unidentified"
+      ],
+      [
+        "reload",
+        204,
+        "off",
+        "unidentified",
+        "no-origin-request",
+        "unidentified"
+      ]
+    ],
+    "tcp-uid": [
+      [
+        "initial",
+        200,
+        "strict",
+        "unidentified",
+        "curl",
+        "unidentified"
+      ],
+      [
+        "OFF",
+        204,
+        "off",
+        "unidentified",
+        "no-origin-request",
+        "unidentified"
+      ],
+      [
+        "AlWaYs",
+        204,
+        "always",
+        "curl",
+        "curl",
+        "unidentified"
+      ],
+      [
+        "invalid",
+        400,
+        "always",
+        "curl",
+        "curl",
+        "unidentified"
+      ],
+      [
+        2,
+        400,
+        "always",
+        "curl",
+        "curl",
+        "unidentified"
+      ],
+      [
+        null,
+        204,
+        "always",
+        "curl",
+        "curl",
+        "unidentified"
+      ],
+      [
+        "STRICT",
+        204,
+        "strict",
+        "unidentified",
+        "curl",
+        "unidentified"
+      ],
+      [
+        "reload",
+        204,
+        "off",
+        "unidentified",
+        "no-origin-request",
+        "unidentified"
+      ]
+    ],
+    "root": [
+      [
+        "initial",
+        200,
+        "strict",
+        "unidentified",
+        "no-origin-request",
+        "unidentified"
+      ],
+      [
+        "OFF",
+        204,
+        "off",
+        "unidentified",
+        "no-origin-request",
+        "unidentified"
+      ],
+      [
+        "AlWaYs",
+        204,
+        "always",
+        "curl",
+        "no-origin-request",
+        "unidentified"
+      ],
+      [
+        "invalid",
+        400,
+        "always",
+        "curl",
+        "no-origin-request",
+        "unidentified"
+      ],
+      [
+        2,
+        400,
+        "always",
+        "curl",
+        "no-origin-request",
+        "unidentified"
+      ],
+      [
+        null,
+        204,
+        "always",
+        "curl",
+        "no-origin-request",
+        "unidentified"
+      ],
+      [
+        "STRICT",
+        204,
+        "strict",
+        "unidentified",
+        "no-origin-request",
+        "unidentified"
+      ],
+      [
+        "reload",
+        204,
+        "off",
+        "unidentified",
+        "no-origin-request",
+        "unidentified"
+      ]
+    ],
+    "udp": [
+      [
+        "PROCESS-NAME,python3.11",
+        "strict",
+        204,
+        true,
+        true
+      ],
+      [
+        "PROCESS-PATH,/usr/bin/python3.11",
+        "always",
+        204,
+        true,
+        true
+      ],
+      [
+        "UID,1000",
+        "strict",
+        204,
+        true,
+        true
+      ],
+      [
+        "UID,1001",
+        "strict",
+        204,
+        false,
+        false
+      ],
+      [
+        "PROCESS-NAME,python3.11",
+        "off",
+        204,
+        false,
+        false
+      ]
+    ],
+    "tun": [
+      {
+        "uid": 1000,
+        "process": "python3.11",
+        "mode": "strict",
+        "originReceipts": 1
+      },
+      {
+        "uid": 1001,
+        "process": "python3.11",
+        "mode": "strict",
+        "originReceipts": 0
+      },
+      {
+        "uid": 1000,
+        "process": "python3.11",
+        "mode": "off",
+        "originReceipts": 0
+      },
+      {
+        "uid": 1000,
+        "process": "python3.11",
+        "mode": "always",
+        "originReceipts": 1
+      }
+    ]
+  },
+  "candidateFdObservation": [
+    {
+      "requests": 50,
+      "fds": 16,
+      "vmRssKiB": 12192
+    },
+    {
+      "requests": 100,
+      "fds": 16,
+      "vmRssKiB": 12276
+    },
+    {
+      "requests": 150,
+      "fds": 16,
+      "vmRssKiB": 12296
+    },
+    {
+      "requests": 200,
+      "fds": 16,
+      "vmRssKiB": 12332
+    },
+    {
+      "requests": 250,
+      "fds": 16,
+      "vmRssKiB": 12408
+    },
+    {
+      "requests": 300,
+      "fds": 16,
+      "vmRssKiB": 12408
+    },
+    {
+      "requests": 350,
+      "fds": 16,
+      "vmRssKiB": 12432
+    },
+    {
+      "requests": 400,
+      "fds": 16,
+      "vmRssKiB": 12432
+    },
+    {
+      "requests": 450,
+      "fds": 16,
+      "vmRssKiB": 12436
+    },
+    {
+      "requests": 500,
+      "fds": 16,
+      "vmRssKiB": 12436
+    },
+    {
+      "requests": 550,
+      "fds": 16,
+      "vmRssKiB": 12436
+    }
+  ],
+  "limits": "Measured on Linux arm64. Process discovery needs INET_DIAG and permission to inspect the owning process. These observations do not establish long-run heap behaviour or mobile Packet Tunnel memory use."
+}

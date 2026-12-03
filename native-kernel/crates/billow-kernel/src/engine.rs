@@ -28,6 +28,7 @@ use crate::inbound::{self, HandshakeError, InboundAuth};
 use crate::outbound::tls::ClientTls;
 use crate::outbound::{self, DialError, DirectStage};
 use crate::proxies::{IpVersion, Protocol, Proxy};
+use crate::process::{FindProcessMode, LiveProcessMode, Owner, OwnerObservation};
 use crate::rules::{MatchInput, MatchStep, RuleMatch, RuleSet, Target};
 use crate::smart_udp::{TftpRequest, UdpFlow};
 
@@ -274,6 +275,7 @@ pub(crate) struct RuntimeSnapshot {
     pub(crate) geo_update: Arc<crate::geodata::update::GeoUpdater>,
     pub config: Arc<Config>,
     mode: Arc<AtomicU8>,
+    pub(crate) process_mode: Arc<LiveProcessMode>,
     pub rules: Arc<RuleSet>,
     pub providers: Arc<crate::provider::RuleProviders>,
     pub groups: Arc<GroupRegistry>,
@@ -332,6 +334,7 @@ impl RuntimeSnapshot {
         Self {
             config: Arc::new(config),
             mode: self.mode.clone(),
+            process_mode: self.process_mode.clone(),
             rules: self.rules.clone(),
             geo_update: self.geo_update.clone(),
             providers: self.providers.clone(),
@@ -479,6 +482,7 @@ pub(crate) struct ConfigPatch {
     pub ipv6: Option<bool>,
     pub log_level: Option<crate::logging::LogLevel>,
     pub mode: Option<RoutingMode>,
+    pub process_mode: Option<FindProcessMode>,
     pub unified_delay: Option<bool>,
     pub tun: Option<bool>,
     pub mixed_port: Option<u16>,
@@ -758,6 +762,9 @@ impl ControlCore {
         }
         if let Some(unified) = patch.unified_delay {
             runtime.groups.set_unified_delay(unified);
+        }
+        if let Some(process_mode) = patch.process_mode {
+            runtime.process_mode.set(process_mode);
         }
         if let Some(mode) = patch.mode {
             runtime.set_mode(mode);
@@ -1335,11 +1342,13 @@ fn build_runtime(
     let rules = RuleSet::compile(&config, providers.clone())?;
     let mode = config.mode.as_deref().and_then(RoutingMode::parse).unwrap_or(RoutingMode::Rule);
     let mode = Arc::new(AtomicU8::new(mode as u8));
+    let process_mode = Arc::new(LiveProcessMode::new(config.find_process_mode));
     if let Some(dns) = &dns {
         // `respect-rules`: DNS upstreams follow the rule set and proxy groups
         // through the same engine path as client sessions.
         dns.set_route(Arc::new(EngineRoute {
             mode: mode.clone(),
+            process_mode: process_mode.clone(),
             hosts: hosts.clone(),
             config: config.clone(),
             rules: rules.clone(),
@@ -1354,6 +1363,7 @@ fn build_runtime(
         skip_auth_prefixes: std::sync::RwLock::new(config.skip_auth_prefixes.clone()),
         config,
         mode,
+        process_mode,
         rules,
         providers,
         groups,
@@ -1738,6 +1748,7 @@ enum SessionOutcome {
 /// through the same rule set and group selection as a client session.
 struct EngineRoute {
     mode: Arc<AtomicU8>,
+    process_mode: Arc<LiveProcessMode>,
     hosts: Arc<HostsTable>,
     config: Arc<Config>,
     rules: Arc<RuleSet>,
@@ -1832,10 +1843,11 @@ impl EngineRoute {
         } else {
             let dns = self.dns()?;
             let policy = RuleDialPolicy {
+                process_mode: self.process_mode.get(),
                 config: &self.config, mode: current_mode(&self.mode), groups: &groups,
                 rules: &self.rules, hosts: &self.hosts, dns: Some(&dns),
             };
-            policy.evaluate(&mut target).await.1
+            policy.evaluate(&mut target, None).await.1
         };
         plan.map(|plan| plan.primary.selected).map_err(io::Error::other)
     }
@@ -1929,15 +1941,18 @@ pub(crate) async fn pre_handle_destination(
 pub(crate) async fn rule_dial_plan(
     context: &SessionContext,
     target: &mut Target,
+    cached_owner: Option<&Owner>,
 ) -> (RuleMatch, Result<DialPlan, GroupError>) {
     let runtime = &context.runtime;
     RuleDialPolicy {
+        process_mode: runtime.process_mode.get(),
         config: &runtime.config, mode: runtime.mode(), groups: &runtime.groups,
         rules: &runtime.rules, hosts: &runtime.hosts, dns: runtime.dns.as_ref(),
-    }.evaluate(target).await
+    }.evaluate(target, cached_owner).await
 }
 
 struct RuleDialPolicy<'a> {
+    process_mode: FindProcessMode,
     config: &'a Config,
     mode: RoutingMode,
     groups: &'a GroupRegistry,
@@ -1968,13 +1983,12 @@ impl RuleDialPolicy<'_> {
         addrs.iter().find(|addr| addr.is_ipv4()).or_else(|| addrs.first()).map(SocketAddr::ip)
     }
 
-    async fn evaluate(&self, target: &mut Target) -> (RuleMatch, Result<DialPlan, GroupError>) {
-        use crate::config::FindProcessMode;
-        let process_mode = self.config.find_process_mode;
+    async fn evaluate(&self, target: &mut Target, cached_owner: Option<&Owner>) -> (RuleMatch, Result<DialPlan, GroupError>) {
+        let process_mode = self.process_mode;
         let process_available = crate::process::available();
         let groups = self.groups;
         if process_available && process_mode == FindProcessMode::Always && !target.process_checked {
-            lookup_process(target).await;
+            lookup_process(target, cached_owner).await;
         }
         let action = match self.mode {
             RoutingMode::Rule => None,
@@ -2024,7 +2038,7 @@ impl RuleDialPolicy<'_> {
                         groups.resolve_dial_plan(Action::Direct, target, true, udp),
                     ));
                 }
-                MatchStep::NeedProcess => lookup_process(target).await,
+                MatchStep::NeedProcess => lookup_process(target, cached_owner).await,
                 MatchStep::NeedResolve => {
                     let host = target.host.clone();
                     input.ip = self.resolve_for_rules(&host).await;
@@ -2038,9 +2052,13 @@ impl RuleDialPolicy<'_> {
     }
 }
 
-async fn lookup_process(target: &mut Target) {
+async fn lookup_process(target: &mut Target, cached_owner: Option<&Owner>) {
     target.process_checked = true;
-    if let Some(owner) = crate::process::find(target.network, target.source_ip, target.source_port, target.process_peer).await {
+    let owner = match cached_owner {
+        Some(owner) => Some(owner.clone()),
+        None => crate::process::find(target.network, target.source_ip, target.source_port, target.process_peer).await,
+    };
+    if let Some(owner) = owner {
         target.process_name = owner.name;
         target.process_path = owner.path;
         target.uid = owner.uid;
@@ -2352,13 +2370,9 @@ async fn serve_request(
     target.in_user = request.auth_user.take();
     let resolve = async {
         match entry.proxy {
-            Some(action) => {
-                if crate::process::available() && config.find_process_mode == crate::config::FindProcessMode::Always {
-                    lookup_process(&mut target).await;
-                }
-                (forced_action(action), context.runtime.groups.resolve_dial_plan(action, &target, true, false))
-            }
-            None => rule_dial_plan(context, &mut target).await,
+            // A listener with an explicit proxy bypasses rule and process lookup.
+            Some(action) => (forced_action(action), context.runtime.groups.resolve_dial_plan(action, &target, true, false)),
+            None => rule_dial_plan(context, &mut target, None).await,
         }
     };
     let (decision, plan) = match tokio::time::timeout_at(deadline, resolve).await {
@@ -3364,7 +3378,9 @@ async fn serve_udp_associate_inner(
     let mut l3_eof = false;
 
     let mut pinned_tasks: HashMap<outbound::Target, PinnedUdpTask> = HashMap::new();
-    let mut process_owner: Option<(SocketAddr, tokio::time::Instant, Option<String>, Option<String>)> = None;
+    // client_udp fixes the sender. Keep a bounded set of recently observed
+    // destinations for interleaved datagrams; allocate only on actual lookup.
+    let mut process_owners: Option<lru::LruCache<outbound::Target, OwnerObservation>> = None;
     'associate: loop {
         if let Some(route) = udp.pinned() {
             if !route.flow.is_current() {
@@ -3577,21 +3593,22 @@ async fn serve_udp_associate_inner(
                         .with_process_peer(relay_addr)
                         .with_inbound(inbound_port, in_type);
                     udp_target.in_name = entry.and_then(|entry| entry.route_name.clone());
-                    if let Some((peer, checked, name, path)) = &process_owner {
-                        if *peer == source && checked.elapsed() < Duration::from_secs(2) {
-                            udp_target = udp_target.with_process(name.as_deref(), path.as_deref());
-                        }
-                    }
-                    let cached = udp_target.process_checked;
+                    let cached = process_owners.as_mut()
+                        .and_then(|owners| owners.get(&datagram.target))
+                        .and_then(OwnerObservation::recent);
                     let (decision, selected) = match forced_proxy {
                         Some(action) => (
                             forced_action(action),
                             context.runtime.groups.resolve_dial_plan(action, &udp_target, true, true),
                         ),
-                        None => rule_dial_plan(context, &mut udp_target).await,
+                        None => rule_dial_plan(context, &mut udp_target, cached).await,
                     };
-                    if !cached && udp_target.process_checked {
-                        process_owner = Some((source, tokio::time::Instant::now(), udp_target.process_name.clone(), udp_target.process_path.clone()));
+                    if cached.is_none() {
+                        if let Some(observation) = OwnerObservation::from_target(&udp_target) {
+                            let owners = process_owners.get_or_insert_with(||
+                                lru::LruCache::sparse(std::num::NonZeroUsize::new(8).unwrap()));
+                            owners.put(datagram.target.clone(), observation);
+                        }
                     }
                     let action = decision.action;
                     if matches!(action, Action::Reject | Action::RejectDrop) {

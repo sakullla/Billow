@@ -69,7 +69,7 @@ function setTab(next: ConfigViewTab) {
   rememberConfigTab(next)
 }
 
-const sections = computed(() => (overview.value ? buildOverview(overview.value, { android: store.isAndroid.value }) : []))
+const sections = computed(() => (overview.value ? buildOverview(overview.value, { android: store.isAndroid.value, rust: store.displayedKernel.value.id === 'rust' }) : []))
 const counts = computed(() => {
   const rows = sections.value.flatMap((section) => section.rows)
   return {

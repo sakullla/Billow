@@ -87,8 +87,9 @@ pub(crate) fn device_target(
 pub(super) async fn decide_udp(
     session: &SessionContext,
     target: &mut Target,
+    cached_owner: Option<&crate::process::Owner>,
 ) -> Result<(DialCandidate, RuleMatch), RouteFailure> {
-    let (rule, plan) = rule_dial_plan(session, target).await;
+    let (rule, plan) = rule_dial_plan(session, target, cached_owner).await;
     if matches!(rule.action, Action::Reject | Action::RejectDrop) {
         return Err(RouteFailure { reason: format!("{rule} (rule)") });
     }
@@ -123,7 +124,7 @@ pub(crate) async fn dial_tcp(
     deadline: tokio::time::Instant,
 ) -> Result<RoutedTcp, TcpRouteFailure> {
     let ip = target.ip;
-    let (decision, plan) = tokio::time::timeout_at(deadline, rule_dial_plan(session, target))
+    let (decision, plan) = tokio::time::timeout_at(deadline, rule_dial_plan(session, target, None))
         .await
         .map_err(|_| TcpRouteFailure::Refused("rule resolution timed out".into()))?;
     if matches!(decision.action, Action::Reject | Action::RejectDrop) {

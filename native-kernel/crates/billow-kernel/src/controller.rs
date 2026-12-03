@@ -1593,7 +1593,7 @@ fn configs_json(runtime: &crate::engine::RuntimeSnapshot, tun_enabled: bool, log
     object.insert("mode".into(), json!(runtime.mode().as_str()));
     object.insert("unified-delay".into(), json!(runtime.groups.unified_delay()));
     object.insert("tcp-concurrent".into(), json!(config.tcp_concurrent));
-    object.insert("find-process-mode".into(), json!(config.find_process_mode.as_str()));
+    object.insert("find-process-mode".into(), json!(runtime.process_mode.get().as_str()));
     object.insert("log-level".into(), json!(log_level.as_str()));
     object.insert("ipv6".into(), json!(runtime.groups.ipv6.enabled()));
     object.insert("geodata-mode".into(), json!(config.geodata_mode));
@@ -1739,6 +1739,13 @@ async fn patch_configs(request: &Request, state: &ControlState) -> Response {
                         Err(error) => return unsupported(format!("skip-auth-prefixes: {error}")),
                     }
                 }
+            }
+            "find-process-mode" if value.is_null() => {}
+            "find-process-mode" => {
+                let Some(mode) = value.as_str().and_then(crate::process::FindProcessMode::parse) else {
+                    return Response::message(400, "Bad Request", "Body invalid");
+                };
+                patch.process_mode = Some(mode);
             }
             "log-level" if value.is_null() => {}
             "log-level" => {

@@ -17,6 +17,7 @@ const store = useStore()
 const { current, save } = useSettingsSave()
 const snap = computed(() => store.snapshot.value)
 const tun = computed(() => current.value.tun)
+const rustKernel = computed(() => store.displayedKernel.value.id === 'rust')
 const busy = computed(() => Boolean(store.busy.settings))
 
 function saveTun(patch: Partial<TunSettings>) {
@@ -149,7 +150,8 @@ async function resetTun() {
     </SettingsSection>
 
     <SettingsSection :title="tr('网卡与路由')">
-      <SettingsRow :title="tr('协议栈')" :description="STACK_HINTS[tun.stack]" setting="tun-stack" stacked>
+      <SettingsRow v-if="rustKernel" :title="tr('协议栈')" :description="tr('Billow Rust 使用内置用户态 IP 协议栈处理 TUN 数据包')" setting="tun-stack" />
+      <SettingsRow v-else :title="tr('协议栈')" :description="STACK_HINTS[tun.stack]" setting="tun-stack" stacked>
         <Segmented
           :model-value="tun.stack"
           :options="STACKS"
@@ -160,10 +162,10 @@ async function resetTun() {
           @update:model-value="(stack) => saveTun({ stack })"
         />
       </SettingsRow>
-      <SettingsRow :title="tr('自动设置路由')" :description="tr('把全局流量路由到 TUN 网卡；关闭后需要自行配置路由')" setting="tun-auto-route">
+      <SettingsRow :title="tr('自动设置路由')" :description="rustKernel ? tr('按路由范围安装系统路由；关闭后需自行配置') : tr('把全局流量路由到 TUN 网卡；关闭后需要自行配置路由')" setting="tun-auto-route">
         <Toggle :model-value="tun.auto_route" :label="tr('自动设置路由')" :disabled="busy" @update:model-value="(on) => saveTun({ auto_route: on })" />
       </SettingsRow>
-      <SettingsRow :title="tr('严格路由')" :description="tr('防止流量绕过 TUN 和 DNS 泄漏，但可能影响局域网访问')" setting="tun-strict-route">
+      <SettingsRow :title="tr('严格路由')" :description="rustKernel ? tr('需要开启自动选择出口网卡；无法检测到物理出口时，TUN 启动失败') : tr('防止流量绕过 TUN 和 DNS 泄漏，但可能影响局域网访问')" setting="tun-strict-route">
         <Toggle :model-value="tun.strict_route" :label="tr('严格路由')" :disabled="busy" @update:model-value="(on) => saveTun({ strict_route: on })" />
       </SettingsRow>
     </SettingsSection>

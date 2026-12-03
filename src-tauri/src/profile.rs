@@ -1323,6 +1323,13 @@ fn friendly_listen_error_parts(message: &str) -> (String, Option<FailureHint>) {
     let in_use = lower.contains("only one usage of each socket address")
         || lower.contains("address already in use")
         || lower.contains("10048");
+    if in_use {
+        if let Some((address, _)) = message.split_once("bind ").and_then(|(_, rest)| rest.split_once(" failed:")) {
+            if address.parse::<std::net::SocketAddr>().is_ok() {
+                return (i18n::tr_args(Key::ListenerBusy, &[("address", address)]), Some(FailureHint::Port));
+            }
+        }
+    }
     let kind = [
         ("Start Mixed", Key::PortMixed),
         ("Start HTTP", Key::PortHttp),
@@ -1395,9 +1402,17 @@ fn remove_stale_runtime_configs(work_dir: &std::path::Path, keep: &std::path::Pa
     }
 }
 
+#[cfg(all(unix, not(target_os = "android")))]
+fn remove_kernel_pid(work_dir: &std::path::Path, pid: u32) {
+    let marker = work_dir.join("kernel.pid");
+    if fs::read_to_string(&marker).ok().and_then(|s| s.lines().next()?.parse().ok()) == Some(pid) {
+        let _ = fs::remove_file(marker);
+    }
+}
+
 /// Reap a stray kernel left behind on macOS/Linux by an earlier crashed or force-quit session.
 #[cfg(all(unix, not(target_os = "android")))]
-fn reap_stale_unix_kernel(work_dir: &std::path::Path, kernel_path: &std::path::Path) {
+fn reap_stale_unix_kernel(work_dir: &std::path::Path) {
     let pid_file = work_dir.join("kernel.pid");
     let Ok(raw) = fs::read_to_string(&pid_file) else { return };
     let _ = fs::remove_file(&pid_file);
@@ -1417,9 +1432,17 @@ fn reap_stale_unix_kernel(work_dir: &std::path::Path, kernel_path: &std::path::P
         return;
     }
     let cmdline = String::from_utf8_lossy(&out.stdout);
-    let work_str = work_dir.to_string_lossy();
-    let kern_str = kernel_path.to_string_lossy();
-    if !cmdline.contains(work_str.as_ref()) && !cmdline.contains(kern_str.as_ref()) {
+    // An update may change the executable path. Verify the recorded executable
+    // and the exact per-launch config argument before signalling a reused PID.
+    let Some(executable) = raw.lines().nth(1).filter(|p| std::path::Path::new(p).is_absolute()) else { return };
+    let Some(args) = cmdline.strip_prefix(executable).and_then(|s| s.strip_prefix(' ')) else { return };
+    let config_prefix = work_dir.join("runtime-");
+    let config = args.strip_prefix(config_prefix.to_string_lossy().as_ref())
+        .or_else(|| args.split_once(" -f ").and_then(|(_, path)| path.strip_prefix(config_prefix.to_string_lossy().as_ref())));
+    let verified = config.and_then(|s| s.split_once(".yaml")).is_some_and(|(nonce, rest)|
+        !nonce.is_empty() && nonce.bytes().all(|c| c.is_ascii_digit()) &&
+        (rest.trim().is_empty() || rest.starts_with(" --geosite-dir ")));
+    if !verified {
         return;
     }
     let _ = Command::new("kill")
@@ -1929,14 +1952,14 @@ impl ProcessRuntime {
                 let _ = child.kill();
             }
             let _ = child.wait();
+            #[cfg(all(unix, not(target_os = "android")))]
+            remove_kernel_pid(&self.work_dir, child.id());
         }
         #[cfg(target_os = "windows")]
         drop(self.elevated.take());
         if let Some(path) = self.config_path.take() {
             let _ = fs::remove_file(path);
         }
-        #[cfg(all(unix, not(target_os = "android")))]
-        let _ = fs::remove_file(self.work_dir.join("kernel.pid"));
         self.last_requested_yaml = None;
         self.controller = None;
         self.launched_kernel = None;
@@ -2238,7 +2261,7 @@ impl ProcessRuntime {
                         if self.running()
                             && (err.contains("Start TUN")
                                 || lower.contains("configure tun")
-                                || err.contains("listen tcp "))
+                                || err.contains("listen tcp ") || friendly_listen_error_parts(&err).1 == Some(FailureHint::Port))
                         {
                             let (message, hint) = friendly_listen_error_parts(&err);
                             self.pending_failure_hint = hint;
@@ -2267,7 +2290,7 @@ impl ProcessRuntime {
         } else { None };
         self.stop();
         #[cfg(all(unix, not(target_os = "android")))]
-        reap_stale_unix_kernel(&self.work_dir, &path);
+        reap_stale_unix_kernel(&self.work_dir);
         let effective_yaml = ensure_free_controller_port(config_yaml);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2573,6 +2596,8 @@ impl KernelLaunch for ProcessRuntime {
 
     fn stop_kernel(&mut self) {
         self.stop();
+        #[cfg(all(unix, not(target_os = "android")))]
+        reap_stale_unix_kernel(&self.work_dir);
     }
 
     /// Runs the target binary in its own validation mode before the caller
@@ -2658,6 +2683,10 @@ impl KernelLaunch for ProcessRuntime {
         if !alive {
             #[cfg(target_os = "windows")]
             { self.elevated = None; }
+            #[cfg(all(unix, not(target_os = "android")))]
+            if let Some(child) = &self.child {
+                remove_kernel_pid(&self.work_dir, child.id());
+            }
             self.child = None;
             self.controller = None;
             self.launched_kernel = None;
@@ -2874,6 +2903,8 @@ struct DiskState<'a> {
     active_id: Option<String>,
     #[serde(default)]
     home_failure: Option<String>,
+    #[serde(default)]
+    home_failure_hint: Option<FailureHint>,
     #[serde(default)]
     tun_wanted: bool,
     #[serde(default)]
@@ -3498,11 +3529,15 @@ impl ProfileBook {
         self.crash_recoveries = 0;
         self.last_crash_ms = None;
         if self.platform == ClientPlatform::MacPacketTunnel {
-            if let Err(reason) = kernel.disconnect_packet_tunnel() { self.report_failure(reason); }
+            match kernel.disconnect_packet_tunnel() {
+                Ok(()) => { self.home_failure = None; self.persist(); }
+                Err(reason) => { self.report_failure(reason); }
+            }
             return self.publish(kernel);
         }
         self.stop_android_rust_kernel(kernel);
         let mut model = self.link_model();
+        if !self.connected || self.home_failure_hint == Some(FailureHint::Port) { model.failure = None; }
         takeover::disconnect(&mut model, proxy, tun, vpn);
         if model.connected {
             // Keep serving an OS proxy we could not clear. Remove TUN if it
@@ -3510,7 +3545,7 @@ impl ProfileBook {
             if self.takeover.tun {
                 let _ = self.reload(kernel, false, None);
             }
-        } else if kernel.running() {
+        } else if self.platform == ClientPlatform::Desktop || kernel.running() {
             kernel.stop_kernel();
         }
         self.apply_model(model);
@@ -5012,6 +5047,7 @@ impl ProfileBook {
         };
         self.next_id = disk.next_id.max(1);
         self.home_failure = disk.home_failure;
+        self.home_failure_hint = disk.home_failure_hint;
         self.profiles = disk
             .profiles
             .into_iter()
@@ -5088,6 +5124,12 @@ impl ProfileBook {
         }
         if let Some(message) = self.home_failure.clone() {
             self.append_logs(vec![diagnostics::failure_log(&message)]);
+            // Bind failures describe a previous launch. Only a fresh bind can
+            // establish whether the listener is still occupied in this session.
+            if self.home_failure_hint == Some(FailureHint::Port) || friendly_listen_error_parts(&message).1 == Some(FailureHint::Port) {
+                self.home_failure = None;
+                self.home_failure_hint = None;
+            }
         }
     }
 
@@ -5170,6 +5212,7 @@ impl ProfileBook {
             next_id: self.next_id,
             active_id: self.active_id.clone(),
             home_failure: self.home_failure.clone(),
+            home_failure_hint: self.pending_failure_hint.or(self.home_failure_hint),
             tun_wanted: self.tun_wanted,
             excluded_packages: self.excluded.clone(),
             included_packages: self.included.clone(),
@@ -9074,10 +9117,49 @@ proxy-groups:
             "Start Mixed(http+socks) server error: listen tcp 127.0.0.1:7890: bind: address already in use",
         );
         assert_eq!(port_hint, Some(FailureHint::Port));
+        let (rust, hint) = friendly_listen_error_parts("error: [bind] bind 127.0.0.1:7890 failed: Address already in use (os error 48)");
+        assert_eq!(hint, Some(FailureHint::Port));
+        assert!(rust.contains("127.0.0.1:7890"));
         let (_, tun_hint) = friendly_listen_error_parts("Start TUN listening error: configure tun interface: Access is denied.");
         assert_eq!(tun_hint, Some(FailureHint::Tun));
         let (_, none) = friendly_listen_error_parts("something else");
         assert_eq!(none, None);
+    }
+
+    #[test]
+    fn old_bind_failure_is_history_after_reopening() {
+        let dir = temp_dir("old-bind-failure");
+        let mut book = ProfileBook::open(&dir.0);
+        let error = "error: [bind] bind 127.0.0.1:7890 failed: Address already in use (os error 48)";
+        book.report_failure(error.into());
+        book.persist();
+        let restored = ProfileBook::open(&dir.0);
+        assert!(restored.snapshot().failure.is_none());
+        assert!(restored.logs.iter().any(|line| line.message.contains("7890")));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn fresh_runtime_preserves_then_reaps_its_recorded_kernel() {
+        use std::os::unix::process::CommandExt;
+        let dir = temp_dir("orphan record with spaces");
+        let config = dir.0.join("runtime-1234.yaml");
+        fs::write(&config, "read input\n").unwrap();
+        let mut child = Command::new("/bin/sh").arg(&config)
+            .stdin(Stdio::piped()).process_group(0).spawn().unwrap();
+        let record = dir.0.join("kernel.pid");
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        fs::write(&record, format!("{}\n/bin/other", child.id())).unwrap();
+        runtime.stop_kernel();
+        assert!(child.try_wait().unwrap().is_none());
+        fs::write(&record, format!("{}\n/bin/sh", child.id())).unwrap();
+        runtime.stop(); // First step of launch on the replacement host.
+        assert!(record.is_file());
+        reap_stale_unix_kernel(&dir.0);
+        let ended = child.try_wait().unwrap().is_some();
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert!(ended);
     }
 
     #[cfg(target_os = "windows")]
