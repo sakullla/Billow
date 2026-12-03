@@ -66,8 +66,11 @@ node tool/kernel-compat/t24-differential.mjs \
 # with fixed answers, a silent port for the timeout case, and a loopback SOCKS5
 # hop for respect-rules. Both engines answer on dns.listen with the same
 # effective config; rcode/address/TTL and the CONNECT cases are compared.
+# Build the optional DoQ/HTTP/3 peer to include wire-ID and certificate checks.
+(cd tool/kernel-compat/peers/dns-quic && go build -o /tmp/billow-dns-quic-peer .)
 node tool/kernel-compat/t22-differential.mjs \
   --mihomo <path-to-mihomo> --rust <path-to-billow-kernel> \
+  --quic-peer /tmp/billow-dns-quic-peer \
   --out tool/kernel-compat/evidence/t22-dns.json
 
 # T23 group/selection/health differential: every member is a loopback HTTP

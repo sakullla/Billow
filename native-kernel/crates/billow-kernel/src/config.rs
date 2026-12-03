@@ -1806,7 +1806,7 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
             }
             "authentication" => authentication = parse_authentication(value, path)?,
             "tls" => {
-                let parsed = parse_tls(value, path)?;
+                let parsed = parse_tls(value, path, &mut warnings)?;
                 tls_roots = parsed.roots;
                 controller.certificate = parsed.server_certificate;
                 controller.private_key = parsed.server_private_key;
@@ -3755,12 +3755,14 @@ struct ParsedTls {
 fn parse_tls(
     value: &serde_yaml::Value,
     path: &str,
+    warnings: &mut Vec<String>,
 ) -> Result<ParsedTls, ConfigError> {
     let map = value
         .as_mapping()
         .ok_or_else(|| ConfigError::InvalidValue(format!("{path}: tls must be a mapping")))?;
     let base = std::path::Path::new(path).parent().map(|p| p.to_path_buf());
     let mut pems = Vec::new();
+    let mut roots = Vec::new();
     let mut server_certificate = None;
     let mut server_private_key = None;
     let resolve = |raw: &str| -> std::path::PathBuf {
@@ -3772,6 +3774,32 @@ fn parse_tls(
     };
     for (key, item) in map {
         match key.as_str() {
+            // Mihomo uses this spelling and takes inline trust anchors only.
+            Some("custom-certifactes") if item.is_null() => {}
+            Some("custom-certifactes") => {
+                let entries = item.as_sequence().ok_or_else(|| {
+                    ConfigError::InvalidValue(format!("{path}: tls.custom-certifactes must be a list"))
+                })?;
+                for (index, entry) in entries.iter().enumerate() {
+                    let count = roots.len();
+                    match entry {
+                        serde_yaml::Value::String(pem) => {
+                            let mut reader = pem.as_bytes();
+                            roots.extend(rustls_pemfile::certs(&mut reader).flatten().filter(|der| {
+                                rustls::server::ParsedCertificate::try_from(der).is_ok()
+                            }));
+                        }
+                        serde_yaml::Value::Null => continue,
+                        serde_yaml::Value::Number(_) | serde_yaml::Value::Bool(_) => {}
+                        _ => return Err(ConfigError::InvalidValue(format!(
+                            "{path}: tls.custom-certifactes[{index}] must be a scalar string"
+                        ))),
+                    }
+                    if roots.len() == count {
+                        warnings.push(format!("tls.custom-certifactes[{index}]: no usable certificate"));
+                    }
+                }
+            }
             Some("custom-cert") => {
                 let list = item.as_sequence().ok_or_else(|| {
                     ConfigError::InvalidValue(format!("{path}: tls.custom-cert must be a list of PEM strings"))
@@ -3842,13 +3870,12 @@ fn parse_tls(
             }
             Some(other) => {
                 return Err(ConfigError::Unsupported(format!(
-                    "{path}: tls.{other} is not implemented (only custom-cert, certificate and private-key are honoured)"
+                    "{path}: tls.{other} is not implemented (supported keys: custom-certifactes, custom-cert, certificate, private-key)"
                 )))
             }
             None => return Err(ConfigError::InvalidValue(format!("{path}: tls keys must be strings"))),
         }
     }
-    let mut roots = Vec::new();
     for pem in pems {
         roots.extend(crate::outbound::tls::parse_pem_certs(&pem)?);
     }

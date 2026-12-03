@@ -3,7 +3,7 @@
 // v1.19.34 binary.
 //
 // Every DNS upstream is a loopback fixture started here with fixed answers:
-// UDP, TCP, DoT (self-signed, `skip-cert-verify`), DoH (HTTP/1.1 over TLS) and
+// UDP, TCP, DoT, DoH (HTTP/1.1 over TLS) and
 // a silent UDP port for the timeout case. Both engines run the same effective
 // configuration, answer queries on `dns.listen`, and the answers (rcode,
 // address, TTL) are compared. The last cases drive real CONNECT sessions
@@ -18,8 +18,10 @@
 import { domain, geositeDat, geoipDat } from './geodata-fixture.mjs'
 import { execFileSync, spawn } from 'node:child_process'
 import dgram from 'node:dgram'
-import { writeFile, mkdir, mkdtemp, rm, copyFile } from 'node:fs/promises'
+import { writeFile, readFile, mkdir, mkdtemp, rm, copyFile } from 'node:fs/promises'
 import net from 'node:net'
+import { once } from 'node:events'
+import { createInterface } from 'node:readline'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import tls from 'node:tls'
@@ -270,7 +272,7 @@ function startTlsDns(handler, tlsOptions) {
 
 /** DoH over HTTP/1.1 + TLS (the pinned `DefaultHTTPVersions` starts with 1.1). */
 function startDohDns(handler, tlsOptions) {
-  const counters = { queries: 0, servername: '', authority: '' }
+  const counters = { queries: 0, servername: '', authority: '', id: null }
   const server = tls.createServer(tlsOptions, (socket) => {
     counters.servername = socket.servername
     let buffered = Buffer.alloc(0)
@@ -287,9 +289,11 @@ function startDohDns(handler, tlsOptions) {
       counters.queries += 1
       let reply = Buffer.alloc(0)
       try {
+        counters.id = query.readUInt16BE(0)
         const question = readName(query, 12)
         const qtype = query.readUInt16BE(question.end)
         reply = buildAnswer(query, handler(question.name, qtype))
+        if (question.name === 'wrong-response-id.test') reply.writeUInt16BE(1, 0)
       } catch {
         reply = buildAnswer(query, { rcode: 1, ips: [] })
       }
@@ -309,6 +313,30 @@ function startDohDns(handler, tlsOptions) {
       })
     })
   })
+}
+
+async function startQuicDns(binary, certPath, keyPath, receipts) {
+  const peer = spawn(binary, [certPath, keyPath, receipts], { stdio: ['ignore', 'pipe', 'inherit'] })
+  const closed = once(peer, 'close')
+  const lines = createInterface({ input: peer.stdout })
+  try {
+    const [line] = await Promise.race([
+      once(lines, 'line', { signal: AbortSignal.timeout(5000) }),
+      closed.then(() => { throw new Error('QUIC DNS peer exited before listening') }),
+    ])
+    const port = Number(line)
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('invalid QUIC DNS peer port')
+    return {
+      port,
+      receipts,
+      close: async () => { peer.kill(); await closed },
+    }
+  } catch (error) {
+    peer.kill()
+    throw error
+  } finally {
+    lines.close()
+  }
 }
 
 function startSilentUdp() {
@@ -544,6 +572,7 @@ const upstreamAnswers = {
   'real.test/A': A('127.0.0.1'),
   'host-only.test/A': A('5.5.5.5'),
   'tcp.test/A': A('10.0.0.2'),
+  [`${routedHost}/A`]: A('127.0.0.1'),
   'dot.test/A': A('10.2.0.1'),
   'doh.test/A': A('10.2.0.2'),
   'policy.test/A': A('10.0.0.1'),
@@ -580,7 +609,7 @@ const fallbackAnswers = {
   'mmdb-mapped-lan.test/AAAA': A('2001:db8:0:0:0:0:0:21'),
 }
 
-function formatDns(caseDef, fixtures) {
+function formatDns(caseDef, fixtures, trustPem) {
   const nameserver = (specs) => `[${specs.map((spec) => `'${spec}'`).join(', ')}]`
   const lines = [
     `mixed-port: {{mixed}}`,
@@ -590,6 +619,8 @@ function formatDns(caseDef, fixtures) {
     '  store-selected: false',
     '  store-fake-ip: false',
   ]
+  if (caseDef.trustCa) lines.push('tls:', '  custom-certifactes:', '    - |',
+    ...trustPem.trim().split('\n').map((line) => '      ' + line))
   if (caseDef.geodata) lines.push('geodata-mode: true')
   if (caseDef.mmdb) lines.push('geodata-mode: false')
   if (caseDef.hosts) {
@@ -653,6 +684,12 @@ const rcodeAnswer = (answer, code) => answer?.id === QUERY_ID
   && answer.response && answer.questionCount === 1 && answer.rcode === code && !answer.truncated
 const socksProxy = '{name: RULES, type: socks5, server: 127.0.0.1, port: {{socks}}}'
 const localBootstrap = (fixtures) => [`udp://127.0.0.1:${fixtures.bootstrap.port}`]
+function quicNameserver(fixtures, transport, name) {
+  const endpoint = `${routedHost}:${fixtures.quic.port}`
+  const url = transport === 'h3' ? `https://${endpoint}/dns-query#h3=true&` : `quic://${endpoint}#`
+  return `${url}skip-cert-verify=true&name-cert-verify=${name}`
+}
+
 const routedConfig = {
   respectRules: true,
   defaultNameservers: localBootstrap,
@@ -1023,6 +1060,95 @@ const cases = [
     expect: (answers) => answers[0]?.answers?.[0]?.ip === '10.2.0.2',
   },
   {
+    id: 'dot-verify-name-preserves-sni',
+    trustCa: true,
+    nameservers: (f) => [`tls://${routedHost}:${f.dot.port}#name-cert-verify=local%68ost`],
+    defaultNameservers: localBootstrap,
+    queries: ['dot.test'],
+    expect: ([a], c) => a.answers[0]?.ip === '10.2.0.1' && c.dotServername === routedHost,
+  },
+  {
+    id: 'doh-verify-ip-preserves-authority',
+    trustCa: true,
+    nameservers: (f) => [`https://${routedHost}:${f.doh.port}/dns-query#name-cert-verify=127.0.0.1`],
+    defaultNameservers: localBootstrap,
+    queries: ['doh.test'],
+    expect: ([a], c) => a.answers[0]?.ip === '10.2.0.2' && c.dohServername === routedHost
+      && c.dohAuthority.startsWith(`${routedHost}:`),
+  },
+  {
+    id: 'dot-pooled-stream-keeps-verification-name',
+    trustCa: true,
+    nameservers: (f) => [`tls://127.0.0.1:${f.dot.port}#skip-cert-verify=true&name-cert-verify=localhost`],
+    policy: (f) => ({ 'only.test': [`tls://127.0.0.1:${f.dot.port}#skip-cert-verify=true&name-cert-verify=wrong.invalid`] }),
+    queries: ['dot.test', 'only.test', 'a.test'],
+    expect: ([first, denied, last], c) => first.answers[0]?.ip === '10.2.0.1'
+      && denied.rcode === 2 && !denied.answers.length && last.answers[0]?.ip === '1.2.3.4' && c.dot === 2,
+  },
+  {
+    id: 'doh-verify-name-requires-trusted-chain',
+    nameservers: (f) => [`https://127.0.0.1:${f.doh.port}/dns-query#skip-cert-verify=true&name-cert-verify=localhost`],
+    queries: ['doh.test'],
+    expect: ([a], c) => a.rcode === 2 && !a.answers.length && c.doh === 0,
+  },
+  {
+    id: 'tls-invalid-verify-name-escape',
+    nameservers: () => ['tls://127.0.0.1#name-cert-verify=bad%zz'],
+    rejectConfig: /URL escape/,
+  },
+  {
+    id: 'dot-empty-verify-name-keeps-default',
+    trustCa: true,
+    nameservers: (f) => [`tls://${routedHost}:${f.dot.port}#name-cert-verify=`],
+    defaultNameservers: localBootstrap,
+    queries: ['dot.test'],
+    expect: ([a], c) => a.rcode === 2 && !a.answers.length && c.dot === 0,
+  },
+  {
+    id: 'doh-rejects-mismatched-response-id',
+    nameservers: (f) => [`https://127.0.0.1:${f.doh.port}/dns-query#skip-cert-verify=true`],
+    queries: ['wrong-response-id.test'],
+    expect: ([a], c) => a.rcode === 2 && !a.answers.length && c.doh > 0 && c.dohId === 0,
+  },
+  ...['doh', 'h3', 'doq'].map((transport) => ({
+    id: `${transport}-bootstrap-restores-transaction-id`,
+    quic: transport !== 'doh',
+    defaultNameservers: (f) => {
+      if (transport === 'doh') return [`https://127.0.0.1:${f.doh.port}/dns-query#skip-cert-verify=true`]
+      if (transport === 'h3') return [`https://127.0.0.1:${f.quic.port}/dns-query#h3=true&skip-cert-verify=true`]
+      return [`quic://127.0.0.1:${f.quic.port}#skip-cert-verify=true`]
+    },
+    nameservers: (f) => [`tcp://${routedHost}:${f.tcp.port}`],
+    queries: ['tcp.test'],
+    expect: ([a], c) => a.answers[0]?.ip === '10.0.0.2' && c.tcp > 0 && (transport === 'doh'
+      ? c.doh > 0 && c.dohId === 0
+      : c.quic.some((r) => r.transport === transport && r.id === 0 && r.qname === routedHost + '.')),
+  })),
+  {
+    id: 'h3-rejects-mismatched-response-id',
+    quic: true,
+    nameservers: (f) => [`https://127.0.0.1:${f.quic.port}/dns-query#h3=true&skip-cert-verify=true`],
+    queries: ['wrong-response-id.test'],
+    expect: ([a], c) => a.rcode === 2 && !a.answers.length && c.quic.length > 0
+      && c.quic.every((r) => r.transport === 'h3' && r.id === 0 && r.qname === 'wrong-response-id.test.'),
+  },
+  ...['doq', 'h3'].map((transport) => ({
+    id: `${transport}-verify-name-and-enforce-mismatch`,
+    quic: true,
+    trustCa: true,
+    defaultNameservers: localBootstrap,
+    nameservers: (f) => [quicNameserver(f, transport, 'localhost')],
+    policy: (f) => ({ 'denied.test': [quicNameserver(f, transport, 'wrong.invalid')] }),
+    queries: ['encrypted.test', 'denied.test'],
+    expect: ([ok, denied], counters) => {
+      const [receipt] = counters.quic
+      return ok.answers[0]?.ip === '192.0.2.53' && denied.rcode === 2 && !denied.answers.length
+        && counters.quic.length === 1 && receipt.qname === 'encrypted.test.'
+        && receipt.transport === transport && receipt.sni === routedHost && receipt.id === 0
+        && (transport !== 'h3' || receipt.authority.startsWith(`${routedHost}:`))
+    },
+  })),
+  {
     id: 'timeout-is-servfail',
     nameservers: (fixtures) => [`udp://127.0.0.1:${fixtures.silent.port}`],
     queries: ['slow.test'],
@@ -1144,8 +1270,8 @@ function rewriteProxies(line, context) {
   return line
 }
 
-async function runEngine(engine, binary, item, fixtures, dir, context) {
-  const template = formatDns(item, fixtures)
+async function runEngine(engine, binary, item, fixtures, dir, context, trustPem) {
+  const template = formatDns(item, fixtures, trustPem)
   const config = template
     .split('\n')
     .map((line) => fill(rewriteProxies(line, context), context))
@@ -1184,6 +1310,7 @@ async function runEngine(engine, binary, item, fixtures, dir, context) {
       return { engine, config, accepted: false, output: `${error.stdout}\n${error.stderr}` }
     }
   }
+  if (item.quic) await writeFile(fixtures.quic.receipts, '')
   const handle = startProcess(binary, args, dir)
   // Readiness is a TCP/port check: a query-based probe would wait for the
   // 5s resolver timeout in the silent-upstream case.
@@ -1220,7 +1347,9 @@ async function runEngine(engine, binary, item, fixtures, dir, context) {
         result.dns.push({ name: spec.name, type: spec.type, ...answer })
       }
     }
+    const receipts = item.quic ? (await readFile(fixtures.quic.receipts, 'utf8')).trim() : ''
     result.counters = {
+      ...(item.quic && { quic: receipts ? receipts.split('\n').map((line) => JSON.parse(line)) : [] }),
       bootstrap: fixtures.bootstrap.counters.queries,
       bootstrapA: fixtures.bootstrap.counters.aQueries,
       bootstrapAaaa: fixtures.bootstrap.counters.aaaaQueries,
@@ -1235,6 +1364,7 @@ async function runEngine(engine, binary, item, fixtures, dir, context) {
       doh: fixtures.doh.counters.queries,
       dohServername: fixtures.doh.counters.servername,
       dohAuthority: fixtures.doh.counters.authority,
+      dohId: fixtures.doh.counters.id,
       socks: fixtures.socks.counters.connects,
       socksTarget: fixtures.socks.counters.target,
     }
@@ -1266,10 +1396,11 @@ function parseArgs(argv) {
     if (arg === '--mihomo') args.mihomo = resolve(argv[++index])
     else if (arg === '--rust') args.rust = resolve(argv[++index])
     else if (arg === '--out') args.out = resolve(argv[++index])
+    else if (arg === '--quic-peer') args.quicPeer = resolve(argv[++index])
     else if (arg === '--mmdb-dir') args.mmdbDir = resolve(argv[++index])
     else throw new Error(`unknown argument ${arg}`)
   }
-  if (!args.mihomo || !args.rust || !args.out) throw new Error('usage: --mihomo <binary> --rust <binary> --out <json> [--mmdb-dir <dir>]')
+  if (!args.mihomo || !args.rust || !args.out) throw new Error('usage: --mihomo <binary> --rust <binary> --out <json> [--mmdb-dir <dir>] [--quic-peer <binary>]')
   return args
 }
 
@@ -1278,16 +1409,20 @@ async function main() {
   const certDir = await mkdtemp(join(tmpdir(), 'billow-t22-cert-'))
   const keyPath = join(certDir, 'key.pem')
   const certPath = join(certDir, 'cert.pem')
-  execFileSync('openssl', [
-    'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
-    '-subj', '/CN=localhost',
-    '-addext', 'subjectAltName=IP:127.0.0.1,DNS:localhost',
-    '-keyout', keyPath, '-out', certPath,
-  ], { stdio: 'ignore' })
-  const tlsOptions = {
-    key: execFileSync('cat', [keyPath]),
-    cert: execFileSync('cat', [certPath]),
-  }
+  const caKey = join(certDir, 'ca.key')
+  const caPath = join(certDir, 'ca.pem')
+  const csr = join(certDir, 'leaf.csr')
+  const ext = join(certDir, 'leaf.ext')
+  const openssl = (...args) => execFileSync('openssl', args, { stdio: 'ignore' })
+  openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+    '-subj', '/CN=Billow DNS test CA', '-addext', 'basicConstraints=critical,CA:TRUE',
+    '-keyout', caKey, '-out', caPath)
+  openssl('req', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=localhost', '-keyout', keyPath, '-out', csr)
+  await writeFile(ext, 'subjectAltName=IP:127.0.0.1,DNS:localhost\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n')
+  openssl('x509', '-req', '-in', csr, '-CA', caPath, '-CAkey', caKey, '-CAcreateserial',
+    '-days', '1', '-extfile', ext, '-out', certPath)
+  const trustPem = await readFile(caPath, 'utf8')
+  const tlsOptions = { key: await readFile(keyPath), cert: await readFile(certPath) }
 
   const bootstrapAnswers = resolver({
     [`${routedHost}/A`]: A('127.0.0.1'),
@@ -1324,7 +1459,14 @@ async function main() {
   const sandbox = await mkdtemp(join(tmpdir(), 'billow-t22-diff-'))
   const results = []
   try {
+    if (args.quicPeer) {
+      fixtures.quic = await startQuicDns(args.quicPeer, certPath, keyPath, join(sandbox, 'quic-receipts.jsonl'))
+    }
     for (const item of cases) {
+      if (item.quic && !fixtures.quic) {
+        results.push({ id: item.id, status: 'skipped', reason: 'build peers/dns-quic and pass --quic-peer' })
+        continue
+      }
       if (item.mmdb && !args.mmdbDir) {
         results.push({ id: item.id, status: 'skipped', reason: 'pass --mmdb-dir with decompressed Country.mmdb (brotli -dk on src-tauri/resources/runtime/geo/Country.mmdb.br)' })
         continue
@@ -1352,7 +1494,7 @@ async function main() {
           // Delay this case's AAAA from the second fixture's A response,
           // independent of the first fixture's silent A query.
           bootstrapASent = new Promise((resolveSent) => { signalBootstrapASent = resolveSent })
-          run = await runEngine(engine, binary, item, fixtures, dir, context)
+          run = await runEngine(engine, binary, item, fixtures, dir, context, trustPem)
           run.context = context
           if (item.rejectConfig || run.ready) break
           const stderr = run.logs?.stderr ?? ''
@@ -1427,11 +1569,11 @@ async function main() {
       notes: [
         'Both engines answer on their own dns.listen with the same effective configuration; answers are compared as rcode + A/AAAA address + TTL.',
         'The rcode cases also validate the query ID, response bit, question count, first bare rcode priority and wrapped refusal fallback.',
-        'DoT/DoH use self-signed certificates with skip-cert-verify, as the pinned `#skip-cert-verify=true` parameter allows.',
+        'DoT/DoH use a local signing CA. Verification cases compare answers and upstream identity with and without the configured trust anchor.',
         'The timeout case compares the failure rcode, not elapsed time: both resolvers use the pinned 5s timeout.',
         'Routed DNS cases record bootstrap, DNS traffic, SOCKS destination and TLS/HTTPS identity through local fixtures.',
         'CONNECT cases normalize Mihomo\'s 200-then-close rejection to `blocked`; the Rust inbound answers 403.',
-        'Not covered here (named gaps, see evidence): DoQ, DHCP/system/Tailscale/EasyTier upstreams, fake-ip-filter rule mode, profile.store-fake-ip persistence, nameserver #proxy names, EDNS client subnet, name-cert-verify, and HTTP/3 DoH.',
+        'Not covered here (named gaps, see evidence): DHCP/system/Tailscale/EasyTier upstreams, fake-ip-filter rule mode, profile.store-fake-ip persistence, nameserver #proxy names, and EDNS client subnet.',
       ],
       results,
       exitOk: summary.differ === 0 && summary.unexpected === 0 && summary.startupFailed === 0,

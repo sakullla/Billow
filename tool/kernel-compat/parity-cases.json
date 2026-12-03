@@ -61,6 +61,18 @@
     "cases": ["nameserver-policy-negated-geosite-and-attributes", "fallback-negated-geosite", "fake-ip-blacklist-geosite-and-rule-providers", "fake-ip-whitelist-geosite-and-rule-providers", "nameserver-policy-live-domain-provider", "nameserver-policy-live-classical-provider", "fake-ip-filter-rejects-ipcidr-provider"]
   },
   {
+    "id": "behavior/dns-cert-verify-name",
+    "source": "component/ca/config.go",
+    "verification": "Resolve over DoT, DoH, DoQ and HTTP/3 against a configured CA and a different verification name. Observe the original SNI and HTTP authority, certificate rejection and isolation of reusable DoT connections",
+    "cases": ["dot-verify-name-preserves-sni", "doh-verify-ip-preserves-authority", "dot-pooled-stream-keeps-verification-name", "doh-verify-name-requires-trusted-chain", "dot-empty-verify-name-keeps-default", "tls-invalid-verify-name-escape", "doq-verify-name-and-enforce-mismatch", "h3-verify-name-and-enforce-mismatch"]
+  },
+  {
+    "id": "behavior/encrypted-dns-transaction-id",
+    "source": "dns/doh.go",
+    "verification": "Record the DNS ID at the upstream, reject mismatched DoH replies, and resolve a named upstream through each encrypted bootstrap transport",
+    "cases": ["doh-rejects-mismatched-response-id", "h3-rejects-mismatched-response-id", "doh-bootstrap-restores-transaction-id", "h3-bootstrap-restores-transaction-id", "doq-bootstrap-restores-transaction-id"]
+  },
+  {
     "id": "behavior/dns-respect-rules-udp",
     "source": "config/config.go",
     "verification": "Route a UDP nameserver through a proxy rule, compare the DNS answer and the peer that receives the datagram",

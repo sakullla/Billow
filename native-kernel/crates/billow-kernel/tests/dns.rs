@@ -1635,6 +1635,26 @@ async fn dot_and_doh_transports_verify_the_server_certificate() {
 }
 
 #[tokio::test]
+async fn dot_pool_isolates_policies_with_different_certificate_names() {
+    if std::process::Command::new("openssl").arg("version").output().is_err() {
+        return;
+    }
+    let cert = make_cert().expect("create DoT test certificate");
+    let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53));
+    let port = spawn_dot_dns(&cert, answer_map(&[("warm.test", ip), ("strict.test", ip)]));
+    let yaml = format!(
+        "mixed-port: {}\ntls:\n  custom-cert: ['{}']\ndns:\n  enable: true\n  ipv6: false\n  nameserver: ['tls://127.0.0.1:{port}#name-cert-verify=localhost&skip-cert-verify=true']\n  nameserver-policy:\n    strict.test: ['tls://127.0.0.1:{port}#name-cert-verify=wrong.invalid&skip-cert-verify=true']\n",
+        free_port(), cert.ca_pem.display()
+    );
+    let mut kernel = start_kernel(&yaml);
+    let dns = kernel.dns().unwrap();
+    assert_eq!(dns.resolve_one("warm.test").await, Some(ip));
+    assert_eq!(dns.resolve_one("strict.test").await, None);
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(&cert.dir).unwrap();
+}
+
+#[tokio::test]
 async fn forced_doh_http3_carries_dns_and_verifies_the_certificate() {
     use billow_kernel::outbound::h3;
     use quinn::crypto::rustls::QuicServerConfig;
@@ -1659,6 +1679,7 @@ async fn forced_doh_http3_carries_dns_and_verifies_the_certificate() {
         let headers = h3::decode_field_section(&payload).unwrap();
         let path = headers.iter().find(|(key, _)| key == ":path").unwrap().1.as_str();
         let query = base64_url_decode(path.strip_prefix("/dns-query?dns=").unwrap()).unwrap();
+        assert_eq!(&query[..2], &[0, 0]);
         assert_eq!(parse_question(&query).unwrap().0, "doh3.test");
         let headers = h3::encode_field_section(&[(":status", "200"), ("content-type", "application/dns-message")]);
         let answer = build_answer(&query, &[IpAddr::V4(reply)], 0, 60);

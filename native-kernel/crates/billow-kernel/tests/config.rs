@@ -1208,6 +1208,18 @@ fn tls_roots_are_loaded_and_unknown_tls_keys_fail() {
             .len(),
         1
     );
+    // The pinned key only trusts inline certificates. A path to a real
+    // certificate is ignored, and a bad entry does not discard a valid root.
+    let pem = TEST_ROOT_PEM.lines().map(|line| format!("      {line}\n")).collect::<String>();
+    let yaml = format!(
+        "mixed-port: 1\ntls:\n  custom-certifactes:\n    - '{}'\n    - true\n    - null\n    - |\n{pem}",
+        dir.join("custom/root.pem").display()
+    );
+    let loaded = load_config(&yaml, "test.yaml").unwrap();
+    assert_eq!(loaded.config.tls_roots.len(), 1);
+    assert!(loaded.warnings.iter().any(|warning| warning.contains("custom-certifactes[0]")));
+    assert!(loaded.warnings.iter().any(|warning| warning.contains("custom-certifactes[1]")));
+    assert!(err_tag("tls: {custom-certifactes: [{bad: shape}]}\n").contains("tls.custom-certifactes[0]"));
     // `tls.private-key` is parsed for the controller TLS listener; a missing
     // file is an invalid value, and an unknown tls key is still named.
     assert!(err_tag("tls:\n  private-key: /nonexistent/billow.key\n").starts_with("invalid_value"));

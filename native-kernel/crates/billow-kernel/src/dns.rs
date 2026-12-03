@@ -13,8 +13,8 @@
 //!   `nameserver-policy`, `proxy-server-nameserver`, `direct-nameserver` and
 //!   their policies; `respect-rules` routes TCP/TLS/HTTPS upstreams through
 //!   the rule/proxy path.
-//! - upstream transports: UDP, TCP, DoT and DoH over HTTP/1.1, with the pinned
-//!   default ports, SNI/certificate verification and `skip-cert-verify`.
+//! - UDP, TCP, DoT, DoQ, and DoH over HTTP/1.1 or HTTP/3. TLS upstreams
+//!   keep SNI separate from the optional certificate verification name.
 //! - `enhanced-mode` normal / redir-host / fake-ip, `fake-ip-range`(6),
 //!   `fake-ip-filter`(mode blacklist/whitelist), `fake-ip-ttl`, fake-ip pool
 //!   allocation and the IP→host mapping used to rebuild a connection from a
@@ -22,11 +22,8 @@
 //! - the optional DNS server on `dns.listen` (UDP and TCP) implements the
 //!   pinned middleware order hosts → fake-ip → mapping → resolver.
 //!
-//! Everything a configuration asks for that this module does not implement is
-//! rejected by name at load time (DHCP/Tailscale/EasyTier
-//! upstreams, fake-ip-filter `rule` mode, a `#proxy` suffix, EDNS client
-//! subnet, `name-cert-verify`, `profile.store-fake-ip` persistence); see
-//! `native-kernel/README.md` and `tool/kernel-compat/evidence/rust-mapping.json`.
+//! DHCP and overlay upstreams remain unsupported. See `native-kernel/README.md`
+//! for the DNS configuration and transport coverage.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -189,6 +186,19 @@ impl NameServer {
 
     fn skip_cert_verify(&self) -> bool {
         self.param("skip-cert-verify") == Some("true")
+    }
+
+    fn name_cert_verify(&self) -> Option<&str> {
+        self.param("name-cert-verify").filter(|name| !name.is_empty())
+    }
+
+    fn tls_settings(&self) -> crate::proxies::TlsSettings {
+        crate::proxies::TlsSettings {
+            sni: Some(self.host.clone()),
+            name_cert_verify: self.name_cert_verify().map(str::to_owned),
+            skip_cert_verify: self.skip_cert_verify(),
+            ..Default::default()
+        }
     }
 
     fn disabled_types(&self) -> Vec<u16> {
@@ -731,7 +741,9 @@ pub(crate) fn parse_nameserver(
             proxy: None, plain_http: false, respect_rules: false, prefer_h3: false,
         });
     }
-    let (params, proxy) = parse_nameserver_fragment(fragment);
+    let fragment = unescape_url_component(fragment)
+        .map_err(|()| ConfigError::InvalidValue(format!("{at}: invalid DNS URL escape")))?;
+    let (params, proxy) = parse_nameserver_fragment(&fragment);
     let net = match scheme {
         "udp" => NameServerNet::Udp,
         "tcp" => NameServerNet::Tcp,
@@ -783,27 +795,11 @@ pub(crate) fn parse_nameserver(
     } else {
         String::new()
     };
-    // Reject the parameters this module cannot honour, and keep the rest
-    // (pinned accepts arbitrary params, unknown ones have no effect).
-    for key in params.keys() {
-        match key.as_str() {
-            "skip-cert-verify" | "disable-ipv4" | "disable-ipv6" | "disable-reuse" => {}
-            _ if key.starts_with("disable-qtype-") => {
-                let raw = key.trim_start_matches("disable-qtype-");
-                if raw.parse::<u16>().is_err() {
-                    return Err(ConfigError::InvalidValue(format!(
-                        "{at}: '{key}' does not name a DNS qtype"
-                    )));
-                }
-            }
-            "h3" => {}
-            "ecs" | "ecs-override" => {}
-            "name-cert-verify" => {
-                return Err(ConfigError::Unsupported(format!(
-                    "{at}: name-cert-verify is not implemented (skip-cert-verify is)"
-                )))
-            }
-            _ => {}
+    for key in params.keys().filter(|key| key.starts_with("disable-qtype-")) {
+        if key.trim_start_matches("disable-qtype-").parse::<u16>().is_err() {
+            return Err(ConfigError::InvalidValue(format!(
+                "{at}: '{key}' does not name a DNS qtype"
+            )));
         }
     }
     if net == NameServerNet::Https && params.get("h3").is_some_and(|value| value == "true") {
@@ -842,12 +838,12 @@ pub(crate) fn parse_nameserver(
 fn parse_nameserver_fragment(fragment: &str) -> (BTreeMap<String, String>, Option<String>) {
     let mut params = BTreeMap::new();
     let mut proxy = None;
-    for part in fragment.split('&').filter(|part| !part.is_empty()) {
+    for part in fragment.split('&') {
         match part.split_once('=') {
             Some((key, value)) => {
                 params.insert(key.to_string(), value.to_string());
             }
-            None => proxy = Some(part.to_string()),
+            None => proxy = (!part.is_empty()).then(|| part.to_owned()),
         }
     }
     (params, proxy)
@@ -866,6 +862,7 @@ fn parse_rcode_nameserver(
     }
     // Go's net/url leaves the raw query untouched and decodes the path,
     // userinfo and fragment. RCODE uses only the host, including any port.
+    let invalid_escape = |()| error("invalid RCODE URL escape");
     let without_query = url.split_once('?').map_or(url, |(base, _)| base);
     let (authority, path) = without_query.split_once('/').unwrap_or((without_query, ""));
     let host = if let Some((userinfo, host)) = authority.rsplit_once('@') {
@@ -874,14 +871,14 @@ fn parse_rcode_nameserver(
         }) {
             return Err(error("invalid RCODE URL userinfo"));
         }
-        unescape_url_component(userinfo).map_err(error)?;
+        unescape_url_component(userinfo).map_err(invalid_escape)?;
         host
     } else {
         authority
     };
     let host: http::uri::Authority = host.parse().map_err(|_| error("invalid RCODE URL authority"))?;
-    unescape_url_component(path).map_err(error)?;
-    let fragment = unescape_url_component(fragment).map_err(error)?;
+    unescape_url_component(path).map_err(invalid_escape)?;
+    let fragment = unescape_url_component(fragment).map_err(invalid_escape)?;
     let code = match host.as_str() {
         "success" => 0,
         "format_error" => 1,
@@ -910,7 +907,7 @@ fn parse_rcode_nameserver(
     })
 }
 
-fn unescape_url_component(value: &str) -> Result<std::borrow::Cow<'_, str>, &'static str> {
+fn unescape_url_component(value: &str) -> Result<std::borrow::Cow<'_, str>, ()> {
     if !value.contains('%') {
         return Ok(std::borrow::Cow::Borrowed(value));
     }
@@ -920,8 +917,8 @@ fn unescape_url_component(value: &str) -> Result<std::borrow::Cow<'_, str>, &'st
         bytes = rest;
         if byte == b'%' {
             let mut unescaped = [0];
-            let digits = bytes.get(..2).ok_or("invalid RCODE URL escape")?;
-            hex::decode_to_slice(digits, &mut unescaped).map_err(|_| "invalid RCODE URL escape")?;
+            let digits = bytes.get(..2).ok_or(())?;
+            hex::decode_to_slice(digits, &mut unescaped).map_err(|_| ())?;
             decoded.push(unescaped[0]);
             bytes = &bytes[2..];
         } else {
@@ -3787,8 +3784,7 @@ impl ExchangeContext {
             pending.spawn(DNS_QUERY_PATH.scope(path, async move {
                 let bytes = Box::pin(context.exchange_to(&server, addr, &raw)).await.ok()?;
                 let message = parse_message(&bytes).ok()?;
-                let expected = if server.net == NameServerNet::Quic { 0 } else { id };
-                (message.id == expected).then_some(message)
+                (message.id == id).then_some(message)
             }));
         }
         while let Some(joined) = pending.join_next().await {
@@ -3917,12 +3913,7 @@ impl ExchangeContext {
         stream: RouteStreamBox,
         server: &NameServer,
     ) -> Result<RouteStreamBox, String> {
-        let settings = crate::proxies::TlsSettings {
-            sni: Some(server.host.clone()),
-            skip_cert_verify: server.skip_cert_verify(),
-            alpn: Vec::new(),
-            ..Default::default()
-        };
+        let settings = server.tls_settings();
         let stream = crate::outbound::tls::wrap_stream(
             WrapStream(stream),
             &server.host,
@@ -3941,11 +3932,7 @@ impl ExchangeContext {
         alpn: &str,
     ) -> Result<(quinn::Connection, quinn::Endpoint), String> {
         use crate::outbound::quic;
-        let settings = crate::proxies::TlsSettings {
-            sni: Some(server.host.clone()),
-            skip_cert_verify: server.skip_cert_verify(),
-            ..Default::default()
-        };
+        let settings = server.tls_settings();
         let options = quic::QuicOptions::new(vec![alpn.to_string()]);
         let bind = if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
         let socket = crate::outbound::bind_udp_str(bind)
@@ -3973,16 +3960,10 @@ impl ExchangeContext {
     ) -> Result<Vec<u8>, String> {
         let (connection, _endpoint) = self.connect_quic(server, addr, "doq").await?;
         let (mut send, mut recv) = connection.open_bi().await.map_err(|error| error.to_string())?;
-        let mut query = raw.to_vec();
-        // RFC 9250 uses one stream per query and requires a zero DNS ID.
-        query[..2].fill(0);
-        write_dns_stream(&mut send, &query).await?;
+        write_dns_stream(&mut send, &zero_id_query(raw)).await?;
         send.finish().map_err(|error| error.to_string())?;
         let bytes = read_dns_stream(&mut recv).await?;
-        if !bytes.starts_with(&[0, 0]) {
-            return Err("DoQ response did not use a zero DNS ID".to_string());
-        }
-        Ok(bytes)
+        restore_dns_id(bytes, raw, "DoQ")
     }
 
     async fn exchange_doh_h3(
@@ -3997,8 +3978,7 @@ impl ExchangeContext {
         let session = h3::Session::open_with_settings(connection, endpoint, &[])
             .await
             .map_err(|e| format!("DoH HTTP/3 settings: {e}"))?;
-        let path = server.path.split('?').next().unwrap_or("/");
-        let path = format!("{path}?dns={}", base64_url(raw));
+        let path = doh_request_path(server, raw);
         let authority = if server.host.contains(':') {
             format!("[{}]:{}", server.host, server.port)
         } else {
@@ -4035,7 +4015,7 @@ impl ExchangeContext {
                 body.extend(payload);
             }
         }
-        Ok(body)
+        restore_dns_id(body, raw, "DoH")
     }
 
     async fn exchange_doh(
@@ -4049,10 +4029,8 @@ impl ExchangeContext {
             stream
         } else {
             let settings = crate::proxies::TlsSettings {
-                sni: Some(server.host.clone()),
-                skip_cert_verify: server.skip_cert_verify(),
                 alpn: vec!["http/1.1".to_string()],
-                ..Default::default()
+                ..server.tls_settings()
             };
             Box::new(
                 crate::outbound::tls::wrap_stream(
@@ -4065,17 +4043,14 @@ impl ExchangeContext {
                 .map_err(|e| format!("TLS to {}: {e}", server.address()))?,
             )
         };
-        let encoded = base64_url(raw);
         let host_header = if server.port == if server.plain_http { 80 } else { 443 } {
             server.host.clone()
         } else {
             format!("{}:{}", server.host, server.port)
         };
-        // Keep the upstream path but replace any query with `dns=`, like the
-        // pinned client (`requestUrl.RawQuery`).
-        let path = server.path.split('?').next().unwrap_or("/");
+        let path = doh_request_path(server, raw);
         let request = format!(
-            "GET {path}?dns={encoded} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/dns-message\r\nUser-Agent:\r\nConnection: close\r\n\r\n"
+            "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/dns-message\r\nUser-Agent:\r\nConnection: close\r\n\r\n"
         );
         stream
             .write_all(request.as_bytes())
@@ -4086,7 +4061,7 @@ impl ExchangeContext {
             .read_to_end(&mut response)
             .await
             .map_err(|e| format!("DoH response: {e}"))?;
-        parse_http_body(&response)
+        restore_dns_id(parse_http_body(&response)?, raw, "DoH")
     }
 }
 
@@ -4227,6 +4202,27 @@ fn ecs_option(value: &str) -> Result<Vec<u8>, String> {
     option.extend_from_slice(&[prefix, 0]);
     option.extend_from_slice(&bytes);
     Ok(option)
+}
+
+// DoQ and DoH carry a zero DNS ID on the wire. The caller still uses its
+// original ID to correlate the response (including bootstrap exchanges).
+fn zero_id_query(raw: &[u8]) -> Vec<u8> {
+    let mut query = raw.to_vec();
+    query[..2].fill(0);
+    query
+}
+
+fn doh_request_path(server: &NameServer, raw: &[u8]) -> String {
+    let path = server.path.split('?').next().unwrap_or("/");
+    format!("{path}?dns={}", base64_url(&zero_id_query(raw)))
+}
+
+fn restore_dns_id(mut reply: Vec<u8>, request: &[u8], transport: &str) -> Result<Vec<u8>, String> {
+    if !reply.starts_with(&[0, 0]) {
+        return Err(format!("{transport} response did not use a zero DNS ID"));
+    }
+    reply[..2].copy_from_slice(&request[..2]);
+    Ok(reply)
 }
 
 fn base64_url(input: &[u8]) -> String {

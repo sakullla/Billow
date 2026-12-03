@@ -11,9 +11,16 @@ const MAX_IDLE_STREAMS: usize = 16;
 const IDLE_LIMIT: Duration = Duration::from_secs(10);
 
 #[derive(PartialEq, Eq)]
+struct TlsIdentity {
+    host: String,
+    skip_cert_verify: bool,
+    name_cert_verify: Option<String>,
+}
+
+#[derive(PartialEq, Eq)]
 pub(super) struct StreamKey {
     addr: SocketAddr,
-    tls_identity: Option<(String, bool)>,
+    tls_identity: Option<TlsIdentity>,
 }
 
 impl StreamKey {
@@ -30,7 +37,11 @@ impl StreamKey {
         }
         Some(Self {
             addr,
-            tls_identity: tls.then(|| (server.host.clone(), server.skip_cert_verify())),
+            tls_identity: tls.then(|| TlsIdentity {
+                host: server.host.clone(),
+                skip_cert_verify: server.skip_cert_verify(),
+                name_cert_verify: server.name_cert_verify().map(str::to_owned),
+            }),
         })
     }
 }

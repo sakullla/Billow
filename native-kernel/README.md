@@ -478,16 +478,17 @@ the file's mtime/size change). `hosts` is applied to rule matching even when
 `fake-ip-range`/`fake-ip-range6`, `fake-ip-filter`/`-mode`/`-ttl`,
 `cache-algorithm`/`cache-max-size` and `prefer-h3`.
 
-- **Upstreams** are `udp://` (default), `tcp://`, `tls://` (DoT, SNI = the
-  nameserver host) and `http://`/`https://` (DoH over HTTP/1.1 GET `?dns=`,
-  Accept `application/dns-message`; `http://` is plain TCP). A nameserver hostname is bootstrapped through
-  `default-nameserver` (validated as pure IPs). `skip-cert-verify`,
-  `disable-ipv4`/`disable-ipv6`/`disable-qtype-<n>` are honoured; a truncated
-  UDP replies marked truncated are retried over TCP. Direct HTTPS upstreams
-  use HTTP/3 with `#h3=true`. `prefer-h3: true` adds HTTP/3 to the HTTP/1.1
-  attempts. `quic://`, `system://`, `dhcp://`, `ts://`/`et://`,
-  `rcode://`, `ecs`/`ecs-override`, `name-cert-verify`, named proxy routes
-  and forced HTTP/3 through `respect-rules` are rejected by name.
+- **Upstreams** include UDP, TCP, DoT (`tls://`), DoQ (`quic://`) and DoH
+  (`http://` or `https://`). Truncated UDP responses are retried over TCP.
+  Nameserver hostnames are resolved through `default-nameserver`. Direct
+  HTTPS upstreams use HTTP/3 with `#h3=true`. With `prefer-h3: true`, HTTP/3
+  and HTTP/1.1 can race. DoH queries use GET with a zero DNS transaction ID.
+- **Certificate verification** uses the upstream hostname by default. A
+  nonempty `#name-cert-verify=resolver.example` verifies the certificate chain
+  for that name, even when combined with `skip-cert-verify=true`. SNI and
+  HTTP authority still identify the configured upstream. The Mihomo key
+  `tls.custom-certifactes` accepts a list of inline PEM trust anchors.
+  DoT connection reuse respects the verification name and skip setting.
 - **Selection** mirrors the pinned resolver: a `nameserver-policy` match wins
   first. Plain-domain keys use trie specificity. `geosite:` supports negation
   and attribute selectors. `rule-set:` consults the current domain or classical
@@ -544,9 +545,8 @@ the file's mtime/size change). `hosts` is applied to rule matching even when
   configured, otherwise the main list. Without `dns.enable` the OS resolver is
   the pinned `SystemResolver` equivalent.
 
-Named gaps: DoQ, DHCP/system/overlay/rcode nameservers, `#proxy` names, EDNS
-client subnet, `name-cert-verify`, HTTP/2/3 DoH (`prefer-h3` is recorded),
-and DNS-server qtype differences beyond A/AAAA/CNAME.
+DNS gaps include DHCP and overlay nameservers, HTTP/2 DoH, and
+`respect-rules` for UDP, DoQ and forced HTTP/3.
 
 ## Proxy groups (T23)
 
