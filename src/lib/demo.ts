@@ -439,6 +439,16 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       ['tcp_concurrent', 'tcp-concurrent'],
     ]
     for (const [key, name] of flags) if (s[key] != null) out[name] = s[key]
+    if (s.allow_lan === false) {
+      out['bind-address'] = '127.0.0.1'
+    } else if (s.allow_lan === true) {
+      const bind = out['bind-address']
+      const host = typeof bind === 'string' ? bind.replace(/^\[(.*)\]$/, '$1') : ''
+      if (typeof bind !== 'string' || host.toLowerCase() === 'localhost' || matchIpCidr(host, false, '127.0.0.0/8')
+        || matchIpCidr(host, true, '::1/128') || matchIpCidr(host, true, '::ffff:7f00:0/104')) {
+        out['bind-address'] = '*'
+      }
+    }
     if (s.log_level) out['log-level'] = s.log_level
     if (s.find_process_mode) out['find-process-mode'] = s.find_process_mode
     if (s.geodata_mode != null) out['geodata-mode'] = s.geodata_mode

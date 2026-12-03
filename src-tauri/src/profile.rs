@@ -2082,7 +2082,7 @@ fn parse_kernel_identity(message: &str) -> Option<(String, Option<String>, std::
 }
 
 fn listener_accepts(addr: std::net::SocketAddr) -> bool {
-    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
+    std::net::TcpStream::connect_timeout(&nodes::proxy_probe_addr(addr), Duration::from_millis(150)).is_ok()
 }
 
 impl Drop for ProcessRuntime {
@@ -2206,7 +2206,8 @@ impl ProcessRuntime {
                     .as_nanos();
                 let next_path = self.work_dir.join(format!("runtime-{nanos}.yaml"));
                 let _ = fs::write(&next_path, &effective_yaml);
-                match nodes::put_config(&endpoint, &effective_yaml) {
+                let put = if self.engine == Engine::Rust { nodes::put_rust_config } else { nodes::put_config };
+                match put(&endpoint, &effective_yaml) {
                     Ok(()) => {
                         let deadline = Instant::now() + Duration::from_secs(5);
                         let mut ready = false;
@@ -2727,7 +2728,8 @@ impl KernelLaunch for ProcessRuntime {
             return Err(KERNEL_DOWN.to_string());
         };
         let effective_yaml = nodes::rewrite_controller_endpoint(config_yaml, &endpoint);
-        nodes::put_config(&endpoint, &effective_yaml)?;
+        let put = if self.engine == Engine::Rust { nodes::put_rust_config } else { nodes::put_config };
+        put(&endpoint, &effective_yaml)?;
         self.last_requested_yaml = Some(config_yaml.to_string());
         self.cached_catalog = nodes::RuntimeCatalog::default();
         self.invalidate_node_catalog();
@@ -6469,6 +6471,16 @@ fn apply_settings(
     }
     if let Some(flag) = settings.allow_lan {
         map.insert(key("allow-lan"), Value::Bool(flag));
+        let bind = map.get("bind-address").and_then(Value::as_str);
+        if !flag {
+            map.insert(key("bind-address"), Value::String("127.0.0.1".into()));
+        } else if bind.is_none_or(|host| {
+            let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+            host.eq_ignore_ascii_case("localhost")
+                || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.to_canonical().is_loopback())
+        }) {
+            map.insert(key("bind-address"), Value::String("*".into()));
+        }
     }
     if let Some(flag) = settings.ipv6 {
         map.insert(key("ipv6"), Value::Bool(flag));
@@ -9929,6 +9941,94 @@ proxy-groups:
         assert_eq!(read_i64(&running, "mixed-port"), Some(7999));
         assert_eq!(mapping_get(&running, "allow-lan").and_then(Value::as_bool), Some(true));
         assert_eq!(ProfileBook::open(&dir.0).snapshot().settings.mixed_port, Some(7999));
+    }
+
+    #[test]
+    fn allow_lan_overrides_loopback_but_respects_an_explicit_interface_and_inheritance() {
+        for desktop in [false, true] {
+            for (binding, enabled) in [
+                (None, "*"),
+                (Some("127.0.0.1"), "*"),
+                (Some("127.1.2.3"), "*"),
+                (Some("::1"), "*"),
+                (Some("[::1]"), "*"),
+                (Some("::ffff:127.0.0.1"), "*"),
+                (Some("localhost"), "*"),
+                (Some("*"), "*"),
+                (Some("0.0.0.0"), "0.0.0.0"),
+                (Some("192.168.1.8"), "192.168.1.8"),
+            ] {
+                let mut source = String::from("allow-lan: false\nexternal-controller: 127.0.0.1:9090\n");
+                if let Some(binding) = binding {
+                    source.push_str(&format!("bind-address: '{binding}'\n"));
+                }
+                for (setting, expected) in [(Some(true), Some(enabled)), (Some(false), Some("127.0.0.1")), (None, binding)] {
+                    let settings = KernelSettings { allow_lan: setting, ..Default::default() };
+                    let (yaml, _) = apply_settings(&source, &settings, desktop).unwrap();
+                    let effective: Value = serde_yaml::from_str(&yaml).unwrap();
+                    assert_eq!(effective["allow-lan"].as_bool(), Some(setting.unwrap_or(false)));
+                    assert_eq!(effective["bind-address"].as_str(), expected);
+                    assert!(effective["external-controller"].as_str().unwrap().starts_with("127.0.0.1:"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[ignore = "requires BILLOW_TEST_KERNEL, BILLOW_TEST_RUST_KERNEL and BILLOW_TEST_LAN_IP; opens a temporary mixed proxy"]
+    fn allow_lan_live_switch_serves_a_lan_client_on_both_kernels() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+        let lan_ip: IpAddr = std::env::var("BILLOW_TEST_LAN_IP").unwrap().parse().unwrap();
+        assert!(!lan_ip.is_loopback() && !lan_ip.is_unspecified());
+        let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        for (engine, binary) in [(Engine::Mihomo, "BILLOW_TEST_KERNEL"), (Engine::Rust, "BILLOW_TEST_RUST_KERNEL")] {
+            let dir = temp_dir("allow-lan-live");
+            let origin = TcpListener::bind((local, 0)).unwrap();
+            let mixed = TcpListener::bind((local, 0)).unwrap();
+            let mixed_port = mixed.local_addr().unwrap().port();
+            let api = TcpListener::bind((local, 0)).unwrap();
+            let api_port = api.local_addr().unwrap().port();
+            let source = format!("mixed-port: {mixed_port}\nallow-lan: false\nbind-address: 127.0.0.1\nexternal-controller: 127.0.0.1:{api_port}\nrules: ['MATCH,DIRECT']\n");
+            drop((mixed, api));
+            let path = PathBuf::from(std::env::var_os(binary).unwrap());
+            let mut runtime = ProcessRuntime::new(&dir.0);
+            runtime.home_dir = dir.0.clone();
+            runtime.set_engine(engine);
+            runtime.set_kernel_path(Some(path.clone()));
+            runtime.set_rust_kernel_path(Some(path));
+            for setting in [None, Some(true), Some(false), Some(true), None] {
+                let settings = KernelSettings { allow_lan: setting, ..Default::default() };
+                let (yaml, _) = apply_settings(&source, &settings, true).unwrap();
+                runtime.start_or_reload(&yaml).unwrap();
+                let remote = TcpStream::connect_timeout(&SocketAddr::new(lan_ip, mixed_port), Duration::from_secs(1));
+                let mut client = if setting == Some(true) {
+                    remote.expect("LAN client should reach the enabled proxy")
+                } else {
+                    assert!(remote.is_err(), "LAN client reached disabled sharing");
+                    TcpStream::connect((local, mixed_port)).unwrap()
+                };
+                client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                client.write_all(&[5, 1, 0]).unwrap();
+                let mut greeting = [0; 2];
+                client.read_exact(&mut greeting).unwrap();
+                assert_eq!(greeting, [5, 0]);
+                let mut connect = vec![5, 1, 0, 1, 127, 0, 0, 1];
+                connect.extend_from_slice(&origin.local_addr().unwrap().port().to_be_bytes());
+                client.write_all(&connect).unwrap();
+                let mut reply = [0; 4];
+                client.read_exact(&mut reply).unwrap();
+                assert_eq!(&reply[..3], &[5, 0, 0]);
+                let size = match reply[3] { 1 => 6, 4 => 18, other => panic!("unexpected SOCKS address type {other}") };
+                client.read_exact(&mut vec![0; size]).unwrap();
+                let (mut upstream, _) = origin.accept().unwrap();
+                upstream.write_all(b"Billow").unwrap();
+                let mut data = [0; 6];
+                client.read_exact(&mut data).unwrap();
+                assert_eq!(&data, b"Billow");
+            }
+            runtime.shutdown();
+        }
     }
 
     #[test]
@@ -13719,7 +13819,7 @@ proxy-groups:
         let dir = temp_dir("android-save-allow-lan");
         let mut book = ProfileBook::open(&dir.0);
         book.set_platform(ClientPlatform::Android);
-        book.add_local("a.yaml", "mixed-port: 7890\nallow-lan: false\nmode: rule\n");
+        book.add_local("a.yaml", "mixed-port: 7890\nallow-lan: false\nbind-address: 127.0.0.1\nmode: rule\n");
         let mut kernel = RestartKernel::default();
         let mut proxy = MemoryProxy::default();
         let mut tun = MemoryTun::default();
@@ -13739,6 +13839,7 @@ proxy-groups:
         assert!(*forced);
         let parsed: Value = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(parsed.get("allow-lan").and_then(Value::as_bool), Some(true));
+        assert_eq!(parsed["bind-address"].as_str(), Some("*"));
         assert_eq!(parsed["tun"].get("enable").and_then(Value::as_bool), Some(true));
     }
 
