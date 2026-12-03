@@ -2481,7 +2481,7 @@ pub struct DnsService {
 
 #[derive(Default)]
 pub(crate) struct DnsDialOptions {
-    pub ipv6: bool,
+    pub ipv6: crate::outbound::DialIpv6,
     pub tcp_concurrent: bool,
     pub tcp_keepalive: Option<crate::config::TcpKeepalive>,
 }
@@ -2540,7 +2540,7 @@ impl DnsService {
         fake_ip_path: Option<PathBuf>,
     ) -> Result<DnsService, ConfigError> {
         Self::build_with_dial_options(
-            config, DnsDialOptions { ipv6: general_ipv6, ..Default::default() },
+            config, DnsDialOptions { ipv6: crate::outbound::DialIpv6::new(general_ipv6), ..Default::default() },
             hosts, tls, providers, warnings, fake_ip_path,
         )
     }
@@ -2554,7 +2554,7 @@ impl DnsService {
         warnings: &mut Vec<String>,
         fake_ip_path: Option<PathBuf>,
     ) -> Result<DnsService, ConfigError> {
-        let ipv6 = config.effective_ipv6(dial.ipv6);
+        let ipv6 = config.effective_ipv6(dial.ipv6.enabled());
         let fallback_geoip = if config.fallback.is_empty() || !config.fallback_filter.geoip {
             None
         } else {
@@ -2885,7 +2885,7 @@ impl DnsService {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return vec![ip];
         }
-        if !self.resolver.ipv6 {
+        if !self.dial_ipv6().enabled() {
             return self.lookup_type(host, TYPE_A).await.unwrap_or_default();
         }
         // Pinned `LookupIP`: A is awaited in full, AAAA is joined for at most
@@ -2936,8 +2936,12 @@ impl DnsService {
         self.lookup_with(host, Resolver::Direct, ip_version).await
     }
 
-    pub(crate) fn general_ipv6(&self) -> bool {
-        self.resolver.dial.ipv6
+    pub(crate) async fn lookup_main_name(&self, host: &str, ip_version: IpVersion) -> Result<Vec<IpAddr>, DnsError> {
+        self.lookup_with(host, Resolver::Main, ip_version).await
+    }
+
+    pub(crate) fn dial_ipv6(&self) -> &crate::outbound::DialIpv6 {
+        &self.resolver.dial.ipv6
     }
 
     pub(crate) fn has_direct_resolver(&self) -> bool {
@@ -2982,7 +2986,7 @@ impl DnsService {
         match ip_version {
             IpVersion::V4Only => return query(TYPE_A).await,
             IpVersion::V6Only => return query(TYPE_AAAA).await,
-            _ if !self.resolver.ipv6 => return query(TYPE_A).await,
+            _ if !self.dial_ipv6().enabled() => return query(TYPE_A).await,
             _ => {}
         }
         let v4 = query(TYPE_A);
@@ -3110,7 +3114,7 @@ impl ResolverState {
 
     async fn bootstrap_ips(self: &Arc<Self>, host: &str) -> Vec<IpAddr> {
         let a = self.bootstrap_family(host, TYPE_A);
-        if !self.dial.ipv6 {
+        if !self.dial.ipv6.enabled() {
             return a.await;
         }
         let aaaa = self.bootstrap_family(host, TYPE_AAAA);

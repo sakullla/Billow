@@ -274,6 +274,58 @@ fn direct_config() -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn ipv6_patch_keeps_established_tunnel_tcp_and_controls_new_flows() {
+    let listener = TcpListener::bind("[::1]:0").await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let controller = free_port();
+    let device = Device::start(&format!(
+        "{}external-controller: 127.0.0.1:{controller}\nipv6: true\n", direct_config()
+    ), TunnelOptions::default());
+    let patch = |enabled| async move {
+        let mut stream = TcpStream::connect(("127.0.0.1", controller)).await.unwrap();
+        let body = format!(r#"{{"ipv6":{enabled}}}"#);
+        let request = format!("PATCH /configs HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).await.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 204"), "{reply}");
+    };
+    let begin = || async {
+        let port = device.next_port();
+        device.send_tcp(port, target, 1000, 0, FLAG_SYN, &[]);
+        let packets = device.wait_tcp(port, target, FLAG_SYN | FLAG_ACK).await;
+        let ack = packet_for(&packets, port, target, FLAG_SYN | FLAG_ACK).unwrap().seq.wrapping_add(1);
+        device.send_tcp(port, target, 1001, ack, FLAG_ACK | FLAG_PSH, b"open");
+        (port, ack, packets)
+    };
+
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let (port, ack, _) = begin().await;
+        let (mut established, _) = listener.accept().await.unwrap();
+        let mut marker = [0; 4];
+        established.read_exact(&mut marker).await.unwrap();
+        assert_eq!(&marker, b"open");
+
+        patch(false).await;
+        device.send_tcp(port, target, 1005, ack, FLAG_ACK | FLAG_PSH, b"kept");
+        established.read_exact(&mut marker).await.unwrap();
+        assert_eq!(&marker, b"kept");
+        let (blocked, _, packets) = begin().await;
+        if packet_for(&packets, blocked, target, FLAG_RST).is_none() {
+            device.wait_tcp(blocked, target, FLAG_RST).await;
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err());
+
+        patch(true).await;
+        begin().await;
+        let (mut fresh, _) = listener.accept().await.unwrap();
+        fresh.read_exact(&mut marker).await.unwrap();
+        assert_eq!(&marker, b"open");
+    }).await.expect("IPv6 TUN connections followed both controller changes");
+    device.tunnel.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn tcp_stream_crosses_the_tunnel_in_both_directions() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = listener.local_addr().unwrap();
@@ -2196,6 +2248,7 @@ async fn quic_replay_waiting_on_direct_dns_does_not_block_another_udp_flow() {
     let side_target = side.local_addr().unwrap();
     let config = format!(
         r#"mixed-port: {}
+ipv6: false
 dns:
   enable: true
   nameserver: ['rcode://name_error']

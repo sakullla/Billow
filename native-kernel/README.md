@@ -762,7 +762,7 @@ Implemented endpoints (statuses and JSON shapes follow pinned v1.19.34):
 | --- | --- | --- |
 | `/` | GET | `{"hello":"mihomo"}` |
 | `/version` | GET | `{"meta":false,"version":"<crate version>"}` (the boolean shape is pinned; the string is this kernel's version, not an upstream claim) |
-| `/configs` | GET/PATCH/PUT | GET reports `mixed-port`, `tun.enable`, `mode`, `log-level`, `ipv6`, `authentication`, geodata fields; PATCH updates mode, unified delay, inbound auth exceptions, the mixed listener and desktop `tun.enable`; PUT with `payload` reloads the profile |
+| `/configs` | GET/PATCH/PUT | GET reports `mixed-port`, `tun.enable`, `mode`, `log-level`, `ipv6`, `authentication`, and geodata fields. PATCH updates the routing mode, log level, IPv6 dial policy, unified delay, inbound auth exceptions, HTTP/SOCKS/mixed listeners and desktop `tun.enable`. PUT with `payload` reloads the profile and its DNS listener settings |
 | `/proxies` | GET | `proxies` map: `DIRECT`/`REJECT`/`REJECT-DROP`, inline proxies, groups; provider nodes stay under `/providers/proxies` |
 | `/proxies/:name` | GET/PUT/DELETE | detail, selector update, clear `url-test`/`fallback` fixed member (a Selector answers 400 like pinned) |
 | `/proxies/:name/delay` | GET | `timeout` required, `url`/`expected` parsed; 400/404/503/504 match pinned |

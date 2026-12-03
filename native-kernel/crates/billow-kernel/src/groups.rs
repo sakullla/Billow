@@ -423,6 +423,7 @@ pub struct GroupRegistry {
     dial_timeout: Duration,
     tcp_keepalive: Option<crate::config::TcpKeepalive>,
     tcp_concurrent: bool,
+    pub(crate) ipv6: outbound::DialIpv6,
     unified_delay: AtomicBool,
     /// DNS runtime for proxy server names and DIRECT probe targets (T22);
     /// `None` keeps the OS resolver, like a DNS-disabled pinned engine.
@@ -543,6 +544,7 @@ impl GroupRegistry {
             dial_timeout,
             tcp_keepalive: config.tcp_keepalive,
             tcp_concurrent: config.tcp_concurrent,
+            ipv6: dns.as_ref().map_or_else(|| outbound::DialIpv6::new(config.ipv6), |dns| dns.dial_ipv6().clone()),
             unified_delay: AtomicBool::new(config.unified_delay),
             dns,
             hosts,
@@ -2053,33 +2055,7 @@ impl GroupRegistry {
                 },
             };
             let stream: outbound::BoxStream = match selected {
-                Selected::Direct => {
-                    let stream = match &self.dns {
-                        // Pinned `Direct` uses `DirectHostResolver` for its
-                        // probe target; with DNS on that is the configured
-                        // resolver (direct-nameserver or the main list).
-                        Some(dns) => {
-                            let mut ips = dns
-                                .resolve_direct(&parsed.host)
-                                .await
-                                .map_err(|e| e.to_string())?;
-                            ips.sort_by_key(|ip| if ip.is_ipv4() { 0 } else { 1 });
-                            let ip = ips.first().copied().ok_or_else(|| {
-                                "direct probe target resolved to no address".to_string()
-                            })?;
-                            crate::outbound::connect_bound(std::net::SocketAddr::new(
-                                ip,
-                                parsed.port,
-                            ))
-                            .await
-                            .map_err(|e| e.to_string())?
-                        }
-                        None => crate::outbound::connect_bound_str(&parsed.host, parsed.port)
-                            .await
-                            .map_err(|e| e.to_string())?,
-                    };
-                    Box::new(stream)
-                }
+                Selected::Direct => outbound::dial_direct(&dial_target, outbound::TcpDestination::Internal).await.map_err(|e| e.to_string())?.stream,
                 Selected::Proxy { proxy, .. } => {
                     // Pinned `Proxy.URLTest` dials through the same adapter,
                     // whose `DialContext` applies the full `dialer-proxy`
@@ -2125,6 +2101,7 @@ impl GroupRegistry {
             self.tcp_concurrent,
             outbound::with_direct_hosts(self.hosts.clone(), probe),
         );
+        let probe = outbound::with_dial_ipv6(self.ipv6.clone(), probe);
         let result = match &self.dns {
             Some(dns) => {
                 tokio::time::timeout_at(deadline, outbound::with_proxy_dns(dns.clone(), probe)).await

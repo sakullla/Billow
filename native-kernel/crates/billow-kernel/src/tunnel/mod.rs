@@ -1289,8 +1289,8 @@ async fn tcp_flow(
         let mut dial = Box::pin(crate::outbound::with_tcp_settings(
             session.runtime.config.tcp_keepalive,
             session.runtime.config.tcp_concurrent,
-            crate::outbound::with_direct_ipv6(
-                session.runtime.config.ipv6,
+            crate::outbound::with_dial_ipv6(
+                session.runtime.groups.ipv6.clone(),
                 crate::outbound::with_direct_hosts(
                     session.runtime.hosts.clone(),
                     route::dial_tcp(&session, &mut target, dial_deadline),

@@ -765,9 +765,10 @@ fn start_kernel(yaml: &str) -> Kernel {
     kernel
 }
 
+// These IPv4-only fixtures count individual upstream requests and transports.
 fn dns_block(nameservers: &str, extra: &str) -> String {
     format!(
-        "dns:\n  enable: true\n  ipv6: false\n  use-hosts: true\n  nameserver: [{nameservers}]\n{extra}"
+        "ipv6: false\ndns:\n  enable: true\n  ipv6: false\n  use-hosts: true\n  nameserver: [{nameservers}]\n{extra}"
     )
 }
 
@@ -918,7 +919,7 @@ async fn late_bootstrap_reply_cannot_replace_the_next_networks_answer() {
         let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 82));
         let (tcp, accepts) = spawn_tcp_dns(answer_map(&[("old.test", ip), ("later.test", ip)]));
         let config = format!(
-            "mixed-port: {}\nipv6: false\nexternal-controller: 127.0.0.1:0\n{}",
+            "mixed-port: {}\nexternal-controller: 127.0.0.1:0\n{}",
             free_port(),
             dns_block(
                 &format!("'tcp://upstream.test:{tcp}#disable-reuse=true'"),
@@ -1075,7 +1076,7 @@ dns:
 async fn built_in_direct_tries_other_hosts_addresses_and_preserves_ip_literals() {
     let config = format!(
         r#"mixed-port: {}
-ipv6: false
+ipv6: true
 tcp-concurrent: true
 hosts:
   multi-v4.test: [127.0.0.2, 127.0.0.1]
@@ -1657,7 +1658,7 @@ async fn cache_clear_invalidates_main_direct_and_proxy_answers() {
     for algorithm in ["arc", "lru"] {
         let [main, direct, proxy] = ips.map(|ip| spawn_udp_dns(answer_map(&[(name, ip)])));
         let yaml = format!(
-            "mixed-port: {}\nipv6: false\n{}",
+            "mixed-port: {}\n{}",
             free_port(),
             dns_block(&format!("udp://127.0.0.1:{}", main.port), &format!(
                 "  cache-max-size: 1\n  cache-algorithm: {algorithm}\n  direct-nameserver: ['udp://127.0.0.1:{}']\n  proxy-server-nameserver: ['udp://127.0.0.1:{}']\n",
@@ -2365,7 +2366,7 @@ async fn engine_resolves_ip_rules_and_honours_no_resolve() {
     let nameserver = format!("udp://127.0.0.1:{}", upstream.port);
     let mixed = free_port();
     let yaml = format!(
-        "mixed-port: {mixed}\ndns:\n  enable: true\n  nameserver: ['{nameserver}']\nrules:\n  - 'IP-CIDR,127.0.0.0/8,REJECT'\n  - 'MATCH,DIRECT'\n"
+        "mixed-port: {mixed}\nipv6: false\ndns:\n  enable: true\n  nameserver: ['{nameserver}']\nrules:\n  - 'IP-CIDR,127.0.0.0/8,REJECT'\n  - 'MATCH,DIRECT'\n"
     );
     let mut kernel = start_kernel(&yaml);
     let proxy: SocketAddr = format!("127.0.0.1:{mixed}").parse().unwrap();
@@ -2384,7 +2385,7 @@ async fn engine_resolves_ip_rules_and_honours_no_resolve() {
     // even though the resolve at dial time would return 127.0.0.1.
     let mixed_no = free_port();
     let yaml = format!(
-        "mixed-port: {mixed_no}\ndns:\n  enable: true\n  nameserver: ['{nameserver}']\nrules:\n  - 'IP-CIDR,127.0.0.0/8,REJECT,no-resolve'\n  - 'MATCH,DIRECT'\n"
+        "mixed-port: {mixed_no}\nipv6: false\ndns:\n  enable: true\n  nameserver: ['{nameserver}']\nrules:\n  - 'IP-CIDR,127.0.0.0/8,REJECT,no-resolve'\n  - 'MATCH,DIRECT'\n"
     );
     let mut kernel_no = start_kernel(&yaml);
     let proxy: SocketAddr = format!("127.0.0.1:{mixed_no}").parse().unwrap();
@@ -3405,7 +3406,7 @@ async fn dns_routing_resolves_the_hop_using_the_proxy_nameserver() {
     let record: IpAddr = "192.0.2.42".parse().unwrap();
     let (upstream, _) = spawn_tcp_dns(answer_map(&[("routed.test", record)]));
     let yaml = format!(
-        "mixed-port: {}\nproxies:\n  - {{name: hop, type: socks5, server: socks-node.test, port: {}}}\ndns:\n  enable: true\n  nameserver: ['tcp://127.0.0.1:{upstream}#hop']\n  proxy-server-nameserver: ['udp://127.0.0.1:{}']\n",
+        "mixed-port: {}\nproxies:\n  - {{name: hop, type: socks5, server: socks-node.test, port: {}}}\nipv6: false\ndns:\n  enable: true\n  nameserver: ['tcp://127.0.0.1:{upstream}#hop']\n  proxy-server-nameserver: ['udp://127.0.0.1:{}']\n",
         free_port(), proxy.port, bootstrap.port,
     );
     let mut kernel = start_kernel(&yaml);

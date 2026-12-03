@@ -1595,7 +1595,7 @@ fn configs_json(runtime: &crate::engine::RuntimeSnapshot, tun_enabled: bool, log
     object.insert("tcp-concurrent".into(), json!(config.tcp_concurrent));
     object.insert("find-process-mode".into(), json!(config.find_process_mode.as_str()));
     object.insert("log-level".into(), json!(log_level.as_str()));
-    object.insert("ipv6".into(), json!(config.ipv6));
+    object.insert("ipv6".into(), json!(runtime.groups.ipv6.enabled()));
     object.insert("geodata-mode".into(), json!(config.geodata_mode));
     object.insert("geodata-loader".into(), json!(config.geodata_loader));
     object.insert("geosite-matcher".into(), json!(config.geosite_matcher));
@@ -1697,8 +1697,6 @@ async fn patch_configs(request: &Request, state: &ControlState) -> Response {
         Ok(Value::Object(body)) => body,
         _ => return Response::message(400, "Bad Request", "Body invalid"),
     };
-    let runtime = state.core.runtime.snapshot();
-    let config = &runtime.config;
     let mut changed = Vec::new();
     let mut patch = crate::engine::ConfigPatch::default();
     for (key, value) in &body {
@@ -1769,13 +1767,12 @@ async fn patch_configs(request: &Request, state: &ControlState) -> Response {
                     None => return unsupported("bind-address must be a string".into()),
                 };
             }
+            "ipv6" if value.is_null() => {}
             "ipv6" => {
-                if value.as_bool() != Some(config.ipv6) {
-                    return unsupported(
-                        "ipv6 cannot change at runtime; restart the kernel with the new value"
-                            .to_string(),
-                    );
-                }
+                let Some(enabled) = value.as_bool() else {
+                    return Response::message(400, "Bad Request", "Body invalid");
+                };
+                patch.ipv6 = Some(enabled);
             }
             "allow-lan" => {
                 patch.allow_lan = value.as_bool();
@@ -2497,6 +2494,7 @@ async fn proxy_delay(
         runtime.hosts.clone(),
         measure_delay(&runtime, node, &url, timeout, &tls, expected.as_deref(), &counters),
     );
+    let measure = crate::outbound::with_dial_ipv6(runtime.groups.ipv6.clone(), measure);
     let result = tokio::time::timeout(timeout, crate::outbound::with_tcp_settings(
         runtime.config.tcp_keepalive,
         runtime.config.tcp_concurrent,
@@ -2582,16 +2580,10 @@ async fn measure_delay(
     let start = Instant::now();
     let stream: crate::outbound::BoxStream = match &selected {
         crate::groups::Selected::Direct => {
-            let stream = if let Some(dns) = &runtime.dns {
-                let addresses = dns.resolve_direct(&host).await
-                    .map_err(|error| DelayError::Failed(error.to_string()))?;
-                let addr = addresses.iter().find(|addr| addr.is_ipv4()).or_else(|| addresses.first())
-                    .ok_or_else(|| DelayError::Failed("DIRECT probe has no address".into()))?;
-                crate::outbound::connect_bound(SocketAddr::new(*addr, port)).await
-            } else {
-                crate::outbound::connect_bound_str(&host, port).await
-            }.map_err(|error| DelayError::Failed(format!("connect: {error}")))?;
-            Box::new(stream)
+            crate::outbound::dial_direct(
+                &crate::outbound::Target { host: host.clone(), port }, crate::outbound::TcpDestination::Internal,
+            )
+                .await.map_err(|error| DelayError::Failed(error.to_string()))?.stream
         }
         crate::groups::Selected::Proxy { proxy, .. } => {
             let chain = runtime.groups.proxy_chain(proxy, NetworkKind::Tcp)

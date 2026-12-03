@@ -1364,6 +1364,27 @@ fn log_level_patch_is_per_kernel_and_only_committed_with_a_valid_patch() {
 }
 
 #[test]
+fn ipv6_patch_applies_only_to_its_kernel_after_the_entire_request_succeeds() {
+    let yaml = sample_yaml(free_port(), 0);
+    let first = Harness::start(&yaml);
+    let second = Harness::start(&sample_yaml(free_port(), 0));
+    let ipv6 = |h: &Harness| h.authed("GET", "/configs", "", SECRET).json()["ipv6"].as_bool().unwrap();
+    let patch = |body: &str| first.authed("PATCH", "/configs", body, SECRET).status;
+
+    assert_eq!(patch(r#"{"ipv6":false}"#), 204);
+    assert!(!ipv6(&first));
+    assert!(ipv6(&second));
+    let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = busy.local_addr().unwrap().port();
+    assert_eq!(patch(&format!(r#"{{"port":{port},"ipv6":true}}"#)), 400);
+    assert_eq!(patch(r#"{"ipv6":"false"}"#), 400);
+    assert_eq!(patch(r#"{"ipv6":null}"#), 204);
+    assert!(!ipv6(&first));
+    assert_eq!(put_reload_resources(&first, &yaml).status, 204);
+    assert!(ipv6(&first));
+}
+
+#[test]
 fn quiet_websocket_logs_reply_to_ping_and_close_between_log_records() {
     let harness = Harness::start(&sample_yaml(free_port(), 0));
     let auth = format!("Bearer {SECRET}");

@@ -192,7 +192,7 @@ async fn open(
                 TcpDialFailure::Other(e.to_string())
             })?;
             let hops: Vec<_> = hops.iter().map(Arc::as_ref).collect();
-            let dial = outbound::dial_chain(&hops, &target, timeout, &session.runtime.tls);
+            let dial = outbound::dial_chain_for(&hops, &target, timeout, &session.runtime.tls, outbound::TcpDestination::Client);
             let result = outbound::with_dial_timeout(timeout, async {
                 match &session.runtime.dns {
                     Some(dns) => outbound::with_proxy_dns(dns.clone(), dial).await,

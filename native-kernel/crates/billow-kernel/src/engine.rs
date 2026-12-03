@@ -476,6 +476,7 @@ impl DesktopTunControl {
 
 #[derive(Default)]
 pub(crate) struct ConfigPatch {
+    pub ipv6: Option<bool>,
     pub log_level: Option<crate::logging::LogLevel>,
     pub mode: Option<RoutingMode>,
     pub unified_delay: Option<bool>,
@@ -749,6 +750,9 @@ impl ControlCore {
             }
         }
         let runtime = next.as_ref().map_or(&current, |(next, _)| next);
+        if let Some(enabled) = patch.ipv6 {
+            runtime.groups.ipv6.set(enabled);
+        }
         if let Some(level) = patch.log_level {
             self.log_bus.set_output_level(level);
         }
@@ -1290,7 +1294,7 @@ fn build_runtime(
         Some(Arc::new(DnsService::build_with_dial_options(
             &config.dns,
             DnsDialOptions {
-                ipv6: config.ipv6,
+                ipv6: outbound::DialIpv6::new(config.ipv6),
                 tcp_concurrent: config.tcp_concurrent,
                 tcp_keepalive: config.tcp_keepalive,
             },
@@ -1612,8 +1616,8 @@ async fn listen_loop(
                 set.spawn(outbound::with_tcp_settings(
                     keepalive,
                     session.runtime.config.tcp_concurrent,
-                    outbound::with_direct_ipv6(
-                        session.runtime.config.ipv6,
+                    outbound::with_dial_ipv6(
+                        session.runtime.groups.ipv6.clone(),
                         outbound::with_direct_hosts(
                             session.runtime.hosts.clone(),
                             serve(stream, peer, session_id, session, stop.clone(), entry, listener_updates.clone()),
@@ -1958,7 +1962,7 @@ impl RuleDialPolicy<'_> {
         if let Some(dns) = self.dns {
             return dns.resolve_one(host).await;
         }
-        let addrs = outbound::lookup_direct_system(host, 0, self.config.ipv6)
+        let addrs = outbound::lookup_direct_system(host, 0, self.groups.ipv6.enabled())
             .await
             .ok()?;
         addrs.iter().find(|addr| addr.is_ipv4()).or_else(|| addrs.first()).map(SocketAddr::ip)
@@ -2051,33 +2055,20 @@ pub(crate) async fn direct_stream(
     ip: Option<IpAddr>,
     port: u16,
 ) -> Result<TcpStream, DialError> {
-    if let Some(ip) = ip.or_else(|| host.parse::<IpAddr>().ok()) {
-        let addr = SocketAddr::new(ip, port);
-        return outbound::with_direct_stage(DirectStage::Connect, outbound::connect_bound(addr))
-            .await
-            .map_err(|source| DialError::Connect { addr: addr.to_string(), source });
-    }
+    let ipv6 = context.runtime.groups.ipv6.enabled();
     let candidates = outbound::with_direct_stage(DirectStage::Resolve, async {
-        let resolve_error = |source| DialError::Resolve { host: host.to_string(), source };
-        let hosted = context.runtime.hosts.lookup_ips(host);
-        let candidates: Vec<_> = if !hosted.is_empty() {
-            hosted.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()
-        } else if let Some(dns) = &context.runtime.dns {
-            dns.resolve_direct(host)
-                .await
-                .map_err(|error| resolve_error(io::Error::other(error)))?
-                .into_iter()
-                .map(|ip| SocketAddr::new(ip, port))
-                .collect()
+        let mut addrs = if let Some(ip) = ip.or_else(|| host.parse::<IpAddr>().ok()) {
+            vec![SocketAddr::new(ip.to_canonical(), port)]
         } else {
-            outbound::lookup_direct_system(host, port, context.runtime.config.ipv6)
-                .await
-                .map_err(resolve_error)?
+            outbound::resolve_direct_addresses(
+                host, port, IpVersion::Dual, Some(&context.runtime.hosts),
+                context.runtime.dns.as_deref(), ipv6,
+            ).await?
         };
-        if candidates.is_empty() {
-            return Err(resolve_error(io::Error::new(io::ErrorKind::NotFound, "no address")));
+        if !ipv6 {
+            outbound::retain_ipv4(&mut addrs, host)?;
         }
-        Ok(candidates)
+        Ok::<_, DialError>(addrs)
     }).await?;
     outbound::with_direct_stage(DirectStage::Connect, outbound::connect_bound_candidates(candidates, &Default::default()))
         .await
@@ -2093,7 +2084,7 @@ pub(crate) async fn direct_udp_destination(
 ) -> io::Result<SocketAddr> {
     let ip_version = proxy.map_or(IpVersion::Dual, |proxy| proxy.dialer.ip_version);
     let dns = context.runtime.dns.as_deref();
-    let ipv6 = context.runtime.config.ipv6;
+    let ipv6 = context.runtime.groups.ipv6.enabled();
     if let Some(ip) = ip {
         // A literal has no hostname to re-resolve. A domain address from
         // matching may be reused if it meets the configured family and
@@ -2153,8 +2144,12 @@ pub(crate) async fn proxy_udp_destination(
     if let Some(ip) = ip {
         return Ok(SocketAddr::new(ip, port));
     }
+    let ipv6 = context.runtime.groups.ipv6.enabled();
+    if !ipv6 && ip_version == IpVersion::V6Only {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "IPv6 is disabled"));
+    }
     if let Ok(literal) = host.parse::<IpAddr>() {
-        if ip_version == IpVersion::V4Only && !literal.is_ipv4()
+        if (!ipv6 || ip_version == IpVersion::V4Only) && !literal.to_canonical().is_ipv4()
             || ip_version == IpVersion::V6Only && !literal.is_ipv6()
         {
             return Err(io::Error::new(
@@ -2171,12 +2166,12 @@ pub(crate) async fn proxy_udp_destination(
         return Ok(SocketAddr::new(ip, port));
     }
     let mut addrs: Vec<IpAddr> = if let Some(dns) = &context.runtime.dns {
-        dns.resolve_direct(host)
+        dns.lookup_main_name(host, ip_version)
             .await
             .map_err(|e| io::Error::other(e.to_string()))?
     } else {
-        tokio::net::lookup_host((host, port))
-            .await?
+        outbound::lookup_direct_system_for_version(host, port, ip_version, ipv6)
+            .await?.into_iter()
             .map(|addr| addr.ip())
             .collect()
     };
@@ -2559,8 +2554,8 @@ async fn serve_udp_associate(
         let route = outbound::with_tcp_settings(
             config.tcp_keepalive,
             config.tcp_concurrent,
-            outbound::with_direct_ipv6(
-                config.ipv6,
+            outbound::with_dial_ipv6(
+                context.runtime.groups.ipv6.clone(),
                 outbound::with_direct_hosts(
                     context.runtime.hosts.clone(),
                     route_udp(
@@ -3097,8 +3092,8 @@ fn start_pinned_udp(
     let task = tokio::spawn(outbound::with_tcp_settings(
         config.tcp_keepalive,
         config.tcp_concurrent,
-        outbound::with_direct_ipv6(
-            config.ipv6,
+        outbound::with_dial_ipv6(
+            context.runtime.groups.ipv6.clone(),
             outbound::with_direct_hosts(context.runtime.hosts.clone(), pump),
         ),
     ));

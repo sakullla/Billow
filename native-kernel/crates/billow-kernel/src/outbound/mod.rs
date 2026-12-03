@@ -63,6 +63,7 @@ use std::cell::Cell;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -185,7 +186,7 @@ pub async fn dial(
     timeout: Duration,
     tls: &ClientTls,
 ) -> Result<Dialed, DialError> {
-    let transport = Box::pin(dial_inner(&proxy.protocol, target, &[], timeout, tls));
+    let transport = Box::pin(dial_inner(&proxy.protocol, target, &[], timeout, tls, TcpDestination::Internal));
     let inner = with_dial_timeout(timeout, transport);
     with_dialer(proxy.dialer.clone(), inner).await?
 }
@@ -203,12 +204,26 @@ pub async fn dial_chain(
     timeout: Duration,
     tls: &ClientTls,
 ) -> Result<Dialed, DialError> {
+    dial_chain_for(chain, target, timeout, tls, TcpDestination::Internal).await
+}
+
+/// Hosts mapped by the inbound tunnel become IP destinations before the exit
+/// dials. Internal probes and proxy-hop names use the resolver's hosts table.
+#[derive(Clone, Copy)]
+pub(crate) enum TcpDestination {
+    Client,
+    Internal,
+}
+
+pub(crate) async fn dial_chain_for(
+    chain: &[&Proxy], target: &Target, timeout: Duration, tls: &ClientTls, destination: TcpDestination,
+) -> Result<Dialed, DialError> {
     let Some((exit, hops)) = chain.split_first() else {
         return Err(DialError::Chain("empty dialer-proxy chain".to_string()));
     };
     // The transport holds the state of every supported protocol. Keep it
     // out of the enclosing timeout and task-local scope's inline state.
-    let inner = Box::pin(dial_through(exit, hops, target, timeout, tls));
+    let inner = Box::pin(dial_through(exit, hops, target, timeout, tls, destination));
     // The last hop is the only one dialled locally; its BasicOption knobs own
     // the socket. A chain with no hops is the exit itself.
     let local = chain.last().copied().unwrap_or(exit);
@@ -279,9 +294,10 @@ async fn dial_through(
     target: &Target,
     timeout: Duration,
     tls: &ClientTls,
+    destination: TcpDestination,
 ) -> Result<Dialed, DialError> {
     if hops.is_empty() {
-        return dial_inner(&exit.protocol, target, &[], timeout, tls).await;
+        return dial_inner(&exit.protocol, target, &[], timeout, tls, destination).await;
     }
     if let Protocol::Sudoku(option) = &exit.protocol {
         // Sudoku owns the hop stream: with `multiplex: on` a cached session is
@@ -337,7 +353,7 @@ pub(crate) async fn connect_via_hops(
     let target = inner.last().map(|hop| server_target(hop));
     let mut stream = with_dialer(
         last.dialer.clone(),
-        Box::pin(dial_inner(&last.protocol, target.as_ref().unwrap_or(destination), &[], timeout, tls)),
+        Box::pin(dial_inner(&last.protocol, target.as_ref().unwrap_or(destination), &[], timeout, tls, TcpDestination::Internal)),
     ).await?.stream;
     for (index, hop) in inner.iter().enumerate().rev() {
         let target = index.checked_sub(1).map(|previous| server_target(inner[previous]));
@@ -404,12 +420,13 @@ async fn dial_inner(
     via: &[&Proxy],
     timeout: Duration,
     tls: &ClientTls,
+    destination: TcpDestination,
 ) -> Result<Dialed, DialError> {
     match protocol {
         Protocol::Unavailable(reason) => Err(handshake("unavailable node", io::Error::new(io::ErrorKind::Unsupported, *reason))),
         Protocol::Direct => {
             refuse_chain(via, "direct")?;
-            dial_direct(target).await
+            dial_direct(target, destination).await
         }
         Protocol::Socks5(p) => socks5::dial(p, target, via, timeout, tls).await,
         Protocol::Http(p) => {
@@ -616,9 +633,28 @@ pub(crate) async fn with_proxy_dns<F: Future>(dns: Arc<crate::dns::DnsService>, 
     PROXY_DNS.scope(dns, future).await
 }
 
+/// Per-generation resolution policy. A PATCH affects the next lookup, even
+/// inside an existing UDP association or a scheduled health check.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DialIpv6(Arc<AtomicBool>);
+
+impl DialIpv6 {
+    pub(crate) fn new(enabled: bool) -> Self {
+        Self(Arc::new(enabled.into()))
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set(&self, enabled: bool) {
+        self.0.store(enabled, Ordering::Relaxed);
+    }
+}
+
 tokio::task_local! {
     static DIRECT_HOSTS: Arc<crate::dns::HostsTable>;
-    static DIRECT_IPV6: bool;
+    static DIAL_IPV6: DialIpv6;
 }
 
 pub(crate) fn with_direct_hosts<F: Future>(
@@ -629,11 +665,11 @@ pub(crate) fn with_direct_hosts<F: Future>(
 }
 
 /// Scope the session's top-level IPv6 setting even when DNS is disabled.
-pub(crate) fn with_direct_ipv6<F: Future>(
-    enabled: bool,
+pub(crate) fn with_dial_ipv6<F: Future>(
+    policy: DialIpv6,
     future: F,
 ) -> impl Future<Output = F::Output> {
-    DIRECT_IPV6.scope(enabled, future)
+    DIAL_IPV6.scope(policy, future)
 }
 
 /// The `ip-version` of the dial currently in progress (`dual` when none is
@@ -699,8 +735,13 @@ pub(crate) async fn resolve_all(
     port: u16,
 ) -> Result<Vec<SocketAddr>, DialError> {
     let ip_version = current_dialer().map(|options| options.ip_version).unwrap_or_default();
+    let dns = PROXY_DNS.try_with(Arc::clone).ok();
+    let ipv6 = dial_ipv6(dns.as_deref());
+    if !ipv6 && ip_version == IpVersion::V6Only {
+        return Err(DialError::Resolve { host: server.to_owned(), source: io::Error::new(io::ErrorKind::NotFound, "IPv6 is disabled") });
+    }
     if let Ok(ip) = server.parse::<IpAddr>() {
-        if ip_version == IpVersion::V4Only && !ip.is_ipv4()
+        if (!ipv6 || ip_version == IpVersion::V4Only) && !ip.to_canonical().is_ipv4()
             || ip_version == IpVersion::V6Only && !ip.is_ipv6()
         {
             return Err(DialError::Resolve {
@@ -713,7 +754,6 @@ pub(crate) async fn resolve_all(
         }
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    let dns = PROXY_DNS.try_with(|dns| dns.clone()).ok();
     let mut addrs = if let Some(dns) = dns {
         dns.resolve_proxy_server_for(server, ip_version)
             .await
@@ -725,13 +765,13 @@ pub(crate) async fn resolve_all(
             .map(|ip| SocketAddr::new(ip, port))
             .collect::<Vec<_>>()
     } else {
-        tokio::net::lookup_host((server, port))
-            .await
-            .map_err(|source| DialError::Resolve {
-                host: server.to_string(),
-                source,
-            })?
-            .collect::<Vec<_>>()
+        let hosted = DIRECT_HOSTS.try_with(|hosts| hosts.lookup_ips(server)).unwrap_or_default();
+        if hosted.is_empty() {
+            lookup_direct_system_for_version(server, port, ip_version, ipv6)
+                .await.map_err(|source| DialError::Resolve { host: server.to_owned(), source })?
+        } else {
+            hosted.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()
+        }
     };
     order_addresses(&mut addrs, ip_version);
     addrs.dedup();
@@ -764,7 +804,7 @@ pub(crate) async fn lookup_direct_system(
     lookup_direct_system_for_version(host, port, IpVersion::Dual, ipv6).await
 }
 
-async fn lookup_direct_system_for_version(
+pub(crate) async fn lookup_direct_system_for_version(
     host: &str,
     port: u16,
     ip_version: IpVersion,
@@ -837,13 +877,25 @@ pub(crate) async fn resolve_direct_addresses(
     Ok(addrs)
 }
 
-async fn dial_direct(target: &Target) -> Result<Dialed, DialError> {
+pub(crate) fn retain_ipv4(addrs: &mut Vec<SocketAddr>, host: &str) -> Result<(), DialError> {
+    addrs.retain(|addr| addr.ip().to_canonical().is_ipv4());
+    if addrs.is_empty() {
+        return Err(DialError::Resolve { host: host.to_owned(), source: io::Error::new(io::ErrorKind::NotFound, "IPv6 is disabled") });
+    }
+    Ok(())
+}
+
+fn dial_ipv6(dns: Option<&crate::dns::DnsService>) -> bool {
+    DIAL_IPV6.try_with(DialIpv6::enabled)
+        .unwrap_or_else(|_| dns.is_none_or(|dns| dns.dial_ipv6().enabled()))
+}
+
+pub(crate) async fn dial_direct(target: &Target, destination: TcpDestination) -> Result<Dialed, DialError> {
     let options = current_dialer().unwrap_or_default();
     let hosts = DIRECT_HOSTS.try_with(Arc::clone).ok();
     let dns = PROXY_DNS.try_with(Arc::clone).ok();
-    let ipv6 = DIRECT_IPV6.try_with(|enabled| *enabled)
-        .unwrap_or_else(|_| dns.as_ref().is_none_or(|dns| dns.general_ipv6()));
-    let addrs = with_direct_stage(
+    let ipv6 = dial_ipv6(dns.as_deref());
+    let mut addrs = with_direct_stage(
         DirectStage::Resolve,
         resolve_direct_addresses(
             &target.host,
@@ -854,6 +906,9 @@ async fn dial_direct(target: &Target) -> Result<Dialed, DialError> {
             ipv6,
         ),
     ).await?;
+    if !ipv6 && (matches!(destination, TcpDestination::Client) || target.host.parse::<IpAddr>().is_ok()) {
+        retain_ipv4(&mut addrs, &target.host)?;
+    }
     let prefer_primary = matches!(options.ip_version, IpVersion::V4Prefer | IpVersion::V6Prefer);
     with_direct_stage(DirectStage::Connect, async {
         if tcp_concurrent() {
@@ -1103,25 +1158,6 @@ pub(crate) async fn connect_bound_candidates(
     } else {
         dial_direct_candidates(&addrs, false, connect).await
     }
-}
-
-/// [`connect_bound`] for a name or literal address.
-pub(crate) async fn connect_bound_str(host: &str, port: u16) -> io::Result<TcpStream> {
-    if let Ok(addr) = host.parse::<SocketAddr>() {
-        return connect_bound(addr).await;
-    }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return connect_bound(SocketAddr::new(ip, port)).await;
-    }
-    let mut addrs = tokio::net::lookup_host((host, port)).await?;
-    let mut last = io::Error::new(io::ErrorKind::NotFound, format!("{host} resolved to no address"));
-    for addr in addrs.by_ref() {
-        match connect_bound(addr).await {
-            Ok(stream) => return Ok(stream),
-            Err(error) => last = error,
-        }
-    }
-    Err(last)
 }
 
 /// Bind a UDP socket with the in-scope BasicOption knobs (interface-name and
