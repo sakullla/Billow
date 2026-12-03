@@ -735,12 +735,13 @@ const cases = [
         : answer.answers[0]?.ip === ['1.2.3.4', '10.0.0.1', '127.0.0.1', '9.9.9.9', '1.1.1.1'][i]
     }),
   })),
-  ...['domain', 'classical'].map((behavior) => ({
+  ...[['domain', 'localsites'], ['classical', 'LocalSites']].map(([behavior, name]) => ({
     id: `nameserver-policy-live-${behavior}-provider`,
     nameservers: udpNameserver,
-    providers: { LocalSites: { type: 'file', behavior, format: 'text', path: 'policy.txt' } },
-    policy: () => ({ 'RULE-SET:LocalSites': ['rcode://refused'] }),
+    providers: { [name]: { type: 'file', behavior, format: 'text', path: 'policy.txt' } },
+    policy: () => ({ [`RULE-SET:${name}`]: ['rcode://refused'] }),
     providerUpdate: {
+      name,
       initial: behavior === 'domain' ? '+.policy.test' : 'DOMAIN-SUFFIX,policy.test',
       next: behavior === 'domain' ? 'only.test' : 'DOMAIN,only.test',
       before: 'deep.policy.test',
@@ -1210,7 +1211,7 @@ async function runEngine(engine, binary, item, fixtures, dir, context) {
         const spec = typeof query === 'string' ? { name: query, type: TYPE.A } : query
         if (item.providerUpdate?.before === spec.name) {
           await writeFile(join(dir, 'policy.txt'), item.providerUpdate.next + '\n')
-          const response = await fetch(`http://127.0.0.1:${context.controllerPort}/providers/rules/LocalSites`, {
+          const response = await fetch(`http://127.0.0.1:${context.controllerPort}/providers/rules/${item.providerUpdate.name}`, {
             method: 'PUT', signal: AbortSignal.timeout(5000),
           })
           if (!response.ok) throw new Error(`${engine} rule provider update failed: ${response.status}`)
