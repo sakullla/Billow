@@ -29,6 +29,7 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -36,7 +37,8 @@ use tokio::io::{AsyncRead, ReadBuf, join};
 
 use super::h3;
 use super::quic::{
-    self, BbrProfile, CongestionController, Gecko, HopConfig, Obfs, QuicOptions, Salamander,
+    self, BbrProfile, CongestionController, Gecko, HopConfig, Hysteria2SendRate, Obfs, QuicOptions,
+    Salamander,
 };
 use super::tls::ClientTls;
 use super::{DialError, DialSetup, Dialed, Target};
@@ -61,6 +63,21 @@ fn handshake(protocol: &'static str, message: impl std::fmt::Display) -> DialErr
     DialError::Handshake {
         protocol,
         source: io::Error::other(message.to_string()),
+    }
+}
+
+/// The numeric peer rate caps the configured upload rate. Zero or a missing
+/// rate means the local setting applies, and `auto` selects BBR.
+fn negotiated_send_rate(local_bps: u64, peer_rx: Option<&str>) -> u64 {
+    match peer_rx {
+        Some("auto") => 0,
+        Some(value) if value.bytes().all(|byte| byte.is_ascii_digit()) => {
+            match value.parse::<u64>() {
+                Ok(rate) if rate != 0 => local_bps.min(rate),
+                _ => local_bps,
+            }
+        }
+        _ => local_bps,
     }
 }
 
@@ -239,6 +256,16 @@ async fn connect_authenticated(
             ),
         });
     }
+    let send_bps = negotiated_send_rate(option.send_bps, response.get("hysteria-cc-rx"));
+    if let Some(rate) = &quic_options.hysteria2_send_rate {
+        rate.select(send_bps);
+    }
+    tracing::debug!(
+        server = %connection.remote_address(),
+        controller = if send_bps == 0 { "bbr" } else { "brutal" },
+        send_bps,
+        "Hysteria2 upload congestion configured"
+    );
     let hold = session.into_hold();
     Ok(Authenticated {
         connection,
@@ -343,13 +370,10 @@ fn quic_options(option: &Hysteria2Outbound) -> Result<QuicOptions, DialError> {
     if let Some(profile) = option.bbr_profile.as_deref().and_then(BbrProfile::parse) {
         quic_options.bbr_profile = Some(profile);
     }
-    if option.send_bps > 0 {
-        // The pinned client switches to Brutal when the server does not ask
-        // for automatic bandwidth detection and `up` is set.
-        quic_options.brutal_bps = Some(option.send_bps);
-    }
-    // The pinned client always switches hysteria2 to BBR (`SetBBRCongestion`)
-    // with `cwnd` packets (default 32) as the initial window. `bbr-profile` is
+    quic_options.hysteria2_send_rate =
+        (option.send_bps != 0).then(|| Arc::new(Hysteria2SendRate::default()));
+    // The BBR fallback uses `cwnd` packets (default 32) as its initial
+    // window. `bbr-profile` is
     // the pinned BBR gain profile; quinn has no gain selector, so
     // `quic::bbr_initial_window` maps the profile onto the window and it wins
     // over `cwnd` when both are set.
@@ -368,6 +392,21 @@ fn quic_options(option: &Hysteria2Outbound) -> Result<QuicOptions, DialError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_response_selects_the_upload_rate() {
+        for (local, peer, expected) in [
+            (10_000_000, Some("1000000"), 1_000_000),
+            (1_000_000, Some("10000000"), 1_000_000),
+            (10_000_000, Some("auto"), 0),
+            (10_000_000, Some("0"), 10_000_000),
+            (10_000_000, None, 10_000_000),
+            (10_000_000, Some("+1000000"), 10_000_000),
+            (0, Some("1000000"), 0),
+        ] {
+            assert_eq!(negotiated_send_rate(local, peer), expected, "{peer:?}");
+        }
+    }
 
     #[test]
     fn tcp_request_frame_has_the_pinned_layout() {

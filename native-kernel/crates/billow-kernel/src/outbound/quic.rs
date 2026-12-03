@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use blake2::digest::consts::U32;
 use blake2::{Blake2b, Digest};
 use sha2::Sha256;
-use quinn::congestion::{Controller, ControllerFactory};
+use quinn::congestion::{Controller, ControllerFactory, ControllerMetrics};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{
@@ -35,6 +35,11 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use super::tls::{self, ClientTls};
 use super::DialError;
 use crate::proxies::{DialerOptions, Proxy, TlsSettings};
+
+mod hysteria2_pacing;
+
+use hysteria2_pacing::Hysteria2PacedSocket;
+pub(super) use hysteria2_pacing::Hysteria2SendRate;
 
 /// Socket and trust inputs that must agree before a carrier can be reused.
 pub(super) struct DialRoute {
@@ -218,15 +223,15 @@ pub struct QuicOptions {
     /// QUIC datagram buffers when `datagrams` is set.
     pub datagram_receive_buffer: Option<usize>,
     pub datagram_send_buffer: Option<usize>,
-    /// Congestion controller (hysteria2 always selects BBR, as the pinned
-    /// client does).
+    /// Congestion controller. Hysteria2 starts with BBR and can negotiate Brutal.
     pub congestion_controller: CongestionController,
     /// Initial congestion window in bytes.
     pub initial_congestion_window: Option<u64>,
-    /// Hysteria2 `up`: the Brutal sender's TX rate in bytes/second. When set,
-    /// the Brutal controller replaces the family's BBR (the pinned client
-    /// selects Brutal after authentication).
+    /// Fixed Brutal sender rate in bytes/second for ShadowQUIC.
     pub brutal_bps: Option<u64>,
+    /// Hysteria2's per-carrier rate in bytes/second, published after HTTP/3
+    /// authentication. Zero keeps BBR.
+    pub(super) hysteria2_send_rate: Option<Arc<Hysteria2SendRate>>,
     /// Hysteria2 `bbr-profile`: `conservative`/`standard`/`aggressive`.
     /// quinn's BBR has no profile selector, so the profile is mapped to the
     /// initial window (a documented approximation, not wire-visible) and takes
@@ -262,6 +267,7 @@ impl QuicOptions {
             congestion_controller: CongestionController::Default,
             initial_congestion_window: None,
             brutal_bps: None,
+            hysteria2_send_rate: None,
             bbr_profile: None,
             udp_mtu: None,
             obfs: None,
@@ -1203,11 +1209,11 @@ impl UdpPoller for RelayedPoller {
     }
 }
 
-/// Brutal: the pinned Hysteria2 sender's congestion window. quinn exposes the
-/// window but no pacing hook, so the TX rate is enforced through the window
-/// (`bps * smoothed_rtt * 2 / ack_rate`) while the ACK-rate adjustment follows
-/// `transport/hysteria2/congestion/brutal.go`. Without a BBR profile or an
-/// initial RTT the 10 KiB initial window is exactly the pinned value.
+/// The Brutal congestion window shared by Hysteria2 and ShadowQUIC.
+/// The ACK-rate adjustment and window (`bps * smoothed_rtt * 2 / ack_rate`)
+/// follow `sing-quic/hysteria2/congestion/brutal.go`. The initial window
+/// before an RTT sample is 10 KiB. Hysteria2 paces sends independently at
+/// the UDP socket.
 #[derive(Debug, Clone)]
 struct Brutal {
     bps: f64,
@@ -1256,9 +1262,13 @@ impl Brutal {
     }
 
     fn window(&self) -> u64 {
+        self.window_at_rate(self.bps)
+    }
+
+    fn window_at_rate(&self, bps: f64) -> u64 {
         match self.smoothed_rtt {
             Some(rtt) if !rtt.is_zero() => {
-                let window = self.bps * rtt.as_secs_f64() * 2.0 / self.ack_rate;
+                let window = bps * rtt.as_secs_f64() * 2.0 / self.ack_rate;
                 (window as u64).max(self.max_datagram_size)
             }
             _ => 10240,
@@ -1323,6 +1333,134 @@ impl ControllerFactory for BrutalConfig {
         current_mtu: u16,
     ) -> Box<dyn Controller> {
         Box::new(Brutal::new(self.bps, current_mtu, now))
+    }
+}
+
+struct Hysteria2CongestionConfig {
+    rate: Arc<Hysteria2SendRate>,
+    bbr: Arc<quinn::congestion::BbrConfig>,
+}
+
+impl ControllerFactory for Hysteria2CongestionConfig {
+    fn build(self: Arc<Self>, now: Instant, mtu: u16) -> Box<dyn Controller> {
+        Box::new(Hysteria2Congestion {
+            rate: Arc::clone(&self.rate),
+            bbr: Arc::clone(&self.bbr).build(now, mtu),
+            brutal: Brutal::new(0, mtu, now),
+        })
+    }
+}
+
+/// Quinn installs its controller at connect time. Keep BBR during
+/// authentication and use the published Brutal rate once it is negotiated.
+/// Cloned path controllers keep the same carrier's decision during migration.
+struct Hysteria2Congestion {
+    rate: Arc<Hysteria2SendRate>,
+    bbr: Box<dyn Controller>,
+    brutal: Brutal,
+}
+
+impl Hysteria2Congestion {
+    fn update_pacing(&self, previous_ack_rate: f64) {
+        if self.brutal.ack_rate != previous_ack_rate {
+            self.rate.account_for_loss(self.brutal.ack_rate);
+        }
+    }
+}
+
+impl Controller for Hysteria2Congestion {
+    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
+        if self.rate.negotiated() == 0 {
+            self.bbr.on_sent(now, bytes, last_packet_number);
+        }
+    }
+
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        app_limited: bool,
+        rtt: &quinn_proto::RttEstimator,
+    ) {
+        if self.rate.negotiated() == 0 {
+            self.brutal.smoothed_rtt = Some(rtt.get());
+            self.bbr.on_ack(now, sent, bytes, app_limited, rtt);
+        } else {
+            let previous_ack_rate = self.brutal.ack_rate;
+            self.brutal.on_ack(now, sent, bytes, app_limited, rtt);
+            self.update_pacing(previous_ack_rate);
+        }
+    }
+
+    fn on_end_acks(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        app_limited: bool,
+        largest_packet_num_acked: Option<u64>,
+    ) {
+        if self.rate.negotiated() == 0 {
+            self.bbr.on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+        }
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        persistent: bool,
+        lost_bytes: u64,
+    ) {
+        if self.rate.negotiated() == 0 {
+            self.bbr.on_congestion_event(now, sent, persistent, lost_bytes);
+        } else {
+            let previous_ack_rate = self.brutal.ack_rate;
+            self.brutal.on_congestion_event(now, sent, persistent, lost_bytes);
+            self.update_pacing(previous_ack_rate);
+        }
+    }
+
+    fn on_mtu_update(&mut self, mtu: u16) {
+        self.bbr.on_mtu_update(mtu);
+        self.brutal.on_mtu_update(mtu);
+    }
+
+    fn window(&self) -> u64 {
+        match self.rate.negotiated() {
+            0 => self.bbr.window(),
+            rate => self.brutal.window_at_rate(rate as f64),
+        }
+    }
+
+    fn initial_window(&self) -> u64 {
+        match self.rate.negotiated() {
+            0 => self.bbr.initial_window(),
+            rate => self.brutal.window_at_rate(rate as f64),
+        }
+    }
+
+    fn metrics(&self) -> ControllerMetrics {
+        match self.rate.negotiated() {
+            0 => self.bbr.metrics(),
+            rate => {
+                let mut metrics = ControllerMetrics::default();
+                metrics.congestion_window = self.brutal.window_at_rate(rate as f64);
+                metrics
+            }
+        }
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(Self {
+            rate: Arc::clone(&self.rate),
+            bbr: self.bbr.clone_box(),
+            brutal: self.brutal.clone(),
+        })
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
     }
 }
 
@@ -1615,6 +1753,14 @@ async fn connect_with_async_socket(
         } else {
             abstract_socket
         };
+    let socket = match &options.hysteria2_send_rate {
+        Some(rate) => Arc::new(Hysteria2PacedSocket::new(
+            socket,
+            Arc::clone(&runtime),
+            Arc::clone(rate),
+        )) as Arc<dyn AsyncUdpSocket>,
+        None => socket,
+    };
     let endpoint = Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
         None,
@@ -1711,7 +1857,15 @@ async fn connect_with_async_socket(
             if let Some(window) = bbr_initial_window(options) {
                 config.initial_window(window);
             }
-            transport.congestion_controller_factory(Arc::new(config));
+            let bbr = Arc::new(config);
+            if let Some(rate) = &options.hysteria2_send_rate {
+                transport.congestion_controller_factory(Arc::new(Hysteria2CongestionConfig {
+                    rate: Arc::clone(rate),
+                    bbr,
+                }));
+            } else {
+                transport.congestion_controller_factory(bbr);
+            }
         }
     }
     }
@@ -1930,6 +2084,22 @@ mod tests {
         let controller =
             Arc::new(config).build(std::time::Instant::now(), 1200);
         assert_eq!(controller.initial_window(), 40 * 1200);
+
+        // Hysteria2 keeps the profile during authentication and if the peer
+        // selects auto. A negotiated rate also reaches cloned path controllers.
+        let rate = Arc::new(Hysteria2SendRate::default());
+        let mut brutal = Brutal::new(0, 1200, Instant::now());
+        brutal.smoothed_rtt = Some(Duration::from_millis(50));
+        let hysteria2 = Hysteria2Congestion {
+            rate: Arc::clone(&rate),
+            bbr: controller,
+            brutal,
+        };
+        let migrated = hysteria2.clone_box();
+        assert_eq!(hysteria2.initial_window(), 40 * 1200);
+        rate.select(1_000_000);
+        assert_eq!(hysteria2.window(), 100_000);
+        assert_eq!(migrated.metrics().congestion_window, 100_000);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

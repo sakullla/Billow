@@ -2852,24 +2852,31 @@ fn hysteria2_outbound_reaches_the_receiving_side_through_mihomo() {
 
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
 #[test]
-fn hysteria2_obfs_and_brutal_reach_the_receiving_side_through_mihomo() {
-    let port = free_port();
+fn hysteria2_obfs_and_negotiated_congestion_reach_mihomo() {
+    let capped_port = free_port();
+    let auto_port = free_port();
     let obfs_password = "hysteria2-obfs-secret";
     let listeners = format!(
-        "  - {{name: in-hysteria2, type: hysteria2, listen: 127.0.0.1, port: {port}, certificate: CERT, private-key: KEY, users: {{alice: \"{HYSTERIA2_PASSWORD}\"}}, obfs: salamander, obfs-password: \"{obfs_password}\"}}\n"
+        "  - {{name: capped, type: hysteria2, listen: 127.0.0.1, port: {capped_port}, certificate: CERT, private-key: KEY, users: {{alice: '{HYSTERIA2_PASSWORD}'}}, obfs: salamander, obfs-password: '{obfs_password}', down: 8 Mbps}}\n  - {{name: auto, type: hysteria2, listen: 127.0.0.1, port: {auto_port}, certificate: CERT, private-key: KEY, users: {{alice: '{HYSTERIA2_PASSWORD}'}}, ignore-client-bandwidth: true}}\n"
     );
-    with_quic_peer("hysteria2-obfs", &listeners, |sink, _mihomo| {
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: {port}, password: \"{HYSTERIA2_PASSWORD}\", skip-cert-verify: true, obfs: salamander, obfs-password: \"{obfs_password}\", up: 50 Mbps, bbr-profile: standard, udp-mtu: 1200}}\n"
-        ));
-        let marker = "marker-hysteria2-obfs-through-mihomo";
-        let status = connect_while(
-            running.proxy,
-            &format!("127.0.0.1:{}", sink.port),
-            marker.as_bytes(),
-            || expect_marker("hysteria2-obfs", sink, marker),
-        );
-        assert_eq!(status, "HTTP/1.1 200 Connection Established");
+    with_quic_peer("hysteria2-congestion", &listeners, |sink, _mihomo| {
+        let obfs = format!("obfs: salamander, obfs-password: '{obfs_password}', udp-mtu: 1200, ");
+        for (port, options, profile) in [
+            (capped_port, obfs.as_str(), "standard"),
+            (auto_port, "", "aggressive"),
+        ] {
+            let (running, _) = start_kernel(&format!(
+                "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: {port}, password: '{HYSTERIA2_PASSWORD}', skip-cert-verify: true, {options}up: 50 Mbps, down: 50 Mbps, bbr-profile: {profile}}}\n"
+            ));
+            let marker = format!("marker-hysteria2-congestion-{port}\r\n\r\n");
+            let status = connect_while(
+                running.proxy,
+                &format!("127.0.0.1:{}", sink.port),
+                marker.as_bytes(),
+                || expect_marker("hysteria2-congestion", sink, marker.trim()),
+            );
+            assert_eq!(status, "HTTP/1.1 200 Connection Established");
+        }
     });
 }
 
@@ -2986,31 +2993,6 @@ fn hysteria2_gecko_obfs_reaches_the_receiving_side_through_mihomo() {
             &format!("127.0.0.1:{}", sink.port),
             marker.as_bytes(),
             || expect_marker("hysteria2-gecko", sink, marker),
-        );
-        assert_eq!(status, "HTTP/1.1 200 Connection Established");
-    });
-}
-
-#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
-#[test]
-fn hysteria2_bbr_profile_without_brutal_reaches_the_receiving_side_through_mihomo() {
-    let port = free_port();
-    let listeners = format!(
-        "  - {{name: in-hysteria2, type: hysteria2, listen: 127.0.0.1, port: {port}, certificate: CERT, private-key: KEY, users: {{alice: \"{HYSTERIA2_PASSWORD}\"}}}}\n"
-    );
-    with_quic_peer("hysteria2-bbr-profile", &listeners, |sink, _mihomo| {
-        // No `up`: this is the BBR-profile path, not the Brutal sender. The
-        // profile maps to the BBR initial window (24/32/40 packets) in
-        // `quic::bbr_initial_window`; the unit test distinguishes the values.
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: {port}, password: \"{HYSTERIA2_PASSWORD}\", skip-cert-verify: true, bbr-profile: aggressive}}\n"
-        ));
-        let marker = "marker-hysteria2-bbr-profile-through-mihomo";
-        let status = connect_while(
-            running.proxy,
-            &format!("127.0.0.1:{}", sink.port),
-            marker.as_bytes(),
-            || expect_marker("hysteria2-bbr-profile", sink, marker),
         );
         assert_eq!(status, "HTTP/1.1 200 Connection Established");
     });

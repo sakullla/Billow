@@ -1,0 +1,247 @@
+{
+  "baselineRustCommit": "8c0b1054fc4f6c8ab7ac571719ac9880aa737235",
+  "referenceMihomo": "v1.19.34",
+  "transferMethod": [
+    "Use a fixed Mihomo Hysteria2 listener on loopback. An in-process UDP relay delays each QUIC packet by 25 ms each way without injecting loss.",
+    "All clients request 100 Mbps for down and up unless named plain_before or plain_after. Those control clients omit up to exercise the previous BBR path. The peer advertises either an 8 Mbps receive cap, auto, or the zero (unlimited) numeric form.",
+    "After a SOCKS5 TCP handshake and a one-byte readiness exchange with the TCP sink, transfer the payload and stop timing at the SHA-256 acknowledgement. Each observation starts a new client and verifies the received digest.",
+    "Client bandwidth samples are application throughput. The Linux ARM64 runs used the optimized desktop-tun build with LTO disabled in Colima. A Rust selected rate of zero means BBR, and null means the binary did not report the policy."
+  ],
+  "macosTwoMiB": {
+    "platform": "macOS-27.0-arm64-arm-64bit-Mach-O",
+    "binarySha256": {
+      "before": "a5360fdab1bc665f0dc3f284df3fae9526a521dd27ac53c3ab93e9402b6339b2",
+      "after": "fadab9a6a6eb6b1b367449268e04dc0a3e19b6e9a9d3986eddbad25a7655750a",
+      "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
+    },
+    "cases": {
+      "cap": {
+        "before": {
+          "bytesPerUpload": 2097152,
+          "selectedSendBytesPerSecond": null,
+          "medianUploadMbps": 119.17,
+          "uploadMbpsSamples": [119.17, 116.07, 120.13]
+        },
+        "after": {
+          "bytesPerUpload": 2097152,
+          "selectedSendBytesPerSecond": 1000000,
+          "medianUploadMbps": 7.7,
+          "uploadMbpsSamples": [7.7, 7.7, 7.69]
+        },
+        "mihomo": {
+          "bytesPerUpload": 2097152,
+          "selectedSendBytesPerSecond": null,
+          "medianUploadMbps": 7.66,
+          "uploadMbpsSamples": [7.66, 7.66, 7.65]
+        }
+      },
+      "auto": {
+        "before": {
+          "bytesPerUpload": 2097152,
+          "selectedSendBytesPerSecond": null,
+          "medianUploadMbps": 111.51,
+          "uploadMbpsSamples": [118.0, 106.91, 111.51]
+        },
+        "after": {
+          "bytesPerUpload": 2097152,
+          "selectedSendBytesPerSecond": 0,
+          "medianUploadMbps": 55.5,
+          "uploadMbpsSamples": [55.5, 22.94, 61.71]
+        },
+        "mihomo": {
+          "bytesPerUpload": 2097152,
+          "selectedSendBytesPerSecond": null,
+          "medianUploadMbps": 42.72,
+          "uploadMbpsSamples": [42.12, 42.72, 43.51]
+        }
+      },
+      "uncapped": {
+        "before": {
+          "bytesPerUpload": 2097152,
+          "selectedSendBytesPerSecond": null,
+          "medianUploadMbps": 116.56,
+          "uploadMbpsSamples": [116.56, 115.62, 118.94]
+        },
+        "after": {
+          "bytesPerUpload": 2097152,
+          "selectedSendBytesPerSecond": 12500000,
+          "medianUploadMbps": 75.58,
+          "uploadMbpsSamples": [75.6, 75.3, 75.58]
+        },
+        "mihomo": {
+          "bytesPerUpload": 2097152,
+          "selectedSendBytesPerSecond": null,
+          "medianUploadMbps": 76.17,
+          "uploadMbpsSamples": [76.17, 76.19, 75.92]
+        }
+      }
+    }
+  },
+  "linuxArm64TwoMiB": {
+    "platform": "Linux-6.8.0-117-generic-aarch64-with-glibc2.39",
+    "binarySha256": {
+      "before": "50d7f34209b61e47bca0738760a9ad7deffb4479aa4549cb51e1089c99aa7d15",
+      "after": "2ae55dd62e9512055b0b8cd68848a17e701a65c41635e6ffab80785b57d4eae7",
+      "mihomo": "022da41e03ce70641a2f50c485b4f69ade8f1c7aeeece2cf1ec45c614a029441"
+    },
+    "cases": {
+      "cap": {
+        "before": {
+          "bytesPerUpload": 2097144,
+          "selectedSendBytesPerSecond": null,
+          "medianUploadMbps": 98.035,
+          "uploadMbpsSamples": [102.14, 93.93]
+        },
+        "after": {
+          "bytesPerUpload": 2097144,
+          "selectedSendBytesPerSecond": 1000000,
+          "medianUploadMbps": 6.92,
+          "uploadMbpsSamples": [6.94, 6.9]
+        },
+        "mihomo": {
+          "bytesPerUpload": 2097144,
+          "selectedSendBytesPerSecond": null,
+          "medianUploadMbps": 7.66,
+          "uploadMbpsSamples": [7.66, 7.66]
+        }
+      },
+      "auto": {
+        "before": {
+          "bytesPerUpload": 2097144,
+          "selectedSendBytesPerSecond": null,
+          "medianUploadMbps": 92.585,
+          "uploadMbpsSamples": [91.29, 93.88]
+        },
+        "after": {
+          "bytesPerUpload": 2097144,
+          "selectedSendBytesPerSecond": 0,
+          "medianUploadMbps": 18.035,
+          "uploadMbpsSamples": [18.02, 18.05]
+        },
+        "mihomo": {
+          "bytesPerUpload": 2097144,
+          "selectedSendBytesPerSecond": null,
+          "medianUploadMbps": 41.57,
+          "uploadMbpsSamples": [42.19, 40.95]
+        }
+      }
+    }
+  },
+  "macosEightMiBCapped": {
+    "platform": "macOS-27.0-arm64-arm-64bit-Mach-O",
+    "binarySha256": {
+      "after": "fadab9a6a6eb6b1b367449268e04dc0a3e19b6e9a9d3986eddbad25a7655750a",
+      "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
+    },
+    "cases": {
+      "cap": {
+        "after": {
+          "bytesPerUpload": 8388608,
+          "selectedSendBytesPerSecond": 1000000,
+          "medianUploadMbps": 7.8,
+          "uploadMbpsSamples": [7.8]
+        },
+        "mihomo": {
+          "bytesPerUpload": 8388608,
+          "selectedSendBytesPerSecond": null,
+          "medianUploadMbps": 7.78,
+          "uploadMbpsSamples": [7.78]
+        }
+      }
+    }
+  },
+  "macosEightMiBAutoControls": {
+    "platform": "macOS-27.0-arm64-arm-64bit-Mach-O",
+    "binarySha256": {
+      "plain_before": "a5360fdab1bc665f0dc3f284df3fae9526a521dd27ac53c3ab93e9402b6339b2",
+      "plain_after": "fadab9a6a6eb6b1b367449268e04dc0a3e19b6e9a9d3986eddbad25a7655750a",
+      "after": "fadab9a6a6eb6b1b367449268e04dc0a3e19b6e9a9d3986eddbad25a7655750a",
+      "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
+    },
+    "cases": {
+      "auto": {
+        "plain_before": {
+          "bytesPerUpload": 8388608,
+          "selectedSendBytesPerSecond": null,
+          "medianUploadMbps": 143.05,
+          "uploadMbpsSamples": [169.89, 87.69, 143.05]
+        },
+        "plain_after": {
+          "bytesPerUpload": 8388608,
+          "selectedSendBytesPerSecond": 0,
+          "medianUploadMbps": 77.75,
+          "uploadMbpsSamples": [74.76, 77.75, 166.93]
+        },
+        "after": {
+          "bytesPerUpload": 8388608,
+          "selectedSendBytesPerSecond": 0,
+          "medianUploadMbps": 147.2,
+          "uploadMbpsSamples": [160.31, 73.01, 147.2]
+        },
+        "mihomo": {
+          "bytesPerUpload": 8388608,
+          "selectedSendBytesPerSecond": null,
+          "medianUploadMbps": 130.3,
+          "uploadMbpsSamples": [129.96, 132.17, 130.3]
+        }
+      }
+    }
+  },
+  "linuxArm64EightMiBAutoControls": {
+    "platform": "Linux-6.8.0-117-generic-aarch64-with-glibc2.39",
+    "binarySha256": {
+      "plain_before": "50d7f34209b61e47bca0738760a9ad7deffb4479aa4549cb51e1089c99aa7d15",
+      "plain_after": "2ae55dd62e9512055b0b8cd68848a17e701a65c41635e6ffab80785b57d4eae7",
+      "after": "2ae55dd62e9512055b0b8cd68848a17e701a65c41635e6ffab80785b57d4eae7",
+      "mihomo": "022da41e03ce70641a2f50c485b4f69ade8f1c7aeeece2cf1ec45c614a029441"
+    },
+    "cases": {
+      "auto": {
+        "plain_before": {
+          "bytesPerUpload": 8388608,
+          "selectedSendBytesPerSecond": null,
+          "medianUploadMbps": 63.595,
+          "uploadMbpsSamples": [62.15, 65.04]
+        },
+        "plain_after": {
+          "bytesPerUpload": 8388608,
+          "selectedSendBytesPerSecond": 0,
+          "medianUploadMbps": 63.54,
+          "uploadMbpsSamples": [61.76, 65.32]
+        },
+        "after": {
+          "bytesPerUpload": 8388608,
+          "selectedSendBytesPerSecond": 0,
+          "medianUploadMbps": 65.085,
+          "uploadMbpsSamples": [65.6, 64.57]
+        },
+        "mihomo": {
+          "bytesPerUpload": 8388608,
+          "selectedSendBytesPerSecond": null,
+          "medianUploadMbps": 117.835,
+          "uploadMbpsSamples": [121.93, 113.74]
+        }
+      }
+    }
+  },
+  "macosNegotiatedWindowWithoutNewPacing": {
+    "platform": "macOS-27.0-arm64-arm-64bit-Mach-O",
+    "binarySha256": {
+      "after": "98c1284bdd2783da3537c32f3ade82120fb34b5a276dd6176200e64cdf5e8a3b"
+    },
+    "cases": {
+      "cap": {
+        "after": {
+          "bytesPerUpload": 2097144,
+          "selectedSendBytesPerSecond": 1000000,
+          "medianUploadMbps": 14.34,
+          "uploadMbpsSamples": [14.34]
+        }
+      }
+    }
+  },
+  "limitations": [
+    "This benchmark compares fixed-delay uploads. It does not infer WAN throughput or rates under sustained packet loss.",
+    "The auto policy selects Quinn BBR. In the Linux 8 MiB control, both the previous and current Rust BBR paths were slower than the pinned client."
+  ]
+}
