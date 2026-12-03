@@ -787,7 +787,7 @@ Implemented endpoints (statuses and JSON shapes follow pinned v1.19.34):
 | --- | --- | --- |
 | `/` | GET | `{"hello":"mihomo"}` |
 | `/version` | GET | `{"meta":false,"version":"<crate version>"}` (the boolean shape is pinned; the string is this kernel's version, not an upstream claim) |
-| `/configs` | GET/PATCH/PUT | GET reports `mixed-port`, `tun.enable`, `mode`, `log-level`, `ipv6`, `authentication`, and geodata fields. PATCH updates routing and process lookup modes, log level, IPv6 dial policy, unified delay, inbound auth exceptions, HTTP/SOCKS/mixed listeners and desktop `tun.enable`. PUT with `payload` reloads the profile and its DNS listener settings |
+| `/configs` | GET/PATCH/PUT | GET reports `mixed-port`, `tun`, `mode`, `log-level`, `ipv6`, `authentication`, and geodata fields. PATCH updates routing and process lookup modes, log level, IPv6 dial policy, unified delay, inbound auth exceptions, HTTP/SOCKS/mixed listeners and supported desktop TUN settings. PUT with `payload` reloads the profile and its DNS listener settings |
 | `/proxies` | GET | `proxies` map: `DIRECT`/`REJECT`/`REJECT-DROP`, inline proxies, groups; provider nodes stay under `/providers/proxies` |
 | `/proxies/:name` | GET/PUT/DELETE | detail, selector update, clear `url-test`/`fallback` fixed member (a Selector answers 400 like pinned) |
 | `/proxies/:name/delay` | GET | `timeout` required, `url`/`expected` parsed; 400/404/503/504 match pinned |
@@ -831,8 +831,14 @@ with, so a reload frees the previous rules/providers/DNS objects when their
 last session ends. Full reloads pre-bind replacement mixed, named TCP/UDP,
 DNS and TCP/TLS controller sockets before committing the configuration.
 TCP connections accepted before the change can continue on the previous
-generation. A desktop build can also change `tun.enable` through PATCH or PUT;
-the packet pump and routes have their own lifecycle.
+generation. With the CLI's `--tun` device owner, PATCH can update the supported
+TUN fields and apply them to the device and routes. Include `"enable":true` in
+the `tun` object to keep TUN running. Like Mihomo v1.19.34, an object missing
+`enable` disables it, `"tun":null` leaves it alone, a null option retains its
+value, and an empty list clears that option. TUN-only changes preserve the mixed
+inbound's UDP associations. Active TUN settings on embedded hosts require the
+host to update its device. Stack names in controller readback are compatibility
+values; the packet pump uses Billow's userspace stack.
 
 Named `listeners` support mixed, HTTP CONNECT, SOCKS4/4a, SOCKS5 and fixed-target
 TCP/UDP tunnel entries. The top-level `tunnels` field accepts Mihomo's

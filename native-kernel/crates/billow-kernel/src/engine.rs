@@ -291,7 +291,7 @@ pub(crate) struct RuntimeSnapshot {
     pub hosts: Arc<HostsTable>,
     /// `authentication` users for the mixed inbound (SOCKS5 RFC 1929 / HTTP 407).
     pub auth: InboundAuth,
-    pub(crate) skip_auth_prefixes: std::sync::RwLock<Option<Vec<crate::config::ipnet_like::IpNet>>>,
+    pub(crate) skip_auth_prefixes: Arc<std::sync::RwLock<Option<Vec<crate::config::ipnet_like::IpNet>>>>,
 }
 
 fn current_mode(mode: &AtomicU8) -> RoutingMode {
@@ -343,9 +343,7 @@ impl RuntimeSnapshot {
             dns: self.dns.clone(),
             hosts: self.hosts.clone(),
             auth: self.auth.clone(),
-            skip_auth_prefixes: std::sync::RwLock::new(
-                self.skip_auth_prefixes.read().unwrap_or_else(|error| error.into_inner()).clone(),
-            ),
+            skip_auth_prefixes: self.skip_auth_prefixes.clone(),
         }
     }
 
@@ -450,7 +448,7 @@ impl DesktopTunControl {
         }) {
             return Ok(());
         }
-        let retained_rule = self.active.as_ref().and_then(|device| device.retain_strict_ipv6(&next));
+        let retained_rule = self.active.as_ref().and_then(crate::desktop_tun::DesktopTun::retain_strict_ipv6);
         drop(self.active.take());
         if !next.tun.enable {
             self.config = None;
@@ -485,7 +483,7 @@ pub(crate) struct ConfigPatch {
     pub mode: Option<RoutingMode>,
     pub process_mode: Option<FindProcessMode>,
     pub unified_delay: Option<bool>,
-    pub tun: Option<bool>,
+    pub tun: Option<serde_json::Map<String, serde_json::Value>>,
     pub mixed_port: Option<u16>,
     pub http_port: Option<u16>,
     pub socks_port: Option<u16>,
@@ -585,7 +583,7 @@ impl ControlCore {
             )));
         }
         let installed_caches = caches.install()?;
-        self.apply_tun(next.config.clone())?;
+        self.apply_tun(next.config.clone(), false)?;
         if let Some(dns) = &next.dns {
             dns.install_fake_ip(
                 current.dns.as_deref(),
@@ -706,7 +704,7 @@ impl ControlCore {
         self.runtime.snapshot().config.tun.enable
     }
 
-    fn apply_tun(self: &Arc<Self>, config: Arc<Config>) -> Result<(), StartError> {
+    fn apply_tun(self: &Arc<Self>, config: Arc<Config>, patch_active_options: bool) -> Result<(), StartError> {
         #[cfg(feature = "desktop-tun")]
         if let Some(tun) = self.desktop_tun.lock().unwrap_or_else(|error| error.into_inner()).as_mut() {
             return tun.apply(self, config);
@@ -714,6 +712,11 @@ impl ControlCore {
         if config.tun.enable != self.tun_enabled() {
             return Err(StartError::Config(ConfigError::Unsupported(
                 "this host does not support changing tun.enable".into(),
+            )));
+        }
+        if config.tun.enable && patch_active_options {
+            return Err(StartError::Config(ConfigError::Unsupported(
+                "this host owns the active TUN device and must apply its settings".into(),
             )));
         }
         Ok(())
@@ -727,34 +730,43 @@ impl ControlCore {
         let move_listener = patch.mixed_port.is_some() || patch.http_port.is_some() || patch.socks_port.is_some()
             || patch.allow_lan.is_some() || patch.bind_ip.is_some();
         let config = &current.config;
-        let next = if move_listener {
+        let mut warnings = Vec::new();
+        let tun = patch.tun.map(|fields| crate::config::patch_tun(&config.tun, fields, &mut warnings))
+            .transpose()?
+            .filter(|tun| tun != &config.tun || tun.enable != self.tun_enabled());
+        let change_tun = tun.is_some();
+        let next = if move_listener || change_tun {
             let mut next = (**config).clone();
-            next.allow_lan = patch.allow_lan.unwrap_or(config.allow_lan);
-            next.bind_ip = patch.bind_ip.unwrap_or(config.bind_ip);
-            let ip = if next.allow_lan {
-                next.bind_ip.unwrap_or(IpAddr::from([0, 0, 0, 0]))
-            } else {
-                next.bind_ip.filter(|ip| ip.is_loopback()).unwrap_or(IpAddr::from([127, 0, 0, 1]))
-            };
-            next.listen.set_ip(ip);
-            if let Some(port) = patch.mixed_port { next.set_mixed_port(port); }
-            next.http_port = patch.http_port.unwrap_or(config.http_port);
-            next.socks_port = patch.socks_port.unwrap_or(config.socks_port);
-            let next = Arc::new(current.with_config(next));
-            let _runtime = handle.enter();
-            let listeners = InboundListeners::prepare(self.session_for(next.clone()), self.listener_updates.borrow().as_deref())?;
-            Some((next, listeners))
+            if move_listener {
+                next.allow_lan = patch.allow_lan.unwrap_or(config.allow_lan);
+                next.bind_ip = patch.bind_ip.unwrap_or(config.bind_ip);
+                let ip = if next.allow_lan {
+                    next.bind_ip.unwrap_or(IpAddr::from([0, 0, 0, 0]))
+                } else {
+                    next.bind_ip.filter(|ip| ip.is_loopback()).unwrap_or(IpAddr::from([127, 0, 0, 1]))
+                };
+                next.listen.set_ip(ip);
+                if let Some(port) = patch.mixed_port { next.set_mixed_port(port); }
+                next.http_port = patch.http_port.unwrap_or(config.http_port);
+                next.socks_port = patch.socks_port.unwrap_or(config.socks_port);
+            }
+            if let Some(tun) = tun {
+                next.tun = tun;
+            }
+            Some(Arc::new(current.with_config(next)))
         } else {
             None
         };
-        if let Some(enable) = patch.tun {
-            if enable != self.tun_enabled() {
-                let mut config = (**config).clone();
-                config.tun.enable = enable;
-                self.apply_tun(Arc::new(config))?;
-            }
+        let runtime = next.as_ref().unwrap_or(&current);
+        let listeners = if move_listener {
+            let _runtime = handle.enter();
+            Some(InboundListeners::prepare(self.session_for(runtime.clone()), self.listener_updates.borrow().as_deref())?)
+        } else {
+            None
+        };
+        if change_tun {
+            self.apply_tun(runtime.config.clone(), true)?;
         }
-        let runtime = next.as_ref().map_or(&current, |(next, _)| next);
         if let Some(enabled) = patch.ipv6 {
             runtime.groups.ipv6.set(enabled);
         }
@@ -776,14 +788,19 @@ impl ControlCore {
             admission_changed = current.as_ref() != Some(&prefixes);
             *current = Some(prefixes);
         }
-        if let Some((next, listeners)) = next {
+        if let Some(next) = next {
+            self.runtime.replace(next);
+        }
+        if let Some(listeners) = listeners {
             let mut identity = self.identity();
             identity.listen = listeners.listen_addr();
-            self.runtime.replace(next);
             self.listener_updates.send_replace(Some(Arc::new(listeners)));
             self.set_identity(identity);
         } else if admission_changed {
             self.listener_updates.send_modify(|_| {});
+        }
+        for warning in warnings {
+            self.log_bus.publish("warning", warning);
         }
         Ok(())
     }
@@ -1361,7 +1378,7 @@ fn build_runtime(
     }
     let snapshot = Arc::new(RuntimeSnapshot {
         geo_update: Arc::new(crate::geodata::update::GeoUpdater::new(geodata_dir.clone())),
-        skip_auth_prefixes: std::sync::RwLock::new(config.skip_auth_prefixes.clone()),
+        skip_auth_prefixes: Arc::new(std::sync::RwLock::new(config.skip_auth_prefixes.clone())),
         config,
         mode,
         process_mode,

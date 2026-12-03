@@ -943,13 +943,14 @@ impl GeodataRequirements {
 /// and routes from it; the config loader only records and validates the shape.
 ///
 /// All accepted stack names use the in-tree userspace IP stack in
-/// [`crate::tunnel`]. The controller reports `system` as `mixed`.
+/// [`crate::tunnel`]. YAML profiles retain the historical `system` to `mixed`
+/// alias, while controller PATCH can report `System` for API compatibility.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunConfig {
     pub enable: bool,
     /// Interface/adapter name; empty means the platform picks one.
     pub device: String,
-    /// Accepted `stack` value (`mips`, `mixed` or `gvisor`).
+    /// Compatibility label for `stack`.
     pub stack: String,
     /// Requested MTU; 0 keeps the platform default (9000 for this stack).
     pub mtu: u32,
@@ -960,6 +961,8 @@ pub struct TunConfig {
     /// only when it equals an entry, or when an entry is unspecified and the
     /// target port is 53 (pinned `ShouldHijackDns`).
     pub dns_hijack: Vec<SocketAddr>,
+    /// Preserve the configured selectors (including transport prefixes) for controller readback.
+    pub dns_hijack_entries: Vec<String>,
     /// `dns-mode`; an empty value uses the platform default.
     pub dns_mode: TunDnsMode,
     /// `inet6-address` prefixes; pinned default `fdfe:dcba:9876::1/126`.
@@ -1016,6 +1019,7 @@ impl Default for TunConfig {
             auto_detect_interface: true,
             strict_route: false,
             dns_hijack: vec![SocketAddr::from(([0, 0, 0, 0], 53))],
+            dns_hijack_entries: vec!["0.0.0.0:53".into()],
             dns_mode: TunDnsMode::Auto,
             inet6_address: vec!["fdfe:dcba:9876::1/126".to_string()],
             iproute2_table_index: 2022,
@@ -1402,6 +1406,52 @@ fn parse_tun(
             )))
         }
     };
+    apply_tun_fields(&mut tun, mapping, path, warnings)?;
+    if tun.stack == "system" {
+        tun.stack = "mixed".into();
+    }
+    if !tun.enable {
+        warnings.push("'tun' is present but disabled; no device is created".to_string());
+    }
+    if tun.strict_route && cfg!(any(target_os = "macos", target_os = "windows")) {
+        warnings.push(
+            "tun.strict-route is implemented as requiring a detected physical interface and binding kernel-originated sockets to it; pinned fwmark/rule/table details are not applied"
+                .to_string(),
+        );
+    }
+    Ok(tun)
+}
+
+/// Controller JSON uses nullable pointer fields, except enable, which is a
+/// plain Go bool in v1.19.34. An object without enable therefore disables TUN.
+pub(crate) fn patch_tun(
+    current: &TunConfig,
+    fields: serde_json::Map<String, serde_json::Value>,
+    warnings: &mut Vec<String>,
+) -> Result<TunConfig, ConfigError> {
+    let mut mapping = serde_yaml::Mapping::new();
+    for (key, value) in fields {
+        if value.is_null() {
+            continue;
+        }
+        if matches!(key.as_str(), "mtu" | "iproute2-table-index" | "iproute2-rule-index") && !value.is_u64() {
+            return Err(ConfigError::InvalidValue(format!("tun.{key} must be an unsigned JSON integer")));
+        }
+        let value = serde_yaml::to_value(value).map_err(|error| ConfigError::InvalidValue(error.to_string()))?;
+        mapping.insert(serde_yaml::Value::String(key), value);
+    }
+    let mut tun = current.clone();
+    tun.enable = false;
+    apply_tun_fields(&mut tun, &mapping, "PATCH /configs", warnings)?;
+    Ok(tun)
+}
+
+fn apply_tun_fields(
+    tun: &mut TunConfig,
+    mapping: &serde_yaml::Mapping,
+    path: &str,
+    warnings: &mut Vec<String>,
+) -> Result<(), ConfigError> {
     for (key, item) in mapping {
         let key = key
             .as_str()
@@ -1423,7 +1473,7 @@ fn parse_tun(
                                 "tun.stack '{stack}' is served by this kernel's in-tree userspace IP stack, not the pinned {stack} implementation"
                             ));
                         }
-                        tun.stack = if stack == "system" { "mixed".into() } else { stack };
+                        tun.stack = stack;
                     }
                     other => {
                         return Err(ConfigError::Unsupported(format!(
@@ -1471,8 +1521,10 @@ fn parse_tun(
                 };
             }
             "dns-hijack" => {
-                let entries = parse_tun_string_list(item, path, &label)?;
+                let mut entries = parse_tun_string_list(item, path, &label)?;
                 tun.dns_hijack = parse_dns_hijack_entries(&entries, path)?;
+                entries.sort();
+                tun.dns_hijack_entries = entries;
             }
             "inet6-address" => {
                 let prefixes = parse_tun_prefix_list(item, path, &label)?;
@@ -1526,16 +1578,7 @@ fn parse_tun(
             }
         }
     }
-    if !tun.enable {
-        warnings.push("'tun' is present but disabled; no device is created".to_string());
-    }
-    if tun.strict_route && cfg!(any(target_os = "macos", target_os = "windows")) {
-        warnings.push(
-            "tun.strict-route is implemented as requiring a detected physical interface and binding kernel-originated sockets to it; pinned fwmark/rule/table details are not applied"
-                .to_string(),
-        );
-    }
-    Ok(tun)
+    Ok(())
 }
 
 fn parse_tun_u32(

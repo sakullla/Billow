@@ -1550,14 +1550,20 @@ fn configs_json(runtime: &crate::engine::RuntimeSnapshot, tun_enabled: bool, log
     let mut tun = json!({
         "enable": tun_enabled,
         "device": config.tun.device,
-        "stack": config.tun.stack,
+        "stack": match config.tun.stack.as_str() {
+            "system" => "System", "mixed" => "Mixed", "gvisor" => "gVisor", _ => "Mips",
+        },
         "mtu": config.tun.mtu,
         "auto-route": config.tun.auto_route,
         "auto-detect-interface": config.tun.auto_detect_interface,
         "strict-route": config.tun.strict_route,
-        "dns-hijack": config.tun.dns_hijack,
+        "dns-hijack": config.tun.dns_hijack_entries,
+        "dns-mode": config.tun.dns_mode.as_str(),
+        "iproute2-table-index": config.tun.iproute2_table_index,
+        "iproute2-rule-index": config.tun.iproute2_rule_index,
     });
     for (key, prefixes) in [
+        ("inet6-address", &config.tun.inet6_address),
         ("route-address", &config.tun.route_address),
         ("route-exclude-address", &config.tun.route_exclude_address),
         ("inet4-route-address", &config.tun.inet4_route_address),
@@ -1712,19 +1718,12 @@ async fn patch_configs(request: &Request, state: &ControlState) -> Response {
     for (key, value) in &body {
         let unsupported = |detail: String| Response::message(400, "Bad Request", detail);
         match key.as_str() {
+            "tun" if value.is_null() => {}
             "tun" => {
                 let Some(tun) = value.as_object() else {
                     return unsupported("tun must be a mapping".into());
                 };
-                if tun.keys().any(|key| key != "enable") {
-                    return unsupported("changing TUN device options requires PUT /configs".into());
-                }
-                if let Some(enable) = tun.get("enable") {
-                    let Some(enable) = enable.as_bool() else {
-                        return unsupported("tun.enable must be a boolean".into());
-                    };
-                    patch.tun = Some(enable);
-                }
+                patch.tun = Some(tun.clone());
             }
             "mode" => {
                 patch.mode = value.as_str().and_then(crate::config::RoutingMode::parse);

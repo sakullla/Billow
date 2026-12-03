@@ -142,7 +142,7 @@ impl DesktopTun {
         let addresses = route_plan::DeviceAddresses::from_config(config);
         let mut strict_ipv6 = None;
         if platform == Platform::Linux && tun.auto_route {
-            check_linux_precheck(tun, !addresses.v6.is_empty())?;
+            check_linux_precheck(tun, !addresses.v6.is_empty(), retained_rule)?;
             if let Some(priority) = addresses.linux_ipv6_guard(tun) {
                 strict_ipv6 = LinuxStrictIpv6Rule::acquire(priority, retained_rule)?;
             }
@@ -215,13 +215,8 @@ impl DesktopTun {
         })
     }
 
-    pub(crate) fn retain_strict_ipv6(&self, next: &Config) -> Option<Arc<LinuxStrictIpv6Rule>> {
-        let rule = self.strict_ipv6.lock().unwrap_or_else(|e| e.into_inner());
-        if rule.is_some() && route_plan::DeviceAddresses::from_config(next).linux_ipv6_guard(&next.tun).is_some() {
-            rule.clone()
-        } else {
-            None
-        }
+    pub(crate) fn retain_strict_ipv6(&self) -> Option<Arc<LinuxStrictIpv6Rule>> {
+        self.strict_ipv6.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Interface name the platform assigned (`utunN`, `billow0`, `Billow`).
@@ -395,7 +390,11 @@ pub fn effective_dns_hijack(tun: &TunConfig, addresses: &route_plan::DeviceAddre
 
 /// Refuse to overwrite an existing policy table/rule. Runs before the device
 /// is created so a conflict cannot leave a half-installed TUN.
-fn check_linux_precheck(tun: &TunConfig, ipv6: bool) -> Result<(), String> {
+fn check_linux_precheck(
+    tun: &TunConfig,
+    ipv6: bool,
+    retained_rule: Option<&Arc<LinuxStrictIpv6Rule>>,
+) -> Result<(), String> {
     let commands = route_plan::linux_precheck_commands(tun, ipv6);
     let rules = run_precheck_capture(&commands[0])?;
     let routes = run_precheck_capture(&commands[1])?;
@@ -418,6 +417,19 @@ fn check_linux_precheck(tun: &TunConfig, ipv6: bool) -> Result<(), String> {
         let rules6 = run_precheck_capture(&commands[2])?;
         let routes6 = run_precheck_capture(&commands[3])?;
         let rules6 = route_plan::linux_precheck_rule_result(rules6.success, &rules6.stdout, &rules6.stderr)?;
+        // An IPv4-only predecessor can still own its guard during setup of
+        // a dual-stack replacement. Exclude only that specific owned rule.
+        let mut owned = retained_rule.map(|rule| format!("{}:", rule.0));
+        let rules6 = rules6.lines().filter(|line| {
+            let Some(entry) = owned.as_ref().and_then(|priority| line.trim_start().strip_prefix(priority.as_str())) else {
+                return true;
+            };
+            if entry.split_whitespace().eq(["from", "all", "unreachable"]) {
+                owned = None;
+                return false;
+            }
+            true
+        }).collect::<Vec<_>>().join("\n");
         let routes6 = route_plan::linux_precheck_route_result(
             routes6.success,
             &routes6.stdout,
@@ -437,7 +449,7 @@ fn check_linux_precheck(tun: &TunConfig, ipv6: bool) -> Result<(), String> {
 }
 
 /// Unlike interface routes this rule applies to the host, and must survive a
-/// strict-to-strict device replacement and any rollback. Its last owner
+/// device replacement and any rollback. Its last owner
 /// removes it after the replacement is ready or the user stops the tunnel.
 pub(crate) struct LinuxStrictIpv6Rule(u32);
 

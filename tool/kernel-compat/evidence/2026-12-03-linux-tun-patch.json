@@ -1,0 +1,149 @@
+{
+  "baselineCommit": "d7e4fc2011701ea46ced3e21f03df8556a354d7c",
+  "reference": "Mihomo v1.19.34 (Linux arm64)",
+  "platform": "Linux arm64 with two disposable network namespaces connected by a veth pair",
+  "probe": "python3 tool/kernel-compat/linux-tun-policy.py BINARY --patch [--mihomo]",
+  "sha256": {
+    "candidateLinux": "86615ed243c25f65e149f8f85ecaf3dab065e6f845e642b427b1a497ee31bd07",
+    "referenceLinux": "022da41e03ce70641a2f50c485b4f69ade8f1c7aeeece2cf1ec45c614a029441"
+  },
+  "observedOnBaseline": {
+    "patch": {
+      "tun": {
+        "enable": true,
+        "strict-route": true
+      }
+    },
+    "status": 400,
+    "enabled": true,
+    "strict": false,
+    "mtu": 1400,
+    "ipv4": "tunnel",
+    "ipv6": "physical"
+  },
+  "observedOnBoth": {
+    "strict": {
+      "status": 204,
+      "enabled": true,
+      "strict": true,
+      "mtu": 1400,
+      "ipv4": "tunnel",
+      "ipv6": "unreachable",
+      "device": "billow0"
+    },
+    "mtu": {
+      "status": 204,
+      "enabled": true,
+      "strict": true,
+      "mtu": 1440,
+      "ipv4": "tunnel",
+      "ipv6": "unreachable",
+      "device": "billow0"
+    },
+    "exclude": {
+      "status": 204,
+      "enabled": true,
+      "strict": true,
+      "mtu": 1440,
+      "ipv4": "physical",
+      "ipv6": "unreachable",
+      "device": "billow0"
+    },
+    "clearExclude": {
+      "status": 204,
+      "enabled": true,
+      "strict": true,
+      "mtu": 1440,
+      "ipv4": "tunnel",
+      "ipv6": "unreachable",
+      "device": "billow0"
+    },
+    "nullTun": {
+      "status": 204,
+      "enabled": true,
+      "strict": true,
+      "mtu": 1440,
+      "ipv4": "tunnel",
+      "ipv6": "unreachable",
+      "device": "billow0"
+    },
+    "nullStrict": {
+      "status": 204,
+      "enabled": true,
+      "strict": true,
+      "mtu": 1440,
+      "ipv4": "tunnel",
+      "ipv6": "unreachable",
+      "device": "billow0"
+    },
+    "invalid": {
+      "status": 400,
+      "enabled": true,
+      "strict": true,
+      "mtu": 1440,
+      "ipv4": "tunnel",
+      "ipv6": "unreachable",
+      "device": "billow0"
+    },
+    "omittedEnable": {
+      "status": 204,
+      "enabled": false,
+      "strict": true,
+      "mtu": 1440,
+      "ipv4": "physical",
+      "ipv6": "physical",
+      "device": "billow0"
+    },
+    "resume": {
+      "status": 204,
+      "enabled": true,
+      "strict": true,
+      "mtu": 1440,
+      "ipv4": "tunnel",
+      "ipv6": "unreachable",
+      "device": "billow0"
+    },
+    "relaxed": {
+      "status": 204,
+      "enabled": true,
+      "strict": false,
+      "mtu": 1440,
+      "ipv4": "tunnel",
+      "ipv6": "physical",
+      "device": "billow0"
+    }
+  },
+  "strictPatchTraffic": {
+    "method": "New IPv6 UDP sockets sent to a physical echo peer about every millisecond across two successful TUN replacements and two failed replacements. One rejected update tried changing the mixed listener and the Linux IPv6 rule priority, and one tried relaxing strict routing together with a conflicting IPv4 rule priority.",
+    "runs": [
+      {
+        "unreachable": 188,
+        "physicalReplies": 0
+      },
+      {
+        "unreachable": 195,
+        "physicalReplies": 0
+      },
+      {
+        "unreachable": 128,
+        "physicalReplies": 0
+      },
+      {
+        "unreachable": 186,
+        "physicalReplies": 0
+      },
+      {
+        "unreachable": 173,
+        "physicalReplies": 0
+      }
+    ],
+    "blocked": 870,
+    "physicalReplies": 0
+  },
+  "candidateChecks": [
+    "Controller readback and the mixed port are unchanged after a route installation failure. The unused replacement listener port is immediately bindable.",
+    "A subsequent full dual-stack reload at the strict guard's former priority forwards IPv6 through TUN.",
+    "Shutdown restores both IPv4 and IPv6 routes and rules. The ordinary, strict and route-prefix probes also passed.",
+    "Controller regression tests verify field merging, concurrent partial updates, atomic listener and TUN changes, and an existing SOCKS5 UDP association retaining the same outbound socket."
+  ]
+}

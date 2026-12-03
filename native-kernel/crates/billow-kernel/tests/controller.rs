@@ -544,6 +544,114 @@ fn external_doh_server_accepts_wire_queries_on_its_configured_path() {
 }
 
 #[test]
+fn tun_patch_merges_fields_without_resetting_socks_udp() {
+    let yaml = format!(
+        "mixed-port: {}\nexternal-controller: 127.0.0.1:0\nsecret: {SECRET}\nrules: ['MATCH,DIRECT']\n",
+        free_port(),
+    );
+    let harness = Harness::start(&yaml);
+    let patch = |body| harness.authed("PATCH", "/configs", body, SECRET);
+    let tun = || harness.authed("GET", "/configs", "", SECRET).json()["tun"].clone();
+
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    for socket in [&udp, &peer] {
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    }
+    let mut control = TcpStream::connect(harness.kernel.listen_addr()).unwrap();
+    control.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    control.write_all(&[5, 1, 0]).unwrap();
+    let mut method = [0; 2];
+    control.read_exact(&mut method).unwrap();
+    assert_eq!(method, [5, 0]);
+    control.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+    let mut reply = [0; 10];
+    control.read_exact(&mut reply).unwrap();
+    assert_eq!(reply[..4], [5, 0, 0, 1]);
+    let relay = ("127.0.0.1", u16::from_be_bytes([reply[8], reply[9]]));
+    let exchange = |payload| {
+        let mut request = vec![0, 0, 0, 1, 127, 0, 0, 1];
+        request.extend_from_slice(&peer.local_addr().unwrap().port().to_be_bytes());
+        request.push(payload);
+        udp.send_to(&request, relay).unwrap();
+        let mut buf = [0; 64];
+        let (n, source) = peer.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], &[payload]);
+        peer.send_to(&buf[..n], source).unwrap();
+        let (n, _) = udp.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], request);
+        source
+    };
+    let source = exchange(1);
+
+    let response = patch(r#"{"tun":{"mtu":1450,"strict-route":true,"dns-hijack":["tcp://any:53","any:53"],"inet6-address":["fd00::1/126"],"stack":"system"}}"#);
+    assert_eq!(response.status, 204, "{}", response.body);
+    assert_eq!(exchange(2), source, "a TUN-only update must preserve the UDP flow");
+    assert_eq!(tun()["stack"], "System");
+    assert_eq!(tun()["dns-hijack"], serde_json::json!(["any:53", "tcp://any:53"]));
+    assert_eq!(tun()["inet6-address"], serde_json::json!(["fd00::1/126"]));
+    assert_eq!(tun()["enable"], false);
+
+    std::thread::scope(|scope| {
+        let mtu = scope.spawn(|| patch(r#"{"tun":{"mtu":1480,"strict-route":null}}"#));
+        let dns = scope.spawn(|| patch(r#"{"tun":{"dns-hijack":[]}}"#));
+        assert_eq!(mtu.join().unwrap().status, 204);
+        assert_eq!(dns.join().unwrap().status, 204);
+    });
+    let merged = tun();
+    assert_eq!(merged["mtu"], 1480);
+    assert_eq!(merged["strict-route"], true);
+    assert_eq!(merged["dns-hijack"], serde_json::json!([]));
+    assert_eq!(patch(r#"{"tun":null}"#).status, 204);
+    assert_eq!(patch(r#"{"tun":{"mtu":"1500"}}"#).status, 400);
+    assert_eq!(patch(r#"{"tun":{"mtu":1500,"route-address":["192.0.2.1/33"]}}"#).status, 400);
+    assert_eq!(tun(), merged);
+    assert_eq!(exchange(3), source);
+}
+
+#[test]
+fn tun_and_listener_patch_roll_back_together() {
+    let mixed = free_port();
+    let harness = Harness::start(&sample_yaml(mixed, 0));
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let patch = |body: serde_json::Value| harness.authed("PATCH", "/configs", &body.to_string(), SECRET);
+    let snapshot = || harness.authed("GET", "/configs", "", SECRET).json();
+    let before = snapshot();
+    let response = patch(serde_json::json!({
+        "mixed-port": occupied.local_addr().unwrap().port(), "tun": {"mtu": 1400},
+    }));
+    assert_eq!(response.status, 400, "{}", response.body);
+    assert_eq!(snapshot(), before);
+
+    let replacement = free_port();
+    let response = patch(serde_json::json!({
+        "mixed-port": replacement, "tun": {"enable": true, "mtu": 1400},
+    }));
+    assert_eq!(response.status, 400, "{}", response.body);
+    assert!(response.body.contains("changing tun.enable"), "{}", response.body);
+    assert_eq!(snapshot(), before);
+    assert!(TcpListener::bind(("127.0.0.1", replacement)).is_ok());
+
+    let response = patch(serde_json::json!({
+        "mixed-port": replacement, "tun": {"mtu": 1400},
+    }));
+    assert_eq!(response.status, 204, "{}", response.body);
+    assert_eq!(harness.kernel.listen_addr().port(), replacement);
+    assert_eq!(snapshot()["tun"]["mtu"], 1400);
+}
+
+#[test]
+fn active_embedded_tun_options_require_the_device_owner() {
+    let harness = Harness::start(&format!("{}tun: {{enable: true, mtu: 1400}}\n", sample_yaml(free_port(), 0)));
+    let patch = |body| harness.authed("PATCH", "/configs", body, SECRET);
+    assert_eq!(patch(r#"{"tun":{"enable":true,"mtu":1400}}"#).status, 204);
+    let response = patch(r#"{"tun":{"enable":true,"mtu":1440}}"#);
+    assert_eq!(response.status, 400, "{}", response.body);
+    assert!(response.body.contains("active TUN device"), "{}", response.body);
+    assert_eq!(harness.kernel.config().tun.mtu, 1400);
+}
+
+#[test]
 fn skip_auth_prefixes_apply_on_start_and_can_be_patched() {
     let mut yaml = sample_yaml(free_port(), 0);
     yaml.push_str("authentication: ['user:secret']\nskip-auth-prefixes: [127.0.0.0/8]\n");
@@ -562,6 +670,8 @@ fn skip_auth_prefixes_apply_on_start_and_can_be_patched() {
     let response = harness.authed("PATCH", "/configs", r#"{"skip-auth-prefixes":["127.0.0.1/99"]}"#, SECRET);
     assert_eq!(response.status, 400);
     assert_eq!(socks_method(), [5, 0]);
+    let response = harness.authed("PATCH", "/configs", r#"{"tun":{"mtu":1400}}"#, SECRET);
+    assert_eq!(response.status, 204);
     let response = harness.authed("PATCH", "/configs", r#"{"skip-auth-prefixes":[]}"#, SECRET);
     assert_eq!(response.status, 204);
     assert_eq!(socks_method(), [5, 255]);

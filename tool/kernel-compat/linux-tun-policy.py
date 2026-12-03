@@ -249,7 +249,99 @@ def strict_case(binary, args, cfg, config, before, mihomo):
     return rows
 
 
-def exercise(binary, mihomo, strict=False):
+def patch_case(binary, args, cfg, config, before, mihomo):
+    controller = 21988
+    cfg.update({"ipv6": False, "external-controller": f"127.0.0.1:{controller}"})
+    cfg["tun"].update({"strict-route": False, "mtu": 1400})
+    config.write_text(json.dumps(cfg))
+    cases = [
+        ("strict", {"enable": True, "strict-route": True}, "tunnel", "unreachable"),
+        ("mtu", {"enable": True, "mtu": 1440}, "tunnel", "unreachable"),
+        ("exclude", {"enable": True, "inet4-route-exclude-address": [PUBLIC4 + "/32"]}, "physical", "unreachable"),
+        ("clearExclude", {"enable": True, "inet4-route-exclude-address": []}, "tunnel", "unreachable"),
+        ("nullTun", None, "tunnel", "unreachable"),
+        ("nullStrict", {"enable": True, "strict-route": None}, "tunnel", "unreachable"),
+        ("invalid", {"enable": True, "strict-route": False, "route-address": ["192.0.2.1/33"]}, "tunnel", "unreachable"),
+        ("omittedEnable", {"auto-route": True}, "physical", "physical"),
+        ("resume", {"enable": True}, "tunnel", "unreachable"),
+        ("relaxed", {"enable": True, "strict-route": False}, "tunnel", "physical"),
+    ]
+    rows = {}
+    with control["child"]([binary, *args]):
+        wait_for(lambda: "9110:" in route["ip"]("rule", "show"), "IPv4 TUN did not start")
+        for label, patch, ipv4, ipv6 in cases:
+            status, _ = control["api"](controller, "PATCH", "/configs", {"tun": patch})
+            _, data = control["api"](controller, "GET", "/configs")
+            tun = data["tun"]
+            def reachable():
+                try:
+                    return request(PUBLIC4) == ipv4
+                except (OSError, AssertionError):
+                    return False
+            wait_for(reachable, f"{label}: IPv4 did not use {ipv4}")
+            try:
+                v6 = udp6_echo()
+            except OSError as error:
+                if error.errno != errno.ENETUNREACH:
+                    raise
+                v6 = "unreachable"
+            row = {"status": status, "enabled": tun["enable"], "strict": tun.get("strict-route", False),
+                   "mtu": tun.get("mtu"), "ipv4": ipv4, "ipv6": v6, "device": tun["device"]}
+            assert v6 == ipv6 and status == (400 if label == "invalid" else 204), (label, row)
+            assert tun["enable"] == (label != "omittedEnable") and tun["device"] == "billow0", row
+            assert row["mtu"] == (1400 if label == "strict" else 1440), row
+            if tun["enable"]:
+                system_mtu = Path("/sys/class/net/billow0/mtu").read_text().strip()
+                assert int(system_mtu) == row["mtu"]
+            rows[label] = row
+        if not mihomo:
+            api, ip = control["api"], route["ip"]
+            status, detail = api(controller, "PATCH", "/configs", {"tun": {"enable": True, "strict-route": True}})
+            assert status == 204, detail
+            with sample_ipv6() as counts:
+                for mtu, priority in [(1460, 9100), (1440, 9300)]:
+                    change = {"enable": True, "mtu": mtu, "iproute2-rule-index": priority}
+                    status, detail = api(controller, "PATCH", "/configs", {"tun": change})
+                    assert status == 204, detail
+                    assert request(PUBLIC4) == "tunnel"
+                ip("-6", "rule", "add", "priority", "9200", "lookup", "3100")
+                try:
+                    _, prior = api(controller, "GET", "/configs")
+                    status, _ = api(controller, "PATCH", "/configs", {
+                        "mixed-port": 21989, "tun": {"enable": True, "iproute2-rule-index": 9200}
+                    })
+                    assert status == 400, status
+                    _, restored = api(controller, "GET", "/configs")
+                    assert restored["tun"] == prior["tun"] and restored["mixed-port"] == cfg["mixed-port"]
+                    assert request(PUBLIC4) == "tunnel" and "9200:" in ip("-6", "rule", "show")
+                    with socket.socket() as would_be_listener:
+                        would_be_listener.bind(("127.0.0.1", 21989))
+                finally:
+                    ip("-6", "rule", "del", "priority", "9200", "lookup", "3100")
+                ip("rule", "add", "priority", "9200", "lookup", "3100")
+                try:
+                    status, _ = api(controller, "PATCH", "/configs", {"tun": {
+                        "enable": True, "strict-route": False, "iproute2-rule-index": 9200,
+                    }})
+                    assert status == 400, status
+                    _, restored = api(controller, "GET", "/configs")
+                    assert restored["tun"] == prior["tun"] and request(PUBLIC4) == "tunnel"
+                finally:
+                    ip("rule", "del", "priority", "9200", "lookup", "3100")
+            assert counts["physicalReplies"] == 0, counts
+            rows["strictPatchTraffic"] = counts
+            cfg["ipv6"] = True
+            cfg["tun"].update({"strict-route": True, "iproute2-rule-index": 9300})
+            status, detail = api(controller, "PUT", "/configs", {"payload": json.dumps(cfg)})
+            assert status == 204, detail
+            assert request(PUBLIC6) == "tunnel"
+            rows["dualStackReload"] = "IPv6 tunneled after replacing the strict IPv4-only device"
+    after = snapshot()
+    assert before == after, {"before": before, "after": after}
+    return rows
+
+
+def exercise(binary, mihomo, strict=False, patch=False):
     if {p.name for p in Path("/sys/class/net").iterdir()} != {"lo"}:
         raise RuntimeError("requires an isolated Linux network namespace with only loopback")
     ip = route["ip"]
@@ -297,6 +389,8 @@ def exercise(binary, mihomo, strict=False):
         config = root / "config.yaml"
         config.write_text(json.dumps(cfg))
         args = ["-d", str(root), "-f", str(config)] if mihomo else [str(config), "--tun"]
+        if patch:
+            return patch_case(binary, args, cfg, config, before, mihomo)
         if strict:
             return strict_case(binary, args, cfg, config, before, mihomo)
         results = {}
@@ -346,15 +440,16 @@ if __name__ == "__main__":
     parser.add_argument("--mihomo", action="store_true")
     parser.add_argument("--peer", action="store_true")
     parser.add_argument("--strict", action="store_true")
+    parser.add_argument("--patch", action="store_true")
     args = parser.parse_args()
     if args.peer:
         with DualStackUDP(("::", 8081), UdpPeer) as udp, DualStackHTTP(("::", 8081), Peer) as server:
             threading.Thread(target=udp.serve_forever, daemon=True).start()
             server.serve_forever()
     else:
-        result = exercise(args.binary, args.mihomo, args.strict)
+        result = exercise(args.binary, args.mihomo, args.strict, args.patch)
         print(json.dumps(result, indent=2))
-        if args.strict:
+        if args.strict or args.patch:
             sys.exit(0)
         for family in ("-4", "-6"):
             assert result[family] == {"lanTcp": "physical", "publicTcp": "tunnel", "boundTcp": "physical",
