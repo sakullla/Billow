@@ -168,17 +168,19 @@
       ]
     },
     "geo-auto-update": {
-      "status": "partial",
-      "reason": "false accepted; true is rejected by name because no geodata download scheduler is implemented (provider updates are available through the API)",
+      "status": "implemented",
+      "reason": "Opt-in scheduler refreshes referenced databases, checks their age on start and cancels retired downloads on reload or stop.",
       "evidence": [
-        "tests/config.rs"
+        "tests/config.rs",
+        "tool/kernel-compat/geodata-update.mjs"
       ]
     },
     "geo-update-interval": {
-      "status": "partial",
-      "reason": "parsed; only has an effect with geo-auto-update, which is rejected when true",
+      "status": "implemented",
+      "reason": "Hours between updates, default 24. Zero disables the timer. Expired files can refresh immediately.",
       "evidence": [
-        "tests/config.rs"
+        "tests/config.rs",
+        "tool/kernel-compat/geodata-update.mjs"
       ]
     },
     "tun": {
@@ -226,8 +228,8 @@
       ]
     },
     "geox-url": {
-      "status": "partial",
-      "reason": "Per-database sources and defaults apply on startup and profile reload. Missing or unreadable referenced files are fetched, validated and staged. Periodic and manual refresh of valid files remain pending.",
+      "status": "implemented",
+      "reason": "Four source URLs cover bootstrap, reload repair, and manual or scheduled refresh. Validation precedes disk and live matcher replacement.",
       "evidence": [
         "tests/resources.rs::geo_repair_commits_validated_files_only_after_successful_start_or_reload",
         "tests/resources.rs::downloaded_country_and_asn_route_from_committed_files",
@@ -2040,12 +2042,18 @@
     "IN-USER": {
       "status": "partial",
       "reason": "Authenticated TCP HTTP and SOCKS5 users are available to the matcher and connection API. Unverified HTTP credentials do not supply metadata.",
-      "evidence": ["tool/kernel-compat/t24-differential.mjs", "tests/sessions.rs"]
+      "evidence": [
+        "tool/kernel-compat/t24-differential.mjs",
+        "tests/sessions.rs"
+      ]
     },
     "IN-NAME": {
       "status": "partial",
       "reason": "Matches the default mixed and TUN names and configured listener names. The legacy HTTP and SOCKS ports share the primary mixed listener.",
-      "evidence": ["tool/kernel-compat/t24-differential.mjs", "tests/sessions.rs"]
+      "evidence": [
+        "tool/kernel-compat/t24-differential.mjs",
+        "tests/sessions.rs"
+      ]
     },
     "REMATCH-NAME": {
       "status": "unimplemented",
@@ -2279,23 +2287,25 @@
         "evidence": [
           "tests/controller.rs::auth_routes_and_config_shapes_match_the_pinned_api"
         ]
-      }
-    },
-    "notImplemented": {
+      },
       "/configs/geo": {
-        "status": "unimplemented",
-        "reason": "geodata download is not started; explicit 404 lets Billow report the missing capability",
+        "status": "implemented",
+        "reason": "POST returns 204 after updating active GEO consumers, or 500 on failure or concurrent update.",
         "evidence": [
-          "tool/kernel-compat/t25-differential.mjs"
+          "tool/kernel-compat/geodata-update.mjs",
+          "tests/dns.rs::geo_update_reclassifies_cached_dns_and_preserves_existing_fake_addresses"
         ]
       },
       "/upgrade/geo": {
-        "status": "unimplemented",
-        "reason": "explicit 404 (same as /configs/geo)",
+        "status": "implemented",
+        "reason": "POST returns 204 after updating active GEO consumers, or 500 on failure or concurrent update.",
         "evidence": [
-          "tool/kernel-compat/t25-differential.mjs"
+          "tool/kernel-compat/geodata-update.mjs",
+          "tests/dns.rs::geo_update_reclassifies_cached_dns_and_preserves_existing_fake_addresses"
         ]
-      },
+      }
+    },
+    "notImplemented": {
       "/group": {
         "status": "unimplemented",
         "reason": "explicit 404; group data is available under /proxies",

@@ -1038,6 +1038,7 @@ enum Route {
     Version,
     ConfigsGet,
     ConfigsPut,
+    GeoUpdate,
     UpgradeUi,
     ConfigsPatch,
     DnsQuery,
@@ -1129,6 +1130,10 @@ impl Route {
             }
             Route::ConfigsPatch => patch_configs(request, state).await,
             Route::ConfigsPut => put_configs(request, state).await,
+            Route::GeoUpdate => match core.runtime.snapshot().update_geo().await {
+                Ok(()) => Response::empty(204, "No Content"),
+                Err(error) => Response::message(500, "Internal Server Error", error),
+            },
             Route::UpgradeUi => {
                 let state = state.clone();
                 match tokio::task::spawn_blocking(move || ui::upgrade(&state, false)).await {
@@ -1497,12 +1502,7 @@ fn resolve_route(request: &Request, parts: &[String]) -> Result<Route, Response>
             "PATCH" => Ok(Route::ConfigsPatch),
             _ => Err(allow(&["GET", "PUT", "PATCH"])),
         },
-        [configs, ..] if configs == "configs" => {
-            // `/configs/geo` (geodata download) is not implemented; a 404 lets
-            // Billow fall back to `/upgrade/geo` and report the missing
-            // capability instead of a silent success.
-            Err(Response::not_found())
-        }
+        [prefix, geo] if matches!(prefix.as_str(), "configs" | "upgrade") && geo == "geo" => matched(Route::GeoUpdate, &["POST"]),
         [network, event] if network == "network" => {
             let event = crate::network_lifecycle::NetworkEvent::parse(event).ok_or_else(Response::not_found)?;
             matched(Route::Network(event), &["POST"])

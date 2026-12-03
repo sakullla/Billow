@@ -74,7 +74,7 @@ impl Refresh {
 // A stopped runtime drops the timer immediately. Interrupt an established TCP
 // or TLS read even when the server has sent only part of the response.
 #[derive(Default)]
-pub(super) struct Transfer(Mutex<TransferState>);
+pub(crate) struct Transfer(Mutex<TransferState>);
 
 #[derive(Default)]
 struct TransferState {
@@ -83,11 +83,19 @@ struct TransferState {
 }
 
 impl Transfer {
-    fn active(&self) -> Result<(), String> {
+    pub(crate) fn active(&self) -> Result<(), String> {
         if self.0.lock().unwrap_or_else(|e| e.into_inner()).cancelled {
             return Err("provider refresh cancelled".into());
         }
         Ok(())
+    }
+
+    pub(crate) fn cancel(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.cancelled = true;
+        if let Some(tcp) = state.socket.take() {
+            let _ = tcp.shutdown(Shutdown::Both);
+        }
     }
 
     pub(super) fn attach(&self, tcp: &TcpStream) -> Result<(), String> {
@@ -106,11 +114,7 @@ struct CancelTransfer {
 
 impl Drop for CancelTransfer {
     fn drop(&mut self) {
-        let mut state = self.transfer.0.lock().unwrap_or_else(|e| e.into_inner());
-        state.cancelled = true;
-        if let Some(tcp) = state.socket.take() {
-            let _ = tcp.shutdown(Shutdown::Both);
-        }
+        self.transfer.cancel();
     }
 }
 

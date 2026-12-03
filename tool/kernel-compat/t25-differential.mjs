@@ -946,21 +946,16 @@ async function main() {
       results.push({ id: 'storage-json', equal: stable(left) === stable(right), mihomo: left, rust: right })
     }
 
-    // Endpoints without GEO downloads still fall through to 404.
-    {
-      const paths = ['/configs/geo', '/upgrade/geo']
-      for (const path of paths) {
-        const left = await engines.mihomo.request('GET', path, { headers: auth })
-        const right = await engines.rust.request('GET', path, { headers: auth })
-        results.push({
-          id: `unimplemented${path.replaceAll('/', '-')}`,
-          equal: left.status === right.status,
-          knownDivergence: left.status === 405 && right.status === 404,
-          mihomo: { status: left.status },
-          rust: { status: right.status },
-          note: 'The Rust kernel returns an explicit 404 for a pinned endpoint it does not implement; recorded in evidence/t25-controller.md.',
-        })
-      }
+    // Both GEO update aliases accept POST and reject GET.
+    for (const path of ['/configs/geo', '/upgrade/geo']) {
+      const left = await engines.mihomo.request('GET', path, { headers: auth })
+      const right = await engines.rust.request('GET', path, { headers: auth })
+      results.push({
+        id: `geo-method${path.replaceAll('/', '-')}`,
+        equal: left.status === 405 && right.status === 405,
+        mihomo: { status: left.status },
+        rust: { status: right.status },
+      })
     }
     // Each kernel needs a different port while both are running.
     {

@@ -271,6 +271,7 @@ impl Drop for ConnectionGuard {
 /// already started keep the generation they evaluated until they finish, so
 /// their rules, providers and DNS objects are reclaimed exactly then (R4).
 pub(crate) struct RuntimeSnapshot {
+    pub(crate) geo_update: Arc<crate::geodata::update::GeoUpdater>,
     pub config: Arc<Config>,
     mode: Arc<AtomicU8>,
     pub rules: Arc<RuleSet>,
@@ -332,6 +333,7 @@ impl RuntimeSnapshot {
             config: Arc::new(config),
             mode: self.mode.clone(),
             rules: self.rules.clone(),
+            geo_update: self.geo_update.clone(),
             providers: self.providers.clone(),
             groups: self.groups.clone(),
             tls: self.tls.clone(),
@@ -594,6 +596,7 @@ impl ControlCore {
         {
             let _ = stop.send(true);
         }
+        current.geo_update.retire();
         provider_commit.retired = true;
         let same_profile = self.options.smart_profile(&current.config) == self.options.smart_profile(&next.config);
         next.groups.inherit_smart_network(&current.groups);
@@ -619,6 +622,7 @@ impl ControlCore {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(scheduler_stop);
         let active = next.clone();
         handle.spawn(async move {
+            active.spawn_geo_scheduler(scheduler_rx.clone());
             active.providers.spawn_refreshes(scheduler_rx.clone());
             active.groups.spawn_scheduler(scheduler_rx);
         });
@@ -1140,6 +1144,7 @@ impl Kernel {
     pub fn stop(&mut self) -> io::Result<()> {
         // The controller is joined first so no request can race the shutdown
         // or start a reload while the supervisor is going away.
+        self.control.runtime.snapshot().geo_update.retire();
         if let Some(mut controller) = self.controller.take() {
             controller.stop();
         }
@@ -1158,6 +1163,7 @@ impl Kernel {
             self.control.runtime_handle.lock().unwrap_or_else(|error| error.into_inner()).take();
             let current = self.control.runtime.snapshot();
             current.providers.lock_commits().retired = true;
+            current.geo_update.retire();
             current.groups.retire_smart();
             #[cfg(feature = "desktop-tun")]
             drop(self.control.desktop_tun.lock().unwrap_or_else(|error| error.into_inner()).take());
@@ -1247,6 +1253,7 @@ fn build_runtime(
                     .to_string(),
             ))
         })?;
+        caches.uses_cache = true;
         Arc::new(crate::geodata::Geodata::load_resources(
             dir,
             crate::provider::geodata_source(&config),
@@ -1333,6 +1340,7 @@ fn build_runtime(
         }));
     }
     let snapshot = Arc::new(RuntimeSnapshot {
+        geo_update: Arc::new(crate::geodata::update::GeoUpdater::new(geodata_dir.clone())),
         skip_auth_prefixes: std::sync::RwLock::new(config.skip_auth_prefixes.clone()),
         config,
         mode,
@@ -1534,6 +1542,7 @@ fn supervisor_thread(
     let result = runtime.block_on(async {
         {
             let current = shared.snapshot();
+            current.spawn_geo_scheduler(scheduler_stop.clone());
             current.providers.spawn_refreshes(scheduler_stop.clone());
             current.groups.spawn_scheduler(scheduler_stop);
         }

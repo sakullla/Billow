@@ -19,7 +19,8 @@ mod files;
 mod http_body;
 mod refresh;
 use files::Source;
-use refresh::{Kind, Refresh, Stamp, Transfer, Trigger};
+use refresh::{Kind, Refresh, Stamp, Trigger};
+pub(crate) use refresh::Transfer;
 
 use self::cache_io::{InstalledCaches, StagedCache, write_http_cache};
 
@@ -129,7 +130,7 @@ impl ProxyProviderSlot {
 /// The provider registry of one kernel instance.
 #[derive(Debug)]
 pub struct RuleProviders {
-    geodata: Arc<Geodata>,
+    pub(crate) geodata: Arc<crate::geodata::live::LiveGeodata>,
     base_dir: PathBuf,
     tls: Arc<ClientTls>,
     slots: BTreeMap<String, Arc<RuleProviderSlot>>,
@@ -170,7 +171,7 @@ impl RuleProviders {
     }
 
     pub fn geodata(&self) -> Arc<Geodata> {
-        self.geodata.clone()
+        self.geodata.snapshot()
     }
 
     pub fn slots(&self) -> BTreeMap<String, Arc<RuleProviderSlot>> {
@@ -395,12 +396,18 @@ pub(crate) struct ReloadCaches {
 }
 
 impl ReloadCaches {
-    pub(crate) fn download_geo(&mut self, path: PathBuf, url: &str, tls: &Arc<ClientTls>) -> Result<PathBuf, ConfigError> {
-        let (stage, temporary) = StagedCache::download_geo(path, url, tls)
+    pub(crate) fn download_geo(&mut self, path: PathBuf, url: &str, tls: &Arc<ClientTls>,
+        transfer: Option<&Transfer>) -> Result<(PathBuf, [u8; 32]), ConfigError> {
+        let (stage, source) = StagedCache::download_geo(path, url, tls, transfer)
             .map_err(|e| ConfigError::Unsupported(format!("cannot prepare GEO database: {e}")))?;
+        let hash = stage.digest;
         self.writes.push(stage);
         self.uses_cache = true;
-        Ok(temporary)
+        Ok((source, hash))
+    }
+
+    pub(crate) fn changes_files(&self) -> bool {
+        self.writes.iter().any(|write| !write.uses_existing_file())
     }
 
     pub(crate) fn install(self) -> Result<InstalledCaches, ConfigError> {
@@ -611,6 +618,7 @@ pub fn finish(
     base_dir: &Path,
     tls: Arc<ClientTls>,
 ) -> Result<Arc<RuleProviders>, ConfigError> {
+    let geodata = crate::geodata::live::LiveGeodata::new(geodata);
     let names = prepared.rule.keys().cloned().collect();
     let references = config.rule_providers.iter()
         .filter(|provider| provider.behavior == RuleBehavior::Classical)
@@ -2018,7 +2026,7 @@ mod cache_io {
     pub(crate) struct StagedCache {
         path: PathBuf,
         replacement: Option<io::Result<TemporaryCache>>,
-        digest: [u8; 32],
+        pub(super) digest: [u8; 32],
         required: bool,
     }
 
@@ -2027,15 +2035,25 @@ mod cache_io {
             path: PathBuf,
             url: &str,
             tls: &std::sync::Arc<super::ClientTls>,
+            transfer: Option<&super::Transfer>,
         ) -> io::Result<(Self, PathBuf)> {
             let (temporary, mut file) = TemporaryCache::create(&path)?;
-            super::http_get_into(url, &[], tls, Some(128 * 1024 * 1024), None, &mut file)
+            super::http_get_into(url, &[], tls, Some(128 * 1024 * 1024), transfer, &mut file)
                 .map_err(io::Error::other)?;
             drop(file);
             let mut hash = Sha256::new();
             io::copy(&mut fs::File::open(&temporary.0)?, &mut hash)?;
+            let digest = hash.finalize().into();
+            if transfer.is_some() && fs::File::open(&path).and_then(|mut old| {
+                let mut hash = Sha256::new();
+                io::copy(&mut old, &mut hash)?;
+                Ok(<[u8; 32]>::from(hash.finalize()) == digest)
+            }).unwrap_or(false) {
+                let source = path.clone();
+                return Ok((Self { path, replacement: None, digest, required: true }, source));
+            }
             let location = temporary.0.clone();
-            Ok((Self { path, replacement: Some(Ok(temporary)), digest: hash.finalize().into(), required: true }, location))
+            Ok((Self { path, replacement: Some(Ok(temporary)), digest, required: true }, location))
         }
 
         pub(crate) fn new(path: PathBuf, bytes: &[u8], required: bool) -> io::Result<Self> {

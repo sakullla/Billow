@@ -1827,12 +1827,6 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
             }
             "geo-auto-update" => {
                 geo_auto_update = parse_bool(value, path, key)?;
-                if geo_auto_update {
-                    return Err(ConfigError::Unsupported(
-                        "geo-auto-update: true (automatic geodata download is not implemented; update providers through the kernel API and restart with the new files)"
-                            .to_string(),
-                    ));
-                }
             }
             "geo-update-interval" => {
                 geo_update_interval = value
@@ -1842,12 +1836,6 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
                             "{path}: geo-update-interval must be a non-negative integer"
                         ))
                     })?;
-                if geo_update_interval > 0 && !geo_auto_update {
-                    warnings.push(
-                        "geo-update-interval has no effect while geo-auto-update is false"
-                            .to_string(),
-                    );
-                }
             }
             "authentication" => authentication = parse_authentication(value, path)?,
             "tls" => {
@@ -2105,6 +2093,9 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
         Some(value) => (parse_rules(value, path, &context, "rules")?, RulesSource::Inline),
     };
 
+    if mapping.contains_key("geo-update-interval") && !geo_auto_update {
+        warnings.push("geo-update-interval has no effect while geo-auto-update is false".into());
+    }
     let config = Config {
         listen: SocketAddr::new(host, mixed_port),
         ephemeral_mixed: false,

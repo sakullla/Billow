@@ -15,6 +15,10 @@
 //! * GEOIP reads `GeoIP.dat` in geodata mode and `Country.mmdb` otherwise;
 //! * IP-ASN reads `ASN.mmdb` (`GeoLite2-ASN` and the `ipinfo` shape).
 
+pub(crate) mod live;
+pub(crate) mod update;
+pub use live::GeoMatch;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
@@ -1771,49 +1775,20 @@ impl Geodata {
         mut download: Option<GeoDownload<'_>>,
     ) -> Result<Self, ConfigError> {
         let mut data = Self { mode: Some(mode), ..Self::default() };
-        if need_geosite {
-            let local = find_case_insensitive(dir, &["GeoSite.dat"]);
-            if local.is_none() && geosite_keys.iter().any(|key| site_text_path(dir, key).is_some()) {
-                data.geosite = GeoSiteDatabase::load_text(dir, geosite_keys)?;
-            } else {
-                let path = local.unwrap_or_else(|| dir.join("GeoSite.dat"));
-                data.geosite = load_geo_file(&path, &mut download, |u| &u.geosite, GeoSiteDatabase::read_dat)?;
-                data.geosite.validate_keys(geosite_keys, &path)?;
-            }
+        let files = GeoFiles::resolve(dir, mode, need_geosite, need_geoip, need_asn, geosite_keys);
+        if files.local_sites {
+            data.geosite = GeoSiteDatabase::load_text(dir, geosite_keys)?;
         }
-        if need_geoip {
-            match mode {
-                GeoIpSource::Dat => {
-                    let path = find_case_insensitive(dir, &["GeoIP.dat"]).unwrap_or_else(|| dir.join("GeoIP.dat"));
-                    data.geoip_dat = load_geo_file(&path, &mut download, |u| &u.geoip, |file| {
-                        let bytes = std::fs::read(file).map_err(|e| ConfigError::Unsupported(format!("cannot read {}: {e}", file.display())))?;
-                        let mut db = GeoIpDatabase::default();
-                        db.merge_dat(&bytes)?;
-                        Ok(db)
-                    })?;
-                }
-                GeoIpSource::Mmdb => {
-                    let path = find_case_insensitive(dir, &["Country.mmdb", "geoip.db", "geoip.metadb"])
-                        .unwrap_or_else(|| dir.join("Country.mmdb"));
-                    data.mmdb = Some(Arc::new(load_geo_file(&path, &mut download, |u| &u.mmdb, |file| {
-                        let db = Mmdb::open(file)?;
-                        if !db.supports_country() {
-                            return Err(ConfigError::Unsupported(format!("Country.mmdb database type '{}' is not a country database", db.database_type())));
-                        }
-                        Ok(db)
-                    })?));
-                }
+        for (kind, path) in files.remote {
+            if let Err(local_error) = kind.read_into(&path, &mut data, false) {
+                let Some(download) = &mut download else { return Err(local_error) };
+                let (stage, _) = download.caches.download_geo(
+                    path.clone(), kind.url(download.urls), download.tls, None,
+                ).map_err(|e| ConfigError::Unsupported(format!("{}: {local_error}; download failed: {e}", path.display())))?;
+                kind.read_into(&stage, &mut data, false)
+                    .map_err(|e| ConfigError::Unsupported(format!("invalid replacement for {}: {e}", path.display())))?;
             }
-        }
-        if need_asn {
-            let path = find_case_insensitive(dir, &["ASN.mmdb"]).unwrap_or_else(|| dir.join("ASN.mmdb"));
-            data.asn = Some(Arc::new(load_geo_file(&path, &mut download, |u| &u.asn, |file| {
-                let db = Mmdb::open(file)?;
-                if !db.supports_asn() {
-                    return Err(ConfigError::Unsupported(format!("ASN.mmdb database type '{}' is not an ASN database", db.database_type())));
-                }
-                Ok(db)
-            })?));
+            if kind == GeoFile::Site { data.geosite.validate_keys(geosite_keys, &path)?; }
         }
         Ok(data)
     }
@@ -1878,20 +1853,79 @@ pub(crate) struct GeoDownload<'a> {
     pub caches: &'a mut crate::provider::ReloadCaches,
 }
 
-fn load_geo_file<T>(
-    path: &Path,
-    download: &mut Option<GeoDownload<'_>>,
-    url: impl FnOnce(&crate::config::GeoUrls) -> &str,
-    read: impl Fn(&Path) -> Result<T, ConfigError>,
-) -> Result<T, ConfigError> {
-    match read(path) {
-        Ok(value) => Ok(value),
-        Err(local_error) => {
-            let Some(download) = download else { return Err(local_error) };
-            let temporary = download.caches.download_geo(path.to_owned(), url(download.urls), download.tls)
-                .map_err(|e| ConfigError::Unsupported(format!("{}: {local_error}; download failed: {e}", path.display())))?;
-            read(&temporary).map_err(|e| ConfigError::Unsupported(format!("invalid replacement for {}: {e}", path.display())))
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum GeoFile { Site, CountryDat, CountryMmdb, Asn }
+
+impl GeoFile {
+    fn names(self) -> &'static [&'static str] {
+        match self {
+            Self::Site => &["GeoSite.dat"],
+            Self::CountryDat => &["GeoIP.dat"],
+            Self::CountryMmdb => &["Country.mmdb", "geoip.db", "geoip.metadb"],
+            Self::Asn => &["ASN.mmdb"],
         }
+    }
+
+    fn url(self, urls: &crate::config::GeoUrls) -> &str {
+        match self { Self::Site => &urls.geosite, Self::CountryDat => &urls.geoip,
+            Self::CountryMmdb => &urls.mmdb, Self::Asn => &urls.asn }
+    }
+
+    fn read_into(self, path: &Path, data: &mut Geodata, verify_cn: bool) -> Result<(), ConfigError> {
+        match self {
+            Self::Site => {
+                let db = GeoSiteDatabase::read_dat(path)?;
+                if verify_cn { db.validate_keys(&["cn".to_string()].into(), path)?; }
+                data.geosite = db;
+            }
+            Self::CountryDat => {
+                let bytes = std::fs::read(path).map_err(|e| ConfigError::Unsupported(format!("cannot read {}: {e}", path.display())))?;
+                let mut db = GeoIpDatabase::default();
+                db.merge_dat(&bytes)?;
+                if verify_cn && !db.entries.contains_key("cn") {
+                    return Err(ConfigError::Unsupported("GeoIP.dat does not contain cn".into()));
+                }
+                data.geoip_dat = db;
+            }
+            Self::CountryMmdb | Self::Asn => {
+                let db = Arc::new(Mmdb::open(path)?);
+                if self == Self::Asn {
+                    if !db.supports_asn() {
+                        return Err(ConfigError::Unsupported(format!("ASN.mmdb database type '{}' is not an ASN database", db.database_type())));
+                    }
+                    data.asn = Some(db);
+                } else {
+                    if !db.supports_country() {
+                        return Err(ConfigError::Unsupported(format!("Country.mmdb database type '{}' is not a country database", db.database_type())));
+                    }
+                    data.mmdb = Some(db);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct GeoFiles {
+    remote: Vec<(GeoFile, std::path::PathBuf)>,
+    local_sites: bool,
+}
+
+impl GeoFiles {
+    fn resolve(dir: &Path, mode: GeoIpSource, site: bool, country: bool, asn: bool,
+        keys: &std::collections::BTreeSet<String>) -> Self {
+        let mut files = Self { remote: Vec::new(), local_sites: false };
+        let country_kind = if mode == GeoIpSource::Dat { GeoFile::CountryDat } else { GeoFile::CountryMmdb };
+        for (needed, kind) in [(site, GeoFile::Site), (country, country_kind), (asn, GeoFile::Asn)] {
+            if !needed { continue }
+            let local = find_case_insensitive(dir, kind.names());
+            if kind == GeoFile::Site && local.is_none() && keys.iter().any(|key| site_text_path(dir, key).is_some()) {
+                files.local_sites = true;
+            } else {
+                files.remote.push((kind, local.unwrap_or_else(|| dir.join(kind.names()[0]))));
+            }
+        }
+        files
     }
 }
 

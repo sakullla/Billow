@@ -46,7 +46,7 @@ use tokio::sync::watch;
 use crate::config::ipnet_like::IpNet;
 use crate::config::ConfigError;
 use crate::domain_filter::{self, CompiledDomainFilter, DomainFilter};
-use crate::geodata::{self, GeoIpMatcher, GeoIpSource};
+use crate::geodata::{self, live::{GeoMatch, Selector}};
 use crate::rules::RuleSet;
 use crate::outbound::tls::ClientTls;
 use crate::proxies::IpVersion;
@@ -2498,7 +2498,7 @@ struct ResolverState {
     proxy_server: Vec<NameServer>,
     direct: Vec<NameServer>,
     direct_follow_policy: bool,
-    fallback_geoip: Option<GeoIpMatcher>,
+    fallback_geoip: Option<GeoMatch>,
     fallback_cidr: Vec<IpNet>,
     fallback_domain: Vec<CompiledDomainFilter>,
     domain_rules: Arc<RuleSet>,
@@ -2555,30 +2555,11 @@ impl DnsService {
         fake_ip_path: Option<PathBuf>,
     ) -> Result<DnsService, ConfigError> {
         let ipv6 = config.effective_ipv6(dial.ipv6);
-        let geodata = providers.geodata();
         let fallback_geoip = if config.fallback.is_empty() || !config.fallback_filter.geoip {
             None
         } else {
             let code = &config.fallback_filter.geoip_code;
-            let matcher = match (geodata.mode, &geodata.mmdb) {
-                (Some(GeoIpSource::Mmdb), Some(db)) if !code.eq_ignore_ascii_case("lan") => {
-                    if !db.supports_country() {
-                        return Err(ConfigError::Unsupported(format!(
-                            "GEOIP,{code}: Country.mmdb database type '{}' is not a country database",
-                            db.database_type()
-                        )));
-                    }
-                    // Mihomo's DNS filter compares the lowercased code literally
-                    // with MMDB codes, including any leading '!'.
-                    GeoIpMatcher::Mmdb {
-                        code: code.to_ascii_lowercase(),
-                        negate: false,
-                        db: db.clone(),
-                    }
-                }
-                // DAT keeps its ordinary matcher, including negation.
-                _ => geodata.geoip_matcher(code)?,
-            };
+            let matcher = providers.geodata.bind(Selector::DnsCountry(code.clone()))?;
             Some(matcher)
         };
         let mut fallback_domain = Vec::new();

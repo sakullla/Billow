@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use crate::config::{ConfigError, RuleBehavior};
-use crate::geodata::{DomainPattern, DomainSet};
+use crate::geodata::{DomainPattern, live::{GeoMatch, Selector}};
 use crate::provider::RuleProviders;
 use crate::rules::{RuleProviderSlot, RuleSet};
 
@@ -16,20 +16,19 @@ pub(crate) enum DomainFilter {
 #[derive(Debug, Clone)]
 pub(crate) enum CompiledDomainFilter {
     Plain(DomainPattern),
-    GeoSite(DomainSet, bool),
+    GeoSite(GeoMatch),
     RuleSet(Arc<RuleProviderSlot>),
 }
 
 impl CompiledDomainFilter {
     pub(crate) fn geosite(key: &str, providers: &RuleProviders) -> Result<Self, ConfigError> {
-        let (domains, negate) = providers.geodata().geosite_matcher(key)?;
-        Ok(Self::GeoSite(domains, negate))
+        Ok(Self::GeoSite(providers.geodata.bind(Selector::Site(key.to_owned()))?))
     }
 
     pub(crate) fn matches(&self, host: &str, rules: &RuleSet) -> bool {
         match self {
             Self::Plain(pattern) => !host.is_empty() && pattern.matches(host),
-            Self::GeoSite(domains, negate) => !host.is_empty() && domains.matches(host) != *negate,
+            Self::GeoSite(matcher) => matcher.domain(host),
             Self::RuleSet(slot) => rules.matches_provider_domain(slot, host),
         }
     }

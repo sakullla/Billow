@@ -640,7 +640,12 @@ fn geodata_options_are_parsed_and_named_gaps_rejected() {
     assert_eq!(loaded.config.geodata_loader, "memconservative");
     assert_eq!(loaded.config.geosite_matcher, "mph");
     assert!(err_tag("geodata-loader: fancy\n").starts_with("unsupported"));
-    assert!(err_tag("geo-auto-update: true\n").starts_with("unsupported"));
+    for yaml in ["geo-auto-update: true\ngeo-update-interval: 1", "geo-update-interval: 1\ngeo-auto-update: true"] {
+        let loaded = load_config(yaml, "t").unwrap();
+        assert!(loaded.config.geo_auto_update);
+        assert_eq!(loaded.config.geo_update_interval, 1);
+        assert!(!loaded.warnings.iter().any(|w| w.contains("geo-update-interval")));
+    }
     let loaded = load_config("geo-auto-update: false\ngeo-update-interval: 24\n", "t").unwrap();
     assert!(!loaded.config.geo_auto_update);
     assert!(loaded

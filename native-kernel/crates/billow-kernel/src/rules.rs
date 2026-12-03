@@ -14,7 +14,7 @@ use crate::config::{
     Action, Config, ConfigError, InType, Matcher, NetworkKind, PortKind, PortRange, ProcessKind,
     Rule, RuleBehavior,
 };
-use crate::geodata::{DomainPattern, DomainSet, GeoIpMatcher, Geodata};
+use crate::geodata::{DomainPattern, DomainSet, live::{GeoMatch, LiveGeodata, Selector}};
 use crate::provider::{IndexedProvider, ProviderPayload, RuleProviders};
 use crate::sniff::DomainFilters;
 
@@ -212,12 +212,12 @@ pub enum CompiledMatcher {
     DomainKeyword(String),
     DomainRegex(regex::Regex),
     DomainWildcard(String),
-    GeoSite { set: DomainSet, negate: bool },
-    GeoIp { matcher: GeoIpMatcher, source: bool },
+    GeoSite(GeoMatch),
+    GeoIp { matcher: GeoMatch, source: bool },
     IpAsn {
         asn: String,
         source: bool,
-        db: Arc<crate::geodata::Mmdb>,
+        db: GeoMatch,
     },
     IpCidr { net: crate::config::ipnet_like::IpNet, source: bool },
     IpSuffix { net: crate::config::ipnet_like::IpNet, source: bool },
@@ -369,19 +369,19 @@ impl RuleSet {
         providers: Arc<RuleProviders>,
         sniffer_filters: DomainFilters,
     ) -> Result<Arc<Self>, ConfigError> {
-        let geodata = providers.geodata();
+        let geodata = &providers.geodata;
         let slots = providers.slots();
         let mut sub_rules = BTreeMap::new();
         for (name, rules) in sub {
             let mut compiled = Vec::with_capacity(rules.len());
             for rule in rules {
-                compiled.push(compile_rule(rule, &geodata, &slots)?);
+                compiled.push(compile_rule(rule, geodata, &slots)?);
             }
             sub_rules.insert(name.clone(), compiled);
         }
         let mut rules = Vec::with_capacity(source.len());
         for rule in source {
-            rules.push(compile_rule(rule, &geodata, &slots)?);
+            rules.push(compile_rule(rule, geodata, &slots)?);
         }
         Ok(Arc::new(RuleSet {
             domains: DomainRuleIndex::build(&rules),
@@ -625,9 +625,7 @@ impl CompiledMatcher {
             CompiledMatcher::DomainKeyword(value) => target.rule_host().contains(value),
             CompiledMatcher::DomainRegex(regex) => regex.is_match(target.rule_host()),
             CompiledMatcher::DomainWildcard(pattern) => wildcard_match(pattern, target.rule_host()),
-            CompiledMatcher::GeoSite { set: domains, negate } => {
-                !target.rule_host().is_empty() && domains.matches(target.rule_host()) != *negate
-            }
+            CompiledMatcher::GeoSite(matcher) => matcher.domain(target.rule_host()),
             CompiledMatcher::GeoIp { matcher, source } => {
                 let ip = match resolve_ip(target, state, *source, allow_resolve) {
                     Ok(ip) => ip,
@@ -647,8 +645,7 @@ impl CompiledMatcher {
                 let Some(ip) = ip else {
                     return Outcome::No;
                 };
-                let (found, _) = db.asn(ip);
-                found == *asn
+                db.matches_asn(ip, asn)
             }
             CompiledMatcher::IpCidr { net, source } => {
                 let ip = match resolve_ip(target, state, *source, allow_resolve) {
@@ -841,7 +838,7 @@ fn ip_suffix_matches(net: &crate::config::ipnet_like::IpNet, ip: IpAddr) -> bool
 
 fn compile_rule(
     rule: &Rule,
-    geodata: &Geodata,
+    geodata: &Arc<LiveGeodata>,
     slots: &BTreeMap<String, Arc<RuleProviderSlot>>,
 ) -> Result<CompiledRule, ConfigError> {
     Ok(CompiledRule {
@@ -852,7 +849,7 @@ fn compile_rule(
 
 pub(crate) fn compile_matcher(
     matcher: &Matcher,
-    geodata: &Geodata,
+    geodata: &Arc<LiveGeodata>,
     slots: &BTreeMap<String, Arc<RuleProviderSlot>>,
 ) -> Result<CompiledMatcher, ConfigError> {
     Ok(match matcher {
@@ -868,26 +865,13 @@ pub(crate) fn compile_matcher(
                 })?,
         ),
         Matcher::DomainWildcard(pattern) => CompiledMatcher::DomainWildcard(pattern.clone()),
-        Matcher::GeoSite(value) => {
-            let (set, negate) = geodata.geosite_matcher(value)?;
-            CompiledMatcher::GeoSite { set, negate }
-        }
+        Matcher::GeoSite(value) => CompiledMatcher::GeoSite(geodata.bind(Selector::Site(value.clone()))?),
         Matcher::GeoIp { country, source, .. } => CompiledMatcher::GeoIp {
-            matcher: geodata.geoip_matcher(country)?,
+            matcher: geodata.bind(Selector::Country(country.clone()))?,
             source: *source,
         },
         Matcher::IpAsn { asn, source, .. } => {
-            let db = geodata.asn_db().ok_or_else(|| {
-                ConfigError::Unsupported(format!(
-                    "IP-ASN,{asn} needs ASN.mmdb in the geodata directory"
-                ))
-            })?;
-            if !db.supports_asn() {
-                return Err(ConfigError::Unsupported(format!(
-                    "IP-ASN,{asn}: ASN.mmdb database type '{}' is not an ASN database",
-                    db.database_type()
-                )));
-            }
+            let db = geodata.bind(Selector::Asn)?;
             CompiledMatcher::IpAsn {
                 asn: asn.clone(),
                 source: *source,
@@ -984,7 +968,7 @@ pub(crate) fn compile_provider_payload(
     name: &str,
     behavior: crate::config::RuleBehavior,
     payload: &ProviderPayload,
-    geodata: &Geodata,
+    geodata: &Arc<LiveGeodata>,
     slots: &BTreeMap<String, Arc<RuleProviderSlot>>,
 ) -> Result<CompiledRuleSet, ConfigError> {
     let mut domain = DomainSet::default();

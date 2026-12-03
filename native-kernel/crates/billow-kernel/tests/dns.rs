@@ -3504,3 +3504,58 @@ async fn smart_failed_doh_for_one_site_preserves_other_resolvers_and_real_traffi
     kernel.stop().unwrap();
     blocker.abort();
 }
+
+#[tokio::test]
+async fn geo_update_reclassifies_cached_dns_and_preserves_existing_fake_addresses() {
+    fn site(name: &str) -> Vec<u8> {
+        let mut domain = field_varint(1, 3);
+        domain.extend(field_bytes(2, name.as_bytes()));
+        let mut entry = field_bytes(1, b"CN");
+        entry.extend(field_bytes(2, &domain));
+        field_bytes(1, &entry)
+    }
+
+    let names = ["old.test", "new.test"];
+    let [main_ip, special_ip] = [1, 2].map(|n| IpAddr::V4(Ipv4Addr::new(192, 0, 2, n)));
+    let main = spawn_udp_dns(answer_map(&names.map(|name| (name, main_ip))));
+    let policy = spawn_udp_dns(answer_map(&names.map(|name| (name, special_ip))));
+    let dir = std::env::temp_dir().join(format!("billow-geo-dns-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("GeoSite.dat"), site(names[0])).unwrap();
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = http.local_addr().unwrap();
+    let download = tokio::spawn(async move {
+        let (mut socket, _) = http.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") { request.push(socket.read_u8().await.unwrap()); }
+        assert!(request.starts_with(b"GET /sites HTTP/1.1"));
+        let body = site("new.test");
+        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+        socket.write_all(&body).await.unwrap();
+    });
+    let yaml = format!("mixed-port: {}\nexternal-controller: 127.0.0.1:{}\ngeox-url: {{geosite: http://{source}/sites}}\n{}", free_port(), free_port(),
+        dns_block(&format!("udp://127.0.0.1:{}", main.port), &format!(
+        "  nameserver-policy: {{'geosite:cn': 'udp://127.0.0.1:{}'}}\n  enhanced-mode: fake-ip\n  fake-ip-filter: ['geosite:cn']\n", policy.port)));
+    let (mut kernel, _) = Kernel::start_from_yaml(&yaml, Some(dir.clone()), Limits::default()).unwrap();
+    let dns = kernel.dns().unwrap();
+    assert_eq!(dns.resolve_one(names[0]).await, Some(special_ip));
+    assert_eq!(dns.resolve_one(names[1]).await, Some(main_ip));
+    let held_query = dns_query_packet("keep.test", TYPE_A);
+    let held = dns.answer_query(&held_query).await;
+    assert!(dns.answer_query(&dns_query_packet(names[0], TYPE_A)).await.ends_with(&[192, 0, 2, 2]));
+    let mut control = tokio::net::TcpStream::connect(kernel.controller_addrs().0.unwrap()).await.unwrap();
+    control.write_all(b"POST /configs/geo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+    let mut response = String::new();
+    control.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+    download.await.unwrap();
+    assert_eq!(dns.resolve_one(names[0]).await, Some(main_ip));
+    assert_eq!(dns.resolve_one(names[1]).await, Some(special_ip));
+    assert!(dns.answer_query(&dns_query_packet(names[1], TYPE_A)).await.ends_with(&[192, 0, 2, 2]));
+    let octets: [u8; 4] = held[held.len() - 4..].try_into().unwrap();
+    let held_ip = IpAddr::from(octets);
+    assert!(dns.is_fake_ip(held_ip));
+    assert_eq!(dns.find_host_by_ip(held_ip).as_deref(), Some("keep.test"));
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
