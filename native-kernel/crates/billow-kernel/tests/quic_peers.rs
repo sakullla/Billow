@@ -877,7 +877,7 @@ fn spawn_hysteria_peer(auth: &'static [u8], cert: Cert) -> (u16, Log, HysteriaUd
                 let message: &[u8] = if accepted { b"" } else { b"auth error" };
                 let mut response = vec![u8::from(accepted)];
                 response.extend_from_slice(&hello[9..17]);
-                response.extend_from_slice(&hello[1..9]);
+                response.extend_from_slice(&1_000_000u64.to_be_bytes());
                 response.extend_from_slice(&(message.len() as u16).to_be_bytes());
                 response.extend_from_slice(message);
                 if send.write_all(&response).await.is_err() || send.finish().is_err() || !accepted {

@@ -89,5 +89,40 @@
     "udpSocketsAtStart": 1,
     "udpSocketsAfterIdle": 1
   },
-  "fixtureSourceSha256": "ee5d8207ea4e3f86cc61a8f9e025aeb31195a1342f3163b51199e0d118c58ce8"
+  "fixtureSourceSha256": "ee5d8207ea4e3f86cc61a8f9e025aeb31195a1342f3163b51199e0d118c58ce8",
+  "shortRttRegression": {
+    "method": "Use the same Hysteria codec on loopback with no artificial delay and the same 8 Mbps cap. Repeat four TCP flows and four UDP associations per wave, checking both directions for each. Close all eight after each wave.",
+    "pooledSingleDatagramWindow": "The optimized build could stall waiting for the third TCP request in the first wave. Quinn reserves a full datagram and blocks when it meets the window boundary.",
+    "pooledTwoDatagramWindowDebug": {
+      "startupUdpSockets": 1,
+      "authentications": 1,
+      "waves": [
+        {
+          "wave": 10,
+          "udpSockets": 2,
+          "rssKiB": 36880
+        },
+        {
+          "wave": 20,
+          "udpSockets": 2,
+          "rssKiB": 36880
+        },
+        {
+          "wave": 30,
+          "udpSockets": 2,
+          "rssKiB": 36880
+        },
+        {
+          "wave": 40,
+          "udpSockets": 2,
+          "rssKiB": 36880
+        },
+        {
+          "wave": 50,
+          "udpSockets": 2,
+          "rssKiB": 36880
+        }
+      ]
+    }
+  }
 }

@@ -1269,7 +1269,9 @@ impl Brutal {
         match self.smoothed_rtt {
             Some(rtt) if !rtt.is_zero() => {
                 let window = bps * rtt.as_secs_f64() * 2.0 / self.ack_rate;
-                (window as u64).max(self.max_datagram_size)
+                // Quinn reserves a full datagram and blocks at the window
+                // boundary, even with no bytes in flight.
+                (window as u64).max(2 * self.max_datagram_size)
             }
             _ => 10240,
         }
@@ -2100,6 +2102,10 @@ mod tests {
         rate.select(1_000_000);
         assert_eq!(hysteria2.window(), 100_000);
         assert_eq!(migrated.metrics().congestion_window, 100_000);
+
+        let mut local = hysteria2;
+        local.brutal.smoothed_rtt = Some(Duration::from_micros(100));
+        assert_eq!(local.window(), 2 * 1200);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
