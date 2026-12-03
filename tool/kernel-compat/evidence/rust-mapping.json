@@ -247,6 +247,7 @@
         "tool/kernel-compat/evidence/2026-12-03-encrypted-dns.json",
         "tool/kernel-compat/evidence/2026-12-03-dns-packet-routes.json",
         "tool/kernel-compat/evidence/2026-12-03-doh-http2.json",
+        "tool/kernel-compat/evidence/2026-12-03-dns-cache-recovery.json",
         "tests/dns.rs::cache_clear_isolates_inflight_retry_from_new_queries",
         "tests/dns.rs::cancelled_client_leaves_the_query_available_to_other_clients",
         "tests/dns.rs::dropping_the_resolver_closes_an_abandoned_upstream_query",

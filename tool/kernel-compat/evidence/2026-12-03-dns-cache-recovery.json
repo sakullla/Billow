@@ -1,0 +1,113 @@
+{
+  "platform": "macOS arm64 CLI",
+  "reference": "Mihomo v1.19.34",
+  "startedAt": "2026-12-03T03:12:09.512Z",
+  "candidateCommit": "68d5111967c417a84658f83a690ee10b1e9035f8",
+  "previousCommit": "37e81420cedcf9d853d9fbeca37cb2eabef95792",
+  "runner": "tool/kernel-compat/t22-differential.mjs",
+  "arguments": [
+    "--mihomo <pinned executable>",
+    "--rust <candidate or previous executable>",
+    "--quic-peer <built peers/dns-quic>",
+    "--mmdb-dir <directory containing Country.mmdb and ASN.mmdb>",
+    "--out <report.json>"
+  ],
+  "sha256": {
+    "reference": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+    "previous": "84dcc4caecafb8f7915420f20286ea83d5501b79f1bffeb6b20f8c3422e94ca9",
+    "candidate": "fc1b5d8aded82763cbbd41a64e5f819961382fb8959b3da7b8a61fadb36ca0cd",
+    "quicPeer": "a1dd2d5789faf4b50eaacd173e1a16ec4bf938de323daa1634d56a52c0234986"
+  },
+  "summary": {
+    "previous": {
+      "cases": 100,
+      "pass": 93,
+      "differ": 5,
+      "knownDifference": 0,
+      "unexpected": 2,
+      "startupFailed": 0,
+      "skipped": 0
+    },
+    "candidate": {
+      "cases": 100,
+      "pass": 100,
+      "differ": 0,
+      "knownDifference": 0,
+      "unexpected": 0,
+      "startupFailed": 0,
+      "skipped": 0
+    }
+  },
+  "scope": "Local DNS listener replies and upstream UDP receipts. Both cache settings are exercised for expired answers. ARC eviction order and mobile device behavior were outside this run.",
+  "regression": {
+    "crate": "billow-kernel",
+    "features": [
+      "ios-vpn",
+      "android-vpn",
+      "desktop-tun"
+    ],
+    "suites": [
+      "--lib",
+      "dns",
+      "config",
+      "controller",
+      "sessions",
+      "resources",
+      "ios_tunnel",
+      "android_tunnel",
+      "desktop_tunnel",
+      "groups",
+      "l3_stack"
+    ],
+    "passed": 713,
+    "ignored": 3
+  },
+  "additionalRun": {
+    "startedAt": "2026-12-03T03:09:50.427Z",
+    "summary": {
+      "cases": 100,
+      "pass": 99,
+      "differ": 1,
+      "knownDifference": 0,
+      "unexpected": 0,
+      "startupFailed": 0,
+      "skipped": 0
+    },
+    "sameCandidateBinary": true,
+    "scenario": "h3-bootstrap-restores-transaction-id",
+    "observations": {
+      "mihomo": {
+        "rcode": 2,
+        "elapsedMs": 5002,
+        "tcpUpstream": 0,
+        "quicReceipts": []
+      },
+      "rust": {
+        "rcode": 0,
+        "elapsedMs": 4,
+        "tcpUpstream": 1,
+        "quicReceipts": [
+          {
+            "authority": "127.0.0.1:62753",
+            "id": 0,
+            "qname": "upstream.probe.invalid.",
+            "sni": "",
+            "transport": "h3"
+          }
+        ]
+      }
+    },
+    "note": "The reference returned SERVFAIL after five seconds without an HTTP/3 peer receipt. The candidate returned the expected address. Both engines passed the full repeat with fresh fixture ports. The cause of this intermittent reference timeout is undetermined."
+  },
+  "scenarios": [
+    {"case": "dns-stale-refresh-lru", "previousStatus": "differ", "candidateStatus": "pass", "reference": {"replies": [{"name": "stale.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.71", "ttl": 1}]}, {"name": "stale.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.71", "ttl": 1}]}, {"name": "stale.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.72", "ttl": 1}]}], "upstreamQueries": 2, "upstreamQueriesBeforeLastDelayedClient": 2}, "previous": {"replies": [{"name": "stale.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.71", "ttl": 1}]}, {"name": "stale.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.72", "ttl": 2}]}, {"name": "stale.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.72", "ttl": 1}]}], "upstreamQueries": 2, "upstreamQueriesBeforeLastDelayedClient": 2}, "candidate": {"replies": [{"name": "stale.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.71", "ttl": 1}]}, {"name": "stale.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.71", "ttl": 1}]}, {"name": "stale.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.72", "ttl": 1}]}], "upstreamQueries": 2, "upstreamQueriesBeforeLastDelayedClient": 2}},
+    {"case": "dns-stale-refresh-arc", "previousStatus": "differ", "candidateStatus": "pass", "reference": {"replies": [{"name": "stale.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.71", "ttl": 1}]}, {"name": "stale.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.71", "ttl": 1}]}, {"name": "stale.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.72", "ttl": 1}]}], "upstreamQueries": 2, "upstreamQueriesBeforeLastDelayedClient": 2}, "previous": {"replies": [{"name": "stale.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.71", "ttl": 1}]}, {"name": "stale.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.72", "ttl": 2}]}, {"name": "stale.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.72", "ttl": 1}]}], "upstreamQueries": 2, "upstreamQueriesBeforeLastDelayedClient": 2}, "candidate": {"replies": [{"name": "stale.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.71", "ttl": 1}]}, {"name": "stale.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.71", "ttl": 1}]}, {"name": "stale.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.72", "ttl": 1}]}], "upstreamQueries": 2, "upstreamQueriesBeforeLastDelayedClient": 2}},
+    {"case": "dns-stale-answer-survives-failed-refresh", "previousStatus": "differ", "candidateStatus": "pass", "reference": {"replies": [{"name": "offline.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.71", "ttl": 1}]}, {"name": "offline.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.71", "ttl": 1}]}, {"name": "offline.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.71", "ttl": 1}]}], "upstreamQueries": 5, "upstreamQueriesBeforeLastDelayedClient": 3}, "previous": {"replies": [{"name": "offline.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.71", "ttl": 1}]}, {"name": "offline.test", "qtype": 1, "rcode": 2, "answers": []}, {"name": "offline.test", "qtype": 1, "rcode": 2, "answers": []}], "upstreamQueries": 3, "upstreamQueriesBeforeLastDelayedClient": 2}, "candidate": {"replies": [{"name": "offline.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.71", "ttl": 1}]}, {"name": "offline.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.71", "ttl": 1}]}, {"name": "offline.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.71", "ttl": 1}]}], "upstreamQueries": 5, "upstreamQueriesBeforeLastDelayedClient": 3}},
+    {"case": "dns-acme-txt-bypasses-cache", "previousStatus": "differ", "candidateStatus": "pass", "reference": {"replies": [{"name": "_acme-challenge.parity.test", "qtype": 16, "rcode": 0, "answers": [{"type": "TXT", "text": "proof-1", "ttl": 60}]}, {"name": "_acme-challenge.parity.test", "qtype": 16, "rcode": 0, "answers": [{"type": "TXT", "text": "proof-2", "ttl": 60}]}], "upstreamQueries": 2}, "previous": {"replies": [{"name": "_acme-challenge.parity.test", "qtype": 16, "rcode": 0, "answers": [{"type": "TXT", "text": "proof-1", "ttl": 60}]}, {"name": "_acme-challenge.parity.test", "qtype": 16, "rcode": 0, "answers": [{"type": "TXT", "text": "proof-1", "ttl": 59}]}], "upstreamQueries": 1}, "candidate": {"replies": [{"name": "_acme-challenge.parity.test", "qtype": 16, "rcode": 0, "answers": [{"type": "TXT", "text": "proof-1", "ttl": 60}]}, {"name": "_acme-challenge.parity.test", "qtype": 16, "rcode": 0, "answers": [{"type": "TXT", "text": "proof-2", "ttl": 60}]}], "upstreamQueries": 2}},
+    {"case": "dns-single-failure-retries-without-client", "previousStatus": "unexpected", "candidateStatus": "pass", "reference": {"replies": [{"name": "failure.test", "qtype": 1, "rcode": 2, "answers": []}], "upstreamQueries": 2}, "previous": {"replies": [{"name": "failure.test", "qtype": 1, "rcode": 2, "answers": []}], "upstreamQueries": 1}, "candidate": {"replies": [{"name": "failure.test", "qtype": 1, "rcode": 2, "answers": []}], "upstreamQueries": 2}},
+    {"case": "dns-retry-warms-cache-after-servfail", "previousStatus": "differ", "candidateStatus": "pass", "reference": {"replies": [{"name": "recovers.test", "qtype": 1, "rcode": 2, "answers": []}, {"name": "recovers.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.70", "ttl": 1}]}], "upstreamQueries": 2, "upstreamQueriesBeforeLastDelayedClient": 2}, "previous": {"replies": [{"name": "recovers.test", "qtype": 1, "rcode": 2, "answers": []}, {"name": "recovers.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.70", "ttl": 2}]}], "upstreamQueries": 2, "upstreamQueriesBeforeLastDelayedClient": 1}, "candidate": {"replies": [{"name": "recovers.test", "qtype": 1, "rcode": 2, "answers": []}, {"name": "recovers.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.70", "ttl": 1}]}], "upstreamQueries": 2, "upstreamQueriesBeforeLastDelayedClient": 2}},
+    {"case": "dns-client-joins-inflight-retry", "previousStatus": "unexpected", "candidateStatus": "pass", "reference": {"replies": [{"name": "join.test", "qtype": 1, "rcode": 2, "answers": []}, {"name": "join.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.70", "ttl": 2}]}], "upstreamQueries": 2, "upstreamQueriesBeforeLastDelayedClient": 2}, "previous": {"replies": [{"name": "join.test", "qtype": 1, "rcode": 2, "answers": []}, {"name": "join.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.70", "ttl": 2}]}], "upstreamQueries": 2, "upstreamQueriesBeforeLastDelayedClient": 1}, "candidate": {"replies": [{"name": "join.test", "qtype": 1, "rcode": 2, "answers": []}, {"name": "join.test", "qtype": 1, "rcode": 0, "answers": [{"type": "A", "ip": "192.0.2.70", "ttl": 2}]}], "upstreamQueries": 2, "upstreamQueriesBeforeLastDelayedClient": 2}},
+    {"case": "dns-shared-failure-suppresses-retry", "previousStatus": "pass", "candidateStatus": "pass", "reference": {"replies": [{"name": "shared-failure.test", "qtype": 1, "rcode": 2, "answers": []}, {"name": "shared-failure.test", "qtype": 1, "rcode": 2, "answers": []}, {"name": "shared-failure.test", "qtype": 1, "rcode": 2, "answers": []}], "upstreamQueries": 1}, "previous": {"replies": [{"name": "shared-failure.test", "qtype": 1, "rcode": 2, "answers": []}, {"name": "shared-failure.test", "qtype": 1, "rcode": 2, "answers": []}, {"name": "shared-failure.test", "qtype": 1, "rcode": 2, "answers": []}], "upstreamQueries": 1}, "candidate": {"replies": [{"name": "shared-failure.test", "qtype": 1, "rcode": 2, "answers": []}, {"name": "shared-failure.test", "qtype": 1, "rcode": 2, "answers": []}, {"name": "shared-failure.test", "qtype": 1, "rcode": 2, "answers": []}], "upstreamQueries": 1}},
+    {"case": "dns-negative-answer-does-not-retry", "previousStatus": "pass", "candidateStatus": "pass", "reference": {"replies": [{"name": "negative.test", "qtype": 1, "rcode": 3, "answers": []}], "upstreamQueries": 1}, "previous": {"replies": [{"name": "negative.test", "qtype": 1, "rcode": 3, "answers": []}], "upstreamQueries": 1}, "candidate": {"replies": [{"name": "negative.test", "qtype": 1, "rcode": 3, "answers": []}], "upstreamQueries": 1}}
+  ]
+}
