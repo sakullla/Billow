@@ -5,8 +5,8 @@ use std::ffi::{c_void, CStr, OsStr};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Instant;
 
 #[derive(Clone, Copy)]
 struct Socket {
@@ -124,23 +124,27 @@ pub(super) fn find(
     source: SocketAddr,
     peer: Option<SocketAddr>,
 ) -> Option<Owner> {
-    static CACHE: OnceLock<Mutex<Option<Snapshot>>> = OnceLock::new();
+    // Overlapping lookups may share a scan started after they arrived. Once
+    // the last caller leaves, release the system-wide socket table.
+    static SCANS: Mutex<Weak<Mutex<Option<Snapshot>>>> = Mutex::new(Weak::new());
     let requested = Instant::now();
-    let mut guard = CACHE.get_or_init(|| Mutex::new(None)).lock().ok()?;
-    let cached = guard
-        .as_ref()
-        .filter(|s| s.started.elapsed() < Duration::from_millis(200));
-    let mut pid = cached.and_then(|s| owner_pid(&s.sockets, network, source, peer));
-    // A newly opened port can be missing from the previous snapshot. Concurrent
-    // lookups share a refresh started after they arrived.
-    if pid.is_none() && cached.is_none_or(|s| s.started < requested) {
-        let current = snapshot();
-        pid = owner_pid(&current.sockets, network, source, peer);
-        *guard = Some(current);
-    }
-    drop(guard);
+    let batch = {
+        let mut scans = SCANS.lock().ok()?;
+        scans.upgrade().unwrap_or_else(|| {
+            let current = Arc::new(Mutex::new(None));
+            *scans = Arc::downgrade(&current);
+            current
+        })
+    };
+    let pid = {
+        let mut current = batch.lock().ok()?;
+        if current.as_ref().is_none_or(|scan| scan.started < requested) {
+            *current = Some(snapshot());
+        }
+        owner_pid(&current.as_ref()?.sockets, network, source, peer)?
+    };
     let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    let len = unsafe { libc::proc_pidpath(pid?, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    let len = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
     if len <= 0 {
         return None;
     }

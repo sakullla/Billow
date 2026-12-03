@@ -309,7 +309,7 @@ pub(super) async fn forward_tftp_transfer(
         if let Some(numeric) = peer.numeric {
             actual.ip = Some(numeric.ip());
         }
-        let (_, rule) = match route::decide_udp(session, &mut actual).await {
+        let (_, rule) = match route::decide_udp(session, &mut actual, None).await {
             Ok(choice) => choice,
             Err(_) => {
                 inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);

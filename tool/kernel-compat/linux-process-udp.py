@@ -16,13 +16,16 @@ process = runpy.run_path(str(Path(__file__).with_name("process-mode.py")))
 def compare(binary, mihomo):
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-        origin = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
-        origin.bind(("127.0.0.1", 0))
-        stop = threading.Event()
-        worker = threading.Thread(target=ports["udp_echo"], args=(origin, stop))
-        worker.start()
-        stack.callback(worker.join)
-        stack.callback(stop.set)
+        destinations = []
+        for _ in range(2):
+            origin = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            origin.bind(("127.0.0.1", 0))
+            destinations.append(origin.getsockname()[1])
+            stop = threading.Event()
+            worker = threading.Thread(target=ports["udp_echo"], args=(origin, stop))
+            worker.start()
+            stack.callback(worker.join)
+            stack.callback(stop.set)
         with ExitStack() as reserved:
             mixed, controller = (process["listener"](reserved).getsockname()[1] for _ in range(2))
         profile = {"mixed-port": mixed, "external-controller": f"127.0.0.1:{controller}",
@@ -43,9 +46,10 @@ def compare(binary, mihomo):
         ]:
             profile.update({"rules": [rule + ",DIRECT", "MATCH,REJECT"], "find-process-mode": mode})
             status, _ = ports["api"](controller, "/configs", "PUT", {"payload": json.dumps(profile)})
-            replies = [ports["udp_round_trip"](mixed, origin.getsockname()[1], assoc) for assoc in (True, False)]
+            targets = [destinations[0], destinations[0], destinations[1], destinations[0]]
+            replies = [ports["udp_replies"](mixed, targets, assoc) for assoc in (True, False)]
             result.append([rule, mode, status, *replies])
-            if status != 204 or replies != [passes, passes]:
+            if status != 204 or any(row != [passes] * len(targets) for row in replies):
                 raise AssertionError(result)
         return result
 

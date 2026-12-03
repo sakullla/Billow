@@ -439,7 +439,9 @@ user IDs. An inaccessible process or ambiguous socket match leaves the owner unk
 `always` requests it before routing and `off` disables lookup. Listeners
 with a fixed `proxy` bypass this lookup. A controller
 `PATCH /configs` changes the policy for new routing decisions. Existing TCP
-connections keep their route.
+connections keep their route. UDP ownership observations are scoped to the flow:
+repeated packets retain the complete process name, path and UID, and a new
+destination checks the socket's current owner when its rules require it.
 
 Example:
 

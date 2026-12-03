@@ -163,7 +163,8 @@ def udp_echo(target, stop):
             pass
 
 
-def udp_round_trip(port, origin, associate):
+def udp_replies(port, origins, associate):
+    replies = []
     try:
         with ExitStack() as stack:
             relay_port = port
@@ -172,21 +173,31 @@ def udp_round_trip(port, origin, associate):
                 reader = stack.enter_context(control.makefile("rb"))
                 control.sendall(bytes([5, 1, 0]))
                 if reader.read(2) != bytes([5, 0]):
-                    return False
+                    return [False] * len(origins)
                 control.sendall(bytes([5, 3, 0, 1, 0, 0, 0, 0, 0, 0]))
                 status = reader.read(4)
                 if status[:2] != bytes([5, 0]):
-                    return False
+                    return [False] * len(origins)
                 reader.read({1: 4, 4: 16}[status[3]])
                 relay_port = int.from_bytes(reader.read(2), "big")
             client = stack.enter_context(closing(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)))
             client.settimeout(0.6)
-            packet = bytes([0, 0, 0, 1, 127, 0, 0, 1]) + origin.to_bytes(2, "big") + b"udp-ping"
-            client.sendto(packet, ("127.0.0.1", relay_port))
-            reply, source = client.recvfrom(1500)
-            return reply == packet and source == ("127.0.0.1", relay_port)
+            for index, origin in enumerate(origins):
+                marker = b"udp-ping" if len(origins) == 1 else f"udp-ping-{index}".encode()
+                packet = bytes([0, 0, 0, 1, 127, 0, 0, 1]) + origin.to_bytes(2, "big") + marker
+                client.sendto(packet, ("127.0.0.1", relay_port))
+                try:
+                    reply, source = client.recvfrom(1500)
+                    replies.append(reply == packet and source == ("127.0.0.1", relay_port))
+                except TimeoutError:
+                    replies.append(False)
     except OSError:
-        return False
+        replies.extend([False] * (len(origins) - len(replies)))
+    return replies
+
+
+def udp_round_trip(port, origin, associate):
+    return udp_replies(port, [origin], associate)[0]
 
 
 def open_fds(pid):

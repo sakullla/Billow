@@ -56,6 +56,29 @@ pub(crate) struct Owner {
     pub uid: Option<u32>,
 }
 
+/// A result observed on one UDP flow, including an unsuccessful OS lookup.
+pub(crate) struct OwnerObservation {
+    at: tokio::time::Instant,
+    owner: Owner,
+}
+
+impl OwnerObservation {
+    pub(crate) fn from_target(target: &crate::rules::Target) -> Option<Self> {
+        target.process_checked.then(|| Self {
+            at: tokio::time::Instant::now(),
+            owner: Owner {
+                name: target.process_name.clone(),
+                path: target.process_path.clone(),
+                uid: target.uid,
+            },
+        })
+    }
+
+    pub(crate) fn recent(&self) -> Option<&Owner> {
+        (self.at.elapsed() < std::time::Duration::from_secs(2)).then_some(&self.owner)
+    }
+}
+
 pub(crate) fn available() -> bool {
     #[cfg(target_os = "android")]
     { return android::address().is_some(); }
@@ -71,36 +94,11 @@ pub(crate) async fn find(network: Option<NetworkKind>, ip: Option<IpAddr>, port:
         let source = SocketAddr::new(ip, port);
         #[cfg(target_os = "android")]
         let peer = Some(peer?);
-        #[cfg(windows)]
-        let peer = {
-            let _ = peer;
-            None
-        };
-        // Linux checks the live inode even when a UDP port has just been reused.
-        #[cfg(not(target_os = "linux"))]
-        let cache_key = (source, peer);
-        #[cfg(not(target_os = "linux"))]
-        if network == NetworkKind::Udp {
-            if let Some(owner) = udp_cache::get(cache_key) {
-                return owner;
-            }
-        }
         static LOOKUPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
         let permit = LOOKUPS.acquire().await.ok()?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            #[cfg(not(target_os = "linux"))]
-            if network == NetworkKind::Udp {
-                if let Some(owner) = udp_cache::get(cache_key) {
-                    return owner;
-                }
-            }
-            let owner = find_blocking(network, source, peer);
-            #[cfg(not(target_os = "linux"))]
-            if network == NetworkKind::Udp {
-                udp_cache::insert(cache_key, owner.clone());
-            }
-            owner
+            find_blocking(network, source, peer)
         }).await.ok().flatten()
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")))]
@@ -130,33 +128,6 @@ fn find_blocking(network: NetworkKind, source: SocketAddr, peer: Option<SocketAd
     #[cfg(target_os = "android")]
     {
         android::query(network, source, peer?)
-    }
-}
-
-#[cfg(any(windows, target_os = "macos", target_os = "android"))]
-mod udp_cache {
-    use super::*;
-    use std::sync::{Mutex, OnceLock};
-    use std::time::{Duration, Instant};
-
-    type Key = (SocketAddr, Option<SocketAddr>);
-    type Cache = lru::LruCache<Key, (Instant, Option<Owner>)>;
-
-    fn cache() -> &'static Mutex<Cache> {
-        static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
-        CACHE.get_or_init(|| Mutex::new(Cache::sparse(std::num::NonZeroUsize::new(1024).unwrap())))
-    }
-
-    pub(super) fn get(key: Key) -> Option<Option<Owner>> {
-        let mut cache = cache().lock().ok()?;
-        let (timestamp, owner) = cache.get(&key)?;
-        (timestamp.elapsed() < Duration::from_secs(1)).then(|| owner.clone())
-    }
-
-    pub(super) fn insert(key: Key, owner: Option<Owner>) {
-        if let Ok(mut cache) = cache().lock() {
-            cache.put(key, (Instant::now(), owner));
-        }
     }
 }
 
@@ -293,3 +264,54 @@ mod macos;
 
 #[cfg(target_os = "linux")]
 mod linux;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod transfer_tests {
+    use super::*;
+    use std::net::{TcpListener, TcpStream, UdpSocket};
+    use std::os::fd::OwnedFd;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    async fn transfer(network: NetworkKind, fd: OwnedFd, source: SocketAddr, peer: SocketAddr) {
+        let identify = || find(Some(network), Some(source.ip()), source.port(), Some(peer));
+        let parent = identify().await.unwrap().path.unwrap();
+        assert_eq!(
+            Path::new(&parent).canonicalize().unwrap(),
+            std::env::current_exe().unwrap().canonicalize().unwrap()
+        );
+
+        // A helper now owns the same open socket. Both endpoint addresses stay fixed.
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::from(fd))
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let owner = identify().await;
+        let _ = child.kill();
+        child.wait().unwrap();
+        let actual = owner
+            .and_then(|o| o.path)
+            .map(|p| std::fs::canonicalize(p).unwrap());
+        assert_eq!(actual, Some(Path::new("/bin/cat").canonicalize().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn identifies_new_holder_of_udp_socket() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = server.local_addr().unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.connect(peer).unwrap();
+        let source = client.local_addr().unwrap();
+        transfer(NetworkKind::Udp, client.into(), source, peer).await;
+    }
+
+    #[tokio::test]
+    async fn identifies_new_holder_of_tcp_socket() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = server.local_addr().unwrap();
+        let client = TcpStream::connect(peer).unwrap();
+        let source = client.local_addr().unwrap();
+        transfer(NetworkKind::Tcp, client.into(), source, peer).await;
+    }
+}

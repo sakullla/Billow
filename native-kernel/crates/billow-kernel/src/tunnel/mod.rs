@@ -1598,6 +1598,7 @@ struct DirectUdpAssociation {
 
 struct UdpRelay {
     id: u64,
+    owner: Option<Box<crate::process::OwnerObservation>>,
     smart: Option<Feedback>,
     direct: Option<DirectUdpAssociation>,
     proxy: Option<ProxyUdpAssociation>,
@@ -1605,7 +1606,7 @@ struct UdpRelay {
 
 impl UdpRelay {
     fn new(id: u64) -> Self {
-        Self { id, smart: None, direct: None, proxy: None }
+        Self { id, owner: None, smart: None, direct: None, proxy: None }
     }
 }
 
@@ -1993,7 +1994,12 @@ async fn forward_datagram(
             _ => None,
         }
     } else {
-        let (candidate, rule) = match route::decide_udp(session, &mut target).await {
+        let cached = relay.owner.as_deref().and_then(crate::process::OwnerObservation::recent);
+        let decision = route::decide_udp(session, &mut target, cached).await;
+        if cached.is_none() {
+            relay.owner = crate::process::OwnerObservation::from_target(&target).map(Box::new);
+        }
+        let (candidate, rule) = match decision {
             Ok(pair) => pair,
             Err(failure) => {
                 tracing::info!(dst = %datagram.dst, reason = %failure.reason, "tunnel UDP refused");
