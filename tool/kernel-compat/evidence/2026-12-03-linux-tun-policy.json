@@ -1,0 +1,71 @@
+{
+  "baselineCommit": "93c386b65debfc67551b41b028709be56e4ee56a",
+  "reference": "Mihomo v1.19.34 (Linux arm64)",
+  "source": "https://github.com/MetaCubeX/sing-tun/blob/v0.4.29/tun_linux.go#L806-L925",
+  "platform": "Linux arm64, two isolated network namespaces connected by veth; no external network",
+  "probe": "python3 tool/kernel-compat/linux-tun-policy.py BINARY [--mihomo]",
+  "sha256": {
+    "baselineLinux": "7ac40c3a968609500e87722a32a5e0fdc4436639f5e44f94f3221d39c52a8646",
+    "candidateLinux": "7e8abc5131f004cae3a98600b8942d23a4d16e7a11df2930cbdb0fb8102df5d7",
+    "referenceLinux": "022da41e03ce70641a2f50c485b4f69ade8f1c7aeeece2cf1ec45c614a029441"
+  },
+  "before": {
+    "config": "IPv4 and IPv6 enabled, full default auto-route, no exclusions",
+    "query": "ip route get TARGET [from SOURCE] ipproto 6 dport 80",
+    "cases": [
+      {
+        "target": "192.0.2.10",
+        "source": null,
+        "baselineDevice": "billow0",
+        "referenceDevice": "uplink"
+      },
+      {
+        "target": "2001:db8:a::10",
+        "source": null,
+        "baselineDevice": "billow0",
+        "referenceDevice": "uplink"
+      },
+      {
+        "target": "203.0.113.42",
+        "source": "192.0.2.1",
+        "baselineDevice": "billow0",
+        "referenceDevice": "uplink"
+      },
+      {
+        "target": "2001:db8:b::42",
+        "source": "2001:db8:a::1",
+        "baselineDevice": "billow0",
+        "referenceDevice": "uplink"
+      }
+    ]
+  },
+  "observedOnBoth": {
+    "-4": {
+      "lanTcp": "physical",
+      "publicTcp": "tunnel",
+      "boundTcp": "physical",
+      "lanUdp53Device": "billow0",
+      "lanTcp53Device": "billow0",
+      "lanUdp443Device": "uplink",
+      "udpDnsAnswer": "203.0.113.9",
+      "tcpDnsAnswer": "203.0.113.9",
+      "addedHostRoute": "physical",
+      "removedHostRoute": "tunnel"
+    },
+    "-6": {
+      "lanTcp": "physical",
+      "publicTcp": "tunnel",
+      "boundTcp": "physical",
+      "lanUdp53Device": "billow0",
+      "lanTcp53Device": "billow0",
+      "lanUdp443Device": "uplink",
+      "udpDnsAnswer": "203.0.113.9",
+      "tcpDnsAnswer": "203.0.113.9",
+      "addedHostRoute": "physical",
+      "removedHostRoute": "tunnel"
+    },
+    "rulesAndRoutesRestored": true,
+    "proxyRequests": 4
+  },
+  "rustConflictChecks": "An existing IPv4 rule at base+1 or IPv6 rule at base+10 prevented startup; the prior rules and routes remained intact, no billow0 survived, and both LAN HTTP servers stayed reachable."
+}

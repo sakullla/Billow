@@ -186,8 +186,12 @@ address is derived from `dns.fake-ip-range` (pinned: address part narrowed to
 non-empty `route-address` installs only those prefixes (macOS also adds the TUN
 subnet); otherwise macOS installs the sub-ranges `1.0.0.0/8` … `128.0.0.0/1`
 (IPv6 mirrors it with `100::/8` … `8000::/1`). Linux installs the routes in a
-dedicated policy table (default 2022) with a rule (default 9000) and refuses an
-occupied table/priority before touching the device; a missing table
+dedicated policy table (default 2022). Its policy rules (base 9000, offsets
+0, 1, 2 and 10) preserve more specific main-table routes for non-DNS traffic
+and honor sockets bound to a physical source address. Unbound connections to
+other destinations and port 53 use the tunnel when its table covers the
+destination. The IPv4 TUN subnet has its own destination rule. The runner
+checks for occupied priorities and tables before touching the device; a missing table
 (`FIB table does not exist.`/`Dump terminated`) is treated as empty, and other
 precheck failures are wrapped as `desktop-tun: Linux route precheck failed`.
 `route-exclude-address` is a CIDR set difference that stays covered by the main

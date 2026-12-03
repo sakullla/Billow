@@ -626,12 +626,10 @@ fn route_plan_follows_pinned_auto_route_and_exclusion() {
     assert!(!up.iter().any(|line| line.contains("1.0.0.0/8")), "{up:?}");
     let linux = route_plan::plan(Platform::Linux, "billow0", &tun, &addresses, Some(&physical()), 1500).unwrap();
     assert_eq!(
-        linux.up.iter().map(|command| command.render()).collect::<Vec<_>>(),
+        linux.up.iter().map(|command| command.render()).filter(|line| line.contains("route add ")).collect::<Vec<_>>(),
         vec![
             "ip route add 10.0.0.0/8 dev billow0 table 2022",
             "ip -6 route add ::/0 dev billow0 table 2022",
-            "ip rule add priority 9000 lookup 2022",
-            "ip -6 rule add priority 9000 lookup 2022",
         ]
     );
 

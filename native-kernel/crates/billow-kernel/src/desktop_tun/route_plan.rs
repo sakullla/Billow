@@ -221,9 +221,9 @@ pub fn plan(
                 device,
                 &v4,
                 &v6,
-                tun.iproute2_table_index,
-                tun.iproute2_rule_index,
-            ),
+                addresses,
+                tun,
+            )?,
             Platform::Windows => plan_routes_windows(&mut plan, &mut down, device, addresses, &v4, &v6),
         }
     }
@@ -467,12 +467,16 @@ fn plan_routes_linux(
     device: &str,
     v4: &[String],
     v6: &[String],
-    table: u32,
-    rule: u32,
-) {
+    addresses: &DeviceAddresses,
+    tun: &TunConfig,
+) -> Result<(), String> {
     const IP: &str = "ip";
-    let table = table.to_string();
-    let rule = rule.to_string();
+    let table = tun.iproute2_table_index.to_string();
+    let base = tun.iproute2_rule_index;
+    let end = base
+        .checked_add(LINUX_RULE_END)
+        .ok_or_else(|| format!("desktop-tun: iproute2-rule-index {base} leaves no space for the Linux policy rules"))?
+        .to_string();
     for prefix in v4 {
         plan.up.push(Command::new(
             IP,
@@ -493,27 +497,49 @@ fn plan_routes_linux(
             ["-6", "route", "del", prefix, "dev", device, "table", table.as_str()],
         ));
     }
+    // Match sing-tun's Linux auto-route policy. An unbound local socket
+    // takes the tunnel, but an explicitly chosen physical source and packets
+    // already arriving from the TUN must not be sent through it again.
+    let mut policy = |ipv6: bool, offset: u32, selectors: &[&str]| {
+        let priority = (base + offset).to_string();
+        let command = |action: &str| {
+            let family = ipv6.then_some("-6");
+            let args = family.into_iter()
+                .chain(["rule", action, "priority", &priority])
+                .chain(selectors.iter().copied());
+            Command::new(IP, args)
+        };
+        plan.up.push(command("add"));
+        down.push(command("del"));
+    };
+    let prefer_main = ["not", "dport", "53", "lookup", "main", "suppress_prefixlength", "0"];
+    let skip_tunnel = ["iif", device, "goto", &end];
     if !v4.is_empty() {
-        plan.up.push(Command::new(
-            IP,
-            ["rule", "add", "priority", rule.as_str(), "lookup", table.as_str()],
-        ));
-        down.push(Command::new(
-            IP,
-            ["rule", "del", "priority", rule.as_str(), "lookup", table.as_str()],
-        ));
+        let v4_subnet = addresses.v4.masked().to_string();
+        policy(false, 0, &["to", &v4_subnet, "lookup", &table]);
+        policy(false, 1, &prefer_main);
+        policy(false, 1, &skip_tunnel);
+        policy(false, 2, &["not", "iif", "lo", "lookup", &table]);
+        policy(false, 2, &["from", "0.0.0.0/32", "iif", "lo", "lookup", &table]);
+        policy(false, 2, &["from", &v4_subnet, "iif", "lo", "lookup", &table]);
+        policy(false, LINUX_RULE_END, &["nop"]);
     }
     if !v6.is_empty() {
-        plan.up.push(Command::new(
-            IP,
-            ["-6", "rule", "add", "priority", rule.as_str(), "lookup", table.as_str()],
-        ));
-        down.push(Command::new(
-            IP,
-            ["-6", "rule", "del", "priority", rule.as_str(), "lookup", table.as_str()],
-        ));
+        policy(true, 0, &prefer_main);
+        for address in &addresses.v6 {
+            policy(true, 0, &["from", &address.masked().to_string(), "iif", "lo", "lookup", &table]);
+        }
+        policy(true, 1, &skip_tunnel);
+        for subnet in ["::/1", "8000::/1"] {
+            policy(true, 1, &["from", subnet, "iif", "lo", "goto", &end]);
+        }
+        policy(true, 2, &["lookup", &table]);
+        policy(true, LINUX_RULE_END, &["nop"]);
     }
+    Ok(())
 }
+
+const LINUX_RULE_END: u32 = 10;
 
 fn plan_routes_windows(
     plan: &mut RoutePlan,
@@ -830,14 +856,17 @@ pub fn linux_conflict(
     rule: u32,
 ) -> Option<String> {
     let table_text = table.to_string();
-    let rule_prefix = format!("{rule}:");
-    for line in rules.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        if line.starts_with(&rule_prefix)
-            || line.contains(&format!("priority {rule} "))
-            || line.contains(&format!("lookup {table_text}"))
-        {
+    for line in rules.lines() {
+        let mut fields = line.split_whitespace();
+        let priority = fields.next().and_then(|head| head.strip_suffix(':')?.parse::<u32>().ok());
+        let conflict = priority.and_then(|p| p.checked_sub(rule))
+            .is_some_and(|offset| matches!(offset, 0 | 1 | 2 | LINUX_RULE_END));
+        let uses_table = fields.clone().zip(fields.skip(1))
+            .any(|(key, value)| key == "lookup" && value == table_text);
+        if conflict || uses_table {
             return Some(format!(
-                "desktop-tun: Linux policy rule priority {rule} or lookup table {table} is already in use; refusing to overwrite it"
+                "desktop-tun: Linux policy rule conflicts with priorities starting at {rule} or lookup table {table}: {}; refusing to overwrite it",
+                line.trim()
             ));
         }
     }
@@ -1191,14 +1220,28 @@ mod tests {
         let linux = plan(Platform::Linux, "billow0", &tun, &addresses(), Some(&route()), 1500).unwrap();
         let up = rendered(&linux.up);
         assert_eq!(
-            up,
-            vec![
-                "ip route add 10.0.0.0/8 dev billow0 table 2022",
-                "ip -6 route add ::/0 dev billow0 table 2022",
-                "ip rule add priority 9000 lookup 2022",
-                "ip -6 rule add priority 9000 lookup 2022",
-            ]
+            up.iter().filter(|line| line.contains("route add ")).collect::<Vec<_>>(),
+            ["ip route add 10.0.0.0/8 dev billow0 table 2022", "ip -6 route add ::/0 dev billow0 table 2022"]
         );
+    }
+
+    #[test]
+    fn linux_policy_rules_use_the_configured_range_and_have_exact_inverses() {
+        let tun = TunConfig { iproute2_table_index: 3001, iproute2_rule_index: 9700, ..base() };
+        let result = plan(Platform::Linux, "tun7", &tun, &addresses(), Some(&route()), 1500).unwrap();
+        let adds: Vec<_> = rendered(&result.up).into_iter().filter(|line| line.contains(" rule add ")).collect();
+        let removes: Vec<_> = rendered(&result.down).into_iter().filter(|line| line.contains(" rule del ")).collect();
+        assert_eq!(adds.iter().rev().map(|line| line.replace(" rule add ", " rule del ")).collect::<Vec<_>>(), removes);
+        assert!(adds.contains(&"ip rule add priority 9700 to 198.18.0.0/30 lookup 3001".to_owned()));
+        assert!(adds.contains(&"ip -6 rule add priority 9701 iif tun7 goto 9710".to_owned()));
+        assert!(adds.contains(&"ip rule add priority 9701 not dport 53 lookup main suppress_prefixlength 0".to_owned()));
+        for offset in [0, 1, 2, 10] {
+            let existing = format!("{}: from all lookup 99", 9700 + offset);
+            assert!(linux_conflict(&existing, "", 3001, 9700).is_some());
+        }
+        assert!(linux_conflict("100: from all lookup 30011", "", 3001, 9700).is_none());
+        let overflow = TunConfig { iproute2_rule_index: u32::MAX - 9, ..tun };
+        assert!(plan(Platform::Linux, "tun7", &overflow, &addresses(), Some(&route()), 1500).is_err());
     }
 
     #[test]

@@ -1,0 +1,193 @@
+"""Exercise local and proxied connections under Linux TUN policy routing.
+
+Run in a disposable Linux network namespace with only loopback, IPv6 enabled,
+a TUN device and permission to create a second network namespace for the LAN peer.
+"""
+import argparse
+from contextlib import ExitStack
+import http.server
+import json
+from pathlib import Path
+import runpy
+import socket
+import socketserver
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+common = runpy.run_path(str(Path(__file__).with_name("tun-route-prefixes.py")))
+route, control = common["route"], common["control"]
+LAN4, LAN6 = "192.0.2.2", "2001:db8:a::2"
+PUBLIC4, PUBLIC6 = route["TARGET"], common["IPV6_TARGET"]
+
+
+class Peer(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"physical")
+
+    def log_message(self, *args):
+        pass
+
+
+class DualStackHTTP(http.server.HTTPServer):
+    address_family = socket.AF_INET6
+
+
+def request(target, source=None):
+    with socket.create_connection((target, 8081), timeout=3,
+                                  source_address=(source, 0) if source else None) as client:
+        client.sendall(b"GET /tunnel HTTP/1.0\r\nHost: test.invalid\r\n\r\n")
+        with client.makefile("rb") as response:
+            assert b"200 OK" in response.readline()
+            route["read_headers"](response)
+            return response.read().decode()
+
+
+def dns_answer(target, tcp):
+    # A record from the kernel's static hosts, addressed to the physical peer.
+    # The peer serves HTTP only, so successful DNS requires the tunnel path.
+    name = b"\x06policy\x07invalid\x00"
+    query = struct.pack("!6H", 42, 0x100, 1, 0, 0, 0) + name + struct.pack("!HH", 1, 1)
+    family = socket.AF_INET6 if ":" in target else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM) as sock:
+        sock.settimeout(3)
+        sock.connect((target, 53))
+        if tcp:
+            sock.sendall(struct.pack("!H", len(query)) + query)
+            with sock.makefile("rb") as stream:
+                size, = struct.unpack("!H", stream.read(2))
+                reply = stream.read(size)
+        else:
+            sock.sendall(query)
+            reply = sock.recv(4096)
+    txid, flags, _, answers, _, _ = struct.unpack_from("!6H", reply)
+    assert txid == 42 and (flags & 0x800f) == 0x8000 and answers == 1, reply
+    return socket.inet_ntoa(reply[-4:])
+
+
+def wait_for(check, message):
+    deadline = time.monotonic() + 5
+    while not check():
+        if time.monotonic() >= deadline:
+            raise RuntimeError(message)
+        time.sleep(0.05)
+
+
+def snapshot():
+    ip = route["ip"]
+    return [(ip(family, "rule", "show"), ip(family, "route", "show", "table", "all"))
+            for family in ("-4", "-6")]
+
+
+def exercise(binary, mihomo):
+    if {p.name for p in Path("/sys/class/net").iterdir()} != {"lo"}:
+        raise RuntimeError("requires an isolated Linux network namespace with only loopback")
+    ip = route["ip"]
+    with ExitStack() as stack:
+        peer = stack.enter_context(control["child"](["unshare", "-n", "sleep", "120"]))
+        peer_ns = Path(f"/proc/{peer.pid}/ns/net")
+        wait_for(lambda: peer_ns.stat().st_ino != Path("/proc/self/ns/net").stat().st_ino, "peer netns")
+        enter = ["nsenter", "-t", str(peer.pid), "-n", "--"]
+        ip("link", "add", "uplink", "type", "veth", "peer", "name", "lan")
+        ip("link", "set", "lan", "netns", str(peer.pid))
+        for prefix, dev, v4, v6 in [([], "uplink", "192.0.2.1", "2001:db8:a::1"),
+                                     (enter, "lan", LAN4, LAN6)]:
+            for args in [["link", "set", dev, "up"], ["addr", "add", v4 + "/24", "dev", dev],
+                         ["-6", "addr", "add", v6 + "/64", "dev", dev, "nodad"]]:
+                subprocess.run([*prefix, "ip", *args], check=True)
+        subprocess.run([*enter, "ip", "link", "set", "lo", "up"], check=True)
+        subprocess.run([*enter, "ip", "addr", "add", PUBLIC4 + "/32", "dev", "lo"], check=True)
+        subprocess.run([*enter, "ip", "-6", "addr", "add", PUBLIC6 + "/128", "dev", "lo", "nodad"], check=True)
+        ip("route", "add", "default", "via", LAN4)
+        ip("-6", "route", "add", "default", "via", LAN6)
+        server = stack.enter_context(control["child"]([*enter, sys.executable, __file__, "--peer"]))
+        def ready():
+            if server.poll() is not None:
+                raise RuntimeError("LAN server exited")
+            try:
+                return request(LAN4) == "physical"
+            except OSError:
+                return False
+        wait_for(ready, "LAN server did not start")
+        before = snapshot()
+        proxy = stack.enter_context(socketserver.ThreadingTCPServer(("127.0.0.1", 0), common["DualStackOrigin"]))
+        proxy.receipts = []
+        thread = threading.Thread(target=proxy.serve_forever)
+        thread.start()
+        stack.callback(thread.join)
+        stack.callback(proxy.shutdown)
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        cfg = {"mixed-port": 21987, "ipv6": True, "tun": {"enable": True, "device": "billow0",
+               "auto-route": True, "auto-detect-interface": True, "iproute2-rule-index": 9100,
+               "dns-hijack": ["any:53", "tcp://any:53"]},
+               "dns": {"enable": True, "enhanced-mode": "redir-host", "nameserver": ["127.0.0.1:5353"]},
+               "hosts": {"policy.invalid": "203.0.113.9"},
+               "proxies": [{"type": "http", "name": "exit", "server": "127.0.0.1", "port": proxy.server_address[1]}],
+               "rules": ["MATCH,exit"]}
+        config = root / "config.yaml"
+        config.write_text(json.dumps(cfg))
+        args = ["-d", str(root), "-f", str(config)] if mihomo else [str(config), "--tun"]
+        results = {}
+        with control["child"]([binary, *args]) as kernel:
+            def running():
+                if kernel.poll() is not None:
+                    raise RuntimeError("TUN kernel exited before installing its policy rules")
+                return all("9110:" in ip(f, "rule", "show")
+                           for f in ("-4", "-6")) and "billow0" in ip("route", "get", PUBLIC4).split()
+            wait_for(running, "TUN routes not installed")
+            for family, local, public, source, host in [
+                ("-4", LAN4, PUBLIC4, "192.0.2.1", "/32"), ("-6", LAN6, PUBLIC6, "2001:db8:a::1", "/128")
+            ]:
+                def device(proto, port):
+                    fields = ip(family, "route", "get", local, "ipproto", proto, "dport", port).split()
+                    return fields[fields.index("dev") + 1]
+                results[family] = {
+                    "lanTcp": request(local), "publicTcp": request(public),
+                    "boundTcp": request(public, source), "lanUdp53Device": device("17", "53"),
+                    "lanTcp53Device": device("6", "53"), "lanUdp443Device": device("17", "443"),
+                    "udpDnsAnswer": dns_answer(local, False), "tcpDnsAnswer": dns_answer(local, True),
+                }
+                ip(family, "route", "add", public + host, "via", local)
+                results[family]["addedHostRoute"] = request(public)
+                ip(family, "route", "del", public + host, "via", local)
+                results[family]["removedHostRoute"] = request(public)
+        results["rulesAndRoutesRestored"] = before == snapshot()
+        results["proxyRequests"] = len(proxy.receipts)
+        if not mihomo:
+            # The Rust runner checks ownership before opening the TUN device.
+            for family, priority in [("-4", "9101"), ("-6", "9110")]:
+                ip(family, "rule", "add", "priority", priority, "lookup", "3100")
+                occupied = snapshot()
+                try:
+                    denied = subprocess.run([binary, *args], capture_output=True, text=True, timeout=4)
+                    assert denied.returncode != 0 and "refusing to overwrite" in denied.stderr, denied.stderr
+                    assert snapshot() == occupied and not Path("/sys/class/net/billow0").exists()
+                    assert request(LAN4) == request(LAN6) == "physical"
+                finally:
+                    ip(family, "rule", "del", "priority", priority, "lookup", "3100")
+        return results
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", nargs="?")
+    parser.add_argument("--mihomo", action="store_true")
+    parser.add_argument("--peer", action="store_true")
+    args = parser.parse_args()
+    if args.peer:
+        with DualStackHTTP(("::", 8081), Peer) as server:
+            server.serve_forever()
+    else:
+        result = exercise(args.binary, args.mihomo)
+        print(json.dumps(result, indent=2))
+        for family in ("-4", "-6"):
+            assert result[family] == {"lanTcp": "physical", "publicTcp": "tunnel", "boundTcp": "physical",
+                "lanUdp53Device": "billow0", "lanTcp53Device": "billow0", "lanUdp443Device": "uplink",
+                "addedHostRoute": "physical", "removedHostRoute": "tunnel",
+                "udpDnsAnswer": "203.0.113.9", "tcpDnsAnswer": "203.0.113.9"}, result
+        assert result["proxyRequests"] == 4 and result["rulesAndRoutesRestored"]
