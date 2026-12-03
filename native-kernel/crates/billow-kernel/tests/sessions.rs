@@ -1,0 +1,887 @@
+//! End-to-end session tests: real loopback listeners, both inbound protocols,
+//! bidirectional and half-closed payloads, REJECT, bounded sessions, stop/restart.
+
+#[allow(dead_code)]
+mod common;
+
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use billow_kernel::config::{Action, NetworkKind};
+use billow_kernel::rules::{MatchInput, MatchStep};
+use billow_kernel::{Config, Kernel, Limits, RuleSet, Target};
+use common::*;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+struct Running {
+    kernel: Option<Kernel>,
+    proxy: SocketAddr,
+}
+
+impl Running {
+    fn start(yaml: &str, limits: Limits) -> (Running, Vec<String>) {
+        let (kernel, warnings) =
+            Kernel::start_from_yaml(yaml, None, limits).expect("kernel starts");
+        let proxy = kernel.listen_addr();
+        (
+            Running {
+                kernel: Some(kernel),
+                proxy,
+            },
+            warnings,
+        )
+    }
+
+    fn kernel(&self) -> &Kernel {
+        self.kernel.as_ref().unwrap()
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut kernel) = self.kernel.take() {
+            kernel.stop().expect("clean stop");
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Build a config for `entries` (one rule per entry). Rules are single-quoted
+/// so the comma-separated clauses stay one YAML scalar.
+fn config_for(entries: &[&str]) -> String {
+    config_on_port(free_port(), entries)
+}
+
+fn config_on_port(port: u16, entries: &[&str]) -> String {
+    let rules = entries
+        .iter()
+        .map(|entry| format!("  - '{entry}'\n"))
+        .collect::<String>();
+    format!("mixed-port: {port}\nlog-level: silent\nrules:\n{rules}")
+}
+
+fn direct_config() -> String {
+    config_for(&["MATCH,DIRECT"])
+}
+
+fn standard_limits() -> Limits {
+    Limits {
+        half_close_timeout: Duration::from_secs(3),
+        ..Limits::default()
+    }
+}
+
+#[tokio::test]
+async fn pass_rule_continues_the_current_sub_rule_list() {
+    let endpoint = spawn_endpoint(EchoMode::Echo).await;
+    let cases = [
+        (
+            "  branch: ['MATCH,PASS-RULE', 'MATCH,DIRECT']\n",
+            ["SUB-RULE,(NETWORK,TCP),branch", "MATCH,REJECT"],
+            "SUB-RULE,(NETWORK,TCP),branch -> DIRECT",
+            Action::Direct,
+        ),
+        (
+            "  branch: ['DOMAIN,localhost,PASS-RULE', 'MATCH,DIRECT', 'DOMAIN,localhost,REJECT']\n",
+            ["SUB-RULE,(NETWORK,TCP),branch", "MATCH,REJECT"],
+            "SUB-RULE,(NETWORK,TCP),branch -> DIRECT",
+            Action::Direct,
+        ),
+        (
+            "  branch: ['DOMAIN,localhost,PASS-RULE']\n",
+            ["SUB-RULE,(NETWORK,TCP),branch", "MATCH,DIRECT"],
+            "MATCH -> DIRECT",
+            Action::Direct,
+        ),
+        (
+            "  branch: ['SUB-RULE,(NETWORK,TCP),inner', 'MATCH,DIRECT']\n  inner: ['MATCH,PASS-RULE']\n",
+            ["SUB-RULE,(NETWORK,TCP),branch", "MATCH,REJECT"],
+            "SUB-RULE,(NETWORK,TCP),branch -> DIRECT",
+            Action::Direct,
+        ),
+        (
+            "  branch: ['SUB-RULE,(NETWORK,TCP),inner', 'MATCH,DIRECT']\n  inner: ['DOMAIN,miss.test,PASS-RULE', 'MATCH,REJECT']\n",
+            ["SUB-RULE,(NETWORK,TCP),branch", "MATCH,DIRECT"],
+            "SUB-RULE,(NETWORK,TCP),branch -> REJECT",
+            Action::Reject,
+        ),
+    ];
+    for (branches, entries, expected_label, expected_action) in cases {
+        let document = format!("{}sub-rules:\n{branches}", config_for(&entries));
+        let (running, _) = Running::start(&document, standard_limits());
+        let target = Target::new("localhost", None).with_network(NetworkKind::Tcp);
+        assert_eq!(
+            running.kernel().evaluate_target(&target),
+            (expected_action, expected_label.to_string()),
+        );
+        let before = endpoint.connections.load(Ordering::Relaxed);
+        let (mut stream, status) = http_connect(
+            running.proxy,
+            &format!("localhost:{}", endpoint.port),
+        )
+        .await
+        .unwrap();
+        if expected_action == Action::Direct {
+            assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+            assert_eq!(echo_roundtrip_on(&mut stream, b"pass-rule").await, b"pass-rule");
+            assert_eq!(endpoint.connections.load(Ordering::Relaxed), before + 1);
+        } else {
+            assert_eq!(status, "HTTP/1.1 403 Forbidden");
+            assert_eq!(endpoint.connections.load(Ordering::Relaxed), before);
+        }
+    }
+}
+
+#[tokio::test]
+async fn pass_rule_keeps_lazy_resolution_for_later_sub_rules() {
+    let endpoint = spawn_endpoint(EchoMode::Echo).await;
+    let dns_socket = bind_loopback_udp();
+    let dns_port = dns_socket.local_addr().unwrap().port();
+    dns_socket.set_nonblocking(true).unwrap();
+    let dns_socket = tokio::net::UdpSocket::from_std(dns_socket).unwrap();
+    let dns = tokio::spawn(async move {
+        let mut packet = [0; 512];
+        loop {
+            let (len, peer) = dns_socket.recv_from(&mut packet).await.unwrap();
+            assert_eq!(&packet[12..len], b"\x08resolved\x04test\0\0\x01\0\x01");
+            packet[2..4].copy_from_slice(&0x8180_u16.to_be_bytes());
+            packet[6..8].copy_from_slice(&1_u16.to_be_bytes());
+            let mut response = packet[..len].to_vec();
+            // A record for the question name, TTL 60, pointing at the echo listener.
+            response.extend_from_slice(&[
+                0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1,
+            ]);
+            dns_socket.send_to(&response, peer).await.unwrap();
+        }
+    });
+
+    let document = format!(
+        "{}ipv6: false\ndns: {{enable: true, use-system-hosts: false, nameserver: ['udp://127.0.0.1:{dns_port}']}}\nsub-rules:\n  branch:\n    - IP-CIDR,127.0.0.1/32,PASS-RULE\n    - IP-CIDR,127.0.0.1/32,DIRECT,no-resolve\n",
+        config_for(&["SUB-RULE,(NETWORK,TCP),branch", "MATCH,REJECT"]),
+    );
+    let (running, _) = Running::start(&document, standard_limits());
+    let rules = RuleSet::compile(&running.kernel().config(), running.kernel().providers())
+        .expect("compile the live rule configuration");
+    let target = Target::new("resolved.test", None).with_network(NetworkKind::Tcp);
+    assert_eq!(rules.evaluate_step(&target, MatchInput::default(), 0), MatchStep::NeedResolve);
+    let mut stream = socks5_connect(running.proxy, "resolved.test", endpoint.port)
+        .await
+        .expect("later no-resolve rule can use the address resolved for PASS-RULE");
+    assert_eq!(echo_roundtrip_on(&mut stream, b"resolved").await, b"resolved");
+    dns.abort();
+    assert!(dns.await.unwrap_err().is_cancelled());
+}
+
+async fn echo_roundtrip_on(stream: &mut tokio::net::TcpStream, payload: &[u8]) -> Vec<u8> {
+    stream.write_all(payload).await.unwrap();
+    let mut got = vec![0u8; payload.len()];
+    stream.read_exact(&mut got).await.expect("echo payload");
+    got
+}
+
+#[tokio::test]
+async fn inbound_lan_prefixes_filter_new_connections_after_reload() {
+    let yaml = format!("{}lan-allowed-ips: [127.0.0.0/8]\n", direct_config());
+    let (running, _) = Running::start(&yaml, standard_limits());
+    let mut allowed = tokio::net::TcpStream::connect(running.proxy).await.unwrap();
+    allowed.write_all(&[5, 1, 0]).await.unwrap();
+    let mut reply = [0; 2];
+    allowed.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply, [5, 0]);
+
+    let yaml = format!("{yaml}lan-disallowed-ips: [127.0.0.1/32]\n");
+    running.kernel().reload(&yaml).unwrap();
+    let mut denied = tokio::net::TcpStream::connect(running.proxy).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), denied.read(&mut reply))
+        .await
+        .expect("denied connection is closed promptly");
+    assert_eq!(result.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn socks5_relays_and_ip_cidr_and_geosite_rules_apply() {
+    let endpoint = spawn_endpoint(EchoMode::Echo).await;
+    let geo = std::env::temp_dir().join(format!("billow-geosite-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&geo).unwrap();
+    std::fs::write(geo.join("test.yaml"), "key: test\ntags:\n  - name: direct-sites\n    rules:\n      - sub_domain: [localhost, example]\n").unwrap();
+    let document = config_for(&[
+        "GEOSITE,test,DIRECT",
+        "IP-CIDR,127.0.0.0/8,DIRECT",
+        "MATCH,REJECT",
+    ]);
+    let (kernel, _) = Kernel::start_from_yaml(&document, Some(geo.clone()), standard_limits())
+        .expect("kernel starts with geosite dir");
+    let proxy = kernel.listen_addr();
+
+    // GEOSITE via domain name.
+    let mut stream = socks5_connect(proxy, "localhost", endpoint.port)
+        .await
+        .unwrap();
+    let got = echo_roundtrip_on(&mut stream, b"geosite").await;
+    assert_eq!(got, b"geosite");
+    drop(stream);
+
+    // IP-CIDR rule fires when the client sends a literal address (no resolver in this slice).
+    let mut stream = socks5_connect(proxy, "127.0.0.1", endpoint.port)
+        .await
+        .unwrap();
+    let got = echo_roundtrip_on(&mut stream, b"cidr").await;
+    assert_eq!(got, b"cidr");
+    drop(stream);
+
+    assert_eq!(
+        kernel.evaluate("localhost", None).1,
+        "GEOSITE,test -> DIRECT"
+    );
+    assert_eq!(
+        kernel.evaluate("www.ads.example", None).1,
+        "GEOSITE,test -> DIRECT"
+    );
+    assert_eq!(kernel.evaluate("10.1.2.3", None).1, "MATCH -> REJECT");
+    assert_eq!(
+        kernel
+            .evaluate("10.1.2.3", Some("10.1.2.3".parse().unwrap()))
+            .1,
+        "MATCH -> REJECT"
+    );
+    assert_eq!(
+        kernel.evaluate("x", Some("127.0.0.1".parse().unwrap())).1,
+        "IP-CIDR,127.0.0.0/8 -> DIRECT"
+    );
+
+    let mut kernel = kernel;
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(&geo).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reject_rule_blocks_both_protocols_without_dialling() {
+    let endpoint = spawn_endpoint(EchoMode::Echo).await;
+    let document = config_for(&["DOMAIN-SUFFIX,blocked.test,REJECT", "MATCH,DIRECT"]);
+    let (running, _) = Running::start(&document, standard_limits());
+
+    let (_stream, status) =
+        http_connect(running.proxy, &format!("x.blocked.test:{}", endpoint.port))
+            .await
+            .unwrap();
+    assert_eq!(status, "HTTP/1.1 403 Forbidden");
+    let e = socks5_connect(running.proxy, "y.blocked.test", endpoint.port)
+        .await
+        .err()
+        .expect("rejected");
+    assert!(e.to_string().contains("0x07"), "{e}");
+
+    wait_until(Duration::from_secs(3), || {
+        running.kernel().stats().active == 0
+    })
+    .await;
+    assert_eq!(running.kernel().stats().rejected, 2);
+    assert_eq!(
+        endpoint.connections.load(Ordering::Relaxed),
+        0,
+        "REJECT must not dial the target"
+    );
+}
+
+#[tokio::test]
+async fn half_close_delivers_request_then_response() {
+    // The endpoint answers only after it sees EOF; the proxy must propagate the
+    // client's half-closes in both directions for this to work.
+    let endpoint = spawn_endpoint(EchoMode::ReplyAfterEof {
+        reply: b"RESPONSE:",
+        delay: Duration::from_millis(50),
+    })
+    .await;
+    let document = direct_config();
+    let (running, _) = Running::start(
+        &document,
+        Limits {
+            half_close_timeout: Duration::from_secs(5),
+            ..Limits::default()
+        },
+    );
+
+    let mut stream = socks5_connect(running.proxy, "127.0.0.1", endpoint.port)
+        .await
+        .unwrap();
+    let (mut read, mut write) = stream.split();
+    // Half-close upload only: shutdown on the SOCKS5 client stream.
+    write.write_all(b"REQUEST-BODY").await.unwrap();
+    write.shutdown().await.unwrap();
+    let mut out = Vec::new();
+    read.read_to_end(&mut out).await.unwrap();
+    assert_eq!(&out[..9], b"RESPONSE:");
+    assert_eq!(
+        u64::from_be_bytes(out[9..17].try_into().unwrap()),
+        12,
+        "endpoint must receive the full request"
+    );
+    drop(read);
+}
+
+#[tokio::test]
+async fn http_connect_half_close_then_response() {
+    let endpoint = spawn_endpoint(EchoMode::ReplyAfterEof {
+        reply: b"OK",
+        delay: Duration::from_millis(20),
+    })
+    .await;
+    let document = direct_config();
+    let (running, _) = Running::start(&document, standard_limits());
+    let (mut stream, status) = http_connect(running.proxy, &format!("127.0.0.1:{}", endpoint.port))
+        .await
+        .unwrap();
+    assert_eq!(status, "HTTP/1.1 200 Connection Established");
+    stream.write_all(b"hello").await.unwrap();
+    let (mut read, mut write) = stream.into_split();
+    write.shutdown().await.unwrap();
+    let mut out = Vec::new();
+    read.read_to_end(&mut out).await.unwrap();
+    assert_eq!(&out[..2], b"OK");
+}
+
+#[tokio::test]
+async fn stalled_peer_after_half_close_is_dropped_after_linger() {
+    let endpoint = spawn_endpoint(EchoMode::Silent).await;
+    let document = direct_config();
+    let (running, _) = Running::start(
+        &document,
+        Limits {
+            half_close_timeout: Duration::from_millis(300),
+            ..Limits::default()
+        },
+    );
+    let mut stream = socks5_connect(running.proxy, "127.0.0.1", endpoint.port)
+        .await
+        .unwrap();
+    let (mut read, mut write) = stream.split();
+    write.write_all(b"x").await.unwrap();
+    // Half-close the upload; the target never answers, so the linger deadline must cut it.
+    write.shutdown().await.unwrap();
+    let started = Instant::now();
+    let mut buried = [0u8; 8];
+    let result = read.read(&mut buried).await;
+    assert_eq!(result.unwrap_or(0), 0, "session must end with EOF");
+    assert!(started.elapsed() < Duration::from_secs(3));
+    wait_until(Duration::from_secs(2), || {
+        running.kernel().stats().active == 0
+    })
+    .await;
+    assert!(running.kernel().stats().failed >= 1);
+}
+
+#[tokio::test]
+async fn upstream_eof_releases_an_idle_client_session() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (running, _) = Running::start(
+        &direct_config(),
+        Limits {
+            half_close_timeout: Duration::from_millis(400),
+            ..standard_limits()
+        },
+    );
+    let mut client = socks5_connect(running.proxy, "127.0.0.1", port).await.unwrap();
+    let (mut upstream, _) = listener.accept().await.unwrap();
+    upstream.shutdown().await.unwrap();
+    let mut byte = [0; 1];
+    assert_eq!(client.read(&mut byte).await.unwrap(), 0);
+    // Uploads that make progress may outlast the half-close timeout.
+    for n in 0..10 {
+        client.write_all(&[n]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), upstream.read_exact(&mut byte))
+            .await.unwrap().unwrap();
+        assert_eq!(byte, [n]);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(wait_until(Duration::from_secs(2), || running.kernel().stats().active == 0).await);
+    assert_eq!(running.kernel().stats().failed, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handshake_failures_are_reported_and_sessions_reclaimed() {
+    let document = direct_config();
+    let (running, _) = Running::start(&document, standard_limits());
+
+    // Unknown first byte (not SOCKS5, not an HTTP method).
+    let mut raw = tokio::net::TcpStream::connect(running.proxy).await.unwrap();
+    // The kernel closes the connection on the first unknown byte; later writes may fail.
+    let _ = raw.write_all(&[0x16, 0x03, 0x01, 0x00]).await;
+    let mut closed = Vec::new();
+    let _ = raw.read_to_end(&mut closed).await;
+
+    // SOCKS5 BIND is refused explicitly; UDP ASSOCIATE is served (the helper
+    // drops its control connection right after the reply, which ends the
+    // association and releases its sockets).
+    assert_eq!(socks5_command(running.proxy, 0x02).await.unwrap(), 0x07);
+    assert_eq!(socks5_command(running.proxy, 0x03).await.unwrap(), 0x00);
+
+    // Origin-form requests have no explicit proxy destination.
+    let mut raw = tokio::net::TcpStream::connect(running.proxy).await.unwrap();
+    raw.write_all(b"GET / HTTP/1.1\r\nHost: example\r\n\r\n")
+        .await
+        .unwrap();
+    let mut reply = Vec::new();
+    let _ = raw.read_to_end(&mut reply).await;
+    assert!(
+        reply.starts_with(b"HTTP/1.1 400 Bad Request"),
+        "{}",
+        String::from_utf8_lossy(&reply)
+    );
+
+    wait_until(Duration::from_secs(3), || {
+        running.kernel().stats().active == 0
+    })
+    .await;
+    let stats = running.kernel().stats();
+    // Unknown byte, BIND and the malformed HTTP request fail; the UDP
+    // association completes when its control connection closes.
+    assert_eq!(stats.failed, 3, "{stats:?}");
+    assert_eq!(stats.completed, 1, "{stats:?}");
+    assert_eq!(stats.active, 0);
+}
+
+#[tokio::test]
+async fn http_forward_applies_rules_and_rewrites_the_request() {
+    let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = origin.local_addr().unwrap();
+    let yaml = format!(
+        "{}authentication: ['user:secret']\n",
+        config_for(&["AND,((IN-TYPE,HTTP),(IN-NAME,missing/DEFAULT-MIXED),(IN-USER,blocked/user)),DIRECT", "MATCH,REJECT"])
+    );
+    let (running, _) = Running::start(&yaml, standard_limits());
+    let mut denied = tokio::net::TcpStream::connect(running.proxy).await.unwrap();
+    denied.write_all(format!("GET http://{addr}/ HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+    let mut reply = Vec::new();
+    denied.read_to_end(&mut reply).await.unwrap();
+    assert!(reply.starts_with(b"HTTP/1.1 407"), "{reply:?}");
+
+    let mut client = tokio::net::TcpStream::connect(running.proxy).await.unwrap();
+    let head = format!(
+        "POST http://{addr}/submit?key=value HTTP/1.1\r\nHost: ignored.test\r\n\
+         Proxy-Authorization: Basic dXNlcjpzZWNyZXQ=\r\nProxy-Connection: X-Internal\r\n\
+         X-Internal: secret\r\nX-End-To-End: kept\r\nContent-Length: 5\r\n\r\n"
+    );
+    client.write_all(format!("{head}hello").as_bytes()).await.unwrap();
+    let (mut upstream, _) = tokio::time::timeout(Duration::from_secs(2), origin.accept())
+        .await.unwrap().unwrap();
+    let mut request = String::new();
+    tokio::time::timeout(Duration::from_secs(2), upstream.read_to_string(&mut request))
+        .await.unwrap().unwrap();
+    assert_eq!(
+        request,
+        format!("POST /submit?key=value HTTP/1.1\r\nHost: {addr}\r\nx-end-to-end: kept\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+    );
+    upstream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await.unwrap();
+    upstream.shutdown().await.unwrap();
+    reply.clear();
+    client.read_to_end(&mut reply).await.unwrap();
+    assert!(reply.ends_with(b"\r\n\r\nok"), "{reply:?}");
+}
+
+#[tokio::test]
+async fn handshake_deadline_drops_silent_clients() {
+    let document = direct_config();
+    let (running, _) = Running::start(
+        &document,
+        Limits {
+            handshake_timeout: Duration::from_millis(200),
+            ..Limits::default()
+        },
+    );
+    let mut idle = tokio::net::TcpStream::connect(running.proxy).await.unwrap();
+    idle.write_all(&[0x05, 0x01]).await.unwrap();
+    let mut one = [0u8; 1];
+    // Method negotiation waits for the method list; the deadline must cut it.
+    let n = tokio::time::timeout(Duration::from_secs(2), idle.read(&mut one))
+        .await
+        .expect("deadline fires")
+        .unwrap_or(0);
+    assert_eq!(n, 0);
+    wait_until(Duration::from_secs(2), || {
+        running.kernel().stats().active == 0
+    })
+    .await;
+    drop(idle);
+    assert_eq!(running.kernel().stats().failed, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_cap_bounds_concurrency() {
+    let endpoint = spawn_endpoint(EchoMode::Echo).await;
+    let document = direct_config();
+    let (running, _) = Running::start(
+        &document,
+        Limits {
+            max_sessions: 2,
+            ..standard_limits()
+        },
+    );
+
+    let mut first = socks5_connect(running.proxy, "127.0.0.1", endpoint.port)
+        .await
+        .unwrap();
+    let mut second = socks5_connect(running.proxy, "127.0.0.1", endpoint.port)
+        .await
+        .unwrap();
+    first.write_all(b"a").await.unwrap();
+    second.write_all(b"b").await.unwrap();
+    // A third client connects; the kernel does not accept it until a slot frees.
+    let mut third = tokio::net::TcpStream::connect(running.proxy).await.unwrap();
+    let mut probe = [0u8; 1];
+    first.read_exact(&mut probe).await.unwrap();
+    assert_eq!(&probe, b"a");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(running.kernel().stats().active, 2);
+    let mut got = [0u8; 1];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), third.read(&mut got))
+            .await
+            .is_err(),
+        "capped client must not be served"
+    );
+
+    drop(first);
+    third.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    third.read_exact(&mut got).await.unwrap();
+    assert_eq!(got[0], 0x05);
+    drop(second);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_releases_in_flight_sessions_and_restart_binds_again() {
+    let endpoint = spawn_endpoint(EchoMode::Echo).await;
+    let port = free_port();
+    let document = config_on_port(port, &["MATCH,DIRECT"]);
+    let limits = Limits {
+        half_close_timeout: Duration::from_secs(1),
+        ..Limits::default()
+    };
+
+    for round in 0..3 {
+        let (kernel, _) = Kernel::start_from_yaml(&document, None, limits)
+            .unwrap_or_else(|e| panic!("round {round}: {e}"));
+        let mut kernel = kernel;
+        let proxy = kernel.listen_addr();
+        assert_eq!(proxy.port(), port);
+        let identity = kernel.identity().clone();
+        assert!(!identity.uuid.is_empty(), "instance uuid is exposed");
+        assert_eq!(identity.pid, std::process::id());
+        assert!(identity.to_line().contains(concat!("version=", env!("CARGO_PKG_VERSION"))));
+
+        let mut open = socks5_connect(proxy, "127.0.0.1", endpoint.port)
+            .await
+            .unwrap();
+        open.write_all(b"live").await.unwrap();
+        let mut reply = [0u8; 4];
+        open.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"live");
+
+        wait_until(Duration::from_secs(5), || kernel.stats().active == 1).await;
+        let started = Instant::now();
+        kernel.stop().expect("stop joins sessions");
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "stop must not wait for the linger of an idle peer"
+        );
+        assert_eq!(kernel.stats().active, 0, "every session must be reclaimed");
+        let mut eof = [0u8; 1];
+        assert_eq!(
+            open.read(&mut eof).await.unwrap_or(0),
+            0,
+            "in-flight tunnel closes on stop"
+        );
+        drop(open);
+
+        // A new instance gets a new identity, else logs of restarts could not be told apart.
+        let id2 = kernel.identity().uuid.clone();
+        drop(kernel);
+        let (mut again, _) = Kernel::start_from_yaml(&document, None, limits)
+            .unwrap_or_else(|e| panic!("restart {round}: {e}"));
+        assert_ne!(again.identity().uuid, id2);
+        assert_eq!(again.listen_addr(), proxy, "restart rebinds the same port");
+        again.stop().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn direct_dial_failure_reports_502_and_recovers() {
+    let closed_port = free_port();
+    let document = direct_config();
+    let (running, _) = Running::start(&document, standard_limits());
+    let (_stream, status) = http_connect(running.proxy, &format!("127.0.0.1:{closed_port}"))
+        .await
+        .unwrap();
+    assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
+    let e = socks5_connect(running.proxy, "127.0.0.1", closed_port)
+        .await
+        .err()
+        .expect("dial fails");
+    assert!(e.to_string().contains("0x01"), "{e}");
+    wait_until(Duration::from_secs(3), || {
+        running.kernel().stats().active == 0
+    })
+    .await;
+    assert_eq!(running.kernel().stats().failed, 2);
+}
+
+#[test]
+fn config_without_rules_goes_direct() {
+    let document = format!("mixed-port: {}\n", free_port());
+    let (kernel, _) = Kernel::start_from_yaml(&document, None, Limits::default()).unwrap();
+    let (action, label) = kernel.evaluate("anything.example", None);
+    assert_eq!(action, billow_kernel::Action::Direct);
+    assert_eq!(label, "MATCH -> DIRECT");
+    let config: std::sync::Arc<Config> = kernel.config();
+    assert!(config.empty_rules);
+    let mut kernel = kernel;
+    kernel.stop().unwrap();
+}
+
+/// Using a provider with no health-check URL keeps the only socket traffic in
+/// these tests attributable to the clients. Each first hop is a real proxy.
+fn smart_session_config(primary_http: u16, backup_socks: u16) -> String {
+    format!(
+        "mixed-port: {}\nexternal-controller: 127.0.0.1:0\nlog-level: silent\n\
+         proxy-providers:\n  nodes:\n    type: inline\n    payload:\n      \
+         - {{name: A, type: http, server: 127.0.0.1, port: {primary_http}}}\n      \
+         - {{name: B, type: socks5, server: 127.0.0.1, port: {backup_socks}}}\n\
+         proxy-groups:\n  - {{name: Daily, type: smart, use: [nodes]}}\nrules: ['MATCH,Daily']\n",
+        free_port(),
+    )
+}
+
+fn loopback_listener() -> tokio::net::TcpListener {
+    let listener = bind_loopback();
+    listener.set_nonblocking(true).unwrap();
+    tokio::net::TcpListener::from_std(listener).unwrap()
+}
+
+async fn read_http_head(stream: &mut tokio::net::TcpStream) -> String {
+    let mut bytes = Vec::new();
+    while !bytes.ends_with(b"\r\n\r\n") {
+        assert!(bytes.len() < 4096);
+        bytes.push(stream.read_u8().await.unwrap());
+    }
+    String::from_utf8(bytes).unwrap()
+}
+
+#[tokio::test]
+async fn smart_connect_aborts_on_client_reset_and_fin_still_receives_the_response() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let primary = loopback_listener();
+        let backup = spawn_socks5_node();
+        let (running, _) = Running::start(
+            &smart_session_config(primary.local_addr().unwrap().port(), backup.port),
+            standard_limits(),
+        );
+        // Two completed dials enable the history-based backup for the next dial.
+        for host in ["warm-one.test:443", "warm-two.test:443"] {
+            tokio::join!(
+                async {
+                    let (mut client, _) = http_connect(running.proxy, host).await.unwrap();
+                    client.write_all(b"x").await.unwrap();
+                    assert_eq!(client.read_u8().await.unwrap(), b'y');
+                },
+                async {
+                    let (mut upstream, _) = primary.accept().await.unwrap();
+                    assert!(read_http_head(&mut upstream).await.starts_with("CONNECT "));
+                    upstream
+                        .write_all(b"HTTP/1.1 200 OK\r\n\r\n")
+                        .await
+                        .unwrap();
+                    assert_eq!(upstream.read_u8().await.unwrap(), b'x');
+                    upstream.write_all(b"y").await.unwrap();
+                }
+            );
+        }
+        let head = b"CONNECT cancel.example:443 HTTP/1.1\r\nHost: cancel.example:443\r\n\r\n";
+        let mut client = tokio::net::TcpStream::connect(running.proxy).await.unwrap();
+        client.write_all(head).await.unwrap();
+        let (mut pending, _) = primary.accept().await.unwrap();
+        assert!(
+            read_http_head(&mut pending)
+                .await
+                .starts_with("CONNECT cancel.example:443 ")
+        );
+        socket2::SockRef::from(&client)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(client);
+        assert_eq!(pending.read(&mut [0; 1]).await.unwrap(), 0);
+        assert_eq!(backup.connections.load(Ordering::Relaxed), 0);
+
+        // The same target keeps its primary. The next client sends application
+        // data and a FIN before the upstream handshake completes.
+        let mut client = tokio::net::TcpStream::connect(running.proxy).await.unwrap();
+        client.write_all(head).await.unwrap();
+        client.write_all(b"hello").await.unwrap();
+        client.shutdown().await.unwrap();
+        let (mut upstream, _) = primary.accept().await.unwrap();
+        assert!(
+            read_http_head(&mut upstream)
+                .await
+                .starts_with("CONNECT cancel.example:443 ")
+        );
+        upstream
+            .write_all(b"HTTP/1.1 200 OK\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(read_http_head(&mut client).await.contains("200"));
+        let mut body = Vec::new();
+        upstream.read_to_end(&mut body).await.unwrap();
+        assert_eq!(body, b"hello");
+        upstream.write_all(b"reply").await.unwrap();
+        let mut reply = [0; 5];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"reply");
+        assert_eq!(backup.connections.load(Ordering::Relaxed), 0);
+    })
+    .await
+    .expect("cancelled dial is released and the half-closed client still receives its reply");
+}
+
+#[tokio::test]
+async fn smart_rescues_one_http_forward_submission_and_reports_the_actual_backup() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let primary = loopback_listener();
+        let backup = spawn_socks5_node();
+        let origin = loopback_listener();
+        let addr = origin.local_addr().unwrap();
+        let (running, _) = Running::start(
+            &smart_session_config(primary.local_addr().unwrap().port(), backup.port),
+            Limits {
+                dial_timeout: Duration::from_secs(2),
+                ..standard_limits()
+            },
+        );
+
+        // Prime the primary's dial time through the real SOCKS and HTTP CONNECT
+        // entry points. The third handshake will receive no response at all.
+        let peer = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = primary.accept().await.unwrap();
+                assert!(read_http_head(&mut stream).await.starts_with("CONNECT "));
+                stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                assert_eq!(stream.read_u8().await.unwrap(), b'x');
+                stream.write_all(b"y").await.unwrap();
+            }
+            let (mut losing, _) = primary.accept().await.unwrap();
+            assert!(
+                read_http_head(&mut losing)
+                    .await
+                    .starts_with(&format!("CONNECT {addr} "))
+            );
+            let mut bytes_after_handshake = Vec::new();
+            losing
+                .read_to_end(&mut bytes_after_handshake)
+                .await
+                .unwrap();
+            assert!(
+                bytes_after_handshake.is_empty(),
+                "loser received application data"
+            );
+        });
+        for (i, host) in ["warm-one.test", "warm-two.test"].into_iter().enumerate() {
+            let mut client = if i == 0 {
+                socks5_connect(running.proxy, host, 443).await.unwrap()
+            } else {
+                let (stream, status) = http_connect(running.proxy, &format!("{host}:443"))
+                    .await
+                    .unwrap();
+                assert!(status.contains("200"));
+                stream
+            };
+            client.write_all(b"x").await.unwrap();
+            assert_eq!(client.read_u8().await.unwrap(), b'y');
+        }
+
+        let mut client = tokio::net::TcpStream::connect(running.proxy).await.unwrap();
+        client.write_all(format!(
+            "POST http://{addr}/submit HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 5\r\n\r\norder"
+        ).as_bytes()).await.unwrap();
+        let (mut received, _) = origin.accept().await.unwrap();
+        assert!(
+            read_http_head(&mut received)
+                .await
+                .starts_with("POST /submit HTTP/1.1\r\n")
+        );
+        let mut body = Vec::new();
+        received.read_to_end(&mut body).await.unwrap();
+        assert_eq!(body, b"order");
+        assert_eq!(backup.connections.load(Ordering::Relaxed), 1);
+        peer.await.unwrap();
+
+        // Keep the request open after its first downstream byte so /connections
+        // can verify both the actual exit and the phase observed by the relay.
+        received
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\no")
+            .await
+            .unwrap();
+        assert!(
+            read_http_head(&mut client)
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        assert_eq!(client.read_u8().await.unwrap(), b'o');
+        let controller = running.kernel().controller_addrs().0.unwrap();
+        let mut control = tokio::net::TcpStream::connect(controller).await.unwrap();
+        control
+            .write_all(b"GET /connections HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let header = read_http_head(&mut control).await;
+        assert!(header.contains("200 OK"), "{header}");
+        let mut json = Vec::new();
+        control.read_to_end(&mut json).await.unwrap();
+        let snapshot: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        let row = snapshot["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["metadata"]["destinationPort"] == addr.port().to_string())
+            .unwrap();
+        assert_eq!(row["chains"], serde_json::json!(["B", "Daily"]));
+        assert_eq!(
+            row["smartDecision"],
+            serde_json::json!({
+                "group": "Daily", "member": "B", "reason": "backup", "phase": "first_downstream",
+            })
+        );
+        received.write_all(b"k").await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), b'k');
+    })
+    .await
+    .expect("warm-up, backup and single submission complete within the bound");
+}
+
+#[tokio::test]
+async fn smart_never_replays_a_partly_forwarded_upload_on_another_exit() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let primary = loopback_listener();
+        let backup = spawn_socks5_node();
+        let (running, _) = Running::start(
+            &smart_session_config(primary.local_addr().unwrap().port(), backup.port),
+            standard_limits(),
+        );
+        let mut client = tokio::net::TcpStream::connect(running.proxy).await.unwrap();
+        client.write_all(b"POST http://upload.test/submit HTTP/1.1\r\nHost: upload.test\r\nContent-Length: 100\r\n\r\nfirst-half").await.unwrap();
+        let (mut upstream, _) = primary.accept().await.unwrap();
+        assert!(read_http_head(&mut upstream).await.starts_with("CONNECT upload.test:80 "));
+        upstream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        assert!(read_http_head(&mut upstream).await.starts_with("POST /submit HTTP/1.1"));
+        let mut prefix = [0u8; 10];
+        upstream.read_exact(&mut prefix).await.unwrap();
+        assert_eq!(&prefix, b"first-half");
+        drop(upstream);
+        client.shutdown().await.unwrap();
+        let mut response = Vec::new();
+        let _ = client.read_to_end(&mut response).await;
+        assert!(wait_until(Duration::from_secs(1), || running.kernel().stats().active == 0).await);
+        assert_eq!(backup.connections.load(Ordering::Relaxed), 0);
+    }).await.expect("failed upload releases the client without replay");
+}

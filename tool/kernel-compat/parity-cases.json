@@ -1,0 +1,151 @@
+[
+  {
+    "id": "host/subscription-import-and-refresh",
+    "source": "src-tauri/src/profile.rs",
+    "verification": "From the installed app, activate the same subscription, verify the marked exit, refresh the subscription, then repeat with an invalid response",
+    "evidenceType": "package",
+    "cases": ["activate", "refresh", "refresh-failure-keeps-active"]
+  },
+  {
+    "id": "host/system-proxy",
+    "source": "src-tauri/src/takeover.rs",
+    "verification": "Observe traffic from a second app after enabling the system proxy, then verify cleanup after disconnect and failed startup",
+    "evidenceType": "package",
+    "platforms": ["windows", "macos", "linux"],
+    "platformBasis": "The desktop system proxy is an OS-specific takeover in src-tauri/src/takeover.rs. Android and iOS takeover is recorded under their system VPN entries.",
+    "cases": ["takeover-traffic", "disconnect-cleanup", "startup-failure-cleanup"]
+  },
+  {
+    "id": "host/desktop-tun",
+    "source": "tool/engine-switch.md",
+    "verification": "Use the shipped kernel with a real desktop TUN interface; compare TCP, UDP, DNS hijack, and teardown",
+    "evidenceType": "package",
+    "platforms": ["windows", "macos", "linux"],
+    "platformBasis": "The standalone desktop TUN implementations and platform tests are under native-kernel/crates/billow-kernel/src/desktop_tun and tests/desktop_tunnel.rs.",
+    "cases": ["tcp", "udp", "dns", "route-and-interface-cleanup"]
+  },
+  {
+    "id": "host/android-system-vpn",
+    "source": "tool/engine-switch.md",
+    "verification": "Install the APK, establish the VpnService, verify traffic from a controlled app, and compare reconnect, revoke and policy results",
+    "evidenceType": "device",
+    "platforms": ["android"],
+    "platformBasis": "Android VpnService and package attribution are Android app platform capabilities.",
+    "cases": ["tcp", "udp", "dns", "app-attribution", "selective-takeover", "revoke-and-reconnect"]
+  },
+  {
+    "id": "host/ios-packet-tunnel",
+    "source": "tool/ios/verify-device.md",
+    "verification": "Install the signed app and use the real Packet Tunnel; observe data from a second app and verify configuration reload and recovery",
+    "evidenceType": "device",
+    "platforms": ["ios"],
+    "platformBasis": "Packet Tunnel is the iOS VPN platform entry in src-tauri/gen/apple/network-extension.",
+    "cases": ["tcp", "udp", "dns", "geo-and-https-providers", "recovery"]
+  },
+  {
+    "id": "behavior/sniffer-quic",
+    "source": "hub/executor/executor.go",
+    "verification": "Send a controlled QUIC connection with a known server name and observe the rule hit and chosen exit",
+    "history": { "status": "source-reported-gap", "refs": ["native-kernel/crates/billow-kernel/src/sniff.rs:88"] }
+  },
+  {
+    "id": "behavior/sniffer-rule-domain-filters",
+    "source": "config/config.go",
+    "verification": "Exercise force-domain and skip-domain with matching and non-matching geosite and rule-set entries",
+    "history": { "status": "source-reported-gap", "refs": ["native-kernel/crates/billow-kernel/src/sniff.rs:58"] }
+  },
+  {
+    "id": "behavior/dns-domain-filters",
+    "source": "config/config.go",
+    "verification": "Compare DNS answers for GEOSITE negation, attributes and Fake-IP filter modes, then update a domain or classical provider through the controller and query fresh names",
+    "cases": ["nameserver-policy-negated-geosite-and-attributes", "fallback-negated-geosite", "fake-ip-blacklist-geosite-and-rule-providers", "fake-ip-whitelist-geosite-and-rule-providers", "nameserver-policy-live-domain-provider", "nameserver-policy-live-classical-provider", "fake-ip-filter-rejects-ipcidr-provider"]
+  },
+  {
+    "id": "behavior/dns-cert-verify-name",
+    "source": "component/ca/config.go",
+    "verification": "Resolve over DoT, DoH, DoQ and HTTP/3 against a configured CA and a different verification name. Observe the original SNI and HTTP authority, certificate rejection and isolation of reusable DoT connections",
+    "cases": ["dot-verify-name-preserves-sni", "doh-verify-ip-preserves-authority", "dot-pooled-stream-keeps-verification-name", "doh-verify-name-requires-trusted-chain", "dot-empty-verify-name-keeps-default", "tls-invalid-verify-name-escape", "doq-verify-name-and-enforce-mismatch", "h3-verify-name-and-enforce-mismatch"]
+  },
+  {
+    "id": "behavior/encrypted-dns-transaction-id",
+    "source": "dns/doh.go",
+    "verification": "Record the DNS ID at the upstream, reject mismatched DoH replies, and resolve a named upstream through each encrypted bootstrap transport",
+    "cases": ["doh-rejects-mismatched-response-id", "h3-rejects-mismatched-response-id", "doh-bootstrap-restores-transaction-id", "h3-bootstrap-restores-transaction-id", "doq-bootstrap-restores-transaction-id"]
+  },
+  {
+    "id": "behavior/dns-interface-and-system",
+    "source": "tunnel/dns_dialer.go, config/config.go",
+    "verification": "Compare DNS traffic on a loopback interface with a same-name proxy group, truncation, certificate failure and dual-stack address fallback. Accept system bootstrap aliases with static upstream host mapping.",
+    "cases": ["dns-interface-tcp", "dns-interface-udp", "dns-interface-dot", "dns-interface-h2", "dns-interface-doq", "dns-interface-h3", "dns-interface-proxy-name-priority", "dns-interface-truncated", "dns-interface-certificate-mismatch", "dns-interface-dual-stack", "dns-system-bootstrap-bare", "dns-system-bootstrap-url", "dns-system-bootstrap-dhcp-alias"]
+  },
+  {
+    "id": "behavior/dns-http3-selection",
+    "source": "dns/doh.go",
+    "verification": "Serve HTTP/2 and HTTP/3 on the same loopback port, delay both responses, and compare each queried name against receipts on both transports. Exercise UDP-only and TCP-only rules, a named group, a remote-only hostname, certificate rejection, concurrent HTTP/3 requests and forced transport isolation.",
+    "cases": ["doh-prefer-h3-routed-udp", "doh-prefer-h3-routed-tcp", "doh-prefer-h3-direct-single-submission", "doh-prefer-h3-named-group", "doh-prefer-h3-remote-only-host", "doh-h3-forced-multiplex", "doh-h3-forced-and-tcp-sessions-isolated", "doh-prefer-h3-certificate-rejection"]
+  },
+  {
+    "id": "behavior/dns-upstream-address-fallback",
+    "source": "component/dialer/dialer.go",
+    "verification": "Observe application DNS receipts on an IPv6-only listener for a dual-stack upstream. Exercise multiple IPv4 records, TCP concurrency, static hosts, TLS identity, HTTP/2 reuse and UDP truncation. Compare explicit DIRECT, rules and disabled global IPv6.",
+    "cases": ["dns-address-dual-tcp", "dns-address-dual-dotV6", "dns-address-dual-dohV6", "dns-address-dual-h2V6", "dns-address-h2-session-reuse", "dns-address-h2-prefer-h3", "dns-address-reject-certificate", "dns-address-ipv4-serial", "dns-address-ipv4-concurrent", "dns-address-static-host-list", "dns-address-udp-truncated", "dns-address-single-global-ipv6-off", "dns-address-single-explicit-direct", "dns-address-single-explicit-rules", "dns-address-single-direct-group"]
+  },
+  {
+    "id": "behavior/dns-named-stream-proxy",
+    "source": "tunnel/dns_dialer.go",
+    "verification": "Observe the bootstrap resolver, SOCKS and HTTP CONNECT targets, DNS responses and TLS identities for a proxy-only upstream. Switch a live group between a proxy, DIRECT and REJECT, then verify the numeric-address requirements of UDP, RULES, DoQ and forced HTTP/3.",
+    "cases": ["named-stream-remote-name-tcp", "named-stream-remote-name-dot", "named-stream-remote-name-doh", "named-stream-remote-name-h2", "named-stream-http-connect", "named-stream-proxy-endpoint-dns", "named-stream-policy-overrides-rules", "named-stream-local-DIRECT", "named-stream-local-local", "named-stream-selector-switch", "named-stream-reject-without-bootstrap", "named-stream-reject-certificate", "named-stream-truncated-udp", "named-stream-bootstrap-required-rules", "named-stream-bootstrap-required-udp", "named-stream-bootstrap-required-doq", "named-stream-bootstrap-required-h3"]
+  },
+  {
+    "id": "behavior/dns-bootstrap-cache",
+    "source": "dns/resolver.go",
+    "verification": "Count bootstrap and application DNS requests during reuse, flush, reload, concurrent misses, stale refresh, negative caching, LRU and ARC eviction, IPv6-only lookup, hosts overrides and encrypted bootstrap transports",
+    "cases": ["bootstrap-cache-direct-reuse", "bootstrap-cache-direct-flush", "bootstrap-cache-direct-reload", "bootstrap-cache-routed-reuse", "bootstrap-cache-routed-flush", "bootstrap-cache-routed-reload", "bootstrap-cache-concurrent-questions", "bootstrap-cache-stale-address-then-negative-answer", "bootstrap-cache-negative-soa", "bootstrap-cache-disabled-ipv4", "bootstrap-cache-ipv6-only-direct", "bootstrap-cache-ipv6-only-routed", "bootstrap-cache-static-host-direct", "bootstrap-cache-static-host-routed", "bootstrap-cache-eviction-lru", "bootstrap-cache-eviction-arc", "bootstrap-cache-encrypted-dot", "bootstrap-cache-encrypted-h2", "bootstrap-cache-encrypted-h3", "bootstrap-cache-encrypted-doq"]
+  },
+  {
+    "id": "behavior/dns-cache-eviction",
+    "source": "common/arc/arc.go",
+    "verification": "Compare upstream receipt numbers in DNS replies for scans, changing working sets, empty negative answers after a history hit, size one, size zero, and scalar cache algorithm selection",
+    "cases": ["dns-eviction-arc-scan", "dns-eviction-lru-scan", "dns-eviction-default-scan", "dns-eviction-uppercase-scan", "dns-eviction-unknown-scan", "dns-eviction-null-scan", "dns-eviction-boolean-scan", "dns-eviction-arc-capacity-one", "dns-eviction-arc-default-size", "dns-eviction-arc-changing-working-set", "dns-eviction-arc-negative-after-history-hit"]
+  },
+  {
+    "id": "behavior/dns-resolver-cache-sharing",
+    "source": "hub/executor/executor.go",
+    "verification": "Interleave listener queries and real CONNECT echo sessions. Count upstream A queries and SOCKS connections with dedicated or shared DIRECT and proxy-server resolution at capacity one",
+    "cases": ["dns-cache-direct-shares-main", "dns-cache-direct-own-capacity", "dns-cache-proxy-shares-main", "dns-cache-proxy-own-capacity"]
+  },
+  {
+    "id": "behavior/dns-cache-recovery",
+    "source": "dns/resolver.go",
+    "verification": "Compare client replies and upstream packet counts after expiry, offline refresh, transient and shared failures, background recovery, and consecutive ACME challenge TXT queries",
+    "cases": ["dns-stale-refresh-lru", "dns-stale-refresh-arc", "dns-stale-answer-survives-failed-refresh", "dns-acme-txt-bypasses-cache", "dns-single-failure-retries-without-client", "dns-retry-warms-cache-after-servfail", "dns-client-joins-inflight-retry", "dns-shared-failure-suppresses-retry", "dns-negative-answer-does-not-retry"]
+  },
+  {
+    "id": "behavior/dns-https-transport",
+    "source": "dns/doh.go",
+    "verification": "Check HTTP/2 ALPN, concurrent streams on one connection, SOCKS destination, certificate isolation, HTTP errors, wire IDs, GOAWAY recovery, bootstrap and HTTP/1.1 response framing",
+    "cases": ["doh-h2-negotiates-and-multiplexes", "doh-h2-routed-domain", "doh-h2-isolates-certificate-policy", "doh-h2-status-and-transaction-id", "doh-h2-reconnects-after-goaway", "doh-h2-bootstrap-restores-id", "doh-http1-fallback-finishes-framed-body"]
+  },
+  {
+    "id": "behavior/dns-respect-rules-udp",
+    "source": "tunnel/dns_dialer.go",
+    "verification": "Check DNS answers, SOCKS5 UDP receipts, fallback to fresh TCP rules on truncation, and the numeric-IP data route of DoQ and forced HTTP/3",
+    "cases": ["udp-dns-domain-inner-relay", "udp-dns-policy-named-group", "udp-dns-explicit-rules", "udp-dns-direct", "udp-dns-reject", "udp-dns-mode-direct", "udp-dns-skip-tcp-only", "udp-dns-forced-tcp-only", "udp-dns-truncated-tcp-direct", "udp-dns-truncated-tcp-reject", "udp-dns-truncated-tcp-relay", "udp-dns-stray-id-before-answer", "doq-dns-allow-name-reject-ip", "doq-dns-reject-name-relay-ip", "h3-dns-allow-name-reject-ip", "h3-dns-reject-name-relay-ip", "doq-dns-rule-relay", "h3-dns-rule-relay"]
+  },
+  {
+    "id": "behavior/mixed-http-connect",
+    "source": "listener/inbound/mixed.go:66",
+    "verification": "Open a tagged HTTP CONNECT through each engine's mixed listener and compare the actual echo receipt"
+  },
+  {
+    "id": "behavior/mixed-http-forward",
+    "source": "listener/inbound/mixed.go:66",
+    "verification": "Send a tagged ordinary HTTP proxy request through each mixed listener and compare the actual echo receipt"
+  },
+  {
+    "id": "behavior/http-connect-reject-framing",
+    "source": "listener/inbound/http.go",
+    "verification": "Compare the client response status, close and error for an HTTP CONNECT rejected by the same rule, separately from the blocked exit observation",
+    "history": { "status": "prior-normalized-difference", "refs": ["tool/kernel-compat/t24-differential.mjs"] }
+  }
+]
