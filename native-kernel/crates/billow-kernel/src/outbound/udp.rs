@@ -295,23 +295,55 @@ impl PacketTransport {
         peer: IpAddr,
     ) -> io::Result<(usize, SocketAddr)> {
         loop {
-            let (read, from) = match &mut self.0 {
-                PacketSocket::Direct { socket, .. } => socket.recv_from(buffer).await?,
-                PacketSocket::Via { relay, .. } => {
-                    let (from, read) = Box::pin(relay.recv(buffer)).await?;
-                    let Ok(ip) = from.host.parse::<IpAddr>() else {
-                        continue;
-                    };
-                    (read, SocketAddr::new(ip, from.port))
-                }
-            };
+            let (read, from) = self.recv_from(buffer).await?;
             if from.ip() == peer {
                 return Ok((read, from));
             }
         }
     }
 
-    pub(super) fn can_change_peer_port(&self) -> bool {
+    /// Realm sends STUN and punch messages to different addresses before the
+    /// association is bound to a peer for QUIC.
+    pub(super) async fn send_to(&mut self, destination: SocketAddr, payload: &[u8]) -> io::Result<()> {
+        match &mut self.0 {
+            PacketSocket::Direct { socket, .. } => {
+                socket.send_to(payload, destination).await.map(|_| ())
+            }
+            PacketSocket::Via { relay, .. } => {
+                let target = Target {
+                    host: destination.ip().to_string(),
+                    port: destination.port(),
+                };
+                Box::pin(relay.send(&target, payload)).await
+            }
+        }
+    }
+
+    pub(super) async fn recv_from(&mut self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        match &mut self.0 {
+            PacketSocket::Direct { socket, .. } => socket.recv_from(buffer).await,
+            PacketSocket::Via { relay, .. } => loop {
+                let (from, read) = Box::pin(relay.recv(buffer)).await?;
+                if let Ok(ip) = from.host.parse::<IpAddr>() {
+                    return Ok((read, SocketAddr::new(ip, from.port)));
+                }
+            },
+        }
+    }
+
+    pub(super) fn bind_peer(&mut self, peer: SocketAddr) {
+        match &mut self.0 {
+            PacketSocket::Direct { server, .. } => *server = peer,
+            PacketSocket::Via { server_addrs, target, .. } => {
+                target.host = peer.ip().to_string();
+                target.port = peer.port();
+                server_addrs.clear();
+                server_addrs.push(peer);
+            }
+        }
+    }
+
+    pub(super) fn can_change_destination(&self) -> bool {
         match &self.0 {
             PacketSocket::Direct { .. } => true,
             PacketSocket::Via { relay, .. } => match relay.as_ref() {

@@ -1535,6 +1535,15 @@ pub(crate) async fn connect_via(
     timeout: Duration,
     hops: &[&crate::proxies::Proxy],
 ) -> Result<(Connection, Endpoint), DialError> {
+    let crypto = client_crypto(settings, tls, options)?;
+    connect_crypto_via(server, address, port, settings, options, timeout, crypto, tls, hops).await
+}
+
+fn client_crypto(
+    settings: &TlsSettings,
+    tls: &ClientTls,
+    options: &QuicOptions,
+) -> Result<Arc<dyn quinn::crypto::ClientConfig>, DialError> {
     if options.alpn.is_empty() {
         return Err(DialError::Handshake {
             protocol: "quic",
@@ -1554,9 +1563,7 @@ pub(crate) async fn connect_via(
             protocol: "quic tls",
             source: io::Error::new(io::ErrorKind::InvalidInput, e.to_string()),
         })?;
-    connect_crypto_via(
-        server, address, port, settings, options, timeout, Arc::new(quic_crypto), tls, hops,
-    ).await
+    Ok(Arc::new(quic_crypto))
 }
 
 async fn connect_crypto_via(
@@ -1596,7 +1603,7 @@ async fn relayed_socket(
 ) -> Result<Arc<dyn AsyncUdpSocket>, DialError> {
     let association =
         super::udp::PacketTransport::connect_resolved(vec![peer], hops, timeout, tls).await?;
-    if changing_port && !association.can_change_peer_port() {
+    if changing_port && !association.can_change_destination() {
         return Err(DialError::Chain(format!(
             "Hysteria2 port hopping needs a relay that can change UDP destinations ({} is bound to one destination)",
             hops[0].name,
@@ -1745,34 +1752,24 @@ pub async fn connect_over_socket(
     options: &QuicOptions,
     timeout: Duration,
 ) -> Result<(Connection, Endpoint), DialError> {
-    if options.alpn.is_empty() {
-        return Err(DialError::Handshake {
-            protocol: "quic",
-            source: io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "a QUIC handshake needs at least one ALPN protocol",
-            ),
-        });
-    }
-    let rustls_config = tls::quic_client_config(settings, tls, &options.alpn, !options.disable_sni)
-        .map_err(|source| DialError::Handshake {
-            protocol: "quic tls",
-            source,
-        })?;
-    let crypto = QuicClientConfig::try_from(rustls_config).map_err(|e| DialError::Handshake {
-        protocol: "quic tls",
-        source: io::Error::new(io::ErrorKind::InvalidInput, e.to_string()),
-    })?;
-    connect_with_socket(
-        socket,
-        target,
-        server,
-        settings,
-        options,
-        timeout,
-        Arc::new(crypto),
-    )
-    .await
+    let crypto = client_crypto(settings, tls, options)?;
+    connect_with_socket(socket, target, server, settings, options, timeout, crypto).await
+}
+
+pub(super) async fn connect_over_relay(
+    mut association: super::udp::PacketTransport,
+    target: SocketAddr,
+    server: &str,
+    settings: &TlsSettings,
+    tls: &ClientTls,
+    options: &QuicOptions,
+    timeout: Duration,
+) -> Result<(Connection, Endpoint), DialError> {
+    let crypto = client_crypto(settings, tls, options)?;
+    association.bind_peer(target);
+    let socket = Arc::new(RelayedSocket::new(target, association, timeout, false));
+    connect_with_async_socket(socket, target, server, settings, options, timeout, crypto, target.port())
+        .await
 }
 
 async fn connect_with_socket(

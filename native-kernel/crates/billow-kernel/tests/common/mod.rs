@@ -68,14 +68,37 @@ pub fn bind_loopback_udp() -> std::net::UdpSocket {
 /// A loopback STUN binding server. It answers every binding request with an
 /// XOR-MAPPED-ADDRESS carrying the sender's observed address, which is what
 /// the Hysteria2 realm discovery needs on a host with no NAT in front of it.
-pub fn stun_server() -> u16 {
+pub struct StunServer {
+    pub port: u16,
+    pub sources: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<SocketAddr>>>,
+    stopped: std::sync::Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for StunServer {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+pub fn stun_server() -> StunServer {
     let socket = bind_loopback_udp();
     let port = socket.local_addr().expect("local addr").port();
-    std::thread::spawn(move || {
+    socket.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    let sources = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+    let observed = sources.clone();
+    let stopped = std::sync::Arc::new(AtomicBool::new(false));
+    let done = stopped.clone();
+    let thread = std::thread::spawn(move || {
         let mut buffer = [0u8; 1500];
-        loop {
-            let Ok((read, from)) = socket.recv_from(&mut buffer) else {
-                return;
+        while !done.load(Ordering::Relaxed) {
+            let (read, from) = match socket.recv_from(&mut buffer) {
+                Ok(packet) => packet,
+                Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
+                Err(_) => return,
             };
             if read < 20
                 || u16::from_be_bytes([buffer[0], buffer[1]]) != 0x0001
@@ -83,6 +106,7 @@ pub fn stun_server() -> u16 {
             {
                 continue;
             }
+            observed.lock().unwrap().insert(from);
             let mut response = Vec::with_capacity(32);
             response.extend_from_slice(&0x0101u16.to_be_bytes()); // binding success
             response.extend_from_slice(&12u16.to_be_bytes()); // one attribute
@@ -105,7 +129,7 @@ pub fn stun_server() -> u16 {
             let _ = socket.send_to(&response, from);
         }
     });
-    port
+    StunServer { port, sources, stopped, thread: Some(thread) }
 }
 
 /// A loopback echo server that replies `banner + payload` for every connection,

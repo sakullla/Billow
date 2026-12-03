@@ -15,16 +15,16 @@
 //!    peer address, with the Hysteria2 obfuscator (Salamander/Gecko) applied
 //!    on top, exactly like the pinned `authenticateAndWrap`.
 //!
-//! The control connection is plain HTTP/1.1 over TLS when the URL is
-//! `https://`; the pinned client enables HTTP/2 as well, but every control
-//! server written against the protocol in `hysteria-realm-server` also serves
-//! HTTP/1.1.
+//! The UDP association survives STUN, punching and QUIC. A configured dialer
+//! carries that association and the separate HTTP control stream.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
+use std::{future::Future, pin::Pin};
 
 use quinn::{Connection, Endpoint};
+use rand::{Rng, RngCore};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -32,8 +32,9 @@ use tokio::net::UdpSocket;
 
 use super::quic::{self, QuicOptions};
 use super::tls::{self, ClientTls};
-use super::{bind_udp, connect_tcp, resolve_all, DialError};
-use crate::proxies::Hysteria2Realm;
+use super::udp::PacketTransport;
+use super::{bind_udp, connect_tcp, resolve_all, DialError, Target};
+use crate::proxies::{Hysteria2Realm, Proxy};
 
 const PUNCH_MAGIC: [u8; 8] = *b"HYRLMv1\0";
 const PUNCH_HELLO: u8 = 0x01;
@@ -123,6 +124,118 @@ fn default_port(tls: bool) -> u16 {
     }
 }
 
+enum RealmSocket {
+    Direct(UdpSocket),
+    Relayed(PacketTransport),
+}
+
+impl RealmSocket {
+    async fn open(
+        first_stun: SocketAddr,
+        hops: &[&Proxy],
+        tls: &ClientTls,
+        timeout: Duration,
+    ) -> Result<Self, DialError> {
+        if let Some(hop) = hops.first() {
+            let socket =
+                PacketTransport::connect_resolved(vec![first_stun], hops, timeout, tls).await?;
+            if !socket.can_change_destination() {
+                return Err(DialError::Chain(format!(
+                    "Hysteria2 realm requires a relay with per-packet destinations ({} is bound to one destination)",
+                    hop.name,
+                )));
+            }
+            return Ok(Self::Relayed(socket));
+        }
+        let bind: SocketAddr = if first_stun.is_ipv4() {
+            (Ipv4Addr::UNSPECIFIED, 0).into()
+        } else {
+            (Ipv6Addr::UNSPECIFIED, 0).into()
+        };
+        bind_udp(bind)
+            .await
+            .map(Self::Direct)
+            .map_err(|source| DialError::Connect {
+                addr: bind.to_string(),
+                source,
+            })
+    }
+
+    async fn send_to(&mut self, payload: &[u8], target: SocketAddr) -> io::Result<()> {
+        match self {
+            Self::Direct(socket) => socket.send_to(payload, target).await.map(|_| ()),
+            Self::Relayed(socket) => socket.send_to(target, payload).await,
+        }
+    }
+
+    async fn recv_from(&mut self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        match self {
+            Self::Direct(socket) => socket.recv_from(buffer).await,
+            Self::Relayed(socket) => socket.recv_from(buffer).await,
+        }
+    }
+}
+
+struct Discovered {
+    socket: RealmSocket,
+    mapped: Vec<SocketAddr>,
+}
+
+async fn discover_family(
+    ipv4: bool,
+    stun_servers: &[SocketAddr],
+    hops: &[&Proxy],
+    tls: &ClientTls,
+    deadline: tokio::time::Instant,
+) -> Result<Discovered, DialError> {
+    let servers: Vec<_> = stun_servers
+        .iter()
+        .copied()
+        .filter(|server| server.is_ipv4() == ipv4)
+        .collect();
+    let first = *servers
+        .first()
+        .ok_or_else(|| handshake("no STUN server for this address family"))?;
+    let discovery = async {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let mut socket = RealmSocket::open(first, hops, tls, remaining).await?;
+        let mapped = discover_stun(&mut socket, &servers)
+            .await
+            .map_err(|source| DialError::Connect {
+                addr: "realm STUN discovery".into(),
+                source,
+            })?;
+        if mapped.is_empty() {
+            return Err(handshake(
+                "STUN discovery found no mapped address (no reachable STUN server)",
+            ));
+        }
+        Ok(Discovered { socket, mapped })
+    };
+    tokio::time::timeout_at(deadline, discovery)
+        .await
+        .map_err(|_| handshake("realm STUN discovery timed out"))?
+}
+
+async fn punch_family(
+    family: Result<Discovered, DialError>,
+    ipv4: bool,
+    peers: &[SocketAddr],
+    metadata: &PunchMetadata,
+    deadline: tokio::time::Instant,
+) -> Result<(RealmSocket, SocketAddr), DialError> {
+    let mut socket = family?.socket;
+    let peers: Vec<_> = peers
+        .iter()
+        .copied()
+        .filter(|peer| peer.is_ipv4() == ipv4)
+        .collect();
+    let peer = tokio::time::timeout_at(deadline, punch(&mut socket, &peers, metadata))
+        .await
+        .map_err(|_| handshake("realm punch timed out"))??;
+    Ok((socket, peer))
+}
+
 /// Dial through the realm control server. `server_name` is the TLS name of the
 /// Hysteria2 server (the pinned client keeps `option.Server` for the QUIC TLS
 /// config even though the address comes from the punch).
@@ -134,120 +247,106 @@ pub async fn connect(
     options: &QuicOptions,
     timeout: Duration,
     handshake_timeout: Duration,
+    hops: &[&Proxy],
 ) -> Result<(Connection, Endpoint), DialError> {
     let control = parse_url(&realm.server_url)?;
-    let realm_id = realm.realm_id.clone().unwrap_or_default();
-    let stun_servers = resolve_stun_servers(&realm.stun_servers).await?;
-
-    let started = Instant::now();
-    let families = open_families().await;
-    let mut discovered: Vec<(UdpSocket, Vec<SocketAddr>)> = Vec::new();
-    for socket in families {
-        let local = socket.local_addr().map_err(|source| DialError::Connect {
-            addr: "realm UDP socket".to_string(),
-            source,
-        })?;
-        let servers: Vec<SocketAddr> = stun_servers
-            .iter()
-            .copied()
-            .filter(|server| server.is_ipv4() == local.is_ipv4())
-            .collect();
-        if servers.is_empty() {
-            continue;
-        }
-        let remaining = timeout.saturating_sub(started.elapsed());
-        match tokio::time::timeout(remaining, discover_stun(&socket, &servers)).await {
-            Ok(Ok(addresses)) if !addresses.is_empty() => discovered.push((socket, addresses)),
-            Ok(Ok(_)) | Err(_) => {}
-            Ok(Err(_)) => {}
-        }
+    let realm_id = realm.realm_id.as_deref().unwrap_or_default();
+    let deadline = tokio::time::Instant::now() + timeout;
+    let stun_servers = tokio::time::timeout_at(deadline, resolve_stun_servers(&realm.stun_servers))
+        .await
+        .map_err(|_| DialError::Timeout(timeout))??;
+    let (ipv4, ipv6) = tokio::join!(
+        discover_family(true, &stun_servers, hops, tls_client, deadline),
+        discover_family(false, &stun_servers, hops, tls_client, deadline),
+    );
+    if let (Err(v4), Err(v6)) = (&ipv4, &ipv6) {
+        return Err(handshake(format!(
+            "realm discovery failed (IPv4: {v4}; IPv6: {v6})"
+        )));
     }
-    if discovered.is_empty() {
-        return Err(handshake(
-            "STUN discovery found no mapped address (no reachable STUN server)",
-        ));
-    }
-    let local_addresses: Vec<SocketAddr> = discovered
-        .iter()
-        .flat_map(|(_, addresses)| addresses.iter().copied())
+    let local_addresses: Vec<_> = [&ipv4, &ipv6]
+        .into_iter()
+        .filter_map(|family| family.as_ref().ok())
+        .flat_map(|family| family.mapped.iter().copied())
         .collect();
 
     let metadata = PunchMetadata::generate();
     let response = control_connect(
         &control,
         realm,
-        &realm_id,
+        realm_id,
         &local_addresses,
         &metadata,
-        timeout.saturating_sub(started.elapsed()),
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
         tls_client,
+        hops,
     )
     .await?;
-    let peer_addresses = response.addresses;
-    if peer_addresses.is_empty() {
+    if response.addresses.is_empty() {
         return Err(handshake("realm connect returned no server addresses"));
     }
-    let peer_metadata = response.metadata;
-
-    // Punch each family that has a peer address, first success wins.
-    let mut winner: Option<(UdpSocket, SocketAddr)> = None;
-    let mut last_error = None;
-    for (socket, _) in discovered {
-        let local = socket.local_addr().map_err(|source| DialError::Connect {
-            addr: "realm UDP socket".to_string(),
-            source,
-        })?;
-        let peers: Vec<SocketAddr> = peer_addresses
-            .iter()
-            .copied()
-            .filter(|peer| peer.is_ipv4() == local.is_ipv4())
-            .collect();
-        if peers.is_empty() {
-            continue;
-        }
-        let remaining = timeout.saturating_sub(started.elapsed());
-        match tokio::time::timeout(remaining, punch(&socket, &peers, &peer_metadata)).await {
-            Ok(Ok(peer)) => {
-                winner = Some((socket, peer));
-                break;
-            }
-            Ok(Err(error)) => last_error = Some(error),
-            Err(_) => last_error = Some(handshake("punch timed out")),
-        }
-    }
-    let Some((socket, peer)) = winner else {
-        return Err(last_error.unwrap_or_else(|| handshake("realm punch found no peer")));
+    let (socket, peer) = {
+        let v4 = punch_family(
+            ipv4,
+            true,
+            &response.addresses,
+            &response.metadata,
+            deadline,
+        );
+        let v6 = punch_family(
+            ipv6,
+            false,
+            &response.addresses,
+            &response.metadata,
+            deadline,
+        );
+        tokio::pin!(v4, v6);
+        tokio::select! {
+            result = &mut v4 => match result {
+                Ok(winner) => Ok(winner),
+                Err(v4) => v6.await.map_err(|v6| handshake(format!("realm punch failed (IPv4: {v4}; IPv6: {v6})"))),
+            },
+            result = &mut v6 => match result {
+                Ok(winner) => Ok(winner),
+                Err(v6) => v4.await.map_err(|v4| handshake(format!("realm punch failed (IPv4: {v4}; IPv6: {v6})"))),
+            },
+        }?
     };
-
-    let handshake_timeout = handshake_timeout.min(timeout.saturating_sub(started.elapsed()));
+    let handshake_timeout =
+        handshake_timeout.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
     if handshake_timeout.is_zero() {
         return Err(DialError::Timeout(timeout));
     }
-    let socket = socket.into_std().map_err(|source| DialError::Connect {
-        addr: peer.to_string(),
-        source,
-    })?;
-    quic::connect_over_socket(
-        socket,
-        peer,
-        server_name,
-        quic_settings,
-        tls_client,
-        options,
-        handshake_timeout,
-    )
-    .await
-}
-
-async fn open_families() -> Vec<UdpSocket> {
-    let mut families = Vec::with_capacity(2);
-    if let Ok(socket) = bind_udp(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).await {
-        families.push(socket);
+    match socket {
+        RealmSocket::Direct(socket) => {
+            let socket = socket.into_std().map_err(|source| DialError::Connect {
+                addr: peer.to_string(),
+                source,
+            })?;
+            quic::connect_over_socket(
+                socket,
+                peer,
+                server_name,
+                quic_settings,
+                tls_client,
+                options,
+                handshake_timeout,
+            )
+            .await
+        }
+        RealmSocket::Relayed(socket) => {
+            quic::connect_over_relay(
+                socket,
+                peer,
+                server_name,
+                quic_settings,
+                tls_client,
+                options,
+                handshake_timeout,
+            )
+            .await
+        }
     }
-    if let Ok(socket) = bind_udp(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)).await {
-        families.push(socket);
-    }
-    families
 }
 
 async fn resolve_stun_servers(servers: &[String]) -> Result<Vec<SocketAddr>, DialError> {
@@ -281,7 +380,10 @@ struct StunRequest {
     transaction: [u8; 12],
 }
 
-async fn discover_stun(socket: &UdpSocket, servers: &[SocketAddr]) -> io::Result<Vec<SocketAddr>> {
+async fn discover_stun(
+    socket: &mut RealmSocket,
+    servers: &[SocketAddr],
+) -> io::Result<Vec<SocketAddr>> {
     let requests: Vec<StunRequest> = servers
         .iter()
         .map(|server| {
@@ -318,8 +420,10 @@ async fn discover_stun(socket: &UdpSocket, servers: &[SocketAddr]) -> io::Result
                 break;
             }
             let received = tokio::time::timeout(remaining, socket.recv_from(&mut buffer)).await;
-            let Ok(Ok((len, _))) = received else {
-                break;
+            let len = match received {
+                Ok(Ok((len, _))) => len,
+                Ok(Err(error)) => return Err(error),
+                Err(_) => break,
             };
             let Ok((transaction, address)) = stun_mapped_address(&buffer[..len]) else {
                 continue;
@@ -407,20 +511,18 @@ impl PunchMetadata {
 }
 
 fn encode_punch(kind: u8, metadata: &PunchMetadata) -> Vec<u8> {
-    let mut random = [0u8; PUNCH_SALT_LEN + 2 + PUNCH_MAX_PADDING];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut random);
-    let padding_len =
-        (usize::from(u16::from_be_bytes([random[8], random[9]]))) % (PUNCH_MAX_PADDING + 1);
-    let mut packet = Vec::with_capacity(PUNCH_SALT_LEN + PUNCH_MIN_BODY_LEN + padding_len);
-    packet.extend_from_slice(&random[..PUNCH_SALT_LEN]);
-    let mut body = Vec::with_capacity(PUNCH_MIN_BODY_LEN + padding_len);
-    body.extend_from_slice(&PUNCH_MAGIC);
-    body.push(kind);
-    body.extend_from_slice(&metadata.nonce);
-    body.extend_from_slice(&random[PUNCH_SALT_LEN + 2..PUNCH_SALT_LEN + 2 + padding_len]);
-    let key = punch_key(&metadata.key, &random[..PUNCH_SALT_LEN]);
-    for (index, byte) in body.iter().enumerate() {
-        packet.push(byte ^ key[index % key.len()]);
+    let mut rng = rand::thread_rng();
+    let padding_len = rng.gen_range(0..=PUNCH_MAX_PADDING);
+    let mut packet = vec![0; PUNCH_MIN_PACKET_LEN + padding_len];
+    let (salt, body) = packet.split_at_mut(PUNCH_SALT_LEN);
+    rng.fill_bytes(salt);
+    body[..PUNCH_MAGIC.len()].copy_from_slice(&PUNCH_MAGIC);
+    body[8] = kind;
+    body[9..PUNCH_MIN_BODY_LEN].copy_from_slice(&metadata.nonce);
+    rng.fill_bytes(&mut body[PUNCH_MIN_BODY_LEN..]);
+    let key = punch_key(&metadata.key, salt);
+    for (index, byte) in body.iter_mut().enumerate() {
+        *byte ^= key[index % key.len()];
     }
     packet
 }
@@ -457,7 +559,7 @@ fn punch_key(key: &[u8; PUNCH_KEY_LEN], salt: &[u8]) -> [u8; 32] {
 }
 
 async fn punch(
-    socket: &UdpSocket,
+    socket: &mut RealmSocket,
     peer_addresses: &[SocketAddr],
     metadata: &PunchMetadata,
 ) -> Result<SocketAddr, DialError> {
@@ -476,7 +578,7 @@ async fn punch(
         if now >= next_send {
             for candidate in &candidates {
                 let hello = encode_punch(PUNCH_HELLO, metadata);
-                let _ = socket.send_to(&hello, candidate).await;
+                let _ = socket.send_to(&hello, *candidate).await;
             }
             next_send = now + PUNCH_INTERVAL;
         }
@@ -573,6 +675,7 @@ async fn control_connect(
     metadata: &PunchMetadata,
     timeout: Duration,
     tls_client: &ClientTls,
+    hops: &[&Proxy],
 ) -> Result<DecodedConnect, DialError> {
     if timeout.is_zero() {
         return Err(DialError::Timeout(timeout));
@@ -596,6 +699,8 @@ async fn control_connect(
             &body.to_string(),
             &realm.tls_settings,
             tls_client,
+            hops,
+            timeout,
         ),
     )
     .await
@@ -647,6 +752,16 @@ fn urlencode_path(value: &str) -> String {
     out
 }
 
+fn control_stream_via<'a>(
+    hops: &'a [&'a Proxy],
+    target: &'a Target,
+    timeout: Duration,
+    tls: &'a ClientTls,
+) -> Pin<Box<dyn Future<Output = Result<super::BoxStream, DialError>> + Send + 'a>> {
+    // A Realm control stream can be carried by another Hysteria2 outbound.
+    Box::pin(super::connect_via_hops(hops, target, timeout, tls))
+}
+
 async fn http_post(
     url: &ControlUrl,
     path: &str,
@@ -654,43 +769,51 @@ async fn http_post(
     body: &str,
     settings: &crate::proxies::TlsSettings,
     tls_client: &ClientTls,
+    hops: &[&Proxy],
+    timeout: Duration,
 ) -> Result<(u16, Vec<u8>), DialError> {
-    let stream = connect_tcp(&url.host, url.port).await?;
-    let mut stream: Box<dyn super::Stream> = if url.tls {
-        // The control client speaks HTTP/1.1. The pinned HTTP client enables
-        // h2 as well; this path only offers h2 when the block explicitly asks
-        // for it, and refuses a server that then selects it instead of
-        // speaking a protocol it does not implement.
+    let target = Target {
+        host: url.host.clone(),
+        port: url.port,
+    };
+    let host = if url.port == default_port(url.tls) {
+        if url.host.contains(':') {
+            format!("[{}]", url.host)
+        } else {
+            url.host.clone()
+        }
+    } else {
+        target.authority()
+    };
+    let stream: super::BoxStream = if hops.is_empty() {
+        Box::new(connect_tcp(&url.host, url.port).await?)
+    } else {
+        control_stream_via(hops, &target, timeout, tls_client).await?
+    };
+    let mut stream: super::BoxStream = if url.tls {
         let mut settings = settings.clone();
         if settings.alpn.is_empty() {
-            settings.alpn = vec!["http/1.1".to_string()];
+            settings.alpn = vec!["h2".to_string(), "http/1.1".to_string()];
         }
-        let stream = tls::wrap(stream, &url.host, &settings, tls_client)
+        let stream = tls::wrap_stream(stream, &url.host, &settings, tls_client)
             .await
             .map_err(|source| DialError::Handshake {
                 protocol: "hysteria2 realm control tls",
                 source,
             })?;
-        let protocol = stream
-            .get_ref()
-            .1
-            .alpn_protocol()
-            .map(|value| value.to_vec())
-            .unwrap_or_default();
-        if !protocol.is_empty() && protocol != b"http/1.1" {
-            return Err(handshake(format!(
-                "control server negotiated ALPN {:?}; only HTTP/1.1 is implemented",
-                String::from_utf8_lossy(&protocol)
-            )));
+        match stream.get_ref().1.alpn_protocol() {
+            Some(b"h2") => return http2_post(stream, &host, path, token, body).await,
+            None | Some(b"http/1.1") => {}
+            Some(protocol) => {
+                return Err(handshake(format!(
+                    "unsupported realm control ALPN {:?}",
+                    String::from_utf8_lossy(protocol),
+                )))
+            }
         }
         Box::new(stream)
     } else {
-        Box::new(stream)
-    };
-    let host = if url.port == default_port(url.tls) {
-        url.host.clone()
-    } else {
-        format!("{}:{}", url.host, url.port)
+        stream
     };
     let mut request = format!(
         "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -728,6 +851,58 @@ async fn http_post(
         }
     }
     parse_http_response(&response)
+}
+
+async fn http2_post(
+    stream: impl AsyncReadExt + AsyncWriteExt + Unpin,
+    host: &str,
+    path: &str,
+    token: Option<&str>,
+    body: &str,
+) -> Result<(u16, Vec<u8>), DialError> {
+    let request = http::Request::post(format!("https://{host}{path}"))
+        .header("content-type", "application/json")
+        .header("content-length", body.len());
+    let request = match token {
+        Some(token) => request.header("authorization", format!("Bearer {token}")),
+        None => request,
+    }
+    .body(())
+    .map_err(handshake)?;
+    let (mut sender, connection) = h2::client::handshake(stream).await.map_err(handshake)?;
+    let exchange = async {
+        let (response, mut upload) = sender.send_request(request, false).map_err(handshake)?;
+        upload
+            .send_data(bytes::Bytes::copy_from_slice(body.as_bytes()), true)
+            .map_err(handshake)?;
+        let (headers, mut download) = response.await.map_err(handshake)?.into_parts();
+        let mut response = Vec::new();
+        while let Some(chunk) = download.data().await {
+            let chunk = chunk.map_err(handshake)?;
+            if response.len() + chunk.len() > MAX_HTTP_BODY {
+                return Err(handshake("realm control response is too large"));
+            }
+            response.extend_from_slice(&chunk);
+            download
+                .flow_control()
+                .release_capacity(chunk.len())
+                .map_err(handshake)?;
+        }
+        Ok((headers.status.as_u16(), response))
+    };
+    // The request owns the connection driver, so rendezvous cancellation
+    // drops both without a detached HTTP/2 task.
+    tokio::pin!(exchange);
+    tokio::select! {
+        biased;
+        response = &mut exchange => response,
+        result = connection => {
+            result.map_err(handshake)?;
+            // A graceful GOAWAY can finish the driver while the last response
+            // frames are still buffered for the request.
+            exchange.await
+        }
+    }
 }
 
 fn parse_http_response(response: &[u8]) -> Result<(u16, Vec<u8>), DialError> {
@@ -838,8 +1013,8 @@ mod tests {
         assert_eq!(address, "127.0.0.1:1234".parse().unwrap());
     }
 
-    #[test]
-    fn http_responses_decode_content_length_and_chunked_bodies() {
+    #[tokio::test]
+    async fn control_responses_decode_http1_and_http2_bodies() {
         let response = b"HTTP/1.1 204 No Content\r\n\r\n";
         assert_eq!(parse_http_response(response).unwrap().0, 204);
         let chunked =
@@ -848,6 +1023,42 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(body, b"hello");
         assert!(parse_http_response(b"not http").is_err());
+
+        let (client, server) = tokio::io::duplex(8192);
+        let server = tokio::spawn(async move {
+            let mut connection = h2::server::handshake(server).await.unwrap();
+            let (mut request, mut response) = connection.accept().await.unwrap().unwrap();
+            tokio::spawn(async move {
+                assert_eq!(request.uri().path(), "/v1/realm/connect");
+                assert_eq!(request.headers()["authorization"], "Bearer test-token");
+                let mut body = Vec::new();
+                while let Some(data) = request.body_mut().data().await {
+                    body.extend_from_slice(&data.unwrap());
+                }
+                assert_eq!(body, b"{}");
+                let mut send = response
+                    .send_response(http::Response::new(()), false)
+                    .unwrap();
+                send.send_data(bytes::Bytes::from(vec![b'a'; 100_000]), true)
+                    .unwrap();
+            });
+            while connection.accept().await.is_some() {}
+        });
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            http2_post(
+                client,
+                "realm.example",
+                "/v1/realm/connect",
+                Some("test-token"),
+                "{}",
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response, (200, vec![b'a'; 100_000]));
+        server.await.unwrap();
     }
 
     #[test]

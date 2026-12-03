@@ -275,6 +275,11 @@ Two checked-in files describe what the Rust kernel does with the pinned version:
   associations after the application sessions go idle. See
   [the port and association observations](evidence/2026-12-04-hysteria-port-hopping.json).
 
+  The Hysteria2 Realm comparison sends control HTTPS and STUN through a
+  SOCKS5 hop and matches the source observed by STUN to the peer's QUIC
+  source for both application protocols.
+  See [the Realm relay observations](evidence/2026-12-04-hysteria2-realm-dialer.json).
+
   T13 removed the first `sudoku` port, an unlabelled GPL-3.0 derivative of the
   pinned `transport/sudoku`, and kept the clean-room `mieru` client.
   `evidence/t13-a3-sudoku-removal.md` records the deletion inventory, the grep

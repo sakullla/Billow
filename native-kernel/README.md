@@ -929,7 +929,7 @@ identities of the servers are logged as the session exit.
 | `ssh` | password and inline-PEM public-key auth, `private-key-passphrase`, `host-key` pinning, `host-key-algorithms`, one `direct-tcpip` channel per dial; the server socket is dialled by the shared dialer (BasicOption applies) | no | controlled `russh` server (password/key/host-key/basic-option cases); no Mihomo listener exists |
 | `ssr` | stream ciphers (`rc4-md5`, `aes-128/192/256-cfb`, `aes-128/192/256-ctr`, `chacha20`, `chacha20-ietf`, `xchacha20`, `none`), every protocol plugin (`origin`, `auth_sha1_v4`, `auth_aes128_md5`, `auth_aes128_sha1`, `auth_chain_a`, `auth_chain_b`), every obfs plugin (`plain`, `http_simple`, `http_post`, `random_head`, `tls1.2_ticket_auth`, `tls1.2_ticket_fastauth`) | `udp: true`: the pinned `cipher.PacketConn` + `protocol.PacketConn` association (no obfs, as in the pinned outbound). Pinned limit: `auth_aes128_*` datagrams are sealed with the derived user key but opened with the cipher key, so `protocol-param` breaks the UDP path; the UDP cases use no `protocol-param` | pinned Go cipher vectors; the Go plugin peer, which the *pinned* client packages also accept for all 36 protocol/obfs combinations; wrong-password and UDP cases; no Mihomo listener exists |
 | `tuic` | QUIC (`quinn` 0.11, TLS 1.3, ALPN `h3`), v5 `uuid`/`password` authentication via the TLS exporter, v4 `token` authentication, pooled TCP and UoT streams, `ip`/`sni`/`skip-cert-verify`/`disable-sni`/`heartbeat-interval`/`request-timeout` (bounds the auth/Connect stream operations) | QUIC datagrams, QUIC uni streams, addressed UoT v1/v2 | `listeners: type: tuic` (v4/v5 TCP, UDP and wrong credentials); controlled `quinn` peer for the default suite |
-| `hysteria` | QUIC (ALPN `hysteria`), binary control hello (`auth`/`auth-str`, `up`/`down`), one TCP stream per dial, `ports`/`hop-interval` (destination-port rewrite), `obfs` (XPlus), `protocol: wechat`/`wechat-video`, `fast-open`, `client-fingerprint` (rustls approximation); `protocol: faketcp` loads but is refused by name at dial time | `udp: true`: always enabled (the pinned outbound sets `UDP: true`, so a config's `udp` flag is a tolerated no-op); the pinned `udp=1` session is relayed on the mixed and TUN paths, and a `dialer-proxy` chain loads but the association refuses it by name | controlled `quinn` server implementing the pinned `transport/hysteria/core` framing for TCP and the `udp=1` session, pinned Go XPlus vectors, TUN/mixed execution tests (no Mihomo listener exists) |
+| `hysteria` | QUIC (ALPN `hysteria`), binary control hello (`auth`/`auth-str`, `up`/`down`), one TCP stream per dial, `ports`/`hop-interval` (destination-port rewrite), `obfs` (XPlus), `protocol: wechat`/`wechat-video`, `fast-open`, `client-fingerprint` (rustls approximation); `protocol: faketcp` loads but is refused by name at dial time | `udp: true`: always enabled (the pinned outbound sets `UDP: true`, so a config's `udp` flag is a tolerated no-op); the pinned `udp=1` session is relayed on the mixed and TUN paths, and the QUIC server connection supports packet-capable `dialer-proxy` routes | controlled `quinn` server implementing the pinned `transport/hysteria/core` framing for TCP and the `udp=1` session, pinned Go XPlus vectors, TUN/mixed execution tests (no Mihomo listener exists) |
 | `hysteria2` | QUIC (ALPN `h3`), HTTP/3 `POST /auth` (status 233) once per QUIC carrier shared by TCP and UDP, `0x401` TCP request frame with deferred response parsing, `down` (sent as `Hysteria-CC-RX`), `handshake-timeout`, `ports`/`hop-interval` (wrapped `AsyncUdpSocket` port rewrite), `obfs: salamander`/`gecko` (Gecko's 2..8-chunk long-header fragmentation and reassembly), `realm-opts` (control HTTP `/connect`, STUN discovery, HYRLMv1 punching, then QUIC over the punched socket), `up` (negotiated Brutal window and pacing), `udp` (QUIC datagram session: session/packet/fragment header, `host:port` destination per message, `udp-mtu` fragmentation with packet-id reassembly, a 10 s age on incomplete reassembly, mixed and TUN relay), `udp-mtu`, `bbr-profile` (BBR initial-window mapping, profile over `cwnd`) | UDP requires the peer's `Hysteria-UDP` response header and QUIC datagrams. The config's `udp` flag is a tolerated no-op. UDP dials can use packet-capable hops for direct server addresses. | `listeners: type: hysteria2` (users map, salamander/gecko obfs, single-port hop pool), `type: hysteria2-realm` control server + a `realm-opts` listener, wrong password (TCP and UDP), unreachable target, UDP echo (two destinations, 3000-byte fragmented datagram) |
 | `mieru` | TCP single session: PBKDF2-SHA256 time-salt key, XChaCha20-Poly1305 implicit nonce with the user hint, 32-byte metadata, session/data segments, a five-second `ackClientToServer` heartbeat, `port`/`port-range`, `handshake-mode` | no | `listeners: type: mieru` (transport TCP, users map), wrong password, closed peer port, port range, idle session across the heartbeat |
 | `sudoku` | table-driven obfuscation: key-derived 4x4 Sudoku table, KIP X25519 + HKDF handshake, record layer (chacha20-poly1305 / aes-128-gcm / none with epoch keys and sequence validation), legacy HTTP mask, pure and packed downlink, `table-type` (entropy/ascii/directional), `custom-table(s)` rotation, `padding-min/max`, `path-root`, `multiplex: on` session mux, `dialer-proxy` through a SOCKS5 hop (**GPL-3.0-derived translation**) | no: `udp: true` (UoT) rejected at load | `listeners: type: sudoku` (default, no mask, ascii + packed downlink, directional, custom table, table rotation, aes-128-gcm, none, private/public key material, two-stream and concurrent session mux, a `dialer-proxy` chain through a recording SOCKS5 hop, `multiplex: on` over that chain, wrong key, mismatched table type); pinned Go codec differential in `tool/kernel-compat/peers/sudoku-vectors` |
@@ -980,8 +980,9 @@ can use SOCKS5, HTTP CONNECT or Shadowsocks, and the exit can also use Sudoku.
 For native datagrams, the implemented chained transports require a single
 SOCKS5 UDP relay. Some UDP-over-TCP transports have separate stream support.
 For a dynamically selected member, the transport checks the selected path
-before dialing. Hysteria v1, Hysteria2 and TUIC load their configured chain and
-currently fail a chained QUIC association at dial time.
+before dialing. Hysteria v1, Hysteria2, TUIC and ShadowQUIC can traverse
+packet-capable dialer hops. Hysteria2 Realm uses the selected dialer for both
+its TCP control stream and its UDP association for STUN, punching and QUIC.
 
 ### UDP
 
@@ -998,14 +999,14 @@ is evaluated by the same rule set as TCP before it is forwarded. Per family:
 | `vless` with `udp: true` | XUDP mux frames (default) or packet-addr records over the TLS/WS stream |
 | `anytls` with `udp: true` | UoT v2 over a dedicated AnyTLS stream per destination; the server connection follows the single-SOCKS5 `dialer-proxy` hop like TCP |
 | `vmess` with `udp: true` | plain `command 2` (one association per destination), packet-addr or XUDP, one record per datagram; the server connection follows the single-SOCKS5 `dialer-proxy` hop like TCP |
-| `hysteria` / `hysteria2` | QUIC datagram session (pinned `udp=1` session id / HTTP/3 session and fragment headers), always enabled like the pinned outbound (a config's `udp` flag is a tolerated no-op); a `dialer-proxy` chain loads but the association refuses it by name |
-| `tuic` | QUIC datagram session (`native` Packet / `quic` uni-stream relay) or `udp-over-stream` v1/v2. UoT packets carry their destination in each frame, and ordinary SOCKS5 UDP routing shares a stream for destinations using the same selected outbound. TUIC associations refuse a `dialer-proxy` chain by name at dial time |
+| `hysteria` / `hysteria2` | QUIC datagram session (pinned `udp=1` session id / HTTP/3 session and fragment headers), always enabled like the pinned outbound (a config's `udp` flag is a tolerated no-op); the QUIC server connection supports packet-capable `dialer-proxy` routes |
+| `tuic` | QUIC datagram session (`native` Packet / `quic` uni-stream relay) or `udp-over-stream` v1/v2. UoT packets carry their destination in each frame, and ordinary SOCKS5 UDP routing shares a stream for destinations using the same selected outbound. TUIC's QUIC server connection supports packet-capable `dialer-proxy` routes |
 | `ss` with `udp: true, udp-over-tcp: true` | sing UoT v1 by default or explicit v2, with the packet address carried in each frame. Ordinary SOCKS5 UDP routing shares a stream for destinations using the same selected outbound |
 | `http` | **no association**: `udp: true` is not an http option |
 
 `vless`, `anytls`, `vmess`, `hysteria` and `hysteria2` UDP are implemented as
-above (the Hysteria families' QUIC associations are relayed on both the mixed
-and TUN paths, and refuse a `dialer-proxy` chain by name).
+above. The Hysteria families support these QUIC associations on both the mixed
+and TUN paths.
 `gost-relay` and the mesh families are still missing a TUN transport even
 though `udp_enabled()` says yes; that path-specific gap is registered for T28.
 Fragmented datagrams (`FRAG != 0`) are dropped. Destination names follow the
@@ -1280,10 +1281,10 @@ server's `Hysteria-CC-RX` response, with BBR on `auto`), `udp` (the pinned QUIC 
 with `udp-mtu` bounding both the initial path MTU and per-message
 fragmentation, and a 10 s age on incomplete fragment reassembly like the
 pinned defragger), and `bbr-profile` (mapped to the BBR initial window, a recorded
-approximation that takes precedence over `cwnd`); `ech-opts` stays named, and a
-a Hysteria v1/Hysteria2/TUIC `dialer-proxy` chain loads but is refused by name
-when its UDP association is dialled (the configuration, including its TCP use,
-is never rejected). BBR with `cwnd` and the receive windows are applied. `mieru` rejects `transport: UDP`,
+approximation that takes precedence over `cwnd`); `ech-opts` is rejected by
+name. Realm control supports HTTP/1.1 and ALPN HTTP/2. A Realm dialer needs
+TCP and an addressed UDP association that can send to both the STUN server
+and the discovered peer. `mieru` rejects `transport: UDP`,
 `udp: true`, the multiplexing levels (one session per underlay) and
 `traffic-pattern` (padding/nonce/low-entropy shaping). `sudoku` rejects
 `udp: true` (the UDP-over-TCP/UoT association) and the HTTP tunnel modes

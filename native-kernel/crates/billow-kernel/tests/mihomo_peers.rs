@@ -3058,23 +3058,17 @@ fn realm_listeners(
     )
 }
 
-/// The realm `fingerprint` is the SHA-256 of the control certificate. A
-/// matching pin accepts the self-signed control certificate even with
-/// `skip-cert-verify: true` (the pinned `GetTLSConfig` installs the fingerprint
-/// verifier first and then sets InsecureSkipVerify), so the pin is not lost to
-/// the insecure flag.
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
 #[test]
-fn hysteria2_realm_fingerprint_pins_the_control_certificate_through_mihomo() {
+fn hysteria2_realm_enforces_the_control_certificate_pin() {
     let Some(certs) = cert_dir() else {
-        skip(
-            "hysteria2-realm-pin",
-            "provide the openssl CLI or KC_CERT_DIR with cert.pem/key.pem",
-        );
+        skip("hysteria2-realm-pin", "provide openssl or KC_CERT_DIR");
         return;
     };
     let pin = certificate_pin(&certs);
-    let stun = common::stun_server();
+    let wrong_pin = "00".repeat(32);
+    let stun_server = common::stun_server();
+    let stun = stun_server.port;
     let control_port = free_port();
     let realm_port = free_port();
     let token = "realm-token";
@@ -3083,196 +3077,138 @@ fn hysteria2_realm_fingerprint_pins_the_control_certificate_through_mihomo() {
     let rule = format!("DST-PORT,{control_port},DIRECT\n  - MATCH,sink-http");
     with_quic_peer_rule("hysteria2-realm-pin", &listeners, &rule, |sink, mihomo| {
         wait_realm_registered(mihomo);
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: {realm_port}, password: \"{HYSTERIA2_PASSWORD}\", skip-cert-verify: true, realm-opts: {{enable: true, server-url: \"https://127.0.0.1:{control_port}\", skip-cert-verify: true, fingerprint: '{pin}', token: \"{token}\", realm-id: \"{realm_id}\", stun-servers: [\"127.0.0.1:{stun}\"]}}}}\n"
-        ));
-        let marker = "marker-hysteria2-realm-pin-through-mihomo";
-        let status = connect_while(
-            running.proxy,
-            &format!("127.0.0.1:{}", sink.port),
-            marker.as_bytes(),
-            || expect_marker("hysteria2-realm-pin", sink, marker),
-        );
-        assert_eq!(status, "HTTP/1.1 200 Connection Established");
+        for (pin, accepted) in [(&wrong_pin, false), (&pin, true)] {
+            let (running, _) = start_kernel(&format!(
+                "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: {realm_port}, password: '{HYSTERIA2_PASSWORD}', skip-cert-verify: true, realm-opts: {{enable: true, server-url: 'https://127.0.0.1:{control_port}', skip-cert-verify: true, fingerprint: '{pin}', token: '{token}', realm-id: '{realm_id}', stun-servers: ['127.0.0.1:{stun}']}}}}\n"
+            ));
+            expect_realm_control_outcome(&running, sink, "hysteria2-realm-pin", accepted);
+        }
     });
 }
 
-/// A pin that does not match the control certificate must abort the control
-/// TLS handshake before the realm request is made.
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
 #[test]
-fn hysteria2_realm_wrong_fingerprint_never_reaches_the_sink() {
-    let stun = common::stun_server();
-    let control_port = free_port();
-    let realm_port = free_port();
-    let token = "realm-token";
-    let realm_id = "billow";
-    let wrong = "00".repeat(32);
-    let listeners = realm_listeners(control_port, realm_port, token, realm_id, stun, "", "");
-    let rule = format!("DST-PORT,{control_port},DIRECT\n  - MATCH,sink-http");
-    with_quic_peer_rule(
-        "hysteria2-realm-wrong-pin",
-        &listeners,
-        &rule,
-        |sink, mihomo| {
-            wait_realm_registered(mihomo);
-            let (running, _) = start_kernel(&format!(
-                "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: {realm_port}, password: \"{HYSTERIA2_PASSWORD}\", skip-cert-verify: true, realm-opts: {{enable: true, server-url: \"https://127.0.0.1:{control_port}\", skip-cert-verify: true, fingerprint: '{wrong}', token: \"{token}\", realm-id: \"{realm_id}\", stun-servers: [\"127.0.0.1:{stun}\"]}}}}\n"
-            ));
-            let (status, _) = connect(
-                running.proxy,
-                &format!("127.0.0.1:{}", sink.port),
-                b"must-not-arrive",
-            );
-            assert_eq!(
-                status, "HTTP/1.1 502 Bad Gateway",
-                "the control certificate does not match the pin, so the realm dial fails"
-            );
-            expect_not_reached("hysteria2-realm-wrong-pin", sink);
-        },
-    );
-}
-
-/// The control server can require a client certificate; the realm block must
-/// load `certificate`/`private-key` and the control TLS must present it.
-#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
-#[test]
-fn hysteria2_realm_client_certificate_authenticates_to_the_control_server() {
+fn hysteria2_realm_requires_the_configured_control_client_certificate() {
     let Some(certs) = cert_dir() else {
-        skip(
-            "hysteria2-realm-client-cert",
-            "provide the openssl CLI or KC_CERT_DIR with cert.pem/key.pem",
-        );
+        skip("hysteria2-realm-client-cert", "provide openssl or KC_CERT_DIR");
         return;
     };
-    let stun = common::stun_server();
-    let control_port = free_port();
-    let realm_port = free_port();
-    let token = "realm-token";
-    let realm_id = "billow";
-    // `require-any` asks for a client certificate without a CA to verify it,
-    // so the peer's self-signed pair is enough for both sides.
-    let listeners = realm_listeners(
-        control_port,
-        realm_port,
-        token,
-        realm_id,
-        stun,
-        ", client-auth-type: require-any",
-        ", certificate: CERT, private-key: KEY",
-    );
-    let cert_path = certs.join("cert.pem");
-    let key_path = certs.join("key.pem");
-    let rule = format!("DST-PORT,{control_port},DIRECT\n  - MATCH,sink-http");
-    with_quic_peer_rule(
-        "hysteria2-realm-client-cert",
-        &listeners,
-        &rule,
-        |sink, mihomo| {
-            wait_realm_registered(mihomo);
-            let (running, _) = start_kernel(&format!(
-                "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: {realm_port}, password: \"{HYSTERIA2_PASSWORD}\", skip-cert-verify: true, realm-opts: {{enable: true, server-url: \"https://127.0.0.1:{control_port}\", skip-cert-verify: true, certificate: '{}', private-key: '{}', token: \"{token}\", realm-id: \"{realm_id}\", stun-servers: [\"127.0.0.1:{stun}\"]}}}}\n",
-                cert_path.display(),
-                key_path.display()
-            ));
-            let marker = "marker-hysteria2-realm-client-cert-through-mihomo";
-            let status = connect_while(
-                running.proxy,
-                &format!("127.0.0.1:{}", sink.port),
-                marker.as_bytes(),
-                || expect_marker("hysteria2-realm-client-cert", sink, marker),
-            );
-            assert_eq!(status, "HTTP/1.1 200 Connection Established");
-        },
-    );
-}
-
-/// Without a client certificate the control TLS handshake is rejected.
-#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
-#[test]
-fn hysteria2_realm_without_the_required_client_certificate_never_reaches_the_sink() {
-    let stun = common::stun_server();
+    let stun_server = common::stun_server();
+    let stun = stun_server.port;
     let control_port = free_port();
     let realm_port = free_port();
     let token = "realm-token";
     let realm_id = "billow";
     let listeners = realm_listeners(
-        control_port,
-        realm_port,
-        token,
-        realm_id,
-        stun,
+        control_port, realm_port, token, realm_id, stun,
         ", client-auth-type: require-any",
         ", certificate: CERT, private-key: KEY",
     );
+    let identity = format!(
+        ", certificate: '{}', private-key: '{}'",
+        certs.join("cert.pem").display(),
+        certs.join("key.pem").display(),
+    );
     let rule = format!("DST-PORT,{control_port},DIRECT\n  - MATCH,sink-http");
-    with_quic_peer_rule(
-        "hysteria2-realm-no-client-cert",
-        &listeners,
-        &rule,
-        |sink, mihomo| {
-            wait_realm_registered(mihomo);
+    with_quic_peer_rule("hysteria2-realm-client-cert", &listeners, &rule, |sink, mihomo| {
+        wait_realm_registered(mihomo);
+        for (identity, accepted) in [("", false), (identity.as_str(), true)] {
             let (running, _) = start_kernel(&format!(
-                "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: {realm_port}, password: \"{HYSTERIA2_PASSWORD}\", skip-cert-verify: true, realm-opts: {{enable: true, server-url: \"https://127.0.0.1:{control_port}\", skip-cert-verify: true, token: \"{token}\", realm-id: \"{realm_id}\", stun-servers: [\"127.0.0.1:{stun}\"]}}}}\n"
+                "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: {realm_port}, password: '{HYSTERIA2_PASSWORD}', skip-cert-verify: true, realm-opts: {{enable: true, server-url: 'https://127.0.0.1:{control_port}', skip-cert-verify: true, token: '{token}', realm-id: '{realm_id}', stun-servers: ['127.0.0.1:{stun}']{identity}}}}}\n"
             ));
-            let (status, _) = connect(
-                running.proxy,
-                &format!("127.0.0.1:{}", sink.port),
-                b"must-not-arrive",
-            );
-            assert_eq!(
-                status, "HTTP/1.1 502 Bad Gateway",
-                "the control server requires a client certificate and none is configured"
-            );
-            expect_not_reached("hysteria2-realm-no-client-cert", sink);
-        },
-    );
-}
-
-#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
-#[test]
-fn hysteria2_realm_reaches_the_receiving_side_through_mihomo() {
-    let stun = common::stun_server();
-    let control_port = free_port();
-    let realm_port = free_port();
-    let token = "realm-token";
-    let realm_id = "billow";
-    // The pinned `hysteria2-realm` listener is the control server; the pinned
-    // `hysteria2` listener with `realm-opts` registers to it and answers a
-    // punch event. Both discover their mapped address from the loopback STUN
-    // server, so the punched QUIC connection is the same code path a real
-    // deployment takes (control HTTP + STUN + punch, then QUIC to the peer).
-    let listeners = format!(
-        "  - {{name: realm-control, type: hysteria2-realm, listen: 127.0.0.1, port: {control_port}, certificate: CERT, private-key: KEY, token: \"{token}\"}}\n  - {{name: in-hysteria2, type: hysteria2, listen: 127.0.0.1, port: {realm_port}, certificate: CERT, private-key: KEY, users: {{alice: \"{HYSTERIA2_PASSWORD}\"}}, realm-opts: {{enable: true, server-url: \"https://127.0.0.1:{control_port}\", skip-cert-verify: true, token: \"{token}\", realm-id: \"{realm_id}\", stun-servers: [\"127.0.0.1:{stun}\"]}}}}\n"
-    );
-    // The realm server's own control HTTP must go DIRECT (otherwise the
-    // `MATCH,sink-http` rule would send it to the test sink); forwarded target
-    // traffic keeps the HTTP sink so it answers the tunnel handshake.
-    let rule = format!("DST-PORT,{control_port},DIRECT\n  - MATCH,sink-http");
-    with_quic_peer_rule("hysteria2-realm", &listeners, &rule, |sink, mihomo| {
-        // Registration happens after the listener binds; the control answers
-        // `realm_not_found` until then.
-        let mut registered = false;
-        for _ in 0..200 {
-            let log = mihomo.log();
-            if log.contains("re-registered with control") || log.contains("registered realm=") {
-                registered = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
+            expect_realm_control_outcome(&running, sink, "hysteria2-realm-client-cert", accepted);
         }
-        assert!(registered, "the pinned realm server did not register: {}", mihomo.log());
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: {realm_port}, password: \"{HYSTERIA2_PASSWORD}\", skip-cert-verify: true, realm-opts: {{enable: true, server-url: \"https://127.0.0.1:{control_port}\", skip-cert-verify: true, token: \"{token}\", realm-id: \"{realm_id}\", stun-servers: [\"127.0.0.1:{stun}\"]}}}}\n"
-        ));
-        let marker = "marker-hysteria2-realm-through-mihomo";
-        let status = connect_while(
+    });
+}
+
+fn expect_realm_control_outcome(running: &Running, sink: &Sink, marker: &str, accepted: bool) {
+    let target = format!("127.0.0.1:{}", sink.port);
+    if accepted {
+        let status = connect_while(running.proxy, &target, marker.as_bytes(), || {
+            expect_marker(marker, sink, marker);
+        });
+        assert_eq!(status, "HTTP/1.1 200 Connection Established");
+    } else {
+        let (status, _) = connect(running.proxy, &target, b"must-not-arrive");
+        assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
+        expect_not_reached(marker, sink);
+    }
+}
+
+#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
+#[test]
+fn hysteria2_realm_carries_tcp_and_udp_through_a_socks5_hop() {
+    let stun_server = common::stun_server();
+    let stun = stun_server.port;
+    let control_port = free_port();
+    let realm_port = free_port();
+    let hop_port = free_port();
+    let token = "realm-token";
+    let realm_id = "billow";
+    let listeners = realm_listeners(control_port, realm_port, token, realm_id, stun, "", "");
+    let rule = format!("DST-PORT,{control_port},DIRECT\n  - NETWORK,udp,DIRECT\n  - MATCH,sink-http");
+    with_quic_peer_rule("hysteria2-realm-hop", &listeners, &rule, |sink, mihomo| {
+        wait_realm_registered(mihomo);
+        let hop = start_mihomo(
+            mihomo_bin().unwrap(),
+            cert_dir().unwrap(),
+            sink.port,
+            &format!("  - {{name: realm-hop, type: mixed, listen: 127.0.0.1, port: {hop_port}}}\n"),
+            "MATCH,DIRECT",
+            None,
+        ).expect("SOCKS5 hop starts");
+        let proxies = format!(
+            "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: {realm_port}, password: '{HYSTERIA2_PASSWORD}', skip-cert-verify: true, dialer-proxy: hop, realm-opts: {{enable: true, server-url: 'https://127.0.0.1:{control_port}', skip-cert-verify: true, token: '{token}', realm-id: '{realm_id}', stun-servers: ['127.0.0.1:{stun}']}}}}\n  - {{name: hop, type: socks5, server: 127.0.0.1, port: {hop_port}, udp: true}}\n"
+        );
+        let (running, _) = start_kernel(&proxies);
+        let marker = "hysteria2-realm-hop-tcp";
+        let (status, _, stream) = connect_keep(
             running.proxy,
             &format!("127.0.0.1:{}", sink.port),
             marker.as_bytes(),
-            || expect_marker("hysteria2-realm", sink, marker),
         );
-        assert_eq!(status, "HTTP/1.1 200 Connection Established");
+        let log = || format!("relay log:\n{}", hop.log());
+        assert_eq!(status, "HTTP/1.1 200 Connection Established", "{}", log());
+        expect_marker("hysteria2-realm-hop", sink, marker);
+
+        let echo = UdpEcho::start();
+        let target = SocketAddr::from(([127, 0, 0, 1], echo.port));
+        let (_udp_control, relay) = udp_associate(running.proxy);
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp_exchange_associations(target, &[(&udp, relay, b"hysteria2-realm-hop-udp")]);
+        close_gracefully(stream.unwrap());
+
+        let logged = hop.log();
+        let routed = |network, port| {
+            let destination = format!("--> 127.0.0.1:{port} ");
+            logged.lines().filter(|line| line.contains(network) && line.contains(&destination)).count()
+        };
+        assert_eq!(routed("[TCP]", control_port), 1, "{}", log());
+        assert!(routed("[UDP]", stun) > 0, "{}", log());
+        // The relay logs a UDP flow only for its first destination. Match
+        // the peer's QUIC source to the address that the STUN fixture
+        // observed, excluding the peer's own STUN request.
+        let sources = stun_server.sources.lock().unwrap();
+        let from_relay: Vec<_> = sources.iter().filter(|source| source.port() != realm_port).collect();
+        assert_eq!(from_relay.len(), 1, "{sources:?}");
+        let peer_log = mihomo.log();
+        let tcp_from_relay = format!("[TCP] {} --> 127.0.0.1:{} ", from_relay[0], sink.port);
+        let udp_from_relay = format!("[UDP] {} --> {target} ", from_relay[0]);
+        assert!(peer_log.contains(&tcp_from_relay), "{peer_log}");
+        assert!(peer_log.contains(&udp_from_relay), "{peer_log}");
+        drop(sources);
+
+        let unavailable = free_port();
+        let blocked = proxies.replace(&format!("port: {hop_port},"), &format!("port: {unavailable},"));
+        let (blocked, _) = start_kernel(&blocked);
+        let accepted = sink.accepted.load(Ordering::Relaxed);
+        let (status, _) = connect(
+            blocked.proxy,
+            &format!("127.0.0.1:{}", sink.port),
+            b"must-not-bypass-hop",
+        );
+        assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
+        assert_eq!(sink.accepted.load(Ordering::Relaxed), accepted);
     });
 }
 

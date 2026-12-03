@@ -1,0 +1,48 @@
+{
+  "baselineRustCommit": "7a4e9f3a3d212f835fa009d8534c5b5efc22b3bb",
+  "candidateRustBuild": "debug CLI with desktop-tun enabled",
+  "referenceMihomo": "v1.19.34",
+  "platform": "macOS-27.0-arm64-arm-64bit-Mach-O",
+  "method": [
+    "A pinned Hysteria2 peer registered with a local pinned Realm server. Both clients contacted them through an independent Mihomo SOCKS5 relay, and TCP and UDP payloads were echoed by separate loopback application sinks.",
+    "The relay logs whether it transported the Realm TCP connection and STUN UDP flow. The STUN fixture records its observed source port; the Hysteria2 peer logs the QUIC source from which it received the application TCP and UDP flows.",
+    "The Rust and Mihomo clients each used one pair of relay paths and one observed STUN egress address for both application flows."
+  ],
+  "binarySha256": {
+    "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+    "before": "9e1c9bcb5b15d52a06375616150728c7ed2ed85610389e3471e156a5ebb4e0ea",
+    "after": "d42a788a8da0151688de097d42590473d1f2db440afaa7011b7023c0fd360b85"
+  },
+  "samples": {
+    "mihomo": {
+      "tcpEcho": true,
+      "udpEcho": true,
+      "controlTcpViaRelay": 1,
+      "stunUdpViaRelay": 1,
+      "stunSourcePorts": [
+        59340
+      ],
+      "bothPeersUseStunSource": true
+    },
+    "before": {
+      "tcpEcho": false,
+      "udpEcho": false,
+      "tcpError": "bytearray(b'\\x05\\x01\\x00\\x01')",
+      "udpError": "timed out",
+      "controlTcpViaRelay": 0,
+      "stunUdpViaRelay": 0,
+      "stunSourcePorts": [],
+      "bothPeersUseStunSource": false
+    },
+    "after": {
+      "tcpEcho": true,
+      "udpEcho": true,
+      "controlTcpViaRelay": 1,
+      "stunUdpViaRelay": 1,
+      "stunSourcePorts": [
+        64736
+      ],
+      "bothPeersUseStunSource": true
+    }
+  }
+}

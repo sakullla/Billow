@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use billow_kernel::{Kernel, Limits};
-use common::{free_port, socks5_connect};
+use common::socks5_connect;
 use quinn::crypto::rustls::QuicServerConfig;
 use rustls::pki_types::CertificateDer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -235,12 +235,12 @@ async fn spawn_tuic_peer(
     password: &'static str,
     cert: Cert,
 ) -> (u16, Log, Arc<Mutex<Vec<quinn::Connection>>>) {
-    let port = free_udp_port();
     let endpoint = quinn::Endpoint::server(
         server_config(&cert, b"h3"),
-        SocketAddr::from(([127, 0, 0, 1], port)),
+        SocketAddr::from(([127, 0, 0, 1], 0)),
     )
     .expect("QUIC server endpoint");
+    let port = endpoint.local_addr().unwrap().port();
     let log: Log = Arc::new(Mutex::new(Vec::new()));
     let log_task = log.clone();
     let carriers = Arc::new(Mutex::new(Vec::new()));
@@ -399,12 +399,12 @@ async fn spawn_tuic_v4_peer(
     reject_connect: bool,
     cert: Cert,
 ) -> (u16, Log) {
-    let port = free_udp_port();
     let endpoint = quinn::Endpoint::server(
         server_config(&cert, b"h3"),
-        SocketAddr::from(([127, 0, 0, 1], port)),
+        SocketAddr::from(([127, 0, 0, 1], 0)),
     )
     .expect("QUIC server endpoint");
+    let port = endpoint.local_addr().unwrap().port();
     let log: Log = Arc::new(Mutex::new(Vec::new()));
     let log_task = log.clone();
     tokio::spawn(async move {
@@ -520,15 +520,23 @@ fn limits() -> Limits {
     }
 }
 
-fn start_kernel(peer_port: u16, password: &str) -> Kernel {
-    let yaml = format!(
-        "mixed-port: {}\nlog-level: warn\nprofile: {{store-selected: false}}\nproxies:\n  - {{name: t1, type: tuic, server: 127.0.0.1, port: {peer_port}, uuid: {UUID}, password: {password}, skip-cert-verify: true}}\nrules:\n  - MATCH,t1\n",
-        free_port()
-    );
-    let (kernel, warnings) = Kernel::start_from_yaml(&yaml, None, limits())
-        .unwrap_or_else(|e| panic!("kernel rejected TUIC config: {e}\n{yaml}"));
+fn start_quic_kernel(yaml: &str, limits: Limits) -> Kernel {
+    let mut loaded = billow_kernel::load_config(yaml, "quic-peer.yaml")
+        .unwrap_or_else(|error| panic!("QUIC test config: {error}\n{yaml}"));
+    // Bind inside the kernel. Releasing a probed port before start lets
+    // another test's connection claim it.
+    loaded.config.override_mixed_port(0);
+    let (kernel, warnings) = Kernel::start_with_yaml(&loaded, None, limits)
+        .unwrap_or_else(|error| panic!("QUIC test kernel start: {error}\n{yaml}"));
     assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
     kernel
+}
+
+fn start_kernel(peer_port: u16, password: &str) -> Kernel {
+    let yaml = format!(
+        "log-level: warn\nprofile: {{store-selected: false}}\nproxies:\n  - {{name: t1, type: tuic, server: 127.0.0.1, port: {peer_port}, uuid: {UUID}, password: {password}, skip-cert-verify: true}}\nrules:\n  - MATCH,t1\n"
+    );
+    start_quic_kernel(&yaml, limits())
 }
 
 async fn roundtrip(kernel: &Kernel, host: &str, port: u16, payload: &[u8]) -> io::Result<Vec<u8>> {
@@ -707,13 +715,9 @@ async fn tuic_v5_wrong_password_fails_without_forwarding() {
 
 fn start_tuic_v4_kernel(peer_port: u16, token: &str, fast_open: bool) -> Kernel {
     let yaml = format!(
-        "mixed-port: {}\nlog-level: warn\nprofile: {{store-selected: false}}\nproxies:\n  - {{name: t1, type: tuic, server: 127.0.0.1, port: {peer_port}, token: {token}, skip-cert-verify: true, fast-open: {fast_open}}}\nrules:\n  - MATCH,t1\n",
-        free_port()
+        "log-level: warn\nprofile: {{store-selected: false}}\nproxies:\n  - {{name: t1, type: tuic, server: 127.0.0.1, port: {peer_port}, token: {token}, skip-cert-verify: true, fast-open: {fast_open}}}\nrules:\n  - MATCH,t1\n"
     );
-    let (kernel, warnings) = Kernel::start_from_yaml(&yaml, None, limits())
-        .unwrap_or_else(|e| panic!("kernel rejected TUIC v4 config: {e}\n{yaml}"));
-    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
-    kernel
+    start_quic_kernel(&yaml, limits())
 }
 
 #[tokio::test]
@@ -960,13 +964,9 @@ async fn serve_hysteria_session(
 
 fn start_hysteria_kernel(peer_port: u16, auth: &str, extra: &str) -> Kernel {
     let yaml = format!(
-        "mixed-port: {}\nlog-level: warn\nprofile: {{store-selected: false}}\nproxies:\n  - {{name: h1, type: hysteria, server: 127.0.0.1, port: {peer_port}, up: 50 Mbps, down: 50 Mbps, auth-str: \"{auth}\", skip-cert-verify: true{extra}}}\nrules:\n  - MATCH,h1\n",
-        free_port()
+        "log-level: warn\nprofile: {{store-selected: false}}\nproxies:\n  - {{name: h1, type: hysteria, server: 127.0.0.1, port: {peer_port}, up: 50 Mbps, down: 50 Mbps, auth-str: \"{auth}\", skip-cert-verify: true{extra}}}\nrules:\n  - MATCH,h1\n"
     );
-    let (kernel, warnings) = Kernel::start_from_yaml(&yaml, None, limits())
-        .unwrap_or_else(|e| panic!("kernel rejected hysteria config: {e}\n{yaml}"));
-    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
-    kernel
+    start_quic_kernel(&yaml, limits())
 }
 
 #[tokio::test]
@@ -1168,12 +1168,12 @@ async fn hysteria_v1_requires_valid_rates() {
 // ---------------------------------------------------------------------------
 
 async fn spawn_tuic_blocked_peer(cert: Cert) -> u16 {
-    let port = free_udp_port();
     let endpoint = quinn::Endpoint::server(
         server_config_with_stream_limits(&cert, b"h3", 0, 0),
-        SocketAddr::from(([127, 0, 0, 1], port)),
+        SocketAddr::from(([127, 0, 0, 1], 0)),
     )
     .expect("QUIC server endpoint");
+    let port = endpoint.local_addr().unwrap().port();
     tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
             tokio::spawn(async move {
@@ -1191,12 +1191,9 @@ async fn tuic_v5_request_timeout_bounds_stream_open() {
     let cert = make_cert("tuic-timeout");
     let peer_port = spawn_tuic_blocked_peer(cert).await;
     let yaml = format!(
-        "mixed-port: {}\nlog-level: warn\nprofile: {{store-selected: false}}\nproxies:\n  - {{name: t1, type: tuic, server: 127.0.0.1, port: {peer_port}, uuid: {UUID}, password: {PASSWORD}, request-timeout: 100, skip-cert-verify: true}}\nrules:\n  - MATCH,t1\n",
-        free_port()
+        "log-level: warn\nprofile: {{store-selected: false}}\nproxies:\n  - {{name: t1, type: tuic, server: 127.0.0.1, port: {peer_port}, uuid: {UUID}, password: {PASSWORD}, request-timeout: 100, skip-cert-verify: true}}\nrules:\n  - MATCH,t1\n"
     );
-    let (mut kernel, warnings) =
-        Kernel::start_from_yaml(&yaml, None, limits()).expect("kernel starts");
-    assert!(warnings.is_empty(), "{warnings:?}");
+    let mut kernel = start_quic_kernel(&yaml, limits());
     let started = std::time::Instant::now();
     let result = socks5_connect(kernel.listen_addr(), "example.com", 443).await;
     let elapsed = started.elapsed();
@@ -1697,12 +1694,12 @@ async fn handle_masque_request(
 }
 
 async fn spawn_masque_peer(mode: MasqueMode, cert: Cert) -> (u16, PeerLog) {
-    let port = free_udp_port();
     let endpoint = quinn::Endpoint::server(
         server_config(&cert, b"h3"),
-        SocketAddr::from(([127, 0, 0, 1], port)),
+        SocketAddr::from(([127, 0, 0, 1], 0)),
     )
     .expect("MASQUE QUIC peer endpoint");
+    let port = endpoint.local_addr().unwrap().port();
     let log: PeerLog = Arc::new(Mutex::new(Vec::new()));
     let shared = log.clone();
     tokio::spawn(async move {
@@ -1756,13 +1753,9 @@ async fn spawn_masque_peer(mode: MasqueMode, cert: Cert) -> (u16, PeerLog) {
 
 fn start_masque_kernel(peer_port: u16, skip_verify: bool, udp: bool) -> Kernel {
     let yaml = format!(
-        "mixed-port: {}\nlog-level: warn\nprofile: {{store-selected: false}}\nproxies:\n  - {{name: mq, type: masque, server: 127.0.0.1, port: {peer_port}, udp: {udp}, skip-cert-verify: {skip_verify}}}\nrules:\n  - MATCH,mq\n",
-        free_port()
+        "log-level: warn\nprofile: {{store-selected: false}}\nproxies:\n  - {{name: mq, type: masque, server: 127.0.0.1, port: {peer_port}, udp: {udp}, skip-cert-verify: {skip_verify}}}\nrules:\n  - MATCH,mq\n"
     );
-    let (kernel, warnings) = Kernel::start_from_yaml(&yaml, None, limits())
-        .unwrap_or_else(|e| panic!("kernel rejected the masque config: {e}\n{yaml}"));
-    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
-    kernel
+    start_quic_kernel(&yaml, limits())
 }
 
 fn masque_udp_associate(proxy: SocketAddr) -> (std::net::TcpStream, std::net::SocketAddr) {
@@ -2905,11 +2898,11 @@ async fn spawn_warp_peer_with(
     tcp_mode: WarpTcpMode,
     cert: Cert,
 ) -> (u16, PeerLog) {
-    let port = free_udp_port();
     let log: PeerLog = Arc::new(Mutex::new(Vec::new()));
     let config = warp_server_config(&cert, &log);
-    let endpoint = quinn::Endpoint::server(config, SocketAddr::from(([127, 0, 0, 1], port)))
+    let endpoint = quinn::Endpoint::server(config, SocketAddr::from(([127, 0, 0, 1], 0)))
         .expect("CONNECT-IP QUIC peer endpoint");
+    let port = endpoint.local_addr().unwrap().port();
     let shared = log.clone();
     tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
@@ -2936,14 +2929,7 @@ fn warp_endpoint_public_key(cert: &Cert) -> String {
 }
 
 fn start_warp_kernel(peer_port: u16, endpoint_key: &str, extra: &str) -> Kernel {
-    let yaml = format!(
-        "mixed-port: {}\nlog-level: warn\nprofile: {{store-selected: false}}\nproxies:\n  - {{name: mq, type: masque, server: 127.0.0.1, port: {peer_port}, udp: true, private-key: '{WARP_TEST_KEY}', public-key: '{endpoint_key}', ip: 172.16.0.2, ipv6: fd00::2{extra}}}\nrules:\n  - MATCH,mq\n",
-        free_port()
-    );
-    let (kernel, warnings) = Kernel::start_from_yaml(&yaml, None, limits())
-        .unwrap_or_else(|e| panic!("kernel rejected the CONNECT-IP config: {e}\n{yaml}"));
-    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
-    kernel
+    start_warp_kernel_with_limits(peer_port, endpoint_key, extra, limits())
 }
 
 fn masque_udp_exchange_v6(
@@ -3239,13 +3225,9 @@ fn start_warp_kernel_with_limits(
     limits: Limits,
 ) -> Kernel {
     let yaml = format!(
-        "mixed-port: {}\nlog-level: warn\nprofile: {{store-selected: false}}\nproxies:\n  - {{name: mq, type: masque, server: 127.0.0.1, port: {peer_port}, udp: true, private-key: '{WARP_TEST_KEY}', public-key: '{endpoint_key}', ip: 172.16.0.2, ipv6: fd00::2{extra}}}\nrules:\n  - MATCH,mq\n",
-        free_port()
+        "log-level: warn\nprofile: {{store-selected: false}}\nproxies:\n  - {{name: mq, type: masque, server: 127.0.0.1, port: {peer_port}, udp: true, private-key: '{WARP_TEST_KEY}', public-key: '{endpoint_key}', ip: 172.16.0.2, ipv6: fd00::2{extra}}}\nrules:\n  - MATCH,mq\n"
     );
-    let (kernel, warnings) = Kernel::start_from_yaml(&yaml, None, limits)
-        .unwrap_or_else(|e| panic!("kernel rejected the CONNECT-IP config: {e}\n{yaml}"));
-    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
-    kernel
+    start_quic_kernel(&yaml, limits)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

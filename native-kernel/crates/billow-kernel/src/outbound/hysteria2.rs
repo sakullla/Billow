@@ -179,11 +179,6 @@ async fn connect_authenticated(
         Duration::from_secs(option.handshake_timeout)
     };
     let (connection, endpoint) = if let Some(realm) = &option.realm {
-        if !hops.is_empty() {
-            return Err(DialError::Chain(
-                "Hysteria2 realm rendezvous over a dialer-proxy is unsupported".into(),
-            ));
-        }
         // The realm rendezvous owns the UDP socket: STUN discovery, the HTTP
         // control exchange and hole punching happen before the same socket
         // carries the QUIC handshake to the returned peer address.
@@ -197,6 +192,7 @@ async fn connect_authenticated(
             &quic_options,
             timeout,
             handshake_timeout,
+            hops,
         ));
         rendezvous.await?
     } else {
