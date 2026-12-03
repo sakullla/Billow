@@ -294,13 +294,17 @@ function groupDetail(types: Record<string, number>): string | undefined {
   return parts.length ? parts.join(' · ') : undefined
 }
 
-export function buildOverview(data: ConfigOverview, options: { android?: boolean } = {}): OverviewSection[] {
+export function buildOverview(data: ConfigOverview, options: { android?: boolean; rust?: boolean } = {}): OverviewSection[] {
   const sections: OverviewSection[] = []
   for (const section of SECTIONS) {
     if (section.desktopOnly && options.android) continue
     const rows: OverviewRow[] = []
     for (const field of section.fields) {
       const value = valueAt(data.effective, field.path)
+      if (options.rust && field.path === 'tun.stack') {
+        rows.push({ path: field.path, label: field.label, value: tr('Rust 内置用户态 IP 协议栈'), source: 'default', to: field.to })
+        continue
+      }
       const { source, before } = sourceOf(data, field.path)
       if (value === undefined && field.fallback == null) continue
       const format = field.format ?? formatValue

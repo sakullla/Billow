@@ -551,6 +551,7 @@ onBeforeUnmount(() => {
         data-testid="retry"
         @click="store.retryLastAction()"
       > {{ tr('重试') }} </button>
+      <button v-if="!connected" type="button" class="btn ghost sm" data-testid="stop-failed-session" :disabled="store.connecting.value" @click="store.disconnect()">{{ tr('停止') }}</button>
       <button type="button" class="btn ghost sm" @click="store.go('logs')">{{ tr('查看日志') }}</button>
     </div>
 
@@ -726,6 +727,7 @@ onBeforeUnmount(() => {
               <span>{{ tr('启用 TUN') }}</span>
             </button>
           </template>
+          <button v-if="!failureText && !connected" type="button" class="btn ghost sm" data-testid="stop-bare-kernel" @click="store.disconnect()">{{ tr('停止') }}</button>
         </div>
 
         <!-- Live traffic: the two rates read as the chart's own scale, one block instead of cards + legend rows. -->

@@ -1264,6 +1264,19 @@ describe('App', () => {
     expect(wrapper.find('[data-testid="status"]').text()).toBe('已连接')
   })
 
+  it('stops a failed launch while the home screen reads disconnected', async () => {
+    const { wrapper, backend } = await mountApp()
+    vi.spyOn(backend, 'connect').mockRejectedValueOnce(new Error('bind 127.0.0.1:7890 failed'))
+    const stop = vi.spyOn(backend, 'disconnect')
+    await wrapper.find('[data-testid="power"]').trigger('click')
+    await settle(1500)
+    await wrapper.find('[data-testid="stop-failed-session"]').trigger('click')
+    await settle(1500)
+    expect(stop).toHaveBeenCalledOnce()
+    expect(wrapper.find('[data-testid="home-failure"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="status"]').text()).toBe('未连接')
+  })
+
   it('retries the failed mode switch with the same mode', async () => {
     const { wrapper, backend } = await mountApp()
     const original = backend.setMode

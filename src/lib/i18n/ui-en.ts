@@ -119,6 +119,11 @@ export const UI_EN: Record<string, string> = {
   '与': 'and',
   '两种写法不能混用，切换后当前内容会被示例替换。需要保留的话，可以先复制出来。':
     'The two styles cannot be mixed; switching replaces the current content with an example. Copy anything you want to keep first.',
+  'Billow Rust 使用内置用户态 IP 协议栈处理 TUN 数据包': 'Billow Rust handles TUN packets with its built-in user-space IP stack',
+  'Rust 内置用户态 IP 协议栈': 'Built-in Rust user-space IP stack',
+  '按路由范围安装系统路由；关闭后需自行配置': 'Install system routes for the configured ranges. Configure routes manually when disabled.',
+  '需要开启自动选择出口网卡；无法检测到物理出口时，TUN 启动失败': 'Requires outbound interface detection. TUN startup fails when no physical outbound interface is found.',
+  '停止': 'Stop',
   '严格路由': 'Strict route',
   '个 ·': ' · ',
   '个代理组 ·': ' proxy groups ·',
