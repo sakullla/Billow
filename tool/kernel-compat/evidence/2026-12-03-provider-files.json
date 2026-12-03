@@ -1,0 +1,460 @@
+{
+  "reference": "Mihomo v1.19.34",
+  "implementation": "9655bdbed840dd405f51ee46f5ea3f54ae118d87",
+  "sources": [
+    "https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/component/resource/fetcher.go",
+    "https://github.com/metacubex/fswatch/blob/v0.1.1/watcher.go"
+  ],
+  "hosts": [
+    "macOS arm64",
+    "iOS 27.0 arm64 Simulator standalone process (no VPN entitlement or device tunnel required for this probe)"
+  ],
+  "sha256": {
+    "reference": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+    "publishedRust014": "685b48409f1778b687e0d7354b61727906fb071c041e2afe52e89ee3b2619cb4",
+    "previousLocal": "494482381e7ecd120d657add453cc539f1aee9186d3f338523bc8e8dea8c9d17",
+    "candidateMac": "274ae85b5a186ffd66980737d76f1df0120de7795c4756ff7523fdcff30964c8",
+    "candidateSimulator": "5eeda515edba3ae28374523fbc25ccd2a46164cee201f49b870ed6ac25d3f415"
+  },
+  "probe": "python3 tool/kernel-compat/provider-files.py <binary> [--mihomo | --ios-simulator <UDID>] [--missing-at-start] [--reload-count 50]",
+  "scenario": "Read the live rule count and group membership. Set the file rule interval to zero and omit the file proxy interval. Replace both files by rename, publish incomplete YAML, delete them, recreate them, then edit in place. The optional missing-at-start case checks both empty registered providers and their first synced file. All file-change checks run without provider PUT calls.",
+  "observations": {
+    "reference": {
+      "atomicReplace": {
+        "state": [
+          2,
+          [
+            "node-2"
+          ]
+        ],
+        "ms": 105
+      },
+      "invalid": [
+        2,
+        [
+          "node-2"
+        ]
+      ],
+      "missing": [
+        2,
+        [
+          "node-2"
+        ]
+      ],
+      "recreated": {
+        "state": [
+          3,
+          [
+            "node-3"
+          ]
+        ],
+        "ms": 114
+      },
+      "inPlace": {
+        "state": [
+          4,
+          [
+            "node-4"
+          ]
+        ],
+        "ms": 114
+      },
+      "initialMissing": [
+        0,
+        []
+      ]
+    },
+    "publishedRust014": {
+      "atomicReplace": {
+        "state": [
+          1,
+          [
+            "node-1"
+          ]
+        ],
+        "ms": 3010
+      },
+      "invalid": [
+        1,
+        [
+          "node-1"
+        ]
+      ],
+      "missing": [
+        1,
+        [
+          "node-1"
+        ]
+      ],
+      "recreated": {
+        "state": [
+          1,
+          [
+            "node-1"
+          ]
+        ],
+        "ms": 3008
+      },
+      "inPlace": {
+        "state": [
+          1,
+          [
+            "node-1"
+          ]
+        ],
+        "ms": 3028
+      }
+    },
+    "previousLocal": {
+      "atomicReplace": {
+        "state": [
+          1,
+          [
+            "node-1"
+          ]
+        ],
+        "ms": 3008
+      },
+      "invalid": [
+        1,
+        [
+          "node-1"
+        ]
+      ],
+      "missing": [
+        1,
+        [
+          "node-1"
+        ]
+      ],
+      "recreated": {
+        "state": [
+          1,
+          [
+            "node-1"
+          ]
+        ],
+        "ms": 3034
+      },
+      "inPlace": {
+        "state": [
+          1,
+          [
+            "node-1"
+          ]
+        ],
+        "ms": 3005
+      }
+    },
+    "candidateMac": {
+      "atomicReplace": {
+        "state": [
+          2,
+          [
+            "node-2"
+          ]
+        ],
+        "ms": 143
+      },
+      "invalid": [
+        2,
+        [
+          "node-2"
+        ]
+      ],
+      "missing": [
+        2,
+        [
+          "node-2"
+        ]
+      ],
+      "recreated": {
+        "state": [
+          3,
+          [
+            "node-3"
+          ]
+        ],
+        "ms": 123
+      },
+      "inPlace": {
+        "state": [
+          4,
+          [
+            "node-4"
+          ]
+        ],
+        "ms": 139
+      },
+      "initialMissing": [
+        0,
+        []
+      ],
+      "reload": {
+        "count": 50,
+        "before": {
+          "fds": 15,
+          "threads": 8,
+          "rssKiB": 18848
+        },
+        "during": [
+          {
+            "reloads": 10,
+            "fds": 15,
+            "threads": 9,
+            "rssKiB": 20064
+          },
+          {
+            "reloads": 20,
+            "fds": 15,
+            "threads": 9,
+            "rssKiB": 20176
+          },
+          {
+            "reloads": 30,
+            "fds": 15,
+            "threads": 9,
+            "rssKiB": 20192
+          },
+          {
+            "reloads": 40,
+            "fds": 15,
+            "threads": 9,
+            "rssKiB": 20192
+          },
+          {
+            "reloads": 50,
+            "fds": 15,
+            "threads": 9,
+            "rssKiB": 20192
+          }
+        ],
+        "afterOneSecond": {
+          "fds": 15,
+          "threads": 9,
+          "rssKiB": 20208
+        },
+        "after": {
+          "fds": 15,
+          "threads": 7,
+          "rssKiB": 20144
+        },
+        "idleSeconds": 12,
+        "update": {
+          "state": [
+            5,
+            [
+              "node-5"
+            ]
+          ],
+          "ms": 134
+        }
+      }
+    },
+    "candidateSimulator": {
+      "atomicReplace": {
+        "state": [
+          2,
+          [
+            "node-2"
+          ]
+        ],
+        "ms": 119
+      },
+      "invalid": [
+        2,
+        [
+          "node-2"
+        ]
+      ],
+      "missing": [
+        2,
+        [
+          "node-2"
+        ]
+      ],
+      "recreated": {
+        "state": [
+          3,
+          [
+            "node-3"
+          ]
+        ],
+        "ms": 133
+      },
+      "inPlace": {
+        "state": [
+          4,
+          [
+            "node-4"
+          ]
+        ],
+        "ms": 138
+      },
+      "initialMissing": [
+        0,
+        []
+      ],
+      "reload": {
+        "count": 50,
+        "before": {
+          "fds": 25,
+          "threads": 6,
+          "rssKiB": 29840
+        },
+        "during": [
+          {
+            "reloads": 10,
+            "fds": 25,
+            "threads": 7,
+            "rssKiB": 30416
+          },
+          {
+            "reloads": 20,
+            "fds": 25,
+            "threads": 7,
+            "rssKiB": 30432
+          },
+          {
+            "reloads": 30,
+            "fds": 25,
+            "threads": 7,
+            "rssKiB": 30432
+          },
+          {
+            "reloads": 40,
+            "fds": 25,
+            "threads": 7,
+            "rssKiB": 30432
+          },
+          {
+            "reloads": 50,
+            "fds": 25,
+            "threads": 7,
+            "rssKiB": 30448
+          }
+        ],
+        "afterOneSecond": {
+          "fds": 25,
+          "threads": 7,
+          "rssKiB": 30448
+        },
+        "after": {
+          "fds": 25,
+          "threads": 6,
+          "rssKiB": 30432
+        },
+        "idleSeconds": 12,
+        "update": {
+          "state": [
+            5,
+            [
+              "node-5"
+            ]
+          ],
+          "ms": 124
+        }
+      }
+    }
+  },
+  "repeatedLatencyMs": {
+    "candidateMac": [
+      {
+        "atomicReplace": 124,
+        "recreated": 139,
+        "inPlace": 140
+      },
+      {
+        "atomicReplace": 143,
+        "recreated": 141,
+        "inPlace": 108
+      },
+      {
+        "atomicReplace": 141,
+        "recreated": 123,
+        "inPlace": 120
+      },
+      {
+        "atomicReplace": 136,
+        "recreated": 120,
+        "inPlace": 143
+      },
+      {
+        "atomicReplace": 123,
+        "recreated": 137,
+        "inPlace": 137
+      }
+    ],
+    "candidateSimulator": [
+      {
+        "atomicReplace": 206,
+        "recreated": 630,
+        "inPlace": 107
+      },
+      {
+        "atomicReplace": 131,
+        "recreated": 639,
+        "inPlace": 125
+      },
+      {
+        "atomicReplace": 135,
+        "recreated": 129,
+        "inPlace": 133
+      },
+      {
+        "atomicReplace": 143,
+        "recreated": 637,
+        "inPlace": 107
+      },
+      {
+        "atomicReplace": 123,
+        "recreated": 133,
+        "inPlace": 107
+      }
+    ]
+  },
+  "reloadMeasurement": "50 full controller config reloads per process. Numeric descriptors via lsof. Threads and resident KiB via ps. Samples at every tenth reload, after another file update, and after 12 seconds of idle time. RSS is a process sample, not a heap leak detector.",
+  "validation": {
+    "nativeRust": {
+      "passed": 549,
+      "ignored": [
+        "outbound::zerotier::tests::identity_generation_satisfies_pow"
+      ],
+      "suites": [
+        "lib",
+        "controller",
+        "groups",
+        "dns",
+        "resources"
+      ],
+      "note": "Includes the real MMDB resource test run separately. DNS certificate fixtures used OpenSSL 3.6.4."
+    },
+    "differentialT24": {
+      "cases": 63,
+      "framingDifferences": 7,
+      "pass": 55,
+      "differ": 0,
+      "unexpected": 0,
+      "skipped": 8,
+      "startupFailed": 0,
+      "skipReason": "Windows TCP owner lookup on a macOS host"
+    },
+    "httpPeriodicRecovery": true,
+    "frontendTestsPassed": 548,
+    "nodeTestsPassed": 58,
+    "frontendBuild": "passed",
+    "checkedRustTargets": [
+      "aarch64-apple-ios (ios-vpn)",
+      "x86_64-pc-windows-gnu (desktop-tun)",
+      "aarch64-linux-android (android-vpn)"
+    ],
+    "macOSPacketTunnel": {
+      "build": "bash tool/ios/build-macos-packet-tunnel.sh",
+      "result": "Built unsigned ARM64 BillowRust.appex and libBillowVPN.dylib. The host bridge smoke test passed. The linked extension imports FSEventStreamCreate and FSEventStreamStart from CoreServices.framework.",
+      "extensionSha256": "3316d8fad6c4574e56be5894b370e02de46f76ff20d10273adc859add329f820"
+    }
+  },
+  "limits": [
+    "No iPhone jetsam, device Packet Tunnel, signed distribution or kernel-wide memory leak claim. Android and Windows paths were cross-checked at compile time."
+  ]
+}
