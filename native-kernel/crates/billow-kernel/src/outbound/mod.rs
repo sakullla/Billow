@@ -45,6 +45,7 @@ pub mod sudoku;
 pub mod ssh;
 pub mod ssr;
 pub mod quic;
+pub(crate) mod quic_pool;
 mod reality;
 mod system_lookup;
 pub mod tls;

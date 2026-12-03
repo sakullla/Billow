@@ -6325,7 +6325,7 @@
       ],
       "rustMapping": {
         "status": "partial",
-        "reason": "TCP and UDP (QUIC datagrams and `udp-over-stream`) are implemented against the pinned listener with an independent JLS random seal and a protocol-level transport; provenance is in tool/kernel-compat/evidence/t15-cleanroom.md. T32 implements the private mihomo Brutal negotiation (`up`/`down`: the extension frame is written on its own stream and the reply is parsed), selects cubic/new_reno/bbr (with `bbr_meta_v1` and `bbr_meta_v2` mapped onto quinn's one BBR sender), applies `cwnd` and maps `bbr-profile` onto the BBR initial window. `zero-rtt` and QUIC `v2` remain named residuals (no JLS session-ticket cache / quinn 0.11 supports v1 only). `dialer-proxy` remains a named residual. T28: the QUIC endpoint applies `interface-name`/`routing-mark`/`ip-version`; `tfo`/`mptcp` are accepted no-ops because the pinned packet dialer cannot apply TCP options to a QUIC UDP socket.",
+        "reason": "TCP and UDP (QUIC datagrams and `udp-over-stream`) are implemented against the pinned listener with an independent JLS random seal and a protocol-level transport; provenance is in tool/kernel-compat/evidence/t15-cleanroom.md. TCP streams and both UDP modes share one authenticated QUIC carrier per route. The optional mihomo extension negotiates Brutal on a background stream and applies the peer receive cap with QUIC send pacing. The client selects cubic/new_reno/bbr (with `bbr_meta_v1` and `bbr_meta_v2` mapped onto quinn's one BBR sender), applies `cwnd` and maps `bbr-profile` onto the BBR initial window. `zero-rtt` and QUIC `v2` remain named residuals (no JLS session-ticket cache / quinn 0.11 supports v1 only). `dialer-proxy` remains a named residual. T28: the QUIC endpoint applies `interface-name`/`routing-mark`/`ip-version`; `tfo`/`mptcp` are accepted no-ops because the pinned packet dialer cannot apply TCP options to a QUIC UDP socket.",
         "options": [
           "alpn",
           "bbr-profile",
@@ -6361,18 +6361,17 @@
           "crates/billow-kernel-cli/tests/cli.rs::process_loads_t15_shadowquic",
           "src/outbound/jls.rs::tests::replay_returns_recorded_bytes_and_the_override",
           "src/outbound/jls.rs::tests::verifies_locked_jls_client_and_server_hellos",
-          "src/outbound/shadowquic.rs::tests::address_round_trip",
+          "src/outbound/shadowquic.rs::tests::address_round_trip_and_invalid_frames",
           "tests/config.rs::shadowquic_transport_options_are_parsed_and_jls_gaps_named",
           "tests/config.rs::t28_tcp_basic_options_reach_the_shared_dialer_families",
-          "tests/mihomo_peers.rs::shadowquic_brutal_and_bbr_profile_reach_the_receiving_side_through_mihomo",
-          "tests/mihomo_peers.rs::shadowquic_outbound_reaches_the_receiving_side_through_mihomo",
-          "tests/mihomo_peers.rs::shadowquic_udp_over_stream_reaches_the_receiving_side_through_mihomo",
-          "tests/mihomo_peers.rs::shadowquic_udp_reaches_the_receiving_side_through_mihomo",
+          "tests/mihomo_peers.rs::shadowquic_tcp_and_both_udp_modes_roundtrip_through_mihomo",
+          "src/outbound/shadowquic/router.rs::tests::pending_packets_are_bounded_and_mapped_to_their_own_association",
+          "tool/kernel-compat/evidence/2026-12-04-shadowquic-pool-and-rate.json",
           "tests/mihomo_peers.rs::shadowquic_wrong_password_never_reaches_the_sink",
           "tests/shadowquic_stream.rs::udp_over_stream_reopens_a_stopped_uni_stream_and_control",
           "tool/kernel-compat/evidence/t15-cleanroom.md"
         ],
-        "notes": "recv-window defaults follow the kernel T7 budget (512 KiB stream / 2 MiB connection) rather than the pinned 1.57 MiB / 6.4 MiB initial windows; those are local flow-control choices, not wire fields. max-datagram-frame-size sizes the datagram buffers; the usable datagram payload is also path-MTU-bound, so larger UDP packets use udp-over-stream. T32: Brutal is selected before the handshake (quinn cannot swap a live transport's controller); the pinned client swaps after negotiation, but both end at the negotiated TX rate. `down`-only ends in BBR, matching the pinned fallback.",
+        "notes": "recv-window defaults follow the kernel T7 budget (512 KiB stream / 2 MiB connection) rather than the pinned 1.57 MiB / 6.4 MiB initial windows; those are local flow-control choices, not wire fields. max-datagram-frame-size sizes the datagram buffers; the usable datagram payload is also path-MTU-bound, so larger UDP packets use udp-over-stream. The configured congestion controller stays active during negotiation and after an extension failure. A successful reply selects the configured positive upload rate capped by the peer, or BBR on auto/no transmit rate. Receive IDs are dispatched independently of association lifetimes, including packets or streams that reach the carrier ahead of their address mapping.",
         "license": "JLS vectors: BSD-3-Clause (Copyright 2009 The Go Authors), full text in native-kernel/THIRD_PARTY_NOTICES.md. ShadowQUIC transport: no GPL-3.0 source copied; provenance and the residual source-consultation caveat are recorded in tool/kernel-compat/evidence/t15-cleanroom.md."
       }
     },

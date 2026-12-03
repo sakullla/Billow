@@ -1058,6 +1058,7 @@ impl Inner {
                 crate::proxies::Protocol::Anytls(option) => option.session_pool.invalidate(),
                 crate::proxies::Protocol::Tuic(option) => option.pool.invalidate(),
                 crate::proxies::Protocol::Hysteria(option) => option.pool.invalidate(),
+                crate::proxies::Protocol::ShadowQuic(option) => option.pool.invalidate(),
                 crate::proxies::Protocol::Hysteria2(option) => option.pool.invalidate(),
                 crate::proxies::Protocol::Snell(option) => {
                     if let Some(config) = &option.v6 { config.invalidate(); }

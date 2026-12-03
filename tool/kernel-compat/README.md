@@ -257,6 +257,12 @@ Two checked-in files describe what the Rust kernel does with the pinned version:
   `t10-feasibility.json` records shadowquic as implemented by T15; the
   remaining follow-up owners are the device families.
 
+  The current ShadowQUIC comparison uses one pinned listener with two TCP
+  streams and independent UDP associations to the same target in both UDP
+  modes. The same probe checks a numeric upload cap, an auto reply, and a
+  rejected optional extension. See the
+  [socket, memory and upload measurements](evidence/2026-12-04-shadowquic-pool-and-rate.json).
+
   T13 removed the first `sudoku` port, an unlabelled GPL-3.0 derivative of the
   pinned `transport/sudoku`, and kept the clean-room `mieru` client.
   `evidence/t13-a3-sudoku-removal.md` records the deletion inventory, the grep

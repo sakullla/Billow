@@ -606,6 +606,7 @@ pub struct ShadowQuicOutbound {
     pub disable_mtu_discovery: bool,
     pub max_datagram_frame_size: usize,
     pub max_open_streams: u64,
+    pub(crate) pool: Arc<crate::outbound::shadowquic::ShadowQuicPool>,
 }
 
 /// One `peers:` entry of the pinned WireGuard outbound
@@ -6606,9 +6607,8 @@ fn wireguard_u16(entry: &mut Entry<'_>, key: &str, default: u16) -> Result<u16, 
 ///   only v1, so a `v2` request is rejected by name;
 /// * `zero-rtt` needs the pinned session ticket + JLS marker (0-RTT only works
 ///   after an authenticated ticket), so `true` is rejected;
-/// * `congestion-controller`, `cwnd`, `bbr-profile`, `up` and `down` select
-///   mihomo's private Brutal controller, which quinn does not have; only their
-///   no-op values are accepted.
+/// * `congestion-controller`, `cwnd` and `bbr-profile` configure the initial
+///   QUIC controller. `up` and `down` enable the optional Brutal negotiation.
 fn parse_shadowquic(entry: &mut Entry<'_>) -> Result<ShadowQuicOutbound, ConfigError> {
     let server = entry.server()?;
     let port = entry.port()?;
@@ -6786,6 +6786,7 @@ fn parse_shadowquic(entry: &mut Entry<'_>) -> Result<ShadowQuicOutbound, ConfigE
         disable_mtu_discovery,
         max_datagram_frame_size,
         max_open_streams,
+        pool: Arc::new(crate::outbound::shadowquic::ShadowQuicPool::new("shadowquic")),
     })
 }
 

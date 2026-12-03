@@ -1,0 +1,212 @@
+{
+  "baselineRustCommit": "50c505e1d7d28f003795c389c987178d7577e047",
+  "referenceMihomo": "v1.19.34",
+  "platform": "macOS-27.0-arm64-arm-64bit-Mach-O",
+  "binarySha256": {
+    "before": "79b2a358eaa8192793b4d8136a9e45b2450269729b412bf91f163bb9dbe1604f",
+    "after": "1b7ffc3564342d7b1ebf2a41b40507f20c906311d09f24b156fac419b00facca",
+    "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
+  },
+  "method": [
+    "Use the pinned ShadowQUIC listener for all clients. Forward local SOCKS5 TCP and UDP through a QUIC relay that delays each direction by 25 ms without injecting loss.",
+    "Keep all TCP flows and UDP associations open and verify their individualized markers against the same destination. Count upstream UDP sockets after the SOCKS5 UDP relay sockets are already open. Time a 2 MiB TCP upload and verify its SHA-256 from the destination.",
+    "For capped cases the client requests 100 Mbps up and down and the peer advertises an 8 Mbps receive rate. For auto the client requests 8 Mbps up while the peer advertises zero with ignore-client-bandwidth. For rejection the peer advertises 8 Mbps with ignore-client-bandwidth and the client requests down=0.",
+    "The expanded stream-mode probe uses UDP payloads of approximately 3 KiB. The old Rust build timed out receiving a large reply in that probe; the candidate and the reference completed.",
+    "RSS growth is a point-in-time macOS ps sample taken before and after the marker exchange. The separate idle sample polls after traffic closes until UDP sockets return to the process-start count.",
+    "The no-delay churn run opens and closes four TCP flows and four stream-mode UDP associations per wave against the same running process, with 3 KiB of payload per UDP session."
+  ],
+  "samples": {
+    "capDatagrams": {
+      "before": {
+        "tcpFlows": 2,
+        "udpAssociations": 2,
+        "addedQuicSockets": 4,
+        "residentGrowthKiB": 3680,
+        "uploadBytes": 2097152,
+        "uploadMbps": 108.68
+      },
+      "after": {
+        "tcpFlows": 2,
+        "udpAssociations": 2,
+        "addedQuicSockets": 1,
+        "residentGrowthKiB": 3040,
+        "uploadBytes": 2097152,
+        "uploadMbps": 7.66
+      },
+      "mihomo": {
+        "tcpFlows": 2,
+        "udpAssociations": 2,
+        "addedQuicSockets": 1,
+        "residentGrowthKiB": 2304,
+        "uploadBytes": 2097152,
+        "uploadMbps": 7.66
+      }
+    },
+    "capStream": {
+      "before": {
+        "tcpFlows": 2,
+        "udpAssociations": 2,
+        "addedQuicSockets": 4,
+        "residentGrowthKiB": 3792,
+        "uploadBytes": 2097152,
+        "uploadMbps": 103.05
+      },
+      "after": {
+        "tcpFlows": 2,
+        "udpAssociations": 2,
+        "addedQuicSockets": 1,
+        "residentGrowthKiB": 2992,
+        "uploadBytes": 2097152,
+        "uploadMbps": 7.71
+      },
+      "mihomo": {
+        "tcpFlows": 2,
+        "udpAssociations": 2,
+        "addedQuicSockets": 1,
+        "residentGrowthKiB": 2384,
+        "uploadBytes": 2097152,
+        "uploadMbps": 7.66
+      }
+    },
+    "capMany": {
+      "before": {
+        "tcpFlows": 16,
+        "udpAssociations": 16,
+        "addedQuicSockets": 32,
+        "residentGrowthKiB": 11008,
+        "uploadBytes": 2097152,
+        "uploadMbps": 99.9
+      },
+      "after": {
+        "tcpFlows": 16,
+        "udpAssociations": 16,
+        "addedQuicSockets": 1,
+        "residentGrowthKiB": 4272,
+        "uploadBytes": 2097152,
+        "uploadMbps": 7.7
+      },
+      "mihomo": {
+        "tcpFlows": 16,
+        "udpAssociations": 16,
+        "addedQuicSockets": 1,
+        "residentGrowthKiB": 3600,
+        "uploadBytes": 2097152,
+        "uploadMbps": 7.68
+      }
+    },
+    "auto": {
+      "before": {
+        "tcpFlows": 2,
+        "udpAssociations": 2,
+        "addedQuicSockets": 4,
+        "residentGrowthKiB": 3680,
+        "uploadBytes": 2097152,
+        "uploadMbps": 14.46
+      },
+      "after": {
+        "tcpFlows": 2,
+        "udpAssociations": 2,
+        "addedQuicSockets": 1,
+        "residentGrowthKiB": 2992,
+        "uploadBytes": 2097152,
+        "uploadMbps": 23.08
+      },
+      "mihomo": {
+        "tcpFlows": 2,
+        "udpAssociations": 2,
+        "addedQuicSockets": 1,
+        "residentGrowthKiB": 2432,
+        "uploadBytes": 2097152,
+        "uploadMbps": 42.46
+      }
+    },
+    "extensionRejected": {
+      "before": {
+        "tcpFlows": 2,
+        "udpAssociations": 2,
+        "addedQuicSockets": 4,
+        "residentGrowthKiB": 3824,
+        "uploadBytes": 2097152,
+        "uploadMbps": 14.5
+      },
+      "after": {
+        "tcpFlows": 2,
+        "udpAssociations": 2,
+        "addedQuicSockets": 1,
+        "residentGrowthKiB": 3072,
+        "uploadBytes": 2097152,
+        "uploadMbps": 33.87
+      },
+      "mihomo": {
+        "tcpFlows": 2,
+        "udpAssociations": 2,
+        "addedQuicSockets": 1,
+        "residentGrowthKiB": 2240,
+        "uploadBytes": 2097152,
+        "uploadMbps": 48.47
+      }
+    },
+    "capManyStream": {
+      "after": {
+        "tcpFlows": 16,
+        "udpAssociations": 16,
+        "addedQuicSockets": 1,
+        "residentGrowthKiB": 4304,
+        "uploadBytes": 2097152,
+        "uploadMbps": 7.7
+      },
+      "mihomo": {
+        "tcpFlows": 16,
+        "udpAssociations": 16,
+        "addedQuicSockets": 1,
+        "residentGrowthKiB": 3904,
+        "uploadBytes": 2097152,
+        "uploadMbps": 7.69
+      }
+    }
+  },
+  "pooledIdle": {
+    "tcpFlows": 2,
+    "udpAssociations": 2,
+    "addedQuicSockets": 1,
+    "residentGrowthKiB": 3088,
+    "uploadBytes": 2097152,
+    "uploadMbps": 7.7,
+    "secondsAfterTrafficClosed": 38.47,
+    "startupUdpSockets": 1,
+    "udpSocketsAfterIdle": 1
+  },
+  "pooledLoopbackChurn": {
+    "tcpRoundtrips": 200,
+    "udpRoundtrips": 200,
+    "startupUdpSockets": 1,
+    "samples": [
+      {
+        "wave": 10,
+        "clientUdpSockets": 2,
+        "rssKiB": 23072
+      },
+      {
+        "wave": 20,
+        "clientUdpSockets": 2,
+        "rssKiB": 23136
+      },
+      {
+        "wave": 30,
+        "clientUdpSockets": 2,
+        "rssKiB": 23152
+      },
+      {
+        "wave": 40,
+        "clientUdpSockets": 2,
+        "rssKiB": 23136
+      },
+      {
+        "wave": 50,
+        "clientUdpSockets": 2,
+        "rssKiB": 23152
+      }
+    ],
+    "brutalNegotiations": 1
+  }
+}

@@ -1,7 +1,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
@@ -16,15 +16,24 @@ const NANOS_PER_SECOND: u128 = 1_000_000_000;
 
 /// Per-carrier rate selected after authentication and adjusted for loss by Brutal.
 #[derive(Debug, Default)]
-pub(in crate::outbound) struct HysteriaSendRate {
+pub(in crate::outbound) struct BrutalSendRate {
     negotiated: AtomicU64,
     pacing: AtomicU64,
+    bbr: AtomicBool,
 }
 
-impl HysteriaSendRate {
+impl BrutalSendRate {
     pub(in crate::outbound) fn select(&self, bytes_per_second: u64) {
         self.pacing.store(bytes_per_second, Ordering::Relaxed);
         self.negotiated.store(bytes_per_second, Ordering::Release);
+    }
+
+    pub(in crate::outbound) fn select_bbr(&self) {
+        self.bbr.store(true, Ordering::Release);
+    }
+
+    pub(super) fn selects_bbr(&self) -> bool {
+        self.bbr.load(Ordering::Acquire)
     }
 
     pub(super) fn negotiated(&self) -> u64 {
@@ -86,18 +95,18 @@ impl SendBudget {
 /// Paces the QUIC sends independently of Quinn's congestion window. This
 /// socket owns no send queue. The connection driver keeps a blocked transmit.
 #[derive(Debug)]
-pub(super) struct HysteriaPacedSocket {
+pub(super) struct BrutalPacedSocket {
     inner: Arc<dyn AsyncUdpSocket>,
     runtime: Arc<dyn Runtime>,
-    rate: Arc<HysteriaSendRate>,
+    rate: Arc<BrutalSendRate>,
     budget: Mutex<SendBudget>,
 }
 
-impl HysteriaPacedSocket {
+impl BrutalPacedSocket {
     pub(super) fn new(
         inner: Arc<dyn AsyncUdpSocket>,
         runtime: Arc<dyn Runtime>,
-        rate: Arc<HysteriaSendRate>,
+        rate: Arc<BrutalSendRate>,
     ) -> Self {
         Self {
             inner,
@@ -108,7 +117,7 @@ impl HysteriaPacedSocket {
     }
 }
 
-impl AsyncUdpSocket for HysteriaPacedSocket {
+impl AsyncUdpSocket for BrutalPacedSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
         let inner = Arc::clone(&self.inner).create_io_poller();
         let timer = Mutex::new(self.runtime.new_timer(self.runtime.now()));
@@ -125,7 +134,7 @@ impl AsyncUdpSocket for HysteriaPacedSocket {
         if rate == 0 {
             return self.inner.try_send(transmit);
         }
-        let mut budget = self.budget.lock().expect("Hysteria send budget");
+        let mut budget = self.budget.lock().expect("Brutal send budget");
         let bytes = transmit.contents.len();
         if !budget.may_send(self.runtime.now(), rate, bytes) {
             return Err(io::ErrorKind::WouldBlock.into());
@@ -169,7 +178,7 @@ impl AsyncUdpSocket for HysteriaPacedSocket {
 
 #[derive(Debug)]
 struct PacedPoller {
-    socket: Arc<HysteriaPacedSocket>,
+    socket: Arc<BrutalPacedSocket>,
     inner: Pin<Box<dyn UdpPoller>>,
     // AsyncTimer needs Send while UdpPoller also requires Sync. Polling this
     // timer uses an exclusive reference to the poller.
@@ -185,16 +194,12 @@ impl UdpPoller for PacedPoller {
                 .socket
                 .budget
                 .lock()
-                .expect("Hysteria send budget")
+                .expect("Brutal send budget")
                 .blocked_until;
             if let Some(deadline) =
                 deadline.filter(|deadline| *deadline > this.socket.runtime.now())
             {
-                let mut timer = this
-                    .timer
-                    .get_mut()
-                    .expect("Hysteria pacing timer")
-                    .as_mut();
+                let mut timer = this.timer.get_mut().expect("Brutal pacing timer").as_mut();
                 if this.armed_for != Some(deadline) {
                     timer.as_mut().reset(deadline);
                     this.armed_for = Some(deadline);

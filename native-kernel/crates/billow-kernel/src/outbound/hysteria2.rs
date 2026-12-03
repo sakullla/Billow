@@ -36,9 +36,9 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, ReadBuf, join};
 
 use super::h3;
-use super::hysteria_pool::{Authenticated, Lease, PacketSession};
+use super::hysteria_pool::{self, Lease, PacketSession, Sessions};
 use super::quic::{
-    self, BbrProfile, CongestionController, Gecko, HopConfig, HysteriaSendRate, Obfs, QuicOptions,
+    self, BbrProfile, BrutalSendRate, CongestionController, Gecko, HopConfig, Obfs, QuicOptions,
     Salamander,
 };
 use super::tls::ClientTls;
@@ -171,7 +171,7 @@ async fn connect_authenticated(
     hops: &[&crate::proxies::Proxy],
     tls: &ClientTls,
     timeout: Duration,
-) -> Result<Authenticated, DialError> {
+) -> Result<Arc<super::quic_pool::Carrier<Sessions>>, DialError> {
     let quic_options = quic_options(option)?;
     let handshake_timeout = if option.handshake_timeout == 0 {
         timeout
@@ -242,7 +242,7 @@ async fn connect_authenticated(
         });
     }
     let send_bps = negotiated_send_rate(option.send_bps, response.get("hysteria-cc-rx"));
-    if let Some(rate) = &quic_options.hysteria_send_rate {
+    if let Some(rate) = &quic_options.brutal_send_rate {
         rate.select(send_bps);
     }
     tracing::debug!(
@@ -252,15 +252,17 @@ async fn connect_authenticated(
         "Hysteria2 upload congestion configured"
     );
     let hold = session.into_hold();
-    Ok(Authenticated {
+    let udp_enabled = matches!(
+        response.get("hysteria-udp"),
+        Some("1" | "t" | "T" | "true" | "True" | "TRUE")
+    );
+    Ok(hysteria_pool::authenticated(
+        "hysteria2",
         connection,
         endpoint,
-        _hold: hold,
-        udp_enabled: matches!(
-            response.get("hysteria-udp"),
-            Some("1" | "t" | "T" | "true" | "True" | "TRUE")
-        ),
-    })
+        hold,
+        udp_enabled,
+    ))
 }
 
 /// Dial `target` through a Hysteria2 server.
@@ -362,8 +364,8 @@ fn quic_options(option: &Hysteria2Outbound) -> Result<QuicOptions, DialError> {
     if let Some(profile) = option.bbr_profile.as_deref().and_then(BbrProfile::parse) {
         quic_options.bbr_profile = Some(profile);
     }
-    quic_options.hysteria_send_rate =
-        (option.send_bps != 0).then(|| Arc::new(HysteriaSendRate::default()));
+    quic_options.brutal_send_rate =
+        (option.send_bps != 0).then(|| Arc::new(BrutalSendRate::default()));
     // The BBR fallback uses `cwnd` packets (default 32) as its initial
     // window. `bbr-profile` is
     // the pinned BBR gain profile; quinn has no gain selector, so

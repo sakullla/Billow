@@ -28,10 +28,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf, join};
 
-use super::hysteria_pool::{Authenticated, Lease, PacketSession};
-use super::quic::{
-    self, HopConfig, HysteriaSendRate, Obfs, QuicOptions, QuicStream, WeChat, XPlus,
-};
+use super::hysteria_pool::{self, PacketSession, Sessions};
+use super::quic::{self, BrutalSendRate, HopConfig, Obfs, QuicOptions, QuicStream, WeChat, XPlus};
 use super::tls::ClientTls;
 use super::{DialError, Dialed, Target};
 
@@ -192,10 +190,10 @@ async fn connect_control(
     hops: &[&crate::proxies::Proxy],
     tls: &ClientTls,
     timeout: Duration,
-) -> Result<Authenticated, DialError> {
-    let rate = Arc::new(HysteriaSendRate::default());
+) -> Result<Arc<super::quic_pool::Carrier<Sessions>>, DialError> {
+    let rate = Arc::new(BrutalSendRate::default());
     let mut quic_options = transport_options(option)?;
-    quic_options.hysteria_send_rate = Some(Arc::clone(&rate));
+    quic_options.brutal_send_rate = Some(Arc::clone(&rate));
     let (connection, endpoint) = quic::connect_via(
         &option.server,
         &option.server,
@@ -224,12 +222,14 @@ async fn connect_control(
         send_bps,
         "Hysteria upload congestion configured"
     );
-    Ok(Authenticated {
-        udp_enabled: connection.max_datagram_size().is_some(),
+    let udp_enabled = connection.max_datagram_size().is_some();
+    Ok(hysteria_pool::authenticated(
+        "hysteria",
         connection,
         endpoint,
-        _hold: Vec::new(),
-    })
+        Vec::new(),
+        udp_enabled,
+    ))
 }
 
 async fn exchange_hello(
@@ -314,10 +314,7 @@ pub async fn dial(
         })?;
 
     let server = lease.connection().remote_address();
-    let mut reader = TcpReader {
-        recv,
-        _lease: lease,
-    };
+    let mut reader = lease.reader(recv);
     let stream: super::BoxStream = if option.fast_open {
         // Read the server verdict on the first read, after sending early data.
         Box::new(join(EarlyResponse::new(reader), send))
@@ -332,21 +329,6 @@ pub async fn dial(
         stream,
         server,
     })
-}
-
-struct TcpReader {
-    recv: quinn::RecvStream,
-    _lease: Lease,
-}
-
-impl AsyncRead for TcpReader {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.recv).poll_read(cx, buf)
-    }
 }
 
 /// A Hysteria v1 UDP session: the control connection, the UDP request stream

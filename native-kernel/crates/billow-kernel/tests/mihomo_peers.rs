@@ -3271,30 +3271,8 @@ const SHADOWQUIC_PASSWORD: &str = "shadowquic-listener-secret";
 
 fn shadowquic_listener(port: u16, upstream_port: u16) -> String {
     format!(
-        "  - {{name: in-shadowquic, type: shadowquic, listen: 127.0.0.1, port: {port}, users: [{{username: {SHADOWQUIC_USER}, password: \"{SHADOWQUIC_PASSWORD}\"}}], jls-upstream: {{addr: 127.0.0.1:{upstream_port}}}}}\n"
+        "  - {{name: in-shadowquic, type: shadowquic, listen: 127.0.0.1, port: {port}, users: [{{username: {SHADOWQUIC_USER}, password: \"{SHADOWQUIC_PASSWORD}\"}}], jls-upstream: {{addr: 127.0.0.1:{upstream_port}}}, down: 8 Mbps}}\n"
     )
-}
-
-#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
-#[test]
-fn shadowquic_outbound_reaches_the_receiving_side_through_mihomo() {
-    let port = free_port();
-    let upstream = std::net::UdpSocket::bind("127.0.0.1:0").expect("camouflage upstream");
-    let listeners = shadowquic_listener(port, upstream.local_addr().unwrap().port());
-    with_quic_peer("shadowquic", &listeners, |sink, _mihomo| {
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: shadowquic, server: 127.0.0.1, port: {port}, username: {SHADOWQUIC_USER}, password: \"{SHADOWQUIC_PASSWORD}\", sni: localhost}}\n"
-        ));
-        let marker = "marker-shadowquic-through-mihomo";
-        let status = connect_while(
-            running.proxy,
-            &format!("127.0.0.1:{}", sink.port),
-            marker.as_bytes(),
-            || expect_marker("shadowquic", sink, marker),
-        );
-        assert_eq!(status, "HTTP/1.1 200 Connection Established");
-    });
-    drop(upstream);
 }
 
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
@@ -3330,87 +3308,48 @@ fn shadowquic_wrong_password_never_reaches_the_sink() {
 
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
 #[test]
-fn shadowquic_brutal_and_bbr_profile_reach_the_receiving_side_through_mihomo() {
-    let port = free_port();
-    let upstream = std::net::UdpSocket::bind("127.0.0.1:0").expect("camouflage upstream");
-    let listeners = shadowquic_listener(port, upstream.local_addr().unwrap().port());
-    with_quic_peer("shadowquic-brutal", &listeners, |sink, _mihomo| {
-        // `up`/`down` trigger the private Brutal negotiation; the pinned
-        // listener answers it on its own extension stream. `bbr-profile` and
-        // `cwnd` select the local initial window.
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: shadowquic, server: 127.0.0.1, port: {port}, username: {SHADOWQUIC_USER}, password: \"{SHADOWQUIC_PASSWORD}\", sni: localhost, congestion-controller: bbr, cwnd: 64, bbr-profile: aggressive, up: 50 Mbps, down: 20 Mbps}}\n"
-        ));
-        let marker = "marker-shadowquic-brutal-through-mihomo";
-        let status = connect_while(
-            running.proxy,
-            &format!("127.0.0.1:{}", sink.port),
-            marker.as_bytes(),
-            || expect_marker("shadowquic-brutal", sink, marker),
-        );
-        assert_eq!(status, "HTTP/1.1 200 Connection Established");
-    });
-    drop(upstream);
-}
-
-#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
-#[test]
-fn shadowquic_udp_reaches_the_receiving_side_through_mihomo() {
+fn shadowquic_tcp_and_both_udp_modes_roundtrip_through_mihomo() {
     let port = free_port();
     let upstream = std::net::UdpSocket::bind("127.0.0.1:0").expect("camouflage upstream");
     let listeners = shadowquic_listener(port, upstream.local_addr().unwrap().port());
     let echo = UdpEcho::start();
     let target = SocketAddr::from(([127, 0, 0, 1], echo.port));
-    with_quic_peer_rule("shadowquic-udp", &listeners, "MATCH,sink-direct", |_sink, _mihomo| {
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: shadowquic, server: 127.0.0.1, port: {port}, username: {SHADOWQUIC_USER}, password: \"{SHADOWQUIC_PASSWORD}\", sni: localhost}}\n"
-        ));
-        let (_control, relay) = udp_associate(running.proxy);
-        let marker = b"marker-shadowquic-udp";
-        // Datagrams are bounded by the path MTU (quinn starts at 1200), not
-        // only by max-datagram-frame-size; 1000 bytes plus the 2-byte id fits.
-        let large = vec![b'x'; 1000];
-        send_datagrams(relay, target, &[marker, &large]);
-        assert!(
-            echo.received().iter().any(|packet| packet == marker),
-            "the UDP echo did not receive the shadowquic datagram"
-        );
-        assert!(
-            echo.received().iter().any(|packet| packet == &large),
-            "the UDP echo did not receive the 1000-byte shadowquic datagram"
-        );
-    });
-    drop(upstream);
-}
+    with_quic_peer_rule(
+        "shadowquic-mixed",
+        &listeners,
+        "MATCH,sink-direct",
+        |sink, _mihomo| {
+            for (over_stream, size) in [(false, 1000), (true, 4000)] {
+                let (running, _) = start_kernel(&format!(
+                    "  - {{name: p0, type: shadowquic, server: 127.0.0.1, port: {port}, username: {SHADOWQUIC_USER}, password: \"{SHADOWQUIC_PASSWORD}\", sni: localhost, udp-over-stream: {over_stream}, congestion-controller: bbr, cwnd: 64, bbr-profile: aggressive, up: 50 Mbps, down: 20 Mbps}}\n"
+                ));
+                let marker = format!("shadowquic-tcp-{over_stream}");
+                let (status, _, tcp) = connect_keep(
+                    running.proxy,
+                    &format!("127.0.0.1:{}", sink.port),
+                    marker.as_bytes(),
+                );
+                assert_eq!(status, "HTTP/1.1 200 Connection Established");
+                expect_marker("shadowquic-mixed", sink, &marker);
 
-#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
-#[test]
-fn shadowquic_udp_over_stream_reaches_the_receiving_side_through_mihomo() {
-    let port = free_port();
-    let upstream = std::net::UdpSocket::bind("127.0.0.1:0").expect("camouflage upstream");
-    let listeners = shadowquic_listener(port, upstream.local_addr().unwrap().port());
-    let echo = UdpEcho::start();
-    let target = SocketAddr::from(([127, 0, 0, 1], echo.port));
-    with_quic_peer_rule("shadowquic-udp-stream", &listeners, "MATCH,sink-direct", |_sink, _mihomo| {
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: shadowquic, server: 127.0.0.1, port: {port}, username: {SHADOWQUIC_USER}, password: \"{SHADOWQUIC_PASSWORD}\", sni: localhost, udp-over-stream: true}}\n"
-        ));
-        let (_control, relay) = udp_associate(running.proxy);
-        let marker = b"marker-shadowquic-udp-stream";
-        // The stream carrier uses a u16 length per payload, independent of the
-        // datagram frame size; a 4000-byte packet must round-trip whole.
-        let large = vec![b'y'; 4000];
-        send_datagrams(relay, target, &[marker, &large]);
-        assert!(
-            echo.received().iter().any(|packet| packet == marker),
-            "the UDP echo did not receive the shadowquic stream-mode datagram"
-        );
-        assert!(
-            echo.received().iter().any(|packet| packet == &large),
-            "the UDP echo did not receive the 4000-byte stream-mode datagram"
-        );
-    });
-    drop(upstream);
+                let (first_control, first_relay) = udp_associate(running.proxy);
+                let (_second_control, second_relay) = udp_associate(running.proxy);
+                let first = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let second = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let large = vec![0xa5; size];
+                udp_exchange_associations(
+                    target,
+                    &[
+                        (&first, first_relay, b"first association"),
+                        (&second, second_relay, large.as_slice()),
+                    ],
+                );
+                close_gracefully(first_control);
+                udp_exchange_associations(target, &[(&second, second_relay, b"second survives")]);
+                close_gracefully(tcp.expect("active TCP session"));
+            }
+        },
+    );
 }
 
 // ---------------------------------------------------------------------------
