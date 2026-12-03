@@ -73,6 +73,12 @@
     "cases": ["doh-rejects-mismatched-response-id", "h3-rejects-mismatched-response-id", "doh-bootstrap-restores-transaction-id", "h3-bootstrap-restores-transaction-id", "doq-bootstrap-restores-transaction-id"]
   },
   {
+    "id": "behavior/dns-interface-and-system",
+    "source": "tunnel/dns_dialer.go, config/config.go",
+    "verification": "Compare DNS traffic on a loopback interface with a same-name proxy group, truncation, certificate failure and dual-stack address fallback. Accept system bootstrap aliases with static upstream host mapping.",
+    "cases": ["dns-interface-tcp", "dns-interface-udp", "dns-interface-dot", "dns-interface-h2", "dns-interface-doq", "dns-interface-h3", "dns-interface-proxy-name-priority", "dns-interface-truncated", "dns-interface-certificate-mismatch", "dns-interface-dual-stack", "dns-system-bootstrap-bare", "dns-system-bootstrap-url", "dns-system-bootstrap-dhcp-alias"]
+  },
+  {
     "id": "behavior/dns-http3-selection",
     "source": "dns/doh.go",
     "verification": "Serve HTTP/2 and HTTP/3 on the same loopback port, delay both responses, and compare each queried name against receipts on both transports. Exercise UDP-only and TCP-only rules, a named group, a remote-only hostname, certificate rejection, concurrent HTTP/3 requests and forced transport isolation.",

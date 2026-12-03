@@ -1,0 +1,818 @@
+{
+  "platform": "macOS arm64",
+  "reference": "Mihomo v1.19.34",
+  "implementation": "5a990b2650748b595849b6ae08b5656618f1bbae",
+  "previous": "3d983751348e90701bff4b7b26c116ea7e6fe366",
+  "runner": "tool/kernel-compat/t22-differential.mjs",
+  "sha256": {
+    "candidate": "f8801f9b94852b68442ff4b451906609c94bc84ed30a70b32253aa11fb60545d",
+    "previous": "4bd2960c9df69154f1ca23847e256275526c20084b36c1348ede42b09117f58f",
+    "reference": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+    "quicPeer": "30b1256ca74410983229ca5e91e46af365c647e596a461e8d929e10f380a3171"
+  },
+  "beforeNewScenarios": {
+    "cases": 13,
+    "pass": 1,
+    "differ": 8,
+    "knownDifference": 0,
+    "unexpected": 1,
+    "startupFailed": 3,
+    "skipped": 0
+  },
+  "fullSuite": {
+    "cases": 188,
+    "pass": 188,
+    "differ": 0,
+    "knownDifference": 0,
+    "unexpected": 0,
+    "startupFailed": 0,
+    "skipped": 0
+  },
+  "scope": "Real loopback traffic on lo0. getsockopt on both TCP and UDP sockets verifies IPv4 and IPv6 interface indices separately in outbound::tests::explicit_interface_reaches_tcp_and_udp_sockets. The system bootstrap cases use static hosts to verify configuration without changing the workstation resolver. Physical Wi-Fi, cellular failover and mobile system discovery are outside these measurements.",
+  "scenarios": [
+    {
+      "id": "dns-interface-tcp",
+      "prior": {
+        "ready": true,
+        "answers": [
+          [
+            2,
+            []
+          ]
+        ],
+        "bootstrap": 0,
+        "tcp": 0,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      },
+      "mihomo": {
+        "ready": true,
+        "answers": [
+          [
+            0,
+            [
+              "10.0.0.2"
+            ]
+          ]
+        ],
+        "bootstrap": 1,
+        "tcp": 1,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      },
+      "rust": {
+        "ready": true,
+        "answers": [
+          [
+            0,
+            [
+              "10.0.0.2"
+            ]
+          ]
+        ],
+        "bootstrap": 1,
+        "tcp": 1,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      }
+    },
+    {
+      "id": "dns-interface-udp",
+      "prior": {
+        "ready": true,
+        "answers": [
+          [
+            2,
+            []
+          ]
+        ],
+        "bootstrap": 1,
+        "tcp": 0,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      },
+      "mihomo": {
+        "ready": true,
+        "answers": [
+          [
+            0,
+            [
+              "10.0.0.2"
+            ]
+          ]
+        ],
+        "bootstrap": 1,
+        "tcp": 0,
+        "udp": 1,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      },
+      "rust": {
+        "ready": true,
+        "answers": [
+          [
+            0,
+            [
+              "10.0.0.2"
+            ]
+          ]
+        ],
+        "bootstrap": 1,
+        "tcp": 0,
+        "udp": 1,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      }
+    },
+    {
+      "id": "dns-interface-dot",
+      "prior": {
+        "ready": true,
+        "answers": [
+          [
+            2,
+            []
+          ]
+        ],
+        "bootstrap": 0,
+        "tcp": 0,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      },
+      "mihomo": {
+        "ready": true,
+        "answers": [
+          [
+            0,
+            [
+              "10.0.0.2"
+            ]
+          ]
+        ],
+        "bootstrap": 1,
+        "tcp": 0,
+        "udp": 0,
+        "dot": 1,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      },
+      "rust": {
+        "ready": true,
+        "answers": [
+          [
+            0,
+            [
+              "10.0.0.2"
+            ]
+          ]
+        ],
+        "bootstrap": 1,
+        "tcp": 0,
+        "udp": 0,
+        "dot": 1,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      }
+    },
+    {
+      "id": "dns-interface-h2",
+      "prior": {
+        "ready": true,
+        "answers": [
+          [
+            2,
+            []
+          ]
+        ],
+        "bootstrap": 0,
+        "tcp": 0,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      },
+      "mihomo": {
+        "ready": true,
+        "answers": [
+          [
+            0,
+            [
+              "192.0.2.62"
+            ]
+          ]
+        ],
+        "bootstrap": 1,
+        "tcp": 0,
+        "udp": 0,
+        "dot": 0,
+        "h2": 1,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      },
+      "rust": {
+        "ready": true,
+        "answers": [
+          [
+            0,
+            [
+              "192.0.2.62"
+            ]
+          ]
+        ],
+        "bootstrap": 1,
+        "tcp": 0,
+        "udp": 0,
+        "dot": 0,
+        "h2": 1,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      }
+    },
+    {
+      "id": "dns-interface-doq",
+      "prior": {
+        "ready": true,
+        "answers": [
+          [
+            2,
+            []
+          ]
+        ],
+        "bootstrap": 1,
+        "tcp": 0,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      },
+      "mihomo": {
+        "ready": true,
+        "answers": [
+          [
+            0,
+            [
+              "192.0.2.53"
+            ]
+          ]
+        ],
+        "bootstrap": 1,
+        "tcp": 0,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [
+          "doq"
+        ],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      },
+      "rust": {
+        "ready": true,
+        "answers": [
+          [
+            0,
+            [
+              "192.0.2.53"
+            ]
+          ]
+        ],
+        "bootstrap": 1,
+        "tcp": 0,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [
+          "doq"
+        ],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      }
+    },
+    {
+      "id": "dns-interface-h3",
+      "prior": {
+        "ready": true,
+        "answers": [
+          [
+            2,
+            []
+          ]
+        ],
+        "bootstrap": 1,
+        "tcp": 0,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      },
+      "mihomo": {
+        "ready": true,
+        "answers": [
+          [
+            0,
+            [
+              "192.0.2.53"
+            ]
+          ]
+        ],
+        "bootstrap": 1,
+        "tcp": 0,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [
+          "h3"
+        ],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      },
+      "rust": {
+        "ready": true,
+        "answers": [
+          [
+            0,
+            [
+              "192.0.2.53"
+            ]
+          ]
+        ],
+        "bootstrap": 1,
+        "tcp": 0,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [
+          "h3"
+        ],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      }
+    },
+    {
+      "id": "dns-interface-proxy-name-priority",
+      "prior": {
+        "ready": true,
+        "answers": [
+          [
+            0,
+            [
+              "10.0.0.2"
+            ]
+          ]
+        ],
+        "bootstrap": 0,
+        "tcp": 1,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 1,
+        "truncated": 0,
+        "tcp6": 0
+      },
+      "mihomo": {
+        "ready": true,
+        "answers": [
+          [
+            0,
+            [
+              "10.0.0.2"
+            ]
+          ]
+        ],
+        "bootstrap": 0,
+        "tcp": 1,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 1,
+        "truncated": 0,
+        "tcp6": 0
+      },
+      "rust": {
+        "ready": true,
+        "answers": [
+          [
+            0,
+            [
+              "10.0.0.2"
+            ]
+          ]
+        ],
+        "bootstrap": 0,
+        "tcp": 1,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 1,
+        "truncated": 0,
+        "tcp6": 0
+      }
+    },
+    {
+      "id": "dns-interface-truncated",
+      "prior": {
+        "ready": true,
+        "answers": [
+          [
+            2,
+            []
+          ]
+        ],
+        "bootstrap": 1,
+        "tcp": 0,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      },
+      "mihomo": {
+        "ready": true,
+        "answers": [
+          [
+            0,
+            [
+              "10.0.0.2"
+            ]
+          ]
+        ],
+        "bootstrap": 1,
+        "tcp": 1,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 1,
+        "tcp6": 0
+      },
+      "rust": {
+        "ready": true,
+        "answers": [
+          [
+            0,
+            [
+              "10.0.0.2"
+            ]
+          ]
+        ],
+        "bootstrap": 1,
+        "tcp": 1,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 1,
+        "tcp6": 0
+      }
+    },
+    {
+      "id": "dns-interface-certificate-mismatch",
+      "prior": {
+        "ready": true,
+        "answers": [
+          [
+            2,
+            []
+          ]
+        ],
+        "bootstrap": 0,
+        "tcp": 0,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      },
+      "mihomo": {
+        "ready": true,
+        "answers": [
+          [
+            2,
+            []
+          ]
+        ],
+        "bootstrap": 1,
+        "tcp": 0,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      },
+      "rust": {
+        "ready": true,
+        "answers": [
+          [
+            2,
+            []
+          ]
+        ],
+        "bootstrap": 1,
+        "tcp": 0,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      }
+    },
+    {
+      "id": "dns-interface-dual-stack",
+      "prior": {
+        "ready": true,
+        "answers": [
+          [
+            2,
+            []
+          ]
+        ],
+        "bootstrap": 0,
+        "tcp": 0,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      },
+      "mihomo": {
+        "ready": true,
+        "answers": [
+          [
+            0,
+            [
+              "10.0.0.2"
+            ]
+          ]
+        ],
+        "bootstrap": 1,
+        "tcp": 0,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 1
+      },
+      "rust": {
+        "ready": true,
+        "answers": [
+          [
+            0,
+            [
+              "10.0.0.2"
+            ]
+          ]
+        ],
+        "bootstrap": 1,
+        "tcp": 0,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 1
+      }
+    },
+    {
+      "id": "dns-system-bootstrap-bare",
+      "prior": {
+        "ready": false,
+        "answers": [],
+        "bootstrap": 0,
+        "tcp": 0,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      },
+      "mihomo": {
+        "ready": true,
+        "answers": [
+          [
+            0,
+            [
+              "10.0.0.2"
+            ]
+          ]
+        ],
+        "bootstrap": 0,
+        "tcp": 1,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      },
+      "rust": {
+        "ready": true,
+        "answers": [
+          [
+            0,
+            [
+              "10.0.0.2"
+            ]
+          ]
+        ],
+        "bootstrap": 0,
+        "tcp": 1,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      }
+    },
+    {
+      "id": "dns-system-bootstrap-url",
+      "prior": {
+        "ready": false,
+        "answers": [],
+        "bootstrap": 0,
+        "tcp": 0,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      },
+      "mihomo": {
+        "ready": true,
+        "answers": [
+          [
+            0,
+            [
+              "10.0.0.2"
+            ]
+          ]
+        ],
+        "bootstrap": 0,
+        "tcp": 1,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      },
+      "rust": {
+        "ready": true,
+        "answers": [
+          [
+            0,
+            [
+              "10.0.0.2"
+            ]
+          ]
+        ],
+        "bootstrap": 0,
+        "tcp": 1,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      }
+    },
+    {
+      "id": "dns-system-bootstrap-dhcp-alias",
+      "prior": {
+        "ready": false,
+        "answers": [],
+        "bootstrap": 0,
+        "tcp": 0,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      },
+      "mihomo": {
+        "ready": true,
+        "answers": [
+          [
+            0,
+            [
+              "10.0.0.2"
+            ]
+          ]
+        ],
+        "bootstrap": 0,
+        "tcp": 1,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      },
+      "rust": {
+        "ready": true,
+        "answers": [
+          [
+            0,
+            [
+              "10.0.0.2"
+            ]
+          ]
+        ],
+        "bootstrap": 0,
+        "tcp": 1,
+        "udp": 0,
+        "dot": 0,
+        "h2": 0,
+        "quic": [],
+        "relay": 0,
+        "truncated": 0,
+        "tcp6": 0
+      }
+    }
+  ]
+}
