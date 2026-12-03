@@ -145,7 +145,7 @@ impl ExchangeContext {
         let addr = match target {
             StreamTarget::NamedProxy(_) => self.resolve_server(server).await?,
             StreamTarget::Rules(addr) => *addr,
-            StreamTarget::Direct(addrs) => addrs.select_one(),
+            StreamTarget::Direct(addrs) | StreamTarget::Interface(_, addrs) => addrs.select_one(),
         };
         let (connection, endpoint) = self.connect_quic(server, addr, "h3").await?;
         let session = h3::Session::open_with_settings(connection, endpoint, &[])

@@ -483,7 +483,10 @@ the file's mtime/size change). `hosts` is applied to rule matching even when
   An explicitly selected stream proxy receives the nameserver hostname with
   TCP, DoT and DoH over HTTP/1.1 or HTTP/2. Selecting a group applies the
   current member on each new exchange. A DIRECT or layer-3 member uses
-  local bootstrap resolution. REJECT stops before bootstrap. Rule-routed TCP
+  local bootstrap resolution. An upstream fragment such as `#en0` uses a
+  proxy or group of that name first. Otherwise TCP and UDP sockets bind to
+  the named interface. Interface-routed streams use the full bootstrap
+  address list. REJECT stops before bootstrap. Rule-routed TCP
   and packet transports also resolve the upstream locally. Local bootstrap
   uses configured hosts entries or the `default-nameserver` resolver.
   For ordinary direct TCP, DoT and HTTPS upstreams, both address families
@@ -503,6 +506,11 @@ the file's mtime/size change). `hosts` is applied to rule matching even when
   HTTPS upstream can negotiate TCP/TLS and QUIC concurrently. Each transport
   follows its own egress policy. The first usable session carries the DNS GET
   with a zero transaction ID. Handshakes carry no DNS query.
+- **System resolvers** accept `system`, `system://` and `dhcp://system` in
+  upstream and bootstrap lists. Uplink discovery reads macOS and Linux
+  resolver settings. Where no usable uplink is available, the kernel tries
+  literal UDP/TCP bootstrap servers and fails if none respond. DHCP discovery
+  for a specific interface remains unsupported.
 - **Certificate verification** uses the upstream hostname by default. A
   nonempty `#name-cert-verify=resolver.example` verifies the certificate chain
   for that name, even when combined with `skip-cert-verify=true`. SNI and
@@ -838,9 +846,9 @@ Every outbound also parses Mihomo's `BasicOption` socket knobs. `tfo`,
 connection to the proxy server (TCP dial, UDP association socket and the QUIC
 endpoint; SSH now hands the shared dialer's stream to
 `russh::client::connect_stream`): `ip-version` filters/orders the resolved
-addresses, `interface-name` binds the socket (Linux `SO_BINDTODEVICE`, macOS
-`IP_BOUND_IF`/`IPV6_BOUND_IF`; other platforms fail the dial with the option
-named), `routing-mark` is `SO_MARK` on Linux and accepted+logged elsewhere (as
+addresses, `interface-name` binds the socket (Linux `SO_BINDTODEVICE`, macOS/iOS
+`IP_BOUND_IF`/`IPV6_BOUND_IF`, Windows `IP_UNICAST_IF`/`IPV6_UNICAST_IF`;
+other platforms fail the dial with the option named), `routing-mark` is `SO_MARK` on Linux and accepted+logged elsewhere (as
 the pinned dialer does), `mptcp` uses `IPPROTO_MPTCP` on Linux with a TCP
 fallback, and `tfo` (only when `tfo: true`) sets Linux
 `TCP_FASTOPEN_CONNECT` / macOS `TCP_FASTOPEN` and logs once with a normal

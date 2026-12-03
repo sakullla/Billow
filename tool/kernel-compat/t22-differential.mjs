@@ -24,7 +24,7 @@ import http from 'node:http'
 import http2 from 'node:http2'
 import { once } from 'node:events'
 import { createInterface } from 'node:readline'
-import { tmpdir } from 'node:os'
+import { networkInterfaces, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import tls from 'node:tls'
 import { fileURLToPath } from 'node:url'
@@ -961,7 +961,47 @@ function eachSubmittedOnce(answers, c) {
   return answers.every(http3Answer)
     && JSON.stringify(submissions(c)) === JSON.stringify(answers.map((a) => a.name).sort())
 }
+const loopbackInterface = Object.entries(networkInterfaces()).find(([, addresses]) =>
+  addresses?.some((address) => address.internal && address.address === '127.0.0.1'))?.[0]
+const interfaceDns = { requiresLoopback: true, defaultNameservers: localBootstrap, queries: ['tcp.test'], trustCa: true }
 const cases = [
+  ...[
+    ['tcp', 'tcp', 'tcp', '', (a, c) => routedTcpAnswer(a) && c.tcp === 1],
+    ['udp', 'udp', 'main', '', (a, c) => routedTcpAnswer(a) && c.main === 1],
+    ['dot', 'tls', 'dot', '', (a, c) => routedTcpAnswer(a) && c.dotServername === routedHost],
+    ['h2', 'https', 'h2', '/dns-query', (a, c) => h2Answer(a) && c.h2.servername === routedHost],
+    ...['doq', 'h3'].map((id) => [id, id === 'doq' ? 'quic' : 'https', 'quic', id === 'h3' ? '/dns-query' : '',
+      (a, c) => http3Answer(a) && c.quic.some((r) => r.transport === id && r.sni === routedHost && r.id === 0)]),
+  ].map(([id, scheme, fixture, path, received]) => ({
+    ...interfaceDns, id: 'dns-interface-' + id, quic: fixture === 'quic',
+    nameservers: (f) => [`${scheme}://${routedHost}:${f[fixture].port}${path}#${loopbackInterface}&name-cert-verify=localhost${id === 'h3' ? '&h3=true' : ''}`],
+    expect: ([a], c) => c.bootstrapA === 1 && received(a, c),
+  })),
+  {
+    ...namedStream, requiresLoopback: true, id: 'dns-interface-proxy-name-priority',
+    groups: [{ name: loopbackInterface, type: 'select', proxies: ['relay'] }],
+    nameservers: namedTcp(loopbackInterface),
+    expect: ([a], c) => routedTcpAnswer(a) && usedRemoteName(c),
+  },
+  {
+    ...interfaceDns, id: 'dns-interface-truncated', nameservers: (f) => [`udp://${routedHost}:${f.tcp.port}#${loopbackInterface}`],
+    expect: ([a], c) => routedTcpAnswer(a) && c.truncated === 1 && c.tcp === 1,
+  },
+  {
+    ...interfaceDns, id: 'dns-interface-certificate-mismatch',
+    nameservers: (f) => [`https://${routedHost}:${f.h2.port}/dns-query#${loopbackInterface}&name-cert-verify=wrong.invalid`],
+    expect: ([a], c) => rcodeAnswer(a, 2) && c.h2.tcpConnections > 0 && c.h2.queries === 0,
+  },
+  {
+    ...interfaceDns, id: 'dns-interface-dual-stack', generalIpv6: true, tcpConcurrent: true,
+    nameservers: (f) => [`tcp://${dualSeed}:${f.tcpV6.port}#${loopbackInterface}`],
+    expect: ([a], c) => routedTcpAnswer(a) && bothFamilies(c) && c.tcpV6 === 1,
+  },
+  ...[['bare', 'system'], ['url', 'system://'], ['dhcp-alias', 'dhcp://system']].map(([id, alias]) => ({
+    id: 'dns-system-bootstrap-' + id, defaultNameservers: () => [alias], hosts: { [routedHost]: '127.0.0.1' },
+    nameservers: (f) => [`tcp://${routedHost}:${f.tcp.port}`], queries: ['tcp.test'],
+    expect: ([a], c) => routedTcpAnswer(a) && c.tcp === 1,
+  })),
   ...['UDP', 'TCP'].map((network) => ({
     ...preferHttp3, id: 'doh-prefer-h3-routed-' + network.toLowerCase(), respectRules: true,
     proxyServerNameservers: localBootstrap, proxies: [packetProxy], rules: [`NETWORK,${network},relay`, 'MATCH,REJECT'],
@@ -2210,6 +2250,10 @@ async function main() {
       fixtures.dualHttp = await startH2Dns(() => A('192.0.2.53'), tlsOptions, '127.0.0.1', fixtures.quic.port)
     }
     for (const item of cases) {
+      if (item.requiresLoopback && !loopbackInterface) {
+        results.push({ id: item.id, status: 'skipped', reason: 'no IPv4 loopback interface found' })
+        continue
+      }
       if (item.quic && !fixtures.quic) {
         results.push({ id: item.id, status: 'skipped', reason: 'build peers/dns-quic and pass --quic-peer' })
         continue

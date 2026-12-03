@@ -1052,7 +1052,7 @@ pub(crate) async fn connect_tcp(server: &str, port: u16) -> Result<TcpStream, Di
 /// Connect with the BasicOption socket knobs. With no options set this is
 /// tokio's own connect; otherwise the socket is created through `socket2`, the
 /// options are applied and the non-blocking connect is awaited by tokio.
-async fn connect_resolved(
+pub(crate) async fn connect_resolved(
     addr: SocketAddr,
     options: &DialerOptions,
 ) -> io::Result<TcpStream> {
@@ -1081,6 +1081,7 @@ pub(crate) async fn connect_bound(addr: SocketAddr) -> io::Result<TcpStream> {
 /// controls as a single bound connection.
 pub(crate) async fn connect_bound_candidates(
     mut addrs: Vec<SocketAddr>,
+    options: &DialerOptions,
 ) -> Result<TcpStream, DialError> {
     for addr in &mut addrs {
         let ip = addr.ip().to_canonical();
@@ -1090,10 +1091,12 @@ pub(crate) async fn connect_bound_candidates(
     }
     order_addresses(&mut addrs, IpVersion::Dual);
     addrs.dedup();
-    let connect = |addr: SocketAddr| async move {
-        connect_bound(addr)
-            .await
-            .map_err(|source| DialError::Connect { addr: addr.to_string(), source })
+    let connect = |addr: SocketAddr| {
+        let options = options.clone();
+        async move {
+            connect_resolved(addr, &options).await
+                .map_err(|source| DialError::Connect { addr: addr.to_string(), source })
+        }
     };
     if tcp_concurrent() {
         race_tcp_candidates(&addrs, &connect).await
@@ -1291,7 +1294,7 @@ fn apply_interface(
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn apply_interface(
     socket: &socket2::Socket,
     addr: SocketAddr,
@@ -1405,7 +1408,7 @@ fn apply_interface(
     Ok(())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "windows")))]
 fn apply_interface(
     _socket: &socket2::Socket,
     _addr: SocketAddr,
@@ -1580,6 +1583,34 @@ pub(crate) fn base64(input: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn explicit_interface_reaches_tcp_and_udp_sockets() {
+        use std::os::fd::{AsRawFd, RawFd};
+        fn bound_index(fd: RawFd, level: i32, option: i32) -> u32 {
+            let mut index = 0u32;
+            let mut len = std::mem::size_of_val(&index) as libc::socklen_t;
+            let result = unsafe { libc::getsockopt(fd, level, option, (&mut index as *mut u32).cast(), &mut len) };
+            assert_eq!(result, 0);
+            index
+        }
+        let index = unsafe { libc::if_nametoindex(c"lo0".as_ptr()) };
+        assert_ne!(index, 0);
+        for (bind, level, option) in [("127.0.0.1:0", libc::IPPROTO_IP, 25), ("[::1]:0", libc::IPPROTO_IPV6, 125)] {
+            let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let options = DialerOptions { interface_name: Some("lo0".into()), ..Default::default() };
+            let tcp = connect_bound_candidates(vec![addr], &options).await.unwrap();
+            let udp = udp_socket_std(bind.parse().unwrap(), &options).unwrap();
+            assert_eq!(bound_index(tcp.as_raw_fd(), level, option), index);
+            assert_eq!(bound_index(udp.as_raw_fd(), level, option), index);
+            let missing = DialerOptions { interface_name: Some("billow-missing".into()), ..Default::default() };
+            assert!(connect_bound_candidates(vec![addr], &missing).await.is_err());
+            assert!(udp_socket_std(bind.parse().unwrap(), &missing).is_err());
+        }
+    }
+
 
     #[tokio::test]
     async fn tfo_rejection_warns_once_and_the_socket_transfers_both_ways() {

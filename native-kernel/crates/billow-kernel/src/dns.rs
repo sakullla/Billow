@@ -570,13 +570,7 @@ impl DnsConfig {
                 .collect::<Result<Vec<_>, _>>()?;
             }
             for ns in &cfg.default_nameserver {
-                if ns.net == NameServerNet::Https && !ns.host.parse::<IpAddr>().is_ok() {
-                    return Err(ConfigError::InvalidValue(format!(
-                        "dns.default-nameserver '{}' must be a pure IP address",
-                        ns.address()
-                    )));
-                }
-                if ns.host.parse::<IpAddr>().is_err() {
+                if ns.net != NameServerNet::System && ns.host.parse::<IpAddr>().is_err() {
                     return Err(ConfigError::InvalidValue(format!(
                         "dns.default-nameserver '{}' must be a pure IP address",
                         ns.address()
@@ -691,7 +685,7 @@ pub(crate) fn parse_nameserver(
     }
     // Pinned `parsePureDNSServer` + `url.Parse`: a bare IP or host gets
     // `udp://`, `system` is its own scheme.
-    let with_scheme = if raw.eq_ignore_ascii_case("system") {
+    let with_scheme = if raw.eq_ignore_ascii_case("system") || raw == "dhcp://system" {
         "system://".to_string()
     } else if raw.contains("://") {
         raw.to_string()
@@ -2361,6 +2355,7 @@ pub type RouteStreamBox = crate::outbound::BoxStream;
 /// retained only during this dial, so reloading can release the old generation.
 pub enum DnsPacketRoute {
     Direct,
+    Interface(String),
     Reject,
     Proxy { hops: Vec<Arc<crate::proxies::Proxy>>, dns: Arc<DnsService> },
 }
@@ -2387,15 +2382,26 @@ impl DnsPacketRoute {
     ) -> Result<T, crate::outbound::DialError> {
         match self {
             Self::Direct => operation.await,
+            Self::Interface(name) => crate::outbound::with_dialer(interface_options(name), operation).await,
             Self::Proxy { dns, .. } => crate::outbound::with_proxy_dns(dns.clone(), operation).await,
             Self::Reject => Err(crate::outbound::DialError::Chain("DNS upstream rejected by route".into())),
         }
     }
 }
 
+fn interface_options(name: &str) -> crate::proxies::DialerOptions {
+    crate::proxies::DialerOptions {
+        interface_name: Some(name.to_owned()),
+        ..Default::default()
+    }
+}
+
 /// The rule/proxy path used by `respect-rules`: the engine evaluates the
 /// upstream destination and returns the outbound stream (DIRECT or a proxy).
 pub trait DnsRoute: Send + Sync {
+    /// Custom routers own explicit names unless they expose a narrower registry.
+    fn has_named_proxy(&self, _name: &str) -> bool { true }
+
     fn connect<'a>(&'a self, host: &'a str, port: u16) -> BoxFuture<'a, io::Result<RouteStreamBox>>;
 
     /// Route a configured upstream name using its independently resolved address.
@@ -3753,6 +3759,7 @@ impl UpstreamAddrs {
 
 enum StreamTarget<'a> {
     NamedProxy(&'a str),
+    Interface(&'a str, UpstreamAddrs),
     Rules(SocketAddr),
     Direct(UpstreamAddrs),
 }
@@ -3862,7 +3869,14 @@ impl ExchangeContext {
             .map_err(|error| format!("resolve upstream {}: {error}", server.address()))
     }
 
+    fn interface_for<'a>(&self, server: &'a NameServer) -> Option<&'a str> {
+        server.named_route().filter(|name| !self.route.as_ref().is_some_and(|route| route.has_named_proxy(name)))
+    }
+
     async fn stream_target<'a>(&self, server: &'a NameServer) -> Result<StreamTarget<'a>, String> {
+        if let Some(name) = self.interface_for(server) {
+            return Ok(StreamTarget::Interface(name, self.resolve_server_addrs(server).await?));
+        }
         match server.named_route() {
             Some(name) => Ok(StreamTarget::NamedProxy(name)),
             None if server.routed_by_rules() => self.resolve_server(server).await.map(StreamTarget::Rules),
@@ -3922,7 +3936,7 @@ impl ExchangeContext {
         server: &NameServer,
         target: &StreamTarget<'_>,
     ) -> Result<RouteStreamBox, String> {
-        let addrs = match target {
+        let (addrs, options) = match target {
             StreamTarget::NamedProxy(name) => {
                 let route = self.route.as_ref().ok_or("DNS named proxy route is unavailable")?;
                 return route.connect_named(name, &server.host, server.port).await
@@ -3933,13 +3947,14 @@ impl ExchangeContext {
                 return route.connect_resolved(&server.host, *addr).await
                     .map_err(|error| format!("route upstream: {error}"));
             }
-            StreamTarget::Direct(addrs) => addrs,
+            StreamTarget::Direct(addrs) => (addrs, Default::default()),
+            StreamTarget::Interface(name, addrs) => (addrs, interface_options(name)),
         };
         let dial = &self.resolver.dial;
         let stream = crate::outbound::with_tcp_settings(dial.tcp_keepalive, dial.tcp_concurrent, async {
             match addrs {
-                UpstreamAddrs::One(addr) => crate::outbound::connect_bound(*addr).await,
-                UpstreamAddrs::Multiple(addrs) => crate::outbound::connect_bound_candidates(addrs.to_vec()).await.map_err(io::Error::other),
+                UpstreamAddrs::One(addr) => crate::outbound::connect_resolved(*addr, &options).await,
+                UpstreamAddrs::Multiple(addrs) => crate::outbound::connect_bound_candidates(addrs.to_vec(), &options).await.map_err(io::Error::other),
             }
         }).await.map_err(|error| format!("connect {}: {error}", server.address()))?;
         let _ = stream.set_nodelay(true);
@@ -3947,6 +3962,9 @@ impl ExchangeContext {
     }
 
     async fn packet_route(&self, server: &NameServer, host: &str, addr: SocketAddr) -> Result<DnsPacketRoute, String> {
+        if let Some(name) = self.interface_for(server) {
+            return Ok(DnsPacketRoute::Interface(name.to_owned()));
+        }
         if !server.routed_by_rules() && server.named_route().is_none() {
             return Ok(DnsPacketRoute::Direct);
         }
@@ -3966,7 +3984,7 @@ impl ExchangeContext {
         socket.send(raw).await.map_err(|e| format!("send UDP: {e}"))?;
         // Some relays read their framing into the caller's buffer before
         // stripping it. Leave room for a full datagram on encapsulated paths.
-        let size = if matches!(route, DnsPacketRoute::Direct) { 4096 } else { crate::outbound::udp::MAX_DATAGRAM };
+        let size = if matches!(route, DnsPacketRoute::Direct | DnsPacketRoute::Interface(_)) { 4096 } else { crate::outbound::udp::MAX_DATAGRAM };
         let mut buf = vec![0u8; size];
         loop {
             let read = socket.recv(&mut buf).await.map_err(|e| format!("receive UDP: {e}"))?;

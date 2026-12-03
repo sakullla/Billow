@@ -664,12 +664,15 @@ fn rejects_unimplemented_dns_shapes_by_name() {
 }
 
 #[test]
-fn system_nameservers_accept_both_spellings_except_as_bootstrap() {
-    let loaded = load_config("dns: {enable: true, nameserver: [system], direct-nameserver: ['system://']}\n", "t").unwrap();
-    assert_eq!(loaded.config.dns.nameserver[0].address(), "system://");
-    assert_eq!(loaded.config.dns.direct_nameserver[0], loaded.config.dns.nameserver[0]);
-    assert!(load_config("dns: {enable: true, default-nameserver: [system]}\n", "t")
-        .unwrap_err().to_string().contains("pure IP"));
+fn system_nameserver_aliases_work_as_upstream_and_bootstrap() {
+    for alias in ["system", "system://", "dhcp://system"] {
+        let yaml = format!("dns: {{enable: true, nameserver: ['{alias}'], default-nameserver: ['{alias}'], direct-nameserver: ['system://']}}");
+        let dns = load_config(&yaml, "t").unwrap().config.dns;
+        assert_eq!(dns.nameserver[0].address(), "system://");
+        assert_eq!(dns.default_nameserver, dns.direct_nameserver);
+        assert_eq!(dns.default_nameserver, dns.nameserver);
+    }
+    assert!(load_config("dns: {enable: true, nameserver: ['dhcp://en0']}", "t").is_err());
 }
 
 #[test]

@@ -1685,6 +1685,10 @@ struct EngineRoute {
 }
 
 impl DnsRoute for EngineRoute {
+    fn has_named_proxy(&self, name: &str) -> bool {
+        matches!(name, "REJECT" | "REJECT-DROP") || self.config.outbound_name(name).is_some()
+    }
+
     fn connect<'a>(
         &'a self,
         host: &'a str,
@@ -2014,7 +2018,7 @@ pub(crate) async fn direct_stream(
         }
         Ok(candidates)
     }).await?;
-    outbound::with_direct_stage(DirectStage::Connect, outbound::connect_bound_candidates(candidates))
+    outbound::with_direct_stage(DirectStage::Connect, outbound::connect_bound_candidates(candidates, &Default::default()))
         .await
 }
 
