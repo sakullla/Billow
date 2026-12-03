@@ -23,7 +23,8 @@
 //! salamander|gecko`, `udp-mtu`, `bbr-profile`, `realm-opts` (the rendezvous
 //! is in `hysteria2_realm`) and the QUIC receive/congestion tuning.
 //!
-//! A new QUIC connection is created per dial; the pinned client pools one.
+//! TCP streams and UDP sessions share an authenticated carrier per outbound
+//! and route. UDP replies are routed by session ID.
 
 use std::future::Future;
 use std::io;
@@ -42,6 +43,12 @@ use super::{DialError, DialSetup, Dialed, Target};
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
 
 use crate::proxies::Hysteria2Outbound;
+
+mod pool;
+
+pub(crate) use pool::Hysteria2Pool;
+use pool::Lease;
+pub(super) use pool::PacketSession;
 
 const AUTH_STATUS: u16 = 233;
 const TCP_REQUEST: u64 = 0x401;
@@ -116,7 +123,7 @@ enum Receive {
 /// write direction available while the initial read is still waiting for it.
 struct TcpReader {
     recv: Receive,
-    _authenticated: Authenticated,
+    _lease: Lease,
 }
 
 impl AsyncRead for TcpReader {
@@ -148,15 +155,16 @@ impl AsyncRead for TcpReader {
 /// A Hysteria2 QUIC connection after the HTTP/3 authentication succeeded.
 /// The `hold` streams are the client control/QPACK streams the HTTP/3 session
 /// opened; they must stay alive while the connection carries TCP or UDP.
-pub(crate) struct Authenticated {
-    pub connection: Connection,
-    pub endpoint: Endpoint,
-    pub hold: Vec<SendStream>,
+struct Authenticated {
+    connection: Connection,
+    _endpoint: Endpoint,
+    _hold: Vec<SendStream>,
+    udp_enabled: bool,
 }
 
 /// Establish the QUIC connection and perform the Hysteria2 HTTP/3
 /// authentication. Shared by the TCP dial and the UDP association.
-pub(crate) async fn connect_authenticated(
+async fn connect_authenticated(
     option: &Hysteria2Outbound,
     hops: &[&crate::proxies::Proxy],
     tls: &ClientTls,
@@ -177,7 +185,9 @@ pub(crate) async fn connect_authenticated(
         // The realm rendezvous owns the UDP socket: STUN discovery, the HTTP
         // control exchange and hole punching happen before the same socket
         // carries the QUIC handshake to the returned peer address.
-        super::hysteria2_realm::connect(
+        let rendezvous: Pin<
+            Box<dyn Future<Output = Result<(Connection, Endpoint), DialError>> + Send>,
+        > = Box::pin(super::hysteria2_realm::connect(
             realm,
             &option.server,
             &option.tls_settings,
@@ -185,8 +195,8 @@ pub(crate) async fn connect_authenticated(
             &quic_options,
             timeout,
             handshake_timeout,
-        )
-        .await?
+        ));
+        rendezvous.await?
     } else {
         quic::connect_via(
             &option.server,
@@ -232,8 +242,12 @@ pub(crate) async fn connect_authenticated(
     let hold = session.into_hold();
     Ok(Authenticated {
         connection,
-        endpoint,
-        hold,
+        _endpoint: endpoint,
+        _hold: hold,
+        udp_enabled: matches!(
+            response.get("hysteria-udp"),
+            Some("1" | "t" | "T" | "true" | "True" | "TRUE")
+        ),
     })
 }
 
@@ -244,14 +258,20 @@ pub async fn dial(
     tls: &ClientTls,
     timeout: Duration,
 ) -> Result<Dialed, DialError> {
-    let authenticated = connect_authenticated(option, &[], tls, timeout).await?;
-    let connection = &authenticated.connection;
-
-    // One bidirectional stream per TCP session.
-    let (mut send, recv) = tokio::time::timeout(timeout, connection.open_bi())
+    let (mut lease, mut setup) = option.pool.acquire(option, &[], tls, timeout).await?;
+    let mut opened = tokio::time::timeout(timeout, lease.connection().open_bi())
         .await
-        .map_err(|_| timeout_error(timeout))?
-        .map_err(|e| handshake("hysteria2", format!("open stream: {e}")))?;
+        .map_err(|_| timeout_error(timeout))?;
+    if opened.is_err() && setup == DialSetup::Reused {
+        // The carrier closed before any bytes from this dial were written.
+        drop(lease);
+        (lease, setup) = option.pool.acquire(option, &[], tls, timeout).await?;
+        opened = tokio::time::timeout(timeout, lease.connection().open_bi())
+            .await
+            .map_err(|_| timeout_error(timeout))?;
+    }
+    let (mut send, recv) =
+        opened.map_err(|e| handshake("hysteria2", format!("open stream: {e}")))?;
     let mut request = Vec::with_capacity(target.host.len() + 20);
     h3::encode_varint(TCP_REQUEST, &mut request);
     h3::encode_varint(target.authority().len() as u64, &mut request);
@@ -260,13 +280,13 @@ pub async fn dial(
     send.write_all(&request)
         .await
         .map_err(|e| handshake("hysteria2", format!("TCP request: {e}")))?;
-    let server = connection.remote_address();
+    let server = lease.connection().remote_address();
     let reader = TcpReader {
         recv: Receive::Answer(Box::pin(read_tcp_response(recv))),
-        _authenticated: authenticated,
+        _lease: lease,
     };
     Ok(Dialed {
-        setup: DialSetup::Fresh,
+        setup,
         stream: Box::new(join(reader, send)),
         server,
     })

@@ -5,13 +5,12 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
-use rustls::RootCertStore;
 use tokio::sync::mpsc;
 use tokio::time::{self, Instant};
 
-use super::super::{DialError, DialSetup, tls::ClientTls};
+use super::super::{DialError, DialSetup, quic::DialRoute, tls::ClientTls};
 use super::{COMMAND_PACKET, MAX_UDP_PAYLOAD, VERSION_V4, connect_carrier, wire_version};
-use crate::proxies::{DialerOptions, Proxy, TuicOutbound, TuicRelayMode};
+use crate::proxies::{Proxy, TuicOutbound, TuicRelayMode};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(10);
@@ -84,45 +83,6 @@ impl TuicPool {
     }
 }
 
-struct DialRoute {
-    dialer: DialerOptions,
-    default_interface: Option<String>,
-    ipv6: bool,
-    hops: Vec<u64>,
-    roots: Arc<RootCertStore>,
-}
-
-impl DialRoute {
-    fn current(hops: &[&Proxy], tls: &ClientTls) -> Self {
-        use super::super::{PROXY_DNS, current_dialer, default_interface, dial_ipv6};
-
-        let dialer = current_dialer().unwrap_or_default();
-        let default_interface = dialer
-            .interface_name
-            .is_none()
-            .then(default_interface)
-            .flatten();
-        let ipv6 = PROXY_DNS
-            .try_with(|dns| dial_ipv6(Some(dns)))
-            .unwrap_or_else(|_| dial_ipv6(None));
-        Self {
-            dialer,
-            default_interface,
-            ipv6,
-            hops: hops.iter().map(|proxy| proxy.instance_id()).collect(),
-            roots: Arc::clone(tls.trust_store()),
-        }
-    }
-
-    fn matches(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.roots, &other.roots)
-            && self.dialer == other.dialer
-            && self.default_interface == other.default_interface
-            && self.ipv6 == other.ipv6
-            && self.hops == other.hops
-    }
-}
-
 #[derive(Default)]
 struct Lane {
     // Serialize only new handshakes. Cancellation releases this guard without
@@ -134,7 +94,7 @@ struct Lane {
 #[derive(Default)]
 struct State {
     generation: u64,
-    sweeping: bool,
+    sweeper: Option<tokio::task::JoinHandle<()>>,
     entries: Vec<Entry>,
 }
 
@@ -303,21 +263,24 @@ impl Lane {
         state.check_generation(generation)?;
         let lease = entry.lease(self, last_id);
         state.entries.push(entry);
-        if !state.sweeping {
-            state.sweeping = true;
+        if state
+            .sweeper
+            .as_ref()
+            .is_none_or(tokio::task::JoinHandle::is_finished)
+        {
             let lane = Arc::downgrade(self);
-            tokio::spawn(async move {
+            state.sweeper = Some(tokio::spawn(async move {
                 loop {
                     time::sleep(SWEEP_INTERVAL).await;
                     let Some(lane) = lane.upgrade() else { return };
                     let mut state = lane.state.lock().expect("TUIC pool");
                     state.sweep();
                     if state.entries.is_empty() {
-                        state.sweeping = false;
+                        state.sweeper = None;
                         return;
                     }
                 }
-            });
+            }));
         }
         Ok((lease, DialSetup::Fresh))
     }

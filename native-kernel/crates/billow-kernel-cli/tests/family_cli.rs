@@ -1042,11 +1042,17 @@ fn cli_process_tunnels_through_hysteria() {
 // need a second QPACK implementation).
 // ---------------------------------------------------------------------------
 
-fn spawn_hysteria2_cli_peer(password: &'static str) -> u16 {
+fn spawn_hysteria2_cli_peer(
+    password: &'static str,
+) -> (
+    quinn::Endpoint,
+    std::sync::mpsc::Receiver<quinn::Connection>,
+) {
     use billow_kernel::outbound::h3;
     let (tx, rx) = std::sync::mpsc::channel();
+    let (connections, observed) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
@@ -1057,8 +1063,9 @@ fn spawn_hysteria2_cli_peer(password: &'static str) -> u16 {
                 "127.0.0.1:0".parse().unwrap(),
             )
             .unwrap();
-            tx.send(endpoint.local_addr().unwrap().port()).unwrap();
+            tx.send(endpoint.clone()).unwrap();
             while let Some(incoming) = endpoint.accept().await {
+                let connections = connections.clone();
                 tokio::spawn(async move {
                     let Ok(connection) = incoming.await else {
                         return;
@@ -1091,7 +1098,7 @@ fn spawn_hysteria2_cli_peer(password: &'static str) -> u16 {
                     let status = if auth_ok { "233" } else { "401" };
                     let block = h3::encode_field_section(&[
                         (":status", status),
-                        ("hysteria-udp", "false"),
+                        ("hysteria-udp", "true"),
                         ("hysteria-cc-rx", "0"),
                     ]);
                     let mut response = Vec::new();
@@ -1103,60 +1110,76 @@ fn spawn_hysteria2_cli_peer(password: &'static str) -> u16 {
                     if !auth_ok {
                         return;
                     }
-                    let Ok((mut send, mut recv)) = connection.accept_bi().await else {
-                        return;
-                    };
-                    let frame_type = h3::read_varint_async(&mut recv).await.ok().flatten();
-                    if frame_type != Some(0x401) {
+                    if connections.send(connection.clone()).is_err() {
                         return;
                     }
-                    let Some(addr_len) = h3::read_varint_async(&mut recv).await.ok().flatten()
-                    else {
-                        return;
-                    };
-                    let mut addr = vec![0u8; addr_len as usize];
-                    if recv.read_exact(&mut addr).await.is_err() {
-                        return;
-                    }
-                    let Some(padding_len) = h3::read_varint_async(&mut recv).await.ok().flatten()
-                    else {
-                        return;
-                    };
-                    let mut padding = vec![0u8; padding_len as usize];
-                    if recv.read_exact(&mut padding).await.is_err() {
-                        return;
-                    }
-                    let addr = String::from_utf8_lossy(&addr).into_owned();
-                    let Ok(upstream) = tokio::net::TcpStream::connect(addr.as_str()).await else {
-                        let mut error = vec![1u8];
-                        h3::encode_varint(14, &mut error);
-                        error.extend_from_slice(b"connect failed");
-                        h3::encode_varint(0, &mut error);
-                        let _ = send.write_all(&error).await;
-                        let _ = send.finish();
-                        return;
-                    };
-                    // status 0, message length 0, padding length 0
-                    let _ = send.write_all(&[0, 0, 0]).await;
-                    let (mut up_r, mut up_w) = upstream.into_split();
-                    let up = tokio::spawn(async move {
-                        let _ = tokio::io::copy(&mut recv, &mut up_w).await;
-                        let _ = up_w.shutdown().await;
+                    let datagrams = connection.clone();
+                    tokio::spawn(async move {
+                        while let Ok(frame) = datagrams.read_datagram().await {
+                            if datagrams.send_datagram(frame).is_err() {
+                                break;
+                            }
+                        }
                     });
-                    let _ = tokio::io::copy(&mut up_r, &mut send).await;
-                    let _ = send.finish();
-                    let _ = up.await;
+                    while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                        tokio::spawn(async move {
+                            let frame_type = h3::read_varint_async(&mut recv).await.ok().flatten();
+                            if frame_type != Some(0x401) {
+                                return;
+                            }
+                            let Some(addr_len) =
+                                h3::read_varint_async(&mut recv).await.ok().flatten()
+                            else {
+                                return;
+                            };
+                            let mut addr = vec![0u8; addr_len as usize];
+                            if recv.read_exact(&mut addr).await.is_err() {
+                                return;
+                            }
+                            let Some(padding_len) =
+                                h3::read_varint_async(&mut recv).await.ok().flatten()
+                            else {
+                                return;
+                            };
+                            let mut padding = vec![0u8; padding_len as usize];
+                            if recv.read_exact(&mut padding).await.is_err() {
+                                return;
+                            }
+                            let addr = String::from_utf8_lossy(&addr).into_owned();
+                            let Ok(upstream) = tokio::net::TcpStream::connect(addr.as_str()).await
+                            else {
+                                let mut error = vec![1u8];
+                                h3::encode_varint(14, &mut error);
+                                error.extend_from_slice(b"connect failed");
+                                h3::encode_varint(0, &mut error);
+                                let _ = send.write_all(&error).await;
+                                let _ = send.finish();
+                                return;
+                            };
+                            // status 0, message length 0, padding length 0
+                            let _ = send.write_all(&[0, 0, 0]).await;
+                            let (mut up_r, mut up_w) = upstream.into_split();
+                            let up = tokio::spawn(async move {
+                                let _ = tokio::io::copy(&mut recv, &mut up_w).await;
+                                let _ = up_w.shutdown().await;
+                            });
+                            let _ = tokio::io::copy(&mut up_r, &mut send).await;
+                            let _ = send.finish();
+                            let _ = up.await;
+                        });
+                    }
                 });
             }
         });
     });
-    rx.recv().unwrap()
+    (rx.recv().unwrap(), observed)
 }
 
 #[test]
 fn cli_process_tunnels_through_hysteria2() {
     let (echo_port, _seen) = spawn_echo();
-    let peer_port = spawn_hysteria2_cli_peer("cli-hysteria2-secret");
+    let (endpoint, connections) = spawn_hysteria2_cli_peer("cli-hysteria2-secret");
+    let peer_port = endpoint.local_addr().unwrap().port();
     let port = free_port();
     let child = start_cli(
         &format!(
@@ -1164,11 +1187,70 @@ fn cli_process_tunnels_through_hysteria2() {
         ),
         port,
     );
+    let (mut first, status) = http_connect(
+        format!("127.0.0.1:{port}").parse().unwrap(),
+        &format!("127.0.0.1:{echo_port}"),
+    )
+    .expect("connect to CLI");
+    assert_eq!(status, "HTTP/1.1 200 Connection Established");
+    first
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    first.write_all(b"first").unwrap();
+    let mut reply = [0u8; 5];
+    first.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"first");
+    let carrier = connections.recv_timeout(Duration::from_secs(3)).unwrap();
+
+    let (_control, relay) = socks_udp_associate(SocketAddr::from(([127, 0, 0, 1], port)));
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let target = SocketAddr::from(([127, 0, 0, 1], echo_port));
     assert_eq!(
-        tunnel(port, echo_port, b"cli-hysteria2-marker"),
-        b"cli-hysteria2-marker".to_vec()
+        socks_udp_exchange(
+            &udp,
+            relay,
+            target,
+            b"UDP on the TCP carrier",
+            Duration::from_secs(3)
+        )
+        .as_deref(),
+        Some(b"UDP on the TCP carrier".as_slice()),
     );
+    assert_eq!(tunnel(port, echo_port, b"reused"), b"reused");
+    assert!(matches!(
+        connections.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+
+    carrier.close(0u32.into(), b"peer forced replacement");
+    match first.read(&mut reply) {
+        Ok(0) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("old Hysteria2 stream stayed open: {other:?}"),
+    }
+    assert_eq!(tunnel(port, echo_port, b"reconnected"), b"reconnected");
+    let replacement = connections.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_ne!(replacement.stable_id(), carrier.stable_id());
+    let restored = (0..6).find_map(|_| {
+        socks_udp_exchange(
+            &udp,
+            relay,
+            target,
+            b"UDP on the replacement",
+            Duration::from_millis(250),
+        )
+    });
+    assert_eq!(
+        restored.as_deref(),
+        Some(b"UDP on the replacement".as_slice())
+    );
+    assert!(matches!(
+        connections.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+
     stop_cli(child);
+    endpoint.close(0u32.into(), b"test complete");
 }
 
 // ---------------------------------------------------------------------------
@@ -1564,7 +1646,7 @@ fn masque_cli_capsule(buffer: &mut Vec<u8>) -> Option<(u64, Vec<u8>)> {
     Some((kind, value))
 }
 
-fn masque_udp_associate(proxy: SocketAddr) -> (TcpStream, SocketAddr) {
+fn socks_udp_associate(proxy: SocketAddr) -> (TcpStream, SocketAddr) {
     let mut control =
         TcpStream::connect_timeout(&proxy, Duration::from_secs(5)).expect("UDP control");
     control
@@ -1584,7 +1666,7 @@ fn masque_udp_associate(proxy: SocketAddr) -> (TcpStream, SocketAddr) {
     (control, SocketAddr::from((ip, port)))
 }
 
-fn masque_udp_exchange(
+fn socks_udp_exchange(
     socket: &UdpSocket,
     relay: SocketAddr,
     target: SocketAddr,
@@ -1619,10 +1701,10 @@ fn cli_process_tunnels_udp_through_masque() {
         ),
         port,
     );
-    let (control, relay) = masque_udp_associate(format!("127.0.0.1:{port}").parse().unwrap());
+    let (control, relay) = socks_udp_associate(format!("127.0.0.1:{port}").parse().unwrap());
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let target: SocketAddr = "198.51.100.7:5353".parse().unwrap();
-    let reply = masque_udp_exchange(
+    let reply = socks_udp_exchange(
         &socket,
         relay,
         target,
@@ -1678,10 +1760,10 @@ fn cli_process_tunnels_udp_through_masque_connect_ip() {
         ),
         port,
     );
-    let (control, relay) = masque_udp_associate(format!("127.0.0.1:{port}").parse().unwrap());
+    let (control, relay) = socks_udp_associate(format!("127.0.0.1:{port}").parse().unwrap());
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let target: SocketAddr = "198.51.100.7:5353".parse().unwrap();
-    let reply = masque_udp_exchange(
+    let reply = socks_udp_exchange(
         &socket,
         relay,
         target,

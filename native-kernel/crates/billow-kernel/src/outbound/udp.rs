@@ -2220,12 +2220,7 @@ const HYSTERIA2_MAX_UDP: usize = 4096;
 /// Payloads larger than `udp-mtu` (pinned default 1197) are split into
 /// `fragment count` datagrams that the peer reassembles by `packet id`.
 pub struct Hysteria2Udp {
-    connection: quinn::Connection,
-    /// Kept alive while the association is open (dropping the endpoint closes
-    /// the QUIC connection); the HTTP/3 control streams must stay open too.
-    _endpoint: quinn::Endpoint,
-    _hold: Vec<quinn::SendStream>,
-    session_id: u32,
+    session: super::hysteria2::PacketSession,
     packet_id: u16,
     udp_mtu: usize,
     fragments: Hysteria2Fragments,
@@ -2238,21 +2233,12 @@ impl Hysteria2Udp {
         timeout: std::time::Duration,
         tls: &ClientTls,
     ) -> Result<Hysteria2Udp, DialError> {
-        let authenticated = super::hysteria2::connect_authenticated(
-            option,
-            via.get(1..).unwrap_or_default(),
-            tls,
-            timeout,
-        )
-        .await?;
+        let session = option.pool
+            .packets(option, via.get(1..).unwrap_or_default(), tls, timeout)
+            .await?;
         let udp_mtu = super::hysteria2::udp_session_mtu(option);
         Ok(Hysteria2Udp {
-            connection: authenticated.connection,
-            _endpoint: authenticated.endpoint,
-            _hold: authenticated.hold,
-            // The pinned client starts each connection's session ids at 0; one
-            // connection carries exactly one association here.
-            session_id: 0,
+            session,
             packet_id: 0,
             udp_mtu,
             fragments: Hysteria2Fragments::default(),
@@ -2274,8 +2260,7 @@ impl Hysteria2Udp {
         let header = hysteria2_header_size(&address);
         // The configured `udp-mtu` bounds the message; the QUIC path MTU can be
         // smaller, so the effective limit is the smaller of the two.
-        let path_limit = self
-            .connection
+        let path_limit = self.session.lease.connection()
             .max_datagram_size()
             .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "hysteria2: QUIC peer disabled datagrams"))?;
         let limit = self.udp_mtu.min(path_limit);
@@ -2318,14 +2303,14 @@ impl Hysteria2Udp {
         payload: &[u8],
     ) -> io::Result<()> {
         let mut message = Vec::with_capacity(8 + address.len() + 3 + payload.len());
-        message.extend_from_slice(&self.session_id.to_be_bytes());
+        message.extend_from_slice(&self.session.id.to_be_bytes());
         message.extend_from_slice(&packet_id.to_be_bytes());
         message.push(fragment_id);
         message.push(fragment_total);
         super::h3::encode_varint(address.len() as u64, &mut message);
         message.extend_from_slice(address.as_bytes());
         message.extend_from_slice(payload);
-        self.connection
+        self.session.lease.connection()
             .send_datagram(bytes::Bytes::from(message))
             .map_err(|error| {
                 io::Error::new(
@@ -2338,46 +2323,50 @@ impl Hysteria2Udp {
     /// Receive one reassembled datagram. `Ok(None)` when the QUIC connection
     /// ended.
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
-        loop {
-            let datagram = match self.connection.read_datagram().await {
-                Ok(datagram) => datagram,
-                Err(_) => return Ok(None),
-            };
+        while let Some(datagram) = self.session.incoming.recv().await {
             let Some(message) = decode_hysteria2_datagram(&datagram) else {
                 continue;
             };
-            if message.session != self.session_id {
+            if message.session != self.session.id {
                 continue;
             }
-            let Some((address, payload)) = self.fragments.feed(
-                message.packet,
-                message.fragment,
-                message.total,
-                message.address,
-                message.data,
-            ) else {
-                continue;
+            let reassembled;
+            let (address, payload) = if message.total <= 1 {
+                (message.address, message.data)
+            } else {
+                let Some(packet) = self.fragments.feed(
+                    message.packet,
+                    message.fragment,
+                    message.total,
+                    message.address.to_owned(),
+                    message.data.to_vec(),
+                ) else {
+                    continue;
+                };
+                reassembled = packet;
+                (reassembled.0.as_str(), reassembled.1.as_slice())
             };
-            let Some(target) = parse_authority(&address) else {
+            let Some(target) = parse_authority(address) else {
                 continue;
             };
             if payload.len() > buffer.len() {
                 continue;
             }
-            buffer[..payload.len()].copy_from_slice(&payload);
+            buffer[..payload.len()].copy_from_slice(payload);
             return Ok(Some((target, payload.len())));
         }
+        Ok(None)
     }
 }
 
 /// One decoded Hysteria2 UDP datagram.
-struct Hysteria2Message {
+struct Hysteria2Message<'a> {
     session: u32,
     packet: u16,
     fragment: u8,
     total: u8,
-    address: String,
-    data: Vec<u8>,
+    address: &'a str,
+    data: &'a [u8],
 }
 
 /// Header bytes before the payload: session, packet, two fragment bytes and
@@ -2395,7 +2384,7 @@ fn hysteria2_varint_len(value: u64) -> usize {
     }
 }
 
-fn decode_hysteria2_datagram(bytes: &[u8]) -> Option<Hysteria2Message> {
+fn decode_hysteria2_datagram(bytes: &[u8]) -> Option<Hysteria2Message<'_>> {
     if bytes.len() < 8 {
         return None;
     }
@@ -2409,14 +2398,14 @@ fn decode_hysteria2_datagram(bytes: &[u8]) -> Option<Hysteria2Message> {
     if end > bytes.len() {
         return None;
     }
-    let address = String::from_utf8(bytes[start..end].to_vec()).ok()?;
+    let address = std::str::from_utf8(&bytes[start..end]).ok()?;
     Some(Hysteria2Message {
         session,
         packet,
         fragment,
         total,
         address,
-        data: bytes[end..].to_vec(),
+        data: &bytes[end..],
     })
 }
 

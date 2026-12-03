@@ -1,0 +1,180 @@
+{
+  "baselineRustCommit": "76a2a1a50d46008c51c7a182faa854c62915675d",
+  "referenceMihomo": "v1.19.34",
+  "method": [
+    "A pinned Mihomo Hysteria2 listener runs on loopback. Each CLI process opens four SOCKS5 sessions: four TCP streams, four UDP associations, or two of each. Every TCP stream echoes a tagged message and every UDP association verifies six replies with the corresponding destination and payload.",
+    "The timer starts after opening UDP controls and stops at the last verified reply. Process UDP sockets added after opening the local relays count the QUIC carriers. RSS growth compares the pre-traffic and active-session samples.",
+    "The macOS release CLI comparison alternates before and after with five fresh processes per mode. The Linux ARM64 Colima release comparison checks two candidate runs per mode against the pinned client with the desktop-tun feature and LTO disabled for the Rust build.",
+    "The macOS churn check opens, verifies, and closes 20 batches of 16 UDP associations per binary. RSS is sampled after closing each batch. The idle probe confirms the final pooled carrier returns to the original socket count."
+  ],
+  "macosRelease": {
+    "platform": "macOS-27.0-arm64-arm-64bit-Mach-O",
+    "binarySha256": {
+      "before": "6dc9721bf2f5a9f46adc216748e67cd4cb56c7245eb4bf419044c624bd5f8a26",
+      "after": "a5360fdab1bc665f0dc3f284df3fae9526a521dd27ac53c3ab93e9402b6339b2",
+      "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
+    },
+    "modes": {
+      "tcp": {
+        "before": {
+          "runsPassed": 5,
+          "quicCarriers": [4],
+          "medianElapsedMs": 5.562,
+          "medianRssGrowthKiB": 2784,
+          "elapsedMsSamples": [7.658, 5.091, 5.555, 5.562, 5.873],
+          "rssGrowthKiBSamples": [2704, 2816, 2768, 2816, 2784]
+        },
+        "after": {
+          "runsPassed": 5,
+          "quicCarriers": [1],
+          "medianElapsedMs": 3.457,
+          "medianRssGrowthKiB": 2704,
+          "elapsedMsSamples": [5.066, 3.307, 3.457, 3.35, 3.501],
+          "rssGrowthKiBSamples": [2720, 2704, 2624, 2704, 2656]
+        },
+        "mihomo": {
+          "runsPassed": 1,
+          "quicCarriers": [1],
+          "medianElapsedMs": 3.753,
+          "medianRssGrowthKiB": 3024,
+          "elapsedMsSamples": [3.753],
+          "rssGrowthKiBSamples": [3024]
+        }
+      },
+      "native": {
+        "before": {
+          "runsPassed": 5,
+          "quicCarriers": [4],
+          "medianElapsedMs": 2.974,
+          "medianRssGrowthKiB": 2480,
+          "elapsedMsSamples": [3.229, 2.921, 4.02, 2.874, 2.974],
+          "rssGrowthKiBSamples": [2496, 2432, 2528, 2480, 2448]
+        },
+        "after": {
+          "runsPassed": 5,
+          "quicCarriers": [1],
+          "medianElapsedMs": 3.057,
+          "medianRssGrowthKiB": 2448,
+          "elapsedMsSamples": [3.44, 3.128, 2.872, 3.057, 2.979],
+          "rssGrowthKiBSamples": [2416, 2448, 2448, 2512, 2352]
+        },
+        "mihomo": {
+          "runsPassed": 1,
+          "quicCarriers": [1],
+          "medianElapsedMs": 3.332,
+          "medianRssGrowthKiB": 2656,
+          "elapsedMsSamples": [3.332],
+          "rssGrowthKiBSamples": [2656]
+        }
+      },
+      "tcp+native": {
+        "before": {
+          "runsPassed": 5,
+          "quicCarriers": [4],
+          "medianElapsedMs": 5.507,
+          "medianRssGrowthKiB": 2720,
+          "elapsedMsSamples": [5.603, 5.649, 5.471, 5.295, 5.507],
+          "rssGrowthKiBSamples": [2672, 2720, 2768, 2720, 2752]
+        },
+        "after": {
+          "runsPassed": 5,
+          "quicCarriers": [1],
+          "medianElapsedMs": 3.9,
+          "medianRssGrowthKiB": 2656,
+          "elapsedMsSamples": [3.818, 4.208, 4.269, 3.732, 3.9],
+          "rssGrowthKiBSamples": [2640, 2656, 2624, 2688, 2672]
+        },
+        "mihomo": {
+          "runsPassed": 1,
+          "quicCarriers": [1],
+          "medianElapsedMs": 4.154,
+          "medianRssGrowthKiB": 2928,
+          "elapsedMsSamples": [4.154],
+          "rssGrowthKiBSamples": [2928]
+        }
+      }
+    }
+  },
+  "linuxArm64Release": {
+    "platform": "Linux-6.8.0-117-generic-aarch64-with-glibc2.39",
+    "binarySha256": {
+      "after": "50d7f34209b61e47bca0738760a9ad7deffb4479aa4549cb51e1089c99aa7d15",
+      "mihomo": "022da41e03ce70641a2f50c485b4f69ade8f1c7aeeece2cf1ec45c614a029441"
+    },
+    "modes": {
+      "tcp": {
+        "after": {
+          "runsPassed": 2,
+          "quicCarriers": [1],
+          "medianElapsedMs": 3.717,
+          "medianRssGrowthKiB": 3782.0,
+          "elapsedMsSamples": [4.366, 3.069],
+          "rssGrowthKiBSamples": [3780, 3784]
+        },
+        "mihomo": {
+          "runsPassed": 1,
+          "quicCarriers": [1],
+          "medianElapsedMs": 4.21,
+          "medianRssGrowthKiB": 2364,
+          "elapsedMsSamples": [4.21],
+          "rssGrowthKiBSamples": [2364]
+        }
+      },
+      "native": {
+        "after": {
+          "runsPassed": 2,
+          "quicCarriers": [1],
+          "medianElapsedMs": 3.561,
+          "medianRssGrowthKiB": 2918.0,
+          "elapsedMsSamples": [4.076, 3.046],
+          "rssGrowthKiBSamples": [2916, 2920]
+        },
+        "mihomo": {
+          "runsPassed": 1,
+          "quicCarriers": [1],
+          "medianElapsedMs": 3.521,
+          "medianRssGrowthKiB": 2368,
+          "elapsedMsSamples": [3.521],
+          "rssGrowthKiBSamples": [2368]
+        }
+      },
+      "tcp+native": {
+        "after": {
+          "runsPassed": 2,
+          "quicCarriers": [1],
+          "medianElapsedMs": 4.248,
+          "medianRssGrowthKiB": 3436.0,
+          "elapsedMsSamples": [3.591, 4.904],
+          "rssGrowthKiBSamples": [3432, 3440]
+        },
+        "mihomo": {
+          "runsPassed": 1,
+          "quicCarriers": [1],
+          "medianElapsedMs": 4.194,
+          "medianRssGrowthKiB": 2076,
+          "elapsedMsSamples": [4.194],
+          "rssGrowthKiBSamples": [2076]
+        }
+      }
+    }
+  },
+  "macosNativeUdpChurn": {
+    "after": {
+      "associations": 320,
+      "quicCarriersDuringEachWave": [1],
+      "rssKiBAfterClosingEachWave": [23328, 23328, 23328, 23328, 23328, 23936, 23936, 23936, 23936, 23936, 23936, 23936, 23936, 23936, 23936, 23936, 23936, 23936, 23936, 23936],
+      "quicCarriersAfterClosingEachWave": [1]
+    },
+    "before": {
+      "associations": 320,
+      "quicCarriersDuringEachWave": [16],
+      "rssKiBAfterClosingEachWave": [23856, 23856, 24416, 24416, 24448, 24464, 24480, 24480, 24576, 24576, 24576, 24576, 24640, 24640, 24640, 24640, 24640, 24640, 24640, 24640],
+      "quicCarriersAfterClosingEachWave": [0]
+    }
+  },
+  "secondsFromIdleProbeStartToLastPooledSocketRelease": 29.11,
+  "limitations": [
+    "Loopback and process RSS samples measure these workloads. WAN throughput and long-running real-device memory were outside this measurement.",
+    "Hysteria2 has no client-side Dissociate command. The client removes closed sessions locally and the peer expires its association on its own timer."
+  ]
+}

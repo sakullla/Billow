@@ -1141,6 +1141,7 @@ pub struct Hysteria2Outbound {
     /// `realm-opts`: realm rendezvous configuration.
     pub realm: Option<Hysteria2Realm>,
     pub dialer_proxy: Option<String>,
+    pub(crate) pool: Arc<crate::outbound::hysteria2::Hysteria2Pool>,
 }
 
 /// `realm-opts` as the pinned `Hysteria2RealmOption` declares it.
@@ -5059,6 +5060,7 @@ fn parse_hysteria2(entry: &mut Entry<'_>) -> Result<Hysteria2Outbound, ConfigErr
         bbr_profile,
         realm,
         dialer_proxy,
+        pool: Arc::default(),
     })
 }
 

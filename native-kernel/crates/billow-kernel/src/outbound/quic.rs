@@ -3,12 +3,8 @@
 //!
 //! `quinn` 0.11 is the QUIC implementation. It is configured from the same
 //! `ClientTls` roots and `TlsSettings` as the TCP/TLS outbounds, but a QUIC
-//! handshake always uses TLS 1.3 and a non-empty ALPN list. One endpoint (UDP
-//! socket) and one connection are created per dial: the pinned clients pool
-//! connections, which changes performance and port-hopping behaviour but not
-//! the wire protocol, so a pooled client is a later optimisation recorded in
-//! `tool/kernel-compat/evidence/rust-mapping.json` rather than a compatibility
-//! claim.
+//! handshake always uses TLS 1.3 and a non-empty ALPN list. Each carrier owns
+//! its endpoint (UDP socket) and the outbound decides which sessions share it.
 //!
 //! A bidirectional QUIC stream is exposed as the kernel's normal
 //! `AsyncRead + AsyncWrite` stream. The wrapper keeps the `Connection` and
@@ -38,10 +34,50 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::tls::{self, ClientTls};
 use super::DialError;
-use crate::proxies::TlsSettings;
+use crate::proxies::{DialerOptions, Proxy, TlsSettings};
+
+/// Socket and trust inputs that must agree before a carrier can be reused.
+pub(super) struct DialRoute {
+    dialer: DialerOptions,
+    default_interface: Option<String>,
+    ipv6: bool,
+    hops: Vec<u64>,
+    roots: Arc<rustls::RootCertStore>,
+}
+
+impl DialRoute {
+    pub(super) fn current(hops: &[&Proxy], tls: &ClientTls) -> Self {
+        use super::{PROXY_DNS, current_dialer, default_interface, dial_ipv6};
+
+        let dialer = current_dialer().unwrap_or_default();
+        let default_interface = dialer
+            .interface_name
+            .is_none()
+            .then(default_interface)
+            .flatten();
+        let ipv6 = PROXY_DNS
+            .try_with(|dns| dial_ipv6(Some(dns)))
+            .unwrap_or_else(|_| dial_ipv6(None));
+        Self {
+            dialer,
+            default_interface,
+            ipv6,
+            hops: hops.iter().map(|proxy| proxy.instance_id()).collect(),
+            roots: Arc::clone(tls.trust_store()),
+        }
+    }
+
+    pub(super) fn matches(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.roots, &other.roots)
+            && self.dialer == other.dialer
+            && self.default_interface == other.default_interface
+            && self.ipv6 == other.ipv6
+            && self.hops == other.hops
+    }
+}
 
 /// A bidirectional QUIC stream plus the handles that keep its connection and
-/// UDP endpoint alive. Dropping the wrapper closes the connection.
+/// UDP endpoint alive while the stream is in use.
 pub struct QuicStream {
     send: SendStream,
     recv: RecvStream,

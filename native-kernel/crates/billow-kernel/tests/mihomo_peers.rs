@@ -2648,7 +2648,7 @@ const TUIC_PASSWORD: &str = "tuic-listener-secret";
 
 /// Send concurrently before reading either reply, so two associations sharing
 /// the carrier must each receive their own source and payload.
-fn tuic_udp_exchange(target: SocketAddr, cases: &[(&std::net::UdpSocket, SocketAddr, &[u8])]) {
+fn udp_exchange_associations(target: SocketAddr, cases: &[(&std::net::UdpSocket, SocketAddr, &[u8])]) {
     let SocketAddr::V4(target_v4) = target else { unreachable!() };
     for (socket, relay, payload) in cases {
         let mut frame = vec![0, 0, 0, 1];
@@ -2660,7 +2660,7 @@ fn tuic_udp_exchange(target: SocketAddr, cases: &[(&std::net::UdpSocket, SocketA
     let mut buffer = [0u8; 65535];
     for (socket, _, payload) in cases {
         socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let (read, _) = socket.recv_from(&mut buffer).expect("TUIC association reply");
+        let (read, _) = socket.recv_from(&mut buffer).expect("UDP association reply");
         let (source, offset) = parse_udp_reply(&buffer[..read]);
         assert_eq!(source, target);
         assert_eq!(&buffer[offset..read], *payload);
@@ -2735,12 +2735,12 @@ fn tuic_tcp_and_udp_modes_reach_mihomo() {
                 } else {
                     b"first TUIC association"
                 };
-                tuic_udp_exchange(target, &[
+                udp_exchange_associations(target, &[
                     (&first, first_relay, payload),
                     (&second, second_relay, b"second TUIC association"),
                 ]);
                 close_gracefully(first_control);
-                tuic_udp_exchange(target, &[(&second, second_relay, b"survives closing first")]);
+                udp_exchange_associations(target, &[(&second, second_relay, b"survives closing first")]);
 
                 if mode.contains("udp-over-stream") {
                     let echo = UdpEcho::start();
@@ -2772,42 +2772,82 @@ fn hysteria2_outbound_reaches_the_receiving_side_through_mihomo() {
         "  - {{name: in-hysteria2, type: hysteria2, listen: 127.0.0.1, port: {port}, certificate: CERT, private-key: KEY, users: {{alice: \"{HYSTERIA2_PASSWORD}\"}}}}\n"
     );
     // The direct sink stays silent until the application sends its request.
-    with_quic_peer_rule("hysteria2", &listeners, "MATCH,sink-direct", |sink, _mihomo| {
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: {port}, password: \"{HYSTERIA2_PASSWORD}\", skip-cert-verify: true}}\n"
-        ));
-        let marker = "marker-hysteria2-through-mihomo";
-        let payload = format!("{marker}\r\n\r\n");
-        let (status, mut back, stream) = connect_keep(
-            running.proxy,
-            &format!("127.0.0.1:{}", sink.port),
-            payload.as_bytes(),
-        );
-        assert_eq!(status, "HTTP/1.1 200 Connection Established");
-        let expected = b"HTTP/1.1 200 Connection Established\r\n\r\nsink-ack";
-        let mut stream = stream.unwrap();
-        if back.len() < expected.len() {
-            let received = back.len();
-            back.resize(expected.len(), 0);
-            stream.read_exact(&mut back[received..]).unwrap();
-        }
-        assert_eq!(back, expected);
-        expect_marker("hysteria2", sink, marker);
-        close_gracefully(stream);
+    with_quic_peer_rule(
+        "hysteria2",
+        &listeners,
+        "MATCH,sink-direct",
+        |sink, _mihomo| {
+            let (running, _) = start_kernel(&format!(
+                "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: {port}, password: \"{HYSTERIA2_PASSWORD}\", skip-cert-verify: true, udp-mtu: 1200}}\n"
+            ));
+            let marker = "marker-hysteria2-through-mihomo";
+            let payload = format!("{marker}\r\n\r\n");
+            let (status, mut back, stream) = connect_keep(
+                running.proxy,
+                &format!("127.0.0.1:{}", sink.port),
+                payload.as_bytes(),
+            );
+            assert_eq!(status, "HTTP/1.1 200 Connection Established");
+            let expected = b"HTTP/1.1 200 Connection Established\r\n\r\nsink-ack";
+            let mut stream = stream.unwrap();
+            if back.len() < expected.len() {
+                let received = back.len();
+                back.resize(expected.len(), 0);
+                stream.read_exact(&mut back[received..]).unwrap();
+            }
+            assert_eq!(back, expected);
+            expect_marker("hysteria2", sink, marker);
+            let first_echo = UdpEcho::start();
+            let second_echo = UdpEcho::start();
+            let target = SocketAddr::from(([127, 0, 0, 1], first_echo.port));
+            let another = SocketAddr::from(([127, 0, 0, 1], second_echo.port));
+            let (control_a, relay_a) = udp_associate(running.proxy);
+            let (_control_b, relay_b) = udp_associate(running.proxy);
+            let socket_a = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let socket_b = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let fragmented: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
+            udp_exchange_associations(
+                target,
+                &[
+                    (&socket_a, relay_a, &fragmented),
+                    (&socket_b, relay_b, b"independent UDP session"),
+                ],
+            );
+            close_gracefully(control_a);
+            udp_exchange_associations(target, &[(&socket_b, relay_b, b"survives closing first")]);
 
-        // Hysteria2 reports a destination refusal on the stream after the
-        // local CONNECT reply. No upstream application bytes can follow it.
-        let (status, back, stream) = connect_keep(running.proxy, "127.0.0.1:1", b"must-not-arrive");
-        assert_eq!(status, "HTTP/1.1 200 Connection Established");
-        assert!(back.is_empty(), "data from a refused destination: {back:02x?}");
-        let mut stream = stream.unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        match stream.read(&mut [0u8; 1]) {
-            Ok(0) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
-            other => panic!("the refused Hysteria2 stream did not close: {other:?}"),
-        }
-    });
+            let (_multi_control, multi_relay) = udp_associate(running.proxy);
+            send_two_targets(
+                multi_relay,
+                (target, b"one target"),
+                (another, b"another target"),
+            );
+            stream.write_all(b"TCP survives closing UDP").unwrap();
+            let mut reply = vec![0u8; expected.len()];
+            stream.read_exact(&mut reply).unwrap();
+            assert_eq!(reply, expected);
+            close_gracefully(stream);
+
+            // Hysteria2 reports a destination refusal on the stream after the
+            // local CONNECT reply. No upstream application bytes can follow it.
+            let (status, back, stream) =
+                connect_keep(running.proxy, "127.0.0.1:1", b"must-not-arrive");
+            assert_eq!(status, "HTTP/1.1 200 Connection Established");
+            assert!(
+                back.is_empty(),
+                "data from a refused destination: {back:02x?}"
+            );
+            let mut stream = stream.unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            match stream.read(&mut [0u8; 1]) {
+                Ok(0) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                other => panic!("the refused Hysteria2 stream did not close: {other:?}"),
+            }
+        },
+    );
 }
 
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
@@ -2858,70 +2898,6 @@ fn hysteria2_port_pool_selects_the_listed_port_through_mihomo() {
             || expect_marker("hysteria2-ports", sink, marker),
         );
         assert_eq!(status, "HTTP/1.1 200 Connection Established");
-    });
-}
-
-#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
-#[test]
-fn hysteria2_udp_reaches_the_receiving_side_through_mihomo() {
-    let port = free_port();
-    let listeners = format!(
-        "  - {{name: in-hysteria2, type: hysteria2, listen: 127.0.0.1, port: {port}, certificate: CERT, private-key: KEY, users: {{alice: \"{HYSTERIA2_PASSWORD}\"}}}}\n"
-    );
-    with_udp_quic_peer("hysteria2-udp", &listeners, |_mihomo, ports| {
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: {}, password: \"{HYSTERIA2_PASSWORD}\", skip-cert-verify: true, udp: true}}\n",
-            ports[0]
-        ));
-        let first = UdpEcho::start();
-        let second = UdpEcho::start();
-        let (control, relay) = udp_associate(running.proxy);
-        let first_target = SocketAddr::from(([127, 0, 0, 1], first.port));
-        let second_target = SocketAddr::from(([127, 0, 0, 1], second.port));
-        let first_payload = b"marker-hysteria2-udp-one";
-        let second_payload = b"marker-hysteria2-udp-two";
-        // One QUIC session must carry both destinations: the server routes
-        // every message by its own address field, exactly like the pinned
-        // `ListenPacket` association.
-        send_two_targets(
-            relay,
-            (first_target, first_payload),
-            (second_target, second_payload),
-        );
-        assert!(first
-            .received()
-            .iter()
-            .any(|payload| payload == first_payload));
-        assert!(second
-            .received()
-            .iter()
-            .any(|payload| payload == second_payload));
-        drop(control);
-    });
-}
-
-#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
-#[test]
-fn hysteria2_udp_fragments_a_large_datagram_through_mihomo() {
-    let port = free_port();
-    let listeners = format!(
-        "  - {{name: in-hysteria2, type: hysteria2, listen: 127.0.0.1, port: {port}, certificate: CERT, private-key: KEY, users: {{alice: \"{HYSTERIA2_PASSWORD}\"}}}}\n"
-    );
-    with_udp_quic_peer("hysteria2-udp-fragments", &listeners, |_mihomo, ports| {
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: {}, password: \"{HYSTERIA2_PASSWORD}\", skip-cert-verify: true, udp-mtu: 1200}}\n",
-            ports[0]
-        ));
-        let echo = UdpEcho::start();
-        let target = SocketAddr::from(([127, 0, 0, 1], echo.port));
-        let payload: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
-        let (_control, relay) = udp_associate(running.proxy);
-        let reply = udp_exchange_retry(relay, target, &payload);
-        assert_eq!(
-            reply, payload,
-            "a 3000-byte datagram must be reassembled across `udp-mtu: 1200`"
-        );
-        assert!(echo.received().iter().any(|seen| *seen == payload));
     });
 }
 
