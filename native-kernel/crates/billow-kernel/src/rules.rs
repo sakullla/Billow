@@ -113,7 +113,7 @@ impl Target {
         self.in_name.as_deref().unwrap_or(match self.in_type {
             Some(InType::Tun) => "DEFAULT-TUN",
             Some(InType::Socks5) if self.network == Some(NetworkKind::Udp) => "DEFAULT-SOCKS",
-            Some(InType::Socks5 | InType::Http | InType::Https) => "DEFAULT-MIXED",
+            Some(InType::Socks4 | InType::Socks5 | InType::Http | InType::Https) => "DEFAULT-MIXED",
             _ => "",
         })
     }
@@ -687,7 +687,8 @@ impl CompiledMatcher {
             CompiledMatcher::Network(network) => target.network == Some(*network),
             CompiledMatcher::InType(types) => target
                 .in_type
-                .is_some_and(|in_type| types.iter().any(|candidate| *candidate == in_type)),
+                .is_some_and(|kind| types.contains(&kind)
+                    || (matches!(kind, InType::Socks4 | InType::Socks5) && types.contains(&InType::Socks))),
             CompiledMatcher::InName(names) => names.iter().any(|name| name == target.inbound_name()),
             CompiledMatcher::InUser(users) => target.in_user.as_ref()
                 .is_some_and(|user| users.contains(user)),

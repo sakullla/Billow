@@ -63,6 +63,75 @@ def tunnel(port, protocol, target):
         raise
 
 
+def socks4_case(port, peer, controller, domain=False, user="tester"):
+    target = peer.getsockname()[1].to_bytes(2, "big")
+    address = bytes([0, 0, 0, 9]) if domain else socket.inet_aton("127.0.0.1")
+    request = bytes([4, 1]) + target + address + user.encode() + bytes([0])
+    if domain:
+        request += b"origin.test\0"
+    result = {"reply": None, "echo": False}
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1) as client, client.makefile("rb") as reader:
+            client.sendall(request)
+            reply = reader.read(8)
+            if not reply:
+                return result
+            if len(reply) != 8 or reply[0] != 0 or reply[2:] != target + address:
+                raise AssertionError(f"unexpected SOCKS4 reply {reply.hex()}")
+            result["reply"] = reply[1]
+            if reply[1] != 90:
+                return result
+            client.sendall(b"ping")
+            with closing(peer.accept()[0]) as remote:
+                remote.settimeout(1)
+                with remote.makefile("rb") as origin:
+                    if origin.read(4) != b"ping":
+                        return result
+                remote.sendall(b"pong")
+                result["echo"] = reader.read(4) == b"pong"
+                _, data = api(controller, "/connections")
+                metadata = next(c["metadata"] for c in data["connections"]
+                                if str(c["metadata"]["sourcePort"]) == str(client.getsockname()[1]))
+                result["connection"] = {k: metadata[k] for k in ("type", "inboundName", "inboundUser")}
+    except (OSError, EOFError):
+        pass
+    return result
+
+
+def socks4_policies(controller, ports, peer):
+    base = [f"{name}: {value}" for name, value in ports.items()]
+    base += [f"external-controller: 127.0.0.1:{controller}", "hosts: {origin.test: 127.0.0.1}"]
+    with closing(socket.socket()) as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        named = reserved.getsockname()[1]
+    result = {}
+    for case, extra in [
+        ("ports", ["rules: ['MATCH,DIRECT']"]),
+        ("type4", ["rules: ['IN-TYPE,SOCKS4,DIRECT','MATCH,REJECT']"]),
+        ("family", ["rules: ['IN-TYPE,SOCKS,DIRECT','MATCH,REJECT']"]),
+        ("type5Only", ["rules: ['IN-TYPE,SOCKS5,DIRECT','MATCH,REJECT']"]),
+        ("password", ["authentication: ['tester:secret']", "rules: ['MATCH,DIRECT']"]),
+        ("userID", ["authentication: ['tester:']", "rules: ['IN-USER,tester,DIRECT','MATCH,REJECT']"]),
+        ("missingPassword", [f"listeners: [{{name: Office, type: mixed, listen: 127.0.0.1, port: {named}, users: [{{username: tester}}]}}]"]),
+        ("namedUser", [f"listeners: [{{name: Office, type: mixed, listen: 127.0.0.1, port: {named}, users: [{{username: tester, password: ''}}]}}]",
+                       "rules: ['IN-USER,tester,DIRECT','MATCH,REJECT']"]),
+        ("named", [f"listeners: [{{name: Office, type: socks, listen: 127.0.0.1, port: {named}}}]",
+                   "rules: ['IN-NAME,Office,DIRECT','MATCH,REJECT']"]),
+    ]:
+        status, _ = api(controller, "/configs?force=true", "PUT", {"payload": "\n".join(base + extra) + "\n"})
+        if status != 204:
+            result[case] = {"reloadStatus": status}
+            continue
+        time.sleep(0.15)
+        if case == "ports":
+            result[case] = {kind: {proto: socks4_case(port, peer, controller, proto == "4a")
+                                   for proto in ("4", "4a")} for kind, port in ports.items()}
+        else:
+            port = named if case in ("named", "namedUser", "missingPassword") else ports["socks-port"]
+            result[case] = socks4_case(port, peer, controller, True)
+    return result
+
+
 def matrix(controller, ports, peer):
     target = peer.getsockname()[1]
     rows = {}
@@ -176,7 +245,27 @@ listeners: [{{name: Office, type: mixed, listen: 127.0.0.1, port: {ports['port']
     return observed
 
 
-def probe(binary, mihomo, cycles, simulator=None):
+def kernel_pid(process, controller, simulator):
+    if not simulator:
+        return process.pid
+    return int(subprocess.check_output(["lsof", "-nP", "-t", f"-iTCP:{controller}", "-sTCP:LISTEN"],
+                                       text=True).strip())
+
+
+def stop_during_handshake(process, pid, port):
+    # A completed SOCKS5 method negotiation confirms that the kernel accepted
+    # the connection and is waiting for the rest of the request.
+    with socket.create_connection(("127.0.0.1", port), timeout=1) as client, client.makefile("rb") as reader:
+        client.sendall(bytes([5, 1, 0]))
+        if reader.read(2) != bytes([5, 0]):
+            raise RuntimeError("SOCKS5 method negotiation failed")
+        started = time.monotonic()
+        os.kill(pid, signal.SIGTERM)
+        status = process.wait(timeout=20)
+        return {"exitStatus": status, "millisecondsAfterSignal": round(1000 * (time.monotonic() - started))}
+
+
+def probe(binary, mihomo, cycles, simulator=None, measure_stop=False):
     report = {}
     with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         directory = Path(directory)
@@ -238,13 +327,14 @@ def probe(binary, mihomo, cycles, simulator=None):
                         result["establishedConnectionSurvived"] = remote.recv(1) == b"y"
                         result["afterSwap"] = matrix(controller, ports, peer)
                 if case == "all" and cycles:
-                    pid = process.pid
-                    if simulator:
-                        pid = int(subprocess.check_output(["lsof", "-nP", "-t", f"-iTCP:{controller}",
-                                                           "-sTCP:LISTEN"], text=True).strip())
+                    pid = kernel_pid(process, controller, simulator)
                     result["udpPortToggles"] = toggle_ports(controller, ports, pid, cycles, udp.getsockname()[1])
                 if case == "all":
                     result["udpRuleMatches"] = udp_policies(controller, ports, udp.getsockname()[1])
+                    result["socks4"] = socks4_policies(controller, ports, peer)
+                if case == "socksOnly" and measure_stop:
+                    result["stopDuringHandshake"] = stop_during_handshake(
+                        process, kernel_pid(process, controller, simulator), ports["socks-port"])
             finally:
                 if simulator and process.poll() is None:
                     os.killpg(process.pid, signal.SIGTERM)
@@ -260,5 +350,6 @@ if __name__ == "__main__":
     parser.add_argument("--mihomo", action="store_true")
     parser.add_argument("--cycles", type=int, default=0, help="additional disable/enable cycles and lsof samples")
     parser.add_argument("--ios-simulator", metavar="UDID")
+    parser.add_argument("--measure-stop", action="store_true", help="time a normal SIGTERM with a pending handshake")
     args = parser.parse_args()
-    print(json.dumps(probe(args.binary.resolve(), args.mihomo, args.cycles, args.ios_simulator), indent=2))
+    print(json.dumps(probe(args.binary.resolve(), args.mihomo, args.cycles, args.ios_simulator, args.measure_stop), indent=2))

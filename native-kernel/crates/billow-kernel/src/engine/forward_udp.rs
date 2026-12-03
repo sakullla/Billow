@@ -24,7 +24,7 @@ impl Listener {
         let auth = self.entry.auth.as_ref().unwrap_or(&runtime.auth);
         matches!(self.entry.kind, InboundKind::Forward { .. })
             || !auth.is_enabled()
-            || runtime.skip_inbound_auth(peer.ip())
+            || runtime.skip_inbound_auth(&self.entry, peer.ip())
     }
 }
 

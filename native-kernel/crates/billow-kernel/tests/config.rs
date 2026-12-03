@@ -241,7 +241,7 @@ fn parses_the_pinned_rule_types() {
     let rule = parse_rule("IN-TYPE,HTTP/SOCKS,DIRECT").unwrap();
     assert_eq!(
         rule.matcher,
-        Matcher::InType(vec![InType::Http, InType::Socks5])
+        Matcher::InType(vec![InType::Http, InType::Socks])
     );
     assert_eq!(
         parse_rule("PROCESS-NAME,curl,DIRECT").unwrap().matcher,

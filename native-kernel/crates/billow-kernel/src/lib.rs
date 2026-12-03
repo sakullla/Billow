@@ -4,8 +4,8 @@
 //! builds as a `staticlib` for the iOS Network Extension). The standalone
 //! process lives in the separate `billow-kernel-cli` crate.
 //!
-//! Supported today: a clash-style YAML with `mixed-port` (legacy `socks-port`
-//! alias) talking SOCKS5 CONNECT and HTTP CONNECT on one port, inbound
+//! Supported today: a clash-style YAML with mixed or separate HTTP and SOCKS
+//! ports, SOCKS4/4a and SOCKS5 CONNECT, UDP ASSOCIATE, inbound
 //! `authentication`, inline rules `DOMAIN`, `DOMAIN-SUFFIX`, `GEOSITE`,
 //! `IP-CIDR`, `IP-CIDR6`, `MATCH` with `DIRECT`/`REJECT`, and protocol
 //! outbounds `socks5`, `http`, `ss` (AEAD 2017), `trojan`, `vless`,

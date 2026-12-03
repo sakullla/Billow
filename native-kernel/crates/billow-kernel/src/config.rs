@@ -185,6 +185,9 @@ pub enum InType {
     Http,
     /// HTTP CONNECT (`listener/http` reports `C.HTTPS` for it).
     Https,
+    /// Rule alias matching both SOCKS protocols.
+    Socks,
+    Socks4,
     Socks5,
     Inner,
     Tunnel,
@@ -199,6 +202,8 @@ impl InType {
         match self {
             InType::Http => "HTTP",
             InType::Https => "HTTPS",
+            InType::Socks => "SOCKS",
+            InType::Socks4 => "SOCKS4",
             InType::Socks5 => "SOCKS5",
             InType::Tunnel => "TUNNEL",
             InType::Inner => "INNER",
@@ -2743,16 +2748,15 @@ fn parse_in_types(payload: &str) -> Result<Vec<InType>, ConfigError> {
         match name.as_str() {
             "HTTP" => types.push(InType::Http),
             "HTTPS" => types.push(InType::Https),
+            "SOCKS" => types.push(InType::Socks),
+            "SOCKS4" => types.push(InType::Socks4),
             "SOCKS5" => types.push(InType::Socks5),
-            "SOCKS" => {
-                types.push(InType::Socks5);
-            }
             "TUN" => types.push(InType::Tun),
             "INNER" => types.push(InType::Inner),
             "TUNNEL" => types.push(InType::Tunnel),
             other => {
                 return Err(ConfigError::Unsupported(format!(
-                    "IN-TYPE '{other}' (this kernel serves HTTP CONNECT and SOCKS5 on the mixed listener and TUN for the iOS packet tunnel; redir/tproxy and other listeners are T6/T25)"
+                    "IN-TYPE '{other}'"
                 )))
             }
         }
@@ -3994,9 +3998,9 @@ fn parse_authentication(
                 "{path}: authentication[{index}] must be 'user:password'"
             ))
         })?;
-        if user.is_empty() || pass.is_empty() || user.len() > 255 || pass.len() > 255 {
+        if user.is_empty() || user.len() > 255 || pass.len() > 255 {
             return Err(ConfigError::InvalidValue(format!(
-                "{path}: authentication[{index}] needs a non-empty user and password of at most 255 bytes"
+                "{path}: authentication[{index}] requires a non-empty user and a maximum of 255 bytes per credential"
             )));
         }
         users.push((user.to_string(), pass.to_string()));

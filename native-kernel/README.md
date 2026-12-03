@@ -4,8 +4,8 @@ An embeddable proxy engine plus a standalone process entry. No Tauri or other
 GUI dependency; the library crate also builds as a `staticlib` so the iOS
 Network Extension (T3/T7) can link it directly.
 
-Status: one mixed inbound on the configured address (TCP CONNECT,
-SOCKS5 and SOCKS5 `UDP ASSOCIATE`), a strict subset of the clash
+The engine provides mixed and dedicated HTTP and SOCKS listeners (SOCKS4/4a
+CONNECT, SOCKS5 CONNECT and UDP ASSOCIATE), a strict subset of the clash
 configuration, `DIRECT`/`REJECT` and the protocol outbounds below with their
 transports and UDP associations. T9 added `vmess` (AEAD header), `snell`
 (v1-v3) and `trusttunnel` (TLS + HTTP/2 CONNECT). T11 added `gost-relay`
@@ -261,7 +261,7 @@ native-kernel/
     │   │                           # quic, h3 + tls, ws, h2
     │   ├── src/keys.rs             # EVP_BytesToKey, HKDF-SHA1, trojan key, uuid
     │   ├── src/rules.rs            # compiled rule set, logic, SUB-RULE, RULE-SET
-    │   ├── src/inbound.rs          # SOCKS5 + HTTP CONNECT handshake, authentication
+    │   ├── src/inbound.rs          # SOCKS4/4a, SOCKS5 and HTTP handshakes, authentication
     │   ├── src/engine.rs           # listener, sessions, bounded relay, lifecycle
     │   ├── src/ios_vpn.rs          # billow_ios_vpn_* C ABI (feature `ios-vpn`)
     │   ├── src/android_vpn.rs      # VpnService fd pump + billow_android_vpn_* ABI
@@ -290,8 +290,8 @@ native-kernel/
 
 ## Supported configuration
 
-Top-level keys: `mixed-port` (HTTP and SOCKS5), `port` (HTTP),
-`socks-port` (SOCKS5), `allow-lan`,
+Top-level keys: `mixed-port` (HTTP and SOCKS4/4a/5), `port` (HTTP),
+`socks-port` (SOCKS4/4a/5), `allow-lan`,
 `bind-address`, `mode: rule`, `log-level`, `authentication`, `tls` (extra
 trust roots, plus `certificate`/`private-key` for the controller TLS listener),
 `external-controller`, `external-controller-unix`, `external-controller-tls`,
@@ -306,6 +306,13 @@ and routing exposes the names `DEFAULT-MIXED`, `DEFAULT-HTTP` and `DEFAULT-SOCKS
 An omitted or zero YAML port disables that listener. A profile can run only DNS,
 a controller, named listeners or TUN. The CLI's explicit `--port 0` still requests
 an ephemeral mixed port. `PATCH /configs` can enable, move or disable each port.
+
+SOCKS4 CONNECT accepts an IPv4 destination. SOCKS4a carries the domain through
+routing and resolution. Both report `Socks4` in active connections and match
+`IN-TYPE,SOCKS4` and `IN-TYPE,SOCKS`. The client-supplied USERID is available
+to `IN-USER`. On a listener requiring authentication it matches only accounts
+configured with an empty password. Listener-specific users take precedence
+over global authentication exemptions.
 
 The mixed and SOCKS ports also accept SOCKS5-framed UDP on their TCP port
 number. Standard UDP requests use the `DEFAULT-SOCKS` rule name. A named
@@ -803,7 +810,7 @@ TCP connections accepted before the change can continue on the previous
 generation. A desktop build can also change `tun.enable` through PATCH or PUT;
 the packet pump and routes have their own lifecycle.
 
-Named `listeners` support mixed, HTTP CONNECT, SOCKS5 and fixed-target
+Named `listeners` support mixed, HTTP CONNECT, SOCKS4/4a, SOCKS5 and fixed-target
 TCP/UDP tunnel entries. The top-level `tunnels` field accepts Mihomo's
 string and mapping forms. On Windows, `external-controller-pipe` starts
 a local named pipe under the process's Windows access controls. Address

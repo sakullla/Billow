@@ -1,4 +1,4 @@
-//! Mixed inbound: one TCP port that speaks SOCKS5 (RFC 1928, optional
+//! Mixed inbound: one TCP port that speaks SOCKS4/4a, SOCKS5 (RFC 1928, optional
 //! RFC 1929 username/password), HTTP CONNECT and HTTP forwarding on one listener.
 //!
 //! Either way the handshake ends in a [`Request`] that the engine evaluates
@@ -22,7 +22,7 @@ pub struct Request {
     pub port: u16,
     pub protocol: Protocol,
     pub command: Command,
-    /// HTTP request headers (lowercased names), empty for SOCKS5.
+    /// HTTP request headers (lowercased names), empty for SOCKS.
     pub headers: Vec<(String, String)>,
     pub(crate) http_forward: Option<HttpForward>,
     pub(crate) auth_user: Option<String>,
@@ -53,6 +53,7 @@ impl Request {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
+    Socks4,
     Socks5,
     HttpConnect,
     HttpForward,
@@ -62,6 +63,7 @@ pub enum Protocol {
 impl Protocol {
     pub fn as_str(self) -> &'static str {
         match self {
+            Protocol::Socks4 => "socks4",
             Protocol::Socks5 => "socks5",
             Protocol::HttpConnect => "http-connect",
             Protocol::HttpForward => "http-forward",
@@ -99,13 +101,15 @@ impl InboundAuth {
 pub enum HandshakeError {
     #[error("client closed during handshake")]
     Closed,
+    #[error("SOCKS4: {0}")]
+    Socks4(&'static str),
     #[error("SOCKS5: unsupported request {0}")]
     SocksUnsupported(&'static str),
     #[error("SOCKS5: no acceptable authentication method offered")]
     SocksAuthRequired,
     #[error("SOCKS5: username/password authentication failed")]
     SocksAuthFailed,
-    #[error("first byte is neither SOCKS5 (0x05) nor an HTTP method: 0x{0:02x}")]
+    #[error("unsupported first byte on this listener: 0x{0:02x}")]
     UnknownProtocol(u8),
     #[error("unsupported protocol: {0}")]
     UnsupportedProtocol(String),
@@ -124,6 +128,7 @@ impl HandshakeError {
     pub fn code(&self) -> &'static str {
         match self {
             HandshakeError::Closed => "closed",
+            HandshakeError::Socks4(_) => "socks4_handshake",
             HandshakeError::SocksUnsupported(_) => "socks_unsupported",
             HandshakeError::SocksAuthRequired => "socks_auth_required",
             HandshakeError::SocksAuthFailed => "socks_auth_failed",
@@ -195,8 +200,12 @@ where
     if stream.read(&mut first).await? == 0 {
         return Err(HandshakeError::Closed);
     }
-    if socks && first[0] == 0x05 {
-        return socks5_request(stream, auth).await;
+    if socks {
+        match first[0] {
+            4 => return socks4_request(stream, auth).await,
+            5 => return socks5_request(stream, auth).await,
+            _ => {}
+        }
     }
     if http && first[0].is_ascii_uppercase() {
         match http_request(stream, first[0]).await {
@@ -244,7 +253,8 @@ where
     S: AsyncWrite + Unpin,
 {
     match request.protocol {
-        Protocol::Forward | Protocol::HttpForward => Ok(()),
+        // SOCKS4 acknowledges the handshake before routing, as Mihomo does.
+        Protocol::Socks4 | Protocol::Forward | Protocol::HttpForward => Ok(()),
         Protocol::Socks5 => {
             stream
                 .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
@@ -340,7 +350,7 @@ where
     S: AsyncWrite + Unpin,
 {
     match protocol {
-        Protocol::Forward => {}
+        Protocol::Socks4 | Protocol::Forward => {}
         Protocol::Socks5 => {
             let _ = stream
                 .write_all(&[0x05, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
@@ -360,6 +370,57 @@ where
 
 fn http_error(status: &str) -> String {
     format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nProxy-Agent: billow-kernel\r\nConnection: close\r\n\r\n")
+}
+
+/// SOCKS4 fields are NUL-terminated. Read only through the terminator:
+/// clients may pipeline tunnel data in the same packet as the handshake.
+async fn socks4_field<S: AsyncRead + Unpin>(stream: &mut S) -> Result<String, HandshakeError> {
+    let mut field = Vec::new();
+    loop {
+        match stream.read_u8().await? {
+            0 => return String::from_utf8(field).map_err(|_| HandshakeError::Socks4("invalid UTF-8 field")),
+            _ if field.len() == 256 => return Err(HandshakeError::Socks4("field exceeds 256 bytes")),
+            byte => field.push(byte),
+        }
+    }
+}
+
+async fn socks4_request<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    auth: &InboundAuth,
+) -> Result<Request, HandshakeError> {
+    // First byte (version) is consumed by the listener. The response echoes
+    // the original port and IPv4 address, including the SOCKS4a sentinel.
+    let mut frame = [0u8; 8];
+    stream.read_exact(&mut frame[1..]).await?;
+    if frame[1] != 1 {
+        return Err(HandshakeError::Socks4("unsupported command"));
+    }
+    let port = u16::from_be_bytes([frame[2], frame[3]]);
+    let ip = std::net::Ipv4Addr::new(frame[4], frame[5], frame[6], frame[7]);
+    let user = socks4_field(stream).await?;
+    let domain = if matches!(ip.octets(), [0, 0, 0, 1..=255]) {
+        socks4_field(stream).await?
+    } else {
+        String::new()
+    };
+    // SOCKS4 has no password field. A configured account must explicitly
+    // accept an empty password for its USERID to authenticate.
+    let granted = !auth.is_enabled() || auth.accepts(user.as_bytes(), b"");
+    frame[1] = if granted { 90 } else { 93 };
+    stream.write_all(&frame).await?;
+    if !granted {
+        return Err(HandshakeError::Socks4("USERID authentication failed"));
+    }
+    Ok(Request {
+        host: if domain.is_empty() { ip.to_string() } else { domain },
+        port,
+        protocol: Protocol::Socks4,
+        command: Command::Connect,
+        headers: Vec::new(),
+        http_forward: None,
+        auth_user: (!user.is_empty()).then_some(user),
+    })
 }
 
 async fn socks5_request<S>(stream: &mut S, auth: &InboundAuth) -> Result<Request, HandshakeError>
@@ -671,4 +732,21 @@ pub(crate) fn parse_authority(target: &str) -> Result<(String, u16), HandshakeEr
         return Err(HandshakeError::BadHttp("port must be 1..=65535"));
     }
     Ok((host.to_ascii_lowercase(), port))
+}
+
+#[cfg(test)]
+mod socks4_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reads_bounded_fields_without_consuming_the_next_byte() {
+        let mut bytes = vec![b'x'; 256];
+        bytes.extend_from_slice(b"\0data");
+        let mut stream = &bytes[..];
+        assert_eq!(socks4_field(&mut stream).await.unwrap().len(), 256);
+        assert_eq!(stream, b"data");
+        bytes[256] = b'x';
+        assert!(matches!(socks4_field(&mut &bytes[..]).await, Err(HandshakeError::Socks4(_))));
+        assert!(matches!(socks4_field(&mut &b"partial"[..]).await, Err(HandshakeError::Closed)));
+    }
 }

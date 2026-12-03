@@ -307,7 +307,10 @@ struct PreparedReload {
 }
 
 impl RuntimeSnapshot {
-    fn skip_inbound_auth(&self, address: IpAddr) -> bool {
+    fn skip_inbound_auth(&self, entry: &ExtraInbound, address: IpAddr) -> bool {
+        if entry.auth.is_some() {
+            return false;
+        }
         let address = address.to_canonical();
         self.skip_auth_prefixes
             .read()
@@ -1395,7 +1398,7 @@ impl InboundListeners {
                 && matches!(entry.kind, InboundKind::Socks | InboundKind::Mixed)
         }).ok_or(SessionOutcome::Rejected)?;
         let required = entry.auth.as_ref().unwrap_or(&runtime.auth);
-        if !runtime.skip_inbound_auth(peer.ip())
+        if !runtime.skip_inbound_auth(entry, peer.ip())
             && required.is_enabled()
             && required != authenticated
         {
@@ -1634,37 +1637,37 @@ async fn serve(
     entry: Arc<ExtraInbound>,
     listeners: watch::Receiver<Option<Arc<InboundListeners>>>,
 ) {
-    // The inbound request is read before the stop-aware select: the bytes
-    // arrive with the accept, and reading them here keeps the relay framed by
-    // the select below, where a stop request cuts live tunnels too.
     let no_auth = InboundAuth::none();
     let configured_auth = entry.auth.as_ref().unwrap_or(&context.runtime.auth);
-    let auth = if context.runtime.skip_inbound_auth(peer.ip()) {
+    let auth = if context.runtime.skip_inbound_auth(&entry, peer.ip()) {
         &no_auth
     } else {
         configured_auth
     };
-    let kind = &entry.kind;
-    let request = match kind {
-        InboundKind::Forward { host, port } => Ok(inbound::Request {
-            host: host.clone(),
-            port: *port,
-            protocol: inbound::Protocol::Forward,
-            command: inbound::Command::Connect,
-            headers: Vec::new(),
-            http_forward: None,
-            auth_user: None,
-        }),
-        _ => tokio::time::timeout(
-            context.limits.handshake_timeout,
-            inbound::accept_filtered_request(
-                &mut stream, auth, *kind != InboundKind::Http, *kind != InboundKind::Socks,
-            ),
-        ).await.unwrap_or(Err(HandshakeError::TooLarge)),
-    };
     // `DELETE /connections/:id` notifies this future, which drops the client
     // and upstream sockets exactly like a kernel stop does.
     let closed = Arc::new(tokio::sync::Notify::new());
+    let session = async {
+        let kind = &entry.kind;
+        let request = match kind {
+            InboundKind::Forward { host, port } => Ok(inbound::Request {
+                host: host.clone(),
+                port: *port,
+                protocol: inbound::Protocol::Forward,
+                command: inbound::Command::Connect,
+                headers: Vec::new(),
+                http_forward: None,
+                auth_user: None,
+            }),
+            _ => tokio::time::timeout(
+                context.limits.handshake_timeout,
+                inbound::accept_filtered_request(
+                    &mut stream, auth, *kind != InboundKind::Http, *kind != InboundKind::Socks,
+                ),
+            ).await.unwrap_or(Err(HandshakeError::TooLarge)),
+        };
+        serve_request(stream, peer, id, request, &context, &closed, auth, &entry, listeners).await
+    };
     let outcome = tokio::select! {
         biased;
         _ = stop.changed() => {
@@ -1675,7 +1678,7 @@ async fn serve(
             debug!(session = id, "closed by the control API");
             None
         }
-        outcome = serve_request(stream, peer, id, request, &context, &closed, auth, &entry, listeners) => Some(outcome),
+        outcome = session => Some(outcome),
     };
     let Some(outcome) = outcome else {
         context.counters.active.fetch_sub(1, Ordering::Relaxed);
@@ -2317,6 +2320,7 @@ async fn serve_request(
         .with_inbound(
             inbound_port,
             match protocol {
+                inbound::Protocol::Socks4 => InType::Socks4,
                 inbound::Protocol::Socks5 => InType::Socks5,
                 inbound::Protocol::HttpConnect => InType::Https,
                 inbound::Protocol::HttpForward => InType::Http,
@@ -2436,6 +2440,7 @@ async fn serve_request(
         source_ip: peer.ip(),
         source_port: peer.port(),
         kind: match protocol {
+            inbound::Protocol::Socks4 => "Socks4",
             inbound::Protocol::Socks5 => "Socks5",
             inbound::Protocol::HttpConnect => "HTTPS",
             inbound::Protocol::HttpForward => "HTTP",

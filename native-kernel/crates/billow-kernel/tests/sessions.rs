@@ -446,6 +446,62 @@ async fn handshake_failures_are_reported_and_sessions_reclaimed() {
 }
 
 #[tokio::test]
+async fn socks4a_preserves_fragmented_fields_and_pipelined_payload() {
+    let endpoint = spawn_endpoint(EchoMode::Echo).await;
+    let yaml = format!("{}hosts: {{origin.test: 127.0.0.1}}\nauthentication: ['office:']\n",
+        config_for(&["AND,((IN-TYPE,SOCKS4),(IN-USER,office),(DOMAIN,origin.test)),DIRECT", "MATCH,REJECT"]));
+    let (running, _) = Running::start(&yaml, standard_limits());
+    let mut client = tokio::net::TcpStream::connect(running.proxy).await.unwrap();
+    let [high, low] = endpoint.port.to_be_bytes();
+    let header = [4, 1, high, low, 0, 0, 0, 7];
+    client.write_all(&header[..3]).await.unwrap();
+    client.write_all(&header[3..]).await.unwrap();
+    client.write_all(b"off").await.unwrap();
+    client.write_all(b"ice\0origin.").await.unwrap();
+    client.write_all(b"test\0ping").await.unwrap();
+    let mut response = [0; 12];
+    tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut response)).await.unwrap().unwrap();
+    assert_eq!(response[..8], [0, 90, high, low, 0, 0, 0, 7]);
+    assert_eq!(&response[8..], b"ping");
+}
+
+#[tokio::test]
+async fn socks4_refuses_bind_and_listener_accounts_requiring_passwords() {
+    let endpoint = spawn_endpoint(EchoMode::Echo).await;
+    let named = free_port();
+    let yaml = format!("{}listeners: [{{name: Office, type: socks, listen: 127.0.0.1, port: {named}, users: [{{username: office, password: secret}}]}}]\nskip-auth-prefixes: [127.0.0.0/8]\n",
+        config_for(&["MATCH,DIRECT"]));
+    let (_running, _) = Running::start(&yaml, standard_limits());
+    let [high, low] = endpoint.port.to_be_bytes();
+    let connect = || tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, named));
+    let mut client = connect().await.unwrap();
+    let mut frame = vec![4, 1, high, low, 127, 0, 0, 1];
+    frame.extend_from_slice(b"office\0");
+    client.write_all(&frame).await.unwrap();
+    let mut reply = [0; 8];
+    client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply, [0, 93, high, low, 127, 0, 0, 1]);
+
+    let mut bind = connect().await.unwrap();
+    bind.write_all(&[4, 2, high, low, 127, 0, 0, 1]).await.unwrap();
+    let mut byte = [0];
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), bind.read(&mut byte)).await.unwrap().unwrap(), 0);
+    assert_eq!(endpoint.connections.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn stop_cancels_an_incomplete_inbound_handshake() {
+    let limits = Limits { handshake_timeout: Duration::from_secs(6), ..standard_limits() };
+    let (mut running, _) = Running::start(&direct_config(), limits);
+    let mut client = tokio::net::TcpStream::connect(running.proxy).await.unwrap();
+    client.write_all(&[4, 1]).await.unwrap();
+    assert!(wait_until(Duration::from_secs(1), || running.kernel().stats().active == 1).await);
+    let started = Instant::now();
+    running.stop();
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
 async fn http_forward_applies_rules_and_rewrites_the_request() {
     let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = origin.local_addr().unwrap();
