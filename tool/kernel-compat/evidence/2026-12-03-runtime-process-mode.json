@@ -1,0 +1,225 @@
+{
+  "implementation": "a7cd05d058990a630d658af754eb3beeb3fc2ad5",
+  "platform": "macOS 27.0 arm64",
+  "reference": "Mihomo v1.19.34 bundled desktop baseline",
+  "upstream": [
+    "https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/hub/route/configs.go",
+    "https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/component/process/find_process_mode.go",
+    "https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/tunnel/tunnel.go"
+  ],
+  "probe": "python3 tool/kernel-compat/process-mode.py <binary> [--mihomo] --verify",
+  "columns": [
+    "request value or phase",
+    "HTTP status",
+    "GET /configs find-process-mode",
+    "plain port rule (process name)",
+    "process-name rule then REJECT (process name or absence at origin)",
+    "listener with fixed DIRECT (process name)"
+  ],
+  "setup": "Three loopback origins and independent curl clients. Each accepted origin receives the HTTP GET and the controller supplies its active connection metadata. A fourth established tunnel exchanges bytes in both directions across all six PATCH calls. Initial profile uses strict; PUT reload supplies mixed-case OfF.",
+  "observations": "The bundled Mihomo binary could not identify the curl owner on this Mac in the initial strict case. Its HTTP results and reported modes provide the configuration reference. Actual process matching is verified against the local curl client and origin on Rust.",
+  "sha256": {
+    "releasedRust": "bcb19acbca39f41005775b69bf44bde92b2b9323b8ff5fc7ecb23ca3e9063c8c",
+    "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+    "candidateRust": "99af12bad4f6fd639a9f00141de5ebfa384dc4ea2419e58dbda946363f15b95a"
+  },
+  "releasedRustVersion": "rust-v0.1.15",
+  "releasedRust": [
+    [
+      "initial",
+      200,
+      "strict",
+      "unidentified",
+      "curl",
+      "unidentified"
+    ],
+    [
+      "OFF",
+      400,
+      "strict",
+      "unidentified",
+      "curl",
+      "unidentified"
+    ],
+    [
+      "AlWaYs",
+      400,
+      "strict",
+      "unidentified",
+      "curl",
+      "unidentified"
+    ],
+    [
+      "invalid",
+      400,
+      "strict",
+      "unidentified",
+      "curl",
+      "unidentified"
+    ],
+    [
+      2,
+      400,
+      "strict",
+      "unidentified",
+      "curl",
+      "unidentified"
+    ],
+    [
+      null,
+      400,
+      "strict",
+      "unidentified",
+      "curl",
+      "unidentified"
+    ],
+    [
+      "STRICT",
+      400,
+      "strict",
+      "unidentified",
+      "curl",
+      "unidentified"
+    ],
+    [
+      "reload",
+      400,
+      "strict",
+      "unidentified",
+      "curl",
+      "unidentified"
+    ]
+  ],
+  "mihomo": [
+    [
+      "initial",
+      200,
+      "strict",
+      "unidentified",
+      "no-origin-request",
+      "unidentified"
+    ],
+    [
+      "OFF",
+      204,
+      "off",
+      "unidentified",
+      "no-origin-request",
+      "unidentified"
+    ],
+    [
+      "AlWaYs",
+      204,
+      "always",
+      "unidentified",
+      "no-origin-request",
+      "unidentified"
+    ],
+    [
+      "invalid",
+      400,
+      "always",
+      "unidentified",
+      "no-origin-request",
+      "unidentified"
+    ],
+    [
+      2,
+      400,
+      "always",
+      "unidentified",
+      "no-origin-request",
+      "unidentified"
+    ],
+    [
+      null,
+      204,
+      "always",
+      "unidentified",
+      "no-origin-request",
+      "unidentified"
+    ],
+    [
+      "STRICT",
+      204,
+      "strict",
+      "unidentified",
+      "no-origin-request",
+      "unidentified"
+    ],
+    [
+      "reload",
+      204,
+      "off",
+      "unidentified",
+      "no-origin-request",
+      "unidentified"
+    ]
+  ],
+  "candidateRust": [
+    [
+      "initial",
+      200,
+      "strict",
+      "unidentified",
+      "curl",
+      "unidentified"
+    ],
+    [
+      "OFF",
+      204,
+      "off",
+      "unidentified",
+      "no-origin-request",
+      "unidentified"
+    ],
+    [
+      "AlWaYs",
+      204,
+      "always",
+      "curl",
+      "curl",
+      "unidentified"
+    ],
+    [
+      "invalid",
+      400,
+      "always",
+      "curl",
+      "curl",
+      "unidentified"
+    ],
+    [
+      2,
+      400,
+      "always",
+      "curl",
+      "curl",
+      "unidentified"
+    ],
+    [
+      null,
+      204,
+      "always",
+      "curl",
+      "curl",
+      "unidentified"
+    ],
+    [
+      "STRICT",
+      204,
+      "strict",
+      "unidentified",
+      "curl",
+      "unidentified"
+    ],
+    [
+      "reload",
+      204,
+      "off",
+      "unidentified",
+      "no-origin-request",
+      "unidentified"
+    ]
+  ]
+}
