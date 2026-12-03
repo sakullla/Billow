@@ -1,0 +1,569 @@
+{
+  "platform": "macOS arm64",
+  "mihomo": "v1.19.34",
+  "implementationCommit": "8a689cb81a0986085b299740ef3bb78f406250d0",
+  "fixtureCommit": "18756eece93194fdc8f56bdd66101c9fbe42dedb",
+  "binarySha256": {
+    "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+    "rust-v0.1.12": "3b6c80eb52e159d7e7eebf4c47bd7ce66dea6ec392a142872059042e85280e3f",
+    "candidate": "9fb120cd4adde1d9cfad4ca967e200dc833ef84a6776c5484600c4ff499e365c"
+  },
+  "runners": [
+    "t22-differential.mjs",
+    "t24-differential.mjs"
+  ],
+  "summary": {
+    "current": {
+      "cases": 53,
+      "pass": 53,
+      "differ": 0,
+      "knownDifference": 0,
+      "unexpected": 0,
+      "startupFailed": 0,
+      "skipped": 0
+    },
+    "baseline": {
+      "cases": 53,
+      "pass": 46,
+      "differ": 3,
+      "knownDifference": 0,
+      "unexpected": 1,
+      "startupFailed": 3,
+      "skipped": 0
+    },
+    "store-rules": {
+      "cases": 63,
+      "framingDifferences": 14,
+      "pass": 55,
+      "differ": 0,
+      "unexpected": 0,
+      "skipped": 8,
+      "startupFailed": 0
+    }
+  },
+  "dns": [
+    {
+      "id": "nameserver-policy-negated-geosite-and-attributes",
+      "previousStatus": "startup-failed",
+      "status": "pass",
+      "mihomo": {
+        "ready": true,
+        "dns": [
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:1.2.3.4:60"
+            ]
+          },
+          {
+            "rcode": 5,
+            "timeout": false,
+            "answers": []
+          },
+          {
+            "rcode": 5,
+            "timeout": false,
+            "answers": []
+          }
+        ]
+      },
+      "previous": {
+        "ready": false
+      },
+      "candidate": {
+        "ready": true,
+        "dns": [
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:1.2.3.4:60"
+            ]
+          },
+          {
+            "rcode": 5,
+            "timeout": false,
+            "answers": []
+          },
+          {
+            "rcode": 5,
+            "timeout": false,
+            "answers": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "fallback-negated-geosite",
+      "previousStatus": "startup-failed",
+      "status": "pass",
+      "mihomo": {
+        "ready": true,
+        "dns": [
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:1.1.1.1:60"
+            ]
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:6.6.6.6:60"
+            ]
+          }
+        ]
+      },
+      "previous": {
+        "ready": false
+      },
+      "candidate": {
+        "ready": true,
+        "dns": [
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:1.1.1.1:60"
+            ]
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:6.6.6.6:60"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "fake-ip-blacklist-geosite-and-rule-providers",
+      "previousStatus": "differ",
+      "status": "pass",
+      "mihomo": {
+        "ready": true,
+        "dns": [
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:1.2.3.4:60"
+            ]
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:10.0.0.1:60"
+            ]
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:127.0.0.1:60"
+            ]
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:198.18.0.4:3"
+            ]
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:198.18.0.5:3"
+            ]
+          }
+        ]
+      },
+      "previous": {
+        "ready": true,
+        "dns": [
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:198.18.0.4:3"
+            ]
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:198.18.0.5:3"
+            ]
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:198.18.0.6:3"
+            ]
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:198.18.0.7:3"
+            ]
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:198.18.0.8:3"
+            ]
+          }
+        ]
+      },
+      "candidate": {
+        "ready": true,
+        "dns": [
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:1.2.3.4:60"
+            ]
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:10.0.0.1:60"
+            ]
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:127.0.0.1:60"
+            ]
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:198.18.0.4:3"
+            ]
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:198.18.0.5:3"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "fake-ip-whitelist-geosite-and-rule-providers",
+      "previousStatus": "differ",
+      "status": "pass",
+      "mihomo": {
+        "ready": true,
+        "dns": [
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:198.18.0.4:3"
+            ]
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:198.18.0.5:3"
+            ]
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:198.18.0.6:3"
+            ]
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:9.9.9.9:60"
+            ]
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:1.1.1.1:60"
+            ]
+          }
+        ]
+      },
+      "previous": {
+        "ready": true,
+        "dns": [
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:1.2.3.4:60"
+            ]
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:10.0.0.1:60"
+            ]
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:127.0.0.1:60"
+            ]
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:9.9.9.9:60"
+            ]
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:1.1.1.1:60"
+            ]
+          }
+        ]
+      },
+      "candidate": {
+        "ready": true,
+        "dns": [
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:198.18.0.4:3"
+            ]
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:198.18.0.5:3"
+            ]
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:198.18.0.6:3"
+            ]
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:9.9.9.9:60"
+            ]
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:1.1.1.1:60"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "nameserver-policy-live-domain-provider",
+      "previousStatus": "differ",
+      "status": "pass",
+      "mihomo": {
+        "ready": true,
+        "dns": [
+          {
+            "rcode": 5,
+            "timeout": false,
+            "answers": []
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:10.0.0.1:60"
+            ]
+          },
+          {
+            "rcode": 5,
+            "timeout": false,
+            "answers": []
+          }
+        ]
+      },
+      "previous": {
+        "ready": true,
+        "dns": [
+          {
+            "rcode": 5,
+            "timeout": false,
+            "answers": []
+          },
+          {
+            "rcode": 5,
+            "timeout": false,
+            "answers": []
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:9.9.9.9:60"
+            ]
+          }
+        ]
+      },
+      "candidate": {
+        "ready": true,
+        "dns": [
+          {
+            "rcode": 5,
+            "timeout": false,
+            "answers": []
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:10.0.0.1:60"
+            ]
+          },
+          {
+            "rcode": 5,
+            "timeout": false,
+            "answers": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "nameserver-policy-live-classical-provider",
+      "previousStatus": "startup-failed",
+      "status": "pass",
+      "mihomo": {
+        "ready": true,
+        "dns": [
+          {
+            "rcode": 5,
+            "timeout": false,
+            "answers": []
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:10.0.0.1:60"
+            ]
+          },
+          {
+            "rcode": 5,
+            "timeout": false,
+            "answers": []
+          }
+        ]
+      },
+      "previous": {
+        "ready": false
+      },
+      "candidate": {
+        "ready": true,
+        "dns": [
+          {
+            "rcode": 5,
+            "timeout": false,
+            "answers": []
+          },
+          {
+            "rcode": 0,
+            "timeout": false,
+            "answers": [
+              "A:10.0.0.1:60"
+            ]
+          },
+          {
+            "rcode": 5,
+            "timeout": false,
+            "answers": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "fake-ip-filter-rejects-ipcidr-provider",
+      "previousStatus": "unexpected",
+      "status": "pass",
+      "mihomo": {
+        "accepted": false
+      },
+      "previous": {
+        "accepted": true
+      },
+      "candidate": {
+        "accepted": false
+      }
+    }
+  ],
+  "routing": [
+    {
+      "id": "geosite-empty-attribute-negated-domain",
+      "status": "pass",
+      "expect": "blocked",
+      "observed": {
+        "mihomo": "timeout",
+        "rust": "closed",
+        "normalized": {
+          "mihomo": "blocked",
+          "rust": "blocked"
+        }
+      }
+    },
+    {
+      "id": "geosite-negation-skips-literal-ip",
+      "status": "pass",
+      "expect": "echoed",
+      "observed": {
+        "mihomo": "echoed",
+        "rust": "echoed",
+        "normalized": {
+          "mihomo": "echoed",
+          "rust": "echoed"
+        }
+      }
+    }
+  ],
+  "skippedRules": [
+    "process-name-hit",
+    "process-path-hit",
+    "process-name-regex-hit",
+    "process-name-wildcard-hit",
+    "process-mode-off",
+    "process-empty-value",
+    "process-always",
+    "process-after-first-match"
+  ]
+}
