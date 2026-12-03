@@ -52,4 +52,20 @@ class UpstreamChangesTest {
         assertEquals(UpstreamChange.ROUTE, changes.takePending())
         assertFalse(changes.validationChanged(1, true, 32_000))
     }
+
+    @Test fun privateDnsPolicyChangesInvalidateDnsOnTheSameNetwork() {
+        val changes = UpstreamChanges(1)
+        assertFalse(changes.linkChanged(1, addresses, dns))
+        assertTrue(changes.linkChanged(1, addresses, dns, true))
+        assertEquals(UpstreamChange.DNS, changes.takePending())
+        assertTrue(changes.linkChanged(1, addresses, dns, true, "dns.example"))
+        assertFalse(changes.linkChanged(1, addresses, dns, true, "dns.example"))
+        assertTrue(changes.linkChanged(1, addresses, dns, true, "other.example"))
+        assertTrue(changes.linkChanged(1, addresses, dns))
+        assertEquals(UpstreamChange.DNS, changes.takePending())
+        assertTrue(changes.available(2))
+        assertFalse(changes.linkChanged(1, addresses, dns, true))
+        assertFalse(changes.linkChanged(2, addresses, dns, true))
+        assertEquals(UpstreamChange.ROUTE, changes.takePending())
+    }
 }

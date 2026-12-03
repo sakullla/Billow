@@ -2,10 +2,12 @@ package app.billow.client
 
 internal enum class UpstreamChange(val code: Int) { DNS(0), ROUTE(1), OFFLINE(2), RESUME(3), INITIAL_ONLINE(4), SLEEP(5) }
 
-/** Tracks only the default network. Each VPN registration starts with a fresh baseline. */
+/** Tracks the selected non-VPN uplink. Each VPN registration starts with a fresh baseline. */
 internal class UpstreamChanges(private var network: Long?) {
     private var addresses: Set<String>? = null
     private var dns: List<String>? = null
+    private var privateDnsActive = false
+    private var privateDnsName: String? = null
     private var unvalidatedSince: Long? = null
     var pending: UpstreamChange? = null
         private set
@@ -40,15 +42,23 @@ internal class UpstreamChanges(private var network: Long?) {
         return true
     }
 
-    fun linkChanged(handle: Long, nextAddresses: Set<String>, nextDns: List<String>): Boolean {
+    fun linkChanged(
+        handle: Long,
+        nextAddresses: Set<String>,
+        nextDns: List<String>,
+        privateActive: Boolean = false,
+        privateName: String? = null,
+    ): Boolean {
         if (network != handle) return false
         val change = when {
             addresses != null && addresses != nextAddresses -> UpstreamChange.ROUTE
-            dns != null && dns != nextDns -> UpstreamChange.DNS
+            dns != null && (dns != nextDns || privateDnsActive != privateActive || privateDnsName != privateName) -> UpstreamChange.DNS
             else -> null
         }
         addresses = nextAddresses
         dns = nextDns
+        privateDnsActive = privateActive
+        privateDnsName = privateName
         if (change == null || pending == UpstreamChange.ROUTE) return false
         pending = change
         return true

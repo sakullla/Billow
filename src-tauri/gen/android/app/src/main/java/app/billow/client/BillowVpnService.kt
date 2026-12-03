@@ -12,6 +12,7 @@ import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.Handler
@@ -202,14 +203,28 @@ class BillowVpnService : VpnService() {
     private fun registerNetworkMonitors() {
         unregisterNetworkMonitors()
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
-        // Our UID bypasses the tunnel, so our default network carries the upstream sockets.
-        // Seed before registration to distinguish an offline start from the initial replay.
         try {
-            val initial = cm.activeNetwork
+            // Android can assign TRACK_DEFAULT callbacks to our own VPN even
+            // though its UID exclusion sends our sockets over the physical uplink.
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+            @Suppress("DEPRECATION")
+            val physical = cm.allNetworks.filter { network ->
+                val caps = cm.getNetworkCapabilities(network)
+                caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            }
+            val initial = cm.activeNetwork?.takeIf { it in physical } ?: physical.singleOrNull()
             val callback = DefaultNetworkCallback(initial?.networkHandle)
-            cm.registerDefaultNetworkCallback(callback)
+            if (Build.VERSION.SDK_INT >= 31) {
+                cm.registerBestMatchingNetworkCallback(request, callback, mainHandler)
+            } else {
+                cm.requestNetwork(request, callback)
+            }
             networkCallback = callback
-            BillowVpnBridge.reportNetworkChanged(if (initial == null) UpstreamChange.OFFLINE else UpstreamChange.INITIAL_ONLINE)
+            BillowVpnBridge.reportNetworkChanged(if (physical.isEmpty()) UpstreamChange.OFFLINE else UpstreamChange.INITIAL_ONLINE)
         } catch (_: RuntimeException) {
             // Keep the tunnel usable if the system refuses the callback.
         }
@@ -291,6 +306,8 @@ class BillowVpnService : VpnService() {
                 network.networkHandle,
                 linkProperties.linkAddresses.map { it.toString() }.toSet(),
                 linkProperties.dnsServers.mapNotNull { it.hostAddress },
+                Build.VERSION.SDK_INT >= 28 && linkProperties.isPrivateDnsActive,
+                if (Build.VERSION.SDK_INT >= 28) linkProperties.privateDnsServerName else null,
             )
         }
 

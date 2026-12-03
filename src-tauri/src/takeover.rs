@@ -3810,7 +3810,9 @@ mod tests {
         assert!(source.contains("prepare"));
         assert!(source.contains("start"));
         assert!(source.contains("BillowVpnBridge"));
-        assert!(source.contains("registerDefaultNetworkCallback"));
+        assert!(source.contains("NET_CAPABILITY_NOT_VPN"));
+        assert!(source.contains("registerBestMatchingNetworkCallback"));
+        assert!(source.contains("cm.requestNetwork(request, callback)"));
         assert!(source.contains("ACTION_DEVICE_IDLE_MODE_CHANGED"));
         assert!(source.contains("nativeNetworkChanged"));
         assert!(source.contains("nativeResumeCheck"));

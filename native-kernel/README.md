@@ -507,16 +507,20 @@ the file's mtime/size change). `hosts` is applied to rule matching even when
   follows its own egress policy. The first usable session carries the DNS GET
   with a zero transaction ID. Handshakes carry no DNS query.
 - **System resolvers** accept `system`, `system://` and `dhcp://system` in
-  upstream and bootstrap lists. A configured system resolver sends queries
-  only to discovered OS DNS servers. With no usable uplink it fails.
+  upstream and bootstrap lists. A configured system resolver uses the OS
+  resolver or its advertised DNS servers. With no usable uplink it fails.
   Another explicitly configured server in the same list can still answer.
   Network-change events invalidate both cached answers and discovered
   endpoints. Desktop profiles using system DNS watch the uplinks even when
   all groups use other selection strategies. A resolver change preserves
   established client connections. macOS reads scoped DNS settings, Linux and
-  iOS read resolver files, and Windows enumerates active adapters with a gateway. On iOS the
-  packet tunnel's own DNS address is excluded. Android uplink discovery and
-  DHCP discovery for a specific interface remain open.
+  iOS read resolver files, and Windows enumerates active adapters with a
+  gateway. On iOS the packet tunnel's own DNS address is excluded. On Android
+  10 and newer the kernel submits the DNS packet to Android's resolver on the
+  app UID's default network. This supports arbitrary query types and honors
+  Private DNS. The VPN service watches the selected non-VPN Internet network
+  for route and resolver changes. Android 7–9 system DNS and DHCP discovery
+  for a specific interface remain open.
 - **Certificate verification** uses the upstream hostname by default. A
   nonempty `#name-cert-verify=resolver.example` verifies the certificate chain
   for that name, even when combined with `skip-cert-verify=true`. SNI and
