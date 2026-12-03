@@ -73,6 +73,12 @@
     "cases": ["doh-rejects-mismatched-response-id", "h3-rejects-mismatched-response-id", "doh-bootstrap-restores-transaction-id", "h3-bootstrap-restores-transaction-id", "doq-bootstrap-restores-transaction-id"]
   },
   {
+    "id": "behavior/dns-system-egress",
+    "source": "dns/system.go, dns/system_common.go, dns/util.go",
+    "verification": "Remove system DNS discovery for each child on macOS, preserve connectivity to instrumented bootstrap peers, and compare the reply and receipt counts for all system aliases and an explicitly configured alternative.",
+    "cases": ["dns-system-no-uplink-bare", "dns-system-no-uplink-url", "dns-system-no-uplink-dhcp-alias", "dns-system-no-uplink-explicit-alternative"]
+  },
+  {
     "id": "behavior/dns-interface-and-system",
     "source": "tunnel/dns_dialer.go, config/config.go",
     "verification": "Compare DNS traffic on a loopback interface with a same-name proxy group, truncation, certificate failure and dual-stack address fallback. Accept system bootstrap aliases with static upstream host mapping.",

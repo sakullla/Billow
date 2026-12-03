@@ -1,0 +1,286 @@
+{
+  "reference": "Mihomo v1.19.34",
+  "implementation": "235ac693c9c19346cb73d2d4bcdf8bc79c0ebbee",
+  "previous": "rust-v0.1.14 (published macOS installer)",
+  "runner": "tool/kernel-compat/t22-differential.mjs",
+  "startedAt": "2026-12-03T05:27:01.025Z",
+  "platform": "macOS arm64",
+  "sha256": {
+    "previous": "685b48409f1778b687e0d7354b61727906fb071c041e2afe52e89ee3b2619cb4",
+    "candidate": "d22fb8fb4e94c3c8ff9a0cbae6d3d889998f6b3b6127379e26c14bd7357b1a56",
+    "reference": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
+  },
+  "fullSuite": {
+    "cases": 192,
+    "pass": 192,
+    "differ": 0,
+    "knownDifference": 0,
+    "unexpected": 0,
+    "startupFailed": 0,
+    "skipped": 0
+  },
+  "baselineSubset": {
+    "cases": 4,
+    "pass": 1,
+    "differ": 3,
+    "knownDifference": 0,
+    "unexpected": 0,
+    "startupFailed": 0,
+    "skipped": 0
+  },
+  "scenarios": {
+    "dns-system-no-uplink-bare": {
+      "previousStatus": "differ",
+      "previous": {
+        "rcode": 0,
+        "tcpBootstrap": 2,
+        "udpBootstrap": 1,
+        "explicitMain": 0
+      },
+      "candidate": {
+        "rcode": 2,
+        "tcpBootstrap": 0,
+        "udpBootstrap": 0,
+        "explicitMain": 0
+      },
+      "reference": {
+        "rcode": 2,
+        "tcpBootstrap": 0,
+        "udpBootstrap": 0,
+        "explicitMain": 0
+      }
+    },
+    "dns-system-no-uplink-url": {
+      "previousStatus": "differ",
+      "previous": {
+        "rcode": 0,
+        "tcpBootstrap": 1,
+        "udpBootstrap": 1,
+        "explicitMain": 0
+      },
+      "candidate": {
+        "rcode": 2,
+        "tcpBootstrap": 0,
+        "udpBootstrap": 0,
+        "explicitMain": 0
+      },
+      "reference": {
+        "rcode": 2,
+        "tcpBootstrap": 0,
+        "udpBootstrap": 0,
+        "explicitMain": 0
+      }
+    },
+    "dns-system-no-uplink-dhcp-alias": {
+      "previousStatus": "differ",
+      "previous": {
+        "rcode": 0,
+        "tcpBootstrap": 1,
+        "udpBootstrap": 1,
+        "explicitMain": 0
+      },
+      "candidate": {
+        "rcode": 2,
+        "tcpBootstrap": 0,
+        "udpBootstrap": 0,
+        "explicitMain": 0
+      },
+      "reference": {
+        "rcode": 2,
+        "tcpBootstrap": 0,
+        "udpBootstrap": 0,
+        "explicitMain": 0
+      }
+    },
+    "dns-system-no-uplink-explicit-alternative": {
+      "previousStatus": "pass",
+      "previous": {
+        "rcode": 0,
+        "tcpBootstrap": 0,
+        "udpBootstrap": 0,
+        "explicitMain": 1
+      },
+      "candidate": {
+        "rcode": 0,
+        "tcpBootstrap": 0,
+        "udpBootstrap": 0,
+        "explicitMain": 1
+      },
+      "reference": {
+        "rcode": 0,
+        "tcpBootstrap": 0,
+        "udpBootstrap": 0,
+        "explicitMain": 1
+      }
+    }
+  },
+  "method": "Run both child kernels under a macOS sandbox denying their resolver-file reads and the scutil executable, with UDP/TCP bootstrap peers recording incoming questions. The explicit-alternative control keeps the ordinary main UDP nameserver reachable.",
+  "networkEvents": [
+    "Reset a resolver while discovery is pending. The next query can discover a new network before the old call finishes, and the old result cannot populate the new snapshot.",
+    "Use a running Rust kernel with two controlled system DNS peers. A DNS event clears the cached answer for the same name. The second server sends a wrong-ID UDP reply followed by truncation and receives the TCP retry.",
+    "Check activation for every system resolver role and ignore DNS order-only changes in the desktop network monitor."
+  ],
+  "realNetwork": {
+    "query": "ipv4only.arpa A",
+    "macOS": {
+      "mihomo": [
+        "192.0.0.170",
+        "192.0.0.171"
+      ],
+      "rust": [
+        "192.0.0.171",
+        "192.0.0.170"
+      ]
+    },
+    "macOSComparison": "Both resolvers returned the same two addresses. The public response rotated record order; the strict ordered comparison differed.",
+    "iosSimulator": {
+      "runtime": "iOS 27.0 / arm64",
+      "nameserver": "dhcp://system",
+      "defaultNameserver": "system",
+      "answers": [
+        "192.0.0.170",
+        "192.0.0.171"
+      ],
+      "method": "Run the iOS-simulator Rust CLI under simctl and use dig on its DNS listener. No packet-tunnel extension or physical iPhone was used."
+    }
+  },
+  "regression": {
+    "kernel": {
+      "passed": 725,
+      "ignored": 3
+    },
+    "host": {
+      "passed": 393,
+      "ignored": 12
+    },
+    "frontend": 548,
+    "frontendBuild": "passed",
+    "realMmdb": "passed separately",
+    "windows": "x86_64-pc-windows-gnu kernel and test targets compiled; platform discovery not run on Windows",
+    "ios": "aarch64-apple-ios ios-vpn compiled"
+  },
+  "remaining": [
+    "Android system uplinks",
+    "Physical iOS packet tunnel and Wi-Fi/cellular roaming",
+    "Real Windows adapter discovery",
+    "Interface DHCP and overlay resolvers"
+  ],
+  "firstFullSuite": {
+    "startedAt": "2026-12-03T05:23:58.959Z",
+    "summary": {
+      "cases": 192,
+      "pass": 191,
+      "differ": 1,
+      "knownDifference": 0,
+      "unexpected": 0,
+      "startupFailed": 0,
+      "skipped": 0
+    },
+    "case": "doh-h2-status-and-transaction-id",
+    "observed": {
+      "mihomo": [
+        {
+          "rcode": 2,
+          "timeout": false,
+          "answers": []
+        },
+        {
+          "rcode": 2,
+          "timeout": false,
+          "answers": []
+        },
+        {
+          "rcode": 2,
+          "timeout": false,
+          "answers": []
+        }
+      ],
+      "rust": [
+        {
+          "rcode": 2,
+          "timeout": false,
+          "answers": []
+        },
+        {
+          "rcode": 2,
+          "timeout": false,
+          "answers": []
+        },
+        {
+          "rcode": 0,
+          "timeout": false,
+          "answers": [
+            "A:192.0.2.62:60"
+          ]
+        }
+      ]
+    },
+    "http2Receipts": {
+      "mihomo": {
+        "names": [
+          "unavailable.test",
+          "wrong-response-id.test",
+          "unavailable.test",
+          "wrong-response-id.test",
+          "after.test"
+        ],
+        "requestPeers": [
+          59990,
+          59992,
+          59992,
+          59993,
+          null
+        ],
+        "tcpConnections": 5,
+        "sessions": 4,
+        "queries": 5,
+        "maxActive": 1,
+        "unavailable": 2,
+        "wrongId": 2,
+        "servername": "upstream.probe.invalid",
+        "authority": "upstream.probe.invalid:58142",
+        "id": 0,
+        "alpn": "h2"
+      },
+      "rust": {
+        "names": [
+          "unavailable.test",
+          "unavailable.test",
+          "wrong-response-id.test",
+          "wrong-response-id.test",
+          "after.test"
+        ],
+        "requestPeers": [
+          60008,
+          60009,
+          60009,
+          60010,
+          60010
+        ],
+        "tcpConnections": 3,
+        "sessions": 3,
+        "queries": 5,
+        "maxActive": 1,
+        "unavailable": 2,
+        "wrongId": 2,
+        "servername": "upstream.probe.invalid",
+        "authority": "upstream.probe.invalid:58142",
+        "id": 0,
+        "alpn": "h2"
+      }
+    }
+  },
+  "http2RecoveryRetest": {
+    "summary": {
+      "cases": 12,
+      "pass": 12,
+      "differ": 0,
+      "knownDifference": 0,
+      "unexpected": 0,
+      "startupFailed": 0,
+      "skipped": 0
+    },
+    "method": "Run 12 consecutive isolated instances per engine on the same candidate and reference, with the same upstream 503 and wrong transaction ID followed by a valid query.",
+    "source": "Mihomo dns/resolver.go schedules background retries after failed questions. On the first full suite both engines rejected both invalid replies, then only the reference returned SERVFAIL for the valid query. Retries overlapped the next question in its peer receipts. The exact cause of that transient failure is unconfirmed."
+  }
+}
