@@ -232,7 +232,10 @@ async fn read_address(recv: &mut quinn::RecvStream) -> io::Result<(String, u16)>
     Ok((host, u16::from_be_bytes(port)))
 }
 
-async fn spawn_tuic_peer(password: &'static str, cert: Cert) -> (u16, Log) {
+async fn spawn_tuic_peer(
+    password: &'static str,
+    cert: Cert,
+) -> (u16, Log, Arc<Mutex<Vec<quinn::Connection>>>) {
     let port = free_udp_port();
     let endpoint = quinn::Endpoint::server(
         server_config(&cert, b"h3"),
@@ -241,9 +244,12 @@ async fn spawn_tuic_peer(password: &'static str, cert: Cert) -> (u16, Log) {
     .expect("QUIC server endpoint");
     let log: Log = Arc::new(Mutex::new(Vec::new()));
     let log_task = log.clone();
+    let carriers = Arc::new(Mutex::new(Vec::new()));
+    let carriers_task = Arc::clone(&carriers);
     tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
             let log = log_task.clone();
+            let carriers = Arc::clone(&carriers_task);
             tokio::spawn(async move {
                 let connection = match incoming.await {
                     Ok(connection) => connection,
@@ -331,66 +337,59 @@ async fn spawn_tuic_peer(password: &'static str, cert: Cert) -> (u16, Log) {
                         forwarded: false,
                     },
                 );
-                let (mut send, mut recv) = match connection.accept_bi().await {
-                    Ok(pair) => pair,
-                    Err(e) => {
+                carriers.lock().unwrap().push(connection.clone());
+                while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                    let log = log.clone();
+                    tokio::spawn(async move {
+                        let mut head = [0u8; 2];
+                        if recv.read_exact(&mut head).await.is_err() || head != [0x05, 0x01] {
+                            push(
+                                &log,
+                                Attempt {
+                                    details: vec![format!("bad-connect-head={:02x?}", head)],
+                                    forwarded: false,
+                                },
+                            );
+                            return;
+                        }
+                        let (host, port) = match read_address(&mut recv).await {
+                            Ok(target) => target,
+                            Err(e) => {
+                                push(
+                                    &log,
+                                    Attempt {
+                                        details: vec![format!("address-error={e}")],
+                                        forwarded: false,
+                                    },
+                                );
+                                return;
+                            }
+                        };
                         push(
                             &log,
                             Attempt {
-                                details: vec![format!("stream-error={e}")],
-                                forwarded: false,
+                                details: vec![format!("target={host}:{port}")],
+                                forwarded: true,
                             },
                         );
-                        return;
-                    }
-                };
-                let mut head = [0u8; 2];
-                if recv.read_exact(&mut head).await.is_err() || head != [0x05, 0x01] {
-                    push(
-                        &log,
-                        Attempt {
-                            details: vec![format!("bad-connect-head={:02x?}", head)],
-                            forwarded: false,
-                        },
-                    );
-                    return;
-                }
-                let (host, port) = match read_address(&mut recv).await {
-                    Ok(target) => target,
-                    Err(e) => {
-                        push(
-                            &log,
-                            Attempt {
-                                details: vec![format!("address-error={e}")],
-                                forwarded: false,
-                            },
-                        );
-                        return;
-                    }
-                };
-                push(
-                    &log,
-                    Attempt {
-                        details: vec![format!("target={host}:{port}")],
-                        forwarded: true,
-                    },
-                );
-                let mut buffer = [0u8; 4096];
-                loop {
-                    match recv.read(&mut buffer).await {
-                        Ok(Some(0)) | Ok(None) | Err(_) => break,
-                        Ok(Some(n)) => {
-                            if send.write_all(&buffer[..n]).await.is_err() {
-                                break;
+                        let mut buffer = [0u8; 4096];
+                        loop {
+                            match recv.read(&mut buffer).await {
+                                Ok(Some(0)) | Ok(None) | Err(_) => break,
+                                Ok(Some(n)) => {
+                                    if send.write_all(&buffer[..n]).await.is_err() {
+                                        break;
+                                    }
+                                }
                             }
                         }
-                    }
+                        let _ = send.finish();
+                    });
                 }
-                let _ = send.finish();
             });
         }
     });
-    (port, log)
+    (port, log, carriers)
 }
 
 /// TUIC v4 peer: `0x04 0x00 || BLAKE3(token)` authentication and the 3-byte
@@ -552,45 +551,144 @@ async fn roundtrip(kernel: &Kernel, host: &str, port: u16, payload: &[u8]) -> io
 // Cases.
 // ---------------------------------------------------------------------------
 #[tokio::test]
-async fn tuic_v5_domain_target_roundtrip() {
-    let cert = make_cert("tuic-domain");
-    let (peer_port, log) = spawn_tuic_peer(PASSWORD, cert).await;
-    let mut kernel = start_kernel(peer_port, PASSWORD);
-    let echoed = roundtrip(&kernel, "example.com", 443, b"tuic-domain-payload")
-        .await
-        .expect("TUIC v5 domain roundtrip");
-    assert_eq!(echoed, b"tuic-domain-payload");
-    assert!(wait_for_detail(&log, "auth-ok").await, "{:?}", detail(&log));
-    assert!(
-        detail(&log).iter().any(|d| d == "target=example.com:443"),
-        "{:?}",
-        detail(&log)
-    );
-    assert_eq!(forwarded_count(&log), 1);
-    kernel.stop().unwrap();
+async fn tuic_v5_streams_reuse_a_carrier_until_capacity_and_reconnect_after_close() {
+    use billow_kernel::outbound::{DialSetup, Target, tls::ClientTls, tuic};
+
+    let (peer_port, log, carriers) = spawn_tuic_peer(PASSWORD, make_cert("tuic-pool")).await;
+    let loaded = billow_kernel::load_config(&format!(
+        "proxies:
+  - {{name: t1, type: tuic, server: 127.0.0.1, port: {peer_port}, uuid: {UUID}, password: {PASSWORD}, skip-cert-verify: true, max-open-streams: 2}}
+rules: ['MATCH,t1']
+"
+    ), "tuic-pool.yaml").unwrap();
+    let billow_kernel::proxies::Protocol::Tuic(option) = &loaded.config.proxies[0].protocol else {
+        panic!("expected TUIC");
+    };
+    let tls = ClientTls::new(&[]);
+    let domain = Target { host: "example.com".into(), port: 443 };
+    let ip = Target { host: "127.0.0.1".into(), port: 8080 };
+    let dial = |target| tuic::dial(option, target, &tls, Duration::from_secs(3));
+    let mut first = dial(&domain).await.unwrap();
+    let mut second = dial(&ip).await.unwrap();
+    let mut overflow = dial(&ip).await.unwrap();
+    assert_eq!([first.setup, second.setup, overflow.setup], [DialSetup::Fresh, DialSetup::Reused, DialSetup::Fresh]);
+
+    async fn echo(stream: &mut billow_kernel::outbound::BoxStream, payload: &[u8]) {
+        stream.write_all(payload).await.unwrap();
+        let mut response = vec![0u8; payload.len()];
+        tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut response))
+            .await.unwrap().unwrap();
+        assert_eq!(response, payload);
+    }
+    echo(&mut first.stream, b"first").await;
+    echo(&mut second.stream, b"second").await;
+    echo(&mut overflow.stream, b"overflow").await;
+    assert_eq!(forwarded_count(&log), 3);
+    for target in ["target=example.com:443", "target=127.0.0.1:8080"] {
+        assert!(wait_for_detail(&log, target).await, "{:?}", detail(&log));
+    }
+
+    let conns = carriers.lock().unwrap().clone();
+    assert_eq!(conns.len(), 2);
+    for conn in conns {
+        conn.close(0u32.into(), b"peer closed carrier");
+    }
+    let mut byte = [0u8; 1];
+    assert!(tokio::time::timeout(Duration::from_secs(3), first.stream.read_exact(&mut byte))
+        .await.unwrap().is_err());
+    assert!(tokio::time::timeout(Duration::from_secs(3), overflow.stream.read_exact(&mut byte))
+        .await.unwrap().is_err());
+
+    let mut recovered = dial(&domain).await.unwrap();
+    assert_eq!(recovered.setup, DialSetup::Fresh);
+    echo(&mut recovered.stream, b"recovered").await;
+    assert_eq!(carriers.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]
-async fn tuic_v5_ip_target_roundtrip() {
-    let cert = make_cert("tuic-ip");
-    let (peer_port, log) = spawn_tuic_peer(PASSWORD, cert).await;
-    let mut kernel = start_kernel(peer_port, PASSWORD);
-    let echoed = roundtrip(&kernel, "127.0.0.1", 8080, b"tuic-ip-payload")
-        .await
-        .expect("TUIC v5 IP roundtrip");
-    assert_eq!(echoed, b"tuic-ip-payload");
-    assert!(
-        detail(&log).iter().any(|d| d == "target=127.0.0.1:8080"),
-        "{:?}",
-        detail(&log)
-    );
-    kernel.stop().unwrap();
+async fn tuic_udp_dissociates_one_peer_session_and_reconnects_after_loss() {
+    use billow_kernel::outbound::{Target, tls::ClientTls, tuic::TuicUdp};
+
+    let (port, _, carriers) = spawn_tuic_peer(PASSWORD, make_cert("tuic-udp-pool")).await;
+    let loaded = billow_kernel::load_config(
+        &format!("proxies:\n  - {{name: p, type: tuic, server: 127.0.0.1, port: {port}, uuid: {UUID}, password: {PASSWORD}, skip-cert-verify: true}}\nrules: ['MATCH,p']\n"),
+        "tuic-udp-pool.yaml",
+    ).unwrap();
+    let billow_kernel::proxies::Protocol::Tuic(option) = &loaded.config.proxies[0].protocol else {
+        panic!("expected TUIC");
+    };
+    let tls = ClientTls::new(&[]);
+    let timeout = Duration::from_secs(3);
+    let open = || TuicUdp::connect(option, &[], &tls, timeout);
+    let target = Target { host: "127.0.0.1".into(), port: 53 };
+    let mut first = open().await.unwrap();
+    let mut second = open().await.unwrap();
+    let carrier_at = |index: usize| {
+        let carriers = &carriers;
+        async move {
+            tokio::time::timeout(timeout, async {
+                loop {
+                    if let Some(carrier) = carriers.lock().unwrap().get(index).cloned() {
+                        return carrier;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.unwrap()
+        }
+    };
+    let carrier = carrier_at(0).await;
+    let packet = |data| {
+        let carrier = &carrier;
+        async move {
+            let datagram = tokio::time::timeout(timeout, carrier.read_datagram()).await.unwrap().unwrap();
+            // v5 Packet: head(2), association(2), packet ID(2), fragment(2),
+            // length(2), IPv4:port(7), payload.
+            assert_eq!(datagram[..2], [5, 2]);
+            assert_eq!(datagram[17], data);
+            (u16::from_be_bytes(datagram[2..4].try_into().unwrap()), datagram)
+        }
+    };
+    first.send(&target, b"a").await.unwrap();
+    let (first_id, old_frame) = packet(b'a').await;
+    drop(first);
+    let mut dissociate = tokio::time::timeout(timeout, carrier.accept_uni()).await.unwrap().unwrap();
+    let [hi, lo] = first_id.to_be_bytes();
+    assert_eq!(dissociate.read_to_end(6).await.unwrap(), [5, 3, hi, lo]);
+
+    let mut next = open().await.unwrap();
+    next.send(&target, b"b").await.unwrap();
+    let (next_id, reply) = packet(b'b').await;
+    assert_ne!(next_id, first_id);
+    carrier.send_datagram(old_frame).unwrap();
+    carrier.send_datagram(reply).unwrap();
+    let mut payload = [0u8; 8];
+    let received = tokio::time::timeout(timeout, next.recv(&mut payload)).await.unwrap().unwrap();
+    assert_eq!(received, Some((target.clone(), 1)));
+    assert_eq!(payload[0], b'b');
+    second.send(&target, b"c").await.unwrap();
+    let (second_id, reply) = packet(b'c').await;
+    assert_ne!(second_id, next_id);
+    carrier.send_datagram(reply).unwrap();
+    assert_eq!(tokio::time::timeout(timeout, second.recv(&mut payload)).await.unwrap().unwrap(), Some((target.clone(), 1)));
+    assert_eq!(payload[0], b'c');
+    assert_eq!(carriers.lock().unwrap().len(), 1);
+
+    carrier.close(0u32.into(), b"peer closed carrier");
+    assert_eq!(tokio::time::timeout(timeout, second.recv(&mut payload)).await.unwrap().unwrap(), None);
+    assert_eq!(tokio::time::timeout(timeout, next.recv(&mut payload)).await.unwrap().unwrap(), None);
+    let mut recovered = open().await.unwrap();
+    let carrier = carrier_at(1).await;
+    recovered.send(&target, b"d").await.unwrap();
+    let frame = tokio::time::timeout(timeout, carrier.read_datagram()).await.unwrap().unwrap();
+    carrier.send_datagram(frame).unwrap();
+    assert_eq!(tokio::time::timeout(timeout, recovered.recv(&mut payload)).await.unwrap().unwrap(), Some((target, 1)));
+    assert_eq!(payload[0], b'd');
 }
 
 #[tokio::test]
 async fn tuic_v5_wrong_password_fails_without_forwarding() {
     let cert = make_cert("tuic-wrong");
-    let (peer_port, log) = spawn_tuic_peer(PASSWORD, cert).await;
+    let (peer_port, log, _) = spawn_tuic_peer(PASSWORD, cert).await;
     let mut kernel = start_kernel(peer_port, "not-the-password");
     // The success reply may arrive before the server has processed the auth
     // stream; the payload read is what must fail.

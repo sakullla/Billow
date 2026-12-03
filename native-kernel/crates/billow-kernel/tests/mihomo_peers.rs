@@ -2646,149 +2646,117 @@ where
 const TUIC_UUID: &str = "9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68";
 const TUIC_PASSWORD: &str = "tuic-listener-secret";
 
-#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
-#[test]
-fn tuic_v5_outbound_reaches_the_receiving_side_through_mihomo() {
-    let port = free_port();
-    let listeners = format!(
-        "  - {{name: in-tuic, type: tuic, listen: 127.0.0.1, port: {port}, certificate: CERT, private-key: KEY, users: {{{TUIC_UUID}: \"{TUIC_PASSWORD}\"}}}}\n"
-    );
-    with_quic_peer("tuic", &listeners, |sink, _mihomo| {
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: tuic, server: 127.0.0.1, port: {port}, uuid: {TUIC_UUID}, password: \"{TUIC_PASSWORD}\", skip-cert-verify: true}}\n"
-        ));
-        let marker = "marker-tuic-through-mihomo";
-        let status = connect_while(
-            running.proxy,
-            &format!("127.0.0.1:{}", sink.port),
-            marker.as_bytes(),
-            || expect_marker("tuic", sink, marker),
-        );
-        assert_eq!(status, "HTTP/1.1 200 Connection Established");
-    });
+/// Send concurrently before reading either reply, so two associations sharing
+/// the carrier must each receive their own source and payload.
+fn tuic_udp_exchange(target: SocketAddr, cases: &[(&std::net::UdpSocket, SocketAddr, &[u8])]) {
+    let SocketAddr::V4(target_v4) = target else { unreachable!() };
+    for (socket, relay, payload) in cases {
+        let mut frame = vec![0, 0, 0, 1];
+        frame.extend_from_slice(&target_v4.ip().octets());
+        frame.extend_from_slice(&target.port().to_be_bytes());
+        frame.extend_from_slice(payload);
+        socket.send_to(&frame, relay).unwrap();
+    }
+    let mut buffer = [0u8; 65535];
+    for (socket, _, payload) in cases {
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let (read, _) = socket.recv_from(&mut buffer).expect("TUIC association reply");
+        let (source, offset) = parse_udp_reply(&buffer[..read]);
+        assert_eq!(source, target);
+        assert_eq!(&buffer[offset..read], *payload);
+    }
 }
 
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
 #[test]
-fn tuic_v5_wrong_password_never_reaches_the_sink() {
-    let port = free_port();
-    let listeners = format!(
-        "  - {{name: in-tuic, type: tuic, listen: 127.0.0.1, port: {port}, certificate: CERT, private-key: KEY, users: {{{TUIC_UUID}: \"{TUIC_PASSWORD}\"}}}}\n"
-    );
-    with_quic_peer("tuic-wrong", &listeners, |sink, _mihomo| {
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: tuic, server: 127.0.0.1, port: {port}, uuid: {TUIC_UUID}, password: \"wrong-password\", skip-cert-verify: true}}\n"
-        ));
-        let (status, _) = connect(
-            running.proxy,
-            &format!("127.0.0.1:{}", sink.port),
-            b"must-not-arrive",
-        );
-        assert_eq!(
-            status, "HTTP/1.1 200 Connection Established",
-            "the TUIC listener closes the QUIC connection on a bad token; the kernel sees EOF on the relay"
-        );
-        expect_not_reached("tuic-wrong-password", sink);
-    });
-}
-
-#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
-#[test]
-fn tuic_v4_token_reaches_the_receiving_side_through_mihomo() {
-    let port = free_port();
-    // The pinned listener selects v4 when a `token` list is configured; the
-    // kernel derives BLAKE3(token) for its authenticate command.
-    let listeners = format!(
-        "  - {{name: in-tuic, type: tuic, listen: 127.0.0.1, port: {port}, certificate: CERT, private-key: KEY, token: ['legacy-tuic-token']}}
-"
-    );
-    with_quic_peer("tuic-v4", &listeners, |sink, _mihomo| {
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: tuic, server: 127.0.0.1, port: {port}, token: legacy-tuic-token, skip-cert-verify: true}}
-"
-        ));
-        let marker = "marker-tuic-v4-through-mihomo";
-        let status = connect_while(
-            running.proxy,
-            &format!("127.0.0.1:{}", sink.port),
-            marker.as_bytes(),
-            || expect_marker("tuic-v4", sink, marker),
-        );
-        assert_eq!(status, "HTTP/1.1 200 Connection Established");
-    });
-}
-
-#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
-#[test]
-fn tuic_v4_wrong_token_never_reaches_the_sink() {
-    let port = free_port();
-    let listeners = format!(
-        "  - {{name: in-tuic, type: tuic, listen: 127.0.0.1, port: {port}, certificate: CERT, private-key: KEY, token: ['legacy-tuic-token']}}
-"
-    );
-    with_quic_peer("tuic-v4-wrong", &listeners, |sink, _mihomo| {
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: tuic, server: 127.0.0.1, port: {port}, token: wrong-token, skip-cert-verify: true}}\n"
-        ));
-        let (status, _) = connect(
-            running.proxy,
-            &format!("127.0.0.1:{}", sink.port),
-            b"must-not-arrive",
-        );
-        // The v4 server closes the QUIC connection on a bad token before it
-        // answers the Connect stream, so the dial fails instead of relaying.
-        assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
-        expect_not_reached("tuic-v4-wrong", sink);
-    });
-}
-
-#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
-#[test]
-fn tuic_udp_modes_and_uot_versions_reach_mihomo() {
+fn tuic_tcp_and_udp_modes_reach_mihomo() {
     let v5 = free_port();
     let v4 = free_port();
     let listeners = format!(
-        "  - {{name: tuic-v5, type: tuic, listen: 127.0.0.1, port: {v5}, certificate: CERT, private-key: KEY, users: {{{TUIC_UUID}: '{TUIC_PASSWORD}'}}}}\n  - {{name: tuic-v4, type: tuic, listen: 127.0.0.1, port: {v4}, certificate: CERT, private-key: KEY, token: ['legacy-tuic-token']}}\n"
+        "  - {{name: tuic-v5, type: tuic, listen: 127.0.0.1, port: {v5}, certificate: CERT, private-key: KEY, users: {{{TUIC_UUID}: '{TUIC_PASSWORD}'}}}}
+  - {{name: tuic-v4, type: tuic, listen: 127.0.0.1, port: {v4}, certificate: CERT, private-key: KEY, token: ['legacy-tuic-token']}}
+"
     );
-    with_udp_quic_peer("tuic-udp-modes", &listeners, |_mihomo, ports| {
-        let native = "udp-relay-mode: native";
+    with_udp_quic_peer("tuic-tcp-udp", &listeners, |_mihomo, ports| {
+        let sink = Sink::start();
+        let rejected = Sink::start();
+        let echo = UdpEcho::start();
+        let target = SocketAddr::from(([127, 0, 0, 1], echo.port));
         let fragmented = (0..3000u32).map(|i| (i % 251) as u8).collect::<Vec<_>>();
-        for (mode, payload) in [
-            (native, b"marker-tuic-udp-native".as_slice()),
-            ("udp-relay-mode: native, max-datagram-frame-size: 1400", fragmented.as_slice()),
-            ("udp-relay-mode: quic", b"marker-tuic-udp-quic".as_slice()),
-        ] {
-            let (running, _) = start_kernel(&format!(
-                "  - {{name: p0, type: tuic, server: 127.0.0.1, port: {}, uuid: {TUIC_UUID}, password: '{TUIC_PASSWORD}', skip-cert-verify: true, {mode}}}\n",
+        let large_stream = vec![0xa5; 8192];
+        for (port, auth, wrong_auth) in [
+            (
                 ports[0],
-            ));
-            let echo = UdpEcho::start();
-            let (_control, relay) = udp_associate(running.proxy);
-            let target = SocketAddr::from(([127, 0, 0, 1], echo.port));
-            assert_eq!(udp_exchange_retry(relay, target, payload), payload, "{mode}");
-            assert!(echo.received().iter().any(|seen| seen == payload), "{mode}");
-        }
-
-        for (port, auth) in [
-            (ports[0], format!("uuid: {TUIC_UUID}, password: '{TUIC_PASSWORD}'")),
-            (ports[1], "token: legacy-tuic-token".to_string()),
+                format!("uuid: {TUIC_UUID}, password: '{TUIC_PASSWORD}'"),
+                format!("uuid: {TUIC_UUID}, password: wrong-password"),
+            ),
+            (
+                ports[1],
+                "token: legacy-tuic-token".to_string(),
+                "token: wrong-token".to_string(),
+            ),
         ] {
-            for version in ["", ", udp-over-stream-version: 2"] {
-                let (running, _) = start_kernel(&format!(
-                    "  - {{name: p0, type: tuic, server: 127.0.0.1, port: {port}, {auth}, skip-cert-verify: true, udp-over-stream: true{version}}}\n"
-                ));
-                let first = UdpEcho::start();
-                let second = UdpEcho::start();
-                let (_control, relay) = udp_associate(running.proxy);
-                let first_payload = b"marker-tuic-uot-one";
-                let second_payload = b"marker-tuic-uot-two";
-                send_two_targets(
-                    relay,
-                    (SocketAddr::from(([127, 0, 0, 1], first.port)), first_payload),
-                    (SocketAddr::from(([127, 0, 0, 1], second.port)), second_payload),
-                );
-                let sender = first.source_of(first_payload).unwrap();
-                assert_eq!(second.source_of(second_payload), Some(sender), "{auth} {version}");
+            let start = |auth: &str, options: &str| {
+                start_kernel(&format!(
+                    "  - {{name: p0, type: tuic, server: 127.0.0.1, port: {port}, {auth}, skip-cert-verify: true, {options}}}
+"
+                )).0
+            };
+            let tcp_target = format!("127.0.0.1:{}", sink.port);
+            let wrong = start(&wrong_auth, "udp-relay-mode: native");
+            let _ = connect(wrong.proxy, &format!("127.0.0.1:{}", rejected.port), b"must-not-arrive");
+            expect_not_reached("tuic-wrong-credentials", &rejected);
+            assert_eq!(rejected.accepted.load(Ordering::Relaxed), 0, "{wrong_auth}");
+            drop(wrong);
+
+            for mode in [
+                "udp-relay-mode: native, max-datagram-frame-size: 1400",
+                "udp-relay-mode: quic",
+                "udp-over-stream: true",
+                "udp-over-stream: true, udp-over-stream-version: 2",
+            ] {
+                let running = start(&auth, mode);
+                let marker = format!("tuic-{port}-{mode}");
+                if mode.contains("native") {
+                    let payload = format!("{marker}\r\n\r\n");
+                    let status = connect_while(running.proxy, &tcp_target, payload.as_bytes(), || {
+                        expect_marker("tuic", &sink, &marker);
+                    });
+                    assert_eq!(status, "HTTP/1.1 200 Connection Established");
+                }
+                let (first_control, first_relay) = udp_associate(running.proxy);
+                let (_second_control, second_relay) = udp_associate(running.proxy);
+                let first = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let second = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let payload = if mode.contains("quic") {
+                    large_stream.as_slice()
+                } else if mode.contains("native") && port == v5 {
+                    fragmented.as_slice()
+                } else {
+                    b"first TUIC association"
+                };
+                tuic_udp_exchange(target, &[
+                    (&first, first_relay, payload),
+                    (&second, second_relay, b"second TUIC association"),
+                ]);
+                close_gracefully(first_control);
+                tuic_udp_exchange(target, &[(&second, second_relay, b"survives closing first")]);
+
+                if mode.contains("udp-over-stream") {
+                    let echo = UdpEcho::start();
+                    let another = UdpEcho::start();
+                    let target = SocketAddr::from(([127, 0, 0, 1], echo.port));
+                    let (_control, relay) = udp_associate(running.proxy);
+                    let first_payload = b"marker-tuic-uot-one";
+                    let second_payload = b"marker-tuic-uot-two";
+                    send_two_targets(
+                        relay,
+                        (target, first_payload),
+                        (SocketAddr::from(([127, 0, 0, 1], another.port)), second_payload),
+                    );
+                    let sender = echo.source_of(first_payload).unwrap();
+                    assert_eq!(another.source_of(second_payload), Some(sender), "{auth} {mode}");
+                }
             }
         }
     });

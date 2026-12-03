@@ -1637,11 +1637,11 @@ pub struct UotKey {
 
 /// One TUIC Connect stream carrying addressed UoT datagrams.
 pub struct TuicUot {
-    stream: super::tuic::QuicStream,
+    stream: super::tuic::TuicStream,
 }
 
-pub type TuicUotReader = AddressedUotReader<super::tuic::QuicStream>;
-pub type TuicUotWriter = AddressedUotWriter<super::tuic::QuicStream>;
+pub type TuicUotReader = AddressedUotReader<super::tuic::TuicStream>;
+pub type TuicUotWriter = AddressedUotWriter<super::tuic::TuicStream>;
 
 impl TuicUot {
     pub async fn connect(

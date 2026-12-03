@@ -1212,6 +1212,9 @@ pub struct TuicOutbound {
     pub disable_sni: bool,
     pub heartbeat_interval: u64,
     pub request_timeout: u64,
+    /// Effective number of TCP/UoT streams or UDP associations per carrier.
+    pub max_open_streams: usize,
+    pub(crate) pool: Arc<crate::outbound::tuic::TuicPool>,
     /// `udp-relay-mode`: `quic` sends each packet on its own uni stream, the
     /// default `native` sends QUIC datagrams.
     pub udp_relay_mode: TuicRelayMode,
@@ -5474,9 +5477,11 @@ fn parse_tuic(entry: &mut Entry<'_>) -> Result<TuicOutbound, ConfigError> {
     if token.is_none() {
         max_udp_relay_packet_size = max_udp_relay_packet_size.min(1168);
     }
-    // A per-connection stream cap is trivially honoured: this client opens at
-    // most one bidirectional stream per dial, so any positive limit holds.
-    let _ = entry.int("max-open-streams")?;
+    let max_open_streams = match entry.int("max-open-streams")? {
+        None | Some(0 | 100) => 90,
+        Some(value) => usize::try_from(value.max(1))
+            .map_err(|_| entry.invalid("option 'max-open-streams' is out of range"))?,
+    };
     let dialer_proxy = entry.string("dialer-proxy")?.filter(|s| !s.is_empty());
     let allowed = [
         "dialer-proxy",
@@ -5529,6 +5534,8 @@ fn parse_tuic(entry: &mut Entry<'_>) -> Result<TuicOutbound, ConfigError> {
         disable_sni,
         heartbeat_interval,
         request_timeout,
+        max_open_streams,
+        pool: Arc::default(),
         udp_relay_mode,
         udp_over_stream,
         udp_over_stream_version,

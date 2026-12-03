@@ -18,11 +18,9 @@
 //! `sp[.v2].udp-over-tcp.arpa` destination and carries each datagram as
 //! `address || u16 length || payload`. Version 2 starts with an unconnected request.
 //!
-//! A new QUIC connection is established per dial. The pinned client pools one
-//! connection and re-authenticates once; pooling changes latency and
-//! connection count, not the wire format. `reduce-rtt` (the pinned `DialEarly`)
-//! is a named residual: quinn needs a session-ticket cache and a pooled
-//! connection to send 0-RTT data, and neither exists here.
+//! Each outbound keeps separate pools for TCP/UoT and UDP Packet relays.
+//! A carrier authenticates once. `reduce-rtt` still uses a full handshake
+//! when establishing a new carrier, as the pinned client has no ticket cache.
 
 use std::collections::HashMap;
 use std::io;
@@ -35,11 +33,15 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc;
 
 use super::quic::{self, BbrProfile, CongestionController, QuicOptions};
-pub use super::quic::QuicStream;
 use super::tls::ClientTls;
 use super::{DialError, DialSetup, Dialed, Target};
 
 use crate::proxies::{TuicOutbound, TuicRelayMode};
+
+mod pool;
+
+pub(crate) use pool::TuicPool;
+use pool::Lease;
 
 const COMMAND_AUTHENTICATE: u8 = 0x00;
 const COMMAND_CONNECT: u8 = 0x01;
@@ -354,19 +356,17 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EarlyResponse<S> {
     }
 }
 
-/// Authenticate one QUIC connection and open the Connect stream for `target`.
-async fn connect_and_open(
+fn wire_version(option: &TuicOutbound) -> u8 {
+    if option.token.is_some() { VERSION_V4 } else { VERSION_V5 }
+}
+
+/// Establish and authenticate a carrier once for all streams or associations.
+async fn connect_carrier(
     option: &TuicOutbound,
-    target: &Target,
     hops: &[&crate::proxies::Proxy],
     tls: &ClientTls,
     timeout: Duration,
-) -> Result<(QuicStream, std::net::SocketAddr), DialError> {
-    let version = if option.token.is_some() {
-        VERSION_V4
-    } else {
-        VERSION_V5
-    };
+) -> Result<(quinn::Connection, quinn::Endpoint), DialError> {
     let address = option.ip.as_deref().unwrap_or(&option.server);
     let alpn = if option.alpn.is_empty() {
         vec!["h3".to_string()]
@@ -415,22 +415,61 @@ async fn connect_and_open(
     )
     .await?;
 
-    // `request-timeout` bounds each TUIC request operation (the auth stream
-    // and the Connect stream). The pinned client uses the value for reading
-    // the v4 connect response; the auth write has no response.
-    let request_timeout = Duration::from_millis(option.request_timeout.max(1));
-
-    // Authentication: one unidirectional stream per connection.
     authenticate(option, &connection).await?;
+    Ok((connection, endpoint))
+}
 
-    // One bidirectional stream per TCP session.
-    let (mut send, recv) = tokio::time::timeout(request_timeout, connection.open_bi())
+/// A TUIC Connect stream with a lease for the pool's stream limit.
+pub struct TuicStream {
+    inner: quic::QuicStream,
+    _lease: Lease,
+}
+
+impl AsyncRead for TuicStream {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for TuicStream {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+async fn connect_and_open(
+    option: &TuicOutbound,
+    target: &Target,
+    hops: &[&crate::proxies::Proxy],
+    tls: &ClientTls,
+    timeout: Duration,
+) -> Result<(TuicStream, std::net::SocketAddr, DialSetup), DialError> {
+    let version = wire_version(option);
+    let request_timeout = Duration::from_millis(option.request_timeout.max(1));
+    let (mut lease, mut setup) = option.pool.stream(option, hops, tls, timeout).await?;
+    let mut opened = tokio::time::timeout(request_timeout, lease.carrier.connection.open_bi())
         .await
-        .map_err(|_| timeout_error(request_timeout))?
-        .map_err(|e| DialError::Handshake {
-            protocol: "tuic",
-            source: io::Error::other(format!("open stream: {e}")),
-        })?;
+        .map_err(|_| timeout_error(request_timeout))?;
+    if opened.is_err() && setup == DialSetup::Reused {
+        // The pooled connection failed before any Connect command was sent.
+        drop(lease);
+        (lease, setup) = option.pool.stream(option, hops, tls, timeout).await?;
+        opened = tokio::time::timeout(request_timeout, lease.carrier.connection.open_bi())
+            .await
+            .map_err(|_| timeout_error(request_timeout))?;
+    }
+    let (mut send, recv) = opened.map_err(|source| DialError::Handshake {
+        protocol: "tuic",
+        source: io::Error::other(source),
+    })?;
     let mut header = Vec::with_capacity(2 + target.host.len() + 19);
     header.push(version);
     header.push(COMMAND_CONNECT);
@@ -448,9 +487,10 @@ async fn connect_and_open(
             source: io::Error::other(format!("connect request: {e}")),
         })?;
 
-    let server = connection.remote_address();
-    let stream = QuicStream::new(send, recv, connection, endpoint);
-    Ok((stream, server))
+    let carrier = &lease.carrier;
+    let server = carrier.connection.remote_address();
+    let inner = quic::QuicStream::new(send, recv, carrier.connection.clone(), carrier.endpoint.clone());
+    Ok((TuicStream { inner, _lease: lease }, server, setup))
 }
 
 /// Read the v4 Connect response (`0x04 0xff rep`) and refuse a non-zero rep.
@@ -482,11 +522,11 @@ pub async fn dial(
     tls: &ClientTls,
     timeout: Duration,
 ) -> Result<Dialed, DialError> {
-    let (mut stream, server) = connect_and_open(option, target, &[], tls, timeout).await?;
+    let (mut stream, server, setup) = connect_and_open(option, target, &[], tls, timeout).await?;
     if option.token.is_some() {
         if option.fast_open {
             return Ok(Dialed {
-                setup: DialSetup::Fresh,
+                setup,
                 stream: Box::new(EarlyResponse::new(stream)),
                 server,
             });
@@ -497,7 +537,7 @@ pub async fn dial(
             .map_err(|_| timeout_error(request_timeout))??;
     }
     Ok(Dialed {
-        setup: DialSetup::Fresh,
+        setup,
         stream: Box::new(stream),
         server,
     })
@@ -510,7 +550,7 @@ pub async fn dial_uot(
     target: &Target,
     tls: &ClientTls,
     timeout: Duration,
-) -> Result<(QuicStream, std::net::SocketAddr, u8), DialError> {
+) -> Result<(TuicStream, std::net::SocketAddr, u8), DialError> {
     dial_uot_via(option, target, &[], tls, timeout).await
 }
 
@@ -520,7 +560,7 @@ pub(super) async fn dial_uot_via(
     hops: &[&crate::proxies::Proxy],
     tls: &ClientTls,
     timeout: Duration,
-) -> Result<(QuicStream, std::net::SocketAddr, u8), DialError> {
+) -> Result<(TuicStream, std::net::SocketAddr, u8), DialError> {
     let magic = Target {
         host: match option.udp_over_stream_version {
             1 => UOT_MAGIC_V1.to_string(),
@@ -528,7 +568,7 @@ pub(super) async fn dial_uot_via(
         },
         port: 0,
     };
-    let (mut stream, server) = connect_and_open(option, &magic, hops, tls, timeout).await?;
+    let (mut stream, server, _) = connect_and_open(option, &magic, hops, tls, timeout).await?;
     if option.token.is_some() {
         read_v4_response(&mut stream).await?;
     }
@@ -591,6 +631,7 @@ pub struct TuicFragments {
 
 struct Pending {
     total: u8,
+    size: usize,
     target: Option<Target>,
     parts: HashMap<u8, Vec<u8>>,
     started: Instant,
@@ -598,19 +639,36 @@ struct Pending {
 
 impl TuicFragments {
     const MAX_AGE: Duration = Duration::from_secs(10);
+    const MAX_PENDING: usize = 16;
 
     pub fn feed(&mut self, packet: TuicPacket) -> Option<(Target, Vec<u8>)> {
-        self.expire(Instant::now());
-        if packet.fragment_total <= 1 {
+        if packet.fragment_id >= packet.fragment_total {
+            return None;
+        }
+        if packet.fragment_total == 1 {
             return Some((packet.target, packet.data));
+        }
+        let now = Instant::now();
+        self.expire(now);
+        if self.pending.len() >= Self::MAX_PENDING && !self.pending.contains_key(&packet.packet_id) {
+            return None;
         }
         let entry = self.pending.entry(packet.packet_id).or_insert_with(|| Pending {
             total: packet.fragment_total,
+            size: 0,
             target: None,
             parts: HashMap::new(),
-            started: Instant::now(),
+            started: now,
         });
         if entry.total != packet.fragment_total {
+            self.pending.remove(&packet.packet_id);
+            return None;
+        }
+        if entry.parts.contains_key(&packet.fragment_id) {
+            return None;
+        }
+        entry.size += packet.data.len();
+        if entry.size > MAX_UDP_PAYLOAD {
             self.pending.remove(&packet.packet_id);
             return None;
         }
@@ -623,7 +681,7 @@ impl TuicFragments {
         }
         let entry = self.pending.remove(&packet.packet_id)?;
         let target = entry.target?;
-        let mut data = Vec::new();
+        let mut data = Vec::with_capacity(entry.size);
         for index in 0..entry.total {
             data.extend_from_slice(entry.parts.get(&index)?);
         }
@@ -638,22 +696,19 @@ impl TuicFragments {
 
 /// One TUIC UDP association over a shared QUIC connection.
 pub struct TuicUdp {
-    connection: quinn::Connection,
-    _endpoint: quinn::Endpoint,
+    lease: Lease,
     version: u8,
     mode: TuicRelayMode,
-    assoc_id: u32,
     packet_id: u16,
     max_udp: usize,
     max_frame: usize,
+    sent: bool,
     fragments: TuicFragments,
-    /// `udp-relay-mode: quic` replies arrive on server-initiated uni streams;
-    /// a background task decodes them into this queue.
-    inbound: Option<mpsc::Receiver<(Target, Vec<u8>)>>,
+    inbound: mpsc::Receiver<Bytes>,
 }
 
 impl TuicUdp {
-    /// Open a native TUIC datagram association.
+    /// Open a TUIC datagram association on the outbound's UDP carrier.
     pub async fn connect(
         option: &TuicOutbound,
         via: &[&crate::proxies::Proxy],
@@ -666,95 +721,16 @@ impl TuicUdp {
                 "tuic udp-over-stream uses the UoT stream association".into(),
             ));
         }
-        let version = if option.token.is_some() {
-            VERSION_V4
-        } else {
-            VERSION_V5
-        };
-        let address = option.ip.as_deref().unwrap_or(&option.server);
-        let alpn = if option.alpn.is_empty() {
-            vec!["h3".to_string()]
-        } else {
-            option.alpn.clone()
-        };
-        let mut quic_options = QuicOptions::new(alpn);
-        quic_options.keep_alive = Some(Duration::from_millis(option.heartbeat_interval.max(1)));
-        quic_options.datagrams = true;
-        quic_options.disable_sni = option.disable_sni;
-        quic_options.mtu_discovery = !option.disable_mtu_discovery;
-        quic_options.datagram_receive_buffer = Some(64 * 1024);
-        quic_options.datagram_send_buffer = Some(64 * 1024);
-        if let Some(window) = option.stream_receive_window {
-            quic_options.stream_receive_window = window;
-        }
-        if let Some(window) = option.connection_receive_window {
-            quic_options.connection_receive_window = window;
-        }
-        if option.congestion_controller.is_some()
-            || option.cwnd != 0
-            || option.bbr_profile.is_some()
-        {
-            let (controller, initial) = congestion_tuning_profile(
-                option.congestion_controller.as_deref(),
-                option.cwnd,
-                option.bbr_profile.as_deref(),
-                1280,
-            );
-            quic_options.congestion_controller = controller;
-            quic_options.initial_congestion_window = initial;
-        }
-        let (connection, endpoint) = quic::connect_via(
-            &option.server,
-            address,
-            option.port,
-            &option.tls_settings,
-            tls,
-            &quic_options,
-            timeout,
-            hops,
-        )
-        .await?;
-        // Authenticate exactly like the TCP path.
-        authenticate(option, &connection).await?;
-        let assoc_id = if version == VERSION_V4 {
-            rand::random::<u32>()
-        } else {
-            u32::from(rand::random::<u16>())
-        };
-        let inbound = if option.udp_relay_mode == TuicRelayMode::Quic {
-            let (tx, rx) = mpsc::channel(32);
-            let streams = connection.clone();
-            tokio::spawn(async move {
-                loop {
-                    let mut stream = match streams.accept_uni().await {
-                        Ok(stream) => stream,
-                        Err(_) => return,
-                    };
-                    let mut buffer = vec![0u8; MAX_UDP_PAYLOAD + 64];
-                    let read = match stream.read(&mut buffer).await {
-                        Ok(Some(read)) if read > 0 => read,
-                        _ => continue,
-                    };
-                    if let Some(packet) = TuicPacket::decode(version, &buffer[..read]) {
-                        if tx.send((packet.target, packet.data)).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-            });
-            Some(rx)
-        } else {
-            None
-        };
+        let lease = option.pool.packets(option, hops, tls, timeout).await?;
+        let inbound = lease.carrier.register(lease.assoc_id)?;
         Ok(TuicUdp {
-            connection,
-            _endpoint: endpoint,
-            version,
+            lease,
+            version: wire_version(option),
             mode: option.udp_relay_mode,
-            assoc_id,
             packet_id: 0,
             max_udp: option.max_udp_relay_packet_size,
             max_frame: option.max_datagram_frame_size,
+            sent: false,
             fragments: TuicFragments::default(),
             inbound,
         })
@@ -783,6 +759,7 @@ impl TuicUdp {
                 ),
             ));
         }
+        let connection = &self.lease.carrier.connection;
         self.packet_id = self.packet_id.wrapping_add(1);
         let packet_id = self.packet_id;
         let address = encode_address(target)?;
@@ -797,8 +774,7 @@ impl TuicUdp {
                 // payload budget, which is a little smaller than the pinned
                 // 1168-byte margin, so use the smaller of the two.
                 let fixed = overhead - 19; // command + assoc/packet/frag/size
-                let path_limit = self
-                    .connection
+                let path_limit = connection
                     .max_datagram_size()
                     .unwrap_or(self.max_udp + address.len() + fixed);
                 let chunk = self
@@ -818,7 +794,7 @@ impl TuicUdp {
         for index in 0..total {
             let end = (offset + chunk).min(payload.len());
             let packet = TuicPacket {
-                assoc_id: self.assoc_id,
+                assoc_id: self.lease.assoc_id,
                 packet_id,
                 fragment_total: total as u8,
                 fragment_id: index as u8,
@@ -839,13 +815,12 @@ impl TuicUdp {
                             ),
                         ));
                     }
-                    self.connection
+                    connection
                         .send_datagram(Bytes::from(encoded))
                         .map_err(|e| io::Error::other(e.to_string()))?;
                 }
                 TuicRelayMode::Quic => {
-                    let mut stream = self
-                        .connection
+                    let mut stream = connection
                         .open_uni()
                         .await
                         .map_err(|e| io::Error::other(e.to_string()))?;
@@ -858,50 +833,27 @@ impl TuicUdp {
                         .map_err(|e| io::Error::other(e.to_string()))?;
                 }
             }
+            self.sent = true;
         }
         Ok(())
     }
 
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
-        loop {
-            let (target, payload) = match self.mode {
-                TuicRelayMode::Native => {
-                    let datagram = match self.connection.read_datagram().await {
-                        Ok(datagram) => datagram,
-                        Err(_) => return Ok(None),
-                    };
-                    match TuicPacket::decode(self.version, &datagram) {
-                        Some(packet) => match self.fragments.feed(packet) {
-                            Some(message) => message,
-                            None => continue,
-                        },
-                        None => continue,
-                    }
-                }
-                TuicRelayMode::Quic => {
-                    let Some(inbound) = self.inbound.as_mut() else {
-                        return Ok(None);
-                    };
-                    match inbound.recv().await {
-                        Some(message) => message,
-                        None => return Ok(None),
-                    }
-                }
-            };
-            if payload.len() > buffer.len() {
-                continue;
+        while let Some(frame) = self.inbound.recv().await {
+            let Some(packet) = TuicPacket::decode(self.version, &frame) else { continue };
+            let Some((target, payload)) = self.fragments.feed(packet) else { continue };
+            if payload.len() <= buffer.len() {
+                buffer[..payload.len()].copy_from_slice(&payload);
+                return Ok(Some((target, payload.len())));
             }
-            buffer[..payload.len()].copy_from_slice(&payload);
-            return Ok(Some((target, payload.len())));
         }
+        Ok(None)
     }
 }
 
 impl Drop for TuicUdp {
     fn drop(&mut self) {
-        // The uni-stream receive task has its own connection handle.
-        self.connection
-            .close(0u32.into(), b"UDP association closed");
+        self.lease.carrier.unregister(self.lease.assoc_id, self.sent);
     }
 }
 

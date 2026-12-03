@@ -1056,6 +1056,7 @@ impl Inner {
         if let Some(session) = self.session() {
             let invalidate = |proxy: &crate::proxies::Proxy| match &proxy.protocol {
                 crate::proxies::Protocol::Anytls(option) => option.session_pool.invalidate(),
+                crate::proxies::Protocol::Tuic(option) => option.pool.invalidate(),
                 crate::proxies::Protocol::Snell(option) => {
                     if let Some(config) = &option.v6 { config.invalidate(); }
                 }

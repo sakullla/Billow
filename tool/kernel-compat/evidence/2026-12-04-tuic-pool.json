@@ -1,0 +1,380 @@
+{
+  "baselineRustCommit": "7b72ab23909433dfe1b00d503c3a18e64b17a823",
+  "referenceMihomo": "v1.19.34",
+  "method": [
+    "Start a fixed Mihomo v5 TUIC listener on loopback and configure each release CLI as a SOCKS5 client. Start a fresh client process for every sample and alternate the before/after order.",
+    "Keep four sessions open. For TCP, open four streams and echo one tagged message on each. For UDP, create four control associations, then send and verify six rounds including replies on the original socket with the original destination. Mixed modes use two TCP streams and two UDP associations.",
+    "The timer starts after the SOCKS5 UDP control associations are set up and ends after the last byte is verified. Count added process UDP sockets after local relay sockets have been established to estimate open QUIC carriers. Sample RSS before the traffic and immediately after all round trips while sessions are still open.",
+    "macOS ARM64 uses before/after release builds. Linux ARM64 uses the current release build with desktop-tun and LTO disabled in a Colima VM. Linux runs check peer behavior and carrier counts with the pinned Mihomo client as a reference."
+  ],
+  "macosRelease": {
+    "platform": "macOS-27.0-arm64-arm-64bit-Mach-O",
+    "binarySha256": {
+      "before": "b3bd331794fd1aa11865b16c75a3c4a0fe5f8bddf44557a43f9e7f4916b9112b",
+      "after": "e5a92b4c0793943cc3cc3cd763f4abe1f10f92cebbdca62de0fba8ba5c9ffce0",
+      "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
+    },
+    "modes": {
+      "tcp": {
+        "before": {
+          "roundTripsPassed": 5,
+          "runs": 5,
+          "openCarriers": [4],
+          "medianElapsedMs": 5.006,
+          "medianRssGrowthKiB": 2752,
+          "elapsedMsSamples": [6.427, 4.543, 4.871, 5.006, 5.03],
+          "rssGrowthKiBSamples": [2768, 2752, 2688, 2736, 2768]
+        },
+        "after": {
+          "roundTripsPassed": 5,
+          "runs": 5,
+          "openCarriers": [1],
+          "medianElapsedMs": 3.64,
+          "medianRssGrowthKiB": 2560,
+          "elapsedMsSamples": [4.776, 3.64, 3.453, 3.861, 3.594],
+          "rssGrowthKiBSamples": [2544, 2592, 2560, 2560, 2480]
+        },
+        "mihomo": {
+          "roundTripsPassed": 1,
+          "runs": 1,
+          "openCarriers": [1],
+          "medianElapsedMs": 4.499,
+          "medianRssGrowthKiB": 2512,
+          "elapsedMsSamples": [4.499],
+          "rssGrowthKiBSamples": [2512]
+        }
+      },
+      "native": {
+        "before": {
+          "roundTripsPassed": 5,
+          "runs": 5,
+          "openCarriers": [4],
+          "medianElapsedMs": 2.97,
+          "medianRssGrowthKiB": 2480,
+          "elapsedMsSamples": [2.973, 3.467, 2.773, 2.97, 2.826],
+          "rssGrowthKiBSamples": [2512, 2512, 2480, 2480, 2480]
+        },
+        "after": {
+          "roundTripsPassed": 5,
+          "runs": 5,
+          "openCarriers": [1],
+          "medianElapsedMs": 2.756,
+          "medianRssGrowthKiB": 2272,
+          "elapsedMsSamples": [2.993, 2.756, 2.7, 2.991, 2.711],
+          "rssGrowthKiBSamples": [2272, 2272, 2272, 2240, 2320]
+        },
+        "mihomo": {
+          "roundTripsPassed": 1,
+          "runs": 1,
+          "openCarriers": [1],
+          "medianElapsedMs": 3.427,
+          "medianRssGrowthKiB": 2496,
+          "elapsedMsSamples": [3.427],
+          "rssGrowthKiBSamples": [2496]
+        }
+      },
+      "quic": {
+        "before": {
+          "roundTripsPassed": 5,
+          "runs": 5,
+          "openCarriers": [4],
+          "medianElapsedMs": 3.262,
+          "medianRssGrowthKiB": 2592,
+          "elapsedMsSamples": [3.262, 2.983, 3.522, 3.047, 3.935],
+          "rssGrowthKiBSamples": [2544, 2608, 2528, 2592, 2640]
+        },
+        "after": {
+          "roundTripsPassed": 5,
+          "runs": 5,
+          "openCarriers": [1],
+          "medianElapsedMs": 3.083,
+          "medianRssGrowthKiB": 2480,
+          "elapsedMsSamples": [2.756, 3.422, 2.978, 3.417, 3.083],
+          "rssGrowthKiBSamples": [2384, 2480, 2480, 2496, 2400]
+        },
+        "mihomo": {
+          "roundTripsPassed": 1,
+          "runs": 1,
+          "openCarriers": [1],
+          "medianElapsedMs": 3.489,
+          "medianRssGrowthKiB": 2720,
+          "elapsedMsSamples": [3.489],
+          "rssGrowthKiBSamples": [2720]
+        }
+      },
+      "uot-v1": {
+        "before": {
+          "roundTripsPassed": 5,
+          "runs": 5,
+          "openCarriers": [4],
+          "medianElapsedMs": 3.027,
+          "medianRssGrowthKiB": 2544,
+          "elapsedMsSamples": [3.373, 2.907, 3.027, 2.872, 3.029],
+          "rssGrowthKiBSamples": [2544, 2528, 2512, 2544, 2592]
+        },
+        "after": {
+          "roundTripsPassed": 5,
+          "runs": 5,
+          "openCarriers": [1],
+          "medianElapsedMs": 2.854,
+          "medianRssGrowthKiB": 2240,
+          "elapsedMsSamples": [2.898, 2.605, 2.854, 3.063, 2.628],
+          "rssGrowthKiBSamples": [2256, 2192, 2208, 2256, 2240]
+        },
+        "mihomo": {
+          "roundTripsPassed": 1,
+          "runs": 1,
+          "openCarriers": [1],
+          "medianElapsedMs": 3.45,
+          "medianRssGrowthKiB": 2768,
+          "elapsedMsSamples": [3.45],
+          "rssGrowthKiBSamples": [2768]
+        }
+      },
+      "uot-v2": {
+        "before": {
+          "roundTripsPassed": 5,
+          "runs": 5,
+          "openCarriers": [4],
+          "medianElapsedMs": 3.012,
+          "medianRssGrowthKiB": 2512,
+          "elapsedMsSamples": [3.253, 2.781, 3.275, 3.012, 2.969],
+          "rssGrowthKiBSamples": [2512, 2448, 2576, 2592, 2496]
+        },
+        "after": {
+          "roundTripsPassed": 5,
+          "runs": 5,
+          "openCarriers": [1],
+          "medianElapsedMs": 2.844,
+          "medianRssGrowthKiB": 2240,
+          "elapsedMsSamples": [2.835, 3.129, 2.712, 2.978, 2.844],
+          "rssGrowthKiBSamples": [2272, 2224, 2240, 2240, 2192]
+        },
+        "mihomo": {
+          "roundTripsPassed": 1,
+          "runs": 1,
+          "openCarriers": [1],
+          "medianElapsedMs": 3.38,
+          "medianRssGrowthKiB": 2608,
+          "elapsedMsSamples": [3.38],
+          "rssGrowthKiBSamples": [2608]
+        }
+      },
+      "tcp+uot-v2": {
+        "before": {
+          "roundTripsPassed": 5,
+          "runs": 5,
+          "openCarriers": [4],
+          "medianElapsedMs": 4.992,
+          "medianRssGrowthKiB": 2816,
+          "elapsedMsSamples": [5.345, 4.992, 4.607, 4.452, 5.119],
+          "rssGrowthKiBSamples": [2816, 2800, 2800, 2848, 2864]
+        },
+        "after": {
+          "roundTripsPassed": 5,
+          "runs": 5,
+          "openCarriers": [1],
+          "medianElapsedMs": 4.082,
+          "medianRssGrowthKiB": 2496,
+          "elapsedMsSamples": [3.96, 4.191, 4.082, 3.711, 4.378],
+          "rssGrowthKiBSamples": [2464, 2496, 2560, 2480, 2496]
+        },
+        "mihomo": {
+          "roundTripsPassed": 1,
+          "runs": 1,
+          "openCarriers": [1],
+          "medianElapsedMs": 4.658,
+          "medianRssGrowthKiB": 2768,
+          "elapsedMsSamples": [4.658],
+          "rssGrowthKiBSamples": [2768]
+        }
+      },
+      "tcp+native": {
+        "before": {
+          "roundTripsPassed": 5,
+          "runs": 5,
+          "openCarriers": [4],
+          "medianElapsedMs": 4.692,
+          "medianRssGrowthKiB": 2784,
+          "elapsedMsSamples": [4.692, 4.602, 4.52, 4.757, 5.041],
+          "rssGrowthKiBSamples": [2784, 2752, 2864, 2800, 2784]
+        },
+        "after": {
+          "roundTripsPassed": 5,
+          "runs": 5,
+          "openCarriers": [2],
+          "medianElapsedMs": 4.386,
+          "medianRssGrowthKiB": 2688,
+          "elapsedMsSamples": [4.386, 4.07, 4.952, 4.594, 4.199],
+          "rssGrowthKiBSamples": [2720, 2672, 2688, 2720, 2656]
+        },
+        "mihomo": {
+          "roundTripsPassed": 1,
+          "runs": 1,
+          "openCarriers": [2],
+          "medianElapsedMs": 5.608,
+          "medianRssGrowthKiB": 2640,
+          "elapsedMsSamples": [5.608],
+          "rssGrowthKiBSamples": [2640]
+        }
+      }
+    }
+  },
+  "linuxArm64Release": {
+    "platform": "Linux-6.8.0-117-generic-aarch64-with-glibc2.39",
+    "binarySha256": {
+      "after": "439824ebb7e64750a4d155265be08236e426cdce821ff205d41919806c0e9374",
+      "mihomo": "022da41e03ce70641a2f50c485b4f69ade8f1c7aeeece2cf1ec45c614a029441"
+    },
+    "modes": {
+      "tcp": {
+        "after": {
+          "roundTripsPassed": 2,
+          "runs": 2,
+          "openCarriers": [1],
+          "medianElapsedMs": 4.076,
+          "medianRssGrowthKiB": 3516.0,
+          "elapsedMsSamples": [5.002, 3.151],
+          "rssGrowthKiBSamples": [3516, 3516]
+        },
+        "mihomo": {
+          "roundTripsPassed": 1,
+          "runs": 1,
+          "openCarriers": [1],
+          "medianElapsedMs": 3.871,
+          "medianRssGrowthKiB": 2780,
+          "elapsedMsSamples": [3.871],
+          "rssGrowthKiBSamples": [2780]
+        }
+      },
+      "native": {
+        "after": {
+          "roundTripsPassed": 2,
+          "runs": 2,
+          "openCarriers": [1],
+          "medianElapsedMs": 2.923,
+          "medianRssGrowthKiB": 2588.0,
+          "elapsedMsSamples": [3.071, 2.774],
+          "rssGrowthKiBSamples": [2592, 2584]
+        },
+        "mihomo": {
+          "roundTripsPassed": 1,
+          "runs": 1,
+          "openCarriers": [1],
+          "medianElapsedMs": 3.119,
+          "medianRssGrowthKiB": 2464,
+          "elapsedMsSamples": [3.119],
+          "rssGrowthKiBSamples": [2464]
+        }
+      },
+      "quic": {
+        "after": {
+          "roundTripsPassed": 2,
+          "runs": 2,
+          "openCarriers": [1],
+          "medianElapsedMs": 2.77,
+          "medianRssGrowthKiB": 2788.0,
+          "elapsedMsSamples": [2.869, 2.671],
+          "rssGrowthKiBSamples": [2784, 2792]
+        },
+        "mihomo": {
+          "roundTripsPassed": 1,
+          "runs": 1,
+          "openCarriers": [1],
+          "medianElapsedMs": 5.324,
+          "medianRssGrowthKiB": 2400,
+          "elapsedMsSamples": [5.324],
+          "rssGrowthKiBSamples": [2400]
+        }
+      },
+      "uot-v1": {
+        "after": {
+          "roundTripsPassed": 2,
+          "runs": 2,
+          "openCarriers": [1],
+          "medianElapsedMs": 2.569,
+          "medianRssGrowthKiB": 2738.0,
+          "elapsedMsSamples": [2.797, 2.34],
+          "rssGrowthKiBSamples": [2744, 2732]
+        },
+        "mihomo": {
+          "roundTripsPassed": 1,
+          "runs": 1,
+          "openCarriers": [1],
+          "medianElapsedMs": 3.367,
+          "medianRssGrowthKiB": 2612,
+          "elapsedMsSamples": [3.367],
+          "rssGrowthKiBSamples": [2612]
+        }
+      },
+      "uot-v2": {
+        "after": {
+          "roundTripsPassed": 2,
+          "runs": 2,
+          "openCarriers": [1],
+          "medianElapsedMs": 2.765,
+          "medianRssGrowthKiB": 2748.0,
+          "elapsedMsSamples": [2.771, 2.76],
+          "rssGrowthKiBSamples": [2752, 2744]
+        },
+        "mihomo": {
+          "roundTripsPassed": 1,
+          "runs": 1,
+          "openCarriers": [1],
+          "medianElapsedMs": 3.588,
+          "medianRssGrowthKiB": 2576,
+          "elapsedMsSamples": [3.588],
+          "rssGrowthKiBSamples": [2576]
+        }
+      },
+      "tcp+uot-v2": {
+        "after": {
+          "roundTripsPassed": 2,
+          "runs": 2,
+          "openCarriers": [1],
+          "medianElapsedMs": 6.608,
+          "medianRssGrowthKiB": 3334.0,
+          "elapsedMsSamples": [3.546, 9.67],
+          "rssGrowthKiBSamples": [3332, 3336]
+        },
+        "mihomo": {
+          "roundTripsPassed": 1,
+          "runs": 1,
+          "openCarriers": [1],
+          "medianElapsedMs": 4.038,
+          "medianRssGrowthKiB": 2608,
+          "elapsedMsSamples": [4.038],
+          "rssGrowthKiBSamples": [2608]
+        }
+      },
+      "tcp+native": {
+        "after": {
+          "roundTripsPassed": 2,
+          "runs": 2,
+          "openCarriers": [2],
+          "medianElapsedMs": 5.069,
+          "medianRssGrowthKiB": 3318.0,
+          "elapsedMsSamples": [4.252, 5.886],
+          "rssGrowthKiBSamples": [3340, 3296]
+        },
+        "mihomo": {
+          "roundTripsPassed": 1,
+          "runs": 1,
+          "openCarriers": [2],
+          "medianElapsedMs": 5.127,
+          "medianRssGrowthKiB": 2508,
+          "elapsedMsSamples": [5.127],
+          "rssGrowthKiBSamples": [2508]
+        }
+      }
+    }
+  },
+  "macosIdleAfterClosingTwoTcpAndTwoNativeUdpSessions": {
+    "carrierCountDuringTraffic": 2,
+    "secondsUntilClientUdpSocketCountReturnedToBaseline": 40.33
+  },
+  "limitations": [
+    "RSS is process-level and loopback measurements cover short samples. They do not imply a bound for long-running device memory or throughput on WAN links.",
+    "The native iOS path was cross-checked for ARM64 and the iOS TUN runtime scenario ran on the Mac host. There was no on-device iOS or Android soak test."
+  ]
+}

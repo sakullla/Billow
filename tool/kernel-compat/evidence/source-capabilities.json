@@ -6091,7 +6091,7 @@
       ],
       "rustMapping": {
         "status": "partial",
-        "reason": "TUIC over QUIC. v5 (`uuid`/`password`, TLS-exporter token) and v4 (`token`, BLAKE3 TKN) authentication, one TCP stream per session, the v4 connect response (`0x04 0xff rep`) and `fast-open`'s lazy response are implemented. The UDP relay is implemented in both pinned carriers (`udp-relay-mode: native` QUIC datagrams with v5 fragmentation, `udp-relay-mode: quic` one packet per uni stream), and `udp-over-stream` uses the pinned `sp[.v2].udp-over-tcp.arpa` UoT framing (v1 per-frame destination, v2 request). Datagram sizing follows the pinned `NewTuic` derivation; congestion-controller/cwnd/bbr-profile map onto quinn; client-fingerprint is a rustls approximation. `reduce-rtt` is parsed: the pinned adapter passes quic-go `DialEarly` but never sets `tls.Config.ClientSessionCache`, so it always falls back to a full handshake (shadowquic sets the cache explicitly). `congestion-controller` accepts `bbr_meta_v1`/`bbr_meta_v2` as aliases of quinn's BBR sender. `udp-over-stream` also works in the TUN data plane, and both UoT paths refuse a `dialer-proxy` chain by name. A `dialer-proxy` file loads (T32-A4 exemption in `validate_udp_chains`); `TuicUdp`/`TuicUot` refuse the hop at association time with a named `DialError::Chain`, and TCP still refuses the chained exit at dial time. One QUIC connection is created per dial instead of the pinned pool.",
+        "reason": "TUIC over QUIC. v5 (`uuid`/`password`, TLS-exporter token) and v4 (`token`, BLAKE3 TKN) authentication, one TCP stream per session, the v4 connect response (`0x04 0xff rep`) and `fast-open`'s lazy response are implemented. The UDP relay is implemented in both pinned carriers (`udp-relay-mode: native` QUIC datagrams with v5 fragmentation, `udp-relay-mode: quic` one packet per uni stream), and `udp-over-stream` uses addressed frames in both UoT versions. UoT v2 starts with an unconnected request and a SOCKS-encoded initial destination. Datagram sizing follows the pinned `NewTuic` derivation; congestion-controller/cwnd/bbr-profile map onto quinn; client-fingerprint is a rustls approximation. `reduce-rtt` is parsed: the pinned adapter passes quic-go `DialEarly` but never sets `tls.Config.ClientSessionCache`, so it always falls back to a full handshake (shadowquic sets the cache explicitly). `congestion-controller` accepts `bbr_meta_v1`/`bbr_meta_v2` as aliases of quinn's BBR sender. `udp-over-stream` also works in the TUN data plane, and both UoT paths refuse a `dialer-proxy` chain by name. A `dialer-proxy` file loads (T32-A4 exemption in `validate_udp_chains`); `TuicUdp`/`TuicUot` refuse the hop at association time with a named `DialError::Chain`, and TCP still refuses the chained exit at dial time. Ordinary SOCKS5 UDP routing shares a UoT stream for destinations using the same selected outbound. Independent TCP and UoT sessions reuse authenticated QUIC connections per outbound. Native UDP and QUIC uni-stream associations use a separate pool and demultiplex by association ID. Closed carriers are replaced, and idle carriers expire.",
         "options": [
           "alpn",
           "bbr-profile",
@@ -6109,6 +6109,7 @@
           "ip",
           "ip-version",
           "max-datagram-frame-size",
+          "max-open-streams",
           "max-udp-relay-packet-size",
           "mptcp",
           "name-cert-verify",
@@ -6130,7 +6131,7 @@
           "udp-relay-mode",
           "uuid"
         ],
-        "udp": "implemented: native QUIC datagrams, quic uni-stream relay and udp-over-stream UoT in both the mixed inbound and the TUN data plane; verified against the pinned TUIC listener and local UoT peers; a `dialer-proxy` chain loads but the association/UoT stream refuses it by name (a QUIC socket cannot ride a SOCKS5 UDP hop)",
+        "udp": "Native QUIC datagrams, QUIC uni-stream relay and addressed UDP-over-stream v1/v2 are verified against the pinned TUIC listener. UoT uses one stream per selected outbound for ordinary SOCKS5 UDP traffic. A configured dialer-proxy chain is refused by name at dial time.",
         "notImplemented": [
           "ech-opts"
         ],
@@ -6146,29 +6147,21 @@
           "src/outbound/tuic.rs::tests::v5_packet_round_trips_with_the_pinned_layout",
           "tests/config.rs::t27_quic_transport_tuning_is_parsed",
           "tests/config.rs::t27_tls_identity_options_are_parsed",
-          "tests/mihomo_peers.rs::tuic_udp_fragments_a_large_datagram_through_mihomo",
-          "tests/mihomo_peers.rs::tuic_udp_native_reaches_the_echo_through_mihomo",
-          "tests/mihomo_peers.rs::tuic_udp_over_stream_reaches_the_echo_through_mihomo",
-          "tests/mihomo_peers.rs::tuic_udp_quic_mode_reaches_the_echo_through_mihomo",
-          "tests/mihomo_peers.rs::tuic_v4_token_reaches_the_receiving_side_through_mihomo",
-          "tests/mihomo_peers.rs::tuic_v4_wrong_token_never_reaches_the_sink",
-          "tests/mihomo_peers.rs::tuic_v5_outbound_reaches_the_receiving_side_through_mihomo",
-          "tests/mihomo_peers.rs::tuic_v5_wrong_password_never_reaches_the_sink",
+          "tool/kernel-compat/evidence/2026-12-04-tuic-uot.json",
           "tests/protocols.rs::basic_dialer_options_are_applied_to_the_proxy_connection",
           "tests/protocols.rs::certificate_and_private_key_present_a_client_certificate",
           "tests/protocols.rs::fingerprint_pins_the_leaf_certificate",
           "tests/protocols.rs::name_cert_verify_checks_the_configured_name",
           "tests/quic_peers.rs::tuic_v4_token_loads_and_selects_v4",
-          "tests/quic_peers.rs::tuic_v5_domain_target_roundtrip",
-          "tests/quic_peers.rs::tuic_v5_ip_target_roundtrip",
-          "tests/quic_peers.rs::tuic_v5_legacy_token_is_rejected_at_load",
-          "tests/quic_peers.rs::tuic_v5_unimplemented_options_are_named",
           "tests/quic_peers.rs::tuic_v5_wrong_password_fails_without_forwarding",
           "tests/quic_peers.rs::tuic_v4_fast_open_returns_early_and_success_reaches_the_peer",
           "tests/quic_peers.rs::tuic_v4_fast_open_replays_a_rejected_connect_response",
           "tests/ios_tunnel.rs::tuic_udp_over_stream_datagrams_cross_the_tunnel",
-          "src/outbound/udp.rs::tests::tuic_uot_through_a_hop_is_a_named_chain_error",
-          "tests/quic_peers.rs::tuic_udp_options_load_and_reduce_rtt_parses"
+          "tests/quic_peers.rs::tuic_udp_options_load_and_reduce_rtt_parses",
+          "tests/mihomo_peers.rs::tuic_tcp_and_udp_modes_reach_mihomo",
+          "tests/quic_peers.rs::tuic_v5_streams_reuse_a_carrier_until_capacity_and_reconnect_after_close",
+          "tests/quic_peers.rs::tuic_udp_dissociates_one_peer_session_and_reconnects_after_loss",
+          "tool/kernel-compat/evidence/2026-12-04-tuic-pool.json"
         ],
         "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). T32: BLAKE3 vectors were generated with the pinned `github.com/metacubex/blake3` v0.1.1 module; v4 packet layout (u32 assoc, u16 length) and the 3-byte connect response are covered by the pinned listener tests."
       }

@@ -1248,7 +1248,13 @@ fragmentation, `quic` one packet per uni stream), `udp-over-stream` (the pinned
 bbr_meta_v2 controller (v1 and v2 are pinned names that map onto quinn's one
 BBR sender), `cwnd`, receive windows and `disable-mtu-discovery` are applied to
 quinn; `cwnd` becomes a BBR initial window of `cwnd × 1280` for TUIC and
-`cwnd × 1242` for masque. `reduce-rtt` is parsed because the pinned TUIC
+`cwnd × 1242` for masque. A TUIC outbound pools TCP and UoT streams together
+and pools QUIC datagram and uni-stream UDP associations separately. Each
+carrier authenticates once. `max-open-streams` limits active streams or
+associations per carrier, with 90 slots using the default of 100. Closing an
+association releases its ID and sends Dissociate. Device network resets
+close the pools, and the kernel retains at most one idle carrier per pool
+with a 30-second idle lifetime checked every 10 seconds. `reduce-rtt` is parsed because the pinned TUIC
 adapter also never configures `ClientSessionCache`, so its `DialEarly` always
 falls back to a full handshake; `ech-opts` is named. `hysteria` implements
 `ports`/`hop-interval` (comma/range expansion, pinned 10 s default,

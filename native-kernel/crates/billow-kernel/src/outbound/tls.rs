@@ -79,6 +79,10 @@ pub struct ClientTls {
 }
 
 impl ClientTls {
+    pub(super) fn trust_store(&self) -> &Arc<RootCertStore> {
+        &self.roots
+    }
+
     pub fn new(extra: &[rustls_pki_types::CertificateDer<'static>]) -> ClientTls {
         let mut store = RootCertStore::empty();
         #[cfg(not(target_os = "ios"))]
