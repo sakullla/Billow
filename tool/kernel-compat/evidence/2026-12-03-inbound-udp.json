@@ -1,0 +1,211 @@
+{
+  "reference": "Mihomo v1.19.34",
+  "implementation": "f6284bd421e59bdd89317ee5db227954367b6b64",
+  "previousImplementation": "bf3e11d",
+  "source": [
+    "https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/listener/socks/udp.go",
+    "https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/listener/listener.go"
+  ],
+  "sha256": {
+    "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+    "previousRust": "6f66d218bdd8adfe4b6443e66d106b378f26351965e828e642d761ae1b1e69d5",
+    "macOS": "3170cc129f5c9463ab50f1695b004ec4b874f4417a831bb171fcb2689638b404",
+    "iOSSimulator": "54407ba4d7304403aeb3f9aad5a9df3bef4f10b68c61b03633ac6b2f7dee1bf2"
+  },
+  "command": "python3 tool/kernel-compat/inbound-ports.py <binary> [--mihomo | --ios-simulator <UDID>] [--cycles 100]",
+  "scenario": "Loopback UDP echo. Reply must include the target address and arrive from the expected relay port. Reload a named mixed listener and allow only one IN-NAME at a time. One toggle enables three TCP listeners, sends one packet through each shared UDP socket, then disables the listeners. Count numeric descriptors and RSS of the kernel process.",
+  "observations": {
+    "mihomo": {
+      "udp": {
+        "mixed-port": {
+          "associate": true,
+          "samePortDatagram": true
+        },
+        "socks-port": {
+          "associate": true,
+          "samePortDatagram": true
+        }
+      },
+      "udpRuleMatches": {
+        "DEFAULT-SOCKS": {
+          "mixed": true,
+          "socks": true,
+          "named": false
+        },
+        "Office": {
+          "mixed": false,
+          "socks": false,
+          "named": true
+        }
+      }
+    },
+    "previousRust": {
+      "udp": {
+        "mixed-port": {
+          "associate": true,
+          "samePortDatagram": false
+        },
+        "socks-port": {
+          "associate": true,
+          "samePortDatagram": false
+        }
+      },
+      "udpRuleMatches": {
+        "DEFAULT-SOCKS": {
+          "mixed": false,
+          "socks": false,
+          "named": false
+        },
+        "Office": {
+          "mixed": false,
+          "socks": false,
+          "named": false
+        }
+      }
+    },
+    "macOS": {
+      "udp": {
+        "mixed-port": {
+          "associate": true,
+          "samePortDatagram": true
+        },
+        "socks-port": {
+          "associate": true,
+          "samePortDatagram": true
+        }
+      },
+      "udpRuleMatches": {
+        "DEFAULT-SOCKS": {
+          "mixed": true,
+          "socks": true,
+          "named": false
+        },
+        "Office": {
+          "mixed": false,
+          "socks": false,
+          "named": true
+        }
+      },
+      "udpPortToggles": {
+        "closedBefore": {
+          "fds": 14,
+          "rssKiB": 19168
+        },
+        "active": [
+          {
+            "cycle": 1,
+            "fds": 21,
+            "rssKiB": 19168
+          },
+          {
+            "cycle": 51,
+            "fds": 21,
+            "rssKiB": 19168
+          },
+          {
+            "cycle": 100,
+            "fds": 21,
+            "rssKiB": 19168
+          }
+        ],
+        "closedAfter": {
+          "fds": 14,
+          "rssKiB": 19168
+        }
+      }
+    },
+    "iOSSimulator": {
+      "udp": {
+        "mixed-port": {
+          "associate": true,
+          "samePortDatagram": true
+        },
+        "socks-port": {
+          "associate": true,
+          "samePortDatagram": true
+        }
+      },
+      "udpRuleMatches": {
+        "DEFAULT-SOCKS": {
+          "mixed": true,
+          "socks": true,
+          "named": false
+        },
+        "Office": {
+          "mixed": false,
+          "socks": false,
+          "named": true
+        }
+      },
+      "udpPortToggles": {
+        "closedBefore": {
+          "fds": 17,
+          "rssKiB": 30096
+        },
+        "active": [
+          {
+            "cycle": 1,
+            "fds": 24,
+            "rssKiB": 30112
+          },
+          {
+            "cycle": 51,
+            "fds": 24,
+            "rssKiB": 30160
+          },
+          {
+            "cycle": 100,
+            "fds": 24,
+            "rssKiB": 30160
+          }
+        ],
+        "closedAfter": {
+          "fds": 17,
+          "rssKiB": 30160
+        }
+      }
+    }
+  },
+  "addressFamilies": {
+    "scenario": "One IPv6 client bound to ::1 sends three same-port SOCKS5 datagrams on a named IPv6 listener. Destinations are IPv6 loopback, a domain mapped to IPv4 loopback in hosts, and IPv4 loopback. Verify echoed data, response target port and IPv6 relay source address.",
+    "results": {
+      "mihomo": {
+        "IPv6": true,
+        "domain": true,
+        "IPv4": true
+      },
+      "macOS": {
+        "IPv6": true,
+        "domain": true,
+        "IPv4": true
+      }
+    }
+  },
+  "allocationCheck": {
+    "host": "macOS arm64, optimized standalone CLI",
+    "method": "/usr/bin/leaks --noContent --atExit -- <kernel> <config> --wait-ms 10000 --print-groups. Run 100 cycles of UDP echo over mixed and socks ports, then disable and re-enable both ports. Allow CLI to stop normally.",
+    "exit": 0,
+    "result": "Process 73591: 0 leaks for 0 total leaked bytes."
+  },
+  "validation": {
+    "rustSuitesPassed": 509,
+    "cliPassed": 26,
+    "ignored": [
+      "ZeroTier proof-of-work",
+      "external Gost, Sudoku and SSR plugin peers"
+    ],
+    "frontendTestsPassed": 548,
+    "frontendProductionBuild": "passed",
+    "releaseScriptTestsPassed": 37,
+    "mappingTestsPassed": 2,
+    "crossChecks": [
+      "iOS arm64 (ios-vpn)",
+      "Windows x86_64 GNU (desktop-tun)",
+      "Android arm64 (android-vpn, cargo check with cached native dependencies)"
+    ]
+  },
+  "limits": [
+    "Shared SOCKS datagrams use the configured client admission policy. Clients requiring credentials use the authenticated TCP association and its private UDP relay.",
+    "iOS runtime results are from a standalone simulator process. Physical device jetsam and Network Extension lifetime require device evidence. The macOS allocation check covers this workload."
+  ]
+}
