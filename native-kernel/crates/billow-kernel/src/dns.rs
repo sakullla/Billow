@@ -1466,7 +1466,7 @@ pub(crate) fn valid_and_split_domain(domain: &str) -> Result<Vec<String>, String
 }
 
 // ---------------------------------------------------------------------------
-// DNS wire format (the subset this kernel needs: A, AAAA, CNAME)
+// DNS wire format
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1480,16 +1480,28 @@ enum RrData {
     A(Ipv4Addr),
     Aaaa(Ipv6Addr),
     Cname(String),
-    Presentation { text: String, wire: Vec<u8> },
-    /// A parsed record this kernel does not interpret (kept with its raw
-    /// payload so the response keeps the pinned answer count).
-    Other(Vec<u8>),
+    Presentation(Arc<PresentedRdata>),
+    /// The wire payload is immutable and shared by cache hits.
+    Other(Arc<[u8]>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PresentedRdata {
+    text: String,
+    wire: Vec<u8>,
+}
+
+impl RrData {
+    fn presented(text: String, wire: Vec<u8>) -> Self {
+        Self::Presentation(Arc::new(PresentedRdata { text, wire }))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Record {
     name: String,
     rtype: u16,
+    class: u16,
     ttl: u32,
     data: RrData,
 }
@@ -1501,10 +1513,8 @@ struct Message {
     truncated: bool,
     question: Option<Question>,
     answers: Vec<Record>,
-    /// Authority records (the SOA of an NXDOMAIN/NODATA reply). They are not
-    /// re-encoded for the local server but their minimal TTL is what the
-    /// pinned cache uses for a negative answer.
     authority: Vec<Record>,
+    additional: Vec<Record>,
 }
 
 impl Message {
@@ -1531,6 +1541,7 @@ impl Message {
             question: Some(question.clone()),
             answers: Vec::new(),
             authority: Vec::new(),
+            additional: Vec::new(),
         }
     }
 
@@ -1580,6 +1591,7 @@ fn parse_message(raw: &[u8]) -> Result<Message, String> {
     let qdcount = u16::from_be_bytes([raw[4], raw[5]]) as usize;
     let ancount = u16::from_be_bytes([raw[6], raw[7]]) as usize;
     let nscount = u16::from_be_bytes([raw[8], raw[9]]) as usize;
+    let arcount = u16::from_be_bytes([raw[10], raw[11]]) as usize;
     let mut offset = 12usize;
     let mut question = None;
     for index in 0..qdcount {
@@ -1594,14 +1606,15 @@ fn parse_message(raw: &[u8]) -> Result<Message, String> {
             question = Some(Question { name, qtype });
         }
     }
-    let mut answers = Vec::with_capacity(ancount);
-    for _ in 0..ancount {
-        answers.push(parse_record(raw, &mut offset)?);
-    }
-    let mut authority = Vec::with_capacity(nscount);
-    for _ in 0..nscount {
-        authority.push(parse_record(raw, &mut offset)?);
-    }
+    let mut section = |count| (0..count)
+        .map(|_| parse_record(raw, &mut offset))
+        .collect::<Result<Vec<_>, _>>();
+    let answers = section(ancount)?;
+    let authority = section(nscount)?;
+    let additional = section(arcount)?.into_iter()
+        // These belong to the upstream transaction and may not be relayed.
+        .filter(|record| !matches!(record.rtype, 41 | 250))
+        .collect();
     let rcode = (flags & 0x000f) as u8;
     Ok(Message {
         id,
@@ -1610,6 +1623,7 @@ fn parse_message(raw: &[u8]) -> Result<Message, String> {
         question,
         answers,
         authority,
+        additional,
     })
 }
 
@@ -1619,7 +1633,7 @@ fn parse_record(raw: &[u8], offset: &mut usize) -> Result<Record, String> {
         return Err("DNS record is truncated".to_string());
     }
     let rtype = u16::from_be_bytes([raw[*offset], raw[*offset + 1]]);
-    let _class = u16::from_be_bytes([raw[*offset + 2], raw[*offset + 3]]);
+    let class = u16::from_be_bytes([raw[*offset + 2], raw[*offset + 3]]);
     let ttl = u32::from_be_bytes([
         raw[*offset + 4],
         raw[*offset + 5],
@@ -1633,67 +1647,125 @@ fn parse_record(raw: &[u8], offset: &mut usize) -> Result<Record, String> {
     }
     let data_start = *offset;
     let data = match rtype {
-        TYPE_A if rdlength == 4 => RrData::A(Ipv4Addr::new(
+        TYPE_A if class == CLASS_IN && rdlength == 4 => RrData::A(Ipv4Addr::new(
             raw[*offset],
             raw[*offset + 1],
             raw[*offset + 2],
             raw[*offset + 3],
         )),
-        TYPE_AAAA if rdlength == 16 => {
+        TYPE_AAAA if class == CLASS_IN && rdlength == 16 => {
             let mut bytes = [0u8; 16];
             bytes.copy_from_slice(&raw[*offset..*offset + 16]);
             RrData::Aaaa(Ipv6Addr::from(bytes))
         }
-        TYPE_CNAME => {
-            let mut inner = data_start;
-            RrData::Cname(read_name(raw, &mut inner)?)
-        }
-        2 | 12 | 15 | 33 | TYPE_SVCB | TYPE_HTTPS => {
-            let numeric_bytes = match rtype { 15 | TYPE_SVCB | TYPE_HTTPS => 2, 33 => 6, _ => 0 };
-            let end = data_start + rdlength;
-            if numeric_bytes >= rdlength {
-                return Err("DNS record is missing its target name".to_string());
-            }
-            let mut inner = data_start + numeric_bytes;
-            let name = read_name(raw, &mut inner)?;
-            if inner > end {
-                return Err("DNS target name exceeds its record".to_string());
-            }
-            let mut wire = raw[data_start..data_start + numeric_bytes].to_vec();
-            encode_name(&mut wire, &name);
-            let mut text = raw[data_start..data_start + numeric_bytes].chunks_exact(2)
-                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]).to_string())
-                .collect::<Vec<_>>();
-            text.push(format!("{name}."));
-            if matches!(rtype, TYPE_SVCB | TYPE_HTTPS) {
-                text.extend(service_params(&raw[inner..end])?);
-                wire.extend_from_slice(&raw[inner..end]);
-            }
-            RrData::Presentation { text: text.join(" "), wire }
-        }
         16 => {
-            let mut remaining = &raw[data_start..data_start + rdlength];
-            let mut chunks = Vec::new();
-            while let Some((&length, payload)) = remaining.split_first() {
-                let length = usize::from(length);
-                let text = payload.get(..length).ok_or("DNS TXT string exceeds its record")?;
-                chunks.push(serde_json::to_string(&String::from_utf8_lossy(text)).unwrap_or_default());
-                remaining = &payload[length..];
-            }
-            RrData::Presentation {
-                text: chunks.join(" "),
-                wire: raw[data_start..data_start + rdlength].to_vec(),
-            }
+            let wire = &raw[data_start..data_start + rdlength];
+            dns_strings(wire).try_for_each(|chunk| chunk.map(|_| ()))?;
+            RrData::Other(Arc::from(wire))
         }
-        _ => RrData::Other(raw[*offset..*offset + rdlength].to_vec()),
+        257 => {
+            let wire = &raw[data_start..data_start + rdlength];
+            caa_fields(wire).ok_or("DNS CAA record is truncated")?;
+            RrData::Other(Arc::from(wire))
+        }
+        _ => parse_rdata(raw, rtype, data_start, data_start + rdlength)?,
     };
     *offset += rdlength;
     Ok(Record {
         name,
         rtype,
+        class,
         ttl,
         data,
     })
+}
+
+fn dns_strings(mut wire: &[u8]) -> impl Iterator<Item = Result<&[u8], &'static str>> {
+    std::iter::from_fn(move || {
+        let (&length, payload) = wire.split_first()?;
+        let Some((chunk, rest)) = payload.split_at_checked(usize::from(length)) else {
+            wire = &[];
+            return Some(Err("DNS TXT string exceeds its record"));
+        };
+        wire = rest;
+        Some(Ok(chunk))
+    })
+}
+
+fn caa_fields(wire: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let [flags, length, contents @ ..] = wire else { return None };
+    let (tag, value) = contents.split_at_checked(usize::from(*length))?;
+    Some((*flags, tag, value))
+}
+
+fn format_wire_record(rtype: u16, wire: &[u8]) -> Option<String> {
+    let quote = |text: &[u8]| serde_json::to_string(&String::from_utf8_lossy(text)).unwrap_or_default();
+    match rtype {
+        16 => Some(dns_strings(wire).flatten().map(quote).collect::<Vec<_>>().join(" ")),
+        257 => {
+            let (flags, tag, value) = caa_fields(wire)?;
+            Some(format!("{flags} {} {}", String::from_utf8_lossy(tag), quote(value)))
+        }
+        _ => None,
+    }
+}
+
+fn parse_rdata(raw: &[u8], rtype: u16, start: usize, end: usize) -> Result<RrData, String> {
+    // Expand the embedded names of RFC 1035 and legacy name-bearing types
+    // before re-encoding the response. Unknown RDATA is opaque (RFC 3597).
+    let (prefix, names) = match rtype {
+        2..=5 | 7..=9 | 12 | 23 | 30 | 39 | 47 => (0, 1),
+        6 | 14 | 17 => (0, 2),
+        15 | 18 | 21 | 36 | TYPE_SVCB | TYPE_HTTPS | 107 => (2, 1),
+        26 => (2, 2),
+        33 => (6, 1),
+        24 | 46 => (18, 1),
+        35 => {
+            let mut cursor = start + 4; // order, preference
+            for _ in 0..3 {
+                let length = raw.get(cursor).filter(|_| cursor < end)
+                    .ok_or("DNS NAPTR string is truncated")?;
+                cursor += 1 + usize::from(*length);
+            }
+            (cursor - start, 1)
+        }
+        _ => return Ok(RrData::Other(Arc::from(&raw[start..end]))),
+    };
+    let mut cursor = start + prefix;
+    if cursor >= end {
+        return Err("DNS record is missing its target name".into());
+    }
+    let mut wire = raw[start..cursor].to_vec();
+    let mut text = if matches!(rtype, 24 | 35 | 46) {
+        Vec::new()
+    } else {
+        wire.chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]).to_string())
+            .collect()
+    };
+    for _ in 0..names {
+        let name = read_wire_name(&raw[..end], &mut cursor)?;
+        text.push(wire_name_text(&name));
+        wire.extend_from_slice(&name);
+    }
+    let tail = &raw[cursor..end];
+    match rtype {
+        6 if tail.len() == 20 => {
+            text.extend(tail.chunks_exact(4).map(|field| {
+                u32::from_be_bytes(field.try_into().expect("four-byte chunk")).to_string()
+            }));
+        }
+        6 => return Err("DNS SOA record has an invalid timing section".into()),
+        TYPE_SVCB | TYPE_HTTPS => text.extend(service_params(tail)?),
+        24 | 30 | 35 | 46 | 47 => {
+            wire.extend_from_slice(tail);
+            return Ok(RrData::Other(wire.into()));
+        }
+        _ if !tail.is_empty() => return Err("DNS target name leaves trailing record data".into()),
+        _ => {}
+    }
+    wire.extend_from_slice(tail);
+    Ok(RrData::presented(text.join(" "), wire))
 }
 
 fn service_params(mut raw: &[u8]) -> Result<Vec<String>, String> {
@@ -1732,8 +1804,8 @@ fn service_params(mut raw: &[u8]) -> Result<Vec<String>, String> {
     Ok(params)
 }
 
-fn read_name(raw: &[u8], offset: &mut usize) -> Result<String, String> {
-    let mut labels: Vec<String> = Vec::new();
+fn read_wire_name(raw: &[u8], offset: &mut usize) -> Result<Vec<u8>, String> {
+    let mut wire = Vec::new();
     let mut cursor = *offset;
     let mut jumped = false;
     let mut jumps = 0usize;
@@ -1746,7 +1818,8 @@ fn read_name(raw: &[u8], offset: &mut usize) -> Result<String, String> {
             if !jumped {
                 *offset = cursor + 1;
             }
-            return Ok(labels.join("."));
+            wire.push(0);
+            return Ok(wire);
         }
         if len & 0xc0 == 0xc0 {
             if cursor + 1 >= raw.len() {
@@ -1758,56 +1831,124 @@ fn read_name(raw: &[u8], offset: &mut usize) -> Result<String, String> {
             }
             jumped = true;
             jumps += 1;
-            if jumps > 16 || pointer >= raw.len() {
+            if jumps > 16 || pointer >= cursor {
                 return Err("DNS compression pointer loops".to_string());
             }
             cursor = pointer;
             continue;
         }
         let end = cursor + 1 + len as usize;
+        if len > 63 || wire.len() + usize::from(len) + 2 > 255 {
+            return Err("DNS name exceeds the label or name length limit".into());
+        }
         if end > raw.len() {
             return Err("DNS label is truncated".to_string());
         }
-        let label = std::str::from_utf8(&raw[cursor + 1..end])
-            .map_err(|_| "DNS label is not UTF-8".to_string())?
-            .to_ascii_lowercase();
-        labels.push(label);
+        wire.extend_from_slice(&raw[cursor..end]);
         cursor = end;
     }
 }
 
-fn encode_message(message: &Message, question: &Question) -> Vec<u8> {
+fn wire_labels(mut wire: &[u8]) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        let (&length, bytes) = wire.split_first()?;
+        if length == 0 {
+            return None;
+        }
+        let (label, rest) = bytes.split_at(usize::from(length));
+        wire = rest;
+        Some(label)
+    })
+}
+
+fn wire_name_text(wire: &[u8]) -> String {
+    let mut name = String::new();
+    for label in wire_labels(wire) {
+        for byte in label {
+            match byte {
+                b'.' | b'\\' => {
+                    name.push('\\');
+                    name.push(char::from(*byte));
+                }
+                33..=126 => name.push(char::from(*byte)),
+                _ => {
+                    use std::fmt::Write;
+                    let _ = write!(name, "\\{byte:03}");
+                }
+            }
+        }
+        name.push('.');
+    }
+    if name.is_empty() { ".".into() } else { name }
+}
+
+fn read_name(raw: &[u8], offset: &mut usize) -> Result<String, String> {
+    let wire = read_wire_name(raw, offset)?;
+    let mut name = String::with_capacity(wire.len().saturating_sub(1));
+    for label in wire_labels(&wire) {
+        if !name.is_empty() {
+            name.push('.');
+        }
+        name.push_str(std::str::from_utf8(label).map_err(|_| "DNS label is not UTF-8".to_string())?);
+    }
+    name.make_ascii_lowercase();
+    Ok(name)
+}
+
+fn encode_message(message: &Message, question: &Question, query_flags: u16, limit: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(128);
     out.extend_from_slice(&message.id.to_be_bytes());
     let mut flags = 0x8000u16 | 0x0400; // QR, AA
     flags |= 0x0080; // RA, like the pinned DNS server's answers
+    flags |= query_flags & 0x0110; // RD and CD are echoed from the request.
     flags |= (message.rcode as u16) & 0x000f;
     if message.truncated {
         flags |= 0x0200;
     }
     out.extend_from_slice(&flags.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes());
-    out.extend_from_slice(&(message.answers.len() as u16).to_be_bytes());
-    out.extend_from_slice(&0u16.to_be_bytes());
-    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&[0; 6]); // Record counts filled after encoding.
     encode_name(&mut out, &question.name);
     out.extend_from_slice(&question.qtype.to_be_bytes());
     out.extend_from_slice(&CLASS_IN.to_be_bytes());
-    for record in &message.answers {
-        encode_name(&mut out, &record.name);
-        out.extend_from_slice(&record.rtype.to_be_bytes());
-        out.extend_from_slice(&CLASS_IN.to_be_bytes());
-        out.extend_from_slice(&record.ttl.to_be_bytes());
-        let mut data = Vec::new();
-        match &record.data {
-            RrData::A(ip) => data.extend_from_slice(&ip.octets()),
-            RrData::Aaaa(ip) => data.extend_from_slice(&ip.octets()),
-            RrData::Cname(target) => encode_name(&mut data, target),
-            RrData::Presentation { wire, .. } => data.extend_from_slice(wire),
-            RrData::Other(raw) => data.extend_from_slice(raw),
+    let mut names = BTreeMap::<&str, u16>::new();
+    for (index, records) in [&message.answers, &message.authority, &message.additional].into_iter().enumerate() {
+        let mut count = 0u16;
+        for record in records {
+            let start = out.len();
+            if record.name == question.name {
+                out.extend_from_slice(&[0xc0, 12]);
+            } else if let Some(offset) = names.get(record.name.as_str()) {
+                out.extend_from_slice(&(0xc000 | *offset).to_be_bytes());
+            } else {
+                if start < 0x4000 {
+                    names.insert(&record.name, start as u16);
+                }
+                encode_name(&mut out, &record.name);
+            }
+            out.extend_from_slice(&record.rtype.to_be_bytes());
+            out.extend_from_slice(&record.class.to_be_bytes());
+            out.extend_from_slice(&record.ttl.to_be_bytes());
+            out.extend_from_slice(&[0; 2]);
+            let data_start = out.len();
+            match &record.data {
+                RrData::A(ip) => out.extend_from_slice(&ip.octets()),
+                RrData::Aaaa(ip) => out.extend_from_slice(&ip.octets()),
+                RrData::Cname(target) => encode_name(&mut out, target),
+                RrData::Presentation(data) => out.extend_from_slice(&data.wire),
+                RrData::Other(wire) => out.extend_from_slice(wire),
+            }
+            if out.len() > limit {
+                out.truncate(start);
+                out[2] |= 0x02; // TC
+                out[6 + 2 * index..8 + 2 * index].copy_from_slice(&count.to_be_bytes());
+                return out;
+            }
+            let length = (out.len() - data_start) as u16;
+            out[data_start - 2..data_start].copy_from_slice(&length.to_be_bytes());
+            count += 1;
         }
-        out.extend_from_slice(&(data.len() as u16).to_be_bytes());
-        out.extend_from_slice(&data);
+        out[6 + 2 * index..8 + 2 * index].copy_from_slice(&count.to_be_bytes());
     }
     out
 }
@@ -3116,7 +3257,7 @@ impl ResolverState {
         qtype: u16,
         resolver: Resolver,
     ) -> Result<Message, DnsError> {
-        let name = host.trim_end_matches('.').to_ascii_lowercase();
+        let name = if host == "." { ".".into() } else { host.trim_end_matches('.').to_ascii_lowercase() };
         if name.is_empty() {
             return Err(DnsError::InvalidName(host.to_string()));
         }
@@ -3425,16 +3566,14 @@ impl DnsService {
     async fn exchange_question_via_middleware(
         &self,
         question: &Question,
-        raw: &[u8],
     ) -> Result<Message, DnsError> {
-        let host = question.name.trim_end_matches('.').to_string();
+        let host = if question.name.is_empty() { "." } else { &question.name };
         if question.qtype == TYPE_AAAA && !self.resolver.ipv6 {
             return Ok(Message::empty_answer(0, question));
         }
-        let _ = raw;
-        let mut message = self.exchange_question(&host, question.qtype).await?;
+        let mut message = self.exchange_question(host, question.qtype).await?;
         message.question = Some(question.clone());
-        if self.mapping_enabled() {
+        if matches!(question.qtype, TYPE_A | TYPE_AAAA | TYPE_CNAME) && self.mapping_enabled() {
             for record in &message.answers {
                 let ip = match record.data {
                     RrData::A(ip) => IpAddr::V4(ip),
@@ -3446,7 +3585,7 @@ impl DnsService {
                         .enhancer
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    enhancer.insert_mapping(ip, &host, Duration::from_secs(u64::from(record.ttl.max(1))));
+                    enhancer.insert_mapping(ip, host, Duration::from_secs(u64::from(record.ttl.max(1))));
                 }
             }
         }
@@ -3467,64 +3606,49 @@ impl DnsService {
                 RrData::A(ip) => ip.to_string(),
                 RrData::Aaaa(ip) => ip.to_string(),
                 RrData::Cname(host) => format!("{host}."),
-                RrData::Presentation { text, .. } => text,
-                RrData::Other(_) => return None,
+                RrData::Presentation(data) => data.text.clone(),
+                RrData::Other(wire) => format_wire_record(record.rtype, &wire)?,
             };
             Some(serde_json::json!({"name": format!("{}.", record.name), "type": record.rtype, "TTL": record.ttl, "data": data}))
         }).collect::<Vec<_>>();
-        Ok(serde_json::json!({
+        let mut result = serde_json::json!({
             "Status": message.rcode,
             "TC": message.truncated,
             "Question": [{"Name": format!("{}.", name.trim_end_matches('.')), "Qtype": qtype, "Qclass": 1}],
             "Answer": records(message.answers),
             "Authority": records(message.authority),
-        }))
+        });
+        if !message.additional.is_empty() {
+            result["Additional"] = serde_json::json!(records(message.additional));
+        }
+        Ok(result)
     }
 
     /// Answer one raw DNS query for the `dns.listen` server (pinned
     /// `newHandler`: hosts → fake-ip → mapping → resolver).
     pub async fn answer_query(&self, raw: &[u8]) -> Vec<u8> {
+        self.answer_wire_query(raw, false).await
+    }
+
+    pub(crate) async fn answer_udp_query(&self, raw: &[u8]) -> Vec<u8> {
+        self.answer_wire_query(raw, true).await
+    }
+
+    async fn answer_wire_query(&self, raw: &[u8], udp: bool) -> Vec<u8> {
         let Ok(query) = parse_query(raw) else {
             // Pinned miekg/dns answers FORMERR for an unparsable query.
             return form_error(raw);
         };
-        self.answer_parsed_query(raw, query).await
+        self.answer_parsed_query(query, udp).await
     }
 
     pub(crate) async fn answer_doh(&self, raw: &[u8]) -> Result<Vec<u8>, String> {
         let query = parse_query(raw)?;
-        Ok(self.answer_parsed_query(raw, query).await)
+        Ok(self.answer_parsed_query(query, false).await)
     }
 
-    async fn answer_parsed_query(&self, raw: &[u8], query: Message) -> Vec<u8> {
-        let q = match query.question.clone() {
-            Some(q) => q,
-            None => return form_error(raw),
-        };
-        if !matches!(q.qtype, TYPE_A | TYPE_AAAA | TYPE_CNAME) {
-            // Pinned fake-ip answers HTTPS/SVCB with an empty successful reply.
-            let fake_mode = self
-                .enhancer
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .fake_enabled();
-            if fake_mode && matches!(q.qtype, TYPE_HTTPS | TYPE_SVCB) {
-                return encode_message(&Message::empty_answer(query.id, &q), &q);
-            }
-            let supports_type = matches!(q.qtype, 2 | 12 | 15 | 16 | 33 | TYPE_HTTPS | TYPE_SVCB)
-                || self.resolver.policy_for(&self.resolver.policies, &q.name)
-                    .unwrap_or(&self.resolver.main)
-                    .iter()
-                    .any(|server| matches!(server.net, NameServerNet::Rcode(_)));
-            let mut message = if supports_type {
-                self.exchange_question(&q.name, q.qtype).await
-                    .unwrap_or_else(|_| Message::rcode_answer(query.id, &q, 2))
-            } else {
-                Message::rcode_answer(query.id, &q, 4)
-            };
-            message.id = query.id;
-            return encode_message(&message, &q);
-        }
+    async fn answer_parsed_query(&self, query: ListenerQuery, udp: bool) -> Vec<u8> {
+        let Some(q) = query.question else { return form_error_id(query.id) };
         let host = q.name.trim_end_matches('.').to_ascii_lowercase();
 
         // hosts (pinned `withHosts`): an IP-valued entry answers directly; a
@@ -3544,7 +3668,7 @@ impl DnsService {
                 .hosts
                 .search(&host, q.qtype != TYPE_A && q.qtype != TYPE_AAAA)
             {
-                Some((value, true)) => {
+                Some((value, true)) if matches!(q.qtype, TYPE_A | TYPE_AAAA | TYPE_CNAME) => {
                     let mut answers = Vec::new();
                     let mut enhancer = self
                         .enhancer
@@ -3555,12 +3679,14 @@ impl DnsService {
                             (IpAddr::V4(v4), TYPE_A) => answers.push(Record {
                                 name: q.name.clone(),
                                 rtype: TYPE_A,
+                                class: CLASS_IN,
                                 ttl: 10,
                                 data: RrData::A(*v4),
                             }),
                             (IpAddr::V6(v6), TYPE_AAAA) => answers.push(Record {
                                 name: q.name.clone(),
                                 rtype: TYPE_AAAA,
+                                class: CLASS_IN,
                                 ttl: 10,
                                 data: RrData::Aaaa(*v6),
                             }),
@@ -3576,20 +3702,14 @@ impl DnsService {
                             answers.push(Record {
                                 name: q.name.clone(),
                                 rtype: TYPE_CNAME,
+                                class: CLASS_IN,
                                 ttl: 10,
                                 data: RrData::Cname(domain.to_string()),
                             });
                         }
                     }
                     drop(enhancer);
-                    message = Some(Message {
-                        id: query.id,
-                        rcode: 0,
-                        truncated: false,
-                        question: Some(q.clone()),
-                        answers,
-                        authority: Vec::new(),
-                    });
+                    message = Some(Message { answers, ..Message::empty_answer(query.id, &q) });
                 }
                 Some((HostValue::Domain(domain), false)) => {
                     // Pinned `withHosts` replaces `Question[0].Name` with the
@@ -3600,7 +3720,7 @@ impl DnsService {
                         name: domain.clone(),
                         qtype: q.qtype,
                     };
-                    message = Some(match self.resolve_question_pipeline(&target, raw).await {
+                    message = Some(match self.resolve_question_pipeline(&target).await {
                         Ok(mut resolved) => {
                             // The RCODE of an actual response, including a
                             // synthetic SERVFAIL, is separate from an exchange
@@ -3608,6 +3728,7 @@ impl DnsService {
                             resolved.answers.insert(0, Record {
                                 name: q.name.clone(),
                                 rtype: TYPE_CNAME,
+                                class: CLASS_IN,
                                 ttl: 10,
                                 data: RrData::Cname(domain),
                             });
@@ -3622,17 +3743,18 @@ impl DnsService {
         }
         let mut message = match message {
             Some(message) => message,
-            None => self.resolve_question_pipeline(&q, raw).await
+            None => self.resolve_question_pipeline(&q).await
                 .unwrap_or_else(|_| Message::rcode_answer(query.id, &q, 2)),
         };
         message.id = query.id;
-        encode_message(&message, &q)
+        let limit = if udp { query.udp_size } else { DNS_MAX_MESSAGE };
+        encode_message(&message, &q, query.flags, limit)
     }
 
     /// Pinned `withFakeIP` + `withMapping` + `withResolver`: the middleware
     /// after `withHosts`. It never consults hosts, so a domain replacement
     /// does not recurse into another replacement.
-    async fn resolve_question_pipeline(&self, q: &Question, raw: &[u8]) -> Result<Message, DnsError> {
+    async fn resolve_question_pipeline(&self, q: &Question) -> Result<Message, DnsError> {
         let host = q.name.trim_end_matches('.').to_ascii_lowercase();
         let mut message: Option<Message> = None;
         {
@@ -3658,7 +3780,7 @@ impl DnsService {
         }
         match message {
             Some(message) => Ok(message),
-            None => self.exchange_question_via_middleware(q, raw).await,
+            None => self.exchange_question_via_middleware(q).await,
         }
     }
 
@@ -3676,17 +3798,14 @@ fn fake_answer(id: u16, question: &Question, ip: IpAddr, ttl: u32) -> Message {
         IpAddr::V6(ip) => RrData::Aaaa(ip),
     };
     Message {
-        id,
-        rcode: 0,
-        truncated: false,
-        question: Some(question.clone()),
         answers: vec![Record {
             name: question.name.clone(),
             rtype: if ip.is_ipv4() { TYPE_A } else { TYPE_AAAA },
+            class: CLASS_IN,
             ttl,
             data,
         }],
-        authority: Vec::new(),
+        ..Message::empty_answer(id, question)
     }
 }
 
@@ -3753,7 +3872,14 @@ fn build_policies(
     Ok(groups)
 }
 
-fn parse_query(raw: &[u8]) -> Result<Message, String> {
+struct ListenerQuery {
+    id: u16,
+    flags: u16,
+    question: Option<Question>,
+    udp_size: usize,
+}
+
+fn parse_query(raw: &[u8]) -> Result<ListenerQuery, String> {
     if raw.len() < 12 {
         return Err("DNS query is shorter than its header".to_string());
     }
@@ -3763,29 +3889,34 @@ fn parse_query(raw: &[u8]) -> Result<Message, String> {
         return Err("not a query".to_string());
     }
     let qdcount = u16::from_be_bytes([raw[4], raw[5]]) as usize;
-    if qdcount == 0 {
-        return Ok(Message {
-            id,
-            rcode: 0,
-            truncated: false,
-            question: None,
-            answers: Vec::new(),
-            authority: Vec::new(),
-        });
-    }
     let mut offset = 12;
-    let name = read_name(raw, &mut offset)?;
-    if offset + 4 > raw.len() {
-        return Err("DNS query is truncated".to_string());
+    let mut question = None;
+    for index in 0..qdcount {
+        let name = read_name(raw, &mut offset)?;
+        if offset + 4 > raw.len() {
+            return Err("DNS query is truncated".to_string());
+        }
+        let qtype = u16::from_be_bytes([raw[offset], raw[offset + 1]]);
+        offset += 4;
+        if index == 0 {
+            question = Some(Question { name, qtype });
+        }
     }
-    let qtype = u16::from_be_bytes([raw[offset], raw[offset + 1]]);
-    Ok(Message {
+    let answers = usize::from(u16::from_be_bytes([raw[6], raw[7]]));
+    let authority = usize::from(u16::from_be_bytes([raw[8], raw[9]]));
+    let additional = usize::from(u16::from_be_bytes([raw[10], raw[11]]));
+    let mut udp_size = 512;
+    for index in 0..answers + authority + additional {
+        let record = parse_record(raw, &mut offset)?;
+        if index >= answers + authority && record.rtype == 41 {
+            udp_size = usize::from(record.class).clamp(512, 65507);
+        }
+    }
+    Ok(ListenerQuery {
         id,
-        rcode: 0,
-        truncated: false,
-        question: Some(Question { name, qtype }),
-        answers: Vec::new(),
-        authority: Vec::new(),
+        flags,
+        question,
+        udp_size,
     })
 }
 
@@ -3795,13 +3926,17 @@ fn form_error(raw: &[u8]) -> Vec<u8> {
     } else {
         0
     };
+    form_error_id(id)
+}
+
+fn form_error_id(id: u16) -> Vec<u8> {
     let question = Question {
         name: ".".to_string(),
         qtype: TYPE_A,
     };
     let mut message = Message::empty_answer(id, &question);
     message.rcode = 1;
-    encode_message(&message, &question)
+    encode_message(&message, &question, 0, DNS_MAX_MESSAGE)
 }
 
 // ---------------------------------------------------------------------------
@@ -4255,15 +4390,23 @@ async fn write_dns_stream<S>(stream: &mut S, raw: &[u8]) -> Result<(), String>
 where
     S: tokio::io::AsyncWrite + Unpin,
 {
-    let len = u16::try_from(raw.len()).map_err(|_| "DNS message too long".to_string())?;
-    stream
-        .write_all(&len.to_be_bytes())
-        .await
-        .map_err(|e| format!("write DNS length: {e}"))?;
-    stream
-        .write_all(raw)
-        .await
-        .map_err(|e| format!("write DNS message: {e}"))?;
+    let len = u16::try_from(raw.len())
+        .map_err(|_| "DNS message too long".to_string())?.to_be_bytes();
+    if stream.is_write_vectored() && !raw.is_empty() {
+        let mut buffers = [io::IoSlice::new(&len), io::IoSlice::new(raw)];
+        let mut pending = buffers.as_mut_slice();
+        while !pending.is_empty() {
+            let written = stream.write_vectored(pending).await
+                .map_err(|e| format!("write DNS frame: {e}"))?;
+            if written == 0 {
+                return Err("write DNS frame: stream closed".into());
+            }
+            io::IoSlice::advance_slices(&mut pending, written);
+        }
+    } else {
+        stream.write_all(&len).await.map_err(|e| format!("write DNS length: {e}"))?;
+        stream.write_all(raw).await.map_err(|e| format!("write DNS message: {e}"))?;
+    }
     stream.flush().await.map_err(|e| format!("flush: {e}"))
 }
 
@@ -4395,8 +4538,7 @@ pub(crate) fn bind_dns_listeners_marked(
     bind_dns_listeners(addr)
 }
 
-/// Serve DNS until the stop channel fires. Queries with more than one question
-/// and types other than A/AAAA/CNAME get NOTIMP (registered gap).
+/// Serve DNS until the stop channel fires.
 pub async fn serve_dns(
     service: Arc<DnsService>,
     udp: std::net::UdpSocket,
@@ -4465,7 +4607,7 @@ async fn dns_udp_loop(provider: DnsProvider, socket: Arc<UdpSocket>, mut stop: w
                 let query = buf[..len].to_vec();
                 let socket = socket.clone();
                 pending.spawn(async move {
-                    let answer = service.answer_query(&query).await;
+                    let answer = service.answer_udp_query(&query).await;
                     let _ = socket.send_to(&answer, peer).await;
                 });
             }
@@ -4482,18 +4624,14 @@ async fn dns_tcp_loop(provider: DnsProvider, listener: Arc<tokio::net::TcpListen
             _ = clients.join_next(), if !clients.is_empty() => {}
             accepted = listener.accept(), if clients.len() < 128 => {
                 let Ok((mut stream, _)) = accepted else { continue };
+                let _ = stream.set_nodelay(true);
                 let provider = provider.clone();
                 clients.spawn(async move {
                     let idle = Duration::from_secs(30);
                     while let Ok(Ok(raw)) = tokio::time::timeout(idle, read_dns_stream(&mut stream)).await {
                         let Some(service) = provider() else { return };
                         let answer = service.answer_query(&raw).await;
-                        let Ok(len) = u16::try_from(answer.len()) else { return };
-                        let write = async {
-                            stream.write_all(&len.to_be_bytes()).await?;
-                            stream.write_all(&answer).await
-                        };
-                        if !matches!(tokio::time::timeout(idle, write).await, Ok(Ok(()))) {
+                        if !matches!(tokio::time::timeout(idle, write_dns_stream(&mut stream, &answer)).await, Ok(Ok(()))) {
                             return;
                         }
                     }

@@ -1795,46 +1795,23 @@ async fn negative_answers_cache_through_the_authority_ttl() {
 }
 
 #[tokio::test]
-async fn tcp_transport() {
-    // Only the TCP server is configured: pinned `batchExchange` races every
-    // main server and takes the first answer, so mixing in a UDP server with
-    // no answer for this name would make the outcome a race.
-    let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-    let (tcp_port, accepts) = spawn_tcp_dns(answer_map(&[("tcp.test", ip), ("reused.test", ip)]));
-    let yaml = format!(
-        "mixed-port: {}\n{}",
-        free_port(),
-        dns_block(&format!("tcp://127.0.0.1:{tcp_port}"), "")
-    );
-    let mut kernel = start_kernel(&yaml);
-    let dns = kernel.dns().expect("DNS runtime");
-    assert_eq!(
-        dns.resolve_one("tcp.test").await,
-        Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)))
-    );
-    assert_eq!(dns.resolve_one("reused.test").await, Some(ip));
-    assert_eq!(accepts.load(Ordering::Relaxed), 1);
-    kernel.stop().ok();
-}
-
-#[tokio::test]
-async fn pooled_tcp_fallback_stays_within_the_next_upstreams_addresses() {
+async fn tcp_dns_reuses_streams_only_for_eligible_upstream_addresses() {
     let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53));
     let listener = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
     let (port, accepts) = spawn_tcp_dns_on(listener, answer_map(&[
         ("first.test", ip), ("v4-only.test", ip), ("again.test", ip),
     ]));
-    let yaml = format!(r#"mixed-port: {}
+    let yaml = format!(r#"mixed-port: 0
 hosts:
-  dual.seed.test: ['127.0.0.1', '::1']
-  v4.seed.test: 127.0.0.1
+  dual.seed.test: ['255.255.255.255', '::1']
+  v4.seed.test: 255.255.255.255
 dns:
   enable: true
   ipv6: false
   nameserver: ['tcp://dual.seed.test:{port}']
   nameserver-policy:
     v4-only.test: ['tcp://v4.seed.test:{port}']
-"#, free_port());
+"#);
     let mut kernel = start_kernel(&yaml);
     let dns = kernel.dns().unwrap();
     for (name, expected) in [("first.test", Some(ip)), ("v4-only.test", None), ("again.test", Some(ip))] {
@@ -1853,8 +1830,7 @@ async fn plain_http_doh_transport() {
         IpAddr::V4(Ipv4Addr::new(10, 4, 0, 1)),
     )]));
     let yaml = format!(
-        "mixed-port: {}\n{}",
-        free_port(),
+        "mixed-port: 0\n{}",
         dns_block(&format!("http://127.0.0.1:{port}/dns-query"), "")
     );
     let mut kernel = start_kernel(&yaml);
@@ -3013,58 +2989,55 @@ async fn expect_listener(
     }
 }
 
-#[cfg(windows)]
 #[tokio::test]
-#[ignore = "writes a temporary system hosts entry on an isolated Windows runner"]
-async fn windows_system_hosts_answers_real_dns_queries() {
-    use std::io::Write;
-    use std::path::PathBuf;
-
-    struct RestoreHosts {
-        path: PathBuf,
-        original: Vec<u8>,
-    }
-
-    impl Drop for RestoreHosts {
-        fn drop(&mut self) {
-            std::fs::write(&self.path, &self.original).expect("restore the Windows hosts file");
+async fn unknown_record_forwarding_keeps_opaque_data_and_expands_glue_names() {
+    const UNKNOWN: u16 = 65280;
+    const OPAQUE: &[u8] = b"\xc0\x0c\xff\x42";
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = upstream.local_addr().unwrap().port();
+    let peer = tokio::spawn(async move {
+        let (request, addr) = upstream_question(&upstream).await;
+        let (_, qtype, question_end) = parse_question(&request).unwrap();
+        assert_eq!(qtype, UNKNOWN);
+        let mut reply = request[..2].to_vec();
+        for value in [0x8180u16, 1, 1, 1, 1] {
+            reply.extend_from_slice(&value.to_be_bytes());
         }
-    }
-
-    let path = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-        .join("System32/drivers/etc/hosts");
-    let restore = RestoreHosts { original: std::fs::read(&path).unwrap(), path };
-    let name = format!("billow-hosts-{}.test", std::process::id());
-    let alias = format!("alias-{name}");
-    writeln!(
-        std::fs::OpenOptions::new().append(true).open(&restore.path).unwrap(),
-        "\r\n192.0.2.41\t{} {alias}. # Billow test\r\n2001:db8::41 {name}\r",
-        name.to_ascii_uppercase(),
-    ).unwrap();
-    let upstream = spawn_udp_dns(HashMap::new());
-
-    for enabled in [true, false] {
-        let listen = free_dns_listener_port();
-        let yaml = format!(
-            "mixed-port: {}\nipv6: true\ndns:\n  enable: true\n  ipv6: true\n  listen: 127.0.0.1:{listen}\n  use-system-hosts: {enabled}\n  nameserver: ['udp://127.0.0.1:{}']\n",
-            free_port(), upstream.port,
-        );
-        let kernel = start_kernel(&yaml);
-        let addr = SocketAddr::from(([127, 0, 0, 1], listen));
-        let (mut kernel, a) = expect_listener(addr, kernel, &alias, TYPE_A).await;
-        if enabled {
-            assert_eq!(first_answer_ip(&a), Some("192.0.2.41".parse().unwrap()));
-            let (next, aaaa) = expect_listener(addr, kernel, &name, TYPE_AAAA).await;
-            kernel = next;
-            assert_eq!(first_answer_ip(&aaaa), Some("2001:db8::41".parse().unwrap()));
-            assert_eq!(upstream.queries.load(Ordering::Relaxed), 0);
-        } else {
-            assert_eq!(a[3] & 15, 3, "disabled system hosts must use the NXDOMAIN upstream");
-            assert_eq!(upstream.queries.load(Ordering::Relaxed), 1);
-        }
-        kernel.stop().unwrap();
-    }
-    drop(restore);
+        reply.extend_from_slice(&request[12..question_end]);
+        let append = |reply: &mut Vec<u8>, owner, rtype: u16, data: &[u8]| {
+            reply.extend_from_slice(&[0xc0, owner]);
+            reply.extend_from_slice(&rtype.to_be_bytes());
+            reply.extend_from_slice(&[0, 1, 0, 0, 0, 60]);
+            reply.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            reply.extend_from_slice(data);
+        };
+        append(&mut reply, 12, UNKNOWN, OPAQUE);
+        let ns_name = u8::try_from(reply.len() + 12).unwrap();
+        append(&mut reply, 12, 2, b"\x02Ns\xc0\x0c");
+        append(&mut reply, ns_name, TYPE_A, &[192, 0, 2, 48]);
+        upstream.send_to(&reply, addr).await.unwrap();
+    });
+    let listen = free_dns_listener_port();
+    let yaml = format!(
+        "mixed-port: 0\ndns:\n  enable: true\n  listen: 127.0.0.1:{listen}\n  nameserver: ['udp://127.0.0.1:{port}']\n",
+    );
+    let kernel = start_kernel(&yaml);
+    let addr = SocketAddr::from(([127, 0, 0, 1], listen));
+    let (mut kernel, response) = expect_listener(addr, kernel, "probe.test", UNKNOWN).await;
+    peer.await.unwrap();
+    assert_eq!(response[3] & 15, 0);
+    assert_eq!(&response[6..12], &[0, 1, 0, 1, 0, 1]);
+    let (_, _, question_end) = parse_question(&response).unwrap();
+    let (_, answer_header) = read_answer_name(&response, question_end);
+    assert_eq!(&response[answer_header + 10..answer_header + 14], OPAQUE);
+    let (_, authority_header) = read_answer_name(&response, answer_header + 14);
+    let (ns, additional) = read_answer_name(&response, authority_header + 10);
+    assert_eq!(ns, "ns.probe.test");
+    assert_eq!(&response[authority_header + 10..authority_header + 13], b"\x02Ns");
+    let (owner, glue_header) = read_answer_name(&response, additional);
+    assert_eq!(owner.to_ascii_lowercase(), "ns.probe.test");
+    assert_eq!(&response[glue_header + 10..], &[192, 0, 2, 48]);
+    kernel.stop().unwrap();
 }
 
 #[tokio::test]

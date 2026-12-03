@@ -650,8 +650,11 @@ The built-in `localhost -> 127.0.0.1` exists even without a `hosts` block.
   middleware order hosts → fake-ip → mapping → resolver in every enhanced mode.
   A hosts entry answers directly (TTL 10); a domain-valued entry replaces the
   question name with the target, resolves it through the remaining middleware
-  and prepends a CNAME (TTL 10), as pinned `withHosts` does. It answers
-  A/AAAA/CNAME; other qtypes get NOTIMP (a named gap).
+  and prepends a CNAME (TTL 10), as pinned `withHosts` does. Other record types
+  use the configured upstream policy. Responses preserve unknown record data
+  and include authority and additional sections. UDP replies fit the client's
+  advertised EDNS size (512 bytes by default) and set TC when records are
+  omitted.
 - **respect-rules** applies rule and mode selection to UDP, TCP, TLS, DoQ
   and HTTPS upstreams, including forced HTTP/3. UDP rules see the original
   upstream name and its bootstrapped IP. Packet relays receive the numeric

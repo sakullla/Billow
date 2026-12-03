@@ -237,7 +237,7 @@ impl Cache {
             (entry.message.clone(), remaining, epoch)
         };
         let mut message = (*message).clone();
-        for records in [&mut message.answers, &mut message.authority] {
+        for records in [&mut message.answers, &mut message.authority, &mut message.additional] {
             if let Some(remaining) = remaining {
                 let min = records.iter().map(|rr| rr.ttl).min().unwrap_or(0);
                 let elapsed = min.saturating_sub(remaining.as_secs().min(u32::MAX as u64) as u32);
@@ -271,6 +271,7 @@ impl Cache {
                 .answers
                 .iter()
                 .chain(&message.authority)
+                .chain(&message.additional)
                 .map(|record| record.ttl)
                 .min()
                 .unwrap_or_default()
@@ -336,6 +337,7 @@ mod tests {
         let record = |ttl| Record {
             name: key.0.clone(),
             rtype: TYPE_A,
+            class: super::super::CLASS_IN,
             ttl,
             data: RrData::A(std::net::Ipv4Addr::LOCALHOST),
         };

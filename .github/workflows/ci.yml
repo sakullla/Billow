@@ -47,11 +47,6 @@ jobs:
             src-tauri -> target
             native-kernel -> target
       - run: cargo test --manifest-path src-tauri/Cargo.toml --locked
-      - name: Test the Windows DHCP DNS backend
+      - name: Smoke test Windows DHCP and system hosts
         if: runner.os == 'Windows'
-        env:
-          BILLOW_TEST_WINDOWS_DHCP: '1'
-        run: cargo test --manifest-path native-kernel/Cargo.toml --locked -p billow-kernel --lib dns::dhcp -- --test-threads=1 --nocapture
-      - name: Test the Windows system hosts file
-        if: runner.os == 'Windows'
-        run: cargo test --manifest-path native-kernel/Cargo.toml --locked -p billow-kernel --test dns windows_system_hosts_answers_real_dns_queries -- --ignored --exact
+        run: cargo test --manifest-path native-kernel/Cargo.toml --locked -p billow-kernel --lib windows_dns_ -- --include-ignored --test-threads=1 --nocapture

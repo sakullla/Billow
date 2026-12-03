@@ -1,0 +1,152 @@
+{
+  "reference": "Mihomo v1.19.34",
+  "wireProbe": {
+    "platform": "macOS arm64, loopback TCP upstream and UDP listener",
+    "bothEngines": {
+      "caa.test": {
+        "rcode": 0,
+        "tc": false,
+        "answer": [
+          [
+            "caa.test",
+            257,
+            "0005697373756563612e6578616d706c65"
+          ]
+        ],
+        "authority": [],
+        "additional": []
+      },
+      "probe.test": {
+        "rcode": 0,
+        "tc": false,
+        "answer": [
+          [
+            "probe.test",
+            65280,
+            "c00cff42"
+          ]
+        ],
+        "authority": [
+          [
+            "probe.test",
+            6,
+            [
+              "Ns.probe.test",
+              "Host.probe.test"
+            ]
+          ]
+        ],
+        "additional": [
+          [
+            "ns.probe.test",
+            1,
+            "c0000229"
+          ]
+        ]
+      },
+      ".": {
+        "rcode": 0,
+        "tc": false,
+        "answer": [
+          [
+            "",
+            48,
+            "01010308112233"
+          ]
+        ],
+        "authority": [],
+        "additional": []
+      },
+      "fake.test": {
+        "rcode": 0,
+        "tc": false,
+        "answer": [],
+        "authority": [],
+        "additional": []
+      },
+      "exempt.test": {
+        "rcode": 0,
+        "tc": false,
+        "answer": [
+          [
+            "exempt.test",
+            65,
+            3
+          ]
+        ],
+        "authority": [],
+        "additional": []
+      },
+      "short.test": {
+        "rcode": 0,
+        "tc": true,
+        "count": 6,
+        "withinLimit": true
+      },
+      "edns.test": {
+        "rcode": 0,
+        "tc": false,
+        "count": 9,
+        "withinLimit": true
+      },
+      "controllerCAA": [
+        200,
+        [
+          "0 issue \"ca.example\""
+        ]
+      ],
+      "upstream": [
+        [
+          "caa.test",
+          257
+        ],
+        [
+          "probe.test",
+          65280
+        ],
+        [
+          "",
+          48
+        ],
+        [
+          "exempt.test",
+          65
+        ],
+        [
+          "short.test",
+          16
+        ],
+        [
+          "edns.test",
+          16
+        ]
+      ]
+    }
+  },
+  "cacheBenchmark": {
+    "platform": "macOS arm64, loopback TCP and local debug binaries",
+    "before": "Rust CLI before generic-record forwarding (9ef2bfe)",
+    "runsPerBinary": 3,
+    "warmQuestions": 1500,
+    "recordsPerAnswer": 24,
+    "txtBytesPerRecord": 250,
+    "timedQueriesPerRun": 60000,
+    "measurement": "RSS delta after warming unique names versus one name, median over paired runs",
+    "median": {
+      "before": {
+        "seconds": 3.024,
+        "kernelCpuSeconds": 2.15,
+        "rssKiB": 51536,
+        "residentCacheDeltaKiB": 22240,
+        "wireResponseBytes": 6580
+      },
+      "after": {
+        "seconds": 2.321,
+        "kernelCpuSeconds": 1.53,
+        "rssKiB": 44736,
+        "residentCacheDeltaKiB": 15152,
+        "wireResponseBytes": 6340
+      }
+    }
+  }
+}

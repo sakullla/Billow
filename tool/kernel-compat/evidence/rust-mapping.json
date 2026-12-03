@@ -263,7 +263,7 @@
         "tests/dns.rs::rejects_unimplemented_dns_shapes_by_name",
         "tests/dns.rs::named_dhcp_is_distinct_from_system_dns",
         "tool/kernel-compat/evidence/2026-12-03-dhcp-dns.json",
-        "src/dns/dhcp/windows.rs::tests::windows_dhcp_lease_can_resolve_through_the_named_adapter",
+        "src/dns/dhcp/windows.rs::tests::windows_dns_dhcp_lease_can_resolve_through_the_named_adapter",
         "tests/dns.rs::udp_resolution_and_cache_ttl",
         "tests/dns.rs::fallback_ip_and_domain_filters",
         "tests/dns.rs::nameserver_policy_selects_the_configured_server",
@@ -292,7 +292,7 @@
         "tests/dns.rs::fake_ip_pool_ttl_filter_and_dns_server",
         "tests/dns.rs::fallback_geoip_code_negation_matches_the_pinned_filter",
         "tests/dns.rs::hosts_answers_on_the_listener_in_every_enhanced_mode",
-        "tests/dns.rs::windows_system_hosts_answers_real_dns_queries",
+        "src/dns/system.rs::tests::windows_dns_system_hosts_answers_queries",
         "tool/kernel-compat/evidence/t22-dns.json",
         "tests/dns.rs::forced_doh_http3_carries_dns_and_verifies_the_certificate"
       ]
@@ -2192,7 +2192,7 @@
     "server": {
       "listen": "UDP and TCP on dns.listen; middleware order hosts -> fake-ip -> mapping -> resolver in every enhanced mode. A hosts IP entry answers directly (TTL 10 and a 10s mapping) and a domain-valued entry replaces Question[0].Name with the target, resolves it through the remaining middleware and prepends a CNAME (TTL 10), like pinned withHosts",
       "listen-routing-mark": "Linux and Android apply SO_MARK to both listener sockets. A reload on the same address retains the current socket mark. Platforms without SO_MARK accept the setting without a socket effect.",
-      "qtypes": "A/AAAA/CNAME are answered; other qtypes get NOTIMP (the pinned server forwards every type)"
+      "qtypes": "Ordinary DNS record types use the same upstream resolver and policy path. Unknown RDATA is preserved, compressed names in standard records are expanded before re-encoding, and authority and additional records are returned."
     },
     "engineIntegration": {
       "ruleResolution": "GEOIP/IP-ASN/IP-CIDR/IP-SUFFIX/RULE-SET IP rules resolve lazily in first-match order; a failing resolution is remembered and later IP rules do not re-query; `no-resolve` blocks the query (a hosts entry still pre-fills the address, as pinned does)",
@@ -2210,7 +2210,6 @@
       "DoH over HTTP/2",
       "forced DoH over HTTP/3 with respect-rules",
       "fake-ip-filter-mode: rule",
-      "DNS server forwarding of qtypes other than A/AAAA/CNAME",
       "fallback-filter.geosite with ! negation",
       "respect-rules with UDP upstreams",
       "ARPA/PTR and other non-IP lookup shapes",
@@ -2222,6 +2221,7 @@
       "tests/dns.rs::listener_follows_a_domain_valued_hosts_entry",
       "tool/kernel-compat/linux-dns-listen-mark.py",
       "tool/kernel-compat/evidence/2026-12-04-dns-listen-mark.json",
+      "tool/kernel-compat/evidence/2026-12-04-generic-dns-records.json",
       "tests/dns.rs::fallback_geoip_code_negation_matches_the_pinned_filter",
       "tool/kernel-compat/t22-differential.mjs",
       "tool/kernel-compat/evidence/t22-dns.json"

@@ -72,7 +72,62 @@ describe('R42 language setting', () => {
     expect(document.documentElement.lang).toBe('zh-CN')
     expect(chinese.find('[data-testid="language-setting"]').text()).toContain('界面语言')
   })
+
+  it('keeps the English pages, settings and DNS dialog free of untranslated text', async () => {
+    const wrapper = await mountApp(createDemoBackend({ latin: true, systemLocale: 'en' }))
+    const store = (wrapper.vm as unknown as { store: any }).store
+    const pages = ['home', 'proxies', 'profiles', 'connections', 'rules', 'resources', 'logs', 'settings']
+    for (const page of pages) {
+      store.go(page)
+      await settle(80)
+      expectEnglish(`page ${page}`)
+    }
+    for (const tab of ['general', 'proxy', 'kernel', 'tun', 'backup', 'dns']) {
+      store.go('settings')
+      store.settingsTab.value = tab
+      await settle(80)
+      expectEnglish(`settings ${tab}`)
+    }
+
+    await wrapper.get('[data-testid="open-dns-query"]').trigger('click')
+    await settle(20)
+    expectEnglish('DNS query dialog')
+  })
 })
+
+const CJK = /[\u3400-\u9fff]/
+
+/** Body text without the parts the requirement exempts (kernel logs and errors). */
+function visibleText(): string {
+  const clone = document.body.cloneNode(true) as HTMLElement
+  clone
+    .querySelectorAll(
+      [
+        '[data-testid="language-select"]',
+        '[data-testid="log-scroll"]',
+        '.cm-content',
+      ].join(','),
+    )
+    .forEach((node) => node.remove())
+  return clone.textContent ?? ''
+}
+
+function chineseSnippets(text: string): string[] {
+  const out = new Set<string>()
+  for (const match of text.matchAll(new RegExp(`.{0,24}${CJK.source}.{0,24}`, 'g'))) {
+    const snippet = match[0]?.trim()
+    if (snippet) out.add(snippet)
+  }
+  return [...out]
+}
+
+function expectEnglish(label: string) {
+  const text = visibleText().replace(/\s+/g, ' ')
+  const snippets = chineseSnippets(text)
+  expect(snippets, `${label} still shows Chinese: ${snippets.join(' | ')}`).toEqual([])
+  // An unsubstituted placeholder is the same kind of leak as a key or blank (R42).
+  expect(text, `${label} still shows a placeholder`).not.toMatch(/\{\d+\}/)
+}
 
 describe('R42 compact language row', () => {
   it('keeps the three full English labels in the phone settings row', async () => {

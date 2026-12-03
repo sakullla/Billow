@@ -250,6 +250,7 @@ mod tests {
     async fn dns_change_routes_the_same_question_to_the_new_system_server() {
         use crate::dns::{
             encode_message, fake_answer, parse_query, read_dns_stream, write_dns_stream,
+            DNS_MAX_MESSAGE,
         };
         use tokio::net::{TcpListener, UdpSocket};
 
@@ -290,7 +291,7 @@ mod tests {
             let question = q.question.unwrap();
             let reply = fake_answer(q.id, &question, old, 300);
             first
-                .send_to(&encode_message(&reply, &question), peer)
+                .send_to(&encode_message(&reply, &question, 0, DNS_MAX_MESSAGE), peer)
                 .await
                 .unwrap();
 
@@ -299,20 +300,20 @@ mod tests {
             let question = q.question.unwrap();
             let stray = fake_answer(q.id.wrapping_add(1), &question, old, 300);
             second
-                .send_to(&encode_message(&stray, &question), peer)
+                .send_to(&encode_message(&stray, &question, 0, DNS_MAX_MESSAGE), peer)
                 .await
                 .unwrap();
             let mut truncated = crate::dns::Message::empty_answer(q.id, &question);
             truncated.truncated = true;
             second
-                .send_to(&encode_message(&truncated, &question), peer)
+                .send_to(&encode_message(&truncated, &question, 0, DNS_MAX_MESSAGE), peer)
                 .await
                 .unwrap();
             let (mut stream, _) = tcp.accept().await.unwrap();
             let q = parse_query(&read_dns_stream(&mut stream).await.unwrap()).unwrap();
             let question = q.question.unwrap();
             let reply = fake_answer(q.id, &question, new, 300);
-            write_dns_stream(&mut stream, &encode_message(&reply, &question))
+            write_dns_stream(&mut stream, &encode_message(&reply, &question, 0, DNS_MAX_MESSAGE))
                 .await
                 .unwrap();
         };
@@ -342,5 +343,65 @@ mod tests {
                 "[fe80::1%11]:53".parse().unwrap()
             ]
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "temporarily writes the system hosts file on an isolated Windows runner"]
+    async fn windows_dns_system_hosts_answers_queries() {
+        use crate::dns::{build_query, parse_message, read_dns_stream, write_dns_stream, Question};
+        use std::io::Write;
+        use std::path::PathBuf;
+
+        struct RestoreHosts {
+            path: PathBuf,
+            original: Vec<u8>,
+        }
+        impl Drop for RestoreHosts {
+            fn drop(&mut self) {
+                std::fs::write(&self.path, &self.original).expect("restore the Windows hosts file");
+            }
+        }
+
+        let path = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32/drivers/etc/hosts");
+        let restore = RestoreHosts { original: std::fs::read(&path).unwrap(), path };
+        let name = format!("billow-hosts-{}.test", std::process::id());
+        let alias = format!("alias-{name}");
+        writeln!(
+            std::fs::OpenOptions::new().append(true).open(&restore.path).unwrap(),
+            "\r\n192.0.2.41\t{} {alias}. # Billow test\r\n2001:db8::41 {name}\r",
+            name.to_ascii_uppercase(),
+        ).unwrap();
+        for enabled in [true, false] {
+            let listen = (0..128).find_map(|_| {
+                let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let addr = udp.local_addr().unwrap();
+                std::net::TcpListener::bind(addr).ok().map(|_| addr)
+            }).expect("free TCP and UDP DNS listener");
+
+            let yaml = format!(
+                "mixed-port: 0\nipv6: true\ndns: {{enable: true, ipv6: true, listen: '{listen}', use-system-hosts: {enabled}, nameserver: ['rcode://name_error']}}",
+            );
+            let (mut kernel, _) =
+                crate::Kernel::start_from_yaml(&yaml, None, crate::Limits::default()).unwrap();
+            let mut stream = tokio::net::TcpStream::connect(listen).await.unwrap();
+            for (host, qtype, ip) in [(&alias, 1, "192.0.2.41"), (&name, 28, "2001:db8::41")] {
+                let request = build_query(qtype, &Question { name: host.clone(), qtype });
+                let reply = tokio::time::timeout(Duration::from_secs(3), async {
+                    write_dns_stream(&mut stream, &request).await.unwrap();
+                    read_dns_stream(&mut stream).await.unwrap()
+                }).await.expect("DNS listener reply");
+                let message = parse_message(&reply).unwrap();
+                if enabled {
+                    assert_eq!(message.ips(), [ip.parse::<std::net::IpAddr>().unwrap()]);
+                } else {
+                    assert_eq!(message.rcode, 3);
+                    assert!(message.ips().is_empty());
+                }
+            }
+            drop(stream);
+            kernel.stop().unwrap();
+        }
     }
 }

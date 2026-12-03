@@ -242,7 +242,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sdk_dns_option_must_be_inside_the_returned_buffer() {
+    fn windows_dns_sdk_dns_option_must_be_inside_the_returned_buffer() {
         let mut buffer = [0, 192, 0, 2, 53, 192, 0, 2, 53, 192, 0, 2, 54, 0];
         let parameter = DHCPAPI_PARAMS {
             OptionId: OPTION_DOMAIN_NAME_SERVERS,
@@ -265,7 +265,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timed_out_request_keeps_the_adapter_slot_until_the_worker_finishes() {
+    async fn windows_dns_timed_out_request_keeps_the_adapter_slot_until_the_worker_finishes() {
         let adapter = "test-adapter";
         let (release, hold) = std::sync::mpsc::channel();
         let pending = run_discovery(adapter, Duration::from_millis(10), move |_| {
@@ -309,7 +309,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_windows_adapter_leaves_the_configured_dns_alternative_usable() {
+    async fn windows_dns_missing_windows_adapter_leaves_the_configured_dns_alternative_usable() {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let alternate = socket.local_addr().unwrap();
         let peer = tokio::spawn(async move {
@@ -342,15 +342,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn windows_dhcp_lease_can_resolve_through_the_named_adapter() {
+    #[ignore = "uses the Windows runner's live DHCP lease"]
+    async fn windows_dns_dhcp_lease_can_resolve_through_the_named_adapter() {
         use windows_sys::Win32::NetworkManagement::IpHelper::{
             ConvertInterfaceLuidToAlias, GAA_FLAG_INCLUDE_GATEWAYS, IP_ADAPTER_DHCP_ENABLED,
         };
         use windows_sys::Win32::NetworkManagement::Ndis::IF_MAX_STRING_SIZE;
 
-        if std::env::var_os("BILLOW_TEST_WINDOWS_DHCP").is_none() {
-            return;
-        }
         let mut active = None;
         visit_adapters(AF_INET.into(), GAA_FLAG_INCLUDE_GATEWAYS, |adapter| {
             // SAFETY: the adapter records and LUID are provided by the

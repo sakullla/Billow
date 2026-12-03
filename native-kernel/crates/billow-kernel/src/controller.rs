@@ -1085,8 +1085,9 @@ impl Route {
                     return Response::message(400, "Bad Request", "invalid query name");
                 }
                 let qtype = match request.query("type").unwrap_or("A").to_ascii_uppercase().as_str() {
-                    "A" => 1, "NS" => 2, "CNAME" => 5, "PTR" => 12,
-                    "MX" => 15, "TXT" => 16, "AAAA" => 28, "SRV" => 33, "HTTPS" => 65,
+                    "A" => 1, "NS" => 2, "CNAME" => 5, "SOA" => 6, "PTR" => 12,
+                    "MX" => 15, "TXT" => 16, "AAAA" => 28, "SRV" => 33, "SVCB" => 64,
+                    "HTTPS" => 65, "CAA" => 257,
                     _ => return Response::message(400, "Bad Request", "invalid query type"),
                 };
                 match dns.query_json(name, qtype).await {

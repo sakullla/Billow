@@ -741,7 +741,7 @@ impl Tunnel {
                     self.inner.spawn(async move {
                         let _slot = slot;
                         inner.stats.dns_queries.fetch_add(1, Ordering::Relaxed);
-                        let answer = dns.answer_query(&query).await;
+                        let answer = dns.answer_udp_query(&query).await;
                         if answer.is_empty() {
                             inner.stats.dns_failures.fetch_add(1, Ordering::Relaxed);
                             return;
