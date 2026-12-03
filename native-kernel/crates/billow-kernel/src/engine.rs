@@ -3351,7 +3351,7 @@ async fn serve_udp_associate_inner(
     // association carries every destination of this client flow.
     let mut l3: Option<outbound::l3::L3UdpSocket> = None;
     // Stream-backed UDP associations share a relay event queue and each has a
-    // reader task. Shadowsocks carries addresses and reuses a stream per proxy.
+    // reader task. Addressed UoT reuses one stream per proxy.
     let (uot_tx, mut uot_events) =
         tokio::sync::mpsc::channel::<outbound::udp::UotEvent>(32);
     let mut uot_map: HashMap<outbound::udp::UotKey, UotEntry> = HashMap::new();
@@ -3785,9 +3785,7 @@ async fn serve_udp_associate_inner(
                                 .send(&outgoing, payload)
                                 .await
                         }
-                        crate::proxies::Protocol::Shadowsocks(option)
-                            if option.udp && option.udp_over_tcp =>
-                        {
+                        protocol if outbound::udp::addressed_uot(protocol) => {
                             let key = outbound::udp::UotKey {
                                 proxy: proxy.name.clone(),
                                 target: None,
@@ -3800,8 +3798,8 @@ async fn serve_udp_associate_inner(
                                 let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                                 match outbound::with_dialer(
                                     proxy.dialer.clone(),
-                                    outbound::udp::SsUot::connect(
-                                        option,
+                                    outbound::udp::connect_addressed_uot(
+                                        &proxy,
                                         &outgoing,
                                         &hops,
                                         limits.dial_timeout,
@@ -3810,20 +3808,19 @@ async fn serve_udp_associate_inner(
                                 )
                                 .await
                                 {
-                                    Ok(association) => {
-                                        let (reader, writer) = association.into_halves();
+                                    Ok((reader, writer)) => {
                                         install_uot(
                                             &mut uot_map,
                                             &mut uot_next_id,
                                             &uot_tx,
                                             key.clone(),
                                             proxy_id,
-                                            outbound::udp::UotReader::SsUot(reader),
-                                            outbound::udp::UotWriter::SsUot(writer),
+                                            reader,
+                                            writer,
                                         );
                                     }
                                     Err(e) => {
-                                        warn!(session = id, proxy = %proxy.name, "ss UoT association failed: {e}");
+                                        warn!(session = id, proxy = %proxy.name, "UoT association failed: {e}");
                                         udp.transport_error(&e, UdpFlow::failed);
                                         failed = true;
                                         continue;
@@ -3887,48 +3884,6 @@ async fn serve_udp_associate_inner(
                                 .expect("connected above")
                                 .send(&outgoing, payload)
                                 .await
-                        }
-                        crate::proxies::Protocol::Anytls(option) if option.udp => {
-                            let key = outbound::udp::UotKey {
-                                proxy: proxy.name.clone(),
-                                target: Some(outgoing.clone()),
-                            };
-                            if !uot_map.contains_key(&key) {
-                                let chain = resolve_chain!(proxy, failed);
-                                let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
-                                match outbound::with_dialer(
-                                    proxy.dialer.clone(),
-                                    outbound::udp::AnytlsUot::connect(
-                                        option,
-                                        &outgoing,
-                                        &hops,
-                                        limits.dial_timeout,
-                                        &context.runtime.tls,
-                                    ),
-                                )
-                                .await
-                                {
-                                    Ok(association) => {
-                                        let (reader, writer) = association.into_halves();
-                                        install_uot(
-                                            &mut uot_map,
-                                            &mut uot_next_id,
-                                            &uot_tx,
-                                            key.clone(),
-                                            proxy.instance_id(),
-                                            outbound::udp::UotReader::Anytls(reader),
-                                            outbound::udp::UotWriter::Anytls(writer),
-                                        );
-                                    }
-                                    Err(e) => {
-                                        warn!(session = id, proxy = %proxy.name, "anytls UoT association failed: {e}");
-                                        udp.transport_error(&e, UdpFlow::failed);
-                                        failed = true;
-                                        continue;
-                                    }
-                                }
-                            }
-                            send_on_uot(&mut uot_map, &key, &outgoing, payload).await
                         }
                         crate::proxies::Protocol::Vmess(option) if option.udp => {
                             if option.xudp || option.packet_addr {

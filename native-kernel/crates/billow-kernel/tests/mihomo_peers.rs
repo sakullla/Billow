@@ -693,8 +693,7 @@ fn send_datagrams(relay: SocketAddr, target: SocketAddr, payloads: &[&[u8]]) {
 }
 
 /// Send datagrams to two different destinations from one SOCKS5 association
-/// socket and assert both replies come back on that same socket. This is the
-/// same relay also preserves the source address carried by each reply.
+/// socket and assert both replies arrive on it with their own source address.
 fn send_two_targets(
     relay: SocketAddr,
     first: (SocketAddr, &[u8]),
@@ -4335,34 +4334,6 @@ fn vless_udp_packet_addr_reaches_the_echo_through_mihomo() {
 
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
 #[test]
-fn anytls_udp_uot_reaches_the_echo_through_mihomo() {
-    // AnyTLS UDP is UoT over a dedicated stream (`sing` handler's magic
-    // destination); the listener must resolve it and forward the datagram.
-    let port = free_port();
-    let listeners = listener(
-        "anytls",
-        port,
-        &format!(", certificate: CERT, private-key: KEY, users: {{user1: \"{ANYTLS_PASSWORD}\"}}"),
-    );
-    with_udp_peer("anytls-udp", &listeners, |_mihomo, _| {
-        let echo = UdpEcho::start();
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: anytls, server: 127.0.0.1, port: {port}, password: \"{ANYTLS_PASSWORD}\", sni: localhost, skip-cert-verify: true, udp: true}}\n"
-        ));
-        let (_control, relay) = udp_associate(running.proxy);
-        let target: SocketAddr = format!("127.0.0.1:{}", echo.port).parse().unwrap();
-        let payload = b"marker-anytls-uot-through-mihomo";
-        send_datagram(relay, target, payload);
-        assert_eq!(
-            echo.received(),
-            vec![payload.to_vec()],
-            "the UDP echo must receive the UoT datagram through the anytls listener"
-        );
-    });
-}
-
-#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
-#[test]
 fn vmess_udp_modes_reach_the_echo_through_mihomo() {
     // Plain command-2 UDP, packet-addr and XUDP against the pinned vmess
     // listener. Each mode gets its own kernel so the association is fresh.
@@ -4393,21 +4364,20 @@ fn vmess_udp_modes_reach_the_echo_through_mihomo() {
 
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
 #[test]
-fn anytls_udp_reaches_two_destinations_from_one_association() {
-    // The pinned anytls outbound opens one UoT stream per destination. One
-    // SOCKS5 UDP association that sends to A then B must receive both replies;
-    // binding the association to the first destination loses B.
+fn anytls_uot_shares_one_stream_between_destinations() {
     let port = free_port();
     let listeners = listener(
         "anytls",
         port,
         &format!(", certificate: CERT, private-key: KEY, users: {{user1: \"{ANYTLS_PASSWORD}\"}}"),
     );
-    with_udp_peer("anytls-udp-two-targets", &listeners, |_mihomo, _| {
+    with_udp_peer("anytls-uot-shared-stream", &listeners, |_mihomo, _| {
+        let hop = Socks5Hop::start();
         let first = UdpEcho::start();
         let second = UdpEcho::start();
         let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: anytls, server: 127.0.0.1, port: {port}, password: \"{ANYTLS_PASSWORD}\", sni: localhost, skip-cert-verify: true, udp: true}}\n"
+            "  - {{name: p0, type: anytls, server: 127.0.0.1, port: {port}, password: \"{ANYTLS_PASSWORD}\", sni: localhost, skip-cert-verify: true, udp: true, dialer-proxy: hop}}\n  - {{name: hop, type: socks5, server: 127.0.0.1, port: {}}}\n",
+            hop.port,
         ));
         let (_control, relay) = udp_associate(running.proxy);
         let first_target: SocketAddr = format!("127.0.0.1:{}", first.port).parse().unwrap();
@@ -4419,6 +4389,7 @@ fn anytls_udp_reaches_two_destinations_from_one_association() {
         );
         assert_eq!(first.received(), vec![b"marker-anytls-target-a".to_vec()]);
         assert_eq!(second.received(), vec![b"marker-anytls-target-b".to_vec()]);
+        assert_eq!(hop.targets(), [format!("127.0.0.1:{port}")]);
     });
 }
 

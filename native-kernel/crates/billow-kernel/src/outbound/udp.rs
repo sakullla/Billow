@@ -27,7 +27,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UdpSocket;
 
 use super::tls::ClientTls;
@@ -1271,84 +1271,29 @@ fn parse_vmess_address(bytes: &[u8]) -> Option<Target> {    if bytes.len() < 3 {
     Some(Target { host, port })
 }
 
-/// AnyTLS UoT association: a dedicated AnyTLS stream to the UoT magic
-/// destination, then `u16 length || payload` in both directions. The pinned
-/// outbound opens one such stream per destination (`ListenPacketContext`), so
-/// the engine owns one association per target and this type can be split into
-/// independent halves.
+/// One AnyTLS UoT v2 stream carrying datagrams for multiple destinations.
 pub struct AnytlsUot {
     stream: super::anytls::AnyUotStream,
-    bound: Target,
 }
+
+pub type AnyUotReader = AddressedUotReader<super::anytls::AnyUotStream>;
+pub type AnyUotWriter = AddressedUotWriter<super::anytls::AnyUotStream>;
 
 impl AnytlsUot {
     pub async fn connect(
         option: &crate::proxies::AnytlsOutbound,
         target: &Target,
         via: &[&crate::proxies::Proxy],
-        timeout: std::time::Duration,
+        timeout: Duration,
         tls: &ClientTls,
-    ) -> Result<AnytlsUot, DialError> {
+    ) -> Result<Self, DialError> {
         debug_assert!(option.udp);
         let (stream, _server) = super::anytls::dial_uot(option, target, via, timeout, tls).await?;
-        Ok(AnytlsUot {
-            stream,
-            bound: target.clone(),
-        })
+        Ok(Self { stream })
     }
 
-    /// Split into a read half (server → client) and a write half (client →
-    /// server) so one target's replies do not block another target's sends.
     pub fn into_halves(self) -> (AnyUotReader, AnyUotWriter) {
-        let (read, write) = tokio::io::split(self.stream);
-        (
-            AnyUotReader {
-                read,
-                bound: self.bound,
-            },
-            AnyUotWriter { write, frame: Vec::new() },
-        )
-    }
-}
-
-/// Read half of one destination-bound AnyTLS UoT stream.
-pub struct AnyUotReader {
-    read: tokio::io::ReadHalf<super::anytls::AnyUotStream>,
-    bound: Target,
-}
-
-impl AnyUotReader {
-    pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
-        self.read_frame(buffer).await
-    }
-
-    async fn read_frame<B: DatagramBuffer + ?Sized>(&mut self, buffer: &mut B) -> io::Result<Option<(Target, usize)>> {
-        let mut length = [0u8; 2];
-        if self.read.read_exact(&mut length).await.is_err() {
-            return Ok(None);
-        }
-        let length = u16::from_be_bytes(length) as usize;
-        let buffer = buffer.space(length)?;
-        if self.read.read_exact(&mut buffer[..length]).await.is_err() {
-            return Ok(None);
-        }
-        Ok(Some((self.bound.clone(), length)))
-    }
-}
-
-/// Write half of one destination-bound AnyTLS UoT stream.
-pub struct AnyUotWriter {
-    write: tokio::io::WriteHalf<super::anytls::AnyUotStream>,
-    frame: Vec<u8>,
-}
-
-impl AnyUotWriter {
-    pub async fn send(&mut self, payload: &[u8]) -> io::Result<()> {
-        self.frame.clear();
-        self.frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-        self.frame.extend_from_slice(payload);
-        self.write.write_all(&self.frame).await?;
-        self.write.flush().await
+        split_addressed_uot(self.stream)
     }
 }
 
@@ -1609,20 +1554,29 @@ impl SsUot {
 
     /// Split into independent read/write halves for interleaved datagrams.
     pub fn into_halves(self) -> (SsUotReader, SsUotWriter) {
-        let (read, write) = tokio::io::split(self.stream);
-        (
-            SsUotReader { read },
-            SsUotWriter { write, frame: Vec::new() },
-        )
+        split_addressed_uot(self.stream)
     }
 }
 
-/// Read half of a Shadowsocks UoT association.
-pub struct SsUotReader {
-    read: tokio::io::ReadHalf<BoxStream>,
+pub type SsUotReader = AddressedUotReader<BoxStream>;
+pub type SsUotWriter = AddressedUotWriter<BoxStream>;
+
+fn split_addressed_uot<S: AsyncRead + AsyncWrite>(
+    stream: S,
+) -> (AddressedUotReader<S>, AddressedUotWriter<S>) {
+    let (read, write) = tokio::io::split(stream);
+    (
+        AddressedUotReader { read },
+        AddressedUotWriter { write, frame: Vec::new() },
+    )
 }
 
-impl SsUotReader {
+/// Read half of a UoT stream that carries the source address in every reply.
+pub struct AddressedUotReader<S> {
+    read: tokio::io::ReadHalf<S>,
+}
+
+impl<S: AsyncRead + Unpin> AddressedUotReader<S> {
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
         self.read_frame(buffer).await
     }
@@ -1646,13 +1600,13 @@ impl SsUotReader {
     }
 }
 
-/// Write half of a Shadowsocks UoT association.
-pub struct SsUotWriter {
-    write: tokio::io::WriteHalf<BoxStream>,
+/// Write half of a UoT stream that carries the destination in every request.
+pub struct AddressedUotWriter<S> {
+    write: tokio::io::WriteHalf<S>,
     frame: Vec<u8>,
 }
 
-impl SsUotWriter {
+impl<S: AsyncWrite + Unpin> AddressedUotWriter<S> {
     pub async fn send(&mut self, target: &Target, payload: &[u8]) -> io::Result<()> {
         let length = u16::try_from(payload.len()).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "UDP payload exceeds the UoT frame size")
@@ -1840,14 +1794,44 @@ impl StreamWriter {
     }
 }
 
-pub(crate) fn stream_udp(protocol: &Protocol) -> bool {
+pub(crate) fn addressed_uot(protocol: &Protocol) -> bool {
     match protocol {
         Protocol::Anytls(option) => option.udp,
+        Protocol::Shadowsocks(option) => option.udp && option.udp_over_tcp,
+        _ => false,
+    }
+}
+
+pub(crate) async fn connect_addressed_uot(
+    proxy: &Proxy,
+    target: &Target,
+    hops: &[&Proxy],
+    timeout: Duration,
+    tls: &ClientTls,
+) -> Result<(UotReader, UotWriter), DialError> {
+    match &proxy.protocol {
+        Protocol::Anytls(option) => {
+            let (reader, writer) = AnytlsUot::connect(option, target, hops, timeout, tls)
+                .await?
+                .into_halves();
+            Ok((UotReader::Anytls(reader), UotWriter::Anytls(writer)))
+        }
+        Protocol::Shadowsocks(option) => {
+            let (reader, writer) = SsUot::connect(option, target, hops, timeout, tls)
+                .await?
+                .into_halves();
+            Ok((UotReader::SsUot(reader), UotWriter::SsUot(writer)))
+        }
+        _ => unreachable!("addressed_uot checked before dispatch"),
+    }
+}
+
+pub(crate) fn stream_udp(protocol: &Protocol) -> bool {
+    match protocol {
         Protocol::Vless(option) => option.udp,
         Protocol::Vmess(option) => option.udp,
-        Protocol::Shadowsocks(option) => option.udp && option.udp_over_tcp,
         Protocol::Tuic(option) => option.udp_over_stream,
-        _ => false,
+        _ => addressed_uot(protocol),
     }
 }
 
@@ -1855,27 +1839,13 @@ pub(crate) async fn connect_stream_udp(
     proxy: &Proxy,
     target: &Target,
     hops: &[&Proxy],
-    timeout: std::time::Duration,
+    timeout: Duration,
     tls: &ClientTls,
 ) -> Result<(StreamReader, StreamWriter), DialError> {
     let pair = match &proxy.protocol {
-        Protocol::Anytls(option) => {
-            let (reader, writer) = AnytlsUot::connect(option, target, hops, timeout, tls)
-                .await?
-                .into_halves();
-            (
-                StreamReader::Bound(UotReader::Anytls(reader)),
-                StreamWriter::Bound(UotWriter::Anytls(writer)),
-            )
-        }
-        Protocol::Shadowsocks(option) => {
-            let (reader, writer) = SsUot::connect(option, target, hops, timeout, tls)
-                .await?
-                .into_halves();
-            (
-                StreamReader::Bound(UotReader::SsUot(reader)),
-                StreamWriter::Bound(UotWriter::SsUot(writer)),
-            )
+        protocol if addressed_uot(protocol) => {
+            let (reader, writer) = connect_addressed_uot(proxy, target, hops, timeout, tls).await?;
+            (StreamReader::Bound(reader), StreamWriter::Bound(writer))
         }
         Protocol::Tuic(option) => {
             let (reader, writer) = TuicUot::connect(option, target, hops, timeout, tls)
@@ -1991,7 +1961,7 @@ pub enum UotWriter {
 impl UotWriter {
     pub async fn send(&mut self, target: &Target, payload: &[u8]) -> io::Result<()> {
         match self {
-            UotWriter::Anytls(writer) => writer.send(payload).await,
+            UotWriter::Anytls(writer) => writer.send(target, payload).await,
             UotWriter::SsUot(writer) => writer.send(target, payload).await,
             UotWriter::Tuic(writer) => writer.send(payload).await,
             UotWriter::Vmess(writer) => writer.send(payload).await,
@@ -2669,7 +2639,7 @@ mod tests {
     async fn stream_scratch_grows_with_the_datagram_and_accepts_the_full_u16_range() {
         let (stream, mut peer) = tokio::io::duplex(1024);
         let (read, _) = tokio::io::split(Box::new(stream) as BoxStream);
-        let mut reader = StreamReader::Bound(UotReader::SsUot(SsUotReader { read }));
+        let mut reader = StreamReader::Bound(UotReader::SsUot(AddressedUotReader { read }));
         let mut scratch = Vec::new();
         for (host, port, len) in [("127.0.0.1", 53, 0), ("::1", 853, 128), ("echo.test", 443, u16::MAX)] {
             let from = Target { host: host.into(), port };

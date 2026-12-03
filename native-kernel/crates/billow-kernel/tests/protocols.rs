@@ -6272,6 +6272,7 @@ async fn anytls_chain_reuses_one_carrier_for_tcp_and_uot_only_on_the_same_route(
     let target = Target { host: "example.test".into(), port: 443 };
     let destination = anytls::write_destination(&target);
     let magic = anytls::write_destination(&Target { host: anytls::UOT_MAGIC.into(), port: 0 });
+    let reply_port = 5353u16;
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
             let acceptor = acceptor.clone();
@@ -6284,6 +6285,7 @@ async fn anytls_chain_reuses_one_carrier_for_tcp_and_uot_only_on_the_same_route(
                 count.fetch_add(1, Ordering::SeqCst);
                 let mut need_destination = false;
                 let mut need_uot_request = false;
+                let mut uot_stream = false;
                 while let Ok(cmd) = carrier.read_u8().await {
                     let sid = carrier.read_u32().await.unwrap();
                     let len = carrier.read_u16().await.unwrap();
@@ -6293,16 +6295,21 @@ async fn anytls_chain_reuses_one_carrier_for_tcp_and_uot_only_on_the_same_route(
                         1 => need_destination = true, // SYN
                         2 if need_destination => {
                             need_destination = false;
-                            need_uot_request = bytes == magic;
-                            assert!(need_uot_request || bytes == destination);
+                            uot_stream = bytes == magic;
+                            need_uot_request = uot_stream;
+                            assert!(uot_stream || bytes == destination);
                         }
                         2 if need_uot_request => {
                             need_uot_request = false;
-                            assert_eq!(bytes[0], 1);
+                            assert_eq!(bytes[0], 0);
                             assert_eq!(&bytes[1..], destination);
                         }
                         2 if bytes == b"close-carrier" => return,
                         2 => {
+                            if uot_stream {
+                                assert_eq!(bytes, b"\x02\x0cexample.test\x01\xbb\x00\x03uot");
+                                bytes[14..16].copy_from_slice(&reply_port.to_be_bytes());
+                            }
                             carrier.write_u8(cmd).await.unwrap();
                             carrier.write_u32(sid).await.unwrap();
                             carrier.write_u16(len).await.unwrap();
@@ -6344,10 +6351,10 @@ async fn anytls_chain_reuses_one_carrier_for_tcp_and_uot_only_on_the_same_route(
         let Protocol::Anytls(option) = &exit.protocol else { unreachable!() };
         let (mut reader, mut writer) = AnytlsUot::connect(option, &target, &[exit, a], timeout, &tls)
             .await.unwrap().into_halves();
-        writer.send(b"uot").await.unwrap();
+        writer.send(&target, b"uot").await.unwrap();
         let mut bytes = [0; 8];
         let (received, len) = reader.recv(&mut bytes).await.unwrap().unwrap();
-        assert_eq!(received, target);
+        assert_eq!(received, Target { host: target.host.clone(), port: reply_port });
         assert_eq!(&bytes[..len], b"uot");
         drop((reader, writer));
         echo(&[exit, a], &target, &tls, DialSetup::Reused).await;

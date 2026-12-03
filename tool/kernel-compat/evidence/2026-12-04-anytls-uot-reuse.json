@@ -1,0 +1,123 @@
+{
+  "platform": "macOS arm64, locked Rust release builds with desktop-tun",
+  "beforeCommit": "c7cb4f0195b88e3bfafeba4da958c7b050511088",
+  "reference": "Mihomo v1.19.34",
+  "binarySha256": {
+    "before": "c92d83c595d51701b410d32ffa994f01fd84166aba785195f7da110f84703679",
+    "candidate": "bd8c92e495e01d98f63bc90a4f364373df32fd426693ab98cf2368d1fa93460d",
+    "reference": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
+  },
+  "workload": "One SOCKS5 UDP association sent to 24 loopback echo destinations through an AnyTLS outbound. Each destination, reply source and payload was verified. Three paired runs alternated the Rust revisions. The common synthetic Mihomo receiver disables loopback detection to avoid port collisions from co-located clients.",
+  "counters": "lsof counted established upstream TCP streams. Echo sockets counted distinct UDP egress source ports. ps recorded client RSS before data and after all 24 replies with the association open.",
+  "measurements": {
+    "before": {
+      "rust": {
+        "connectedTcpStreams": [
+          24,
+          24,
+          24
+        ],
+        "receiverUdpSourcePorts": [
+          24,
+          24,
+          24
+        ],
+        "activeRssGrowthKiB": [
+          2496,
+          2544,
+          2496
+        ]
+      },
+      "mihomo": {
+        "connectedTcpStreams": [
+          1,
+          1,
+          1
+        ],
+        "receiverUdpSourcePorts": [
+          1,
+          1,
+          1
+        ],
+        "activeRssGrowthKiB": [
+          1296,
+          1248,
+          1488
+        ]
+      }
+    },
+    "candidate": {
+      "rust": {
+        "connectedTcpStreams": [
+          1,
+          1,
+          1
+        ],
+        "receiverUdpSourcePorts": [
+          1,
+          1,
+          1
+        ],
+        "activeRssGrowthKiB": [
+          1792,
+          1824,
+          1824
+        ]
+      },
+      "mihomo": {
+        "connectedTcpStreams": [
+          1,
+          1,
+          1
+        ],
+        "receiverUdpSourcePorts": [
+          1,
+          1,
+          1
+        ],
+        "activeRssGrowthKiB": [
+          1408,
+          1488,
+          1520
+        ]
+      }
+    }
+  },
+  "recoveryAndReplySource": {
+    "sameSocksAssociation": true,
+    "verifiedReplies": 4,
+    "alternateSourcePortPreserved": true,
+    "streamsByOutbound": [
+      [
+        1,
+        0
+      ],
+      [
+        1,
+        1
+      ],
+      [
+        0,
+        0
+      ],
+      [
+        0,
+        1
+      ],
+      [
+        1,
+        1
+      ],
+      [
+        0,
+        0
+      ]
+    ]
+  },
+  "idleSession": {
+    "idleTimeoutSecs": 6,
+    "idleCheckIntervalSecs": 6,
+    "streamsAfterSocksClosed": 1,
+    "streamsAfterIdleExpiry": 0
+  }
+}

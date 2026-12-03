@@ -858,7 +858,7 @@ pub(super) async fn dial_via(
 pub const UOT_MAGIC: &str = "sp.v2.udp-over-tcp.arpa";
 
 /// Open the AnyTLS stream a UDP association uses: a stream to the UoT magic
-/// destination followed by the v2 request (`isConnect=1`, destination).
+/// destination followed by the v2 request (`isConnect=0`, initial destination).
 pub async fn dial_uot(
     option: &AnytlsOutbound,
     target: &Target,
@@ -873,7 +873,7 @@ pub async fn dial_uot(
     };
     let mut stream = open_stream(session, &magic).await?;
     let mut request = Vec::with_capacity(1 + target.host.len() + 9);
-    request.push(1); // isConnect
+    request.push(0); // isConnect
     request.extend_from_slice(&write_destination(target));
     stream
         .write_all(&request)

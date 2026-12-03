@@ -660,7 +660,7 @@
         "shadow-tls-opts version 1 (password)",
         "shadow-tls-opts version 2 (password; the pinned default)"
       ],
-      "udp": "implemented: `udp: true` opens a UoT stream (`sp.v2.udp-over-tcp.arpa`) and frames `u16 length || payload`; one stream per destination (pinned `ListenPacketContext`), the server connection honours the TCP `dialer-proxy` chain, and the idle-session pool honours the reuse knobs; tested against the pinned anytls listener",
+      "udp": "`udp: true` opens an unconnected UoT v2 stream through the TCP dialer-proxy chain. Each frame carries its own address. Ordinary SOCKS5 UDP routing shares a stream for destinations using the same selected outbound, and the idle-session pool follows the configured reuse options.",
       "notImplemented": [
         "ech-opts",
         "restls-opts",
@@ -673,8 +673,8 @@
         "tests/config.rs::t27_tls_identity_options_are_parsed",
         "tests/protocols.rs::fingerprint_pins_the_leaf_certificate",
         "tests/protocols.rs::name_cert_verify_checks_the_configured_name",
-        "tests/mihomo_peers.rs::anytls_udp_uot_reaches_the_echo_through_mihomo",
-        "tests/mihomo_peers.rs::anytls_udp_reaches_two_destinations_from_one_association",
+        "tests/mihomo_peers.rs::anytls_uot_shares_one_stream_between_destinations",
+        "tool/kernel-compat/evidence/2026-12-04-anytls-uot-reuse.json",
         "tests/mihomo_peers.rs::chained_anytls_udp_with_a_dead_hop_never_reaches_the_echo",
         "tests/config.rs::anytls_session_intervals_match_the_pinned_normalisation",
         "src/outbound/jls.rs::tests::tcp_client_seals_the_serialised_client_hello",
