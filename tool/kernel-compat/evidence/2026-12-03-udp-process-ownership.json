@@ -1,0 +1,191 @@
+{
+  "implementation": "84745c6f2433e78a976f2a82e339d2db96a84921",
+  "prior": "50ec18f4ccf30f37bd1accc8883aa99f602aaf2f",
+  "platform": "Linux arm64, macOS arm64, iOS arm64 simulator",
+  "linuxBinarySha256": {
+    "prior": "be74ef5ac0db3143b246c7bc00896d183b371ba38ef187d791438cfc787ba01a",
+    "candidate": "52aa1c64bda0957875d796ecaf1616274dfe162070fdb4fbcddaa5b4e1736a60",
+    "mihomo11934": "022da41e03ce70641a2f50c485b4f69ade8f1c7aeeece2cf1ec45c614a029441"
+  },
+  "linuxUdp": {
+    "harness": "linux-process-udp.py, uid 1000. Each row records rule, process mode, controller HTTP status and echo results on UDP ASSOCIATE and mixed port. Each source alternates between two destinations.",
+    "priorUid1000EachTransport": [
+      true,
+      false,
+      false,
+      false
+    ],
+    "candidateAndMihomo": [
+      [
+        "PROCESS-NAME,python3.11",
+        "strict",
+        204,
+        [
+          true,
+          true,
+          true,
+          true
+        ],
+        [
+          true,
+          true,
+          true,
+          true
+        ]
+      ],
+      [
+        "PROCESS-PATH,/usr/bin/python3.11",
+        "always",
+        204,
+        [
+          true,
+          true,
+          true,
+          true
+        ],
+        [
+          true,
+          true,
+          true,
+          true
+        ]
+      ],
+      [
+        "UID,1000",
+        "strict",
+        204,
+        [
+          true,
+          true,
+          true,
+          true
+        ],
+        [
+          true,
+          true,
+          true,
+          true
+        ]
+      ],
+      [
+        "UID,1001",
+        "strict",
+        204,
+        [
+          false,
+          false,
+          false,
+          false
+        ],
+        [
+          false,
+          false,
+          false,
+          false
+        ]
+      ],
+      [
+        "PROCESS-NAME,python3.11",
+        "off",
+        204,
+        [
+          false,
+          false,
+          false,
+          false
+        ],
+        [
+          false,
+          false,
+          false,
+          false
+        ]
+      ]
+    ]
+  },
+  "linuxTun": {
+    "harness": "linux-process-tun.py, real TUN in an isolated namespace, matching process name AND path AND UID; TCP and four UDP markers per case.",
+    "candidateAndMihomo": [
+      {
+        "uid": 1000,
+        "process": "python3.11",
+        "mode": "strict",
+        "originReceipts": 1,
+        "udpReceipts": [
+          1,
+          1,
+          1,
+          1
+        ]
+      },
+      {
+        "uid": 1001,
+        "process": "python3.11",
+        "mode": "strict",
+        "originReceipts": 0,
+        "udpReceipts": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "uid": 1000,
+        "process": "python3.11",
+        "mode": "off",
+        "originReceipts": 0,
+        "udpReceipts": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "uid": 1000,
+        "process": "python3.11",
+        "mode": "always",
+        "originReceipts": 1,
+        "udpReceipts": [
+          1,
+          1,
+          1,
+          1
+        ]
+      }
+    ]
+  },
+  "transfer": {
+    "harness": "udp-owner-handoff.py, transfer a connected UDP socket from Python to cat, then PATCH off and always. Inspect controller processPath for each new destination.",
+    "macOS": {
+      "prior": [
+        "/Library/Frameworks/Python.framework/Versions/3.14/Resources/Python.app/Contents/MacOS/Python",
+        "/Library/Frameworks/Python.framework/Versions/3.14/Resources/Python.app/Contents/MacOS/Python",
+        "/Library/Frameworks/Python.framework/Versions/3.14/Resources/Python.app/Contents/MacOS/Python",
+        "/Library/Frameworks/Python.framework/Versions/3.14/Resources/Python.app/Contents/MacOS/Python"
+      ],
+      "candidate": [
+        "/Library/Frameworks/Python.framework/Versions/3.14/Resources/Python.app/Contents/MacOS/Python",
+        "/bin/cat",
+        "",
+        "/bin/cat"
+      ]
+    },
+    "linux": {
+      "prior": [
+        "/usr/bin/python3.11",
+        "/usr/bin/python3.11",
+        "/usr/bin/python3.11",
+        "/usr/bin/python3.11"
+      ],
+      "candidate": [
+        "/usr/bin/python3.11",
+        "/usr/bin/cat",
+        "",
+        "/usr/bin/cat"
+      ]
+    }
+  },
+  "ios": "40 ios_tunnel tests passed in the arm64 iOS simulator with one test thread. The arm64 iPhone target also compiled. These short runs do not measure physical-device memory or diagnose OS termination."
+}
