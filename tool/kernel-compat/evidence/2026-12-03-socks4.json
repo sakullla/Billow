@@ -1,0 +1,240 @@
+{
+  "implementation": "c8c4ad9c109575b65421be407e1fb196dd18f9cf",
+  "reference": "Mihomo v1.19.34",
+  "previousRust": "f6284bd",
+  "source": "https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/socks4/socks4.go",
+  "command": "python3 tool/kernel-compat/inbound-ports.py <binary> --measure-stop [--mihomo | --ios-simulator <UDID>]",
+  "platforms": "Native macOS arm64 optimized CLI and iOS 27 arm64 simulator optimized standalone CLI. The reference and previous version ran on macOS arm64.",
+  "scenarios": {
+    "ports": "SOCKS4 IPv4 and SOCKS4a origin.test mapped to 127.0.0.1 in hosts. Verify all eight reply bytes, actual echo at a loopback TCP listener and active connection metadata.",
+    "policies": "Hot reload SOCKS4-only, SOCKS-family and SOCKS5-only rules, authentication profiles and named listeners. An accepted handshake precedes routing, so inspect delivery separately. Missing listener password rejects reload, while an explicit empty password allows the matching USERID.",
+    "stop": "Complete SOCKS5 method negotiation, hold the CONNECT request open and send SIGTERM to the kernel. Measure from signal through process exit. Simulator timing includes simctl spawn returning. Each reported duration is one measurement."
+  },
+  "results": {
+    "mihomo": {
+      "binarySha256": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+      "matrixSha256": "501bd3e3e3ce72de753910fc59588fed5be236eec7681c1f4316f80718d0482a",
+      "stop": {
+        "exitStatus": 0,
+        "millisecondsAfterSignal": 4
+      }
+    },
+    "previousRust": {
+      "binarySha256": "3170cc129f5c9463ab50f1695b004ec4b874f4417a831bb171fcb2689638b404",
+      "matrixSha256": "80a12bfeb1f6c8d1fce345e3d54bdc7ade259c6ec06c1a389f31e7596fd76d44",
+      "stop": {
+        "exitStatus": 0,
+        "millisecondsAfterSignal": 10053
+      }
+    },
+    "macOS": {
+      "binarySha256": "a6e3d1cba7818f6f255b875181b562320dee31cdb210c87dd9b9a33db036ea72",
+      "matrixSha256": "501bd3e3e3ce72de753910fc59588fed5be236eec7681c1f4316f80718d0482a",
+      "stop": {
+        "exitStatus": 0,
+        "millisecondsAfterSignal": 5
+      }
+    },
+    "iOSSimulator": {
+      "binarySha256": "e327a128520e40be0744ce248375ff25eeb8efabe2987b4a3375a35b7a9bd889",
+      "matrixSha256": "501bd3e3e3ce72de753910fc59588fed5be236eec7681c1f4316f80718d0482a",
+      "stop": {
+        "exitStatus": 0,
+        "millisecondsAfterSignal": 4
+      }
+    }
+  },
+  "referenceAndBothCandidates": {
+    "ports": {
+      "mixed-port": {
+        "4": {
+          "reply": 90,
+          "echo": true,
+          "connection": {
+            "type": "Socks4",
+            "inboundName": "DEFAULT-MIXED",
+            "inboundUser": "tester"
+          }
+        },
+        "4a": {
+          "reply": 90,
+          "echo": true,
+          "connection": {
+            "type": "Socks4",
+            "inboundName": "DEFAULT-MIXED",
+            "inboundUser": "tester"
+          }
+        }
+      },
+      "port": {
+        "4": {
+          "reply": null,
+          "echo": false
+        },
+        "4a": {
+          "reply": null,
+          "echo": false
+        }
+      },
+      "socks-port": {
+        "4": {
+          "reply": 90,
+          "echo": true,
+          "connection": {
+            "type": "Socks4",
+            "inboundName": "DEFAULT-SOCKS",
+            "inboundUser": "tester"
+          }
+        },
+        "4a": {
+          "reply": 90,
+          "echo": true,
+          "connection": {
+            "type": "Socks4",
+            "inboundName": "DEFAULT-SOCKS",
+            "inboundUser": "tester"
+          }
+        }
+      }
+    },
+    "type4": {
+      "reply": 90,
+      "echo": true,
+      "connection": {
+        "type": "Socks4",
+        "inboundName": "DEFAULT-SOCKS",
+        "inboundUser": "tester"
+      }
+    },
+    "family": {
+      "reply": 90,
+      "echo": true,
+      "connection": {
+        "type": "Socks4",
+        "inboundName": "DEFAULT-SOCKS",
+        "inboundUser": "tester"
+      }
+    },
+    "type5Only": {
+      "reply": 90,
+      "echo": false
+    },
+    "password": {
+      "reply": 93,
+      "echo": false
+    },
+    "userID": {
+      "reply": 90,
+      "echo": true,
+      "connection": {
+        "type": "Socks4",
+        "inboundName": "DEFAULT-SOCKS",
+        "inboundUser": "tester"
+      }
+    },
+    "missingPassword": {
+      "reloadStatus": 400
+    },
+    "namedUser": {
+      "reply": 90,
+      "echo": true,
+      "connection": {
+        "type": "Socks4",
+        "inboundName": "Office",
+        "inboundUser": "tester"
+      }
+    },
+    "named": {
+      "reply": 90,
+      "echo": true,
+      "connection": {
+        "type": "Socks4",
+        "inboundName": "Office",
+        "inboundUser": "tester"
+      }
+    }
+  },
+  "previousMatrix": {
+    "ports": {
+      "mixed-port": {
+        "4": {
+          "reply": null,
+          "echo": false
+        },
+        "4a": {
+          "reply": null,
+          "echo": false
+        }
+      },
+      "port": {
+        "4": {
+          "reply": null,
+          "echo": false
+        },
+        "4a": {
+          "reply": null,
+          "echo": false
+        }
+      },
+      "socks-port": {
+        "4": {
+          "reply": null,
+          "echo": false
+        },
+        "4a": {
+          "reply": null,
+          "echo": false
+        }
+      }
+    },
+    "type4": {
+      "reloadStatus": 400
+    },
+    "family": {
+      "reply": null,
+      "echo": false
+    },
+    "type5Only": {
+      "reply": null,
+      "echo": false
+    },
+    "password": {
+      "reply": null,
+      "echo": false
+    },
+    "userID": {
+      "reloadStatus": 400
+    },
+    "missingPassword": {
+      "reloadStatus": 400
+    },
+    "namedUser": {
+      "reply": null,
+      "echo": false
+    },
+    "named": {
+      "reply": null,
+      "echo": false
+    }
+  },
+  "validation": {
+    "rust": {
+      "kernel": {
+        "passed": 544,
+        "ignored": 4
+      },
+      "cli": {
+        "passed": 26,
+        "ignored": 1
+      }
+    },
+    "frontendTestsPassed": 548,
+    "frontendProductionBuild": "passed",
+    "compatibilityMatrixTestsPassed": 10,
+    "targetCheck": "aarch64-apple-ios ios-vpn"
+  },
+  "limits": [
+    "The session metadata accepts UTF-8 strings. Non-UTF-8 USERID/host octets were not part of the differential and are rejected by Rust.",
+    "This measures intentional kernel shutdown. It does not reproduce a spontaneous app or Network Extension exit on a physical device."
+  ]
+}

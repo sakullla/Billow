@@ -2015,6 +2015,7 @@ fn provider_update_stall_does_not_freeze_the_control_plane() {
     let provider = TcpListener::bind("127.0.0.1:0").unwrap();
     let provider_addr = provider.local_addr().unwrap();
     let (stalled_tx, stalled_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
     let server = std::thread::spawn(move || {
         // Initial load: answer with a valid provider payload.
         if let Ok((mut stream, _)) = provider.accept() {
@@ -2028,21 +2029,24 @@ fn provider_update_stall_does_not_freeze_the_control_plane() {
             let _ = stream.write_all(head.as_bytes());
             let _ = stream.write_all(body);
         }
-        // The update: accept and read the request, then stop answering. The
-        // pinned/Rust read timeout is 30s; close after 3s so the update turns
-        // into a fast 503 once the control-plane assertions are done.
+        // Keep the update in flight until the controller checks finish.
         if let Ok((mut stream, _)) = provider.accept() {
             let mut buffer = [0u8; 4096];
             let _ = stream.read(&mut buffer);
             let _ = stalled_tx.send(());
-            std::thread::sleep(Duration::from_secs(3));
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
         }
     });
 
-    let harness = Harness::start(&format!(
+    // Reusing a loopback port must not load a disk cache from a previous run.
+    let dir = std::env::temp_dir().join(format!("billow-stalled-provider-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("config.yaml");
+    std::fs::write(&file, format!(
         "mixed-port: {}\nexternal-controller: 127.0.0.1:0\nsecret: {SECRET}\nproxy-providers:\n  pp:\n    type: http\n    url: http://{provider_addr}/proxies.yaml\n    interval: 3600\nrules:\n  - MATCH,DIRECT\n",
         free_port()
-    ));
+    )).unwrap();
+    let harness = Harness::start_file(file);
     let bearer = format!("Bearer {SECRET}");
     let put_addr = harness.addr;
     let put = std::thread::spawn(move || request(put_addr, "PUT", "/providers/proxies/pp", &[("Authorization", &bearer)], ""));
@@ -2069,9 +2073,12 @@ fn provider_update_stall_does_not_freeze_the_control_plane() {
             "{path} blocked for {elapsed:?} during the provider read"
         );
     }
+    release_tx.send(()).unwrap();
     let response = put.join().unwrap();
     assert_eq!(response.status, 503, "{}", response.body);
     server.join().unwrap();
+    drop(harness);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Same blocking-I/O guarantee for `PUT /configs`: the replacement generation
