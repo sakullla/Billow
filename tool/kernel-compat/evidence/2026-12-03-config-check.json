@@ -1,0 +1,98 @@
+{
+  "implementation": "ba7fa18d987f6a1d31927788f0d4add2d95a2c71",
+  "previousImplementation": "135ef9d",
+  "reference": "Mihomo v1.19.34",
+  "source": "https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/main.go#L175-L193",
+  "platform": "macOS arm64",
+  "probe": "python3 tool/kernel-compat/config-check.py <binary> [--mihomo]",
+  "observationKey": "mixed, extra and dns each hold one loopback TCP port open. WithPort0 repeats the same YAML using the desktop client compatibility flag. Numeric observations are process exit codes. The Unix endpoint test sends data to the original listener after validation.",
+  "mihomo": {
+    "sha256": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+    "observations": {
+      "mixed": 0,
+      "extra": 0,
+      "dns": 0,
+      "subscriptions": 0,
+      "requests": [],
+      "providerCacheFiles": [],
+      "unixCheck": 0,
+      "originalUnixListenerReachable": true,
+      "invalidMode": 1
+    }
+  },
+  "previousRust": {
+    "sha256": "274ae85b5a186ffd66980737d76f1df0120de7795c4756ff7523fdcff30964c8",
+    "observations": {
+      "mixed": 1,
+      "mixedWithPort0": 0,
+      "extra": 1,
+      "extraWithPort0": 1,
+      "dns": 1,
+      "dnsWithPort0": 1,
+      "subscriptions": 0,
+      "requests": [
+        "/proxies",
+        "/rules"
+      ],
+      "providerCacheFiles": [
+        "rules.yaml",
+        "proxies.yaml"
+      ],
+      "unixCheck": 0,
+      "originalUnixListenerReachable": false,
+      "invalidMode": 1
+    }
+  },
+  "candidateRust": {
+    "sha256": "1473b61afc17516b329b7b8698c6d57c2e61fe1ee07c402544871b97fe68c6a7",
+    "observations": {
+      "mixed": 0,
+      "mixedWithPort0": 0,
+      "extra": 0,
+      "extraWithPort0": 0,
+      "dns": 0,
+      "dnsWithPort0": 0,
+      "subscriptions": 0,
+      "requests": [],
+      "providerCacheFiles": [],
+      "unixCheck": 0,
+      "originalUnixListenerReachable": true,
+      "invalidMode": 1
+    }
+  },
+  "validation": {
+    "nativeKernelTestsPassed": 502,
+    "cliTestsPassed": 26,
+    "frontendTestsPassed": 548,
+    "frontendProductionBuild": "passed",
+    "releaseScriptTestsPassed": 37,
+    "ignored": [
+      "ZeroTier proof-of-work generation",
+      "external SSR plugin peer"
+    ]
+  },
+  "scope": "Offline validation compiles local rule files, geodata and declared fallbacks. Remote payload contents, port availability and reachability are determined at actual startup. The probe uses synthetic profiles and a loopback subscription server.",
+  "activeSession": {
+    "scenario": "Start the same binary serving mixed, TCP controller and DNS. Open a SOCKS5 tunnel to a loopback echo peer, receive data, run preflight against the active YAML, then send data through the established tunnel and read /version from the original process. Rust preflight uses the desktop --port 0 arguments.",
+    "results": {
+      "mihomo": {
+        "checkExit": 0,
+        "originalProcessAlive": true,
+        "sameControllerVersion": true,
+        "establishedTunnelPassedDataAfterCheck": true
+      },
+      "previousRust": {
+        "checkExit": 1,
+        "originalProcessAlive": true,
+        "sameControllerVersion": true,
+        "establishedTunnelPassedDataAfterCheck": true
+      },
+      "candidateRust": {
+        "checkExit": 0,
+        "originalProcessAlive": true,
+        "sameControllerVersion": true,
+        "establishedTunnelPassedDataAfterCheck": true
+      }
+    }
+  }
+}
