@@ -1272,7 +1272,7 @@
       },
       "rustMapping": {
         "status": "partial",
-        "reason": "The encrypted DNS transports support name-cert-verify, custom trust roots, DoT pool isolation, and zero wire IDs for DoH and DoQ. Domain policies and Fake-IP filters can reference GEOSITE and live rule providers. TCP-based upstreams support respect-rules. Remaining gaps include UDP policy routing, rule-routed QUIC, HTTP/2 DoH, DHCP and overlay nameservers.",
+        "reason": "The encrypted DNS transports support name-cert-verify, custom trust roots, DoT pool isolation, and zero wire IDs for DoH and DoQ. Domain policies and Fake-IP filters can reference GEOSITE and live rule providers. DNS upstreams follow routing mode and rules across UDP, TCP, DoT, DoQ and forced HTTP/3. Truncated UDP replies retry under TCP rules, and QUIC routes its payload using the resolved IP. Remaining gaps include HTTP/2 DoH, routed automatic HTTP/3 preference, interface-name fragments, DHCP and overlay nameservers.",
         "evidence": [
           "tests/dns.rs::parses_dns_and_hosts_like_the_pinned_defaults",
           "tests/dns.rs::rejects_unimplemented_dns_shapes_by_name",
@@ -1282,6 +1282,8 @@
           "tests/dns.rs::tcp_transport",
           "tests/dns.rs::dot_and_doh_transports_verify_the_server_certificate",
           "tool/kernel-compat/evidence/2026-12-03-encrypted-dns.json",
+          "tool/kernel-compat/evidence/2026-12-03-dns-packet-routes.json",
+          "tests/dns.rs::routed_udp_fallback_follows_live_mode_across_listener_rebind",
           "tests/dns.rs::timeout_is_reported_and_the_call_returns",
           "tests/dns.rs::fake_ip_pool_ttl_filter_and_dns_server",
           "tests/dns.rs::fallback_geoip_code_negation_matches_the_pinned_filter",
