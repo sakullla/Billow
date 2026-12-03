@@ -280,7 +280,7 @@ pub async fn wrap(
     let server_name = rustls_pki_types::ServerName::try_from(name.clone())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, format!("tlsmirror: {error}")))?
         .to_owned();
-    let config = tls::quic_client_config(settings, tls, &settings.alpn, true)?;
+    let config = tls::quic_client_config_for(server, settings, tls, &settings.alpn, true).await?;
     let connection = rustls::ClientConnection::new(config, server_name)
         .map_err(|error| io::Error::other(format!("tlsmirror: {error}")))?;
     let (outgoing_tx, outgoing_rx) = mpsc::unbounded_channel();

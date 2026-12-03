@@ -1770,11 +1770,8 @@ fn parse_rdata(raw: &[u8], rtype: u16, start: usize, end: usize) -> Result<RrDat
 
 fn service_params(mut raw: &[u8]) -> Result<Vec<String>, String> {
     let mut params = Vec::new();
-    while !raw.is_empty() {
-        if raw.len() < 4 { return Err("truncated DNS service parameter".into()); }
-        let key = u16::from_be_bytes([raw[0], raw[1]]);
-        let size = usize::from(u16::from_be_bytes([raw[2], raw[3]]));
-        let value = raw.get(4..4 + size).ok_or("truncated DNS service parameter value")?;
+    while let Some((key, value)) = read_service_param(&mut raw)? {
+        let size = value.len();
         let param = match key {
             1 => {
                 let mut list = value;
@@ -1799,9 +1796,42 @@ fn service_params(mut raw: &[u8]) -> Result<Vec<String>, String> {
             _ => format!("key{key}=\\#{}", value.iter().map(|b| format!("{b:02x}")).collect::<String>()),
         };
         params.push(param);
-        raw = &raw[4 + size..];
     }
     Ok(params)
+}
+
+fn read_service_param<'a>(raw: &mut &'a [u8]) -> Result<Option<(u16, &'a [u8])>, String> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let [key_hi, key_lo, size_hi, size_lo, rest @ ..] = *raw else {
+        return Err("truncated DNS service parameter".into());
+    };
+    let size = usize::from(u16::from_be_bytes([*size_hi, *size_lo]));
+    let (value, next) = rest.split_at_checked(size).ok_or("truncated DNS service parameter value")?;
+    *raw = next;
+    Ok(Some((u16::from_be_bytes([*key_hi, *key_lo]), value)))
+}
+
+fn ech_record(message: &Message) -> Option<Vec<u8>> {
+    if message.rcode != 0 {
+        return None;
+    }
+    message.answers.iter().find_map(|answer| {
+        if answer.rtype != TYPE_HTTPS || answer.class != CLASS_IN {
+            return None;
+        }
+        let RrData::Presentation(data) = &answer.data else { return None };
+        let mut cursor = 2; // SvcPriority, followed by TargetName
+        read_wire_name(&data.wire, &mut cursor).ok()?;
+        let mut params = &data.wire[cursor..];
+        while let Some((key, value)) = read_service_param(&mut params).ok()? {
+            if key == 5 && !value.is_empty() {
+                return Some(value.to_vec());
+            }
+        }
+        None
+    })
 }
 
 fn read_wire_name(raw: &[u8], offset: &mut usize) -> Result<Vec<u8>, String> {
@@ -3175,6 +3205,12 @@ impl DnsService {
         self.resolve_proxy_server_for(host, IpVersion::Dual).await
     }
 
+    pub(crate) async fn resolve_proxy_ech(&self, name: &str) -> Result<Vec<u8>, DnsError> {
+        let name = ech_query_name(name)?;
+        let message = self.resolver.exchange_cached(name, TYPE_HTTPS, Resolver::Proxy).await?;
+        ech_record(&message).ok_or_else(|| missing_ech_record(name))
+    }
+
     pub(crate) async fn resolve_proxy_server_for(
         &self,
         host: &str,
@@ -4121,29 +4157,11 @@ impl ExchangeContext {
         interface: Option<&str>,
         raw: &[u8],
     ) -> Option<Vec<u8>> {
-        let raw: Arc<[u8]> = raw.into();
-        let options = interface.map(interface_options);
-        let mut pending = tokio::task::JoinSet::new();
-        for &addr in servers {
-            if Some(addr) == self.resolver.listen || self.resolver.fake_ranges.iter().flatten().any(|range| range.contains(addr.ip())) {
-                continue;
-            }
-            let query = raw.clone();
-            let options = options.clone();
-            pending.spawn(async move {
-                let mut reply = local_exchange_packet(NameServerNet::Udp, addr, &query, options.as_ref()).await.ok()?;
-                if reply.get(..2) != query.get(..2) { return None; }
-                if reply.get(2).is_some_and(|flags| flags & 2 != 0) {
-                    reply = local_exchange_packet(NameServerNet::Tcp, addr, &query, options.as_ref()).await.ok()?;
-                }
-                let message = parse_message(&reply).ok()?;
-                (reply.get(..2) == query.get(..2) && message.completes_upstream_race()).then_some(reply)
-            });
-        }
-        while let Some(result) = pending.join_next().await {
-            if let Ok(Some(reply)) = result { return Some(reply); }
-        }
-        None
+        let servers = servers.iter().copied().filter(|addr| {
+            Some(*addr) != self.resolver.listen
+                && !self.resolver.fake_ranges.iter().flatten().any(|range| range.contains(addr.ip()))
+        });
+        query_local_resolvers(servers, interface, raw).await
     }
 
     async fn stream_for(
@@ -4312,6 +4330,75 @@ async fn framed_round_trip(stream: &mut RouteStreamBox, query: &[u8]) -> Result<
         return Err("upstream DNS response ID does not match".to_string());
     }
     Ok(response)
+}
+
+fn ech_query_name(name: &str) -> Result<&str, DnsError> {
+    let name = name.trim_end_matches('.');
+    if name.parse::<IpAddr>().is_ok() || valid_and_split_domain(name).is_err() {
+        return Err(DnsError::Query {
+            name: name.to_owned(),
+            reason: "ECH discovery needs a DNS hostname".to_owned(),
+        });
+    }
+    Ok(name)
+}
+
+fn missing_ech_record(name: &str) -> DnsError {
+    DnsError::Query {
+        name: name.to_owned(),
+        reason: "no ECH config found in HTTPS records".to_owned(),
+    }
+}
+
+/// Use the existing system DNS wire transport when the profile DNS is off.
+pub(crate) async fn resolve_system_ech(name: &str) -> Result<Vec<u8>, DnsError> {
+    let name = ech_query_name(name)?;
+    let raw = build_query(rand::random(), &Question { name: name.to_owned(), qtype: TYPE_HTTPS });
+    let query = async {
+        #[cfg(target_os = "android")]
+        if let Some(result) = system::android::exchange(&raw).await {
+            return result.ok();
+        }
+        static UPLINKS: std::sync::OnceLock<system::Uplinks> = std::sync::OnceLock::new();
+        let servers = UPLINKS.get_or_init(system::Uplinks::default).servers().await;
+        query_local_resolvers(servers, None, &raw).await
+    };
+    let reply = tokio::time::timeout(DNS_TIMEOUT, query)
+        .await
+        .map_err(|_| DnsError::Timeout(name.to_owned(), DNS_TIMEOUT))?
+        .ok_or_else(|| missing_ech_record(name))?;
+    if reply.get(..2) != raw.get(..2) {
+        return Err(missing_ech_record(name));
+    }
+    parse_message(&reply).ok()
+        .and_then(|message| ech_record(&message)).ok_or_else(|| missing_ech_record(name))
+}
+
+async fn query_local_resolvers(
+    servers: impl IntoIterator<Item = SocketAddr>,
+    interface: Option<&str>,
+    raw: &[u8],
+) -> Option<Vec<u8>> {
+    let raw: Arc<[u8]> = raw.into();
+    let options = interface.map(interface_options);
+    let mut pending = tokio::task::JoinSet::new();
+    for addr in servers {
+        let query = raw.clone();
+        let options = options.clone();
+        pending.spawn(async move {
+            let mut reply = local_exchange_packet(NameServerNet::Udp, addr, &query, options.as_ref()).await.ok()?;
+            if reply.get(..2) != query.get(..2) { return None; }
+            if reply.get(2).is_some_and(|flags| flags & 2 != 0) {
+                reply = local_exchange_packet(NameServerNet::Tcp, addr, &query, options.as_ref()).await.ok()?;
+            }
+            let message = parse_message(&reply).ok()?;
+            (reply.get(..2) == query.get(..2) && message.completes_upstream_race()).then_some(reply)
+        });
+    }
+    while let Some(result) = pending.join_next().await {
+        if let Ok(Some(reply)) = result { return Some(reply); }
+    }
+    None
 }
 
 /// Query a discovered DNS endpoint, optionally on its configured interface.

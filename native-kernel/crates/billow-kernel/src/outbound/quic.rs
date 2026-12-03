@@ -1535,11 +1535,12 @@ pub(crate) async fn connect_via(
     timeout: Duration,
     hops: &[&crate::proxies::Proxy],
 ) -> Result<(Connection, Endpoint), DialError> {
-    let crypto = client_crypto(settings, tls, options)?;
+    let crypto = client_crypto(server, settings, tls, options).await?;
     connect_crypto_via(server, address, port, settings, options, timeout, crypto, tls, hops).await
 }
 
-fn client_crypto(
+async fn client_crypto(
+    server: &str,
     settings: &TlsSettings,
     tls: &ClientTls,
     options: &QuicOptions,
@@ -1553,7 +1554,8 @@ fn client_crypto(
             ),
         });
     }
-    let rustls_config = tls::quic_client_config(settings, tls, &options.alpn, !options.disable_sni)
+    let rustls_config = tls::quic_client_config_for(server, settings, tls, &options.alpn, !options.disable_sni)
+        .await
         .map_err(|source| DialError::Handshake {
             protocol: "quic tls",
             source,
@@ -1752,7 +1754,7 @@ pub async fn connect_over_socket(
     options: &QuicOptions,
     timeout: Duration,
 ) -> Result<(Connection, Endpoint), DialError> {
-    let crypto = client_crypto(settings, tls, options)?;
+    let crypto = client_crypto(server, settings, tls, options).await?;
     connect_with_socket(socket, target, server, settings, options, timeout, crypto).await
 }
 
@@ -1765,7 +1767,7 @@ pub(super) async fn connect_over_relay(
     options: &QuicOptions,
     timeout: Duration,
 ) -> Result<(Connection, Endpoint), DialError> {
-    let crypto = client_crypto(settings, tls, options)?;
+    let crypto = client_crypto(server, settings, tls, options).await?;
     association.bind_peer(target);
     let socket = Arc::new(RelayedSocket::new(target, association, timeout, false));
     connect_with_async_socket(socket, target, server, settings, options, timeout, crypto, target.port())

@@ -703,7 +703,7 @@
       "command": "tool/kernel-compat/peer-tests.sh",
       "result": "50 passed, 0 failed, 0 ignored (mihomo_peers)",
       "log": "tool/kernel-compat/evidence/protocol-peers-run.log",
-      "note": "The peer-tests.sh matrix has 50 cases after the T13-A3 sudoku removal (4 shadowquic, 5 mieru). The stream-repair case tests/shadowquic_stream.rs::udp_over_stream_reopens_a_stopped_uni_stream_and_control is part of the default cargo suite and uses a controlled quinn peer."
+      "note": "The peer-tests.sh matrix has 50 cases after the T13-A3 sudoku removal (4 shadowquic, 5 mieru). The stream-repair case tests/quic_peers/shadowquic_stream.rs::udp_over_stream_reopens_a_stopped_uni_stream_and_control is part of the default cargo suite and uses a controlled quinn peer."
     },
     "dependencyDecision": "No JLS crate is in the offline cargo cache. T15 implements the JLS AES-256-GCM random seal in src/outbound/jls.rs from the locked jls-tls behaviour; the Go package is used only as a vector generator in tool/kernel-compat/peers/shadowquic-jls-vectors. quinn-proto and typenum became direct dependencies (already in the lockfile) for the Session wrapper and the 32-byte GCM nonce. No GPL code was copied.",
     "gaps": [

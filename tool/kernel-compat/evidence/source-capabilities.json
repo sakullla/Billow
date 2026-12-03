@@ -3690,7 +3690,8 @@
           "client-fingerprint (approximation: closest rustls profile, counted as residual)",
           "mkcp-opts",
           "mekya-opts",
-          "tlsmirror-opts (primary-key)"
+          "tlsmirror-opts (primary-key)",
+          "ech-opts"
         ],
         "udp": "implemented: `command 2` UDP with one record per datagram, plus packet-addr (magic destination) and XUDP (mux frames); plain `command 2` opens one association per destination (pinned packet conn), and the server connection honours the TCP `dialer-proxy` chain; tested against the pinned vmess listener",
         "notImplemented": [
@@ -3702,7 +3703,6 @@
           "h2-opts",
           "xhttp-opts",
           "reality-opts",
-          "ech-opts",
           "shadow-tls-opts",
           "restls-opts",
           "jls-opts"
@@ -3729,7 +3729,9 @@
           "tests/mihomo_peers.rs::vmess_over_mekya_reaches_the_receiving_side_through_mihomo",
           "tests/mihomo_peers.rs::vmess_over_tlsmirror_reaches_the_receiving_side_through_mihomo",
           "src/outbound/tlsmirror.rs::tests::xor_nonce_encryptor_and_decryptor_share_the_counter",
-          "src/outbound/tlsmirror.rs::tests::primary_key_decodes_standard_base64"
+          "src/outbound/tlsmirror.rs::tests::primary_key_decodes_standard_base64",
+          "tests/mihomo_peers.rs::anytls_uses_ech_discovery_and_refuses_an_unaccepted_config",
+          "tool/kernel-compat/evidence/2026-12-04-ech-client.json"
         ],
         "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name).",
         "reason": " `network: mkcp`/`kcp` (KCP over UDP, seed AES-128-GCM or FNV-1a auth and all six camouflage headers) and `network: mekya` (KCP over HTTP/2 bundle requests; `mekya-opts` including nested `kcp`) are implemented; `tlsmirror-opts` is implemented as the pinned carrier-TLS + hidden AES-GCM record layer (primary-key; TLS 1.3; padding/enrollment/traffic-generation extras stay named)."
@@ -4365,7 +4367,8 @@
           "ws-headers",
           "udp (XUDP default, packet-addr via packet-encoding)",
           "packet-encoding: packetaddr|packet|xudp",
-          "client-fingerprint (approximation: closest rustls profile, counted as residual)"
+          "client-fingerprint (approximation: closest rustls profile, counted as residual)",
+          "ech-opts"
         ],
         "udp": "implemented: `udp: true` uses XUDP by default (pinned `NewVless`), `packet-encoding: packetaddr|packet` selects packet-addr framing; tested against the pinned vless listener (XUDP and packet-addr)",
         "notImplemented": [
@@ -4374,11 +4377,11 @@
           "h2-opts",
           "xhttp-opts",
           "reality-opts",
-          "ech-opts",
           "shadow-tls-opts",
           "restls-opts",
           "jls-opts",
-          "flow (xtls-rprx-vision)"
+          "flow (xtls-rprx-vision)",
+          "ech-opts with REALITY"
         ],
         "evidence": [
           "tests/protocols.rs::vless_over_tls_sends_uuid_target_and_payload",
@@ -4393,9 +4396,11 @@
           "tests/protocols.rs::name_cert_verify_checks_the_configured_name",
           "tests/config.rs::t30_datagram_and_fingerprint_options_are_accepted",
           "tests/mihomo_peers.rs::vless_udp_xudp_reaches_the_echo_through_mihomo",
-          "tests/mihomo_peers.rs::vless_udp_packet_addr_reaches_the_echo_through_mihomo"
+          "tests/mihomo_peers.rs::vless_udp_packet_addr_reaches_the_echo_through_mihomo",
+          "tests/mihomo_peers.rs::anytls_uses_ech_discovery_and_refuses_an_unaccepted_config",
+          "tool/kernel-compat/evidence/2026-12-04-ech-client.json"
         ],
-        "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). `ws-headers` is declared by the pinned VlessOption but never read (WSOpts.Headers is the applied map), so it is accepted as the same inert key."
+        "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). `ws-headers` is declared by the pinned VlessOption but never read (WSOpts.Headers is the applied map), so it is accepted as the same inert key. ECH cannot be combined with REALITY."
       }
     },
     {
@@ -4861,17 +4866,18 @@
           "private-key",
           "shadow-tls-opts (version 1/2 implemented; version 3 rejected by name)",
           "jls-opts (shared T31 JLS client)",
-          "client-fingerprint (rustls approximation)"
+          "client-fingerprint (rustls approximation)",
+          "ech-opts"
         ],
         "udp": "implemented: command 3 over TLS with `addr|length|CRLF|payload` frames; the server connection is established through the `dialer-proxy` chain exactly like TCP (one socks5 hop)",
         "ssOptsCipherNamedRejections": "Pinned `core.PickCipher` accepts 21 method names for `ss-opts.method`: the five implemented AEADs, `chacha8-ietf-poly1305`, `xchacha8-ietf-poly1305`, `aes-128/192/256-ccm`, the ten shadowstream ciphers and the `DUMMY` passthrough. The other 16 are rejected by name: chacha8-ietf-poly1305, xchacha8-ietf-poly1305, aes-128/192/256-ccm, shadowstream (aes-128/192/256-ctr, aes-128/192/256-cfb, rc4-md5, chacha20-ietf, xchacha20, chacha20) and `DUMMY` (case-insensitive). `core.PickCipher` also rejects rabbit128-poly1305, aes-128/256-gcm-siv, aegis-128l, aegis-256, aez-384, deoxys-ii-256-128, lea-128/192/256-gcm, ascon128 and ascon128a (`mihomo -t` reports `cipher not supported` for each), as well as `none` and the six 2022-blake3-* methods; this kernel rejects those too. The full value matrix is in evidence/t28-option-parity.{md,json}.",
         "notImplemented": [
           "grpc-opts",
           "reality-opts",
-          "ech-opts",
           "restls-opts",
           "ws-opts.v2ray-http-upgrade-fast-open",
-          "ws early data"
+          "ws early data",
+          "ech-opts with ShadowTLS or JLS"
         ],
         "evidence": [
           "tests/protocols.rs::trojan_outbound_over_tls_sends_hash_command_address_and_payload",
@@ -4888,9 +4894,11 @@
           "tests/protocols.rs::name_cert_verify_checks_the_configured_name",
           "tests/mihomo_peers.rs::trojan_over_jls_reaches_the_receiving_side_through_mihomo",
           "tests/mihomo_peers.rs::trojan_over_shadow_tls_v2_reaches_the_receiving_side_through_mihomo",
-          "tests/config.rs::trojan_shadow_tls_jls_and_client_fingerprint_load"
+          "tests/config.rs::trojan_shadow_tls_jls_and_client_fingerprint_load",
+          "tests/mihomo_peers.rs::anytls_uses_ech_discovery_and_refuses_an_unaccepted_config",
+          "tool/kernel-compat/evidence/2026-12-04-ech-client.json"
         ],
-        "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). T33: shadow-tls-opts/jls-opts reuse the T31 anytls security layer (parse_tls_security, shadow_tls::wrap, tls_io::connect_jls) and are verified against the pinned trojan listener with jls-config and shadow-tls; client-fingerprint is the T30 rustls approximation.",
+        "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). T33: shadow-tls-opts/jls-opts reuse the T31 anytls security layer (parse_tls_security, shadow_tls::wrap, tls_io::connect_jls) and are verified against the pinned trojan listener with jls-config and shadow-tls; client-fingerprint is the T30 rustls approximation. ECH cannot be combined with ShadowTLS or JLS.",
         "reason": "T28 adds `ss-opts` (a bare Shadowsocks AEAD layer over the TLS/WS stream, method/password validated; AES-128-GCM, AES-192-GCM, AES-256-GCM, CHACHA20-IETF-POLY1305 and XCHACHA20-IETF-POLY1305 are implemented). The other 16 names `core.PickCipher` accepts, including `DUMMY`, are rejected by name and enumerated in evidence/t28-option-parity.{md,json}; the 12 legacy AEAD names it no longer accepts are rejected by both engines. The remaining named gaps are the uTLS fingerprint, ECH/REALITY/ShadowTLS/Restls/JLS handshakes and the gRPC transport."
       }
     },
@@ -5121,12 +5129,10 @@
           "sni",
           "tfo",
           "up",
-          "up-speed"
-        ],
-        "udp": "implemented: the pinned Hysteria v1 `udp=1` session (one bidi stream for the session id, QUIC datagrams for session|host|port|msg/frag|data) in the mixed and TUN paths; enabled like the pinned outbound, with server-assigned association IDs demultiplexed on a shared carrier",
-        "notImplemented": [
+          "up-speed",
           "ech-opts"
         ],
+        "udp": "implemented: the pinned Hysteria v1 `udp=1` session (one bidi stream for the session id, QUIC datagrams for session|host|port|msg/frag|data) in the mixed and TUN paths; enabled like the pinned outbound, with server-assigned association IDs demultiplexed on a shared carrier",
         "evidence": [
           "src/outbound/hysteria.rs::tests::base64_matches_the_standard_alphabet",
           "src/outbound/hysteria.rs::tests::speed_validation_matches_the_pinned_regex",
@@ -5146,7 +5152,9 @@
           "tool/kernel-compat/evidence/2026-12-04-hysteria1-pool-and-rate.json",
           "tests/config.rs::quic_tcp_and_udp_dialer_chains_load",
           "src/outbound/udp.rs::tests::quic_tcp_exits_require_a_packet_capable_dialer",
-          "tool/kernel-compat/evidence/2026-12-04-quic-dialer-chains.json"
+          "tool/kernel-compat/evidence/2026-12-04-quic-dialer-chains.json",
+          "tests/mihomo_peers.rs::hysteria2_outbound_reaches_the_receiving_side_through_mihomo",
+          "tool/kernel-compat/evidence/2026-12-04-ech-client.json"
         ],
         "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). T32: the pinned v1.19.34 binary has no Hysteria v1 listener, so the transport features are verified by the pinned Go XPlus algorithm (frames generated and cross-checked with the pinned `Deobfuscate`), the local protocol peer for TCP, and load tests; no end-to-end pinned v1 listener exists; the UDP session is covered by a local protocol peer and TUN/mixed execution tests instead. The controlled Go listener uses the pinned Mihomo Hysteria codec to compare both clients on the same delayed loopback link."
       }
@@ -5407,7 +5415,7 @@
       ],
       "rustMapping": {
         "status": "partial",
-        "reason": "Hysteria2 over QUIC: HTTP/3 authentication (`/auth`, status 233), one TCP stream per session with the 0x401 request frame and a response parsed on the first read. Concurrent TCP and UDP sessions share an authenticated carrier for the same outbound and route. UDP replies are dispatched by session ID, without copying unfragmented payloads into intermediate buffers. QUIC tuning includes BBR with `cwnd` as the initial window (pinned default 32 packets), the initial/max stream/connection receive windows mapped to quinn, `up` as a Brutal sender with the pinned window and ACK-rate formulas plus QUIC send pacing. After HTTP/3 authentication, a positive `Hysteria-CC-RX` caps the local upload rate, and `auto` keeps BBR, `bbr-profile` mapped to the BBR initial window (quinn has no profile selector; the profile now takes precedence over `cwnd`), `udp-mtu` mapped to the QUIC initial path MTU, Salamander and Gecko obfuscation, `ports`/`hop-interval` port hopping on a wrapped `quinn::AsyncUdpSocket`, and the realm rendezvous client (HTTP control `/connect`, STUN discovery, HYRLMv1 hole punching, then QUIC over the punched socket). The realm control TLS block keeps its `fingerprint` (SHA-256 certificate DER pin, enforced even with `skip-cert-verify`) and presents `certificate`/`private-key` as the control mTLS identity; both are validated at load, and `realm-opts` with a non-empty `ports` pool is the pinned `realm and port hopping are mutually exclusive` error. UDP is implemented as the pinned QUIC datagram session (`udp.rs::Hysteria2Udp`: session/packet/fragment header, `host:port` address field, fragmentation at `udp-mtu`, packet-id reassembly with the pinned 10 s age on incomplete messages) and is relayed on both the mixed SOCKS5 and TUN paths; the pinned outbound enables UDP unconditionally, so `udp: true|false` is a tolerated no-op. The QUIC server connection can use packet-capable `dialer-proxy` hops for TCP and UDP traffic. Port hopping changes only the destination port on the existing socket or UDP association. A multi-port pool requires an addressed relay; plain VMess UDP and Gost Relay are bound to one destination. Realm supports direct connections and dialer-proxy routes whose UDP relay supports different destinations. STUN discovery, hole punching, and QUIC share the same UDP association, while the control request uses TCP through the selected dialer, with HTTP/1.1 or HTTP/2 over TLS. `ech-opts` stays rejected by name, unchanged from T30.",
+        "reason": "Hysteria2 over QUIC: HTTP/3 authentication (`/auth`, status 233), one TCP stream per session with the 0x401 request frame and a response parsed on the first read. Concurrent TCP and UDP sessions share an authenticated carrier for the same outbound and route. UDP replies are dispatched by session ID, without copying unfragmented payloads into intermediate buffers. QUIC tuning includes BBR with `cwnd` as the initial window (pinned default 32 packets), the initial/max stream/connection receive windows mapped to quinn, `up` as a Brutal sender with the pinned window and ACK-rate formulas plus QUIC send pacing. After HTTP/3 authentication, a positive `Hysteria-CC-RX` caps the local upload rate, and `auto` keeps BBR, `bbr-profile` mapped to the BBR initial window (quinn has no profile selector; the profile now takes precedence over `cwnd`), `udp-mtu` mapped to the QUIC initial path MTU, Salamander and Gecko obfuscation, `ports`/`hop-interval` port hopping on a wrapped `quinn::AsyncUdpSocket`, and the realm rendezvous client (HTTP control `/connect`, STUN discovery, HYRLMv1 hole punching, then QUIC over the punched socket). The realm control TLS block keeps its `fingerprint` (SHA-256 certificate DER pin, enforced even with `skip-cert-verify`) and presents `certificate`/`private-key` as the control mTLS identity; both are validated at load, and `realm-opts` with a non-empty `ports` pool is the pinned `realm and port hopping are mutually exclusive` error. UDP is implemented as the pinned QUIC datagram session (`udp.rs::Hysteria2Udp`: session/packet/fragment header, `host:port` address field, fragmentation at `udp-mtu`, packet-id reassembly with the pinned 10 s age on incomplete messages) and is relayed on both the mixed SOCKS5 and TUN paths; the pinned outbound enables UDP unconditionally, so `udp: true|false` is a tolerated no-op. The QUIC server connection can use packet-capable `dialer-proxy` hops for TCP and UDP traffic. Port hopping changes only the destination port on the existing socket or UDP association. A multi-port pool requires an addressed relay; plain VMess UDP and Gost Relay are bound to one destination. Realm supports direct connections and dialer-proxy routes whose UDP relay supports different destinations. STUN discovery, hole punching, and QUIC share the same UDP association, while the control request uses TCP through the selected dialer, with HTTP/1.1 or HTTP/2 over TLS. `ech-opts` uses TLS 1.3 and requires server acceptance.",
         "options": [
           "server",
           "port",
@@ -5442,12 +5450,10 @@
           "obfs: salamander",
           "up (Brutal)",
           "obfs: gecko",
-          "udp"
-        ],
-        "udp": "Addressed Hysteria2 QUIC datagram sessions (mixed SOCKS5 and TUN). The server must enable UDP in its HTTP/3 authentication response and negotiate QUIC datagrams.",
-        "notImplemented": [
+          "udp",
           "ech-opts"
         ],
+        "udp": "Addressed Hysteria2 QUIC datagram sessions (mixed SOCKS5 and TUN). The server must enable UDP in its HTTP/3 authentication response and negotiate QUIC datagrams.",
         "evidence": [
           "src/outbound/h3.rs::tests::varint_round_trip",
           "src/outbound/h3.rs::tests::field_section_round_trip_with_literals",
@@ -5471,22 +5477,21 @@
           "tests/mihomo_peers.rs::hysteria2_gecko_obfs_reaches_the_receiving_side_through_mihomo",
           "tool/kernel-compat/evidence/2026-12-04-hysteria2-upload-rate.json",
           "tests/mihomo_peers.rs::hysteria2_realm_carries_tcp_and_udp_through_a_socks5_hop",
-          "tests/mihomo_peers.rs::hysteria2_realm_enforces_the_control_certificate_pin",
-          "tests/mihomo_peers.rs::hysteria2_realm_requires_the_configured_control_client_certificate",
+          "tests/mihomo_peers.rs::hysteria2_realm_enforces_control_pin_and_client_certificate",
           "tests/quic_peers.rs::hysteria2_realm_rejects_port_hopping_and_keeps_its_tls_identity",
           "src/outbound/udp.rs::tests::hysteria2_datagram_layout_matches_the_pinned_udpmessage",
           "src/outbound/udp.rs::tests::hysteria2_fragments_reassemble_by_packet_id",
           "src/outbound/udp.rs::tests::hysteria2_authority_round_trips_ipv4_and_ipv6",
-          "tests/config.rs::t31_hysteria2_udp_is_always_enabled_and_a_chain_loads",
           "src/outbound/udp.rs::tests::hysteria2_fragments_expire_incomplete_messages_like_the_pinned_lru",
           "src/outbound/udp.rs::tests::hysteria2_udp_through_a_hop_is_a_named_chain_error",
           "tool/kernel-compat/evidence/2026-12-04-hysteria2-pool.json",
           "tests/config.rs::quic_tcp_and_udp_dialer_chains_load",
           "src/outbound/udp.rs::tests::quic_tcp_exits_require_a_packet_capable_dialer",
           "tool/kernel-compat/evidence/2026-12-04-quic-dialer-chains.json",
-          "tests/mihomo_peers.rs::quic_tcp_and_udp_use_an_anytls_dialer"
+          "tests/mihomo_peers.rs::quic_tcp_and_udp_use_an_anytls_dialer",
+          "tool/kernel-compat/evidence/2026-12-04-ech-client.json"
         ],
-        "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name)."
+        "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). Realm ECH applies to the peer QUIC session."
       }
     },
     {
@@ -6124,12 +6129,10 @@
           "udp-over-stream",
           "udp-over-stream-version",
           "udp-relay-mode",
-          "uuid"
-        ],
-        "udp": "Native QUIC datagrams, QUIC uni-stream relay and addressed UDP-over-stream v1/v2 are verified against the pinned TUIC listener. UoT uses one stream per selected outbound for ordinary SOCKS5 UDP traffic. All modes use the configured packet-capable dialer chain.",
-        "notImplemented": [
+          "uuid",
           "ech-opts"
         ],
+        "udp": "Native QUIC datagrams, QUIC uni-stream relay and addressed UDP-over-stream v1/v2 are verified against the pinned TUIC listener. UoT uses one stream per selected outbound for ordinary SOCKS5 UDP traffic. All modes use the configured packet-capable dialer chain.",
         "evidence": [
           "crates/billow-kernel-cli/tests/cli/family.rs::cli_process_tunnels_through_tuic",
           "src/outbound/blake3.rs::tests::chunk_boundaries_follow_the_tree_mode",
@@ -6160,9 +6163,11 @@
           "tests/config.rs::quic_tcp_and_udp_dialer_chains_load",
           "src/outbound/udp.rs::tests::quic_tcp_exits_require_a_packet_capable_dialer",
           "tool/kernel-compat/evidence/2026-12-04-quic-dialer-chains.json",
-          "tests/mihomo_peers.rs::quic_tcp_and_udp_use_an_anytls_dialer"
+          "tests/mihomo_peers.rs::quic_tcp_and_udp_use_an_anytls_dialer",
+          "tests/mihomo_peers.rs::hysteria2_outbound_reaches_the_receiving_side_through_mihomo",
+          "tool/kernel-compat/evidence/2026-12-04-ech-client.json"
         ],
-        "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). T32: BLAKE3 vectors were generated with the pinned `github.com/metacubex/blake3` v0.1.1 module; v4 packet layout (u32 assoc, u16 length) and the 3-byte connect response are covered by the pinned listener tests."
+        "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). T32: BLAKE3 vectors were generated with the pinned `github.com/metacubex/blake3` v0.1.1 module; v4 packet layout (u32 assoc, u16 length) and the 3-byte connect response are covered by the pinned listener tests. ECH requires SNI and cannot be combined with disable-sni."
       }
     },
     {
@@ -6372,7 +6377,7 @@
           "src/outbound/shadowquic/router.rs::tests::pending_packets_are_bounded_and_mapped_to_their_own_association",
           "tool/kernel-compat/evidence/2026-12-04-shadowquic-pool-and-rate.json",
           "tests/mihomo_peers.rs::shadowquic_wrong_password_never_reaches_the_sink",
-          "tests/shadowquic_stream.rs::udp_over_stream_reopens_a_stopped_uni_stream_and_control",
+          "tests/quic_peers/shadowquic_stream.rs::udp_over_stream_reopens_a_stopped_uni_stream_and_control",
           "tool/kernel-compat/evidence/t15-cleanroom.md",
           "tests/config.rs::quic_tcp_and_udp_dialer_chains_load",
           "src/outbound/udp.rs::tests::quic_tcp_exits_require_a_packet_capable_dialer",
@@ -7488,23 +7493,24 @@
           "jls-opts (username, password)",
           "client-fingerprint (approximation: closest rustls profile, counted as residual)",
           "shadow-tls-opts version 1 (password)",
-          "shadow-tls-opts version 2 (password; the pinned default)"
+          "shadow-tls-opts version 2 (password; the pinned default)",
+          "ech-opts"
         ],
-        "udp": "implemented: `udp: true` opens a UoT stream (`sp.v2.udp-over-tcp.arpa`) and frames `u16 length || payload`; one stream per destination (pinned `ListenPacketContext`), the server connection honours the TCP `dialer-proxy` chain, and the idle-session pool honours the reuse knobs; tested against the pinned anytls listener",
+        "udp": "`udp: true` opens an unconnected UoT v2 stream through the TCP dialer-proxy chain. Each frame carries its own address. Ordinary SOCKS5 UDP routing shares a stream for destinations using the same selected outbound, and the idle-session pool follows the configured reuse options.",
         "notImplemented": [
-          "ech-opts",
           "restls-opts",
-          "shadow-tls-opts: version 3"
+          "shadow-tls-opts: version 3",
+          "ech-opts with ShadowTLS or JLS"
         ],
         "evidence": [
-          "tests/mihomo_peers.rs::anytls_outbound_reaches_the_receiving_side_through_mihomo",
+          "tests/mihomo_peers.rs::anytls_uses_ech_discovery_and_refuses_an_unaccepted_config",
           "tests/protocols.rs::custom_ca_roots_are_installed_for_outbound_tls",
           "tests/protocols.rs::basic_dialer_options_are_applied_to_the_proxy_connection",
           "tests/config.rs::t27_tls_identity_options_are_parsed",
           "tests/protocols.rs::fingerprint_pins_the_leaf_certificate",
           "tests/protocols.rs::name_cert_verify_checks_the_configured_name",
-          "tests/mihomo_peers.rs::anytls_udp_uot_reaches_the_echo_through_mihomo",
-          "tests/mihomo_peers.rs::anytls_udp_reaches_two_destinations_from_one_association",
+          "tests/mihomo_peers.rs::anytls_uot_shares_one_stream_between_destinations",
+          "tool/kernel-compat/evidence/2026-12-04-anytls-uot-reuse.json",
           "tests/mihomo_peers.rs::chained_anytls_udp_with_a_dead_hop_never_reaches_the_echo",
           "tests/config.rs::anytls_session_intervals_match_the_pinned_normalisation",
           "src/outbound/jls.rs::tests::tcp_client_seals_the_serialised_client_hello",
@@ -7514,9 +7520,10 @@
           "tests/mihomo_peers.rs::anytls_over_shadow_tls_v1_reaches_the_receiving_side_through_mihomo",
           "tests/mihomo_peers.rs::anytls_over_shadow_tls_v1_with_a_wrong_anytls_password_never_reaches_the_sink",
           "tests/mihomo_peers.rs::anytls_over_shadow_tls_v2_reaches_the_receiving_side_through_mihomo",
-          "src/outbound/shadow_tls.rs::tests::framing_prefixes_the_hmac_and_uses_application_data_records"
+          "src/outbound/shadow_tls.rs::tests::framing_prefixes_the_hmac_and_uses_application_data_records",
+          "tool/kernel-compat/evidence/2026-12-04-ech-client.json"
         ],
-        "notes": "Session reuse follows the pinned `anytls/session.Client`: idle sessions are pooled per outbound, `disable-reuse` closes a session when its stream ends, `min-idle-session`/`idle-session-timeout` bound the sweep, a background ticker runs every `idle-session-check-interval` (started on the first pooled session, aborted with the pool), and intervals/timeouts `<= 5s` are normalised to the pinned 30s. `client-metadata` is sent in the settings frame. A UoT association is opened per destination (the pinned `ListenPacketContext` shape) and its AnyTLS server connection honours the same single-socks5 `dialer-proxy` hop as TCP. `shadow-tls-opts`/`restls-opts`/`jls-opts` remain named rejections: rustls cannot set the uTLS session id / rewrite the ClientHello+ServerHello random those modes need. `client-fingerprint` is applied as the closest rustls profile (browser key-exchange list); extension order/ciphers are not reproduced, so the 4 family rows are approximations counted as residuals, never byte parity. BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name).",
+        "notes": "Session reuse follows the pinned `anytls/session.Client`: idle sessions are pooled per outbound, `disable-reuse` closes a session when its stream ends, `min-idle-session`/`idle-session-timeout` bound the sweep, a background ticker runs every `idle-session-check-interval` (started on the first pooled session, aborted with the pool), and intervals/timeouts `<= 5s` are normalised to the pinned 30s. `client-metadata` is sent in the settings frame. A UoT association is opened per destination (the pinned `ListenPacketContext` shape) and its AnyTLS server connection honours the same single-socks5 `dialer-proxy` hop as TCP. `shadow-tls-opts`/`restls-opts`/`jls-opts` remain named rejections: rustls cannot set the uTLS session id / rewrite the ClientHello+ServerHello random those modes need. `client-fingerprint` is applied as the closest rustls profile (browser key-exchange list); extension order/ciphers are not reproduced, so the 4 family rows are approximations counted as residuals, never byte parity. BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). ECH cannot be combined with ShadowTLS or JLS.",
         "security": "implemented for jls-opts and shadow-tls-opts versions 1 and 2: the JLS ClientHello/ServerHello random is sealed and verified over a TCP rustls session built from the recorded-random provider (`src/outbound/jls.rs::tcp_client`, `src/outbound/tls_io.rs`), ShadowTLS v1 runs the TLS 1.2 camouflage handshake and then hands the raw stream back (pinned `serverV1` splices raw traffic), and ShadowTLS v2 frames `HMAC-SHA1(read bytes)[..8]` inside the first TLS application-data record with TLS 1.3 session tickets disabled so the pinned server's write hash boundary matches. All three are verified end to end against the pinned anytls listener (`jls-config`/`shadow-tls` inbound blocks). ShadowTLS v3 stays a named rejection: the account lives in the ClientHello session id and the post-handshake records chain HMAC/kdf state, but rustls generates the session id internally (rewriting it invalidates the transcript). Restls stays a named rejection because it rewrites TLS handshake bytes rustls has already authenticated."
       }
     },
@@ -8245,7 +8252,8 @@
           "certificate",
           "private-key",
           "udp (the `_udp2` h2 packet stream)",
-          "client-fingerprint (rustls approximation)"
+          "client-fingerprint (rustls approximation)",
+          "ech-opts"
         ],
         "udp": "implemented: `udp: true` opens the pinned `_udp2` h2 packet stream (u32 length | source 16+2 | destination 16+2 | app name | payload, replies without the app name); one association serves every destination and a non-IP destination is resolved first, as the pinned ResolveUDP does",
         "notImplemented": [
@@ -8256,8 +8264,7 @@
           "max-streams",
           "congestion-controller",
           "cwnd",
-          "bbr-profile",
-          "ech-opts"
+          "bbr-profile"
         ],
         "evidence": [
           "tests/mihomo_peers.rs::trusttunnel_outbound_reaches_the_receiving_side_through_mihomo",
@@ -8269,7 +8276,9 @@
           "tests/protocols.rs::name_cert_verify_checks_the_configured_name",
           "tests/mihomo_peers.rs::trusttunnel_udp_reaches_the_echo_through_mihomo",
           "src/outbound/trusttunnel.rs::tests::udp_packet_framing_matches_the_pinned_layout",
-          "tests/config.rs::trusttunnel_options_are_strict"
+          "tests/config.rs::trusttunnel_options_are_strict",
+          "tests/mihomo_peers.rs::anytls_uses_ech_discovery_and_refuses_an_unaccepted_config",
+          "tool/kernel-compat/evidence/2026-12-04-ech-client.json"
         ],
         "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). T33: the `_udp2` packet stream is implemented and verified against the pinned trusttunnel listener with `network: [tcp, udp]`; client-fingerprint is the T30 rustls approximation. A dialer-proxy chain loads but the UDP association refuses it by name (the TCP transport refuses the chained exit at dial time)."
       }

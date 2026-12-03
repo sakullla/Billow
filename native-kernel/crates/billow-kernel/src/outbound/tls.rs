@@ -14,7 +14,7 @@ use std::io;
 use std::sync::Arc;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::client::WebPkiServerVerifier;
+use rustls::client::{EchMode, WebPkiServerVerifier};
 use rustls::crypto::{ring, CryptoProvider};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
@@ -418,7 +418,8 @@ pub fn client_config(
     settings: &TlsSettings,
     tls: &ClientTls,
 ) -> io::Result<Arc<ClientConfig>> {
-    client_config_with(settings, tls, &settings.alpn, Versions::Any, true, true)
+    let ech = inline_ech_mode(settings)?;
+    client_config_with(settings, tls, &settings.alpn, Versions::Any, true, true, ech)
 }
 
 /// ShadowTLS v2's camouflage handshake. TLS 1.3 session tickets would be
@@ -433,7 +434,7 @@ pub fn shadow_tls_client_config(
     settings: &TlsSettings,
     tls: &ClientTls,
 ) -> io::Result<Arc<ClientConfig>> {
-    client_config_with(settings, tls, &settings.alpn, Versions::Any, true, false)
+    client_config_with(settings, tls, &settings.alpn, Versions::Any, true, false, None)
 }
 
 /// TLS client configuration for a QUIC handshake: QUIC requires TLS 1.3 and a
@@ -445,7 +446,19 @@ pub fn quic_client_config(
     alpn: &[String],
     enable_sni: bool,
 ) -> io::Result<Arc<ClientConfig>> {
-    client_config_with(settings, tls, alpn, Versions::Tls13Only, enable_sni, true)
+    let ech = inline_ech_mode(settings)?;
+    client_config_with(settings, tls, alpn, Versions::Tls13Only, enable_sni, true, ech)
+}
+
+pub(super) async fn quic_client_config_for(
+    server: &str,
+    settings: &TlsSettings,
+    tls: &ClientTls,
+    alpn: &[String],
+    enable_sni: bool,
+) -> io::Result<Arc<ClientConfig>> {
+    let ech = ech_mode(server, settings).await?;
+    client_config_with(settings, tls, alpn, Versions::Tls13Only, enable_sni, true, ech)
 }
 
 /// ShadowQUIC's JLS client configuration: TLS 1.3 only, the recorded-random
@@ -542,7 +555,27 @@ pub fn client_config_tls12(
     settings: &TlsSettings,
     tls: &ClientTls,
 ) -> io::Result<Arc<ClientConfig>> {
-    client_config_with(settings, tls, &settings.alpn, Versions::Tls12Only, true, true)
+    client_config_with(settings, tls, &settings.alpn, Versions::Tls12Only, true, true, None)
+}
+
+async fn ech_mode(server: &str, settings: &TlsSettings) -> io::Result<Option<EchMode>> {
+    let Some(options) = &settings.ech else {
+        return Ok(None);
+    };
+    let name = settings.sni.as_deref().unwrap_or(server);
+    // DNS discovery can run through another proxy. Keep the lookup state
+    // out of ordinary TLS handshakes and out of stacked proxy futures.
+    Box::pin(super::tls_ech::resolve_mode(options, name)).await.map(Some)
+}
+
+fn inline_ech_mode(settings: &TlsSettings) -> io::Result<Option<EchMode>> {
+    match &settings.ech {
+        Some(crate::proxies::EchSettings::Inline(bytes)) => super::tls_ech::inline_mode(bytes).map(Some),
+        Some(crate::proxies::EchSettings::Dns(_)) => {
+            Err(io::Error::new(io::ErrorKind::InvalidInput, "ECH discovery requires a server name"))
+        }
+        None => Ok(None),
+    }
 }
 
 fn client_config_with(
@@ -552,17 +585,24 @@ fn client_config_with(
     versions: Versions,
     enable_sni: bool,
     resumption: bool,
+    ech: Option<EchMode>,
 ) -> io::Result<Arc<ClientConfig>> {
     let provider = provider_for(settings.client_fingerprint.as_deref());
     let builder = ClientConfig::builder_with_provider(provider.clone());
-    let builder = match versions {
-        Versions::Any => builder
+    let builder = match (ech, versions) {
+        (Some(ech), _) if enable_sni && versions != Versions::Tls12Only => {
+            builder.with_ech(ech).map_err(io::Error::other)?
+        }
+        (Some(_), _) => {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "ECH requires TLS 1.3 and SNI"));
+        }
+        (None, Versions::Any) => builder
             .with_safe_default_protocol_versions()
             .map_err(io::Error::other)?,
-        Versions::Tls13Only => builder
+        (None, Versions::Tls13Only) => builder
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(io::Error::other)?,
-        Versions::Tls12Only => builder
+        (None, Versions::Tls12Only) => builder
             .with_protocol_versions(&[&rustls::version::TLS12])
             .map_err(io::Error::other)?,
     };
@@ -639,7 +679,8 @@ where
             format!("invalid TLS server name '{name}': {e}"),
         )
     })?;
-    let config = client_config(settings, tls)?;
+    let ech = ech_mode(server, settings).await?;
+    let config = client_config_with(settings, tls, &settings.alpn, Versions::Any, true, true, ech)?;
     tokio_rustls::TlsConnector::from(config)
         .connect(server_name, stream)
         .await

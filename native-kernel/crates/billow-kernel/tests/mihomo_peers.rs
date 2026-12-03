@@ -1375,27 +1375,79 @@ fn vless_wrong_uuid_never_reaches_the_sink() {
     });
 }
 
+fn make_ech_keys(test: &str) -> Option<(String, String)> {
+    let Some(mihomo) = mihomo_bin() else {
+        skip(test, "set KC_MIHOMO_BIN to the pinned Mihomo binary");
+        return None;
+    };
+    let output = Command::new(mihomo)
+        .args(["generate", "ech-keypair", "public-ech.example"])
+        .output().expect("generate pinned ECH pair");
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    let (config, private) = text.split_once("\nKey: ").expect("ECH key output");
+    // Keep the fixture's CERT/KEY path substitution out of the quoted PEM.
+    let pem = format!("{}\n", private.trim_end());
+    let key = serde_json::to_string(&pem).unwrap().replace("KEY", r"\u004bEY");
+    Some((config.strip_prefix("Config: ").unwrap().to_owned(), key))
+}
+
+fn serve_ech_query(socket: std::net::UdpSocket, config: String) {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut packet = [0u8; 512];
+    let (read, source) = socket.recv_from(&mut packet).expect("proxy DNS sees the HTTPS query");
+    let question = b"\x0bech-resolve\x07example\0\0\x41\0\x01";
+    assert_eq!(&packet[12..read], question);
+    let config = STANDARD.decode(config).unwrap();
+    let mut answer = packet[..read].to_vec();
+    answer[2..4].copy_from_slice(&[0x81, 0x80]);
+    answer[6..8].copy_from_slice(&[0, 1]);
+    // HTTPS answer for the question name: priority 1, target '.', SvcParam
+    // key 5 is the binary ECHConfigList.
+    answer.extend_from_slice(&[0xc0, 0x0c, 0, 65, 0, 1, 0, 0, 0, 60]);
+    answer.extend_from_slice(&(7 + config.len() as u16).to_be_bytes());
+    answer.extend_from_slice(&[0, 1, 0, 0, 5]);
+    answer.extend_from_slice(&(config.len() as u16).to_be_bytes());
+    answer.extend_from_slice(&config);
+    socket.send_to(&answer, source).unwrap();
+}
+
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
 #[test]
-fn anytls_outbound_reaches_the_receiving_side_through_mihomo() {
+fn anytls_uses_ech_discovery_and_refuses_an_unaccepted_config() {
+    let Some((config, key)) = make_ech_keys("anytls-ech") else { return };
+    let (wrong, _) = make_ech_keys("anytls-ech").unwrap();
     let port = free_port();
     let listeners = listener(
         "anytls",
         port,
-        &format!(", certificate: CERT, private-key: KEY, users: {{user1: \"{ANYTLS_PASSWORD}\"}}"),
+        &format!(", certificate: CERT, private-key: KEY, ech-key: {key}, users: {{user1: '{ANYTLS_PASSWORD}'}}"),
     );
-    with_peer("anytls", &listeners, |sink, _mihomo, _| {
+    with_peer("anytls-ech", &listeners, |sink, _mihomo, _| {
+        let base = format!(
+            "  - {{name: p0, type: anytls, server: 127.0.0.1, port: {port}, password: '{ANYTLS_PASSWORD}', sni: localhost, skip-cert-verify: true,"
+        );
+        let (rejected, _) = start_kernel(&format!("{base} ech-opts: {{enable: true, config: '{wrong}'}}}}\n"));
+        let target = format!("127.0.0.1:{}", sink.port);
+        let (status, _) = connect(rejected.proxy, &target, b"must-not-arrive");
+        assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
+        expect_not_reached("anytls-ech-rejection", sink);
+
+        let dns = common::bind_loopback_udp();
+        let address = dns.local_addr().unwrap();
+        let query = std::thread::spawn(move || serve_ech_query(dns, config));
         let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: anytls, server: 127.0.0.1, port: {port}, password: \"{ANYTLS_PASSWORD}\", sni: localhost, skip-cert-verify: true}}\n"
+            "{base} ech-opts: {{enable: true, query-server-name: ech-resolve.example}}}}\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: ['rcode://name_error']\n  proxy-server-nameserver: ['udp://{address}']\n"
         ));
-        let marker = "marker-anytls-through-mihomo";
+        let marker = "marker-anytls-ech-through-mihomo";
         let status = connect_while(
-            running.proxy,
-            &format!("127.0.0.1:{}", sink.port),
-            marker.as_bytes(),
-            || expect_marker("anytls", sink, marker),
+            running.proxy, &target, marker.as_bytes(),
+            || expect_marker("anytls-ech", sink, marker),
         );
         assert_eq!(status, "HTTP/1.1 200 Connection Established");
+        query.join().unwrap();
     });
 }
 
@@ -2830,9 +2882,10 @@ const HYSTERIA2_PASSWORD: &str = "hysteria2-listener-secret";
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
 #[test]
 fn hysteria2_outbound_reaches_the_receiving_side_through_mihomo() {
+    let Some((ech, key)) = make_ech_keys("hysteria2-ech") else { return };
     let port = free_port();
     let listeners = format!(
-        "  - {{name: in-hysteria2, type: hysteria2, listen: 127.0.0.1, port: {port}, certificate: CERT, private-key: KEY, users: {{alice: \"{HYSTERIA2_PASSWORD}\"}}}}\n"
+        "  - {{name: in-hysteria2, type: hysteria2, listen: 127.0.0.1, port: {port}, certificate: CERT, private-key: KEY, ech-key: {key}, users: {{alice: \"{HYSTERIA2_PASSWORD}\"}}}}\n"
     );
     // The direct sink stays silent until the application sends its request.
     with_quic_peer_rule(
@@ -2841,7 +2894,7 @@ fn hysteria2_outbound_reaches_the_receiving_side_through_mihomo() {
         "MATCH,sink-direct",
         |sink, _mihomo| {
             let (running, _) = start_kernel(&format!(
-                "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: 1, ports: '{port}', password: \"{HYSTERIA2_PASSWORD}\", skip-cert-verify: true, udp-mtu: 1200}}\n"
+                "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: 1, ports: '{port}', password: \"{HYSTERIA2_PASSWORD}\", sni: localhost, skip-cert-verify: true, udp-mtu: 1200, ech-opts: {{enable: true, config: '{ech}'}}}}\n"
             ));
             let marker = "marker-hysteria2-through-mihomo";
             let payload = format!("{marker}\r\n\r\n");
@@ -3060,39 +3113,13 @@ fn realm_listeners(
 
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
 #[test]
-fn hysteria2_realm_enforces_the_control_certificate_pin() {
+fn hysteria2_realm_enforces_control_pin_and_client_certificate() {
     let Some(certs) = cert_dir() else {
-        skip("hysteria2-realm-pin", "provide openssl or KC_CERT_DIR");
+        skip("hysteria2-realm-control-tls", "provide openssl or KC_CERT_DIR");
         return;
     };
     let pin = certificate_pin(&certs);
     let wrong_pin = "00".repeat(32);
-    let stun_server = common::stun_server();
-    let stun = stun_server.port;
-    let control_port = free_port();
-    let realm_port = free_port();
-    let token = "realm-token";
-    let realm_id = "billow";
-    let listeners = realm_listeners(control_port, realm_port, token, realm_id, stun, "", "");
-    let rule = format!("DST-PORT,{control_port},DIRECT\n  - MATCH,sink-http");
-    with_quic_peer_rule("hysteria2-realm-pin", &listeners, &rule, |sink, mihomo| {
-        wait_realm_registered(mihomo);
-        for (pin, accepted) in [(&wrong_pin, false), (&pin, true)] {
-            let (running, _) = start_kernel(&format!(
-                "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: {realm_port}, password: '{HYSTERIA2_PASSWORD}', skip-cert-verify: true, realm-opts: {{enable: true, server-url: 'https://127.0.0.1:{control_port}', skip-cert-verify: true, fingerprint: '{pin}', token: '{token}', realm-id: '{realm_id}', stun-servers: ['127.0.0.1:{stun}']}}}}\n"
-            ));
-            expect_realm_control_outcome(&running, sink, "hysteria2-realm-pin", accepted);
-        }
-    });
-}
-
-#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
-#[test]
-fn hysteria2_realm_requires_the_configured_control_client_certificate() {
-    let Some(certs) = cert_dir() else {
-        skip("hysteria2-realm-client-cert", "provide openssl or KC_CERT_DIR");
-        return;
-    };
     let stun_server = common::stun_server();
     let stun = stun_server.port;
     let control_port = free_port();
@@ -3110,13 +3137,17 @@ fn hysteria2_realm_requires_the_configured_control_client_certificate() {
         certs.join("key.pem").display(),
     );
     let rule = format!("DST-PORT,{control_port},DIRECT\n  - MATCH,sink-http");
-    with_quic_peer_rule("hysteria2-realm-client-cert", &listeners, &rule, |sink, mihomo| {
+    with_quic_peer_rule("hysteria2-realm-control-tls", &listeners, &rule, |sink, mihomo| {
         wait_realm_registered(mihomo);
-        for (identity, accepted) in [("", false), (identity.as_str(), true)] {
+        for (marker, pin, identity, accepted) in [
+            ("realm-wrong-pin", wrong_pin.as_str(), identity.as_str(), false),
+            ("realm-no-client-cert", pin.as_str(), "", false),
+            ("realm-control-verified", pin.as_str(), identity.as_str(), true),
+        ] {
             let (running, _) = start_kernel(&format!(
-                "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: {realm_port}, password: '{HYSTERIA2_PASSWORD}', skip-cert-verify: true, realm-opts: {{enable: true, server-url: 'https://127.0.0.1:{control_port}', skip-cert-verify: true, token: '{token}', realm-id: '{realm_id}', stun-servers: ['127.0.0.1:{stun}']{identity}}}}}\n"
+                "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: {realm_port}, password: '{HYSTERIA2_PASSWORD}', skip-cert-verify: true, realm-opts: {{enable: true, server-url: 'https://127.0.0.1:{control_port}', skip-cert-verify: true, fingerprint: '{pin}', token: '{token}', realm-id: '{realm_id}', stun-servers: ['127.0.0.1:{stun}']{identity}}}}}\n"
             ));
-            expect_realm_control_outcome(&running, sink, "hysteria2-realm-client-cert", accepted);
+            expect_realm_control_outcome(&running, sink, marker, accepted);
         }
     });
 }

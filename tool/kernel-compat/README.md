@@ -280,6 +280,10 @@ Two checked-in files describe what the Rust kernel does with the pinned version:
   source for both application protocols.
   See [the Realm relay observations](evidence/2026-12-04-hysteria2-realm-dialer.json).
 
+  The ECH comparison checks AnyTLS HTTPS-record discovery and wrong-key
+  rejection, plus inline ECH with Hysteria2. See
+  [the loopback measurements](evidence/2026-12-04-ech-client.json).
+
   T13 removed the first `sudoku` port, an unlabelled GPL-3.0 derivative of the
   pinned `transport/sudoku`, and kept the clean-room `mieru` client.
   `evidence/t13-a3-sudoku-removal.md` records the deletion inventory, the grep

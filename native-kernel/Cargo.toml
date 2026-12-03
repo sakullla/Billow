@@ -46,6 +46,7 @@ salsa20 = "0.10"
 clap = "4"
 h2 = "0.4"
 hkdf = "0.12"
+hpke = { version = "0.12", default-features = false, features = ["alloc", "p256", "p384", "p521", "x25519"] }
 http = "1"
 hmac = "0.12"
 # `/memory` reports the process RSS; `libc` is already in the lockfile through

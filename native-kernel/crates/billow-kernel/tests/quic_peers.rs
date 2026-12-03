@@ -13,6 +13,9 @@
 #[allow(dead_code)]
 mod common;
 
+#[path = "quic_peers/shadowquic_stream.rs"]
+mod shadowquic_stream;
+
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;

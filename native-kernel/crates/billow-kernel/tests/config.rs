@@ -887,17 +887,7 @@ fn every_unimplemented_proxy_option_is_rejected_with_its_field() {
         (
             "trojan",
             "server: 127.0.0.1, port: 1, password: p",
-            "ech-opts: {enable: true}",
-        ),
-        (
-            "trojan",
-            "server: 127.0.0.1, port: 1, password: p",
             "restls-opts: {password: p}",
-        ),
-        (
-            "vless",
-            "server: 127.0.0.1, port: 1, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, tls: true",
-            "ech-opts: {enable: true}",
         ),
         (
             "vless",
@@ -918,11 +908,6 @@ fn every_unimplemented_proxy_option_is_rejected_with_its_field() {
             "vless",
             "server: 127.0.0.1, port: 1, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, tls: true",
             "network: grpc",
-        ),
-        (
-            "anytls",
-            "server: 127.0.0.1, port: 1, password: p",
-            "ech-opts: {enable: true}",
         ),
         (
             "anytls",
@@ -1886,9 +1871,6 @@ fn shadowquic_transport_options_are_parsed_and_jls_gaps_named() {
 }
 
 #[test]
-fn deferred_families_name_their_decision() {}
-
-#[test]
 fn wireguard_accepts_the_pinned_shapes_and_names_its_gaps() {
     const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
     // `peers:` form with the three reserved bytes and a pre-shared key.
@@ -2507,33 +2489,15 @@ fn socks5_udp_is_accepted_with_and_without_a_dialer() {
 }
 
 #[test]
-fn t31_hysteria2_udp_is_always_enabled_and_a_chain_loads() {
-    // The pinned Hysteria2Option has no `udp` field: `udp: true` and
-    // `udp: false` are tolerated no-ops and UDP stays enabled (the outbound
-    // sets `UDP: true` in its Base). Traffic must never be accepted and then
-    // dropped, so both load.
-    for flag in ["udp: true", "udp: false"] {
-        let loaded = load_config(
-            &format!(
-                "proxies:\n  - {{name: q, type: hysteria2, server: 127.0.0.1, port: 8443, password: p, {flag}}}\nrules: ['MATCH,q']\n"
-            ),
-            "t",
-        )
-        .expect("hysteria2 UDP loads");
-        assert!(
-            loaded.config.proxies[0].udp_enabled(),
-            "hysteria2 UDP is unconditionally enabled ({flag})"
-        );
-    }
-}
-
-#[test]
 fn quic_tcp_and_udp_dialer_chains_load() {
     // Fixed references load, including UDP framed on a QUIC stream and
     // mixed stream/packet hops. Runtime validates the selected path.
     for options in [
         "type: hysteria, up: 50 Mbps, down: 50 Mbps, auth-str: p",
         "type: hysteria2, password: p",
+        // The pinned Hysteria2 outbound enables UDP regardless of this field.
+        "type: hysteria2, password: p, udp: true",
+        "type: hysteria2, password: p, udp: false",
         "type: tuic, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, password: p",
         "type: tuic, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, password: p, udp-over-stream: true",
         "type: shadowquic, username: u, password: p, udp-over-stream: true",
@@ -2541,8 +2505,8 @@ fn quic_tcp_and_udp_dialer_chains_load() {
         let yaml = format!(
             "proxies:\n  - {{name: q, {options}, server: 127.0.0.1, port: 443, dialer-proxy: hop}}\n  - {{name: hop, type: socks5, server: 127.0.0.1, port: 1080, dialer-proxy: relay}}\n  - {{name: relay, type: socks5, server: 127.0.0.1, port: 1081}}\nrules: ['MATCH,q']\n"
         );
-        let loaded = load_config(&yaml, "t").expect("QUIC dialer chain loads");
-        assert!(loaded.config.proxies[0].udp_enabled());
+        let loaded = load_config(&yaml, "t").unwrap_or_else(|error| panic!("{options}: {error}"));
+        assert!(loaded.config.proxies[0].udp_enabled(), "{options}");
         assert_eq!(loaded.config.proxies[0].dialer_proxy(), Some("hop"));
         assert_eq!(loaded.config.proxies[1].dialer_proxy(), Some("relay"));
     }

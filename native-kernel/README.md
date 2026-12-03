@@ -299,7 +299,7 @@ native-kernel/
     │                               # protocols (loopback peers), sessions,
     │                               # mihomo_peers (pinned Mihomo),
     │                               # ios_tunnel/android_tunnel (device data planes),
-    │                               # shadowquic_stream (stream/control reopen),
+    │                               # quic_peers (QUIC including ShadowQUIC recovery),
     │                               # wireguard_peer/openvpn_peer (controlled peers),
     │                               # data/shadowquic-jls.txt (locked JLS hello vectors),
     │                               # cli/family args, common/ helpers
@@ -1170,7 +1170,7 @@ payloads are bounded by the path MTU as well as `max-datagram-frame-size`
 `udp-over-stream` carries large packets as `u16`-length frames. A peer-stopped
 uni stream is detected on the next write and reopened; a closed control stream
 is rebuilt with all live target ids re-registered. Both paths are covered by
-`tests/shadowquic_stream.rs` against an independent quinn peer. `quinn-proto` and
+`tests/quic_peers/shadowquic_stream.rs` against an independent quinn peer. `quinn-proto` and
 `typenum` became direct dependencies for the session wrapper and the 32-byte
 GCM nonce; both versions were already in the lockfile (no new download).
 `recv-window-conn`/`recv-window` default to the kernel's T7 budget (512 KiB
@@ -1201,6 +1201,19 @@ records each family at the status the kernel actually reaches: `implemented`,
 `partial` (with the missing options named) or `unimplemented`; none can be
 reported as compatible.
 
+### Encrypted Client Hello
+
+Trojan, VLESS, AnyTLS, VMess, TrustTunnel, Hysteria, Hysteria2 and TUIC
+support `ech-opts: {enable: true}` for TLS 1.3. `config` takes a Base64
+ECHConfigList. With no inline config, the kernel queries HTTPS records
+through the proxy DNS resolver and its TTL cache, or through system DNS
+when profile DNS is disabled. The lookup uses `query-server-name` when set
+and otherwise uses the TLS server name. A missing configuration or a server
+that declines ECH fails the connection. Certificate settings still apply.
+Hysteria2 Realm uses ECH for the peer QUIC connection.
+ShadowTLS, JLS, VLESS REALITY and TUIC `disable-sni` reject their combination
+with ECH.
+
 ### Not implemented
 
 Configuration-plane gaps not claimed by T24 (each is rejected with the key or
@@ -1223,7 +1236,7 @@ pinned `component/wildcard` semantics (case-insensitive).
 Every option a proxy entry contains must be one this kernel honours: the
 loader reads only implemented keys and rejects the rest with the key named.
 With the pinned option tables that means the trojan/vless `smux` block,
-`ech-opts`, `restls-opts`, `reality-opts`, `grpc-opts`,
+`restls-opts`, `reality-opts`, `grpc-opts`,
 `http-opts`, `h2-opts`, `xhttp-opts`, a non-AEAD `ss-opts.method`, `plugin`/`plugin-opts`, ws
 early data and `v2ray-http-upgrade-fast-open`, `client-fingerprint` (accepted as a documented rustls approximation, counted as
 a residual rather than parity), vless `flow`/`reality-opts`/`shadow-tls-opts`/
@@ -1261,7 +1274,7 @@ association releases its ID and sends Dissociate. Device network resets
 close the pools, and the kernel retains at most one idle carrier per pool
 with a 30-second idle lifetime checked every 10 seconds. `reduce-rtt` is parsed because the pinned TUIC
 adapter also never configures `ClientSessionCache`, so its `DialEarly` always
-falls back to a full handshake; `ech-opts` is named. `hysteria` implements
+falls back to a full handshake. `hysteria` implements
 `ports`/`hop-interval` (comma/range expansion, pinned 10 s default,
 destination-port rewriting with reply mapping), `obfs` (XPlus: 16-byte salt +
 SHA-256(key‖salt) XOR), `protocol: wechat[-video]` (the 13-byte header with
@@ -1281,8 +1294,8 @@ server's `Hysteria-CC-RX` response, with BBR on `auto`), `udp` (the pinned QUIC 
 with `udp-mtu` bounding both the initial path MTU and per-message
 fragmentation, and a 10 s age on incomplete fragment reassembly like the
 pinned defragger), and `bbr-profile` (mapped to the BBR initial window, a recorded
-approximation that takes precedence over `cwnd`); `ech-opts` is rejected by
-name. Realm control supports HTTP/1.1 and ALPN HTTP/2. A Realm dialer needs
+approximation that takes precedence over `cwnd`). Realm control supports
+HTTP/1.1 and ALPN HTTP/2. A Realm dialer needs
 TCP and an addressed UDP association that can send to both the STUN server
 and the discovered peer. `mieru` rejects `transport: UDP`,
 `udp: true`, the multiplexing levels (one session per underlay) and
@@ -1363,7 +1376,7 @@ id/key for `auth_aes128_*`/`auth_chain_*`, `obfs-param` the HTTP host/body and
 the TLS SNI). Their
 unimplemented options (`udp: true`, `packet-addr`, `xudp`, `packet-encoding`,
 `global-padding`, `authenticated-length`, `grpc-opts`/`h2-opts`/`http-opts`,
-`reality-opts`/`ech-opts`/`shadow-tls-opts`/`restls-opts`/`jls-opts`,
+`reality-opts`/`shadow-tls-opts`/`restls-opts`/`jls-opts`,
 snell `version: 4-6`/`reuse`/`mode`,
 and the snell obfs `tls` mode) are rejected with the key named. Keys the pinned type does not declare at all
 (`smux`, `ss-opts` on vless, `udp` on http, any unknown name) are ignored, which
@@ -1653,7 +1666,7 @@ group differential runs the same pinned binary with loopback CONNECT nodes:
   at `native-kernel/crates/billow-kernel/tests/data/shadowquic-jls.txt` and
   consumed by `src/outbound/jls.rs::tests::verifies_locked_jls_client_and_server_hellos`
   (a default-suite test; the generator needs `go` and the module cache).
-  `tests/shadowquic_stream.rs` is a default-suite controlled quinn peer that
+  `tests/quic_peers/shadowquic_stream.rs` is a default-suite controlled quinn peer that
   stops a client uni stream and closes the control send half; it proves the
   client reopens the uni stream and rebuilds the control association with the
   live ids. `tool/kernel-compat/peer-tests.sh` runs 66 cases in total (the T17 sudoku

@@ -48,6 +48,7 @@ hex.workspace = true
 poly1305.workspace = true
 salsa20.workspace = true
 hkdf.workspace = true
+hpke.workspace = true
 hmac.workspace = true
 libc.workspace = true
 psl = "2.1"

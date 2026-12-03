@@ -49,6 +49,7 @@ pub(crate) mod quic_pool;
 mod reality;
 mod system_lookup;
 pub mod tls;
+pub(crate) mod tls_ech;
 pub mod tls_io;
 pub mod tlsmirror;
 pub mod trojan;
@@ -588,8 +589,9 @@ tokio::task_local! {
 
 /// Run `future` with `options` as the socket knobs for locally dialled
 /// proxy-server connections.
-pub(crate) async fn with_dialer<F: Future>(options: DialerOptions, future: F) -> F::Output {
-    DIALER.scope(options, future).await
+pub(crate) fn with_dialer<F: Future>(options: DialerOptions, future: F) -> impl Future<Output = F::Output> {
+    // A separate async wrapper also reserves storage for the input future.
+    DIALER.scope(options, future)
 }
 
 tokio::task_local! {

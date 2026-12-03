@@ -268,10 +268,10 @@ struct CertPair {
 }
 
 fn make_cert() -> Option<CertPair> {
-    make_cert_for_days("1")
+    make_cert_with_expired_leaf(false)
 }
 
-fn make_cert_for_days(leaf_days: &str) -> Option<CertPair> {
+fn make_cert_with_expired_leaf(expired: bool) -> Option<CertPair> {
     use std::process::{Command, Stdio};
     static NEXT_CERT: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
@@ -289,15 +289,16 @@ fn make_cert_for_days(leaf_days: &str) -> Option<CertPair> {
     let key_pem = dir.join("server.key");
     let cert_pem = dir.join("server.pem");
     let csr = dir.join("server.csr");
-    let ext = dir.join("server.ext");
+    std::fs::write(dir.join("index.txt"), "").ok()?;
+    std::fs::write(dir.join("serial"), "01\n").ok()?;
     std::fs::write(
-        &ext,
-        "subjectAltName=IP:127.0.0.1,DNS:localhost\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n",
-    )
-    .ok()?;
+        dir.join("leaf.cnf"),
+        "[ca]\ndefault_ca=local\n[local]\ndatabase=index.txt\nserial=serial\nnew_certs_dir=.\ncertificate=ca.pem\nprivate_key=ca.key\ndefault_md=sha256\ndefault_days=1\npolicy=names\nx509_extensions=leaf\n[names]\ncommonName=supplied\n[leaf]\nsubjectAltName=IP:127.0.0.1,DNS:localhost\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n",
+    ).ok()?;
     let openssl = |args: &[&std::ffi::OsStr]| -> bool {
         Command::new("openssl")
             .args(args)
+            .current_dir(&dir)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -331,24 +332,19 @@ fn make_cert_for_days(leaf_days: &str) -> Option<CertPair> {
         csr.as_os_str(),
         "-subj".as_ref(),
         "/CN=localhost".as_ref(),
-    ]) && openssl(&[
-        "x509".as_ref(),
-        "-req".as_ref(),
-        "-in".as_ref(),
-        csr.as_os_str(),
-        "-CA".as_ref(),
-        ca_pem.as_os_str(),
-        "-CAkey".as_ref(),
-        ca_key.as_os_str(),
-        "-CAcreateserial".as_ref(),
-        "-out".as_ref(),
-        cert_pem.as_os_str(),
-        "-days".as_ref(),
-        leaf_days.as_ref(),
-        "-extfile".as_ref(),
-        ext.as_os_str(),
     ]);
-    if !ok {
+    let mut sign = vec![
+        "ca".as_ref(), "-batch".as_ref(), "-notext".as_ref(),
+        "-config".as_ref(), "leaf.cnf".as_ref(), "-in".as_ref(), csr.as_os_str(),
+        "-out".as_ref(), cert_pem.as_os_str(),
+    ];
+    if expired {
+        sign.extend([
+            "-startdate", "20000101000000Z", "-enddate", "20010101000000Z",
+        ].map(std::ffi::OsStr::new));
+    }
+    if !ok || !openssl(&sign) {
+        let _ = std::fs::remove_dir_all(&dir);
         return None;
     }
     Some(CertPair {
@@ -3373,9 +3369,7 @@ async fn proxy_dns_reports_the_expired_doq_server_and_uses_a_configured_alternat
     if std::process::Command::new("openssl").arg("version").output().is_err() {
         return;
     }
-    let cert = make_cert_for_days("0").expect("create short-lived DoQ certificate");
-    // The leaf is valid for just its issuance second. The signing CA stays valid.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    let cert = make_cert_with_expired_leaf(true).expect("create an expired DoQ leaf certificate");
     let mut tls = tls_server_config(&cert);
     tls.alpn_protocols = vec![b"doq".to_vec()];
     let config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));

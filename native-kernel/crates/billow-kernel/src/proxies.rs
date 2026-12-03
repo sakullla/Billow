@@ -121,6 +121,14 @@ pub struct TlsSettings {
     /// and an unknown name keeps the standard handshake, exactly like the
     /// pinned `GetFingerprint` fallback. `None`/`none` is the standard client.
     pub client_fingerprint: Option<String>,
+    pub ech: Option<EchSettings>,
+}
+
+/// Inline ECHConfigList or discovery via an HTTPS DNS record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EchSettings {
+    Inline(std::sync::Arc<[u8]>),
+    Dns(Option<String>),
 }
 
 /// `ip-version` (Mihomo `constant.DNSPrefer`): controls which addresses a
@@ -1106,9 +1114,8 @@ pub struct GostRelayOutbound {
 /// Hysteria2 (`adapter/outbound/hysteria2.go`, `sing-quic/hysteria2`): HTTP/3
 /// authentication then one bidirectional QUIC stream per TCP session, or one
 /// QUIC datagram session for UDP (always enabled, as the pinned outbound sets
-/// `UDP: true`). Port hopping, the Salamander/Gecko obfuscators and realm are
-/// implemented; `ech-opts` is rejected at load, and a `dialer-proxy` chain is
-/// refused by name at dial/association time (never bypassed).
+/// `UDP: true`). Supports port hopping, Salamander/Gecko, Realm, ECH and
+/// packet-capable `dialer-proxy` chains.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hysteria2Outbound {
     pub server: String,
@@ -2143,7 +2150,42 @@ impl<'a> Entry<'a> {
                 })?);
             }
         }
+        if matches!(
+            self.kind.as_str(),
+            "trojan" | "vless" | "anytls" | "vmess" | "trusttunnel" | "hysteria" | "hysteria2" | "tuic"
+        ) {
+            let ech = self.ech_options()?;
+            if tls {
+                settings.ech = ech;
+            }
+        }
         Ok(settings)
+    }
+
+    fn ech_options(&mut self) -> Result<Option<EchSettings>, ConfigError> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+
+        let block = match self.get("ech-opts") {
+            None | Some(serde_yaml::Value::Null) => return Ok(None),
+            Some(serde_yaml::Value::Mapping(block)) => block,
+            Some(_) => return Err(self.invalid("option 'ech-opts' must be a map")),
+        };
+        if !block_bool(self, "ech-opts", block, "enable")? {
+            return Ok(None);
+        }
+        let encoded = block_string(self, "ech-opts", block, "config")?;
+        if !encoded.is_empty() {
+            let encoded = encoded.replace(['\r', '\n'], "");
+            let bytes = STANDARD.decode(encoded).map_err(|error| {
+                self.invalid(format!("option 'ech-opts': config is not base64: {error}"))
+            })?;
+            crate::outbound::tls_ech::inline_mode(&bytes).map_err(|error| {
+                self.invalid(format!("option 'ech-opts': config cannot be used: {error}"))
+            })?;
+            return Ok(Some(EchSettings::Inline(bytes.into())));
+        }
+        let name = block_string(self, "ech-opts", block, "query-server-name")?;
+        Ok(Some(EchSettings::Dns((!name.is_empty()).then_some(name))))
     }
 
     /// `BasicOption` socket options, parsed for every outbound type. They are
@@ -3301,6 +3343,9 @@ fn parse_trojan(entry: &mut Entry<'_>) -> Result<TrojanOutbound, ConfigError> {
     let ss_opts = parse_trojan_ss_opts(entry)?;
     tls_settings.client_fingerprint = entry.client_fingerprint()?;
     let security = parse_tls_security(entry)?;
+    if tls_settings.ech.is_some() && !matches!(security, TlsSecurity::None) {
+        return Err(entry.unsupported("option 'ech-opts' with ShadowTLS or JLS is not implemented"));
+    }
     let dialer_proxy = entry.string("dialer-proxy")?.filter(|s| !s.is_empty());
     let allowed = [
         "dialer-proxy",
@@ -3426,6 +3471,9 @@ fn parse_vless(entry: &mut Entry<'_>) -> Result<VlessOutbound, ConfigError> {
         return Err(entry.unsupported("option 'flow' value 'xtls-rprx-vision' requires TCP with tls: true"));
     }
     if reality.is_some() {
+        if tls_settings.ech.is_some() {
+            return Err(entry.unsupported("option 'ech-opts' with REALITY is not implemented"));
+        }
         if !tls || !matches!(network, VlessNetwork::Tcp) {
             return Err(entry.unsupported("reality-opts requires TCP with tls: true"));
         }
@@ -3576,6 +3624,9 @@ fn parse_anytls(entry: &mut Entry<'_>) -> Result<AnytlsOutbound, ConfigError> {
     let udp = entry.bool("udp")?.unwrap_or(false);
     let client_metadata = entry.string("client-metadata")?.filter(|s| !s.is_empty());
     let security = parse_tls_security(entry)?;
+    if tls_settings.ech.is_some() && !matches!(security, TlsSecurity::None) {
+        return Err(entry.unsupported("option 'ech-opts' with ShadowTLS or JLS is not implemented"));
+    }
     let session_pool = crate::outbound::anytls::AnytlsPool::new(
         idle_session_check_interval,
         idle_session_timeout,
@@ -5365,6 +5416,9 @@ fn parse_tuic(entry: &mut Entry<'_>) -> Result<TuicOutbound, ConfigError> {
     // The pinned client sets both `ServerName = ""` and
     // `InsecureSkipVerify = true` for `disable-sni` (TLS needs one of them).
     if disable_sni {
+        if tls_settings.ech.is_some() {
+            return Err(entry.invalid("option 'ech-opts' requires SNI and cannot use 'disable-sni'"));
+        }
         tls_settings.skip_cert_verify = true;
     }
     let heartbeat_interval = match entry.int("heartbeat-interval")? {

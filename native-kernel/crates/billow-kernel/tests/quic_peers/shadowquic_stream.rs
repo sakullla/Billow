@@ -8,8 +8,6 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,82 +15,11 @@ use billow_kernel::outbound::shadowquic::ShadowQuicUdp;
 use billow_kernel::outbound::tls::{quic_client_config, ClientTls};
 use billow_kernel::outbound::Target;
 use billow_kernel::proxies::TlsSettings;
-use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use rustls::pki_types::CertificateDer;
+use quinn::crypto::rustls::QuicClientConfig;
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
-struct Cert {
-    der: Vec<u8>,
-    key: PathBuf,
-    dir: PathBuf,
-}
-
-impl Drop for Cert {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn make_cert() -> Cert {
-    let dir = std::env::temp_dir().join(format!(
-        "billow-shadowquic-stream-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let key = dir.join("key.pem");
-    let cert = dir.join("cert.pem");
-    let status = Command::new("openssl")
-        .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes"])
-        .arg("-keyout")
-        .arg(&key)
-        .arg("-out")
-        .arg(&cert)
-        .args([
-            "-days",
-            "1",
-            "-subj",
-            "/CN=localhost",
-            "-addext",
-            "subjectAltName=IP:127.0.0.1,DNS:localhost",
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .expect("openssl is required for the shadowquic stream peer");
-    assert!(status.success(), "openssl failed");
-    let pem = std::fs::read_to_string(&cert).unwrap();
-    let der = rustls_pemfile::certs(&mut pem.as_bytes())
-        .next()
-        .unwrap()
-        .unwrap()
-        .as_ref()
-        .to_vec();
-    Cert { der, key, dir }
-}
-
-fn server_config(cert: &Cert) -> quinn::ServerConfig {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from(cert.der.clone())],
-            rustls_pemfile::private_key(&mut std::io::BufReader::new(
-                std::fs::File::open(&cert.key).unwrap(),
-            ))
-            .unwrap()
-            .unwrap(),
-        )
-        .unwrap();
-    config.alpn_protocols = vec![b"h3".to_vec()];
-    quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(config).unwrap()))
-}
+use super::{make_cert, server_config};
 
 async fn read_u16(recv: &mut quinn::RecvStream) -> io::Result<u16> {
     let mut raw = [0u8; 2];
@@ -143,9 +70,9 @@ async fn read_control_entry(recv: &mut quinn::RecvStream) -> io::Result<(Target,
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn udp_over_stream_reopens_a_stopped_uni_stream_and_control() {
-    let cert = make_cert();
+    let cert = make_cert("shadowquic-stream");
     let server_endpoint =
-        quinn::Endpoint::server(server_config(&cert), SocketAddr::from(([127, 0, 0, 1], 0)))
+        quinn::Endpoint::server(server_config(&cert, b"h3"), SocketAddr::from(([127, 0, 0, 1], 0)))
             .expect("server endpoint");
     let server_addr = server_endpoint.local_addr().unwrap();
     let (events_tx, mut events) = mpsc::unbounded_channel::<String>();

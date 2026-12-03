@@ -1,0 +1,91 @@
+{
+  "platform": "macOS arm64 loopback",
+  "mihomoVersion": "v1.19.34",
+  "beforeRevision": "889204e6960b1fe597b4cff45e89b905002865b3",
+  "method": "Pinned Mihomo generated ECH keys and hosted both listeners. Each of the three CLI binaries attempted TCP echo through its mixed SOCKS5 port. Local UDP DNS returned an HTTPS service record with the generated ECHConfigList. Wrong-key attempts used skip-cert-verify. The receiving socket observed whether a downstream connection was opened.",
+  "binarySha256": {
+    "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+    "before": "d42a788a8da0151688de097d42590473d1f2db440afaa7011b7023c0fd360b85",
+    "after": "2b13dd4adca8b533506ad1241bc8158a9ae06d5cf0e67737bebdf3abec5607a7"
+  },
+  "samples": {
+    "anytlsDns": {
+      "mihomo": {
+        "tcpEcho": true,
+        "downstreamConnection": true,
+        "httpsQueries": [
+          [
+            "ech-resolve.example",
+            65
+          ]
+        ]
+      },
+      "before": {
+        "tcpEcho": false,
+        "downstreamConnection": false,
+        "trafficError": "bytearray(b'\\x05\\x01\\x00\\x01')",
+        "httpsQueries": []
+      },
+      "after": {
+        "tcpEcho": true,
+        "downstreamConnection": true,
+        "httpsQueries": [
+          [
+            "ech-resolve.example",
+            65
+          ]
+        ]
+      }
+    },
+    "anytlsWrongKey": {
+      "mihomo": {
+        "tcpEcho": false,
+        "downstreamConnection": false,
+        "trafficError": "timed out",
+        "httpsQueries": []
+      },
+      "before": {
+        "tcpEcho": false,
+        "downstreamConnection": false,
+        "trafficError": "bytearray(b'\\x05\\x01\\x00\\x01')",
+        "httpsQueries": []
+      },
+      "after": {
+        "tcpEcho": false,
+        "downstreamConnection": false,
+        "trafficError": "bytearray(b'\\x05\\x01\\x00\\x01')",
+        "httpsQueries": []
+      }
+    },
+    "hysteria2Inline": {
+      "mihomo": {
+        "tcpEcho": true,
+        "downstreamConnection": true,
+        "httpsQueries": []
+      },
+      "before": {
+        "tcpEcho": false,
+        "downstreamConnection": false,
+        "trafficError": "bytearray(b'\\x05\\x01\\x00\\x01')",
+        "httpsQueries": []
+      },
+      "after": {
+        "tcpEcho": true,
+        "downstreamConnection": true,
+        "httpsQueries": []
+      }
+    }
+  },
+  "rustPeerRegressions": {
+    "command": "tool/kernel-compat/peer-tests.sh hysteria2 anytls tuic",
+    "anytls": "tests/mihomo_peers.rs::anytls_uses_ech_discovery_and_refuses_an_unaccepted_config",
+    "hysteria2TcpAndUdp": "tests/mihomo_peers.rs::hysteria2_outbound_reaches_the_receiving_side_through_mihomo",
+    "chainedSocks5Udp": "tests/mihomo_peers.rs::socks5_udp_uses_an_anytls_dialer_group",
+    "chainedQuicTcpAndUdp": "tests/mihomo_peers.rs::quic_tcp_and_udp_use_an_anytls_dialer"
+  },
+  "stackMeasurement": {
+    "method": "RUSTC_BOOTSTRAP=1 cargo rustc with -Zprint-type-sizes on macOS arm64. A nested UDP chain overflowed on the baseline and passed with direct TaskLocalFuture return.",
+    "previousWithDialerFutureBytes": 9464,
+    "taskLocalFutureBytes": 4736
+  }
+}
