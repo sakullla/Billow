@@ -38,6 +38,12 @@ const STACK_HINTS = computed<Record<TunSettings['stack'], string>>(() => ({
   system: tr('System：系统协议栈，占用最低；开着防火墙时需放行内核'),
 }))
 
+const strictRouteHint = computed(() => {
+  if (!rustKernel.value) return tr('防止流量绕过 TUN 和 DNS 泄漏，但可能影响局域网访问')
+  if (store.isLinux.value) return tr('开启自动路由后，如果 TUN 没有 IPv6 地址，系统会阻止 IPv6 外连')
+  return tr('需要开启自动选择出口网卡；无法检测到物理出口时，TUN 启动失败')
+})
+
 const statusText = computed(() =>
   snap.value.tun
     ? tr('运行中，所有应用的流量都经过 Billow')
@@ -165,7 +171,7 @@ async function resetTun() {
       <SettingsRow :title="tr('自动设置路由')" :description="rustKernel ? tr('按路由范围安装系统路由；关闭后需自行配置') : tr('把全局流量路由到 TUN 网卡；关闭后需要自行配置路由')" setting="tun-auto-route">
         <Toggle :model-value="tun.auto_route" :label="tr('自动设置路由')" :disabled="busy" @update:model-value="(on) => saveTun({ auto_route: on })" />
       </SettingsRow>
-      <SettingsRow :title="tr('严格路由')" :description="rustKernel ? tr('需要开启自动选择出口网卡；无法检测到物理出口时，TUN 启动失败') : tr('防止流量绕过 TUN 和 DNS 泄漏，但可能影响局域网访问')" setting="tun-strict-route">
+      <SettingsRow :title="tr('严格路由')" :description="strictRouteHint" setting="tun-strict-route">
         <Toggle :model-value="tun.strict_route" :label="tr('严格路由')" :disabled="busy" @update:model-value="(on) => saveTun({ strict_route: on })" />
       </SettingsRow>
     </SettingsSection>

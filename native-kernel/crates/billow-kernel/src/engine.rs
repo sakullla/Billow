@@ -450,12 +450,13 @@ impl DesktopTunControl {
         }) {
             return Ok(());
         }
+        let retained_rule = self.active.as_ref().and_then(|device| device.retain_strict_ipv6(&next));
         drop(self.active.take());
         if !next.tun.enable {
             self.config = None;
             return Ok(());
         }
-        match crate::desktop_tun::DesktopTun::start_attached(&next, core, self.options.clone()) {
+        match crate::desktop_tun::DesktopTun::start_attached(&next, core, self.options.clone(), retained_rule.as_ref()) {
             Ok(device) => {
                 self.active = Some(device);
                 self.config = Some(next);
@@ -463,7 +464,7 @@ impl DesktopTunControl {
             }
             Err(error) => {
                 if let Some(old) = self.config.take() {
-                    match crate::desktop_tun::DesktopTun::start_attached(&old, core, self.options.clone()) {
+                    match crate::desktop_tun::DesktopTun::start_attached(&old, core, self.options.clone(), retained_rule.as_ref()) {
                         Ok(device) => {
                             self.active = Some(device);
                             self.config = Some(old);

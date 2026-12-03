@@ -64,6 +64,7 @@ pub struct DesktopTun {
     device: Arc<dyn TunDevice>,
     pump: Mutex<Option<Pump>>,
     teardown: Vec<Command>,
+    strict_ipv6: Mutex<Option<Arc<LinuxStrictIpv6Rule>>>,
     /// Physical interface this process bound kernel-originated sockets to.
     bound_interface: Option<String>,
     /// Set when the device/pump ended on its own (revoked permission, driver
@@ -94,7 +95,7 @@ impl DesktopTun {
     ) -> Result<DesktopTun, String> {
         let loaded = load_profile_config(config_yaml, &config_path.display().to_string())
             .map_err(|error| format!("desktop-tun: configuration: {error}"))?;
-        Self::start_device(&loaded.config, options, None, |tunnel_options| {
+        Self::start_device(&loaded.config, options, None, None, |tunnel_options| {
             Tunnel::start_at(config_yaml, config_path, base_dir, tunnel_options, None)
         })
     }
@@ -103,8 +104,9 @@ impl DesktopTun {
         config: &Config,
         core: &Arc<ControlCore>,
         options: DesktopTunOptions,
+        retained_rule: Option<&Arc<LinuxStrictIpv6Rule>>,
     ) -> Result<Self, String> {
-        Self::start_device(config, options, Some(core.tun_failure.clone()), |tunnel_options| {
+        Self::start_device(config, options, Some(core.tun_failure.clone()), retained_rule, |tunnel_options| {
             Tunnel::start_attached(core, tunnel_options)
         })
     }
@@ -113,6 +115,7 @@ impl DesktopTun {
         config: &Config,
         options: DesktopTunOptions,
         on_failure: Option<Arc<tokio::sync::Notify>>,
+        retained_rule: Option<&Arc<LinuxStrictIpv6Rule>>,
         start_tunnel: impl FnOnce(TunnelOptions) -> Result<Tunnel, String>,
     ) -> Result<Self, String> {
         let tun = &config.tun;
@@ -137,8 +140,12 @@ impl DesktopTun {
             );
         }
         let addresses = route_plan::DeviceAddresses::from_config(config);
+        let mut strict_ipv6 = None;
         if platform == Platform::Linux && tun.auto_route {
             check_linux_precheck(tun, !addresses.v6.is_empty())?;
+            if let Some(priority) = addresses.linux_ipv6_guard(tun) {
+                strict_ipv6 = LinuxStrictIpv6Rule::acquire(priority, retained_rule)?;
+            }
         }
         let device = device::create(tun)?;
         let routes = route_plan::plan(
@@ -201,10 +208,20 @@ impl DesktopTun {
             device,
             pump: Mutex::new(Some(pump)),
             teardown: plan.down,
+            strict_ipv6: Mutex::new(strict_ipv6),
             bound_interface,
             lost: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
         })
+    }
+
+    pub(crate) fn retain_strict_ipv6(&self, next: &Config) -> Option<Arc<LinuxStrictIpv6Rule>> {
+        let rule = self.strict_ipv6.lock().unwrap_or_else(|e| e.into_inner());
+        if rule.is_some() && route_plan::DeviceAddresses::from_config(next).linux_ipv6_guard(&next.tun).is_some() {
+            rule.clone()
+        } else {
+            None
+        }
     }
 
     /// Interface name the platform assigned (`utunN`, `billow0`, `Billow`).
@@ -298,6 +315,7 @@ impl DesktopTun {
         if self.bound_interface.is_some() {
             crate::outbound::set_default_interface(None);
         }
+        self.strict_ipv6.lock().unwrap_or_else(|e| e.into_inner()).take();
         tracing::info!(device = self.device.name(), "desktop TUN stopped");
     }
 }
@@ -336,8 +354,12 @@ fn run_command(command: &Command) -> Result<(), String> {
 }
 
 fn run_capture(command: &Command) -> Result<String, String> {
-    let output = ProcessCommand::new(&command.program)
-        .args(&command.args)
+    let mut process = ProcessCommand::new(&command.program);
+    #[cfg(target_os = "linux")]
+    if command.program == "ip" {
+        process.env("LC_ALL", "C");
+    }
+    let output = process.args(&command.args)
         .output()
         .map_err(|error| error.to_string())?;
     if output.status.success() {
@@ -414,6 +436,64 @@ fn check_linux_precheck(tun: &TunConfig, ipv6: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Unlike interface routes this rule applies to the host, and must survive a
+/// strict-to-strict device replacement and any rollback. Its last owner
+/// removes it after the replacement is ready or the user stops the tunnel.
+pub(crate) struct LinuxStrictIpv6Rule(u32);
+
+impl LinuxStrictIpv6Rule {
+    fn command(priority: u32, action: &str) -> Command {
+        Command::new("ip", ["-6", "rule", action, "priority", &priority.to_string(), "unreachable"])
+    }
+
+    fn acquire(priority: u32, retained: Option<&Arc<Self>>) -> Result<Option<Arc<Self>>, String> {
+        let retained = retained.filter(|rule| rule.0 == priority);
+        let rules = run_precheck_capture(&Command::new("ip", ["-6", "rule", "show"]))?;
+        let rules = match route_plan::linux_precheck_rule_result(rules.success, &rules.stdout, &rules.stderr) {
+            Ok(rules) => rules,
+            Err(error) if Self::family_unavailable(&error) => String::new(),
+            Err(error) => return Err(error),
+        };
+        let prefix = format!("{priority}:");
+        let mut entries = rules.lines().filter_map(|line| line.trim_start().strip_prefix(&prefix));
+        if let Some(entry) = entries.next() {
+            if retained.is_some() && entry.split_whitespace().eq(["from", "all", "unreachable"]) && entries.next().is_none() {
+                return Ok(retained.cloned());
+            }
+            return Err(format!("desktop-tun: Linux strict-route IPv6 policy priority {priority} is already in use; refusing to overwrite it"));
+        }
+
+        let add = Self::command(priority, "add");
+        match run_command(&add) {
+            Ok(()) => Ok(Some(retained.cloned().unwrap_or_else(|| Arc::new(Self(priority))))),
+            Err(error) if Self::family_unavailable(&error) => Ok(None),
+            Err(error) => Err(format!("desktop-tun: {}: {error}", add.render())),
+        }
+    }
+
+    // An IPv4-only process can run on a dual-stack host. Skip the rule only
+    // if both the routing operation and the socket family report EAFNOSUPPORT.
+    fn family_unavailable(_error: &str) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            _error.contains("Address family not supported")
+                && matches!(socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None),
+                    Err(error) if error.raw_os_error() == Some(libc::EAFNOSUPPORT))
+        }
+        #[cfg(not(target_os = "linux"))]
+        { false }
+    }
+}
+
+impl Drop for LinuxStrictIpv6Rule {
+    fn drop(&mut self) {
+        let remove = Self::command(self.0, "del");
+        if let Err(error) = run_command(&remove) {
+            tracing::warn!(command = %remove.render(), %error, "could not remove strict IPv6 rule");
+        }
+    }
+}
+
 struct PrecheckCapture {
     success: bool,
     stdout: String,
@@ -424,6 +504,7 @@ struct PrecheckCapture {
 /// error, so the host reports a named Linux precheck failure.
 fn run_precheck_capture(command: &Command) -> Result<PrecheckCapture, String> {
     let output = ProcessCommand::new(&command.program)
+        .env("LC_ALL", "C")
         .args(&command.args)
         .output()
         .map_err(|error| {

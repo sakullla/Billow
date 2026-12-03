@@ -122,6 +122,7 @@ export const UI_EN: Record<string, string> = {
   'Billow Rust 使用内置用户态 IP 协议栈处理 TUN 数据包': 'Billow Rust handles TUN packets with its built-in user-space IP stack',
   'Rust 内置用户态 IP 协议栈': 'Built-in Rust user-space IP stack',
   '按路由范围安装系统路由；关闭后需自行配置': 'Install system routes for the configured ranges. Configure routes manually when disabled.',
+  '开启自动路由后，如果 TUN 没有 IPv6 地址，系统会阻止 IPv6 外连': 'With automatic routing enabled, the system blocks outgoing IPv6 connections when TUN has no IPv6 address.',
   '需要开启自动选择出口网卡；无法检测到物理出口时，TUN 启动失败': 'Requires outbound interface detection. TUN startup fails when no physical outbound interface is found.',
   '停止': 'Stop',
   '严格路由': 'Strict route',

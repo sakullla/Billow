@@ -1529,7 +1529,7 @@ fn parse_tun(
     if !tun.enable {
         warnings.push("'tun' is present but disabled; no device is created".to_string());
     }
-    if tun.strict_route {
+    if tun.strict_route && cfg!(any(target_os = "macos", target_os = "windows")) {
         warnings.push(
             "tun.strict-route is implemented as requiring a detected physical interface and binding kernel-originated sockets to it; pinned fwmark/rule/table details are not applied"
                 .to_string(),

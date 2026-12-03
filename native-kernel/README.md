@@ -201,8 +201,14 @@ metric=0`, restoring `metric=automatic` on teardown. `dns-mode: native|hijack`
 points the system resolver at `tun4+1`/`tun6+1` (Linux `resolvectl`, Windows
 `netsh` with saved restore, macOS `networksetup` service lookup/save; a utun
 has no networksetup service, so macOS warns and leaves DNS unchanged); the
-default is disabled. `strict-route` requires a detected physical interface and
-is registered as a weak semantic with a warning. `auto-detect-interface` parses
+default is disabled. On Linux, `strict-route` with `auto-route` installs an
+IPv6 unreachable policy at the configured rule priority when the TUN device
+has no IPv6 address. The rule stays installed across strict-to-strict device
+replacements and rollback, including changes of policy priority. Turning off
+strict routing or stopping the tunnel releases it.
+A dual-stack TUN keeps its normal IPv6 routing. macOS and Windows still
+require a detected physical interface for strict mode and report the limited
+semantics in a warning. `auto-detect-interface` parses
 `route -n get default` / `ip route show default` / the Windows PowerShell route
 probe and installs that interface as the process-wide default bind for
 kernel-originated sockets: proxy-server dials, DIRECT TCP/UDP, DNS queries,

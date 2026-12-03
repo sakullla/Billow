@@ -1,0 +1,121 @@
+{
+  "baselineCommit": "cb3e1ff6fe47b2701bf952dab61d1f5912351a0b",
+  "reference": "Mihomo v1.19.34 (Linux arm64)",
+  "source": "https://github.com/MetaCubeX/sing-tun/blob/v0.4.29/tun_linux.go#L786-L805",
+  "platform": "Linux arm64, two isolated network namespaces connected by veth; no external network",
+  "probe": "python3 tool/kernel-compat/linux-tun-policy.py BINARY --strict [--mihomo]",
+  "sha256": {
+    "baselineLinux": "7e8abc5131f004cae3a98600b8942d23a4d16e7a11df2930cbdb0fb8102df5d7",
+    "candidateLinux": "afb39f459dee92820a69348acbd32746e7a6616def66d3365d4bada2e9f34e35",
+    "referenceLinux": "022da41e03ce70641a2f50c485b4f69ade8f1c7aeeece2cf1ec45c614a029441"
+  },
+  "baselineStrictIPv4OnlyTun": {
+    "tcp4": "tunnel",
+    "tcp6": "physical",
+    "lan6": "physical",
+    "bound6": "physical",
+    "udp6": "physical"
+  },
+  "observedOnBoth": {
+    "strict": {
+      "tcp4": "tunnel",
+      "tcp6": "unreachable",
+      "lan6": "unreachable",
+      "bound6": "unreachable",
+      "udp6": "unreachable"
+    },
+    "relaxed": {
+      "tcp4": "tunnel",
+      "tcp6": "physical",
+      "lan6": "physical",
+      "bound6": "physical",
+      "udp6": "physical"
+    },
+    "strictWithoutDetection": {
+      "tcp4": "tunnel",
+      "tcp6": "unreachable",
+      "lan6": "unreachable",
+      "bound6": "unreachable",
+      "udp6": "unreachable"
+    },
+    "disabledTun": {
+      "tcp4": "physical",
+      "tcp6": "physical",
+      "lan6": "physical",
+      "bound6": "physical",
+      "udp6": "physical"
+    },
+    "manualRoutes": {
+      "tcp4": "physical",
+      "tcp6": "physical",
+      "lan6": "physical",
+      "bound6": "physical",
+      "udp6": "physical"
+    },
+    "dualStack": {
+      "tcp4": "tunnel",
+      "tcp6": "tunnel",
+      "lan6": "physical",
+      "bound6": "physical"
+    },
+    "noTunIPv6Address": {
+      "tcp4": "tunnel",
+      "tcp6": "unreachable",
+      "lan6": "unreachable",
+      "bound6": "unreachable",
+      "udp6": "unreachable"
+    },
+    "invalidReload": 400,
+    "afterStop": "IPv6 TCP/UDP restored; rules and routes match initial state"
+  },
+  "strictReloadSampling": {
+    "method": "1 ms between new IPv6 UDP sockets targeting a physical echo peer during three strict-to-strict MTU/priority reloads. Rust trials also sample an installation failure and restoration of the old device. Counts depend on scheduling. Each attempt either received the physical peer echo or failed with ENETUNREACH.",
+    "runs": {
+      "mihomo": [
+        {
+          "unreachable": 12,
+          "physicalReplies": 14
+        },
+        {
+          "unreachable": 12,
+          "physicalReplies": 14
+        },
+        {
+          "unreachable": 12,
+          "physicalReplies": 15
+        },
+        {
+          "unreachable": 10,
+          "physicalReplies": 21
+        },
+        {
+          "unreachable": 8,
+          "physicalReplies": 18
+        }
+      ],
+      "rust": [
+        {
+          "unreachable": 170,
+          "physicalReplies": 0
+        },
+        {
+          "unreachable": 160,
+          "physicalReplies": 0
+        },
+        {
+          "unreachable": 171,
+          "physicalReplies": 0
+        },
+        {
+          "unreachable": 180,
+          "physicalReplies": 0
+        },
+        {
+          "unreachable": 152,
+          "physicalReplies": 0
+        }
+      ]
+    }
+  },
+  "rustConflictChecks": "Reject an occupied IPv6 guard priority before opening the device. Preserve foreign rules at adjacent priorities and foreign routes in the otherwise unused IPv6 table. Restore the previous guard and IPv4 forwarding when a replacement priority conflicts."
+}

@@ -55,6 +55,13 @@ impl DeviceAddresses {
         DeviceAddresses { v4, v6 }
     }
 
+    /// Linux strict routing guards an unassigned family independently of
+    /// per-device routes, even when the device is replaced during reload.
+    pub(crate) fn linux_ipv6_guard(&self, tun: &TunConfig) -> Option<u32> {
+        (tun.enable && tun.auto_route && tun.strict_route && self.v6.is_empty())
+            .then_some(tun.iproute2_rule_index)
+    }
+
     /// Directed broadcast of the IPv4 subnet assigned to the TUN device.
     pub(super) fn ipv4_broadcast(&self) -> Option<Ipv4Addr> {
         let IpAddr::V4(address) = self.v4.network() else {
@@ -166,7 +173,7 @@ pub fn plan(
     if device.trim().is_empty() {
         return Err("desktop-tun: the device has no interface name".to_string());
     }
-    if tun.strict_route && default.is_none() {
+    if platform != Platform::Linux && tun.strict_route && default.is_none() {
         return Err(
             "desktop-tun: tun.strict-route requires a detected physical default interface; \
              enable auto-detect-interface or provide a reachable default route"
@@ -1266,6 +1273,21 @@ mod tests {
     }
 
     #[test]
+    fn linux_strict_route_blocks_only_the_unassigned_ipv6_family() {
+        let mut tun = TunConfig { strict_route: true, iproute2_rule_index: 9234, ..base() };
+        let mut assigned = addresses();
+        tun.route_exclude_address = vec!["::/0".to_owned()];
+        assert_eq!(assigned.linux_ipv6_guard(&tun), None);
+        assigned.v6.clear();
+        assert_eq!(assigned.linux_ipv6_guard(&tun), Some(9234));
+        tun.auto_route = false;
+        assert_eq!(assigned.linux_ipv6_guard(&tun), None);
+        tun.auto_route = true;
+        tun.strict_route = false;
+        assert_eq!(assigned.linux_ipv6_guard(&tun), None);
+    }
+
+    #[test]
     fn subtract_prefixes_splits_a_cidr() {
         let result = subtract_prefixes(&["0.0.0.0/0".to_string()], &["192.168.0.0/16".to_string()]);
         assert!(!result.contains(&"0.0.0.0/0".to_string()));
@@ -1280,11 +1302,14 @@ mod tests {
     }
 
     #[test]
-    fn strict_route_or_exclusions_without_a_gateway_fail_by_name() {
+    fn strict_route_without_a_detected_gateway_is_platform_specific() {
         let mut tun = base();
         tun.strict_route = true;
-        let error = plan(Platform::Linux, "billow0", &tun, &addresses(), None, 1500).unwrap_err();
-        assert!(error.contains("strict-route"), "{error}");
+        for platform in [Platform::Macos, Platform::Windows] {
+            let error = plan(platform, "tun0", &tun, &addresses(), None, 1500).unwrap_err();
+            assert!(error.contains("strict-route"), "{error}");
+        }
+        assert!(plan(Platform::Linux, "billow0", &tun, &addresses(), None, 1500).is_ok());
         let mut tun = base();
         tun.route_exclude_address = vec!["192.168.0.0/16".to_string()];
         let no_gateway = DefaultRoute {

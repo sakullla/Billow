@@ -125,8 +125,9 @@ fn tun_config_accepts_the_billow_desktop_shape_and_rejects_by_name() {
         "t",
     )
     .unwrap();
-    assert!(
+    assert_eq!(
         loaded.warnings.iter().any(|warning| warning.contains("strict-route")),
+        cfg!(any(target_os = "macos", target_os = "windows")),
         "{:?}",
         loaded.warnings
     );

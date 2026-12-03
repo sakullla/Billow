@@ -4,7 +4,8 @@ Run in a disposable Linux network namespace with only loopback, IPv6 enabled,
 a TUN device and permission to create a second network namespace for the LAN peer.
 """
 import argparse
-from contextlib import ExitStack
+import errno
+from contextlib import ExitStack, contextmanager
 import http.server
 import json
 from pathlib import Path
@@ -84,7 +85,171 @@ def snapshot():
             for family in ("-4", "-6")]
 
 
-def exercise(binary, mihomo):
+class UdpPeer(socketserver.BaseRequestHandler):
+    def handle(self):
+        data, sock = self.request
+        sock.sendto(data, self.client_address)
+
+
+class DualStackUDP(socketserver.UDPServer):
+    address_family = socket.AF_INET6
+
+
+def udp6_echo():
+    with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(2)
+        sock.sendto(b"physical", (PUBLIC6, 8081))
+        return sock.recv(16).decode()
+
+
+@contextmanager
+def sample_ipv6():
+    """Keep opening sockets to the physical peer while the TUN is replaced."""
+    counts = {"unreachable": 0, "physicalReplies": 0}
+    ready, done = threading.Event(), threading.Event()
+    errors = []
+
+    def send():
+        try:
+            while not done.is_set():
+                try:
+                    assert udp6_echo() == "physical"
+                    counts["physicalReplies"] += 1
+                except OSError as error:
+                    if error.errno != errno.ENETUNREACH:
+                        raise
+                    counts["unreachable"] += 1
+                ready.set()
+                done.wait(0.001)
+        except Exception as error:
+            errors.append(error)
+            ready.set()
+
+    sampler = threading.Thread(target=send)
+    sampler.start()
+    try:
+        assert ready.wait(4) and counts["unreachable"] > 0, errors
+        yield counts
+    finally:
+        done.set()
+        sampler.join()
+        if errors:
+            raise errors[0]
+
+
+def strict_case(binary, args, cfg, config, before, mihomo):
+    controller = 21988
+    cfg.update({"ipv6": False, "external-controller": f"127.0.0.1:{controller}"})
+    cfg["tun"]["strict-route"] = True
+    config.write_text(json.dumps(cfg))
+    rows = {}
+
+    def observe(fn):
+        try:
+            return fn()
+        except OSError as error:
+            if error.errno != errno.ENETUNREACH:
+                raise
+            return "unreachable"
+
+    def wait_for_ipv4(expected):
+        def ready():
+            try:
+                return request(PUBLIC4) == expected
+            except (OSError, AssertionError):
+                return False
+        wait_for(ready, f"IPv4 peer did not return {expected} after reload")
+
+    with control["child"]([binary, *args]) as kernel:
+        def active():
+            if kernel.poll() is not None:
+                raise RuntimeError("TUN startup failed")
+            return "9110:" in route["ip"]("rule", "show")
+        wait_for(active, "IPv4 policy not installed")
+        for state, changes in [
+            ("strict", {}),
+            ("relaxed", {"strict-route": False}),
+            ("strictWithoutDetection", {"strict-route": True, "auto-detect-interface": False}),
+            ("disabledTun", {"enable": False}),
+            ("manualRoutes", {"enable": True, "auto-route": False}),
+            ("dualStack", {"enable": True, "auto-route": True, "auto-detect-interface": True}),
+            ("noTunIPv6Address", {"inet6-address": []}),
+        ]:
+            if changes:
+                cfg["tun"].update(changes)
+                if state == "dualStack":
+                    cfg["ipv6"] = True
+                status, detail = control["api"](controller, "PUT", "/configs", {"payload": json.dumps(cfg)})
+                assert status == 204, (state, status, detail)
+            expected6 = ("unreachable" if state in ("strict", "strictWithoutDetection", "noTunIPv6Address")
+                         else "tunnel" if state == "dualStack" else "physical")
+            expected4 = "physical" if state in ("manualRoutes", "disabledTun") else "tunnel"
+            def outcome():
+                return {
+                    "tcp4": request(PUBLIC4), "tcp6": observe(lambda: request(PUBLIC6)),
+                    "lan6": observe(lambda: request(LAN6)),
+                    "bound6": observe(lambda: request(PUBLIC6, "2001:db8:a::1")),
+                    # The controlled proxy supports TCP. UDP is tested on the physical path and when blocked.
+                    **({"udp6": observe(udp6_echo)} if state != "dualStack" else {}),
+                }
+            wait_for_ipv4(expected4)
+            row = outcome()
+            assert row["tcp4"] == expected4 and row["tcp6"] == expected6, (state, row)
+            physical = "unreachable" if expected6 == "unreachable" else "physical"
+            assert row["lan6"] == row["bound6"] == row.get("udp6", physical) == physical, (state, row)
+            rows[state] = row
+        bad = {**cfg, "tun": {**cfg["tun"], "inet6-address": ["2001:db8::/129"]}}
+        status, _ = control["api"](controller, "PUT", "/configs", {"payload": json.dumps(bad)})
+        assert status == 400 and request(PUBLIC4) == "tunnel"
+        assert observe(lambda: request(PUBLIC6)) == observe(udp6_echo) == "unreachable"
+        rows["invalidReload"] = status
+        with sample_ipv6() as counts:
+            # Reuse the same priority, move it, then move it back.
+            for mtu, priority in [(1410, 9100), (1450, 9300), (1430, 9100)]:
+                cfg["tun"].update({"mtu": mtu, "iproute2-rule-index": priority})
+                status, detail = control["api"](controller, "PUT", "/configs", {"payload": json.dumps(cfg)})
+                assert status == 204, detail
+                wait_for_ipv4("tunnel")
+                assert observe(udp6_echo) == "unreachable"
+            if not mihomo:
+                # A syntactically valid replacement can still fail while installing
+                # a new policy. The previous strict tunnel must be restored.
+                ip = route["ip"]
+                ip("-6", "rule", "add", "priority", "9200", "lookup", "3100")
+                try:
+                    collision = {**cfg, "tun": {**cfg["tun"], "iproute2-rule-index": 9200}}
+                    status, _ = control["api"](controller, "PUT", "/configs", {"payload": json.dumps(collision)})
+                    assert status >= 400 and "9200:" in ip("-6", "rule", "show")
+                    assert request(PUBLIC4) == "tunnel"
+                    assert observe(lambda: request(PUBLIC6)) == observe(udp6_echo) == "unreachable"
+                finally:
+                    ip("-6", "rule", "del", "priority", "9200", "lookup", "3100")
+        rows["strictReloadTraffic"] = counts
+        if not mihomo:
+            assert counts["physicalReplies"] == 0, counts
+    assert before == snapshot() and request(PUBLIC6) == udp6_echo() == "physical"
+    rows["afterStop"] = "IPv6 TCP/UDP restored; rules and routes match initial state"
+    if not mihomo:
+        # Only the blocking rule's exact IPv6 priority is needed. A foreign
+        # rule or table next to it must survive both startup and shutdown.
+        ip = route["ip"]
+        config.write_text(json.dumps(cfg))
+        ip("-6", "route", "add", "2001:db8:123::/64", "dev", "uplink", "table", "2022")
+        ip("-6", "rule", "add", "priority", "9101", "lookup", "2022")
+        occupied = snapshot()
+        with control["child"]([binary, *args]):
+            wait_for(lambda: "unreachable" in ip("-6", "rule", "show"), "missing strict rule")
+            assert observe(udp6_echo) == "unreachable"
+        assert snapshot() == occupied
+        ip("-6", "rule", "add", "priority", "9100", "lookup", "3100")
+        collision = snapshot()
+        denied = subprocess.run([binary, *args], capture_output=True, text=True, timeout=4)
+        assert denied.returncode != 0 and "refusing to overwrite" in denied.stderr, denied.stderr
+        assert snapshot() == collision and request(PUBLIC6) == udp6_echo() == "physical"
+    return rows
+
+
+def exercise(binary, mihomo, strict=False):
     if {p.name for p in Path("/sys/class/net").iterdir()} != {"lo"}:
         raise RuntimeError("requires an isolated Linux network namespace with only loopback")
     ip = route["ip"]
@@ -132,6 +297,8 @@ def exercise(binary, mihomo):
         config = root / "config.yaml"
         config.write_text(json.dumps(cfg))
         args = ["-d", str(root), "-f", str(config)] if mihomo else [str(config), "--tun"]
+        if strict:
+            return strict_case(binary, args, cfg, config, before, mihomo)
         results = {}
         with control["child"]([binary, *args]) as kernel:
             def running():
@@ -178,13 +345,17 @@ if __name__ == "__main__":
     parser.add_argument("binary", nargs="?")
     parser.add_argument("--mihomo", action="store_true")
     parser.add_argument("--peer", action="store_true")
+    parser.add_argument("--strict", action="store_true")
     args = parser.parse_args()
     if args.peer:
-        with DualStackHTTP(("::", 8081), Peer) as server:
+        with DualStackUDP(("::", 8081), UdpPeer) as udp, DualStackHTTP(("::", 8081), Peer) as server:
+            threading.Thread(target=udp.serve_forever, daemon=True).start()
             server.serve_forever()
     else:
-        result = exercise(args.binary, args.mihomo)
+        result = exercise(args.binary, args.mihomo, args.strict)
         print(json.dumps(result, indent=2))
+        if args.strict:
+            sys.exit(0)
         for family in ("-4", "-6"):
             assert result[family] == {"lanTcp": "physical", "publicTcp": "tunnel", "boundTcp": "physical",
                 "lanUdp53Device": "billow0", "lanTcp53Device": "billow0", "lanUdp443Device": "uplink",
