@@ -1,0 +1,222 @@
+{
+  "platform": "macOS arm64, locked Rust release builds with desktop-tun",
+  "baselineCommit": "39d5bd17f5d5a00920ac0cb842444f82afe98961",
+  "reference": "Mihomo v1.19.34",
+  "binarySha256": {
+    "before": "bd8c92e495e01d98f63bc90a4f364373df32fd426693ab98cf2368d1fa93460d",
+    "candidate": "b3bd331794fd1aa11865b16c75a3c4a0fe5f8bddf44557a43f9e7f4916b9112b",
+    "reference": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
+  },
+  "workload": "One SOCKS5 UDP association sent to 24 sequential loopback echo destinations through one TUIC v5 outbound. Each reply source and payload was verified. The synthetic Mihomo receiver disables loopback detection to avoid port collisions from co-located clients.",
+  "counters": "Elapsed time starts before sending, ends at the final verified reply, and includes the QUIC setup. lsof measures the increase in client UDP descriptors. ps measures client RSS growth while the association is open.",
+  "failedRounds": "Failed rounds are retained with the stage of the timeout. Time and resident-memory comparisons use completed rounds.",
+  "v2BaselineSmoke": {
+    "destinationsRequested": 8,
+    "mihomoVerifiedReplies": 8,
+    "rustError": "rust destination 0 on port 52740 timed out at echo receipt"
+  },
+  "trials": {
+    "v1-before": [
+      {
+        "rust": {
+          "error": "rust destination 13 on port 64713 timed out at SOCKS5 response"
+        },
+        "mihomo": {
+          "verifiedReplies": 24,
+          "clientUdpSocketsAdded": 1,
+          "receiverUdpSourcePorts": 1,
+          "elapsedMs": 7.725,
+          "activeRssGrowthKiB": 2592
+        }
+      },
+      {
+        "rust": {
+          "verifiedReplies": 24,
+          "clientUdpSocketsAdded": 24,
+          "receiverUdpSourcePorts": 24,
+          "elapsedMs": 17.842,
+          "activeRssGrowthKiB": 3680
+        },
+        "mihomo": {
+          "verifiedReplies": 24,
+          "clientUdpSocketsAdded": 1,
+          "receiverUdpSourcePorts": 1,
+          "elapsedMs": 8.164,
+          "activeRssGrowthKiB": 2576
+        }
+      },
+      {
+        "rust": {
+          "verifiedReplies": 24,
+          "clientUdpSocketsAdded": 24,
+          "receiverUdpSourcePorts": 24,
+          "elapsedMs": 17.132,
+          "activeRssGrowthKiB": 3696
+        },
+        "mihomo": {
+          "verifiedReplies": 24,
+          "clientUdpSocketsAdded": 1,
+          "receiverUdpSourcePorts": 1,
+          "elapsedMs": 8.028,
+          "activeRssGrowthKiB": 2320
+        }
+      },
+      {
+        "rust": {
+          "error": "rust destination 23 on port 50069 timed out at SOCKS5 response"
+        },
+        "mihomo": {
+          "verifiedReplies": 24,
+          "clientUdpSocketsAdded": 1,
+          "receiverUdpSourcePorts": 1,
+          "elapsedMs": 7.936,
+          "activeRssGrowthKiB": 2464
+        }
+      },
+      {
+        "rust": {
+          "error": "rust destination 20 on port 61307 timed out at SOCKS5 response"
+        },
+        "mihomo": {
+          "verifiedReplies": 24,
+          "clientUdpSocketsAdded": 1,
+          "receiverUdpSourcePorts": 1,
+          "elapsedMs": 8.193,
+          "activeRssGrowthKiB": 2480
+        }
+      }
+    ],
+    "v1-candidate": [
+      {
+        "rust": {
+          "verifiedReplies": 24,
+          "clientUdpSocketsAdded": 1,
+          "receiverUdpSourcePorts": 1,
+          "elapsedMs": 7.731,
+          "activeRssGrowthKiB": 2272
+        },
+        "mihomo": {
+          "verifiedReplies": 24,
+          "clientUdpSocketsAdded": 1,
+          "receiverUdpSourcePorts": 1,
+          "elapsedMs": 7.894,
+          "activeRssGrowthKiB": 2208
+        }
+      },
+      {
+        "rust": {
+          "verifiedReplies": 24,
+          "clientUdpSocketsAdded": 1,
+          "receiverUdpSourcePorts": 1,
+          "elapsedMs": 6.661,
+          "activeRssGrowthKiB": 2272
+        },
+        "mihomo": {
+          "verifiedReplies": 24,
+          "clientUdpSocketsAdded": 1,
+          "receiverUdpSourcePorts": 1,
+          "elapsedMs": 7.856,
+          "activeRssGrowthKiB": 2256
+        }
+      },
+      {
+        "rust": {
+          "verifiedReplies": 24,
+          "clientUdpSocketsAdded": 1,
+          "receiverUdpSourcePorts": 1,
+          "elapsedMs": 6.615,
+          "activeRssGrowthKiB": 2272
+        },
+        "mihomo": {
+          "verifiedReplies": 24,
+          "clientUdpSocketsAdded": 1,
+          "receiverUdpSourcePorts": 1,
+          "elapsedMs": 7.873,
+          "activeRssGrowthKiB": 2336
+        }
+      },
+      {
+        "rust": {
+          "verifiedReplies": 24,
+          "clientUdpSocketsAdded": 1,
+          "receiverUdpSourcePorts": 1,
+          "elapsedMs": 6.816,
+          "activeRssGrowthKiB": 2320
+        },
+        "mihomo": {
+          "verifiedReplies": 24,
+          "clientUdpSocketsAdded": 1,
+          "receiverUdpSourcePorts": 1,
+          "elapsedMs": 8.4,
+          "activeRssGrowthKiB": 2432
+        }
+      },
+      {
+        "rust": {
+          "verifiedReplies": 24,
+          "clientUdpSocketsAdded": 1,
+          "receiverUdpSourcePorts": 1,
+          "elapsedMs": 6.867,
+          "activeRssGrowthKiB": 2288
+        },
+        "mihomo": {
+          "verifiedReplies": 24,
+          "clientUdpSocketsAdded": 1,
+          "receiverUdpSourcePorts": 1,
+          "elapsedMs": 8.027,
+          "activeRssGrowthKiB": 2288
+        }
+      }
+    ],
+    "v2-candidate": [
+      {
+        "rust": {
+          "verifiedReplies": 24,
+          "clientUdpSocketsAdded": 1,
+          "receiverUdpSourcePorts": 1,
+          "elapsedMs": 6.674,
+          "activeRssGrowthKiB": 2240
+        },
+        "mihomo": {
+          "verifiedReplies": 24,
+          "clientUdpSocketsAdded": 1,
+          "receiverUdpSourcePorts": 1,
+          "elapsedMs": 8.24,
+          "activeRssGrowthKiB": 2144
+        }
+      },
+      {
+        "rust": {
+          "verifiedReplies": 24,
+          "clientUdpSocketsAdded": 1,
+          "receiverUdpSourcePorts": 1,
+          "elapsedMs": 6.676,
+          "activeRssGrowthKiB": 2272
+        },
+        "mihomo": {
+          "verifiedReplies": 24,
+          "clientUdpSocketsAdded": 1,
+          "receiverUdpSourcePorts": 1,
+          "elapsedMs": 8.187,
+          "activeRssGrowthKiB": 2592
+        }
+      },
+      {
+        "rust": {
+          "verifiedReplies": 24,
+          "clientUdpSocketsAdded": 1,
+          "receiverUdpSourcePorts": 1,
+          "elapsedMs": 6.267,
+          "activeRssGrowthKiB": 2288
+        },
+        "mihomo": {
+          "verifiedReplies": 24,
+          "clientUdpSocketsAdded": 1,
+          "receiverUdpSourcePorts": 1,
+          "elapsedMs": 8.068,
+          "activeRssGrowthKiB": 2448
+        }
+      }
+    ]
+  }
+}

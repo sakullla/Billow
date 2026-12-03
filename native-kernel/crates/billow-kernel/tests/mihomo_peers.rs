@@ -593,7 +593,7 @@ fn listener(kind: &str, port: u16, extra: &str) -> String {
 /// A loopback UDP echo: returns its port and the payloads it received.
 struct UdpEcho {
     port: u16,
-    seen: Arc<Mutex<Vec<Vec<u8>>>>,
+    seen: Arc<Mutex<Vec<(SocketAddr, Vec<u8>)>>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -611,7 +611,7 @@ impl UdpEcho {
             let mut buffer = [0u8; 65535];
             while !stop_task.load(Ordering::Relaxed) {
                 if let Ok((read, from)) = socket.recv_from(&mut buffer) {
-                    log.lock().unwrap().push(buffer[..read].to_vec());
+                    log.lock().unwrap().push((from, buffer[..read].to_vec()));
                     let _ = socket.send_to(&buffer[..read], from);
                 }
             }
@@ -620,7 +620,11 @@ impl UdpEcho {
     }
 
     fn received(&self) -> Vec<Vec<u8>> {
-        self.seen.lock().unwrap().clone()
+        self.seen.lock().unwrap().iter().map(|(_, payload)| payload.clone()).collect()
+    }
+
+    fn source_of(&self, payload: &[u8]) -> Option<SocketAddr> {
+        self.seen.lock().unwrap().iter().find_map(|(from, seen)| (seen == payload).then_some(*from))
     }
 }
 
@@ -2740,97 +2744,53 @@ fn tuic_v4_wrong_token_never_reaches_the_sink() {
 
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
 #[test]
-fn tuic_udp_native_reaches_the_echo_through_mihomo() {
-    let port = free_port();
+fn tuic_udp_modes_and_uot_versions_reach_mihomo() {
+    let v5 = free_port();
+    let v4 = free_port();
     let listeners = format!(
-        "  - {{name: in-tuic, type: tuic, listen: 127.0.0.1, port: {port}, certificate: CERT, private-key: KEY, users: {{{TUIC_UUID}: \"{TUIC_PASSWORD}\"}}}}\n"
+        "  - {{name: tuic-v5, type: tuic, listen: 127.0.0.1, port: {v5}, certificate: CERT, private-key: KEY, users: {{{TUIC_UUID}: '{TUIC_PASSWORD}'}}}}\n  - {{name: tuic-v4, type: tuic, listen: 127.0.0.1, port: {v4}, certificate: CERT, private-key: KEY, token: ['legacy-tuic-token']}}\n"
     );
-    with_udp_quic_peer("tuic-udp", &listeners, |_mihomo, ports| {
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: tuic, server: 127.0.0.1, port: {}, uuid: {TUIC_UUID}, password: \"{TUIC_PASSWORD}\", skip-cert-verify: true, udp-relay-mode: native}}\n",
-            ports[0]
-        ));
-        let echo = UdpEcho::start();
-        let target = SocketAddr::from(([127, 0, 0, 1], echo.port));
-        let (_control, relay) = udp_associate(running.proxy);
-        let payload = b"marker-tuic-udp-native";
-        let reply = udp_exchange_retry(relay, target, payload);
-        assert_eq!(reply, payload);
-        assert!(echo.received().iter().any(|seen| seen == payload));
-    });
-}
+    with_udp_quic_peer("tuic-udp-modes", &listeners, |_mihomo, ports| {
+        let native = "udp-relay-mode: native";
+        let fragmented = (0..3000u32).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        for (mode, payload) in [
+            (native, b"marker-tuic-udp-native".as_slice()),
+            ("udp-relay-mode: native, max-datagram-frame-size: 1400", fragmented.as_slice()),
+            ("udp-relay-mode: quic", b"marker-tuic-udp-quic".as_slice()),
+        ] {
+            let (running, _) = start_kernel(&format!(
+                "  - {{name: p0, type: tuic, server: 127.0.0.1, port: {}, uuid: {TUIC_UUID}, password: '{TUIC_PASSWORD}', skip-cert-verify: true, {mode}}}\n",
+                ports[0],
+            ));
+            let echo = UdpEcho::start();
+            let (_control, relay) = udp_associate(running.proxy);
+            let target = SocketAddr::from(([127, 0, 0, 1], echo.port));
+            assert_eq!(udp_exchange_retry(relay, target, payload), payload, "{mode}");
+            assert!(echo.received().iter().any(|seen| seen == payload), "{mode}");
+        }
 
-#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
-#[test]
-fn tuic_udp_fragments_a_large_datagram_through_mihomo() {
-    let port = free_port();
-    let listeners = format!(
-        "  - {{name: in-tuic, type: tuic, listen: 127.0.0.1, port: {port}, certificate: CERT, private-key: KEY, users: {{{TUIC_UUID}: \"{TUIC_PASSWORD}\"}}}}\n"
-    );
-    with_udp_quic_peer("tuic-udp-fragments", &listeners, |_mihomo, ports| {
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: tuic, server: 127.0.0.1, port: {}, uuid: {TUIC_UUID}, password: \"{TUIC_PASSWORD}\", skip-cert-verify: true, udp-relay-mode: native, max-datagram-frame-size: 1400}}\n",
-            ports[0]
-        ));
-        let echo = UdpEcho::start();
-        let target = SocketAddr::from(([127, 0, 0, 1], echo.port));
-        let payload: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
-        let (_control, relay) = udp_associate(running.proxy);
-        let reply = udp_exchange_retry(relay, target, &payload);
-        assert_eq!(reply, payload, "3000 bytes must be reassembled from v5 fragments");
-        assert!(echo.received().iter().any(|seen| seen == &payload));
-    });
-}
-
-#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
-#[test]
-fn tuic_udp_quic_mode_reaches_the_echo_through_mihomo() {
-    let port = free_port();
-    let listeners = format!(
-        "  - {{name: in-tuic, type: tuic, listen: 127.0.0.1, port: {port}, certificate: CERT, private-key: KEY, users: {{{TUIC_UUID}: \"{TUIC_PASSWORD}\"}}}}\n"
-    );
-    with_udp_quic_peer("tuic-udp-quic", &listeners, |_mihomo, ports| {
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: tuic, server: 127.0.0.1, port: {}, uuid: {TUIC_UUID}, password: \"{TUIC_PASSWORD}\", skip-cert-verify: true, udp-relay-mode: quic}}\n",
-            ports[0]
-        ));
-        let echo = UdpEcho::start();
-        let target = SocketAddr::from(([127, 0, 0, 1], echo.port));
-        let (_control, relay) = udp_associate(running.proxy);
-        let payload = b"marker-tuic-udp-quic";
-        let reply = udp_exchange_retry(relay, target, payload);
-        assert_eq!(reply, payload);
-        assert!(echo.received().iter().any(|seen| seen == payload));
-    });
-}
-
-#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
-#[test]
-fn tuic_udp_over_stream_reaches_the_echo_through_mihomo() {
-    let port = free_port();
-    let listeners = format!(
-        "  - {{name: in-tuic, type: tuic, listen: 127.0.0.1, port: {port}, certificate: CERT, private-key: KEY, users: {{{TUIC_UUID}: \"{TUIC_PASSWORD}\"}}}}\n"
-    );
-    with_udp_quic_peer("tuic-uot", &listeners, |_mihomo, ports| {
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: tuic, server: 127.0.0.1, port: {}, uuid: {TUIC_UUID}, password: \"{TUIC_PASSWORD}\", skip-cert-verify: true, udp-over-stream: true}}\n",
-            ports[0]
-        ));
-        let first = UdpEcho::start();
-        let second = UdpEcho::start();
-        let (control, relay) = udp_associate(running.proxy);
-        let first_target = SocketAddr::from(([127, 0, 0, 1], first.port));
-        let second_target = SocketAddr::from(([127, 0, 0, 1], second.port));
-        let first_payload = b"marker-tuic-uot-one";
-        let second_payload = b"marker-tuic-uot-two";
-        send_two_targets(
-            relay,
-            (first_target, first_payload),
-            (second_target, second_payload),
-        );
-        assert!(first.received().iter().any(|payload| payload == first_payload));
-        assert!(second.received().iter().any(|payload| payload == second_payload));
-        drop(control);
+        for (port, auth) in [
+            (ports[0], format!("uuid: {TUIC_UUID}, password: '{TUIC_PASSWORD}'")),
+            (ports[1], "token: legacy-tuic-token".to_string()),
+        ] {
+            for version in ["", ", udp-over-stream-version: 2"] {
+                let (running, _) = start_kernel(&format!(
+                    "  - {{name: p0, type: tuic, server: 127.0.0.1, port: {port}, {auth}, skip-cert-verify: true, udp-over-stream: true{version}}}\n"
+                ));
+                let first = UdpEcho::start();
+                let second = UdpEcho::start();
+                let (_control, relay) = udp_associate(running.proxy);
+                let first_payload = b"marker-tuic-uot-one";
+                let second_payload = b"marker-tuic-uot-two";
+                send_two_targets(
+                    relay,
+                    (SocketAddr::from(([127, 0, 0, 1], first.port)), first_payload),
+                    (SocketAddr::from(([127, 0, 0, 1], second.port)), second_payload),
+                );
+                let sender = first.source_of(first_payload).unwrap();
+                assert_eq!(second.source_of(second_payload), Some(sender), "{auth} {version}");
+            }
+        }
     });
 }
 

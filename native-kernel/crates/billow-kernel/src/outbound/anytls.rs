@@ -872,11 +872,8 @@ pub async fn dial_uot(
         port: 0,
     };
     let mut stream = open_stream(session, &magic).await?;
-    let mut request = Vec::with_capacity(1 + target.host.len() + 9);
-    request.push(0); // isConnect
-    request.extend_from_slice(&write_destination(target));
     stream
-        .write_all(&request)
+        .write_all(&super::udp::uot_v2_request(target))
         .await
         .map_err(|e| handshake("anytls uot", e))?;
     stream

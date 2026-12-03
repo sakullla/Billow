@@ -1350,8 +1350,7 @@ async fn peer_read_uot_address(recv: &mut quinn::RecvStream) -> std::io::Result<
 }
 
 /// Minimal TUIC v5 + `sp.v2.udp-over-tcp.arpa` server: authenticate with the
-/// exporter token, accept a UoT stream, read the v2 connect request and echo
-/// every `u16 length || payload` frame back.
+/// exporter token, read the v2 unconnected request and echo addressed datagrams.
 async fn tuic_uot_peer() -> (u16, Arc<Mutex<Vec<String>>>) {
     const PASSWORD: &[u8] = b"tun-tuic-secret";
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1407,16 +1406,24 @@ async fn tuic_uot_peer() -> (u16, Arc<Mutex<Vec<String>>>) {
                 };
                 log.lock().unwrap().push(format!("magic={magic}"));
                 let mut connect = [0u8; 1];
-                if recv.read_exact(&mut connect).await.is_err() || connect[0] != 1 {
+                if recv.read_exact(&mut connect).await.is_err() || connect[0] != 0 {
                     return;
                 }
-                let Ok((target, target_port)) = peer_read_uot_address(&mut recv).await else {
+                let Ok((target, target_port)) = peer_read_address(&mut recv).await else {
                     return;
                 };
                 log.lock()
                     .unwrap()
                     .push(format!("target={target}:{target_port}"));
                 loop {
+                    let Ok((host, port)) = peer_read_uot_address(&mut recv).await else {
+                        return;
+                    };
+                    // The mock uses an IPv4 echo target. Its UoT frame has a
+                    // different address family byte from the request above.
+                    let Ok(ip) = host.parse::<std::net::Ipv4Addr>() else {
+                        return;
+                    };
                     let mut length = [0u8; 2];
                     if recv.read_exact(&mut length).await.is_err() {
                         return;
@@ -1426,7 +1433,11 @@ async fn tuic_uot_peer() -> (u16, Arc<Mutex<Vec<String>>>) {
                     if recv.read_exact(&mut payload).await.is_err() {
                         return;
                     }
-                    if send.write_all(&(length as u16).to_be_bytes()).await.is_err()
+                    let mut address = vec![0];
+                    address.extend_from_slice(&ip.octets());
+                    address.extend_from_slice(&port.to_be_bytes());
+                    if send.write_all(&address).await.is_err()
+                        || send.write_all(&(length as u16).to_be_bytes()).await.is_err()
                         || send.write_all(&payload).await.is_err()
                     {
                         return;

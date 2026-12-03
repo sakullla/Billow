@@ -15,8 +15,8 @@
 //! connection: `udp-relay-mode: native` carries one Packet per QUIC datagram,
 //! `udp-relay-mode: quic` carries one Packet per unidirectional stream.
 //! `udp-over-stream` instead opens a stream to the pinned
-//! `sp[.v2].udp-over-tcp.arpa` destination and frames `u16 length || payload`
-//! (v1 prepends the destination to each frame, v2 sends it in the request).
+//! `sp[.v2].udp-over-tcp.arpa` destination and carries each datagram as
+//! `address || u16 length || payload`. Version 2 starts with an unconnected request.
 //!
 //! A new QUIC connection is established per dial. The pinned client pools one
 //! connection and re-authenticates once; pooling changes latency and
@@ -503,9 +503,8 @@ pub async fn dial(
     })
 }
 
-/// Open the UDP-over-stream association for one destination. Version 2 writes
-/// the pinned `uot.Request` (`isConnect = 1`, destination) on the stream;
-/// version 1 carries the destination in every frame instead.
+/// Open an addressed UDP-over-stream association. Version 2 sends the initial
+/// SOCKS destination with `isConnect = 0`. Both versions address every datagram.
 pub async fn dial_uot(
     option: &TuicOutbound,
     target: &Target,
@@ -534,11 +533,8 @@ pub(super) async fn dial_uot_via(
         read_v4_response(&mut stream).await?;
     }
     if option.udp_over_stream_version >= 2 {
-        let mut request = Vec::with_capacity(1 + target.host.len() + 9);
-        request.push(1); // isConnect
-        request.extend_from_slice(&uot_address(target));
         stream
-            .write_all(&request)
+            .write_all(&super::udp::uot_v2_request(target))
             .await
             .map_err(|e| DialError::Handshake {
                 protocol: "tuic uot",
@@ -556,23 +552,7 @@ pub(super) async fn dial_uot_via(
 /// 2 FQDN, then the address and the port).
 pub fn uot_address(target: &Target) -> Vec<u8> {
     let mut out = Vec::with_capacity(target.host.len() + 9);
-    if let Ok(ip) = target.host.parse::<std::net::IpAddr>() {
-        match ip {
-            std::net::IpAddr::V4(v4) => {
-                out.push(0);
-                out.extend_from_slice(&v4.octets());
-            }
-            std::net::IpAddr::V6(v6) => {
-                out.push(1);
-                out.extend_from_slice(&v6.octets());
-            }
-        }
-    } else {
-        out.push(2);
-        out.push(target.host.len().min(255) as u8);
-        out.extend_from_slice(&target.host.as_bytes()[..target.host.len().min(255)]);
-    }
-    out.extend_from_slice(&target.port.to_be_bytes());
+    super::udp::push_uot_address(&mut out, target);
     out
 }
 
@@ -683,7 +663,7 @@ impl TuicUdp {
         let hops = via.get(1..).unwrap_or_default();
         if option.udp_over_stream {
             return Err(DialError::Chain(
-                "tuic udp-over-stream is handled by the per-target UoT association, not by the shared datagram association".into(),
+                "tuic udp-over-stream uses the UoT stream association".into(),
             ));
         }
         let version = if option.token.is_some() {

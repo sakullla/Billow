@@ -4351,81 +4351,38 @@ async fn serve_udp_associate_inner(
                                 .await
                         }
                         crate::proxies::Protocol::Tuic(option) => {
-                            if option.udp_over_stream {
-                                let key = outbound::udp::UotKey {
-                                    proxy: proxy.name.clone(),
-                                    target: Some(outgoing.clone()),
-                                };
-                                if !uot_map.contains_key(&key) {
-                                    let chain = resolve_chain!(proxy, failed);
-                                    let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
-                                    match outbound::with_dialer(
-                                        proxy.dialer.clone(),
-                                        outbound::udp::TuicUot::connect(
-                                            option,
-                                            &outgoing,
-                                            &hops,
-                                            limits.dial_timeout,
-                                            &context.runtime.tls,
-                                        ),
-                                    )
-                                    .await
-                                    {
-                                        Ok(association) => {
-                                            let (reader, writer) = association.into_halves();
-                                            install_uot(
-                                                &mut uot_map,
-                                                &mut uot_next_id,
-                                                &uot_tx,
-                                                key.clone(),
-                                                proxy.instance_id(),
-                                                outbound::udp::UotReader::Tuic(reader),
-                                                outbound::udp::UotWriter::Tuic(writer),
-                                            );
-                                        }
-                                        Err(e) => {
-                                            warn!(session = id, proxy = %proxy.name, "tuic UoT association failed: {e}");
-                                            udp.transport_error(&e, UdpFlow::failed);
-                                            failed = true;
-                                            continue;
-                                        }
+                            reset_on_proxy_change!(tuic, proxy);
+                            if tuic.is_none() {
+                                let chain = resolve_chain!(proxy, failed);
+                                let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
+                                match outbound::with_dialer(
+                                    proxy.dialer.clone(),
+                                    outbound::tuic::TuicUdp::connect(
+                                        option,
+                                        &hops,
+                                        &context.runtime.tls,
+                                        limits.dial_timeout,
+                                    ),
+                                )
+                                .await
+                                {
+                                    Ok(association) => {
+                                        tuic = Some(association);
+                                        tuic_buf = Some(vec![0u8; outbound::udp::MAX_DATAGRAM]);
+                                    }
+                                    Err(e) => {
+                                        warn!(session = id, proxy = %proxy.name, "tuic UDP association failed: {e}");
+                                        udp.transport_error(&e, UdpFlow::failed);
+                                        failed = true;
+                                        continue;
                                     }
                                 }
-                                send_on_uot(&mut uot_map, &key, &outgoing, payload).await
-                            } else {
-                                reset_on_proxy_change!(tuic, proxy);
-                                if tuic.is_none() {
-                                    let chain = resolve_chain!(proxy, failed);
-                                    let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
-                                    match outbound::with_dialer(
-                                        proxy.dialer.clone(),
-                                        outbound::tuic::TuicUdp::connect(
-                                            option,
-                                            &hops,
-                                            &context.runtime.tls,
-                                            limits.dial_timeout,
-                                        ),
-                                    )
-                                    .await
-                                    {
-                                        Ok(association) => {
-                                            tuic = Some(association);
-                                            tuic_buf = Some(vec![0u8; outbound::udp::MAX_DATAGRAM]);
-                                        }
-                                        Err(e) => {
-                                            warn!(session = id, proxy = %proxy.name, "tuic UDP association failed: {e}");
-                                            udp.transport_error(&e, UdpFlow::failed);
-                                            failed = true;
-                                            continue;
-                                        }
-                                    }
-                                }
-                                tuic
-                                    .as_mut()
-                                    .expect("connected above")
-                                    .send(&outgoing, payload)
-                                    .await
                             }
+                            tuic
+                                .as_mut()
+                                .expect("connected above")
+                                .send(&outgoing, payload)
+                                .await
                         }
                         crate::proxies::Protocol::Wireguard(option) if option.udp => {
                             if l3.is_none() {

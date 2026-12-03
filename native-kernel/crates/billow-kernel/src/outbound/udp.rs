@@ -1186,7 +1186,7 @@ pub(crate) fn vmess_address(target: &Target) -> Vec<u8> {
 
 /// UoT `AddrParser` (`sing/common/uot`): family byte 0 IPv4, 1 IPv6, 2 FQDN,
 /// then the address and the port (different from SOCKS5's 1/4/3).
-fn push_uot_address(out: &mut Vec<u8>, target: &Target) {
+pub(super) fn push_uot_address(out: &mut Vec<u8>, target: &Target) {
     if let Ok(ip) = target.host.parse::<std::net::IpAddr>() {
         match ip {
             std::net::IpAddr::V4(v4) => {
@@ -1204,6 +1204,14 @@ fn push_uot_address(out: &mut Vec<u8>, target: &Target) {
         out.extend_from_slice(&target.host.as_bytes()[..target.host.len().min(255)]);
     }
     out.extend_from_slice(&target.port.to_be_bytes());
+}
+
+/// The v2 unconnected request uses a SOCKS address for the initial target.
+/// Datagram frames use the UoT address families above.
+pub(super) fn uot_v2_request(target: &Target) -> Vec<u8> {
+    let mut request = vec![0];
+    request.extend_from_slice(&SocksAddr::encode(target));
+    request
 }
 
 /// Packet-addr serializer (`sing-vmess/packetaddr`): ATYP 1 IPv4, 2 IPv6,/// then the address and port. No domain form exists, so the caller resolves.
@@ -1541,10 +1549,8 @@ impl SsUot {
         if option.udp_over_tcp_version != 1 {
             // Mihomo sends a v2 request with isConnect=0 and the initial
             // destination. Both versions carry the address in each frame.
-            let mut request = vec![0u8];
-            request.extend_from_slice(&SocksAddr::encode(target));
             stream
-                .write_all(&request)
+                .write_all(&uot_v2_request(target))
                 .await
                 .map_err(|e| handshake("ss-uot", e))?;
             stream.flush().await.map_err(|e| handshake("ss-uot", e))?;
@@ -1629,26 +1635,24 @@ pub struct UotKey {
     pub target: Option<Target>,
 }
 
-/// TUIC `udp-over-stream` association: a TUIC Connect stream to the pinned
-/// `sp[.v2].udp-over-tcp.arpa` destination. Version 1 carries the destination
-/// in every frame; version 2 sends one UoT request and then bare
-/// `u16 length || payload` frames.
+/// One TUIC Connect stream carrying addressed UoT datagrams.
 pub struct TuicUot {
     stream: super::tuic::QuicStream,
-    bound: Target,
-    version: u8,
 }
+
+pub type TuicUotReader = AddressedUotReader<super::tuic::QuicStream>;
+pub type TuicUotWriter = AddressedUotWriter<super::tuic::QuicStream>;
 
 impl TuicUot {
     pub async fn connect(
         option: &crate::proxies::TuicOutbound,
         target: &Target,
         via: &[&crate::proxies::Proxy],
-        timeout: std::time::Duration,
+        timeout: Duration,
         tls: &ClientTls,
-    ) -> Result<TuicUot, DialError> {
+    ) -> Result<Self, DialError> {
         debug_assert!(option.udp_over_stream);
-        let (stream, _server, version) = super::tuic::dial_uot_via(
+        let (stream, _server, _version) = super::tuic::dial_uot_via(
             option,
             target,
             via.get(1..).unwrap_or_default(),
@@ -1656,79 +1660,11 @@ impl TuicUot {
             timeout,
         )
         .await?;
-        Ok(TuicUot {
-            stream,
-            bound: target.clone(),
-            version,
-        })
+        Ok(Self { stream })
     }
 
     pub fn into_halves(self) -> (TuicUotReader, TuicUotWriter) {
-        let (read, write) = tokio::io::split(self.stream);
-        (
-            TuicUotReader {
-                read,
-                bound: self.bound.clone(),
-                version: self.version,
-            },
-            TuicUotWriter {
-                write,
-                bound: self.bound,
-                version: self.version,
-            },
-        )
-    }
-}
-
-pub struct TuicUotReader {
-    read: tokio::io::ReadHalf<super::tuic::QuicStream>,
-    bound: Target,
-    version: u8,
-}
-
-impl TuicUotReader {
-    pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
-        self.read_frame(buffer).await
-    }
-
-    async fn read_frame<B: DatagramBuffer + ?Sized>(&mut self, buffer: &mut B) -> io::Result<Option<(Target, usize)>> {
-        let mut target = self.bound.clone();
-        if self.version == 1 {
-            let address = match read_uot_address(&mut self.read).await {
-                Ok(address) => address,
-                Err(_) => return Ok(None),
-            };
-            target = address;
-        }
-        let mut length = [0u8; 2];
-        if self.read.read_exact(&mut length).await.is_err() {
-            return Ok(None);
-        }
-        let length = u16::from_be_bytes(length) as usize;
-        let buffer = buffer.space(length)?;
-        if self.read.read_exact(&mut buffer[..length]).await.is_err() {
-            return Ok(None);
-        }
-        Ok(Some((target, length)))
-    }
-}
-
-pub struct TuicUotWriter {
-    write: tokio::io::WriteHalf<super::tuic::QuicStream>,
-    bound: Target,
-    version: u8,
-}
-
-impl TuicUotWriter {
-    pub async fn send(&mut self, payload: &[u8]) -> io::Result<()> {
-        let mut frame = Vec::with_capacity(self.bound.host.len() + 4 + payload.len());
-        if self.version == 1 {
-            frame.extend_from_slice(&super::tuic::uot_address(&self.bound));
-        }
-        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-        frame.extend_from_slice(payload);
-        self.write.write_all(&frame).await?;
-        self.write.flush().await
+        split_addressed_uot(self.stream)
     }
 }
 
@@ -1798,6 +1734,7 @@ pub(crate) fn addressed_uot(protocol: &Protocol) -> bool {
     match protocol {
         Protocol::Anytls(option) => option.udp,
         Protocol::Shadowsocks(option) => option.udp && option.udp_over_tcp,
+        Protocol::Tuic(option) => option.udp_over_stream,
         _ => false,
     }
 }
@@ -1822,6 +1759,12 @@ pub(crate) async fn connect_addressed_uot(
                 .into_halves();
             Ok((UotReader::SsUot(reader), UotWriter::SsUot(writer)))
         }
+        Protocol::Tuic(option) => {
+            let (reader, writer) = TuicUot::connect(option, target, hops, timeout, tls)
+                .await?
+                .into_halves();
+            Ok((UotReader::Tuic(reader), UotWriter::Tuic(writer)))
+        }
         _ => unreachable!("addressed_uot checked before dispatch"),
     }
 }
@@ -1830,7 +1773,6 @@ pub(crate) fn stream_udp(protocol: &Protocol) -> bool {
     match protocol {
         Protocol::Vless(option) => option.udp,
         Protocol::Vmess(option) => option.udp,
-        Protocol::Tuic(option) => option.udp_over_stream,
         _ => addressed_uot(protocol),
     }
 }
@@ -1846,15 +1788,6 @@ pub(crate) async fn connect_stream_udp(
         protocol if addressed_uot(protocol) => {
             let (reader, writer) = connect_addressed_uot(proxy, target, hops, timeout, tls).await?;
             (StreamReader::Bound(reader), StreamWriter::Bound(writer))
-        }
-        Protocol::Tuic(option) => {
-            let (reader, writer) = TuicUot::connect(option, target, hops, timeout, tls)
-                .await?
-                .into_halves();
-            (
-                StreamReader::Bound(UotReader::Tuic(reader)),
-                StreamWriter::Bound(UotWriter::Tuic(writer)),
-            )
         }
         Protocol::Vless(option) => {
             let (reader, writer) = VlessUdp::connect(option, hops, timeout, tls)
@@ -1963,7 +1896,7 @@ impl UotWriter {
         match self {
             UotWriter::Anytls(writer) => writer.send(target, payload).await,
             UotWriter::SsUot(writer) => writer.send(target, payload).await,
-            UotWriter::Tuic(writer) => writer.send(payload).await,
+            UotWriter::Tuic(writer) => writer.send(target, payload).await,
             UotWriter::Vmess(writer) => writer.send(payload).await,
         }
     }
