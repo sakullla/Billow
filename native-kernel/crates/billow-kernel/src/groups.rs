@@ -8,16 +8,17 @@
 //!   provider snapshot, with `filter`/`exclude-filter`/`exclude-type` applied;
 //! - `select`/`url-test`/`fallback`/`load-balance` choose a member per dial;
 //!   nested groups recurse until a leaf outbound is reached;
-//! - health state is keyed by (member source, member name, test URL), matching
-//!   the pinned per-URL `extra` history: a member with no probe record yet is
-//!   considered alive, and `LastDelayForTestUrl` is `0xffff` until a probe
-//!   succeeds;
+//! - health state belongs to each adapter and tracks overall and per-URL
+//!   probe histories. A fresh adapter is considered alive and
+//!   `LastDelayForTestUrl` is `0xffff` until a probe succeeds;
 //! - selections are persisted to a small YAML cache when
 //!   `profile.store-selected` is true (pinned writes a bbolt `cache.db`; only
 //!   the selected map semantics are shared).
 
 mod smart;
 mod lifecycle;
+mod health;
+pub(crate) use health::{ProbeHistory, ProbeSamples};
 pub(crate) use lifecycle::SmartEvent;
 pub use smart::{DialCandidate, DialPlan, SmartObservation, SmartReason, SmartToken};
 use smart::{OptionRoute, SmartState};
@@ -256,12 +257,6 @@ impl SelectionCache {
     }
 }
 
-#[derive(Debug, Default, Clone)]
-struct HealthState {
-    alive: bool,
-    delay: u16,
-}
-
 #[derive(Debug, Default)]
 struct StickySessions {
     // Most groups never select a sticky member.
@@ -324,6 +319,7 @@ struct GroupRuntime {
     members: RwLock<MemberCache>,
     state: Mutex<GroupState>,
     touched: Mutex<Option<Instant>>,
+    probe_history: ProbeHistory,
 }
 
 impl GroupRuntime {
@@ -347,6 +343,7 @@ impl GroupRuntime {
             }),
             state: Mutex::new(GroupState::default()),
             touched: Mutex::new(None),
+            probe_history: ProbeHistory::default(),
         }
     }
 }
@@ -429,7 +426,7 @@ pub struct GroupRegistry {
     hosts: Arc<crate::dns::HostsTable>,
     groups: Vec<GroupRuntime>,
     index: BTreeMap<String, usize>,
-    health: Mutex<BTreeMap<(MemberSource, String, String), HealthState>>,
+    builtin_history: [ProbeHistory; 4],
     /// Pinned provider `Touch()` timestamps (one `lastTouch` per provider
     /// health check). Only provider-targeted lazy tasks consult them.
     provider_touched: Mutex<BTreeMap<String, Instant>>,
@@ -548,7 +545,7 @@ impl GroupRegistry {
             hosts,
             groups,
             index,
-            health: Mutex::new(BTreeMap::new()),
+            builtin_history: Default::default(),
             provider_touched: Mutex::new(BTreeMap::new()),
             tasks: Vec::new(),
             reschedule: tokio::sync::Notify::new(),
@@ -716,21 +713,20 @@ impl GroupRegistry {
         versions
     }
 
-    fn resolve_inline_name(&self, name: &str) -> MemberRef {
+    pub(crate) fn adapter_ref(&self, name: &str) -> Option<MemberRef> {
         match name {
-            "COMPATIBLE" | "DIRECT" => MemberRef::Builtin(Builtin::Direct),
-            "REJECT" => MemberRef::Builtin(Builtin::Reject),
-            "REJECT-DROP" => MemberRef::Builtin(Builtin::RejectDrop),
-            other => match self.inline_index.get(other) {
-                Some(index) => MemberRef::Proxy(self.inline[*index].clone()),
-                None => match self.index.get(other) {
-                    Some(position) => MemberRef::Group(*position),
-                    // Validated at load; an unknown name here means the
-                    // configuration was built by hand.
-                    None => MemberRef::Builtin(Builtin::Reject),
-                },
-            },
+            "COMPATIBLE" | "DIRECT" => Some(MemberRef::Builtin(Builtin::Direct)),
+            "REJECT" => Some(MemberRef::Builtin(Builtin::Reject)),
+            "REJECT-DROP" => Some(MemberRef::Builtin(Builtin::RejectDrop)),
+            other => self.inline_index.get(other)
+                .map(|&index| MemberRef::Proxy(self.inline[index].clone()))
+                .or_else(|| self.group_index(other).map(MemberRef::Group)),
         }
+    }
+
+    fn resolve_inline_name(&self, name: &str) -> MemberRef {
+        // Validated at load; an unknown name means the config was built by hand.
+        self.adapter_ref(name).unwrap_or(MemberRef::Builtin(Builtin::Reject))
     }
 
     fn expand_members(&self, runtime: &GroupRuntime) -> Vec<Member> {
@@ -888,55 +884,60 @@ impl GroupRegistry {
         })
     }
 
-    fn health_key(&self, member: &Member, url: &str) -> (MemberSource, String, String) {
-        (member.source.clone(), member.name.clone(), url.to_string())
+    pub(crate) fn builtin_probe_history(&self, name: &str) -> &ProbeHistory {
+        &self.builtin_history[match name {
+            "COMPATIBLE" => 1,
+            "REJECT" => 2,
+            "REJECT-DROP" => 3,
+            _ => 0,
+        }]
     }
 
-    fn health_state(&self, member: &Member, url: &str) -> Option<HealthState> {
-        self.health
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&self.health_key(member, url))
-            .cloned()
-    }
-
-    fn record_health(&self, member: &Member, url: &str, alive: bool, delay: u16) {
-        self.health
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(
-                self.health_key(member, url),
-                HealthState { alive, delay },
-            );
-    }
-
-    /// Pinned `AliveForTestUrl`: a URL with no record yet falls back to the
-    /// adapter's initial `alive = true`.
-    fn alive_for(&self, member: &Member, url: &str) -> bool {
-        if member.unavailable() { return false; }
-        self.health_state(member, url)
-            .map(|state| state.alive)
-            .unwrap_or(true)
-    }
-
-    /// Pinned `LastDelayForTestUrl`: `0xffff` unless the last probe succeeded
-    /// with a non-zero delay.
-    fn last_delay_for(&self, member: &Member, url: &str) -> u16 {
-        match self.health_state(member, url) {
-            Some(state) if state.alive && state.delay != 0 => state.delay,
-            _ => UNKNOWN_DELAY,
+    pub(crate) fn adapter_probe_history<'a>(
+        &'a self,
+        name: &str,
+        reference: &'a MemberRef,
+    ) -> &'a ProbeHistory {
+        match reference {
+            MemberRef::Proxy(proxy) => proxy.probe_history(),
+            MemberRef::Group(position) => &self.groups[*position].probe_history,
+            MemberRef::Builtin(_) => self.builtin_probe_history(name),
         }
     }
 
+    pub(crate) fn probe_epoch(&self) -> u64 {
+        *self.probe_epoch.borrow()
+    }
+
+    pub(crate) fn record_probe(
+        &self,
+        epoch: u64,
+        history: &ProbeHistory,
+        url: &str,
+        delay: u16,
+        matched: bool,
+        configured: bool,
+    ) {
+        let current = self.probe_epoch.borrow();
+        if *current == epoch {
+            history.record(url, delay, matched, configured);
+        }
+    }
+
+    fn alive_for(&self, member: &Member, url: &str) -> bool {
+        !member.unavailable() && self.adapter_probe_history(&member.name, &member.reference).status(url).0
+    }
+
+    fn last_delay_for(&self, member: &Member, url: &str) -> u16 {
+        self.adapter_probe_history(&member.name, &member.reference).status(url).1.unwrap_or(UNKNOWN_DELAY)
+    }
+
     fn status_member(&self, member: &Member, url: &str) -> MemberHealth {
-        let state = self.health_state(member, url);
+        let (alive, delay) = self.adapter_probe_history(&member.name, &member.reference).status(url);
         MemberHealth {
             name: member.name.clone(),
-            alive: !member.unavailable() && state.as_ref().map(|state| state.alive).unwrap_or(true),
-            delay: state
-                .as_ref()
-                .filter(|state| state.alive && state.delay != 0)
-                .map(|state| state.delay),
+            alive: !member.unavailable() && alive,
+            delay,
         }
     }
 
@@ -1953,6 +1954,7 @@ impl GroupRegistry {
     ) -> Vec<(MemberHealth, u16)> {
         let mut path = self.probe_epoch.subscribe();
         let epoch = *path.borrow_and_update();
+        let configured = deadline.is_none();
         if !self.health_probes_enabled() { return Vec::new(); }
         let mut results = Vec::new();
         let mut iter = members
@@ -1978,7 +1980,7 @@ impl GroupRegistry {
                         deadline.saturating_duration_since(tokio::time::Instant::now())
                     });
                     let outcome = registry
-                        .probe_one(&member, &url, &expected, timeout, epoch)
+                        .probe_one(&member, &url, &expected, timeout, epoch, configured)
                         .await;
                     (index, member, outcome)
                 });
@@ -1990,16 +1992,12 @@ impl GroupRegistry {
             };
             match next {
                 Some(Ok((index, member, (alive, elapsed)))) => {
-                    let state = self.health_state(&member, &url);
                     results.push((
                         index,
                         MemberHealth {
                             name: member.name,
-                            alive: state.as_ref().map(|state| state.alive).unwrap_or(alive),
-                            delay: state
-                                .as_ref()
-                                .filter(|state| state.alive && state.delay != 0)
-                                .map(|state| state.delay),
+                            alive,
+                            delay: (alive && elapsed != 0).then_some(elapsed),
                         },
                         elapsed,
                     ));
@@ -2022,6 +2020,7 @@ impl GroupRegistry {
         expected: &ExpectedStatus,
         timeout: Duration,
         epoch: u64,
+        configured: bool,
     ) -> (bool, u16) {
         let deadline = tokio::time::Instant::now() + timeout;
         // Each group already has a local worker limit. Cap the aggregate network
@@ -2035,14 +2034,11 @@ impl GroupRegistry {
         if !self.health_probes_enabled() || *self.probe_epoch.borrow() != epoch {
             return (false, 0);
         }
-        let record = |alive, delay| {
-            let current = self.probe_epoch.borrow();
-            if *current == epoch { self.record_health(member, url, alive, delay); }
-        };
+        let history = self.adapter_probe_history(&member.name, &member.reference);
         let parsed = match ParsedUrl::parse(url) {
             Some(parsed) => parsed,
             None => {
-                record(false, 0);
+                self.record_probe(epoch, history, url, 0, false, configured);
                 return (false, 0);
             }
         };
@@ -2131,7 +2127,7 @@ impl GroupRegistry {
             Ok(Ok(result)) => (expected.check(result.status), result.delay),
             _ => (false, 0),
         };
-        record(alive, if alive { delay } else { 0 });
+        self.record_probe(epoch, history, url, delay, alive, configured);
         tracing::debug!(
             member = %member.name,
             url,
@@ -2382,8 +2378,25 @@ impl GroupRegistry {
 
     pub(crate) fn wake_health_scheduler(&self) {
         // Publishing under the watch lock fences the last result of an old dial.
-        self.probe_epoch.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
-        self.health.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        self.probe_epoch.send_modify(|epoch| {
+            *epoch = epoch.wrapping_add(1);
+            for history in &self.builtin_history {
+                history.clear();
+            }
+            for group in &self.groups {
+                group.probe_history.clear();
+            }
+            for proxy in &self.inline {
+                proxy.probe_history().clear();
+            }
+            for name in self.providers.proxy_provider_names() {
+                if let Some(slot) = self.providers.proxy_provider(name) {
+                    for proxy in &slot.snapshot().proxies {
+                        proxy.probe_history().clear();
+                    }
+                }
+            }
+        });
         if self.health_probes_enabled() && self.has_smart() {
             let now = Instant::now();
             for (index, task) in self.tasks.iter().enumerate() {

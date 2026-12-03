@@ -1334,7 +1334,7 @@ impl Route {
                     return Response::json(
                         200,
                         "OK",
-                        proxy_json(&runtime, &proxy, Some(provider)),
+                        proxy_json(&proxy, Some(provider)),
                     );
                 }
                 if provider_is_compatible(&runtime, provider)
@@ -1864,26 +1864,22 @@ fn adapter_fields(
     object
 }
 
-/// Health of a member name from the group runtime, when it was probed.
-fn member_health(
-    runtime: &crate::engine::RuntimeSnapshot,
-) -> BTreeMap<String, (bool, Option<u16>)> {
-    let mut out = BTreeMap::new();
-    for status in runtime.groups.snapshot() {
-        for member in status.members {
-            out.entry(member.name.clone())
-                .or_insert((member.alive, member.delay));
-        }
-    }
-    out
+fn apply_probe_history(object: &mut Map<String, Value>, history: &crate::groups::ProbeHistory) {
+    let snapshot = history.snapshot();
+    let samples_json = |samples: &crate::groups::ProbeSamples| {
+        Value::Array(samples.history.iter().map(|sample| {
+            json!({ "time": system_time_rfc3339(sample.time), "delay": sample.delay })
+        }).collect())
+    };
+    let urls: Map<_, _> = snapshot.urls.into_iter().map(|(url, samples)| {
+        (url, json!({ "alive": samples.alive(), "history": samples_json(&samples) }))
+    }).collect();
+    object.insert("alive".into(), json!(snapshot.latest.alive()));
+    object.insert("history".into(), samples_json(&snapshot.latest));
+    object.insert("extra".into(), Value::Object(urls));
 }
 
-fn proxy_json(
-    runtime: &crate::engine::RuntimeSnapshot,
-    proxy: &Proxy,
-    provider: Option<&str>,
-) -> Value {
-    let health = member_health(runtime);
+fn proxy_json(proxy: &Proxy, provider: Option<&str>) -> Value {
     let mut object = adapter_fields(
         &proxy.name,
         proxy.adapter_type_name(),
@@ -1892,15 +1888,7 @@ fn proxy_json(
         proxy.dialer_proxy(),
         true,
     );
-    if let Some((alive, delay)) = health.get(&proxy.name) {
-        object.insert("alive".into(), json!(*alive));
-        if let Some(delay) = delay {
-            object.insert(
-                "history".into(),
-                json!([{ "time": now_rfc3339(), "delay": delay }]),
-            );
-        }
-    }
+    apply_probe_history(&mut object, proxy.probe_history());
     if let Some(reason) = proxy.unavailable_reason() {
         object.insert("alive".into(), json!(false));
         object.insert("error".into(), json!(reason));
@@ -1927,6 +1915,10 @@ fn group_json(
         .find(|group| group.name == status.name);
     let udp = definition.map(|group| !group.disable_udp).unwrap_or(true);
     let mut object = adapter_fields(&status.name, group_type, udp, None, None, false);
+    if let Some(reference) = runtime.groups.adapter_ref(&status.name) {
+        let health = runtime.groups.adapter_probe_history(&status.name, &reference);
+        apply_probe_history(&mut object, health);
+    }
     object.insert("all".into(), json!(status.all));
     object.insert("hidden".into(), json!(status.hidden));
     object.insert("icon".into(), json!(status.icon));
@@ -1968,14 +1960,10 @@ fn group_json(
 fn proxies_map(runtime: &crate::engine::RuntimeSnapshot) -> Map<String, Value> {
     let mut map = Map::new();
     for name in ["DIRECT", "REJECT", "REJECT-DROP"] {
-        let mut object = adapter_fields(name, builtin_type(name), true, None, None, true);
-        if name != "DIRECT" {
-            object.insert("udp".into(), json!(true));
-        }
-        map.insert(name.to_string(), Value::Object(object));
+        map.insert(name.to_string(), builtin_json(runtime, name));
     }
     for proxy in &runtime.config.proxies {
-        map.insert(proxy.name.clone(), proxy_json(runtime, proxy, None));
+        map.insert(proxy.name.clone(), proxy_json(proxy, None));
     }
     for status in runtime.groups.snapshot() {
         map.insert(status.name.clone(), group_json(runtime, &status));
@@ -1983,41 +1971,28 @@ fn proxies_map(runtime: &crate::engine::RuntimeSnapshot) -> Map<String, Value> {
     map
 }
 
-fn builtin_type(name: &str) -> &'static str {
-    match name {
+fn builtin_json(runtime: &crate::engine::RuntimeSnapshot, name: &str) -> Value {
+    let kind = match name {
         "DIRECT" => "Direct",
         "REJECT" => "Reject",
         "REJECT-DROP" => "RejectDrop",
         _ => "Direct",
-    }
+    };
+    let label = if name == "COMPATIBLE" { "DIRECT" } else { name };
+    let mut object = adapter_fields(label, kind, true, None, None, true);
+    apply_probe_history(&mut object, runtime.groups.builtin_probe_history(name));
+    Value::Object(object)
 }
 
 fn proxy_value(runtime: &crate::engine::RuntimeSnapshot, name: &str) -> Option<Value> {
-    if matches!(name, "DIRECT" | "COMPATIBLE") {
-        return Some(Value::Object(adapter_fields(
-            if name == "COMPATIBLE" { "DIRECT" } else { name },
-            builtin_type(name),
-            true,
-            None,
-            None,
-            true,
-        )));
-    }
-    if name == "REJECT" || name == "REJECT-DROP" {
-        return Some(Value::Object(adapter_fields(
-            name,
-            builtin_type(name),
-            true,
-            None,
-            None,
-            true,
-        )));
+    if matches!(name, "DIRECT" | "COMPATIBLE" | "REJECT" | "REJECT-DROP") {
+        return Some(builtin_json(runtime, name));
     }
     if let Some(status) = runtime.groups.group_status(name) {
         return Some(group_json(runtime, &status));
     }
     if let Some(proxy) = runtime.config.proxies.iter().find(|proxy| proxy.name == name) {
-        return Some(proxy_json(runtime, proxy, None));
+        return Some(proxy_json(proxy, None));
     }
     None
 }
@@ -2062,7 +2037,7 @@ fn delete_selection(group: &str, state: &ControlState) -> Response {
             if runtime.groups.clear_fixed_selection(position) {
                 return Response::empty(204, "No Content");
             }
-        } else if proxy_value(&runtime, group).is_none() {
+        } else if runtime.groups.adapter_ref(group).is_none() {
             return Response::message(404, "Not Found", "Resource not found");
         }
         Response::message(400, "Bad Request", "Body invalid")
@@ -2089,19 +2064,6 @@ fn rule_format_name(format: crate::config::RuleFormat) -> &'static str {
     }
 }
 
-fn provider_nodes(
-    runtime: &crate::engine::RuntimeSnapshot,
-    provider: &str,
-) -> Vec<Value> {
-    let mut nodes = Vec::new();
-    if let Some(slot) = runtime.providers.proxy_provider(provider) {
-        for proxy in &slot.snapshot().proxies {
-            nodes.push(proxy_json(runtime, proxy, Some(provider)));
-        }
-    }
-    nodes
-}
-
 fn proxy_provider_value(
     runtime: &crate::engine::RuntimeSnapshot,
     provider: &str,
@@ -2112,7 +2074,7 @@ fn proxy_provider_value(
             "name": provider,
             "type": "Proxy",
             "vehicleType": provider_vehicle(&slot.config.vehicle),
-            "proxies": provider_nodes(runtime, provider),
+            "proxies": snapshot.proxies.iter().map(|proxy| proxy_json(proxy, Some(provider))).collect::<Vec<_>>(),
             "testUrl": slot.config.health_check.url.clone().unwrap_or_default(),
             "expectedStatus": slot.config.health_check.expected_status.clone(),
             "updatedAt": system_time_rfc3339(runtime.providers.last_proxy_check(provider, snapshot.updated_at)),
@@ -2143,17 +2105,10 @@ fn proxy_provider_value(
     if provider == "default" {
         let mut nodes = Vec::new();
         for name in ["DIRECT", "REJECT", "REJECT-DROP"] {
-            nodes.push(Value::Object(adapter_fields(
-                name,
-                builtin_type(name),
-                true,
-                None,
-                None,
-                true,
-            )));
+            nodes.push(builtin_json(runtime, name));
         }
         for proxy in &runtime.config.proxies {
-            nodes.push(proxy_json(runtime, proxy, None));
+            nodes.push(proxy_json(proxy, None));
         }
         for status in runtime.groups.snapshot() {
             nodes.push(group_json(runtime, &status));
@@ -2372,12 +2327,6 @@ fn inbound_ip(entry: &OpenConnection) -> String {
 // Delay tests
 // ---------------------------------------------------------------------------
 
-enum DelayNode {
-    Direct,
-    Proxy(Arc<Proxy>),
-    Group(usize),
-}
-
 enum DelayError {
     Failed(String),
 }
@@ -2468,12 +2417,12 @@ async fn proxy_delay(
     let runtime = state.core.runtime.snapshot();
     let node = match provider {
         Some(provider) => match provider_node(&runtime, provider, name) {
-            Some(proxy) => DelayNode::Proxy(Arc::new(proxy)),
+            Some(proxy) => crate::groups::MemberRef::Proxy(Arc::new(proxy)),
             None => {
                 // A Compatible provider (group or reserved `default`) exposes
                 // its members through the same route; resolve them like
                 // `/proxies/:name/delay` once membership is confirmed.
-                match resolve_delay_node(&runtime, name) {
+                match runtime.groups.adapter_ref(name) {
                     Some(node)
                         if provider_is_compatible(&runtime, provider)
                             && compatible_provider_has_node(&runtime, provider, name) =>
@@ -2484,7 +2433,7 @@ async fn proxy_delay(
                 }
             }
         },
-        None => match resolve_delay_node(&runtime, name) {
+        None => match runtime.groups.adapter_ref(name) {
             Some(node) => node,
             None => return Response::message(404, "Not Found", "Resource not found"),
         },
@@ -2493,9 +2442,10 @@ async fn proxy_delay(
     let expected = request.query("expected").map(str::to_string);
     let tls = runtime.tls.clone();
     let counters = state.core.counters.clone();
+    let epoch = runtime.groups.probe_epoch();
     let measure = crate::outbound::with_direct_hosts(
         runtime.hosts.clone(),
-        measure_delay(&runtime, node, &url, timeout, &tls, expected.as_deref(), &counters),
+        measure_delay(&runtime, &node, url, timeout, &tls),
     );
     let measure = crate::outbound::with_dial_ipv6(runtime.groups.ipv6.clone(), measure);
     let result = tokio::time::timeout(timeout, crate::outbound::with_tcp_settings(
@@ -2508,9 +2458,17 @@ async fn proxy_delay(
             }
         },
     )).await;
+    let history = runtime.groups.adapter_probe_history(name, &node);
+    if let Ok(Ok(measurement)) = &result {
+        counters.bytes_down.fetch_add(measurement.received, Ordering::Relaxed);
+        let matched = expected_matches(expected.as_deref(), measurement.status);
+        runtime.groups.record_probe(epoch, history, url, measurement.delay, matched, false);
+    } else {
+        runtime.groups.record_probe(epoch, history, url, 0, false, false);
+    }
     match result {
         Err(_) => Response::message(504, "Gateway Timeout", "Timeout"),
-        Ok(Ok(delay)) => Response::json(200, "OK", json!({ "delay": delay })),
+        Ok(Ok(measurement)) => Response::json(200, "OK", json!({ "delay": measurement.delay })),
         Ok(Err(DelayError::Failed(detail))) => {
             tracing::debug!("delay test failed: {detail}");
             Response::message(
@@ -2537,58 +2495,40 @@ fn expected_ranges_valid(spec: &str) -> bool {
     })
 }
 
-fn resolve_delay_node(
-    runtime: &crate::engine::RuntimeSnapshot,
-    name: &str,
-) -> Option<DelayNode> {
-    if name == "DIRECT" || name == "COMPATIBLE" {
-        return Some(DelayNode::Direct);
-    }
-    if name == "REJECT" || name == "REJECT-DROP" {
-        return None;
-    }
-    if let Some(index) = runtime.groups.group_index(name) {
-        return Some(DelayNode::Group(index));
-    }
-    if let Some(proxy) = runtime.config.proxies.iter().find(|proxy| proxy.name == name) {
-        return Some(DelayNode::Proxy(Arc::new(proxy.clone())));
-    }
-    None
-}
-
 async fn measure_delay(
     runtime: &Arc<crate::engine::RuntimeSnapshot>,
-    node: DelayNode,
+    node: &crate::groups::MemberRef,
     url: &str,
     timeout: Duration,
     tls: &Arc<crate::outbound::tls::ClientTls>,
-    expected: Option<&str>,
-    counters: &crate::engine::Counters,
-) -> Result<u16, DelayError> {
+) -> Result<crate::outbound::http_probe::Measurement, DelayError> {
+    use crate::groups::{Builtin, MemberRef, Selected};
     let Some((host, https, port, path)) = parse_url(url) else {
         return Err(DelayError::Failed("unsupported url".to_string()));
     };
     let target = Target::new(&host, host.parse().ok()).with_port(port);
     let selected = match node {
-        DelayNode::Direct => crate::groups::Selected::Direct,
-        DelayNode::Proxy(proxy) => crate::groups::Selected::Proxy {
-            proxy,
+        MemberRef::Builtin(Builtin::Direct) => Selected::Direct,
+        MemberRef::Builtin(Builtin::Reject) => Selected::Reject,
+        MemberRef::Builtin(Builtin::RejectDrop) => Selected::RejectDrop,
+        MemberRef::Proxy(proxy) => Selected::Proxy {
+            proxy: proxy.clone(),
             path: Vec::new(),
         },
-        DelayNode::Group(index) => runtime
+        MemberRef::Group(index) => runtime
             .groups
-            .resolve_action(Action::Group(index), &target, false)
+            .resolve_action(Action::Group(*index), &target, false)
             .map_err(|error| DelayError::Failed(error.to_string()))?,
     };
     let start = Instant::now();
     let stream: crate::outbound::BoxStream = match &selected {
-        crate::groups::Selected::Direct => {
+        Selected::Direct => {
             crate::outbound::dial_direct(
                 &crate::outbound::Target { host: host.clone(), port }, crate::outbound::TcpDestination::Internal,
             )
                 .await.map_err(|error| DelayError::Failed(error.to_string()))?.stream
         }
-        crate::groups::Selected::Proxy { proxy, .. } => {
+        Selected::Proxy { proxy, .. } => {
             let chain = runtime.groups.proxy_chain(proxy, NetworkKind::Tcp)
                 .map_err(|error| DelayError::Failed(error.to_string()))?;
             let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
@@ -2605,7 +2545,7 @@ async fn measure_delay(
             .map_err(|error| DelayError::Failed(error.to_string()))?;
             dialed.stream
         }
-        crate::groups::Selected::Reject | crate::groups::Selected::RejectDrop => {
+        Selected::Reject | Selected::RejectDrop => {
             return Err(DelayError::Failed("rejected".to_string()))
         }
     };
@@ -2616,14 +2556,9 @@ async fn measure_delay(
     } else {
         stream
     };
-    let result = crate::outbound::http_probe::measure(
+    crate::outbound::http_probe::measure(
         stream, &host, port, https, &path, runtime.groups.unified_delay(), start, timeout,
-    ).await.map_err(|error| DelayError::Failed(error.to_string()))?;
-    counters.bytes_down.fetch_add(result.received, Ordering::Relaxed);
-    if !expected_matches(expected, result.status) {
-        tracing::debug!("delay status {} does not match the requested expected ranges", result.status);
-    }
-    Ok(result.delay)
+    ).await.map_err(|error| DelayError::Failed(error.to_string()))
 }
 
 // ---------------------------------------------------------------------------
@@ -3003,10 +2938,6 @@ fn system_time_rfc3339(time: SystemTime) -> String {
         seconds_of_day / 60 % 60,
         seconds_of_day % 60
     )
-}
-
-fn now_rfc3339() -> String {
-    system_time_rfc3339(SystemTime::now())
 }
 
 fn local_time_only() -> String {

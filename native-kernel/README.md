@@ -727,6 +727,11 @@ dial touches every group on the resolved path (outer and nested) and every
 keeps probing after the parent was probed or dialed; `now`/status reads never
 touch. Probes dial through the member's full `dialer-proxy` chain (including
 nested groups) and issue `HEAD`, then record the per-URL alive flag and delay.
+The control API exposes the last ten samples in `history` and for each URL in
+`extra`. A completed HTTP probe contributes its measured delay to `history`.
+If its status misses `expected`, the corresponding `extra` sample has zero
+delay and marks that URL unhealthy. Scheduled URLs retain their samples
+alongside the 32 most recently observed ad hoc URLs per adapter.
 The initial state matches pinned: a member with no probe record yet
 is alive and its delay is `65535`. A failed dial triggers the pinned
 `onDialFailed` thresholds (a connection-refused error triggers immediately,

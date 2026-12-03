@@ -256,6 +256,9 @@ proxy-providers:
   pp:
     type: file
     path: proxies.yaml
+  other:
+    type: file
+    path: other-proxies.yaml
 rules:
   - RULE-SET,rp,DIRECT
   - MATCH,Sel
@@ -373,6 +376,7 @@ async function main() {
     }
     await writeFile(join(dir, 'rules.yaml'), 'payload:\n  - DOMAIN,example.com\n')
     await writeFile(join(dir, 'proxies.yaml'), providerYaml)
+    await writeFile(join(dir, 'other-proxies.yaml'), providerYaml)
     const yaml = engineConfig(config)
     await writeFile(join(dir, 'config.yaml'), yaml)
     const spawned =
@@ -990,12 +994,67 @@ async function main() {
       const rightHealth = await readback(engines.rust)
       results.push({
         id: 'group-batch-health-readback',
-        equal: stable(leftHealth) === stable(rightHealth),
-        knownDivergence: leftHealth.status === 200 && rightHealth.status === 200 &&
-          leftHealth.alive === false && leftHealth.delay === 0 &&
-          rightHealth.alive === null && rightHealth.delay === null,
+        equal: stable(leftHealth) === stable({ status: 200, alive: false, delay: 0 }) &&
+          stable(leftHealth) === stable(rightHealth),
         mihomo: leftHealth,
         rust: rightHealth,
+      })
+    }
+
+    {
+      const run = async (engine) => {
+        const url = `http://127.0.0.1:${delay.port}/manual-history`
+        const provider = '/providers/proxies/pp'
+        const node = `${provider}/FileDirect`
+        const query = `?timeout=2000&url=${encodeURIComponent(url)}`
+        const read = async (path) => {
+          const response = await engine.authed('GET', path)
+          const result = jsonOf(response)
+          const samples = result?.extra?.[url]
+          return {
+            status: response.status, alive: result?.alive,
+            count: result?.history?.length, urlAlive: samples?.alive ?? null,
+            delays: samples?.history?.map(({ delay }) => delay > 0) ?? [],
+            validTimes: samples?.history?.every(({ time }) => Number.isFinite(Date.parse(time))) ?? false,
+          }
+        }
+        const measurements = []
+        for (let index = 0; index < 12; index += 1) {
+          const expected = index % 2 === 0 ? 204 : 404
+          const response = await engine.authed('GET', `${node}/healthcheck${query}&expected=${expected}`)
+          measurements.push(response.status === 200 && jsonOf(response)?.delay > 0)
+        }
+        const before = await read(node)
+        const other = await read('/providers/proxies/other/FileDirect')
+        const unchangedUpdate = (await engine.authed('PUT', provider)).status
+        const unchanged = await read(node)
+        await writeFile(join(engine.dir, 'proxies.yaml'), providerYaml.replace('port: 3', 'port: 4'))
+        const changedUpdate = (await engine.authed('PUT', provider)).status
+        const changed = await read(node)
+        const direct = await engine.authed('GET', `/proxies/DIRECT/delay${query}`)
+        const group = await engine.authed('GET', `/proxies/Sel/delay${query}`)
+        return {
+          measured: measurements.filter(Boolean).length, before, other,
+          unchangedUpdate, unchanged, changedUpdate, changed,
+          direct: [direct.status, (await read('/proxies/DIRECT')).urlAlive],
+          group: [group.status, (await read('/group/Sel')).urlAlive],
+        }
+      }
+      const left = await run(engines.mihomo)
+      const right = await run(engines.rust)
+      const fresh = { status: 200, alive: true, count: 0, urlAlive: null, delays: [], validTimes: false }
+      results.push({
+        id: 'single-probe-history-and-provider-refresh',
+        equal: left.measured === 12 && left.before.alive === true && left.before.urlAlive === false &&
+          left.before.count === 10 && left.before.validTimes &&
+          stable(left.before.delays) === stable([true, false, true, false, true, false, true, false, true, false]) &&
+          stable(left.before) === stable(left.unchanged) &&
+          stable(left.other) === stable(fresh) && stable(left.changed) === stable(fresh) &&
+          left.unchangedUpdate === 204 && left.changedUpdate === 204 &&
+          stable(left.direct) === stable([200, true]) && stable(left.group) === stable([200, true]) &&
+          stable(left) === stable(right),
+        mihomo: left,
+        rust: right,
       })
     }
 

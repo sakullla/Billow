@@ -340,7 +340,8 @@ impl RuleProviders {
         }
         let groups = self.smart_groups.lock().unwrap_or_else(|p| p.into_inner()).upgrade();
         let previous = slot.snapshot();
-        let old_catalog = groups.as_ref().filter(|_| previous.proxies != proxies)
+        let unchanged = previous.proxies == proxies;
+        let old_catalog = groups.as_ref().filter(|_| !unchanged)
             .map(|groups| groups.smart_membership());
         let smart_revisions = if old_catalog.is_some() {
             Some(previous.updated_revisions(&proxies))
@@ -351,7 +352,8 @@ impl RuleProviders {
         let generation = slot.replace_next(ProxyProviderSnapshot {
             generation: 0,
             smart_revisions,
-            proxies,
+            // A refresh of the same configuration keeps the adapter history.
+            proxies: if unchanged { previous.proxies.clone() } else { proxies },
             updated_at: SystemTime::now(),
         });
         commit.revision += 1;

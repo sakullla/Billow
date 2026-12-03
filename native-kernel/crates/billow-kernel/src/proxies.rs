@@ -1295,18 +1295,31 @@ impl fmt::Debug for Proxy {
 
 /// A cloned configuration can be modified independently. Give each concrete
 /// node its own route identity, while comparing configurations by their fields.
-#[derive(Debug)]
-struct ProxyInstance(u64);
+struct ProxyInstance {
+    id: u64,
+    probe_history: Arc<crate::groups::ProbeHistory>,
+}
 
 impl Default for ProxyInstance {
     fn default() -> Self {
+        Self::new(Arc::default())
+    }
+}
+
+impl ProxyInstance {
+    fn new(probe_history: Arc<crate::groups::ProbeHistory>) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+        Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            probe_history,
+        }
     }
 }
 
 impl Clone for ProxyInstance {
-    fn clone(&self) -> Self { Self::default() }
+    fn clone(&self) -> Self {
+        Self::new(self.probe_history.clone())
+    }
 }
 
 impl PartialEq for ProxyInstance {
@@ -1416,7 +1429,11 @@ impl Proxy {
         Self { instance: ProxyInstance::default(), name, protocol, dialer }
     }
 
-    pub(crate) fn instance_id(&self) -> u64 { self.instance.0 }
+    pub(crate) fn instance_id(&self) -> u64 { self.instance.id }
+
+    pub(crate) fn probe_history(&self) -> &crate::groups::ProbeHistory {
+        &self.instance.probe_history
+    }
 
     pub fn unavailable_reason(&self) -> Option<&'static str> {
         match self.protocol {

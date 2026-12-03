@@ -1,0 +1,126 @@
+{
+  "baselineCommit": "e159dcb35ab654f395538b788c0578c95a066ad8",
+  "reference": "Mihomo v1.19.34",
+  "platform": "macOS arm64, loopback HTTP origin and local file providers",
+  "probe": "tool/kernel-compat/t25-differential.mjs",
+  "baseline": {
+    "cases": 51,
+    "pass": 49,
+    "differ": 2,
+    "recordedDivergences": 0
+  },
+  "baselineMismatches": [
+    "group-batch-health-readback",
+    "single-probe-history-and-provider-refresh"
+  ],
+  "candidateRuns": [
+    {
+      "cases": 51,
+      "pass": 51,
+      "differ": 0,
+      "recordedDivergences": 0
+    },
+    {
+      "cases": 51,
+      "pass": 51,
+      "differ": 0,
+      "recordedDivergences": 0
+    },
+    {
+      "cases": 51,
+      "pass": 51,
+      "differ": 0,
+      "recordedDivergences": 0
+    }
+  ],
+  "readback": [
+    {
+      "id": "group-batch-health-readback",
+      "bothEngines": {
+        "status": 200,
+        "alive": false,
+        "delay": 0
+      }
+    },
+    {
+      "id": "single-probe-history-and-provider-refresh",
+      "bothEngines": {
+        "measured": 12,
+        "before": {
+          "status": 200,
+          "alive": true,
+          "count": 10,
+          "urlAlive": false,
+          "delays": [
+            true,
+            false,
+            true,
+            false,
+            true,
+            false,
+            true,
+            false,
+            true,
+            false
+          ],
+          "validTimes": true
+        },
+        "other": {
+          "status": 200,
+          "alive": true,
+          "count": 0,
+          "urlAlive": null,
+          "delays": [],
+          "validTimes": false
+        },
+        "unchangedUpdate": 204,
+        "unchanged": {
+          "status": 200,
+          "alive": true,
+          "count": 10,
+          "urlAlive": false,
+          "delays": [
+            true,
+            false,
+            true,
+            false,
+            true,
+            false,
+            true,
+            false,
+            true,
+            false
+          ],
+          "validTimes": true
+        },
+        "changedUpdate": 204,
+        "changed": {
+          "status": 200,
+          "alive": true,
+          "count": 0,
+          "urlAlive": null,
+          "delays": [],
+          "validTimes": false
+        },
+        "direct": [
+          200,
+          true
+        ],
+        "group": [
+          200,
+          true
+        ]
+      }
+    }
+  ],
+  "lateProbeAfterReplacement": {
+    "scenario": "Pause a DIRECT provider member's HEAD request at the origin, replace the same name with an HTTP proxy, then release the original HEAD response.",
+    "bothEngines": {
+      "probeFinished": true,
+      "newNodeType": "Http",
+      "newHistory": [],
+      "newExtra": {}
+    }
+  },
+  "retention": "10 overall and 10 records per URL, at most 32 ad hoc URLs per adapter alongside scheduled URLs."
+}
