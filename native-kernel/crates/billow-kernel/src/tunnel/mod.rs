@@ -1063,7 +1063,9 @@ impl Inner {
                 crate::proxies::Protocol::Snell(option) => {
                     if let Some(config) = &option.v6 { config.invalidate(); }
                 }
-                _ => {}
+                _ => {
+                    if let Some(config) = proxy.protocol.grpc() { config.pool.invalidate(); }
+                }
             };
             session.runtime.config.proxies.iter().for_each(invalidate);
             let providers = &session.runtime.providers;

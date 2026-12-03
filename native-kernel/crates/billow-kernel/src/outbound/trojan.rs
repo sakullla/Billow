@@ -6,12 +6,13 @@
 //! command or address is rejected, which the caller observes as EOF/error.
 
 use std::io;
+use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
 
-use super::{connect_tcp, handshake, tls, ws, BoxStream, DialError, DialSetup, Dialed, SocksAddr, Target};
+use super::{connect_tcp, grpc, handshake, tls, ws, BoxStream, DialError, DialSetup, Dialed, SocksAddr, Target};
 use crate::keys::trojan_password_key;
-use crate::proxies::{TlsSecurity, TrojanNetwork, TrojanOutbound};
+use crate::proxies::{Proxy, TlsSecurity, TrojanNetwork, TrojanOutbound};
 
 use super::tls::ClientTls;
 
@@ -20,10 +21,46 @@ pub async fn dial(
     target: &Target,
     tls: &ClientTls,
 ) -> Result<Dialed, DialError> {
+    dial_via(option, target, &[], Duration::from_secs(10), tls).await
+}
+
+pub(super) async fn dial_via(
+    option: &TrojanOutbound,
+    target: &Target,
+    hops: &[&Proxy],
+    timeout: Duration,
+    tls: &ClientTls,
+) -> Result<Dialed, DialError> {
+    if let TrojanNetwork::Grpc(settings) = &option.network {
+        let address = Target {
+            host: option.server.clone(),
+            port: option.port,
+        };
+        let (stream, server, setup) = grpc::dial(
+            settings,
+            &address,
+            Some(&option.tls_settings),
+            hops,
+            timeout,
+            tls,
+        )
+        .await?;
+        let stream = start_grpc(stream, option, target, 1).await?;
+        return Ok(Dialed {
+            stream,
+            server,
+            setup,
+        });
+    }
+    super::refuse_chain(hops, "trojan")?;
     let tcp = connect_tcp(&option.server, option.port).await?;
     let server = tcp.peer_addr().map_err(|e| handshake("trojan", e))?;
     let stream = start(Box::new(tcp), option, target, 1, tls).await?;
-    Ok(Dialed { stream, server, setup: DialSetup::Fresh })
+    Ok(Dialed {
+        stream,
+        server,
+        setup: DialSetup::Fresh,
+    })
 }
 
 pub(super) async fn start(
@@ -33,30 +70,61 @@ pub(super) async fn start(
     command: u8,
     tls: &ClientTls,
 ) -> Result<BoxStream, DialError> {
+    if let TrojanNetwork::Grpc(settings) = &option.network {
+        let address = Target {
+            host: option.server.clone(),
+            port: option.port,
+        };
+        let stream =
+            grpc::over_stream(settings, &address, Some(&option.tls_settings), stream, tls).await?;
+        return start_grpc(stream, option, target, command).await;
+    }
     let stream = wrap_security(stream, option, tls).await?;
     let header = request_command(option.password.expose(), target, command);
-    let mut stream: BoxStream = match &option.network {
-        TrojanNetwork::Tcp => wrap_ss(stream, option).await?,
-        TrojanNetwork::Ws(settings) => {
-            let host = option.tls_settings.sni.as_deref().unwrap_or(&option.server);
-            if let Some(ss) = &option.ss_opts {
-                // The WS carrier sees the SS salt first. Keep the Trojan
-                // command inside the AEAD layer even when the salt is early.
-                let salt = super::shadowsocks::random_bytes(ss.cipher.key_len());
-                let tunnel = ws::connect_with_prefix(stream, host, settings, &salt)
-                    .await.map_err(|e| handshake("trojan ws", e))?;
-                Box::new(super::shadowsocks::layer_with_sent_salt(
-                    tunnel, ss.cipher, ss.password.expose(), &salt,
-                ))
-            } else {
-                let tunnel = ws::connect_with_prefix(stream, host, settings, &header)
-                    .await.map_err(|e| handshake("trojan ws", e))?;
-                return Ok(Box::new(tunnel));
-            }
+    let stream: BoxStream = if let TrojanNetwork::Ws(settings) = &option.network {
+        let host = option.tls_settings.sni.as_deref().unwrap_or(&option.server);
+        if let Some(ss) = &option.ss_opts {
+            // The WS carrier sees the SS salt first. Keep the Trojan
+            // command inside the AEAD layer even when the salt is early.
+            let salt = super::shadowsocks::random_bytes(ss.cipher.key_len());
+            let tunnel = ws::connect_with_prefix(stream, host, settings, &salt)
+                .await
+                .map_err(|e| handshake("trojan ws", e))?;
+            Box::new(super::shadowsocks::layer_with_sent_salt(
+                tunnel,
+                ss.cipher,
+                ss.password.expose(),
+                &salt,
+            ))
+        } else {
+            let tunnel = ws::connect_with_prefix(stream, host, settings, &header)
+                .await
+                .map_err(|e| handshake("trojan ws", e))?;
+            return Ok(Box::new(tunnel));
         }
+    } else {
+        wrap_ss(stream, option).await?
     };
+    send_header(stream, &header).await
+}
+
+pub(super) async fn start_grpc(
+    stream: BoxStream,
+    option: &TrojanOutbound,
+    target: &Target,
+    command: u8,
+) -> Result<BoxStream, DialError> {
+    let stream = wrap_ss(stream, option).await?;
+    send_header(
+        stream,
+        &request_command(option.password.expose(), target, command),
+    )
+    .await
+}
+
+async fn send_header(mut stream: BoxStream, header: &[u8]) -> Result<BoxStream, DialError> {
     stream
-        .write_all(&header)
+        .write_all(header)
         .await
         .map_err(|e| handshake("trojan", e))?;
     stream.flush().await.map_err(|e| handshake("trojan", e))?;

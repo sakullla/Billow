@@ -14,6 +14,7 @@ pub mod anytls;
 pub mod blake3;
 pub mod easytier;
 pub mod gost_relay;
+pub(crate) mod grpc;
 pub mod h3;
 pub mod http;
 pub(crate) mod http_probe;
@@ -301,7 +302,7 @@ async fn dial_through(
     if let Protocol::Anytls(option) = &exit.protocol {
         return anytls::dial_via(option, target, tls, timeout, chain).await;
     }
-    if hops.is_empty() || uses_quic_relay(&exit.protocol) {
+    if hops.is_empty() || uses_quic_relay(&exit.protocol) || exit.protocol.grpc().is_some() {
         return dial_inner(&exit.protocol, target, hops, timeout, tls, destination).await;
     }
     if let Protocol::Sudoku(option) = &exit.protocol {
@@ -397,7 +398,7 @@ fn server_target(proxy: &Proxy) -> Target {
 }
 
 fn supports_stream_transport(proxy: &Proxy) -> bool {
-    matches!(
+    proxy.protocol.grpc().is_some() || matches!(
         proxy.protocol,
         Protocol::Socks5(_)
             | Protocol::Http(_)
@@ -428,6 +429,12 @@ async fn dial_over(
             snell::connect_stream(stream, peer_of(proxy), option, target).await?
         }
         Protocol::Vless(option) => vless::connect_stream(stream, option, target, tls).await?,
+        Protocol::Trojan(option) if proxy.protocol.grpc().is_some() => {
+            trojan::start(stream, option, target, 1, tls).await?
+        }
+        Protocol::Vmess(option) if proxy.protocol.grpc().is_some() => {
+            vmess::connect_over_grpc(stream, option, target, tls).await?
+        }
         _ => return Err(exit_over_stream_error(proxy)),
     };
     Ok(Dialed {
@@ -462,20 +469,16 @@ async fn dial_inner(
             refuse_chain(via, "ss")?;
             shadowsocks::dial(p, target).await
         }
-        Protocol::Trojan(p) => {
-            refuse_chain(via, "trojan")?;
-            trojan::dial(p, target, tls).await
-        }
-        Protocol::Vless(p) => {
-            refuse_chain(via, "vless")?;
-            vless::dial(p, target, tls).await
-        }
+        Protocol::Trojan(p) => trojan::dial_via(p, target, via, timeout, tls).await,
+        Protocol::Vless(p) => vless::dial_via(p, target, via, timeout, tls).await,
         Protocol::Anytls(p) => {
             refuse_chain(via, "anytls")?;
             anytls::dial(p, target, tls, timeout).await
         }
         Protocol::Vmess(p) => {
-            refuse_chain(via, "vmess")?;
+            if protocol.grpc().is_none() {
+                refuse_chain(via, "vmess")?;
+            }
             vmess::dial(p, target, via, timeout, tls).await
         }
         Protocol::Snell(p) => {

@@ -880,11 +880,18 @@ impl TrojanUdp {
         timeout: std::time::Duration,
         tls: &ClientTls,
     ) -> Result<TrojanUdp, DialError> {
-        let server_stream = server_stream(&option.server, option.port, via, timeout, tls).await?;
         // The request includes a dummy address; the UDP frames carry the
         // actual destinations.
         let dummy = Target { host: "0.0.0.0".into(), port: 0 };
-        let stream = super::trojan::start(server_stream, option, &dummy, 3, tls).await?;
+        let stream = if let crate::proxies::TrojanNetwork::Grpc(settings) = &option.network {
+            let address = Target { host: option.server.clone(), port: option.port };
+            let hops = via.get(1..).unwrap_or_default();
+            let (stream, _, _) = super::grpc::dial(settings, &address, Some(&option.tls_settings), hops, timeout, tls).await?;
+            super::trojan::start_grpc(stream, option, &dummy, 3).await?
+        } else {
+            let stream = server_stream(&option.server, option.port, via, timeout, tls).await?;
+            super::trojan::start(stream, option, &dummy, 3, tls).await?
+        };
         Ok(TrojanUdp {
             stream,
             read_buf: Vec::new(),
@@ -998,9 +1005,9 @@ impl VlessUdp {
         tls: &ClientTls,
     ) -> Result<VlessUdp, DialError> {
         debug_assert!(option.udp);
-        let stream = server_stream(&option.server, option.port, via, timeout, tls).await?;
         let vision = option.flow.as_deref() == Some(super::vless::VISION_FLOW);
         if vision || option.reality.is_some() {
+            let stream = server_stream(&option.server, option.port, via, timeout, tls).await?;
             if vision && !option.xudp {
                 return Err(handshake("vless vision UDP", io::Error::new(io::ErrorKind::Unsupported, "Vision UDP requires XUDP")));
             }
@@ -1032,7 +1039,13 @@ impl VlessUdp {
             (VlessUdpMode::PacketAddr, super::vless::CMD_UDP, Some(Target { host: PACKETADDR_MAGIC.into(), port: 443 }))
         };
         let header = super::vless::request_header_command(&option.uuid, target.as_ref(), command);
-        let stream = super::vless::open_transport(stream, option, tls, &header).await?;
+        let stream = if let crate::proxies::VlessNetwork::Grpc(settings) = &option.network {
+            let (stream, _, _) = super::vless::dial_grpc(option, settings, via.get(1..).unwrap_or_default(), timeout, tls, &header).await?;
+            stream
+        } else {
+            let stream = server_stream(&option.server, option.port, via, timeout, tls).await?;
+            super::vless::open_transport(stream, option, tls, &header).await?
+        };
         let (read, write) = tokio::io::split(super::vless::strip_response(stream));
         Ok(VlessUdp(
             VlessUdpReader {

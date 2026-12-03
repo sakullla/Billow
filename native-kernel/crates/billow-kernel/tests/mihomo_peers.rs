@@ -2332,6 +2332,51 @@ fn vmess_over_websocket_reaches_the_receiving_side_through_mihomo() {
 
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
 #[test]
+fn grpc_carries_tcp_and_udp_through_mihomo_and_honors_pool_limits() {
+    let (trojan, vless, vmess) = (free_port(), free_port(), free_port());
+    let listeners = format!(
+        "{}{}{}",
+        listener("trojan", trojan, &format!(", certificate: CERT, private-key: KEY, grpc-service-name: GunService, users: [{{password: '{TROJAN_PASSWORD}'}}]")),
+        listener("vless", vless, &format!(", certificate: CERT, private-key: KEY, grpc-service-name: /custom/path, users: [{{username: u, uuid: {UUID}}}]")),
+        listener("vmess", vmess, &format!(", grpc-service-name: vmess, users: [{{username: u, uuid: {UUID}, alterId: 0}}]")),
+    );
+    // The UDP echo uses a different destination from the TCP sink.
+    let echo = UdpEcho::start();
+    let rule = format!("DST-PORT,{},DIRECT\n  - MATCH,sink-http", echo.port);
+    with_peer_rule("grpc", &listeners, &rule, |sink, _mihomo, _| {
+        for (kind, port, credentials, options, carriers) in [
+            ("trojan", trojan, format!("password: '{TROJAN_PASSWORD}', sni: localhost, skip-cert-verify: true"), "", 1),
+            ("vless", vless, format!("uuid: {UUID}, tls: true, sni: localhost, skip-cert-verify: true"), ", grpc-opts: {grpc-service-name: /custom/path, grpc-user-agent: billow-fixture, max-connections: 2, min-streams: 1}", 2),
+            ("vmess", vmess, format!("uuid: {UUID}, alterId: 0, cipher: auto"), ", grpc-opts: {grpc-service-name: vmess, max-streams: 1}", 2),
+        ] {
+            let hop = Socks5Hop::start();
+            let (running, _) = start_kernel(&format!(
+                "  - {{name: p0, type: {kind}, server: 127.0.0.1, port: {port}, {credentials}, udp: true, network: grpc, dialer-proxy: hop{options}}}\n  - {{name: hop, type: socks5, server: 127.0.0.1, port: {}}}\n",
+                hop.port,
+            ));
+            let marker = format!("marker-grpc-{kind}\r\n\r\n");
+            let (status, back, stream) = connect_keep(running.proxy, &format!("127.0.0.1:{}", sink.port), marker.as_bytes());
+            assert_eq!(status, "HTTP/1.1 200 Connection Established", "{kind}");
+            expect_marker("grpc", sink, marker.trim());
+            assert!(!back.is_empty(), "{kind}: missing TCP response");
+            let (_control, relay) = udp_associate(running.proxy);
+            let target = SocketAddr::from(([127, 0, 0, 1], echo.port));
+            send_datagrams(relay, target, &[marker.as_bytes(), b"second-udp"]);
+            assert_eq!(hop.targets(), vec![format!("127.0.0.1:{port}"); carriers], "{kind}");
+            close_gracefully(stream.unwrap());
+        }
+        let (wrong_path, _) = start_kernel(&format!(
+            "  - {{name: p0, type: vmess, server: 127.0.0.1, port: {vmess}, uuid: {UUID}, alterId: 0, cipher: auto, network: grpc, grpc-opts: {{grpc-service-name: other}}}}\n"
+        ));
+        let marker = "wrong-grpc-service";
+        let (status, _) = connect(wrong_path.proxy, &format!("127.0.0.1:{}", sink.port), marker.as_bytes());
+        assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
+        assert!(!sink.wait_marker(marker, Duration::from_millis(200)));
+    });
+}
+
+#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
+#[test]
 fn vmess_over_mkcp_reaches_the_receiving_side_through_mihomo() {
     let port = free_port();
     let seed = "vmess-mkcp-seed";

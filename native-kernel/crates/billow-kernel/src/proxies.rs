@@ -200,6 +200,17 @@ pub struct WsSettings {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrpcSettings {
+    pub uri: http::Uri,
+    pub user_agent: http::HeaderValue,
+    pub ping_interval: u64,
+    pub max_connections: usize,
+    pub min_streams: usize,
+    pub max_streams: usize,
+    pub(crate) pool: Arc<crate::outbound::grpc::Pool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Socks5Outbound {
     pub server: String,
     pub port: u16,
@@ -276,6 +287,7 @@ pub struct TrojanSsOpts {
 pub enum TrojanNetwork {
     Tcp,
     Ws(WsSettings),
+    Grpc(Arc<GrpcSettings>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -307,6 +319,7 @@ pub struct RealitySettings {
 pub enum VlessNetwork {
     Tcp,
     Ws(WsSettings),
+    Grpc(Arc<GrpcSettings>),
 }
 
 /// The TLS-layer security mode shared by the outbounds whose pinned type
@@ -396,13 +409,12 @@ impl VmessCipher {
     }
 }
 
-/// VMess transport (`network:`). Only the byte-stream transports are
-/// implemented: `tcp` (optionally over TLS) and `ws` (over TLS, as the pinned
-/// VMess listener serves it).
+/// VMess transport (`network:`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VmessNetwork {
     Tcp,
     Ws(WsSettings),
+    Grpc(Arc<GrpcSettings>),
     /// `network: mkcp` / `kcp` plus the `mkcp-opts` block.
     Mkcp(MkcpOptions),
     /// `network: mekya` plus the `mekya-opts` block (whose KCP settings run
@@ -1374,6 +1386,15 @@ pub enum Protocol {
 }
 
 impl Protocol {
+    pub(crate) fn grpc(&self) -> Option<&GrpcSettings> {
+        match self {
+            Self::Trojan(TrojanOutbound { network: TrojanNetwork::Grpc(settings), .. })
+            | Self::Vless(VlessOutbound { network: VlessNetwork::Grpc(settings), .. })
+            | Self::Vmess(VmessOutbound { network: VmessNetwork::Grpc(settings), .. }) => Some(settings),
+            _ => None,
+        }
+    }
+
     /// Override the `dialer-proxy` chain target (proxy providers).
     fn set_dialer_proxy(&mut self, value: Option<String>) -> bool {
         match self {
@@ -2441,6 +2462,77 @@ impl<'a> Entry<'a> {
         Ok(ws)
     }
 
+    fn grpc_settings(
+        &mut self,
+        server: &str,
+        port: u16,
+        sni: Option<&str>,
+    ) -> Result<Arc<GrpcSettings>, ConfigError> {
+        const KEY: &str = "grpc-opts";
+        let empty = serde_yaml::Mapping::new();
+        let block = self.block(KEY)?.unwrap_or(&empty);
+        reject_block_keys(
+            self,
+            KEY,
+            block,
+            &[
+                "grpc-service-name",
+                "grpc-user-agent",
+                "ping-interval",
+                "max-connections",
+                "min-streams",
+                "max-streams",
+            ],
+        )?;
+        let service = block_string(self, KEY, block, "grpc-service-name")?;
+        let path = if service.is_empty() {
+            "/GunService/Tun".to_owned()
+        } else if service.starts_with('/') {
+            service
+        } else {
+            format!("/{service}/Tun")
+        };
+        let authority = sni.map(str::to_owned).unwrap_or_else(|| {
+            crate::outbound::Target {
+                host: server.to_owned(),
+                port,
+            }
+            .authority()
+        });
+        let uri = http::Uri::builder()
+            .scheme("https")
+            .authority(authority)
+            .path_and_query(path)
+            .build()
+            .map_err(|err| {
+                self.invalid(format!(
+                    "option 'grpc-opts.grpc-service-name' or server authority: {err}"
+                ))
+            })?;
+        let agent = block_string(self, KEY, block, "grpc-user-agent")?;
+        let user_agent = if agent.is_empty() {
+            http::HeaderValue::from_static("grpc-go/1.36.0")
+        } else {
+            agent
+                .parse()
+                .map_err(|err| self.invalid(format!("option 'grpc-opts.grpc-user-agent': {err}")))?
+        };
+        let number = |key| {
+            let value = block_int(self, KEY, block, key)?;
+            usize::try_from(value)
+                .map_err(|_| self.invalid(format!("option 'grpc-opts.{key}' must be non-negative")))
+        };
+        Ok(Arc::new(GrpcSettings {
+            uri,
+            user_agent,
+            ping_interval: number("ping-interval")? as u64,
+            max_connections: number("max-connections")?,
+            min_streams: number("min-streams")?,
+            max_streams: number("max-streams")?,
+            pool: Arc::new(crate::outbound::grpc::Pool::default()),
+        }))
+    }
+
     /// Reject every key this proxy's parser did not honour.
     ///
     /// `mihomo_options` is the option table of the pinned type: a key that is
@@ -3346,9 +3438,10 @@ fn parse_trojan(entry: &mut Entry<'_>) -> Result<TrojanOutbound, ConfigError> {
     let network = match network.as_str() {
         "tcp" => TrojanNetwork::Tcp,
         "ws" => TrojanNetwork::Ws(ws),
+        "grpc" => TrojanNetwork::Grpc(entry.grpc_settings(&server, port, tls_settings.sni.as_deref())?),
         other => {
             return Err(entry.unsupported(format!(
-                "option 'network' value '{other}' is not implemented (tcp, ws)"
+                "option 'network' value '{other}' is not implemented (tcp, ws, grpc)"
             )))
         }
     };
@@ -3358,6 +3451,9 @@ fn parse_trojan(entry: &mut Entry<'_>) -> Result<TrojanOutbound, ConfigError> {
     let security = parse_tls_security(entry)?;
     if tls_settings.ech.is_some() && !matches!(security, TlsSecurity::None) {
         return Err(entry.unsupported("option 'ech-opts' with ShadowTLS or JLS is not implemented"));
+    }
+    if matches!(network, TrojanNetwork::Grpc(_)) && !matches!(security, TlsSecurity::None) {
+        return Err(entry.unsupported("option 'network: grpc' with ShadowTLS or JLS is not implemented"));
     }
     let dialer_proxy = entry.string("dialer-proxy")?.filter(|s| !s.is_empty());
     let allowed = [
@@ -3478,7 +3574,8 @@ fn parse_vless(entry: &mut Entry<'_>) -> Result<VlessOutbound, ConfigError> {
     let network = match network.as_str() {
         "tcp" => VlessNetwork::Tcp,
         "ws" => VlessNetwork::Ws(ws),
-        other => return Err(entry.unsupported(format!("option 'network' value '{other}' is not implemented (tcp is always accepted, ws over tls)"))),
+        "grpc" => VlessNetwork::Grpc(entry.grpc_settings(&server, port, tls_settings.sni.as_deref())?),
+        other => return Err(entry.unsupported(format!("option 'network' value '{other}' is not implemented (tcp, ws, grpc)"))),
     };
     if flow.is_some() && (!tls || !matches!(network, VlessNetwork::Tcp)) {
         return Err(entry.unsupported("option 'flow' value 'xtls-rprx-vision' requires TCP with tls: true"));
@@ -4122,11 +4219,12 @@ fn parse_vmess(entry: &mut Entry<'_>) -> Result<VmessOutbound, ConfigError> {
     let network = match network_name.as_str() {
         "tcp" => VmessNetwork::Tcp,
         "ws" => VmessNetwork::Ws(ws),
+        "grpc" => VmessNetwork::Grpc(entry.grpc_settings(&server, port, tls_settings.sni.as_deref())?),
         "mkcp" | "kcp" => VmessNetwork::Mkcp(parse_mkcp_options(entry)?),
         "mekya" => VmessNetwork::Mekya(parse_mekya_options(entry)?),
         other => {
             return Err(entry.unsupported(format!(
-                "option 'network' value '{other}' is not implemented (tcp, ws, mkcp, mekya)"
+                "option 'network' value '{other}' is not implemented (tcp, ws, grpc, mkcp, mekya)"
             )))
         }
     };

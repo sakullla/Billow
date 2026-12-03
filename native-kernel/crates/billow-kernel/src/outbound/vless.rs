@@ -9,11 +9,12 @@
 use std::io;
 use std::pin::Pin;
 use std::task::{ready, Context, Poll};
+use std::{net::SocketAddr, time::Duration};
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use super::{connect_tcp, handshake, tls, ws, BoxStream, DialError, DialSetup, Dialed, Target};
-use crate::proxies::VlessOutbound;
+use super::{connect_tcp, grpc, handshake, tls, ws, BoxStream, DialError, DialSetup, Dialed, Target};
+use crate::proxies::{GrpcSettings, Proxy, VlessNetwork, VlessOutbound};
 
 use super::tls::ClientTls;
 
@@ -78,10 +79,35 @@ pub async fn dial(
     target: &Target,
     tls: &ClientTls,
 ) -> Result<Dialed, DialError> {
+    dial_via(option, target, &[], Duration::from_secs(10), tls).await
+}
+
+pub(super) async fn dial_via(
+    option: &VlessOutbound,
+    target: &Target,
+    hops: &[&Proxy],
+    timeout: Duration,
+    tls: &ClientTls,
+) -> Result<Dialed, DialError> {
+    if let VlessNetwork::Grpc(settings) = &option.network {
+        let header = request_header(&option.uuid, target);
+        let (stream, server, setup) =
+            dial_grpc(option, settings, hops, timeout, tls, &header).await?;
+        return Ok(Dialed {
+            stream: strip_response(stream),
+            server,
+            setup,
+        });
+    }
+    super::refuse_chain(hops, "vless")?;
     let tcp = connect_tcp(&option.server, option.port).await?;
     let server = tcp.peer_addr().map_err(|e| handshake("vless", e))?;
     let stream = connect_stream(Box::new(tcp), option, target, tls).await?;
-    Ok(Dialed { stream, server, setup: DialSetup::Fresh })
+    Ok(Dialed {
+        stream,
+        server,
+        setup: DialSetup::Fresh,
+    })
 }
 
 pub(super) async fn connect_stream(
@@ -104,7 +130,22 @@ pub(super) async fn open_transport(
     tls: &ClientTls,
     header: &[u8],
 ) -> Result<BoxStream, DialError> {
-    let mut stream: BoxStream = if option.tls {
+    if let VlessNetwork::Grpc(settings) = &option.network {
+        let address = Target {
+            host: option.server.clone(),
+            port: option.port,
+        };
+        let stream = grpc::over_stream(
+            settings,
+            &address,
+            option.tls.then_some(&option.tls_settings),
+            stream,
+            tls,
+        )
+        .await?;
+        return send_header(stream, header).await;
+    }
+    let stream: BoxStream = if option.tls {
         Box::new(
             tls::wrap_stream(stream, &option.server, &option.tls_settings, tls)
                 .await
@@ -113,16 +154,47 @@ pub(super) async fn open_transport(
     } else {
         stream
     };
-    let crate::proxies::VlessNetwork::Ws(ws_settings) = &option.network else {
-        stream.write_all(header).await.map_err(|e| handshake("vless", e))?;
-        stream.flush().await.map_err(|e| handshake("vless", e))?;
-        return Ok(stream);
+    let VlessNetwork::Ws(ws_settings) = &option.network else {
+        return send_header(stream, header).await;
     };
     let host = option.tls_settings.sni.as_deref().unwrap_or(&option.server);
     let tunnel = ws::connect_with_prefix(stream, host, ws_settings, header)
-    .await
-    .map_err(|e| handshake("vless ws", e))?;
+        .await
+        .map_err(|e| handshake("vless ws", e))?;
     Ok(Box::new(tunnel))
+}
+
+pub(super) async fn dial_grpc(
+    option: &VlessOutbound,
+    settings: &GrpcSettings,
+    hops: &[&Proxy],
+    timeout: Duration,
+    tls: &ClientTls,
+    header: &[u8],
+) -> Result<(BoxStream, SocketAddr, DialSetup), DialError> {
+    let address = Target {
+        host: option.server.clone(),
+        port: option.port,
+    };
+    let (stream, server, setup) = grpc::dial(
+        settings,
+        &address,
+        option.tls.then_some(&option.tls_settings),
+        hops,
+        timeout,
+        tls,
+    )
+    .await?;
+    Ok((send_header(stream, header).await?, server, setup))
+}
+
+async fn send_header(mut stream: BoxStream, header: &[u8]) -> Result<BoxStream, DialError> {
+    stream
+        .write_all(header)
+        .await
+        .map_err(|e| handshake("vless", e))?;
+    stream.flush().await.map_err(|e| handshake("vless", e))?;
+    Ok(stream)
 }
 
 /// Consume the VLESS response prefix on first read so the inner protocol

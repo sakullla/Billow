@@ -1201,6 +1201,24 @@ records each family at the status the kernel actually reaches: `implemented`,
 `partial` (with the missing options named) or `unimplemented`; none can be
 reported as compatible.
 
+### gRPC transport
+
+Trojan, VLESS and VMess support `network: grpc` for TCP and UDP. Trojan
+requires TLS. VLESS and VMess also support cleartext HTTP/2. TLS uses ALPN
+`h2` and the regular certificate and ECH settings. The default service
+path is `/GunService/Tun`. `grpc-opts.grpc-service-name` replaces the
+service name, or replaces the whole path if it starts with `/`.
+`grpc-user-agent` overrides the request header. A positive
+`ping-interval` checks the connection after that much read-idle time in seconds.
+
+Logical sessions share an HTTP/2 connection for the same dialer route and
+trust configuration. The default is one connection per route.
+`max-connections`, `min-streams` and `max-streams` follow Mihomo's
+selection rules. The kernel releases idle carriers after about 30 seconds
+and invalidates them on a mobile network reset. A carrier created on an
+already-open intermediate hop belongs to that hop stream.
+Trojan's gRPC transport currently requires its ordinary TLS mode.
+
 ### WebSocket early data
 
 Trojan, VLESS and VMess support `ws-opts.max-early-data` with an optional
@@ -1248,7 +1266,7 @@ pinned `component/wildcard` semantics (case-insensitive).
 Every option a proxy entry contains must be one this kernel honours: the
 loader reads only implemented keys and rejects the rest with the key named.
 With the pinned option tables that means the trojan/vless `smux` block,
-`restls-opts`, `reality-opts`, `grpc-opts`,
+`restls-opts`, `reality-opts`,
 `http-opts`, `h2-opts`, `xhttp-opts`, a non-AEAD `ss-opts.method`, `plugin`/`plugin-opts`,
 `client-fingerprint` (accepted as a documented rustls approximation, counted as
 a residual rather than parity), vless `flow`/`reality-opts`/`shadow-tls-opts`/
@@ -1387,7 +1405,7 @@ passes `*-param` to the plugin that defines it (`protocol-param` names the user
 id/key for `auth_aes128_*`/`auth_chain_*`, `obfs-param` the HTTP host/body and
 the TLS SNI). Their
 unimplemented options (`udp: true`, `packet-addr`, `xudp`, `packet-encoding`,
-`global-padding`, `authenticated-length`, `grpc-opts`/`h2-opts`/`http-opts`,
+`global-padding`, `authenticated-length`, `h2-opts`/`http-opts`,
 `reality-opts`/`shadow-tls-opts`/`restls-opts`/`jls-opts`,
 snell `version: 4-6`/`reuse`/`mode`,
 and the snell obfs `tls` mode) are rejected with the key named. Keys the pinned type does not declare at all

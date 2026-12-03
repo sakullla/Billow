@@ -907,7 +907,7 @@ fn every_unimplemented_proxy_option_is_rejected_with_its_field() {
         (
             "vless",
             "server: 127.0.0.1, port: 1, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, tls: true",
-            "network: grpc",
+            "network: xhttp",
         ),
         (
             "anytls",
@@ -1459,7 +1459,7 @@ fn vmess_options_are_strict() {
     for (field, value) in [
         ("alterId", "1"),
         ("cipher", "rc4-md5"),
-        ("network", "grpc"),
+        ("network", "xhttp"),
         ("global-padding", "true"),
         ("authenticated-length", "true"),
         ("reality-opts", "{public-key: key}"),

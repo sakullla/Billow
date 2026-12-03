@@ -42,6 +42,7 @@ use brutal_pacing::BrutalPacedSocket;
 pub(super) use brutal_pacing::BrutalSendRate;
 
 /// Socket and trust inputs that must agree before a carrier can be reused.
+#[derive(Clone)]
 pub(super) struct DialRoute {
     dialer: DialerOptions,
     default_interface: Option<String>,

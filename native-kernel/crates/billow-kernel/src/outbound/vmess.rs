@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::tls::ClientTls;
-use super::{connect_tcp, handshake, tls, ws, BoxStream, DialError, DialSetup, Dialed, Target};
+use super::{connect_tcp, grpc, handshake, tls, ws, BoxStream, DialError, DialSetup, Dialed, Target};
 use crate::keys::md5;
 use crate::proxies::{VmessCipher, VmessNetwork, VmessOutbound};
 
@@ -869,12 +869,8 @@ pub async fn dial(
     timeout: std::time::Duration,
     tls: &ClientTls,
 ) -> Result<Dialed, DialError> {
-    let (stream, server, _) = dial_command(option, target, via, timeout, tls, COMMAND_TCP).await?;
-    let setup = if via.len() <= 1 && matches!(option.network, VmessNetwork::Tcp | VmessNetwork::Ws(_)) {
-        DialSetup::Fresh
-    } else {
-        DialSetup::Unknown
-    };
+    let (stream, server, _, setup) =
+        dial_command(option, target, via, timeout, tls, COMMAND_TCP).await?;
     Ok(Dialed {
         setup,
         stream: Box::new(stream),
@@ -892,7 +888,7 @@ pub async fn dial_packet(
     timeout: std::time::Duration,
     tls: &ClientTls,
 ) -> Result<VmessPacket, DialError> {
-    let (stream, _server, response) =
+    let (stream, _, response, _) =
         dial_command(option, target, via, timeout, tls, COMMAND_UDP).await?;
     Ok(VmessPacket { stream, response })
 }
@@ -905,7 +901,7 @@ pub async fn dial_mux(
     timeout: std::time::Duration,
     tls: &ClientTls,
 ) -> Result<VmessPacket, DialError> {
-    let (stream, _server, response) =
+    let (stream, _, response, _) =
         dial_command(option, target, via, timeout, tls, COMMAND_MUX).await?;
     Ok(VmessPacket { stream, response })
 }
@@ -917,15 +913,45 @@ async fn dial_command(
     timeout: std::time::Duration,
     tls: &ClientTls,
     command: u8,
-) -> Result<(VmessStream<BoxStream>, std::net::SocketAddr, Option<ResponseState>), DialError> {
+) -> Result<
+    (
+        VmessStream<BoxStream>,
+        std::net::SocketAddr,
+        Option<ResponseState>,
+        DialSetup,
+    ),
+    DialError,
+> {
+    if let VmessNetwork::Grpc(settings) = &option.network {
+        let address = Target {
+            host: option.server.clone(),
+            port: option.port,
+        };
+        let hops = if command == COMMAND_TCP {
+            via
+        } else {
+            via.get(1..).unwrap_or_default()
+        };
+        let (stream, server, setup) = grpc::dial(
+            settings,
+            &address,
+            option.tls.then_some(&option.tls_settings),
+            hops,
+            timeout,
+            tls,
+        )
+        .await?;
+        let (stream, response) = start_session(stream, option, target, command).await?;
+        return Ok((stream, server, response, setup));
+    }
     // A TCP transport can use the same stream dialer as other chained exits.
-    let (stream, server): (BoxStream, std::net::SocketAddr) = if let VmessNetwork::Mekya(config) = &option.network {
+    let (stream, server): (BoxStream, std::net::SocketAddr) = if let VmessNetwork::Mekya(config) =
+        &option.network
+    {
         if via.len() > 1 {
             return Err(handshake(
                 "vmess mekya",
-                io::Error::other(
-                    "network 'mekya' cannot be reached through a dialer-proxy chain",
-                ),
+                io::Error::other("network 'mekya' cannot be reached through a dialer-proxy chain"),
             ));
         }
         let server = super::resolve(&option.server, option.port).await?;
@@ -946,9 +972,7 @@ async fn dial_command(
         if via.len() > 1 {
             return Err(handshake(
                 "vmess mkcp",
-                io::Error::other(
-                    "network 'mkcp' cannot be reached through a dialer-proxy chain",
-                ),
+                io::Error::other("network 'mkcp' cannot be reached through a dialer-proxy chain"),
             ));
         }
         let server = super::resolve(&option.server, option.port).await?;
@@ -971,7 +995,8 @@ async fn dial_command(
             ),
         }
     };
-    let mut stream: BoxStream = match &option.network {
+    let stream: BoxStream = match &option.network {
+        VmessNetwork::Grpc(_) => unreachable!("gRPC opens its own carrier"),
         VmessNetwork::Mekya(_) => stream,
         VmessNetwork::Mkcp(_) | VmessNetwork::Ws(_) => {
             if option.tls {
@@ -1009,6 +1034,47 @@ async fn dial_command(
         }
     };
 
+    let setup =
+        if via.len() <= 1 && matches!(option.network, VmessNetwork::Tcp | VmessNetwork::Ws(_)) {
+            DialSetup::Fresh
+        } else {
+            DialSetup::Unknown
+        };
+    let (stream, response) = start_session(stream, option, target, command).await?;
+    Ok((stream, server, response, setup))
+}
+
+pub(super) async fn connect_over_grpc(
+    stream: BoxStream,
+    option: &VmessOutbound,
+    target: &Target,
+    tls: &ClientTls,
+) -> Result<BoxStream, DialError> {
+    let VmessNetwork::Grpc(settings) = &option.network else {
+        unreachable!("gRPC hop")
+    };
+    let address = Target {
+        host: option.server.clone(),
+        port: option.port,
+    };
+    let stream = grpc::over_stream(
+        settings,
+        &address,
+        option.tls.then_some(&option.tls_settings),
+        stream,
+        tls,
+    )
+    .await?;
+    let (stream, _) = start_session(stream, option, target, COMMAND_TCP).await?;
+    Ok(Box::new(stream))
+}
+
+async fn start_session(
+    mut stream: BoxStream,
+    option: &VmessOutbound,
+    target: &Target,
+    command: u8,
+) -> Result<(VmessStream<BoxStream>, Option<ResponseState>), DialError> {
     let mut random = [0u8; 33];
     rand::thread_rng().fill_bytes(&mut random);
     let mut req_iv = [0u8; 16];
@@ -1031,10 +1097,16 @@ async fn dial_command(
     let sealed = seal_header(&key, &header, unix);
     if let VmessNetwork::Ws(settings) = &option.network {
         let host = option.tls_settings.sni.as_deref().unwrap_or(&option.server);
-        stream = Box::new(ws::connect_with_prefix(stream, host, settings, &sealed)
-            .await.map_err(|e| handshake("vmess ws", e))?);
+        stream = Box::new(
+            ws::connect_with_prefix(stream, host, settings, &sealed)
+                .await
+                .map_err(|e| handshake("vmess ws", e))?,
+        );
     } else {
-        stream.write_all(&sealed).await.map_err(|e| handshake("vmess", e))?;
+        stream
+            .write_all(&sealed)
+            .await
+            .map_err(|e| handshake("vmess", e))?;
         stream.flush().await.map_err(|e| handshake("vmess", e))?;
     }
     // TCP reads the response header now (the pinned client does it on its
@@ -1054,7 +1126,7 @@ async fn dial_command(
     };
 
     let stream = VmessStream::new(stream, option.cipher, req_iv, req_key, resp_iv, resp_key);
-    Ok((stream, server, pending))
+    Ok((stream, pending))
 }
 
 #[cfg(test)]
