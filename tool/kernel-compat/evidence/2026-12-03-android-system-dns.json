@@ -1,0 +1,172 @@
+{
+  "scope": "Android Billow Rust system DNS and VPN network changes",
+  "kernel": "15ca755b571d25ae14b9b4ec1dbda1b2678139e5",
+  "vpnHost": "29b2f70095d427c4aa643f9e495707ae8c7cc5b7",
+  "previous": "rust-v0.1.14 published ARM64 APK. The network-change baseline kept its Kotlin host and installed the same candidate kernel as the final APK.",
+  "candidate": "Local Tauri Android release build from candidate sources, signed only for the disposable emulators. Frontend dist and bundled GEO files were staged before the build.",
+  "sha256": {
+    "publishedApk": "7e91aba0e76582c622f7c35498ddf52d7bac5499a868dc2c723f02a3159232c4",
+    "publishedKernel": "2671c4851a7035a6e19a1779bfd129a5fd159fde4f20b98a9053f9be21803d73",
+    "candidateApk": "e4b3b0a5d69c62cd4ba0a57c1d4d02664124e6392a80a8dd23c0c2a5aeb890ed",
+    "candidateKernel": "78ce3255d81b2e087379c7a72efe48acdf13cea16c541eb5a5a8277847fd95ac"
+  },
+  "runner": "tool/kernel-compat/android-system-dns.py",
+  "setup": [
+    "Use a rooted disposable AOSP ARM64 emulator with cellular data enabled, connected AndroidWifi, captive_portal_mode=0 and private_dns_mode=off. Establish the real VPN through the app with a local profile using nameserver: [system], use-hosts: false and dns.listen: 127.0.0.1:16633. Use a distinguishable bootstrap responder for the egress control.",
+    "Run python3 tool/kernel-compat/android-system-dns.py --serial SERIAL --dns-port 16633. On the API 30 image use radio0 for cellular (default). On API 31 add --mobile-interface eth0. Repeat with --private-dns while Wi-Fi is connected.",
+    "The runner gives Wi-Fi and mobile separate controlled DNS peers. It queries the same 300-second A record twice, checks the upstream count and disables Wi-Fi. The private DNS variant keeps Wi-Fi up, switches to an unreachable strict resolver and changes the plain answer on recovery. The application and kernel remain running throughout each trial."
+  ],
+  "egressApi30": {
+    "publishedQuery": "vpn-old.billow.test",
+    "publishedResponder": "configured bootstrap at TCP port 16539",
+    "publishedAnswer": "192.0.2.77",
+    "candidateResponder": "Android system resolver, controlled upstream at port 16540",
+    "A": "192.0.2.81",
+    "AAAA": "2001:db8::81",
+    "TXT": "android",
+    "missingName": "NXDOMAIN",
+    "tunnel": {
+      "name": "tun-833a66fb.billow.test",
+      "uid": 2000,
+      "destination": "172.19.0.2:53",
+      "id": "0x93ef",
+      "ttl": 300,
+      "answer": "192.0.2.81",
+      "peerReceipts": 1
+    }
+  },
+  "baselineApi30": {
+    "physicalChange": {
+      "name": "roam-2170673925cd.billow.test",
+      "first": "192.0.2.81",
+      "elapsedSeconds": 25.194,
+      "wifiReceipts": 1,
+      "mobileReceipts": 0,
+      "pidBefore": "4342",
+      "pidAfter": "4342",
+      "answerChanges": [
+        "192.0.2.81"
+      ],
+      "samples": 49
+    },
+    "privateDnsChange": {
+      "strict": "192.0.2.81",
+      "extraPlaintextQueries": 0,
+      "recovered": "192.0.2.81",
+      "name": "roam-73324a9882c6.billow.test",
+      "first": "192.0.2.81",
+      "pidBefore": "4342",
+      "pidAfter": "4342"
+    },
+    "callback": "Default-network callback attached to the Billow VPN. The Wi-Fi → cellular switch never reached the cached lookup during the 25-second trial."
+  },
+  "candidateApi30": {
+    "image": "system-images;android-30;default;arm64-v8a revision 1",
+    "callback": "REQUEST INTERNET NOT_VPN",
+    "physicalChange": {
+      "name": "roam-a4f7351e97e7.billow.test",
+      "first": "192.0.2.81",
+      "elapsedSeconds": 2.092,
+      "wifiReceipts": 1,
+      "mobileReceipts": 1,
+      "pidBefore": "4990",
+      "pidAfter": "4990",
+      "answerChanges": [
+        "192.0.2.81",
+        "192.0.2.82"
+      ],
+      "samples": 5
+    },
+    "additionalHandoverSeconds": [
+      2.086,
+      2.069,
+      2.237
+    ],
+    "privateDnsChange": {
+      "strict": "RCODE 2",
+      "extraPlaintextQueries": 0,
+      "recovered": "192.0.2.83",
+      "name": "roam-6c2bff390694.billow.test",
+      "first": "192.0.2.81",
+      "pidBefore": "4990",
+      "pidAfter": "4990"
+    },
+    "airplaneMode": {
+      "name": "airplane-e55f652b.billow.test",
+      "pidBefore": "4990",
+      "warm": {
+        "rcode": "NOERROR",
+        "value": "192.0.2.81"
+      },
+      "offline": {
+        "rcode": "SERVFAIL",
+        "value": null
+      },
+      "offlinePlaintextQueries": 0,
+      "recovered": {
+        "rcode": "NOERROR",
+        "value": "192.0.2.82"
+      },
+      "pidAfter": "4990"
+    },
+    "parallelDns": {
+      "success": 180,
+      "queries": 180,
+      "concurrency": 12,
+      "pid": "4990",
+      "fdBefore": 76,
+      "fdAfter": 76,
+      "fdAfter2s": 76
+    }
+  },
+  "candidateApi31": {
+    "image": "system-images;android-31;default;arm64-v8a revision 3",
+    "callback": "LISTEN_FOR_BEST INTERNET NOT_VPN, CHANGE_NETWORK_STATE absent from the installed permissions",
+    "physicalChange": {
+      "name": "roam-b45799abb518.billow.test",
+      "first": "192.0.2.81",
+      "elapsedSeconds": 1.572,
+      "wifiReceipts": 1,
+      "mobileReceipts": 1,
+      "pidBefore": "2367",
+      "pidAfter": "2367",
+      "answerChanges": [
+        "192.0.2.81",
+        "192.0.2.82"
+      ],
+      "samples": 4
+    },
+    "additionalHandoverSeconds": [
+      1.568,
+      1.559
+    ],
+    "privateDnsChange": {
+      "strict": "RCODE 2",
+      "extraPlaintextQueries": 0,
+      "recovered": "192.0.2.83",
+      "name": "roam-70ad74cd2162.billow.test",
+      "first": "192.0.2.81",
+      "pidBefore": "2367",
+      "pidAfter": "2367"
+    }
+  },
+  "tests": {
+    "androidArm64Api30": "4 Rust tests passed, including closing a cancelled query and propagation after result consumes the descriptor",
+    "kotlin": "5 UpstreamChanges tests passed",
+    "selectedNativeKernel": "556 passed, 1 ignored",
+    "tauriRust": "393 passed, 12 ignored",
+    "frontend": "548 passed and production build succeeded",
+    "nodeReleaseAndMatrix": "47 passed"
+  },
+  "limits": [
+    "Two AOSP emulators; no physical device or carrier measurement. The independent Android 9 emulator did not boot to a usable adb shell.",
+    "API 24–28 raw system DNS, VPN-free cache invalidation and interface-specific DHCP discovery remain open.",
+    "The descriptor sample covers a short concurrent DNS workload. It does not measure long-lived memory allocations.",
+    "Android measurements compare Billow releases with controlled upstream receipts. Mihomo was not run in these emulator trials."
+  ],
+  "references": [
+    "https://developer.android.com/ndk/reference/group/networking#android_res_nsend",
+    "https://developer.android.com/reference/android/net/ConnectivityManager#registerBestMatchingNetworkCallback(android.net.NetworkRequest,%20android.net.ConnectivityManager.NetworkCallback,%20android.os.Handler)",
+    "https://developer.android.com/reference/android/net/LinkProperties#getPrivateDnsServerName()"
+  ]
+}
