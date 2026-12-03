@@ -3900,6 +3900,10 @@ impl ExchangeContext {
     }
 
     async fn exchange_system(&self, raw: &[u8]) -> Result<Vec<u8>, String> {
+        #[cfg(target_os = "android")]
+        if let Some(result) = system::android::exchange(raw).await {
+            return result;
+        }
         let servers = self.resolver.system_uplinks.servers().await;
         let raw: Arc<[u8]> = raw.into();
         let mut pending = tokio::task::JoinSet::new();

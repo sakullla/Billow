@@ -7,6 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::OnceCell;
 
+#[cfg(target_os = "android")]
+pub(super) mod android;
+
 const UPLINK_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
@@ -242,6 +245,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_os = "android"))] // This fixture injects discovered UDP endpoints.
     #[tokio::test]
     async fn dns_change_routes_the_same_question_to_the_new_system_server() {
         use crate::dns::{

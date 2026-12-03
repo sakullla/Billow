@@ -714,7 +714,7 @@ mod tests {
 
     #[test]
     fn stats_without_a_tunnel_report_the_process_and_not_running() {
-        let mut buffer = vec![0i8; 512];
+        let mut buffer = vec![0 as c_char; 512];
         let length = unsafe { billow_android_vpn_stats(buffer.as_mut_ptr(), 512) };
         assert!(length > 0);
         let text = unsafe { CStr::from_ptr(buffer.as_ptr()) }.to_str().unwrap();
