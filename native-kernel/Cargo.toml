@@ -1,0 +1,113 @@
+[workspace]
+resolver = "2"
+members = ["crates/billow-kernel", "crates/billow-kernel-cli"]
+
+[workspace.package]
+version = "0.1.12"
+edition = "2021"
+# MSRV raised to 1.89 by T11: `russh` 0.56 declares 1.85 but pulls `home`
+# 0.5.12 (1.88) and the Windows-only `pageant` 0.2.5 (1.89); `uuid` 1.29.3
+# already declares 1.89. The rest of the workspace compiles on 1.85, but a
+# single declared MSRV must cover every dependency.
+rust-version = "1.89"
+# The sudoku outbound is a translation of Mihomo's GPL-3.0 `transport/sudoku`,
+# so the workspace as distributed is GPL-3.0 (the repository root LICENSE is
+# the same GPL-3.0 text, copied here as COPYING.GPL-3.0). The EasyTier module
+# is additionally an LGPL-3.0-or-later translation; see THIRD_PARTY_NOTICES.md
+# for the file list, upstream revisions and both license obligations.
+license = "GPL-3.0-only"
+publish = false
+
+[workspace.dependencies]
+aes = "0.8"
+aes-gcm = "0.10"
+anyhow = "1"
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
+blake2 = "0.10"
+bytes = "1"
+chacha20 = "0.9"
+chacha20poly1305 = "0.10"
+# Sudoku (GPL-3.0-derived translation, T17): the Edwards point/scalar
+# operations `ClientAEADSeed` uses to canonicalise hex key material.
+curve25519-dalek = { version = "4.1", default-features = false, features = ["alloc"] }
+# ZeroTier protocol-13 extended HELLO armor is AES-256-CTR with a 16-byte
+# counter block (the `ctr` crate is already in the lockfile via aes-gcm).
+ctr = "0.9"
+# X25519 for the JLS (T15), WireGuard (T16) and the mesh families (T19) key
+# exchanges.
+x25519-dalek = { version = "2.0", default-features = false, features = ["static_secrets"] }
+# ZeroTier's identity is an X25519 key plus an Ed25519 key; the VL1 packet
+# armor is Salsa20/12 with Poly1305 (both already in the lockfile as
+# transitive crates, now direct for T19).
+ed25519-dalek = "2.2"
+hex = "0.4"
+poly1305 = "0.8"
+salsa20 = "0.10"
+clap = "4"
+h2 = "0.4"
+hkdf = "0.12"
+http = "1"
+hmac = "0.12"
+# `/memory` reports the process RSS; `libc` is already in the lockfile through
+# tokio but is now a direct dependency for `getrusage`.
+libc = "0.2"
+rand = "0.8"
+# MRS rule-set decoding: zstd frames (same decoder the Tauri resource
+# preview uses, `src-tauri/src/mrs.rs`), shared by rule-providers and geodata.
+ruzstd = { version = "0.8", default-features = false, features = ["std"] }
+# Proxy-provider `filter`, DOMAIN-REGEX and PROCESS-*-REGEX. Rust's `regex`
+# covers the pinned engine's common patterns; look-around/backreference
+# constructs are rejected at load time instead of silently never matching.
+regex = "1"
+# QUIC transport for the hysteria/tuic/shadowquic families (T10). Default
+# features are off: `platform-verifier` would add a second root-store backend
+# while the kernel already builds its rustls config from the platform store and
+# the configuration's extra anchors; `runtime-tokio` + `rustls-ring` is what
+# the engine uses.
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+# ShadowQUIC's JLS ClientHello/ServerHello hook wraps quinn's TLS session, so
+# the kernel needs the proto crate's `crypto::ClientConfig`/`Session` traits
+# (quinn re-exports the impl but not `TransportParameters`). Same features as
+# the `quinn` dependency; no new crates are fetched.
+quinn-proto = { version = "0.11", default-features = false, features = ["rustls-ring", "log"] }
+russh = { version = "0.56", default-features = false, features = ["ring"] }
+
+# TLS 1.2/1.3 client plus a server used only by the protocol-family tests.
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-native-certs = "0.8"
+rustls-pemfile = "2"
+rustls-pki-types = "1"
+# Raw socket options for the BasicOption dialer knobs (tfo/mptcp/interface-name/
+# routing-mark). Already in the lockfile through tokio.
+socket2 = "0.6"
+sha1 = "0.10"
+sha2 = "0.10"
+shadowsocks = { version = "=1.24.0", default-features = false, features = ["aead-cipher-2022"] }
+# Shared userspace TCP/UDP stack for the packet-oriented VPN outbounds
+# (WireGuard, OpenVPN). Medium::Ip means the device carries bare IP packets, the
+# same shape both tunnels produce; std makes the buffers heap-backed.
+smoltcp = { version = "0.11", default-features = false, features = [
+    "std",
+    "medium-ip",
+    "proto-ipv4",
+    "proto-ipv6",
+    "socket-tcp",
+    "socket-udp",
+] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "sync", "time"] }
+tracing = "0.1"
+# JLS uses AES-256-GCM with a 32-byte nonce (aes-gcm's `AesGcm` is generic over
+# the nonce size; `U32` names that length).
+typenum = "1"
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
