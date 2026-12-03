@@ -1,0 +1,216 @@
+{
+  "platform": "macOS arm64 CLI",
+  "reference": "Mihomo v1.19.34",
+  "completedAt": "2026-12-03T04:13:52.742Z",
+  "previousCommit": "9e6ec8c155a896d703d3b7c3ebbbec3b220d4493",
+  "candidateCommit": "e06e7afec4154c377610b5ef0d0e0393ec34cf3b",
+  "runner": "tool/kernel-compat/t22-differential.mjs",
+  "arguments": [
+    "--mihomo <pinned executable>",
+    "--rust <previous or candidate>",
+    "--mmdb-dir <decompressed Country.mmdb and ASN.mmdb directory>",
+    "--quic-peer <build of tool/kernel-compat/peers/dns-quic>",
+    "--out <report.json>"
+  ],
+  "sha256": {
+    "reference": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+    "candidate": "4bd2960c9df69154f1ca23847e256275526c20084b36c1348ede42b09117f58f",
+    "previous": "9b8df0312e18fcb86a456a38128489ce5fa5efed208c4abefc485d7491645ec3",
+    "quicPeer": "30b1256ca74410983229ca5e91e46af365c647e596a461e8d929e10f380a3171"
+  },
+  "summary": {
+    "previous": {
+      "cases": 175,
+      "pass": 171,
+      "differ": 1,
+      "knownDifference": 0,
+      "unexpected": 3,
+      "startupFailed": 0,
+      "skipped": 0
+    },
+    "candidate": {
+      "cases": 175,
+      "pass": 175,
+      "differ": 0,
+      "knownDifference": 0,
+      "unexpected": 0,
+      "startupFailed": 0,
+      "skipped": 0
+    }
+  },
+  "scope": "Serve HTTP/2 and HTTP/3 on the same address and port. Record each question and client port on receipt before delaying responses for parallel-* questions by 100 ms. Count connections carrying DNS separately from TLS or QUIC probes. Either usable transport may win. Exercise UDP-only and TCP-only rule egress, explicit proxy groups and a resolver name only the SOCKS5 proxy can resolve.",
+  "regression": {
+    "rustPassed": 718,
+    "rustIgnored": 3,
+    "realMmdbPassedSeparately": true,
+    "sessionLifecycle": "tests/dns.rs::forced_doh_http3_carries_dns_and_verifies_the_certificate: clear the pool during an active query, observe its complete answer and connection close, then clear the next idle session and observe its close",
+    "tauriHostPassed": 393,
+    "tauriHostIgnored": 12,
+    "frontendTests": 548,
+    "frontendBuild": "passed",
+    "iosCompile": "aarch64-apple-ios with ios-vpn",
+    "physicalDeviceTest": false
+  },
+  "additionalObservations": {
+    "interface": "The same loopback fixtures receive DNS through an explicit #lo0 fragment with no proxy named lo0. Six transports were exercised on macOS. These requests test fragment dispatch; they do not prove binding to a physical interface.",
+    "system": "Compare the dhcp://system alias and system bootstrap spellings. Use nameserver policy or a static hosts entry to keep the user DNS query on a controlled resolver. This exercises parsing and startup, not operating-system DNS discovery.",
+    "results": [
+      {
+        "case": "dns-interface-tcp",
+        "reference": {
+          "ready": true,
+          "rcodes": [
+            0
+          ]
+        },
+        "candidate": {
+          "ready": true,
+          "rcodes": [
+            2
+          ]
+        }
+      },
+      {
+        "case": "dns-interface-udp",
+        "reference": {
+          "ready": true,
+          "rcodes": [
+            0
+          ]
+        },
+        "candidate": {
+          "ready": true,
+          "rcodes": [
+            2
+          ]
+        }
+      },
+      {
+        "case": "dns-interface-dot",
+        "reference": {
+          "ready": true,
+          "rcodes": [
+            0
+          ]
+        },
+        "candidate": {
+          "ready": true,
+          "rcodes": [
+            2
+          ]
+        }
+      },
+      {
+        "case": "dns-interface-h2",
+        "reference": {
+          "ready": true,
+          "rcodes": [
+            0
+          ]
+        },
+        "candidate": {
+          "ready": true,
+          "rcodes": [
+            2
+          ]
+        }
+      },
+      {
+        "case": "dns-interface-doq",
+        "reference": {
+          "ready": true,
+          "rcodes": [
+            0
+          ]
+        },
+        "candidate": {
+          "ready": true,
+          "rcodes": [
+            2
+          ]
+        }
+      },
+      {
+        "case": "dns-interface-h3",
+        "reference": {
+          "ready": true,
+          "rcodes": [
+            0
+          ]
+        },
+        "candidate": {
+          "ready": true,
+          "rcodes": [
+            2
+          ]
+        }
+      },
+      {
+        "case": "dns-dhcp-system-alias",
+        "reference": {
+          "ready": true,
+          "rcodes": [
+            0
+          ]
+        },
+        "candidate": {
+          "ready": false,
+          "rcodes": [],
+          "error": "error: [unsupported] unsupported configuration: <config>.dns.nameserver[0]: dhcp:// nameservers are not implemented"
+        }
+      },
+      {
+        "case": "system-bootstrap-system",
+        "reference": {
+          "ready": true,
+          "rcodes": [
+            0
+          ]
+        },
+        "candidate": {
+          "ready": false,
+          "rcodes": [],
+          "error": "error: [invalid_value] invalid configuration: dns.default-nameserver 'system://' must be a pure IP address"
+        }
+      },
+      {
+        "case": "system-bootstrap-system:--",
+        "reference": {
+          "ready": true,
+          "rcodes": [
+            0
+          ]
+        },
+        "candidate": {
+          "ready": false,
+          "rcodes": [],
+          "error": "error: [invalid_value] invalid configuration: dns.default-nameserver 'system://' must be a pure IP address"
+        }
+      },
+      {
+        "case": "system-bootstrap-dhcp:--system",
+        "reference": {
+          "ready": true,
+          "rcodes": [
+            0
+          ]
+        },
+        "candidate": {
+          "ready": false,
+          "rcodes": [],
+          "error": "error: [unsupported] unsupported configuration: <config>.dns.default-nameserver[0]: dhcp:// nameservers are not implemented"
+        }
+      }
+    ]
+  },
+  "scenarios": [
+    {"case": "doh-prefer-h3-routed-udp", "previousStatus": "differ", "reference": {"answers": [{"name": "parallel-transport.test", "rcode": 0, "addresses": ["192.0.2.53"]}], "h2Names": [], "h3Names": ["parallel-transport.test."], "h2QueryConnections": 0, "h3QueryConnections": 1, "tlsConnections": 0, "socksTcp": 0, "socksTarget": null, "socksUdp": 15, "socksUdpTarget": "127.0.0.1", "bootstrapA": 1}, "previous": {"answers": [{"name": "parallel-transport.test", "rcode": 2, "addresses": []}], "h2Names": [], "h3Names": [], "h2QueryConnections": 0, "h3QueryConnections": 0, "tlsConnections": 0, "socksTcp": 0, "socksTarget": null, "socksUdp": 0, "socksUdpTarget": null, "bootstrapA": 1}, "candidate": {"answers": [{"name": "parallel-transport.test", "rcode": 0, "addresses": ["192.0.2.53"]}], "h2Names": [], "h3Names": ["parallel-transport.test."], "h2QueryConnections": 0, "h3QueryConnections": 1, "tlsConnections": 0, "socksTcp": 0, "socksTarget": null, "socksUdp": 11, "socksUdpTarget": "127.0.0.1", "bootstrapA": 1}},
+    {"case": "doh-prefer-h3-routed-tcp", "previousStatus": "pass", "reference": {"answers": [{"name": "parallel-transport.test", "rcode": 0, "addresses": ["192.0.2.53"]}], "h2Names": ["parallel-transport.test"], "h3Names": [], "h2QueryConnections": 1, "h3QueryConnections": 0, "tlsConnections": 2, "socksTcp": 2, "socksTarget": "upstream.probe.invalid", "socksUdp": 0, "socksUdpTarget": null, "bootstrapA": 1}, "previous": {"answers": [{"name": "parallel-transport.test", "rcode": 0, "addresses": ["192.0.2.53"]}], "h2Names": ["parallel-transport.test"], "h3Names": [], "h2QueryConnections": 1, "h3QueryConnections": 0, "tlsConnections": 1, "socksTcp": 1, "socksTarget": "upstream.probe.invalid", "socksUdp": 0, "socksUdpTarget": null, "bootstrapA": 1}, "candidate": {"answers": [{"name": "parallel-transport.test", "rcode": 0, "addresses": ["192.0.2.53"]}], "h2Names": ["parallel-transport.test"], "h3Names": [], "h2QueryConnections": 1, "h3QueryConnections": 0, "tlsConnections": 1, "socksTcp": 1, "socksTarget": "upstream.probe.invalid", "socksUdp": 0, "socksUdpTarget": null, "bootstrapA": 1}},
+    {"case": "doh-prefer-h3-direct-single-submission", "previousStatus": "unexpected", "reference": {"answers": [{"name": "parallel-warm.test", "rcode": 0, "addresses": ["192.0.2.53"]}, {"name": "parallel-a.test", "rcode": 0, "addresses": ["192.0.2.53"]}, {"name": "parallel-b.test", "rcode": 0, "addresses": ["192.0.2.53"]}, {"name": "parallel-c.test", "rcode": 0, "addresses": ["192.0.2.53"]}], "h2Names": ["parallel-warm.test", "parallel-a.test", "parallel-b.test", "parallel-c.test"], "h3Names": [], "h2QueryConnections": 1, "h3QueryConnections": 0, "tlsConnections": 2, "socksTcp": 0, "socksTarget": null, "socksUdp": 0, "socksUdpTarget": null, "bootstrapA": 1}, "previous": {"answers": [{"name": "parallel-warm.test", "rcode": 0, "addresses": ["192.0.2.53"]}, {"name": "parallel-a.test", "rcode": 0, "addresses": ["192.0.2.53"]}, {"name": "parallel-b.test", "rcode": 0, "addresses": ["192.0.2.53"]}, {"name": "parallel-c.test", "rcode": 0, "addresses": ["192.0.2.53"]}], "h2Names": ["parallel-warm.test", "parallel-a.test", "parallel-b.test", "parallel-c.test"], "h3Names": ["parallel-warm.test.", "parallel-b.test.", "parallel-c.test.", "parallel-a.test."], "h2QueryConnections": 1, "h3QueryConnections": 4, "tlsConnections": 1, "socksTcp": 0, "socksTarget": null, "socksUdp": 0, "socksUdpTarget": null, "bootstrapA": 1}, "candidate": {"answers": [{"name": "parallel-warm.test", "rcode": 0, "addresses": ["192.0.2.53"]}, {"name": "parallel-a.test", "rcode": 0, "addresses": ["192.0.2.53"]}, {"name": "parallel-b.test", "rcode": 0, "addresses": ["192.0.2.53"]}, {"name": "parallel-c.test", "rcode": 0, "addresses": ["192.0.2.53"]}], "h2Names": ["parallel-warm.test", "parallel-a.test", "parallel-b.test", "parallel-c.test"], "h3Names": [], "h2QueryConnections": 1, "h3QueryConnections": 0, "tlsConnections": 1, "socksTcp": 0, "socksTarget": null, "socksUdp": 0, "socksUdpTarget": null, "bootstrapA": 1}},
+    {"case": "doh-prefer-h3-named-group", "previousStatus": "pass", "reference": {"answers": [{"name": "parallel-transport.test", "rcode": 0, "addresses": ["192.0.2.53"]}], "h2Names": ["parallel-transport.test"], "h3Names": [], "h2QueryConnections": 1, "h3QueryConnections": 0, "tlsConnections": 2, "socksTcp": 2, "socksTarget": "upstream.probe.invalid", "socksUdp": 4, "socksUdpTarget": "127.0.0.1", "bootstrapA": 1}, "previous": {"answers": [{"name": "parallel-transport.test", "rcode": 0, "addresses": ["192.0.2.53"]}], "h2Names": ["parallel-transport.test"], "h3Names": [], "h2QueryConnections": 1, "h3QueryConnections": 0, "tlsConnections": 1, "socksTcp": 1, "socksTarget": "upstream.probe.invalid", "socksUdp": 0, "socksUdpTarget": null, "bootstrapA": 0}, "candidate": {"answers": [{"name": "parallel-transport.test", "rcode": 0, "addresses": ["192.0.2.53"]}], "h2Names": ["parallel-transport.test"], "h3Names": [], "h2QueryConnections": 1, "h3QueryConnections": 0, "tlsConnections": 1, "socksTcp": 1, "socksTarget": "upstream.probe.invalid", "socksUdp": 0, "socksUdpTarget": null, "bootstrapA": 1}},
+    {"case": "doh-prefer-h3-remote-only-host", "previousStatus": "unexpected", "reference": {"answers": [{"name": "parallel-transport.test", "rcode": 0, "addresses": ["192.0.2.53"]}], "h2Names": ["parallel-transport.test"], "h3Names": [], "h2QueryConnections": 1, "h3QueryConnections": 0, "tlsConnections": 1, "socksTcp": 1, "socksTarget": "upstream.probe.invalid", "socksUdp": 0, "socksUdpTarget": null, "bootstrapA": 1}, "previous": {"answers": [{"name": "parallel-transport.test", "rcode": 0, "addresses": ["192.0.2.53"]}], "h2Names": ["parallel-transport.test"], "h3Names": [], "h2QueryConnections": 1, "h3QueryConnections": 0, "tlsConnections": 1, "socksTcp": 1, "socksTarget": "upstream.probe.invalid", "socksUdp": 0, "socksUdpTarget": null, "bootstrapA": 0}, "candidate": {"answers": [{"name": "parallel-transport.test", "rcode": 0, "addresses": ["192.0.2.53"]}], "h2Names": ["parallel-transport.test"], "h3Names": [], "h2QueryConnections": 1, "h3QueryConnections": 0, "tlsConnections": 1, "socksTcp": 1, "socksTarget": "upstream.probe.invalid", "socksUdp": 0, "socksUdpTarget": null, "bootstrapA": 1}},
+    {"case": "doh-h3-forced-multiplex", "previousStatus": "unexpected", "reference": {"answers": [{"name": "parallel-warm.test", "rcode": 0, "addresses": ["192.0.2.53"]}, {"name": "parallel-a.test", "rcode": 0, "addresses": ["192.0.2.53"]}, {"name": "parallel-b.test", "rcode": 0, "addresses": ["192.0.2.53"]}, {"name": "parallel-c.test", "rcode": 0, "addresses": ["192.0.2.53"]}], "h2Names": [], "h3Names": ["parallel-warm.test.", "parallel-c.test.", "parallel-a.test.", "parallel-b.test."], "h2QueryConnections": 0, "h3QueryConnections": 1, "tlsConnections": 0, "socksTcp": 0, "socksTarget": null, "socksUdp": 0, "socksUdpTarget": null, "bootstrapA": 1}, "previous": {"answers": [{"name": "parallel-warm.test", "rcode": 0, "addresses": ["192.0.2.53"]}, {"name": "parallel-a.test", "rcode": 0, "addresses": ["192.0.2.53"]}, {"name": "parallel-b.test", "rcode": 0, "addresses": ["192.0.2.53"]}, {"name": "parallel-c.test", "rcode": 0, "addresses": ["192.0.2.53"]}], "h2Names": [], "h3Names": ["parallel-warm.test.", "parallel-b.test.", "parallel-c.test.", "parallel-a.test."], "h2QueryConnections": 0, "h3QueryConnections": 4, "tlsConnections": 0, "socksTcp": 0, "socksTarget": null, "socksUdp": 0, "socksUdpTarget": null, "bootstrapA": 1}, "candidate": {"answers": [{"name": "parallel-warm.test", "rcode": 0, "addresses": ["192.0.2.53"]}, {"name": "parallel-a.test", "rcode": 0, "addresses": ["192.0.2.53"]}, {"name": "parallel-b.test", "rcode": 0, "addresses": ["192.0.2.53"]}, {"name": "parallel-c.test", "rcode": 0, "addresses": ["192.0.2.53"]}], "h2Names": [], "h3Names": ["parallel-warm.test.", "parallel-a.test.", "parallel-b.test.", "parallel-c.test."], "h2QueryConnections": 0, "h3QueryConnections": 1, "tlsConnections": 0, "socksTcp": 0, "socksTarget": null, "socksUdp": 0, "socksUdpTarget": null, "bootstrapA": 1}},
+    {"case": "doh-h3-forced-and-tcp-sessions-isolated", "previousStatus": "pass", "reference": {"answers": [{"name": "ordinary.test", "rcode": 0, "addresses": ["192.0.2.53"]}, {"name": "forced.test", "rcode": 0, "addresses": ["192.0.2.53"]}, {"name": "again.test", "rcode": 0, "addresses": ["192.0.2.53"]}], "h2Names": ["ordinary.test", "again.test"], "h3Names": ["forced.test."], "h2QueryConnections": 1, "h3QueryConnections": 1, "tlsConnections": 1, "socksTcp": 0, "socksTarget": null, "socksUdp": 0, "socksUdpTarget": null, "bootstrapA": 1}, "previous": {"answers": [{"name": "ordinary.test", "rcode": 0, "addresses": ["192.0.2.53"]}, {"name": "forced.test", "rcode": 0, "addresses": ["192.0.2.53"]}, {"name": "again.test", "rcode": 0, "addresses": ["192.0.2.53"]}], "h2Names": ["ordinary.test", "again.test"], "h3Names": ["forced.test."], "h2QueryConnections": 1, "h3QueryConnections": 1, "tlsConnections": 1, "socksTcp": 0, "socksTarget": null, "socksUdp": 0, "socksUdpTarget": null, "bootstrapA": 1}, "candidate": {"answers": [{"name": "ordinary.test", "rcode": 0, "addresses": ["192.0.2.53"]}, {"name": "forced.test", "rcode": 0, "addresses": ["192.0.2.53"]}, {"name": "again.test", "rcode": 0, "addresses": ["192.0.2.53"]}], "h2Names": ["ordinary.test", "again.test"], "h3Names": ["forced.test."], "h2QueryConnections": 1, "h3QueryConnections": 1, "tlsConnections": 1, "socksTcp": 0, "socksTarget": null, "socksUdp": 0, "socksUdpTarget": null, "bootstrapA": 1}},
+    {"case": "doh-prefer-h3-certificate-rejection", "previousStatus": "pass", "reference": {"answers": [{"name": "parallel-transport.test", "rcode": 2, "addresses": []}], "h2Names": [], "h3Names": [], "h2QueryConnections": 0, "h3QueryConnections": 0, "tlsConnections": 5, "socksTcp": 0, "socksTarget": null, "socksUdp": 0, "socksUdpTarget": null, "bootstrapA": 1}, "previous": {"answers": [{"name": "parallel-transport.test", "rcode": 2, "addresses": []}], "h2Names": [], "h3Names": [], "h2QueryConnections": 0, "h3QueryConnections": 0, "tlsConnections": 2, "socksTcp": 0, "socksTarget": null, "socksUdp": 0, "socksUdpTarget": null, "bootstrapA": 1}, "candidate": {"answers": [{"name": "parallel-transport.test", "rcode": 2, "addresses": []}], "h2Names": [], "h3Names": [], "h2QueryConnections": 0, "h3QueryConnections": 0, "tlsConnections": 2, "socksTcp": 0, "socksTarget": null, "socksUdp": 0, "socksUdpTarget": null, "bootstrapA": 1}}
+  ]
+}
