@@ -1243,7 +1243,7 @@ fn connections_identify_an_external_macos_application() {
 fn connections_are_listed_with_metadata_and_can_be_closed() {
     let image = std::env::current_exe().unwrap();
     let image_name = image.file_name().unwrap().to_str().unwrap();
-    let rules = if cfg!(any(windows, target_os = "macos")) {
+    let rules = if cfg!(any(windows, target_os = "macos", target_os = "linux")) {
         format!("  - PROCESS-NAME,{image_name},DIRECT\n  - MATCH,REJECT\n")
     } else {
         "  - MATCH,DIRECT\n".into()
@@ -1300,7 +1300,7 @@ fn connections_are_listed_with_metadata_and_can_be_closed() {
     );
     assert_eq!(row["metadata"]["inboundName"], "DEFAULT-MIXED");
     assert_eq!(row["chains"][0], "DIRECT");
-    if cfg!(any(windows, target_os = "macos")) {
+    if cfg!(any(windows, target_os = "macos", target_os = "linux")) {
         assert_eq!(row["rule"], "ProcessName");
         assert_eq!(row["rulePayload"], image_name);
         assert_eq!(row["metadata"]["process"], image_name);

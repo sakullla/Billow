@@ -164,7 +164,7 @@ fn rejects_unimplemented_rule_types_and_outbounds() {
         "UID,1000,DIRECT",
         "REMATCH-NAME,x,DIRECT",
     ] {
-        if cfg!(target_os = "android") && line.starts_with("UID,") {
+        if cfg!(any(target_os = "linux", target_os = "android")) && line.starts_with("UID,") {
             continue;
         }
         let yaml = format!("rules: ['{line}']\n");

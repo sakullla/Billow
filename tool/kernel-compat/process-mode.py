@@ -4,6 +4,7 @@ import argparse
 from contextlib import ExitStack, contextmanager
 import http.client
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
@@ -80,10 +81,15 @@ def compare(args):
         plain, filtered, forced, keep = (listener(stack) for _ in range(4))
         with ExitStack() as ports:
             mixed, controller, named = (listener(ports).getsockname()[1] for _ in range(3))
+        owner_rule = "PROCESS-NAME,curl"
+        if args.owner_rule == "path":
+            owner_rule = "PROCESS-PATH," + str(Path(shutil.which("curl")).resolve())
+        elif args.owner_rule == "uid":
+            owner_rule = f"UID,{os.getuid()}"
         yaml = (f"mixed-port: {mixed}\nexternal-controller: 127.0.0.1:{controller}\n"
                 f"listeners: [{{name: fixed, type: mixed, listen: 127.0.0.1, port: {named}, proxy: DIRECT}}]\n"
                 f"find-process-mode: strict\nrules: ['DST-PORT,{plain.getsockname()[1]},DIRECT',"
-                f"'DST-PORT,{keep.getsockname()[1]},DIRECT','PROCESS-NAME,curl,DIRECT','MATCH,REJECT']\n")
+                f"'DST-PORT,{keep.getsockname()[1]},DIRECT','{owner_rule},DIRECT','MATCH,REJECT']\n")
         config = root / "config.yaml"
         config.write_text(yaml)
         startup = ["-d", str(root), "-f", str(config)] if args.mihomo else [str(config)]
@@ -134,6 +140,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary")
     parser.add_argument("--mihomo", action="store_true")
+    parser.add_argument("--owner-rule", choices=["name", "path", "uid"], default="name")
     parser.add_argument("--verify", action="store_true")
     args = parser.parse_args()
     result = compare(args)
@@ -142,10 +149,14 @@ if __name__ == "__main__":
         # A reference kernel may be unable to identify a process on this OS.
         # Calibrate its ability with a process rule before changing any settings.
         owner = result[0][4]
-        if not args.mihomo and sys.platform == "darwin":
+        if not args.mihomo and sys.platform in ("darwin", "linux") and not (args.owner_rule == "uid" and os.getuid() == 0):
             assert owner == "curl"
         assert owner in ("curl", "no-origin-request")
-        eager = "curl" if owner == "curl" else "unidentified"
+        if args.owner_rule == "uid" and os.getuid() == 0:
+            assert owner == "no-origin-request"
+            eager = "curl"
+        else:
+            eager = "curl" if owner == "curl" else "unidentified"
         assert result == [
             ["initial", 200, "strict", "unidentified", owner, "unidentified"],
             ["OFF", 204, "off", "unidentified", "no-origin-request", "unidentified"],

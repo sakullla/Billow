@@ -28,7 +28,7 @@
   "configFields": {
     "find-process-mode": {
       "status": "partial",
-      "reason": "Profile loading and PATCH /configs support strict, always and off. Windows, macOS and the Android VPN host can identify local socket owners. Linux and iOS do not implement socket-owner lookup.",
+      "reason": "Profile loading and PATCH /configs support strict, always and off. Linux, Windows, macOS and the Android VPN host support local socket owner lookup. iOS lacks a socket-owner source.",
       "evidence": [
         "tool/kernel-compat/process-mode.py",
         "tests/controller.rs::process_mode_survives_listener_replacement_and_failed_patches"
@@ -1962,23 +1962,25 @@
     },
     "PROCESS-NAME": {
       "status": "partial",
-      "reason": "Windows looks up process names on mixed and TUN inbounds. On Android 10+ the VPN host resolves the UID to a unique package. Other hosts lack native owner lookup.",
+      "reason": "Linux, Windows and macOS resolve the executable name. The Android VPN host can resolve a unique package. iOS lacks process lookup.",
       "evidence": [
         "tool/kernel-compat/t24-differential.mjs",
-        "tests/resources.rs"
+        "tests/resources.rs",
+        "tool/kernel-compat/linux-process-tun.py"
       ]
     },
     "PROCESS-PATH": {
       "status": "partial",
-      "reason": "Windows resolves the executable path. Android VpnService resolves a package and UID, and other hosts lack native owner lookup.",
+      "reason": "Linux, Windows and macOS resolve executable paths. Android supplies a package and UID. iOS lacks process lookup.",
       "evidence": [
         "tests/config.rs",
-        "tests/resources.rs"
+        "tests/resources.rs",
+        "tool/kernel-compat/process-mode.py"
       ]
     },
     "PROCESS-NAME-REGEX": {
       "status": "partial",
-      "reason": "Windows process names and Android package names can be matched. The Rust regex engine rejects look-around and backreferences.",
+      "reason": "Desktop executable names and Android package names can be matched. The Rust regex engine rejects look-around and backreferences.",
       "evidence": [
         "tests/config.rs",
         "tests/resources.rs"
@@ -1986,7 +1988,7 @@
     },
     "PROCESS-PATH-REGEX": {
       "status": "partial",
-      "reason": "Windows supplies executable paths. The Rust regex engine rejects look-around and backreferences.",
+      "reason": "Linux, Windows and macOS supply executable paths. The Rust regex engine rejects look-around and backreferences.",
       "evidence": [
         "tests/resources.rs"
       ]
@@ -2036,10 +2038,11 @@
     },
     "UID": {
       "status": "partial",
-      "reason": "Android 10+ VpnService supplies the flow UID. Linux owner lookup is pending, and Mihomo rejects UID rules on Windows.",
+      "reason": "Linux reads the UID of verified socket owners. Android 10+ VpnService supplies the flow UID. Zero does not match. Unsupported platforms reject UID rules at load time, as in Mihomo.",
       "evidence": [
         "tests/config.rs",
-        "src/process.rs"
+        "src/process.rs",
+        "tool/kernel-compat/linux-process-udp.py"
       ]
     },
     "DSCP": {
@@ -2071,7 +2074,7 @@
     },
     "PROCESS-NAME-WILDCARD": {
       "status": "partial",
-      "reason": "Windows and Android supply native process names and package names respectively. Other hosts lack native owner lookup.",
+      "reason": "Linux, Windows and macOS supply executable names, and Android supplies a package where the UID has a unique owner. iOS lacks process lookup.",
       "evidence": [
         "tests/resources.rs::every_rule_type_matches_with_the_pinned_metadata",
         "tests/resources.rs::rule_providers_cover_every_vehicle_and_format"
@@ -2079,7 +2082,7 @@
     },
     "PROCESS-PATH-WILDCARD": {
       "status": "partial",
-      "reason": "The wildcard can match executable paths supplied by Windows. Other platforms lack native path lookup.",
+      "reason": "Linux, Windows and macOS supply executable paths for wildcard matching. Android and iOS lack native executable paths.",
       "evidence": [
         "tests/resources.rs::every_rule_type_matches_with_the_pinned_metadata"
       ]

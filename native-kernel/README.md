@@ -430,7 +430,11 @@ by `tests/protocols.rs::custom_ca_roots_are_installed_for_outbound_tls`; the
 T27 identity cases are `fingerprint_pins_the_leaf_certificate` and
 `name_cert_verify_checks_the_configured_name`.
 Process rules accept metadata supplied by the embedding host (`Target::with_process`).
-Windows, macOS and the Android VPN host can also look up the owner of a local socket.
+Linux, Windows, macOS and the Android VPN host can also look up the owner of a local socket.
+On Linux, Billow matches the TCP or UDP endpoints using INET_DIAG, then resolves
+the socket inode through the process's visible `/proc/<pid>/fd` and `exe` links.
+Linux process rules use the executable name or path. `UID` rules match nonzero
+user IDs. An inaccessible process or ambiguous socket match leaves the owner unknown.
 `find-process-mode: strict` performs that lookup when a process rule needs it.
 `always` requests it before routing and `off` disables lookup. Listeners
 with a fixed `proxy` bypass this lookup. A controller

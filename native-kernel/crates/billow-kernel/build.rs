@@ -5,6 +5,11 @@ fn main() {
         println!("cargo:rerun-if-changed={source}");
         cc::Build::new().file(source).compile("billow_macos_sockets");
     }
+    if target_os.as_deref() == Ok("linux") {
+        let source = "src/process/linux_sockets.c";
+        println!("cargo:rerun-if-changed={source}");
+        cc::Build::new().file(source).compile("billow_linux_sockets");
+    }
     if matches!(target_os.as_deref(), Ok("ios" | "macos"))
         && std::env::var_os("CARGO_FEATURE_IOS_VPN").is_some()
     {

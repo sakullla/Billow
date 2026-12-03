@@ -1758,8 +1758,8 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
                 find_process_mode = FindProcessMode::parse(&mode).ok_or_else(|| ConfigError::InvalidValue(format!(
                     "{path}: find-process-mode '{mode}' must be strict, always or off"
                 )))?;
-                if !cfg!(any(windows, target_os = "macos", target_os = "android")) && find_process_mode != FindProcessMode::Off {
-                    warnings.push(format!("find-process-mode '{mode}': system process lookup is currently available on Windows, macOS and the Android VPN host"));
+                if !cfg!(any(windows, target_os = "linux", target_os = "macos", target_os = "android")) && find_process_mode != FindProcessMode::Off {
+                    warnings.push(format!("find-process-mode '{mode}': system process lookup is currently available on Windows, Linux, macOS and the Android VPN host"));
                 }
             }
             "allow-lan" => allow_lan = Some(parse_bool(value, path, key)?),
@@ -2509,8 +2509,8 @@ fn parse_rule_line(
             Matcher::Dscp { payload, ranges }
         }
         "UID" => {
-            if !cfg!(target_os = "android") {
-                return Err(ConfigError::Unsupported("UID lookup is available on Android".into()));
+            if !cfg!(any(target_os = "android", target_os = "linux")) {
+                return Err(ConfigError::Unsupported("UID lookup is available on Linux and Android".into()));
             }
             let ranges = parse_required_ranges(&payload, "UID")?;
             Matcher::Uid { payload, ranges }

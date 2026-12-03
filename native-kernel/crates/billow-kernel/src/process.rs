@@ -60,11 +60,11 @@ pub(crate) fn available() -> bool {
     #[cfg(target_os = "android")]
     { return android::address().is_some(); }
     #[cfg(not(target_os = "android"))]
-    { cfg!(any(windows, target_os = "macos")) }
+    { cfg!(any(windows, target_os = "linux", target_os = "macos")) }
 }
 
 pub(crate) async fn find(network: Option<NetworkKind>, ip: Option<IpAddr>, port: u16, peer: Option<SocketAddr>) -> Option<Owner> {
-    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos", target_os = "android"))]
     {
         let (network, ip) = (network?, ip?.to_canonical());
         if port == 0 || ip.is_unspecified() { return None; }
@@ -76,7 +76,10 @@ pub(crate) async fn find(network: Option<NetworkKind>, ip: Option<IpAddr>, port:
             let _ = peer;
             None
         };
+        // Linux checks the live inode even when a UDP port has just been reused.
+        #[cfg(not(target_os = "linux"))]
         let cache_key = (source, peer);
+        #[cfg(not(target_os = "linux"))]
         if network == NetworkKind::Udp {
             if let Some(owner) = udp_cache::get(cache_key) {
                 return owner;
@@ -86,30 +89,36 @@ pub(crate) async fn find(network: Option<NetworkKind>, ip: Option<IpAddr>, port:
         let permit = LOOKUPS.acquire().await.ok()?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            #[cfg(not(target_os = "linux"))]
             if network == NetworkKind::Udp {
                 if let Some(owner) = udp_cache::get(cache_key) {
                     return owner;
                 }
             }
             let owner = find_blocking(network, source, peer);
+            #[cfg(not(target_os = "linux"))]
             if network == NetworkKind::Udp {
                 udp_cache::insert(cache_key, owner.clone());
             }
             owner
         }).await.ok().flatten()
     }
-    #[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")))]
     {
         let _ = (network, ip, port, peer);
         None
     }
 }
 
-#[cfg(any(windows, target_os = "macos", target_os = "android"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", target_os = "android"))]
 fn find_blocking(network: NetworkKind, source: SocketAddr, peer: Option<SocketAddr>) -> Option<Owner> {
     #[cfg(target_os = "macos")]
     {
         macos::find(network, source, peer)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::find(network, source, peer)
     }
     #[cfg(windows)]
     {
@@ -281,3 +290,6 @@ mod windows {
 
 #[cfg(target_os = "macos")]
 mod macos;
+
+#[cfg(target_os = "linux")]
+mod linux;
