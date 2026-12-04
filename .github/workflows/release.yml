@@ -36,6 +36,10 @@ on:
         description: Rebuild iOS using the CI-verified IPA packer on main and app source from the tag
         default: false
         type: boolean
+      android_packaging_recovery:
+        description: Rebuild Android using the CI-verified Rust kernel packaging script on main and app source from the tag
+        default: false
+        type: boolean
 
 
 permissions:
@@ -94,8 +98,12 @@ jobs:
           script: |
             const { waitForMainCi } = require('./.github/scripts/wait-for-main-ci.cjs');
             await waitForMainCi({ github, repo: context.repo, sha: process.env.RELEASE_SHA, log: core.info });
-            if (context.eventName === 'workflow_dispatch' && String(context.payload.inputs?.ios_packaging_recovery) === 'true') {
-              if (context.ref !== 'refs/heads/main' || context.payload.inputs.platforms !== 'ios') throw new Error('IPA packer recovery must select only iOS and run from main');
+            const inputs = context.payload.inputs;
+            const recovery = ['ios', 'android'].filter(platform => String(inputs?.[platform + '_packaging_recovery']) === 'true');
+            if (recovery.length) {
+              if (context.ref !== 'refs/heads/main' || recovery.length !== 1 || inputs.platforms !== recovery[0]) {
+                throw new Error('Packaging recovery must select only its platform and run from main');
+              }
               if (process.env.WORKFLOW_SHA !== process.env.RELEASE_SHA) {
                 await waitForMainCi({ github, repo: context.repo, sha: process.env.WORKFLOW_SHA, log: core.info });
               }
@@ -321,7 +329,15 @@ jobs:
         if: matrix.platform == 'android'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npm run tauri -- android build ${{ matrix.args }}
+          ANDROID_PACKAGING_RECOVERY: ${{ inputs.android_packaging_recovery }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ "$ANDROID_PACKAGING_RECOVERY" = true ]; then
+            gh api "repos/$GITHUB_REPOSITORY/contents/tool/prepare_android_rust_kernel.mjs?ref=$WORKFLOW_SHA" \
+              -H 'Accept: application/vnd.github.raw+json' > tool/prepare_android_rust_kernel.mjs
+          fi
+          npm run tauri -- android build ${{ matrix.args }}
       - name: Verify and upload Android installer
         if: matrix.platform == 'android'
         shell: bash

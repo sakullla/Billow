@@ -12,6 +12,12 @@ const root = fileURLToPath(new URL('../', import.meta.url))
 const target = resolve(root, 'src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a/libbillow_kernel.so')
 const sha = (bytes) => createHash('sha256').update(bytes).digest('hex')
 
+export function androidKernelCompiler(gradle, platform) {
+  const minSdk = gradle.match(/^\s*minSdk\s*=\s*(\d+)\s*$/m)?.[1]
+  if (!minSdk) throw new Error('Android application minSdk is missing')
+  return `${triple}${minSdk}-clang${platform === 'win32' ? '.cmd' : ''}`
+}
+
 async function workspaceVersion() {
   const manifest = await readFile(resolve(root, 'native-kernel/Cargo.toml'), 'utf8')
   const block = manifest.match(/\[workspace\.package\]([\s\S]*?)(?:\n\[|$)/)
@@ -27,7 +33,8 @@ export async function prepareAndroidRustKernel() {
   const windows = process.platform === 'win32'
   const host = process.platform === 'darwin' ? 'darwin-x86_64' : windows ? 'windows-x86_64' : 'linux-x86_64'
   const toolchain = resolve(ndk, 'toolchains/llvm/prebuilt', host, 'bin')
-  const linker = resolve(toolchain, windows ? 'aarch64-linux-android21-clang.cmd' : 'aarch64-linux-android21-clang')
+  const gradle = await readFile(resolve(root, 'src-tauri/gen/android/app/build.gradle.kts'), 'utf8')
+  const linker = resolve(toolchain, androidKernelCompiler(gradle, process.platform))
   const ar = resolve(toolchain, windows ? 'llvm-ar.exe' : 'llvm-ar')
   const targetDir = process.env.CARGO_TARGET_DIR ? resolve(process.env.CARGO_TARGET_DIR) : resolve(root, 'native-kernel/target')
   // Let Cargo check the source and toolchain before reusing a build.

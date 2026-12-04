@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
 import { createHash } from 'node:crypto'
 import { desktopTarget, prepareDesktop, RUST_TARGETS } from '../../tool/prepare_desktop_runtime.mjs'
+import { androidKernelCompiler } from '../../tool/prepare_android_rust_kernel.mjs'
 import { downloadBytes } from '../../tool/build_download.mjs'
 import { zipSync } from 'fflate'
 import { brotliDecompressSync } from 'node:zlib'
@@ -32,6 +33,13 @@ test('native target selection does not silently use the build host architecture'
   assert.equal(RUST_TARGETS['darwin-aarch64'], 'aarch64-apple-darwin')
   assert.equal(RUST_TARGETS['windows-x86_64'], 'x86_64-pc-windows-msvc')
   assert.equal(RUST_TARGETS['linux-x86_64'], 'x86_64-unknown-linux-gnu')
+})
+
+test('the Rust Android kernel links against the API level declared by the app', async () => {
+  const gradle = await readFile(new URL('../../src-tauri/gen/android/app/build.gradle.kts', import.meta.url), 'utf8')
+  assert.equal(androidKernelCompiler(gradle, 'linux'), 'aarch64-linux-android24-clang')
+  assert.equal(androidKernelCompiler('    minSdk = 26', 'win32'), 'aarch64-linux-android26-clang.cmd')
+  assert.throws(() => androidKernelCompiler('    targetSdk = 36', 'darwin'), /minSdk is missing/)
 })
 
 test('desktop bundle contains a verified kernel, GEO data and license; corrupt downloads fail the build', async () => {
