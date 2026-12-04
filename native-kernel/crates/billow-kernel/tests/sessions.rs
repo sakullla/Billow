@@ -514,6 +514,41 @@ async fn http_connect_half_close_then_response() {
 }
 
 #[tokio::test]
+async fn http_forward_delivers_a_response_that_outlasts_the_half_close_timeout() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (running, _) = Running::start(
+        &direct_config(),
+        Limits {
+            half_close_timeout: Duration::from_millis(300),
+            ..standard_limits()
+        },
+    );
+
+    let mut client = tokio::net::TcpStream::connect(running.proxy).await.unwrap();
+    let request = format!("GET http://{address}/ HTTP/1.1\r\nHost: {address}\r\n\r\n");
+    client.write_all(request.as_bytes()).await.unwrap();
+    let (mut upstream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        .await.unwrap().unwrap();
+    assert!(read_http_head(&mut upstream).await.starts_with("GET / HTTP/1.1\r\n"));
+    upstream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n")
+        .await.unwrap();
+    assert!(read_http_head(&mut client).await.starts_with("HTTP/1.1 200"));
+
+    for byte in b"complete" {
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        upstream.write_u8(*byte).await.unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(2), client.read_u8())
+            .await.unwrap().unwrap();
+        assert_eq!(received, *byte);
+    }
+    upstream.shutdown().await.unwrap();
+    let mut trailing = [0];
+    assert_eq!(client.read(&mut trailing).await.unwrap(), 0);
+    assert!(wait_until(Duration::from_secs(2), || running.kernel().stats().completed == 1).await);
+}
+
+#[tokio::test]
 async fn stalled_peer_after_half_close_is_dropped_after_linger() {
     let endpoint = spawn_endpoint(EchoMode::Silent).await;
     let document = direct_config();

@@ -1,0 +1,56 @@
+{
+  "scenario": {
+    "host": "macOS-27.0-arm64-arm-64bit-Mach-O",
+    "mihomoSha256": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+    "cipher": "aes-256-gcm",
+    "ingress": "HTTP forward",
+    "rateLimitBytesPerSecond": 3145728,
+    "expectedBytes": 134217728,
+    "expectedSha256": "54189812d2a2bb44cf0a5a01d48d23672426eb41a49694c456738b268b035b06"
+  },
+  "method": "Download the same 128 MiB HTTP payload through the same pinned Mihomo Shadowsocks listener on loopback. Limit curl to 3 MiB/s. Count all bytes, compare SHA-256 and check the HTTP origin and proxy-server logs. Run each of the three clients once.",
+  "beforeCommit": "1e3d33ae9b64c3f72aa1398b7daa576463ef849c",
+  "afterBaseCommit": "204f8d2956b538d3fe62e6cb9a1b593fa818fea0",
+  "afterChange": "Use the existing per-direction progress check to drain downloads and uploads after the peer direction has finished.",
+  "candidateBuild": "cargo build --manifest-path native-kernel/Cargo.toml --locked --release -p billow-kernel-cli --features desktop-tun",
+  "runs": {
+    "before": {
+      "kernelSha256": "e65e78b7c57d3a94f933c29d3a10d320a5ed31f3a2eb2e349f95c6a01ac08aff",
+      "receivedBytes": 96498587,
+      "receivedSha256": "e4d23ee115ec3f752e1609bdab2f438da9a3bbc1893b5d4dfd6a283c9ab6606a",
+      "seconds": 30.690448,
+      "status": 200,
+      "curlExit": 18,
+      "error": "curl: (18) transfer closed with 37719141 bytes remaining to read",
+      "originReceived": true,
+      "peerTransferRecords": 1,
+      "verified": false
+    },
+    "after": {
+      "kernelSha256": "563e492ed2bc900537fc11919b84e2313d0a8f6b41dcac3781489793c6da210e",
+      "receivedBytes": 134217728,
+      "receivedSha256": "54189812d2a2bb44cf0a5a01d48d23672426eb41a49694c456738b268b035b06",
+      "seconds": 42.669901,
+      "status": 200,
+      "curlExit": 0,
+      "error": "",
+      "originReceived": true,
+      "peerTransferRecords": 1,
+      "verified": true
+    },
+    "mihomo": {
+      "kernelSha256": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+      "receivedBytes": 134217728,
+      "receivedSha256": "54189812d2a2bb44cf0a5a01d48d23672426eb41a49694c456738b268b035b06",
+      "seconds": 42.64226,
+      "status": 200,
+      "curlExit": 0,
+      "error": "",
+      "originReceived": true,
+      "peerTransferRecords": 1,
+      "verified": true
+    }
+  },
+  "regression": "tests/sessions.rs::http_forward_delivers_a_response_that_outlasts_the_half_close_timeout",
+  "idleCleanupRegression": "tests/sessions.rs::stalled_peer_after_half_close_is_dropped_after_linger"
+}

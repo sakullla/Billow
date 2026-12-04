@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::future::poll_fn;
+use std::future::{poll_fn, Future};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -97,7 +97,7 @@ pub struct Limits {
     /// How long a SOCKS5 UDP association may stay idle before its sockets and
     /// buffers are released (the control connection normally closes first).
     pub udp_idle_timeout: Duration,
-    /// Extra time given to the second direction after the first one finished.
+    /// Idle time allowed in the remaining direction after the first finishes.
     pub half_close_timeout: Duration,
 }
 
@@ -5582,26 +5582,33 @@ async fn relay(
 
     let failed = tokio::select! {
         up_error = &mut upload => {
-            let down_error = tokio::time::timeout(linger, &mut download).await.unwrap_or(true);
+            let down_error = finish_relay(download.as_mut(), &down_bytes, linger).await;
             up_error || down_error
         }
         down_error = &mut download => {
-            // A server may finish its response while still receiving an upload.
-            // Release the session once the remaining direction stops making progress.
-            loop {
-                let previous = up_bytes.load(Ordering::Relaxed);
-                match tokio::time::timeout(linger, &mut upload).await {
-                    Ok(up_error) => break up_error || down_error,
-                    Err(_) if up_bytes.load(Ordering::Relaxed) != previous => continue,
-                    Err(_) => break true,
-                }
-            }
+            let up_error = finish_relay(upload.as_mut(), &up_bytes, linger).await;
+            up_error || down_error
         }
     };
     Relayed {
         bytes_up: up_bytes.load(Ordering::Relaxed),
         bytes_down: down_bytes.load(Ordering::Relaxed),
         failed,
+    }
+}
+
+async fn finish_relay(
+    mut transfer: std::pin::Pin<&mut impl Future<Output = bool>>,
+    bytes: &AtomicU64,
+    linger: Duration,
+) -> bool {
+    loop {
+        let previous = bytes.load(Ordering::Relaxed);
+        match tokio::time::timeout(linger, transfer.as_mut()).await {
+            Ok(failed) => return failed,
+            Err(_) if bytes.load(Ordering::Relaxed) == previous => return true,
+            Err(_) => {}
+        }
     }
 }
 
