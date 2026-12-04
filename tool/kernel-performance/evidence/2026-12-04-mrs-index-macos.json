@@ -1,0 +1,189 @@
+{
+  "date": "2026-12-04",
+  "baselineCommit": "cc4007fbb93b38f27460b7bf010023dabf3f7229",
+  "reference": "Mihomo v1.19.34 darwin arm64",
+  "rustBuild": "cargo build --release --locked --manifest-path native-kernel/Cargo.toml -p billow-kernel-cli --features desktop-tun",
+  "binarySha256": {
+    "baseline": "b4979873fc7c0fe10ae9d107f202de5fe2549a6005784d1a79159fbbdb7ccefe",
+    "candidate": "d15012ef2e0f6fa5b3020c9a3ab965a59af8176df5e338612e3522cac64d2476",
+    "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
+  },
+  "fixtureRecipe": {
+    "domainPatterns": [
+      "plain.example",
+      "plain.example",
+      "+.suffix.example",
+      ".only.example",
+      "*.wild.example",
+      "*.middle.foo.example",
+      "x.foo.example",
+      "*.foo.example",
+      "sub.*.foo.example",
+      "*.x.foo.example",
+      "+.bücher.example",
+      "中文.example"
+    ],
+    "generatedDomainPatterns": "n000000.bench.example through n119999.bench.example, exact names",
+    "ipcidr": [
+      "1.0.0.0/23",
+      "192.168.1.0/30",
+      "2001:db8::/32",
+      "20,000 IPv4 /32 rows of the form 198.18.{i // 128}.{2 * (i % 128)} for i in 0..19999"
+    ],
+    "conversion": "mihomo convert-ruleset <domain|ipcidr> text <source> <target>",
+    "outcomeQueries": {
+      "plain.example": "reject",
+      "sub.plain.example": "echo",
+      "suffix.example": "reject",
+      "a.b.suffix.example": "reject",
+      "only.example": "echo",
+      "a.b.only.example": "reject",
+      "a.wild.example": "reject",
+      "a.b.wild.example": "echo",
+      "b.middle.foo.example": "reject",
+      "a.x.foo.example": "reject",
+      "sub.y.foo.example": "reject",
+      "a.y.foo.example": "echo",
+      "a.BÜCHER.example": "reject",
+      "中文.example": "reject",
+      "a.中文.example": "echo",
+      "n012345.bench.example": "reject",
+      "nonexistent.bench.example": "echo",
+      "1.0.1.255": "reject",
+      "1.0.2.0": "echo",
+      "192.168.1.3": "reject",
+      "192.168.1.4": "echo",
+      "198.18.20.2": "reject",
+      "198.18.20.3": "echo",
+      "2001:db8:ffff::ffff": "reject",
+      "2001:db9::": "echo"
+    },
+    "routing": "SOCKS5 through RULE-SET,domains,REJECT then RULE-SET,ips,REJECT,no-resolve and MATCH,Exit. The local HTTP CONNECT exit echoes a four-byte payload."
+  },
+  "method": "Three fresh processes per binary in rotating order. Readiness is published nonzero provider counts. RSS is sampled from ps 200 ms after readiness. Each run measures 100 successful misses alternating absent domains and an IP between two stored ranges. Percentiles include SOCKS, the controlled HTTP proxy, and payload delivery.",
+  "limits": "The fixture is synthetic and runs on macOS arm64. Memory is process RSS after rule loading. The iOS build was cross-checked separately.",
+  "rules": {
+    "domainLines": 120012,
+    "ipcidrLines": 20003
+  },
+  "profile": {
+    "domainMrsBytes": 1478,
+    "ipcidrMrsBytes": 19141
+  },
+  "cases": 25,
+  "platform": "macOS arm64",
+  "build": "Rust baseline and candidate both Cargo release CLI (desktop-tun); pinned packaged Mihomo",
+  "results": {
+    "mihomo": [
+      {
+        "readyMs": 31.17,
+        "steadyRssKiB": 40592,
+        "medianMissMs": 0.252,
+        "p95MissMs": 0.446,
+        "ruleCounts": {
+          "domains": 120012,
+          "ips": 20003
+        },
+        "differences": {}
+      },
+      {
+        "readyMs": 14.06,
+        "steadyRssKiB": 40096,
+        "medianMissMs": 0.285,
+        "p95MissMs": 0.455,
+        "ruleCounts": {
+          "domains": 120012,
+          "ips": 20003
+        },
+        "differences": {}
+      },
+      {
+        "readyMs": 13.17,
+        "steadyRssKiB": 40016,
+        "medianMissMs": 0.241,
+        "p95MissMs": 0.453,
+        "ruleCounts": {
+          "domains": 120012,
+          "ips": 20003
+        },
+        "differences": {}
+      }
+    ],
+    "before": [
+      {
+        "readyMs": 134.49,
+        "steadyRssKiB": 40336,
+        "medianMissMs": 0.57,
+        "p95MissMs": 0.846,
+        "ruleCounts": {
+          "domains": 120011,
+          "ips": 20003
+        },
+        "differences": {
+          "a.BÜCHER.example": "echo"
+        }
+      },
+      {
+        "readyMs": 155.98,
+        "steadyRssKiB": 40352,
+        "medianMissMs": 0.675,
+        "p95MissMs": 0.853,
+        "ruleCounts": {
+          "domains": 120011,
+          "ips": 20003
+        },
+        "differences": {
+          "a.BÜCHER.example": "echo"
+        }
+      },
+      {
+        "readyMs": 146.73,
+        "steadyRssKiB": 40320,
+        "medianMissMs": 0.651,
+        "p95MissMs": 0.826,
+        "ruleCounts": {
+          "domains": 120011,
+          "ips": 20003
+        },
+        "differences": {
+          "a.BÜCHER.example": "echo"
+        }
+      }
+    ],
+    "candidate": [
+      {
+        "readyMs": 281.81,
+        "steadyRssKiB": 21600,
+        "medianMissMs": 0.291,
+        "p95MissMs": 0.516,
+        "ruleCounts": {
+          "domains": 120012,
+          "ips": 20003
+        },
+        "differences": {}
+      },
+      {
+        "readyMs": 104.65,
+        "steadyRssKiB": 21584,
+        "medianMissMs": 0.249,
+        "p95MissMs": 0.543,
+        "ruleCounts": {
+          "domains": 120012,
+          "ips": 20003
+        },
+        "differences": {}
+      },
+      {
+        "readyMs": 112.23,
+        "steadyRssKiB": 21712,
+        "medianMissMs": 0.251,
+        "p95MissMs": 0.567,
+        "ruleCounts": {
+          "domains": 120012,
+          "ips": 20003
+        },
+        "differences": {}
+      }
+    ]
+  }
+}

@@ -3686,7 +3686,7 @@ async fn geo_update_reclassifies_cached_dns_and_preserves_existing_fake_addresse
         socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).await.unwrap();
         socket.write_all(&body).await.unwrap();
     });
-    let yaml = format!("mixed-port: {}\nexternal-controller: 127.0.0.1:{}\ngeox-url: {{geosite: http://{source}/sites}}\n{}", free_port(), free_port(),
+    let yaml = format!("mixed-port: 0\nexternal-controller: 127.0.0.1:0\ngeox-url: {{geosite: http://{source}/sites}}\n{}",
         dns_block(&format!("udp://127.0.0.1:{}", main.port), &format!(
         "  nameserver-policy: {{'geosite:cn': 'udp://127.0.0.1:{}'}}\n  enhanced-mode: fake-ip\n  fake-ip-filter: ['geosite:cn']\n", policy.port)));
     let (mut kernel, _) = Kernel::start_from_yaml(&yaml, Some(dir.clone()), Limits::default()).unwrap();

@@ -276,11 +276,26 @@ pub struct CompiledRuleSet {
     pub cidr: Vec<crate::config::ipnet_like::IpNet>,
     pub classical: Vec<CompiledRule>,
     pub(crate) indexed: Option<IndexedProvider>,
+    pub(crate) mrs: Option<Arc<crate::geodata::mrs::MrsMatcher>>,
     /// Number of entries as reported by the provider payload.
     pub count: usize,
 }
 
 impl CompiledRuleSet {
+    fn matches_domain(&self, host: &str) -> bool {
+        match &self.mrs {
+            Some(mrs) => mrs.matches_domain(host),
+            None => self.domain.matches(host),
+        }
+    }
+
+    fn matches_ip(&self, ip: IpAddr) -> bool {
+        match &self.mrs {
+            Some(mrs) => mrs.matches_ip(ip),
+            None => self.cidr.iter().any(|net| net.contains(ip)),
+        }
+    }
+
     fn matches_state(
         &self,
         target: &Target,
@@ -290,13 +305,13 @@ impl CompiledRuleSet {
         source: bool,
     ) -> Outcome {
         match self.behavior {
-            crate::config::RuleBehavior::Domain => flag(self.domain.matches(target.rule_host())),
+            crate::config::RuleBehavior::Domain => flag(self.matches_domain(target.rule_host())),
             crate::config::RuleBehavior::IpCidr => {
                 let ip = match resolve_ip(target, state, source, allow_resolve) {
                     Ok(ip) => ip,
                     Err(()) => return Outcome::Resolve,
                 };
-                flag(ip.is_some_and(|ip| self.cidr.iter().any(|net| net.contains(ip))))
+                flag(ip.is_some_and(|ip| self.matches_ip(ip)))
             }
             crate::config::RuleBehavior::Classical => {
                 let first_domain = self.indexed.as_ref().and_then(|index| {
@@ -425,7 +440,7 @@ impl RuleSet {
     pub(crate) fn matches_provider_domain(&self, slot: &RuleProviderSlot, host: &str) -> bool {
         let snapshot = slot.snapshot();
         match snapshot.compiled.behavior {
-            RuleBehavior::Domain => snapshot.compiled.domain.matches(host),
+            RuleBehavior::Domain => snapshot.compiled.matches_domain(host),
             RuleBehavior::IpCidr => false,
             RuleBehavior::Classical => self.matches_classical_filter(&snapshot.compiled, host, None),
         }
@@ -435,7 +450,7 @@ impl RuleSet {
         let snapshot = slot.snapshot();
         match snapshot.compiled.behavior {
             RuleBehavior::Domain => false,
-            RuleBehavior::IpCidr => snapshot.compiled.cidr.iter().any(|prefix| prefix.contains(ip)),
+            RuleBehavior::IpCidr => snapshot.compiled.matches_ip(ip),
             RuleBehavior::Classical => self.matches_classical_filter(&snapshot.compiled, "", Some(ip)),
         }
     }
@@ -1039,8 +1054,6 @@ pub(crate) fn compile_provider_payload(
                 }
                 domain.insert(DomainPattern::parse(entry));
             }
-            // MRS output uses `+.x`/`.x`/`*.x`; the text form uses plain names.
-            // `DomainPattern::parse` handles both.
         }
         crate::config::RuleBehavior::IpCidr => {
             for entry in &payload.entries {
@@ -1068,10 +1081,11 @@ pub(crate) fn compile_provider_payload(
     Ok(CompiledRuleSet {
         behavior,
         domain,
-        count,
+        count: payload.mrs.as_ref().map_or(count, |mrs| mrs.count),
         cidr,
         classical,
         indexed: payload.indexed.clone(),
+        mrs: payload.mrs.clone(),
     })
 }
 

@@ -456,6 +456,9 @@ accepts `x`, `+.x`, `.x`, `*.x` and `*` labels in the middle
 (`sub.*.example.com`, one label); an IP provider accepts CIDR prefixes. A
 classical provider parses target-less rules. An unsupported rule type or a
 malformed entry fails the load with the provider, entry and rule type named.
+For `format: mrs`, the running kernel looks up domains in the serialized
+trie and binary-searches the IP ranges. It reports the rule count stored in
+the MRS header, as Mihomo does.
 `http` providers use a bounded HTTP/1.1 GET over the platform
 trust store and configured CA roots, with redirects, chunked bodies and `path`
 caching. `path-in-bundle` requires a 7z bundle reader and remains unsupported.

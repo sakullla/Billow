@@ -35,7 +35,8 @@ use crate::config::{
     ProxyProviderConfig, ResourceHttp, RuleBehavior, RuleFormat, RuleProviderConfig,
 };
 use crate::domain_index::{self, IndexedDomains};
-use crate::geodata::{decode_mrs, GeoIpSource, Geodata};
+use crate::geodata::mrs::MrsMatcher;
+use crate::geodata::{GeoIpSource, Geodata};
 use crate::outbound::tls::{self, ClientTls};
 use crate::proxies::{parse_imported_proxy_entries, Protocol, Proxy};
 use crate::rules::{compile_provider_payload, parse_provider_rule, CompiledRuleSet, RuleProviderSlot, RuleProviderSnapshot};
@@ -47,6 +48,7 @@ pub struct ProviderPayload {
     pub format: RuleFormat,
     pub vehicle: &'static str,
     pub(crate) indexed: Option<IndexedProvider>,
+    pub(crate) mrs: Option<Arc<MrsMatcher>>,
 }
 
 #[derive(Debug, Clone)]
@@ -339,7 +341,11 @@ impl RuleProviders {
             (downloaded.save_cache(name, GeneratedCachePolicy::Required)?, None)
         };
         if let Some(edges) = references { commit.references.insert(name.to_owned(), edges); }
-        let entries = payload.indexed.as_ref().map_or(payload.entries.len(), |index| index.count);
+        let entries = if payload.mrs.is_some() {
+            compiled.count
+        } else {
+            payload.indexed.as_ref().map_or(payload.entries.len(), |index| index.count)
+        };
         let vehicle = payload.vehicle;
         let updated_at = SystemTime::now();
         let generation = slot.replace_next(RuleProviderSnapshot {
@@ -773,6 +779,7 @@ pub fn finish(
             cidr: Vec::new(),
             classical: Vec::new(),
             indexed: None,
+            mrs: None,
             count: 0,
         };
         slots.insert(
@@ -787,6 +794,7 @@ pub fn finish(
                         format: provider.format,
                         vehicle: provider.vehicle.as_str(),
                         indexed: None,
+                        mrs: None,
                     },
                     compiled: Arc::new(empty),
                     updated_at: SystemTime::now(),
@@ -804,6 +812,7 @@ pub fn finish(
                 format: provider.format,
                 vehicle: provider.vehicle.as_str(),
                 indexed: None,
+                mrs: None,
             });
         let compiled =
             compile_provider_payload(&provider.name, provider.behavior, &payload, |selector| geodata.bind(selector), &slots)?;
@@ -1061,6 +1070,7 @@ fn read_rule_payload(
             format: provider.format,
             vehicle: "inline",
             indexed: None,
+            mrs: None,
         };
         return Ok(RulePayloadRead::without_cache(payload));
     }
@@ -1080,6 +1090,7 @@ fn read_rule_payload(
                     other_positions: indexed.other_positions.into(),
                     count: indexed.count,
                 }),
+                mrs: None,
             }));
         }
         Some(Source::Indexable(file, identity))
@@ -1107,6 +1118,7 @@ fn read_rule_payload(
                     format: RuleFormat::Yaml,
                     vehicle: provider.vehicle.as_str(),
                     indexed: None,
+                    mrs: None,
                 }));
             }
             if allow_fallback && (missing_file || matches!(provider.vehicle, ProviderVehicle::Http { .. })) {
@@ -1120,6 +1132,7 @@ fn read_rule_payload(
                     format: provider.format,
                     vehicle: provider.vehicle.as_str(),
                     indexed: None,
+                    mrs: None,
                 }));
             }
             return Err(ConfigError::Unsupported(format!(
@@ -1128,49 +1141,36 @@ fn read_rule_payload(
             )));
         }
     };
-    let entries = parse_rule_payload_bytes(provider.behavior, provider.format, &download.bytes).map_err(|e| {
-        ConfigError::Unsupported(format!(
+    let invalid_payload = |e| ConfigError::Unsupported(format!(
             "rule-provider '{}' ({} {}): {e}",
             provider.name,
             provider.vehicle.as_str(),
             provider.format.as_str()
-        ))
-    })?;
+    ));
+    let (entries, mrs) = if provider.format == RuleFormat::Mrs {
+        let matcher = MrsMatcher::decode(&download.bytes, provider.behavior).map_err(invalid_payload)?;
+        (Vec::new(), Some(Arc::new(matcher)))
+    } else {
+        (parse_rule_payload_bytes(provider.format, &download.bytes).map_err(invalid_payload)?, None)
+    };
     Ok(RulePayloadRead {
         payload: ProviderPayload {
             entries,
             format: provider.format,
             vehicle: provider.vehicle.as_str(),
             indexed: None,
+            mrs,
         },
         pending_cache: (!matches!(download.cache, VehicleCache::None)).then_some(download),
     })
 }
 
 fn parse_rule_payload_bytes(
-    behavior: RuleBehavior,
     format: RuleFormat,
     bytes: &[u8],
 ) -> Result<Vec<String>, String> {
     match format {
-        RuleFormat::Mrs => {
-            if behavior == RuleBehavior::Classical {
-                return Err("MRS payloads carry domain or ipcidr sets, not classical rules".to_string());
-            }
-            let decoded = decode_mrs(bytes)?;
-            let expected = match behavior {
-                RuleBehavior::Domain => "domain",
-                RuleBehavior::IpCidr => "ipcidr",
-                RuleBehavior::Classical => unreachable!("checked above"),
-            };
-            if decoded.behavior != expected {
-                return Err(format!(
-                    "MRS behavior '{}' does not match provider behavior '{expected}'",
-                    decoded.behavior
-                ));
-            }
-            Ok(decoded.rules)
-        }
+        RuleFormat::Mrs => unreachable!("MRS payloads are matched directly"),
         RuleFormat::Text => {
             let text = std::str::from_utf8(bytes)
                 .map_err(|e| format!("payload is not UTF-8: {e}"))?;
@@ -2220,7 +2220,7 @@ mod http_cache_tests {
                 .save_cache("test", GeneratedCachePolicy::BestEffort)
         };
         let original = read(false).unwrap();
-        assert!(!original.entries.is_empty());
+        assert!(original.mrs.as_ref().unwrap().matches_domain("example.org"));
         assert!(read(false).is_err());
         server.join().unwrap();
         assert_eq!(read(true).unwrap().entries, original.entries);

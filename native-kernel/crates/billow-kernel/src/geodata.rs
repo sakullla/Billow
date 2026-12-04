@@ -1,9 +1,9 @@
 //! Geodata readers for the rule engine: Mihomo's MRS rule-set format, the
 //! protobuf `GeoSite.dat`/`GeoIP.dat` bundles and MaxMind DB (`.mmdb`) files.
 //!
-//! Everything here is read-only and independent of Tauri. The MRS decoder is
-//! the same algorithm as `src-tauri/src/mrs.rs` (kept in sync by hand so the
-//! Tauri resource preview can keep its own public API and tests); the `.dat`
+//! Everything here is read-only and independent of Tauri. The MRS listing
+//! helper mirrors `src-tauri/src/mrs.rs`; routing uses the packed MRS indexes
+//! in `mrs`. The `.dat`
 //! reader implements the protobuf messages the pinned Mihomo v1.19.34 declares
 //! (`component/geodata/router/config.pb.go`); the `.mmdb` reader follows the
 //! MaxMind DB v2 file format used by `Country.mmdb`/`ASN.mmdb`.
@@ -16,6 +16,7 @@
 //! * IP-ASN reads `ASN.mmdb` (`GeoLite2-ASN` and the `ipinfo` shape).
 
 pub(crate) mod live;
+pub(crate) mod mrs;
 pub(crate) mod update;
 pub use live::GeoMatch;
 
@@ -56,16 +57,7 @@ pub fn decode_mrs(compressed: &[u8]) -> Result<MrsRules, String> {
         data: &body,
         at: 0,
     };
-    if input.take(4)? != MRS_MAGIC {
-        return Err("not an MRS file".to_string());
-    }
-    let behavior = input.u8()?;
-    let _count = input.i64()?;
-    let extra = input.i64()?;
-    if extra < 0 {
-        return Err("MRS header is corrupt".to_string());
-    }
-    input.take(extra as usize)?;
+    let (behavior, _) = read_mrs_header(&mut input)?;
     match behavior {
         0 => Ok(MrsRules {
             behavior: "domain",
@@ -77,6 +69,17 @@ pub fn decode_mrs(compressed: &[u8]) -> Result<MrsRules, String> {
         }),
         other => Err(format!("unsupported MRS behavior byte {other}")),
     }
+}
+
+fn read_mrs_header(input: &mut Cursor<'_>) -> Result<(u8, i64), String> {
+    if input.take(4)? != MRS_MAGIC {
+        return Err("not an MRS file".to_string());
+    }
+    let behavior = input.u8()?;
+    let count = input.i64()?;
+    let extra = usize::try_from(input.i64()?).map_err(|_| "MRS header is corrupt".to_string())?;
+    input.take(extra)?;
+    Ok((behavior, count))
 }
 
 fn decompress(compressed: &[u8]) -> Result<Vec<u8>, String> {
@@ -136,9 +139,11 @@ impl<'a> Cursor<'a> {
         }
         Ok(len as usize)
     }
-    fn words(&mut self) -> Result<Words<'a>, String> {
-        let len = self.len(8)?;
-        Ok(Words(self.take(len * 8)?))
+    fn region(&mut self, unit: usize) -> Result<std::ops::Range<usize>, String> {
+        let length = self.len(unit)? * unit;
+        let start = self.at;
+        self.take(length)?;
+        Ok(start..self.at)
     }
 }
 
@@ -163,14 +168,28 @@ fn bit(words: &Words, index: usize) -> Result<bool, String> {
         .ok_or_else(|| "MRS domain trie is corrupt".to_string())
 }
 
-fn domain_rules(input: &mut Cursor) -> Result<Vec<String>, String> {
+struct MrsDomainLayout {
+    leaves: std::ops::Range<usize>,
+    bitmap: std::ops::Range<usize>,
+    labels: std::ops::Range<usize>,
+}
+
+fn domain_layout(input: &mut Cursor<'_>) -> Result<MrsDomainLayout, String> {
     if input.u8()? != 1 {
         return Err("unsupported MRS domain set version".to_string());
     }
-    let leaves = input.words()?;
-    let bitmap = input.words()?;
-    let labels_len = input.len(1)?;
-    let labels = input.take(labels_len)?;
+    Ok(MrsDomainLayout {
+        leaves: input.region(8)?,
+        bitmap: input.region(8)?,
+        labels: input.region(1)?,
+    })
+}
+
+fn domain_rules(input: &mut Cursor) -> Result<Vec<String>, String> {
+    let layout = domain_layout(input)?;
+    let leaves = Words(&input.data[layout.leaves]);
+    let bitmap = Words(&input.data[layout.bitmap]);
+    let labels = &input.data[layout.labels];
     let corrupt = || "MRS domain trie is corrupt".to_string();
 
     let mut ones: Vec<u32> = Vec::new();
@@ -270,15 +289,19 @@ fn domain_rules(input: &mut Cursor) -> Result<Vec<String>, String> {
     Ok(keys)
 }
 
-fn ipcidr_rules(input: &mut Cursor) -> Result<Vec<String>, String> {
+fn ip_layout(input: &mut Cursor<'_>) -> Result<std::ops::Range<usize>, String> {
     if input.u8()? != 1 {
         return Err("unsupported MRS IP set version".to_string());
     }
-    let count = input.len(32)?;
+    input.region(32)
+}
+
+fn ipcidr_rules(input: &mut Cursor) -> Result<Vec<String>, String> {
+    let ranges = ip_layout(input)?;
     let mut rules = Vec::new();
-    for _ in 0..count {
-        let from: [u8; 16] = input.take(16)?.try_into().expect("16 bytes");
-        let to: [u8; 16] = input.take(16)?.try_into().expect("16 bytes");
+    for range in input.data[ranges].chunks_exact(32) {
+        let from: [u8; 16] = range[..16].try_into().expect("16 bytes");
+        let to: [u8; 16] = range[16..].try_into().expect("16 bytes");
         let (from, to) = (Ipv6Addr::from(from), Ipv6Addr::from(to));
         match (from.to_ipv4_mapped(), to.to_ipv4_mapped()) {
             (Some(from), Some(to)) => {
@@ -2122,6 +2145,21 @@ mod tests {
                 "中文.example",
             ]
         );
+        let matcher = mrs::MrsMatcher::decode(DOMAIN_COMPLEX_MRS, crate::config::RuleBehavior::Domain).unwrap();
+        for (host, expected) in [
+            ("plain.example", true),
+            ("sub.plain.example", false),
+            ("only.example", false),
+            ("sub.only.example", true),
+            ("A.BÜCHER.example", true),
+            ("中文.example", true),
+            ("x.wild.example", true),
+            ("x.y.wild.example", false),
+            ("x.nested.wild.example", true),
+            ("leaf.deep.example", true),
+        ] {
+            assert_eq!(matcher.matches_domain(host), expected, "{host}");
+        }
     }
 
     #[test]
@@ -2131,6 +2169,18 @@ mod tests {
             decoded.rules,
             ["1.0.0.0/23", "10.0.0.0/8", "192.168.1.0/30", "2001:db8::/32"]
         );
+        let matcher = mrs::MrsMatcher::decode(IP_MRS, crate::config::RuleBehavior::IpCidr).unwrap();
+        for (address, expected) in [
+            ("1.0.1.255", true),
+            ("1.0.2.0", false),
+            ("192.168.1.3", true),
+            ("192.168.1.4", false),
+            ("::ffff:10.0.0.1", true),
+            ("2001:db8:ffff::ffff", true),
+            ("2001:db9::", false),
+        ] {
+            assert_eq!(matcher.matches_ip(address.parse().unwrap()), expected, "{address}");
+        }
     }
 
     #[test]
@@ -2138,9 +2188,11 @@ mod tests {
         assert!(decode_mrs(b"not zstd").is_err());
         for cut in 0..DOMAIN_MRS.len() {
             let _ = decode_mrs(&DOMAIN_MRS[..cut]);
+            let _ = mrs::MrsMatcher::decode(&DOMAIN_MRS[..cut], crate::config::RuleBehavior::Domain);
         }
         for cut in 0..IP_MRS.len() {
             let _ = decode_mrs(&IP_MRS[..cut]);
+            let _ = mrs::MrsMatcher::decode(&IP_MRS[..cut], crate::config::RuleBehavior::IpCidr);
         }
     }
 
