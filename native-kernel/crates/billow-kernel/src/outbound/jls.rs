@@ -520,9 +520,12 @@ impl Drop for ActiveRngGuard {
 }
 
 #[derive(Debug)]
-struct JlsX25519;
+struct JlsX25519 {
+    allow_later_exchange: bool,
+}
 
-static JLS_X25519: JlsX25519 = JlsX25519;
+static JLS_X25519: JlsX25519 = JlsX25519 { allow_later_exchange: false };
+static SESSION_ID_X25519: JlsX25519 = JlsX25519 { allow_later_exchange: true };
 
 struct JlsX25519Exchange {
     secret: StaticSecret,
@@ -561,6 +564,11 @@ impl JlsX25519Exchange {
 
 impl SupportedKxGroup for JlsX25519 {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, TlsError> {
+        if self.allow_later_exchange && ACTIVE_RNG.with(|cell| cell.borrow().is_none()) {
+            // TLS 1.2 creates its key share after ClientHello. TLS 1.3
+            // can also start another exchange after HelloRetryRequest.
+            return rustls::crypto::ring::kx_group::X25519.start();
+        }
         Ok(Box::new(JlsX25519Exchange::start()?))
     }
 
@@ -600,6 +608,15 @@ pub(super) fn provider_with_hybrid(hybrid: bool) -> Arc<CryptoProvider> {
     };
     provider.secure_random = &THREAD_RANDOM;
     Arc::new(provider)
+}
+
+pub(super) fn record_x25519(provider: &mut CryptoProvider) {
+    for group in &mut provider.kx_groups {
+        if group.name() == NamedGroup::X25519 {
+            *group = &SESSION_ID_X25519;
+        }
+    }
+    provider.secure_random = &THREAD_RANDOM;
 }
 
 /// A TCP TLS client whose ClientHello random is JLS-sealed.
@@ -707,7 +724,7 @@ pub fn tcp_client(
 pub(super) fn tcp_client_with_session_id(
     config: &Arc<rustls::ClientConfig>,
     server_name: ServerName<'static>,
-    seal: impl FnOnce(&[u8], StaticSecret) -> Result<[u8; 32], String>,
+    seal: impl FnOnce(&[u8], StaticSecret, [u8; 32]) -> Result<[u8; 32], String>,
 ) -> Result<(rustls::ClientConnection, Vec<u8>), String> {
     const SESSION_ID: std::ops::Range<usize> = 39..71;
     let recording = JlsRng::recording();
@@ -724,7 +741,7 @@ pub(super) fn tcp_client_with_session_id(
     let secret = recording.recorded_key_share().ok_or("no recorded X25519 key share")?;
     let mut transcript = message.to_vec();
     transcript[SESSION_ID].fill(0);
-    let session_id = seal(&transcript, secret)?;
+    let session_id = seal(&transcript, secret, original.try_into().expect("32-byte session id"))?;
 
     let replay = JlsRng::replay(&recording, override_call, session_id);
     let mut connection = new_tcp_connection(config, server_name, &replay)?;

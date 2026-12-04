@@ -4074,13 +4074,8 @@ fn parse_tls_security(entry: &mut Entry<'_>, prefix: &str) -> Result<TlsSecurity
         let version = block_int(entry, &shadow_option, block, "version")?;
         if !password.is_empty() || version != 0 {
             let version = match version {
-                1 => 1,
+                1 | 3 => version as u8,
                 0 | 2 => 2, // The pinned client defaults to version 2.
-                3 => {
-                    return Err(entry.unsupported(format!(
-                        "option '{shadow_option}' version 3 is not implemented"
-                    )));
-                }
                 other => return Err(entry.invalid(format!(
                     "option '{shadow_option}' version {other} is unknown (Mihomo accepts 1, 2 or 3)"
                 ))),

@@ -1983,36 +1983,51 @@ fn anytls_over_shadow_tls_v1_reaches_the_receiving_side_through_mihomo() {
 
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
 #[test]
-fn anytls_over_shadow_tls_v2_reaches_the_receiving_side_through_mihomo() {
-    let port = free_port();
-    let camo = free_port();
-    // The listener requires an explicit `version` (the pinned server-side
-    // `NewServerConfig` rejects 0); the client's pinned default is 2, so the
-    // client option block omits `version` on purpose.
-    let listeners = format!(
-        "{}{}",
-        anytls_camouflage_listener(camo),
-        listener(
-            "anytls",
-            port,
-            &format!(
-                ", users: {{user1: \"{ANYTLS_PASSWORD}\"}}, shadow-tls: {{enable: true, version: 2, password: \"{ANYTLS_SHADOW_TLS_PASSWORD}\", handshake: {{dest: \"127.0.0.1:{camo}\", proxy: DIRECT}}}}"
-            ),
-        )
-    );
-    with_peer("anytls-shadow-tls-v2", &listeners, |sink, _mihomo, _| {
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: anytls, server: 127.0.0.1, port: {port}, password: \"{ANYTLS_PASSWORD}\", sni: localhost, skip-cert-verify: true, shadow-tls-opts: {{password: \"{ANYTLS_SHADOW_TLS_PASSWORD}\"}}}}\n"
-        ));
-        let marker = "marker-anytls-shadow-tls-v2-through-mihomo";
-        let status = connect_while(
-            running.proxy,
-            &format!("127.0.0.1:{}", sink.port),
-            marker.as_bytes(),
-            || expect_marker("anytls-shadow-tls-v2", sink, marker),
+fn anytls_over_shadow_tls_v2_and_v3_reaches_the_receiving_side_through_mihomo() {
+    for (version, client_version) in [(2, ""), (3, ", version: 3")] {
+        let port = free_port();
+        let camo = free_port();
+        let credentials = if version == 3 {
+            format!("users: [{{name: shadow, password: \"{ANYTLS_SHADOW_TLS_PASSWORD}\"}}]")
+        } else {
+            format!("password: \"{ANYTLS_SHADOW_TLS_PASSWORD}\"")
+        };
+        let listeners = format!(
+            "{}{}",
+            anytls_camouflage_listener(camo),
+            listener(
+                "anytls",
+                port,
+                &format!(
+                    ", users: {{user1: \"{ANYTLS_PASSWORD}\"}}, shadow-tls: {{enable: true, version: {version}, {credentials}, handshake: {{dest: \"127.0.0.1:{camo}\", proxy: DIRECT}}}}"
+                ),
+            )
         );
-        assert_eq!(status, "HTTP/1.1 200 Connection Established");
-    });
+        let test = format!("anytls-shadow-tls-v{version}");
+        with_peer(&test, &listeners, |sink, _, _| {
+            let client = |password| format!(
+                "  - {{name: p0, type: anytls, server: 127.0.0.1, port: {port}, password: \"{ANYTLS_PASSWORD}\", sni: localhost, skip-cert-verify: true, udp: true, shadow-tls-opts: {{password: \"{password}\"{client_version}}}}}\n"
+            );
+            let target = format!("127.0.0.1:{}", sink.port);
+            if version == 3 {
+                let (rejected, _) = start_kernel(&client("wrong-shadow-tls-password"));
+                let (status, _) = connect(rejected.proxy, &target, b"must-not-arrive");
+                assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
+                assert_eq!(sink.accepted.load(Ordering::Relaxed), 0);
+            }
+            let (running, _) = start_kernel(&client(ANYTLS_SHADOW_TLS_PASSWORD));
+            let marker = format!("marker-{test}-through-mihomo");
+            let status = connect_while(running.proxy, &target, marker.as_bytes(), || {
+                expect_marker(&test, sink, &marker)
+            });
+            assert_eq!(status, "HTTP/1.1 200 Connection Established");
+            let echo = UdpEcho::start();
+            let (_control, relay) = udp_associate(running.proxy);
+            let destination = SocketAddr::from(([127, 0, 0, 1], echo.port));
+            send_datagrams(relay, destination, &[marker.as_bytes()]);
+            assert_eq!(echo.received(), vec![marker.into_bytes()]);
+        });
+    }
 }
 
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]

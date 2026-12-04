@@ -13,6 +13,9 @@ impl FixtureSecurity {
         match self {
             Self::Clear => ", allow-insecure: true".into(),
             Self::Tls => ", certificate: CERT, private-key: KEY".into(),
+            Self::ShadowTls(3) => format!(
+                ", shadow-tls: {{enable: true, version: 3, users: [{{name: shadow, password: '{ANYTLS_SHADOW_TLS_PASSWORD}'}}], handshake: {{dest: '127.0.0.1:{cover}', proxy: DIRECT}}}}"
+            ),
             Self::ShadowTls(version) => format!(
                 ", shadow-tls: {{enable: true, version: {version}, password: '{ANYTLS_SHADOW_TLS_PASSWORD}', handshake: {{dest: '127.0.0.1:{cover}', proxy: DIRECT}}}}"
             ),
@@ -145,6 +148,14 @@ fn vless_xhttp_modes_reach_mihomo_with_tcp_and_udp() {
             ", alpn: ['http/1.1']",
             ", sc-max-each-post-bytes: 8192",
             ", headers: {Connection: close}, sc-min-posts-interval-ms: 1, download-settings: {server: localhost, alpn: [h2], headers: {}, shadow-tls-opts: {password: shadow-tls-secret, version: 2}}",
+        ),
+        (
+            "stream-up",
+            FixtureSecurity::ShadowTls(3),
+            false,
+            ", alpn: ['http/1.1']",
+            "",
+            ", download-settings: {server: localhost, alpn: [h2]}",
         ),
         ("stream-one", FixtureSecurity::Jls, false, "", "", ""),
         (

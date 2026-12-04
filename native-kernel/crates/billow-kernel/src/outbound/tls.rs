@@ -422,19 +422,24 @@ pub fn client_config(
     client_config_with(settings, tls, &settings.alpn, Versions::Any, true, true, ech)
 }
 
-/// ShadowTLS v2's camouflage handshake. TLS 1.3 session tickets would be
+/// ShadowTLS v2/v3 camouflage handshake. TLS 1.3 session tickets would be
 /// written by the camouflage host after the handshake completes; the pinned
 /// client (uTLS with no session cache) never reads them, and the ShadowTLS v2
 /// read-hash must end on the last write the server made before the first
 /// application record. A ticket that rustls reads but the server hashed as a
 /// later write makes the HMAC frame unrecognisable (`hashcode mismatch`), so
 /// the handshake advertises no resumption at all: the pinned client's
-/// behaviour and the only deterministic hash boundary.
+/// behaviour. Version 3 also binds its session ID to the ClientHello.
 pub fn shadow_tls_client_config(
     settings: &TlsSettings,
     tls: &ClientTls,
+    signed_session_id: bool,
 ) -> io::Result<Arc<ClientConfig>> {
-    client_config_with(settings, tls, &settings.alpn, Versions::Any, true, false, None)
+    let mut provider = provider_for(settings.client_fingerprint.as_deref());
+    if signed_session_id {
+        super::jls::record_x25519(Arc::make_mut(&mut provider));
+    }
+    client_config_with_provider(settings, tls, &settings.alpn, Versions::Any, true, false, None, provider)
 }
 
 /// TLS client configuration for a QUIC handshake: QUIC requires TLS 1.3 and a
@@ -588,6 +593,19 @@ fn client_config_with(
     ech: Option<EchMode>,
 ) -> io::Result<Arc<ClientConfig>> {
     let provider = provider_for(settings.client_fingerprint.as_deref());
+    client_config_with_provider(settings, tls, alpn, versions, enable_sni, resumption, ech, provider)
+}
+
+fn client_config_with_provider(
+    settings: &TlsSettings,
+    tls: &ClientTls,
+    alpn: &[String],
+    versions: Versions,
+    enable_sni: bool,
+    resumption: bool,
+    ech: Option<EchMode>,
+    provider: Arc<CryptoProvider>,
+) -> io::Result<Arc<ClientConfig>> {
     let builder = ClientConfig::builder_with_provider(provider.clone());
     let builder = match (ech, versions) {
         (Some(ech), _) if enable_sni && versions != Versions::Tls12Only => {

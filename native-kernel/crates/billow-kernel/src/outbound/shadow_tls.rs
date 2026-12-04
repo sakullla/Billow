@@ -1,9 +1,7 @@
 //! ShadowTLS (`transport/shadowtls`) as used by `anytls` `shadow-tls-opts`.
 //!
-//! A ShadowTLS client first performs a *real* TLS handshake (the camouflage
-//! handshake, relayed by the ShadowTLS server to a genuine host), then throws
-//! that TLS session away and continues in plain cleartext framed as TLS
-//! application-data records. The authentication lives in the transition:
+//! A ShadowTLS client completes the relayed TLS handshake, then uses the
+//! underlying stream to exchange application records.
 //!
 //! - **v2** (the pinned default, `version: 0` -> 2): the client HMAC-SHA1s every
 //!   byte it *read* during the handshake and prefixes the first application
@@ -12,12 +10,10 @@
 //!   the match.
 //! - **v1**: only the camouflage handshake; the pinned client then returns the
 //!   raw connection.
-//! - **v3**: the ClientHello session id carries `HMAC-SHA1(password)` over the
-//!   whole hello and the post-handshake records chain HMAC/kdf state. Setting a
-//!   ClientHello session id is not expressible through `rustls` (its session id
-//!   is generated internally and a rewrite would invalidate the handshake
-//!   transcript), so v3 stays a named rejection at load time instead of being
-//!   accepted and ignored.
+//! - **v3**: authenticates the ClientHello session ID and verifies a chain of
+//!   HMAC tags on application records.
+
+mod v3;
 
 use std::io;
 use std::pin::Pin;
@@ -42,6 +38,7 @@ const HMAC_PREFIX: usize = 8;
 pub enum Version {
     V1,
     V2,
+    V3,
 }
 
 impl Version {
@@ -50,13 +47,13 @@ impl Version {
         match version {
             0 | 2 => Some(Version::V2),
             1 => Some(Version::V1),
+            3 => Some(Version::V3),
             _ => None,
         }
     }
 }
 
-/// Wrap `stream` in the ShadowTLS v1/v2 security layer (camouflage handshake,
-/// then framed cleartext).
+/// Wrap `stream` in the selected ShadowTLS version.
 pub async fn wrap(
     stream: BoxStream,
     server: &str,
@@ -65,20 +62,8 @@ pub async fn wrap(
     password: &str,
     version: u8,
 ) -> io::Result<BoxStream> {
-    let version = Version::from_number(i64::from(version)).unwrap_or(Version::V2);
-    // The camouflage handshake hashes every byte read from the socket; the
-    // first application write carries the digest (v2 only).
-    let hasher = match version {
-        Version::V1 => None,
-        Version::V2 => {
-            let mut mac = Hmac::<Sha1>::new_from_slice(password.as_bytes())
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "shadow-tls: password"))?;
-            // `new_from_slice` only fails on an empty key, which the parser
-            // rejects; keep the value ready for the running update.
-            mac.reset();
-            Some(mac)
-        }
-    };
+    let version = Version::from_number(i64::from(version))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unknown ShadowTLS version"))?;
     let name = settings.sni.clone().unwrap_or_else(|| server.to_string());
     let server_name = rustls_pki_types::ServerName::try_from(name.clone())
         .map_err(|error| {
@@ -94,11 +79,22 @@ pub async fn wrap(
     if settings.alpn.is_empty() {
         settings.alpn = vec!["h2".to_string(), "http/1.1".to_string()];
     }
+    if version == Version::V3 {
+        let config = tls::shadow_tls_client_config(&settings, tls, true)?;
+        // Keep the v3 handshake out of the futures for other carriers and
+        // dialer chains. Its record/HMAC state is allocated only for v3.
+        return Box::pin(v3::connect(stream, &config, server_name, password)).await;
+    }
+    // The v2 handshake hashes every byte read from the socket. The first
+    // application write carries the digest.
+    let hasher = (version == Version::V2)
+        .then(|| Hmac::<Sha1>::new_from_slice(password.as_bytes()).expect("HMAC accepts any key"));
     // Pinned `NewShadowTLS`: version 1 caps the camouflage handshake at
     // TLS 1.2 (its relay cannot follow a TLS 1.3 server flight).
-    let config = match version {
-        Version::V1 => tls::client_config_tls12(&settings, tls)?,
-        Version::V2 => tls::shadow_tls_client_config(&settings, tls)?,
+    let config = if version == Version::V1 {
+        tls::client_config_tls12(&settings, tls)?
+    } else {
+        tls::shadow_tls_client_config(&settings, tls, false)?
     };
     let connection = rustls::ClientConnection::new(config, server_name)
         .map_err(|error| io::Error::other(format!("shadow-tls: {error}")))?;
@@ -107,10 +103,9 @@ pub async fn wrap(
         .await
         .map_err(|error| io_error("shadow-tls handshake", error))?;
     let (stream, hasher) = io.into_parts();
-    match version {
-        Version::V1 => Ok(stream),
-        Version::V2 => {
-            let mac = hasher.expect("shadow-tls v2 records reads");
+    match hasher {
+        None => Ok(stream),
+        Some(mac) => {
             let prefix = mac.finalize().into_bytes()[..HMAC_PREFIX].to_vec();
             Ok(Box::new(ShadowFramed {
                 inner: stream,
@@ -288,12 +283,12 @@ mod tests {
 
     #[test]
     fn pinned_version_numbers_map_to_the_supported_modes() {
-        // `NewConfig` keeps `version: 0` as 2; 1 and 2 are the implemented
-        // modes and 3 stays a named rejection.
+        // `NewConfig` keeps the implicit version at 2.
         assert_eq!(Version::from_number(0), Some(Version::V2));
         assert_eq!(Version::from_number(1), Some(Version::V1));
         assert_eq!(Version::from_number(2), Some(Version::V2));
-        assert_eq!(Version::from_number(3), None);
+        assert_eq!(Version::from_number(3), Some(Version::V3));
+        assert_eq!(Version::from_number(4), None);
     }
 
     #[tokio::test]

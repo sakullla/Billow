@@ -161,5 +161,31 @@
     "runner": "11 cases passed",
     "wrongJlsAccount": "HTTP 502 and unchanged origin connection count"
   },
-  "stackRegression": "The first wrapper enlarged the shared async future and overflowed the debug worker stack on the existing VMess mKCP multi-hop case. The final implementation boxes only the selected handshake, and the original case passed in the full macOS and Linux reruns."
+  "stackRegression": "The first wrapper enlarged the shared async future and overflowed the debug worker stack on the existing VMess mKCP multi-hop case. The final implementation boxes only the selected handshake, and the original case passed in the full macOS and Linux reruns.",
+  "shadowTlsV3": {
+    "sourceBase": "070d61d17f0cc042f6007346ccbe48ba4dbd5fc4",
+    "reference": "Mihomo v1.19.34 ShadowTLS v3 receiver",
+    "referenceSource": "https://github.com/MetaCubeX/mihomo/blob/v1.19.34/transport/shadowtls/v3.go",
+    "peerCases": {
+      "anytls": "The existing v2 peer test also exercises v3: HTTP CONNECT with an exact origin marker, a SOCKS5 UDP echo with reply address verification, and HTTP 502 with zero origin connections when the ShadowTLS password is wrong.",
+      "vlessXhttp": "The existing XHTTP peer matrix verifies TCP and UDP with ShadowTLS v3, HTTP/1.1 uploads and an independent HTTP/2 download carrier.",
+      "vmessMekya": "The TLS 1.3 loopback fixture verifies three 1 MiB TCP echoes and two 8 MiB TCP echoes, each alongside a verified 1,200-byte addressed UDP echo, through a pinned VMess Mekya listener."
+    },
+    "fallbackVerification": "Pinned AnyTLS peers verify TLS 1.2 in compatibility mode and TLS 1.3 with a P-256-only cover. OpenSSL logs show the TLS 1.3 HelloRetryRequest before the selected-group ServerHello.",
+    "macosArm64": {
+      "build": "Locked release CLI with desktop-tun",
+      "binarySha256": {"billow": "92f5e99f38b4549d9a6b3462e349461f2001054c1cb2273fab7892d19a99542c", "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"},
+      "workload": "Check an 8 MiB byte-for-byte TCP echo and a 1,200-byte addressed UDP echo in each of three trials per row. The delay fixture places 50 ms per direction with bounded jitter across two locally terminated TCP legs.",
+      "anytlsLocalMedianSeconds": {"tls13": [0.027, 0.021], "helloRetryRequest": [0.029, 0.021], "tls12": [0.026, 0.021]},
+      "anytlsDelayedMedianSeconds": {"tls13": [1.774, 1.760], "helloRetryRequest": [1.806, 1.805], "tls12": [1.775, 1.819]},
+      "columnOrder": ["Billow", "Mihomo"],
+      "otherBulk": {"trojanTcpBillow": 3, "trojanTcpMihomo": 3, "vlessGrpcBillow": 3},
+      "vmessMekyaEightMiB": {"deadlineSeconds": 35, "v2Seconds": [15.508, 15.656], "v3Seconds": [16.540, 17.006]},
+      "anytlsReclamation": {"fdsBefore": 16, "fdsAfter": 16, "carriersAfter": 0, "rssKiBBefore": 18240, "rssKiBAtIdle": 21872},
+      "limits": "The local timing medians favor Mihomo in these short samples. The delay samples measure a controlled mixed workload. The RSS observation measures one short macOS process, with process allocators retaining some pages."
+    },
+    "linuxArm64": "AnyTLS v2/v3 and VMess mKCP peer tests passed on the first run. The shared XHTTP test initially failed its existing plain TLS stream-one case before reaching ShadowTLS. The isolated XHTTP rerun completed every case, including the v3 split stream. Both iOS arm64 ios-vpn and Windows x64 GNU desktop-tun compile checks passed.",
+    "stackRegression": "The first inline v3 handshake overflowed the existing VMess mKCP multi-hop test's debug worker stack. Boxing the selected v3 handshake restores the stack budget of the shared carrier path. The existing mKCP peer test then passes.",
+    "knownLimits": "ResTLS remains a separate compatibility gap. The controlled tests do not exercise device TUN lifecycles or iOS Physical Footprint. The pinned Mihomo VLESS/gRPC client did not complete the TCP echo in the loopback comparison, so it provides no latency baseline for that case."
+  }
 }

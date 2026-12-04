@@ -929,11 +929,6 @@ fn every_unimplemented_proxy_option_is_rejected_with_its_field() {
         (
             "vless",
             "server: 127.0.0.1, port: 1, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, tls: true",
-            "shadow-tls-opts: {password: p, version: 3}",
-        ),
-        (
-            "vless",
-            "server: 127.0.0.1, port: 1, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, tls: true",
             "restls-opts: {password: p}",
         ),
         (
@@ -1115,9 +1110,6 @@ fn noop_option_forms_mihomo_accepts_are_loaded() {
     let enabled: &[(&str, &str, &str)] = &[
         // `ech-opts`/`udp-over-tcp` are not socks5 options: Mihomo ignores them
         // there (covered by the no-op list), so they cannot be "enabled".
-        // anytls ShadowTLS v3 carries the account in the ClientHello session
-        // id, which rustls generates internally: a named rejection.
-        ("anytls", "server: 127.0.0.1, port: 1, password: p", "shadow-tls-opts: {password: p, version: 3}"),
         // ShadowTLS and JLS are mutually exclusive in the pinned type.
         ("anytls", "server: 127.0.0.1, port: 1, password: p", "shadow-tls-opts: {password: p}, jls-opts: {username: u, password: p}"),
         ("ss", "server: 127.0.0.1, port: 1, cipher: aes-256-gcm, password: p", "plugin: obfs"),
@@ -1277,10 +1269,6 @@ fn vless_security_validates_keys_credentials_and_transports() {
             "mutually exclusive",
         ),
         (
-            "xhttp-opts: {download-settings: {shadow-tls-opts: {password: p, version: 3}}}",
-            "download-settings.shadow-tls-opts",
-        ),
-        (
             "xhttp-opts: {download-settings: {restls-opts: {password: p}}}",
             "download-settings.restls-opts",
         ),
@@ -1417,7 +1405,6 @@ fn anytls_options_are_strict() {
     for (field, value) in [
         ("ech-opts", "{enable: true, config: x}"),
         ("restls-opts", "{password: p}"),
-        ("shadow-tls-opts", "{password: p, version: 3}"),
         ("shadow-tls-opts", "{password: p, version: 4}"),
         ("jls-opts", "{}"),
         ("reality-opts", "{public-key: BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc}"),
@@ -1428,13 +1415,14 @@ fn anytls_options_are_strict() {
     }
     let empty_reality = ok.replace("alpn: [h2]", "reality-opts: {}");
     assert_eq!(proxy_err(&empty_reality), "ok");
-    // ShadowTLS v1/v2 and JLS are implemented security modes: their enabled
+    // ShadowTLS and JLS are implemented security modes: their enabled
     // forms load with the parsed mode (behaviour is covered by the peer tests).
     use billow_kernel::proxies::{TlsSecurity, Protocol};
     for (block, want_version) in [
         ("shadow-tls-opts: {password: p}", 2u8),
         ("shadow-tls-opts: {password: p, version: 1}", 1u8),
         ("shadow-tls-opts: {password: p, version: 2}", 2u8),
+        ("shadow-tls-opts: {password: p, version: 3}", 3u8),
     ] {
         let yaml = format!("proxies:\n  - {{name: at, type: anytls, server: 127.0.0.1, port: 1, password: p, {block}}}\nrules: ['MATCH,at']\n");
         let loaded = load_config(&yaml, "t").expect("shadow-tls loads");
@@ -1475,6 +1463,7 @@ fn trojan_shadow_tls_jls_and_client_fingerprint_load() {
         ("shadow-tls-opts: {password: p}", 2u8),
         ("shadow-tls-opts: {password: p, version: 1}", 1u8),
         ("shadow-tls-opts: {password: p, version: 2}", 2u8),
+        ("shadow-tls-opts: {password: p, version: 3}", 3u8),
     ] {
         let yaml = format!("proxies:\n  - {{name: tj, type: trojan, server: 127.0.0.1, port: 1, password: p, {block}}}\nrules: ['MATCH,tj']\n");
         let loaded = load_config(&yaml, "t").expect("trojan shadow-tls loads");
@@ -1509,7 +1498,6 @@ fn trojan_shadow_tls_jls_and_client_fingerprint_load() {
     }
     // The same named errors the pinned type raises are kept.
     for (block, needle) in [
-        ("shadow-tls-opts: {password: p, version: 3}", "version 3"),
         ("jls-opts: {}", "required fields"),
         (
             "shadow-tls-opts: {password: p}, jls-opts: {username: u, password: p}",
