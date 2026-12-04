@@ -894,5 +894,50 @@
         {"seconds":9.804425010999978,"active":0,"tcpCarrierPorts":[],"rssBytes":15798272,"peakRssBytes":15798272,"cpuSeconds":0.06,"openFds":17}
       ]
     }
+  },
+  "loopbackControl": {
+    "sharedAddress": {
+      "billow-fin-close": {
+        "verified": 6000,
+        "attempts": 6000,
+        "failures": [],
+        "sha256": "2ebb0ccc8f8c538bfe4287b806ec4ad248a081539fc5a40467027089c09882d9"
+      },
+      "mihomo": {
+        "verified": 5995,
+        "attempts": 6000,
+        "failures": [
+          "SSLEOFError: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1000)"
+        ],
+        "sha256": "022da41e03ce70641a2f50c485b4f69ade8f1c7aeeece2cf1ec45c614a029441"
+      }
+    },
+    "uniqueMihomoPeerLoopbackRejectionsInFailureLog": 5,
+    "peerExample": "time=\"2026-12-05T00:15:22.758759843+08:00\" level=warning msg=\"[TCP] dial DIRECT (match Match/) 127.0.0.1:51472 --> 127.0.0.1:43323 error: reject loopback connection to: 127.0.0.1:43323\"",
+    "separatedAddresses": {
+      "carrier": "127.0.0.2",
+      "httpsOrigin": "127.0.0.1",
+      "runs": {
+        "billow-fin-close": {
+          "verified": 2400,
+          "attempts": 2400,
+          "failures": [],
+          "sha256": "2ebb0ccc8f8c538bfe4287b806ec4ad248a081539fc5a40467027089c09882d9"
+        },
+        "mihomo": {
+          "verified": 2400,
+          "attempts": 2400,
+          "failures": [],
+          "sha256": "022da41e03ce70641a2f50c485b4f69ade8f1c7aeeece2cf1ec45c614a029441"
+        }
+      }
+    },
+    "trafficShaperSmoke": {
+      "profiles": "200 ms RTT, 24 Mbit/s per direction",
+      "trialCount": 5,
+      "verifiedBulk": 5,
+      "verifiedShort": 40
+    },
+    "interpretation": "Mihomo peer logs show that its loopback detector rejected origins on the shared address. Separating carrier and origin addresses corrects the fixture. The first two Billow handshake failures had no peer trace for attribution."
   }
 }

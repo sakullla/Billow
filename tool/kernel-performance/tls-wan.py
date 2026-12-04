@@ -30,6 +30,7 @@ import uuid
 MIB = 1024 * 1024
 BULK = 8 * MIB
 SHORT = 1024
+PEER_ADDRESS = "127.0.0.2"
 PASSWORD = "local-anytls"
 VLESS_ID = "9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68"
 SHORT_ID = "0123456789abcdef"
@@ -63,11 +64,11 @@ def netem(band, condition):
 def shape(peer, profile):
     run("tc", "qdisc", "replace", "dev", "lo", "root", "handle", "1:",
         "prio", "bands", "3", "priomap", *(["0"] * 16))
-    for band, field in [(2, "dst_port"), (3, "src_port")]:
+    for band, port_field, address_field in [(2, "dst_port", "dst_ip"), (3, "src_port", "src_ip")]:
         netem(band, PROFILES[profile])
         run("tc", "filter", "add", "dev", "lo", "protocol", "ip",
             "parent", "1:", "pref", str(band), "flower", "ip_proto", "tcp",
-            field, str(peer), "flowid", f"1:{band}")
+            address_field, PEER_ADDRESS, port_field, str(peer), "flowid", f"1:{band}")
 
 
 def counters():
@@ -237,19 +238,19 @@ def endpoint_configs(peer_ports, cover, certificate, key):
 
     reality, anytls = (peer_ports[name] for name in ("reality-vision", "anytls"))
     return [
-        {"name": "reality-peer", "type": "vless", "listen": "127.0.0.1", "port": reality,
+        {"name": "reality-peer", "type": "vless", "listen": PEER_ADDRESS, "port": reality,
          "users": [{"username": "test", "uuid": VLESS_ID, "flow": "xtls-rprx-vision"}],
          "reality-config": {"dest": f"127.0.0.1:{cover}", "private-key": encode(private),
                             "server-names": ["cover.test"], "short-id": [SHORT_ID]}},
-        {"name": "anytls-peer", "type": "anytls", "listen": "127.0.0.1", "port": anytls,
+        {"name": "anytls-peer", "type": "anytls", "listen": PEER_ADDRESS, "port": anytls,
          "users": {"test": PASSWORD}, "certificate": certificate.read_text(),
          "private-key": key.read_text()},
     ], {
-        "reality-vision": {"name": "node", "type": "vless", "server": "127.0.0.1", "port": reality,
+        "reality-vision": {"name": "node", "type": "vless", "server": PEER_ADDRESS, "port": reality,
                            "uuid": VLESS_ID, "flow": "xtls-rprx-vision", "tls": True,
                            "servername": "cover.test", "client-fingerprint": "chrome",
                            "reality-opts": {"public-key": encode(public), "short-id": SHORT_ID}},
-        "anytls": {"name": "node", "type": "anytls", "server": "127.0.0.1", "port": anytls,
+        "anytls": {"name": "node", "type": "anytls", "server": PEER_ADDRESS, "port": anytls,
                    "password": PASSWORD, "sni": "localhost", "skip-cert-verify": True},
     }
 
@@ -271,6 +272,9 @@ def main():
     if args.rounds < 1:
         parser.error("--rounds must be positive")
     run("ip", "link", "set", "dev", "lo", "mtu", "1500", "up")
+    # The inbound carrier and the peer's connection to the origin must have
+    # different source addresses for Mihomo's loopback detector.
+    run("ip", "address", "add", f"{PEER_ADDRESS}/32", "dev", "lo")
     run("ethtool", "-K", "lo", "tso", "off", "gso", "off", "gro", "off")
     payload = hashlib.shake_256(b"billow-wan-2026-12-04").digest(BULK)
     digest = {size: hashlib.sha256(payload[:size]).hexdigest() for size in (SHORT, BULK)}
