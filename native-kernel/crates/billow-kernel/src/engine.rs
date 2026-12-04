@@ -620,6 +620,10 @@ impl ControlCore {
             self.options.attach_smart_history(&next);
         }
         self.log_bus.set_output_level(crate::logging::LogLevel::from_config(&next.config));
+        let (scheduler_stop, scheduler_rx) = watch::channel(false);
+        next.providers.attach_router(
+            next.config.clone(), &next.groups, handle.clone(), scheduler_rx.clone(),
+        );
         let old = self.runtime.replace(next.clone());
         installed_caches.commit();
         drop(provider_commit);
@@ -628,7 +632,6 @@ impl ControlCore {
         if dns_changed {
             self.dns_updates.send_replace(dns);
         }
-        let (scheduler_stop, scheduler_rx) = watch::channel(false);
         *self
             .runtime
             .scheduler_stop
@@ -931,6 +934,9 @@ impl Kernel {
             .build()
             .map_err(|error| StartError::Limits(format!("supervisor runtime: {error}")))?;
         let runtime_handle = supervisor_runtime.handle().clone();
+        runtime.providers.attach_router(
+            config.clone(), &runtime.groups, runtime_handle.clone(), scheduler_rx.clone(),
+        );
         let bound = {
             let _runtime = runtime_handle.enter();
             InboundListeners::prepare(context, None).and_then(|listeners| {
@@ -1185,9 +1191,15 @@ impl Kernel {
 
     /// Stop accepting, wait for every session task and the listener to exit.
     pub fn stop(&mut self) -> io::Result<()> {
-        // The controller is joined first so no request can race the shutdown
-        // or start a reload while the supervisor is going away.
         self.control.runtime.snapshot().geo_update.retire();
+        // Cancel routed provider requests before joining a local controller
+        // whose worker may be waiting for one. Recheck the live scheduler below
+        // once the controller can no longer install a concurrent reload.
+        if let Some(stop) = self.control.runtime.scheduler_stop.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref()
+        {
+            let _ = stop.send(true);
+        }
         if let Some(mut controller) = self.controller.take() {
             controller.stop();
         }

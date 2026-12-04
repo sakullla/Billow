@@ -1,13 +1,13 @@
 //! Stream framed HTTP bodies into the provider buffer or a staged GEO file.
 use std::io::{Read, Write};
 
-use super::{read_line, Conn};
+use super::read_line;
 use flate2::write::MultiGzDecoder;
 
 pub(super) const DEFAULT_BODY_BUDGET: u64 = 64 * 1024 * 1024;
 
-pub(super) fn copy(
-    conn: &mut Conn,
+pub(super) fn copy<R: Read>(
+    conn: &mut R,
     destination: &mut dyn Write,
     addr: &str,
     chunked: bool,
@@ -28,7 +28,7 @@ pub(super) fn copy(
         }
         Ok(())
     };
-    let copy = |conn: &mut Conn, writer: &mut dyn Write, length: u64| {
+    let copy = |conn: &mut R, writer: &mut dyn Write, length: u64| {
         std::io::copy(&mut conn.take(length), writer).map_err(|e| format!("{addr}: body: {e}"))
     };
     if chunked {

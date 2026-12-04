@@ -407,9 +407,9 @@ classical provider parses target-less rules and **never silently drops one**:
 a pinned type this kernel cannot evaluate (DSCP/UID/IN-USER/IN-NAME/
 REMATCH-NAME) or a malformed entry fails the load with the provider, entry and
 rule type named. `http` providers use a bounded HTTP/1.1 GET over the platform
-trust store (redirects, chunked bodies and `path` caching); a response through
-a configured `proxy` is rejected by name, as is `path-in-bundle` (no 7z
-bundle reader). `Kernel::update_rule_provider`/`update_all_rule_providers`
+trust store and configured CA roots, with redirects, chunked bodies and `path`
+caching. `path-in-bundle` requires a 7z bundle reader and remains unsupported.
+`Kernel::update_rule_provider`/`update_all_rule_providers`
 fetch again and swap the snapshot atomically: a failed update returns its
 reason and keeps the previous generation, which is released when the last
 session that used it finishes. Inline provider updates are a timestamp-only
@@ -433,6 +433,12 @@ inline nodes. `dialer-proxy: ''` clears the node's hop. `override-expr` and
 `age-secret-key` remain unsupported. Provider nodes are available to group
 `use` and latency probes. Failed provider updates preserve the previous
 snapshot.
+
+Both provider types accept `proxy` on HTTP sources. On startup the engine uses
+the local cache or inline fallback while the configured outbound or group
+becomes available. The first fetch, scheduled refresh and manual update use
+the group's current selection. Reload and stop cancel transfers owned by the
+retired generation.
 
 `authentication: ["user:pass", ...]` guards the mixed inbound (SOCKS5 RFC 1929
 and HTTP `Proxy-Authorization: Basic`). `tls: {custom-cert: [...], certificate:

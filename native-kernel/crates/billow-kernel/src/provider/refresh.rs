@@ -74,7 +74,10 @@ impl Refresh {
 // A stopped runtime drops the timer immediately. Interrupt an established TCP
 // or TLS read even when the server has sent only part of the response.
 #[derive(Default)]
-pub(crate) struct Transfer(Mutex<TransferState>);
+pub(crate) struct Transfer {
+    state: Mutex<TransferState>,
+    cancelled: watch::Sender<bool>,
+}
 
 #[derive(Default)]
 struct TransferState {
@@ -84,27 +87,32 @@ struct TransferState {
 
 impl Transfer {
     pub(crate) fn active(&self) -> Result<(), String> {
-        if self.0.lock().unwrap_or_else(|e| e.into_inner()).cancelled {
+        if self.state.lock().unwrap_or_else(|e| e.into_inner()).cancelled {
             return Err("provider refresh cancelled".into());
         }
         Ok(())
     }
 
     pub(crate) fn cancel(&self) {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.cancelled = true;
+        self.cancelled.send_replace(true);
         if let Some(tcp) = state.socket.take() {
             let _ = tcp.shutdown(Shutdown::Both);
         }
     }
 
     pub(super) fn attach(&self, tcp: &TcpStream) -> Result<(), String> {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.cancelled {
             return Err("provider refresh cancelled".into());
         }
         state.socket = Some(tcp.try_clone().map_err(|error| error.to_string())?);
         Ok(())
+    }
+
+    pub(super) fn subscribe(&self) -> watch::Receiver<bool> {
+        self.cancelled.subscribe()
     }
 }
 
@@ -130,6 +138,9 @@ impl RuleProviders {
             let Trigger::Http(interval) = refresh.trigger else {
                 continue;
             };
+            if interval.is_zero() && refresh.stamp().is_some() {
+                continue;
+            }
             let registry = self.clone();
             let (kind, name) = (*kind, name.clone());
             let mut stop = stop.clone();
@@ -190,6 +201,12 @@ impl RuleProviders {
                     }
                 }
             };
+            if interval.is_zero() {
+                if !success {
+                    tracing::warn!(provider = %name, ?kind, "initial provider fetch failed");
+                }
+                break;
+            }
             if success {
                 retry = base;
                 delay = interval;
@@ -206,25 +223,23 @@ impl RuleProviders {
         let _guard = refresh.gate.lock().unwrap_or_else(|e| e.into_inner());
         self.lock_commits().check_active()?;
         transfer.active().map_err(ConfigError::Unsupported)?;
-        let (vehicle, headers, limit) = match kind {
+        let (vehicle, headers, limit, proxy) = match kind {
             Kind::Rule => {
                 let cfg = &self.slots[name].config;
-                (&cfg.vehicle, &cfg.header, cfg.size_limit)
+                (&cfg.vehicle, &cfg.header, cfg.size_limit, cfg.proxy.as_deref())
             }
             Kind::Proxy => {
                 let cfg = &self.proxy_slots[name].config;
-                (&cfg.vehicle, &cfg.header, cfg.size_limit)
+                (&cfg.vehicle, &cfg.header, cfg.size_limit, cfg.proxy.as_deref())
             }
         };
-        let payload = read_vehicle(
-            vehicle,
-            headers,
-            limit,
-            &self.base_dir,
-            &self.tls,
-            Fetch::Scheduled(transfer),
-        )
-        .map_err(ConfigError::Unsupported)?;
+        let fetch = Fetch::Scheduled(transfer);
+        let payload = if let Some(proxy) = named_route(vehicle, proxy) {
+            self.fetch_routed(vehicle, headers, limit, proxy, fetch)?
+        } else {
+            read_vehicle(vehicle, headers, limit, &self.base_dir, &self.tls, fetch, None)
+                .map_err(ConfigError::Unsupported)?
+        };
         transfer.active().map_err(ConfigError::Unsupported)?;
         let stamp = Stamp::from_payload(&payload);
         if let Some(old) = refresh.stamp().filter(|old| old.digest == stamp.digest) {

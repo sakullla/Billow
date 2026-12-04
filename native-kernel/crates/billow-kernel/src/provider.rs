@@ -9,16 +9,17 @@
 //! already evaluated a rule keep the generation they used until they finish.
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime};
 
 mod files;
 mod http_body;
 mod links;
 mod refresh;
+mod route;
 use files::Source;
 use refresh::{Kind, Refresh, Stamp, Trigger};
 pub(crate) use refresh::Transfer;
@@ -140,6 +141,7 @@ pub struct RuleProviders {
     proxy_slots: BTreeMap<String, Arc<ProxyProviderSlot>>,
     proxy_changes: tokio::sync::watch::Sender<()>,
     smart_groups: Mutex<std::sync::Weak<crate::groups::GroupRegistry>>,
+    router: OnceLock<route::Router>,
 }
 
 #[derive(Debug, Default)]
@@ -159,6 +161,55 @@ impl ProviderCommits {
 }
 
 impl RuleProviders {
+    pub(crate) fn attach_router(
+        &self,
+        config: Arc<Config>,
+        groups: &Arc<crate::groups::GroupRegistry>,
+        handle: tokio::runtime::Handle,
+        stop: tokio::sync::watch::Receiver<bool>,
+    ) {
+        if self.slots.values().any(|slot| named_route(&slot.config.vehicle, slot.config.proxy.as_deref()).is_some())
+            || self.proxy_slots.values().any(|slot| named_route(&slot.config.vehicle, slot.config.proxy.as_deref()).is_some())
+        {
+            let _ = self.router.set(route::Router { config, groups: Arc::downgrade(groups), handle, stop });
+        }
+    }
+
+    fn routed_preload(
+        &self,
+        preload: Option<Source>,
+        vehicle: &ProviderVehicle,
+        headers: &[(String, String)],
+        limit: Option<u64>,
+        proxy: Option<&str>,
+    ) -> Result<Option<Source>, ConfigError> {
+        if preload.is_some() {
+            return Ok(preload);
+        }
+        let Some(proxy) = named_route(vehicle, proxy) else {
+            return Ok(None);
+        };
+        let body = self.fetch_routed(vehicle, headers, limit, proxy, Fetch::Update)?;
+        Ok(Some(Source::Body(body)))
+    }
+
+    fn fetch_routed(
+        &self,
+        vehicle: &ProviderVehicle,
+        headers: &[(String, String)],
+        limit: Option<u64>,
+        proxy: &str,
+        fetch: Fetch<'_>,
+    ) -> Result<VehiclePayload, ConfigError> {
+        let router = self.router.get().ok_or_else(|| {
+            ConfigError::Unsupported("provider route is not running".into())
+        })?;
+        route::blocking(|| {
+            read_vehicle(vehicle, headers, limit, &self.base_dir, &self.tls, fetch, Some((router, proxy)))
+        })
+        .map_err(ConfigError::Unsupported)
+    }
+
     pub(crate) fn lock_commits(&self) -> std::sync::MutexGuard<'_, ProviderCommits> {
         self.commits.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -225,6 +276,8 @@ impl RuleProviders {
                 updated_at: SystemTime::now(),
             });
         }
+        let preload = self.routed_preload(preload, &slot.config.vehicle, &slot.config.header,
+            slot.config.size_limit, slot.config.proxy.as_deref())?;
         let downloaded = read_rule_payload(
             &slot.config,
             &self.base_dir,
@@ -328,6 +381,8 @@ impl RuleProviders {
         } else {
             GeneratedCachePolicy::BestEffort
         };
+        let preload = self.routed_preload(preload, &slot.config.vehicle, &slot.config.header,
+            slot.config.size_limit, slot.config.proxy.as_deref())?;
         let (proxies, download) =
             read_proxy_payload(&slot.config, &self.base_dir, &self.tls, false, &mut Vec::new(), preload)?;
         let refresh = self.refreshes.get(&(Kind::Proxy, name.to_owned()));
@@ -446,6 +501,17 @@ pub(crate) fn prepare_for(
     let inputs: Vec<_> = config.rule_providers.iter().map(ProviderInput::Rule)
         .chain(config.proxy_providers.iter().map(ProviderInput::Proxy))
         .collect();
+    for input in &inputs {
+        if let Some(proxy) = input.route() {
+            if route::action(config, proxy).is_none() {
+                let (kind, name) = match input {
+                    ProviderInput::Rule(p) => ("rule", &p.name),
+                    ProviderInput::Proxy(p) => ("proxy", &p.name),
+                };
+                return Err(ConfigError::InvalidValue(format!("{kind}-provider '{name}': proxy or group '{proxy}' not found")));
+            }
+        }
+    }
     let parallel: Vec<_> = inputs.iter().enumerate()
         .filter_map(|(index, input)| input.implicit_http().then_some(index))
         .collect();
@@ -523,7 +589,14 @@ struct LoadedProvider {
     refresh: Option<((Kind, String), Refresh)>,
 }
 
-impl ProviderInput<'_> {
+impl<'a> ProviderInput<'a> {
+    fn route(self) -> Option<&'a str> {
+        match self {
+            Self::Rule(p) => named_route(&p.vehicle, p.proxy.as_deref()),
+            Self::Proxy(p) => named_route(&p.vehicle, p.proxy.as_deref()),
+        }
+    }
+
     fn implicit_http(self) -> bool {
         let vehicle = match self {
             Self::Rule(provider) => &provider.vehicle,
@@ -570,6 +643,20 @@ impl ProviderInput<'_> {
             let deferred = Source::Failed("HTTP fetch deferred until start".into());
             let (data, _) = read(Some(deferred), true)?;
             (data, None, None)
+        } else if let (ProviderVehicle::Http { url, path }, Some(_)) = (vehicle, self.route()) {
+            // Named routes may depend on installed groups and provider members.
+            // Compile local data first, then let the active generation fetch over its route.
+            let cache = http_cache_path(base_dir, url, path.as_deref(), headers)
+                .map_err(ConfigError::Unsupported)?;
+            let cached = read_cached(&cache, limit)
+                .map(|bytes| read(Some(Source::Body(VehiclePayload::cached(bytes, cache))), false));
+            let (data, download) = match cached {
+                Some(Ok(loaded)) => loaded,
+                _ => read(Some(Source::Failed("waiting for the configured provider route".into())), true)?,
+            };
+            let stamp = download.as_ref().map(Stamp::from_payload);
+            let refresh = Refresh::new(Trigger::Http(interval.unwrap_or_default()), stamp);
+            (data, download, Some(refresh))
         } else {
             // A configured timer can refresh an expired cache after startup. If the
             // on-disk format is unreadable, give the upstream a chance to repair it.
@@ -595,6 +682,11 @@ impl ProviderInput<'_> {
         }.map_err(|error| ConfigError::Unsupported(format!("{}-provider '{name}': {error}", kind.label())))?;
         Ok(LoadedProvider { data, warnings, cache, refresh })
     }
+}
+
+fn named_route<'a>(vehicle: &ProviderVehicle, proxy: Option<&'a str>) -> Option<&'a str> {
+    if !matches!(vehicle, ProviderVehicle::Http { .. }) { return None; }
+    proxy.filter(|proxy| !proxy.is_empty())
 }
 
 fn requirements_for_matcher(
@@ -709,6 +801,7 @@ pub fn finish(
         proxy_slots,
         proxy_changes: tokio::sync::watch::channel(()).0,
         smart_groups: Mutex::default(),
+        router: OnceLock::new(),
     }))
 }
 
@@ -943,16 +1036,6 @@ fn read_rule_payload(
     } else {
         preload
     };
-    if matches!(provider.vehicle, ProviderVehicle::Http { .. }) {
-        if let Some(proxy) = &provider.proxy {
-            if !proxy.is_empty() {
-                return Err(ConfigError::Unsupported(format!(
-                    "rule-provider '{}': fetching through proxy '{proxy}' is not implemented",
-                    provider.name
-                )));
-            }
-        }
-    }
     let missing_file = matches!(preload, Some(Source::Missing(_)));
     let download = match preload.map_or_else(|| read_vehicle(
         &provider.vehicle,
@@ -961,6 +1044,7 @@ fn read_rule_payload(
         base_dir,
         tls,
         Fetch::for_load(allow_fallback, provider.interval),
+        None,
     ), |source| source.bytes(provider.size_limit)) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -1097,16 +1181,6 @@ fn read_proxy_payload(
         (serde_yaml::Value::Sequence(provider.payload.clone()), false)
     } else {
         validate_vehicle_path(&provider.name, "proxy-provider", &provider.vehicle, base_dir)?;
-        if matches!(provider.vehicle, ProviderVehicle::Http { .. }) {
-            if let Some(proxy) = &provider.proxy {
-                if !proxy.is_empty() {
-                    return Err(ConfigError::Unsupported(format!(
-                        "proxy-provider '{}': fetching through proxy '{proxy}' is not implemented",
-                        provider.name
-                    )));
-                }
-            }
-        }
         let missing_file = matches!(preload, Some(Source::Missing(_)));
         match preload.map_or_else(|| read_vehicle(
             &provider.vehicle,
@@ -1115,6 +1189,7 @@ fn read_proxy_payload(
             base_dir,
             tls,
             Fetch::for_load(allow_fallback, provider.interval),
+            None,
         ), |source| source.bytes(provider.size_limit)) {
             Ok(payload) => {
                 let text = std::str::from_utf8(&payload.bytes).map_err(|e| {
@@ -1438,6 +1513,7 @@ fn read_vehicle(
     base_dir: &Path,
     tls: &Arc<ClientTls>,
     fetch: Fetch<'_>,
+    route: Option<(&route::Router, &str)>,
 ) -> Result<VehiclePayload, String> {
     match vehicle {
         ProviderVehicle::Inline => Err("inline providers carry their payload in the YAML".to_string()),
@@ -1463,7 +1539,7 @@ fn read_vehicle(
                 }
             }
             let transfer = match fetch { Fetch::Scheduled(transfer) => Some(transfer), _ => None };
-            match http_get_inner(url, headers, tls, size_limit, transfer) {
+            match http_get_inner(url, headers, tls, size_limit, transfer, route) {
                 Ok(bytes) => Ok(VehiclePayload {
                     bytes,
                     cache: VehicleCache::Download { path: cache, generated },
@@ -1567,7 +1643,7 @@ pub(crate) fn http_get(
     tls: &Arc<ClientTls>,
     size_limit: Option<u64>,
 ) -> Result<Vec<u8>, String> {
-    http_get_inner(url, headers, tls, size_limit, None)
+    http_get_inner(url, headers, tls, size_limit, None, None)
 }
 
 fn http_get_inner(
@@ -1576,9 +1652,10 @@ fn http_get_inner(
     tls: &Arc<ClientTls>,
     size_limit: Option<u64>,
     transfer: Option<&Transfer>,
+    route: Option<(&route::Router, &str)>,
 ) -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
-    http_get_into(url, headers, tls, size_limit, transfer, &mut body)?;
+    http_get_with(url, headers, tls, size_limit, transfer, route, &mut body)?;
     Ok(body)
 }
 
@@ -1590,10 +1667,21 @@ fn http_get_into(
     transfer: Option<&Transfer>,
     destination: &mut dyn Write,
 ) -> Result<(), String> {
+    http_get_with(url, headers, tls, size_limit, transfer, None, destination)
+}
+
+fn http_get_with(
+    url: &str, headers: &[(String, String)], tls: &Arc<ClientTls>, size_limit: Option<u64>,
+    transfer: Option<&Transfer>, route: Option<(&route::Router, &str)>, destination: &mut dyn Write,
+) -> Result<(), String> {
     let mut current = url.to_string();
     for _ in 0..6 {
         let parsed = parse_url(&current)?;
-        let (status, response_headers) = http_request(&parsed, headers, tls, size_limit, transfer, destination)?;
+        let stream = match route {
+            Some((router, proxy)) => Conn::Routed(router.connect(proxy, &parsed, tls, transfer)?),
+            None => direct_http_stream(&parsed, tls, transfer)?,
+        };
+        let (status, response_headers) = http_request(&parsed, headers, size_limit, stream, destination)?;
         if (300..400).contains(&status) {
             let location = response_headers
                 .iter()
@@ -1627,16 +1715,11 @@ fn http_get_into(
     Err(format!("provider url {url} redirected more than 5 times"))
 }
 
-fn http_request(
+fn direct_http_stream(
     url: &Url,
-    headers: &[(String, String)],
     tls: &Arc<ClientTls>,
-    size_limit: Option<u64>,
     transfer: Option<&Transfer>,
-    destination: &mut dyn Write,
-) -> Result<(u16, Vec<(String, String)>), String> {
-    use http_body::DEFAULT_BODY_BUDGET;
-
+) -> Result<Conn, String> {
     let addr = format!("{}:{}", url.host, url.port);
     let socket: SocketAddr = addr
         .to_socket_addrs()
@@ -1650,7 +1733,7 @@ fn http_request(
         .map_err(|e| format!("{addr}: {e}"))?;
     tcp.set_write_timeout(Some(Duration::from_secs(30)))
         .map_err(|e| format!("{addr}: {e}"))?;
-    let mut conn = if url.https {
+    if url.https {
         let settings = crate::proxies::TlsSettings::default();
         let config = tls::client_config(&settings, tls)
             .map_err(|e| format!("TLS config for {addr}: {e}"))?;
@@ -1658,10 +1741,18 @@ fn http_request(
             .map_err(|e| format!("TLS name {}: {e}", url.host))?;
         let session = rustls::ClientConnection::new(config, name)
             .map_err(|e| format!("TLS handshake setup for {addr}: {e}"))?;
-        Conn::Tls(Box::new(rustls::StreamOwned::new(session, tcp)))
+        Ok(Conn::Tls(Box::new(rustls::StreamOwned::new(session, tcp))))
     } else {
-        Conn::Plain(tcp)
-    };
+        Ok(Conn::Plain(tcp))
+    }
+}
+
+fn http_request(
+    url: &Url, headers: &[(String, String)], size_limit: Option<u64>,
+    mut stream: Conn, destination: &mut dyn Write,
+) -> Result<(u16, Vec<(String, String)>), String> {
+    use http_body::DEFAULT_BODY_BUDGET;
+    let addr = format!("{}:{}", url.host, url.port);
     let request_header = |name: &str| {
         headers
             .iter()
@@ -1683,9 +1774,10 @@ fn http_request(
         request.push_str("Accept-Encoding: gzip\r\n");
     }
     request.push_str("\r\n");
-    conn.write_all(request.as_bytes())
+    stream.write_all(request.as_bytes())
         .map_err(|e| format!("write request {addr}: {e}"))?;
-    conn.flush().map_err(|e| format!("flush request {addr}: {e}"))?;
+    stream.flush().map_err(|e| format!("flush request {addr}: {e}"))?;
+    let mut conn = BufReader::new(stream);
 
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
@@ -1760,7 +1852,7 @@ fn http_request(
     Ok((status, response_headers))
 }
 
-fn read_line(conn: &mut Conn, addr: &str) -> Result<String, String> {
+fn read_line(conn: &mut impl Read, addr: &str) -> Result<String, String> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     while !line.ends_with(b"\r\n") {
@@ -1782,6 +1874,7 @@ fn read_line(conn: &mut Conn, addr: &str) -> Result<String, String> {
 enum Conn {
     Plain(TcpStream),
     Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+    Routed(route::RoutedStream),
 }
 
 impl Read for Conn {
@@ -1789,6 +1882,7 @@ impl Read for Conn {
         match self {
             Conn::Plain(stream) => stream.read(buf),
             Conn::Tls(stream) => stream.read(buf),
+            Conn::Routed(stream) => stream.read(buf),
         }
     }
 }
@@ -1798,6 +1892,7 @@ impl Write for Conn {
         match self {
             Conn::Plain(stream) => stream.write(buf),
             Conn::Tls(stream) => stream.write(buf),
+            Conn::Routed(stream) => stream.write(buf),
         }
     }
 
@@ -1805,6 +1900,7 @@ impl Write for Conn {
         match self {
             Conn::Plain(stream) => stream.flush(),
             Conn::Tls(stream) => stream.flush(),
+            Conn::Routed(stream) => stream.flush(),
         }
     }
 }
@@ -1913,13 +2009,13 @@ mod http_cache_tests {
         });
         let tls = Arc::new(ClientTls::new(&[]));
         let interval = Some(Duration::from_secs(60));
-        let payload = || read_vehicle(&vehicle, &[], None, &directory, &tls, Fetch::Initial(interval));
+        let payload = || read_vehicle(&vehicle, &[], None, &directory, &tls, Fetch::Initial(interval), None);
         let first = payload().unwrap();
         assert_eq!(first.bytes, b"cache");
         first.save(GeneratedCachePolicy::BestEffort).unwrap();
         server.join().unwrap();
         assert_eq!(payload().unwrap().bytes, b"cache");
-        assert!(read_vehicle(&vehicle, &[], None, &directory, &tls, Fetch::Update).is_err());
+        assert!(read_vehicle(&vehicle, &[], None, &directory, &tls, Fetch::Update, None).is_err());
         std::fs::remove_dir_all(directory).unwrap();
     }
 

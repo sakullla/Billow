@@ -459,6 +459,36 @@ impl std::fmt::Debug for GroupRegistry {
 }
 
 impl GroupRegistry {
+    pub(crate) async fn connect_provider(
+        &self, action: Action, host: &str, port: u16,
+    ) -> Result<outbound::BoxStream, String> {
+        let target = crate::rules::Target::new(host, host.parse().ok())
+            .with_port(port).with_inbound(0, crate::config::InType::Inner);
+        let plan = self.resolve_dial_plan(action, &target, true, false)
+            .map_err(|error| error.to_string())?;
+        let destination = outbound::Target { host: host.to_owned(), port };
+        let dial = async {
+            let dialed = match plan.primary.selected {
+                Selected::Direct => outbound::dial_direct(&destination, outbound::TcpDestination::Internal).await,
+                Selected::Proxy { proxy, .. } => {
+                    let chain = self.proxy_chain(&proxy, crate::config::NetworkKind::Tcp)
+                        .map_err(|error| error.to_string())?;
+                    let hops = chain.iter().map(Arc::as_ref).collect::<Vec<_>>();
+                    outbound::dial_chain(&hops, &destination, self.dial_timeout, &self.tls).await
+                }
+                Selected::Reject | Selected::RejectDrop => return Err("provider request rejected by policy".to_owned()),
+            };
+            dialed.map(|dialed| dialed.stream).map_err(|error| error.to_string())
+        };
+        let dial = outbound::with_tcp_settings(self.tcp_keepalive, self.tcp_concurrent,
+            outbound::with_direct_hosts(self.hosts.clone(), dial));
+        let dial = outbound::with_dial_ipv6(self.ipv6.clone(), dial);
+        match &self.dns {
+            Some(dns) => outbound::with_proxy_dns(dns.clone(), dial).await,
+            None => dial.await,
+        }
+    }
+
     /// Build the runtime for `config`. `cache_path` enables
     /// `profile.store-selected` (the caller decides the location; the kernel
     /// uses the configuration directory).

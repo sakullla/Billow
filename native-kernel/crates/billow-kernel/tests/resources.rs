@@ -554,6 +554,130 @@ fn http_gzip_proxy_provider_load_and_update_keep_the_last_valid_snapshot() {
 }
 
 #[test]
+fn provider_download_uses_the_live_group_for_startup_and_updates() {
+    fn read_head(stream: &mut TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut byte = [0; 1];
+        while !buf.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            buf.push(byte[0]);
+        }
+        String::from_utf8(buf).unwrap()
+    }
+
+    let dir = temp_dir("provider-route");
+    let (tx, requests) = std::sync::mpsc::channel();
+    let (closed, stalled) = std::sync::mpsc::channel();
+    let listeners = ["a", "b"].map(|name| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let tx = tx.clone();
+        let closed = closed.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().map_while(Result::ok) {
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let tunnel = read_head(&mut stream);
+                assert!(tunnel.starts_with("CONNECT subscription.invalid:80 HTTP/1.1\r\n"), "{tunnel}");
+                stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").unwrap();
+                let request = read_head(&mut stream);
+                let line = request.lines().next().unwrap();
+                if line == "GET /stall HTTP/1.1" {
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\npartial").unwrap();
+                    tx.send((name, line.to_owned())).unwrap();
+                    let ended = match stream.read(&mut [0]) {
+                        Ok(0) => true,
+                        Err(error) => error.kind() == std::io::ErrorKind::ConnectionReset,
+                        _ => false,
+                    };
+                    closed.send(ended).unwrap();
+                    continue;
+                }
+                let response = match line {
+                    "GET /rules HTTP/1.1" => format!("payload: ['{name}.example']\n"),
+                    "GET /nodes HTTP/1.1" => format!("socks5://127.0.0.1:1080#{name}\n"),
+                    _ => panic!("unexpected provider request {line}"),
+                };
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{response}", response.len()).unwrap();
+                if tx.send((name, line.to_owned())).is_err() { break; }
+            }
+        });
+        port
+    });
+    let [a, b] = listeners;
+    let yaml = format!(r#"
+mixed-port: 0
+proxies:
+  - {{name: RouteA, type: http, server: 127.0.0.1, port: {a}}}
+  - {{name: RouteB, type: http, server: 127.0.0.1, port: {b}}}
+proxy-groups:
+  - {{name: Download, type: select, proxies: [RouteA, RouteB, REJECT]}}
+rule-providers:
+  remote: {{type: http, url: 'http://subscription.invalid/rules', path: rules.yaml, proxy: Download, interval: 1, behavior: domain}}
+proxy-providers:
+  sub: {{type: http, url: 'http://subscription.invalid/nodes', path: nodes.yaml, proxy: Download}}
+rules: ['RULE-SET,remote,REJECT', 'MATCH,DIRECT']
+"#);
+    let loaded = billow_kernel::load_config(&yaml, "routed.yaml").unwrap();
+    Kernel::check_config(&loaded, None, dir.clone(), Limits::default()).unwrap();
+    assert!(requests.try_recv().is_err(), "preflight must stay offline");
+    assert!(!dir.join("nodes.yaml").exists());
+
+    let (kernel, _) = Kernel::start_with_dir(&loaded, None, dir.clone(), Limits::default()).unwrap();
+    let mut initial = [requests.recv_timeout(Duration::from_secs(5)).unwrap(), requests.recv_timeout(Duration::from_secs(5)).unwrap()];
+    initial.sort();
+    assert_eq!(initial, [("a", "GET /nodes HTTP/1.1".into()), ("a", "GET /rules HTTP/1.1".into())]);
+    let providers = kernel.providers();
+    let nodes = providers.proxy_provider("sub").unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(4);
+    while nodes.snapshot().generation == 1 || domain_eval(&kernel, "a.example") != Action::Reject {
+        assert!(std::time::Instant::now() < until, "initial provider data not published");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(nodes.snapshot().proxies[0].name, "a");
+
+    kernel.select_group("Download", "RouteB").unwrap();
+    kernel.update_proxy_provider("sub").unwrap();
+    assert_eq!(nodes.snapshot().proxies[0].name, "b");
+    let mut routed = vec![requests.recv_timeout(Duration::from_secs(5)).unwrap()];
+    while !routed.iter().any(|request| request.0 == "b" && request.1 == "GET /rules HTTP/1.1") {
+        routed.push(requests.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(routed.len() < 8, "{routed:?}");
+    }
+    let until = std::time::Instant::now() + Duration::from_secs(4);
+    while domain_eval(&kernel, "b.example") != Action::Reject {
+        assert!(std::time::Instant::now() < until, "scheduled rule provider update not published");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    kernel.select_group("Download", "REJECT").unwrap();
+    let generation = nodes.snapshot().generation;
+    let rejected = kernel.update_proxy_provider("sub").unwrap_err().to_string();
+    assert!(rejected.contains("rejected by policy"), "{rejected}");
+    assert_eq!(nodes.snapshot().generation, generation);
+    assert_eq!(std::fs::read(dir.join("nodes.yaml")).unwrap(), b"socks5://127.0.0.1:1080#b\n");
+
+    let with_stalled_provider = yaml.replace("rules: ['RULE-SET", concat!(
+        "  stalled: {type: http, url: 'http://subscription.invalid/stall', path: stall.yaml, proxy: RouteB}\n",
+        "rules: ['RULE-SET",
+    ));
+    let wait_for_stall = || loop {
+        let (_, request) = requests.recv_timeout(Duration::from_secs(3)).unwrap();
+        if request == "GET /stall HTTP/1.1" { break; }
+    };
+    kernel.reload(&with_stalled_provider).unwrap();
+    wait_for_stall();
+    kernel.reload(&yaml).unwrap();
+    assert!(stalled.recv_timeout(Duration::from_secs(2)).unwrap());
+    assert!(!dir.join("stall.yaml").exists());
+    assert_eq!(kernel.providers().proxy_provider("sub").unwrap().snapshot().proxies[0].name, "b");
+    kernel.reload(&with_stalled_provider).unwrap();
+    wait_for_stall();
+    drop(kernel);
+    assert!(stalled.recv_timeout(Duration::from_secs(2)).unwrap());
+    assert!(!dir.join("stall.yaml").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn http_provider_update_replaces_and_failure_keeps_the_old_generation() {
     let server = TestServer::start("payload:\n  - +.first.example\n");
     let yaml = format!(
