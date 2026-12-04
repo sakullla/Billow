@@ -109,6 +109,7 @@ struct StreamState {
     recv: Mutex<Option<std::task::Waker>>,
     inbox: Mutex<Option<VecDeque<u8>>>,
     space: tokio::sync::Notify,
+    peer_finished: AtomicBool,
     closed: Mutex<Option<io::Result<()>>>,
 }
 
@@ -288,7 +289,7 @@ impl<W> AsyncWrite for AnytlsStream<W> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if this.fin_sent {
+        if this.fin_sent || this.state.peer_finished.load(Ordering::Acquire) {
             return Poll::Ready(Err(writer_closed()));
         }
         let len = buf.len().min(WRITE_FRAME);
@@ -317,6 +318,9 @@ impl<W> AsyncWrite for AnytlsStream<W> {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.state.peer_finished.load(Ordering::Acquire) {
+            return Poll::Ready(Ok(()));
+        }
         if !self.fin_sent {
             ready!(self.poll_frame(cx, CMD_FIN, &[]))?;
             self.fin_sent = true;
@@ -395,7 +399,10 @@ impl<W> Drop for AnytlsStream<W> {
             .is_some_and(|(sid, _)| sid == self.sid);
         if !self.opening_flushed || awaiting_ack {
             self.session.close();
-        } else if !self.fin_sent && !self.session.is_closed() {
+        } else if !self.fin_sent
+            && !self.state.peer_finished.load(Ordering::Acquire)
+            && !self.session.is_closed()
+        {
             // A cancelled relay can drop an open stream before poll_shutdown.
             // Queue its FIN before the pool can lend the carrier again.
             let fin = WriteCommand { bytes: frame(CMD_FIN, self.sid, &[]), flushed: None };
@@ -511,12 +518,14 @@ async fn recv_frames<R: AsyncRead + Unpin>(reader: &mut R, session: &Session) {
         if len > 0 && reader.read_exact(&mut data).await.is_err() {
             break;
         }
-        let state = session
-            .streams
-            .lock()
-            .expect("anytls streams")
-            .get(&sid)
-            .cloned();
+        let state = {
+            let mut streams = session.streams.lock().expect("anytls streams");
+            if cmd == CMD_FIN {
+                streams.remove(&sid)
+            } else {
+                streams.get(&sid).cloned()
+            }
+        };
         match cmd {
             CMD_PSH => {
                 if let Some(state) = state {
@@ -541,6 +550,7 @@ async fn recv_frames<R: AsyncRead + Unpin>(reader: &mut R, session: &Session) {
             }
             CMD_FIN => {
                 if let Some(state) = &state {
+                    state.peer_finished.store(true, Ordering::Release);
                     // Preserve an earlier rejection until the application reads it.
                     state.closed.lock().expect("anytls closed").get_or_insert(Ok(()));
                     state.wake();
@@ -896,6 +906,7 @@ async fn open_stream(
         recv: Mutex::new(None),
         inbox: Mutex::new(Some(VecDeque::new())),
         space: tokio::sync::Notify::new(),
+        peer_finished: AtomicBool::new(false),
         closed: Mutex::new(None),
     });
     session
@@ -1140,11 +1151,14 @@ mod tests {
         let target = Target { host: "example.test".to_owned(), port: 443 };
         let mut stream = open_stream(session.clone(), &target).await.unwrap();
         let sid = stream.sid;
+        let mut opening = vec![0; 2 * HEADER + write_destination(&target).len()];
+        peer.read_exact(&mut opening).await.unwrap();
         let sender = tokio::spawn(async move {
             for index in 0..32u8 {
                 peer.write_all(&frame(CMD_PSH, sid, &vec![index; MAX_FRAME])).await.unwrap();
             }
             peer.write_all(&frame(CMD_FIN, sid, &[])).await.unwrap();
+            peer
         });
         let mut sender = sender;
         // The duplex buffer holds one frame. A stalled relay cannot accept
@@ -1158,8 +1172,22 @@ mod tests {
                 .await.unwrap().unwrap();
             assert!(buffer.iter().all(|byte| *byte == index));
         }
-        sender.await.unwrap();
+        let mut peer = sender.await.unwrap();
         assert_eq!(stream.read(&mut buffer).await.unwrap(), 0);
+        assert_eq!(stream.write(b"late").await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        stream.shutdown().await.unwrap();
+        drop(stream);
+
+        let mut next = open_stream(session.clone(), &target).await.unwrap();
+        // The first frame after the peer's FIN opens the next stream.
+        let mut next_opening = frame(CMD_SYN, sid + 1, &[]);
+        next_opening.extend(frame(CMD_PSH, sid + 1, &write_destination(&target)));
+        peer.read_exact(&mut opening).await.unwrap();
+        assert_eq!(opening, next_opening);
+        peer.write_all(&frame(CMD_PSH, sid + 1, b"ok")).await.unwrap();
+        let mut reply = [0; 2];
+        next.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ok");
         session.close();
         receiver.await.unwrap();
     }
