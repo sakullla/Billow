@@ -73,6 +73,30 @@
         "tests/config.rs"
       ]
     },
+    "lan-allowed-ips": {
+      "status": "partial",
+      "reason": "Inherited HTTP, mixed and SOCKS TCP listeners apply the startup and live allowlist. GET /configs reports both address families by default and PATCH supports empty lists. Billow also applies admission to SOCKS UDP, where the pinned engine does not filter datagrams.",
+      "evidence": [
+        "tests/controller.rs::lan_admission_lists_and_auth_exemptions_apply_to_live_listeners",
+        "tests/protocols.rs::smart_udp_rechecks_live_admission_patches"
+      ]
+    },
+    "lan-disallowed-ips": {
+      "status": "partial",
+      "reason": "Deny prefixes take precedence over allow prefixes and authentication exemptions. Listeners with explicit credentials have their own admission, and established TCP sessions remain active. Billow additionally revokes SOCKS UDP admission.",
+      "evidence": [
+        "tests/controller.rs::lan_admission_lists_and_auth_exemptions_apply_to_live_listeners",
+        "tests/protocols.rs::smart_udp_rechecks_live_admission_patches"
+      ]
+    },
+    "skip-auth-prefixes": {
+      "status": "partial",
+      "reason": "Inherited HTTP, mixed and SOCKS TCP listeners apply exemptions at startup and through PATCH /configs. Exemptions never override explicit listener credentials. Billow also enforces authentication on SOCKS UDP.",
+      "evidence": [
+        "tests/controller.rs::lan_admission_lists_and_auth_exemptions_apply_to_live_listeners",
+        "tests/protocols.rs::smart_udp_rechecks_live_admission_patches"
+      ]
+    },
     "mode": {
       "status": "implemented",
       "reason": "rule, global and direct modes load and switch live. Global mode dials the configured or automatic GLOBAL group's selected outbound. In rule mode disable-udp skips an ordinary group for UDP rules. Global dispatch dials the selected adapter without that rule check. Native Smart continues to check its own UDP restrictions.",

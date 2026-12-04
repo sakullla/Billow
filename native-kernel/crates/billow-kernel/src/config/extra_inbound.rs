@@ -27,6 +27,12 @@ pub(crate) struct ExtraInbound {
     pub udp: bool,
 }
 
+impl ExtraInbound {
+    pub(crate) fn uses_global_admission(&self) -> bool {
+        self.auth.is_none() && !matches!(self.kind, InboundKind::Forward { .. })
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawListener {

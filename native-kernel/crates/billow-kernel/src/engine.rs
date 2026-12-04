@@ -11,7 +11,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -24,6 +24,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::{Action, Config, ConfigError, InType, LoadedConfig, Matcher, NetworkKind, RoutingMode};
 use crate::config::extra_inbound::{ExtraInbound, InboundKind};
+use crate::config::{InboundAdmission, ipnet_like::IpNet};
 use crate::dns::{DnsDialOptions, DnsPacketRoute, DnsRoute, DnsService, HostValue, HostsTable, RouteStreamBox};
 use crate::groups::{DialCandidate, DialPlan, GroupError, GroupRegistry, Selected};
 use crate::identity::Identity;
@@ -317,7 +318,7 @@ pub(crate) struct RuntimeSnapshot {
     pub hosts: Arc<HostsTable>,
     /// `authentication` users for the mixed inbound (SOCKS5 RFC 1929 / HTTP 407).
     pub auth: InboundAuth,
-    pub(crate) skip_auth_prefixes: Arc<std::sync::RwLock<Option<Vec<crate::config::ipnet_like::IpNet>>>>,
+    inbound_admission: Arc<RwLock<InboundAdmission>>,
 }
 
 fn current_mode(mode: &AtomicU8) -> RoutingMode {
@@ -342,16 +343,18 @@ struct StartupDownloads<'a> {
 }
 
 impl RuntimeSnapshot {
-    fn skip_inbound_auth(&self, entry: &ExtraInbound, address: IpAddr) -> bool {
-        if entry.auth.is_some() {
-            return false;
+    pub(crate) fn inbound_admission(&self) -> RwLockReadGuard<'_, InboundAdmission> {
+        self.inbound_admission.read().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Decide admission and the authentication exemption from the same policy.
+    fn inbound_auth_exemption(&self, entry: &ExtraInbound, address: IpAddr) -> Option<bool> {
+        if !entry.uses_global_admission() {
+            return Some(false);
         }
         let address = address.to_canonical();
-        self.skip_auth_prefixes
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .is_some_and(|prefixes| prefixes.iter().any(|prefix| prefix.contains(address)))
+        let admission = self.inbound_admission();
+        admission.allows(address).then(|| admission.skips_auth(address))
     }
 
     pub(crate) fn mode(&self) -> RoutingMode {
@@ -391,7 +394,7 @@ impl RuntimeSnapshot {
             dns: self.dns.clone(),
             hosts: self.hosts.clone(),
             auth: self.auth.clone(),
-            skip_auth_prefixes: self.skip_auth_prefixes.clone(),
+            inbound_admission: self.inbound_admission.clone(),
         }
     }
 
@@ -605,7 +608,9 @@ pub(crate) struct ConfigPatch {
     pub socks_port: Option<u16>,
     pub allow_lan: Option<bool>,
     pub bind_ip: Option<Option<IpAddr>>,
-    pub skip_auth_prefixes: Option<Vec<crate::config::ipnet_like::IpNet>>,
+    pub lan_allowed_ips: Option<Vec<IpNet>>,
+    pub lan_disallowed_ips: Option<Vec<IpNet>>,
+    pub skip_auth_prefixes: Option<Vec<IpNet>>,
 }
 
 impl ControlCore {
@@ -915,12 +920,22 @@ impl ControlCore {
         if let Some(mode) = patch.mode {
             runtime.set_mode(mode);
         }
-        let mut admission_changed = false;
-        if let Some(prefixes) = patch.skip_auth_prefixes {
-            let mut current = runtime.skip_auth_prefixes.write().unwrap_or_else(|error| error.into_inner());
-            admission_changed = current.as_ref() != Some(&prefixes);
-            *current = Some(prefixes);
-        }
+        let admission_changed = {
+            let mut admission = runtime.inbound_admission.write().unwrap_or_else(|error| error.into_inner());
+            let InboundAdmission { allowed, denied, skip_auth } = &mut *admission;
+            let mut changed = false;
+            for (current, updated) in [
+                (allowed, patch.lan_allowed_ips),
+                (denied, patch.lan_disallowed_ips),
+                (skip_auth, patch.skip_auth_prefixes),
+            ] {
+                if let Some(prefixes) = updated {
+                    changed |= current.as_ref() != Some(&prefixes);
+                    *current = Some(prefixes);
+                }
+            }
+            changed
+        };
         if let Some(next) = next {
             self.runtime.replace(next);
         }
@@ -1568,7 +1583,7 @@ fn build_runtime(
     }
     let snapshot = Arc::new(RuntimeSnapshot {
         geo_update,
-        skip_auth_prefixes: Arc::new(std::sync::RwLock::new(config.skip_auth_prefixes.clone())),
+        inbound_admission: Arc::new(RwLock::new(config.inbound_admission.clone())),
         sniffing: Arc::new(AtomicBool::new(config.sniffer.enabled)),
         config,
         mode,
@@ -1630,9 +1645,6 @@ impl InboundListeners {
         authenticated: &InboundAuth,
     ) -> Result<&ExtraInbound, SessionOutcome> {
         let runtime = &self.context.runtime;
-        if !runtime.config.allows_inbound(peer.ip()) {
-            return Err(SessionOutcome::Rejected);
-        }
         let matches_socket = |socket: &TcpListener| {
             socket.local_addr().is_ok_and(|addr| {
                 addr.port() == local.port()
@@ -1645,11 +1657,9 @@ impl InboundListeners {
                 && entry.udp
                 && matches!(entry.kind, InboundKind::Socks | InboundKind::Mixed)
         }).ok_or(SessionOutcome::Rejected)?;
+        let skip_auth = runtime.inbound_auth_exemption(entry, peer.ip()).ok_or(SessionOutcome::Rejected)?;
         let required = entry.auth.as_ref().unwrap_or(&runtime.auth);
-        if !runtime.skip_inbound_auth(entry, peer.ip())
-            && required.is_enabled()
-            && required != authenticated
-        {
+        if !skip_auth && required.is_enabled() && required != authenticated {
             return Err(SessionOutcome::Rejected);
         }
         Ok(entry)
@@ -1823,9 +1833,9 @@ async fn listen_loop(
             accepted = accept_inbound(&listeners.tcp, &mut next_listener), if has_session_slot(&listeners.context) => {
                 let (stream, peer, entry) = accepted?;
                 let session = listeners.context.clone();
-                if !session.runtime.config.allows_inbound(peer.ip()) {
+                let Some(skip_auth) = session.runtime.inbound_auth_exemption(&entry, peer.ip()) else {
                     continue;
-                }
+                };
                 session_id += 1;
                 session.counters.accepted.fetch_add(1, Ordering::Relaxed);
                 session.counters.active.fetch_add(1, Ordering::Relaxed);
@@ -1840,7 +1850,7 @@ async fn listen_loop(
                         session.runtime.groups.ipv6.clone(),
                         outbound::with_direct_hosts(
                             session.runtime.hosts.clone(),
-                            serve(stream, peer, session_id, session, stop.clone(), entry, listener_updates.clone()),
+                            serve(stream, peer, session_id, session, stop.clone(), entry, skip_auth, listener_updates.clone()),
                         ),
                     ),
                 )));
@@ -1885,11 +1895,12 @@ async fn serve(
     context: Arc<SessionContext>,
     mut stop: watch::Receiver<bool>,
     entry: Arc<ExtraInbound>,
+    skip_auth: bool,
     listeners: watch::Receiver<Option<Arc<InboundListeners>>>,
 ) {
     let no_auth = InboundAuth::none();
     let configured_auth = entry.auth.as_ref().unwrap_or(&context.runtime.auth);
-    let auth = if context.runtime.skip_inbound_auth(&entry, peer.ip()) {
+    let auth = if skip_auth {
         &no_auth
     } else {
         configured_auth

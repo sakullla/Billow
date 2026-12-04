@@ -1607,14 +1607,18 @@ fn configs_json(runtime: &crate::engine::RuntimeSnapshot, tun_enabled: bool, log
                 .collect::<Vec<_>>())
         },
     );
-    let skip_auth_prefixes = runtime.skip_auth_prefixes
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_ref()
-        .map(|prefixes| prefixes.iter().map(ToString::to_string).collect::<Vec<_>>());
-    object.insert("skip-auth-prefixes".into(), json!(skip_auth_prefixes));
-    object.insert("lan-allowed-ips".into(), Value::Null);
-    object.insert("lan-disallowed-ips".into(), Value::Null);
+    {
+        let admission = runtime.inbound_admission();
+        for (key, prefixes) in [
+            ("skip-auth-prefixes", &admission.skip_auth),
+            ("lan-allowed-ips", &admission.allowed),
+            ("lan-disallowed-ips", &admission.denied),
+        ] {
+            let values = prefixes.as_ref()
+                .map(|prefixes| prefixes.iter().map(ToString::to_string).collect::<Vec<_>>());
+            object.insert(key.into(), json!(values));
+        }
+    }
     object.insert("allow-lan".into(), json!(config.allow_lan));
     object.insert("bind-address".into(), json!(config.listen.ip().to_string()));
     object.insert("inbound-tfo".into(), json!(false));
@@ -1763,15 +1767,20 @@ async fn patch_configs(request: &Request, state: &ControlState) -> Response {
                     patch.interface_name = Some(name.to_owned());
                 }
             }
-            "skip-auth-prefixes" => {
+            "skip-auth-prefixes" | "lan-allowed-ips" | "lan-disallowed-ips" => {
                 let Ok(prefixes) = serde_json::from_value::<Option<Vec<String>>>(value.clone()) else {
-                    return unsupported("skip-auth-prefixes must be a list of CIDRs".to_string());
+                    return unsupported(format!("{key} must be a list of CIDRs"));
                 };
                 if let Some(prefixes) = prefixes {
                     let parsed = prefixes.iter().map(|prefix| prefix.parse()).collect::<Result<Vec<_>, _>>();
-                    match parsed {
-                        Ok(prefixes) => patch.skip_auth_prefixes = Some(prefixes),
-                        Err(error) => return unsupported(format!("skip-auth-prefixes: {error}")),
+                    let prefixes = match parsed {
+                        Ok(prefixes) => Some(prefixes),
+                        Err(error) => return unsupported(format!("{key}: {error}")),
+                    };
+                    match key.as_str() {
+                        "lan-allowed-ips" => patch.lan_allowed_ips = prefixes,
+                        "lan-disallowed-ips" => patch.lan_disallowed_ips = prefixes,
+                        _ => patch.skip_auth_prefixes = prefixes,
                     }
                 }
             }

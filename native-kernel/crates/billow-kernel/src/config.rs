@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -1178,9 +1178,7 @@ pub struct Config {
     pub(crate) allow_lan: bool,
     pub(crate) bind_ip: Option<IpAddr>,
     pub(crate) extra_inbounds: Vec<extra_inbound::ExtraInbound>,
-    lan_allowed_ips: Option<Vec<ipnet_like::IpNet>>,
-    lan_disallowed_ips: Vec<ipnet_like::IpNet>,
-    pub(crate) skip_auth_prefixes: Option<Vec<ipnet_like::IpNet>>,
+    pub(crate) inbound_admission: InboundAdmission,
     /// Retained for API compatibility. Each standard port now binds independently.
     pub port_rebound_from: Option<u16>,
     pub mode: Option<String>,
@@ -1239,6 +1237,41 @@ pub struct Config {
 
 pub(crate) mod extra_inbound;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InboundAdmission {
+    pub allowed: Option<Vec<ipnet_like::IpNet>>,
+    pub denied: Option<Vec<ipnet_like::IpNet>>,
+    pub skip_auth: Option<Vec<ipnet_like::IpNet>>,
+}
+
+impl Default for InboundAdmission {
+    fn default() -> Self {
+        Self {
+            allowed: Some(vec![
+                ipnet_like::IpNet::new(Ipv4Addr::UNSPECIFIED.into(), 0).unwrap(),
+                ipnet_like::IpNet::new(Ipv6Addr::UNSPECIFIED.into(), 0).unwrap(),
+            ]),
+            denied: None,
+            skip_auth: None,
+        }
+    }
+}
+
+impl InboundAdmission {
+    pub(crate) fn allows(&self, address: IpAddr) -> bool {
+        Self::matches(self.allowed.as_deref(), address)
+            && !Self::matches(self.denied.as_deref(), address)
+    }
+
+    pub(crate) fn skips_auth(&self, address: IpAddr) -> bool {
+        Self::matches(self.skip_auth.as_deref(), address)
+    }
+
+    fn matches(prefixes: Option<&[ipnet_like::IpNet]>, address: IpAddr) -> bool {
+        prefixes.is_some_and(|prefixes| prefixes.iter().any(|prefix| prefix.contains(address)))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RulesSource {
     Inline,
@@ -1247,17 +1280,6 @@ pub enum RulesSource {
 }
 
 impl Config {
-    pub(crate) fn allows_inbound(&self, address: IpAddr) -> bool {
-        let address = address.to_canonical();
-        self.lan_allowed_ips
-            .as_ref()
-            .is_none_or(|prefixes| prefixes.iter().any(|prefix| prefix.contains(address)))
-            && !self
-                .lan_disallowed_ips
-                .iter()
-                .any(|prefix| prefix.contains(address))
-    }
-
     /// Geodata files referenced by rules, DNS and sniffer filters. Rule
     /// provider payloads add their references when the providers are read.
     pub fn geodata_requirements(&self) -> GeodataRequirements {
@@ -1805,9 +1827,7 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
     let mut http_port = DEFAULT_PORT;
     let mut socks_port = DEFAULT_PORT;
     let mut allow_lan: Option<bool> = None;
-    let mut lan_allowed_ips = None;
-    let mut lan_disallowed_ips = Vec::new();
-    let mut skip_auth_prefixes = None;
+    let mut inbound_admission = InboundAdmission::default();
     let mut bind: Option<String> = None;
     let mut mode = None;
     let mut unified_delay = false;
@@ -1891,9 +1911,14 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
                 }
             }
             "allow-lan" => allow_lan = Some(parse_bool(value, path, key)?),
-            "lan-allowed-ips" => lan_allowed_ips = Some(parse_prefix_list(value, path, key)?),
-            "lan-disallowed-ips" => lan_disallowed_ips = parse_prefix_list(value, path, key)?,
-            "skip-auth-prefixes" => skip_auth_prefixes = Some(parse_prefix_list(value, path, key)?),
+            "lan-allowed-ips" | "lan-disallowed-ips" | "skip-auth-prefixes" => {
+                let prefixes = (!value.is_null()).then(|| parse_prefix_list(value, path, key)).transpose()?;
+                match key {
+                    "lan-allowed-ips" => inbound_admission.allowed = prefixes,
+                    "lan-disallowed-ips" => inbound_admission.denied = prefixes,
+                    _ => inbound_admission.skip_auth = prefixes,
+                }
+            }
             "bind-address" => {
                 let s = parse_string(value, path, key)?;
                 bind = Some(s);
@@ -2240,9 +2265,7 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
         allow_lan: allow_lan.unwrap_or_default(),
         bind_ip: bind.as_deref().and_then(|ip| ip.parse().ok()),
         extra_inbounds: extra_inbound::parse(listener_configs, tunnel_configs, &context)?,
-        lan_allowed_ips,
-        lan_disallowed_ips,
-        skip_auth_prefixes,
+        inbound_admission,
         port_rebound_from: None,
         mode,
         unified_delay,

@@ -159,8 +159,12 @@
       "source": "config/config.go:415",
       "nested": null,
       "rustMapping": {
-        "status": "unimplemented",
-        "reason": "not recorded by the Rust kernel; treat as unimplemented (T4/T5 scope)"
+        "status": "partial",
+        "reason": "Inherited HTTP, mixed and SOCKS TCP listeners apply exemptions at startup and through PATCH /configs. Exemptions never override explicit listener credentials. Billow also enforces authentication on SOCKS UDP.",
+        "evidence": [
+          "tests/controller.rs::lan_admission_lists_and_auth_exemptions_apply_to_live_listeners",
+          "tests/protocols.rs::smart_udp_rechecks_live_admission_patches"
+        ]
       }
     },
     {
@@ -174,8 +178,12 @@
       },
       "nested": null,
       "rustMapping": {
-        "status": "unimplemented",
-        "reason": "not recorded by the Rust kernel; treat as unimplemented (T4/T5 scope)"
+        "status": "partial",
+        "reason": "Inherited HTTP, mixed and SOCKS TCP listeners apply the startup and live allowlist. GET /configs reports both address families by default and PATCH supports empty lists. Billow also applies admission to SOCKS UDP, where the pinned engine does not filter datagrams.",
+        "evidence": [
+          "tests/controller.rs::lan_admission_lists_and_auth_exemptions_apply_to_live_listeners",
+          "tests/protocols.rs::smart_udp_rechecks_live_admission_patches"
+        ]
       }
     },
     {
@@ -185,8 +193,12 @@
       "source": "config/config.go:417",
       "nested": null,
       "rustMapping": {
-        "status": "unimplemented",
-        "reason": "not recorded by the Rust kernel; treat as unimplemented (T4/T5 scope)"
+        "status": "partial",
+        "reason": "Deny prefixes take precedence over allow prefixes and authentication exemptions. Listeners with explicit credentials have their own admission, and established TCP sessions remain active. Billow additionally revokes SOCKS UDP admission.",
+        "evidence": [
+          "tests/controller.rs::lan_admission_lists_and_auth_exemptions_apply_to_live_listeners",
+          "tests/protocols.rs::smart_udp_rechecks_live_admission_patches"
+        ]
       }
     },
     {
@@ -14296,8 +14308,8 @@
   },
   "coverage": {
     "mapped": 69,
-    "partial": 40,
-    "unimplemented": 46,
+    "partial": 43,
+    "unimplemented": 43,
     "total": 155,
     "note": "mapped counts only entries the Rust kernel implements and tests observe; partial and unimplemented entries are not compatibility claims."
   }

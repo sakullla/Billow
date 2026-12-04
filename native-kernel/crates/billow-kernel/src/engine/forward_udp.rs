@@ -16,15 +16,15 @@ pub(super) struct Listener {
 
 impl Listener {
     fn admits(&self, peer: SocketAddr, runtime: &super::RuntimeSnapshot) -> bool {
-        if !runtime.config.allows_inbound(peer.ip()) {
+        let Some(skip_auth) = runtime.inbound_auth_exemption(&self.entry, peer.ip()) else {
             return false;
-        }
+        };
         // SOCKS datagrams carry no credentials. A client that needs
         // authentication uses the private relay negotiated on its TCP socket.
         let auth = self.entry.auth.as_ref().unwrap_or(&runtime.auth);
         matches!(self.entry.kind, InboundKind::Forward { .. })
             || !auth.is_enabled()
-            || runtime.skip_inbound_auth(&self.entry, peer.ip())
+            || skip_auth
     }
 }
 
@@ -78,7 +78,7 @@ pub(super) async fn serve(
                     if changed.is_err() { return }
                     let same = updates.borrow_and_update().as_ref().is_some_and(|active| Arc::ptr_eq(active, &listeners));
                     if !same { break }
-                    // A live exemption change keeps the runtime. Retain the
+                    // A live admission change keeps the runtime. Retain the
                     // transport of each peer that still meets admission.
                     flows.retain(|(_, peer), flow| {
                         let keep = listeners.udp[flow.listener].admits(*peer, &listeners.context.runtime);

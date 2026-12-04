@@ -6607,7 +6607,7 @@ async fn smart_udp_reload_rechecks_admission_on_the_original_listener() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn smart_udp_rechecks_a_live_authentication_exemption_patch() {
+async fn smart_udp_rechecks_live_admission_patches() {
     use std::io::Read as _;
     let yaml = format!("mixed-port: {}\nexternal-controller: 127.0.0.1:0\nauthentication: ['alice:secret']\nskip-auth-prefixes: [127.0.0.0/8]\nproxy-groups: [{{name: Daily, type: smart, proxies: [DIRECT]}}]\nrules: ['MATCH,Daily']\n", free_port());
     let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, limits()).unwrap();
@@ -6635,7 +6635,7 @@ async fn smart_udp_rechecks_a_live_authentication_exemption_patch() {
         stream.read_to_string(&mut reply).await.unwrap();
         assert!(reply.starts_with("HTTP/1.1 204"), "{reply}");
     };
-    patch(r#"{"skip-auth-prefixes":["127.0.0.1/32"]}"#).await;
+    patch(r#"{"skip-auth-prefixes":["127.0.0.1/32"],"lan-allowed-ips":["127.0.0.0/8"]}"#).await;
     assert_eq!(
         udp_exchange(&sender, relay, target, b"b", Duration::from_secs(2)),
         Some(vec![b'b'])
@@ -6646,10 +6646,19 @@ async fn smart_udp_rechecks_a_live_authentication_exemption_patch() {
     );
     assert_eq!(udp_exchange(&shared, shared_relay, target, b"y", Duration::from_secs(2)), Some(vec![b'y']));
     assert_eq!(explicit_udp_connection(&kernel, shared_addr).await["id"], shared_connection["id"]);
-    patch(r#"{"skip-auth-prefixes":[]}"#).await;
+    patch(r#"{"lan-disallowed-ips":["127.0.0.1/32"]}"#).await;
     assert_eq!(control.read(&mut [0; 1]).unwrap(), 0);
     assert!(udp_exchange(&sender, relay, target, b"c", Duration::from_millis(100)).is_none());
     assert!(udp_exchange(&shared, shared_relay, target, b"z", Duration::from_millis(100)).is_none());
-    assert_eq!(received.load(Ordering::Relaxed), 4);
+
+    patch(r#"{"lan-disallowed-ips":[]}"#).await;
+    let (mut control, relay) = udp_associate(kernel.listen_addr());
+    assert_eq!(udp_exchange(&sender, relay, target, b"d", Duration::from_secs(2)), Some(vec![b'd']));
+    assert_eq!(udp_exchange(&shared, shared_relay, target, b"w", Duration::from_secs(2)), Some(vec![b'w']));
+    patch(r#"{"skip-auth-prefixes":[]}"#).await;
+    assert_eq!(control.read(&mut [0; 1]).unwrap(), 0);
+    assert!(udp_exchange(&sender, relay, target, b"e", Duration::from_millis(100)).is_none());
+    assert!(udp_exchange(&shared, shared_relay, target, b"z", Duration::from_millis(100)).is_none());
+    assert_eq!(received.load(Ordering::Relaxed), 6);
     kernel.stop().unwrap();
 }

@@ -792,29 +792,50 @@ fn active_embedded_tun_options_require_the_device_owner() {
 }
 
 #[test]
-fn skip_auth_prefixes_apply_on_start_and_can_be_patched() {
+fn lan_admission_lists_and_auth_exemptions_apply_to_live_listeners() {
     let mut yaml = sample_yaml(free_port(), 0);
-    yaml.push_str("authentication: ['user:secret']\nskip-auth-prefixes: [127.0.0.0/8]\n");
+    let named_port = free_port();
+    yaml.push_str(&format!(r#"
+authentication: ['user:secret']
+skip-auth-prefixes: [127.0.0.0/8]
+listeners:
+  - {{name: separate, type: socks, listen: 127.0.0.1, port: {named_port}, users: []}}
+"#));
     let harness = Harness::start(&yaml);
-    let socks_method = || {
-        let mut stream = TcpStream::connect(harness.kernel.listen_addr()).unwrap();
+    let mixed = harness.kernel.listen_addr();
+    let named = std::net::SocketAddr::from(([127, 0, 0, 1], named_port));
+    let socks_method = |addr: std::net::SocketAddr| {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+        let mut stream = TcpStream::connect(addr).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        stream.write_all(&[5, 1, 0]).unwrap();
         let mut reply = [0; 2];
-        stream.read_exact(&mut reply).unwrap();
-        reply
+        match stream.write_all(&[5, 1, 0]).and_then(|_| stream.read_exact(&mut reply)) {
+            Ok(()) => Some(reply),
+            Err(error) if matches!(error.kind(), BrokenPipe | ConnectionAborted | ConnectionReset | UnexpectedEof) => None,
+            Err(error) => panic!("SOCKS method: {error}"),
+        }
     };
-    assert_eq!(socks_method(), [5, 0]);
-    let response = harness.authed("GET", "/configs", "", SECRET);
-    assert_eq!(response.json()["skip-auth-prefixes"], serde_json::json!(["127.0.0.0/8"]));
-    let response = harness.authed("PATCH", "/configs", r#"{"skip-auth-prefixes":["127.0.0.1/99"]}"#, SECRET);
-    assert_eq!(response.status, 400);
-    assert_eq!(socks_method(), [5, 0]);
-    let response = harness.authed("PATCH", "/configs", r#"{"tun":{"mtu":1400}}"#, SECRET);
-    assert_eq!(response.status, 204);
-    let response = harness.authed("PATCH", "/configs", r#"{"skip-auth-prefixes":[]}"#, SECRET);
-    assert_eq!(response.status, 204);
-    assert_eq!(socks_method(), [5, 255]);
+    let patch = |body| harness.authed("PATCH", "/configs", body, SECRET).status;
+    let config = || harness.authed("GET", "/configs", "", SECRET).json();
+    assert_eq!(socks_method(mixed), Some([5, 0]));
+    assert_eq!(config()["skip-auth-prefixes"], serde_json::json!(["127.0.0.0/8"]));
+    assert_eq!(config()["lan-allowed-ips"], serde_json::json!(["0.0.0.0/0", "::/0"]));
+
+    assert_eq!(patch(r#"{"lan-allowed-ips":["127.0.0.0/8"],"lan-disallowed-ips":["127.0.0.1/32"]}"#), 204);
+    assert_eq!(config()["lan-disallowed-ips"], serde_json::json!(["127.0.0.1/32"]));
+    assert_eq!(socks_method(mixed), None);
+    assert_eq!(socks_method(named), Some([5, 0]));
+
+    let before = config();
+    assert_eq!(patch(r#"{"lan-disallowed-ips":[],"skip-auth-prefixes":["127.0.0.1/99"]}"#), 400);
+    assert_eq!(patch(r#"{"lan-disallowed-ips":null}"#), 204);
+    assert_eq!(config(), before);
+    assert_eq!(socks_method(mixed), None);
+
+    assert_eq!(patch(r#"{"lan-disallowed-ips":[],"skip-auth-prefixes":[],"tun":{"mtu":1400}}"#), 204);
+    assert_eq!(socks_method(mixed), Some([5, 255]));
+    assert_eq!(patch(r#"{"lan-allowed-ips":[]}"#), 204);
+    assert_eq!(socks_method(mixed), None);
 }
 
 #[test]
