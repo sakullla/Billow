@@ -60,6 +60,21 @@
         "tool/kernel-compat/inbound-ports.py"
       ]
     },
+    "listeners": {
+      "status": "partial",
+      "reason": "Named mixed, SOCKS, HTTP and TCP/UDP tunnel listeners are available, with REDIR and TPROXY on Linux. Named listeners accept numeric and string ports, lists, inclusive ranges and ephemeral ports. One name and rule scope are shared across the expanded ports. Known rule scopes replace the global rules in rule mode and fall through to DIRECT when exhausted. Unknown scopes use the global rules. Live reload updates the policy for new flows and preserves active TCP flows. Billow limits the combined listeners and tunnels to 64 additional port entries and rejects duplicates within a list.",
+      "notImplemented": ["per-listener routing-mark", "listener TLS and Reality", "additional listener types listed in the capability index"],
+      "evidence": [
+        "tests/controller.rs::named_socks_and_tcp_udp_tunnels_rebind_without_interrupting_tcp",
+        "tool/kernel-compat/evidence/2026-12-04-listener-sub-rules.json",
+        "tool/kernel-compat/evidence/2026-12-04-linux-transparent-inbound.json"
+      ]
+    },
+    "tunnels": {
+      "status": "partial",
+      "reason": "TCP and UDP forwarding accept the compact list and mapping forms, an optional forced outbound, IPv4 and IPv6 listen addresses, and host or IP destinations. Configuration reload preserves active TCP tunnels. Billow requires an IP listen address and shares a 64-port budget with named listeners.",
+      "evidence": ["tests/controller.rs::named_socks_and_tcp_udp_tunnels_rebind_without_interrupting_tcp"]
+    },
     "redir-port": {
       "status": "partial",
       "reason": "On Linux the standard port receives REDIRECT TCP and TPROXY UDP, recovers the original IPv4 or IPv6 destination, and supports runtime port changes. Other hosts reject enabled Rust REDIR ports.",
@@ -218,10 +233,11 @@
     },
     "sub-rules": {
       "status": "implemented",
-      "reason": "SUB-RULE can nest explicit lists. A PASS-RULE leaf continues its current list, including through nested groups with disable-udp. A PASS leaf returns control to the enclosing route list. Circular references are rejected at load.",
+      "reason": "SUB-RULE can nest explicit lists. A PASS-RULE leaf continues its current list, including through nested groups with disable-udp. A PASS leaf returns control to the enclosing route list. Circular references are rejected at load. A named listener can select a list for the whole flow. REMATCH can replace that selection, and a REMATCH that changes only the rematch name retains it.",
       "evidence": [
         "tests/config.rs",
-        "tests/resources.rs"
+        "tests/resources.rs",
+        "tool/kernel-compat/evidence/2026-12-04-listener-sub-rules.json"
       ]
     },
     "geodata-mode": {
@@ -1915,6 +1931,12 @@
     }
   },
   "listeners": {
+    "tunnel": {
+      "status": "partial",
+      "reason": "Named tunnels forward raw TCP and UDP to a fixed target and apply the listener name and rule scope. They accept the same port forms as named mixed listeners.",
+      "notImplemented": ["routing-mark"],
+      "evidence": ["tests/controller.rs::named_socks_and_tcp_udp_tunnels_rebind_without_interrupting_tcp"]
+    },
     "redir": {
       "status": "partial",
       "reason": "Named Linux REDIR listeners accept TCP and expose the configured inbound name and original IP and port. Native PF REDIR on macOS and FreeBSD is outside this implementation.",
@@ -1927,43 +1949,43 @@
     },
     "mixed": {
       "status": "partial",
-      "reason": "one mixed port (HTTP CONNECT + SOCKS5 CONNECT + SOCKS5 UDP ASSOCIATE) from `mixed-port`/`socks-port`; the top-level `listeners:` section is rejected until T5",
+      "reason": "Named and standard mixed listeners accept HTTP CONNECT and forward requests, SOCKS4/4a CONNECT and SOCKS5 CONNECT and UDP. Named listeners can set their own users, proxy or rule scope.",
       "notImplemented": [
-        "users per listener",
-        "UDP over the mixed port's HTTP side",
-        "tls",
-        "reality",
-        "shadow-tls",
-        "proxy protocol"
+        "certificate/private-key, client authentication and ECH",
+        "reality-config",
+        "routing-mark"
       ],
       "evidence": [
         "tests/sessions.rs",
-        "tests/protocols.rs::socks5_udp_associate_forwards_datagrams_and_honours_reject"
+        "tests/protocols.rs::socks5_udp_associate_forwards_datagrams_and_honours_reject",
+        "tool/kernel-compat/evidence/2026-12-04-listener-sub-rules.json"
       ]
     },
     "socks": {
       "status": "partial",
-      "reason": "SOCKS5 CONNECT and UDP ASSOCIATE are served on the mixed port; `listeners: type: socks` is rejected (T5)",
+      "reason": "Dedicated and named SOCKS listeners accept SOCKS4/4a CONNECT, SOCKS5 CONNECT and SOCKS5 UDP. Named listeners can set their own users, proxy or rule scope.",
       "notImplemented": [
-        "users per listener",
-        "tls",
-        "fragmented UDP datagrams (FRAG != 0 dropped)"
+        "certificate/private-key, client authentication and ECH",
+        "reality-config",
+        "routing-mark"
       ],
       "evidence": [
-        "tests/sessions.rs",
-        "tests/protocols.rs::socks5_udp_associate_forwards_datagrams_and_honours_reject"
+        "tests/controller.rs::named_socks_and_tcp_udp_tunnels_rebind_without_interrupting_tcp",
+        "tests/protocols.rs::socks5_udp_associate_forwards_datagrams_and_honours_reject",
+        "tool/kernel-compat/evidence/2026-12-03-inbound-ports.json"
       ]
     },
     "http": {
       "status": "partial",
-      "reason": "HTTP CONNECT (and 405 for other methods) on the mixed port; `listeners: type: http` is rejected (T5)",
+      "reason": "Named HTTP listeners and the standard HTTP port serve CONNECT and plain HTTP forward requests. Named listeners can set their own users, proxy or rule scope.",
       "notImplemented": [
-        "forward proxy requests",
-        "users per listener",
-        "tls"
+        "certificate/private-key, client authentication and ECH",
+        "reality-config",
+        "routing-mark"
       ],
       "evidence": [
-        "tests/sessions.rs"
+        "tests/sessions.rs::http_forward_applies_rules_and_rewrites_the_request",
+        "tests/controller.rs::lan_admission_lists_and_auth_exemptions_apply_to_live_listeners"
       ]
     }
   },

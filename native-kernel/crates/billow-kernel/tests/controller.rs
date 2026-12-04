@@ -2901,16 +2901,29 @@ fn named_socks_and_tcp_udp_tunnels_rebind_without_interrupting_tcp() {
     let (old, moved) = (old.port(), moved.port());
     let socks = free_port();
     let mixed = free_port();
-    let yaml = |port| format!(
-        "external-controller: 127.0.0.1:0\nsecret: {SECRET}\nmixed-port: {mixed}\n\
-         listeners:\n  - {{name: auth, type: socks, listen: 127.0.0.1, port: {socks}, users: [{{username: test, password: demo}}]}}\n\
-         tunnels:\n  - tcp/udp,127.0.0.1:{port},{destination}\n\
-         proxies:\n  - {{name: mark, type: rematch, target-rematch-name: forward, target-sub-rule: missing}}\n\
-         proxy-groups:\n  - {{name: marked, type: select, proxies: [mark], disable-udp: true}}\n\
-         rules: ['AND,((IN-NAME,auth),(IN-USER,test)),DIRECT', 'REMATCH-NAME,forward,DIRECT', 'IN-TYPE,TUNNEL,marked', 'MATCH,REJECT']\n"
+    let common = format!(
+        "external-controller: 127.0.0.1:0
+secret: {SECRET}
+mixed-port: {mixed}
+sub-rules:
+  office: ['AND,((IN-NAME,auth),(IN-USER,test)),DIRECT', 'MATCH,REJECT']
+  forward: ['IN-NAME,forward,DIRECT', 'MATCH,REJECT']
+listeners:
+  - {{name: auth, type: socks, listen: 127.0.0.1, port: '{socks}', rule: office, users: [{{username: test, password: demo}}]}}
+"
+    );
+    let initial = format!(
+        "{common}tunnels:
+  - tcp/udp,127.0.0.1:{old},{destination}
+proxies:
+  - {{name: mark, type: rematch, target-rematch-name: forward, target-sub-rule: missing}}
+proxy-groups:
+  - {{name: marked, type: select, proxies: [mark], disable-udp: true}}
+rules: ['REMATCH-NAME,forward,DIRECT', 'IN-TYPE,TUNNEL,marked', 'MATCH,REJECT']
+"
     );
     drop((old_tcp, old_udp));
-    let harness = Harness::start(&yaml(old));
+    let harness = Harness::start(&initial);
     let mut named = TcpStream::connect(("127.0.0.1", socks)).unwrap();
     named.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     named.write_all(&[5, 2, 0, 2]).unwrap();
@@ -2942,13 +2955,26 @@ fn named_socks_and_tcp_udp_tunnels_rebind_without_interrupting_tcp() {
         assert_eq!(&received, b"tcp");
     };
     round_trip(&mut named);
+    let connections = harness.authed("GET", "/connections", "", SECRET).json();
+    let connection = connections["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["metadata"]["inboundName"] == "auth")
+        .unwrap();
+    assert_eq!(connection["metadata"]["specialRules"], "office");
     drop(named);
 
     let mut existing = TcpStream::connect(("127.0.0.1", old)).unwrap();
     existing.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
     round_trip(&mut existing);
     probe(old);
-    let payload = serde_json::json!({"payload": yaml(moved)}).to_string();
+    let replacement = format!(
+        "{common}  - {{name: forward, type: tunnel, listen: 127.0.0.1, port: {moved}, target: '{destination}', network: [tcp, udp], rule: forward}}
+rules: ['MATCH,REJECT']
+"
+    );
+    let payload = serde_json::json!({"payload": replacement}).to_string();
     drop((moved_tcp, moved_udp));
     let response = harness.authed("PUT", "/configs?force=true", &payload, SECRET);
     assert_eq!(response.status, 204, "{}", response.body);

@@ -31,7 +31,7 @@ use crate::identity::Identity;
 use crate::inbound::{self, HandshakeError, InboundAuth};
 use crate::outbound::tls::ClientTls;
 use crate::outbound::{self, DialError, DirectStage};
-use crate::proxies::{IpVersion, Protocol, Proxy, RematchOutbound};
+use crate::proxies::{IpVersion, Protocol, Proxy};
 use crate::process::{FindProcessMode, LiveProcessMode, Owner, OwnerObservation};
 use crate::rules::{MatchInput, MatchStep, RuleMatch, RuleSet, Target};
 use crate::smart_udp::{TftpRequest, UdpFlow};
@@ -188,7 +188,8 @@ pub(crate) struct OpenConnection {
     pub dscp: u8,
     pub inbound_name: String,
     pub inbound_user: Option<String>,
-    pub rematch: Option<Box<RematchOutbound>>,
+    pub special_rules: Option<Arc<str>>,
+    pub rematch_name: Option<Arc<str>>,
     pub inbound_port: u16,
     pub chains: Vec<String>,
     pub smart_decision: Option<crate::smart_tcp::FlowDecision>,
@@ -2734,6 +2735,7 @@ async fn serve_request(
         );
     target.in_name = entry.route_name.clone();
     target.in_user = request.auth_user.take();
+    target.special_rules = entry.rule.clone();
     let resolve = async {
         match entry.proxy {
             // A listener with an explicit proxy bypasses rule and process lookup.
@@ -2855,8 +2857,9 @@ async fn serve_request(
         },
         network: "tcp",
         inbound_name: target.inbound_name().to_owned(),
+        special_rules: target.special_rules,
         inbound_user: target.in_user,
-        rematch: target.rematch,
+        rematch_name: target.rematch_name,
         process_name: target.process_name,
         process_path: target.process_path,
         uid: target.uid,
@@ -3509,8 +3512,9 @@ fn start_pinned_udp(
         kind: if socks { "Socks5" } else if source.original_destination().is_some() { "TProxy" } else { "Tunnel" },
         network: "udp",
         inbound_name: target.inbound_name().to_owned(),
+        special_rules: target.special_rules,
         inbound_user: target.in_user,
-        rematch: target.rematch,
+        rematch_name: target.rematch_name,
         process_name: target.process_name,
         process_path: target.process_path,
         uid: target.uid,
@@ -4091,6 +4095,7 @@ async fn serve_udp_associate_inner(
                         udp_target.apply_sniffed_host(name.host.clone(), false);
                     }
                     udp_target.in_name = in_name.clone();
+                    udp_target.special_rules = entry.and_then(|entry| entry.rule.clone());
                     if let UdpSource::Listener { dscp, .. } = udp {
                         udp_target.dscp = dscp.unwrap_or_default();
                     }

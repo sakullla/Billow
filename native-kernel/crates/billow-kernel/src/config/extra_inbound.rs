@@ -1,10 +1,11 @@
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_yaml::Value;
 
-use super::{parse_action_with, Action, ConfigError, RuleContext};
+use super::{parse_action_with, parse_unsigned_ranges, Action, ConfigError, RuleContext};
 use crate::inbound::{parse_authority, InboundAuth};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +29,7 @@ pub(crate) struct ExtraInbound {
     pub addr: SocketAddr,
     pub name: String,
     pub route_name: Option<Arc<str>>,
+    pub rule: Option<Arc<str>>,
     pub kind: InboundKind,
     pub auth: Option<InboundAuth>,
     pub proxy: Option<Action>,
@@ -49,12 +51,50 @@ struct RawListener {
     kind: String,
     #[serde(default = "all_addresses")]
     listen: IpAddr,
-    port: u16,
+    port: Option<ListenerPorts>,
+    rule: Option<String>,
     proxy: Option<String>,
     users: Option<Vec<User>>,
     udp: Option<bool>,
     target: Option<String>,
     network: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ListenerPorts {
+    Number(u16),
+    Range(String),
+}
+
+const MAX_EXTRA_PORTS: usize = 64;
+
+fn listener_ports(spec: Option<ListenerPorts>, listener: &str) -> Result<Vec<u16>, ConfigError> {
+    let spec = match spec {
+        None => return Ok(vec![0]),
+        Some(ListenerPorts::Number(port)) => return Ok(vec![port]),
+        Some(ListenerPorts::Range(spec)) => spec,
+    };
+    let option = format!("{listener}.port");
+    let ranges = parse_unsigned_ranges::<u16>(&spec, &option)?;
+    let mut ports = Vec::new();
+    for port in ranges.into_iter().flat_map(|(start, end)| start..=end) {
+        if ports.len() == MAX_EXTRA_PORTS {
+            return Err(ConfigError::InvalidValue(format!(
+                "{option}: at most {MAX_EXTRA_PORTS} additional listen ports are supported"
+            )));
+        }
+        if ports.contains(&port) {
+            return Err(ConfigError::InvalidValue(format!(
+                "{option}: duplicate listen port {port}"
+            )));
+        }
+        ports.push(port);
+    }
+    if ports.is_empty() {
+        ports.push(0);
+    }
+    Ok(ports)
 }
 
 #[derive(Deserialize)]
@@ -82,6 +122,7 @@ pub(super) fn parse(
     context: &RuleContext<'_>,
 ) -> Result<Vec<ExtraInbound>, ConfigError> {
     let mut entries = Vec::new();
+    let mut names = BTreeSet::new();
     for (key, list) in [("listeners", listeners), ("tunnels", tunnels)] {
         let Some(list) = list else { continue };
         let list = list
@@ -90,14 +131,17 @@ pub(super) fn parse(
         for (index, value) in list.iter().enumerate() {
             let at = format!("{key}[{index}]");
             let invalid = |reason: String| ConfigError::InvalidValue(format!("{at}: {reason}"));
-            let entry = if key == "listeners" {
+            let (entry, ports) = if key == "listeners" {
                 let raw: RawListener = serde_yaml::from_value(value.clone())
                     .map_err(|error| invalid(error.to_string()))?;
-                if raw.kind == "tunnel" {
-                    let mut entry = forward(
+                let ports = listener_ports(raw.port, &at)?;
+                let addr = SocketAddr::new(raw.listen, ports[0]);
+                let rule = raw.rule.filter(|name| !name.is_empty()).map(Arc::from);
+                let mut entry = if raw.kind == "tunnel" {
+                    forward(
                         RawTunnel {
                             network: raw.network.unwrap_or_else(|| vec!["tcp".into()]),
-                            address: SocketAddr::new(raw.listen, raw.port).to_string(),
+                            address: addr.to_string(),
                             target: raw
                                 .target
                                 .ok_or_else(|| invalid("target is required".into()))?,
@@ -106,54 +150,51 @@ pub(super) fn parse(
                         raw.name,
                         context,
                         &invalid,
-                    )?;
-                    entry.route_name = Some(Arc::from(entry.name.as_str()));
-                    if entries
-                        .iter()
-                        .any(|old: &ExtraInbound| old.name == entry.name)
-                        || entry.name.is_empty()
-                    {
-                        return Err(invalid("empty or duplicate listener name".into()));
+                    )?
+                } else {
+                    if raw.network.is_some() || raw.target.is_some() {
+                        return Err(invalid(
+                            "target and network require a tunnel listener".into(),
+                        ));
                     }
-                    entries.push(entry);
-                    continue;
-                }
-                if raw.network.is_some() || raw.target.is_some() {
-                    return Err(invalid(
-                        "target and network require a tunnel listener".into(),
-                    ));
-                }
-                let kind = match raw.kind.as_str() {
-                    "mixed" => InboundKind::Mixed,
-                    "http" => InboundKind::Http,
-                    "socks" => InboundKind::Socks,
-                    "redir" if cfg!(target_os = "linux") => InboundKind::Redir,
-                    "tproxy" if cfg!(target_os = "linux") => InboundKind::Tproxy,
-                    other => {
-                        return Err(ConfigError::Unsupported(format!(
-                            "{at}: listener type '{other}'"
-                        )))
+                    let kind = match raw.kind.as_str() {
+                        "mixed" => InboundKind::Mixed,
+                        "http" => InboundKind::Http,
+                        "socks" => InboundKind::Socks,
+                        "redir" if cfg!(target_os = "linux") => InboundKind::Redir,
+                        "tproxy" if cfg!(target_os = "linux") => InboundKind::Tproxy,
+                        other => {
+                            return Err(ConfigError::Unsupported(format!(
+                                "{at}: listener type '{other}'"
+                            )))
+                        }
+                    };
+                    if kind.is_transparent() && raw.users.is_some() {
+                        return Err(invalid(
+                            "transparent listeners cannot accept proxy credentials".into(),
+                        ));
+                    }
+                    let udp = kind != InboundKind::Redir && raw.udp.unwrap_or(true);
+                    ExtraInbound {
+                        addr,
+                        route_name: None,
+                        rule: None,
+                        name: raw.name,
+                        kind,
+                        auth: raw.users.map(|users| InboundAuth {
+                            users: users
+                                .into_iter()
+                                .map(|user| (user.username, user.password))
+                                .collect(),
+                        }),
+                        proxy: parse_proxy(raw.proxy, context)?,
+                        tcp: true,
+                        udp,
                     }
                 };
-                if kind.is_transparent() && raw.users.is_some() {
-                    return Err(invalid("transparent listeners cannot accept proxy credentials".into()));
-                }
-                let udp = kind != InboundKind::Redir && raw.udp.unwrap_or(true);
-                ExtraInbound {
-                    addr: SocketAddr::new(raw.listen, raw.port),
-                    route_name: Some(Arc::from(raw.name.as_str())),
-                    name: raw.name,
-                    kind,
-                    auth: raw.users.map(|users| InboundAuth {
-                        users: users
-                            .into_iter()
-                            .map(|user| (user.username, user.password))
-                            .collect(),
-                    }),
-                    proxy: parse_proxy(raw.proxy, context)?,
-                    tcp: true,
-                    udp,
-                }
+                entry.route_name = Some(Arc::from(entry.name.as_str()));
+                entry.rule = rule;
+                (entry, ports)
             } else {
                 let raw: RawTunnel = if let Some(spec) = value.as_str() {
                     let fields: Vec<_> = spec.split(',').map(str::trim).collect();
@@ -170,22 +211,26 @@ pub(super) fn parse(
                     serde_yaml::from_value(value.clone())
                         .map_err(|error| invalid(error.to_string()))?
                 };
-                forward(raw, at.clone(), context, &invalid)?
+                let entry = forward(raw, at.clone(), context, &invalid)?;
+                let port = entry.addr.port();
+                (entry, vec![port])
             };
-            if entry.name.is_empty()
-                || entries
-                    .iter()
-                    .any(|old: &ExtraInbound| old.name == entry.name)
-            {
+            if entry.name.is_empty() || !names.insert(entry.name.clone()) {
                 return Err(invalid("empty or duplicate listener name".into()));
             }
+            if entries.len() + ports.len() > MAX_EXTRA_PORTS {
+                return Err(invalid(format!(
+                    "at most {MAX_EXTRA_PORTS} additional listen ports are supported"
+                )));
+            }
+            let first = entries.len();
             entries.push(entry);
+            for port in ports.into_iter().skip(1) {
+                let mut entry = entries[first].clone();
+                entry.addr.set_port(port);
+                entries.push(entry);
+            }
         }
-    }
-    if entries.len() > 64 {
-        return Err(ConfigError::InvalidValue(
-            "at most 64 additional listeners are supported".into(),
-        ));
     }
     Ok(entries)
 }
@@ -226,6 +271,7 @@ fn forward(
             .map_err(|_| invalid(format!("invalid listen address {address}")))?,
         name,
         route_name: None,
+        rule: None,
         kind: InboundKind::Forward { host, port },
         auth: None,
         proxy: parse_proxy(raw.proxy, context)?,

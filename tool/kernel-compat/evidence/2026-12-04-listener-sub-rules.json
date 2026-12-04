@@ -1,0 +1,134 @@
+{
+  "reference": "Mihomo v1.19.34",
+  "platform": {
+    "name": "macOS",
+    "version": "27.0",
+    "build": "26A428",
+    "architecture": "arm64"
+  },
+  "baseCommit": "d80e77ce67a26f30b1e609aa381f3c038de3108b",
+  "sources": [
+    "https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/listener/inbound/base.go",
+    "https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/common/utils/ranges.go",
+    "https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/tunnel/tunnel.go"
+  ],
+  "sha256": {
+    "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+    "candidate": "24de914c8651fd7bea60b90a0d04253caa744085db73fb654ae8a274b3fd98ae"
+  },
+  "build": "cargo build --locked --manifest-path native-kernel/Cargo.toml -p billow-kernel-cli --release --features desktop-tun",
+  "commands": [
+    "python3 tool/kernel-compat/inbound-ports.py <pinned Mihomo binary> --mihomo",
+    "python3 tool/kernel-compat/inbound-ports.py <Billow Rust release binary> --cycles 100"
+  ],
+  "scenario": "One named mixed listener expands a reversed range and comma and slash list to four ports. Each configuration replacement keeps those ports. Successful TCP requests carry bytes in both directions and record live controller metadata. UDP checks both raw address-framed datagrams and a negotiated SOCKS5 relay against a local echo endpoint.",
+  "identicalListenerSubRules": {
+    "implicitDirect": {
+      "http": {
+        "inboundName": "Office",
+        "specialRules": "office",
+        "rematchName": ""
+      },
+      "socks": {
+        "inboundName": "Office",
+        "specialRules": "office",
+        "rematchName": ""
+      },
+      "rawUdp": true,
+      "associatedUdp": true
+    },
+    "unknownUsesGlobal": {
+      "tcp": false,
+      "udp": false
+    },
+    "explicitProxy": {
+      "inboundName": "Office",
+      "specialRules": "office",
+      "rematchName": ""
+    },
+    "directMode": {
+      "inboundName": "Office",
+      "specialRules": "office",
+      "rematchName": ""
+    },
+    "renameRetainsScope": {
+      "inboundName": "Office",
+      "specialRules": "office",
+      "rematchName": "renamed"
+    },
+    "rematchSwitchesScope": {
+      "inboundName": "Office",
+      "specialRules": "final",
+      "rematchName": ""
+    }
+  },
+  "rustPortValidation": {
+    "duplicate": "Configuration rejected.",
+    "moreThan64Ports": "Configuration rejected.",
+    "portAbove65535": "Configuration rejected.",
+    "omittedPort": "An ephemeral port accepted and forwarded an HTTP CONNECT stream.",
+    "wildcardPort": "An ephemeral port accepted and forwarded an HTTP CONNECT stream."
+  },
+  "rustStandardPortStress": {
+    "scenario": "Enable and disable the three standard proxy ports over 100 cycles. Send UDP through both active SOCKS-capable ports in each cycle.",
+    "candidate": {
+      "closedBefore": {
+        "fds": 14,
+        "rssKiB": 19712
+      },
+      "active": [
+        {
+          "cycle": 1,
+          "fds": 21,
+          "rssKiB": 19712
+        },
+        {
+          "cycle": 51,
+          "fds": 21,
+          "rssKiB": 19712
+        },
+        {
+          "cycle": 100,
+          "fds": 21,
+          "rssKiB": 19712
+        }
+      ],
+      "closedAfter": {
+        "fds": 14,
+        "rssKiB": 19712
+      }
+    },
+    "earlierAttempt": {
+      "sha256": "f2386f2a2e137273866452f85d79ca7dc8b323be04baa0d868ee342ab37abccb",
+      "failure": "One automatic-port run aborted on PATCH with 400: bind 127.0.0.1:54597 failed: Address already in use (os error 48).",
+      "repeat": {
+        "closedBefore": {
+          "fds": 14,
+          "rssKiB": 19696
+        },
+        "active": [
+          {
+            "cycle": 1,
+            "fds": 21,
+            "rssKiB": 19696
+          },
+          {
+            "cycle": 51,
+            "fds": 21,
+            "rssKiB": 19744
+          },
+          {
+            "cycle": 100,
+            "fds": 21,
+            "rssKiB": 19744
+          }
+        ],
+        "closedAfter": {
+          "fds": 14,
+          "rssKiB": 19744
+        }
+      },
+      "followUp": "Two 1,000-cycle PATCH loops using test ports outside the host dynamic range returned no bind failures. One loop sent UDP through both SOCKS-capable ports on every enable. The original bind failure was not reproduced."
+    }
+  }
+}

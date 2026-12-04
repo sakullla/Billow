@@ -256,6 +256,90 @@ listeners: [{{name: Office, type: mixed, listen: 127.0.0.1, port: {ports['port']
     return observed
 
 
+def adjacent_ports(count):
+    for _ in range(32):
+        with ExitStack() as stack:
+            first = stack.enter_context(closing(socket.socket()))
+            first.bind(("127.0.0.1", 0))
+            start = first.getsockname()[1]
+            ports = range(start, start + count)
+            if ports[-1] > 65535:
+                continue
+            try:
+                for port in ports:
+                    if port != start:
+                        tcp = stack.enter_context(closing(socket.socket()))
+                        tcp.bind(("127.0.0.1", port))
+                    udp = stack.enter_context(closing(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)))
+                    udp.bind(("127.0.0.1", port))
+                return ports
+            except OSError:
+                continue
+    raise RuntimeError("cannot reserve adjacent TCP and UDP ports")
+
+
+def scoped_listener_policies(controller, mixed, peer, udp_origin):
+    ports = adjacent_ports(4)
+    port_list = f"{ports[1]}-{ports[0]},{ports[2]}/{ports[3]}"
+
+    def reload(start, listener_rule="office", options="", mode="rule"):
+        yaml = f"""mixed-port: {mixed}
+external-controller: 127.0.0.1:{controller}
+mode: {mode}
+listeners:
+  - {{name: Office, type: mixed, listen: 127.0.0.1, port: '{port_list}', udp: true, rule: {listener_rule}{options}}}
+proxies:
+  - {{name: Rename, type: rematch, target-rematch-name: renamed}}
+  - {{name: Switch, type: rematch, target-sub-rule: final}}
+sub-rules:
+  office: {start}
+  final: ['MATCH,DIRECT']
+rules: ['MATCH,REJECT']
+"""
+        status, detail = api(controller, "/configs?force=true", "PUT", {"payload": yaml})
+        if status != 204:
+            raise RuntimeError(f"listener sub-rule reload returned {status}: {detail}")
+        time.sleep(0.15)
+
+    def tcp(port, protocol):
+        try:
+            with tunnel(port, protocol, peer.getsockname()[1]) as client, closing(peer.accept()[0]) as remote:
+                remote.settimeout(1)
+                client.sendall(b"x")
+                assert remote.recv(1) == b"x"
+                remote.sendall(b"y")
+                assert client.recv(1) == b"y"
+                _, data = api(controller, "/connections")
+                source = str(client.getsockname()[1])
+                metadata = next(c["metadata"] for c in data["connections"]
+                                if str(c["metadata"]["sourcePort"]) == source)
+                return {key: metadata[key] for key in ("inboundName", "specialRules", "rematchName")}
+        except (OSError, ValueError):
+            return False
+
+    reload("['DST-PORT,1,REJECT']")
+    report = {"implicitDirect": {
+        "http": tcp(ports[0], "http"),
+        "socks": tcp(ports[1], "socks"),
+        "rawUdp": udp_round_trip(ports[2], udp_origin, False),
+        "associatedUdp": udp_round_trip(ports[3], udp_origin, True),
+    }}
+    reload("['MATCH,DIRECT']", listener_rule="missing")
+    report["unknownUsesGlobal"] = {
+        "tcp": tcp(ports[0], "http"),
+        "udp": udp_round_trip(ports[2], udp_origin, False),
+    }
+    reload("['MATCH,REJECT']", options=", proxy: DIRECT")
+    report["explicitProxy"] = tcp(ports[0], "http")
+    reload("['MATCH,REJECT']", mode="direct")
+    report["directMode"] = tcp(ports[0], "http")
+    reload("['REMATCH-NAME,renamed,DIRECT', 'MATCH,Rename']")
+    report["renameRetainsScope"] = tcp(ports[0], "http")
+    reload("['MATCH,Switch']")
+    report["rematchSwitchesScope"] = tcp(ports[0], "http")
+    return report
+
+
 def kernel_pid(process, controller, simulator):
     if not simulator:
         return process.pid
@@ -343,6 +427,8 @@ def probe(binary, mihomo, cycles, simulator=None, measure_stop=False):
                 if case == "all":
                     result["udpRuleMatches"] = udp_policies(controller, ports, udp.getsockname()[1])
                     result["socks4"] = socks4_policies(controller, ports, peer)
+                    result["listenerSubRules"] = scoped_listener_policies(
+                        controller, ports["mixed-port"], peer, udp.getsockname()[1])
                 if case == "socksOnly" and measure_stop:
                     result["stopDuringHandshake"] = stop_during_handshake(
                         process, kernel_pid(process, controller, simulator), ports["socks-port"])

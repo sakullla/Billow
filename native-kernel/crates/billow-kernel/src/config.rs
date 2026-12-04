@@ -1385,6 +1385,7 @@ impl Config {
                 name: name.to_owned(),
                 // The standard mixed socket uses the protocol-specific default name.
                 route_name: (kind != InboundKind::Mixed).then(|| name.into()),
+                rule: None,
                 udp: kind != InboundKind::Http,
                 kind,
                 auth: None,

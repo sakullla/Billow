@@ -36,7 +36,8 @@ pub struct Target {
     pub in_type: Option<InType>,
     pub(crate) in_name: Option<Arc<str>>,
     pub(crate) in_user: Option<String>,
-    pub(crate) rematch: Option<Box<RematchOutbound>>,
+    pub(crate) special_rules: Option<Arc<str>>,
+    pub(crate) rematch_name: Option<Arc<str>>,
     pub process_name: Option<String>,
     pub process_path: Option<String>,
     pub uid: Option<u32>,
@@ -64,7 +65,8 @@ impl Target {
             in_type: None,
             in_name: None,
             in_user: None,
-            rematch: None,
+            special_rules: None,
+            rematch_name: None,
             process_name: None,
             process_path: None,
             uid: None,
@@ -80,12 +82,11 @@ impl Target {
     }
 
     pub(crate) fn apply_rematch(&mut self, outbound: &RematchOutbound) {
-        let state = self.rematch.get_or_insert_with(Box::default);
         if let Some(name) = &outbound.name {
-            state.name = Some(name.clone());
+            self.rematch_name = Some(name.clone());
         }
         if let Some(sub_rule) = &outbound.sub_rule {
-            state.sub_rule = Some(sub_rule.clone());
+            self.special_rules = Some(sub_rule.clone());
         }
     }
 
@@ -545,8 +546,9 @@ impl RuleSet {
             find_process,
             selected: None,
         };
-        let special_rules = target.rematch.as_ref()
-            .and_then(|state| state.sub_rule.as_deref())
+        let special_rules = target
+            .special_rules
+            .as_deref()
             .and_then(|name| self.sub_rules.get(name));
         let rules = special_rules.unwrap_or(&self.rules);
         let (domain_match, mut other) = match self.domains.as_ref().filter(|_| special_rules.is_none()) {
@@ -763,9 +765,8 @@ impl CompiledMatcher {
             CompiledMatcher::InName(names) => names.iter().any(|name| name == target.inbound_name()),
             CompiledMatcher::InUser(users) => target.in_user.as_ref()
                 .is_some_and(|user| users.contains(user)),
-            CompiledMatcher::RematchName(names) => target.rematch.as_ref()
-                .and_then(|state| state.name.as_ref())
-                .is_some_and(|name| names.iter().any(|candidate| candidate == name.as_ref())),
+            CompiledMatcher::RematchName(names) => target.rematch_name.as_deref()
+                .is_some_and(|name| names.iter().any(|candidate| candidate == name)),
             CompiledMatcher::Process {
                 kind,
                 pattern,
