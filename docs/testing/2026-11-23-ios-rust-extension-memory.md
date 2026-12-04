@@ -1,10 +1,31 @@
 # iOS Rust 扩展内存与回收验证入口（R3/R4，T7 / T29）
 
-- 状态：**入口已就绪，真机测量未执行**（T29 于 2026-11-24 复核，物理 iPhone/iPad 仍为 `unavailable`）。
+- 状态：T29 于 2026-11-24 复核验证入口，2026-12-04 补取得真机短窗口样本如下。
 - 需求：`docs/requirements/2026-11-20-native-rust-kernel.md` 的 R3（整个 VPN 系统扩展峰值 ≤ 40,000,000 字节，十进制）与 R4（重复使用后资源可回收、空闲基线稳定）。
 - 本次环境（T29）：macOS 27.0 / Xcode 27.2 / iOS 27.2 SDK；模拟器 iPhone 18 Pro（iOS 27.0）已启动。`xcrun devicectl list devices` 显示 iPhone 15 Pro Max 与 iPad 均为 `unavailable`。
 - T29 复核候选：`billow-kernel 0.1.0`，sha256 `c4467fe99d524635e079d79c09a7125bd58d7f76331af9a8c2698eab04d3400b`（T29-A3，2026-11-24，候选 `ec862c2`；A1/A2 的 `be00302e…`/`39df438` 为返修前候选）；模拟器 C ABI smoke 20/20、宿主源集 typecheck 与两个扩展的 simulator/device unsigned 构建均通过，但**仍没有真机峰值、系统终止或逐轮基线数字**。
 - 模拟器 smoke 进程的 `peakRssBytes`（T29-A3 为 28,524,544；A1 为 28,491,776）是 smoke 二进制本身的读数，不是扩展峰值，不能作为 R3 依据。已执行的构建与 smoke 见 `tool/kernel-compat/evidence/t7-ios-ffi.md` 与 `tool/kernel-compat/evidence/t29-platform-matrix.md`。
+
+## 2026-12-04 真机系统诊断
+
+从 iPhone 15 Pro Max（iOS 27.0.1）经 CoreDevice 读取设备保留的系统报告。当时安装的是 TestFlight 0.1.17（19），能同时看到宿主 `Billow-Rust` 与扩展 `BillowRust` 进程。
+
+| 设备时间 | 版本 | 系统结果 |
+| --- | --- | --- |
+| 11-29 09:32:47 | 0.1.3 | 启动 watchdog。宿主主线程在 `BillowMobileHost.handle` 同步等待，启动超过 20 秒。 |
+| 11-29 18:50:27 | 0.1.5（4） | 退出 watchdog。宿主未在 5 秒内退出，主线程在等互斥锁。 |
+| 11-30 08:35:50 | 0.1.6（7） | `PORT_SPACE`。宿主触及每进程 131,072 个 Mach 端口上限，触发栈在 NetworkExtension 查询会话信息时分配 XPC 回复端口。 |
+
+设备保留的 5 份 Jetsam 报告没有把 Billow 宿主或 VPN 扩展列为被终止进程。11-29 和 12-01 的报告列出运行中的扩展，后者同时记录 `nesessionmanager` 因 `highwater` 被回收。设备报告无法将这条系统事件与一次具体的 Billow 断线关联。0.1.7 已限制状态通知触发的重复轮询，当前采集仍缺少新版宿主 Mach 端口数量的长期趋势。 [轮询修复](https://github.com/sakullla/Billow/commit/65f8d88475dabc99a93c71ed7b7e6052aab8733d)
+
+两次 Instruments Activity Monitor 录制分别保留 1.35 秒和 1.02 秒，随后设备连接中断。采样期间未主动施加流量。使用 `xctrace export` 取 `activity-monitor-process-live` 表中 Billow 两个进程的数值。
+
+| 进程 | `Physical Footprint` 三次读数（字节） | Mach 端口数 |
+| --- | --- | --- |
+| `BillowRust` VPN 扩展 | 6,817,392 / 6,866,544 / 6,850,160 | 68 / 68 / 68 |
+| `Billow-Rust` 宿主 | 15,976,264 / 15,976,264 / 15,976,264 | 212 / 212 / 212 |
+
+仍需取得启动、锁屏、并发转发、重载、切网及循环状态下的峰值与回收曲线，才能完成 40,000,000 字节的真机验收。
 
 ## 1. 被测对象与身份
 

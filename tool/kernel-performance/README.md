@@ -34,6 +34,18 @@ node tool/kernel-performance/benchmark.mjs --collect --rust-013 <runtime-0.1.3> 
 
 回环脚本的延迟加在实际出站字节流，系统 TCP 的拥塞窗口、包丢失和重传仍需在受控网络或网卡上测量。HTTP 流量基线只代表这个协议和入口。真实系统代理与 TUN/VPN、UDP、设备切网、休眠和 App 正常入口的操作时间需另取相应平台证据。生产规则集、真实持续在线及周期资源回收需加实际任务负载。iOS 真机的扩展峰值使用 `Physical Footprint`，复用 [设备验证入口](../ios/verify-device.md) 和 [内存测量场景](../../docs/testing/2026-11-23-ios-rust-extension-memory.md)。
 
+## Reality + Vision 与 AnyTLS 的高延迟对照
+
+在 Linux 上准备同架构 release 二进制，安装 Python 3.11+、iproute2、ethtool 和 OpenSSL。用该平台锁定的 Mihomo 并记录构建来源和校验值。
+
+```sh
+sudo unshare -n python3 tool/kernel-performance/tls-wan.py <Billow候选> <Rust-0.1.3> <Mihomo> > tls-wan.json
+```
+
+脚本在独立网络命名空间用 `tc netem` 对节点 TCP 连接的两个方向分别限速到 24 Mbit/s，比较 2 ms RTT、200 ms RTT、叠加单向 20 ms 抖动及 0.2% 随机丢包。短时断流场景在首个响应块到达后双向丢包 1.2 秒。每轮走 HTTP CONNECT 并验证源站 TLS，下载 8 MiB 后按 SHA-256 校验，同时记录并发 1 KiB 请求的首字节耗时、节点转发记录、RSS、CPU 时间和文件描述符。该采集按需执行。
+
+2026-12-04 的 Linux arm64 候选在四种网络条件下完成 20 次大下载和 160 次短请求，全部通过载荷校验。两个协议各经历一次 1.2 秒断流，恢复后首个成功短请求分别耗时 0.827 秒和 0.834 秒。200 ms RTT 无丢包时，Reality + Vision 的候选下载耗时为 4.68–8.25 秒，Mihomo 为 4.70–8.48 秒。需要增加配对样本判断中位数差异。 [逐轮记录](evidence/2026-12-04-reality-anytls-wan.json)
+
 ## Windows x64 实测基线
 
 2026-11-29 12:31 开始，Windows `10.0.26300`，Intel i7-9700F，Node `v26.4.0`。采样机有常规后台负载。本工具在独立临时目录及回环端口逐个运行三个发布内核，和编译、差分任务错开。三个内核各三轮，54 次长传输和 270 次在载荷窗口内重叠的短请求均通过载荷及出口检查。27 次上传均记录到接收端载荷的块间停顿。九次出站中断均观测到截断、拒绝和恢复，27 次无效配置重载均保留旧出口。采样进程已全部退出。[v2 原始数据和二进制 SHA-256](evidence/windows-loopback-baseline-v2.json)
