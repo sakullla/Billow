@@ -1627,6 +1627,7 @@ fn configs_json(runtime: &crate::engine::RuntimeSnapshot, tun_enabled: bool, log
     object.insert("global-ua".into(), json!(config.resource_http.user_agent));
     object.insert("etag-support".into(), json!(config.resource_http.etag));
     object.insert("find-process-mode".into(), json!(runtime.process_mode.get().as_str()));
+    object.insert("sniffing".into(), json!(runtime.sniffing()));
     object.insert("log-level".into(), json!(log_level.as_str()));
     object.insert("ipv6".into(), json!(runtime.groups.ipv6.enabled()));
     object.insert("geodata-mode".into(), json!(config.geodata_mode));
@@ -1780,6 +1781,13 @@ async fn patch_configs(request: &Request, state: &ControlState) -> Response {
                     return Response::message(400, "Bad Request", "Body invalid");
                 };
                 patch.process_mode = Some(mode);
+            }
+            "sniffing" if value.is_null() => {}
+            "sniffing" => {
+                let Some(enabled) = value.as_bool() else {
+                    return Response::message(400, "Bad Request", "Body invalid");
+                };
+                patch.sniffing = Some(enabled);
             }
             "log-level" if value.is_null() => {}
             "log-level" => {
@@ -2305,7 +2313,7 @@ fn connection_json(entry: &OpenConnection, dns_mode: &str) -> Value {
             "inboundUser": entry.inbound_user.as_deref().unwrap_or_default(),
             "rematchName": entry.rematch.as_ref().and_then(|state| state.name.as_deref()).unwrap_or_default(),
             "host": entry.host,
-            "dnsMode": dns_mode,
+            "dnsMode": entry.sniffed_dns_mode.map_or(dns_mode, |mode| mode.as_str()),
             "uid": entry.uid.unwrap_or_default(),
             "dscp": entry.dscp,
             "process": entry.process_name.as_deref().unwrap_or_default(),
@@ -2313,7 +2321,7 @@ fn connection_json(entry: &OpenConnection, dns_mode: &str) -> Value {
             "specialProxy": "",
             "specialRules": entry.rematch.as_ref().and_then(|state| state.sub_rule.as_deref()).unwrap_or_default(),
             "remoteDestination": if entry.host.is_empty() { destination_ip } else { entry.host.clone() },
-            "sniffHost": "",
+            "sniffHost": entry.sniffed_host.as_deref().unwrap_or_default(),
         },
         "upload": entry.upload.load(Ordering::Relaxed),
         "download": entry.download.load(Ordering::Relaxed),

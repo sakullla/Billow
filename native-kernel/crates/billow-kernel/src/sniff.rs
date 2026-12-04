@@ -1,4 +1,4 @@
-//! Bounded domain sniffing for transparent flows.
+//! Bounded domain sniffing for inbound traffic.
 
 #[cfg(any(feature = "device-vpn", test))]
 pub(crate) mod quic;
@@ -68,8 +68,8 @@ impl Sniffer {
             return Ok(sniffer);
         }
         let rewrite = flag(map, "override-destination")?.unwrap_or(true);
-        sniffer.pure_ip = flag(map, "parse-pure-ip")?.unwrap_or(false);
-        sniffer.dns_mapping = flag(map, "force-dns-mapping")?.unwrap_or(false);
+        sniffer.pure_ip = flag(map, "parse-pure-ip")?.unwrap_or(true);
+        sniffer.dns_mapping = flag(map, "force-dns-mapping")?.unwrap_or(true);
         sniffer.skip_src = prefixes(map.get("skip-src-address"))?;
         sniffer.skip_dst = prefixes(map.get("skip-dst-address"))?;
         if let Some(options) = map.get("sniff").filter(|options| !options.is_null()) {
@@ -151,15 +151,22 @@ impl Sniffer {
         Ok(())
     }
 
-    pub fn wants_tcp(&self, host: &str, source: IpAddr, destination: IpAddr, port: u16, rules: &RuleSet) -> bool {
+    pub fn wants_tcp(
+        &self,
+        host: &str,
+        source: IpAddr,
+        destination: Option<IpAddr>,
+        port: u16,
+        dns_mapped: bool,
+        rules: &RuleSet,
+    ) -> bool {
         if !self.enabled || (!matches_port(&self.http, port) && !matches_port(&self.tls, port)) ||
             self.skip_src.iter().any(|net| net.contains(source)) ||
-            self.skip_dst.iter().any(|net| net.contains(destination)) {
+            destination.is_some_and(|ip| self.skip_dst.iter().any(|net| net.contains(ip))) {
             return false;
         }
-        let literal = host.is_empty() || host.parse::<IpAddr>().is_ok();
-        (literal && self.pure_ip)
-            || (!literal && self.dns_mapping)
+        (host.is_empty() && self.pure_ip)
+            || (dns_mapped && self.dns_mapping)
             || rules.sniffer_filters.force.iter().any(|filter| filter.matches(host, rules))
     }
 

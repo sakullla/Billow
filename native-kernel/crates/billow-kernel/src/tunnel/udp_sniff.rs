@@ -150,7 +150,7 @@ impl UdpSniffs {
         let flow = match self.flows.entry(datagram.key()) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry)
-                if new_flow
+                if new_flow && session.runtime.sniffing()
                     && datagram
                         .payload
                         .first()

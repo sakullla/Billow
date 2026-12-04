@@ -340,15 +340,22 @@ Clients subject to inbound authentication obtain a private UDP relay through
 an authenticated TCP `UDP ASSOCIATE`. Source admission and configured
 authentication exemptions also apply to datagrams on the shared port.
 
+When enabled, `sniffer` inspects HTTP Host and TLS SNI on SOCKS, HTTP and
+TCP forwarding listeners as well as TUN. `override-destination: false`
+uses the name for routing while preserving the original dial target. The
+TCP proxy listeners bound the read-ahead and forward any buffered bytes
+once the route is established, including when inspection times out. TUN
+also supports QUIC Initial inspection. `/connections` reports the name in
+`metadata.sniffHost`. `PATCH /configs` can suspend or resume sniffing for
+new flows while the profile enables it.
+
 Billow's `profile.rs` effective YAML (`prepare`/`apply_settings`/
 `strip_launcher_tun`/`ensure_tun_dns`/`finish_yaml_for`) is the input shape this
 loader is tested against. T5 generates that artifact from the real
 `kernel_yaml_for(Engine::Rust, tun_enable=false)` steps
 (`tool/kernel-compat/t5-effective.mjs`, profile fixture
-`fixtures/t5-billow-profile.json`) and loads it with `--check`: the desktop and
-Android artifacts both name only the enabled `sniffer` (T7); removing that one
-block makes the whole artifact load and register its groups. The launcher keys
-are handled explicitly: for the desktop Rust engine the `tun` block is kept
+`fixtures/t5-billow-profile.json`) and loads it with `--check`. For the desktop
+Rust engine the `tun` block is kept
 (T34 creates the device) and loads with `--check`; the Android/iOS artifact has
 it stripped and the Android fd arrives as `--tun-fd`; a `tun` block that reaches
 the loader is validated strictly, and only a launch with `--tun` (feature

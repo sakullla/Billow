@@ -10,7 +10,7 @@ use std::future::poll_fn;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -34,6 +34,7 @@ use crate::proxies::{IpVersion, Protocol, Proxy, RematchOutbound};
 use crate::process::{FindProcessMode, LiveProcessMode, Owner, OwnerObservation};
 use crate::rules::{MatchInput, MatchStep, RuleMatch, RuleSet, Target};
 use crate::smart_udp::{TftpRequest, UdpFlow};
+use crate::sniff::{Inspection, Sniffer, MAX_PREFIX};
 
 use crate::provider::{BootstrapRouter, Preparation, ReloadCaches, Router};
 
@@ -167,6 +168,8 @@ impl Counters {
 pub(crate) struct OpenConnection {
     pub id: String,
     pub host: String,
+    pub sniffed_host: Option<String>,
+    pub sniffed_dns_mode: Option<SniffedDnsMode>,
     pub destination_ip: Option<IpAddr>,
     pub destination_port: u16,
     pub source_ip: IpAddr,
@@ -190,6 +193,21 @@ pub(crate) struct OpenConnection {
     pub upload: Arc<AtomicU64>,
     pub download: Arc<AtomicU64>,
     pub(crate) close: Arc<tokio::sync::Notify>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SniffedDnsMode {
+    Normal,
+    Hosts,
+}
+
+impl SniffedDnsMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Hosts => "hosts",
+        }
+    }
 }
 
 impl OpenConnection {
@@ -280,6 +298,7 @@ pub(crate) struct RuntimeSnapshot {
     pub(crate) geo_update: Arc<crate::geodata::update::GeoUpdater>,
     pub config: Arc<Config>,
     mode: Arc<AtomicU8>,
+    sniffing: Arc<AtomicBool>,
     pub(crate) process_mode: Arc<LiveProcessMode>,
     pub rules: Arc<RuleSet>,
     pub providers: Arc<crate::provider::RuleProviders>,
@@ -341,10 +360,26 @@ impl RuntimeSnapshot {
         self.mode.store(mode as u8, Ordering::Relaxed);
     }
 
+    pub(crate) fn sniffing(&self) -> bool {
+        self.sniffing.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn sniffed_dns_mode(&self, target: &Target) -> Option<SniffedDnsMode> {
+        target.sniffed_host.as_ref()?;
+        if !target.host.is_empty() && self.hosts.search(&target.host, false).is_some_and(|(hosts, _)| {
+            hosts.ips().iter().any(|ip| self.dns.as_ref().is_none_or(|dns| !dns.is_fake_ip(*ip)))
+        }) {
+            Some(SniffedDnsMode::Hosts)
+        } else {
+            Some(SniffedDnsMode::Normal)
+        }
+    }
+
     fn with_config(&self, config: Config) -> Self {
         Self {
             config: Arc::new(config),
             mode: self.mode.clone(),
+            sniffing: self.sniffing.clone(),
             process_mode: self.process_mode.clone(),
             rules: self.rules.clone(),
             geo_update: self.geo_update.clone(),
@@ -560,6 +595,7 @@ pub(crate) struct ConfigPatch {
     pub log_level: Option<crate::logging::LogLevel>,
     pub mode: Option<RoutingMode>,
     pub process_mode: Option<FindProcessMode>,
+    pub sniffing: Option<bool>,
     pub unified_delay: Option<bool>,
     pub tun: Option<serde_json::Map<String, serde_json::Value>>,
     pub mixed_port: Option<u16>,
@@ -879,6 +915,9 @@ impl ControlCore {
         }
         if let Some(process_mode) = patch.process_mode {
             runtime.process_mode.set(process_mode);
+        }
+        if let Some(enabled) = patch.sniffing {
+            runtime.sniffing.store(enabled && runtime.config.sniffer.enabled, Ordering::Relaxed);
         }
         if let Some(mode) = patch.mode {
             runtime.set_mode(mode);
@@ -1534,6 +1573,7 @@ fn build_runtime(
     let snapshot = Arc::new(RuntimeSnapshot {
         geo_update,
         skip_auth_prefixes: Arc::new(std::sync::RwLock::new(config.skip_auth_prefixes.clone())),
+        sniffing: Arc::new(AtomicBool::new(config.sniffer.enabled)),
         config,
         mode,
         process_mode,
@@ -2488,6 +2528,50 @@ async fn client_aborted(client: &TcpStream) {
     }
 }
 
+async fn read_sniff_prefix(
+    client: &mut TcpStream,
+    sniffer: &Sniffer,
+    rules: &RuleSet,
+    port: u16,
+    dial_deadline: tokio::time::Instant,
+) -> io::Result<(Vec<u8>, Inspection)> {
+    // A client that waits for the server can still connect after the sniff
+    // deadline. Once data arrives, allow a fresh window for fragmented headers.
+    const WAIT: Duration = Duration::from_secs(1);
+    let mut deadline = dial_deadline.min(tokio::time::Instant::now() + WAIT);
+    let mut prefix = Vec::new();
+    loop {
+        let first = prefix.is_empty();
+        let remaining = MAX_PREFIX - prefix.len();
+        if prefix.len() == prefix.capacity() {
+            prefix.reserve(prefix.len().max(1024).min(remaining));
+        }
+        let mut bounded = (&mut *client).take(remaining as u64);
+        match tokio::time::timeout_at(deadline, bounded.read_buf(&mut prefix)).await {
+            Ok(Ok(0)) | Err(_) if first => return Ok((Vec::new(), Inspection::NoHost)),
+            Ok(Ok(0)) | Err(_) => return Ok((prefix, Inspection::NoHost)),
+            Ok(Err(error)) => return Err(error),
+            Ok(Ok(_)) => {}
+        }
+        match sniffer.inspect_tcp(&prefix, port, rules) {
+            Inspection::NeedMore => {
+                if first {
+                    deadline = dial_deadline.min(tokio::time::Instant::now() + WAIT);
+                }
+            }
+            inspection => return Ok((prefix, inspection)),
+        }
+    }
+}
+
+async fn reply_route_failure(client: &mut TcpStream, protocol: inbound::Protocol, replied: bool, code: u8) {
+    if replied {
+        let _ = client.shutdown().await;
+    } else {
+        inbound::reply_failure(client, protocol, code).await;
+    }
+}
+
 async fn serve_request(
     mut client: TcpStream,
     peer: SocketAddr,
@@ -2536,16 +2620,48 @@ async fn serve_request(
     let raw_ip: Option<IpAddr> = request.host.parse().ok();
     // Pinned `preHandleMetadata`: a fake-ip/redir-host mapped address becomes
     // its host name again, and a domain-valued `hosts` entry is followed.
-    let (host, ip) = match pre_handle_destination(context, &request.host, raw_ip).await {
-        Ok(pair) => pair,
+    let destination = pre_handle_destination(context, &request.host, raw_ip).await;
+    let (mapped_host, mapped_ip) = destination.as_ref().map_or(("", raw_ip), |(host, ip)| {
+        (host.as_str(), *ip)
+    });
+    let sniffer = &config.sniffer;
+    let rules = &context.runtime.rules;
+    let mut prefix = Vec::new();
+    let mut replied = false;
+    let mut inspection = Inspection::NoHost;
+    let dns_mapped = raw_ip.is_some() && mapped_ip.is_some() && !mapped_host.is_empty();
+    if context.runtime.sniffing()
+        && sniffer.wants_tcp(mapped_host, peer.ip(), mapped_ip, request.port, dns_mapped, rules)
+    {
+        if let Some(forward) = &request.http_forward {
+            inspection = sniffer.inspect_tcp(forward.head.as_bytes(), request.port, rules);
+        } else {
+            // Explicit CONNECT clients send application data after the proxy reply.
+            // As with SOCKS4, any subsequent route failure closes the tunnel.
+            if matches!(protocol, inbound::Protocol::Socks5 | inbound::Protocol::HttpConnect) {
+                inbound::reply_success(&mut client, &request).await.map_err(|_| SessionOutcome::Failed)?;
+                replied = true;
+            }
+            (prefix, inspection) = read_sniff_prefix(&mut client, sniffer, rules, request.port, deadline)
+                .await.map_err(|_| SessionOutcome::Failed)?;
+        }
+    }
+    let mut target = match destination {
+        Ok((host, ip)) => Target::new(&host, ip),
+        // A stale fake IP is usable only if the name replaces the destination.
+        Err(_) if matches!(&inspection, Inspection::Host(_, true)) => Target::new("", None),
         Err(reason) => {
             warn!(session = id, target = %request.authority(), "destination mapping failed: {reason}");
-            inbound::reply_failure(&mut client, protocol, 0x01).await;
+            reply_route_failure(&mut client, protocol, replied, 0x01).await;
             return Err(SessionOutcome::Failed);
         }
     };
+    if let Inspection::Host(host, rewrite) = inspection {
+        target.apply_sniffed_host(host, rewrite);
+    }
+    let dial_ip = target.ip;
     let inbound_port = client.local_addr().map(|address| address.port()).unwrap_or(context.listen_port());
-    let mut target = Target::new(&host, ip)
+    let mut target = target
         .with_port(request.port)
         .with_network(NetworkKind::Tcp)
         .with_source(peer.ip(), peer.port())
@@ -2573,14 +2689,14 @@ async fn serve_request(
         Ok(result) => result,
         Err(_) => {
             warn!(session = id, target = %request.authority(), "rule resolution timed out");
-            inbound::reply_failure(&mut client, protocol, 0x01).await;
+            reply_route_failure(&mut client, protocol, replied, 0x01).await;
             return Err(SessionOutcome::Failed);
         }
     };
-    let display_host = if host.is_empty() {
-        ip.map(|ip| ip.to_string()).unwrap_or_default()
+    let display_host = if target.host.is_empty() {
+        dial_ip.map(|ip| ip.to_string()).unwrap_or_default()
     } else {
-        host.clone()
+        target.host.clone()
     };
     let authority = if display_host.contains(':') {
         format!("[{display_host}]:{}", request.port)
@@ -2596,14 +2712,14 @@ async fn serve_request(
         Ok(plan) => plan,
         Err(error) => {
             warn!(session = id, target = %authority, rule = %decision, "group resolution failed: {error}");
-            inbound::reply_failure(&mut client, protocol, 0x01).await;
+            reply_route_failure(&mut client, protocol, replied, 0x01).await;
             return Err(SessionOutcome::Failed);
         }
     };
     match plan.primary.selected {
         Selected::Reject => {
             info!(session = id, target = %authority, rule = %decision, "REJECT");
-            inbound::reply_failure(&mut client, protocol, 0x07).await;
+            reply_route_failure(&mut client, protocol, replied, 0x07).await;
             return Err(SessionOutcome::Rejected);
         }
         Selected::RejectDrop => {
@@ -2621,13 +2737,13 @@ async fn serve_request(
             debug!(session = id, target = %authority, "client aborted while dialing");
             return Err(SessionOutcome::Failed);
         }
-        result = crate::smart_tcp::dial(context, &plan, &host, ip, request.port, deadline) => result,
+        result = crate::smart_tcp::dial(context, &plan, &target.host, dial_ip, request.port, deadline) => result,
     };
     let opened = match dialed {
         Ok(opened) => opened,
         Err(error) => {
             warn!(session = id, target = %authority, rule = %decision, "outbound dial failed: {error}");
-            inbound::reply_failure(&mut client, protocol, 0x01).await;
+            reply_route_failure(&mut client, protocol, replied, 0x01).await;
             return Err(SessionOutcome::Failed);
         }
     };
@@ -2637,7 +2753,7 @@ async fn serve_request(
         outbound = %opened.outbound, config = %config.digest, "tunnel established"
     );
 
-    if inbound::reply_success(&mut client, &request).await.is_err() {
+    if !replied && inbound::reply_success(&mut client, &request).await.is_err() {
         return Err(SessionOutcome::Failed);
     }
 
@@ -2663,8 +2779,10 @@ async fn serve_request(
     };
     let _connection = context.connections.register(OpenConnection {
         id: uuid::Uuid::new_v4().to_string(),
-        host: host.clone(),
-        destination_ip: ip,
+        sniffed_dns_mode: context.runtime.sniffed_dns_mode(&target),
+        host: std::mem::take(&mut target.host),
+        sniffed_host: target.sniffed_host.take(),
+        destination_ip: dial_ip,
         destination_port: request.port,
         source_ip: peer.ip(),
         source_port: peer.port(),
@@ -2697,6 +2815,7 @@ async fn serve_request(
     let relayed = relay(
         client,
         upstream,
+        prefix,
         body_len,
         limits.buffer_size,
         limits.half_close_timeout,
@@ -3265,6 +3384,8 @@ fn start_pinned_udp(
     let connection = context.connections.register(OpenConnection {
         id: uuid::Uuid::new_v4().to_string(),
         host: host.clone(),
+        sniffed_host: None,
+        sniffed_dns_mode: None,
         destination_ip: ip,
         destination_port: original.port,
         source_ip: peer.ip(),
@@ -5144,6 +5265,7 @@ struct Relayed {
 async fn relay(
     client: TcpStream,
     upstream: Box<dyn outbound::Stream>,
+    prefix: Vec<u8>,
     body_len: Option<u64>,
     buffer_size: usize,
     linger: Duration,
@@ -5153,8 +5275,18 @@ async fn relay(
     total_down: Arc<AtomicU64>,
 ) -> Relayed {
     let (client_r, client_w) = client.into_split();
-    let (upstream_r, upstream_w) = tokio::io::split(upstream);
+    let (upstream_r, mut upstream_w) = tokio::io::split(upstream);
     let upload = async {
+        if !prefix.is_empty() {
+            if let Err(error) = upstream_w.write_all(&prefix).await {
+                debug!("write of sniffed prefix failed: {error}");
+                return true;
+            }
+            let written = prefix.len() as u64;
+            up_bytes.fetch_add(written, Ordering::Relaxed);
+            total_up.fetch_add(written, Ordering::Relaxed);
+        }
+        drop(prefix);
         // A forward request owns one outbound decision. Stop after its body
         // so extra requests on the same socket cannot reuse that decision.
         match body_len {

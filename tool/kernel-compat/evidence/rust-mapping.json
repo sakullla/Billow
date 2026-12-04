@@ -258,9 +258,11 @@
     },
     "sniffer": {
       "status": "partial",
-      "reason": "disabled block is inert with a warning; enable: true is rejected by name (sniffer is T22)",
+      "reason": "TCP HTTP Host and TLS SNI inspection on SOCKS, HTTP, TCP forwarding and TUN. Raw IP and DNS-mapping switches follow the pinned defaults. Port and domain filters apply before routing, and override-destination controls whether the sniffed name changes the outbound dial. Proxy TCP read-ahead is bounded and replayed. QUIC Initial inspection is available on TUN. The controller reports sniffHost and can toggle sniffing while the profile enables it. SOCKS UDP QUIC inspection and rule-provider address filters remain unimplemented.",
       "evidence": [
-        "tests/resources.rs::billow_effective_configuration_registers_cross_task_keys_explicitly"
+        "tests/sessions.rs::tcp_proxy_sniffing_routes_http_and_tls_and_replays_the_payload",
+        "tests/controller.rs::live_settings_survive_listener_replacement_and_failed_patches",
+        "src/tunnel/tests.rs::sniffer_filters_read_the_latest_rule_provider_snapshot"
       ]
     },
     "geox-url": {
@@ -2498,7 +2500,7 @@
     "knownDivergences": [
       "PUT /configs can rebind TCP/TLS listeners, but control Unix socket and Windows pipe address changes require a restart. Moving a listener onto an overlapping live socket can fail while preparing its replacement.",
       "TUN PATCH supports only settings the desktop runner can apply. GET reports the effective Linux policy table and priority defaults (2022 and 9000); stack names remain compatibility labels for the Billow userspace stack.",
-      "GET /configs reports only fields this kernel honours; pinned General keys with no equivalent (routing-mark, sniffing) are omitted rather than fabricated.",
+      "GET /configs reports the current sniffing switch and routing mark. PATCH /configs can change the switch when the profile enables the sniffer.",
       "Rule hit statistics (`extra` in /rules) are not tracked.",
       "external-controller-tls advertises http/1.1 only and serves HTTP/1.1 only; pinned also offers h2 and serves it through Go's http server.",
       "A control listener that cannot bind is logged and skipped without failing kernel start (pinned behaviour); the mixed inbound and the other control listeners keep running.",

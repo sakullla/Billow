@@ -290,7 +290,7 @@ sniffer:
     let rules = &session.runtime.rules;
     let source = "198.18.0.2".parse().unwrap();
     let destination = "127.0.0.1".parse().unwrap();
-    let wants = |host| sniffer.wants_tcp(host, source, destination, 80, rules);
+    let wants = |host| sniffer.wants_tcp(host, source, Some(destination), 80, false, rules);
     let inspect = |host: &str| {
         let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
         sniffer.inspect_tcp(request.as_bytes(), 80, rules)
@@ -340,7 +340,7 @@ sniffer:
         let session = tunnel.inner.session().unwrap();
         let sniffer = &session.runtime.config.sniffer;
         let rules = &session.runtime.rules;
-        assert_eq!(sniffer.wants_tcp("known.test", source, destination, 80, rules), negated);
+        assert_eq!(sniffer.wants_tcp("known.test", source, Some(destination), 80, false, rules), negated);
         let expected = if negated {
             crate::sniff::Inspection::NoHost
         } else {

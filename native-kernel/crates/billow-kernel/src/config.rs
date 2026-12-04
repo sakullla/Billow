@@ -53,6 +53,7 @@ pub const SUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
     "geo-update-interval",
     "hosts",
     "dns",
+    "sniffer",
     "ipv6",
     "external-controller",
     "external-controller-routing-mark",
@@ -76,7 +77,7 @@ pub const SUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
 pub const KNOWN_UNSUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
     "ss-config", "vmess-config", "inbound-tfo", "inbound-mptcp",
     "ntp", "tuic-server",
-    "iptables", "experimental", "sniffer"
+    "iptables", "experimental"
 ];
 
 /// Rule types understood by the kernel. `IP-ASN` needs `ASN.mmdb`; the other

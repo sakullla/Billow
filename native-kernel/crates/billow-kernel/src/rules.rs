@@ -26,7 +26,7 @@ pub struct Target {
     /// Lowercased destination host; empty when the destination was a literal IP
     /// (Mihomo's `Metadata.Host` is empty in that case).
     pub host: String,
-    sniffed_host: Option<String>,
+    pub(crate) sniffed_host: Option<String>,
     pub ip: Option<IpAddr>,
     pub port: u16,
     pub network: Option<NetworkKind>,
@@ -89,8 +89,11 @@ impl Target {
         }
     }
 
-    #[cfg(feature = "device-vpn")]
-    pub(crate) fn set_sniffed_host(&mut self, host: String) {
+    pub(crate) fn apply_sniffed_host(&mut self, host: String, rewrite: bool) {
+        if rewrite {
+            self.host.clone_from(&host);
+            self.ip = None;
+        }
         self.sniffed_host = Some(host);
     }
 

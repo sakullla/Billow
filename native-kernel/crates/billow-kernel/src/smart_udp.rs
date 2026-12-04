@@ -917,7 +917,7 @@ mod tests {
             let mut target = Target::new("192.0.2.1", None)
                 .with_network(NetworkKind::Udp)
                 .with_port(443);
-            target.set_sniffed_host(host.to_owned());
+            target.apply_sniffed_host(host.to_owned(), false);
             let action = Action::Group(groups.group_index("Smart").unwrap());
             groups
                 .resolve_dial_plan(action, &target, true, true)

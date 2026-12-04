@@ -216,6 +216,8 @@ impl SmartBinding {
         let registration = session.connections.register(OpenConnection {
             id: uuid::Uuid::new_v4().to_string(),
             host: target.host.clone(),
+            sniffed_host: target.sniffed_host.clone(),
+            sniffed_dns_mode: session.runtime.sniffed_dns_mode(target),
             destination_ip: target.ip,
             destination_port: key.1.port(),
             source_ip: key.0.ip(),

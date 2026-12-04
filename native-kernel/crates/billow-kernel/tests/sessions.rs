@@ -321,6 +321,72 @@ async fn reject_rule_blocks_both_protocols_without_dialling() {
 }
 
 #[tokio::test]
+async fn tcp_proxy_sniffing_routes_http_and_tls_and_replays_the_payload() {
+    let endpoint = spawn_endpoint(EchoMode::Echo).await;
+    let greeting = bind_loopback();
+    greeting.set_nonblocking(true).unwrap();
+    let greeting_port = greeting.local_addr().unwrap().port();
+    let greeting = tokio::net::TcpListener::from_std(greeting).unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = greeting.accept().await.unwrap();
+        stream.write_all(b"server-first").await.unwrap();
+    });
+    let yaml = format!(
+        r#"
+mixed-port: {}
+hosts: {{tls.test: 127.0.0.1}}
+sniffer:
+  enable: true
+  sniff:
+    HTTP: {{ports: [{}, {greeting_port}], override-destination: false}}
+    TLS: {{ports: [{}], override-destination: true}}
+  skip-domain: [skip.test]
+rules:
+  - DOMAIN,http.test,DIRECT
+  - DOMAIN,tls.test,DIRECT
+  - DOMAIN,skip.test,DIRECT
+  - DST-PORT,{greeting_port},DIRECT
+  - MATCH,REJECT
+"#,
+        free_port(), endpoint.port, endpoint.port,
+    );
+    let (running, _) = Running::start(&yaml, standard_limits());
+    tokio::time::timeout(Duration::from_secs(6), async {
+        let mut socks = socks5_connect(running.proxy, "127.0.0.1", endpoint.port).await.unwrap();
+        socks.write_all(b"GET / HTTP/1.1\r\nHo").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        socks.write_all(b"st: http.test\r\n\r\nbody").await.unwrap();
+        let request = b"GET / HTTP/1.1\r\nHost: http.test\r\n\r\nbody";
+        let mut echoed = vec![0; request.len()];
+        socks.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(echoed, request);
+        assert_eq!(echo_roundtrip_on(&mut socks, b"next").await, b"next");
+
+        let address = format!("127.0.0.2:{}", endpoint.port);
+        let (mut connect, reply) = http_connect(running.proxy, &address).await.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        let tls = rustls::ClientConfig::builder()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let mut client = rustls::ClientConnection::new(tls.into(), "tls.test".try_into().unwrap()).unwrap();
+        let mut hello = Vec::new();
+        client.write_tls(&mut hello).unwrap();
+        assert_eq!(echo_roundtrip_on(&mut connect, &hello).await, hello);
+
+        let mut skipped = socks5_connect(running.proxy, "127.0.0.1", endpoint.port).await.unwrap();
+        skipped.write_all(b"GET / HTTP/1.1\r\nHost: skip.test\r\n\r\n").await.unwrap();
+        assert_eq!(skipped.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(endpoint.connections.load(Ordering::Relaxed), 2);
+
+        let mut reader = socks5_connect(running.proxy, "127.0.0.1", greeting_port).await.unwrap();
+        let mut greeting = [0; 12];
+        reader.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(&greeting, b"server-first");
+        server.await.unwrap();
+    }).await.expect("sniffed and server-first connections finish");
+}
+
+#[tokio::test]
 async fn half_close_delivers_request_then_response() {
     // The endpoint answers only after it sees EOF; the proxy must propagate the
     // client's half-closes in both directions for this to work.

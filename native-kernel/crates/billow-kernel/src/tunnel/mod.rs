@@ -1245,10 +1245,14 @@ async fn tcp_flow(
 
     // A missing Fake-IP mapping has no hostname. Apply the same sniffing
     // policy as for other flows with only a destination IP.
-    let host = destination.as_ref().map_or("", |target| target.host.as_str());
+    let (host, ip) = destination.as_ref().map_or(("", Some(key.dst.ip())), |target| {
+        (target.host.as_str(), target.ip)
+    });
     let sniffer = &session.runtime.config.sniffer;
     let rules = &session.runtime.rules;
-    let mut sniffed = if sniffer.wants_tcp(host, key.src.ip(), key.dst.ip(), key.dst.port(), rules) {
+    let sniffed = if session.runtime.sniffing()
+        && sniffer.wants_tcp(host, key.src.ip(), ip, key.dst.port(), !host.is_empty() && ip.is_some(), rules)
+    {
         let mut prefix = Vec::new();
         let deadline = dial_deadline.min(tokio::time::Instant::now() + Duration::from_millis(200));
         loop {
@@ -1280,14 +1284,14 @@ async fn tcp_flow(
     // 1. Route the flow (rule -> group -> outbound).
     let mut target = match destination {
         Ok(target) => target,
-        Err(reason) => match sniffed.take() {
-            Some((host, true)) => route::device_target(
+        Err(reason) => match &sniffed {
+            Some((_, true)) => route::device_target(
                 &session,
                 key.dst,
                 key.src,
                 NetworkKind::Tcp,
                 dscp,
-                &host,
+                "",
                 None,
             ),
             result => {
@@ -1310,12 +1314,7 @@ async fn tcp_flow(
         },
     };
     if let Some((host, rewrite)) = sniffed {
-        if rewrite {
-            target.host = host;
-            target.ip = None;
-        } else {
-            target.set_sniffed_host(host);
-        }
+        target.apply_sniffed_host(host, rewrite);
     }
     // Resolve and dial while acknowledging incoming device data. These bytes
     // stay on the device side until there is a single committed upstream.
@@ -1404,6 +1403,8 @@ async fn tcp_flow(
     let _registration = session.connections.register(crate::engine::OpenConnection {
         id: connection_id,
         host: routed.host.clone(),
+        sniffed_dns_mode: session.runtime.sniffed_dns_mode(&target),
+        sniffed_host: target.sniffed_host.take(),
         destination_ip: routed.ip,
         destination_port: key.dst.port(),
         source_ip: key.src.ip(),
@@ -2022,7 +2023,7 @@ async fn forward_datagram(
             target.host = host;
             target.ip = ip;
         }
-        target.set_sniffed_host(sniffed.host.clone());
+        target.apply_sniffed_host(sniffed.host.clone(), false);
     }
     let original_dial_ip = target.ip;
     let proxy = if let Some(smart) = &relay.smart {
