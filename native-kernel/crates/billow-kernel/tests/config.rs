@@ -484,8 +484,17 @@ proxy-providers:
     exclude-filter: 'expired`test'
     exclude-type: ss|ssr
     override:
+      tfo: 1
+      mptcp: false
       udp: true
+      udp-over-tcp: true
+      up: 2
+      down: '4 Mbps'
       skip-cert-verify: true
+      name-cert-verify: cert.example
+      interface-name: en0
+      routing-mark: '0xc'
+      ip-version: ipv4
       dialer-proxy: hop
       additional-prefix: '[p] '
       additional-suffix: ' +'
@@ -497,29 +506,29 @@ rules: ['MATCH,DIRECT']
     let loaded = load_config(yaml, "test.yaml").unwrap();
     let provider = &loaded.config.proxy_providers[0];
     assert_eq!(provider.exclude_type, ["ss", "ssr"]);
+    assert_eq!(provider.overrides.tfo, Some(true));
+    assert_eq!(provider.overrides.mptcp, Some(false));
     assert_eq!(provider.overrides.udp, Some(true));
+    assert_eq!(provider.overrides.udp_over_tcp, Some(true));
+    assert_eq!(provider.overrides.up.as_deref(), Some("2"));
+    assert_eq!(provider.overrides.down.as_deref(), Some("4 Mbps"));
     assert_eq!(provider.overrides.skip_cert_verify, Some(true));
+    assert_eq!(provider.overrides.name_cert_verify.as_deref(), Some("cert.example"));
+    assert_eq!(provider.overrides.interface_name.as_deref(), Some("en0"));
+    assert_eq!(provider.overrides.routing_mark, Some(12));
+    assert_eq!(provider.overrides.ip_version.as_deref(), Some("ipv4"));
     assert_eq!(provider.overrides.dialer_proxy.as_deref(), Some("hop"));
     assert_eq!(provider.overrides.additional_prefix.as_deref(), Some("[p] "));
     assert_eq!(provider.overrides.proxy_name.len(), 1);
 
-    // A pinned override field this kernel cannot apply is named, not ignored.
-    for field in [
-        "override: {tfo: true}",
-        "override: {mptcp: true}",
-        "override: {udp-over-tcp: true}",
-        "override: {up: '1 Mbps'}",
-        "override: {name-cert-verify: x}",
-        "override: {interface-name: en0}",
-        "override: {routing-mark: 1}",
-        "override: {ip-version: ipv4}",
-        "override: {override-expr: ['x']}",
-    ] {
-        let yaml = format!("proxy-providers: {{sub: {{type: inline, payload: [], {field}}}}}\n");
-        let error = err_tag(&yaml);
-        assert!(error.starts_with("unsupported"), "{field}: {error}");
-        assert!(error.contains("override."), "{field}: {error}");
-    }
+    let expression = err_tag(
+        "proxy-providers: {sub: {type: inline, payload: [], override: {override-expr: ['.udp = true']}}}\n",
+    );
+    assert!(expression.starts_with("unsupported") && expression.contains("override.override-expr"));
+    let mark = err_tag(
+        "proxy-providers: {sub: {type: inline, payload: [], override: {routing-mark: abc}}}\n",
+    );
+    assert!(mark.contains("override.routing-mark must be an integer"));
     assert!(err_tag(
         "proxy-providers: {sub: {type: inline, payload: [], age-secret-key: AGE-SECRET-KEY-1X}}\n"
     )

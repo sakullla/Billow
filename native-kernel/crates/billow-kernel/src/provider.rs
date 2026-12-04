@@ -8,7 +8,7 @@
 //! snapshot in place; a successful update swaps the `Arc`, so sessions that
 //! already evaluated a rule keep the generation they used until they finish.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
@@ -25,7 +25,7 @@ pub(crate) use refresh::Transfer;
 use self::cache_io::{InstalledCaches, StagedCache, write_http_cache};
 
 use crate::config::{
-    Config, ConfigError, GeodataRequirements, ProviderVehicle, ProxyOverride,
+    Config, ConfigError, GeodataRequirements, ProviderVehicle,
     ProxyProviderConfig, RuleBehavior, RuleFormat, RuleProviderConfig,
 };
 use crate::domain_index::{self, IndexedDomains};
@@ -1171,22 +1171,21 @@ fn read_proxy_payload(
             "proxy-provider '{}': payload must be a list of proxy mappings", provider.name
         )));
     };
-    let mut kept = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
+    // Mihomo emits each filter's matches in payload order before considering
+    // the next filter. A node selected by multiple filters keeps its first place.
+    let mut matches = (0..filter.len().max(1))
+        .map(|_| Vec::new())
+        .collect::<Vec<_>>();
     for (index, entry) in entries.into_iter().enumerate() {
-        let serde_yaml::Value::Mapping(mut mapping) = entry else {
+        let serde_yaml::Value::Mapping(mapping) = entry else {
             return Err(ConfigError::InvalidValue(format!(
                 "proxy-provider '{}': proxies[{index}] must be a mapping", provider.name
             )));
         };
         // The pinned parser filters on the source `type`/`name`, before any
         // override renames the proxy.
-        let kind = mapping
-            .get(serde_yaml::Value::String("type".to_string()))
-            .and_then(serde_yaml::Value::as_str);
-        let name = mapping
-            .get(serde_yaml::Value::String("name".to_string()))
-            .and_then(serde_yaml::Value::as_str);
+        let kind = mapping.get("type").and_then(serde_yaml::Value::as_str);
+        let name = mapping.get("name").and_then(serde_yaml::Value::as_str);
         let (Some(kind), Some(name)) = (kind, name) else {
             // Pinned `NewProxiesParser` skips an entry without a string
             // type/name; it is not a rule that could silently go missing.
@@ -1202,15 +1201,39 @@ fn read_proxy_payload(
         if exclude_filter.iter().any(|regex| regex.is_match(name).unwrap_or(true)) {
             continue;
         }
-        if !filter.is_empty() && !filter.iter().any(|regex| regex.is_match(name).unwrap_or(false)) {
-            continue;
+        let priority = if filter.is_empty() {
+            Some(0)
+        } else {
+            filter
+                .iter()
+                .position(|regex| regex.is_match(name).unwrap_or(false))
+        };
+        if let Some(priority) = priority {
+            matches[priority].push(mapping);
         }
-        if !seen.insert(name.to_string()) {
-            continue;
-        }
-        apply_proxy_override(&mut mapping, &provider.overrides, provider)?;
-        kept.push(serde_yaml::Value::Mapping(mapping));
     }
+    let rewrites = provider
+        .overrides
+        .proxy_name
+        .iter()
+        .map(|rewrite| {
+            crate::config::compile_proxy_filter(&rewrite.pattern)
+                .map(|regex| (regex, rewrite.target.as_str()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut kept = Vec::new();
+    let mut seen = HashSet::new();
+    for mut mapping in matches.into_iter().flatten() {
+        let name = mapping
+            .get("name")
+            .and_then(serde_yaml::Value::as_str)
+            .expect("filtered name");
+        if seen.insert(name.to_owned()) {
+            apply_proxy_override(&mut mapping, provider, &rewrites)?;
+            kept.push(serde_yaml::Value::Mapping(mapping));
+        }
+    }
+    drop(seen);
     if kept.is_empty() {
         let reason = if provider.filter.as_deref().is_some_and(|value| !value.is_empty()) {
             "doesn't match any proxy, please check your filter"
@@ -1229,11 +1252,12 @@ fn read_proxy_payload(
     let dialer = provider
         .overrides
         .dialer_proxy
-        .clone()
-        .or_else(|| provider.dialer_proxy.clone());
+        .as_ref()
+        .or_else(|| provider.dialer_proxy.as_ref().filter(|value| !value.is_empty()));
     if let Some(dialer) = dialer {
+        let hop = (!dialer.is_empty()).then_some(dialer);
         for proxy in &mut proxies {
-            if !proxy.set_dialer_proxy(Some(dialer.clone())) {
+            if !proxy.set_dialer_proxy(hop.cloned()) && hop.is_some() {
                 return Err(ConfigError::Unsupported(format!(
                     "proxy-provider '{}': dialer-proxy cannot be applied to {} proxy '{}'",
                     provider.name,
@@ -1251,14 +1275,11 @@ fn compile_provider_filters(
     patterns: Option<&str>,
     key: &str,
 ) -> Result<Vec<fancy_regex::Regex>, ConfigError> {
-    let Some(patterns) = patterns else {
+    let Some(patterns) = patterns.filter(|pattern| !pattern.is_empty()) else {
         return Ok(Vec::new());
     };
     let mut compiled = Vec::new();
     for pattern in patterns.split('`') {
-        if pattern.is_empty() {
-            continue;
-        }
         compiled.push(crate::config::compile_proxy_filter(pattern).map_err(|e| {
             ConfigError::Unsupported(format!(
                 "proxy-provider '{}' {key} {pattern:?}: {e}",
@@ -1271,29 +1292,58 @@ fn compile_provider_filters(
 
 fn apply_proxy_override(
     mapping: &mut serde_yaml::Mapping,
-    overrides: &ProxyOverride,
     provider: &ProxyProviderConfig,
+    rewrites: &[(fancy_regex::Regex, &str)],
 ) -> Result<(), ConfigError> {
-    let key = |name: &str| serde_yaml::Value::String(name.to_string());
-    if let Some(udp) = overrides.udp {
-        mapping.insert(key("udp"), serde_yaml::Value::Bool(udp));
+    use serde_yaml::Value;
+
+    let overrides = &provider.overrides;
+    let mut insert = |key: &str, value: Value| {
+        mapping.insert(Value::String(key.to_owned()), value);
+    };
+    for (key, value) in [
+        ("tfo", overrides.tfo),
+        ("mptcp", overrides.mptcp),
+        ("udp", overrides.udp),
+        ("udp-over-tcp", overrides.udp_over_tcp),
+        ("skip-cert-verify", overrides.skip_cert_verify),
+    ] {
+        if let Some(value) = value {
+            insert(key, Value::Bool(value));
+        }
     }
-    if let Some(skip) = overrides.skip_cert_verify {
-        mapping.insert(key("skip-cert-verify"), serde_yaml::Value::Bool(skip));
+    for (key, value) in [
+        ("up", &overrides.up),
+        ("down", &overrides.down),
+        ("name-cert-verify", &overrides.name_cert_verify),
+        ("interface-name", &overrides.interface_name),
+        ("ip-version", &overrides.ip_version),
+    ] {
+        if let Some(value) = value {
+            insert(key, Value::String(value.clone()));
+        }
+    }
+    if let Some(mark) = overrides.routing_mark {
+        insert("routing-mark", Value::from(mark));
+    }
+    if rewrites.is_empty() && overrides.additional_prefix.is_none() && overrides.additional_suffix.is_none() {
+        return Ok(());
     }
     let mut name = mapping
-        .get(&key("name"))
-        .and_then(serde_yaml::Value::as_str)
+        .get("name")
+        .and_then(Value::as_str)
         .unwrap_or_default()
-        .to_string();
-    for rewrite in &overrides.proxy_name {
-        let regex = regex::Regex::new(&rewrite.pattern).map_err(|e| {
-            ConfigError::Unsupported(format!(
-                "proxy-provider '{}': override.proxy-name {:?}: {e}",
-                provider.name, rewrite.pattern
-            ))
-        })?;
-        name = regex.replace_all(&name, rewrite.target.as_str()).into_owned();
+        .to_owned();
+    for (regex, target) in rewrites {
+        name = regex
+            .try_replacen(&name, 0, *target)
+            .map_err(|e| {
+                ConfigError::Unsupported(format!(
+                    "proxy-provider '{}': override.proxy-name {:?}: {e}",
+                    provider.name, regex.as_str()
+                ))
+            })?
+            .into_owned();
     }
     if let Some(prefix) = &overrides.additional_prefix {
         name = format!("{prefix}{name}");
@@ -1302,7 +1352,7 @@ fn apply_proxy_override(
         name = format!("{name}{suffix}");
     }
     if !name.is_empty() {
-        mapping.insert(key("name"), serde_yaml::Value::String(name));
+        mapping.insert(Value::String("name".to_owned()), Value::String(name));
     }
     Ok(())
 }

@@ -866,8 +866,17 @@ pub struct ProxyNameRewrite {
 /// [`parse_proxy_providers`], never silently ignored.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProxyOverride {
+    pub tfo: Option<bool>,
+    pub mptcp: Option<bool>,
     pub udp: Option<bool>,
+    pub udp_over_tcp: Option<bool>,
+    pub up: Option<String>,
+    pub down: Option<String>,
     pub skip_cert_verify: Option<bool>,
+    pub name_cert_verify: Option<String>,
+    pub interface_name: Option<String>,
+    pub routing_mark: Option<i64>,
+    pub ip_version: Option<String>,
     pub dialer_proxy: Option<String>,
     pub additional_prefix: Option<String>,
     pub additional_suffix: Option<String>,
@@ -3537,7 +3546,7 @@ fn parse_proxy_override(
     location: &str,
 ) -> Result<ProxyOverride, ConfigError> {
     let mut overrides = ProxyOverride::default();
-    let Some(value) = optional_value(fields, "override")? else {
+    let Some(value) = optional_value(fields, "override")?.filter(|value| !value.is_null()) else {
         return Ok(overrides);
     };
     let mapping = value.as_mapping().ok_or_else(|| {
@@ -3547,24 +3556,37 @@ fn parse_proxy_override(
         let key = key.as_str().ok_or_else(|| {
             ConfigError::InvalidValue(format!("{location}: override keys must be strings"))
         })?;
+        if value.is_null() {
+            continue;
+        }
+        let field = format!("override.{key}");
+        let boolean = || match value.as_i64() {
+            Some(value) => Ok(value != 0),
+            None => yaml_bool(value, location, &field),
+        };
+        let string = || yaml_string(value, location, &field);
         match key {
-            "udp" => overrides.udp = Some(yaml_bool(value, location, "override.udp")?),
-            "skip-cert-verify" => {
-                overrides.skip_cert_verify =
-                    Some(yaml_bool(value, location, "override.skip-cert-verify")?)
+            "tfo" => overrides.tfo = Some(boolean()?),
+            "mptcp" => overrides.mptcp = Some(boolean()?),
+            "udp" => overrides.udp = Some(boolean()?),
+            "udp-over-tcp" => overrides.udp_over_tcp = Some(boolean()?),
+            "up" => overrides.up = Some(string()?),
+            "down" => overrides.down = Some(string()?),
+            "skip-cert-verify" => overrides.skip_cert_verify = Some(boolean()?),
+            "name-cert-verify" => overrides.name_cert_verify = Some(string()?),
+            "interface-name" => overrides.interface_name = Some(string()?),
+            "ip-version" => overrides.ip_version = Some(string()?),
+            "routing-mark" => {
+                let mark = value.as_i64().or_else(|| {
+                    crate::proxies::parse_go_int(value.as_str()?).map(|mark| mark as i64)
+                });
+                overrides.routing_mark = Some(mark.ok_or_else(|| {
+                    ConfigError::InvalidValue(format!("{location}: {field} must be an integer"))
+                })?);
             }
-            "dialer-proxy" => {
-                overrides.dialer_proxy =
-                    Some(yaml_string(value, location, "override.dialer-proxy")?)
-            }
-            "additional-prefix" => {
-                overrides.additional_prefix =
-                    Some(yaml_string(value, location, "override.additional-prefix")?)
-            }
-            "additional-suffix" => {
-                overrides.additional_suffix =
-                    Some(yaml_string(value, location, "override.additional-suffix")?)
-            }
+            "dialer-proxy" => overrides.dialer_proxy = Some(string()?),
+            "additional-prefix" => overrides.additional_prefix = Some(string()?),
+            "additional-suffix" => overrides.additional_suffix = Some(string()?),
             "proxy-name" => {
                 let items = value.as_sequence().ok_or_else(|| {
                     ConfigError::InvalidValue(format!(
@@ -3582,7 +3604,7 @@ fn parse_proxy_override(
                             "{location}: override.proxy-name entries need a pattern"
                         ))
                     })?;
-                    validate_regex(&pattern).map_err(|e| {
+                    compile_proxy_filter(&pattern).map_err(|e| {
                         config_error_with_prefix(
                             e,
                             &format!("{location}: override.proxy-name {pattern:?}"),
@@ -3592,13 +3614,9 @@ fn parse_proxy_override(
                     overrides.proxy_name.push(ProxyNameRewrite { pattern, target });
                 }
             }
-            // Every other field in the pinned `overrideSchema` (tfo, mptcp,
-            // udp-over-tcp, up/down, name-cert-verify, interface-name,
-            // routing-mark, ip-version, override-expr) changes a proxy option
-            // this kernel cannot apply here; name it instead of ignoring it.
             other => {
                 return Err(ConfigError::Unsupported(format!(
-                    "{location}: override.{other} is not implemented (supported: udp, skip-cert-verify, dialer-proxy, additional-prefix, additional-suffix, proxy-name)"
+                    "{location}: override.{other} is not implemented"
                 )))
             }
         }

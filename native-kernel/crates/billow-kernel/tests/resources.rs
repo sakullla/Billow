@@ -933,10 +933,18 @@ rules: ['MATCH,DIRECT']
 
 #[test]
 fn proxy_provider_override_and_filter_lists_follow_pinned_semantics() {
+    use billow_kernel::proxies::{IpVersion, Protocol};
+
     let dir = temp_dir("proxy-provider-override");
     std::fs::write(
         dir.join("proxies.yaml"),
-        "proxies:\n  - {name: HK-1, type: ss, server: 127.0.0.1, port: 8388, cipher: aes-256-gcm, password: p}\n  - {name: JP-1, type: ss, server: 127.0.0.1, port: 8389, cipher: aes-256-gcm, password: p}\n  - {name: HK-2, type: ssr, server: 127.0.0.1, port: 8390, cipher: aes-256-cfb, password: p, protocol: origin, obfs: plain}\n  - {name: HK-3, type: trojan, server: 127.0.0.1, port: 8391, password: p}\n",
+        r#"proxies:
+  - {name: HK-1, type: ss, server: 127.0.0.1, port: 8388, cipher: aes-256-gcm, password: p, dialer-proxy: hop}
+  - {name: JP-1, type: ss, server: 127.0.0.1, port: 8389, cipher: aes-256-gcm, password: p}
+  - {name: HK-2, type: ssr, server: 127.0.0.1, port: 8390, cipher: aes-256-cfb, password: p, protocol: origin, obfs: plain}
+  - {name: HK-3, type: trojan, server: 127.0.0.1, port: 8391, password: p, tfo: false, mptcp: true}
+  - {name: US-1, type: hysteria2, server: 127.0.0.1, port: 443, password: p, up: 5, down: 10}
+"#,
     )
     .unwrap();
     let yaml = format!(
@@ -951,20 +959,37 @@ proxy-providers:
     exclude-type: ss|ssr
     dialer-proxy: hop
     override:
+      tfo: true
+      mptcp: false
       udp: true
       skip-cert-verify: true
+      name-cert-verify: cert.example
+      interface-name: fixture
+      routing-mark: 16
+      ip-version: ipv4
       dialer-proxy: hop
       additional-prefix: '[p] '
       additional-suffix: ' +'
       proxy-name:
-        - pattern: '^HK'
+        - pattern: '^HK(?=-)'
           target: 'HongKong'
   ss-only:
     type: file
     path: proxies.yaml
-    filter: '^HK-1$'
+    filter: '^JP`^HK-1$`-1$'
+    exclude-type: hysteria2
+    dialer-proxy: hop
     override:
       udp: true
+      udp-over-tcp: true
+      dialer-proxy: ''
+  rates:
+    type: file
+    path: proxies.yaml
+    filter: '^US'
+    override: {{up: '2 Mbps', down: '4 Mbps'}}
+proxy-groups:
+  - {{name: Best, type: select, use: [ss-only]}}
 proxies:
   - {{name: hop, type: socks5, server: 127.0.0.1, port: 1080}}
 rules: ['MATCH,DIRECT']
@@ -979,28 +1004,29 @@ rules: ['MATCH,DIRECT']
     let trojan = &snapshot.proxies[0];
     assert_eq!(trojan.name, "[p] HongKong-3 +");
     assert_eq!(trojan.dialer_proxy(), Some("hop"));
-    let billow_kernel::proxies::Protocol::Trojan(trojan_out) = &trojan.protocol else {
+    assert!(trojan.dialer.tfo);
+    assert!(!trojan.dialer.mptcp);
+    assert_eq!(trojan.dialer.interface_name.as_deref(), Some("fixture"));
+    assert_eq!(trojan.dialer.routing_mark, 16);
+    assert_eq!(trojan.dialer.ip_version, IpVersion::V4Only);
+    let Protocol::Trojan(trojan_out) = &trojan.protocol else {
         panic!("expected trojan");
     };
     assert!(trojan_out.udp);
     assert!(trojan_out.tls_settings.skip_cert_verify);
+    assert_eq!(trojan_out.tls_settings.name_cert_verify.as_deref(), Some("cert.example"));
 
     let ss = kernel.providers().proxy_provider("ss-only").unwrap().snapshot();
-    assert_eq!(ss.proxies.len(), 1);
-    let billow_kernel::proxies::Protocol::Shadowsocks(ss_out) = &ss.proxies[0].protocol else {
-        panic!("expected ss");
-    };
-    assert!(ss_out.udp);
-
-    // An unsupported pinned override field is named at load, never ignored.
-    let yaml = format!(
-        "mixed-port: {}\nproxy-providers:\n  sub:\n    type: file\n    path: proxies.yaml\n    override:\n      tfo: true\nrules: ['MATCH,DIRECT']\n",
-        free_port()
-    );
-    let error = billow_kernel::load_config(&yaml, "test.yaml")
-        .err()
-        .expect("override.tfo must fail");
-    assert!(error.to_string().contains("override.tfo"), "{error}");
+    assert_eq!(ss.proxies.iter().map(|proxy| proxy.name.as_str()).collect::<Vec<_>>(), ["JP-1", "HK-1"]);
+    assert_eq!(kernel.group_statuses().into_iter().find(|group| group.name == "Best").unwrap().now, "JP-1");
+    for proxy in &ss.proxies {
+        assert_eq!(proxy.dialer_proxy(), None);
+        let Protocol::Shadowsocks(ss_out) = &proxy.protocol else { panic!("expected ss") };
+        assert!(ss_out.udp && ss_out.udp_over_tcp);
+    }
+    let rates = kernel.providers().proxy_provider("rates").unwrap().snapshot();
+    let Protocol::Hysteria2(outbound) = &rates.proxies[0].protocol else { panic!("expected hysteria2") };
+    assert_eq!((outbound.send_bps, outbound.receive_bps), (250_000, 500_000));
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

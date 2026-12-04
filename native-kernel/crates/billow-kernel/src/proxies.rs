@@ -19,7 +19,7 @@
 //! items are GPL-derived; the rest of this file is original MIT code. See
 //! `native-kernel/THIRD_PARTY_NOTICES.md`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1796,6 +1796,7 @@ fn parse_proxy_list(value: &serde_yaml::Value, importing: bool) -> Result<Vec<Pr
         return Ok(Vec::new());
     }
     let mut proxies: Vec<Proxy> = Vec::with_capacity(seq.len());
+    let mut name_indexes = HashMap::with_capacity(seq.len());
     for (index, item) in seq.iter().enumerate() {
         let mapping = item.as_mapping().ok_or_else(|| {
             ConfigError::InvalidValue(format!("proxies[{index}] must be a mapping"))
@@ -1827,7 +1828,7 @@ fn parse_proxy_list(value: &serde_yaml::Value, importing: bool) -> Result<Vec<Pr
                 proxy.name
             )));
         }
-        if let Some(first) = proxies.iter().position(|p| p.name == proxy.name) {
+        if let Some(first) = name_indexes.insert(proxy.name.clone(), index) {
             return Err(ConfigError::InvalidValue(format!(
                 "proxies[{index}]: duplicate proxy name '{}' (also proxies[{first}])",
                 proxy.name
@@ -1932,8 +1933,8 @@ impl Proxy {
     }
 }
 
-/// Mihomo decodes quoted marks as Go `strconv.ParseInt(text, 0, intBits)`.
-fn parse_direct_routing_mark(text: &str) -> Option<isize> {
+/// Mihomo decodes quoted routing marks as Go `strconv.ParseInt(text, 0, intBits)`.
+pub(crate) fn parse_go_int(text: &str) -> Option<isize> {
     let negative = text.starts_with('-');
     let digits = match text.as_bytes().first() {
         Some(b'+' | b'-') => &text[1..],
@@ -2282,7 +2283,7 @@ impl<'a> Entry<'a> {
         let mark = match self.get("routing-mark") {
             None | Some(serde_yaml::Value::Null) => return Ok(0),
             Some(serde_yaml::Value::Number(value)) => value.as_i64().map(|mark| mark as isize),
-            Some(serde_yaml::Value::String(value)) => parse_direct_routing_mark(value),
+            Some(serde_yaml::Value::String(value)) => parse_go_int(value),
             _ => None,
         };
         // Mihomo passes its signed int to Linux SO_MARK as a 32-bit bitset.

@@ -415,21 +415,20 @@ reason and keeps the previous generation, which is released when the last
 session that used it finishes. Inline provider updates are a timestamp-only
 no-op, as in Mihomo.
 
-Proxy providers: `type: file|http|inline`, `url`/`path`, `header`,
-`filter`/`exclude-filter` (each split on a backtick into multiple Rust regexes;
-look-around/backreferences are rejected), `exclude-type` (`|`-separated, as in
-the pinned schema), `dialer-proxy`, `size-limit`, `interval`, the
-`health-check` fields (`enable`, `url`, `interval`, `timeout`, `lazy`,
-`expected-status`), and `override` with `udp`, `skip-cert-verify`,
-`dialer-proxy`, `additional-prefix`, `additional-suffix` and `proxy-name`.
-Other pinned override fields (`tfo`, `mptcp`, `udp-over-tcp`, `up`/`down`,
-`name-cert-verify`, `interface-name`, `routing-mark`, `ip-version`,
-`override-expr`) are rejected with `override.<field>`; a non-empty
-`age-secret-key` is rejected because age decryption is not implemented. The
-proxies and filters are loaded and exposed; group `use` references and latency
-probing are T23 (see [Proxy groups](#proxy-groups-t23)).
-`Kernel::update_proxy_provider` applies the same
-success-replaces/failure-keeps-old rule.
+Proxy providers support `type: file|http|inline`, `url`, `path`, `header`,
+`dialer-proxy`, `size-limit`, `interval`, and the `health-check` fields.
+`filter` and `exclude-filter` take backtick-separated regular expressions.
+Each `filter` expression contributes its matches in payload order before the
+next expression runs. `exclude-type` takes a `|`-separated list.
+
+`override` supports `tfo`, `mptcp`, `udp`, `udp-over-tcp`, `up`, `down`,
+`skip-cert-verify`, `name-cert-verify`, `interface-name`, `routing-mark`,
+`ip-version`, `dialer-proxy`, `additional-prefix`, `additional-suffix` and
+`proxy-name`. These options use the same protocol and platform behavior as on
+inline nodes. `dialer-proxy: ''` clears the node's hop. `override-expr` and
+`age-secret-key` remain unsupported. Provider nodes are available to group
+`use` and latency probes. Failed provider updates preserve the previous
+snapshot.
 
 `authentication: ["user:pass", ...]` guards the mixed inbound (SOCKS5 RFC 1929
 and HTTP `Proxy-Authorization: Basic`). `tls: {custom-cert: [...], certificate:
