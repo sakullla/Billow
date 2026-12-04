@@ -1280,6 +1280,8 @@ fn vless_reality_authenticates_the_mihomo_peer_and_carries_vision() {
     // XHTTP's rejection case its own OpenSSL listener.
     let xhttp_cover_port = free_port();
     let _xhttp_cover = start_cover(xhttp_cover_port);
+    let trojan_cover_port = free_port();
+    let _trojan_cover = start_cover(trojan_cover_port);
 
     // Fixture key material, used only on loopback.
     let secret = StaticSecret::from([0x29; 32]);
@@ -1295,6 +1297,14 @@ fn vless_reality_authenticates_the_mihomo_peer_and_carries_vision() {
             ", users: [{{username: vision, uuid: {UUID}, flow: xtls-rprx-vision}}, {{username: plain, uuid: {plain_uuid}}}], reality-config: {{dest: '127.0.0.1:{cover_port}', {reality}, short-id: ['0123456789abcdef']}}"
         ),
     );
+    let trojan_port = free_port();
+    listeners.push_str(&listener(
+        "trojan",
+        trojan_port,
+        &format!(
+            ", users: [{{password: \"{TROJAN_PASSWORD}\"}}], reality-config: {{dest: '127.0.0.1:{trojan_cover_port}', {reality}, short-id: ['0123456789abcdef']}}"
+        ),
+    ));
     let xhttp_peers = ["stream-one", "stream-up", "packet-up"].map(|mode| {
         let port = free_port();
         let accepted_ids = if mode == "packet-up" {
@@ -1308,7 +1318,7 @@ fn vless_reality_authenticates_the_mihomo_peer_and_carries_vision() {
         (port, mode)
     });
     let rule = format!(
-        "DST-PORT,{cover_port},DIRECT\n  - DST-PORT,{xhttp_cover_port},DIRECT\n  - NETWORK,udp,DIRECT\n  - MATCH,sink-http"
+        "DST-PORT,{cover_port},DIRECT\n  - DST-PORT,{xhttp_cover_port},DIRECT\n  - DST-PORT,{trojan_cover_port},DIRECT\n  - NETWORK,udp,DIRECT\n  - MATCH,sink-http"
     );
     with_peer_rule("vless-reality", &listeners, &rule, |sink, _mihomo, _| {
         let config = |uuid: &str, flow: &str, short: &str| {
@@ -1331,6 +1341,31 @@ fn vless_reality_authenticates_the_mihomo_peer_and_carries_vision() {
             );
         }
         let udp = UdpEcho::start();
+        let trojan_config = |short: &str| {
+            format!(
+                "  - {{name: p0, type: trojan, server: 127.0.0.1, port: {trojan_port}, password: \"{TROJAN_PASSWORD}\", udp: true, sni: cover.test, skip-cert-verify: true, reality-opts: {{public-key: '{public_key}', short-id: '{short}'}}}}\n"
+            )
+        };
+        let (trojan, _) = start_kernel(&trojan_config("0123456789abcdef"));
+        let marker = "marker-trojan-reality-tcp";
+        let (status, back) = connect(trojan.proxy, &target, marker.as_bytes());
+        assert_eq!(status, "HTTP/1.1 200 Connection Established");
+        expect_marker("trojan-reality", sink, marker);
+        assert!(!back.is_empty(), "Trojan REALITY reply missing");
+        let (_control, relay) = udp_associate(trojan.proxy);
+        let destination = ([127, 0, 0, 1], udp.port).into();
+        let marker = b"marker-trojan-reality-udp";
+        assert_eq!(
+            try_datagram(relay, destination, marker).as_deref(),
+            Some(marker.as_slice())
+        );
+
+        let (wrong_trojan, _) = start_kernel(&trojan_config("00"));
+        let wrong_marker = "marker-trojan-reality-bad-short-id";
+        let (status, _) = connect(wrong_trojan.proxy, &target, wrong_marker.as_bytes());
+        assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
+        assert!(!sink.wait_marker(wrong_marker, Duration::from_millis(300)));
+
         for (port, mode) in xhttp_peers {
             let hop = (mode == "packet-up").then(Socks5Hop::start);
             let chain = if hop.is_some() {

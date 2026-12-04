@@ -132,15 +132,20 @@ async fn send_header(mut stream: BoxStream, header: &[u8]) -> Result<BoxStream, 
 }
 
 /// The TLS layer of the pinned `Trojan.StreamConnContext`: a plain rustls
-/// handshake, or the `shadow-tls-opts` / `jls-opts` camouflage connection when
-/// the configuration selected one (the trojan header then travels inside that
-/// layer's plaintext records). Shared with the UDP association and the native
-/// tests; the WS transport is applied on top of the result.
+/// handshake or the configured REALITY, ShadowTLS or JLS layer. The TCP
+/// and UDP command headers travel in the resulting stream. The WebSocket
+/// transport also uses this wrapper for its supported security modes.
 pub async fn wrap_security(
     stream: BoxStream,
     option: &TrojanOutbound,
     tls: &ClientTls,
 ) -> Result<BoxStream, DialError> {
+    if let Some(reality) = &option.reality {
+        let stream = super::reality::connect(stream, &option.server, &option.tls_settings, reality)
+            .await
+            .map_err(|error| handshake("trojan reality", error))?;
+        return Ok(Box::new(stream));
+    }
     match &option.security {
         TlsSecurity::None => Ok(Box::new(
             tls::wrap_stream(stream, &option.server, &option.tls_settings, tls)

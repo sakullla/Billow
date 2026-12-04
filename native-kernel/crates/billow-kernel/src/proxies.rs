@@ -288,6 +288,7 @@ pub struct TrojanOutbound {
     /// `shadow-tls-opts` / `jls-opts`: the camouflage TLS layer the pinned
     /// `StreamConnContext` selects instead of a plain TLS handshake.
     pub security: TlsSecurity,
+    pub reality: Option<RealitySettings>,
     pub dialer_proxy: Option<String>,
 }
 
@@ -3595,6 +3596,20 @@ fn parse_trojan(entry: &mut Entry<'_>) -> Result<TrojanOutbound, ConfigError> {
     let ss_opts = parse_trojan_ss_opts(entry)?;
     tls_settings.client_fingerprint = entry.client_fingerprint()?;
     let security = parse_tls_security(entry, "")?;
+    let reality = parse_reality(entry, "reality-opts")?;
+    if reality.is_some() {
+        if !matches!(security, TlsSecurity::None) {
+            return Err(
+                entry.invalid("option 'reality-opts' cannot be combined with ShadowTLS or JLS")
+            );
+        }
+        if !matches!(network, TrojanNetwork::Tcp) {
+            return Err(
+                entry.unsupported("option 'reality-opts' requires the Trojan TCP transport")
+            );
+        }
+        validate_reality(entry, "reality-opts", &server, true, &tls_settings)?;
+    }
     if tls_settings.ech.is_some() && !matches!(security, TlsSecurity::None) {
         return Err(entry.unsupported("option 'ech-opts' with ShadowTLS or JLS is not implemented"));
     }
@@ -3639,6 +3654,7 @@ fn parse_trojan(entry: &mut Entry<'_>) -> Result<TrojanOutbound, ConfigError> {
         udp,
         ss_opts,
         security,
+        reality,
         dialer_proxy,
     })
 }

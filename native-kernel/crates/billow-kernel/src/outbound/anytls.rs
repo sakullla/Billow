@@ -16,7 +16,7 @@ use std::io;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -404,6 +404,7 @@ async fn run_session<R, W>(
     mut writer: W,
     mut writes: mpsc::Receiver<WriteCommand>,
     session: Arc<Session>,
+    pool: Weak<AnytlsPool>,
 )
 where
     R: AsyncRead + Unpin,
@@ -411,16 +412,26 @@ where
 {
     let failure = tokio::select! {
         biased;
-        _ = session.shutdown.notified() => return,
+        _ = session.shutdown.notified() => None,
         result = send_frames(&mut writer, &mut writes) =>
-            result.err().unwrap_or_else(writer_closed),
+            Some(result.err().unwrap_or_else(writer_closed)),
         _ = recv_frames(&mut reader, &session) =>
-            io::Error::new(io::ErrorKind::UnexpectedEof, "anytls session closed"),
-        timeout = session.reused_stream_ack_timeout() => timeout,
+            Some(io::Error::new(io::ErrorKind::UnexpectedEof, "anytls session closed")),
+        timeout = session.reused_stream_ack_timeout() => Some(timeout),
     };
     session.closed.store(true, Ordering::Release);
-    for state in session.streams.lock().expect("anytls streams").values() {
-        state.fail(io::Error::new(failure.kind(), failure.to_string()));
+    if let Some(failure) = failure {
+        for state in session.streams.lock().expect("anytls streams").values() {
+            state.fail(io::Error::new(failure.kind(), failure.to_string()));
+        }
+    }
+    if let Some(pool) = pool.upgrade() {
+        // The sweep can stop at the minimum idle count. Remove a terminated
+        // carrier as soon as the worker exits, even when no client redials.
+        pool.idle
+            .lock()
+            .expect("anytls pool")
+            .retain(|entry| !Arc::ptr_eq(&entry.session, &session));
     }
 }
 
@@ -773,11 +784,17 @@ async fn start_session(
         |(generation, route)| (Some(generation), route),
     );
     let session = Arc::new(Session::new(tx, route));
-    tokio::spawn(run_session(reader, writer, rx, session.clone()));
+    let weak_pool = generation.map_or_else(Weak::new, |_| Arc::downgrade(&option.session_pool));
+    tokio::spawn(run_session(
+        reader,
+        writer,
+        rx,
+        session.clone(),
+        weak_pool.clone(),
+    ));
     // Install the return/close hook once the session exists.
     let weak_session = Arc::downgrade(&session);
     let hook: Arc<dyn Fn() + Send + Sync> = if let Some(generation) = generation {
-        let weak_pool = Arc::downgrade(&option.session_pool);
         Arc::new(move || {
             if let Some(session) = weak_session.upgrade() {
                 match weak_pool.upgrade() {
@@ -935,18 +952,39 @@ pub async fn dial_uot(
 mod tests {
     use super::*;
 
-    fn start_mock_session(capacity: usize) -> (Arc<Session>, tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+    fn start_mock_session(
+        capacity: usize,
+        pool: Weak<AnytlsPool>,
+    ) -> (Arc<Session>, tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
         let (client, peer) = tokio::io::duplex(capacity);
         let (reader, writer) = tokio::io::split(client);
         let (tx, rx) = mpsc::channel(1);
         let session = Arc::new(Session::new(tx, Box::default()));
-        let worker = tokio::spawn(run_session(reader, writer, rx, session.clone()));
+        let worker = tokio::spawn(run_session(reader, writer, rx, session.clone(), pool));
         (session, peer, worker)
     }
 
     #[tokio::test(start_paused = true)]
+    async fn closed_idle_carrier_is_evicted_even_with_a_minimum_idle_count() {
+        let pool = AnytlsPool::new(30, 30, 1, false);
+        let (session, peer, worker) = start_mock_session(1024, Arc::downgrade(&pool));
+        let server = ([127, 0, 0, 1], 443).into();
+        pool.put(session.clone(), server, 0);
+        assert_eq!(pool.idle.lock().unwrap().len(), 1);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::task::yield_now().await;
+        assert!(pool.ticker.lock().unwrap().is_none());
+
+        drop(peer);
+        worker.await.unwrap();
+        assert!(session.is_closed());
+        assert!(pool.idle.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn cancelled_partial_open_cannot_return_an_unfinished_carrier_to_the_pool() {
-        let (session, mut peer, worker) = start_mock_session(1);
+        let (session, mut peer, worker) = start_mock_session(1, Weak::new());
         let target = Target { host: "account.test".into(), port: 443 };
         let pending = open_stream(session.clone(), &target);
         assert!(tokio::time::timeout(Duration::from_millis(20), pending).await.is_err());
@@ -981,7 +1019,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn rejected_synack_wakes_the_reader_and_survives_immediate_fin() {
-        let (session, mut peer, worker) = start_mock_session(1024);
+        let (session, mut peer, worker) = start_mock_session(1024, Weak::new());
         let target = Target { host: "example.test".into(), port: 443 };
         let mut stream = open_stream(session.clone(), &target).await.unwrap();
         let mut rejection = frame(CMD_SYNACK, stream.sid, b"destination refused");
@@ -999,7 +1037,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn reused_carrier_expires_only_when_its_v2_open_goes_unacknowledged() {
-        let (session, mut peer, worker) = start_mock_session(1024);
+        let (session, mut peer, worker) = start_mock_session(1024, Weak::new());
         let target = Target { host: "example.test".into(), port: 443 };
         peer.write_all(&frame(CMD_SERVER_SETTINGS, 0, b"v=2")).await.unwrap();
 
@@ -1026,7 +1064,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn slow_receiver_backpressures_the_carrier_and_preserves_bytes() {
-        let (session, mut peer, receiver) = start_mock_session(MAX_FRAME);
+        let (session, mut peer, receiver) = start_mock_session(MAX_FRAME, Weak::new());
         let target = Target { host: "example.test".to_owned(), port: 443 };
         let mut stream = open_stream(session.clone(), &target).await.unwrap();
         let sid = stream.sid;
@@ -1056,7 +1094,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn closing_session_releases_a_reader_waiting_for_the_rest_of_a_frame() {
-        let (session, mut peer, receiver) = start_mock_session(1);
+        let (session, mut peer, receiver) = start_mock_session(1, Weak::new());
         let weak = Arc::downgrade(&session);
         let bytes = frame(CMD_PSH, 1, &[0; 16]);
         peer.write_all(&bytes[..HEADER + 1]).await.unwrap();
@@ -1068,7 +1106,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn slow_carrier_keeps_partial_frames_in_order_and_sends_fin_once() {
-        let (session, mut peer, driver) = start_mock_session(64);
+        let (session, mut peer, driver) = start_mock_session(64, Weak::new());
         let target = Target { host: "example.test".to_owned(), port: 443 };
         let payload: Vec<u8> = (0..(3 * WRITE_FRAME + 20)).map(|i| (i % 251) as u8).collect();
         let sender = async {

@@ -725,6 +725,7 @@
         "shadow-tls-opts (version 1/2 implemented; version 3 rejected by name)",
         "jls-opts (shared T31 JLS client)",
         "client-fingerprint (rustls approximation)",
+        "reality-opts.public-key and short-id (TCP with DNS SNI, including UDP commands)",
         "ech-opts",
         "ws-opts.max-early-data",
         "ws-opts.early-data-header-name",
@@ -735,7 +736,7 @@
       "udp": "implemented: command 3 over TLS with `addr|length|CRLF|payload` frames; the server connection is established through the `dialer-proxy` chain exactly like TCP (one socks5 hop)",
       "ssOptsCipherNamedRejections": "Pinned `core.PickCipher` accepts 21 method names for `ss-opts.method`: the five implemented AEADs, `chacha8-ietf-poly1305`, `xchacha8-ietf-poly1305`, `aes-128/192/256-ccm`, the ten shadowstream ciphers and the `DUMMY` passthrough. The other 16 are rejected by name: chacha8-ietf-poly1305, xchacha8-ietf-poly1305, aes-128/192/256-ccm, shadowstream (aes-128/192/256-ctr, aes-128/192/256-cfb, rc4-md5, chacha20-ietf, xchacha20, chacha20) and `DUMMY` (case-insensitive). `core.PickCipher` also rejects rabbit128-poly1305, aes-128/256-gcm-siv, aegis-128l, aegis-256, aez-384, deoxys-ii-256-128, lea-128/192/256-gcm, ascon128 and ascon128a (`mihomo -t` reports `cipher not supported` for each), as well as `none` and the six 2022-blake3-* methods; this kernel rejects those too. The full value matrix is in evidence/t28-option-parity.{md,json}.",
       "notImplemented": [
-        "reality-opts",
+        "reality-opts with gRPC or WebSocket, hybrid X25519MLKEM768, or certificate pins, name verification or client certificates",
         "restls-opts",
         "ech-opts with ShadowTLS or JLS",
         "network: grpc with ShadowTLS or JLS"
@@ -760,10 +761,12 @@
         "tool/kernel-compat/evidence/2026-12-04-ech-client.json",
         "src/outbound/ws.rs::tests::upgrade_sends_each_prefix_byte_once_and_keeps_coalesced_payload",
         "tests/mihomo_peers.rs::grpc_carries_tcp_and_udp_through_mihomo_and_honors_pool_limits",
-        "src/outbound/grpc.rs::tests::fragmented_messages_obey_flow_control_and_idle_carriers_are_released"
+        "src/outbound/grpc.rs::tests::fragmented_messages_obey_flow_control_and_idle_carriers_are_released",
+        "tests/mihomo_peers.rs::vless_reality_authenticates_the_mihomo_peer_and_carries_vision",
+        "tool/kernel-performance/evidence/2026-12-05-trojan-reality.json"
       ],
       "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). T33: shadow-tls-opts/jls-opts reuse the T31 anytls security layer (parse_tls_security, shadow_tls::wrap, tls_io::connect_jls) and are verified against the pinned trojan listener with jls-config and shadow-tls; client-fingerprint is the T30 rustls approximation. ECH cannot be combined with ShadowTLS or JLS.",
-      "reason": "T28 adds `ss-opts` (a bare Shadowsocks AEAD layer over the TLS/WS stream, method/password validated; AES-128-GCM, AES-192-GCM, AES-256-GCM, CHACHA20-IETF-POLY1305 and XCHACHA20-IETF-POLY1305 are implemented). The other 16 names `core.PickCipher` accepts, including `DUMMY`, are rejected by name and enumerated in evidence/t28-option-parity.{md,json}; the 12 legacy AEAD names it no longer accepts are rejected by both engines. The remaining named gaps are the uTLS fingerprint, ECH/REALITY/ShadowTLS/Restls/JLS handshakes and the gRPC transport."
+      "reason": "TCP, WebSocket and gRPC carry Trojan commands. TCP also uses REALITY with destination authentication shared by the TCP and UDP paths. The pinned peer fixtures verify authenticated payloads and a wrong short ID before forwarding. The enabled ss-opts cipher matrix is recorded in evidence/t28-option-parity.{md,json}."
     },
     "vless": {
       "status": "implemented",
@@ -908,10 +911,11 @@
         "tests/mihomo_peers.rs::anytls_over_shadow_tls_v1_reaches_the_receiving_side_through_mihomo",
         "tests/mihomo_peers.rs::anytls_over_shadow_tls_v1_with_a_wrong_anytls_password_never_reaches_the_sink",
         "tests/mihomo_peers.rs::anytls_over_shadow_tls_v2_reaches_the_receiving_side_through_mihomo",
-        "src/outbound/shadow_tls.rs::tests::framing_prefixes_the_hmac_and_uses_application_data_records",
-        "tool/kernel-compat/evidence/2026-12-04-ech-client.json"
+        "tool/kernel-compat/evidence/2026-12-04-ech-client.json",
+        "src/outbound/anytls.rs::tests::closed_idle_carrier_is_evicted_even_with_a_minimum_idle_count",
+        "tool/kernel-performance/evidence/2026-12-05-anytls-reuse-recovery.json"
       ],
-      "notes": "Session reuse follows the pinned `anytls/session.Client`: idle sessions are pooled per outbound, `disable-reuse` closes a session when its stream ends, `min-idle-session`/`idle-session-timeout` bound the sweep, a background ticker runs every `idle-session-check-interval` (started on the first pooled session, aborted with the pool), and intervals/timeouts `<= 5s` are normalised to the pinned 30s. `client-metadata` is sent in the settings frame. A UoT association is opened per destination (the pinned `ListenPacketContext` shape) and its AnyTLS server connection honours the same single-socks5 `dialer-proxy` hop as TCP. `shadow-tls-opts`/`restls-opts`/`jls-opts` remain named rejections: rustls cannot set the uTLS session id / rewrite the ClientHello+ServerHello random those modes need. `client-fingerprint` is applied as the closest rustls profile (browser key-exchange list); extension order/ciphers are not reproduced, so the 4 family rows are approximations counted as residuals, never byte parity. BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). ECH cannot be combined with ShadowTLS or JLS.",
+      "notes": "Idle sessions are pooled per outbound and dialer route. disable-reuse closes the carrier when its stream ends. The sweep uses min-idle-session and idle-session-timeout, and a closed carrier removes itself from the pool even at the minimum count. Intervals and timeouts at or below 5 seconds normalise to 30 seconds. A v2 peer has 3 seconds to acknowledge a stream on a reused carrier. The settings frame carries client-metadata. SOCKS5 UDP uses one addressed UoT association per selected outbound and sends the source address in each reply. BasicOption stream socket settings and the selected dialer-proxy apply when establishing the connection.",
       "security": "implemented for jls-opts and shadow-tls-opts versions 1 and 2: the JLS ClientHello/ServerHello random is sealed and verified over a TCP rustls session built from the recorded-random provider (`src/outbound/jls.rs::tcp_client`, `src/outbound/tls_io.rs`), ShadowTLS v1 runs the TLS 1.2 camouflage handshake and then hands the raw stream back (pinned `serverV1` splices raw traffic), and ShadowTLS v2 frames `HMAC-SHA1(read bytes)[..8]` inside the first TLS application-data record with TLS 1.3 session tickets disabled so the pinned server's write hash boundary matches. All three are verified end to end against the pinned anytls listener (`jls-config`/`shadow-tls` inbound blocks). ShadowTLS v3 stays a named rejection: the account lives in the ClientHello session id and the post-handshake records chain HMAC/kdf state, but rustls generates the session id internally (rewriting it invalidates the transcript). Restls stays a named rejection because it rewrites TLS handshake bytes rustls has already authenticated."
     },
     "vmess": {

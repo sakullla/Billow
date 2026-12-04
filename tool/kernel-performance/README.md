@@ -52,6 +52,8 @@ sudo unshare -n python3 tool/kernel-performance/tls-wan.py <Billow候选> <Rust-
 
 AnyTLS 复用故障实验只丢弃一条已缓存 TCP 连接双向的包，节点仍能接收新连接。旧 Billow 等到客户端 12 秒超时，旧连接仍在。修复版在 3.01 秒结束受影响的请求并回收旧连接，后续请求通过新连接完成并通过载荷校验。连续六轮资源回收对照中，本地 FIN 修复前有两轮分别耗时 33.99 秒和 35.07 秒，修复后六轮均在 6.71–11.33 秒内清空连接并回到初始文件描述符数。修复后 1,440 个请求有两次在源站 TLS 握手阶段提前结束。 [复用与回收记录](evidence/2026-12-05-anytls-reuse-recovery.json)
 
+带 `--rounds 3 --protocols trojan-reality --profiles local high-rtt` 可复跑 Trojan Reality 对照。200 ms RTT 下两侧各完成 3 次 8 MiB 下载和 24 次短请求，载荷校验全部通过。Billow 与 Mihomo 的下载吞吐中位数分别为 1.681 和 1.687 MiB/s，进程峰值 RSS 分别为 14.37 和 38.83 MiB。 [Trojan Reality 逐轮数据](evidence/2026-12-05-trojan-reality.json)
+
 ## Windows x64 实测基线
 
 2026-11-29 12:31 开始，Windows `10.0.26300`，Intel i7-9700F，Node `v26.4.0`。采样机有常规后台负载。本工具在独立临时目录及回环端口逐个运行三个发布内核，和编译、差分任务错开。三个内核各三轮，54 次长传输和 270 次在载荷窗口内重叠的短请求均通过载荷及出口检查。27 次上传均记录到接收端载荷的块间停顿。九次出站中断均观测到截断、拒绝和恢复，27 次无效配置重载均保留旧出口。采样进程已全部退出。[v2 原始数据和二进制 SHA-256](evidence/windows-loopback-baseline-v2.json)

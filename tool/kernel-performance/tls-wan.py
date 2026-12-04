@@ -237,22 +237,33 @@ def endpoint_configs(peer_ports, cover, certificate, key):
         return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
     reality, anytls = (peer_ports[name] for name in ("reality-vision", "anytls"))
-    return [
+    server_reality = {"dest": f"127.0.0.1:{cover}", "private-key": encode(private),
+                      "server-names": ["cover.test"], "short-id": [SHORT_ID]}
+    client_reality = {"public-key": encode(public), "short-id": SHORT_ID}
+    listeners = [
         {"name": "reality-peer", "type": "vless", "listen": PEER_ADDRESS, "port": reality,
          "users": [{"username": "test", "uuid": VLESS_ID, "flow": "xtls-rprx-vision"}],
-         "reality-config": {"dest": f"127.0.0.1:{cover}", "private-key": encode(private),
-                            "server-names": ["cover.test"], "short-id": [SHORT_ID]}},
+         "reality-config": server_reality},
         {"name": "anytls-peer", "type": "anytls", "listen": PEER_ADDRESS, "port": anytls,
          "users": {"test": PASSWORD}, "certificate": certificate.read_text(),
          "private-key": key.read_text()},
-    ], {
+    ]
+    nodes = {
         "reality-vision": {"name": "node", "type": "vless", "server": PEER_ADDRESS, "port": reality,
                            "uuid": VLESS_ID, "flow": "xtls-rprx-vision", "tls": True,
                            "servername": "cover.test", "client-fingerprint": "chrome",
-                           "reality-opts": {"public-key": encode(public), "short-id": SHORT_ID}},
+                           "reality-opts": client_reality},
         "anytls": {"name": "node", "type": "anytls", "server": PEER_ADDRESS, "port": anytls,
                    "password": PASSWORD, "sni": "localhost", "skip-cert-verify": True},
     }
+    if "trojan-reality" in peer_ports:
+        trojan = peer_ports["trojan-reality"]
+        listeners.append({"name": "trojan-peer", "type": "trojan", "listen": PEER_ADDRESS, "port": trojan,
+                          "users": [{"password": PASSWORD}], "reality-config": server_reality})
+        nodes["trojan-reality"] = {"name": "node", "type": "trojan", "server": PEER_ADDRESS, "port": trojan,
+                                  "password": PASSWORD, "sni": "cover.test", "client-fingerprint": "chrome",
+                                  "reality-opts": client_reality}
+    return listeners, nodes
 
 
 def main():
@@ -261,7 +272,7 @@ def main():
         parser.add_argument(name, type=lambda path: Path(path).resolve(strict=True))
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--profiles", nargs="+", choices=PROFILES, default=list(PROFILES))
-    parser.add_argument("--protocols", nargs="+", choices=("reality-vision", "anytls"),
+    parser.add_argument("--protocols", nargs="+", choices=("reality-vision", "anytls", "trojan-reality"),
                         default=["reality-vision", "anytls"])
     args = parser.parse_args()
     if (sys.platform != "linux"
@@ -316,7 +327,7 @@ def measure_all(args, work, cert, key, origin, context, engines, digest, rows, u
     def config(mixed, level, rules, **extra):
         return {"mixed-port": mixed, "log-level": level, "rules": rules, **extra}
 
-    ports = {name: port() for name in ("reality-vision", "anytls")}
+    ports = {name: port() for name in dict.fromkeys(("reality-vision", "anytls", *args.protocols))}
     cover, peer_mixed, mixed = port(), port(), port()
     endpoints, nodes = endpoint_configs(ports, cover, cert, key)
     peer_home = work / "peer"
