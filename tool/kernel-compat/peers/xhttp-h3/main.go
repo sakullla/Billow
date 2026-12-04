@@ -46,7 +46,7 @@ func main() {
 		log.Fatal(err)
 	}
 	traced := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		log.Printf("%s %s", r.Proto, r.Method)
+		log.Printf("%s %s %s", r.Proto, r.Method, r.RemoteAddr)
 		handler.ServeHTTP(w, r)
 	})
 	udp, err := net.ListenPacket("udp4", addr)

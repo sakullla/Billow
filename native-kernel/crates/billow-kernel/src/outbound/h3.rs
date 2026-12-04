@@ -22,6 +22,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
 
@@ -143,17 +144,41 @@ impl Session {
             .close(quinn::VarInt::from_u32(code), reason.as_bytes());
     }
 
+    pub(super) fn take_peer_control(&mut self) -> RecvStream {
+        // open_with_settings retains the peer control stream last.
+        self.server_streams
+            .pop()
+            .expect("HTTP/3 peer control stream")
+    }
+
     /// Open one request stream and write its HEADERS frame. The caller owns the
     /// receive half, which carries the response and any DATA frames (capsules).
     pub async fn open_request(
         &self,
         headers: &[(&str, &str)],
     ) -> io::Result<(SendStream, RecvStream)> {
-        let (mut send, recv) = self
+        self.open_request_with_limit(headers, None).await
+    }
+
+    pub(super) async fn open_request_with_limit(
+        &self,
+        headers: &[(&str, &str)],
+        goaway: Option<&AtomicU64>,
+    ) -> io::Result<(SendStream, RecvStream)> {
+        let (mut send, mut recv) = self
             .connection
             .open_bi()
             .await
             .map_err(|e| io::Error::other(format!("open request stream: {e}")))?;
+        if goaway.is_some_and(|limit| u64::from(send.id()) >= limit.load(Ordering::Acquire)) {
+            let cancelled = quinn::VarInt::from_u32(0x10c); // H3_REQUEST_CANCELLED
+            let _ = send.reset(cancelled);
+            let _ = recv.stop(cancelled);
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "HTTP/3 server is draining",
+            ));
+        }
         let block = encode_field_section(headers);
         let mut frame = Vec::with_capacity(block.len() + 10);
         encode_varint(0x01, &mut frame); // HEADERS

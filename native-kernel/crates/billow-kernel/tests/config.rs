@@ -919,8 +919,10 @@ fn every_unimplemented_proxy_option_is_rejected_with_its_field() {
         assert!(e.starts_with("unsupported"), "{kind}/{key}: {e}");
         assert!(e.contains(&format!("option '{key}'")), "{kind}/{key}: {e}");
     }
-    let xhttp = proxy_err("proxies:\n  - {name: v, type: vless, server: x, port: 1, uuid: 9d0cb9d0964f4ef6897d6c6b3ccf9e68, network: xhttp, xhttp-opts: {reuse-settings: {max-connections: '2'}}}\nrules: ['MATCH,v']\n");
-    assert!(xhttp.starts_with("unsupported") && xhttp.contains("option 'xhttp-opts.reuse-settings'"), "{xhttp}");
+    let xhttp = |reuse| proxy_err(&format!("proxies:\n  - {{name: v, type: vless, server: x, port: 1, uuid: 9d0cb9d0964f4ef6897d6c6b3ccf9e68, network: xhttp, xhttp-opts: {{reuse-settings: {{{reuse}}}}}}}\nrules: ['MATCH,v']\n"));
+    assert_eq!(xhttp("max-connections: '2-4', max-concurrency: 8, h-keep-alive-period: -1"), "ok");
+    assert!(xhttp("max-connections: '4-2'").contains("option 'xhttp-opts.reuse-settings.max-connections'"));
+    assert!(xhttp("unknown: 1").contains("option 'xhttp-opts.reuse-settings.unknown'"));
     // The no-op form of a boolean states what the kernel already does.
     for (kind, base, option) in [
         ("socks5", "server: 127.0.0.1, port: 1", "udp: false"),

@@ -1063,6 +1063,11 @@ impl Inner {
                 crate::proxies::Protocol::Snell(option) => {
                     if let Some(config) = &option.v6 { config.invalidate(); }
                 }
+                crate::proxies::Protocol::Vless(option) => match &option.network {
+                    crate::proxies::VlessNetwork::Xhttp(settings) => settings.invalidate_pools(),
+                    crate::proxies::VlessNetwork::Grpc(settings) => settings.pool.invalidate(),
+                    _ => {}
+                },
                 _ => {
                     if let Some(config) = proxy.protocol.grpc() { config.pool.invalidate(); }
                 }

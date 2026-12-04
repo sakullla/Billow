@@ -1239,10 +1239,25 @@ path, headers, server, port and ordinary TLS options for `stream-up`
 or `packet-up`. Imported share links may retain an `extra` block. Mihomo
 and Billow accept that block without applying it.
 
-XMUX (`reuse-settings`), custom session alphabets, tokenish padding and
-additional XHTTP security combinations remain pending. HTTP/3 reuses its
-QUIC connection across requests in one XHTTP session and releases it when
-the tunnel ends.
+Set `xhttp-opts.reuse-settings: {}` to enable XMUX. Configure
+`max-connections`, `max-concurrency`, `c-max-reuse-times`,
+`h-max-request-times` and `h-max-reusable-secs` with an integer or range.
+The request budget counts XHTTP session checkouts, including a packet-up
+session that sends multiple POSTs. `h-keep-alive-period` sets the HTTP/2
+or QUIC keepalive interval in seconds. Zero uses the protocol default,
+and a negative value disables it. Separate download endpoints can set
+their own `reuse-settings`.
+
+HTTP/2 and HTTP/3 can share an active connection across sessions.
+HTTP/1.1 reuses an idle connection after both sides finish the HTTP
+message. Each pool respects the route and TLS trust context and evicts
+idle connections after 30 seconds. Reaching a reuse or lifetime limit
+drains the connection as the current sessions finish. When a carrier
+cannot accept another session, the client can open a new carrier even
+after reaching the configured connection target.
+
+Custom session alphabets, tokenish padding and additional XHTTP
+security combinations remain pending.
 
 ### gRPC transport
 

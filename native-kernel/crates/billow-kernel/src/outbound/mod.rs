@@ -16,7 +16,7 @@ pub mod easytier;
 pub mod gost_relay;
 pub(crate) mod grpc;
 mod h2_stream;
-mod xhttp;
+pub(crate) mod xhttp;
 pub mod h3;
 pub mod http;
 pub(crate) mod http_mask;

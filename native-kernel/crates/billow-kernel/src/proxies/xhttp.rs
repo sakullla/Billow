@@ -1,10 +1,14 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use http::{HeaderMap, HeaderValue, Method, header::HeaderName, uri::Authority};
 use rand::Rng;
 use serde_yaml::{Mapping, Value};
 
-use super::{ConfigError, Entry, TlsSettings, block_bool, block_string, reject_block_keys};
+use super::{
+    ConfigError, Entry, TlsSettings, block_bool, block_int, block_string, reject_block_keys,
+};
+use crate::outbound::xhttp::Pool;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -58,6 +62,19 @@ impl Range {
     pub(crate) fn sample(self) -> usize {
         rand::thread_rng().gen_range(self.0..=self.1)
     }
+
+    pub(crate) fn sample_limit(self) -> Option<usize> {
+        (self.1 != 0).then(|| self.sample())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReuseLimits {
+    pub(crate) max_concurrency: Range,
+    pub(crate) max_connections: Range,
+    pub(crate) max_reuses: Range,
+    pub(crate) max_requests: Range,
+    pub(crate) max_age: Range,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +83,22 @@ pub(crate) struct RequestSettings {
     pub(crate) authority: Authority,
     pub(crate) path: String,
     pub(crate) headers: HeaderMap,
+    pub(crate) pool: Option<Arc<Pool>>,
+    keep_alive: i64,
+}
+
+impl RequestSettings {
+    pub(crate) fn keep_alive(&self) -> Option<Duration> {
+        match self.keep_alive {
+            0 => match self.version {
+                HttpVersion::H1 => None,
+                HttpVersion::H2 => Some(Duration::from_secs(45)),
+                HttpVersion::H3 => Some(Duration::from_secs(10)),
+            },
+            seconds if seconds < 0 => None,
+            seconds => Some(Duration::from_secs(seconds as u64)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,7 +139,18 @@ impl XhttpSettings {
     }
 
     pub(crate) fn needs_transport_dial(&self) -> bool {
-        self.needs_split() || self.uses_quic()
+        self.needs_split() || self.uses_quic() || self.request.pool.is_some()
+    }
+
+    #[cfg(feature = "device-vpn")]
+    pub(crate) fn invalidate_pools(&self) {
+        for request in std::iter::once(&self.request)
+            .chain(self.download.as_ref().map(|download| &download.request))
+        {
+            if let Some(pool) = &request.pool {
+                pool.invalidate();
+            }
+        }
     }
 
     pub(crate) fn download_request(&self) -> &RequestSettings {
@@ -158,6 +202,7 @@ impl Entry<'_> {
                 "sc-max-each-post-bytes",
                 "sc-min-posts-interval-ms",
                 "download-settings",
+                "reuse-settings",
             ],
         )?;
         let version = http_version(self, tls, tls_enabled, "alpn")?;
@@ -201,11 +246,14 @@ impl Entry<'_> {
         };
         let path_meta = matches!(session, Placement::Path) || matches!(seq, Placement::Path);
         let host = get("host")?;
+        let (pool, keep_alive) = reuse_settings(self, OPT, block, 0)?;
         let request = RequestSettings {
             version,
             authority: authority(self, OPT, &host, server, tls.sni.as_deref())?,
             path: path(get("path")?, path_meta),
             headers: headers(self, OPT, block)?.unwrap_or_default(),
+            pool,
+            keep_alive,
         };
         let download = match block.get("download-settings") {
             None | Some(Value::Null) => None,
@@ -347,6 +395,7 @@ impl Entry<'_> {
                 "private-key",
                 "client-fingerprint",
                 "ech-opts",
+                "reuse-settings",
             ],
         )?;
         let has = |key: &str| block.get(key).is_some_and(|value| !value.is_null());
@@ -399,6 +448,7 @@ impl Entry<'_> {
             tls.client_fingerprint = entry.client_fingerprint()?;
         }
         let host = entry.string("host")?.unwrap_or_else(|| upload_host.into());
+        let (pool, keep_alive) = reuse_settings(self, OPT, block, upload.keep_alive)?;
         let request = RequestSettings {
             version,
             authority: authority(self, OPT, &host, &server, tls.sni.as_deref())?,
@@ -407,6 +457,8 @@ impl Entry<'_> {
                 .map(|value| path(value, path_meta))
                 .unwrap_or_else(|| upload.path.clone()),
             headers: headers(self, OPT, block)?.unwrap_or_else(|| upload.headers.clone()),
+            pool,
+            keep_alive,
         };
         Ok(DownloadSettings {
             request,
@@ -415,6 +467,62 @@ impl Entry<'_> {
             tls: use_tls.then_some(tls),
         })
     }
+}
+
+fn reuse_settings(
+    entry: &Entry<'_>,
+    base: &str,
+    block: &Mapping,
+    inherited_keep_alive: i64,
+) -> Result<(Option<Arc<Pool>>, i64), ConfigError> {
+    let Some(value) = block.get("reuse-settings").filter(|value| !value.is_null()) else {
+        return Ok((None, inherited_keep_alive));
+    };
+    let option = format!("{base}.reuse-settings");
+    let block = value
+        .as_mapping()
+        .ok_or_else(|| entry.invalid(format!("option '{option}' must be a mapping")))?;
+    reject_block_keys(
+        entry,
+        &option,
+        block,
+        &[
+            "max-concurrency",
+            "max-connections",
+            "c-max-reuse-times",
+            "h-max-request-times",
+            "h-max-reusable-secs",
+            "h-keep-alive-period",
+        ],
+    )?;
+    let range = |key| {
+        let value = match block.get(key) {
+            Some(Value::Number(value)) => value.to_string(),
+            _ => block_string(entry, &option, block, key)?,
+        };
+        let value = default(value.trim().into(), "0");
+        let (low, high) = value.split_once('-').unwrap_or((&value, &value));
+        match (low.trim().parse::<u32>(), high.trim().parse::<u32>()) {
+            (Ok(low), Ok(high)) if low <= high => Ok(Range(low as usize, high as usize)),
+            _ => Err(entry.invalid(format!(
+                "option '{option}.{key}' must be a nonnegative integer or range"
+            ))),
+        }
+    };
+    let limits = ReuseLimits {
+        max_concurrency: range("max-concurrency")?,
+        max_connections: range("max-connections")?,
+        max_reuses: range("c-max-reuse-times")?,
+        max_requests: range("h-max-request-times")?,
+        max_age: range("h-max-reusable-secs")?,
+    };
+    let keep_alive = block_int(entry, &option, block, "h-keep-alive-period")?;
+    if keep_alive > i64::from(u32::MAX) {
+        return Err(entry.invalid(format!(
+            "option '{option}.h-keep-alive-period' is too large"
+        )));
+    }
+    Ok((Some(Arc::new(Pool::new(limits))), keep_alive))
 }
 
 fn default(value: String, fallback: &str) -> String {

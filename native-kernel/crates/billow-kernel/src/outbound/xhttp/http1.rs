@@ -3,6 +3,7 @@
 use std::future::{Future, poll_fn};
 use std::io::{self, Write};
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 
 use bytes::Bytes;
@@ -11,7 +12,7 @@ use tokio::io::{
     AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, ReadBuf, ReadHalf, WriteHalf,
 };
 
-use super::{BoxStream, PROTOCOL};
+use super::{BoxStream, PROTOCOL, reuse::Lease};
 
 const HEAD_LIMIT: usize = 32 * 1024;
 const CHUNK_LINE_LIMIT: usize = 1024;
@@ -19,7 +20,100 @@ const CHUNK_LINE_LIMIT: usize = 1024;
 pub(in crate::outbound) type Redial =
     Box<dyn Fn() -> Pin<Box<dyn Future<Output = io::Result<BoxStream>> + Send>> + Send + Sync>;
 
-pub(super) type StreamReader = Reader<ReadHalf<BoxStream>>;
+pub(super) struct StreamReader {
+    reader: Option<Reader<ReadHalf<BoxStream>>>,
+    restore: Option<Arc<Restore>>,
+}
+
+impl StreamReader {
+    fn new(reader: Reader<ReadHalf<BoxStream>>, restore: Option<Arc<Restore>>) -> Self {
+        Self {
+            reader: Some(reader),
+            restore,
+        }
+    }
+
+    pub(super) async fn drain(&mut self) -> io::Result<()> {
+        self.reader.as_mut().expect("HTTP/1.1 reader").drain().await
+    }
+}
+
+impl AsyncRead for StreamReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(self.reader.as_mut().expect("HTTP/1.1 reader")).poll_read(cx, buf)
+    }
+}
+
+impl Drop for StreamReader {
+    fn drop(&mut self) {
+        if let (Some(restore), Some(reader)) = (&self.restore, self.reader.take()) {
+            if reader.can_reuse() {
+                restore.complete(|parts| parts.read = Some(reader.io.into_inner()));
+            }
+        }
+    }
+}
+
+pub(super) struct StreamWriter {
+    writer: WriteHalf<BoxStream>,
+    restore: Option<Arc<Restore>>,
+}
+
+// Each half is returned only after reaching the HTTP message boundary. An
+// interrupted body drops its half and the unfinished connection is discarded.
+struct Restore {
+    lease: Arc<Lease>,
+    parts: Mutex<Parts>,
+}
+
+#[derive(Default)]
+struct Parts {
+    read: Option<ReadHalf<BoxStream>>,
+    write: Option<WriteHalf<BoxStream>>,
+}
+
+impl Restore {
+    fn new(lease: Arc<Lease>) -> Self {
+        Self {
+            lease,
+            parts: Mutex::default(),
+        }
+    }
+
+    fn complete(&self, update: impl FnOnce(&mut Parts)) {
+        let stream = {
+            let mut parts = self.parts.lock().expect("HTTP/1.1 connection parts");
+            update(&mut parts);
+            if parts.read.is_none() || parts.write.is_none() {
+                return;
+            }
+            parts
+                .read
+                .take()
+                .unwrap()
+                .unsplit(parts.write.take().unwrap())
+        };
+        self.lease.return_http1(stream);
+    }
+}
+
+pub(super) async fn idle(stream: &mut BoxStream) -> bool {
+    // A healthy idle socket has no buffered data, EOF or transport error.
+    poll_fn(|cx| {
+        let mut byte = [0; 1];
+        let mut probe = ReadBuf::new(&mut byte);
+        Poll::Ready(
+            Pin::new(&mut *stream)
+                .poll_read(cx, &mut probe)
+                .is_pending(),
+        )
+    })
+    .await
+}
 
 enum Framing {
     Empty,
@@ -66,29 +160,48 @@ async fn send_head(
 pub(super) async fn download(
     mut stream: BoxStream,
     request: Request<()>,
+    lease: Option<Arc<Lease>>,
 ) -> io::Result<StreamReader> {
     send_head(&mut stream, request, Framing::Empty).await?;
     stream.flush().await?;
-    Ok(Reader::new(tokio::io::split(stream).0))
+    let (read, write) = tokio::io::split(stream);
+    let restore = lease.map(|lease| {
+        let restore = Arc::new(Restore::new(lease));
+        restore.complete(|parts| parts.write = Some(write));
+        restore
+    });
+    Ok(StreamReader::new(Reader::new(read), restore))
 }
 
 pub(super) async fn stream(
     mut stream: BoxStream,
     request: Request<()>,
-) -> io::Result<(StreamReader, WriteHalf<BoxStream>)> {
+    lease: Option<Arc<Lease>>,
+) -> io::Result<(StreamReader, StreamWriter)> {
     let head_only = request.method() == http::Method::HEAD;
     send_head(&mut stream, request, Framing::Chunked).await?;
     stream.flush().await?;
     let (read, write) = tokio::io::split(stream);
     let mut reply = Reader::new(read);
     reply.begin_response(head_only);
-    Ok((reply, write))
+    let restore = lease.map(|lease| Arc::new(Restore::new(lease)));
+    Ok((
+        StreamReader::new(reply, restore.clone()),
+        StreamWriter {
+            writer: write,
+            restore,
+        },
+    ))
 }
 
 pub(super) async fn send_chunks(
     mut input: tokio::io::DuplexStream,
-    mut writer: WriteHalf<BoxStream>,
+    output: StreamWriter,
 ) -> io::Result<()> {
+    let StreamWriter {
+        mut writer,
+        restore,
+    } = output;
     // Six bytes suffice for a four-digit length and CRLF. Putting the
     // framing in the same buffer avoids separate writes for one chunk.
     let mut frame = vec![0u8; 6 + 8192 + 2];
@@ -96,7 +209,11 @@ pub(super) async fn send_chunks(
         let count = input.read(&mut frame[6..6 + 8192]).await?;
         if count == 0 {
             writer.write_all(b"0\r\n\r\n").await?;
-            return writer.flush().await;
+            writer.flush().await?;
+            if let Some(restore) = restore {
+                restore.complete(|parts| parts.write = Some(writer));
+            }
+            return Ok(());
         }
         let digits = ((usize::BITS - count.leading_zeros()) as usize).div_ceil(4);
         let start = 4 - digits;
@@ -109,34 +226,54 @@ pub(super) async fn send_chunks(
 }
 
 pub(super) struct PacketSender {
-    connection: Reader<BoxStream>,
+    connection: Option<Reader<BoxStream>>,
     redial: Redial,
+    lease: Option<Arc<Lease>>,
     used: bool,
 }
 
 impl PacketSender {
-    pub(super) fn new(stream: BoxStream, redial: Redial) -> Self {
+    pub(super) fn new(stream: BoxStream, redial: Redial, lease: Option<Arc<Lease>>) -> Self {
         Self {
-            connection: Reader::new(stream),
+            connection: Some(Reader::new(stream)),
             redial,
+            lease,
             used: false,
         }
     }
 
     pub(super) async fn send(&mut self, request: Request<()>, data: Bytes) -> io::Result<()> {
-        if self.used && !self.connection.available_for_request().await {
-            self.connection = Reader::new((self.redial)().await?);
+        let connection = self
+            .connection
+            .as_mut()
+            .expect("HTTP/1.1 packet connection");
+        if self.used && !connection.available_for_request().await {
+            // Retire the closed carrier. The replacement belongs to this
+            // upload until all of its outstanding data has been sent.
+            if let Some(lease) = self.lease.take() {
+                lease.retire();
+            }
+            *connection = Reader::new((self.redial)().await?);
         }
-        let head_only = request.method() == http::Method::HEAD;
-        let stream = self.connection.io.get_mut();
+        connection.begin_response(request.method() == http::Method::HEAD);
+        let stream = connection.io.get_mut();
         send_head(stream, request, Framing::Length(data.len())).await?;
         stream.write_all(&data).await?;
         stream.flush().await?;
         // After a write, a connection error may mean the server already saw
         // this sequence number. Never replay that request on a new connection.
-        self.connection.begin_response(head_only);
         self.used = true;
-        self.connection.drain().await
+        connection.drain().await
+    }
+}
+
+impl Drop for PacketSender {
+    fn drop(&mut self) {
+        if let (Some(lease), Some(connection)) = (&self.lease, self.connection.take()) {
+            if connection.can_reuse() {
+                lease.return_http1(connection.io.into_inner());
+            }
+        }
     }
 }
 
@@ -180,8 +317,12 @@ impl<R: AsyncRead + Unpin> Reader<R> {
         self.head_only = head_only;
     }
 
+    fn can_reuse(&self) -> bool {
+        self.keep_alive && matches!(self.phase, Phase::Eof) && self.io.buffer().is_empty()
+    }
+
     async fn available_for_request(&mut self) -> bool {
-        if !self.keep_alive || !matches!(self.phase, Phase::Eof) {
+        if !self.can_reuse() {
             return false;
         }
         // EOF or unsolicited bytes on an idle HTTP/1.1 connection make it

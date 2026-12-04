@@ -24,6 +24,7 @@ use crate::proxies::{GrpcSettings, Proxy, TlsSettings};
 
 use super::{
     connect_tcp, connect_via_hops, handshake,
+    h2_stream::{self, ReadClock},
     quic::DialRoute,
     tls::{self, ClientTls},
     BoxStream, DialError, DialSetup, Target,
@@ -227,25 +228,11 @@ async fn carrier(
                 }
             }
         };
-        let keepalive = async {
-            let (Some(ping), Some(last_read)) = (ping.as_mut(), last_read) else {
-                return std::future::pending::<()>().await;
-            };
-            let interval = Duration::from_secs(ping_interval);
-            loop {
-                let elapsed = last_read.lock().unwrap().elapsed();
-                if elapsed < interval {
-                    time::sleep(interval - elapsed).await;
-                    continue;
-                }
-                if !matches!(
-                    time::timeout(Duration::from_secs(15), ping.ping(h2::Ping::opaque())).await,
-                    Ok(Ok(_))
-                ) {
-                    return;
-                }
-            }
-        };
+        let keepalive = h2_stream::keep_alive(
+            ping.as_mut(),
+            last_read,
+            Duration::from_secs(ping_interval),
+        );
         tokio::select! {
             _ = connection => {},
             _ = idle => {},
@@ -265,46 +252,6 @@ async fn carrier(
         server: peer,
         activity,
     }))
-}
-
-/// Read-idle pings run only when configured. Tracking the underlay also counts
-/// SETTINGS, WINDOW_UPDATE and ping acknowledgments as received activity.
-struct ReadClock {
-    stream: BoxStream,
-    last_read: Arc<Mutex<Instant>>,
-}
-
-impl AsyncRead for ReadClock {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let before = buf.filled().len();
-        ready!(Pin::new(&mut self.stream).poll_read(cx, buf))?;
-        if buf.filled().len() > before {
-            *self.last_read.lock().unwrap() = Instant::now();
-        }
-        Poll::Ready(Ok(()))
-    }
-}
-
-impl AsyncWrite for ReadClock {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
-    }
 }
 
 fn request(options: &GrpcSettings) -> io::Result<http::Request<()>> {

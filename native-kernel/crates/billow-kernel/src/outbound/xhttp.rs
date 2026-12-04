@@ -2,7 +2,10 @@
 
 mod http1;
 mod http3;
+mod reuse;
 pub(super) use http1::Redial;
+pub(super) use reuse::Checkout;
+pub(crate) use reuse::Pool;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -21,13 +24,13 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::sync::oneshot;
 
 use super::{
-    BoxStream, DialError,
+    BoxStream, DialError, DialSetup,
     h2_stream::{self, BodyReader, BodyWriter, Driver},
     handshake, tls,
 };
 use crate::proxies::{
     Proxy, TlsSettings, XhttpSettings,
-    xhttp::{DataPlacement, HttpVersion, Mode, PaddingPlacement, Placement},
+    xhttp::{DataPlacement, HttpVersion, Mode, PaddingPlacement, Placement, RequestSettings},
 };
 
 const PROTOCOL: &str = "vless xhttp";
@@ -39,9 +42,8 @@ pub(super) async fn open(
     secure: Option<&TlsSettings>,
     tls: &tls::ClientTls,
 ) -> Result<BoxStream, DialError> {
-    let upload =
-        Connection::over_tcp(stream, settings.request.version, server, secure, tls).await?;
-    open_session(upload, None, settings, None).await
+    let upload = Connection::over_tcp(stream, &settings.request, server, secure, tls).await?;
+    open_session(upload, None, None, settings, None).await
 }
 
 pub(super) async fn wrap_tls(
@@ -76,33 +78,56 @@ pub(super) async fn wrap_tls(
 
 pub(super) enum Connection {
     H1(BoxStream),
-    H2(SendRequest<Bytes>, Driver),
+    Mux(Multiplex),
+}
+
+#[derive(Clone)]
+pub(super) enum Multiplex {
+    H2(SendRequest<Bytes>, Arc<Driver>),
     H3(Arc<http3::Carrier>),
 }
 
-// Keep the carrier alive through a half-close, including after a packet
-// uploader has sent its last POST.
-enum ConnectionLifetime {
-    H2 { _driver: Driver },
-    H3 { _carrier: Arc<http3::Carrier> },
+impl Multiplex {
+    fn usable(&self) -> bool {
+        match self {
+            Self::H2(_, driver) => !driver.is_finished(),
+            Self::H3(carrier) => carrier.usable(),
+        }
+    }
+
+    #[cfg(any(test, feature = "device-vpn"))]
+    fn close(&self) {
+        match self {
+            Self::H2(_, driver) => driver.abort(),
+            Self::H3(carrier) => carrier.invalidate(),
+        }
+    }
+}
+
+// Also active after the write half closes so its response can finish.
+#[derive(Clone)]
+struct ConnectionLifetime {
+    _carrier: Multiplex,
+    _lease: Option<Arc<reuse::Lease>>,
 }
 
 impl Connection {
     pub(super) async fn over_tcp(
         stream: BoxStream,
-        version: HttpVersion,
+        settings: &RequestSettings,
         server: &str,
         secure: Option<&TlsSettings>,
         tls: &tls::ClientTls,
     ) -> Result<Self, DialError> {
-        let stream = wrap_tls(stream, server, secure, version, tls).await?;
-        match version {
+        let stream = wrap_tls(stream, server, secure, settings.version, tls).await?;
+        match settings.version {
             HttpVersion::H1 => Ok(Self::H1(stream)),
             HttpVersion::H2 => {
-                let (sender, driver) = h2_stream::open(stream)
-                    .await
-                    .map_err(|error| handshake(PROTOCOL, error))?;
-                Ok(Self::H2(sender, driver))
+                let (sender, driver) =
+                    h2_stream::open_with_keep_alive(stream, settings.keep_alive())
+                        .await
+                        .map_err(|error| handshake(PROTOCOL, error))?;
+                Ok(Self::Mux(Multiplex::H2(sender, Arc::new(driver))))
             }
             HttpVersion::H3 => Err(handshake(
                 PROTOCOL,
@@ -115,6 +140,7 @@ impl Connection {
         server: &str,
         port: u16,
         secure: Option<&TlsSettings>,
+        settings: &RequestSettings,
         tls: &tls::ClientTls,
         hops: &[&Proxy],
         timeout: Duration,
@@ -122,9 +148,33 @@ impl Connection {
         let secure =
             secure.ok_or_else(|| handshake(PROTOCOL, io::Error::other("HTTP/3 requires TLS")))?;
         let (carrier, peer) =
-            http3::Carrier::connect(server, port, secure, tls, hops, timeout).await?;
-        Ok((Self::H3(Arc::new(carrier)), peer))
+            http3::Carrier::connect(server, port, secure, settings, tls, hops, timeout).await?;
+        Ok((Self::Mux(Multiplex::H3(Arc::new(carrier))), peer))
     }
+}
+
+pub(super) async fn dial_endpoint<F, Fut>(
+    settings: &RequestSettings,
+    hops: &[&Proxy],
+    tls: &tls::ClientTls,
+    timeout: Duration,
+    connect: F,
+) -> Result<Checkout, DialError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<(Connection, SocketAddr), DialError>>,
+{
+    if let Some(pool) = &settings.pool {
+        let route = super::quic::DialRoute::current(hops, tls);
+        return pool.acquire(route, timeout, connect).await;
+    }
+    let (connection, peer) = connect().await?;
+    Ok(Checkout {
+        connection,
+        peer,
+        setup: DialSetup::Fresh,
+        lease: None,
+    })
 }
 
 enum Reader {
@@ -149,47 +199,65 @@ impl AsyncRead for Reader {
 
 async fn open_download(
     upload: &mut Connection,
-    download: Option<Connection>,
+    download: Option<Checkout>,
     settings: &XhttpSettings,
     session: &str,
 ) -> io::Result<(Reader, Option<ConnectionLifetime>)> {
     let request = request(settings, Message::Download(session))?;
-    // Queue the GET first. A reverse proxy may hold the response headers
-    // until it has forwarded the first bytes from the upload.
-    if let Some(Connection::H1(stream)) = download {
-        return Ok((Reader::H1(http1::download(stream, request).await?), None));
-    }
-    let reader = match download.as_ref().unwrap_or(&*upload) {
-        Connection::H1(_) => {
-            return Err(io::Error::other(
-                "missing HTTP/1.1 XHTTP download transport",
+    // Queue the GET before sending the upload body.
+    let (carrier, lifetime) = match download {
+        Some(Checkout {
+            connection: Connection::H1(stream),
+            lease,
+            ..
+        }) => {
+            return Ok((
+                Reader::H1(http1::download(stream, request, lease).await?),
+                None,
             ));
         }
-        Connection::H2(sender, _) => {
-            let (response, _) = h2_stream::request(sender, request, true).await?;
+        Some(Checkout {
+            connection: Connection::Mux(carrier),
+            lease,
+            ..
+        }) => {
+            let lifetime = ConnectionLifetime {
+                _carrier: carrier.clone(),
+                _lease: lease,
+            };
+            (carrier, Some(lifetime))
+        }
+        None => {
+            let Connection::Mux(carrier) = upload else {
+                return Err(io::Error::other(
+                    "missing HTTP/1.1 XHTTP download transport",
+                ));
+            };
+            (carrier.clone(), None)
+        }
+    };
+    let reader = match carrier {
+        Multiplex::H2(sender, _) => {
+            let (response, _) = h2_stream::request(&sender, request, true).await?;
             Reader::H2(BodyReader::after_headers(response, PROTOCOL))
         }
-        Connection::H3(carrier) => {
+        Multiplex::H3(carrier) => {
             let (mut send, reader) = carrier.request(request).await?;
             http3::finish(&mut send)?;
             Reader::H3(reader)
         }
-    };
-    let lifetime = match download {
-        Some(Connection::H2(_, driver)) => Some(ConnectionLifetime::H2 { _driver: driver }),
-        Some(Connection::H3(carrier)) => Some(ConnectionLifetime::H3 { _carrier: carrier }),
-        _ => None,
     };
     Ok((reader, lifetime))
 }
 
 pub(super) async fn open_session(
     upload: Connection,
-    download: Option<Connection>,
+    lease: Option<Arc<reuse::Lease>>,
+    download: Option<Checkout>,
     settings: Arc<XhttpSettings>,
     redial: Option<Redial>,
 ) -> Result<BoxStream, DialError> {
-    tunnel(upload, download, settings, redial)
+    tunnel(upload, lease, download, settings, redial)
         .await
         .map(|tunnel| Box::new(tunnel) as BoxStream)
         .map_err(|error| handshake(PROTOCOL, error))
@@ -197,7 +265,8 @@ pub(super) async fn open_session(
 
 async fn tunnel(
     mut upload: Connection,
-    download_connection: Option<Connection>,
+    lease: Option<Arc<reuse::Lease>>,
+    download_connection: Option<Checkout>,
     settings: Arc<XhttpSettings>,
     redial: Option<Redial>,
 ) -> io::Result<Tunnel> {
@@ -219,22 +288,30 @@ async fn tunnel(
 
     let (reader, writer, task, driver) = if settings.mode == Mode::PacketUp {
         let (submit, driver) = match upload {
-            Connection::H2(sender, driver) => (
-                Packets::H2(sender),
-                Some(ConnectionLifetime::H2 { _driver: driver }),
-            ),
-            Connection::H3(carrier) => (
-                Packets::H3(carrier.clone()),
-                Some(ConnectionLifetime::H3 { _carrier: carrier }),
-            ),
+            Connection::Mux(carrier) => {
+                let lifetime = ConnectionLifetime {
+                    _carrier: carrier.clone(),
+                    _lease: lease,
+                };
+                (Packets::Mux(carrier), Some(lifetime))
+            }
             Connection::H1(stream) => {
                 let redial = redial
                     .ok_or_else(|| io::Error::other("missing XHTTP HTTP/1.1 upload dialer"))?;
-                (Packets::H1(http1::PacketSender::new(stream, redial)), None)
+                (
+                    Packets::H1(http1::PacketSender::new(stream, redial, lease)),
+                    None,
+                )
             }
         };
         let (write, read) = tokio::io::duplex(32 * 1024);
-        let task = UploadTask::spawn(upload_packets(read, submit, settings, session.unwrap()));
+        let task = UploadTask::spawn(upload_packets(
+            read,
+            submit,
+            settings,
+            session.unwrap(),
+            driver.clone(),
+        ));
         (
             download.unwrap(),
             Upload::Packets(write),
@@ -244,7 +321,7 @@ async fn tunnel(
     } else {
         let request = request(&settings, Message::Stream(session.as_deref()))?;
         match upload {
-            Connection::H2(sender, driver) => {
+            Connection::Mux(Multiplex::H2(sender, driver)) => {
                 let (response, send) = h2_stream::request(&sender, request, false).await?;
                 let (reader, task) = if let Some(download) = download {
                     (download, Some(UploadTask::spawn(drain_h2(response))))
@@ -258,10 +335,13 @@ async fn tunnel(
                     reader,
                     Upload::Stream(BodyWriter::new(send, PROTOCOL)),
                     task,
-                    Some(ConnectionLifetime::H2 { _driver: driver }),
+                    Some(ConnectionLifetime {
+                        _carrier: Multiplex::H2(sender, driver),
+                        _lease: lease,
+                    }),
                 )
             }
-            Connection::H3(carrier) => {
+            Connection::Mux(Multiplex::H3(carrier)) => {
                 let (send, reply) = carrier.request(request).await?;
                 let (write, read) = tokio::io::duplex(16 * 1024);
                 let pump = http3::pump(read, send);
@@ -278,11 +358,14 @@ async fn tunnel(
                     reader,
                     Upload::Buffered(write),
                     Some(task),
-                    Some(ConnectionLifetime::H3 { _carrier: carrier }),
+                    Some(ConnectionLifetime {
+                        _carrier: Multiplex::H3(carrier),
+                        _lease: lease,
+                    }),
                 )
             }
             Connection::H1(stream) => {
-                let (mut reply, sender) = http1::stream(stream, request).await?;
+                let (mut reply, sender) = http1::stream(stream, request, lease).await?;
                 let (write, read) = tokio::io::duplex(16 * 1024);
                 let pump = http1::send_chunks(read, sender);
                 let (reader, task) = if let Some(download) = download {
@@ -540,22 +623,21 @@ async fn drain_h2(response: ResponseFuture) -> io::Result<()> {
 
 enum Packets {
     H1(http1::PacketSender),
-    H2(SendRequest<Bytes>),
-    H3(Arc<http3::Carrier>),
+    Mux(Multiplex),
 }
 
 impl Packets {
     async fn send(&mut self, request: Request<()>, data: Bytes) -> io::Result<()> {
         match self {
             Self::H1(sender) => sender.send(request, data).await,
-            Self::H2(sender) => {
+            Self::Mux(Multiplex::H2(sender, _)) => {
                 let (response, send) = h2_stream::request(sender, request, data.is_empty()).await?;
                 if !data.is_empty() {
                     BodyWriter::new(send, PROTOCOL).send_body(data).await?;
                 }
                 drain_h2(response).await
             }
-            Self::H3(carrier) => {
+            Self::Mux(Multiplex::H3(carrier)) => {
                 let (mut send, response) = carrier.request(request).await?;
                 http3::send_body(&mut send, &data).await?;
                 response.drain().await
@@ -569,6 +651,7 @@ async fn upload_packets(
     mut sender: Packets,
     settings: Arc<XhttpSettings>,
     session: String,
+    _lifetime: Option<ConnectionLifetime>,
 ) -> io::Result<()> {
     let is_body = matches!(settings.data, DataPlacement::Body);
     let limit = if is_body {

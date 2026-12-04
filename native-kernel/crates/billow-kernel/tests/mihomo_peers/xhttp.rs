@@ -263,10 +263,14 @@ fn vless_xhttp_http3_reaches_pinned_peer() {
         ("auto", "h3", "h3", false),
     ];
     let echo = std::thread::spawn(move || {
-        for _ in cases {
+        // Two multiplexed cases each hold three TCP sessions concurrently.
+        // The HTTP/1.1 case returns a completed packet upload between two sessions.
+        for _ in 0..cases.len() + 8 {
             let (mut reader, _) = tcp.accept().unwrap();
-            let mut writer = reader.try_clone().unwrap();
-            let _ = std::io::copy(&mut reader, &mut writer);
+            std::thread::spawn(move || {
+                let mut writer = reader.try_clone().unwrap();
+                let _ = std::io::copy(&mut reader, &mut writer);
+            });
         }
     });
     let payload = (0..768 * 1024).map(|i| (i % 251) as u8).collect::<Vec<_>>();
@@ -274,10 +278,15 @@ fn vless_xhttp_http3_reaches_pinned_peer() {
         eprintln!("XHTTP H3 case {mode}, {up}/{down}, chained={chained}");
         let before = log().len();
         let before_route = mihomo.log().len();
+        let pool = if mode == "packet-up" {
+            ", reuse-settings: {max-connections: 1}"
+        } else {
+            ""
+        };
         let download = if up == down {
             String::new()
         } else {
-            format!(", download-settings: {{server: 127.0.0.1, alpn: ['{down}']}}")
+            format!(", download-settings: {{server: 127.0.0.1, alpn: ['{down}']{pool}}}")
         };
         let chain = if chained {
             ", dialer-proxy: routed"
@@ -285,7 +294,7 @@ fn vless_xhttp_http3_reaches_pinned_peer() {
             ""
         };
         let proxies = format!(
-            "  - {{name: p0, type: vless, server: 127.0.0.1, port: {peer_port}, uuid: {UUID}, udp: true, tls: true, skip-cert-verify: true, alpn: ['{up}']{chain}, network: xhttp, xhttp-opts: {{mode: {mode}, path: '/data path', host: xhttp.local, sc-max-each-post-bytes: 16384, sc-min-posts-interval-ms: 1{download}}}}}\n  - {{name: relay, type: socks5, server: 127.0.0.1, port: {hop}, udp: true}}\nproxy-groups:\n  - {{name: routed, type: select, proxies: [relay]}}\n"
+            "  - {{name: p0, type: vless, server: 127.0.0.1, port: {peer_port}, uuid: {UUID}, udp: true, tls: true, skip-cert-verify: true, alpn: ['{up}']{chain}, network: xhttp, xhttp-opts: {{mode: {mode}, path: '/data path', host: xhttp.local, sc-max-each-post-bytes: 16384, sc-min-posts-interval-ms: 1{pool}{download}}}}}\n  - {{name: relay, type: socks5, server: 127.0.0.1, port: {hop}, udp: true}}\nproxy-groups:\n  - {{name: routed, type: select, proxies: [relay]}}\n"
         );
         let (running, _) = start_kernel(&proxies);
         let (status, _, socket) = connect_keep(running.proxy, &target.to_string(), b"");
@@ -338,6 +347,16 @@ fn vless_xhttp_http3_reaches_pinned_peer() {
                 "{requests}"
             );
         }
+        if mode == "packet-up" {
+            let up_peers = request_peers(requests, "HTTP/3.0 POST");
+            let down_peers = request_peers(requests, "HTTP/2.0 GET");
+            assert!(
+                up_peers.len() > 2 && up_peers.iter().all(|peer| peer == &up_peers[0]),
+                "{requests}"
+            );
+            assert_eq!(down_peers.len(), 2, "{requests}");
+            assert_eq!(down_peers[0], down_peers[1], "{requests}");
+        }
         if chained {
             let route_log = mihomo.log();
             let route_log = &route_log[before_route..];
@@ -348,7 +367,75 @@ fn vless_xhttp_http3_reaches_pinned_peer() {
             );
         }
     }
+    // Verify concurrent streams on one carrier and independently exercise
+    // the HTTP/2 concurrency threshold and HTTP/3 acquisition budget.
+    for (alpn, protocol, limit) in [
+        ("h2", "HTTP/2.0", "max-concurrency: 2"),
+        ("h3", "HTTP/3.0", "h-max-request-times: 2"),
+    ] {
+        let before = log().len();
+        let options = format!("mode: stream-one, reuse-settings: {{{limit}}}");
+        let (running, _) = start_kernel(&xmux_proxy(peer_port, alpn, &options));
+        let held = (0..3)
+            .map(|_| xmux_connect(running.proxy, target, b"xmux", &log))
+            .collect::<Vec<_>>();
+        let events = log();
+        let peers = request_peers(&events[before..], &format!("{protocol} POST"));
+        assert_eq!(peers.len(), 3, "{events}");
+        assert_eq!(peers[0], peers[1], "{events}");
+        assert_ne!(peers[1], peers[2], "{events}");
+        for socket in held {
+            close_gracefully(socket);
+        }
+    }
+
+    let before = log().len();
+    let options = "mode: packet-up, reuse-settings: {}, download-settings: {alpn: [h2]}";
+    let (running, _) = start_kernel(&xmux_proxy(peer_port, "http/1.1", options));
+    for _ in 0..2 {
+        close_gracefully(xmux_connect(running.proxy, target, b"xmux-http1", &log));
+    }
+    let events = log();
+    let peers = request_peers(&events[before..], "HTTP/1.1 POST");
+    assert!(
+        peers.len() >= 2 && peers.iter().all(|peer| peer == &peers[0]),
+        "{events}"
+    );
     echo.join().unwrap();
+}
+
+fn xmux_connect(
+    proxy: SocketAddr,
+    target: SocketAddr,
+    data: &[u8],
+    log: impl Fn() -> String,
+) -> TcpStream {
+    let (status, prefix, socket) = connect_keep(proxy, &target.to_string(), data);
+    assert!(status.starts_with("HTTP/1.1 200 "), "{status}\n{}", log());
+    let mut socket = socket.unwrap();
+    let mut reply = vec![0; data.len()];
+    reply[..prefix.len()].copy_from_slice(&prefix);
+    socket
+        .read_exact(&mut reply[prefix.len()..])
+        .unwrap_or_else(|error| panic!("XMUX echo failed: {error}\n{}", log()));
+    assert_eq!(reply, data, "{}", log());
+    socket
+}
+
+fn request_peers<'a>(events: &'a str, request: &str) -> Vec<&'a str> {
+    events
+        .lines()
+        .filter_map(|line| {
+            line.split_once(request)
+                .and_then(|(_, address)| address.split_whitespace().next())
+        })
+        .collect()
+}
+
+fn xmux_proxy(port: u16, alpn: &str, options: &str) -> String {
+    format!(
+        "  - {{name: p0, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, tls: true, skip-cert-verify: true, alpn: ['{alpn}'], network: xhttp, xhttp-opts: {{path: '/data path', host: xhttp.local, {options}}}}}\n"
+    )
 }
 
 struct Peer(Child);

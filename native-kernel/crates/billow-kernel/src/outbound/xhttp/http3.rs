@@ -5,28 +5,46 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use http::Request;
 use quinn::{RecvStream, SendStream};
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf, Take};
+use tokio::task::JoinHandle;
 
 use super::super::{DialError, h3, handshake, quic, tls};
 use super::PROTOCOL;
-use crate::proxies::{Proxy, TlsSettings};
+use crate::proxies::{Proxy, TlsSettings, xhttp::RequestSettings};
 
 const H3_NO_ERROR: u32 = 0x100;
 const SETTINGS_MAX_FIELD_SECTION_SIZE: u64 = 0x06;
 const MAX_FIELD_SECTION_SIZE: usize = 64 * 1024;
 
-pub(in crate::outbound) struct Carrier(h3::Session);
+pub(in crate::outbound) struct Carrier {
+    session: h3::Session,
+    control: Option<Control>,
+}
+
+struct Control {
+    first_rejected: Arc<AtomicU64>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Control {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
 
 impl Carrier {
     pub(super) async fn connect(
         server: &str,
         port: u16,
         secure: &TlsSettings,
+        settings: &RequestSettings,
         tls: &tls::ClientTls,
         hops: &[&Proxy],
         timeout: Duration,
@@ -34,23 +52,46 @@ impl Carrier {
         let mut options = quic::QuicOptions::new(vec!["h3".into()]);
         options.max_concurrent_uni_streams = Some(8);
         options.max_concurrent_bidi_streams = Some(0);
-        options.keep_alive = Some(Duration::from_secs(10));
+        options.keep_alive = settings.keep_alive();
         options.max_idle_timeout = Some(Duration::from_secs(300));
         let (connection, endpoint) =
             quic::connect_via(server, server, port, secure, tls, &options, timeout, hops).await?;
         let peer = connection.remote_address();
-        let settings = [(
+        let fields = [(
             SETTINGS_MAX_FIELD_SECTION_SIZE,
             MAX_FIELD_SECTION_SIZE as u64,
         )];
-        let session = tokio::time::timeout(
+        let mut session = tokio::time::timeout(
             timeout,
-            h3::Session::open_with_settings(connection, endpoint, &settings),
+            h3::Session::open_with_settings(connection, endpoint, &fields),
         )
         .await
         .map_err(|_| DialError::Timeout(timeout))?
         .map_err(|error| handshake(PROTOCOL, error))?;
-        Ok((Self(session), peer))
+        let control = settings.pool.as_ref().map(|_| {
+            let first_rejected = Arc::new(AtomicU64::new(u64::MAX));
+            let connection = session.connection().clone();
+            let recv = session.take_peer_control();
+            let task = tokio::spawn(watch_control(connection, recv, Arc::clone(&first_rejected)));
+            Control {
+                first_rejected,
+                task,
+            }
+        });
+        Ok((Self { session, control }, peer))
+    }
+
+    pub(super) fn usable(&self) -> bool {
+        self.session.connection().close_reason().is_none()
+            && self
+                .control
+                .as_ref()
+                .is_none_or(|control| control.first_rejected.load(Ordering::Acquire) == u64::MAX)
+    }
+
+    #[cfg(any(test, feature = "device-vpn"))]
+    pub(super) fn invalidate(&self) {
+        self.session.close(H3_NO_ERROR, "network changed");
     }
 
     pub(super) async fn request(&self, request: Request<()>) -> io::Result<(SendStream, Reader)> {
@@ -69,7 +110,14 @@ impl Carrier {
                 std::str::from_utf8(value.as_bytes()).map_err(io::Error::other)?,
             ));
         }
-        let (send, mut recv) = self.0.open_request(&fields).await?;
+        let goaway = self
+            .control
+            .as_ref()
+            .map(|control| control.first_rejected.as_ref());
+        let (send, mut recv) = self
+            .session
+            .open_request_with_limit(&fields, goaway)
+            .await?;
         Ok((
             send,
             Reader::Headers(Box::pin(async move {
@@ -93,8 +141,37 @@ impl Carrier {
 
 impl Drop for Carrier {
     fn drop(&mut self) {
-        self.0.close(H3_NO_ERROR, "XHTTP session ended");
+        self.session.close(H3_NO_ERROR, "XHTTP carrier released");
     }
+}
+
+async fn watch_control(
+    connection: quinn::Connection,
+    mut recv: RecvStream,
+    first_rejected: Arc<AtomicU64>,
+) {
+    let (code, reason) = loop {
+        match h3::read_frame_limited(&mut recv, 64 * 1024).await {
+            Ok(Some((0x07, payload))) => {
+                let mut pos = 0;
+                let Some(limit) = h3::decode_varint(&payload, &mut pos)
+                    .filter(|id| pos == payload.len() && id % 4 == 0)
+                else {
+                    break (0x108, "invalid HTTP/3 GOAWAY stream ID");
+                };
+                let previous = first_rejected.fetch_min(limit, Ordering::AcqRel);
+                if limit > previous {
+                    break (0x108, "increasing HTTP/3 GOAWAY stream ID");
+                }
+            }
+            Ok(Some((0x00..=0x06 | 0x08 | 0x09 | 0x0d, _))) => {
+                break (0x105, "unexpected HTTP/3 control frame");
+            }
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => break (0x104, "HTTP/3 peer control stream closed"),
+        }
+    };
+    connection.close(quinn::VarInt::from_u32(code), reason.as_bytes());
 }
 
 pub(super) fn finish(send: &mut SendStream) -> io::Result<()> {

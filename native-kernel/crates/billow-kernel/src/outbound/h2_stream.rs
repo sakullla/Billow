@@ -3,15 +3,29 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use bytes::Bytes;
-use h2::{RecvStream, SendStream, client::ResponseFuture};
+use h2::{Ping, PingPong, RecvStream, SendStream, client::ResponseFuture};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::time::{self, Instant};
 
 /// Read and write halves may be polled by different tasks. Drive the
 /// connection independently and tie it to the lifetime of its owner.
 pub(super) struct Driver(tokio::task::JoinHandle<Result<(), h2::Error>>);
+
+impl Driver {
+    pub(super) fn is_finished(&self) -> bool {
+        self.0.is_finished()
+    }
+
+    #[cfg(any(test, feature = "device-vpn"))]
+    pub(super) fn abort(&self) {
+        self.0.abort();
+    }
+}
 
 impl Drop for Driver {
     fn drop(&mut self) {
@@ -27,6 +41,96 @@ where
         .await
         .map_err(io::Error::other)?;
     Ok((sender, Driver(tokio::spawn(connection))))
+}
+
+pub(super) async fn open_with_keep_alive<S>(
+    stream: S,
+    interval: Option<Duration>,
+) -> io::Result<(h2::client::SendRequest<Bytes>, Driver)>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Some(interval) = interval else {
+        return open(stream).await;
+    };
+    let last_read = Arc::new(Mutex::new(Instant::now()));
+    let (sender, mut connection) = h2::client::handshake(ReadClock {
+        stream,
+        last_read: Arc::clone(&last_read),
+    })
+    .await
+    .map_err(io::Error::other)?;
+    let mut ping = connection.ping_pong();
+    let driver = tokio::spawn(async move {
+        tokio::select! {
+            result = connection => result,
+            _ = keep_alive(ping.as_mut(), Some(last_read), interval) => Ok(()),
+        }
+    });
+    Ok((sender, Driver(driver)))
+}
+
+pub(super) async fn keep_alive(
+    ping: Option<&mut PingPong>,
+    last_read: Option<Arc<Mutex<Instant>>>,
+    interval: Duration,
+) {
+    let (Some(ping), Some(last_read)) = (ping, last_read) else {
+        return std::future::pending().await;
+    };
+    loop {
+        let elapsed = last_read.lock().unwrap().elapsed();
+        if elapsed < interval {
+            time::sleep(interval - elapsed).await;
+            continue;
+        }
+        if !matches!(
+            time::timeout(Duration::from_secs(15), ping.ping(Ping::opaque())).await,
+            Ok(Ok(_))
+        ) {
+            return;
+        }
+    }
+}
+
+/// Read-idle pings run only when configured. Tracking the underlay also counts
+/// SETTINGS, WINDOW_UPDATE and ping acknowledgments as received activity.
+pub(super) struct ReadClock<S> {
+    pub(super) stream: S,
+    pub(super) last_read: Arc<Mutex<Instant>>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ReadClock<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        ready!(Pin::new(&mut self.stream).poll_read(cx, buf))?;
+        if buf.filled().len() > before {
+            *self.last_read.lock().unwrap() = Instant::now();
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ReadClock<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
 }
 
 pub(super) async fn request(
