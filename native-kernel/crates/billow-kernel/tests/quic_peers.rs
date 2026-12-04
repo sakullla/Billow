@@ -23,6 +23,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use billow_kernel::outbound::h3::decode_field_section;
 use billow_kernel::{Kernel, Limits};
 use common::socks5_connect;
 use quinn::crypto::rustls::QuicServerConfig;
@@ -1379,32 +1380,7 @@ fn put_prefixed(out: &mut Vec<u8>, prefix_bits: u8, first: u8, value: usize) {
     out.push(rest as u8);
 }
 
-fn take_prefixed(bytes: &[u8], pos: &mut usize, prefix_bits: u8) -> Option<usize> {
-    let max = (1usize << prefix_bits) - 1;
-    let mut value = usize::from(*bytes.get(*pos)?) & max;
-    *pos += 1;
-    if value < max {
-        return Some(value);
-    }
-    let mut shift = 0;
-    loop {
-        let byte = *bytes.get(*pos)?;
-        *pos += 1;
-        value += usize::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            return Some(value);
-        }
-        shift += 7;
-        if shift > 56 {
-            return None;
-        }
-    }
-}
-
-/// QPACK field section with literal names/values (the form the client sends)
-/// and the static table's indexed `:status` entries (the form this peer could
-/// send; it uses literal names instead). Written from the RFC 9204 field-line
-/// encodings, not shared with the client's codec.
+/// The peer writes literal response fields from the RFC 9204 field-line format.
 fn peer_encode_headers(headers: &[(&str, &str)]) -> Vec<u8> {
     let mut out = vec![0x00, 0x00];
     for (name, value) in headers {
@@ -1414,74 +1390,6 @@ fn peer_encode_headers(headers: &[(&str, &str)]) -> Vec<u8> {
         out.extend_from_slice(value.as_bytes());
     }
     out
-}
-
-fn peer_decode_headers(bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
-    let mut pos = 0;
-    let required = take_prefixed(bytes, &mut pos, 8).ok_or("insert count")?;
-    if required != 0 {
-        return Err("dynamic table reference".to_string());
-    }
-    // Delta Base: 7-bit prefix with a sign bit.
-    let _ = take_prefixed(bytes, &mut pos, 7).ok_or("delta base")?;
-    let mut fields = Vec::new();
-    while pos < bytes.len() {
-        let first = bytes[pos];
-        if first & 0x80 != 0 {
-            // Indexed static field: only :status values are needed here.
-            let index = take_prefixed(bytes, &mut pos, 6).ok_or("indexed field")?;
-            if first & 0x40 == 0 {
-                return Err("dynamic indexed field".to_string());
-            }
-            let status = match index {
-                24 => "103",
-                25 => "200",
-                26 => "304",
-                27 => "404",
-                28 => "503",
-                63 => "100",
-                64 => "204",
-                65 => "206",
-                66 => "302",
-                67 => "400",
-                68 => "403",
-                69 => "421",
-                70 => "425",
-                71 => "500",
-                _ => return Err(format!("static index {index} not decoded by the peer")),
-            };
-            fields.push((":status".to_string(), status.to_string()));
-        } else if first & 0x40 != 0 {
-            return Err("static name reference is not used by the client".to_string());
-        } else if first & 0x20 != 0 {
-            if first & 0x08 != 0 {
-                return Err("Huffman is not used by the client".to_string());
-            }
-            let length = take_prefixed(bytes, &mut pos, 3).ok_or("literal name length")?;
-            let end = pos + length;
-            let name = bytes.get(pos..end).ok_or("literal name")?;
-            pos = end;
-            let name = String::from_utf8(name.to_vec()).map_err(|_| "name is not UTF-8")?;
-            if bytes.get(pos).is_none() {
-                return Err("missing value".to_string());
-            }
-            let huffman = bytes[pos] & 0x80 != 0;
-            if huffman {
-                return Err("Huffman value is not used by the client".to_string());
-            }
-            let length = take_prefixed(bytes, &mut pos, 7).ok_or("value length")?;
-            let end = pos + length;
-            let value = bytes.get(pos..end).ok_or("value")?;
-            pos = end;
-            fields.push((
-                name,
-                String::from_utf8(value.to_vec()).map_err(|_| "value is not UTF-8")?,
-            ));
-        } else {
-            return Err("post-base field line".to_string());
-        }
-    }
-    Ok(fields)
 }
 
 async fn peer_read_varint(recv: &mut quinn::RecvStream) -> io::Result<Option<u64>> {
@@ -1588,7 +1496,7 @@ async fn handle_masque_request(
     while let Some((frame_type, payload)) = peer_read_frame(&mut recv).await? {
         if frame_type == 0x01 {
             fields =
-                Some(peer_decode_headers(&payload).map_err(|e| {
+                Some(decode_field_section(&payload).map_err(|e| {
                     io::Error::new(io::ErrorKind::InvalidData, format!("QPACK: {e}"))
                 })?);
             break;
@@ -2775,7 +2683,7 @@ async fn handle_warp_connection(
     while let Some((frame_type, payload)) = peer_read_frame(&mut recv).await? {
         if frame_type == 0x01 {
             fields = Some(
-                peer_decode_headers(&payload)
+                decode_field_section(&payload)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("QPACK: {e}")))?,
             );
             break;
