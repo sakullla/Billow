@@ -1,0 +1,34 @@
+{
+  "reference": "Mihomo v1.19.34, commit 0455d0d28c4526937380505153e65a843d8612e8",
+  "method": "Connect through the client's mixed SOCKS5 listener to a pinned Mihomo TUIC v5 server, forwarding to a loopback TCP echo server. Check all echoed bytes and observe QUIC packets at an intermediate UDP socket. Read IPv4 traffic class with IP_RECVTOS. On Linux, read UDP_GRO metadata and split the reported aggregates into their original datagrams before forwarding them. Each fresh Linux configuration transferred 917504 bytes in each direction.",
+  "ecnCodes": {"0": "Not-ECT", "2": "ECT(0)"},
+  "linuxArm64": {
+    "kernel": "6.8.0-117-generic",
+    "rows": ["config", "Mihomo Initial ECN", "Billow Initial ECN", "Mihomo 1-RTT ECN", "Billow 1-RTT ECN", "Mihomo received UDP aggregates", "Billow received UDP aggregates"],
+    "observed": [
+      ["omitted", 0, 0, [0], [0], 62, 67],
+      ["empty", 0, 0, [0], [0], 59, 66],
+      ["quic-go-disable-ecn: false", 0, 2, [2], [2], 59, 67],
+      ["quic-go-disable-gso: true", 0, 0, [0], [0], 0, 0]
+    ],
+    "allPayloadsEchoed": true
+  },
+  "macosArm64": {
+    "rows": ["config", "Mihomo Initial ECN", "Billow Initial ECN", "Mihomo 1-RTT ECN", "Billow 1-RTT ECN"],
+    "observed": [
+      ["omitted", 0, 0, [0], [0]],
+      ["empty", 0, 0, [0], [0]],
+      ["quic-go-disable-ecn: false at startup", 0, 2, [0, 2], [2]],
+      ["quic-go-disable-ecn: true after reload", 0, 0, [0], [0]],
+      ["quic-go-disable-ecn: false after reload", 0, 2, [0], [2]]
+    ],
+    "allPayloadsEchoed": true,
+    "billowEstablishedConnectionSurvivesBothReloads": true
+  },
+  "differences": [
+    "With ECN enabled, quic-go marks short-header packets while Quinn also marks the Initial flight.",
+    "Mihomo keeps its process environment flags after a reload clears the corresponding settings. Billow applies the new settings to new QUIC carriers in that profile. Existing connections retain their settings."
+  ],
+  "remaining": ["dialer-ip4p-convert: true", "mobile and Windows runtime capture"],
+  "automatedRegression": "outbound::quic::tests::experimental_socket_options_control_loopback_udp"
+}

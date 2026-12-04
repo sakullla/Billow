@@ -566,16 +566,19 @@ fn unknown_top_level_keys_are_ignored_like_mihomo() {
     assert_eq!(loaded.config.rules.len(), 1);
     assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
     // Known but unimplemented keys still fail with their name.
-    for key in ["ntp", "experimental"] {
+    for key in ["ntp", "iptables"] {
         let yaml = format!("mixed-port: 1\n{key}: {{}}\n");
         let e = err_tag(&yaml);
         assert!(e.starts_with("unsupported"), "{key}: {e}");
     }
     // DNS and hosts are implemented (T22): an empty block is inert, and an
     // enabled DNS block is validated.
-    let loaded = load_config("mixed-port: 1\ndns: {}\nhosts: {}\n", "t").expect("empty blocks load");
+    let loaded = load_config("mixed-port: 1\ndns: {}\nhosts: {}\nexperimental: {}\n", "t")
+        .expect("empty blocks load");
     assert!(!loaded.config.dns.enable);
     assert!(loaded.config.hosts.entries.is_empty());
+    assert!(err_tag("experimental: {dialer-ip4p-convert: true}\n")
+        .contains("experimental.dialer-ip4p-convert"));
     // A custom GeoIP source overrides only that database.
     let loaded = load_config(
         "mixed-port: 1\ntun: {enable: false}\nsniffer: {enable: false}\ngeox-url: {geoip: 'https://example.invalid/GeoIP.dat'}\n",

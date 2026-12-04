@@ -11,7 +11,7 @@
 //! `Endpoint` alive for as long as the stream is used.
 
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
@@ -41,11 +41,109 @@ mod brutal_pacing;
 use brutal_pacing::BrutalPacedSocket;
 pub(super) use brutal_pacing::BrutalSendRate;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SocketOptions {
+    pub(crate) disable_gso: bool,
+    pub(crate) disable_ecn: bool,
+}
+
+impl Default for SocketOptions {
+    fn default() -> Self {
+        Self {
+            disable_gso: false,
+            disable_ecn: true,
+        }
+    }
+}
+
+impl SocketOptions {
+    fn current() -> Self {
+        super::EGRESS
+            .try_with(|defaults| defaults.as_ref().map(|defaults| defaults.quic_socket))
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    fn apply(self, socket: Arc<dyn AsyncUdpSocket>) -> Arc<dyn AsyncUdpSocket> {
+        if self.disable_ecn || (self.disable_gso && socket.max_transmit_segments() > 1) {
+            Arc::new(ConfiguredSocket {
+                socket,
+                options: self,
+            })
+        } else {
+            socket
+        }
+    }
+}
+
+// Quinn uses the socket's segment limit before building datagram batches.
+// Filtering ECN here changes only the packet metadata.
+#[derive(Debug)]
+struct ConfiguredSocket {
+    socket: Arc<dyn AsyncUdpSocket>,
+    options: SocketOptions,
+}
+
+impl AsyncUdpSocket for ConfiguredSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        self.socket.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
+        if self.options.disable_ecn && transmit.ecn.is_some() {
+            let transmit = Transmit {
+                ecn: None,
+                ..transmit.clone()
+            };
+            self.socket.try_send(&transmit)
+        } else {
+            self.socket.try_send(transmit)
+        }
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        let count = std::task::ready!(self.socket.poll_recv(cx, bufs, meta))?;
+        if self.options.disable_ecn {
+            for packet in &mut meta[..count] {
+                packet.ecn = None;
+            }
+        }
+        Poll::Ready(Ok(count))
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        if self.options.disable_gso {
+            1
+        } else {
+            self.socket.max_transmit_segments()
+        }
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.socket.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.socket.may_fragment()
+    }
+}
+
 /// Socket and trust inputs that must agree before a carrier can be reused.
 #[derive(Clone)]
 pub(super) struct DialRoute {
     dialer: DialerOptions,
     ipv6: bool,
+    socket_options: SocketOptions,
     hops: Vec<u64>,
     roots: Arc<rustls::RootCertStore>,
 }
@@ -66,6 +164,7 @@ impl DialRoute {
         Self {
             dialer,
             ipv6,
+            socket_options: SocketOptions::current(),
             hops: hops.iter().map(|proxy| proxy.instance_id()).collect(),
             roots: Arc::clone(tls.trust_store()),
         }
@@ -75,6 +174,7 @@ impl DialRoute {
         Arc::ptr_eq(&self.roots, &other.roots)
             && self.dialer == other.dialer
             && self.ipv6 == other.ipv6
+            && self.socket_options == other.socket_options
             && self.hops == other.hops
     }
 }
@@ -1853,6 +1953,7 @@ pub(super) fn start_socket_hopping<T: Send + Sync + 'static>(
     let hosts = super::DIRECT_HOSTS.try_with(Arc::clone).ok();
     let ipv6 = super::DIAL_IPV6.try_with(Clone::clone).ok();
     let keepalive = super::TCP_KEEPALIVE.try_with(|settings| *settings).ok().flatten();
+    let socket_options = SocketOptions::current();
     let worker = async move {
         let hops: Vec<_> = hops.iter().collect();
         loop {
@@ -1870,7 +1971,10 @@ pub(super) fn start_socket_hopping<T: Send + Sync + 'static>(
                 } else {
                     relayed_socket(peer, &hops, timeout, &tls, false).await
                 };
-                socket.map(|socket| layer_socket(socket, target, &runtime, &options, peer.port()))
+                socket.map(|socket| {
+                    let socket = layer_socket(socket, target, &runtime, &options, peer.port());
+                    socket_options.apply(socket)
+                })
             };
             let socket = tokio::select! {
                 _ = connection.closed() => return,
@@ -1929,6 +2033,7 @@ async fn connect_with_async_socket(
         source: io::Error::other("quinn has no default async runtime"),
     })?;
     let socket = layer_socket(abstract_socket, target, &runtime, options, wire_port);
+    let socket = SocketOptions::current().apply(socket);
     let endpoint = Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
         None,
@@ -2083,7 +2188,67 @@ pub fn varint(value: u64) -> VarInt {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::IoSliceMut;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn experimental_socket_options_control_loopback_udp() {
+        use quinn::udp::EcnCodepoint;
+
+        let runtime = quinn::default_runtime().unwrap();
+        let bind = || {
+            runtime
+                .wrap_udp_socket(std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+                .unwrap()
+        };
+        let server = bind();
+        let client = bind();
+        let configured = SocketOptions {
+            disable_gso: true,
+            disable_ecn: true,
+        }
+        .apply(client.clone());
+        assert_eq!(configured.max_transmit_segments(), 1);
+        assert_eq!(configured.max_receive_segments(), client.max_receive_segments());
+        let enabled = SocketOptions {
+            disable_gso: false,
+            disable_ecn: false,
+        }
+        .apply(client.clone());
+        assert_eq!(enabled.max_transmit_segments(), client.max_transmit_segments());
+        assert!(Arc::ptr_eq(&enabled, &client));
+
+        async fn send_and_receive(
+            sender: Arc<dyn AsyncUdpSocket>,
+            receiver: &dyn AsyncUdpSocket,
+        ) -> Option<EcnCodepoint> {
+            let mut poller = sender.clone().create_io_poller();
+            let transmit = Transmit {
+                destination: receiver.local_addr().unwrap(),
+                ecn: Some(EcnCodepoint::Ect0),
+                contents: b"QUIC UDP payload",
+                segment_size: None,
+                src_ip: None,
+            };
+            let mut data = [0; 32];
+            let mut buffers = [IoSliceMut::new(&mut data)];
+            let mut meta = [RecvMeta::default()];
+            tokio::time::timeout(Duration::from_secs(3), async {
+                std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx)).await.unwrap();
+                sender.try_send(&transmit).unwrap();
+                std::future::poll_fn(|cx| receiver.poll_recv(cx, &mut buffers, &mut meta))
+                    .await.unwrap()
+            })
+            .await
+            .expect("UDP did not arrive");
+            assert_eq!(&data[..meta[0].len], transmit.contents);
+            meta[0].ecn
+        }
+
+        assert_eq!(send_and_receive(enabled, server.as_ref()).await, Some(EcnCodepoint::Ect0));
+        assert_eq!(send_and_receive(configured.clone(), server.as_ref()).await, None);
+        assert_eq!(send_and_receive(server.clone(), client.as_ref()).await, Some(EcnCodepoint::Ect0));
+        assert_eq!(send_and_receive(server, configured.as_ref()).await, None);
+    }
 
     #[test]
     fn varint_never_panics_on_out_of_range_values() {

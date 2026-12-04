@@ -428,6 +428,15 @@
         "tests/dns.rs::ipv6_disabled_aaaa"
       ]
     },
+    "experimental": {
+      "status": "partial",
+      "reason": "An empty block and the legacy fingerprints list load. The QUIC socket honors quic-go-disable-gso and quic-go-disable-ecn, with GSO available where supported and ECN disabled by default. Billow applies the new profile to fresh carriers on reload, and keeps the previous policy on established carriers. Mihomo sets process environment flags and preserves them when a later profile clears the switches.",
+      "notImplemented": ["dialer-ip4p-convert: true"],
+      "evidence": [
+        "tool/kernel-compat/evidence/2026-12-04-experimental-quic.json",
+        "outbound::quic::tests::experimental_socket_options_control_loopback_udp"
+      ]
+    },
     "inbound-tfo": {
       "status": "partial",
       "reason": "The top-level option applies at bind time to supported TCP listeners, named forwarding, TCP DNS and the TCP/TLS controllers. Same-address reloads keep their sockets. PATCH leaves the option unchanged; PUT changes it for newly bound listeners. Linux verifies the listener's TFO setting and echo traffic with payload in SYN. macOS verifies startup and forwarding. Windows and mobile still need runtime verification.",

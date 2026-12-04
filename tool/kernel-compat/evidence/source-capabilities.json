@@ -2183,8 +2183,15 @@
         ]
       },
       "rustMapping": {
-        "status": "unimplemented",
-        "reason": "not recorded by the Rust kernel; treat as unimplemented (T4/T5 scope)"
+        "status": "partial",
+        "reason": "An empty block and the legacy fingerprints list load. The QUIC socket honors quic-go-disable-gso and quic-go-disable-ecn, with GSO available where supported and ECN disabled by default. Billow applies the new profile to fresh carriers on reload, and keeps the previous policy on established carriers. Mihomo sets process environment flags and preserves them when a later profile clears the switches.",
+        "notImplemented": [
+          "dialer-ip4p-convert: true"
+        ],
+        "evidence": [
+          "tool/kernel-compat/evidence/2026-12-04-experimental-quic.json",
+          "outbound::quic::tests::experimental_socket_options_control_loopback_udp"
+        ]
       }
     },
     {
@@ -14362,8 +14369,8 @@
   },
   "coverage": {
     "mapped": 72,
-    "partial": 54,
-    "unimplemented": 29,
+    "partial": 55,
+    "unimplemented": 28,
     "total": 155,
     "note": "mapped counts only entries the Rust kernel implements and tests observe; partial and unimplemented entries are not compatibility claims."
   }

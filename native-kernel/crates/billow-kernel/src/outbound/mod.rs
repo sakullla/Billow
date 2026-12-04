@@ -727,6 +727,7 @@ pub(crate) struct EgressDefaults {
     interface: std::sync::RwLock<String>,
     tcp_concurrent: AtomicBool,
     pub(crate) mark: i32,
+    quic_socket: quic::SocketOptions,
 }
 
 impl EgressDefaults {
@@ -735,6 +736,7 @@ impl EgressDefaults {
             interface: std::sync::RwLock::new(config.interface_name.clone()),
             tcp_concurrent: AtomicBool::new(config.tcp_concurrent),
             mark: config.routing_mark,
+            quic_socket: config.quic_socket,
         })
     }
 
