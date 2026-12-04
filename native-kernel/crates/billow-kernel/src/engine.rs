@@ -11,7 +11,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, Weak};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -767,7 +767,7 @@ impl ControlCore {
         let old = self.runtime.replace(next.clone());
         installed_caches.commit();
         drop(provider_commit);
-        self.listener_updates.send_replace(Some(Arc::new(next_listeners)));
+        self.replace_inbound_listeners(next_listeners);
         self.controller_updates.send_replace(controllers);
         if dns_changed {
             self.dns_updates.send_replace(dns);
@@ -957,7 +957,7 @@ impl ControlCore {
         if let Some(listeners) = listeners {
             let mut identity = self.identity();
             identity.listen = listeners.listen_addr();
-            self.listener_updates.send_replace(Some(Arc::new(listeners)));
+            self.replace_inbound_listeners(listeners);
             self.set_identity(identity);
         } else if admission_changed {
             self.listener_updates.send_modify(|_| {});
@@ -966,6 +966,32 @@ impl ControlCore {
             self.log_bus.publish("warning", warning);
         }
         Ok(())
+    }
+
+    fn replace_inbound_listeners(&self, next: InboundListeners) {
+        let mut retirement = None;
+        if let Some(previous) = self.listener_updates.borrow().as_ref() {
+            for (socket, _) in &previous.tcp {
+                if !next.tcp.iter().any(|(active, _)| Arc::ptr_eq(socket, active)) {
+                    socket.notify_on_release(&mut retirement);
+                }
+            }
+            for listener in &previous.udp {
+                if !next.udp.iter().any(|active| Arc::ptr_eq(&listener.socket, &active.socket)) {
+                    listener.socket.notify_on_release(&mut retirement);
+                }
+            }
+        }
+        self.listener_updates.send_replace(Some(Arc::new(next)));
+        if let Some((sender, receiver)) = retirement {
+            drop(sender);
+            // The last UDP forwarding task may still own the socket after the
+            // accept loop has swapped generations. Wait before returning to a
+            // caller that can immediately enable the same port again.
+            if receiver.recv_timeout(Duration::from_secs(2)) == Err(mpsc::RecvTimeoutError::Timeout) {
+                warn!("retired inbound sockets still open after configuration update");
+            }
+        }
     }
 
     /// `PUT /configs` implementation: build first, then swap.
@@ -1628,11 +1654,43 @@ fn validate_limits(limits: &Limits) -> Result<(), StartError> {
     Ok(())
 }
 
+type SocketRetirement = (mpsc::Sender<()>, mpsc::Receiver<()>);
+
+struct InboundSocket<S> {
+    // Drop the socket before disconnecting the retirement channel.
+    socket: S,
+    release: OnceLock<mpsc::Sender<()>>,
+}
+
+impl<S> InboundSocket<S> {
+    fn new(socket: S) -> Self {
+        Self {
+            socket,
+            release: OnceLock::new(),
+        }
+    }
+
+    fn notify_on_release(&self, retirement: &mut Option<SocketRetirement>) {
+        self.release.get_or_init(|| {
+            let (sender, _) = retirement.get_or_insert_with(mpsc::channel);
+            sender.clone()
+        });
+    }
+}
+
+impl<S> std::ops::Deref for InboundSocket<S> {
+    type Target = S;
+
+    fn deref(&self) -> &S {
+        &self.socket
+    }
+}
+
 /// Supervisor thread: owns the long-lived runtime (listener, accept loop,
 /// session tasks) and drops it only after every session has been joined.
 struct InboundListeners {
     context: Arc<SessionContext>,
-    tcp: Vec<(Arc<TcpListener>, Arc<ExtraInbound>)>,
+    tcp: Vec<(Arc<InboundSocket<TcpListener>>, Arc<ExtraInbound>)>,
     udp: Vec<forward_udp::Listener>,
 }
 
@@ -1701,6 +1759,7 @@ impl InboundListeners {
                 TcpListener::from_std(listener)
             };
             bind()
+                .map(InboundSocket::new)
                 .map(Arc::new)
                 .map_err(|source| StartError::Bind { addr, source: Arc::new(source) })
         };
@@ -1719,7 +1778,7 @@ impl InboundListeners {
             });
             match previous {
                 Some(index) => Ok(previous_udp.swap_remove(index).socket.clone()),
-                None => forward_udp::bind(addr, &entry.kind).map(Arc::new),
+                None => forward_udp::bind(addr, &entry.kind).map(InboundSocket::new).map(Arc::new),
             }
         };
         let mut udp = Vec::new();
@@ -1892,7 +1951,7 @@ async fn listen_loop(
 }
 
 async fn accept_inbound(
-    listeners: &[(Arc<TcpListener>, Arc<ExtraInbound>)],
+    listeners: &[(Arc<InboundSocket<TcpListener>>, Arc<ExtraInbound>)],
     next: &mut usize,
 ) -> io::Result<(TcpStream, SocketAddr, Arc<ExtraInbound>, SocketAddr)> {
     std::future::poll_fn(|cx| {
@@ -2927,7 +2986,7 @@ async fn serve_udp_associate(
         .map_err(|_| SessionOutcome::Failed)?;
     info!(session = id, peer = %peer, relay = %relay_addr, config = %context.runtime.config.digest, "UDP association established");
     let mut source = UdpSource::Socks {
-        relay: Arc::new(relay),
+        relay: Arc::new(InboundSocket::new(relay)),
         peer,
     };
     let mut association = UdpClientState::new(context.limits.udp_idle_timeout);
@@ -2982,11 +3041,11 @@ async fn serve_udp_associate(
 
 enum UdpSource {
     Socks {
-        relay: Arc<tokio::net::UdpSocket>,
+        relay: Arc<InboundSocket<UdpSocket>>,
         peer: SocketAddr,
     },
     Listener {
-        relay: Arc<tokio::net::UdpSocket>,
+        relay: Arc<InboundSocket<UdpSocket>>,
         peer: SocketAddr,
         fixed_target: Option<outbound::Target>,
         original_destination: Option<SocketAddr>,
@@ -3264,7 +3323,7 @@ struct PinnedUdpRoute {
     bound_peer: Option<SocketAddr>,
     last_reply: Arc<Mutex<Option<tokio::time::Instant>>>,
     flow: PinnedUdpSelection,
-    relay: Arc<tokio::net::UdpSocket>,
+    relay: Arc<InboundSocket<UdpSocket>>,
     socks: bool,
     peer: SocketAddr,
     upload: Arc<AtomicU64>,

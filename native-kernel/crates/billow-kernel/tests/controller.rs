@@ -2826,8 +2826,41 @@ fn standard_ports_can_be_enabled_and_disabled_without_losing_the_controller() {
     let response = patch(serde_json::json!({"port": socks_port, "socks-port": http_port}));
     assert_eq!(response.status, 204, "{}", response.body);
     check_socks(http_port);
-    let response = patch(serde_json::json!({"port": 0, "socks-port": 0}));
-    assert_eq!(response.status, 204, "{}", response.body);
+
+    let origin = UdpSocket::bind("127.0.0.1:0").unwrap();
+    origin.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let [high, low] = origin.local_addr().unwrap().port().to_be_bytes();
+    let packet = [0, 0, 0, 1, 127, 0, 0, 1, high, low, b'x'];
+    let clients: Vec<_> = (0..64).map(|_| {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        socket.connect(("127.0.0.1", http_port)).unwrap();
+        socket
+    }).collect();
+    let mut buffer = [0; 32];
+    for cycle in 0..4 {
+        for client in &clients {
+            client.send(&packet).unwrap();
+        }
+        for _ in &clients {
+            let (size, peer) = origin.recv_from(&mut buffer).unwrap();
+            assert_eq!(&buffer[..size], b"x");
+            origin.send_to(b"x", peer).unwrap();
+        }
+        for client in &clients {
+            let size = client.recv(&mut buffer).unwrap();
+            assert_eq!(&buffer[..size], &packet);
+        }
+        let response = patch(serde_json::json!({"port": 0, "socks-port": 0}));
+        assert_eq!(response.status, 204, "{}", response.body);
+        // PATCH completion means the listening socket is free immediately,
+        // even while many previously routed UDP flows are being retired.
+        drop(UdpSocket::bind(("127.0.0.1", http_port)).expect("retired UDP port is free"));
+        if cycle < 3 {
+            let response = patch(serde_json::json!({"port": socks_port, "socks-port": http_port}));
+            assert_eq!(response.status, 204, "{}", response.body);
+        }
+    }
     assert_eq!(port_state(), [0; 3]);
     assert_eq!(harness.kernel.listen_addr().port(), 0);
     assert_eq!(harness.request("GET", "/version", &[], "").status, 200);

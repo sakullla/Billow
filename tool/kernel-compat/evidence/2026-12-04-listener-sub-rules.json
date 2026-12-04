@@ -128,7 +128,20 @@
           "rssKiB": 19744
         }
       },
-      "followUp": "Two 1,000-cycle PATCH loops using test ports outside the host dynamic range returned no bind failures. One loop sent UDP through both SOCKS-capable ports on every enable. The original bind failure was not reproduced."
+      "followUp": "Two 1,000-cycle PATCH loops using test ports outside the host dynamic range returned no bind failures. One loop sent UDP through both SOCKS-capable ports on every enable. A separate run with 128 active UDP flows reproduced the failure."
+    }
+  },
+  "inboundSocketRetirement": {
+    "scenario": "Use loopback server ports below the host dynamic port range, confirm that all 128 independent UDP clients receive an echo, then disable the ports and immediately enable the same ports. Count each first attempt separately from any retries.",
+    "before": {
+      "candidateSha256": "24de914c8651fd7bea60b90a0d04253caa744085db73fb654ae8a274b3fd98ae",
+      "PATCH": {"cycles": 24, "firstAttemptBindFailures": 14, "successfulRetries": 14}
+    },
+    "after": {
+      "debugSha256": "11f1c3e759d3006082b6cb350d466ce9f1925bb60c2ff1bb95b07396a436b0b8",
+      "PATCH": {"cycles": 24, "firstAttemptBindFailures": 0},
+      "PUT": {"cycles": 24, "firstAttemptBindFailures": 0},
+      "regression": "tests/controller.rs::standard_ports_can_be_enabled_and_disabled_without_losing_the_controller"
     }
   }
 }

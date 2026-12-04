@@ -7,10 +7,10 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
-use super::{route_udp, ExtraInbound, InboundKind, InboundListeners, StartError, UdpSource};
+use super::{route_udp, ExtraInbound, InboundKind, InboundListeners, InboundSocket, StartError, UdpSource};
 
 pub(super) struct Listener {
-    pub socket: Arc<UdpSocket>,
+    pub socket: Arc<InboundSocket<UdpSocket>>,
     pub entry: Arc<ExtraInbound>,
 }
 
