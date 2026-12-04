@@ -70,6 +70,7 @@ use std::cell::Cell;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -193,7 +194,7 @@ pub async fn dial(
     timeout: Duration,
     tls: &ClientTls,
 ) -> Result<Dialed, DialError> {
-    let transport = Box::pin(dial_inner(&proxy.protocol, target, &[], timeout, tls, TcpDestination::Internal));
+    let transport = dial_inner(&proxy.protocol, target, &[], timeout, tls, TcpDestination::Internal);
     let inner = with_dial_timeout(timeout, transport);
     with_dialer(proxy.dialer.clone(), inner).await?
 }
@@ -236,8 +237,7 @@ pub(crate) async fn dial_chain_for(
     let Some(local) = chain.last() else {
         return Err(DialError::Chain("empty dialer-proxy chain".to_string()));
     };
-    // The transport holds the state of every supported protocol. Keep it
-    // out of the enclosing timeout and task-local scope's inline state.
+    // Keep the chained handshakes out of the timeout and task-local state.
     let inner = Box::pin(dial_through(chain, target, timeout, tls, destination));
     // The last hop is the only one dialled locally; its BasicOption knobs own
     // the socket. A chain with no hops is the exit itself.
@@ -387,14 +387,14 @@ pub(crate) async fn connect_via_hops(
     let target = inner.last().map(|hop| server_target(hop));
     let mut stream = with_dialer(
         last.dialer.clone(),
-        Box::pin(dial_inner(
+        dial_inner(
             &suffix[0].protocol,
             target.as_ref().unwrap_or(destination),
             &suffix[1..],
             timeout,
             tls,
             TcpDestination::Internal,
-        )),
+        ),
     )
     .await?
     .stream;
@@ -467,94 +467,98 @@ async fn dial_over(
 
 /// Dispatch one hop's protocol over its server connection; `via` is that
 /// hop's own `dialer-proxy` chain (empty for a direct server connection).
-async fn dial_inner(
-    protocol: &Protocol,
-    target: &Target,
-    via: &[&Proxy],
+/// Select a protocol before constructing its future so each pending dial
+/// holds only the state for the selected handshake.
+fn dial_inner<'a>(
+    protocol: &'a Protocol,
+    target: &'a Target,
+    via: &'a [&'a Proxy],
     timeout: Duration,
-    tls: &ClientTls,
+    tls: &'a ClientTls,
     destination: TcpDestination,
-) -> Result<Dialed, DialError> {
+) -> Pin<Box<dyn Future<Output = Result<Dialed, DialError>> + Send + 'a>> {
     match protocol {
-        Protocol::Unavailable(reason) => Err(handshake("unavailable node", io::Error::new(io::ErrorKind::Unsupported, *reason))),
-        Protocol::Direct => {
+        Protocol::Unavailable(reason) => Box::pin(async move {
+            Err(handshake("unavailable node", io::Error::new(io::ErrorKind::Unsupported, *reason)))
+        }),
+        Protocol::Direct => Box::pin(async move {
             refuse_chain(via, "direct")?;
             dial_direct(target, destination).await
-        }
-        Protocol::Dns => {
+        }),
+        Protocol::Dns => Box::pin(async move {
             let dns = PROXY_DNS.try_with(Arc::clone).ok();
             Ok(dial_dns(move || dns.clone()))
-        }
-        Protocol::Reject | Protocol::Pass | Protocol::PassRule | Protocol::Rematch(_) => {
+        }),
+        Protocol::Reject | Protocol::Pass | Protocol::PassRule | Protocol::Rematch(_) => Box::pin(async move {
             let (stream, _) = tokio::io::duplex(1);
             Ok(Dialed {
                 stream: Box::new(stream),
                 server: SocketAddr::from(([0, 0, 0, 0], 0)),
                 setup: DialSetup::Unknown,
             })
-        }
-        Protocol::Socks5(p) => socks5::dial(p, target, via, timeout, tls).await,
-        Protocol::Http(p) => {
+        }),
+        Protocol::Socks5(p) => Box::pin(socks5::dial(p, target, via, timeout, tls)),
+        Protocol::Http(p) => Box::pin(async move {
             refuse_chain(via, "http")?;
             http::dial(p, target, tls).await
-        }
-        Protocol::Shadowsocks(p) => {
+        }),
+        Protocol::Shadowsocks(p) => Box::pin(async move {
             refuse_chain(via, "ss")?;
             shadowsocks::dial(p, target).await
-        }
-        Protocol::Trojan(p) => trojan::dial_via(p, target, via, timeout, tls).await,
-        Protocol::Vless(p) => vless::dial_via(p, target, via, timeout, tls).await,
-        Protocol::Anytls(p) => {
+        }),
+        Protocol::Trojan(p) => Box::pin(trojan::dial_via(p, target, via, timeout, tls)),
+        Protocol::Vless(p) => Box::pin(vless::dial_via(p, target, via, timeout, tls)),
+        Protocol::Anytls(p) => Box::pin(async move {
             refuse_chain(via, "anytls")?;
             anytls::dial(p, target, tls, timeout).await
-        }
-        Protocol::Vmess(p) => {
+        }),
+        Protocol::Vmess(p) => Box::pin(async move {
             if protocol.grpc().is_none() {
                 refuse_chain(via, "vmess")?;
             }
             vmess::dial(p, target, via, timeout, tls).await
-        }
-        Protocol::Snell(p) => {
+        }),
+        Protocol::Snell(p) => Box::pin(async move {
             refuse_chain(via, "snell")?;
             snell::dial(p, target).await
-        }
-        Protocol::TrustTunnel(p) => {
+        }),
+        Protocol::TrustTunnel(p) => Box::pin(async move {
             refuse_chain(via, "trusttunnel")?;
             trusttunnel::dial(p, target, tls).await
-        }
-        Protocol::GostRelay(p) => {
+        }),
+        Protocol::GostRelay(p) => Box::pin(async move {
             refuse_chain(via, "gost-relay")?;
             gost_relay::dial(p, target, tls).await
-        }
-        Protocol::Ssh(p) => {
+        }),
+        Protocol::Ssh(p) => Box::pin(async move {
             refuse_chain(via, "ssh")?;
             ssh::dial(p, target).await
-        }
-        Protocol::Ssr(p) => {
+        }),
+        Protocol::Ssr(p) => Box::pin(async move {
             refuse_chain(via, "ssr")?;
             ssr::dial(p, target).await
-        }
-        Protocol::Tuic(p) => tuic::dial_via(p, target, via, tls, timeout).await,
-        Protocol::Hysteria(p) => hysteria::dial_via(p, target, via, tls, timeout).await,
-        Protocol::Hysteria2(p) => hysteria2::dial_via(p, target, via, tls, timeout).await,
-        Protocol::Mieru(p) => {
+        }),
+        Protocol::Tuic(p) => Box::pin(tuic::dial_via(p, target, via, tls, timeout)),
+        Protocol::Hysteria(p) => Box::pin(hysteria::dial_via(p, target, via, tls, timeout)),
+        Protocol::Hysteria2(p) => Box::pin(hysteria2::dial_via(p, target, via, tls, timeout)),
+        Protocol::Mieru(p) => Box::pin(async move {
             refuse_chain(via, "mieru")?;
             mieru::dial(p, target).await
-        }
-        Protocol::Sudoku(p) => {
+        }),
+        Protocol::Sudoku(p) => Box::pin(async move {
             refuse_chain(via, "sudoku")?;
             sudoku::dial(p, target).await
-        }
-        Protocol::Masque(p) => {
+        }),
+        Protocol::Masque(p) => Box::pin(async move {
             refuse_chain(via, "masque")?;
             masque::dial(p, target, tls, timeout).await
-        }
-        Protocol::ShadowQuic(p) => shadowquic::dial_via(p, target, via, tls, timeout).await,
-        Protocol::OpenVpn(p) => {
+        }),
+        Protocol::ShadowQuic(p) => Box::pin(shadowquic::dial_via(p, target, via, tls, timeout)),
+        Protocol::OpenVpn(p) => Box::pin(async move {
             refuse_chain(via, "openvpn")?;
             openvpn::dial(p, target, timeout).await
-        }
-        Protocol::Tailscale(_) => {
+        }),
+        Protocol::Tailscale(_) => Box::pin(async move {
             refuse_chain(via, "tailscale")?;
             Err(handshake(
                 "tailscale",
@@ -563,8 +567,8 @@ async fn dial_inner(
                     "the control-plane Noise transport, HTTP/2 control request and DERP frame codec are implemented in outbound/tailscale.rs, but TCP/UDP through the tunnel needs the userspace IP stack and TUN device owned by T6/T7",
                 ),
             ))
-        }
-        Protocol::Easytier(_) => {
+        }),
+        Protocol::Easytier(_) => Box::pin(async move {
             refuse_chain(via, "easytier")?;
             Err(handshake(
                 "easytier",
@@ -573,8 +577,8 @@ async fn dial_inner(
                     "the LGPL-3.0-derived cleartext host/discovery frame, HandshakeRequest, PeerManagerHeader and PingPong are implemented in outbound/easytier.rs, but TCP/UDP through the network needs the userspace IP stack and TUN device owned by T6/T7; the secure-datagram path is available to the T6/T7 layer",
                 ),
             ))
-        }
-        Protocol::Zerotier(_) => {
+        }),
+        Protocol::Zerotier(_) => Box::pin(async move {
             refuse_chain(via, "zerotier")?;
             Err(handshake(
                 "zerotier",
@@ -583,11 +587,11 @@ async fn dial_inner(
                     "the identity, planet, VL1 armor/HELLO/OK and VL2 frame layers are implemented in outbound/zerotier.rs, but TCP/UDP through the network needs the userspace IP stack and TUN device owned by T6/T7",
                 ),
             ))
-        }
-        Protocol::Wireguard(p) => {
+        }),
+        Protocol::Wireguard(p) => Box::pin(async move {
             refuse_chain(via, "wireguard")?;
             wireguard::dial(p, target, timeout).await
-        }
+        }),
     }
 }
 

@@ -1965,7 +1965,7 @@ fn socks5_udp_uses_an_anytls_dialer_group() {
         );
         let (mut client, _) = Kernel::start_from_yaml(&nested, None, Limits::default()).unwrap();
         let (_control, relay) = udp_associate(client.listen_addr());
-        send_datagram(relay, target, b"socks5-udp-via-anytls-and-socks5");
+        send_datagrams(relay, target, &[b"socks5-udp-via-anytls-and-socks5", &[0x4a; 1200]]);
         client.stop().unwrap();
 
         let bad_yaml = yaml.replace(ANYTLS_PASSWORD, "wrong-password");

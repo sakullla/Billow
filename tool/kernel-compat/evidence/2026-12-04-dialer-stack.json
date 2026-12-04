@@ -1,0 +1,24 @@
+{
+  "base": "1e3d33ae9b64c3f72aa1398b7daa576463ef849c",
+  "scenario": "SOCKS5 UDP through an AnyTLS dialer group and a nested SOCKS5 hop to a local UDP echo service through the pinned Mihomo peer.",
+  "macosArm64DebugBefore": {
+    "defaultWorkerStack": "The kernel worker hit its stack guard while polling dial_inner and the process aborted.",
+    "diagnosticWith8MiBWorkerStack": "The same peer case passed.",
+    "dialInnerPollFrameBytes": 166448
+  },
+  "change": "Select the transport before boxing its dial future. Construct the selected future synchronously and release the dispatcher stack before polling it.",
+  "macosArm64DebugAfter": {
+    "defaultWorkerStack": "The pinned peer case passed, including exact replies for two payload sizes over one nested UDP association and the wrong-password check.",
+    "dialInnerDispatchFrameBytes": 81744,
+    "socks5DialPollFrameBytes": 9296,
+    "nestedTcpDialPollFrameBytes": 10304,
+    "pinnedAnyTlsAndRealityCasesPassed": 13,
+    "kernelConfigDnsProtocolsQuicSessionsCasesPassed": 269
+  },
+  "linuxArm64DebugAfter": {
+    "kernel": "6.8.0-117-generic",
+    "defaultWorkerStack": "The pinned peer case passed with exact replies for both datagrams."
+  },
+  "regression": "tests/mihomo_peers.rs::socks5_udp_uses_an_anytls_dialer_group",
+  "measurement": "Stack-frame sizes come from the arm64 Debug binary function prologues. They are individual frame sizes."
+}
