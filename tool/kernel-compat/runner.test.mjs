@@ -348,13 +348,12 @@ async function runRustAdapter(binary) {
     // A config both engines reject.
     const invalid = byId['invalid-rule-target.yaml'].results.find((result) => result.engine === 'rust')
     assert.equal(invalid.category, 'config-rejected-as-expected')
-    // A valid config using keys the slice does not implement yet: rejected with its reason,
-    // never counted as compatible.
+    // Hosts resolution and the selector must deliver the forward request.
     const full = byId['full-config.yaml']
     const fullRust = full.results.find((result) => result.engine === 'rust')
-    assert.equal(fullRust.status, 'fail')
-    assert.equal(fullRust.category, 'startup-failed')
-    assert.match(fullRust.engineOutput, /unsupported/)
+    assert.equal(fullRust.status, 'pass', JSON.stringify(fullRust))
+    const forwarded = full.endpoints.find((endpoint) => endpoint.role === 'kernel')
+    assert.equal(forwarded.run.flow.steps[0].receipt.value, forwarded.markers.a)
     const fullMihomo = full.results.find((result) => result.engine === 'mihomo')
     assert.equal(fullMihomo.status, 'missing')
   } finally {
