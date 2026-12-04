@@ -1400,6 +1400,33 @@
       }
     }
   },
+  "mekyaAsyncDriver": {
+    "baseCommit": "6e5183419f69d14ecad9cbf74a5a881d93a57583",
+    "sourceBlobs": {"mekya.rs": "b631177a1825870c29c1b3fa6b082199666979ee", "mkcp.rs": "44649d3c365c3036e52fbfb371e9f3c06036909d"},
+    "macosArm64": {
+      "build": "Locked release CLI with desktop-tun, a pinned Mihomo VMess Mekya JLS listener and one HTTP/2 carrier.",
+      "binarySha256": {"before": "8c33a2d6d82b438de5312c67428ec77898d5e5b88daa4eee39a5dbae33713a69", "candidate": "ab16912b3bfa91e5cf7aea034c88761244bab7ab655ed4b8444d71cbbae9c7ed"},
+      "workload": "Verify 1024 bytes per stream at 8, 24 and 48 open HTTP CONNECT streams. Recheck with another echo after idle, close all streams, and wait for descriptors and carriers to return to baseline. A second workload repeats the 48-stream wave three times in one process and measures idle when only the pooled carrier remains.",
+      "openStreamSamples": [0, 8, 24, 48],
+      "before": {"threads": [7, 15, 31, 55], "rssKiB": [18352, 22768, 24992, 28320], "fds": [16, 25, 41, 65], "fullyIdleSeconds": 40.956, "fullyIdleRssKiB": 24096},
+      "candidate": {"threads": [7, 7, 7, 7], "rssKiB": [18272, 22432, 24080, 26512], "fds": [16, 25, 41, 65], "fullyIdleSeconds": 43.014, "fullyIdleRssKiB": 27056},
+      "repeatedBefore": {"activeThreads": [55, 53, 53], "activeRssKiB": [28272, 30288, 31200], "idleRssKiB": [27888, 29568, 30448], "logicalReclaimSeconds": [8.402, 8.405, 8.427]},
+      "repeatedCandidate": {"activeThreads": [7, 5, 5], "activeRssKiB": [26512, 28624, 28624], "idleRssKiB": [26944, 28624, 28736], "logicalReclaimSeconds": [8.313, 8.384, 8.391]},
+      "delayedByteRelay": {"longComplete": 6, "shortComplete": 5, "udpComplete": 6, "shortTimeouts": 1},
+      "redial": {"oldStreamBytes": 294915, "newTcpBytes": 98305, "newUdpBytes": 1200, "sequence": ["h2", "http/1.1", "h2"], "idleSeconds": 44.965, "fdsBefore": 17, "fdsAfter": 17},
+      "limits": "RSS samples measure a macOS process. Active RSS improved; after full idle the candidate was within the spread of prior baseline observations. Three waves do not prove longevity or an iOS footprint bound."
+    },
+    "linuxArm64": {
+      "build": "Locked release CLI with desktop-tun in an isolated network namespace. The previous release binary at 8b7a000 has identical Mekya and mKCP code to 6e51834.",
+      "binarySha256": {"before": "610b3037509ad575b7edbfc5fd53695bb4e4a7585ad08fec22abb5fc574ccd78", "candidate": "9e84745a6ff91a9bb930e85d1935453d04774ace1d2687bfa9b62ae1013054f6"},
+      "workload": "Shape actual TCP carrier packets using netem at 50 ms per direction. Start a 1 MiB echo and launch an 8193-byte TCP and a 1200-byte UDP echo after 250 ms. Check each reply byte and the UDP source. Two five-round batches enable independent 0.2% packet loss per direction.",
+      "delayOnlyCandidate": {"longTcpSeconds": [11.843, 14.656, 15.372, 8.269, 10.141], "shortTcpSeconds": [0.753, 3.676, 2.285, 1.952, 0.225], "udpComplete": 5},
+      "lossBefore": {"longCompleteByBatch": [1, 5], "shortComplete": 10, "udpComplete": 10, "shortTcpMedianSeconds": 1.452, "shortTcpMaxSeconds": 2.134, "packetDropsByBatch": [44, 29]},
+      "lossCandidate": {"longCompleteByBatch": [5, 5], "shortComplete": 10, "udpComplete": 10, "shortTcpMedianSeconds": 2.758, "shortTcpMaxSeconds": 6.404, "packetDropsByBatch": [23, 24]},
+      "limits": "The configured rate matched but the realized random loss differed. Short TCP completion was slower on the candidate in these loss trials. The macOS byte relay still reproduced one intermittent short TCP timeout."
+    },
+    "verification": "387 native library tests passed with desktop-tun. Four pinned Mihomo peer tests passed on each of macOS and Linux. Linux skipped the optional hybrid cover assertion because its OpenSSL lacks X25519MLKEM768. The iOS arm64 ios-vpn and Windows x64 GNU desktop-tun targets compiled."
+  },
   "realitySignatureLinkImport": {
     "shareLinkSpec": "https://github.com/XTLS/Xray-core/discussions/716",
     "manualImport": "Nonempty pqv requests ML-DSA-65 server signature verification. The previous importer accepted the VLESS, VMessAEAD and Trojan fixture links after discarding that requirement. Those links now report an unsupported verification mode. An empty value remains optional. Links explicitly asking for AnyTLS with REALITY report the unsupported combination.",

@@ -13,6 +13,7 @@
 //! UDP socket or exchanges datagrams with an async relay when a dialer is set.
 
 use std::collections::HashMap;
+use std::future::poll_fn;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::pin::Pin;
@@ -23,10 +24,13 @@ use std::time::{Duration, Instant};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes128Gcm, Nonce};
+use bytes::Bytes;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::sync::mpsc;
+use tokio::time::{self, MissedTickBehavior};
+use tokio_util::sync::CancellationToken;
 
 use crate::proxies::{MkcpOptions, Proxy};
 
@@ -34,8 +38,7 @@ use super::tls::ClientTls;
 use super::udp::{MAX_DATAGRAM, PacketTransport};
 use super::{BoxStream, DialError, handshake};
 
-/// The packet transport under KCP. mKCP uses a connected UDP socket; mekya
-/// uses HTTP/2 bundles over a TLS connection. `recv` returns
+/// The blocking packet transport for mKCP over UDP. `recv` returns
 /// `WouldBlock` on its short poll timeout so the worker can still flush.
 pub trait PacketIo: Send {
     fn send(&mut self, packet: Vec<u8>) -> io::Result<()>;
@@ -637,7 +640,6 @@ enum State {
 }
 
 struct Worker {
-    io: Box<dyn PacketIo>,
     cfg: Config,
     conv: u16,
     created: Instant,
@@ -670,13 +672,12 @@ struct Worker {
 }
 
 impl Worker {
-    fn new(io: Box<dyn PacketIo>, options: &MkcpOptions, conv: u16) -> Self {
+    fn new(options: &MkcpOptions, conv: u16) -> Self {
         let cfg = Config::new(options);
         let min_rtt = cfg.tti;
         let control_window = cfg.sending_in_flight();
         let advertised_window = cfg.receive_slots();
         Self {
-            io,
             cfg,
             conv,
             created: Instant::now(),
@@ -707,6 +708,54 @@ impl Worker {
 
     fn elapsed(&self) -> u32 {
         self.created.elapsed().as_millis() as u32
+    }
+
+    fn write_chunk_len(&self) -> usize {
+        (self.cfg.mtu as usize)
+            .saturating_sub(self.security.overhead() + self.header.size() + DATA_OVERHEAD)
+            .clamp(576, APP_WRITE_BUFFER)
+    }
+
+    fn can_queue_data(&self) -> bool {
+        self.state == State::Active && self.send_window.len() < self.cfg.sending_buffer().max(1) as usize
+    }
+
+    fn poll_app_writes(
+        &mut self,
+        writes: &mut DuplexStream,
+        buffer: &mut [u8],
+        mut budget: usize,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        let initial_budget = budget;
+        while self.can_queue_data() && budget > 0 {
+            let chunk = buffer.len().min(budget);
+            let mut read = ReadBuf::new(&mut buffer[..chunk]);
+            match Pin::new(&mut *writes).poll_read(cx, &mut read) {
+                Poll::Pending if budget == initial_budget => return Poll::Pending,
+                Poll::Pending => break,
+                Poll::Ready(result) => result?,
+            }
+            let payload = read.filled();
+            if payload.is_empty() {
+                self.set_state(State::ReadyToClose);
+                break;
+            }
+            self.send_window.push(DataSegment {
+                conv: self.conv,
+                option: 0,
+                timestamp: 0,
+                number: self.send_next,
+                sending_next: self.first_unacked,
+                payload: payload.to_vec(),
+                timeout: 0,
+                transmit: 0,
+                accelerated: false,
+            });
+            self.send_next = self.send_next.wrapping_add(1);
+            budget -= payload.len();
+        }
+        Poll::Ready(Ok(()))
     }
 
     fn set_state(&mut self, state: State) {
@@ -930,7 +979,7 @@ impl Worker {
         self.rto = rto;
     }
 
-    fn flush(&mut self) {
+    fn flush(&mut self, mut send: impl FnMut(Vec<u8>)) {
         let current = self.elapsed();
         if self.state == State::Terminated {
             return;
@@ -943,7 +992,7 @@ impl Worker {
         }
         if self.state == State::Terminating {
             let segment = self.ping(COMMAND_TERMINATE, current);
-            self.write(segment);
+            send(self.encode(segment));
             if current.wrapping_sub(self.state_begin) > 8_000 {
                 self.set_state(State::Terminated);
             }
@@ -961,7 +1010,7 @@ impl Worker {
             segments.push(self.ping(COMMAND_PING, current));
         }
         for segment in segments {
-            self.write(segment);
+            send(self.encode(segment));
         }
     }
 
@@ -1111,30 +1160,29 @@ impl Worker {
         })
     }
 
-    fn write(&mut self, segment: Segment) {
+    fn encode(&mut self, segment: Segment) -> Vec<u8> {
         let payload = serialize(&segment);
         let mut packet = Vec::with_capacity(self.header.size() + self.security.overhead() + payload.len());
         self.header.serialize(&mut packet);
         let sealed = self.security.seal(&payload);
         packet.extend_from_slice(&sealed);
-        let _ = self.io.send(packet);
+        packet
     }
 
-    fn receive(&mut self, buffer: &mut [u8]) -> io::Result<Option<Vec<Segment>>> {
-        let read = self.io.recv(buffer)?;
-        let mut data = &buffer[..read];
-        if data.len() <= self.header.size() {
-            return Ok(None);
-        }
-        data = &data[self.header.size()..];
-        let Some(plain) = self.security.open(data) else {
-            return Ok(None);
+    fn receive(&mut self, packet: &[u8]) -> bool {
+        let Some(plain) = packet
+            .get(self.header.size()..)
+            .filter(|data| !data.is_empty())
+            .and_then(|data| self.security.open(data))
+        else {
+            return false;
         };
         let segments = read_segments(&plain);
         if segments.is_empty() {
-            return Ok(None);
+            return false;
         }
-        Ok(Some(segments))
+        self.input(segments);
+        true
     }
 }
 
@@ -1151,7 +1199,7 @@ impl Drop for Worker {
     }
 }
 
-/// The async handle over the worker thread.
+/// The application stream backed by the KCP worker.
 struct MkcpStream {
     outgoing: DuplexStream,
     incoming: Arc<Mutex<Received>>,
@@ -1243,71 +1291,41 @@ pub(super) fn connect_resolved(
     connect_packet_io(Box::new(UdpIo { socket }), options)
 }
 
-/// Run KCP over an already-established packet transport (mekya's HTTP/2
-/// request bundles). The transport's `recv` must poll with a short timeout.
+/// Run KCP over a blocking packet transport with a short receive timeout.
 pub fn connect_packet_io(
-    io: Box<dyn PacketIo>,
+    mut io: Box<dyn PacketIo>,
     options: &MkcpOptions,
 ) -> io::Result<super::BoxStream> {
     let (outgoing, app_writes) = tokio::io::duplex(APP_WRITE_BUFFER);
     let conv = rand::thread_rng().next_u32() as u16;
-    let mut worker = Worker::new(io, options, conv);
+    let mut worker = Worker::new(options, conv);
     let incoming = worker.incoming.clone();
     std::thread::Builder::new()
         .name("billow-mkcp".to_string())
         .spawn(move || {
-            let mss = (worker.cfg.mtu as usize)
-                .saturating_sub(worker.security.overhead() + worker.header.size())
-                .saturating_sub(DATA_OVERHEAD)
-                .max(576);
-            let write_window = worker.cfg.sending_buffer().max(1);
             let interval = Duration::from_millis(u64::from(worker.cfg.tti));
             let mut buffer = vec![0u8; 64 * 1024];
-            let mut write_buffer = vec![0; mss.min(APP_WRITE_BUFFER)];
+            let mut write_buffer = vec![0; worker.write_chunk_len()];
             let mut app_writes = Some(app_writes);
             // The carrier receive timeout already wakes the worker periodically.
             let mut cx = Context::from_waker(Waker::noop());
             let mut next_flush = Instant::now();
-            'outer: while Arc::strong_count(&worker.incoming) > 1 {
-                while worker.state == State::Active
-                    && (worker.send_window.len() as u32) < write_window
-                {
-                    let Some(writes) = &mut app_writes else {
+            while Arc::strong_count(&worker.incoming) > 1 {
+                if let Some(writes) = &mut app_writes {
+                    if let Poll::Ready(Err(_)) = worker.poll_app_writes(writes, &mut write_buffer, usize::MAX, &mut cx) {
                         break;
-                    };
-                    let mut read = ReadBuf::new(&mut write_buffer);
-                    match Pin::new(writes).poll_read(&mut cx, &mut read) {
-                        Poll::Pending => break,
-                        Poll::Ready(Err(_)) => break 'outer,
-                        Poll::Ready(Ok(())) if read.filled().is_empty() => {
-                            worker.set_state(State::ReadyToClose);
-                            break;
-                        }
-                        Poll::Ready(Ok(())) => {}
                     }
-                    worker.send_window.push(DataSegment {
-                        conv: worker.conv,
-                        option: 0,
-                        timestamp: 0,
-                        number: worker.send_next,
-                        sending_next: worker.first_unacked,
-                        payload: read.filled().to_vec(),
-                        timeout: 0,
-                        transmit: 0,
-                        accelerated: false,
-                    });
-                    worker.send_next = worker.send_next.wrapping_add(1);
                 }
                 if Instant::now() >= next_flush {
-                    worker.flush();
+                    worker.flush(|packet| { let _ = io.send(packet); });
                     next_flush = Instant::now() + interval;
                 }
-                match worker.receive(&mut buffer) {
-                    Ok(Some(segments)) => {
-                        worker.input(segments);
-                        worker.flush();
+                match io.recv(&mut buffer) {
+                    Ok(read) => {
+                        if worker.receive(&buffer[..read]) {
+                            worker.flush(|packet| { let _ = io.send(packet); });
+                        }
                     }
-                    Ok(None) => {}
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                     Err(_) => break,
                 }
@@ -1325,6 +1343,54 @@ pub fn connect_packet_io(
     Ok(Box::new(MkcpStream { outgoing, incoming }))
 }
 
+/// Drive KCP on the async runtime when the carrier already exposes bounded queues.
+pub(super) fn connect_packet_queues(
+    mut packets: mpsc::Receiver<Bytes>,
+    output: mpsc::Sender<Bytes>,
+    cancel: CancellationToken,
+    options: &MkcpOptions,
+) -> super::BoxStream {
+    let (outgoing, writes) = tokio::io::duplex(APP_WRITE_BUFFER);
+    let mut worker = Worker::new(options, rand::thread_rng().next_u32() as u16);
+    let incoming = worker.incoming.clone();
+    tokio::spawn(async move {
+        let _cancel = cancel.drop_guard();
+        let mut ticker = time::interval(Duration::from_millis(u64::from(worker.cfg.tti)));
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut write_buffer = vec![0; worker.write_chunk_len()];
+        let mut app_writes = Some(writes);
+        while Arc::strong_count(&worker.incoming) > 1 && worker.state != State::Terminated {
+            if worker.state != State::Active {
+                app_writes.take();
+            }
+            let flush = tokio::select! {
+                packet = packets.recv() => {
+                    let Some(packet) = packet else { break };
+                    worker.receive(&packet)
+                }
+                result = poll_fn(|cx| worker.poll_app_writes(
+                    app_writes.as_mut().expect("active KCP writer"), &mut write_buffer, APP_WRITE_BUFFER, cx
+                )), if app_writes.is_some() && worker.can_queue_data() => {
+                    if result.is_err() {
+                        break;
+                    }
+                    true
+                }
+                _ = ticker.tick() => true,
+            };
+            if flush {
+                // KCP retransmits when the bounded carrier queue drops a packet.
+                worker.flush(|packet| {
+                    if let Ok(slot) = output.try_reserve() {
+                        slot.send(Bytes::from(packet));
+                    }
+                });
+            }
+        }
+    });
+    Box::new(MkcpStream { outgoing, incoming })
+}
+
 /// Expose the resolved server address type for callers that need it.
 pub type MkcpTarget = SocketAddr;
 
@@ -1334,8 +1400,7 @@ mod tests {
 
     #[test]
     fn new_selective_ack_accelerates_only_older_sent_segments() {
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let mut worker = Worker::new(Box::new(UdpIo { socket }), &MkcpOptions::default(), 7);
+        let mut worker = Worker::new(&MkcpOptions::default(), 7);
         worker.send_window = (1..=5)
             .map(|number| DataSegment {
                 conv: worker.conv,
@@ -1379,12 +1444,11 @@ mod tests {
 
     #[test]
     fn receive_window_follows_the_reader_and_preserves_the_tail_on_close() {
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let options = MkcpOptions {
             read_buffer: 2700,
             ..MkcpOptions::default()
         };
-        let mut worker = Worker::new(Box::new(UdpIo { socket }), &options, 7);
+        let mut worker = Worker::new(&options, 7);
         let incoming = worker.incoming.clone();
         let data = |number, payload: &[u8]| Segment::Data(DataSegment {
             conv: 7,
@@ -1448,6 +1512,46 @@ mod tests {
         buf.clear();
         assert!(incoming.lock().unwrap().read(&cx, &mut buf).is_ready());
         assert!(buf.filled().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_carrier_wakes_for_writes_and_drains_packets_before_closing() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (peer, input) = mpsc::channel(8);
+        let (output, mut sent) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let mut stream = connect_packet_queues(input, output, cancel.clone(), &MkcpOptions::default());
+        tokio::task::yield_now().await;
+        let started = time::Instant::now();
+        stream.write_all(b"request").await.unwrap();
+        let packet = time::timeout(Duration::from_millis(100), sent.recv()).await.unwrap().unwrap();
+        assert_eq!(time::Instant::now(), started);
+        let sent = read_segments(&Security::Simple.open(&packet).unwrap());
+        let [Segment::Data(request)] = sent.as_slice() else {
+            panic!("expected the request packet");
+        };
+        assert_eq!(request.payload, b"request");
+
+        for (number, payload) in [(1, b"tail"), (0, b"head")] {
+            let reply = Segment::Data(DataSegment {
+                conv: request.conv,
+                option: 0,
+                timestamp: 0,
+                number,
+                sending_next: 0,
+                payload: payload.to_vec(),
+                timeout: 0,
+                transmit: 0,
+                accelerated: false,
+            });
+            peer.send(Bytes::from(Security::Simple.seal(&serialize(&reply)))).await.unwrap();
+        }
+        drop(peer);
+        let mut reply = Vec::new();
+        time::timeout(Duration::from_millis(100), stream.read_to_end(&mut reply)).await.unwrap().unwrap();
+        assert_eq!(reply, b"headtail");
+        assert!(cancel.is_cancelled());
     }
 
     #[test]

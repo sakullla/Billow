@@ -12,20 +12,18 @@ mod pool;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::mpsc;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use h2::client::SendRequest;
 use http::{Request, Uri};
 use tokio::io::AsyncReadExt;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc as async_mpsc};
-use tokio::task::JoinHandle;
+use tokio::sync::{Mutex, mpsc};
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 
 use super::h2_stream::{self, ClientSecurity};
-use super::mkcp::{self, PacketIo};
+use super::mkcp;
 use super::quic::DialRoute;
 use super::tls::ClientTls;
 use super::xhttp::http1;
@@ -39,7 +37,6 @@ const PACKET_QUEUE_SIZE: usize = 256;
 const DEFAULT_REQUEST_SIZE: usize = 96_000;
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const REDIAL_DELAY: Duration = Duration::from_millis(50);
-const RECEIVE_LANES: usize = 2;
 const DEFAULT_UPLOAD_LANES: usize = 2;
 
 /// Encode 16 random bytes as unpadded base64url (the pinned `X-Session-ID`).
@@ -97,59 +94,13 @@ fn uri_for(url: &str, server: &str, port: u16) -> io::Result<Uri> {
     Ok(uri)
 }
 
-/// The packet transport seen by KCP: a non-blocking send queue consumed by the
-/// HTTP loops and a blocking receive queue filled from response bodies.
-struct MekyaIo {
-    outgoing: async_mpsc::Sender<Bytes>,
-    incoming: mpsc::Receiver<ReceivedPacket>,
-    lanes: Vec<JoinHandle<()>>,
-}
-
-impl Drop for MekyaIo {
-    fn drop(&mut self) {
-        // Cancel this session's requests. Other sessions can still use the pool.
-        for lane in &self.lanes {
-            lane.abort();
-        }
-    }
-}
-
-impl PacketIo for MekyaIo {
-    fn send(&mut self, packet: Vec<u8>) -> io::Result<()> {
-        let slot = self.outgoing.try_reserve().map_err(|error| match error {
-            async_mpsc::error::TrySendError::Full(_) => io::Error::from(io::ErrorKind::WouldBlock),
-            async_mpsc::error::TrySendError::Closed(_) => {
-                io::Error::from(io::ErrorKind::BrokenPipe)
-            }
-        })?;
-        slot.send(Bytes::from(packet));
-        Ok(())
-    }
-
-    fn recv(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        match self.incoming.recv_timeout(Duration::from_millis(50)) {
-            Ok(packet) => {
-                let take = packet.data.len().min(buffer.len());
-                buffer[..take].copy_from_slice(&packet.data[..take]);
-                Ok(take)
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                Err(io::Error::from(io::ErrorKind::WouldBlock))
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                Err(io::Error::from(io::ErrorKind::BrokenPipe))
-            }
-        }
-    }
-}
-
 fn write_bundle(body: &mut BytesMut, packet: &[u8]) {
     body.extend_from_slice(&(packet.len() as u16).to_be_bytes());
     body.extend_from_slice(packet);
 }
 
 struct UploadQueue {
-    packets: async_mpsc::Receiver<Bytes>,
+    packets: mpsc::Receiver<Bytes>,
     pending: Option<Bytes>,
     delay: Duration,
     limit: usize,
@@ -168,7 +119,7 @@ impl UploadQueue {
         while body.len() + BUNDLE_OVERHEAD < self.limit {
             let next = match self.packets.try_recv() {
                 Ok(packet) => Some(packet),
-                Err(async_mpsc::error::TryRecvError::Empty) if !self.delay.is_zero() => {
+                Err(mpsc::error::TryRecvError::Empty) if !self.delay.is_zero() => {
                     time::timeout_at(deadline, self.packets.recv())
                         .await
                         .ok()
@@ -187,17 +138,11 @@ impl UploadQueue {
     }
 }
 
-struct ReceivedPacket {
-    data: Bytes,
-    _slot: OwnedSemaphorePermit,
-}
-
 #[derive(Clone)]
 struct Requests {
     uri: Uri,
     session: Arc<str>,
-    incoming: mpsc::Sender<ReceivedPacket>,
-    slots: Arc<Semaphore>,
+    incoming: mpsc::Sender<Bytes>,
 }
 
 fn h2_error(error: h2::Error) -> io::Error {
@@ -221,15 +166,9 @@ impl Requests {
     }
 
     async fn deliver(&self, data: Bytes) -> io::Result<()> {
-        // Bound the queue across the async HTTP and blocking KCP workers.
-        let slot = self
-            .slots
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(io::Error::other)?;
         self.incoming
-            .send(ReceivedPacket { data, _slot: slot })
+            .send(data)
+            .await
             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
     }
 
@@ -431,7 +370,7 @@ impl Connector {
 fn spawn_lane(
     cancel: CancellationToken,
     work: impl std::future::Future<Output = io::Result<()>> + Send + 'static,
-) -> JoinHandle<()> {
+) {
     tokio::spawn(async move {
         let result = tokio::select! {
             _ = cancel.cancelled() => return,
@@ -441,7 +380,7 @@ fn spawn_lane(
             tracing::debug!(%error, "Mekya request lane failed");
         }
         cancel.cancel();
-    })
+    });
 }
 
 fn carrier_dial_error(error: DialError) -> io::Error {
@@ -494,13 +433,12 @@ pub(super) async fn connect(
 
     let mut session_id = [0u8; 16];
     rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut session_id);
-    let (outgoing_tx, packets) = async_mpsc::channel(PACKET_QUEUE_SIZE);
-    let (incoming, incoming_rx) = mpsc::channel();
+    let (outgoing_tx, packets) = mpsc::channel(PACKET_QUEUE_SIZE);
+    let (incoming, incoming_rx) = mpsc::channel(PACKET_QUEUE_SIZE);
     let requests = Requests {
         uri,
         session: Arc::from(base64url(&session_id)),
         incoming,
-        slots: Arc::new(Semaphore::new(PACKET_QUEUE_SIZE)),
     };
     let upload_queue = Arc::new(Mutex::new(UploadQueue {
         packets,
@@ -518,7 +456,6 @@ pub(super) async fn connect(
         Duration::from_millis(u64::from(options.polling_interval_initial))
     };
     let cancel = connector.generation.child_token();
-    let mut workers = Vec::with_capacity(RECEIVE_LANES + DEFAULT_UPLOAD_LANES);
     let mut first = Some(first);
     // A peer may discard KCP output while no response is being read. Keep
     // staggered receive polls active even while uploads await queue or HTTP/2 capacity.
@@ -528,37 +465,30 @@ pub(super) async fn connect(
         let mut lane = Lane {
             connection: first.take(),
         };
-        workers.push(spawn_lane(cancel.clone(), async move {
+        spawn_lane(cancel.clone(), async move {
             time::sleep(offset).await;
             loop {
                 let next_poll = Instant::now() + poll_interval;
                 lane.exchange(&connector, &requests, Bytes::new()).await?;
                 time::sleep_until(next_poll).await;
             }
-        }));
+        });
     }
     for _ in 0..DEFAULT_UPLOAD_LANES {
         let requests = requests.clone();
         let queue = upload_queue.clone();
         let connector = connector.clone();
         let mut lane = Lane::default();
-        workers.push(spawn_lane(cancel.clone(), async move {
+        spawn_lane(cancel.clone(), async move {
             loop {
                 let body = queue.lock().await.next_body().await;
                 let Some(body) = body else { return Ok(()) };
                 lane.exchange(&connector, &requests, body).await?;
             }
-        }));
+        });
     }
-    mkcp::connect_packet_io(
-        Box::new(MekyaIo {
-            outgoing: outgoing_tx,
-            incoming: incoming_rx,
-            lanes: workers,
-        }),
-        &options.kcp,
-    )
-    .map(|stream| (stream, peer))
+    let stream = mkcp::connect_packet_queues(incoming_rx, outgoing_tx, cancel, &options.kcp);
+    Ok((stream, peer))
 }
 
 #[cfg(test)]
@@ -575,7 +505,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn bundle_layout_is_the_pinned_two_byte_length() {
-        let (tx, packets) = async_mpsc::channel(4);
+        let (tx, packets) = mpsc::channel(4);
         let mut queue = UploadQueue {
             packets,
             pending: None,
