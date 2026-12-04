@@ -552,7 +552,7 @@ fn http_gzip_rule_provider_update_preserves_cache_on_invalid_or_oversized_body()
     server.set_gzip(compressed_first);
     let directory = temp_dir("gzip-rule-provider");
     let yaml = format!(
-        "mixed-port: {}\nrule-providers:\n  remote:\n    type: http\n    behavior: domain\n    format: yaml\n    url: http://127.0.0.1:{}/rules.yaml\n    path: rules.yaml\n    size-limit: {limit}\nrules: ['RULE-SET,remote,REJECT', 'MATCH,DIRECT']\n",
+        "mixed-port: {}\nrule-providers:\n  remote:\n    type: http\n    behavior: domain\n    format: yaml\n    url: http://127.0.0.1:{}/rules.yaml\n    path: rules.yaml\n    header: {{Accept-Encoding: [gzip]}}\n    size-limit: {limit}\nrules: ['RULE-SET,remote,REJECT', 'MATCH,DIRECT']\n",
         free_port(), server.port,
     );
     let kernel = start_with_base(&yaml, None, directory.clone());

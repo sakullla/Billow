@@ -1943,9 +1943,9 @@ fn http_request(
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map_or("", |(_, value)| value.as_str())
     };
-    // Mihomo's transport decodes gzip when it negotiated the encoding itself.
-    // A caller-supplied encoding or range leaves the response body as received.
-    let automatic_gzip = request_header("accept-encoding").is_empty()
+    // Preserve the caller's negotiation. The response's Content-Encoding
+    // determines how to decode a complete body, even for explicit gzip.
+    let offer_gzip = request_header("accept-encoding").is_empty()
         && request_header("range").is_empty();
     let mut request = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: */*\r\nConnection: close\r\n",
@@ -1962,7 +1962,7 @@ fn http_request(
         }
         request.push_str(&format!("{name}: {value}\r\n"));
     }
-    if automatic_gzip {
+    if offer_gzip {
         request.push_str("Accept-Encoding: gzip\r\n");
     }
     request.push_str("\r\n");
@@ -2019,22 +2019,18 @@ fn http_request(
         Some(value) if value.eq_ignore_ascii_case("gzip") => true,
         Some(value) => return Err(format!("{addr}: unsupported provider content-encoding {value:?}")),
     };
-    let decode_gzip = automatic_gzip && gzip;
-    // A negotiated gzip body is decoded before the provider's size-limit is
-    // applied. Bound the compressed transfer independently of the output.
-    let wire_limit = if decode_gzip {
+    // Bound the compressed transfer independently of the provider's decoded size.
+    let wire_limit = if gzip {
         Some(DEFAULT_BODY_BUDGET)
-    } else if gzip {
-        Some(size_limit.unwrap_or(DEFAULT_BODY_BUDGET))
     } else {
         size_limit
     };
     let chunked = header("transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked"));
     let length = header("content-length");
     let mut write_body = |destination: &mut dyn Write| {
-        http_body::copy(&mut conn, destination, &addr, chunked, length.as_deref(), wire_limit, decode_gzip)
+        http_body::copy(&mut conn, destination, &addr, chunked, length.as_deref(), wire_limit, gzip)
     };
-    if decode_gzip {
+    if gzip {
         let mut gzip = http_body::gzip_writer(destination, size_limit.unwrap_or(DEFAULT_BODY_BUDGET));
         write_body(&mut gzip).map_err(|e| format!("{addr}: decode provider gzip body: {e}"))?;
         gzip.finish().map_err(|e| format!("{addr}: decode provider gzip body: {e}"))?;
@@ -2135,15 +2131,15 @@ mod http_cache_tests {
             compressed.len()
         );
         let response = [response.as_bytes(), &compressed].concat();
-        for (headers, expected_encoding, expected_body) in [
-            (vec![], vec!["gzip"], data.as_slice()),
-            (vec![("Accept-Encoding".into(), String::new())], vec!["", "gzip"], data.as_slice()),
-            (vec![("aCcEpT-EnCoDiNg".into(), "gzip".into())], vec!["gzip"], compressed.as_slice()),
-            (vec![("Accept-Encoding".into(), "identity".into())], vec!["identity"], compressed.as_slice()),
-            (vec![("Range".into(), "bytes=0-".into())], vec![], compressed.as_slice()),
+        for (headers, expected_encoding) in [
+            (vec![], vec!["gzip"]),
+            (vec![("Accept-Encoding".into(), String::new())], vec!["", "gzip"]),
+            (vec![("aCcEpT-EnCoDiNg".into(), "gzip".into())], vec!["gzip"]),
+            (vec![("Accept-Encoding".into(), "identity".into())], vec!["identity"]),
+            (vec![("Range".into(), "bytes=0-".into())], vec![]),
         ] {
             let (body, request) = fetch_test_response(&headers, response.clone(), None);
-            assert_eq!(body.unwrap(), expected_body);
+            assert_eq!(body.unwrap(), data);
             let encoding = request.lines().filter_map(|line| {
                 let (key, value) = line.split_once(':')?;
                 key.eq_ignore_ascii_case("accept-encoding").then(|| value.trim())
@@ -2175,15 +2171,14 @@ mod http_cache_tests {
     }
 
     #[test]
-    fn http_provider_gzip_keeps_the_transfer_limit_and_explicit_wire_limit() {
+    fn http_provider_gzip_keeps_the_transfer_limit_with_explicit_negotiation() {
         let response = b"HTTP/1.1 200 OK\r\nContent-Length: 67108865\r\nContent-Encoding: gzip\r\n\r\n";
         let error = fetch_test_response(&[], response.to_vec(), Some(100)).0.unwrap_err();
         assert!(error.contains("gzip transfer exceeds 67108864 bytes"), "{error}");
 
         let headers = [("Accept-Encoding".into(), "gzip".into())];
-        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 47\r\nContent-Encoding: gzip\r\n\r\n";
         let error = fetch_test_response(&headers, response.to_vec(), Some(27)).0.unwrap_err();
-        assert!(error.contains("above size-limit 27"), "{error}");
+        assert!(error.contains("gzip transfer exceeds 67108864 bytes"), "{error}");
     }
 
     #[test]

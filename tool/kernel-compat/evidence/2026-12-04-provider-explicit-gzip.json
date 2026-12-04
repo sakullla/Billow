@@ -1,0 +1,51 @@
+{
+  "scenario": "A loopback rule provider returns a gzipped YAML rule set. Start the actual CLI with a cold cache using its default request headers, then with Accept-Encoding explicitly set to gzip. The loaded rule rejects a matching CONNECT and an unrelated request reaches its echo origin.",
+  "beforeSha256": "6f7a072057a61265e1e0852ea1d001a1371a50cb37b8e58ef0c6e96d99768232",
+  "afterDebugSha256": "5222af06ebb5129173d0816843887bfbdad007b23318f4743af4c78ae25caa1d",
+  "before": {
+    "default": {
+      "started": true,
+      "acceptEncoding": [
+        "gzip"
+      ],
+      "ruleRejectedHttpStatus": 403,
+      "otherTrafficForwarded": true,
+      "decodedCache": true
+    },
+    "explicit": {
+      "started": false,
+      "acceptEncoding": [
+        "gzip"
+      ],
+      "ruleRejectedHttpStatus": null,
+      "otherTrafficForwarded": null,
+      "decodedCache": false,
+      "exit": 1,
+      "stderr": "error: [unsupported] configuration error: unsupported configuration: rule-provider 'remote' (http yaml): payload is not UTF-8: invalid utf-8 sequence of 1 bytes from index 1"
+    }
+  },
+  "after": {
+    "default": {
+      "started": true,
+      "acceptEncoding": [
+        "gzip"
+      ],
+      "ruleRejectedHttpStatus": 403,
+      "otherTrafficForwarded": true,
+      "decodedCache": true
+    },
+    "explicit": {
+      "started": true,
+      "acceptEncoding": [
+        "gzip"
+      ],
+      "ruleRejectedHttpStatus": 403,
+      "otherTrafficForwarded": true,
+      "decodedCache": true
+    }
+  },
+  "regression": [
+    "tests/resources.rs::http_gzip_rule_provider_update_preserves_cache_on_invalid_or_oversized_body",
+    "src/provider.rs::http_cache_tests::http_provider_gzip_negotiation_respects_explicit_encoding_and_range"
+  ]
+}
