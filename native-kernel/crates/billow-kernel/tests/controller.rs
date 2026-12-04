@@ -938,11 +938,17 @@ impl ReloadHttpFixture {
             let head = std::str::from_utf8(&head).unwrap();
             let path = head.split_whitespace().nth(1).unwrap();
             let body = reply(path);
-            write!(
+            let result = write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len(),
-            ).unwrap();
+            );
+            if let Err(error) = result {
+                use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+                // Reload cancellation can close the socket while the fixture
+                // releases an old response.
+                assert!(matches!(error.kind(), BrokenPipe | ConnectionReset), "{error}");
+            }
         });
         Self { addr, stop, worker: Some(worker) }
     }
