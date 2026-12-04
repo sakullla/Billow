@@ -124,7 +124,7 @@ pub async fn connect_jls(
     settings: &crate::proxies::TlsSettings,
     tls: &super::tls::ClientTls,
     credentials: &jls::JlsCredentials,
-) -> io::Result<BoxStream> {
+) -> io::Result<TlsIo> {
     let state = Arc::new(jls::JlsState::new());
     let config = super::tls::jls_tcp_client_config(settings, tls, state.clone())?;
     let name = settings.sni.clone().unwrap_or_else(|| server.to_string());
@@ -147,7 +147,7 @@ pub async fn connect_jls(
             "jls: the server did not authenticate the configured account",
         ));
     }
-    Ok(Box::new(io))
+    Ok(io)
 }
 
 /// TLS over a stream with an explicit connection.

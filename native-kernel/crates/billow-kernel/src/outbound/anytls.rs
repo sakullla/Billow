@@ -701,15 +701,17 @@ async fn start_session(
                 username: username.expose().to_string(),
                 password: password.expose().to_string(),
             };
-            super::tls_io::connect_jls(
-                stream,
-                &option.server,
-                &option.tls_settings,
-                tls,
-                &credentials,
+            Box::new(
+                super::tls_io::connect_jls(
+                    stream,
+                    &option.server,
+                    &option.tls_settings,
+                    tls,
+                    &credentials,
+                )
+                .await
+                .map_err(|e| handshake("anytls jls", e))?,
             )
-            .await
-            .map_err(|e| handshake("anytls jls", e))?
         }
     };
     let mut opening = hello(option.password.expose());

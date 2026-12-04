@@ -27,13 +27,13 @@ use tokio::sync::oneshot;
 use super::{
     BoxStream, DialError, DialSetup,
     h2_stream::{self, BodyReader, BodyWriter, Driver},
-    h3, handshake, http_mask, reality, tls,
+    h3, handshake, http_mask, jls, reality, shadow_tls, tls, tls_io,
 };
 use crate::proxies::{
-    Proxy, RealitySettings, TlsSettings, XhttpSettings,
+    Proxy, TlsSecurity, TlsSettings, XhttpSettings,
     xhttp::{
         DataPlacement, HttpVersion, Mode, PaddingMethod, PaddingPlacement, Placement,
-        RequestSettings,
+        RequestSettings, Security,
     },
 };
 
@@ -54,7 +54,7 @@ pub(super) async fn wrap_tls(
     stream: BoxStream,
     server: &str,
     secure: Option<&TlsSettings>,
-    reality: Option<&RealitySettings>,
+    security: &Security,
     version: HttpVersion,
     tls: &tls::ClientTls,
 ) -> Result<BoxStream, DialError> {
@@ -73,18 +73,49 @@ pub(super) async fn wrap_tls(
         }
         Ok(())
     };
-    if let Some(settings) = reality {
-        let stream = Box::pin(reality::connect(stream, server, &secure, settings))
-            .await
-            .map_err(|error| handshake(PROTOCOL, error))?;
-        check_alpn(stream.alpn_protocol())?;
-        return Ok(Box::new(stream));
-    }
-    let stream = tls::wrap_stream(stream, server, &secure, tls)
+    match security {
+        Security::Reality(settings) => {
+            let stream = Box::pin(reality::connect(stream, server, &secure, settings))
+                .await
+                .map_err(|error| handshake(PROTOCOL, error))?;
+            check_alpn(stream.alpn_protocol())?;
+            Ok(Box::new(stream))
+        }
+        Security::Tls(TlsSecurity::None) => {
+            let stream = tls::wrap_stream(stream, server, &secure, tls)
+                .await
+                .map_err(|error| handshake(PROTOCOL, error))?;
+            check_alpn(stream.get_ref().1.alpn_protocol())?;
+            Ok(Box::new(stream))
+        }
+        Security::Tls(TlsSecurity::ShadowTls { password, version }) => Box::pin(shadow_tls::wrap(
+            stream,
+            server,
+            &secure,
+            tls,
+            password.expose(),
+            *version,
+        ))
         .await
-        .map_err(|error| handshake(PROTOCOL, error))?;
-    check_alpn(stream.get_ref().1.alpn_protocol())?;
-    Ok(Box::new(stream))
+        .map_err(|error| handshake("vless xhttp shadow-tls", error)),
+        Security::Tls(TlsSecurity::Jls { username, password }) => {
+            let credentials = jls::JlsCredentials {
+                username: username.expose().to_string(),
+                password: password.expose().to_string(),
+            };
+            let stream = Box::pin(tls_io::connect_jls(
+                stream,
+                server,
+                &secure,
+                tls,
+                &credentials,
+            ))
+            .await
+            .map_err(|error| handshake("vless xhttp jls", error))?;
+            check_alpn(stream.alpn_protocol())?;
+            Ok(Box::new(stream))
+        }
+    }
 }
 
 pub(super) enum Connection {
@@ -134,7 +165,7 @@ impl Connection {
             stream,
             server,
             secure,
-            settings.reality.as_ref(),
+            &settings.security,
             settings.version,
             tls,
         )

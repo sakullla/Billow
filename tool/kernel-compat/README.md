@@ -226,8 +226,9 @@ Two checked-in files describe what the Rust kernel does with the pinned version:
   the resulting streams to the pinned Mihomo VLESS listener. Build it from
   the cached source checkout and pass its absolute path to the peer suite.
 
-  The fixture also exposes a REALITY-protected TCP endpoint so both directions
-  of a split REALITY and HTTP/3 session use the same pinned XHTTP session table.
+  The fixture also exposes TCP endpoints with REALITY, ShadowTLS v2 and JLS.
+  They share the pinned XHTTP session table with the HTTP/3 endpoint to test
+  split sessions across different protocols and security modes.
 
   ```sh
   root=$(pwd)

@@ -1,5 +1,42 @@
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FixtureSecurity {
+    Clear,
+    Tls,
+    ShadowTls(u8),
+    Jls,
+}
+
+impl FixtureSecurity {
+    fn listener_options(self, cover: u16) -> String {
+        match self {
+            Self::Clear => ", allow-insecure: true".into(),
+            Self::Tls => ", certificate: CERT, private-key: KEY".into(),
+            Self::ShadowTls(version) => format!(
+                ", shadow-tls: {{enable: true, version: {version}, password: '{ANYTLS_SHADOW_TLS_PASSWORD}', handshake: {{dest: '127.0.0.1:{cover}', proxy: DIRECT}}}}"
+            ),
+            Self::Jls => format!(
+                ", jls-config: {{enable: true, users: [{{username: '{ANYTLS_JLS_USER}', password: '{ANYTLS_JLS_PASSWORD}'}}], sni: localhost, dest: '127.0.0.1:{cover}', proxy: DIRECT}}"
+            ),
+        }
+    }
+
+    fn proxy_options(self) -> String {
+        let tls = ", tls: true, servername: localhost, skip-cert-verify: true";
+        match self {
+            Self::Clear => String::new(),
+            Self::Tls => tls.into(),
+            Self::ShadowTls(version) => format!(
+                "{tls}, shadow-tls-opts: {{password: '{ANYTLS_SHADOW_TLS_PASSWORD}', version: {version}}}"
+            ),
+            Self::Jls => format!(
+                "{tls}, jls-opts: {{username: '{ANYTLS_JLS_USER}', password: '{ANYTLS_JLS_PASSWORD}'}}"
+            ),
+        }
+    }
+}
+
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
 #[test]
 fn vless_xhttp_modes_reach_mihomo_with_tcp_and_udp() {
@@ -15,7 +52,7 @@ fn vless_xhttp_modes_reach_mihomo_with_tcp_and_udp() {
     let cases = [
         (
             "stream-one",
-            true,
+            FixtureSecurity::Tls,
             false,
             "",
             "",
@@ -23,7 +60,7 @@ fn vless_xhttp_modes_reach_mihomo_with_tcp_and_udp() {
         ),
         (
             "stream-up",
-            false,
+            FixtureSecurity::Clear,
             true,
             "",
             ", session-placement: header, session-key: session-id, x-padding-obfs-mode: true, x-padding-placement: queryInHeader, x-padding-key: pad, x-padding-header: X-Session-Pad, x-padding-method: tokenish, x-padding-bytes: '96'",
@@ -31,7 +68,7 @@ fn vless_xhttp_modes_reach_mihomo_with_tcp_and_udp() {
         ),
         (
             "auto",
-            true,
+            FixtureSecurity::Tls,
             true,
             "",
             ", sc-max-each-post-bytes: '8192'",
@@ -39,7 +76,7 @@ fn vless_xhttp_modes_reach_mihomo_with_tcp_and_udp() {
         ),
         (
             "packet-up",
-            false,
+            FixtureSecurity::Clear,
             false,
             "",
             ", session-placement: query, seq-placement: header, uplink-data-placement: header, uplink-data-key: record, sc-max-each-post-bytes: '8192', x-padding-obfs-mode: true, x-padding-placement: query, x-padding-key: pad, x-padding-method: tokenish, x-padding-bytes: '144'",
@@ -47,17 +84,31 @@ fn vless_xhttp_modes_reach_mihomo_with_tcp_and_udp() {
         ),
         (
             "packet-up",
-            true,
+            FixtureSecurity::Tls,
             false,
             "",
             ", session-placement: cookie, seq-placement: query, uplink-data-placement: cookie, uplink-data-key: record, x-padding-obfs-mode: true, x-padding-placement: header, x-padding-header: x-loc-padding, x-padding-method: tokenish, x-padding-bytes: '80-96', sc-max-each-post-bytes: '8192'",
             ", session-table: 'A,B c+;', session-length: 24, uplink-chunk-size: '1024', uplink-http-method: PUT",
         ),
-        ("stream-one", true, false, ", alpn: ['http/1.1']", "", ""),
-        ("stream-up", false, true, ", alpn: ['http/1.1']", "", ""),
+        (
+            "stream-one",
+            FixtureSecurity::Tls,
+            false,
+            ", alpn: ['http/1.1']",
+            "",
+            "",
+        ),
         (
             "stream-up",
+            FixtureSecurity::Clear,
             true,
+            ", alpn: ['http/1.1']",
+            "",
+            "",
+        ),
+        (
+            "stream-up",
+            FixtureSecurity::Tls,
             true,
             ", alpn: ['http/1.1']",
             ", session-placement: query",
@@ -65,7 +116,7 @@ fn vless_xhttp_modes_reach_mihomo_with_tcp_and_udp() {
         ),
         (
             "packet-up",
-            true,
+            FixtureSecurity::Tls,
             true,
             ", alpn: ['http/1.1']",
             ", sc-max-each-post-bytes: '8192'",
@@ -73,21 +124,43 @@ fn vless_xhttp_modes_reach_mihomo_with_tcp_and_udp() {
         ),
         (
             "packet-up",
-            false,
+            FixtureSecurity::Clear,
             true,
             ", alpn: ['http/1.1']",
             ", uplink-data-placement: header, uplink-data-key: record, sc-max-each-post-bytes: '8192', x-padding-obfs-mode: true, x-padding-placement: cookie, x-padding-key: pad, x-padding-method: tokenish, x-padding-bytes: '128'",
             ", session-table: 'a?b%# +', session-length: 24, sc-min-posts-interval-ms: '1'",
         ),
+        (
+            "stream-one",
+            FixtureSecurity::ShadowTls(1),
+            false,
+            ", alpn: ['http/1.1']",
+            "",
+            "",
+        ),
+        (
+            "packet-up",
+            FixtureSecurity::ShadowTls(2),
+            true,
+            ", alpn: ['http/1.1']",
+            ", sc-max-each-post-bytes: 8192",
+            ", headers: {Connection: close}, sc-min-posts-interval-ms: 1, download-settings: {server: localhost, alpn: [h2], headers: {}, shadow-tls-opts: {password: shadow-tls-secret, version: 2}}",
+        ),
+        ("stream-one", FixtureSecurity::Jls, false, "", "", ""),
+        (
+            "stream-up",
+            FixtureSecurity::Jls,
+            false,
+            "",
+            "",
+            ", download-settings: {server: localhost, alpn: ['http/1.1']}",
+        ),
     ];
     let ports = cases.map(|_| free_port());
-    let mut listeners = String::new();
+    let cover = free_port();
+    let mut listeners = anytls_camouflage_listener(cover);
     for ((mode, secure, _, _, fields, _), port) in cases.iter().zip(ports) {
-        let transport = if *secure {
-            ", certificate: CERT, private-key: KEY"
-        } else {
-            ", allow-insecure: true"
-        };
+        let transport = secure.listener_options(cover);
         listeners.push_str(&listener("vless", port, &format!(
             "{transport}, users: [{{username: user, uuid: {UUID}}}], xhttp-config: {{path: '/data path', host: xhttp.local, mode: {mode}{fields}}}",
         )).replacen("name: in-vless", &format!("name: xhttp-{port}"), 1));
@@ -110,11 +183,7 @@ fn vless_xhttp_modes_reach_mihomo_with_tcp_and_udp() {
         cases.iter().zip(ports).enumerate()
     {
         eprintln!("XHTTP case {index}: {mode}{alpn}{client}");
-        let security = if *secure {
-            ", tls: true, servername: localhost, skip-cert-verify: true"
-        } else {
-            ""
-        };
+        let security = secure.proxy_options();
         let hop = chained.then(Socks5Hop::start);
         let chain = if hop.is_some() {
             ", dialer-proxy: hop"
@@ -134,23 +203,9 @@ fn vless_xhttp_modes_reach_mihomo_with_tcp_and_udp() {
         let payload = (0..(131 * 1024))
             .map(|i| ((i * 43 + index) % 251) as u8)
             .collect::<Vec<_>>();
-        let (status, prefix, socket) = connect_keep(running.proxy, &target.to_string(), &payload);
-        assert!(
-            status.starts_with("HTTP/1.1 200 "),
-            "{mode} {fields}: {status}\n{}",
-            mihomo.log()
-        );
-        let mut socket = socket.unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(7)))
-            .unwrap();
-        let mut received = vec![0; payload.len()];
-        received[..prefix.len()].copy_from_slice(&prefix);
-        socket
-            .read_exact(&mut received[prefix.len()..])
-            .unwrap_or_else(|error| panic!("{mode} {fields}: {error}\n{}", mihomo.log()));
-        assert_eq!(received, payload, "{mode} {fields}: byte stream changed");
-        drop(socket);
+        assert_xhttp_bulk(running.proxy, target, &payload, || {
+            format!("{mode} {fields}\n{}", mihomo.log())
+        });
 
         let (_control, relay) = udp_associate(running.proxy);
         let destination = ([127, 0, 0, 1], udp.port).into();
@@ -160,6 +215,15 @@ fn vless_xhttp_modes_reach_mihomo_with_tcp_and_udp() {
             format!("xhttp-udp-{index}-2"),
         ] {
             udp_exchange_associations(destination, &[(&udp_client, relay, marker.as_bytes())]);
+        }
+        if secure == &FixtureSecurity::Jls && client.contains("download-settings") {
+            let wrong = proxies.replace(
+                "download-settings: {",
+                "download-settings: {jls-opts: {username: jls-user, password: wrong}, ",
+            );
+            let (running, _) = start_kernel(&wrong);
+            let (status, _) = connect(running.proxy, &target.to_string(), b"wrong-jls-download");
+            assert_eq!(status, "HTTP/1.1 502 Bad Gateway", "{}", mihomo.log());
         }
         if let Some(hop) = &hop {
             let targets = hop.targets.lock().unwrap();
@@ -237,6 +301,8 @@ fn vless_xhttp_http3_reaches_pinned_peer() {
     let private_key = URL_SAFE_NO_PAD.encode(fixture_key.to_bytes());
     let public_key = URL_SAFE_NO_PAD.encode(PublicKey::from(&fixture_key).to_bytes());
     let reality_port = free_port();
+    let shadow_port = free_port();
+    let jls_port = free_port();
     let peer_port = free_port();
     let peer_log = mihomo.dir.join("xhttp-h3.log");
     let log = std::fs::File::create(&peer_log).unwrap();
@@ -248,13 +314,15 @@ fn vless_xhttp_http3_reaches_pinned_peer() {
             .arg(certs.join("key.pem"))
             .arg(format!("127.0.0.1:{reality_port}"))
             .arg(private_key)
+            .arg(format!("127.0.0.1:{shadow_port}"))
+            .arg(format!("127.0.0.1:{jls_port}"))
             .stderr(log)
             .spawn()
             .expect("start pinned XHTTP H3 peer"),
     );
     let log = || std::fs::read_to_string(&peer_log).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while [peer_port, reality_port]
+    while [peer_port, reality_port, shadow_port, jls_port]
         .iter()
         .any(|port| TcpStream::connect(("127.0.0.1", *port)).is_err())
     {
@@ -277,7 +345,7 @@ fn vless_xhttp_http3_reaches_pinned_peer() {
     let echo = std::thread::spawn(move || {
         // Two multiplexed cases each hold three TCP sessions concurrently.
         // The HTTP/1.1 case returns a completed packet upload between two sessions.
-        for _ in 0..cases.len() + 11 {
+        for _ in 0..cases.len() + 13 {
             let (mut reader, _) = tcp.accept().unwrap();
             std::thread::spawn(move || {
                 let mut writer = reader.try_clone().unwrap();
@@ -397,7 +465,10 @@ fn vless_xhttp_http3_reaches_pinned_peer() {
         "{events}"
     );
     let reality = format!("reality-opts: {{public-key: '{public_key}', short-id: 'abcd'}}");
-    for (port, alpn, upload, download, reality_request, quic_request) in [
+    let shadow = format!("shadow-tls-opts: {{password: '{ANYTLS_SHADOW_TLS_PASSWORD}'}}");
+    let jls =
+        format!("jls-opts: {{username: '{ANYTLS_JLS_USER}', password: '{ANYTLS_JLS_PASSWORD}'}}");
+    for (port, alpn, upload, download, up_request, down_request) in [
         (
             peer_port,
             "h3",
@@ -414,16 +485,37 @@ fn vless_xhttp_http3_reaches_pinned_peer() {
             "REALITY HTTP/1.1 POST",
             "HTTP/3.0 GET",
         ),
+        (
+            shadow_port,
+            "http/1.1",
+            format!(", {shadow}"),
+            format!("port: {jls_port}, alpn: [h2], shadow-tls-opts: {{}}, {jls}"),
+            "ShadowTLS HTTP/1.1 POST",
+            "JLS HTTP/2.0 GET",
+        ),
+        (
+            jls_port,
+            "h2",
+            format!(", {jls}"),
+            format!("port: {peer_port}, alpn: [h3], jls-opts: {{username: '', password: ''}}"),
+            "JLS HTTP/2.0 POST",
+            "HTTP/3.0 GET",
+        ),
     ] {
         let before = log().len();
         let proxies = format!(
             "  - {{name: p0, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, udp: true, tls: true, skip-cert-verify: true, servername: cover.test, alpn: ['{alpn}'], network: xhttp{upload}, xhttp-opts: {{mode: auto, host: xhttp.local, path: '/data path', sc-min-posts-interval-ms: 1, download-settings: {{{download}}}}}}}\n"
         );
         let (running, _) = start_kernel(&proxies);
-        close_gracefully(xmux_connect(running.proxy, target, b"reality-mixed", &log));
+        close_gracefully(xmux_connect(
+            running.proxy,
+            target,
+            b"xhttp-mixed-security",
+            &log,
+        ));
         let (_control, relay) = udp_associate(running.proxy);
         let destination = ([127, 0, 0, 1], udp.port).into();
-        let marker = b"reality-mixed-udp";
+        let marker = b"xhttp-mixed-security-udp";
         assert_eq!(
             try_datagram(relay, destination, marker).as_deref(),
             Some(marker.as_slice()),
@@ -433,7 +525,7 @@ fn vless_xhttp_http3_reaches_pinned_peer() {
         let events = log();
         let events = &events[before..];
         assert!(
-            events.contains(reality_request) && events.contains(quic_request),
+            events.contains(up_request) && events.contains(down_request),
             "{events}"
         );
     }

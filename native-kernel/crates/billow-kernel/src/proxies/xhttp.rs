@@ -6,8 +6,8 @@ use rand::Rng;
 use serde_yaml::{Mapping, Value};
 
 use super::{
-    ConfigError, Entry, RealitySettings, TlsSettings, block_bool, block_int, block_string,
-    parse_reality, reject_block_keys, validate_reality,
+    ConfigError, Entry, RealitySettings, TlsSecurity, TlsSettings, block_bool, block_int,
+    block_string, parse_reality, parse_tls_security, reject_block_keys, validate_reality,
 };
 use crate::outbound::xhttp::Pool;
 
@@ -108,13 +108,30 @@ pub(crate) struct ReuseLimits {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Security {
+    Tls(TlsSecurity),
+    Reality(RealitySettings),
+}
+
+impl Security {
+    fn option(&self) -> Option<&'static str> {
+        match self {
+            Self::Tls(TlsSecurity::None) => None,
+            Self::Tls(TlsSecurity::ShadowTls { .. }) => Some("shadow-tls-opts"),
+            Self::Tls(TlsSecurity::Jls { .. }) => Some("jls-opts"),
+            Self::Reality(_) => Some("reality-opts"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RequestSettings {
     pub(crate) version: HttpVersion,
     pub(crate) authority: Authority,
     pub(crate) path: String,
     pub(crate) headers: HeaderMap,
     pub(crate) pool: Option<Arc<Pool>>,
-    pub(crate) reality: Option<RealitySettings>,
+    pub(crate) security: Security,
     keep_alive: i64,
 }
 
@@ -240,9 +257,8 @@ impl Entry<'_> {
             ],
         )?;
         let version = http_version(self, tls, tls_enabled, "alpn")?;
-        if reality.is_some() {
-            validate_xhttp_reality(self, "reality-opts", server, tls_enabled, tls, version)?;
-        }
+        let security = resolve_security(self, "", None, reality.cloned())?;
+        validate_security(self, "", &security, server, tls_enabled, tls, version)?;
         let get = |key| block_string(self, OPT, block, key);
         let unsupported_value = |key: &str, value: &str| {
             self.unsupported(format!(
@@ -274,7 +290,7 @@ impl Entry<'_> {
             .get("download-settings")
             .filter(|value| !value.is_null());
         let mode = match get("mode")?.as_str() {
-            "" | "auto" if reality.is_some() => {
+            "" | "auto" if matches!(security, Security::Reality(_)) => {
                 if download_block.is_some() {
                     Mode::StreamUp
                 } else {
@@ -295,7 +311,7 @@ impl Entry<'_> {
             path: path(get("path")?, path_meta),
             headers: headers(self, OPT, block)?.unwrap_or_default(),
             pool,
-            reality: reality.cloned(),
+            security,
             keep_alive,
         };
         let download = match download_block {
@@ -467,6 +483,9 @@ impl Entry<'_> {
                 "ech-opts",
                 "reuse-settings",
                 "reality-opts",
+                "shadow-tls-opts",
+                "jls-opts",
+                "restls-opts",
             ],
         )?;
         let has = |key: &str| block.get(key).is_some_and(|value| !value.is_null());
@@ -518,21 +537,10 @@ impl Entry<'_> {
         if has("client-fingerprint") {
             tls.client_fingerprint = entry.client_fingerprint()?;
         }
-        let reality = if has("reality-opts") {
-            parse_reality(&mut entry, "xhttp-opts.download-settings.reality-opts")?
-        } else {
-            upload.reality.clone()
-        };
-        if reality.is_some() {
-            validate_xhttp_reality(
-                self,
-                "xhttp-opts.download-settings.reality-opts",
-                &server,
-                use_tls,
-                &tls,
-                version,
-            )?;
-        }
+        let reality = parse_reality(&mut entry, "xhttp-opts.download-settings.reality-opts")?;
+        let prefix = "xhttp-opts.download-settings.";
+        let security = resolve_security(&mut entry, prefix, Some(&upload.security), reality)?;
+        validate_security(self, prefix, &security, &server, use_tls, &tls, version)?;
         let host = entry.string("host")?.unwrap_or_else(|| upload_host.into());
         let (pool, keep_alive) = reuse_settings(self, OPT, block, upload.keep_alive)?;
         let request = RequestSettings {
@@ -544,7 +552,7 @@ impl Entry<'_> {
                 .unwrap_or_else(|| upload.path.clone()),
             headers: headers(self, OPT, block)?.unwrap_or_else(|| upload.headers.clone()),
             pool,
-            reality,
+            security,
             keep_alive,
         };
         Ok(DownloadSettings {
@@ -556,20 +564,63 @@ impl Entry<'_> {
     }
 }
 
-fn validate_xhttp_reality(
+fn resolve_security(
+    entry: &mut Entry<'_>,
+    prefix: &str,
+    inherited: Option<&Security>,
+    reality: Option<RealitySettings>,
+) -> Result<Security, ConfigError> {
+    let tls = Security::Tls(parse_tls_security(entry, prefix)?);
+    let reality = reality.map(Security::Reality);
+    // Each field overrides only its own mode. An explicit disabled value
+    // clears that mode, while any other inherited protection still applies.
+    let inherited = inherited.filter(|mode| {
+        mode.option()
+            .is_some_and(|key| entry.mapping.get(key).is_none_or(Value::is_null))
+    });
+    let mut modes = [Some(&tls), reality.as_ref(), inherited]
+        .into_iter()
+        .flatten()
+        .filter_map(|mode| mode.option().map(|key| (mode, key)));
+    let Some((mode, key)) = modes.next() else {
+        return Ok(Security::Tls(TlsSecurity::None));
+    };
+    if let Some((_, conflict)) = modes.next() {
+        return Err(entry.unsupported(format!(
+            "options '{prefix}{key}' and '{prefix}{conflict}' are mutually exclusive"
+        )));
+    }
+    Ok(mode.clone())
+}
+
+fn validate_security(
     entry: &Entry<'_>,
-    field: &str,
+    prefix: &str,
+    security: &Security,
     server: &str,
     use_tls: bool,
     tls: &TlsSettings,
     version: HttpVersion,
 ) -> Result<(), ConfigError> {
+    let Some(key) = security.option() else {
+        return Ok(());
+    };
+    let field = format!("{prefix}{key}");
     if version == HttpVersion::H3 {
         return Err(entry.unsupported(format!(
             "option '{field}' is unavailable with XHTTP over HTTP/3"
         )));
     }
-    validate_reality(entry, field, server, use_tls, tls)
+    if matches!(security, Security::Reality(_)) {
+        return validate_reality(entry, &field, server, use_tls, tls);
+    }
+    if !use_tls {
+        return Err(entry.unsupported(format!("option '{field}' requires TLS")));
+    }
+    if tls.ech.is_some() {
+        return Err(entry.unsupported(format!("option '{field}' cannot be combined with ECH")));
+    }
+    Ok(())
 }
 
 fn resolve_session_table(name: &str) -> &str {

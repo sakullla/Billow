@@ -1268,11 +1268,17 @@ DNS server name. With REALITY on upload, `auto` selects `stream-one`
 for a shared endpoint and `stream-up` when `download-settings` is set.
 The download endpoint inherits the upload credentials unless it supplies
 its own `reality-opts`. Set `download-settings.reality-opts.public-key`
-to an empty string to disable REALITY on that endpoint. Use ordinary TLS
-for an HTTP/3 endpoint.
+to an empty string to disable REALITY on that endpoint.
+
+HTTP/1.1 and HTTP/2 also support `shadow-tls-opts` (versions 1 and 2) and
+`jls-opts`. The download endpoint can inherit or replace the credentials.
+Set `shadow-tls-opts: {}` or set both JLS credentials to empty strings to
+disable the inherited mode. Each endpoint can use one security mode. An
+HTTP/3 endpoint uses ordinary TLS and can share a split session with a
+protected HTTP/1.1 or HTTP/2 endpoint.
 
 XTLS Vision uses the TCP transport with TLS and carries UDP through XUDP.
-XHTTP with ShadowTLS, Restls or JLS remains pending.
+XHTTP with ShadowTLS v3 or Restls remains pending.
 
 ### gRPC transport
 

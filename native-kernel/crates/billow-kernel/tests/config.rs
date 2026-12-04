@@ -1097,7 +1097,7 @@ fn noop_option_forms_mihomo_accepts_are_loaded() {
 }
 
 #[test]
-fn vless_reality_validates_key_short_id_and_transport() {
+fn vless_security_validates_keys_credentials_and_transports() {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use billow_kernel::proxies::Protocol;
 
@@ -1171,6 +1171,51 @@ fn vless_reality_validates_key_short_id_and_transport() {
         "ok"
     );
     assert_eq!(proxy_err(&config(true, "tcp", "{public-key: ''}")), "ok");
+
+    let xhttp_camo = |options: &str| {
+        config(true, "xhttp", "{public-key: ''}")
+            .replace("network: xhttp,", &format!("network: xhttp, {options},"))
+    };
+    for options in [
+        "shadow-tls-opts: {password: p}",
+        "jls-opts: {username: '', password: ''}, alpn: [h3]",
+        "jls-opts: {username: user, password: p}, xhttp-opts: {download-settings: {jls-opts: {username: '', password: ''}, alpn: [h3]}}",
+        "shadow-tls-opts: {password: p}, xhttp-opts: {download-settings: {shadow-tls-opts: {}, jls-opts: {username: user, password: p}}}",
+    ] {
+        assert_eq!(proxy_err(&xhttp_camo(options)), "ok", "{options}");
+    }
+    for (options, field) in [
+        (
+            "shadow-tls-opts: {password: p}, alpn: [h3]",
+            "shadow-tls-opts",
+        ),
+        (
+            "jls-opts: {username: user, password: p}, xhttp-opts: {download-settings: {tls: false}}",
+            "download-settings.jls-opts",
+        ),
+        (
+            "jls-opts: {username: user, password: p}, xhttp-opts: {download-settings: {alpn: [h3]}}",
+            "download-settings.jls-opts",
+        ),
+        ("jls-opts: {username: user, password: ''}", "jls-opts"),
+        (
+            "shadow-tls-opts: {password: p}, xhttp-opts: {download-settings: {jls-opts: {username: user, password: p}}}",
+            "mutually exclusive",
+        ),
+        (
+            "xhttp-opts: {download-settings: {shadow-tls-opts: {password: p, version: 3}}}",
+            "download-settings.shadow-tls-opts",
+        ),
+        (
+            "xhttp-opts: {download-settings: {restls-opts: {password: p}}}",
+            "download-settings.restls-opts",
+        ),
+    ] {
+        let error = proxy_err(&xhttp_camo(options));
+        assert!(error.contains(field), "{options}: {error}");
+    }
+    let conflict = proxy_err(&xhttp("jls-opts: {username: user, password: p}"));
+    assert!(conflict.contains("mutually exclusive"), "{conflict}");
 }
 
 #[test]

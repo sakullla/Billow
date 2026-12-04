@@ -4390,17 +4390,18 @@
           "xhttp-opts.uplink-data-placement, uplink-data-key, uplink-chunk-size, sc-max-each-post-bytes, sc-min-posts-interval-ms",
           "xhttp-opts.reuse-settings and download-settings.reuse-settings (XMUX with per-route carriers, bounded idle lifetime and network-change invalidation)",
           "xhttp-opts.download-settings.reality-opts (inherited, overridden or disabled with an empty public-key)",
+          "shadow-tls-opts versions 1 and 2 and jls-opts (XHTTP HTTP/1.1 and HTTP/2 with TLS)",
+          "xhttp-opts.download-settings.shadow-tls-opts and jls-opts (inherit, override or disable independently)",
           "xhttp-opts.download-settings (separate HTTP/1.1, HTTP/2 or HTTP/3 connection with path, host, headers, server, port and ordinary TLS overrides)"
         ],
         "udp": "implemented: `udp: true` uses XUDP by default (pinned `NewVless`), `packet-encoding: packetaddr|packet` selects packet-addr framing; tested against the pinned vless listener (XUDP and packet-addr)",
         "notImplemented": [
-          "xhttp-opts.download-settings (ShadowTLS, Restls and JLS)",
           "reality-opts with transports other than TCP and XHTTP, or with certificate pins, name verification or client certificates",
-          "shadow-tls-opts",
-          "restls-opts",
-          "jls-opts",
+          "shadow-tls-opts version 3, and ShadowTLS versions 1 and 2 outside XHTTP HTTP/1.1 and HTTP/2",
+          "restls-opts (including XHTTP download settings)",
+          "jls-opts outside XHTTP HTTP/1.1 and HTTP/2",
           "flow: xtls-rprx-vision with transports other than TCP or with UDP packet-addr",
-          "ech-opts with REALITY"
+          "ech-opts with REALITY, ShadowTLS or JLS"
         ],
         "evidence": [
           "tests/protocols.rs::vless_over_tls_sends_uuid_target_and_payload",
@@ -4422,13 +4423,14 @@
           "tests/mihomo_peers.rs::grpc_carries_tcp_and_udp_through_mihomo_and_honors_pool_limits",
           "src/outbound/grpc.rs::tests::fragmented_messages_obey_flow_control_and_idle_carriers_are_released",
           "tests/mihomo_peers/http_transports.rs::legacy_http_transports_match_mihomo_and_carry_tcp_and_udp",
+          "tests/config.rs::vless_security_validates_keys_credentials_and_transports",
           "tests/mihomo_peers/xhttp.rs::vless_xhttp_modes_reach_mihomo_with_tcp_and_udp",
           "tests/mihomo_peers/xhttp.rs::vless_xhttp_http3_reaches_pinned_peer",
           "src/outbound/xhttp.rs::tests::tokenish_uses_the_huffman_byte_budget",
           "src/outbound/xhttp/reuse.rs::tests::recycles_idle_http1_and_rejects_connections_from_the_previous_network",
           "src/outbound/xhttp.rs::tests::stream_one_uploads_before_the_response_headers_arrive"
         ],
-        "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). `ws-headers` is declared by the pinned VlessOption but never read (WSOpts.Headers is the applied map), so it is accepted as the same inert key. ECH cannot be combined with REALITY. The peer tests exercise XHTTP REALITY over HTTP/1.1 and HTTP/2, inherited and overridden download authentication, incorrect short IDs with certificate skipping enabled, packet redial and separate ordinary QUIC endpoints in both directions. XHTTP supports HTTP/1.1 and HTTP/2 over TLS or cleartext and HTTP/3 over QUIC with TLS, with bounded packet batching and ordered POST acknowledgements. The pinned peer tests cover TCP and UDP, mixed upload and download protocols, dialer-proxy, separate destinations and HTTP/1.1 packet redial on Connection: close. The HTTP/3 fixture runs the pinned Mihomo XHTTP handler over QUIC and forwards the resulting stream to the pinned VLESS listener. It records physical connection reuse and rotation over HTTP/2 and HTTP/3, completed packet uploads over HTTP/1.1, and separate upload and download pools. The XHTTP peer tests also check custom session IDs and tokenish padding over HTTP/1.1, HTTP/2 and HTTP/3."
+        "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). `ws-headers` is declared by the pinned VlessOption but never read (WSOpts.Headers is the applied map), so it is accepted as the same inert key. ECH cannot be combined with REALITY. The peer tests exercise XHTTP REALITY over HTTP/1.1 and HTTP/2, inherited and overridden download authentication, incorrect short IDs with certificate skipping enabled, packet redial and separate ordinary QUIC endpoints in both directions. XHTTP supports HTTP/1.1 and HTTP/2 over TLS or cleartext and HTTP/3 over QUIC with TLS, with bounded packet batching and ordered POST acknowledgements. The pinned peer tests cover TCP and UDP, mixed upload and download protocols, dialer-proxy, separate destinations and HTTP/1.1 packet redial on Connection: close. The HTTP/3 fixture runs the pinned Mihomo XHTTP handler over QUIC and forwards the resulting stream to the pinned VLESS listener. It records physical connection reuse and rotation over HTTP/2 and HTTP/3, completed packet uploads over HTTP/1.1, and separate upload and download pools. The XHTTP peer tests also check custom session IDs and tokenish padding over HTTP/1.1, HTTP/2 and HTTP/3. The peer tests exercise ShadowTLS v1 and v2 and JLS over XHTTP, including a ShadowTLS v2 packet redial through a SOCKS hop, rejection of incorrect JLS credentials, and split sessions with different security modes."
       }
     },
     {

@@ -3543,7 +3543,7 @@ fn parse_trojan(entry: &mut Entry<'_>) -> Result<TrojanOutbound, ConfigError> {
     let udp = entry.bool("udp")?.unwrap_or(false);
     let ss_opts = parse_trojan_ss_opts(entry)?;
     tls_settings.client_fingerprint = entry.client_fingerprint()?;
-    let security = parse_tls_security(entry)?;
+    let security = parse_tls_security(entry, "")?;
     if tls_settings.ech.is_some() && !matches!(security, TlsSecurity::None) {
         return Err(entry.unsupported("option 'ech-opts' with ShadowTLS or JLS is not implemented"));
     }
@@ -3890,7 +3890,7 @@ fn parse_anytls(entry: &mut Entry<'_>) -> Result<AnytlsOutbound, ConfigError> {
     let disable_reuse = entry.bool("disable-reuse")?.unwrap_or(false);
     let udp = entry.bool("udp")?.unwrap_or(false);
     let client_metadata = entry.string("client-metadata")?.filter(|s| !s.is_empty());
-    let security = parse_tls_security(entry)?;
+    let security = parse_tls_security(entry, "")?;
     if tls_settings.ech.is_some() && !matches!(security, TlsSecurity::None) {
         return Err(entry.unsupported("option 'ech-opts' with ShadowTLS or JLS is not implemented"));
     }
@@ -3945,72 +3945,76 @@ fn parse_anytls(entry: &mut Entry<'_>) -> Result<AnytlsOutbound, ConfigError> {
     })
 }
 
-/// `shadow-tls-opts` / `jls-opts`, shared by `anytls` and `trojan` (the pinned
-/// types build the same `ShadowTLS`/`JLS` TLS configs and reject the same
-/// combinations). `restls-opts` stays a named rejection: Restls rewrites the
-/// TLS handshake bytes rustls has already authenticated.
-fn parse_tls_security(entry: &mut Entry<'_>) -> Result<TlsSecurity, ConfigError> {
-    // ShadowTLS (pinned `ShadowTLSOptions.Parse`): both fields empty is no-op.
+/// Parse the TLS camouflage modes shared by AnyTLS, Trojan and VLESS XHTTP.
+fn parse_tls_security(entry: &mut Entry<'_>, prefix: &str) -> Result<TlsSecurity, ConfigError> {
+    let shadow_option = format!("{prefix}shadow-tls-opts");
+    let jls_option = format!("{prefix}jls-opts");
     let mut shadow = None;
     if let Some(block) = entry.block("shadow-tls-opts")? {
-        reject_block_keys(entry, "shadow-tls-opts", block, &["password", "version"])?;
-        let password = block_string(entry, "shadow-tls-opts", block, "password")?;
-        let version = block_int(entry, "shadow-tls-opts", block, "version")?;
+        reject_block_keys(entry, &shadow_option, block, &["password", "version"])?;
+        let password = block_string(entry, &shadow_option, block, "password")?;
+        let version = block_int(entry, &shadow_option, block, "version")?;
         if !password.is_empty() || version != 0 {
-            match version {
-                // Version 1 is a plain camouflage TLS handshake followed by the
-                // framed protocol on the raw connection; it is implemented and
-                // verified against the pinned listener.
-                1 => shadow = Some((Secret::new(password), 1u8)),
-                // Version 2 is the pinned default (`version: 0` -> 2) and is
-                // implemented and verified against the pinned listener.
-                0 | 2 => shadow = Some((Secret::new(password), 2u8)),
+            let version = match version {
+                1 => 1,
+                0 | 2 => 2, // The pinned client defaults to version 2.
                 3 => {
-                    return Err(entry.unsupported(
-                        "option 'shadow-tls-opts' version 3 is not implemented: it carries the account in the ClientHello session id, which rustls generates internally (a rewrite would invalidate the handshake transcript); set 'version: 1' for the implemented mode",
-                    ))
+                    return Err(entry.unsupported(format!(
+                        "option '{shadow_option}' version 3 is not implemented"
+                    )));
                 }
-                other => {
-                    return Err(entry.invalid(format!(
-                        "option 'shadow-tls-opts' version {other} is unknown (Mihomo accepts 1, 2 or 3)"
-                    )))
-                }
+                other => return Err(entry.invalid(format!(
+                    "option '{shadow_option}' version {other} is unknown (Mihomo accepts 1, 2 or 3)"
+                ))),
+            };
+            shadow = Some(TlsSecurity::ShadowTls {
+                password: Secret::new(password),
+                version,
+            });
+        }
+    }
+
+    let mut jls = None;
+    if let Some(block) = entry.block("jls-opts")? {
+        reject_block_keys(entry, &jls_option, block, &["username", "password"])?;
+        let username = block_string(entry, &jls_option, block, "username")?;
+        let password = block_string(entry, &jls_option, block, "password")?;
+        match (username.is_empty(), password.is_empty()) {
+            (false, false) => {
+                jls = Some(TlsSecurity::Jls {
+                    username: Secret::new(username),
+                    password: Secret::new(password),
+                })
+            }
+            // Both explicitly empty values disable JLS in the pinned decoder.
+            (true, true)
+                if block
+                    .get("username")
+                    .is_some_and(serde_yaml::Value::is_string)
+                    && block
+                        .get("password")
+                        .is_some_and(serde_yaml::Value::is_string) => {}
+            _ => {
+                return Err(entry.unsupported(format!(
+                    "option '{jls_option}' must set its required fields 'username' and 'password'"
+                )));
             }
         }
     }
-    // JLS (pinned `NewConfig`): `username` and `password` are required.
-    let mut jls = None;
-    if let Some(block) = entry.block("jls-opts")? {
-        reject_block_keys(entry, "jls-opts", block, &["username", "password"])?;
-        let username = block_string(entry, "jls-opts", block, "username")?;
-        let password = block_string(entry, "jls-opts", block, "password")?;
-        if username.is_empty() || password.is_empty() {
-            return Err(entry.unsupported(
-                "option 'jls-opts' must set its required fields 'username' and 'password' (Mihomo rejects the empty block)",
-            ));
-        }
-        jls = Some((Secret::new(username), Secret::new(password)));
-    }
-    // Restls is a different TLS camouflage implementation; it stays a named
-    // rejection rather than being accepted and ignored.
+
     if entry
         .mapping
-        .get(serde_yaml::Value::String("restls-opts".to_string()))
+        .get("restls-opts")
         .is_some_and(|value| !is_noop_value(value))
     {
-        return Err(entry.unsupported(
-            "option 'restls-opts' is not implemented: the pinned anytls outbound wraps TLS in Restls, which rewrites the TLS handshake bytes rustls has already authenticated",
-        ));
+        return Err(entry.unsupported(format!("option '{prefix}restls-opts' is not implemented")));
     }
     match (shadow, jls) {
         (None, None) => Ok(TlsSecurity::None),
-        (Some((password, version)), None) => {
-            Ok(TlsSecurity::ShadowTls { password, version })
-        }
-        (None, Some((username, password))) => Ok(TlsSecurity::Jls { username, password }),
-        (Some(_), Some(_)) => Err(entry.unsupported(
-            "option 'shadow-tls-opts' and 'jls-opts' are mutually exclusive (Mihomo rejects the combination: security modes are mutually exclusive: ShadowTLS, JLS)",
-        )),
+        (Some(security), None) | (None, Some(security)) => Ok(security),
+        (Some(_), Some(_)) => Err(entry.unsupported(format!(
+            "option '{shadow_option}' and '{jls_option}' are mutually exclusive"
+        ))),
     }
 }
 

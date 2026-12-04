@@ -15,6 +15,8 @@ import (
 
 	"github.com/metacubex/http"
 	N "github.com/metacubex/mihomo/common/net"
+	"github.com/metacubex/mihomo/transport/jls"
+	"github.com/metacubex/mihomo/transport/shadowtls"
 	"github.com/metacubex/mihomo/transport/xhttp"
 	"github.com/metacubex/quic-go/http3"
 	"github.com/metacubex/tls"
@@ -22,8 +24,8 @@ import (
 )
 
 func main() {
-	if len(os.Args) != 5 && len(os.Args) != 7 {
-		log.Fatal("usage: xhttp-h3 LISTEN VLESS_TARGET CERT KEY [REALITY_LISTEN REALITY_KEY]")
+	if len(os.Args) != 5 && len(os.Args) != 7 && len(os.Args) != 9 {
+		log.Fatal("usage: xhttp-h3 LISTEN VLESS_TARGET CERT KEY [REALITY_LISTEN REALITY_KEY [SHADOWTLS_LISTEN JLS_LISTEN]]")
 	}
 	addr, target, certFile, keyFile := os.Args[1], os.Args[2], os.Args[3], os.Args[4]
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
@@ -78,10 +80,14 @@ func main() {
 		log.Fatal(err)
 	}
 	h3 := http3.Server{Handler: traced, TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}}}
-	h12 := http.Server{Handler: traced}
+	h12 := http.Server{Handler: traced, TLSConfig: &tls.Config{SessionTicketsDisabled: true}}
 	go func() { log.Fatal(h12.ServeTLS(tcp, certFile, keyFile)) }()
-	if len(os.Args) == 7 {
+	if len(os.Args) >= 7 {
 		go serveReality(os.Args[5], os.Args[6], addr, traced)
+	}
+	if len(os.Args) == 9 {
+		go serveShadowTLS(os.Args[7], addr, traced)
+		go serveJLS(os.Args[8], addr, traced)
 	}
 	log.Fatal(h3.Serve(udp))
 }
@@ -91,10 +97,6 @@ func serveReality(addr, rawKey, cover string, handler http.Handler) {
 	key, err := base64.RawURLEncoding.DecodeString(rawKey)
 	if err != nil || len(key) != 32 {
 		log.Fatal("invalid fixture REALITY key")
-	}
-	listener, err := net.Listen("tcp4", addr)
-	if err != nil {
-		log.Fatal(err)
 	}
 	dialer := net.Dialer{Timeout: 5 * time.Second}
 	config := &utls.RealityConfig{
@@ -106,16 +108,49 @@ func serveReality(addr, rawKey, cover string, handler http.Handler) {
 		ShortIds:    map[[8]byte]bool{{0xab, 0xcd}: true},
 		Config:      utls.Config{SessionTicketsDisabled: true},
 	}
-	protected := N.NewHandleContextListener(context.Background(), listener, func(ctx context.Context, conn net.Conn) (net.Conn, error) {
+	serveProtectedTCP("REALITY", addr, handler, func(ctx context.Context, conn net.Conn) (net.Conn, error) {
 		return utls.RealityServer(ctx, conn, config)
-	}, func(failure any) { log.Printf("REALITY fixture: %v", failure) })
+	})
+}
+
+func serveShadowTLS(addr, cover string, handler http.Handler) {
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+	handshake := shadowtls.HandshakeConfig{Server: cover, DialContext: dialer.DialContext}
+	config, err := shadowtls.NewServerConfig(2, "shadow-tls-secret", nil, handshake, nil, false, shadowtls.WildcardSNIOff)
+	if err != nil {
+		log.Fatal(err)
+	}
+	serveProtectedTCP("ShadowTLS", addr, handler, func(ctx context.Context, conn net.Conn) (net.Conn, error) {
+		return shadowtls.Server(ctx, conn, config)
+	})
+}
+
+func serveJLS(addr, cover string, handler http.Handler) {
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+	users := []jls.User{{Username: "jls-user", Password: "jls-shadow-secret"}}
+	config, err := jls.NewServerConfig("cover.test", cover, users, []string{"h2", "http/1.1"}, 0, dialer.DialContext)
+	if err != nil {
+		log.Fatal(err)
+	}
+	serveProtectedTCP("JLS", addr, handler, func(ctx context.Context, conn net.Conn) (net.Conn, error) {
+		return jls.Server(ctx, conn, config)
+	})
+}
+
+func serveProtectedTCP(name, addr string, handler http.Handler, accept func(context.Context, net.Conn) (net.Conn, error)) {
+	listener, err := net.Listen("tcp4", addr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	protected := N.NewHandleContextListener(context.Background(), listener, accept,
+		func(failure any) { log.Printf("%s fixture: %v", name, failure) })
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	protocols.SetUnencryptedHTTP2(true)
 	server := http.Server{
 		Protocols: protocols,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			log.Printf("REALITY %s %s", r.Proto, r.Method)
+			log.Printf("%s %s %s", name, r.Proto, r.Method)
 			handler.ServeHTTP(w, r)
 		}),
 	}
