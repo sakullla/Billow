@@ -2757,27 +2757,32 @@ fn live_settings_survive_listener_replacement_and_failed_patches() {
     assert_eq!(settings()["interface-name"], "initial");
     assert_eq!(settings()["routing-mark"], -2147483134i64);
     assert_eq!(settings()["sniffing"], true);
-    assert_eq!(patch(serde_json::json!({"find-process-mode": "AlWaYs", "interface-name": "other", "sniffing": false})), 204);
+    assert_eq!(settings()["tcp-concurrent"], false);
+    assert_eq!(patch(serde_json::json!({"find-process-mode": "AlWaYs", "interface-name": "other", "sniffing": false, "tcp-concurrent": true})), 204);
     assert_eq!(patch(serde_json::json!({"port": free_port()})), 204);
     assert_eq!(settings()["find-process-mode"], "always");
     assert_eq!(settings()["interface-name"], "other");
     assert_eq!(settings()["sniffing"], false);
+    assert_eq!(settings()["tcp-concurrent"], true);
 
     let busy = TcpListener::bind("127.0.0.1:0").unwrap();
     let busy_port = busy.local_addr().unwrap().port();
-    assert_eq!(patch(serde_json::json!({"find-process-mode": "off", "interface-name": "bad", "sniffing": true, "port": busy_port})), 400);
+    assert_eq!(patch(serde_json::json!({"find-process-mode": "off", "interface-name": "bad", "sniffing": true, "tcp-concurrent": false, "port": busy_port})), 400);
     assert_eq!(patch(serde_json::json!({"find-process-mode": false})), 400);
     assert_eq!(patch(serde_json::json!({"interface-name": false})), 400);
     assert_eq!(patch(serde_json::json!({"sniffing": "on"})), 400);
-    assert_eq!(patch(serde_json::json!({"find-process-mode": null, "interface-name": null})), 204);
+    assert_eq!(patch(serde_json::json!({"tcp-concurrent": "on"})), 400);
+    assert_eq!(patch(serde_json::json!({"find-process-mode": null, "interface-name": null, "tcp-concurrent": null})), 204);
     assert_eq!(settings()["find-process-mode"], "always");
     assert_eq!(settings()["interface-name"], "other");
     assert_eq!(settings()["sniffing"], false);
+    assert_eq!(settings()["tcp-concurrent"], true);
 
-    assert_eq!(patch(serde_json::json!({"port": 0, "find-process-mode": "Strict", "interface-name": "", "sniffing": true})), 204);
+    assert_eq!(patch(serde_json::json!({"port": 0, "find-process-mode": "Strict", "interface-name": "", "sniffing": true, "tcp-concurrent": false})), 204);
     assert_eq!(settings()["find-process-mode"], "strict");
     assert_eq!(settings()["interface-name"], "");
     assert_eq!(settings()["sniffing"], true);
+    assert_eq!(settings()["tcp-concurrent"], false);
 }
 
 #[test]

@@ -2722,7 +2722,6 @@ pub struct DnsService {
 #[derive(Default)]
 pub(crate) struct DnsDialOptions {
     pub ipv6: crate::outbound::DialIpv6,
-    pub tcp_concurrent: bool,
     pub tcp_keepalive: Option<crate::config::TcpKeepalive>,
     pub egress: Option<Arc<crate::outbound::EgressDefaults>>,
 }
@@ -4187,7 +4186,7 @@ impl ExchangeContext {
             StreamTarget::Interface(name, addrs) => (addrs, interface_options(name)),
         };
         let dial = &self.resolver.dial;
-        let stream = crate::outbound::with_tcp_settings(dial.tcp_keepalive, dial.tcp_concurrent, async {
+        let stream = crate::outbound::with_tcp_keepalive(dial.tcp_keepalive, async {
             match addrs {
                 UpstreamAddrs::One(addr) => crate::outbound::connect_resolved(*addr, &options).await,
                 UpstreamAddrs::Multiple(addrs) => crate::outbound::connect_bound_candidates(addrs.to_vec(), &options).await.map_err(io::Error::other),

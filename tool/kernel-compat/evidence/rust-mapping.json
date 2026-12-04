@@ -73,6 +73,14 @@
         "tests/config.rs"
       ]
     },
+    "tcp-concurrent": {
+      "status": "partial",
+      "reason": "Startup and PATCH /configs select same-family serial or parallel address attempts for new TCP dials, including local proxy-server connections. Dual-stack dials can use either family and preserve explicit family preference for a 300 ms fallback window. Billow bounds racing attempts to eight candidates per address race and keeps all configured hosts addresses for DIRECT, where Mihomo can reduce the list to a random address.",
+      "evidence": [
+        "tests/controller.rs::live_settings_survive_listener_replacement_and_failed_patches",
+        "tool/kernel-compat/evidence/2026-12-04-tcp-concurrent.json"
+      ]
+    },
     "lan-allowed-ips": {
       "status": "partial",
       "reason": "Inherited HTTP, mixed and SOCKS TCP listeners apply the startup and live allowlist. GET /configs reports both address families by default and PATCH supports empty lists. Billow also applies admission to SOCKS UDP, where the pinned engine does not filter datagrams.",

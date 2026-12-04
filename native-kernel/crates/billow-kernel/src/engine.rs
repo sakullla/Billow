@@ -602,6 +602,7 @@ pub(crate) struct ConfigPatch {
     pub process_mode: Option<FindProcessMode>,
     pub sniffing: Option<bool>,
     pub unified_delay: Option<bool>,
+    pub tcp_concurrent: Option<bool>,
     pub tun: Option<serde_json::Map<String, serde_json::Value>>,
     pub mixed_port: Option<u16>,
     pub http_port: Option<u16>,
@@ -900,6 +901,9 @@ impl ControlCore {
         }
         if let Some(enabled) = patch.ipv6 {
             runtime.groups.ipv6.set(enabled);
+        }
+        if let Some(enabled) = patch.tcp_concurrent {
+            runtime.groups.egress.set_tcp_concurrent(enabled);
         }
         if patch.interface_name.is_some_and(|name| runtime.groups.egress.set_interface(name)) {
             runtime.groups.invalidate_idle_carriers();
@@ -1524,7 +1528,6 @@ fn build_runtime(
             &config.dns,
             DnsDialOptions {
                 ipv6: outbound::DialIpv6::new(config.ipv6),
-                tcp_concurrent: config.tcp_concurrent,
                 tcp_keepalive: config.tcp_keepalive,
                 egress: Some(providers.egress.clone()),
             },
@@ -1843,9 +1846,8 @@ async fn listen_loop(
                 let keepalive = session.runtime.config.tcp_keepalive;
                 outbound::apply_tcp_keepalive(&stream, keepalive);
                 let egress = session.runtime.groups.egress.clone();
-                set.spawn(egress.scope(outbound::with_tcp_settings(
+                set.spawn(egress.scope(outbound::with_tcp_keepalive(
                     keepalive,
-                    session.runtime.config.tcp_concurrent,
                     outbound::with_dial_ipv6(
                         session.runtime.groups.ipv6.clone(),
                         outbound::with_direct_hosts(
@@ -2098,7 +2100,7 @@ impl EngineRoute {
                 None => self.dns()?.resolve_upstream_addr(host, port).await,
             }
         };
-        outbound::with_tcp_settings(self.config.tcp_keepalive, self.config.tcp_concurrent, async {
+        outbound::with_tcp_keepalive(self.config.tcp_keepalive, async {
             match selected {
                 Selected::Direct => {
                     let stream = outbound::connect_bound(resolve().await?).await?;
@@ -2887,9 +2889,8 @@ async fn serve_udp_associate(
         // Only the client-facing relay, bound sender and idle deadline outlive
         // a routing generation. Dropping the route cancels old readers and
         // transport queues. Never resubmit a datagram already read by it.
-        let route = context.runtime.groups.egress.scope(outbound::with_tcp_settings(
+        let route = context.runtime.groups.egress.scope(outbound::with_tcp_keepalive(
             config.tcp_keepalive,
-            config.tcp_concurrent,
             outbound::with_dial_ipv6(
                 context.runtime.groups.ipv6.clone(),
                 outbound::with_direct_hosts(
@@ -3491,9 +3492,8 @@ fn start_pinned_udp(
     );
     // Tokio task-local dial settings do not cross a spawn boundary.
     let config = &context.runtime.config;
-    let task = tokio::spawn(context.runtime.groups.egress.scope(outbound::with_tcp_settings(
+    let task = tokio::spawn(context.runtime.groups.egress.scope(outbound::with_tcp_keepalive(
         config.tcp_keepalive,
-        config.tcp_concurrent,
         outbound::with_dial_ipv6(
             context.runtime.groups.ipv6.clone(),
             outbound::with_direct_hosts(context.runtime.hosts.clone(), pump),

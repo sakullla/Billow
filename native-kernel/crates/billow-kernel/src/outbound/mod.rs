@@ -632,7 +632,6 @@ pub(crate) fn with_dialer<F: Future>(options: DialerOptions, future: F) -> impl 
 
 tokio::task_local! {
     static TCP_KEEPALIVE: Option<TcpKeepalive>;
-    static TCP_CONCURRENT: bool;
 }
 
 pub(crate) fn with_tcp_keepalive<F: Future>(
@@ -642,16 +641,9 @@ pub(crate) fn with_tcp_keepalive<F: Future>(
     TCP_KEEPALIVE.scope(settings, future)
 }
 
-pub(crate) fn with_tcp_settings<F: Future>(
-    keepalive: Option<TcpKeepalive>,
-    concurrent: bool,
-    future: F,
-) -> impl Future<Output = F::Output> {
-    TCP_CONCURRENT.scope(concurrent, with_tcp_keepalive(keepalive, future))
-}
-
 fn tcp_concurrent() -> bool {
-    TCP_CONCURRENT.try_with(|enabled| *enabled).unwrap_or(false)
+    EGRESS.try_with(|defaults| defaults.as_ref().is_some_and(|defaults| defaults.tcp_concurrent()))
+        .unwrap_or(false)
 }
 
 pub(crate) fn apply_tcp_keepalive(stream: &TcpStream, settings: Option<TcpKeepalive>) {
@@ -733,6 +725,7 @@ fn current_dialer() -> Option<DialerOptions> {
 #[derive(Debug, Default)]
 pub(crate) struct EgressDefaults {
     interface: std::sync::RwLock<String>,
+    tcp_concurrent: AtomicBool,
     pub(crate) mark: i32,
 }
 
@@ -740,6 +733,7 @@ impl EgressDefaults {
     pub(crate) fn new(config: &crate::config::Config) -> Arc<Self> {
         Arc::new(Self {
             interface: std::sync::RwLock::new(config.interface_name.clone()),
+            tcp_concurrent: AtomicBool::new(config.tcp_concurrent),
             mark: config.routing_mark,
         })
     }
@@ -755,6 +749,14 @@ impl EgressDefaults {
         }
         *previous = name;
         true
+    }
+
+    pub(crate) fn tcp_concurrent(&self) -> bool {
+        self.tcp_concurrent.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_tcp_concurrent(&self, enabled: bool) {
+        self.tcp_concurrent.store(enabled, Ordering::Relaxed);
     }
 
     pub(crate) fn scope<F: Future>(self: &Arc<Self>, future: F) -> impl Future<Output = F::Output> + use<F> {
@@ -1020,25 +1022,11 @@ pub(crate) async fn dial_direct(target: &Target, destination: TcpDestination) ->
     if !ipv6 && (matches!(destination, TcpDestination::Client) || target.host.parse::<IpAddr>().is_ok()) {
         retain_ipv4(&mut addrs, &target.host)?;
     }
-    let prefer_primary = matches!(options.ip_version, IpVersion::V4Prefer | IpVersion::V6Prefer);
-    with_direct_stage(DirectStage::Connect, async {
-        if tcp_concurrent() {
-            let connect = |addr| {
-                let options = options.clone();
-                async move { dial_named_direct_address(addr, &options).await }
-            };
-            if prefer_primary {
-                if let Some(split) = addrs.iter().position(|addr| addr.is_ipv4() != addrs[0].is_ipv4()) {
-                    let (primary, secondary) = addrs.split_at(split);
-                    return race_direct_families(
-                        race_tcp_candidates(primary, &connect), race_tcp_candidates(secondary, &connect), true,
-                    ).await;
-                }
-            }
-            return race_tcp_candidates(&addrs, &connect).await;
-        }
-        dial_direct_candidates(&addrs, prefer_primary, |addr| dial_named_direct_address(addr, &options)).await
-    }).await
+    let dial = dial_tcp_addresses(&addrs, options.ip_version, |addr| {
+        let options = options.clone();
+        async move { dial_named_direct_address(addr, &options).await }
+    });
+    with_direct_stage(DirectStage::Connect, dial).await
 }
 
 /// Keep each racing dial bounded. Dropping the set cancels outstanding
@@ -1073,29 +1061,40 @@ where
     }
 }
 
-/// Try candidates within each address family in order, with both families
-/// sharing the caller's dial deadline. Callers pass a nonempty list grouped
-/// by address family, with the preferred family first.
-async fn dial_direct_candidates<T, F, Fut>(
+/// Try a nonempty list grouped by family, with the preferred family first.
+/// Unless configured to race all addresses, give both families the caller's
+/// full dial budget and handle candidates within each family independently.
+async fn dial_tcp_addresses<T, F, Fut>(
     addrs: &[SocketAddr],
-    prefer_primary: bool,
+    ip_version: IpVersion,
     connect: F,
 ) -> Result<T, DialError>
 where
+    T: Send + 'static,
     F: Fn(SocketAddr) -> Fut,
-    Fut: Future<Output = Result<T, DialError>>,
+    Fut: Future<Output = Result<T, DialError>> + Send + 'static,
 {
+    if let [addr] = addrs {
+        return connect(*addr).await;
+    }
+    let concurrent = tcp_concurrent();
+    let prefer_primary = matches!(ip_version, IpVersion::V4Prefer | IpVersion::V6Prefer);
+    if concurrent && !prefer_primary {
+        return race_tcp_candidates(addrs, &connect).await;
+    }
+    let dial_family = async |family: &[SocketAddr]| {
+        if concurrent && family.len() > 1 {
+            race_tcp_candidates(family, &connect).await
+        } else {
+            dial_tcp_in_order(family, &connect).await
+        }
+    };
     let first_family = addrs[0].is_ipv4();
     let Some(split) = addrs.iter().position(|addr| addr.is_ipv4() != first_family) else {
-        return dial_tcp_in_order(addrs, &connect).await;
+        return dial_family(addrs).await;
     };
     let (primary, secondary) = addrs.split_at(split);
-    race_direct_families(
-        dial_tcp_in_order(primary, &connect),
-        dial_tcp_in_order(secondary, &connect),
-        prefer_primary,
-    )
-    .await
+    race_tcp_families(dial_family(primary), dial_family(secondary), prefer_primary).await
 }
 
 async fn dial_tcp_in_order<T, Fut>(
@@ -1133,7 +1132,7 @@ async fn dial_named_direct_address(
 /// Each address family dials independently. When a family is preferred,
 /// hold a successful secondary connection until the next 300 ms fallback tick
 /// or until the primary fails, following Mihomo's `dualStackDialContext`.
-async fn race_direct_families<T, E>(
+async fn race_tcp_families<T, E>(
     primary: impl Future<Output = Result<T, E>>,
     secondary: impl Future<Output = Result<T, E>>,
     prefer_primary: bool,
@@ -1197,11 +1196,7 @@ pub(crate) async fn connect_tcp(server: &str, port: u16) -> Result<TcpStream, Di
         }
     };
     let addresses = resolve_all(server, port).await?;
-    let stream = if tcp_concurrent() {
-        race_tcp_candidates(&addresses, &connect).await?
-    } else {
-        dial_tcp_in_order(&addresses, &connect).await?
-    };
+    let stream = dial_tcp_addresses(&addresses, options.ip_version, connect).await?;
     let _ = stream.set_nodelay(true);
     Ok(stream)
 }
@@ -1265,11 +1260,7 @@ pub(crate) async fn connect_bound_candidates(
                 .map_err(|source| DialError::Connect { addr: addr.to_string(), source })
         }
     };
-    if tcp_concurrent() {
-        race_tcp_candidates(&addrs, &connect).await
-    } else {
-        dial_direct_candidates(&addrs, false, connect).await
-    }
+    dial_tcp_addresses(&addrs, IpVersion::Dual, connect).await
 }
 
 /// Bind a UDP socket with the in-scope BasicOption knobs (interface-name and
@@ -1893,7 +1884,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn named_direct_falls_back_while_the_preferred_family_is_pending() {
         let start = tokio::time::Instant::now();
-        let chosen = race_direct_families(
+        let chosen = race_tcp_families(
             std::future::pending::<Result<_, ()>>(),
             async {
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1909,7 +1900,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn named_direct_respects_preference_and_keeps_dual_mode_unbiased() {
         let start = tokio::time::Instant::now();
-        let chosen = race_direct_families(
+        let chosen = race_tcp_families(
             async {
                 tokio::time::sleep(Duration::from_millis(90)).await;
                 Ok::<_, ()>("preferred")
@@ -1922,7 +1913,7 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::from_millis(90));
 
         let start = tokio::time::Instant::now();
-        let chosen = race_direct_families(
+        let chosen = race_tcp_families(
             std::future::pending::<Result<_, ()>>(),
             async { Ok("secondary") },
             false,
@@ -1944,7 +1935,7 @@ mod tests {
             let candidates: Vec<_> = [aaaa, a].into_iter()
                 .filter(|addr| hint.is_none_or(|family| family.matches(addr)))
                 .collect();
-            let selected = dial_direct_candidates(&candidates, false, |addr| async move {
+            let selected = dial_tcp_addresses(&candidates, IpVersion::Dual, |addr| async move {
                 if addr == a {
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
@@ -1974,7 +1965,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let selected = tokio::time::timeout(
             deadline,
-            dial_direct_candidates(&addrs, false, |addr| async move {
+            dial_tcp_addresses(&addrs, IpVersion::Dual, |addr| async move {
                 if addr == ipv4 {
                     return std::future::pending().await;
                 }
@@ -1991,13 +1982,31 @@ mod tests {
         let started = tokio::time::Instant::now();
         let result = tokio::time::timeout(
             deadline,
-            dial_direct_candidates(&addrs, false, |_| {
+            dial_tcp_addresses(&addrs, IpVersion::Dual, |_| {
                 std::future::pending::<Result<(), DialError>>()
             }),
         )
         .await;
         assert!(result.is_err());
         assert_eq!(started.elapsed(), deadline);
+
+        let blocked: SocketAddr = "127.0.0.2:80".parse().unwrap();
+        let same_family = [blocked, ipv4];
+        let defaults = Arc::new(EgressDefaults::default());
+        let connect = |addr| async move {
+            if addr == blocked {
+                std::future::pending().await
+            } else {
+                Ok(addr)
+            }
+        };
+        defaults.scope(async {
+            assert!(tokio::time::timeout(
+                deadline, dial_tcp_addresses(&same_family, IpVersion::Dual, connect),
+            ).await.is_err());
+            defaults.set_tcp_concurrent(true);
+            assert_eq!(dial_tcp_addresses(&same_family, IpVersion::Dual, connect).await.unwrap(), ipv4);
+        }).await;
     }
 
     #[tokio::test]
@@ -2007,7 +2016,7 @@ mod tests {
             .map(|addr| addr.parse().unwrap())
             .collect();
         let attempted = std::cell::RefCell::new(Vec::new());
-        let result = dial_direct_candidates(&addrs, false, |addr| {
+        let result = dial_tcp_addresses(&addrs, IpVersion::Dual, |addr| {
             attempted.borrow_mut().push(addr);
             std::future::ready(Err::<(), _>(DialError::Connect {
                 addr: addr.to_string(),

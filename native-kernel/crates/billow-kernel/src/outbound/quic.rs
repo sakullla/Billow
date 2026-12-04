@@ -1853,7 +1853,6 @@ pub(super) fn start_socket_hopping<T: Send + Sync + 'static>(
     let hosts = super::DIRECT_HOSTS.try_with(Arc::clone).ok();
     let ipv6 = super::DIAL_IPV6.try_with(Clone::clone).ok();
     let keepalive = super::TCP_KEEPALIVE.try_with(|settings| *settings).ok().flatten();
-    let concurrent = super::tcp_concurrent();
     let worker = async move {
         let hops: Vec<_> = hops.iter().collect();
         loop {
@@ -1891,7 +1890,7 @@ pub(super) fn start_socket_hopping<T: Send + Sync + 'static>(
             }
         }
     };
-    let worker = super::with_tcp_settings(keepalive, concurrent, worker);
+    let worker = super::with_tcp_keepalive(keepalive, worker);
     let worker = async move {
         match ipv6 {
             Some(ipv6) => super::with_dial_ipv6(ipv6, worker).await,

@@ -635,8 +635,12 @@
       },
       "nested": null,
       "rustMapping": {
-        "status": "unimplemented",
-        "reason": "not recorded by the Rust kernel; treat as unimplemented (T4/T5 scope)"
+        "status": "partial",
+        "reason": "Startup and PATCH /configs select same-family serial or parallel address attempts for new TCP dials, including local proxy-server connections. Dual-stack dials can use either family and preserve explicit family preference for a 300 ms fallback window. Billow bounds racing attempts to eight candidates per address race and keeps all configured hosts addresses for DIRECT, where Mihomo can reduce the list to a random address.",
+        "evidence": [
+          "tests/controller.rs::live_settings_survive_listener_replacement_and_failed_patches",
+          "tool/kernel-compat/evidence/2026-12-04-tcp-concurrent.json"
+        ]
       }
     },
     {
@@ -14308,8 +14312,8 @@
   },
   "coverage": {
     "mapped": 69,
-    "partial": 43,
-    "unimplemented": 43,
+    "partial": 44,
+    "unimplemented": 42,
     "total": 155,
     "note": "mapped counts only entries the Rust kernel implements and tests observe; partial and unimplemented entries are not compatibility claims."
   }

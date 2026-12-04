@@ -173,9 +173,8 @@ pub(super) async fn serve(
                 .await;
                 (key, id)
             };
-            let task = tasks.spawn(session.runtime.groups.egress.scope(crate::outbound::with_tcp_settings(
+            let task = tasks.spawn(session.runtime.groups.egress.scope(crate::outbound::with_tcp_keepalive(
                 config.tcp_keepalive,
-                config.tcp_concurrent,
                 crate::outbound::with_dial_ipv6(
                     session.runtime.groups.ipv6.clone(),
                     crate::outbound::with_direct_hosts(hosts, route),

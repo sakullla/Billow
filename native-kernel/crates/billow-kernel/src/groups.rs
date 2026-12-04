@@ -437,7 +437,6 @@ pub struct GroupRegistry {
     tls: Arc<ClientTls>,
     dial_timeout: Duration,
     tcp_keepalive: Option<crate::config::TcpKeepalive>,
-    tcp_concurrent: bool,
     pub(crate) egress: Arc<outbound::EgressDefaults>,
     pub(crate) ipv6: outbound::DialIpv6,
     unified_delay: AtomicBool,
@@ -544,7 +543,7 @@ impl GroupRegistry {
             };
             dialed.map(|dialed| dialed.stream).map_err(|error| error.to_string())
         };
-        let dial = outbound::with_tcp_settings(self.tcp_keepalive, self.tcp_concurrent,
+        let dial = outbound::with_tcp_keepalive(self.tcp_keepalive,
             outbound::with_direct_hosts(self.hosts.clone(), dial));
         let dial = outbound::with_dial_ipv6(self.ipv6.clone(), dial);
         let dial = self.egress.scope(dial);
@@ -641,7 +640,6 @@ impl GroupRegistry {
             tls,
             dial_timeout,
             tcp_keepalive: config.tcp_keepalive,
-            tcp_concurrent: config.tcp_concurrent,
             ipv6: dns.as_ref().map_or_else(|| outbound::DialIpv6::new(config.ipv6), |dns| dns.dial_ipv6().clone()),
             unified_delay: AtomicBool::new(config.unified_delay),
             dns,
@@ -2259,9 +2257,8 @@ impl GroupRegistry {
             ).await.map_err(|error| error.to_string())?;
             Ok::<_, String>(outcome)
         };
-        let probe = outbound::with_tcp_settings(
+        let probe = outbound::with_tcp_keepalive(
             self.tcp_keepalive,
-            self.tcp_concurrent,
             outbound::with_direct_hosts(self.hosts.clone(), probe),
         );
         let probe = outbound::with_dial_ipv6(self.ipv6.clone(), probe);

@@ -1,0 +1,171 @@
+{
+  "date": "2026-12-04",
+  "platform": "Linux arm64, Colima VM, isolated network namespace",
+  "reference": "Mihomo v1.19.34 linux-aarch64 from src-tauri/desktop-kernel.json",
+  "candidateBase": "08a2a913021dcaf0c6d89ac70dd58851b2a63f18",
+  "build": "cargo build --locked --manifest-path native-kernel/Cargo.toml -p billow-kernel-cli --features desktop-tun",
+  "binarySha256": {
+    "mihomo": "022da41e03ce70641a2f50c485b4f69ade8f1c7aeeece2cf1ec45c614a029441",
+    "billow-kernel": "15971658213cb46cb1d291ee6052b465820a29a28c673045c97cc0af8bfe93a8"
+  },
+  "method": {
+    "impairment": "Drop outbound TCP packets for 127.0.0.2 at the three tested destination ports. Other loopback traffic is unchanged.",
+    "request": "Send HTTP CONNECT through the mixed port, exchange a four-byte payload, and record the receiving endpoint and round-trip milliseconds. The client stops waiting at 750 ms.",
+    "toggle": "Start with tcp-concurrent: false, PATCH /configs to true, then PATCH back to false in the same process. GET /configs records the live value.",
+    "sameFamily": "HTTP proxy server configured with hosts addresses [127.0.0.2, 127.0.0.1].",
+    "differentFamilies": "HTTP proxy server with hosts [127.0.0.2, ::1] and no preference.",
+    "preferredSlow": "Same dual-stack HTTP proxy addresses with ip-version: ipv4-prefer.",
+    "preferredAvailable": "HTTP proxy server with responsive IPv4 and IPv6 peers and ip-version: ipv6-prefer.",
+    "directHosts": "Built-in DIRECT to hosts [127.0.0.2, 127.0.0.1]. Mihomo can reduce hosts to a single random address before dialing; Billow keeps the candidate list."
+  },
+  "observations": {
+    "mihomo": {
+      "serial": {
+        "patch": null,
+        "reported": false,
+        "sameFamily": [
+          "timeout",
+          753.7
+        ],
+        "directHosts": [
+          "good",
+          2.6
+        ],
+        "differentFamilies": [
+          "ipv6",
+          1.6
+        ],
+        "preferredSlow": [
+          "ipv6",
+          308.5
+        ],
+        "preferredAvailable": [
+          "ipv6",
+          2.3
+        ]
+      },
+      "concurrent": {
+        "patch": 204,
+        "reported": true,
+        "sameFamily": [
+          "ipv4",
+          0.8
+        ],
+        "directHosts": [
+          "good",
+          0.6
+        ],
+        "differentFamilies": [
+          "ipv6",
+          0.7
+        ],
+        "preferredSlow": [
+          "ipv6",
+          305.0
+        ],
+        "preferredAvailable": [
+          "ipv6",
+          2.0
+        ]
+      },
+      "serialAgain": {
+        "patch": 204,
+        "reported": false,
+        "sameFamily": [
+          "timeout",
+          753.7
+        ],
+        "directHosts": [
+          "timeout",
+          757.0
+        ],
+        "differentFamilies": [
+          "ipv6",
+          2.6
+        ],
+        "preferredSlow": [
+          "ipv6",
+          304.9
+        ],
+        "preferredAvailable": [
+          "ipv6",
+          2.1
+        ]
+      }
+    },
+    "billowRust": {
+      "serial": {
+        "patch": null,
+        "reported": false,
+        "sameFamily": [
+          "timeout",
+          761.3
+        ],
+        "directHosts": [
+          "timeout",
+          756.8
+        ],
+        "differentFamilies": [
+          "ipv6",
+          3.3
+        ],
+        "preferredSlow": [
+          "ipv6",
+          305.3
+        ],
+        "preferredAvailable": [
+          "ipv6",
+          2.9
+        ]
+      },
+      "concurrent": {
+        "patch": 204,
+        "reported": true,
+        "sameFamily": [
+          "ipv4",
+          1.4
+        ],
+        "directHosts": [
+          "good",
+          1.0
+        ],
+        "differentFamilies": [
+          "ipv6",
+          0.7
+        ],
+        "preferredSlow": [
+          "ipv6",
+          309.6
+        ],
+        "preferredAvailable": [
+          "ipv6",
+          2.5
+        ]
+      },
+      "serialAgain": {
+        "patch": 204,
+        "reported": false,
+        "sameFamily": [
+          "timeout",
+          759.1
+        ],
+        "directHosts": [
+          "timeout",
+          761.5
+        ],
+        "differentFamilies": [
+          "ipv6",
+          3.6
+        ],
+        "preferredSlow": [
+          "ipv6",
+          313.4
+        ],
+        "preferredAvailable": [
+          "ipv6",
+          2.9
+        ]
+      }
+    }
+  }
+}

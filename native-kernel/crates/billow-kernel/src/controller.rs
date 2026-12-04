@@ -1625,7 +1625,7 @@ fn configs_json(runtime: &crate::engine::RuntimeSnapshot, tun_enabled: bool, log
     object.insert("inbound-mptcp".into(), json!(false));
     object.insert("mode".into(), json!(runtime.mode().as_str()));
     object.insert("unified-delay".into(), json!(runtime.groups.unified_delay()));
-    object.insert("tcp-concurrent".into(), json!(config.tcp_concurrent));
+    object.insert("tcp-concurrent".into(), json!(runtime.groups.egress.tcp_concurrent()));
     object.insert("interface-name".into(), json!(runtime.groups.egress.interface()));
     object.insert("routing-mark".into(), json!(runtime.groups.egress.mark));
     object.insert("global-ua".into(), json!(config.resource_http.user_agent));
@@ -1797,6 +1797,13 @@ async fn patch_configs(request: &Request, state: &ControlState) -> Response {
                     return Response::message(400, "Bad Request", "Body invalid");
                 };
                 patch.sniffing = Some(enabled);
+            }
+            "tcp-concurrent" if value.is_null() => {}
+            "tcp-concurrent" => {
+                let Some(enabled) = value.as_bool() else {
+                    return unsupported("tcp-concurrent must be a boolean".into());
+                };
+                patch.tcp_concurrent = Some(enabled);
             }
             "log-level" if value.is_null() => {}
             "log-level" => {
@@ -2476,9 +2483,8 @@ async fn proxy_delay(
     );
     let measure = crate::outbound::with_dial_ipv6(runtime.groups.ipv6.clone(), measure);
     let measure = runtime.groups.egress.scope(measure);
-    let result = tokio::time::timeout(timeout, crate::outbound::with_tcp_settings(
+    let result = tokio::time::timeout(timeout, crate::outbound::with_tcp_keepalive(
         runtime.config.tcp_keepalive,
-        runtime.config.tcp_concurrent,
         async {
             match &runtime.dns {
                 Some(dns) => crate::outbound::with_proxy_dns(dns.clone(), measure).await,

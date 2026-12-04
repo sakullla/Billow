@@ -322,7 +322,6 @@ fn xhttp_redial(
         security: request.security.clone(),
         dialer: super::current_dialer().unwrap_or_default(),
         keepalive: super::TCP_KEEPALIVE.try_with(|value| *value).ok().flatten(),
-        concurrent: super::tcp_concurrent(),
         dns: super::PROXY_DNS.try_with(Arc::clone).ok(),
         hosts: super::DIRECT_HOSTS.try_with(Arc::clone).ok(),
         ipv6: super::DIAL_IPV6.try_with(Clone::clone).ok(),
@@ -343,7 +342,6 @@ struct XhttpRoute {
     security: crate::proxies::xhttp::Security,
     dialer: crate::proxies::DialerOptions,
     keepalive: Option<crate::config::TcpKeepalive>,
-    concurrent: bool,
     dns: Option<Arc<crate::dns::DnsService>>,
     hosts: Option<Arc<crate::dns::HostsTable>>,
     ipv6: Option<super::DialIpv6>,
@@ -390,7 +388,7 @@ impl XhttpRoute {
         };
         let future = super::with_egress(self.egress.clone(), future);
         super::with_dial_timeout(self.timeout, super::with_dialer(
-            self.dialer.clone(), super::with_tcp_settings(self.keepalive, self.concurrent, future),
+            self.dialer.clone(), super::with_tcp_keepalive(self.keepalive, future),
         )).await?
     }
 }

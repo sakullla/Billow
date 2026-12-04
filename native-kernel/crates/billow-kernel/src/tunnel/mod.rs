@@ -1309,9 +1309,8 @@ async fn tcp_flow(
     let routed = {
         // The dial can hold DNS, TLS and nested proxy handshakes. Keep its
         // state out of the long-lived relay task and release it after dialing.
-        let mut dial = Box::pin(session.runtime.groups.egress.scope(crate::outbound::with_tcp_settings(
+        let mut dial = Box::pin(session.runtime.groups.egress.scope(crate::outbound::with_tcp_keepalive(
             session.runtime.config.tcp_keepalive,
-            session.runtime.config.tcp_concurrent,
             crate::outbound::with_dial_ipv6(
                 session.runtime.groups.ipv6.clone(),
                 crate::outbound::with_direct_hosts(
