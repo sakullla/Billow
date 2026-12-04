@@ -492,6 +492,7 @@ pub struct VmessOutbound {
     pub cipher: VmessCipher,
     pub tls: bool,
     pub tls_settings: TlsSettings,
+    pub reality: Option<RealitySettings>,
     pub network: VmessNetwork,
     /// `udp: true` with `xudp`/`packet-addr` (Mihomo's VMess UDP modes).
     pub udp: bool,
@@ -3603,10 +3604,8 @@ fn parse_trojan(entry: &mut Entry<'_>) -> Result<TrojanOutbound, ConfigError> {
                 entry.invalid("option 'reality-opts' cannot be combined with ShadowTLS or JLS")
             );
         }
-        if !matches!(network, TrojanNetwork::Tcp) {
-            return Err(
-                entry.unsupported("option 'reality-opts' requires the Trojan TCP transport")
-            );
+        if matches!(network, TrojanNetwork::Ws(_)) {
+            return Err(entry.unsupported("option 'reality-opts' requires Trojan TCP or gRPC"));
         }
         validate_reality(entry, "reality-opts", &server, true, &tls_settings)?;
     }
@@ -3722,10 +3721,11 @@ fn parse_vless(entry: &mut Entry<'_>) -> Result<VlessOutbound, ConfigError> {
     let tls = entry.bool("tls")?.unwrap_or(false);
     let mut tls_settings = entry.tls_settings(true, true, tls)?;
     tls_settings.client_fingerprint = entry.client_fingerprint()?;
-    // `servername` is the pinned type's alias for `sni`.
-    if tls_settings.sni.is_none() {
-        tls_settings.sni = entry.string("servername")?.filter(|value| !value.is_empty());
-    }
+    // Mihomo reads `servername`. Keep `sni` as a fallback for existing profiles.
+    tls_settings.sni = entry
+        .string("servername")?
+        .filter(|name| !name.is_empty())
+        .or(tls_settings.sni);
     let reality = parse_reality(entry, "reality-opts")?;
     let dialer_proxy = entry.string("dialer-proxy")?.filter(|s| !s.is_empty());
     let network = entry
@@ -3747,9 +3747,18 @@ fn parse_vless(entry: &mut Entry<'_>) -> Result<VlessOutbound, ConfigError> {
     }
     if reality.is_some() {
         match network {
-            VlessNetwork::Tcp => validate_reality(entry, "reality-opts", &server, tls, &tls_settings)?,
+            VlessNetwork::Tcp
+            | VlessNetwork::Http(_)
+            | VlessNetwork::H2(_)
+            | VlessNetwork::Grpc(_) => {
+                validate_reality(entry, "reality-opts", &server, tls, &tls_settings)?;
+            }
             VlessNetwork::Xhttp(_) => {}
-            _ => return Err(entry.unsupported("reality-opts requires a TCP or XHTTP transport")),
+            VlessNetwork::Ws(_) => {
+                return Err(entry.unsupported(
+                    "option 'reality-opts' requires TCP, HTTP, H2, gRPC or XHTTP",
+                ));
+            }
         }
     }
     if matches!(network, VlessNetwork::Ws(_)) && !tls {
@@ -4434,10 +4443,10 @@ fn parse_vmess(entry: &mut Entry<'_>) -> Result<VmessOutbound, ConfigError> {
     let tls = entry.bool("tls")?.unwrap_or(false);
     let mut tls_settings = entry.tls_settings(true, true, tls)?;
     tls_settings.client_fingerprint = entry.client_fingerprint()?;
-    // `servername` is the pinned type's alias for the TLS name.
-    if tls_settings.sni.is_none() {
-        tls_settings.sni = entry.string("servername")?.filter(|value| !value.is_empty());
-    }
+    tls_settings.sni = entry
+        .string("servername")?
+        .filter(|name| !name.is_empty())
+        .or(tls_settings.sni);
     let dialer_proxy = entry.string("dialer-proxy")?.filter(|s| !s.is_empty());
     let network_name = entry
         .string("network")?
@@ -4484,6 +4493,18 @@ fn parse_vmess(entry: &mut Entry<'_>) -> Result<VmessOutbound, ConfigError> {
         packet_addr = false;
     }
     let tlsmirror = parse_tlsmirror_options(entry)?;
+    let reality = parse_reality(entry, "reality-opts")?;
+    if reality.is_some() {
+        if matches!(network, VmessNetwork::Ws(_)) {
+            return Err(
+                entry.unsupported("option 'reality-opts' with VMess WebSocket is unsupported")
+            );
+        }
+        if tlsmirror.is_some() {
+            return Err(entry.invalid("option 'reality-opts' cannot be combined with TLSMirror"));
+        }
+        validate_reality(entry, "reality-opts", &server, tls, &tls_settings)?;
+    }
     if tlsmirror.is_some() && !tls {
         return Err(entry.invalid(
             "option 'tlsmirror-opts' requires 'tls: true' (the pinned security mode is TLS-only)",
@@ -4549,6 +4570,7 @@ fn parse_vmess(entry: &mut Entry<'_>) -> Result<VmessOutbound, ConfigError> {
         xudp,
         packet_encoding,
         tlsmirror,
+        reality,
         dialer_proxy,
     })
 }

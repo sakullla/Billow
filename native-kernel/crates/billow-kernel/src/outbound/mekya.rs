@@ -19,11 +19,13 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::{Request, Uri};
+use tokio::task::JoinHandle;
 
+use super::h2_stream::{self, Driver};
 use super::mkcp::{self, PacketIo};
 use super::tls::{self, ClientTls};
 use super::BoxStream;
-use crate::proxies::{MekyaOptions, TlsSettings};
+use crate::proxies::{MekyaOptions, RealitySettings, TlsSettings};
 
 const BUNDLE_OVERHEAD: usize = 2;
 
@@ -86,6 +88,18 @@ fn uri_for(url: &str, server: &str, port: u16) -> io::Result<Uri> {
 struct MekyaIo {
     outgoing: std::sync::mpsc::Sender<Vec<u8>>,
     incoming: Receiver<Vec<u8>>,
+    lanes: Vec<JoinHandle<()>>,
+    _driver: Driver,
+}
+
+impl Drop for MekyaIo {
+    fn drop(&mut self) {
+        // No lane may continue polling after the KCP worker releases its
+        // packet transport. The driver drops the HTTP/2 connection as well.
+        for lane in &self.lanes {
+            lane.abort();
+        }
+    }
 }
 
 impl PacketIo for MekyaIo {
@@ -126,12 +140,19 @@ pub async fn connect(
     tls: &ClientTls,
     options: &MekyaOptions,
     use_tls: bool,
+    reality: Option<&RealitySettings>,
 ) -> io::Result<BoxStream> {
     let uri = uri_for(&options.url, server, port)?;
     let tcp = super::connect_tcp(server, port)
         .await
         .map_err(|error| io::Error::other(error.to_string()))?;
-    let stream: BoxStream = if use_tls {
+    let stream: BoxStream = if let Some(reality) = reality {
+        Box::new(
+            super::reality::connect(Box::new(tcp) as BoxStream, server, settings, reality)
+                .await
+                .map_err(|error| io::Error::other(format!("mekya reality: {error}")))?,
+        )
+    } else if use_tls {
         let mut settings = settings.clone();
         if settings.alpn.is_empty() {
             settings.alpn = vec!["h2".to_string()];
@@ -146,12 +167,9 @@ pub async fn connect(
     } else {
         Box::new(tcp)
     };
-    let (send_request, connection) = h2::client::handshake(stream)
+    let (send_request, driver) = h2_stream::open(stream)
         .await
         .map_err(|error| io::Error::other(format!("mekya h2: {error}")))?;
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
 
     let mut session_id = [0u8; 16];
     rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut session_id);
@@ -162,22 +180,24 @@ pub async fn connect(
     let outgoing = Arc::new(Mutex::new(outgoing_rx));
     // Two request lanes like the pinned `h2-pool-size` default of 2; each lane
     // takes packets from the shared queue and feeds response bundles back.
-    let lanes = options.h2_pool_size.max(1).min(8);
-    for _ in 0..lanes {
+    let lane_count = options.h2_pool_size.clamp(1, 8) as usize;
+    let mut lanes = Vec::with_capacity(lane_count);
+    for _ in 0..lane_count {
         let mut send_request = send_request.clone();
         let uri = uri.clone();
         let session = session.clone();
         let outgoing = outgoing.clone();
         let incoming_tx = incoming_tx.clone();
-        tokio::spawn(async move {
+        lanes.push(tokio::spawn(async move {
             loop {
-                let packet = outgoing
-                    .lock()
-                    .ok()
-                    .and_then(|queue| match queue.try_recv() {
+                let packet = {
+                    let Ok(queue) = outgoing.lock() else { return };
+                    match queue.try_recv() {
                         Ok(packet) => Some(packet),
-                        Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => None,
-                    });
+                        Err(TryRecvError::Empty) => None,
+                        Err(TryRecvError::Disconnected) => return,
+                    }
+                };
                 let mut body = Vec::new();
                 if let Some(packet) = packet {
                     write_bundle(&mut body, &packet);
@@ -211,6 +231,9 @@ pub async fn connect(
                     match response.data().await {
                         Some(Ok(chunk)) => {
                             pending.extend_from_slice(&chunk);
+                            if response.flow_control().release_capacity(chunk.len()).is_err() {
+                                return;
+                            }
                             while pending.len() >= BUNDLE_OVERHEAD {
                                 let length = u16::from_be_bytes([pending[0], pending[1]]) as usize;
                                 if pending.len() < BUNDLE_OVERHEAD + length {
@@ -230,12 +253,14 @@ pub async fn connect(
                 // A new request is issued immediately; the server keeps the
                 // previous response open until its write timer expires.
             }
-        });
+        }));
     }
     mkcp::connect_packet_io(
         Box::new(MekyaIo {
             outgoing: outgoing_tx,
             incoming: incoming_rx,
+            lanes,
+            _driver: driver,
         }),
         &options.kcp,
     )

@@ -498,6 +498,11 @@ Mieru `udp: true` over the TCP carrier is verified with exact IPv4, IPv6
 and hosts-alias payloads through the mixed listener and Linux TUN.
 See [the Mieru UDP comparison](evidence/2026-12-05-mieru-udp.json).
 
+REALITY carries VLESS, VMess and Trojan over a shared gRPC handshake.
+The [transport comparison](evidence/2026-12-05-reality-transports.json) also
+covers VLESS and VMess HTTP/1.1 and HTTP/2, VMess TCP, mKCP and Mekya, and
+records Mekya's idle carrier teardown.
+
 `runner.test.mjs` checks both files: every mapping entry must name an entry that exists in
 the pinned source, every `implemented`/`partial` claim must cite at least one test, every
 `partial` claim must say what is missing, and every family in the peer matrix must have a

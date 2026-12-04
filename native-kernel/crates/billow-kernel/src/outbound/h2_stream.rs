@@ -12,6 +12,57 @@ use h2::{Ping, PingPong, RecvStream, SendStream, client::ResponseFuture};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::{self, Instant};
 
+use super::{BoxStream, reality, tls};
+use crate::proxies::{RealitySettings, TlsSettings};
+
+#[derive(Clone, Copy)]
+pub(super) enum ClientSecurity<'a> {
+    Plain,
+    Tls(&'a TlsSettings),
+    Reality(&'a TlsSettings, &'a RealitySettings),
+}
+
+impl<'a> ClientSecurity<'a> {
+    pub(super) fn new(tls: Option<&'a TlsSettings>, reality: Option<&'a RealitySettings>) -> Self {
+        match (tls, reality) {
+            (Some(tls), Some(reality)) => Self::Reality(tls, reality),
+            (Some(tls), None) => Self::Tls(tls),
+            (None, _) => Self::Plain,
+        }
+    }
+
+    pub(super) async fn connect(
+        self,
+        stream: BoxStream,
+        server: &str,
+        tls: &tls::ClientTls,
+        require_alpn: bool,
+    ) -> io::Result<BoxStream> {
+        match self {
+            Self::Plain => Ok(stream),
+            Self::Tls(settings) => {
+                let mut settings = settings.clone();
+                settings.alpn = vec!["h2".to_owned()];
+                let stream = tls::wrap_stream(stream, server, &settings, tls).await?;
+                match stream.get_ref().1.alpn_protocol() {
+                    Some(b"h2") => Ok(Box::new(stream)),
+                    None if !require_alpn => Ok(Box::new(stream)),
+                    _ => Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "TLS peer did not negotiate h2",
+                    )),
+                }
+            }
+            Self::Reality(settings, authentication) => {
+                // Mihomo serves HTTP/2 inside authenticated REALITY without
+                // requiring the cover server to have negotiated h2.
+                let stream = reality::connect(stream, server, settings, authentication).await?;
+                Ok(Box::new(stream))
+            }
+        }
+    }
+}
+
 /// Read and write halves may be polled by different tasks. Drive the
 /// connection independently and tie it to the lifetime of its owner.
 pub(super) struct Driver(tokio::task::JoinHandle<Result<(), h2::Error>>);

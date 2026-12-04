@@ -1152,6 +1152,23 @@ fn vless_security_validates_keys_credentials_and_transports() {
     let reality = vless.reality.as_ref().unwrap();
     assert_eq!(reality.public_key, [7; 32]);
     assert_eq!(reality.short_id, [0x12, 0x34, 0, 0, 0, 0, 0, 0]);
+    let profile = config(true, "grpc", &valid)
+        .replace("servername: cover.example", "sni: legacy.example, servername: cover.example");
+    for kind in ["vless", "vmess"] {
+        let yaml = if kind == "vmess" {
+            profile.replace("type: vless", "type: vmess, alterId: 0, cipher: auto")
+        } else {
+            profile.clone()
+        };
+        let loaded = load_config(&yaml, "t").unwrap();
+        let (tls, reality) = match &loaded.config.proxies[0].protocol {
+            Protocol::Vless(option) => (&option.tls_settings, &option.reality),
+            Protocol::Vmess(option) => (&option.tls_settings, &option.reality),
+            _ => panic!("expected {kind}"),
+        };
+        assert_eq!(tls.sni.as_deref(), Some("cover.example"), "{kind}");
+        assert_eq!(reality.as_ref().unwrap().public_key, [7; 32], "{kind}");
+    }
 
     for (tls, network, opts, field) in [
         (true, "tcp", "{}", "public-key"),

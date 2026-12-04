@@ -1305,6 +1305,26 @@ fn vless_reality_authenticates_the_mihomo_peer_and_carries_vision() {
             ", users: [{{password: \"{TROJAN_PASSWORD}\"}}], reality-config: {{dest: '127.0.0.1:{trojan_cover_port}', {reality}, short-id: ['0123456789abcdef']}}"
         ),
     ));
+    let transport_peers = [
+        ("vmess", "tcp", ""),
+        ("vless", "grpc", ", grpc-service-name: Reality"),
+        ("vmess", "grpc", ", grpc-service-name: Reality"),
+        ("trojan", "grpc", ", grpc-service-name: Reality"),
+        ("vmess", "mkcp", ", mkcp-config: {enable: true, seed: lab}"),
+        ("vmess", "mekya", ", mekya-config: {enable: true, max-write-duration-ms: 20}"),
+    ]
+    .map(|(kind, network, inbound)| {
+        let port = free_port();
+        let users = match kind {
+            "trojan" => format!("{{password: '{TROJAN_PASSWORD}'}}"),
+            "vmess" => format!("{{username: plain, uuid: {plain_uuid}, alterId: 0}}"),
+            _ => format!("{{username: plain, uuid: {plain_uuid}}}"),
+        };
+        listeners.push_str(&listener(kind, port, &format!(
+            ", users: [{users}], reality-config: {{dest: '127.0.0.1:{cover_port}', {reality}, short-id: ['0123456789abcdef']}}{inbound}"
+        )).replacen(&format!("name: in-{kind}"), &format!("name: {kind}-{network}"), 1));
+        (kind, network, port)
+    });
     let xhttp_peers = ["stream-one", "stream-up", "packet-up"].map(|mode| {
         let port = free_port();
         let accepted_ids = if mode == "packet-up" {
@@ -1320,7 +1340,7 @@ fn vless_reality_authenticates_the_mihomo_peer_and_carries_vision() {
     let rule = format!(
         "DST-PORT,{cover_port},DIRECT\n  - DST-PORT,{xhttp_cover_port},DIRECT\n  - DST-PORT,{trojan_cover_port},DIRECT\n  - NETWORK,udp,DIRECT\n  - MATCH,sink-http"
     );
-    with_peer_rule("vless-reality", &listeners, &rule, |sink, _mihomo, _| {
+    with_quic_peer_rule("vless-reality", &listeners, &rule, |sink, _mihomo| {
         let config = |uuid: &str, flow: &str, short: &str| {
             format!(
                 "  - {{name: p0, type: vless, server: 127.0.0.1, port: {port}, uuid: {uuid}, tls: true, servername: cover.test, {flow}reality-opts: {{public-key: '{public_key}', short-id: '{short}'}}}}\n"
@@ -1365,6 +1385,43 @@ fn vless_reality_authenticates_the_mihomo_peer_and_carries_vision() {
         let (status, _) = connect(wrong_trojan.proxy, &target, wrong_marker.as_bytes());
         assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
         assert!(!sink.wait_marker(wrong_marker, Duration::from_millis(300)));
+
+        for (kind, network, port) in transport_peers {
+            let options = match kind {
+                "trojan" => format!("password: '{TROJAN_PASSWORD}'"),
+                "vmess" => format!("uuid: {plain_uuid}, alterId: 0, cipher: auto, tls: true"),
+                _ => format!("uuid: {plain_uuid}, tls: true"),
+            };
+            let hop = (network == "grpc").then(Socks5Hop::start);
+            let transport = match network {
+                "grpc" => ", grpc-opts: {grpc-service-name: Reality}, dialer-proxy: hop",
+                "mkcp" => ", mkcp-opts: {seed: lab}",
+                _ => "",
+            };
+            let mut profile = format!(
+                "  - {{name: p0, type: {kind}, server: 127.0.0.1, port: {port}, {options}, udp: true, network: {network}, sni: cover.test, reality-opts: {{public-key: '{public_key}', short-id: '0123456789abcdef'}}{transport}}}\n"
+            );
+            if let Some(hop) = &hop {
+                profile.push_str(&format!(
+                    "  - {{name: hop, type: socks5, server: 127.0.0.1, port: {}}}\n",
+                    hop.port
+                ));
+            }
+            let (running, _) = start_kernel(&profile);
+            let marker = format!("reality-{kind}-{network}");
+            let request = format!("{marker}\r\n\r\n");
+            let (status, back, tcp) = connect_keep(running.proxy, &target, request.as_bytes());
+            assert_eq!(status, "HTTP/1.1 200 Connection Established", "{marker}");
+            expect_marker("reality-transport", sink, &marker);
+            assert!(!back.is_empty(), "{marker}: missing TCP response");
+            let (_control, relay) = udp_associate(running.proxy);
+            let echoed = try_datagram(relay, destination, marker.as_bytes());
+            assert_eq!(echoed.as_deref(), Some(marker.as_bytes()), "{marker}");
+            if let Some(hop) = hop {
+                assert_eq!(hop.targets(), vec![format!("127.0.0.1:{port}")], "{marker}");
+            }
+            close_gracefully(tcp.unwrap());
+        }
 
         for (port, mode) in xhttp_peers {
             let hop = (mode == "packet-up").then(Socks5Hop::start);

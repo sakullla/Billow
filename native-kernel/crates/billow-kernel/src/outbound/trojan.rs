@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
 
-use super::{connect_tcp, grpc, handshake, tls, ws, BoxStream, DialError, DialSetup, Dialed, SocksAddr, Target};
+use super::{connect_tcp, grpc, h2_stream::ClientSecurity, handshake, tls, ws, BoxStream, DialError, DialSetup, Dialed, SocksAddr, Target};
 use crate::keys::trojan_password_key;
-use crate::proxies::{Proxy, TlsSecurity, TrojanNetwork, TrojanOutbound};
+use crate::proxies::{GrpcSettings, Proxy, TlsSecurity, TrojanNetwork, TrojanOutbound};
 
 use super::tls::ClientTls;
 
@@ -32,25 +32,7 @@ pub(super) async fn dial_via(
     tls: &ClientTls,
 ) -> Result<Dialed, DialError> {
     if let TrojanNetwork::Grpc(settings) = &option.network {
-        let address = Target {
-            host: option.server.clone(),
-            port: option.port,
-        };
-        let (stream, server, setup) = grpc::dial(
-            settings,
-            &address,
-            Some(&option.tls_settings),
-            hops,
-            timeout,
-            tls,
-        )
-        .await?;
-        let stream = start_grpc(stream, option, target, 1).await?;
-        return Ok(Dialed {
-            stream,
-            server,
-            setup,
-        });
+        return dial_grpc(option, settings, target, 1, hops, timeout, tls).await;
     }
     super::refuse_chain(hops, "trojan")?;
     let tcp = connect_tcp(&option.server, option.port).await?;
@@ -75,8 +57,8 @@ pub(super) async fn start(
             host: option.server.clone(),
             port: option.port,
         };
-        let stream =
-            grpc::over_stream(settings, &address, Some(&option.tls_settings), stream, tls).await?;
+        let security = ClientSecurity::new(Some(&option.tls_settings), option.reality.as_ref());
+        let stream = grpc::over_stream(settings, &address, security, stream, tls).await?;
         return start_grpc(stream, option, target, command).await;
     }
     let stream = wrap_security(stream, option, tls).await?;
@@ -108,7 +90,30 @@ pub(super) async fn start(
     send_header(stream, &header).await
 }
 
-pub(super) async fn start_grpc(
+pub(super) async fn dial_grpc(
+    option: &TrojanOutbound,
+    settings: &GrpcSettings,
+    target: &Target,
+    command: u8,
+    hops: &[&Proxy],
+    timeout: Duration,
+    tls: &ClientTls,
+) -> Result<Dialed, DialError> {
+    let address = Target {
+        host: option.server.clone(),
+        port: option.port,
+    };
+    let security = ClientSecurity::new(Some(&option.tls_settings), option.reality.as_ref());
+    let (stream, server, setup) = grpc::dial(settings, &address, security, hops, timeout, tls).await?;
+    let stream = start_grpc(stream, option, target, command).await?;
+    Ok(Dialed {
+        stream,
+        server,
+        setup,
+    })
+}
+
+async fn start_grpc(
     stream: BoxStream,
     option: &TrojanOutbound,
     target: &Target,

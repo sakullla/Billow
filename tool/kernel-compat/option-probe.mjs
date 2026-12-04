@@ -688,12 +688,15 @@ implemented.push({
   base: bases.trojan.off,
   option: 'ss-opts: {enabled: true, method: AES-256-GCM, password: p}',
 })
-implemented.push({
-  type: 'trojan',
-  key: 'reality-opts',
-  base: bases.trojan.off,
-  option: "sni: cover.test, client-fingerprint: chrome, reality-opts: {public-key: 'BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc', short-id: '0123'}",
-})
+for (const type of ['trojan', 'vless', 'vmess']) {
+  const serverName = type === 'trojan' ? 'sni' : 'servername'
+  implemented.push({
+    type,
+    key: 'reality-opts',
+    base: bases[type].on,
+    option: `network: grpc, ${serverName}: cover.test, client-fingerprint: chrome, reality-opts: {public-key: 'BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc', short-id: '0123'}`,
+  })
+}
 
 // T33: trojan's shared ShadowTLS/JLS layer and uTLS name, trusttunnel's
 // `_udp2` packet stream and its uTLS name, and gost-relay's uTLS name. Each

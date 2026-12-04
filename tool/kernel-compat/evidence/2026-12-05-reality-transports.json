@@ -1,0 +1,306 @@
+{
+  "date": "2026-12-05",
+  "sourceBase": "116b32f",
+  "reference": "Mihomo v1.19.34 from the platform manifest. The HTTP/1.1 and HTTP/2 front terminates REALITY using the pinned github.com/metacubex/utls v1.9.0-alpha.1, then forwards the inner VLESS or VMess stream to the same pinned server.",
+  "platforms": {
+    "mac": "macOS arm64 debug CLI with desktop-tun",
+    "linux": "Linux arm64 release CLI with desktop-tun, isolated network namespace"
+  },
+  "binarySha256": {
+    "mac": {
+      "billow": "a17fc28a06a5acdaa184511162de104764e4c5c602029b92cc6850aac23a6e39",
+      "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+      "front": "4f4a293373a27662520023feb08d6e44a95879aea17ab6a16bd60147e4e49302"
+    },
+    "linux": {
+      "billow": "21a1e20db854842db79191ae8e7cd9c2434589b0b8fa6039a41775b10b688f43",
+      "mihomo": "022da41e03ce70641a2f50c485b4f69ade8f1c7aeeece2cf1ec45c614a029441",
+      "front": "a182552ce7551366327485d6595eed4a7851c8f21dfa03b1a09862b8e0dc67a4"
+    }
+  },
+  "workload": "HTTP CONNECT followed by TCP echo, and one addressed SOCKS5 UDP datagram. The source echo listened on ::1 and recorded distinct TCP and UDP payload SHA-256 digests. Linux used real sockets through the mixed listener.",
+  "udpPayloadBytes": 1200,
+  "coverage": [
+    {
+      "protocol": "vless",
+      "transport": "http",
+      "mac": {
+        "tcpBytes": 8193,
+        "tcpSha256": "2379f4531c296955931f4083f6de4d73a28f2880b8766057386c112facbf7e32",
+        "udpSha256": "937fc5d278ed05eeb8b38323fc6e39a18ac378eff6ffc64dd7d4d1b93e0a4257",
+        "billow": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true},
+        "mihomo": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true}
+      },
+      "linux": {
+        "tcpBytes": 8193,
+        "tcpSha256": "2379f4531c296955931f4083f6de4d73a28f2880b8766057386c112facbf7e32",
+        "udpSha256": "937fc5d278ed05eeb8b38323fc6e39a18ac378eff6ffc64dd7d4d1b93e0a4257",
+        "billow": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true},
+        "mihomo": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true}
+      },
+      "macLarge": {
+        "tcpBytes": 98305,
+        "tcpSha256": "6d5a4f1e77a0280b1cf20384043e1836e23344c30384b83a56bada769e5eb920",
+        "udpSha256": "937fc5d278ed05eeb8b38323fc6e39a18ac378eff6ffc64dd7d4d1b93e0a4257",
+        "billow": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true},
+        "mihomo": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true}
+      }
+    },
+    {
+      "protocol": "vless",
+      "transport": "h2",
+      "mac": {
+        "tcpBytes": 8193,
+        "tcpSha256": "7537c88cf1ef01cefbd6f49cfae005571c29d5531e7baed1185d9ca5e36b4134",
+        "udpSha256": "33e5bd52a2771aed9faedd87e56768432fa8db41ec1dd420f9cdd81d407ea945",
+        "billow": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true},
+        "mihomo": {"tcp": "verified", "udp": "timeout", "udpOriginReceived": true}
+      },
+      "linux": {
+        "tcpBytes": 8193,
+        "tcpSha256": "7537c88cf1ef01cefbd6f49cfae005571c29d5531e7baed1185d9ca5e36b4134",
+        "udpSha256": "33e5bd52a2771aed9faedd87e56768432fa8db41ec1dd420f9cdd81d407ea945",
+        "billow": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true},
+        "mihomo": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true}
+      },
+      "macLarge": {
+        "tcpBytes": 98305,
+        "tcpSha256": "3df287fc1e9e5df183072a0998fb0e8fa0324ae16da8ab69bd1fe3d42911936d",
+        "udpSha256": "33e5bd52a2771aed9faedd87e56768432fa8db41ec1dd420f9cdd81d407ea945",
+        "billow": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true},
+        "mihomo": {"tcp": "verified", "udp": "timeout", "udpOriginReceived": true}
+      }
+    },
+    {
+      "protocol": "vmess",
+      "transport": "http",
+      "mac": {
+        "tcpBytes": 8193,
+        "tcpSha256": "d638ea6fd57826140f2783e6e081993f9d4c93e49c3153f331282a7cca1a241b",
+        "udpSha256": "769c998c5b39f88c973d436c2ca1e2f7e66c487a9e8fe6825872543267624531",
+        "billow": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true},
+        "mihomo": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true}
+      },
+      "linux": {
+        "tcpBytes": 8193,
+        "tcpSha256": "d638ea6fd57826140f2783e6e081993f9d4c93e49c3153f331282a7cca1a241b",
+        "udpSha256": "769c998c5b39f88c973d436c2ca1e2f7e66c487a9e8fe6825872543267624531",
+        "billow": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true},
+        "mihomo": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true}
+      },
+      "macLarge": {
+        "tcpBytes": 98305,
+        "tcpSha256": "8565b81c2e62966106f672548626212c5fb0a9b6db605ee4318ee4623c616e9b",
+        "udpSha256": "769c998c5b39f88c973d436c2ca1e2f7e66c487a9e8fe6825872543267624531",
+        "billow": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true},
+        "mihomo": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true}
+      }
+    },
+    {
+      "protocol": "vmess",
+      "transport": "h2",
+      "mac": {
+        "tcpBytes": 8193,
+        "tcpSha256": "6c7052a914b9788afd4277f04ce059937acf84a861750a266f617fc767e10b78",
+        "udpSha256": "28e8eaccd49224d7d3abd1f39359e86cfba6e6f7fdb597a76e97f8594fc5e385",
+        "billow": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true},
+        "mihomo": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true}
+      },
+      "linux": {
+        "tcpBytes": 8193,
+        "tcpSha256": "6c7052a914b9788afd4277f04ce059937acf84a861750a266f617fc767e10b78",
+        "udpSha256": "28e8eaccd49224d7d3abd1f39359e86cfba6e6f7fdb597a76e97f8594fc5e385",
+        "billow": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true},
+        "mihomo": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true}
+      },
+      "macLarge": {
+        "tcpBytes": 98305,
+        "tcpSha256": "3e5b1f10d8b497f0a8c245568bee573e234857d98a82b0dedf57dff3d0debde8",
+        "udpSha256": "28e8eaccd49224d7d3abd1f39359e86cfba6e6f7fdb597a76e97f8594fc5e385",
+        "billow": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true},
+        "mihomo": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true}
+      }
+    },
+    {
+      "protocol": "trojan",
+      "transport": "grpc",
+      "mac": {
+        "tcpBytes": 8193,
+        "tcpSha256": "7baa75aa8dd97a52f81aeb5749b27764ce1aa30cecc2590725b385ac53eaa982",
+        "udpSha256": "db65096a5d9ff5218bc90988bcc601e46f72d7cfb496c253803a47a4b992c971",
+        "billow": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true},
+        "mihomo": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true}
+      },
+      "linux": {
+        "tcpBytes": 8193,
+        "tcpSha256": "7baa75aa8dd97a52f81aeb5749b27764ce1aa30cecc2590725b385ac53eaa982",
+        "udpSha256": "db65096a5d9ff5218bc90988bcc601e46f72d7cfb496c253803a47a4b992c971",
+        "billow": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true},
+        "mihomo": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true}
+      },
+      "macLarge": {
+        "tcpBytes": 98305,
+        "tcpSha256": "a49279c2ad36a3896e274c51d41cc185b29e48124e814e85b0a2a2cd77ffb2bd",
+        "udpSha256": "db65096a5d9ff5218bc90988bcc601e46f72d7cfb496c253803a47a4b992c971",
+        "billow": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true},
+        "mihomo": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true}
+      }
+    },
+    {
+      "protocol": "vless",
+      "transport": "grpc",
+      "mac": {
+        "tcpBytes": 8193,
+        "tcpSha256": "2e5f4d64f4cd2ceb395faacd7e2d30520ba1ef34d6d5a41e26dad29347010f21",
+        "udpSha256": "4a57327e3a6b7e8ce88e3a310d091392649a416ec7648de35327ca04adb2d287",
+        "billow": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true},
+        "mihomo": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true}
+      },
+      "linux": {
+        "tcpBytes": 8193,
+        "tcpSha256": "2e5f4d64f4cd2ceb395faacd7e2d30520ba1ef34d6d5a41e26dad29347010f21",
+        "udpSha256": "4a57327e3a6b7e8ce88e3a310d091392649a416ec7648de35327ca04adb2d287",
+        "billow": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true},
+        "mihomo": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true}
+      },
+      "macLarge": {
+        "tcpBytes": 98305,
+        "tcpSha256": "a9a13a3f94203bd58f8cfdb888f6fc346b675595d1437cf14d23ead5f62f8e29",
+        "udpSha256": "4a57327e3a6b7e8ce88e3a310d091392649a416ec7648de35327ca04adb2d287",
+        "billow": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true},
+        "mihomo": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true}
+      }
+    },
+    {
+      "protocol": "vmess",
+      "transport": "grpc",
+      "mac": {
+        "tcpBytes": 8193,
+        "tcpSha256": "1712d92d99c45ee91c659cc29293d5515015675c50d5f53400575c19d8118cd8",
+        "udpSha256": "f07764aed699defdb2708c4a8eb70822f2fefa6bd7c073c28f8708c262311b8f",
+        "billow": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true},
+        "mihomo": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true}
+      },
+      "linux": {
+        "tcpBytes": 8193,
+        "tcpSha256": "1712d92d99c45ee91c659cc29293d5515015675c50d5f53400575c19d8118cd8",
+        "udpSha256": "f07764aed699defdb2708c4a8eb70822f2fefa6bd7c073c28f8708c262311b8f",
+        "billow": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true},
+        "mihomo": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true}
+      },
+      "macLarge": {
+        "tcpBytes": 98305,
+        "tcpSha256": "e944bcf026dc2925c3be37b4e0a44b3ebe6697431c7e27fb5713004899a3613c",
+        "udpSha256": "f07764aed699defdb2708c4a8eb70822f2fefa6bd7c073c28f8708c262311b8f",
+        "billow": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true},
+        "mihomo": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true}
+      }
+    },
+    {
+      "protocol": "vmess",
+      "transport": "tcp",
+      "mac": {
+        "tcpBytes": 8193,
+        "tcpSha256": "2105927265104cfa8a48e15503625e46911943402e260ae102ba903408cfc546",
+        "udpSha256": "9a7876fa83ae3ec95eb3d180132ced1a42c0b2c89618df8a776af5bab88b3607",
+        "billow": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true},
+        "mihomo": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true}
+      },
+      "linux": {
+        "tcpBytes": 8193,
+        "tcpSha256": "2105927265104cfa8a48e15503625e46911943402e260ae102ba903408cfc546",
+        "udpSha256": "9a7876fa83ae3ec95eb3d180132ced1a42c0b2c89618df8a776af5bab88b3607",
+        "billow": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true},
+        "mihomo": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true}
+      },
+      "macLarge": {
+        "tcpBytes": 98305,
+        "tcpSha256": "9b328bceb070323286dcdd52bc2f10173e2109cf292681f6cc33a5d12ba95e30",
+        "udpSha256": "9a7876fa83ae3ec95eb3d180132ced1a42c0b2c89618df8a776af5bab88b3607",
+        "billow": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true},
+        "mihomo": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true}
+      }
+    },
+    {
+      "protocol": "vmess",
+      "transport": "mkcp",
+      "mac": {
+        "tcpBytes": 8193,
+        "tcpSha256": "643216cc6b202a05ab3999856cee11e3cf4203c5bb2f7e4d1a58bbaf27f1c91f",
+        "udpSha256": "9b496aa7fdaf2195b5d8aa8f7a95a4efbfb147332d18bf3eb9399b868546afed",
+        "billow": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true},
+        "mihomo": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true}
+      },
+      "linux": {
+        "tcpBytes": 8193,
+        "tcpSha256": "643216cc6b202a05ab3999856cee11e3cf4203c5bb2f7e4d1a58bbaf27f1c91f",
+        "udpSha256": "9b496aa7fdaf2195b5d8aa8f7a95a4efbfb147332d18bf3eb9399b868546afed",
+        "billow": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true},
+        "mihomo": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true}
+      },
+      "macLarge": {
+        "tcpBytes": 98305,
+        "tcpSha256": "2cfd20253a39ae880b4d164d716bb9e5f7beaa32ea8563edc8c78a959702fbb7",
+        "udpSha256": "9b496aa7fdaf2195b5d8aa8f7a95a4efbfb147332d18bf3eb9399b868546afed",
+        "billow": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true},
+        "mihomo": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true}
+      }
+    },
+    {
+      "protocol": "vmess",
+      "transport": "mekya",
+      "mac": {
+        "tcpBytes": 8193,
+        "tcpSha256": "c2e2d460aada9c7d1a6ce46f39898497ae9fe2a53f229243e36c18dd43e4455e",
+        "udpSha256": "a203810bb0a169e4ee011250893928705848940375eee9a251eaa05145e3a4f1",
+        "billow": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true},
+        "mihomo": {"tcp": "verified", "udp": "timeout", "udpOriginReceived": false}
+      },
+      "linux": {
+        "tcpBytes": 8193,
+        "tcpSha256": "c2e2d460aada9c7d1a6ce46f39898497ae9fe2a53f229243e36c18dd43e4455e",
+        "udpSha256": "a203810bb0a169e4ee011250893928705848940375eee9a251eaa05145e3a4f1",
+        "billow": {"tcp": "verified", "udp": "verified", "udpOriginReceived": true},
+        "mihomo": {"tcp": "verified", "udp": "timeout", "udpOriginReceived": false}
+      }
+    }
+  ],
+  "pinnedPeerRegression": "The shared macOS peer test carried TCP and UDP over the same gRPC carrier behind a SOCKS5 hop for each family, and verified VLESS Vision and TCP, Trojan TCP, VMess TCP/mKCP/Mekya, XHTTP, and wrong short IDs.",
+  "mekyaRecovery": {
+    "macBeforeBinarySha256": "75d8b9d03130ad4083590c7b5e2981bd2606a08efc9a187b754f1f843d6b357d",
+    "macAfterBinarySha256": "a17fc28a06a5acdaa184511162de104764e4c5c602029b92cc6850aac23a6e39",
+    "workload": "One 512-byte TCP echo and 1200-byte UDP echo followed by three more 512-byte TCP echoes. Only established TCP sockets from the client process to the Mekya server were counted.",
+    "samplePoints": [
+      "1 s after first repeat",
+      "1 s after second repeat",
+      "1 s after third repeat",
+      "5 s additional idle",
+      "30 s additional idle"
+    ],
+    "baseline": [
+      2,
+      3,
+      4,
+      4,
+      4
+    ],
+    "candidate": [
+      2,
+      3,
+      4,
+      2,
+      0
+    ]
+  },
+  "mekyaLargerRoundTrip": {
+    "bytesRequested": 98305,
+    "clientReadTimeoutSeconds": 8,
+    "billowOriginReceivedBytes": 98305,
+    "mihomoOriginReceivedBytesAtLastSample": 47650,
+    "bytesReturnedBeforeTimeout": {
+      "billow": 0,
+      "mihomo": 0
+    }
+  },
+  "limits": "Mixed-listener workload in controlled local networks. The sampling does not cover application or device TUN lifecycle. iOS build checks ios-vpn on aarch64-apple-ios."
+}

@@ -887,10 +887,10 @@ impl TrojanUdp {
         // actual destinations.
         let dummy = Target { host: "0.0.0.0".into(), port: 0 };
         let stream = if let crate::proxies::TrojanNetwork::Grpc(settings) = &option.network {
-            let address = Target { host: option.server.clone(), port: option.port };
             let hops = via.get(1..).unwrap_or_default();
-            let (stream, _, _) = super::grpc::dial(settings, &address, Some(&option.tls_settings), hops, timeout, tls).await?;
-            super::trojan::start_grpc(stream, option, &dummy, 3).await?
+            super::trojan::dial_grpc(option, settings, &dummy, 3, hops, timeout, tls)
+                .await?
+                .stream
         } else {
             let stream = server_stream(&option.server, option.port, via, timeout, tls).await?;
             super::trojan::start(stream, option, &dummy, 3, tls).await?

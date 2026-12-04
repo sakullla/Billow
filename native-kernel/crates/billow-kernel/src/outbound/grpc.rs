@@ -20,13 +20,13 @@ use tokio::{
     time::{self, Instant},
 };
 
-use crate::proxies::{GrpcSettings, Proxy, TlsSettings};
+use crate::proxies::{GrpcSettings, Proxy};
 
 use super::{
     connect_tcp, connect_via_hops, handshake,
-    h2_stream::{self, ReadClock},
+    h2_stream::{self, ClientSecurity, ReadClock},
     quic::DialRoute,
-    tls::{self, ClientTls},
+    tls::ClientTls,
     BoxStream, DialError, DialSetup, Target,
 };
 
@@ -176,27 +176,15 @@ async fn carrier(
     stream: BoxStream,
     server: &str,
     peer: SocketAddr,
-    secure: Option<&TlsSettings>,
+    security: ClientSecurity<'_>,
     tls: &ClientTls,
     ping_interval: u64,
     owner: Weak<Pool>,
 ) -> Result<Arc<Carrier>, DialError> {
-    let stream: BoxStream = if let Some(settings) = secure {
-        let mut settings = settings.clone();
-        settings.alpn = vec!["h2".into()];
-        let stream = tls::wrap_stream(stream, server, &settings, tls)
-            .await
-            .map_err(dial_error)?;
-        if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
-            return Err(dial_error(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "TLS peer did not negotiate h2",
-            )));
-        }
-        Box::new(stream)
-    } else {
-        stream
-    };
+    let stream = security
+        .connect(stream, server, tls, true)
+        .await
+        .map_err(dial_error)?;
     let last_read = (ping_interval > 0).then(|| Arc::new(Mutex::new(Instant::now())));
     let stream: BoxStream = if let Some(clock) = &last_read {
         Box::new(ReadClock {
@@ -265,7 +253,7 @@ fn request(options: &GrpcSettings) -> io::Result<http::Request<()>> {
 pub(super) async fn over_stream(
     options: &GrpcSettings,
     address: &Target,
-    settings: Option<&TlsSettings>,
+    security: ClientSecurity<'_>,
     stream: BoxStream,
     tls: &ClientTls,
 ) -> Result<BoxStream, DialError> {
@@ -275,7 +263,7 @@ pub(super) async fn over_stream(
         stream,
         &address.host,
         peer,
-        settings,
+        security,
         tls,
         options.ping_interval,
         Weak::new(),
@@ -291,7 +279,7 @@ pub(super) async fn over_stream(
 pub(super) async fn dial(
     options: &GrpcSettings,
     address: &Target,
-    settings: Option<&TlsSettings>,
+    security: ClientSecurity<'_>,
     hops: &[&Proxy],
     timeout: Duration,
     tls: &ClientTls,
@@ -314,7 +302,7 @@ pub(super) async fn dial(
             stream,
             &address.host,
             peer,
-            settings,
+            security,
             tls,
             options.ping_interval,
             Arc::downgrade(pool),
@@ -660,7 +648,7 @@ mod tests {
                 Box::new(client),
                 "example.test",
                 "127.0.0.1:443".parse().unwrap(),
-                None,
+                ClientSecurity::Plain,
                 &tls,
                 0,
                 Arc::downgrade(&options.pool),

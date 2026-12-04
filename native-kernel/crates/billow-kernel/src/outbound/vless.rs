@@ -14,7 +14,7 @@ use std::{net::SocketAddr, time::Duration};
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use super::{connect_tcp, grpc, handshake, http_mask, tls, ws, xhttp, BoxStream, DialError, DialSetup, Dialed, Target};
+use super::{connect_tcp, grpc, h2_stream::ClientSecurity, handshake, http_mask, tls, ws, xhttp, BoxStream, DialError, DialSetup, Dialed, Target};
 use crate::proxies::{GrpcSettings, Proxy, VlessNetwork, VlessOutbound, xhttp::{HttpVersion, Mode}};
 
 use super::tls::ClientTls;
@@ -140,6 +140,10 @@ pub(super) async fn open_transport(
     tls: &ClientTls,
     header: &[u8],
 ) -> Result<BoxStream, DialError> {
+    let security = ClientSecurity::new(
+        option.tls.then_some(&option.tls_settings),
+        option.reality.as_ref(),
+    );
     if let VlessNetwork::Xhttp(settings) = &option.network {
         let stream = Box::pin(xhttp::open(
             stream,
@@ -155,28 +159,20 @@ pub(super) async fn open_transport(
             host: option.server.clone(),
             port: option.port,
         };
-        let stream = grpc::over_stream(
-            settings,
-            &address,
-            option.tls.then_some(&option.tls_settings),
-            stream,
-            tls,
-        )
-        .await?;
+        let stream = grpc::over_stream(settings, &address, security, stream, tls).await?;
         return send_header(stream, header).await;
     }
     if let VlessNetwork::H2(settings) = &option.network {
-        let stream = http_mask::h2(
-            stream,
-            &option.server,
-            settings,
-            option.tls.then_some(&option.tls_settings),
-            tls,
-        )
-        .await?;
+        let stream = http_mask::h2(stream, &option.server, settings, security, tls).await?;
         return send_header(stream, header).await;
     }
-    let stream: BoxStream = if option.tls {
+    let stream: BoxStream = if let Some(reality) = &option.reality {
+        Box::new(
+            super::reality::connect(stream, &option.server, &option.tls_settings, reality)
+                .await
+                .map_err(|error| handshake("vless reality", error))?,
+        )
+    } else if option.tls {
         Box::new(
             tls::wrap_stream(stream, &option.server, &option.tls_settings, tls)
                 .await
@@ -426,7 +422,7 @@ pub(super) async fn dial_grpc(
     let (stream, server, setup) = grpc::dial(
         settings,
         &address,
-        option.tls.then_some(&option.tls_settings),
+        ClientSecurity::new(option.tls.then_some(&option.tls_settings), option.reality.as_ref()),
         hops,
         timeout,
         tls,

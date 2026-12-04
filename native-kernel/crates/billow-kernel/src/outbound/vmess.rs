@@ -34,7 +34,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::tls::ClientTls;
-use super::{connect_tcp, grpc, handshake, http_mask, tls, ws, BoxStream, DialError, DialSetup, Dialed, Target};
+use super::{connect_tcp, grpc, h2_stream::ClientSecurity, handshake, http_mask, tls, ws, BoxStream, DialError, DialSetup, Dialed, Target};
 use crate::keys::md5;
 use crate::proxies::{VmessCipher, VmessNetwork, VmessOutbound};
 
@@ -942,7 +942,7 @@ async fn dial_command(
         let (stream, server, setup) = grpc::dial(
             settings,
             &address,
-            option.tls.then_some(&option.tls_settings),
+            ClientSecurity::new(option.tls.then_some(&option.tls_settings), option.reality.as_ref()),
             hops,
             timeout,
             tls,
@@ -969,6 +969,7 @@ async fn dial_command(
             tls,
             config,
             option.tls,
+            option.reality.as_ref(),
         )
         .await
         .map_err(|e| handshake("vmess mekya", e))?;
@@ -1034,7 +1035,6 @@ async fn open_transport(
     option: &VmessOutbound,
     tls: &ClientTls,
 ) -> Result<BoxStream, DialError> {
-    let secure = option.tls.then_some(&option.tls_settings);
     if let Some(mirror) = option.tlsmirror.as_ref().filter(|_| {
         matches!(
             &option.network,
@@ -1055,25 +1055,33 @@ async fn open_transport(
                 .map_err(|e| handshake("vmess tlsmirror", e))?,
         );
         if let VmessNetwork::H2(settings) = &option.network {
-            return http_mask::h2(stream, &option.server, settings, None, tls).await;
+            return http_mask::h2(stream, &option.server, settings, ClientSecurity::Plain, tls).await;
         }
         return Ok(stream);
     }
+    let secure = option.tls.then_some(&option.tls_settings);
+    let security = ClientSecurity::new(secure, option.reality.as_ref());
     match &option.network {
         VmessNetwork::Grpc(settings) => {
             let address = Target {
                 host: option.server.clone(),
                 port: option.port,
             };
-            return grpc::over_stream(settings, &address, secure, stream, tls).await;
+            return grpc::over_stream(settings, &address, security, stream, tls).await;
         }
         VmessNetwork::Mekya(_) => return Ok(stream),
         VmessNetwork::H2(settings) => {
-            return http_mask::h2(stream, &option.server, settings, secure, tls).await;
+            return http_mask::h2(stream, &option.server, settings, security, tls).await;
         }
         _ => {}
     }
-    if let Some(settings) = secure {
+    if let Some(reality) = &option.reality {
+        Ok(Box::new(
+            super::reality::connect(stream, &option.server, &option.tls_settings, reality)
+                .await
+                .map_err(|error| handshake("vmess reality", error))?,
+        ))
+    } else if let Some(settings) = secure {
         Ok(Box::new(
             tls::wrap_stream(stream, &option.server, settings, tls)
                 .await

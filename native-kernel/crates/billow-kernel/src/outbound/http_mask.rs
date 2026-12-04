@@ -12,8 +12,11 @@ use http::header;
 use rand::seq::SliceRandom;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use super::{h2_stream::H2Tunnel, handshake, tls, BoxStream, DialError};
-use crate::proxies::{H2MaskSettings, HttpMaskSettings, TlsSettings};
+use super::{
+    h2_stream::{ClientSecurity, H2Tunnel},
+    handshake, tls, BoxStream, DialError,
+};
+use crate::proxies::{H2MaskSettings, HttpMaskSettings};
 
 const MAX_HEAD: usize = 16 * 1024;
 
@@ -121,30 +124,13 @@ pub(super) async fn h2(
     stream: BoxStream,
     server: &str,
     settings: &H2MaskSettings,
-    secure: Option<&TlsSettings>,
+    security: ClientSecurity<'_>,
     tls: &tls::ClientTls,
 ) -> Result<BoxStream, DialError> {
-    let stream: BoxStream = if let Some(secure) = secure {
-        let mut secure = secure.clone();
-        secure.alpn = vec!["h2".to_owned()];
-        let stream = tls::wrap_stream(stream, server, &secure, tls)
-            .await
-            .map_err(|e| handshake("h2 tls", e))?;
-        if stream
-            .get_ref()
-            .1
-            .alpn_protocol()
-            .is_some_and(|protocol| protocol != b"h2")
-        {
-            return Err(handshake(
-                "h2 tls",
-                io::Error::new(io::ErrorKind::InvalidData, "unexpected HTTP/2 ALPN"),
-            ));
-        }
-        Box::new(stream)
-    } else {
-        stream
-    };
+    let stream = security
+        .connect(stream, server, tls, false)
+        .await
+        .map_err(|e| handshake("h2 tls", e))?;
     let uri = settings
         .uris
         .choose(&mut rand::thread_rng())
