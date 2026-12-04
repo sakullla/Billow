@@ -664,11 +664,26 @@ impl<'a> ProviderInput<'a> {
         };
         let interval = interval.filter(|ttl| !ttl.is_zero() && matches!(vehicle, ProviderVehicle::Http { .. }));
         let mut warnings = Vec::new();
-        let mut read = |preload, fallback| match self {
-            Self::Rule(p) => read_rule_payload(p, reader, &mut warnings, fallback, preload)
+        let read = |warnings: &mut Vec<String>, preload, fallback| match self {
+            Self::Rule(p) => read_rule_payload(p, reader, warnings, fallback, preload)
                 .map(|raw| (ProviderData::Rule(raw.payload), raw.pending_cache)),
-            Self::Proxy(p) => read_proxy_payload(p, reader, fallback, &mut warnings, preload)
+            Self::Proxy(p) => read_proxy_payload(p, reader, fallback, warnings, preload)
                 .map(|(nodes, download)| (ProviderData::Proxy(nodes), download)),
+        };
+        // Use the configured standby data when the initial source could not
+        // be decoded. Replacement policies still have to pass validation.
+        let recover = mode != Preparation::Reload && match self {
+            Self::Rule(p) => !p.payload.is_empty(),
+            Self::Proxy(p) => !p.payload.is_empty(),
+        };
+        let with_payload = |warnings: &mut Vec<String>, loaded: Result<_, ConfigError>| {
+            loaded.or_else(|error| {
+                if recover {
+                    read(warnings, Some(Source::Failed(error.to_string())), true)
+                } else {
+                    Err(error)
+                }
+            })
         };
         let (data, download, refresh) = if let ProviderVehicle::File { path } = vehicle {
             let path = resolve_provider_path(base_dir, path)
@@ -681,14 +696,15 @@ impl<'a> ProviderInput<'a> {
                 Ok(None) => (Source::Missing(path.clone()), None),
                 Err(e) => (Source::Failed(e), None),
             };
-            let (data, download) = read(Some(source), true)?;
+            let loaded = read(&mut warnings, Some(source), true);
+            let (data, download) = with_payload(&mut warnings, loaded)?;
             (data, download, Some(Refresh::new(Trigger::File(path), stamp, None)))
         } else if mode == Preparation::Check && matches!(vehicle, ProviderVehicle::Http { .. }) {
             // A remote response and its mutable cache belong to a running
             // session. Compile the declared fallback and validate the same
             // path, filters and fetch options as a cold start.
             let deferred = Source::Failed("HTTP fetch deferred until start".into());
-            let (data, _) = read(Some(deferred), true)?;
+            let (data, _) = read(&mut warnings, Some(deferred), true)?;
             (data, None, None)
         } else if let ProviderVehicle::Http { url, path } = vehicle {
             // Named routes can depend on installed group members. The
@@ -698,16 +714,17 @@ impl<'a> ProviderInput<'a> {
             let cache = http_cache_path(base_dir, url, path.as_deref(), headers)
                 .map_err(ConfigError::Unsupported)?;
             let cached = if deferred || mode == Preparation::Start || interval.is_some() {
-                read_cached(&cache, limit).map(|bytes| read(Some(Source::Body(VehiclePayload::cached(bytes, cache.clone()))), false))
+                read_cached(&cache, limit).map(|bytes| read(&mut warnings, Some(Source::Body(VehiclePayload::cached(bytes, cache.clone()))), false))
             } else {
                 None
             };
-            let (data, download) = match cached {
-                Some(Ok(loaded)) => loaded,
-                _ if deferred => read(Some(Source::Failed("waiting for the configured provider route".into())), true)?,
-                Some(Err(_)) => read(None, false)?,
-                None => read(None, true)?,
+            let loaded = match cached {
+                Some(Ok(loaded)) => Ok(loaded),
+                _ if deferred => read(&mut warnings, Some(Source::Failed("waiting for the configured provider route".into())), true),
+                Some(Err(_)) => read(&mut warnings, None, false),
+                None => read(&mut warnings, None, true),
             };
+            let (data, download) = with_payload(&mut warnings, loaded)?;
             let interval = if deferred { Some(interval.unwrap_or_default()) } else { interval };
             let stamp = download.as_ref().map(Stamp::from_payload);
             let info = if kind == Kind::Proxy {
@@ -722,7 +739,7 @@ impl<'a> ProviderInput<'a> {
             };
             (data, download, Some(Refresh::new(Trigger::Http(interval), stamp, info)))
         } else {
-            let (data, download) = read(None, true)?;
+            let (data, download) = read(&mut warnings, None, true)?;
             (data, download, None)
         };
         let refresh = refresh.map(|value| ((kind, name.clone()), value));

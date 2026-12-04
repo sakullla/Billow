@@ -498,6 +498,50 @@ fn gzip_bytes(body: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn unavailable_or_corrupt_provider_uses_the_configured_startup_payload() {
+    let server = TestServer::start("");
+    for (file, unavailable, cache) in [(true, false, true), (false, true, true), (false, false, false)] {
+        if unavailable {
+            server.set(503, "");
+        } else {
+            server.set_gzip(gzip_bytes(b"\xff"));
+        }
+        let directory = temp_dir("provider-startup-payload");
+        let source = |path| {
+            if cache {
+                std::fs::write(directory.join(path), b"\xff").unwrap();
+            }
+            if file {
+                format!("type: file, path: {path}")
+            } else {
+                format!("type: http, url: http://127.0.0.1:{}/{path}, path: {path}, interval: 3600", server.port)
+            }
+        };
+        let rules = source("rules.yaml");
+        let nodes = source("nodes.yaml");
+        let yaml = format!(r#"
+mixed-port: 0
+rule-providers:
+  remote: {{{rules}, behavior: domain, payload: [fallback.example]}}
+proxy-providers:
+  sub: {{{nodes}, payload: [{{name: fallback, type: socks5, server: 127.0.0.1, port: 1080}}]}}
+rules: ['RULE-SET,remote,REJECT', 'MATCH,DIRECT']
+"#);
+        let loaded = billow_kernel::load_config(&yaml, "test.yaml").unwrap();
+        Kernel::check_config(&loaded, None, directory.clone(), Limits::default()).unwrap();
+        let kernel = start_with_base(&yaml, None, directory.clone());
+        assert!(kernel.reload(&yaml).is_err());
+        assert_eq!(domain_eval(&kernel, "fallback.example"), Action::Reject);
+        assert_eq!(kernel.providers().proxy_provider("sub").unwrap().snapshot().proxies[0].name, "fallback");
+        drop(kernel);
+        for path in ["rules.yaml", "nodes.yaml"] {
+            assert_eq!(std::fs::read(directory.join(path)).ok().as_deref(), cache.then_some(b"\xff".as_slice()));
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+#[test]
 fn http_gzip_rule_provider_update_preserves_cache_on_invalid_or_oversized_body() {
     let server = TestServer::start("");
     let first = b"payload:\n  - +.first.example\n";
