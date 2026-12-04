@@ -13,6 +13,21 @@ pub(crate) enum Mode {
     PacketUp,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HttpVersion {
+    H1,
+    H2,
+}
+
+impl HttpVersion {
+    pub(crate) fn alpn(self) -> &'static str {
+        match self {
+            Self::H1 => "http/1.1",
+            Self::H2 => "h2",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Placement {
     Path,
@@ -45,6 +60,7 @@ impl Range {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RequestSettings {
+    pub(crate) version: HttpVersion,
     pub(crate) authority: Authority,
     pub(crate) path: String,
     pub(crate) headers: HeaderMap,
@@ -74,6 +90,19 @@ pub struct XhttpSettings {
     pub(crate) chunk: Range,
     pub(crate) post_bytes: Range,
     pub(crate) post_delay_ms: Range,
+}
+
+impl XhttpSettings {
+    pub(crate) fn needs_split(&self) -> bool {
+        self.download.is_some()
+            || (self.mode != Mode::StreamOne && self.request.version == HttpVersion::H1)
+    }
+
+    pub(crate) fn download_request(&self) -> &RequestSettings {
+        self.download
+            .as_ref()
+            .map_or(&self.request, |download| &download.request)
+    }
 }
 
 impl Entry<'_> {
@@ -120,7 +149,7 @@ impl Entry<'_> {
                 "download-settings",
             ],
         )?;
-        check_alpn(self, tls, "alpn")?;
+        let version = http_version(self, tls, "alpn")?;
         let get = |key| block_string(self, OPT, block, key);
         let unsupported_value = |key: &str, value: &str| {
             self.unsupported(format!(
@@ -162,6 +191,7 @@ impl Entry<'_> {
         let path_meta = matches!(session, Placement::Path) || matches!(seq, Placement::Path);
         let host = get("host")?;
         let request = RequestSettings {
+            version,
             authority: authority(self, OPT, &host, server, tls.sni.as_deref())?,
             path: path(get("path")?, path_meta),
             headers: headers(self, OPT, block)?.unwrap_or_default(),
@@ -332,7 +362,7 @@ impl Entry<'_> {
         if has("alpn") {
             tls.alpn = parsed.alpn;
         }
-        check_alpn(self, &tls, "xhttp-opts.download-settings.alpn")?;
+        let version = http_version(self, &tls, "xhttp-opts.download-settings.alpn")?;
         if has("servername") {
             tls.sni = entry.string("servername")?.filter(|s| !s.is_empty());
         }
@@ -359,6 +389,7 @@ impl Entry<'_> {
         }
         let host = entry.string("host")?.unwrap_or_else(|| upload_host.into());
         let request = RequestSettings {
+            version,
             authority: authority(self, OPT, &host, &server, tls.sni.as_deref())?,
             path: entry
                 .string("path")?
@@ -383,13 +414,18 @@ fn default(value: String, fallback: &str) -> String {
     }
 }
 
-fn check_alpn(entry: &Entry<'_>, tls: &TlsSettings, key: &str) -> Result<(), ConfigError> {
-    if matches!(tls.alpn.as_slice(), [protocol] if protocol == "http/1.1" || protocol == "h3") {
-        return Err(entry.unsupported(format!(
-            "option '{key}' with VLESS XHTTP currently requires HTTP/2 (h2 or h2c)"
-        )));
+fn http_version(
+    entry: &Entry<'_>,
+    tls: &TlsSettings,
+    key: &str,
+) -> Result<HttpVersion, ConfigError> {
+    match tls.alpn.as_slice() {
+        [protocol] if protocol == "http/1.1" => Ok(HttpVersion::H1),
+        [protocol] if protocol == "h3" => Err(entry.unsupported(format!(
+            "option '{key}' with VLESS XHTTP does not support HTTP/3 yet"
+        ))),
+        _ => Ok(HttpVersion::H2),
     }
-    Ok(())
 }
 
 fn authority(

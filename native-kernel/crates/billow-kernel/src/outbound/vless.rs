@@ -8,13 +8,14 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{ready, Context, Poll};
 use std::{net::SocketAddr, time::Duration};
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::{connect_tcp, grpc, handshake, http_mask, tls, ws, xhttp, BoxStream, DialError, DialSetup, Dialed, Target};
-use crate::proxies::{GrpcSettings, Proxy, VlessNetwork, VlessOutbound};
+use crate::proxies::{GrpcSettings, Proxy, VlessNetwork, VlessOutbound, xhttp::{HttpVersion, Mode}};
 
 use super::tls::ClientTls;
 
@@ -100,7 +101,7 @@ pub(super) async fn dial_via(
         });
     }
     if let VlessNetwork::Xhttp(settings) = &option.network {
-        if settings.download.is_some() {
+        if settings.needs_split() {
             let header = request_header(&option.uuid, target);
             let (stream, server) = Box::pin(dial_xhttp_split(option, hops, timeout, tls, &header)).await?;
             return Ok(Dialed { stream: strip_response(stream), server, setup: DialSetup::Fresh });
@@ -145,6 +146,7 @@ pub(super) async fn open_transport(
             &option.server,
             option.tls.then_some(&option.tls_settings),
             tls,
+            None,
         )).await?;
         return send_header(stream, header).await;
     }
@@ -206,15 +208,96 @@ pub(super) async fn dial_xhttp_split(
     header: &[u8],
 ) -> Result<(BoxStream, SocketAddr), DialError> {
     let VlessNetwork::Xhttp(settings) = &option.network else { unreachable!() };
-    let download = settings.download.as_ref().expect("split XHTTP transport");
+    let (download_server, download_port) = settings.download.as_ref()
+        .map_or((option.server.as_str(), option.port), |download| (download.server.as_str(), download.port));
     let upload = connect_xhttp_server(&option.server, option.port, hops, timeout, tls);
-    let download = connect_xhttp_server(&download.server, download.port, hops, timeout, tls);
+    let download = connect_xhttp_server(download_server, download_port, hops, timeout, tls);
     let ((upload, server), (download, _)) = tokio::try_join!(Box::pin(upload), Box::pin(download))?;
+    let redial = (settings.mode == Mode::PacketUp && settings.request.version == HttpVersion::H1)
+        .then(|| xhttp_redial(option, hops, timeout, tls));
     let stream = xhttp::open(
         upload, Some(download), settings.clone(), &option.server,
-        option.tls.then_some(&option.tls_settings), tls,
+        option.tls.then_some(&option.tls_settings), tls, redial,
     ).await?;
     Ok((send_header(stream, header).await?, server))
+}
+
+fn xhttp_redial(
+    option: &VlessOutbound,
+    hops: &[&Proxy],
+    timeout: Duration,
+    tls: &ClientTls,
+) -> xhttp::Redial {
+    // Packet POSTs may outlive their initial HTTP/1.1 connection. A redial
+    // in the upload task needs the original session's socket and DNS policy.
+    let route = Arc::new(XhttpRoute {
+        target: Target { host: option.server.clone(), port: option.port },
+        hops: hops.iter().map(|hop| (*hop).clone()).collect(),
+        timeout,
+        tls: tls.clone(),
+        secure: option.tls.then(|| option.tls_settings.clone()),
+        dialer: super::current_dialer().unwrap_or_default(),
+        keepalive: super::TCP_KEEPALIVE.try_with(|value| *value).ok().flatten(),
+        concurrent: super::tcp_concurrent(),
+        dns: super::PROXY_DNS.try_with(Arc::clone).ok(),
+        hosts: super::DIRECT_HOSTS.try_with(Arc::clone).ok(),
+        ipv6: super::DIAL_IPV6.try_with(Clone::clone).ok(),
+    });
+    Box::new(move || {
+        let route = route.clone();
+        Box::pin(async move { route.open().await.map_err(io::Error::other) })
+    })
+}
+
+struct XhttpRoute {
+    target: Target,
+    hops: Vec<Proxy>,
+    timeout: Duration,
+    tls: ClientTls,
+    secure: Option<crate::proxies::TlsSettings>,
+    dialer: crate::proxies::DialerOptions,
+    keepalive: Option<crate::config::TcpKeepalive>,
+    concurrent: bool,
+    dns: Option<Arc<crate::dns::DnsService>>,
+    hosts: Option<Arc<crate::dns::HostsTable>>,
+    ipv6: Option<super::DialIpv6>,
+}
+
+impl XhttpRoute {
+    async fn open(&self) -> Result<BoxStream, DialError> {
+        // Keep the hop and TLS futures out of the nested task-local scopes.
+        let future = Box::pin(async {
+            let hops: Vec<_> = self.hops.iter().collect();
+            let (stream, _) = Box::pin(connect_xhttp_server(
+                &self.target.host, self.target.port, &hops, self.timeout, &self.tls,
+            )).await?;
+            Box::pin(xhttp::wrap_tls(stream, &self.target.host, self.secure.as_ref(), HttpVersion::H1, &self.tls)).await
+        });
+        let future = async {
+            if let Some(dns) = &self.dns {
+                super::with_proxy_dns(dns.clone(), future).await
+            } else {
+                future.await
+            }
+        };
+        let future = async {
+            if let Some(hosts) = &self.hosts {
+                super::with_direct_hosts(hosts.clone(), future).await
+            } else {
+                future.await
+            }
+        };
+        let future = async {
+            if let Some(ipv6) = &self.ipv6 {
+                super::with_dial_ipv6(ipv6.clone(), future).await
+            } else {
+                future.await
+            }
+        };
+        super::with_dial_timeout(self.timeout, super::with_dialer(
+            self.dialer.clone(), super::with_tcp_settings(self.keepalive, self.concurrent, future),
+        )).await?
+    }
 }
 
 async fn connect_xhttp_server(

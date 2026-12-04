@@ -1218,23 +1218,27 @@ ECH behavior. The HTTP/2 connection is released with the tunnel.
 
 ### VLESS XHTTP
 
-`network: xhttp` supports TCP and UDP over HTTP/2 (TLS or h2c), including
-through `dialer-proxy`. Set `xhttp-opts.mode` to `stream-one`, `stream-up`,
-or `packet-up`. The default `auto` uses `packet-up` for ordinary TLS and
+`network: xhttp` supports TCP and UDP over HTTP/2 and HTTP/1.1, with TLS
+or cleartext, including through `dialer-proxy`. Select HTTP/1.1 with
+`alpn: [http/1.1]`. Set `xhttp-opts.mode` to `stream-one`, `stream-up`, or
+`packet-up`. The default `auto` uses `packet-up` with ordinary TLS and
 cleartext. The client can upload before the download response headers arrive.
 Packet uploads are bounded, numbered and acknowledged in order.
 
 `xhttp-opts` controls the HTTP host, path, headers, session and sequence
 placement, body/header/cookie uploads, padding, and the size and timing of
-packet batches. `download-settings` opens a second HTTP/2 connection through
-the same dialer chain for `stream-up` or `packet-up`. It can override the
-download path, headers, server, port and ordinary TLS options independently.
-Imported share links may retain an `extra` block. The pinned Mihomo option
-table leaves that block unused, and Billow also accepts it without applying it.
+packet batches. Split HTTP/1.1 modes open separate connections through the
+same dialer chain. Packet uploads reuse a keep-alive connection and reopen
+it between batches if the server closes it. A failed request that may have
+reached the server ends the tunnel to avoid duplicate upload data.
 
-The XHTTP client currently requires HTTP/2. HTTP/1.1, HTTP/3, XMUX
-(`reuse-settings`), custom session alphabets, tokenish padding and additional
-XHTTP security combinations remain pending.
+`download-settings` can independently override the download protocol,
+path, headers, server, port and ordinary TLS options for `stream-up`
+or `packet-up`. Imported share links may retain an `extra` block. Mihomo
+and Billow accept that block without applying it.
+
+HTTP/3, XMUX (`reuse-settings`), custom session alphabets, tokenish padding
+and additional XHTTP security combinations remain pending.
 
 ### gRPC transport
 

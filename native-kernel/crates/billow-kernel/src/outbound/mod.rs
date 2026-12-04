@@ -341,7 +341,7 @@ pub(crate) fn uses_quic_relay(protocol: &Protocol) -> bool {
 
 fn needs_transport_dial(protocol: &Protocol) -> bool {
     uses_quic_relay(protocol) || matches!(protocol, Protocol::Vless(option)
-        if matches!(&option.network, crate::proxies::VlessNetwork::Xhttp(settings) if settings.download.is_some()))
+        if matches!(&option.network, crate::proxies::VlessNetwork::Xhttp(settings) if settings.needs_split()))
 }
 
 fn exit_over_stream_error(exit: &Proxy) -> DialError {

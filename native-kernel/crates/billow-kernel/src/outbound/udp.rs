@@ -1042,7 +1042,7 @@ impl VlessUdp {
         let stream = if let crate::proxies::VlessNetwork::Grpc(settings) = &option.network {
             let (stream, _, _) = super::vless::dial_grpc(option, settings, via.get(1..).unwrap_or_default(), timeout, tls, &header).await?;
             stream
-        } else if matches!(&option.network, crate::proxies::VlessNetwork::Xhttp(settings) if settings.download.is_some()) {
+        } else if matches!(&option.network, crate::proxies::VlessNetwork::Xhttp(settings) if settings.needs_split()) {
             let (stream, _) = Box::pin(super::vless::dial_xhttp_split(
                 option, via.get(1..).unwrap_or_default(), timeout, tls, &header,
             )).await?;

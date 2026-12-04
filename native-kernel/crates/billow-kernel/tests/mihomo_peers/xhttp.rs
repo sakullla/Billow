@@ -18,12 +18,14 @@ fn vless_xhttp_modes_reach_mihomo_with_tcp_and_udp() {
             true,
             false,
             "",
+            "",
             ", no-grpc-header: true, extra: {scMaxEachPostBytes: 100000}",
         ),
         (
             "stream-up",
             false,
             true,
+            "",
             ", session-placement: header, session-key: session-id",
             ", download-settings: {server: localhost, host: xhttp.local, headers: {X-Download: '1'}}",
         ),
@@ -31,13 +33,15 @@ fn vless_xhttp_modes_reach_mihomo_with_tcp_and_udp() {
             "auto",
             true,
             true,
+            "",
             ", sc-max-each-post-bytes: '8192'",
-            ", sc-min-posts-interval-ms: '2-4', download-settings: {server: localhost, alpn: [h2], skip-cert-verify: true}",
+            ", sc-min-posts-interval-ms: '2-4', download-settings: {server: localhost, alpn: ['http/1.1'], skip-cert-verify: true}",
         ),
         (
             "packet-up",
             false,
             false,
+            "",
             ", session-placement: query, seq-placement: header, uplink-data-placement: header, uplink-data-key: record, sc-max-each-post-bytes: '8192'",
             ", uplink-chunk-size: '700-768', sc-min-posts-interval-ms: '1'",
         ),
@@ -45,13 +49,40 @@ fn vless_xhttp_modes_reach_mihomo_with_tcp_and_udp() {
             "packet-up",
             true,
             false,
+            "",
             ", session-placement: cookie, seq-placement: query, uplink-data-placement: cookie, uplink-data-key: record, x-padding-obfs-mode: true, x-padding-placement: header, x-padding-header: x-loc-padding, x-padding-bytes: '80-96', sc-max-each-post-bytes: '8192'",
             ", uplink-chunk-size: '1024', uplink-http-method: PUT",
+        ),
+        ("stream-one", true, false, ", alpn: ['http/1.1']", "", ""),
+        ("stream-up", false, true, ", alpn: ['http/1.1']", "", ""),
+        (
+            "stream-up",
+            true,
+            true,
+            ", alpn: ['http/1.1']",
+            ", session-placement: query",
+            ", download-settings: {server: localhost, alpn: [h2]}",
+        ),
+        (
+            "packet-up",
+            true,
+            true,
+            ", alpn: ['http/1.1']",
+            ", sc-max-each-post-bytes: '8192'",
+            ", headers: {Connection: close}, sc-min-posts-interval-ms: '1'",
+        ),
+        (
+            "packet-up",
+            false,
+            true,
+            ", alpn: ['http/1.1']",
+            ", uplink-data-placement: header, uplink-data-key: record, sc-max-each-post-bytes: '8192'",
+            ", sc-min-posts-interval-ms: '1'",
         ),
     ];
     let ports = cases.map(|_| free_port());
     let mut listeners = String::new();
-    for ((mode, secure, _, fields, _), port) in cases.iter().zip(ports) {
+    for ((mode, secure, _, _, fields, _), port) in cases.iter().zip(ports) {
         let transport = if *secure {
             ", certificate: CERT, private-key: KEY"
         } else {
@@ -75,9 +106,10 @@ fn vless_xhttp_modes_reach_mihomo_with_tcp_and_udp() {
             }
         }
     });
-    for (index, ((mode, secure, chained, fields, client), port)) in
+    for (index, ((mode, secure, chained, alpn, fields, client), port)) in
         cases.iter().zip(ports).enumerate()
     {
+        eprintln!("XHTTP case {index}: {mode}{alpn}{client}");
         let security = if *secure {
             ", tls: true, servername: localhost, skip-cert-verify: true"
         } else {
@@ -90,7 +122,7 @@ fn vless_xhttp_modes_reach_mihomo_with_tcp_and_udp() {
             ""
         };
         let mut proxies = format!(
-            "  - {{name: p0, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, udp: true{security}{chain}, network: xhttp, xhttp-opts: {{mode: {mode}, path: '/data path', host: xhttp.local{fields}{client}}}}}\n"
+            "  - {{name: p0, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, udp: true{security}{chain}{alpn}, network: xhttp, xhttp-opts: {{mode: {mode}, path: '/data path', host: xhttp.local{fields}{client}}}}}\n"
         );
         if let Some(hop) = &hop {
             proxies.push_str(&format!(
@@ -136,6 +168,18 @@ fn vless_xhttp_modes_reach_mihomo_with_tcp_and_udp() {
                 targets.iter().filter(|addr| *addr == &upload).count() >= 2,
                 "{targets:?}"
             );
+            if client.contains("Connection: close") {
+                // The 131 KiB upload spans multiple 8 KiB POSTs. The peer
+                // closes each POST connection and the SOCKS hop sees each redial.
+                assert!(
+                    targets.iter().filter(|addr| *addr == &upload).count() >= 16,
+                    "{targets:?}"
+                );
+            } else if mode == &"packet-up" && alpn.contains("http/1.1") {
+                // For TCP and UDP, each session owns a download connection
+                // and reuses an upload connection for all its POSTs.
+                assert_eq!(targets.len(), 4, "{targets:?}");
+            }
             if client.contains("download-settings:") {
                 let download = format!("localhost:{port}");
                 assert!(

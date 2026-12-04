@@ -4383,16 +4383,16 @@
           "grpc-opts (grpc-service-name, grpc-user-agent, ping-interval, max-connections, min-streams, max-streams)",
           "http-opts (method, path, headers)",
           "h2-opts (host, path)",
-          "xhttp-opts (HTTP/2 stream-one, stream-up, packet-up and auto)",
+          "xhttp-opts (HTTP/1.1 and HTTP/2 stream-one, stream-up, packet-up and auto)",
           "xhttp-opts.path, host, headers, no-grpc-header, uplink-http-method",
           "xhttp-opts.session-placement, session-key, session-table (default or uuid), seq-placement, seq-key",
           "xhttp-opts.x-padding-bytes, x-padding-obfs-mode, x-padding-key, x-padding-header, x-padding-placement, x-padding-method (repeat-x)",
           "xhttp-opts.uplink-data-placement, uplink-data-key, uplink-chunk-size, sc-max-each-post-bytes, sc-min-posts-interval-ms",
-          "xhttp-opts.download-settings (separate HTTP/2 connection with path, host, headers, server, port and ordinary TLS overrides)"
+          "xhttp-opts.download-settings (separate HTTP/1.1 or HTTP/2 connection with path, host, headers, server, port and ordinary TLS overrides)"
         ],
         "udp": "implemented: `udp: true` uses XUDP by default (pinned `NewVless`), `packet-encoding: packetaddr|packet` selects packet-addr framing; tested against the pinned vless listener (XUDP and packet-addr)",
         "notImplemented": [
-          "network: xhttp with HTTP/1.1 or HTTP/3",
+          "network: xhttp with HTTP/3",
           "xhttp-opts.reuse-settings",
           "xhttp-opts.session-table (custom alphabet) and session-length",
           "xhttp-opts.x-padding-method (tokenish)",
@@ -4426,7 +4426,7 @@
           "tests/mihomo_peers/xhttp.rs::vless_xhttp_modes_reach_mihomo_with_tcp_and_udp",
           "src/outbound/xhttp.rs::tests::stream_one_uploads_before_the_response_headers_arrive"
         ],
-        "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). `ws-headers` is declared by the pinned VlessOption but never read (WSOpts.Headers is the applied map), so it is accepted as the same inert key. ECH cannot be combined with REALITY. XHTTP uses HTTP/2 over TLS or h2c, bounded packet batching, ordered POST acknowledgements and split HTTP/2 connections for download-settings. The pinned peer test covers TCP beyond the initial HTTP/2 window, UDP, dialer-proxy and distinct download/upload destinations."
+        "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). `ws-headers` is declared by the pinned VlessOption but never read (WSOpts.Headers is the applied map), so it is accepted as the same inert key. ECH cannot be combined with REALITY. XHTTP supports HTTP/1.1 and HTTP/2 over TLS or cleartext, with bounded packet batching and ordered POST acknowledgements. The pinned peer test covers TCP, UDP, both split protocol combinations, dialer-proxy, separate upload/download destinations and HTTP/1.1 packet redial on Connection: close."
       }
     },
     {
