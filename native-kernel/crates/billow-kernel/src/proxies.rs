@@ -440,7 +440,7 @@ pub enum VmessNetwork {
     /// `network: mkcp` / `kcp` plus the `mkcp-opts` block.
     Mkcp(MkcpOptions),
     /// `network: mekya` plus the `mekya-opts` block (whose KCP settings run
-    /// over the HTTP/2 bundle stream).
+    /// over the HTTP bundle stream).
     Mekya(MekyaOptions),
 }
 
@@ -457,6 +457,7 @@ pub struct MekyaOptions {
     pub max_simultaneous_write_connection: u32,
     pub packet_writing_buffer: u32,
     pub kcp: MkcpOptions,
+    pub(crate) pool: Arc<crate::outbound::mekya::Pool>,
 }
 
 /// VMess `mkcp-opts` (pinned `MKCPOptions`). Every field is a tuning knob;

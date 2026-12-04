@@ -507,8 +507,10 @@ client is still uploading. The comparison records the exact TCP and UDP bytes
 received, including 96 KiB and 1 MiB echo requests through Reality. The TLS
 peer regression verifies 96 KiB TCP transfers and UDP replies using inferred
 URLs, through HTTP/2 on IPv6, explicit HTTP/1.1 on IPv6, and automatic fallback
-when the TLS endpoint offers only HTTP/1.1. `h2-pool-size` still controls
-upload concurrency on a single HTTP/2 connection.
+when the TLS endpoint offers only HTTP/1.1. Each Mekya outbound shares its
+`h2-pool-size` physical HTTP/2 slots across TCP and UDP sessions and sends
+requests round-robin. A redial can select a different HTTP version within
+the same KCP session.
 
 Setting `reality-opts.support-x25519mlkem768: true` offers both the hybrid and
 classical shares. The [hybrid comparison](evidence/2026-12-05-reality-hybrid.json)

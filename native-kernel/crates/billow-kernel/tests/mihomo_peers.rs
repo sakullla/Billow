@@ -2761,52 +2761,57 @@ fn vmess_over_mekya_reaches_the_receiving_side_through_mihomo() {
     with_quic_peer_rule("vmess-mekya", &listeners, "MATCH,DIRECT", |_, _| {
         let certs = cert_dir().unwrap();
         let front = http_transports::Front::mekya_http1(&certs, plain);
+        let h2_front = http_transports::Front::mekya_http2(&certs, plain);
         const TRANSFER_SIZE: usize = 96 * 1024 + 1;
         let payload: Vec<u8> = (0..TRANSFER_SIZE).map(|i| (i % 251) as u8).collect();
         let udp = UdpEcho::start();
-        for (case, server, port, alpn) in [
-            ("h2", "::1", port, "[h2]"),
-            ("explicit-http1", "::1", port, "[http/1.1]"),
-            ("fallback-http1", "127.0.0.1", front.port, "[]"),
+        for (case, server, port, alpn, pool, repetitions) in [
+            ("h2", "::1", port, "[h2]", 0, 1),
+            ("explicit-http1", "::1", port, "[http/1.1]", 0, 1),
+            ("fallback-http1", "127.0.0.1", front.port, "[]", 0, 1),
+            ("h2-pooled", "127.0.0.1", h2_front.port, "[]", 2, 2),
         ] {
             let (running, _) = start_kernel(&format!(
-                "  - {{name: p0, type: vmess, server: '{server}', port: {port}, uuid: {UUID}, alterId: 0, cipher: auto, udp: true, tls: true, skip-cert-verify: true, alpn: {alpn}, network: mekya}}\n"
+                "  - {{name: p0, type: vmess, server: '{server}', port: {port}, uuid: {UUID}, alterId: 0, cipher: auto, udp: true, tls: true, skip-cert-verify: true, alpn: {alpn}, network: mekya, mekya-opts: {{h2-pool-size: {pool}}}}}\n"
             ));
-            let echo = common::bind_loopback();
-            let target = echo.local_addr().unwrap().to_string();
-            let origin = std::thread::spawn(move || {
-                let (mut stream, _) = echo.accept().unwrap();
+            for _ in 0..repetitions {
+                let echo = common::bind_loopback();
+                let target = echo.local_addr().unwrap().to_string();
+                let origin = std::thread::spawn(move || {
+                    let (mut stream, _) = echo.accept().unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+                    stream.set_write_timeout(Some(Duration::from_secs(8))).unwrap();
+                    let mut buffer = [0; 16 * 1024];
+                    let mut received = 0;
+                    while received < TRANSFER_SIZE {
+                        let read = stream.read(&mut buffer).unwrap();
+                        assert_ne!(read, 0);
+                        received += read;
+                        stream.write_all(&buffer[..read]).unwrap();
+                    }
+                    received
+                });
+                let (status, prefix, stream) = connect_keep(running.proxy, &target, &payload);
+                assert_eq!(status, "HTTP/1.1 200 Connection Established", "{case}");
+                let mut stream = stream.unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
-                stream.set_write_timeout(Some(Duration::from_secs(8))).unwrap();
-                let mut buffer = [0; 16 * 1024];
-                let mut received = 0;
-                while received < TRANSFER_SIZE {
-                    let read = stream.read(&mut buffer).unwrap();
-                    assert_ne!(read, 0);
-                    received += read;
-                    stream.write_all(&buffer[..read]).unwrap();
-                }
-                received
-            });
-            let (status, prefix, stream) = connect_keep(running.proxy, &target, &payload);
-            assert_eq!(status, "HTTP/1.1 200 Connection Established", "{case}");
-            let mut stream = stream.unwrap();
-            stream.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
-            let mut response = vec![0; payload.len()];
-            response[..prefix.len()].copy_from_slice(&prefix);
-            stream.read_exact(&mut response[prefix.len()..]).expect(case);
-            assert_eq!(response, payload, "{case}");
-            assert_eq!(origin.join().unwrap(), payload.len());
-            close_gracefully(stream);
+                let mut response = vec![0; payload.len()];
+                response[..prefix.len()].copy_from_slice(&prefix);
+                stream.read_exact(&mut response[prefix.len()..]).expect(case);
+                assert_eq!(response, payload, "{case}");
+                assert_eq!(origin.join().unwrap(), payload.len());
+                close_gracefully(stream);
 
-            let (_control, relay) = udp_associate(running.proxy);
-            let destination = ([127, 0, 0, 1], udp.port).into();
-            assert_eq!(
-                try_datagram(relay, destination, case.as_bytes()).as_deref(),
-                Some(case.as_bytes()),
-                "{case}",
-            );
+                let (_control, relay) = udp_associate(running.proxy);
+                let destination = ([127, 0, 0, 1], udp.port).into();
+                assert_eq!(
+                    try_datagram(relay, destination, case.as_bytes()).as_deref(),
+                    Some(case.as_bytes()),
+                    "{case}",
+                );
+            }
         }
+        assert_eq!(h2_front.opened_carriers(), 2);
     });
 }
 

@@ -1,14 +1,16 @@
 //! mekya (`transport/mekya`): KCP packets carried in HTTP request/response
 //! bundles.
 //!
-//! Independent upload and receive loops share an HTTP/2 carrier, or use
-//! persistent HTTP/1.1 connections when TLS doesn't negotiate h2. Each request
+//! Independent upload and receive loops share the outbound's HTTP/2 pool, or
+//! use persistent HTTP/1.1 connections when TLS doesn't negotiate h2. Each request
 //! POSTs bundles to the URL with `X-Session-ID: base64url(session id)`; the body
 //! is a stream of the same bundles until the server's write timer or size
 //! limit. KCP carries the VMess stream over those bundles.
 
-use std::borrow::Cow;
+mod pool;
+
 use std::io;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -22,12 +24,14 @@ use tokio::task::JoinHandle;
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 
-use super::h2_stream::{self, Driver};
+use super::h2_stream;
 use super::mkcp::{self, PacketIo};
 use super::tls::{self, ClientTls};
 use super::xhttp::http1;
 use super::{BoxStream, DialContext, DialError};
 use crate::proxies::{MekyaOptions, RealitySettings, TlsSettings};
+use pool::Connection;
+pub(crate) use pool::Pool;
 
 const BUNDLE_OVERHEAD: usize = 2;
 const PACKET_QUEUE_SIZE: usize = 256;
@@ -98,13 +102,11 @@ struct MekyaIo {
     outgoing: async_mpsc::Sender<Bytes>,
     incoming: mpsc::Receiver<ReceivedPacket>,
     lanes: Vec<JoinHandle<()>>,
-    _driver: Option<Driver>,
 }
 
 impl Drop for MekyaIo {
     fn drop(&mut self) {
-        // No lane may continue polling after the KCP worker releases its
-        // packet transport. The driver drops the HTTP/2 connection as well.
+        // Cancel this session's requests. Other sessions can still use the pool.
         for lane in &self.lanes {
             lane.abort();
         }
@@ -200,6 +202,8 @@ struct Requests {
 fn h2_error(error: h2::Error) -> io::Error {
     let kind = if error.is_reset() {
         io::ErrorKind::Interrupted
+    } else if error.is_go_away() || error.is_io() {
+        io::ErrorKind::ConnectionAborted
     } else {
         io::ErrorKind::Other
     };
@@ -226,15 +230,6 @@ impl Requests {
         self.incoming
             .send(ReceivedPacket { data, _slot: slot })
             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
-    }
-
-    async fn exchange_h2(&self, sender: &SendRequest<Bytes>, body: Bytes) -> io::Result<()> {
-        match self.round_trip_h2(sender, body).await {
-            // The peer can retire one response stream while keeping the HTTP/2
-            // connection open. KCP recovers any data lost with that stream.
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(()),
-            result => result,
-        }
     }
 
     async fn round_trip_h2(&self, sender: &SendRequest<Bytes>, body: Bytes) -> io::Result<()> {
@@ -294,52 +289,60 @@ impl Requests {
     }
 }
 
-enum Lane {
-    Http2(SendRequest<Bytes>),
-    Http1 {
-        connection: Option<http1::Reader<BoxStream>>,
-        connector: Arc<Http1Connector>,
-    },
+#[derive(Default)]
+struct Lane {
+    connection: Option<Connection>,
 }
 
 impl Lane {
-    async fn exchange(&mut self, requests: &Requests, body: Bytes) -> io::Result<()> {
-        let (connection, connector) = match self {
-            Self::Http2(sender) => return requests.exchange_h2(sender, body).await,
-            Self::Http1 {
-                connection,
-                connector,
-            } => (connection, connector),
-        };
-        let reader = match connection.take() {
-            Some(mut reader) => {
+    async fn exchange(
+        &mut self,
+        connector: &Connector,
+        requests: &Requests,
+        body: Bytes,
+    ) -> io::Result<()> {
+        let connection = match self.connection.take() {
+            Some(Connection::Http1(mut reader, peer)) if connector.pool.uses_http1() => {
                 if reader.is_idle().await {
-                    Ok(reader)
+                    Ok(Connection::Http1(reader, peer))
                 } else {
-                    connector.open().await
+                    connector.pool.checkout(connector).await
                 }
             }
-            None => connector.open().await,
+            Some(connection @ Connection::Http2(_)) => Ok(connection),
+            _ => connector.pool.checkout(connector).await,
         };
-        let mut reader = match reader {
-            Ok(reader) => reader,
+        let connection = match connection {
+            Ok(connection) => connection,
             Err(error) if recoverable_connection_error(&error) => {
                 time::sleep(REDIAL_DELAY).await;
                 return Ok(());
             }
             Err(error) => return Err(error),
         };
-        match requests.round_trip_h1(&mut reader, body).await {
-            Ok(()) => {
-                if reader.can_reuse() {
-                    *connection = Some(reader);
+        let result = match connection {
+            Connection::Http1(mut reader, peer) => {
+                let result = requests.round_trip_h1(&mut reader, body).await;
+                if result.is_ok() && reader.can_reuse() {
+                    self.connection = Some(Connection::Http1(reader, peer));
                 }
-                Ok(())
+                result
             }
+            Connection::Http2(lease) => {
+                let result = requests.round_trip_h2(lease.sender(), body).await;
+                if result.as_ref().is_err_and(recoverable_connection_error) {
+                    connector.pool.retire(&lease);
+                }
+                result
+            }
+        };
+        match result {
             // A failed POST may have reached the peer. Drop the socket and
             // let KCP retransmit on a later request.
             Err(error) if recoverable_connection_error(&error) => Ok(()),
-            Err(error) => Err(error),
+            // An HTTP/2 stream reset can leave the multiplexed carrier usable.
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(()),
+            result => result,
         }
     }
 }
@@ -358,31 +361,47 @@ fn recoverable_connection_error(error: &io::Error) -> bool {
     )
 }
 
-struct Http1Connector {
+struct Connector {
     server: String,
     port: u16,
     settings: TlsSettings,
     tls: ClientTls,
     reality: Option<RealitySettings>,
+    use_tls: bool,
+    pool: Arc<Pool>,
+    pool_size: u32,
+    generation: CancellationToken,
     dial_context: DialContext,
     timeout: Duration,
 }
 
-impl Http1Connector {
-    async fn open(&self) -> io::Result<http1::Reader<BoxStream>> {
+impl Connector {
+    fn check_generation(&self) -> io::Result<()> {
+        if self.generation.is_cancelled() {
+            Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Mekya network changed",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn open(&self) -> io::Result<(BoxStream, SocketAddr, bool)> {
         let dial = Box::pin(dial_carrier(
             &self.server,
             self.port,
             &self.settings,
             &self.tls,
-            true,
+            self.use_tls,
             self.reality.as_ref(),
         ));
-        let (stream, h2) = time::timeout(self.timeout, self.dial_context.scope(dial)).await??;
-        if h2 {
-            return Err(io::Error::other("mekya: HTTP/1.1 redial negotiated h2"));
+        tokio::select! {
+            result = time::timeout(self.timeout, self.dial_context.scope(dial)) => result?,
+            _ = self.generation.cancelled() => {
+                Err(io::Error::new(io::ErrorKind::NotConnected, "Mekya network changed"))
+            }
         }
-        Ok(http1::Reader::for_protocol(stream, "mekya"))
     }
 }
 
@@ -409,7 +428,7 @@ async fn dial_carrier(
     tls: &ClientTls,
     use_tls: bool,
     reality: Option<&RealitySettings>,
-) -> io::Result<(BoxStream, bool)> {
+) -> io::Result<(BoxStream, SocketAddr, bool)> {
     let tcp = super::connect_tcp(server, port).await.map_err(|error| {
         let kind = match &error {
             DialError::Resolve { source, .. } | DialError::Connect { source, .. } => source.kind(),
@@ -417,20 +436,21 @@ async fn dial_carrier(
         };
         io::Error::new(kind, error)
     })?;
+    let peer = tcp.peer_addr()?;
     if let Some(reality) = reality {
         let stream = super::reality::connect(tcp, server, settings, reality)
             .await
             .map_err(|error| io::Error::new(error.kind(), format!("mekya reality: {error}")))?;
         let h2 = stream.alpn_protocol() == Some(b"h2");
-        Ok((Box::new(stream), h2))
+        Ok((Box::new(stream), peer, h2))
     } else if use_tls {
         let stream = tls::wrap_stream(tcp, server, settings, tls)
             .await
             .map_err(|error| io::Error::new(error.kind(), format!("mekya tls: {error}")))?;
         let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
-        Ok((Box::new(stream), h2))
+        Ok((Box::new(stream), peer, h2))
     } else {
-        Ok((Box::new(tcp), true))
+        Ok((Box::new(tcp), peer, true))
     }
 }
 
@@ -445,48 +465,27 @@ pub async fn connect(
     use_tls: bool,
     reality: Option<&RealitySettings>,
     timeout: Duration,
-) -> io::Result<BoxStream> {
+) -> io::Result<(BoxStream, SocketAddr)> {
     let uri = uri_for(&options.url, server, port)?;
-    let settings = if use_tls && settings.alpn.is_empty() {
-        let mut settings = settings.clone();
+    let mut settings = settings.clone();
+    if use_tls && settings.alpn.is_empty() {
         settings.alpn = vec!["h2".to_owned(), "http/1.1".to_owned()];
-        Cow::Owned(settings)
-    } else {
-        Cow::Borrowed(settings)
-    };
-    let (stream, h2) = dial_carrier(server, port, &settings, tls, use_tls, reality).await?;
-    let (lanes, driver) = if h2 {
-        let (sender, driver) = h2_stream::open(stream)
-            .await
-            .map_err(|error| io::Error::other(format!("mekya h2: {error}")))?;
-        let uploads = if options.h2_pool_size == 0 {
-            DEFAULT_UPLOAD_LANES
-        } else {
-            options.h2_pool_size.clamp(1, 8) as usize
-        };
-        let lanes = (0..RECEIVE_LANES + uploads)
-            .map(|_| Lane::Http2(sender.clone()))
-            .collect::<Vec<_>>();
-        (lanes, Some(driver))
-    } else {
-        let connector = Arc::new(Http1Connector {
-            server: server.to_owned(),
-            port,
-            settings: settings.into_owned(),
-            tls: tls.clone(),
-            reality: reality.cloned(),
-            dial_context: DialContext::capture(),
-            timeout,
-        });
-        let mut first = Some(http1::Reader::for_protocol(stream, "mekya"));
-        let lanes = (0..RECEIVE_LANES + DEFAULT_UPLOAD_LANES)
-            .map(|_| Lane::Http1 {
-                connection: first.take(),
-                connector: connector.clone(),
-            })
-            .collect();
-        (lanes, None)
-    };
+    }
+    let connector = Arc::new(Connector {
+        server: server.to_owned(),
+        port,
+        settings,
+        tls: tls.clone(),
+        reality: reality.cloned(),
+        use_tls,
+        pool: options.pool.clone(),
+        pool_size: options.h2_pool_size.max(1),
+        generation: options.pool.generation(),
+        dial_context: DialContext::capture(),
+        timeout,
+    });
+    let first = connector.pool.checkout(&connector).await?;
+    let peer = first.peer();
 
     let mut session_id = [0u8; 16];
     rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut session_id);
@@ -513,33 +512,36 @@ pub async fn connect(
     } else {
         Duration::from_millis(u64::from(options.polling_interval_initial))
     };
-    let cancel = CancellationToken::new();
-    let mut workers = Vec::with_capacity(lanes.len());
-    let mut lanes = lanes.into_iter();
+    let cancel = connector.generation.child_token();
+    let mut workers = Vec::with_capacity(RECEIVE_LANES + DEFAULT_UPLOAD_LANES);
+    let mut first = Some(first);
     // A peer may discard KCP output while no response is being read. Keep
     // staggered receive polls active even while uploads await queue or HTTP/2 capacity.
-    for (offset, mut lane) in [Duration::ZERO, poll_interval / 2]
-        .into_iter()
-        .zip(lanes.by_ref())
-    {
+    for offset in [Duration::ZERO, poll_interval / 2] {
         let requests = requests.clone();
+        let connector = connector.clone();
+        let mut lane = Lane {
+            connection: first.take(),
+        };
         workers.push(spawn_lane(cancel.clone(), async move {
             time::sleep(offset).await;
             loop {
                 let next_poll = Instant::now() + poll_interval;
-                lane.exchange(&requests, Bytes::new()).await?;
+                lane.exchange(&connector, &requests, Bytes::new()).await?;
                 time::sleep_until(next_poll).await;
             }
         }));
     }
-    for mut lane in lanes {
+    for _ in 0..DEFAULT_UPLOAD_LANES {
         let requests = requests.clone();
         let queue = upload_queue.clone();
+        let connector = connector.clone();
+        let mut lane = Lane::default();
         workers.push(spawn_lane(cancel.clone(), async move {
             loop {
                 let body = queue.lock().await.next_body().await;
                 let Some(body) = body else { return Ok(()) };
-                lane.exchange(&requests, body).await?;
+                lane.exchange(&connector, &requests, body).await?;
             }
         }));
     }
@@ -548,10 +550,10 @@ pub async fn connect(
             outgoing: outgoing_tx,
             incoming: incoming_rx,
             lanes: workers,
-            _driver: driver,
         }),
         &options.kcp,
     )
+    .map(|stream| (stream, peer))
 }
 
 #[cfg(test)]

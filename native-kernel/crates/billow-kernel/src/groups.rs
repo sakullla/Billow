@@ -42,7 +42,7 @@ use crate::config::{
 };
 use crate::outbound::tls::ClientTls;
 use crate::outbound::{self, Target as DialTarget};
-use crate::proxies::{Protocol, Proxy, TlsSettings, VlessNetwork, VlessOutbound};
+use crate::proxies::{Protocol, Proxy, TlsSettings, VlessNetwork, VlessOutbound, VmessNetwork, VmessOutbound};
 use crate::provider::RuleProviders;
 
 /// `timeout` default (milliseconds) of a health check.
@@ -495,6 +495,9 @@ impl GroupRegistry {
     fn invalidate_idle_carrier(protocol: &Protocol) {
         match protocol {
             Protocol::Anytls(option) => option.session_pool.invalidate(),
+            Protocol::Vmess(VmessOutbound { network: VmessNetwork::Mekya(settings), .. }) => {
+                settings.pool.retire_cached();
+            }
             Protocol::Snell(option) => {
                 if let Some(config) = &option.v6 {
                     config.invalidate();
@@ -514,6 +517,9 @@ impl GroupRegistry {
             Protocol::Hysteria(option) => option.pool.invalidate(),
             Protocol::Hysteria2(option) => option.pool.invalidate(),
             Protocol::ShadowQuic(option) => option.pool.invalidate(),
+            Protocol::Vmess(VmessOutbound { network: VmessNetwork::Mekya(settings), .. }) => {
+                settings.pool.invalidate();
+            }
             Protocol::Vless(VlessOutbound { network: VlessNetwork::Xhttp(settings), .. }) => {
                 settings.invalidate_pools()
             }

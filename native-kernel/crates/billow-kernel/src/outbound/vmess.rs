@@ -961,8 +961,7 @@ async fn dial_command(
                 io::Error::other("network 'mekya' cannot be reached through a dialer-proxy chain"),
             ));
         }
-        let server = super::resolve(&option.server, option.port).await?;
-        let stream = super::mekya::connect(
+        super::mekya::connect(
             &option.server,
             option.port,
             &option.tls_settings,
@@ -973,8 +972,7 @@ async fn dial_command(
             timeout,
         )
         .await
-        .map_err(|e| handshake("vmess mekya", e))?;
-        (stream, server)
+        .map_err(|e| handshake("vmess mekya", e))?
     } else if let VmessNetwork::Mkcp(config) = &option.network {
         // mKCP is a UDP transport; a `dialer-proxy` chain would need the
         // pinned UDP hop dialer, which this kernel does not implement.

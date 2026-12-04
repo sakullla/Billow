@@ -5,6 +5,7 @@ use std::io::{self, BufReader as StdBufReader};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 
 use billow_kernel::outbound::BoxStream;
@@ -32,19 +33,28 @@ struct Request {
 enum Transport {
     Http,
     H2(Option<tokio_rustls::TlsAcceptor>),
-    RawHttp1(tokio_rustls::TlsAcceptor),
+    RawMekya(tokio_rustls::TlsAcceptor, &'static [u8; 5]),
 }
 
 pub(super) struct Front {
     pub(super) port: u16,
     requests: Arc<Mutex<Vec<Request>>>,
+    carriers: Arc<AtomicUsize>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Front {
     pub(super) fn mekya_http1(certs: &Path, upstream: SocketAddr) -> Self {
-        Self::start(Transport::RawHttp1(acceptor(certs, b"http/1.1")), upstream)
+        Self::start(Transport::RawMekya(acceptor(certs, b"http/1.1"), b"POST "), upstream)
+    }
+
+    pub(super) fn mekya_http2(certs: &Path, upstream: SocketAddr) -> Self {
+        Self::start(Transport::RawMekya(acceptor(certs, b"h2"), b"PRI *"), upstream)
+    }
+
+    pub(super) fn opened_carriers(&self) -> usize {
+        self.carriers.load(Ordering::Relaxed)
     }
 
     fn start(transport: Transport, upstream: SocketAddr) -> Front {
@@ -53,6 +63,8 @@ impl Front {
         listener.set_nonblocking(true).unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&requests);
+        let carriers = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::clone(&carriers);
         let (stop, mut stopped) = oneshot::channel();
         let task = std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread()
@@ -67,12 +79,13 @@ impl Front {
                             accepted = listener.accept() => accepted.unwrap(),
                         };
                         let log = Arc::clone(&log);
+                        let accepted = Arc::clone(&accepted);
                         let transport = transport.clone();
                         tokio::spawn(async move {
                             let result = match transport {
                                 Transport::Http => relay_http(incoming, upstream, &log).await,
-                                Transport::RawHttp1(acceptor) => {
-                                    relay_raw_http1(incoming, acceptor, upstream).await
+                                Transport::RawMekya(acceptor, prefix) => {
+                                    relay_raw_mekya(incoming, acceptor, upstream, prefix, &accepted).await
                                 }
                                 Transport::H2(acceptor) => {
                                     let stream: BoxStream = match acceptor {
@@ -98,25 +111,29 @@ impl Front {
         Front {
             port,
             requests,
+            carriers,
             stop: Some(stop),
             thread: Some(task),
         }
     }
 }
 
-async fn relay_raw_http1(
+async fn relay_raw_mekya(
     incoming: TcpStream,
     acceptor: tokio_rustls::TlsAcceptor,
     upstream: SocketAddr,
+    expected: &[u8; 5],
+    accepted: &AtomicUsize,
 ) -> io::Result<()> {
     let mut stream = acceptor.accept(incoming).await?;
     let mut prefix = [0; 5];
     stream.read_exact(&mut prefix).await?;
-    if &prefix != b"POST " {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "expected HTTP/1.1 POST"));
+    if &prefix != expected {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected Mekya HTTP version"));
     }
     let mut upstream = TcpStream::connect(upstream).await?;
     upstream.write_all(&prefix).await?;
+    accepted.fetch_add(1, Ordering::Relaxed);
     aio::copy_bidirectional(&mut stream, &mut upstream).await?;
     Ok(())
 }

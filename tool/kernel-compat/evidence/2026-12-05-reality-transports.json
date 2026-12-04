@@ -582,6 +582,90 @@
         "authenticatedRealityHandshakes": 7
       }
     ],
-    "limits": "The tests use fixed ALPN behavior per endpoint. Changing ALPN across redials and physical HTTP/2 pooling are separate gaps. These loopback RSS samples do not measure iOS VPN physical footprint."
+    "limits": "The tests use fixed ALPN behavior per endpoint. The subsequent pool comparison covers switching ALPN across redials. iOS VPN physical footprint requires on-device collection."
+  },
+  "mekyaHttp2Pool": {
+    "sourceBase": "d51a55ce6ad202c107f417ea7fd6bf0e99db6f18",
+    "platform": "macOS arm64 release CLI with desktop-tun",
+    "reference": "pinned Mihomo v1.19.34 running the VMess Mekya listener",
+    "method": "An ordinary TLS front enforces the selected HTTP version by checking each carrier preface before forwarding it to the pinned listener. For h2-pool-size 3, run six pairs of independent TCP and SOCKS5 UDP sessions, check exact origin request and reply data, and count all observed HTTP/2 carrier prefaces.",
+    "binarySha256": {
+      "baselineBillow": "f98cf2ea81e52cdcd5095fd18a79dfcaa6a2515470237c6185f9252c6f93a75a",
+      "billow": "819a0a767d66584b4250942b198c4ed57a03519008fe3e2beeab6408ebf76cbb",
+      "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+      "front": "5959b0acd00170b72df76836963fb229dee6dd0556bc5cbfcfc9cb8a29b7256b"
+    },
+    "configuredH2PoolSize": 3,
+    "baseline": {
+      "openedPhysicalH2": 12,
+      "verifiedTcpUdpPairs": 6,
+      "snapshotAfterPairs": {
+        "rssKiB": 25088,
+        "fds": 26,
+        "carriers": 5
+      },
+      "pairSeconds": [
+        1.275,
+        1.216,
+        0.624,
+        3.366,
+        0.412,
+        1.763
+      ]
+    },
+    "candidate": {
+      "openedPhysicalH2": 3,
+      "verifiedTcpUdpPairs": 6,
+      "snapshotAfterPairs": {
+        "rssKiB": 24992,
+        "fds": 24,
+        "carriers": 3
+      },
+      "pairSeconds": [
+        0.578,
+        1.378,
+        1.111,
+        1.325,
+        1.222,
+        1.028
+      ],
+      "initial": {
+        "rssKiB": 18032,
+        "fds": 16,
+        "carriers": 0
+      },
+      "settledAfterAlpnSwitch": {
+        "seconds": 41.672,
+        "rssKiB": 25888,
+        "fds": 16,
+        "carriers": 0
+      }
+    },
+    "alpnSwitchMethod": "Keep one mixed-listener TCP CONNECT and one origin TCP connection open while transmitting three segments. Before changing each ALPN value, the front closes all existing carriers. The test verifies each echoed segment and confirms the origin received their combined length and SHA-256.",
+    "alpnSwitch": {
+      "chunkBytes": [
+        65537,
+        65537,
+        65537
+      ],
+      "bytesVerified": 196611,
+      "phases": [
+        "h2",
+        "http/1.1",
+        "h2"
+      ],
+      "echoSeconds": [
+        0.957,
+        0.285,
+        0.588
+      ],
+      "sha256": "1f05f30b0a58a84e1fbf22767e9456a7c86a5f0da3262aade71bb4f3b5968c7b",
+      "newCarrierCounts": {
+        "http/1.1": 24,
+        "h2": 3
+      }
+    },
+    "peerRegression": "The existing Mekya fixture checks that two TCP and two UDP logical sessions can share exactly two physical HTTP/2 connections. HTTP/1.1 fallback, explicit HTTP/1.1 and IPv6 URI inference also remain covered.",
+    "limits": "The socket reclamation sample uses CLI process RSS and local traffic. iOS VPN peak physical footprint requires on-device collection."
   }
 }

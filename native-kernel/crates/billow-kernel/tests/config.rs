@@ -1621,7 +1621,7 @@ fn vmess_options_are_strict() {
         ("network", "xhttp"),
         ("global-padding", "true"),
         ("authenticated-length", "true"),
-        ("reality-opts", "{public-key: key}"),
+        ("reality-opts", "{public-key: BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc}"),
     ] {
         let base = if field == "alterId" {
             format!("uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, cipher: auto, alterId: {value}")
