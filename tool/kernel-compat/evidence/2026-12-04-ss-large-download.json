@@ -1,0 +1,149 @@
+{
+  "host": "macOS arm64",
+  "reference": "Mihomo v1.19.34",
+  "scenario": "A local HTTP origin returns Content-Length and a deterministic repeating 0..255 payload through a pinned Mihomo Shadowsocks aes-256-gcm listener. curl uses the candidate's default mixed port through SOCKS5 and plain HTTP. The client checks the entire payload's SHA-256.",
+  "sha256": {
+    "before": "4b2226d63b40e62b0e692d6d3ebc7ac3851ade48f93dc28e8b5034659f6eff65",
+    "after": "6f7a072057a61265e1e0852ea1d001a1371a50cb37b8e58ef0c6e96d99768232",
+    "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
+  },
+  "rowFields": [
+    "expectedBytes",
+    "receivedBytes",
+    "curlExitStatus",
+    "sha256Matches"
+  ],
+  "before": {
+    "socks5": [
+      [
+        262144,
+        262144,
+        0,
+        true
+      ],
+      [
+        1048576,
+        933887,
+        18,
+        false
+      ],
+      [
+        16777216,
+        917502,
+        18,
+        false
+      ],
+      [
+        16777216,
+        1867774,
+        18,
+        false
+      ],
+      [
+        16777216,
+        458750,
+        18,
+        false
+      ]
+    ],
+    "http": [
+      [
+        262144,
+        262144,
+        0,
+        true
+      ],
+      [
+        1048576,
+        449623,
+        18,
+        false
+      ],
+      [
+        16777216,
+        458699,
+        18,
+        false
+      ],
+      [
+        16777216,
+        933887,
+        18,
+        false
+      ],
+      [
+        16777216,
+        458615,
+        18,
+        false
+      ]
+    ]
+  },
+  "afterAndMihomo": {
+    "socks5": [
+      [
+        262144,
+        262144,
+        0,
+        true
+      ],
+      [
+        1048576,
+        1048576,
+        0,
+        true
+      ],
+      [
+        16777216,
+        16777216,
+        0,
+        true
+      ],
+      [
+        16777216,
+        16777216,
+        0,
+        true
+      ],
+      [
+        16777216,
+        16777216,
+        0,
+        true
+      ]
+    ],
+    "http": [
+      [
+        262144,
+        262144,
+        0,
+        true
+      ],
+      [
+        1048576,
+        1048576,
+        0,
+        true
+      ],
+      [
+        16777216,
+        16777216,
+        0,
+        true
+      ],
+      [
+        16777216,
+        16777216,
+        0,
+        true
+      ],
+      [
+        16777216,
+        16777216,
+        0,
+        true
+      ]
+    ]
+  },
+  "regression": "The existing outbound::shadowsocks::tests::connect_layer_seals_the_first_payload_without_an_address_frame now reads a multi-frame reply under forced fragmentation with a 7-byte duplex buffer. It failed with UnexpectedEof on the old implementation and passed after the fix."
+}

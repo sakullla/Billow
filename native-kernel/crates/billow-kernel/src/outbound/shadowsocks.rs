@@ -12,7 +12,7 @@
 
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{ready, Context, Poll};
 
 use aes::Aes192;
 use aes_gcm::aead::consts::U12;
@@ -21,7 +21,6 @@ use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, AesGcm};
 use chacha20poly1305::{ChaCha20Poly1305, XChaCha20Poly1305};
 use rand::RngCore;
-use std::task::Poll as StdPoll;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::keys::{evp_bytes_to_key, hkdf_sha1_with_salt};
@@ -29,6 +28,7 @@ use crate::proxies::{ShadowsocksCipher, ShadowsocksOutbound, SsCipher};
 
 const TAG_LEN: usize = 16;
 const MAX_PAYLOAD: usize = 0x3FFF;
+const SEALED_LENGTH: usize = 2 + TAG_LEN;
 
 /// aes-gcm 0.10 only aliases the 128/256-bit AES-GCM types; shadowsocks'
 /// aes-192-gcm is the same construction with a 24-byte key.
@@ -220,8 +220,17 @@ pub struct SsStream<S> {
     /// Caller-buffer length encoded at the end of `write_buf`; reported once
     /// the whole queue is written.
     pending_len: usize,
-    read_pending: Vec<u8>,
+    /// One buffer for the sealed length, sealed payload and remaining plaintext.
+    read_buf: Vec<u8>,
+    read_state: ReadState,
     read_pos: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadState {
+    Length,
+    Payload,
+    Plaintext,
 }
 
 impl<S> SsStream<S> {
@@ -337,128 +346,83 @@ impl<S: AsyncRead + Unpin> AsyncRead for SsStream<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         if this.read_aead.is_none() {
-            // The server's salt arrives before its first record; it may need
-            // several polls, and progress is kept in the stream.
-            while this.read_salt_filled < this.read_salt.len() {
-                let mut view = ReadBuf::new(&mut this.read_salt[this.read_salt_filled..]);
-                match Pin::new(&mut this.inner).poll_read(cx, &mut view) {
-                    Poll::Ready(Ok(())) => {
-                        let n = view.filled().len();
-                        if n == 0 {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "shadowsocks server closed before its salt",
-                            )));
-                        }
-                        this.read_salt_filled += n;
-                    }
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Pending => return Poll::Pending,
-                }
+            if !ready!(read_exact_poll(
+                &mut this.inner, cx, &mut this.read_salt, &mut this.read_salt_filled,
+            ))? {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "shadowsocks server closed before its salt",
+                )));
             }
             let key_len = this.cipher.key_len();
             let subkey = crate::keys::hkdf_sha1_with_salt(&this.read_salt, &this.psk, key_len);
             this.read_aead = Some(Aead::new(this.cipher, &subkey));
+            this.read_buf.resize(SEALED_LENGTH, 0);
         }
         loop {
-            if this.read_pos < this.read_pending.len() {
-                let n = buf.remaining().min(this.read_pending.len() - this.read_pos);
-                buf.put_slice(&this.read_pending[this.read_pos..this.read_pos + n]);
+            if this.read_state == ReadState::Plaintext {
+                let n = buf.remaining().min(this.read_buf.len() - this.read_pos);
+                buf.put_slice(&this.read_buf[this.read_pos..this.read_pos + n]);
                 this.read_pos += n;
-                if this.read_pos == this.read_pending.len() {
-                    this.read_pending.clear();
+                if this.read_pos == this.read_buf.len() {
+                    this.read_buf.resize(SEALED_LENGTH, 0);
+                    this.read_state = ReadState::Length;
                     this.read_pos = 0;
                 }
                 return Poll::Ready(Ok(()));
             }
-            // Record 1: the sealed 2-byte payload length.
-            let mut sealed_len = vec![0u8; 2 + TAG_LEN];
-            let filled = match read_exact_poll(Pin::new(&mut this.inner), cx, &mut sealed_len) {
-                Poll::Ready(Ok(filled)) => filled,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            };
-            if filled == 0 {
-                return Poll::Ready(Ok(()));
-            }
-            if filled != sealed_len.len() {
+            if !ready!(read_exact_poll(
+                &mut this.inner, cx, &mut this.read_buf, &mut this.read_pos,
+            ))? {
+                if this.read_state == ReadState::Length && this.read_pos == 0 {
+                    return Poll::Ready(Ok(()));
+                }
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
-                    "shadowsocks length record cut",
+                    "shadowsocks record ended before it was complete",
                 )));
             }
-            let read_aead = this.read_aead.as_ref().expect("derived above");
-            if let Err(e) = read_aead.open(&this.read_nonce, &mut sealed_len) {
-                return Poll::Ready(Err(e));
-            }
+            this.read_aead.as_ref().expect("derived above")
+                .open(&this.read_nonce, &mut this.read_buf)?;
             increment(&mut this.read_nonce);
-            let declared = u16::from_be_bytes([sealed_len[0], sealed_len[1]]) as usize & MAX_PAYLOAD;
-            if declared == 0 {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "shadowsocks zero-length chunk",
-                )));
-            }
-            // Record 2: the sealed payload.
-            let mut sealed = vec![0u8; declared + TAG_LEN];
-            let filled = match read_exact_poll(Pin::new(&mut this.inner), cx, &mut sealed) {
-                Poll::Ready(Ok(filled)) => filled,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            };
-            if filled != sealed.len() {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    format!("shadowsocks payload record cut after {filled}/{declared} bytes"),
-                )));
-            }
-            let read_aead = this.read_aead.as_ref().expect("derived above");
-            if let Err(e) = read_aead.open(&this.read_nonce, &mut sealed) {
-                return Poll::Ready(Err(e));
-            }
-            increment(&mut this.read_nonce);
-            inline(&mut this.read_pending, &sealed);
             this.read_pos = 0;
+            if this.read_state == ReadState::Length {
+                let declared = u16::from_be_bytes([this.read_buf[0], this.read_buf[1]]) as usize & MAX_PAYLOAD;
+                if declared == 0 {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "shadowsocks zero-length chunk",
+                    )));
+                }
+                this.read_buf.resize(declared + TAG_LEN, 0);
+                this.read_state = ReadState::Payload;
+            } else {
+                this.read_state = ReadState::Plaintext;
+            }
         }
     }
 }
 
-/// Replace `target` with `bytes`.
-fn inline(target: &mut Vec<u8>, bytes: &[u8]) {
-    target.clear();
-    target.extend_from_slice(bytes);
-}
-
-/// Read exactly `buf.len()` bytes, reporting EOF as `Ok(0 consumed)`.
-fn read_exact_poll<R: AsyncRead>(
-    mut reader: Pin<&mut R>,
+/// Fill one record across polls. A clean EOF is checked by the frame reader.
+fn read_exact_poll<R: AsyncRead + Unpin>(
+    reader: &mut R,
     cx: &mut Context<'_>,
     buf: &mut [u8],
-) -> StdPoll<io::Result<usize>> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        let mut view = ReadBuf::new(&mut buf[filled..]);
-        match reader.as_mut().poll_read(cx, &mut view) {
-            Poll::Ready(Ok(())) => {
-                let n = view.filled().len();
-                if n == 0 {
-                    return StdPoll::Ready(if filled == 0 {
-                        Ok(0)
-                    } else {
-                        Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "shadowsocks frame cut inside",
-                        ))
-                    });
-                }
-                filled += n;
-            }
-            Poll::Ready(Err(e)) => return StdPoll::Ready(Err(e)),
-            Poll::Pending => return Poll::Pending,
+    filled: &mut usize,
+) -> Poll<io::Result<bool>> {
+    while *filled < buf.len() {
+        let mut view = ReadBuf::new(&mut buf[*filled..]);
+        ready!(Pin::new(&mut *reader).poll_read(cx, &mut view))?;
+        if view.filled().is_empty() {
+            return Poll::Ready(Ok(false));
         }
+        *filled += view.filled().len();
     }
-    StdPoll::Ready(Ok(filled))
+    Poll::Ready(Ok(true))
 }
 
 /// Dial the Shadowsocks server for `target`: sends the salt, queues the
@@ -684,7 +648,8 @@ pub(super) fn layer_with_sent_salt<S>(
         write_buf: Vec::new(),
         write_pos: 0,
         pending_len: 0,
-        read_pending: Vec::new(),
+        read_buf: Vec::new(),
+        read_state: ReadState::Length,
         read_pos: 0,
     }
 }
@@ -713,10 +678,13 @@ mod tests {
     /// wrote.
     #[tokio::test]
     async fn connect_layer_seals_the_first_payload_without_an_address_frame() {
-        let (client, server) = tokio::io::duplex(4096);
+        // The small transport buffer splits both encrypted record types across polls.
+        let (client, server) = tokio::io::duplex(7);
         let password = "layer-pw";
         let cipher = SsCipher::Aes128Gcm;
         let expected = b"\x01\x02header-after-salt".to_vec();
+        let reply: Vec<u8> = (0..(2 * MAX_PAYLOAD + 41)).map(|index| index as u8).collect();
+        let response = reply.clone();
         let server_task = tokio::spawn(async move {
             let mut server = server;
             let mut salt = vec![0u8; cipher.key_len()];
@@ -731,6 +699,11 @@ mod tests {
             let mut sealed = vec![0u8; declared + TAG_LEN];
             server.read_exact(&mut sealed).await.expect("payload");
             aead.open(&nonce, &mut sealed).expect("open payload");
+            let salt = [0x42; 16];
+            server.write_all(&salt).await.expect("server salt");
+            let mut server = layer_with_sent_salt(server, cipher, password, &salt);
+            server.write_all(&response).await.expect("fragmented response");
+            server.shutdown().await.expect("server EOF");
             sealed
         });
         let mut stream = connect_layer(client, cipher, password)
@@ -738,6 +711,7 @@ mod tests {
             .expect("layer");
         stream.write_all(&expected).await.expect("write");
         stream.flush().await.expect("flush");
+        assert_eq!(read_to_end(&mut stream).await.expect("read response"), reply);
         assert_eq!(server_task.await.expect("server"), expected);
     }
 
