@@ -302,5 +302,193 @@
       "mihomo": 0
     }
   },
+  "mekyaPolling": {
+    "sourceBase": "778f227",
+    "build": "macOS and Linux arm64 debug CLI with desktop-tun",
+    "reference": "Mihomo v1.19.34 VMess Mekya listener with Reality",
+    "workload": "Bidirectional streaming echo through HTTP CONNECT. Check every TCP byte and follow each flow with a 1200-byte SOCKS5 UDP echo. TCP receive timeout is 8 seconds without data.",
+    "server": "Unbuffered packet writer. HTTP responses stay open for 20 ms in loopback comparisons and 200 ms in the delayed Linux comparison.",
+    "macOS": {
+      "baseline": {
+        "binarySha256": "80535a51299828203d78be61d0dca39cc2525a4aa740adc4a12eb0867339f083",
+        "results": [
+          {
+            "bytes": 98305,
+            "tcp": "timeout",
+            "seconds": 8.02,
+            "udp": "verified",
+            "tcpBytesReceived": 0
+          },
+          {
+            "bytes": 98305,
+            "tcp": "timeout",
+            "seconds": 8.023,
+            "udp": "verified",
+            "tcpBytesReceived": 0
+          }
+        ]
+      },
+      "candidate": {
+        "binarySha256": "ccf6831af0bbc132fdd453ebdce47b2194cbd5b21c2328a2967cf624caff95a6",
+        "results": [
+          {
+            "bytes": 1048577,
+            "tcp": "verified",
+            "seconds": 3.232,
+            "udp": "verified"
+          },
+          {
+            "bytes": 1048577,
+            "tcp": "verified",
+            "seconds": 1.837,
+            "udp": "verified"
+          },
+          {
+            "bytes": 512,
+            "tcp": "verified",
+            "seconds": 0.075,
+            "udp": "verified"
+          },
+          {
+            "bytes": 98305,
+            "tcp": "verified",
+            "seconds": 0.427,
+            "udp": "verified"
+          },
+          {
+            "bytes": 98305,
+            "tcp": "verified",
+            "seconds": 0.576,
+            "udp": "verified"
+          }
+        ]
+      },
+      "carrierCounts": [
+        2,
+        3,
+        4,
+        2,
+        0
+      ],
+      "carrierSamplingSeconds": [
+        1,
+        1,
+        1,
+        5,
+        30
+      ],
+      "customBatch": {
+        "options": {
+          "maxRequestSize": 5408,
+          "maxWriteDelayMs": 12,
+          "pollingIntervalMs": 16
+        },
+        "result": {
+          "bytes": 98305,
+          "tcp": "verified",
+          "seconds": 2.549,
+          "udp": "verified"
+        }
+      },
+      "singleResponse": {
+        "options": {
+          "maxSimultaneousResponses": 1,
+          "responseDurationMs": 200
+        },
+        "result": {
+          "bytes": 98305,
+          "tcp": "verified",
+          "seconds": 5.04,
+          "udp": "verified"
+        }
+      }
+    },
+    "linuxLoopback": {
+      "baseline": {
+        "binarySha256": "44c249279b42a0f19e047271b7779ba3bf829794124063af2ac228315923d5d5",
+        "results": [
+          {
+            "bytes": 98305,
+            "tcp": "timeout",
+            "seconds": 8.037,
+            "udp": "verified",
+            "tcpBytesReceived": 0
+          },
+          {
+            "bytes": 98305,
+            "tcp": "timeout",
+            "seconds": 8.026,
+            "udp": "verified",
+            "tcpBytesReceived": 0
+          }
+        ]
+      },
+      "candidate": {
+        "binarySha256": "551c21c02e6eb648f7943cf81628795dd4d3ac3205e3f5439766bf681f0a243f",
+        "results": [
+          {
+            "bytes": 98305,
+            "tcp": "verified",
+            "seconds": 1.301,
+            "udp": "verified"
+          },
+          {
+            "bytes": 98305,
+            "tcp": "verified",
+            "seconds": 2.438,
+            "udp": "verified"
+          }
+        ]
+      }
+    },
+    "linuxAdded100msRtt": {
+      "baseline": {
+        "binarySha256": "44c249279b42a0f19e047271b7779ba3bf829794124063af2ac228315923d5d5",
+        "results": [
+          {
+            "bytes": 98305,
+            "tcp": "timeout",
+            "seconds": 8.252,
+            "udp": "verified",
+            "tcpBytesReceived": 0,
+            "netemPackets": 668,
+            "netemDrops": 0
+          },
+          {
+            "bytes": 98305,
+            "tcp": "timeout",
+            "seconds": 8.247,
+            "udp": "timeout",
+            "tcpBytesReceived": 0,
+            "netemPackets": 687,
+            "netemDrops": 0
+          }
+        ]
+      },
+      "candidate": {
+        "binarySha256": "551c21c02e6eb648f7943cf81628795dd4d3ac3205e3f5439766bf681f0a243f",
+        "results": [
+          {
+            "bytes": 98305,
+            "tcp": "verified",
+            "seconds": 3.987,
+            "udp": "verified",
+            "netemPackets": 386,
+            "netemDrops": 0
+          },
+          {
+            "bytes": 98305,
+            "tcp": "verified",
+            "seconds": 6.809,
+            "udp": "verified",
+            "netemPackets": 522,
+            "netemDrops": 0
+          }
+        ]
+      }
+    },
+    "delayMethod": "tc netem adds 50 ms to IPv4 carrier TCP traffic in each direction by matching the Mekya listener port. The cover and echo paths have no added delay.",
+    "limits": "Small-sample controlled workload on the mixed listener. Idle samples count established carrier sockets. They do not measure mobile VPN memory or end-user link loss and jitter."
+  },
   "limits": "Mixed-listener workload in controlled local networks. The sampling does not cover application or device TUN lifecycle. iOS build checks ios-vpn on aarch64-apple-ios."
 }

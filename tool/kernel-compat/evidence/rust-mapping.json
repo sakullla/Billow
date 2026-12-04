@@ -960,7 +960,7 @@
         "packet-encoding: packetaddr|packet|xudp",
         "client-fingerprint (approximation: closest rustls profile, counted as residual)",
         "mkcp-opts",
-        "mekya-opts",
+        "mekya-opts.url, kcp, max-request-size, max-write-delay, polling-interval-initial",
         "reality-opts.public-key and short-id (TCP, HTTP, H2, gRPC, mKCP and Mekya HTTP/2)",
         "reality-opts.support-x25519mlkem768",
         "tlsmirror-opts (primary-key)",
@@ -980,6 +980,7 @@
         "alterId > 0",
         "global-padding",
         "authenticated-length",
+        "Mekya HTTP/1.1 fallback and physical h2-pool-size (the Rust client uses upload lanes on one HTTP/2 connection)",
         "reality-opts with WebSocket, TLSMirror, or certificate pins, name verification or client certificates",
         "shadow-tls-opts",
         "restls-opts",
@@ -1020,7 +1021,7 @@
         "tool/kernel-compat/evidence/2026-12-05-reality-hybrid.json"
       ],
       "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name).",
-      "reason": " `network: mkcp`/`kcp` (KCP over UDP, seed AES-128-GCM or FNV-1a auth and all six camouflage headers) and `network: mekya` (KCP over HTTP/2 bundle requests; `mekya-opts` including nested `kcp`) are implemented; `tlsmirror-opts` is implemented as the pinned carrier-TLS + hidden AES-GCM record layer (primary-key; TLS 1.3; padding/enrollment/traffic-generation extras stay named)."
+      "reason": " `network: mkcp`/`kcp` uses KCP over UDP, seed AES-128-GCM or FNV-1a auth and all six camouflage headers. `network: mekya` uses independent receive polls and upload requests over HTTP/2. Packet queues are bounded and uploads aggregate without splitting KCP bundles. The pinned-peer comparison covers large TCP echoes, short sessions and UDP, including Reality. `tlsmirror-opts` provides the pinned carrier-TLS + hidden AES-GCM record layer (primary-key; TLS 1.3; padding/enrollment/traffic-generation extras stay named)."
     },
     "snell": {
       "status": "implemented",

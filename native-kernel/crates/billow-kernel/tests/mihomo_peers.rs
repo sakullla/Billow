@@ -2754,18 +2754,38 @@ fn vmess_over_mekya_reaches_the_receiving_side_through_mihomo() {
             ", users: [{{username: u, uuid: {UUID}, alterId: 0}}], certificate: CERT, private-key: KEY, mekya-config: {{enable: true, max-write-duration-ms: 20}}"
         ),
     );
-    with_quic_peer("vmess-mekya", &listeners, |sink, _mihomo| {
+    with_quic_peer_rule("vmess-mekya", &listeners, "MATCH,DIRECT", |_, _| {
         let (running, _) = start_kernel(&format!(
             "  - {{name: p0, type: vmess, server: 127.0.0.1, port: {port}, uuid: {UUID}, alterId: 0, cipher: auto, tls: true, skip-cert-verify: true, network: mekya, mekya-opts: {{url: \"https://127.0.0.1:{port}/\"}}}}\n"
         ));
-        let marker = "marker-vmess-mekya-through-mihomo";
-        let status = connect_while(
-            running.proxy,
-            &format!("127.0.0.1:{}", sink.port),
-            marker.as_bytes(),
-            || expect_marker("vmess-mekya", sink, marker),
-        );
+        const TRANSFER_SIZE: usize = 96 * 1024 + 1;
+        let echo = common::bind_loopback();
+        let target = echo.local_addr().unwrap().to_string();
+        let origin = std::thread::spawn(move || {
+            let (mut stream, _) = echo.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+            stream.set_write_timeout(Some(Duration::from_secs(8))).unwrap();
+            let mut buffer = [0; 16 * 1024];
+            let mut received = 0;
+            while received < TRANSFER_SIZE {
+                let read = stream.read(&mut buffer).unwrap();
+                assert_ne!(read, 0);
+                received += read;
+                stream.write_all(&buffer[..read]).unwrap();
+            }
+            received
+        });
+        let payload: Vec<u8> = (0..TRANSFER_SIZE).map(|i| (i % 251) as u8).collect();
+        let (status, prefix, stream) = connect_keep(running.proxy, &target, &payload);
         assert_eq!(status, "HTTP/1.1 200 Connection Established");
+        let mut stream = stream.unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        let mut response = vec![0; payload.len()];
+        response[..prefix.len()].copy_from_slice(&prefix);
+        stream.read_exact(&mut response[prefix.len()..]).unwrap();
+        assert_eq!(response, payload);
+        assert_eq!(origin.join().unwrap(), payload.len());
+        close_gracefully(stream);
     });
 }
 

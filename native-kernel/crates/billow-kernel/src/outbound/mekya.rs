@@ -1,8 +1,8 @@
 //! mekya (`transport/mekya`): KCP packets carried in HTTP/2 request/response
 //! bundles.
 //!
-//! The client keeps one HTTP/2 connection (TLS when `tls: true`) and runs two
-//! request loops. Each request POSTs `[u16 length][packet]...` bundles to the
+//! The client keeps one HTTP/2 connection (TLS when `tls: true`) and runs
+//! independent upload and receive loops. Each request POSTs bundles to the
 //! configured URL with `X-Session-ID: base64url(session id)`; the response body
 //! is a stream of the same bundles until the server's write timer or size
 //! limit. KCP runs over that packet stream, so the VMess stream is
@@ -13,13 +13,17 @@
 //! h2 for mekya and this client requests it explicitly.
 
 use std::io;
-use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc;
+use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
+use h2::client::SendRequest;
 use http::{Request, Uri};
+use tokio::sync::{mpsc as async_mpsc, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
+use tokio::time::{self, Instant};
+use tokio_util::sync::CancellationToken;
 
 use super::h2_stream::{self, Driver};
 use super::mkcp::{self, PacketIo};
@@ -28,11 +32,13 @@ use super::BoxStream;
 use crate::proxies::{MekyaOptions, RealitySettings, TlsSettings};
 
 const BUNDLE_OVERHEAD: usize = 2;
+const PACKET_QUEUE_SIZE: usize = 256;
+const DEFAULT_REQUEST_SIZE: usize = 96_000;
+const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Encode 16 random bytes as unpadded base64url (the pinned `X-Session-ID`).
 fn base64url(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as u32;
@@ -65,9 +71,9 @@ fn uri_for(url: &str, server: &str, port: u16) -> io::Result<Uri> {
     } else {
         url.to_string()
     };
-    let uri: Uri = url
-        .parse()
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, format!("mekya url: {error}")))?;
+    let uri: Uri = url.parse().map_err(|error| {
+        io::Error::new(io::ErrorKind::InvalidInput, format!("mekya url: {error}"))
+    })?;
     if uri.scheme_str() != Some("https") {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -86,8 +92,8 @@ fn uri_for(url: &str, server: &str, port: u16) -> io::Result<Uri> {
 /// The packet transport seen by KCP: a non-blocking send queue consumed by the
 /// HTTP loops and a blocking receive queue filled from response bodies.
 struct MekyaIo {
-    outgoing: std::sync::mpsc::Sender<Vec<u8>>,
-    incoming: Receiver<Vec<u8>>,
+    outgoing: async_mpsc::Sender<Bytes>,
+    incoming: mpsc::Receiver<ReceivedPacket>,
     lanes: Vec<JoinHandle<()>>,
     _driver: Driver,
 }
@@ -104,16 +110,21 @@ impl Drop for MekyaIo {
 
 impl PacketIo for MekyaIo {
     fn send(&mut self, packet: &[u8]) -> io::Result<()> {
-        self.outgoing
-            .send(packet.to_vec())
-            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+        let slot = self.outgoing.try_reserve().map_err(|error| match error {
+            async_mpsc::error::TrySendError::Full(_) => io::Error::from(io::ErrorKind::WouldBlock),
+            async_mpsc::error::TrySendError::Closed(_) => {
+                io::Error::from(io::ErrorKind::BrokenPipe)
+            }
+        })?;
+        slot.send(Bytes::copy_from_slice(packet));
+        Ok(())
     }
 
     fn recv(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         match self.incoming.recv_timeout(Duration::from_millis(50)) {
             Ok(packet) => {
-                let take = packet.len().min(buffer.len());
-                buffer[..take].copy_from_slice(&packet[..take]);
+                let take = packet.data.len().min(buffer.len());
+                buffer[..take].copy_from_slice(&packet.data[..take]);
                 Ok(take)
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -126,9 +137,152 @@ impl PacketIo for MekyaIo {
     }
 }
 
-fn write_bundle(body: &mut Vec<u8>, packet: &[u8]) {
+fn write_bundle(body: &mut BytesMut, packet: &[u8]) {
     body.extend_from_slice(&(packet.len() as u16).to_be_bytes());
     body.extend_from_slice(packet);
+}
+
+struct UploadQueue {
+    packets: async_mpsc::Receiver<Bytes>,
+    pending: Option<Bytes>,
+    delay: Duration,
+    limit: usize,
+}
+
+impl UploadQueue {
+    async fn next_body(&mut self) -> Option<Bytes> {
+        let first = match self.pending.take() {
+            Some(packet) => packet,
+            None => self.packets.recv().await?,
+        };
+        let mut body = BytesMut::new();
+        let deadline = Instant::now() + self.delay;
+        write_bundle(&mut body, &first);
+        // Start with one indivisible KCP packet. The limit bounds aggregation.
+        while body.len() + BUNDLE_OVERHEAD < self.limit {
+            let next = match self.packets.try_recv() {
+                Ok(packet) => Some(packet),
+                Err(async_mpsc::error::TryRecvError::Empty) if !self.delay.is_zero() => {
+                    time::timeout_at(deadline, self.packets.recv())
+                        .await
+                        .ok()
+                        .flatten()
+                }
+                Err(_) => None,
+            };
+            let Some(packet) = next else { break };
+            if body.len() + BUNDLE_OVERHEAD + packet.len() > self.limit {
+                self.pending = Some(packet);
+                break;
+            }
+            write_bundle(&mut body, &packet);
+        }
+        Some(body.freeze())
+    }
+}
+
+struct ReceivedPacket {
+    data: Bytes,
+    _slot: OwnedSemaphorePermit,
+}
+
+#[derive(Clone)]
+struct Requests {
+    sender: SendRequest<Bytes>,
+    uri: Uri,
+    session: Arc<str>,
+    incoming: mpsc::Sender<ReceivedPacket>,
+    slots: Arc<Semaphore>,
+}
+
+fn h2_error(error: h2::Error) -> io::Error {
+    let kind = if error.is_reset() {
+        io::ErrorKind::Interrupted
+    } else {
+        io::ErrorKind::Other
+    };
+    io::Error::new(kind, error)
+}
+
+impl Requests {
+    async fn exchange(&self, body: Bytes) -> io::Result<()> {
+        match self.round_trip(body).await {
+            // The peer can retire one response stream while keeping the HTTP/2
+            // connection open. KCP recovers any data lost with that stream.
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(()),
+            result => result,
+        }
+    }
+
+    async fn round_trip(&self, body: Bytes) -> io::Result<()> {
+        let request = Request::post(self.uri.clone())
+            .header("x-session-id", &*self.session)
+            .header("content-length", body.len())
+            .body(())
+            .map_err(io::Error::other)?;
+        let mut sender = self.sender.clone().ready().await.map_err(h2_error)?;
+        let (response, mut upload) = sender
+            .send_request(request, body.is_empty())
+            .map_err(h2_error)?;
+        if !body.is_empty() {
+            upload.send_data(body, true).map_err(h2_error)?;
+        }
+        let response = response.await.map_err(h2_error)?;
+        if !response.status().is_success() {
+            return Err(io::Error::other(format!(
+                "mekya HTTP status {}",
+                response.status()
+            )));
+        }
+        let mut response = response.into_body();
+        let mut pending = BytesMut::new();
+        while let Some(chunk) = response.data().await {
+            let chunk = chunk.map_err(h2_error)?;
+            pending.extend_from_slice(&chunk);
+            while pending.len() >= BUNDLE_OVERHEAD {
+                let length = u16::from_be_bytes([pending[0], pending[1]]) as usize;
+                if pending.len() < BUNDLE_OVERHEAD + length {
+                    break;
+                }
+                // Preserve backpressure across the async HTTP / blocking KCP
+                // boundary without blocking a Tokio worker or dropping data.
+                let slot = self
+                    .slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(io::Error::other)?;
+                let data = pending
+                    .split_to(BUNDLE_OVERHEAD + length)
+                    .freeze()
+                    .slice(BUNDLE_OVERHEAD..);
+                self.incoming
+                    .send(ReceivedPacket { data, _slot: slot })
+                    .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+            }
+            response
+                .flow_control()
+                .release_capacity(chunk.len())
+                .map_err(h2_error)?;
+        }
+        Ok(())
+    }
+}
+
+fn spawn_lane(
+    cancel: CancellationToken,
+    work: impl std::future::Future<Output = io::Result<()>> + Send + 'static,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let result = tokio::select! {
+            _ = cancel.cancelled() => return,
+            result = work => result,
+        };
+        if let Err(error) = result {
+            tracing::debug!(%error, "Mekya request lane failed");
+        }
+        cancel.cancel();
+    })
 }
 
 /// Dial a mekya session and run KCP over it. `server`/`port` are the address the
@@ -173,85 +327,58 @@ pub async fn connect(
 
     let mut session_id = [0u8; 16];
     rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut session_id);
-    let session = base64url(&session_id);
-
-    let (outgoing_tx, outgoing_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    let (incoming_tx, incoming_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    let outgoing = Arc::new(Mutex::new(outgoing_rx));
-    // Two request lanes like the pinned `h2-pool-size` default of 2; each lane
-    // takes packets from the shared queue and feeds response bundles back.
-    let lane_count = options.h2_pool_size.clamp(1, 8) as usize;
-    let mut lanes = Vec::with_capacity(lane_count);
-    for _ in 0..lane_count {
-        let mut send_request = send_request.clone();
-        let uri = uri.clone();
-        let session = session.clone();
-        let outgoing = outgoing.clone();
-        let incoming_tx = incoming_tx.clone();
-        lanes.push(tokio::spawn(async move {
+    let (outgoing_tx, packets) = async_mpsc::channel(PACKET_QUEUE_SIZE);
+    let (incoming, incoming_rx) = mpsc::channel();
+    let requests = Requests {
+        sender: send_request,
+        uri,
+        session: Arc::from(base64url(&session_id)),
+        incoming,
+        slots: Arc::new(Semaphore::new(PACKET_QUEUE_SIZE)),
+    };
+    let upload_queue = Arc::new(Mutex::new(UploadQueue {
+        packets,
+        pending: None,
+        delay: Duration::from_millis(u64::from(options.max_write_delay)),
+        limit: if options.max_request_size == 0 {
+            DEFAULT_REQUEST_SIZE
+        } else {
+            options.max_request_size as usize
+        },
+    }));
+    let poll_interval = if options.polling_interval_initial == 0 {
+        DEFAULT_POLL_INTERVAL
+    } else {
+        Duration::from_millis(u64::from(options.polling_interval_initial))
+    };
+    let upload_lanes = if options.h2_pool_size == 0 {
+        2
+    } else {
+        options.h2_pool_size.clamp(1, 8) as usize
+    };
+    let cancel = CancellationToken::new();
+    let mut lanes = Vec::with_capacity(upload_lanes + 2);
+    // A peer may discard KCP output while no response is being read. Keep
+    // staggered receive polls active even while uploads await queue or HTTP/2 capacity.
+    for offset in [Duration::ZERO, poll_interval / 2] {
+        let requests = requests.clone();
+        lanes.push(spawn_lane(cancel.clone(), async move {
+            time::sleep(offset).await;
             loop {
-                let packet = {
-                    let Ok(queue) = outgoing.lock() else { return };
-                    match queue.try_recv() {
-                        Ok(packet) => Some(packet),
-                        Err(TryRecvError::Empty) => None,
-                        Err(TryRecvError::Disconnected) => return,
-                    }
-                };
-                let mut body = Vec::new();
-                if let Some(packet) = packet {
-                    write_bundle(&mut body, &packet);
-                }
-                let request = match Request::builder()
-                    .method("POST")
-                    .uri(uri.clone())
-                    .header("x-session-id", session.as_str())
-                    .header("content-length", body.len())
-                    .body(())
-                {
-                    Ok(request) => request,
-                    Err(_) => return,
-                };
-                let end = body.is_empty();
-                let (response, mut send_body) = match send_request.send_request(request, end) {
-                    Ok(pair) => pair,
-                    Err(_) => return,
-                };
-                if !end {
-                    if send_body.send_data(Bytes::from(body), true).is_err() {
-                        return;
-                    }
-                }
-                let mut response = match response.await {
-                    Ok(response) => response.into_body(),
-                    Err(_) => return,
-                };
-                let mut pending = Vec::new();
-                loop {
-                    match response.data().await {
-                        Some(Ok(chunk)) => {
-                            pending.extend_from_slice(&chunk);
-                            if response.flow_control().release_capacity(chunk.len()).is_err() {
-                                return;
-                            }
-                            while pending.len() >= BUNDLE_OVERHEAD {
-                                let length = u16::from_be_bytes([pending[0], pending[1]]) as usize;
-                                if pending.len() < BUNDLE_OVERHEAD + length {
-                                    break;
-                                }
-                                let packet = pending[BUNDLE_OVERHEAD..BUNDLE_OVERHEAD + length].to_vec();
-                                pending.drain(..BUNDLE_OVERHEAD + length);
-                                if incoming_tx.send(packet).is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                        Some(Err(_)) => return,
-                        None => break,
-                    }
-                }
-                // A new request is issued immediately; the server keeps the
-                // previous response open until its write timer expires.
+                let next_poll = Instant::now() + poll_interval;
+                requests.exchange(Bytes::new()).await?;
+                time::sleep_until(next_poll).await;
+            }
+        }));
+    }
+    for _ in 0..upload_lanes {
+        let requests = requests.clone();
+        let queue = upload_queue.clone();
+        lanes.push(spawn_lane(cancel.clone(), async move {
+            loop {
+                let body = queue.lock().await.next_body().await;
+                let Some(body) = body else { return Ok(()) };
+                requests.exchange(body).await?;
             }
         }));
     }
@@ -278,11 +405,30 @@ mod tests {
         assert_eq!(base64url(&[0xff, 0xfe, 0xfd]), "__79");
     }
 
-    #[test]
-    fn bundle_layout_is_the_pinned_two_byte_length() {
-        let mut body = Vec::new();
-        write_bundle(&mut body, b"abc");
-        assert_eq!(body, vec![0, 3, b'a', b'b', b'c']);
+    #[tokio::test(start_paused = true)]
+    async fn bundle_layout_is_the_pinned_two_byte_length() {
+        let (tx, packets) = async_mpsc::channel(4);
+        let mut queue = UploadQueue {
+            packets,
+            pending: None,
+            delay: Duration::from_millis(10),
+            limit: 8,
+        };
+        tx.send(Bytes::from_static(b"abc")).await.unwrap();
+        let writer = tokio::spawn(async move {
+            time::sleep(Duration::from_millis(3)).await;
+            tx.send(Bytes::from_static(b"d")).await.unwrap();
+            tx.send(Bytes::from_static(b"efgh")).await.unwrap();
+        });
+        let start = Instant::now();
+        assert_eq!(
+            queue.next_body().await.unwrap(),
+            b"\x00\x03abc\x00\x01d".as_slice()
+        );
+        assert_eq!(start.elapsed(), Duration::from_millis(3));
+        assert_eq!(queue.next_body().await.unwrap(), b"\x00\x04efgh".as_slice());
+        assert!(queue.next_body().await.is_none());
+        writer.await.unwrap();
     }
 
     #[test]
