@@ -727,7 +727,7 @@ pub(crate) struct EgressDefaults {
     interface: std::sync::RwLock<String>,
     tcp_concurrent: AtomicBool,
     pub(crate) mark: i32,
-    quic_socket: quic::SocketOptions,
+    experimental: crate::config::ExperimentalConfig,
 }
 
 impl EgressDefaults {
@@ -736,7 +736,7 @@ impl EgressDefaults {
             interface: std::sync::RwLock::new(config.interface_name.clone()),
             tcp_concurrent: AtomicBool::new(config.tcp_concurrent),
             mark: config.routing_mark,
-            quic_socket: config.quic_socket,
+            experimental: config.experimental,
         })
     }
 
@@ -778,6 +778,39 @@ pub(crate) fn inherit_egress<F: Future>(future: F) -> impl Future<Output = F::Ou
 
 fn current_egress() -> Option<Arc<EgressDefaults>> {
     EGRESS.try_with(Clone::clone).ok().flatten()
+}
+
+fn experimental() -> crate::config::ExperimentalConfig {
+    EGRESS
+        .try_with(|defaults| defaults.as_ref().map(|defaults| defaults.experimental))
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// Decode an IP4P endpoint at the dial boundary. Keeping this separate from
+/// resolution leaves DNS replies, routing metadata and proxied targets intact.
+pub(crate) fn convert_ip4p(addr: SocketAddr) -> SocketAddr {
+    if let IpAddr::V6(ip) = addr.ip() {
+        let octets = ip.octets();
+        if octets[..4] == [0x20, 0x01, 0x00, 0x00] && experimental().dialer_ip4p_convert {
+            let ip = [octets[12], octets[13], octets[14], octets[15]];
+            let port = u16::from_be_bytes([octets[10], octets[11]]);
+            return SocketAddr::from((ip, port));
+        }
+    }
+    addr
+}
+
+fn socket_dial_address(addr: SocketAddr, ip_version: IpVersion) -> io::Result<SocketAddr> {
+    let peer = convert_ip4p(addr);
+    if peer != addr && ip_version == IpVersion::V6Only {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "IP4P endpoint requires an IPv4 socket",
+        ));
+    }
+    Ok(peer)
 }
 
 pub(crate) fn with_egress<F: Future>(defaults: Option<Arc<EgressDefaults>>, future: F) -> impl Future<Output = F::Output> {
@@ -1128,7 +1161,8 @@ async fn dial_named_direct_address(
         .await
         .map_err(|source| DialError::Connect { addr: addr.to_string(), source })?;
     let _ = stream.set_nodelay(true);
-    Ok(Dialed { setup: DialSetup::Fresh, stream: Box::new(stream), server: addr })
+    let server = convert_ip4p(addr);
+    Ok(Dialed { setup: DialSetup::Fresh, stream: Box::new(stream), server })
 }
 
 /// Each address family dials independently. When a family is preferred,
@@ -1210,6 +1244,7 @@ pub(crate) async fn connect_resolved(
     addr: SocketAddr,
     options: &DialerOptions,
 ) -> io::Result<TcpStream> {
+    let addr = socket_dial_address(addr, options.ip_version)?;
     let options = tcp_options(options, addr.ip());
     connect_socket(addr, &options).await
 }

@@ -983,10 +983,11 @@ async fn dial_command(
             ));
         }
         let server = super::resolve(&option.server, option.port).await?;
+        let ip_version = super::current_dialer().map_or(Default::default(), |options| options.ip_version);
+        let server = super::socket_dial_address(server, ip_version)
+            .map_err(|e| handshake("vmess mkcp", e))?;
         (
-            super::mkcp::connect(&option.server, option.port, config)
-                .await
-                .map_err(|e| handshake("vmess mkcp", e))?,
+            super::mkcp::connect_resolved(server, config).map_err(|e| handshake("vmess mkcp", e))?,
             server,
         )
     } else {

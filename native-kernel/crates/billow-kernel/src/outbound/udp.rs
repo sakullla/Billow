@@ -149,6 +149,12 @@ pub async fn resolve_all(target: &Target) -> io::Result<Vec<SocketAddr>> {
     // `proxy-server-nameserver`; `IPv4 first` is only its `dual` default.
     super::resolve_all(&target.host, target.port)
         .await
+        .map(|mut addresses| {
+            for address in &mut addresses {
+                *address = super::convert_ip4p(*address);
+            }
+            addresses
+        })
         .map_err(dial_to_io)
 }
 

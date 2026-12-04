@@ -272,7 +272,7 @@ impl Socks5Udp {
         let relay = if relay.ip().is_unspecified() {
             let peer = match peer {
                 Some(peer) => peer,
-                None => super::resolve(&option.server, option.port).await?,
+                None => super::convert_ip4p(super::resolve(&option.server, option.port).await?),
             };
             SocketAddr::new(peer.ip(), relay.port())
         } else {

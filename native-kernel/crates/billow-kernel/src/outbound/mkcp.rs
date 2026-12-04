@@ -992,6 +992,14 @@ pub async fn connect(
     let target = super::resolve(address, port)
         .await
         .map_err(|error| io::Error::other(error.to_string()))?;
+    let ip_version = super::current_dialer().map_or(Default::default(), |options| options.ip_version);
+    connect_resolved(super::socket_dial_address(target, ip_version)?, options)
+}
+
+pub(super) fn connect_resolved(
+    target: SocketAddr,
+    options: &MkcpOptions,
+) -> io::Result<super::BoxStream> {
     let socket = super::udp_socket_std_blocking(
         if target.is_ipv4() {
             "0.0.0.0:0".parse().expect("literal")

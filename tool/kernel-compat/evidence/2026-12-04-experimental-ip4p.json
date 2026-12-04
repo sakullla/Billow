@@ -1,0 +1,28 @@
+{
+  "reference": "Mihomo v1.19.34, commit 0455d0d28c4526937380505153e65a843d8612e8",
+  "method": "Use the same profile and SOCKS5 clients for both kernels. Encode loopback IPv4 and the service port in an IPv6 address in 2001:0000::/32. Supply port 9 in the request or proxy configuration. Verify the full echo at the destination and check the DNS reply bytes. Use PUT /configs to disable and re-enable conversion while the first connection stays open.",
+  "platforms": ["macOS arm64", "Linux arm64 6.8.0-117-generic"],
+  "observedInBothEnginesOnBothPlatforms": {
+    "literalDirectTcpEcho": true,
+    "hostsDirectTcpEcho": true,
+    "namedIpv6OnlyTcpEcho": false,
+    "tuicPeerTcpEcho": true,
+    "hysteria2FirstHopTcpEchoWithConfiguredPorts9And10": true,
+    "shadowsocksPeerUdpEcho": true,
+    "dnsAaaaPreserved": true,
+    "unroutedDnsUdpCanReachEncodedUpstream": true,
+    "literalDirectUdpEcho": false,
+    "establishedTcpSurvivesToggle": true,
+    "newTcpWhileDisabled": false,
+    "newTcpAfterEnable": true
+  },
+  "wireguardMacosArm64": {
+    "peer": "tool/kernel-compat/peers/wireguard-peer (locked wireguard-go device)",
+    "bothReachTheEncodedPeerAndEchoTunneledTcp": true,
+    "bothFailNewTunneledTcpWhileDisabled": true,
+    "bothRestoreTunneledTcpAfterReenable": true,
+    "initialReferenceColdTrial": "Mihomo timed out before returning the first TCP echo on one attempt. Both engines completed the cold trial when the probe waited 350 ms after the listener opened."
+  },
+  "regression": "tests/sessions.rs::ip4p_converts_at_connect_time_and_follows_profile_reload",
+  "remaining": ["WireGuard and OpenVPN tunnel-internal DNS-resolved TCP destinations", "IP4P-specific OpenVPN endpoint capture", "mobile and Windows runtime capture"]
+}

@@ -659,6 +659,7 @@ async fn resolve(server: &str, port: u16) -> Result<SocketAddr, WireguardError> 
     addresses
         .into_iter()
         .next()
+        .map(super::convert_ip4p)
         .ok_or_else(|| WireguardError::Resolve(server.to_string()))
 }
 
@@ -669,7 +670,7 @@ async fn resolve(server: &str, port: u16) -> Result<SocketAddr, WireguardError> 
 /// Registry key of one configured WireGuard outbound. The private/peer keys
 /// are part of the key (different keys are different devices) but the digest
 /// never prints them.
-pub(crate) fn stack_fingerprint(outbound: &WireguardOutbound) -> String {
+fn stack_fingerprint(outbound: &WireguardOutbound, ip4p: bool) -> String {
     let mut parts = vec![
         outbound.private_key.expose().to_string(),
         outbound.ip.clone().unwrap_or_default(),
@@ -677,6 +678,7 @@ pub(crate) fn stack_fingerprint(outbound: &WireguardOutbound) -> String {
         outbound.mtu.to_string(),
         outbound.udp.to_string(),
         outbound.persistent_keepalive.to_string(),
+        ip4p.to_string(),
     ];
     for peer in &outbound.peers {
         parts.push(peer.server.clone());
@@ -942,9 +944,11 @@ fn spawn_carrier_reaper() {
 /// wired into engine reload/close yet; the idle check and carrier reaper cover
 /// the automatic path.
 pub fn forget(outbound: &WireguardOutbound) {
-    let fingerprint = stack_fingerprint(outbound);
-    forget_carrier(&fingerprint);
-    l3::forget(&fingerprint);
+    for ip4p in [false, true] {
+        let fingerprint = stack_fingerprint(outbound, ip4p);
+        forget_carrier(&fingerprint);
+        l3::forget(&fingerprint);
+    }
 }
 
 pub fn forget_carrier(fingerprint: &str) {
@@ -963,7 +967,7 @@ pub async fn connect_carrier(
     outbound: &WireguardOutbound,
     timeout: Duration,
 ) -> Result<Arc<WireguardCarrier>, WireguardError> {
-    let fingerprint = stack_fingerprint(outbound);
+    let fingerprint = stack_fingerprint(outbound, super::experimental().dialer_ip4p_convert);
     if let Some(carrier) = lookup_carrier(&fingerprint) {
         return Ok(carrier);
     }

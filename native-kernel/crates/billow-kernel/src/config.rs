@@ -1188,6 +1188,12 @@ impl Default for ResourceHttp {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ExperimentalConfig {
+    pub(crate) quic_socket: crate::outbound::quic::SocketOptions,
+    pub(crate) dialer_ip4p_convert: bool,
+}
+
 /// Parsed, validated configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
@@ -1203,7 +1209,7 @@ pub struct Config {
     pub(crate) extra_inbounds: Vec<extra_inbound::ExtraInbound>,
     pub(crate) inbound_admission: InboundAdmission,
     pub(crate) inbound_tcp: crate::inbound_tcp::Options,
-    pub(crate) quic_socket: crate::outbound::quic::SocketOptions,
+    pub(crate) experimental: ExperimentalConfig,
     /// Retained for API compatibility. Each standard port now binds independently.
     pub port_rebound_from: Option<u16>,
     pub mode: Option<String>,
@@ -1867,7 +1873,7 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
     let mut allow_lan: Option<bool> = None;
     let mut inbound_admission = InboundAdmission::default();
     let mut inbound_tcp = crate::inbound_tcp::Options::default();
-    let mut quic_socket = crate::outbound::quic::SocketOptions::default();
+    let mut experimental = ExperimentalConfig::default();
     let mut bind: Option<String> = None;
     let mut mode = None;
     let mut unified_delay = false;
@@ -1993,7 +1999,7 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
             "proxy-providers" => proxy_providers_value = Some(value),
             "proxy-groups" => proxy_groups_value = Some(value),
             "profile" => profile = parse_profile(value, path, &mut warnings)?,
-            "experimental" => quic_socket = parse_experimental(value, path)?,
+            "experimental" => experimental = parse_experimental(value, path)?,
             "sub-rules" => sub_rules_value = Some(value),
             "geodata-mode" => geodata_mode = parse_bool(value, path, key)?,
             "geodata-loader" => {
@@ -2305,7 +2311,7 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
         extra_inbounds: extra_inbound::parse(listener_configs, tunnel_configs, &context)?,
         inbound_admission,
         inbound_tcp,
-        quic_socket,
+        experimental,
         port_rebound_from: None,
         mode,
         unified_delay,
@@ -3252,8 +3258,8 @@ fn parse_profile(
 fn parse_experimental(
     value: &serde_yaml::Value,
     path: &str,
-) -> Result<crate::outbound::quic::SocketOptions, ConfigError> {
-    let mut options = crate::outbound::quic::SocketOptions::default();
+) -> Result<ExperimentalConfig, ConfigError> {
+    let mut options = ExperimentalConfig::default();
     if value.is_null() {
         return Ok(options);
     }
@@ -3269,16 +3275,13 @@ fn parse_experimental(
         }
         match key {
             "quic-go-disable-gso" => {
-                options.disable_gso = parse_bool(item, path, "experimental.quic-go-disable-gso")?;
+                options.quic_socket.disable_gso = parse_bool(item, path, "experimental.quic-go-disable-gso")?;
             }
             "quic-go-disable-ecn" => {
-                options.disable_ecn = parse_bool(item, path, "experimental.quic-go-disable-ecn")?;
+                options.quic_socket.disable_ecn = parse_bool(item, path, "experimental.quic-go-disable-ecn")?;
             }
             "dialer-ip4p-convert" => {
-                let field = "experimental.dialer-ip4p-convert";
-                if parse_bool(item, path, field)? {
-                    return Err(ConfigError::Unsupported(format!("{path}: {field}")));
-                }
+                options.dialer_ip4p_convert = parse_bool(item, path, "experimental.dialer-ip4p-convert")?;
             }
             // Mihomo decodes fingerprints but does not use them.
             "fingerprints" if !item.is_sequence() => {

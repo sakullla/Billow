@@ -636,10 +636,11 @@ fn resolve(server: &str, port: u16) -> Result<SocketAddr, OpenVpnError> {
 
 /// Registry key of one configured OpenVPN outbound. Certificate/key material
 /// is part of the key and is never printed (only the digest).
-pub(crate) fn stack_fingerprint(option: &OpenVpnOutbound) -> String {
+fn stack_fingerprint(option: &OpenVpnOutbound, ip4p: bool) -> String {
     let mut parts = vec![
         option.server.clone(),
         option.port.to_string(),
+        ip4p.to_string(),
         option.proto.clone(),
         option.cipher.clone(),
         option.data_ciphers.join(":"),
@@ -690,7 +691,7 @@ pub async fn connect_stack(
 ) -> Result<Arc<crate::outbound::l3::Stack>, OpenVpnError> {
     use crate::outbound::l3;
 
-    let fingerprint = stack_fingerprint(option);
+    let fingerprint = stack_fingerprint(option, super::experimental().dialer_ip4p_convert);
     if let Some(stack) = l3::lookup(&fingerprint) {
         return Ok(stack);
     }
@@ -711,6 +712,9 @@ pub async fn connect_stack(
             std::io::Error::new(std::io::ErrorKind::NotFound, "resolved to no address"),
         )
     })?;
+    let ip_version = super::current_dialer().map_or(Default::default(), |options| options.ip_version);
+    let address = super::socket_dial_address(address, ip_version)
+        .map_err(|error| OpenVpnError::Connect(address.to_string(), error))?;
     let mtu = if option.mtu == 0 { 1500 } else { option.mtu as usize };
     let option_for_thread = option.clone();
     let ping = option.ping;
@@ -883,7 +887,9 @@ fn run_datapath(
 /// away and exits. This is not wired into engine reload/close yet (the idle
 /// reaper is the automatic path).
 pub fn forget(option: &OpenVpnOutbound) {
-    crate::outbound::l3::forget(&stack_fingerprint(option));
+    for ip4p in [false, true] {
+        crate::outbound::l3::forget(&stack_fingerprint(option, ip4p));
+    }
 }
 
 fn dial_error(error: OpenVpnError) -> crate::outbound::DialError {

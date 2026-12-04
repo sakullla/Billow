@@ -58,11 +58,7 @@ impl Default for SocketOptions {
 
 impl SocketOptions {
     fn current() -> Self {
-        super::EGRESS
-            .try_with(|defaults| defaults.as_ref().map(|defaults| defaults.quic_socket))
-            .ok()
-            .flatten()
-            .unwrap_or_default()
+        super::experimental().quic_socket
     }
 
     fn apply(self, socket: Arc<dyn AsyncUdpSocket>) -> Arc<dyn AsyncUdpSocket> {
@@ -144,6 +140,7 @@ pub(super) struct DialRoute {
     dialer: DialerOptions,
     ipv6: bool,
     socket_options: SocketOptions,
+    dialer_ip4p_convert: bool,
     hops: Vec<u64>,
     roots: Arc<rustls::RootCertStore>,
 }
@@ -161,10 +158,12 @@ impl DialRoute {
         let ipv6 = PROXY_DNS
             .try_with(|dns| dial_ipv6(Some(dns)))
             .unwrap_or_else(|_| dial_ipv6(None));
+        let experimental = super::experimental();
         Self {
             dialer,
             ipv6,
-            socket_options: SocketOptions::current(),
+            socket_options: experimental.quic_socket,
+            dialer_ip4p_convert: experimental.dialer_ip4p_convert,
             hops: hops.iter().map(|proxy| proxy.instance_id()).collect(),
             roots: Arc::clone(tls.trust_store()),
         }
@@ -175,6 +174,7 @@ impl DialRoute {
             && self.dialer == other.dialer
             && self.ipv6 == other.ipv6
             && self.socket_options == other.socket_options
+            && self.dialer_ip4p_convert == other.dialer_ip4p_convert
             && self.hops == other.hops
     }
 }
@@ -297,6 +297,8 @@ pub enum CongestionController {
 /// handshake/transport behaviour are carried here.
 #[derive(Debug, Clone)]
 pub struct QuicOptions {
+    /// Endpoints resolved by the system dialer use the configured IP4P policy.
+    pub(crate) convert_ip4p: bool,
     /// ALPN protocols; a QUIC handshake requires at least one.
     pub alpn: Vec<String>,
     /// QUIC idle timeout; `None` keeps quinn's default (30 s).
@@ -348,6 +350,7 @@ pub struct QuicOptions {
 impl QuicOptions {
     pub fn new(alpn: Vec<String>) -> QuicOptions {
         QuicOptions {
+            convert_ip4p: true,
             alpn,
             max_idle_timeout: Some(Duration::from_secs(30)),
             keep_alive: None,
@@ -847,6 +850,10 @@ impl HopConfig {
         *self.ports.choose(&mut rand::thread_rng()).expect("nonempty port pool")
     }
 
+    fn changes_port(&self, first_port: u16) -> bool {
+        !self.replace_socket && (self.ports.len() > 1 || !self.ports.contains(&first_port))
+    }
+
     fn next_interval(&self) -> Duration {
         if self.interval_max <= self.interval {
             return self.interval;
@@ -864,6 +871,7 @@ impl HopConfig {
 #[derive(Debug)]
 struct HopState {
     ports: Arc<[u16]>,
+    first_port: u16,
     port: Arc<AtomicU16>,
     timer: Option<tokio::task::JoinHandle<()>>,
 }
@@ -871,7 +879,7 @@ struct HopState {
 impl HopState {
     fn new(policy: &HopConfig, first_port: u16) -> Self {
         let port = Arc::new(AtomicU16::new(first_port));
-        let timer = (!policy.replace_socket && policy.ports.len() > 1).then(|| {
+        let timer = policy.changes_port(first_port).then(|| {
             let policy = policy.clone();
             let port = port.clone();
             tokio::spawn(async move {
@@ -883,6 +891,7 @@ impl HopState {
         });
         Self {
             ports: policy.ports.clone(),
+            first_port,
             port,
             timer,
         }
@@ -923,7 +932,8 @@ impl std::fmt::Debug for LayeredSocket {
 impl LayeredSocket {
     fn accepts(&self, from: SocketAddr) -> bool {
         self.hop.as_ref().is_none_or(|hop| {
-            from.ip() == self.base.ip() && hop.ports.binary_search(&from.port()).is_ok()
+            from.ip() == self.base.ip()
+                && (from.port() == hop.first_port || hop.ports.binary_search(&from.port()).is_ok())
         })
     }
 
@@ -1677,12 +1687,11 @@ async fn connect_crypto_via(
         return connect_with_crypto(server, address, port, settings, options, timeout, crypto)
             .await;
     };
-    let target = super::with_dialer(last.dialer.clone(), super::resolve(address, port)).await?;
+    let resolved = super::with_dialer(last.dialer.clone(), super::resolve(address, port)).await?;
+    let (target, wire_port) = quic_dial_addresses(resolved, options);
     let mut wire_peer = target;
-    let changing_port = options.hop.as_ref().is_some_and(|hop| {
-        wire_peer.set_port(hop.choose_port());
-        !hop.replace_socket && hop.ports.len() > 1
-    });
+    wire_peer.set_port(wire_port);
+    let changing_port = options.hop.as_ref().is_some_and(|hop| hop.changes_port(wire_port));
     let socket = relayed_socket(wire_peer, hops, timeout, tls, changing_port).await?;
     Box::pin(connect_with_async_socket(
         socket, target, server, settings, options, timeout, crypto, wire_peer.port(),
@@ -1814,10 +1823,25 @@ async fn connect_with_crypto(
     timeout: Duration,
     crypto: Arc<dyn quinn::crypto::ClientConfig>,
 ) -> Result<(Connection, Endpoint), DialError> {
-    let target = super::resolve(address, port).await?;
+    let resolved = super::resolve(address, port).await?;
+    let (target, wire_port) = quic_dial_addresses(resolved, options);
     let dialer = super::current_dialer().unwrap_or_default();
     let socket = direct_socket(target, &dialer)?;
-    connect_with_socket(socket, target, server, settings, options, timeout, crypto).await
+    connect_with_socket(socket, target, wire_port, server, settings, options, timeout, crypto).await
+}
+
+fn quic_dial_addresses(resolved: SocketAddr, options: &QuicOptions) -> (SocketAddr, u16) {
+    let target = if options.convert_ip4p {
+        super::convert_ip4p(resolved)
+    } else {
+        resolved
+    };
+    // Hysteria v1 applies hopping after resolution. Hysteria2 selects an
+    // initial port before dialing, so IP4P can replace that initial port.
+    let wire_port = options.hop.as_ref()
+        .filter(|hop| target == resolved || hop.replace_socket)
+        .map_or(target.port(), HopConfig::choose_port);
+    (target, wire_port)
 }
 
 fn direct_socket(
@@ -1844,7 +1868,8 @@ pub async fn connect_over_socket(
     timeout: Duration,
 ) -> Result<(Connection, Endpoint), DialError> {
     let crypto = client_crypto(server, settings, tls, options).await?;
-    connect_with_socket(socket, target, server, settings, options, timeout, crypto).await
+    let wire_port = options.hop.as_ref().map_or(target.port(), HopConfig::choose_port);
+    connect_with_socket(socket, target, wire_port, server, settings, options, timeout, crypto).await
 }
 
 pub(super) async fn connect_over_relay(
@@ -1866,6 +1891,7 @@ pub(super) async fn connect_over_relay(
 async fn connect_with_socket(
     socket: std::net::UdpSocket,
     target: SocketAddr,
+    wire_port: u16,
     server: &str,
     settings: &TlsSettings,
     options: &QuicOptions,
@@ -1886,7 +1912,6 @@ async fn connect_with_socket(
             addr: bind.clone(),
             source,
         })?;
-    let wire_port = options.hop.as_ref().map_or(target.port(), HopConfig::choose_port);
     connect_with_async_socket(
         abstract_socket,
         target,

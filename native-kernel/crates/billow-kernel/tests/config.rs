@@ -577,7 +577,7 @@ fn unknown_top_level_keys_are_ignored_like_mihomo() {
         .expect("empty blocks load");
     assert!(!loaded.config.dns.enable);
     assert!(loaded.config.hosts.entries.is_empty());
-    assert!(err_tag("experimental: {dialer-ip4p-convert: true}\n")
+    assert!(err_tag("experimental: {dialer-ip4p-convert: []}\n")
         .contains("experimental.dialer-ip4p-convert"));
     // A custom GeoIP source overrides only that database.
     let loaded = load_config(

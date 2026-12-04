@@ -76,6 +76,42 @@ fn standard_limits() -> Limits {
 }
 
 #[tokio::test]
+async fn ip4p_converts_at_connect_time_and_follows_profile_reload() {
+    let echo = spawn_endpoint(EchoMode::Echo).await;
+    let encoded = format!("2001:0::{:x}:7f00:1", echo.port);
+    let inbound = free_port();
+    let supplied_port = if echo.port == 9 { 1 } else { 9 };
+    let authority = format!("[{encoded}]:{supplied_port}");
+    let config = |convert: bool| format!(
+        "mixed-port: {inbound}\nlog-level: silent\nexperimental: {{dialer-ip4p-convert: {convert}}}\n\
+         hosts: {{ip4p.test: '{encoded}', only-v6.test: '{encoded}'}}\n\
+         proxies: [{{name: V6, type: direct, ip-version: ipv6}}]\n\
+         rules: ['DOMAIN,ip4p.test,DIRECT', 'DOMAIN,only-v6.test,V6', 'IP-CIDR6,2001::/32,DIRECT,no-resolve', 'MATCH,REJECT']\n"
+    );
+    let (running, _) = Running::start(&config(true), Limits {
+        dial_timeout: Duration::from_secs(1),
+        ..standard_limits()
+    });
+    let (mut established, status) = http_connect(running.proxy, &authority).await.unwrap();
+    assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+    assert_eq!(echo_roundtrip_on(&mut established, b"literal").await, b"literal");
+
+    let mut by_name = socks5_connect(running.proxy, "ip4p.test", supplied_port).await.unwrap();
+    assert_eq!(echo_roundtrip_on(&mut by_name, b"resolved").await, b"resolved");
+    assert!(socks5_connect(running.proxy, "only-v6.test", supplied_port).await.is_err());
+
+    running.kernel().reload(&config(false)).unwrap();
+    let (_, status) = http_connect(running.proxy, &authority).await.unwrap();
+    assert!(status.starts_with("HTTP/1.1 502"), "{status}");
+    assert_eq!(echo_roundtrip_on(&mut established, b"still open").await, b"still open");
+
+    running.kernel().reload(&config(true)).unwrap();
+    let (mut new, status) = http_connect(running.proxy, &authority).await.unwrap();
+    assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+    assert_eq!(echo_roundtrip_on(&mut new, b"after reload").await, b"after reload");
+}
+
+#[tokio::test]
 async fn pass_markers_continue_the_correct_rule_list() {
     let endpoint = spawn_endpoint(EchoMode::Echo).await;
     let cases = [

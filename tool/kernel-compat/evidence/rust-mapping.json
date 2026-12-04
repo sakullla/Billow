@@ -430,10 +430,11 @@
     },
     "experimental": {
       "status": "partial",
-      "reason": "An empty block and the legacy fingerprints list load. The QUIC socket honors quic-go-disable-gso and quic-go-disable-ecn, with GSO available where supported and ECN disabled by default. Billow applies the new profile to fresh carriers on reload, and keeps the previous policy on established carriers. Mihomo sets process environment flags and preserves them when a later profile clears the switches.",
-      "notImplemented": ["dialer-ip4p-convert: true"],
+      "reason": "An empty block and the legacy fingerprints list load. The QUIC socket honors quic-go-disable-gso and quic-go-disable-ecn, with GSO available where supported and ECN disabled by default. Billow applies the new profile to fresh carriers on reload, and keeps the previous policy on established carriers. Mihomo sets process environment flags and preserves them when a later profile clears the switches. The dialer-ip4p-convert option rewrites TCP dial endpoints and applicable UDP server endpoints while preserving DNS answers, rule metadata and DIRECT UDP destinations. The two engines agree on the observed TCP, DNS, Shadowsocks UDP, TUIC and Hysteria2 paths on macOS and Linux and the WireGuard peer path on macOS. Mobile and Windows runtime evidence is pending.",
+      "notImplemented": ["IP4P for tunnel-internal DNS-resolved TCP destinations in WireGuard and OpenVPN"],
       "evidence": [
         "tool/kernel-compat/evidence/2026-12-04-experimental-quic.json",
+        "tool/kernel-compat/evidence/2026-12-04-experimental-ip4p.json",
         "outbound::quic::tests::experimental_socket_options_control_loopback_udp"
       ]
     },

@@ -4129,6 +4129,10 @@ impl ExchangeContext {
         server.named_route().filter(|name| !self.route.as_ref().is_some_and(|route| route.has_named_proxy(name)))
     }
 
+    fn uses_packet_dialer(&self, server: &NameServer) -> bool {
+        self.interface_for(server).is_some() || (server.proxy.is_none() && !server.routed_by_rules())
+    }
+
     async fn stream_target<'a>(&self, server: &'a NameServer) -> Result<StreamTarget<'a>, String> {
         if let Some(name) = self.interface_for(server) {
             return Ok(StreamTarget::Interface(name, self.resolve_server_addrs(server).await?));
@@ -4215,6 +4219,7 @@ impl ExchangeContext {
         raw: &[u8],
     ) -> Result<Vec<u8>, String> {
         let route = self.packet_route(server, &server.host, addr).await?;
+        let addr = if self.uses_packet_dialer(server) { crate::outbound::convert_ip4p(addr) } else { addr };
         let mut socket = route.connect_udp(addr, &self.resolver.tls).await?;
         socket.send(raw).await.map_err(|e| format!("send UDP: {e}"))?;
         // Some relays read their framing into the caller's buffer before
@@ -4290,7 +4295,8 @@ impl ExchangeContext {
     ) -> Result<(quinn::Connection, quinn::Endpoint), String> {
         use crate::outbound::quic;
         let settings = server.tls_settings();
-        let options = quic::QuicOptions::new(vec![alpn.to_string()]);
+        let mut options = quic::QuicOptions::new(vec![alpn.to_string()]);
+        options.convert_ip4p = self.uses_packet_dialer(server);
         // Mihomo probes the configured name first. The QUIC socket is routed
         // separately using the numeric remote address returned by that probe.
         if server.routed_by_rules() || server.named_route().is_some() {
