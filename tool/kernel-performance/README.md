@@ -44,7 +44,11 @@ sudo unshare -n python3 tool/kernel-performance/tls-wan.py <Billow候选> <Rust-
 
 脚本在独立网络命名空间用 `tc netem` 对节点 TCP 连接的两个方向分别限速到 24 Mbit/s，比较 2 ms RTT、200 ms RTT、叠加单向 20 ms 抖动及 0.2% 随机丢包。短时断流场景在首个响应块到达后双向丢包 1.2 秒。每轮走 HTTP CONNECT 并验证源站 TLS，下载 8 MiB 后按 SHA-256 校验，同时记录并发 1 KiB 请求的首字节耗时、节点转发记录、RSS、CPU 时间和文件描述符。该采集按需执行。
 
-2026-12-04 的 Linux arm64 候选在四种网络条件下完成 20 次大下载和 160 次短请求，全部通过载荷校验。两个协议各经历一次 1.2 秒断流，恢复后首个成功短请求分别耗时 0.827 秒和 0.834 秒。200 ms RTT 无丢包时，Reality + Vision 的候选下载耗时为 4.68–8.25 秒，Mihomo 为 4.70–8.48 秒。需要增加配对样本判断中位数差异。 [逐轮记录](evidence/2026-12-04-reality-anytls-wan.json)
+2026-12-04 的 Linux arm64 候选在四种网络条件下完成 20 次大下载和 160 次短请求，全部通过载荷校验。两个协议各经历一次 1.2 秒断流，恢复后首个成功短请求分别耗时 0.827 秒和 0.834 秒。200 ms RTT 无丢包时，Reality + Vision 的候选下载耗时为 4.68–8.25 秒，Mihomo 为 4.70–8.48 秒。 [逐轮记录](evidence/2026-12-04-reality-anytls-wan.json)
+
+12-05 用 `--rounds 8 --protocols reality-vision --profiles high-rtt` 再做八组交替对照。200 ms RTT、每方向 24 Mbit/s、无配置丢包时，Billow 和 Mihomo 的 8 MiB 下载有效吞吐中位数分别为 1.694 和 1.687 MiB/s，并行短请求首字节 P95 分别为 2.279 和 2.181 秒。两侧各 8 次下载、64 次短请求均通过校验。 [复测数据](evidence/2026-12-05-reality-rtt-followup.json)
+
+AnyTLS 复用故障实验只丢弃一条已缓存 TCP 连接双向的包，节点仍能接收新连接。旧 Billow 等到客户端 12 秒超时，旧连接仍在。修复版在 3.01 秒结束受影响的请求并回收旧连接，后续请求通过新连接完成并通过载荷校验。连续六轮资源回收对照中，本地 FIN 修复前有两轮分别耗时 33.99 秒和 35.07 秒，修复后六轮均在 6.71–11.33 秒内清空连接并回到初始文件描述符数。修复后 1,440 个请求有两次在源站 TLS 握手阶段提前结束。 [复用与回收记录](evidence/2026-12-05-anytls-reuse-recovery.json)
 
 ## Windows x64 实测基线
 

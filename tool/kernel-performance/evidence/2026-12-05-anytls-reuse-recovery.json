@@ -1,0 +1,898 @@
+{
+  "platform": "Linux arm64 in Colima VZ on Apple M3",
+  "beforeBillowCommit": "1338e98fce27cd3e1ef0afbc65a691a0d845265c",
+  "ackWatchCommit": "561b6393b9b518b8bda0424f38b3fd0f8e7fd251",
+  "localFinReadCloseCommit": "9d6bbd1dad2516ce923154377c0520cab0ed5b6a",
+  "build": "Linux arm64 rustc 1.100.1; cargo build --locked --release -p billow-kernel-cli --features desktop-tun",
+  "reference": "Mihomo v1.19.34",
+  "receipt": "Exact response SHA-256 and an origin request receipt",
+  "recoveryMethod": "Use certificate-verified HTTPS through HTTP CONNECT, with a Mihomo v2 AnyTLS server. Warm and identify one idle carrier, drop 100% of packets for only its TCP port pair in both directions using tc flower and netem inside a private network namespace, leave the listener reachable for new connections, then send two sequential requests. The client stops waiting after 12 seconds.",
+  "burstMethod": "Use the same HTTPS request in 30 waves of eight parallel requests, configuring idle-session-timeout and idle-session-check-interval to six seconds. Check established node TCP sockets and process FDs after up to 13.5 seconds idle. Follow up on the Billow builds using a local controller to also count logical connections for up to 45 seconds.",
+  "before": {
+    "billow-alpn": {
+      "stalePort": 39238,
+      "affected": {
+        "ttfbMs": null,
+        "maxBodyReadGapMs": null,
+        "status": null,
+        "error": "TimeoutError: _ssl.c:983: The handshake operation timed out",
+        "seconds": 12.007059482999999,
+        "requestedBytes": 1312,
+        "receivedBytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "originReceived": false,
+        "verified": false
+      },
+      "next": {
+        "ttfbMs": 8.019925999995792,
+        "maxBodyReadGapMs": 0.03654200000369201,
+        "status": 200,
+        "error": null,
+        "seconds": 0.008130760000000237,
+        "requestedBytes": 1312,
+        "receivedBytes": 1312,
+        "sha256": "d8a5483240abfbfa51771a62afa36fd33a4a84bf2c76dcdeee7cf573ac9cd2f4",
+        "originReceived": true,
+        "verified": true
+      },
+      "remainingPorts": [
+        59314,
+        39238
+      ],
+      "droppedPackets": 8,
+      "sha256": "b66b8cd156a7eb01af048fff12a9b5ea1db7144a624871ce7e7ab3adc1e3c481",
+      "staleCarrierStillEstablished": true
+    },
+    "mihomo": {
+      "stalePort": 59326,
+      "affected": {
+        "ttfbMs": null,
+        "maxBodyReadGapMs": null,
+        "status": null,
+        "error": "SSLEOFError: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1000)",
+        "seconds": 3.0115476439999966,
+        "requestedBytes": 1312,
+        "receivedBytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "originReceived": false,
+        "verified": false
+      },
+      "next": {
+        "ttfbMs": 7.843216000004816,
+        "maxBodyReadGapMs": 0.04245799999580413,
+        "status": 200,
+        "error": null,
+        "seconds": 0.007979258000005984,
+        "requestedBytes": 1312,
+        "receivedBytes": 1312,
+        "sha256": "d8a5483240abfbfa51771a62afa36fd33a4a84bf2c76dcdeee7cf573ac9cd2f4",
+        "originReceived": true,
+        "verified": true
+      },
+      "remainingPorts": [
+        59782
+      ],
+      "droppedPackets": 8,
+      "sha256": "022da41e03ce70641a2f50c485b4f69ade8f1c7aeeece2cf1ec45c614a029441",
+      "staleCarrierStillEstablished": false
+    }
+  },
+  "afterAckWatch": {
+    "billow-ack-watch": {
+      "stalePort": 44096,
+      "affected": {
+        "ttfbMs": null,
+        "maxBodyReadGapMs": null,
+        "status": null,
+        "error": "SSLEOFError: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1000)",
+        "seconds": 3.0124879180000335,
+        "requestedBytes": 1312,
+        "receivedBytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "originReceived": false,
+        "verified": false
+      },
+      "next": {
+        "ttfbMs": 9.28449999997838,
+        "maxBodyReadGapMs": 0.036375000036059646,
+        "status": 200,
+        "error": null,
+        "seconds": 0.009401833000026727,
+        "requestedBytes": 1312,
+        "receivedBytes": 1312,
+        "sha256": "d8a5483240abfbfa51771a62afa36fd33a4a84bf2c76dcdeee7cf573ac9cd2f4",
+        "originReceived": true,
+        "verified": true
+      },
+      "remainingPorts": [
+        57626
+      ],
+      "droppedPackets": 7,
+      "sha256": "b52ba3e71232080fea39cbd94b32b7099ebbcc76af93ada78a10c791ab8d0850",
+      "staleCarrierStillEstablished": false
+    },
+    "billow-alpn": {
+      "stalePort": 57636,
+      "affected": {
+        "ttfbMs": null,
+        "maxBodyReadGapMs": null,
+        "status": null,
+        "error": "TimeoutError: _ssl.c:983: The handshake operation timed out",
+        "seconds": 12.020120588999987,
+        "requestedBytes": 1312,
+        "receivedBytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "originReceived": false,
+        "verified": false
+      },
+      "next": {
+        "ttfbMs": 8.95762499999364,
+        "maxBodyReadGapMs": 0.031291000027522387,
+        "status": 200,
+        "error": null,
+        "seconds": 0.009117790999994213,
+        "requestedBytes": 1312,
+        "receivedBytes": 1312,
+        "sha256": "d8a5483240abfbfa51771a62afa36fd33a4a84bf2c76dcdeee7cf573ac9cd2f4",
+        "originReceived": true,
+        "verified": true
+      },
+      "remainingPorts": [
+        35916,
+        57636
+      ],
+      "droppedPackets": 8,
+      "sha256": "b66b8cd156a7eb01af048fff12a9b5ea1db7144a624871ce7e7ab3adc1e3c481",
+      "staleCarrierStillEstablished": true
+    },
+    "mihomo": {
+      "stalePort": 35932,
+      "affected": {
+        "ttfbMs": null,
+        "maxBodyReadGapMs": null,
+        "status": null,
+        "error": "SSLEOFError: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1000)",
+        "seconds": 3.006835418000037,
+        "requestedBytes": 1312,
+        "receivedBytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "originReceived": false,
+        "verified": false
+      },
+      "next": {
+        "ttfbMs": 7.243000000016764,
+        "maxBodyReadGapMs": 0.03375000000005457,
+        "status": 200,
+        "error": null,
+        "seconds": 0.007368874999997388,
+        "requestedBytes": 1312,
+        "receivedBytes": 1312,
+        "sha256": "d8a5483240abfbfa51771a62afa36fd33a4a84bf2c76dcdeee7cf573ac9cd2f4",
+        "originReceived": true,
+        "verified": true
+      },
+      "remainingPorts": [
+        35946
+      ],
+      "droppedPackets": 8,
+      "sha256": "022da41e03ce70641a2f50c485b4f69ade8f1c7aeeece2cf1ec45c614a029441",
+      "staleCarrierStillEstablished": false
+    }
+  },
+  "afterLocalFinFix": {
+    "billow-fin-close": {
+      "stalePort": 58686,
+      "affected": {
+        "ttfbMs": null,
+        "maxBodyReadGapMs": null,
+        "status": null,
+        "error": "SSLEOFError: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1000)",
+        "seconds": 3.0053255379999655,
+        "requestedBytes": 1312,
+        "receivedBytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "originReceived": false,
+        "verified": false
+      },
+      "next": {
+        "ttfbMs": 6.750748999934331,
+        "maxBodyReadGapMs": 0.0316410000777978,
+        "status": 200,
+        "error": null,
+        "seconds": 0.006880022000018471,
+        "requestedBytes": 1312,
+        "receivedBytes": 1312,
+        "sha256": "d8a5483240abfbfa51771a62afa36fd33a4a84bf2c76dcdeee7cf573ac9cd2f4",
+        "originReceived": true,
+        "verified": true
+      },
+      "remainingPorts": [
+        58692
+      ],
+      "droppedPackets": 7,
+      "sha256": "2ebb0ccc8f8c538bfe4287b806ec4ad248a081539fc5a40467027089c09882d9",
+      "staleCarrierStillEstablished": false
+    }
+  },
+  "repeatedSameProcess": {
+    "method": "Six consecutive 240-request cycles per build without restarting the process, using the same idle and controller settings. Wait up to 50 seconds per cycle for zero logical connections and zero established node TCP carriers.",
+    "beforeLocalFinFix": {
+      "samples": [
+        {
+          "cycle": 1,
+          "verified": 240,
+          "start": {
+            "rssBytes": 12472320,
+            "peakRssBytes": 12472320,
+            "cpuSeconds": 0.0,
+            "openFds": 17
+          },
+          "reclaimed": {
+            "rssBytes": 15736832,
+            "peakRssBytes": 15765504,
+            "cpuSeconds": 0.09,
+            "openFds": 17
+          },
+          "idleCheckpoints": [
+            {
+              "seconds": 0.003,
+              "active": 1,
+              "tcpCarriers": 9,
+              "openFds": 27,
+              "rssBytes": 15671296
+            },
+            {
+              "seconds": 8.764,
+              "active": 1,
+              "tcpCarriers": 1,
+              "openFds": 19,
+              "rssBytes": 15826944
+            },
+            {
+              "seconds": 27.806,
+              "active": 0,
+              "tcpCarriers": 1,
+              "openFds": 18,
+              "rssBytes": 15736832
+            },
+            {
+              "seconds": 33.992,
+              "active": 0,
+              "tcpCarriers": 0,
+              "openFds": 17,
+              "rssBytes": 15736832
+            }
+          ],
+          "failures": []
+        },
+        {
+          "cycle": 2,
+          "verified": 240,
+          "start": {
+            "rssBytes": 15736832,
+            "peakRssBytes": 15765504,
+            "cpuSeconds": 0.09,
+            "openFds": 17
+          },
+          "reclaimed": {
+            "rssBytes": 15806464,
+            "peakRssBytes": 15896576,
+            "cpuSeconds": 0.15,
+            "openFds": 17
+          },
+          "idleCheckpoints": [
+            {
+              "seconds": 0.004,
+              "active": 0,
+              "tcpCarriers": 8,
+              "openFds": 25,
+              "rssBytes": 15806464
+            },
+            {
+              "seconds": 7.733,
+              "active": 0,
+              "tcpCarriers": 0,
+              "openFds": 17,
+              "rssBytes": 15806464
+            }
+          ],
+          "failures": []
+        },
+        {
+          "cycle": 3,
+          "verified": 240,
+          "start": {
+            "rssBytes": 15806464,
+            "peakRssBytes": 15896576,
+            "cpuSeconds": 0.15,
+            "openFds": 17
+          },
+          "reclaimed": {
+            "rssBytes": 15962112,
+            "peakRssBytes": 15994880,
+            "cpuSeconds": 0.21,
+            "openFds": 17
+          },
+          "idleCheckpoints": [
+            {
+              "seconds": 0.004,
+              "active": 0,
+              "tcpCarriers": 8,
+              "openFds": 25,
+              "rssBytes": 15962112
+            },
+            {
+              "seconds": 7.739,
+              "active": 0,
+              "tcpCarriers": 0,
+              "openFds": 17,
+              "rssBytes": 15962112
+            }
+          ],
+          "failures": []
+        },
+        {
+          "cycle": 4,
+          "verified": 240,
+          "start": {
+            "rssBytes": 15962112,
+            "peakRssBytes": 15994880,
+            "cpuSeconds": 0.21,
+            "openFds": 17
+          },
+          "reclaimed": {
+            "rssBytes": 15949824,
+            "peakRssBytes": 15994880,
+            "cpuSeconds": 0.27,
+            "openFds": 17
+          },
+          "idleCheckpoints": [
+            {
+              "seconds": 0.006,
+              "active": 0,
+              "tcpCarriers": 8,
+              "openFds": 25,
+              "rssBytes": 15949824
+            },
+            {
+              "seconds": 7.735,
+              "active": 0,
+              "tcpCarriers": 0,
+              "openFds": 17,
+              "rssBytes": 15949824
+            }
+          ],
+          "failures": []
+        },
+        {
+          "cycle": 5,
+          "verified": 239,
+          "start": {
+            "rssBytes": 15949824,
+            "peakRssBytes": 15994880,
+            "cpuSeconds": 0.27,
+            "openFds": 17
+          },
+          "reclaimed": {
+            "rssBytes": 15962112,
+            "peakRssBytes": 15994880,
+            "cpuSeconds": 0.32,
+            "openFds": 17
+          },
+          "idleCheckpoints": [
+            {
+              "seconds": 0.001,
+              "active": 0,
+              "tcpCarriers": 8,
+              "openFds": 25,
+              "rssBytes": 15962112
+            },
+            {
+              "seconds": 7.721,
+              "active": 0,
+              "tcpCarriers": 0,
+              "openFds": 17,
+              "rssBytes": 15962112
+            }
+          ],
+          "failures": []
+        },
+        {
+          "cycle": 6,
+          "verified": 240,
+          "start": {
+            "rssBytes": 15962112,
+            "peakRssBytes": 15994880,
+            "cpuSeconds": 0.32,
+            "openFds": 17
+          },
+          "reclaimed": {
+            "rssBytes": 15978496,
+            "peakRssBytes": 15994880,
+            "cpuSeconds": 0.42,
+            "openFds": 17
+          },
+          "idleCheckpoints": [
+            {
+              "seconds": 0.001,
+              "active": 1,
+              "tcpCarriers": 9,
+              "openFds": 27,
+              "rssBytes": 16048128
+            },
+            {
+              "seconds": 9.794,
+              "active": 1,
+              "tcpCarriers": 1,
+              "openFds": 19,
+              "rssBytes": 16052224
+            },
+            {
+              "seconds": 28.879,
+              "active": 0,
+              "tcpCarriers": 1,
+              "openFds": 18,
+              "rssBytes": 15978496
+            },
+            {
+              "seconds": 35.069,
+              "active": 0,
+              "tcpCarriers": 0,
+              "openFds": 17,
+              "rssBytes": 15978496
+            }
+          ],
+          "failures": []
+        }
+      ],
+      "sha256": "b52ba3e71232080fea39cbd94b32b7099ebbcc76af93ada78a10c791ab8d0850"
+    },
+    "afterLocalFinFix": {
+      "samples": [
+        {
+          "cycle": 1,
+          "verified": 240,
+          "start": {
+            "rssBytes": 12816384,
+            "peakRssBytes": 12816384,
+            "cpuSeconds": 0.0,
+            "openFds": 17
+          },
+          "reclaimed": {
+            "rssBytes": 15958016,
+            "peakRssBytes": 15958016,
+            "cpuSeconds": 0.06,
+            "openFds": 17
+          },
+          "idleCheckpoints": [
+            {
+              "seconds": 0.004,
+              "active": 0,
+              "tcpCarriers": 8,
+              "openFds": 25,
+              "rssBytes": 15810560
+            },
+            {
+              "seconds": 8.706,
+              "active": 0,
+              "tcpCarriers": 0,
+              "openFds": 17,
+              "rssBytes": 15958016
+            }
+          ],
+          "failures": []
+        },
+        {
+          "cycle": 2,
+          "verified": 240,
+          "start": {
+            "rssBytes": 15958016,
+            "peakRssBytes": 15958016,
+            "cpuSeconds": 0.06,
+            "openFds": 17
+          },
+          "reclaimed": {
+            "rssBytes": 16015360,
+            "peakRssBytes": 16015360,
+            "cpuSeconds": 0.13,
+            "openFds": 17
+          },
+          "idleCheckpoints": [
+            {
+              "seconds": 0.003,
+              "active": 0,
+              "tcpCarriers": 8,
+              "openFds": 25,
+              "rssBytes": 16015360
+            },
+            {
+              "seconds": 11.333,
+              "active": 0,
+              "tcpCarriers": 0,
+              "openFds": 17,
+              "rssBytes": 16015360
+            }
+          ],
+          "failures": []
+        },
+        {
+          "cycle": 3,
+          "verified": 240,
+          "start": {
+            "rssBytes": 16015360,
+            "peakRssBytes": 16015360,
+            "cpuSeconds": 0.13,
+            "openFds": 17
+          },
+          "reclaimed": {
+            "rssBytes": 16056320,
+            "peakRssBytes": 16056320,
+            "cpuSeconds": 0.19,
+            "openFds": 17
+          },
+          "idleCheckpoints": [
+            {
+              "seconds": 0.002,
+              "active": 0,
+              "tcpCarriers": 8,
+              "openFds": 25,
+              "rssBytes": 16056320
+            },
+            {
+              "seconds": 7.737,
+              "active": 0,
+              "tcpCarriers": 0,
+              "openFds": 17,
+              "rssBytes": 16056320
+            }
+          ],
+          "failures": []
+        },
+        {
+          "cycle": 4,
+          "verified": 240,
+          "start": {
+            "rssBytes": 16056320,
+            "peakRssBytes": 16056320,
+            "cpuSeconds": 0.19,
+            "openFds": 17
+          },
+          "reclaimed": {
+            "rssBytes": 16072704,
+            "peakRssBytes": 16072704,
+            "cpuSeconds": 0.26,
+            "openFds": 17
+          },
+          "idleCheckpoints": [
+            {
+              "seconds": 0.004,
+              "active": 0,
+              "tcpCarriers": 8,
+              "openFds": 25,
+              "rssBytes": 16072704
+            },
+            {
+              "seconds": 7.738,
+              "active": 0,
+              "tcpCarriers": 0,
+              "openFds": 17,
+              "rssBytes": 16072704
+            }
+          ],
+          "failures": []
+        },
+        {
+          "cycle": 5,
+          "verified": 240,
+          "start": {
+            "rssBytes": 16072704,
+            "peakRssBytes": 16072704,
+            "cpuSeconds": 0.26,
+            "openFds": 17
+          },
+          "reclaimed": {
+            "rssBytes": 16113664,
+            "peakRssBytes": 16113664,
+            "cpuSeconds": 0.32,
+            "openFds": 17
+          },
+          "idleCheckpoints": [
+            {
+              "seconds": 0.003,
+              "active": 0,
+              "tcpCarriers": 8,
+              "openFds": 25,
+              "rssBytes": 16113664
+            },
+            {
+              "seconds": 6.708,
+              "active": 0,
+              "tcpCarriers": 0,
+              "openFds": 17,
+              "rssBytes": 16113664
+            }
+          ],
+          "failures": []
+        },
+        {
+          "cycle": 6,
+          "verified": 238,
+          "start": {
+            "rssBytes": 16113664,
+            "peakRssBytes": 16113664,
+            "cpuSeconds": 0.32,
+            "openFds": 17
+          },
+          "reclaimed": {
+            "rssBytes": 16130048,
+            "peakRssBytes": 16130048,
+            "cpuSeconds": 0.39,
+            "openFds": 17
+          },
+          "idleCheckpoints": [
+            {
+              "seconds": 0.007,
+              "active": 0,
+              "tcpCarriers": 8,
+              "openFds": 25,
+              "rssBytes": 16130048
+            },
+            {
+              "seconds": 6.727,
+              "active": 0,
+              "tcpCarriers": 0,
+              "openFds": 17,
+              "rssBytes": 16130048
+            }
+          ],
+          "failures": [
+            {
+              "ttfbMs": null,
+              "maxBodyReadGapMs": null,
+              "status": null,
+              "error": "SSLEOFError: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1000)",
+              "seconds": 0.0024637730000449665,
+              "requestedBytes": 1312,
+              "receivedBytes": 0,
+              "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "originReceived": false,
+              "verified": false
+            },
+            {
+              "ttfbMs": null,
+              "maxBodyReadGapMs": null,
+              "status": null,
+              "error": "SSLEOFError: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1000)",
+              "seconds": 0.0011058860000048298,
+              "requestedBytes": 1312,
+              "receivedBytes": 0,
+              "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "originReceived": false,
+              "verified": false
+            }
+          ]
+        }
+      ],
+      "sha256": "2ebb0ccc8f8c538bfe4287b806ec4ad248a081539fc5a40467027089c09882d9"
+    }
+  },
+  "localVerification": {
+    "nativeLib": "331 passed, 1 ignored",
+    "pinnedAnyTls": "12 passed",
+    "iOS": "aarch64-apple-ios with ios-vpn checked"
+  },
+  "burstSamples": {
+    "billow-ack-watch": {"start":{"rssBytes":12419072,"peakRssBytes":12419072,"cpuSeconds":0.0,"openFds":16},"reclaimed":{"rssBytes":15462400,"peakRssBytes":15462400,"cpuSeconds":0.05,"openFds":18},"idleCarriers":[44302],"sha256":"b52ba3e71232080fea39cbd94b32b7099ebbcc76af93ada78a10c791ab8d0850",
+      "bursts": [
+        {"verified":8,"carriers":8,"rssBytes":15118336,"peakRssBytes":15118336,"cpuSeconds":0.0,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15126528,"peakRssBytes":15126528,"cpuSeconds":0.02,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15134720,"peakRssBytes":15134720,"cpuSeconds":0.02,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15138816,"peakRssBytes":15138816,"cpuSeconds":0.02,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15138816,"peakRssBytes":15138816,"cpuSeconds":0.02,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15151104,"peakRssBytes":15151104,"cpuSeconds":0.02,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15151104,"peakRssBytes":15155200,"cpuSeconds":0.02,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15159296,"peakRssBytes":15159296,"cpuSeconds":0.02,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15159296,"peakRssBytes":15159296,"cpuSeconds":0.02,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15159296,"peakRssBytes":15159296,"cpuSeconds":0.03,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15159296,"peakRssBytes":15159296,"cpuSeconds":0.03,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15159296,"peakRssBytes":15179776,"cpuSeconds":0.03,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15159296,"peakRssBytes":15179776,"cpuSeconds":0.03,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15163392,"peakRssBytes":15179776,"cpuSeconds":0.03,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15163392,"peakRssBytes":15179776,"cpuSeconds":0.03,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15163392,"peakRssBytes":15179776,"cpuSeconds":0.04,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15163392,"peakRssBytes":15179776,"cpuSeconds":0.05,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15163392,"peakRssBytes":15187968,"cpuSeconds":0.05,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15163392,"peakRssBytes":15187968,"cpuSeconds":0.05,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15216640,"peakRssBytes":15216640,"cpuSeconds":0.05,"openFds":25},
+        {"verified":8,"carriers":9,"rssBytes":15241216,"peakRssBytes":15306752,"cpuSeconds":0.05,"openFds":26},
+        {"verified":8,"carriers":9,"rssBytes":15245312,"peakRssBytes":15306752,"cpuSeconds":0.05,"openFds":26},
+        {"verified":8,"carriers":9,"rssBytes":15245312,"peakRssBytes":15306752,"cpuSeconds":0.05,"openFds":26},
+        {"verified":8,"carriers":9,"rssBytes":15249408,"peakRssBytes":15306752,"cpuSeconds":0.05,"openFds":26},
+        {"verified":8,"carriers":9,"rssBytes":15257600,"peakRssBytes":15306752,"cpuSeconds":0.05,"openFds":26},
+        {"verified":8,"carriers":9,"rssBytes":15257600,"peakRssBytes":15306752,"cpuSeconds":0.05,"openFds":26},
+        {"verified":8,"carriers":9,"rssBytes":15257600,"peakRssBytes":15306752,"cpuSeconds":0.05,"openFds":26},
+        {"verified":8,"carriers":9,"rssBytes":15257600,"peakRssBytes":15306752,"cpuSeconds":0.05,"openFds":26},
+        {"verified":8,"carriers":9,"rssBytes":15261696,"peakRssBytes":15306752,"cpuSeconds":0.05,"openFds":26},
+        {"verified":8,"carriers":9,"rssBytes":15261696,"peakRssBytes":15306752,"cpuSeconds":0.05,"openFds":26}
+      ]
+    },
+    "billow-alpn": {"start":{"rssBytes":12750848,"peakRssBytes":12750848,"cpuSeconds":0.0,"openFds":16},"reclaimed":{"rssBytes":15638528,"peakRssBytes":15638528,"cpuSeconds":0.05,"openFds":16},"idleCarriers":[],"sha256":"b66b8cd156a7eb01af048fff12a9b5ea1db7144a624871ce7e7ab3adc1e3c481",
+      "bursts": [
+        {"verified":8,"carriers":8,"rssBytes":15183872,"peakRssBytes":15204352,"cpuSeconds":0.0,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15187968,"peakRssBytes":15204352,"cpuSeconds":0.0,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15196160,"peakRssBytes":15265792,"cpuSeconds":0.0,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15196160,"peakRssBytes":15265792,"cpuSeconds":0.0,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15204352,"peakRssBytes":15265792,"cpuSeconds":0.01,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15167488,"peakRssBytes":15286272,"cpuSeconds":0.01,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15441920,"peakRssBytes":15441920,"cpuSeconds":0.01,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15495168,"peakRssBytes":15495168,"cpuSeconds":0.01,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15503360,"peakRssBytes":15503360,"cpuSeconds":0.02,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15503360,"peakRssBytes":15503360,"cpuSeconds":0.02,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15503360,"peakRssBytes":15503360,"cpuSeconds":0.02,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15503360,"peakRssBytes":15503360,"cpuSeconds":0.02,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15503360,"peakRssBytes":15503360,"cpuSeconds":0.02,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15503360,"peakRssBytes":15503360,"cpuSeconds":0.02,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15503360,"peakRssBytes":15503360,"cpuSeconds":0.03,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15503360,"peakRssBytes":15503360,"cpuSeconds":0.03,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15503360,"peakRssBytes":15503360,"cpuSeconds":0.03,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15503360,"peakRssBytes":15503360,"cpuSeconds":0.03,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15507456,"peakRssBytes":15507456,"cpuSeconds":0.03,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15507456,"peakRssBytes":15507456,"cpuSeconds":0.03,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15507456,"peakRssBytes":15507456,"cpuSeconds":0.03,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15511552,"peakRssBytes":15511552,"cpuSeconds":0.03,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15511552,"peakRssBytes":15511552,"cpuSeconds":0.03,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15511552,"peakRssBytes":15511552,"cpuSeconds":0.03,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15437824,"peakRssBytes":15437824,"cpuSeconds":0.03,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15437824,"peakRssBytes":15437824,"cpuSeconds":0.03,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15437824,"peakRssBytes":15437824,"cpuSeconds":0.04,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15437824,"peakRssBytes":15437824,"cpuSeconds":0.04,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15437824,"peakRssBytes":15437824,"cpuSeconds":0.05,"openFds":24},
+        {"verified":8,"carriers":8,"rssBytes":15441920,"peakRssBytes":15495168,"cpuSeconds":0.05,"openFds":24}
+      ]
+    },
+    "mihomo": {"start":{"rssBytes":38461440,"peakRssBytes":38461440,"cpuSeconds":0.02,"openFds":8},"reclaimed":{"rssBytes":42561536,"peakRssBytes":42561536,"cpuSeconds":0.1,"openFds":8},"idleCarriers":[],"sha256":"022da41e03ce70641a2f50c485b4f69ade8f1c7aeeece2cf1ec45c614a029441",
+      "bursts": [
+        {"verified":8,"carriers":8,"rssBytes":40443904,"peakRssBytes":40443904,"cpuSeconds":0.03,"openFds":16},
+        {"verified":8,"carriers":8,"rssBytes":40464384,"peakRssBytes":40464384,"cpuSeconds":0.04,"openFds":16},
+        {"verified":8,"carriers":8,"rssBytes":40476672,"peakRssBytes":40476672,"cpuSeconds":0.04,"openFds":16},
+        {"verified":8,"carriers":8,"rssBytes":40484864,"peakRssBytes":40484864,"cpuSeconds":0.04,"openFds":16},
+        {"verified":8,"carriers":8,"rssBytes":40493056,"peakRssBytes":40493056,"cpuSeconds":0.04,"openFds":16},
+        {"verified":8,"carriers":8,"rssBytes":40501248,"peakRssBytes":40501248,"cpuSeconds":0.04,"openFds":16},
+        {"verified":8,"carriers":8,"rssBytes":40505344,"peakRssBytes":40505344,"cpuSeconds":0.04,"openFds":16},
+        {"verified":8,"carriers":8,"rssBytes":40505344,"peakRssBytes":40505344,"cpuSeconds":0.05,"openFds":16},
+        {"verified":8,"carriers":8,"rssBytes":40538112,"peakRssBytes":40538112,"cpuSeconds":0.05,"openFds":16},
+        {"verified":8,"carriers":8,"rssBytes":40554496,"peakRssBytes":40554496,"cpuSeconds":0.05,"openFds":16},
+        {"verified":8,"carriers":8,"rssBytes":40624128,"peakRssBytes":40624128,"cpuSeconds":0.05,"openFds":16},
+        {"verified":8,"carriers":8,"rssBytes":40689664,"peakRssBytes":40689664,"cpuSeconds":0.05,"openFds":16},
+        {"verified":8,"carriers":8,"rssBytes":40796160,"peakRssBytes":40796160,"cpuSeconds":0.06,"openFds":16},
+        {"verified":8,"carriers":8,"rssBytes":40906752,"peakRssBytes":40906752,"cpuSeconds":0.06,"openFds":16},
+        {"verified":8,"carriers":8,"rssBytes":40976384,"peakRssBytes":40976384,"cpuSeconds":0.06,"openFds":16},
+        {"verified":8,"carriers":8,"rssBytes":41123840,"peakRssBytes":41123840,"cpuSeconds":0.06,"openFds":16},
+        {"verified":8,"carriers":8,"rssBytes":41222144,"peakRssBytes":41222144,"cpuSeconds":0.06,"openFds":16},
+        {"verified":8,"carriers":8,"rssBytes":41332736,"peakRssBytes":41332736,"cpuSeconds":0.06,"openFds":16},
+        {"verified":8,"carriers":8,"rssBytes":41406464,"peakRssBytes":41406464,"cpuSeconds":0.06,"openFds":16},
+        {"verified":8,"carriers":8,"rssBytes":41529344,"peakRssBytes":41529344,"cpuSeconds":0.07,"openFds":16},
+        {"verified":8,"carriers":8,"rssBytes":41652224,"peakRssBytes":41652224,"cpuSeconds":0.07,"openFds":16},
+        {"verified":8,"carriers":8,"rssBytes":41734144,"peakRssBytes":41734144,"cpuSeconds":0.08,"openFds":16},
+        {"verified":8,"carriers":8,"rssBytes":41828352,"peakRssBytes":41828352,"cpuSeconds":0.08,"openFds":16},
+        {"verified":8,"carriers":8,"rssBytes":41885696,"peakRssBytes":41885696,"cpuSeconds":0.08,"openFds":16},
+        {"verified":8,"carriers":8,"rssBytes":41996288,"peakRssBytes":41996288,"cpuSeconds":0.08,"openFds":16},
+        {"verified":8,"carriers":8,"rssBytes":42110976,"peakRssBytes":42110976,"cpuSeconds":0.09,"openFds":16},
+        {"verified":8,"carriers":8,"rssBytes":42176512,"peakRssBytes":42176512,"cpuSeconds":0.09,"openFds":16},
+        {"verified":8,"carriers":8,"rssBytes":42283008,"peakRssBytes":42283008,"cpuSeconds":0.1,"openFds":16},
+        {"verified":8,"carriers":8,"rssBytes":42442752,"peakRssBytes":42442752,"cpuSeconds":0.1,"openFds":16},
+        {"verified":8,"carriers":8,"rssBytes":42549248,"peakRssBytes":42549248,"cpuSeconds":0.1,"openFds":16}
+      ]
+    }
+  },
+  "idleLifecycle": {
+    "billow-ack-watch": {"start":{"rssBytes":12480512,"peakRssBytes":12480512,"cpuSeconds":0.0,"openFds":17},"reclaimed":{"rssBytes":15810560,"peakRssBytes":15810560,"cpuSeconds":0.06,"openFds":17},"sha256":"b52ba3e71232080fea39cbd94b32b7099ebbcc76af93ada78a10c791ab8d0850",
+      "bursts": [
+        {"verified":8,"carriers":8,"rssBytes":15130624,"peakRssBytes":15130624,"cpuSeconds":0.01,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15093760,"peakRssBytes":15122432,"cpuSeconds":0.01,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15372288,"peakRssBytes":15372288,"cpuSeconds":0.01,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15380480,"peakRssBytes":15380480,"cpuSeconds":0.01,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15384576,"peakRssBytes":15384576,"cpuSeconds":0.01,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15392768,"peakRssBytes":15392768,"cpuSeconds":0.01,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15396864,"peakRssBytes":15396864,"cpuSeconds":0.02,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15400960,"peakRssBytes":15400960,"cpuSeconds":0.02,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15400960,"peakRssBytes":15400960,"cpuSeconds":0.02,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15400960,"peakRssBytes":15400960,"cpuSeconds":0.02,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15400960,"peakRssBytes":15400960,"cpuSeconds":0.03,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15400960,"peakRssBytes":15400960,"cpuSeconds":0.03,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15400960,"peakRssBytes":15400960,"cpuSeconds":0.03,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15405056,"peakRssBytes":15405056,"cpuSeconds":0.03,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15405056,"peakRssBytes":15405056,"cpuSeconds":0.03,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15405056,"peakRssBytes":15405056,"cpuSeconds":0.03,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15409152,"peakRssBytes":15409152,"cpuSeconds":0.03,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15458304,"peakRssBytes":15458304,"cpuSeconds":0.03,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15458304,"peakRssBytes":15458304,"cpuSeconds":0.03,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15458304,"peakRssBytes":15458304,"cpuSeconds":0.03,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15458304,"peakRssBytes":15458304,"cpuSeconds":0.04,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15437824,"peakRssBytes":15437824,"cpuSeconds":0.04,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15437824,"peakRssBytes":15437824,"cpuSeconds":0.04,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15437824,"peakRssBytes":15437824,"cpuSeconds":0.04,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15437824,"peakRssBytes":15437824,"cpuSeconds":0.05,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15437824,"peakRssBytes":15437824,"cpuSeconds":0.05,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15437824,"peakRssBytes":15437824,"cpuSeconds":0.05,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15437824,"peakRssBytes":15437824,"cpuSeconds":0.05,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15437824,"peakRssBytes":15437824,"cpuSeconds":0.05,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15437824,"peakRssBytes":15437824,"cpuSeconds":0.05,"openFds":25}
+      ],
+      "idle": [
+        {"seconds":0.005850285999997595,"active":0,"tcpCarrierPorts":[58706,58662,58684,58640,58650,58670,58694,58722],"rssBytes":15659008,"peakRssBytes":15659008,"cpuSeconds":0.05,"openFds":25},
+        {"seconds":0.5187801669999885,"active":0,"tcpCarrierPorts":[58706,58662,58684,58640,58650,58670,58694,58722],"rssBytes":15659008,"peakRssBytes":15659008,"cpuSeconds":0.05,"openFds":25},
+        {"seconds":1.0358261199999674,"active":0,"tcpCarrierPorts":[58706,58662,58684,58640,58650,58670,58694,58722],"rssBytes":15659008,"peakRssBytes":15659008,"cpuSeconds":0.05,"openFds":25},
+        {"seconds":1.555185955000013,"active":0,"tcpCarrierPorts":[58706,58662,58684,58640,58650,58670,58694,58722],"rssBytes":15659008,"peakRssBytes":15659008,"cpuSeconds":0.05,"openFds":25},
+        {"seconds":2.0741652680000016,"active":0,"tcpCarrierPorts":[58706,58662,58684,58640,58650,58670,58694,58722],"rssBytes":15659008,"peakRssBytes":15659008,"cpuSeconds":0.05,"openFds":25},
+        {"seconds":2.5932772229999728,"active":0,"tcpCarrierPorts":[58706,58662,58684,58640,58650,58670,58694,58722],"rssBytes":15659008,"peakRssBytes":15659008,"cpuSeconds":0.05,"openFds":25},
+        {"seconds":3.10630900000001,"active":0,"tcpCarrierPorts":[58706,58662,58684,58640,58650,58670,58694,58722],"rssBytes":15659008,"peakRssBytes":15659008,"cpuSeconds":0.06,"openFds":25},
+        {"seconds":3.6282744060000027,"active":0,"tcpCarrierPorts":[58706,58662,58684,58640,58650,58670,58694,58722],"rssBytes":15659008,"peakRssBytes":15659008,"cpuSeconds":0.06,"openFds":25},
+        {"seconds":4.136922044000016,"active":0,"tcpCarrierPorts":[58706,58662,58684,58640,58650,58670,58694,58722],"rssBytes":15659008,"peakRssBytes":15659008,"cpuSeconds":0.06,"openFds":25},
+        {"seconds":4.656042577999983,"active":0,"tcpCarrierPorts":[58706,58662,58684,58640,58650,58670,58694,58722],"rssBytes":15659008,"peakRssBytes":15659008,"cpuSeconds":0.06,"openFds":25},
+        {"seconds":5.168946940000012,"active":0,"tcpCarrierPorts":[58706,58662,58684,58640,58650,58670,58694,58722],"rssBytes":15659008,"peakRssBytes":15659008,"cpuSeconds":0.06,"openFds":25},
+        {"seconds":5.68864069,"active":0,"tcpCarrierPorts":[58706,58662,58684,58640,58650,58670,58694,58722],"rssBytes":15724544,"peakRssBytes":15724544,"cpuSeconds":0.06,"openFds":25},
+        {"seconds":6.203457995000008,"active":0,"tcpCarrierPorts":[58706,58662,58684,58640,58650,58670,58694,58722],"rssBytes":15724544,"peakRssBytes":15724544,"cpuSeconds":0.06,"openFds":25},
+        {"seconds":6.723066743000004,"active":0,"tcpCarrierPorts":[58706,58662,58684,58640,58650,58670,58694,58722],"rssBytes":15724544,"peakRssBytes":15724544,"cpuSeconds":0.06,"openFds":25},
+        {"seconds":7.245412812999973,"active":0,"tcpCarrierPorts":[58706,58662,58684,58640,58650,58670,58694,58722],"rssBytes":15724544,"peakRssBytes":15724544,"cpuSeconds":0.06,"openFds":25},
+        {"seconds":7.76537093799999,"active":0,"tcpCarrierPorts":[],"rssBytes":15810560,"peakRssBytes":15810560,"cpuSeconds":0.06,"openFds":17}
+      ]
+    },
+    "billow-alpn": {"start":{"rssBytes":12820480,"peakRssBytes":12820480,"cpuSeconds":0.0,"openFds":17},"reclaimed":{"rssBytes":15798272,"peakRssBytes":15798272,"cpuSeconds":0.06,"openFds":17},"sha256":"b66b8cd156a7eb01af048fff12a9b5ea1db7144a624871ce7e7ab3adc1e3c481",
+      "bursts": [
+        {"verified":8,"carriers":8,"rssBytes":15179776,"peakRssBytes":15204352,"cpuSeconds":0.0,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15155200,"peakRssBytes":15233024,"cpuSeconds":0.0,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15441920,"peakRssBytes":15441920,"cpuSeconds":0.0,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15446016,"peakRssBytes":15446016,"cpuSeconds":0.01,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15446016,"peakRssBytes":15446016,"cpuSeconds":0.02,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15450112,"peakRssBytes":15450112,"cpuSeconds":0.02,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15450112,"peakRssBytes":15450112,"cpuSeconds":0.02,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15507456,"peakRssBytes":15507456,"cpuSeconds":0.02,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15507456,"peakRssBytes":15507456,"cpuSeconds":0.02,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15507456,"peakRssBytes":15507456,"cpuSeconds":0.02,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15507456,"peakRssBytes":15507456,"cpuSeconds":0.02,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15507456,"peakRssBytes":15507456,"cpuSeconds":0.03,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15507456,"peakRssBytes":15507456,"cpuSeconds":0.03,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15507456,"peakRssBytes":15507456,"cpuSeconds":0.03,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15507456,"peakRssBytes":15507456,"cpuSeconds":0.03,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15511552,"peakRssBytes":15511552,"cpuSeconds":0.03,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15511552,"peakRssBytes":15511552,"cpuSeconds":0.03,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15511552,"peakRssBytes":15511552,"cpuSeconds":0.03,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15511552,"peakRssBytes":15511552,"cpuSeconds":0.03,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15511552,"peakRssBytes":15511552,"cpuSeconds":0.03,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15511552,"peakRssBytes":15511552,"cpuSeconds":0.03,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15511552,"peakRssBytes":15511552,"cpuSeconds":0.03,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15511552,"peakRssBytes":15511552,"cpuSeconds":0.03,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15511552,"peakRssBytes":15511552,"cpuSeconds":0.03,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15511552,"peakRssBytes":15511552,"cpuSeconds":0.04,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15511552,"peakRssBytes":15511552,"cpuSeconds":0.05,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15511552,"peakRssBytes":15511552,"cpuSeconds":0.05,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15511552,"peakRssBytes":15511552,"cpuSeconds":0.05,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15511552,"peakRssBytes":15511552,"cpuSeconds":0.05,"openFds":25},
+        {"verified":8,"carriers":8,"rssBytes":15511552,"peakRssBytes":15511552,"cpuSeconds":0.05,"openFds":25}
+      ],
+      "idle": [
+        {"seconds":0.0012154739999914455,"active":0,"tcpCarrierPorts":[57186,57230,57224,57208,57200,57170,57176,57242],"rssBytes":15601664,"peakRssBytes":15601664,"cpuSeconds":0.05,"openFds":25},
+        {"seconds":0.5116700709999691,"active":0,"tcpCarrierPorts":[57186,57230,57224,57208,57200,57170,57176,57242],"rssBytes":15601664,"peakRssBytes":15601664,"cpuSeconds":0.05,"openFds":25},
+        {"seconds":1.0232497039999657,"active":0,"tcpCarrierPorts":[57186,57230,57224,57208,57200,57170,57176,57242],"rssBytes":15601664,"peakRssBytes":15601664,"cpuSeconds":0.05,"openFds":25},
+        {"seconds":1.5348926539999752,"active":0,"tcpCarrierPorts":[57186,57230,57224,57208,57200,57170,57176,57242],"rssBytes":15601664,"peakRssBytes":15601664,"cpuSeconds":0.05,"openFds":25},
+        {"seconds":2.0527687430000015,"active":0,"tcpCarrierPorts":[57186,57230,57224,57208,57200,57170,57176,57242],"rssBytes":15601664,"peakRssBytes":15601664,"cpuSeconds":0.05,"openFds":25},
+        {"seconds":2.5718630810000036,"active":0,"tcpCarrierPorts":[57186,57230,57224,57208,57200,57170,57176,57242],"rssBytes":15601664,"peakRssBytes":15601664,"cpuSeconds":0.05,"openFds":25},
+        {"seconds":3.082973584000001,"active":0,"tcpCarrierPorts":[57186,57230,57224,57208,57200,57170,57176,57242],"rssBytes":15601664,"peakRssBytes":15601664,"cpuSeconds":0.05,"openFds":25},
+        {"seconds":3.596486690000006,"active":0,"tcpCarrierPorts":[57186,57230,57224,57208,57200,57170,57176,57242],"rssBytes":15601664,"peakRssBytes":15601664,"cpuSeconds":0.05,"openFds":25},
+        {"seconds":4.115778718000001,"active":0,"tcpCarrierPorts":[57186,57230,57224,57208,57200,57170,57176,57242],"rssBytes":15601664,"peakRssBytes":15601664,"cpuSeconds":0.05,"openFds":25},
+        {"seconds":4.635486237999999,"active":0,"tcpCarrierPorts":[57186,57230,57224,57208,57200,57170,57176,57242],"rssBytes":15601664,"peakRssBytes":15601664,"cpuSeconds":0.05,"openFds":25},
+        {"seconds":5.154740183999991,"active":0,"tcpCarrierPorts":[57186,57230,57224,57208,57200,57170,57176,57242],"rssBytes":15601664,"peakRssBytes":15601664,"cpuSeconds":0.05,"openFds":25},
+        {"seconds":5.675436929,"active":0,"tcpCarrierPorts":[57186,57230,57224,57208,57200,57170,57176,57242],"rssBytes":15601664,"peakRssBytes":15601664,"cpuSeconds":0.05,"openFds":25},
+        {"seconds":6.194760497000004,"active":0,"tcpCarrierPorts":[57186,57230,57224,57208,57200,57170,57176,57242],"rssBytes":15601664,"peakRssBytes":15601664,"cpuSeconds":0.05,"openFds":25},
+        {"seconds":6.708652954999991,"active":0,"tcpCarrierPorts":[57186,57230,57224,57208,57200,57170,57176,57242],"rssBytes":15601664,"peakRssBytes":15601664,"cpuSeconds":0.05,"openFds":25},
+        {"seconds":7.221918205000009,"active":0,"tcpCarrierPorts":[57186,57230,57224,57208,57200,57170,57176,57242],"rssBytes":15601664,"peakRssBytes":15601664,"cpuSeconds":0.05,"openFds":25},
+        {"seconds":7.74430277099998,"active":0,"tcpCarrierPorts":[57186,57230,57224,57208,57200,57170,57176,57242],"rssBytes":15667200,"peakRssBytes":15667200,"cpuSeconds":0.05,"openFds":25},
+        {"seconds":8.262502167999969,"active":0,"tcpCarrierPorts":[57186,57230,57224,57208,57200,57170,57176,57242],"rssBytes":15667200,"peakRssBytes":15667200,"cpuSeconds":0.05,"openFds":25},
+        {"seconds":8.777460609000002,"active":0,"tcpCarrierPorts":[57186,57230,57224,57208,57200,57170,57176,57242],"rssBytes":15667200,"peakRssBytes":15667200,"cpuSeconds":0.05,"openFds":25},
+        {"seconds":9.291733340999997,"active":0,"tcpCarrierPorts":[57186,57230,57224,57208,57200,57170,57176,57242],"rssBytes":15667200,"peakRssBytes":15667200,"cpuSeconds":0.05,"openFds":25},
+        {"seconds":9.804425010999978,"active":0,"tcpCarrierPorts":[],"rssBytes":15798272,"peakRssBytes":15798272,"cpuSeconds":0.06,"openFds":17}
+      ]
+    }
+  }
+}

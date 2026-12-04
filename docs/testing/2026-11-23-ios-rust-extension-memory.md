@@ -18,12 +18,12 @@
 
 设备保留的 5 份 Jetsam 报告没有把 Billow 宿主或 VPN 扩展列为被终止进程。11-29 和 12-01 的报告列出运行中的扩展，后者同时记录 `nesessionmanager` 因 `highwater` 被回收。设备报告无法将这条系统事件与一次具体的 Billow 断线关联。0.1.7 已限制状态通知触发的重复轮询，当前采集仍缺少新版宿主 Mach 端口数量的长期趋势。 [轮询修复](https://github.com/sakullla/Billow/commit/65f8d88475dabc99a93c71ed7b7e6052aab8733d)
 
-两次 Instruments Activity Monitor 录制分别保留 1.35 秒和 1.02 秒，随后设备连接中断。采样期间未主动施加流量。使用 `xctrace export` 取 `activity-monitor-process-live` 表中 Billow 两个进程的数值。
+23:40、23:43 和 23:58 的三次 Instruments Activity Monitor 录制分别保留 1.35 秒、1.02 秒和 1.00 秒，随后设备连接中断。采样期间未主动施加流量。首末窗口间隔约 18 分钟，宿主及扩展 PID 均相同。使用 `xctrace export` 取 `activity-monitor-process-live` 表中 Billow 两个进程的数值。
 
-| 进程 | `Physical Footprint` 三次读数（字节） | Mach 端口数 |
+| 进程 | `Physical Footprint` 四次读数（字节） | Mach 端口数 |
 | --- | --- | --- |
-| `BillowRust` VPN 扩展 | 6,817,392 / 6,866,544 / 6,850,160 | 68 / 68 / 68 |
-| `Billow-Rust` 宿主 | 15,976,264 / 15,976,264 / 15,976,264 | 212 / 212 / 212 |
+| `BillowRust` VPN 扩展 | 6,817,392 / 6,866,544 / 6,850,160 / 6,850,160 | 68 / 68 / 68 / 69 |
+| `Billow-Rust` 宿主 | 15,976,264 / 15,976,264 / 15,976,264 / 15,976,264 | 212 / 212 / 212 / 212 |
 
 仍需取得启动、锁屏、并发转发、重载、切网及循环状态下的峰值与回收曲线，才能完成 40,000,000 字节的真机验收。
 

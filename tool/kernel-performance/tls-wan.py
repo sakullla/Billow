@@ -260,6 +260,8 @@ def main():
         parser.add_argument(name, type=lambda path: Path(path).resolve(strict=True))
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--profiles", nargs="+", choices=PROFILES, default=list(PROFILES))
+    parser.add_argument("--protocols", nargs="+", choices=("reality-vision", "anytls"),
+                        default=["reality-vision", "anytls"])
     args = parser.parse_args()
     if (sys.platform != "linux"
             or [link["ifname"] for link in json.loads(run("ip", "-j", "link", "show"))] != ["lo"]
@@ -323,10 +325,10 @@ def measure_all(args, work, cert, key, origin, context, engines, digest, rows, u
                work, "cover", cover), child(
         [args.mihomo, "-d", peer_home, "-f", peer_config], peer_home, "peer", peer_mixed
     ):
-        for profile, protocol, round_no in itertools.product(args.profiles, nodes, range(args.rounds)):
+        for profile, protocol, round_no in itertools.product(args.profiles, args.protocols, range(args.rounds)):
             if profile == "outage" and round_no:
                 continue
-            order = list(engines)
+            order = [engine for engine in engines if engine != "baseline" or protocol not in unsupported]
             for engine in order[round_no % len(order):] + order[:round_no % len(order)]:
                 if engine == "baseline" and protocol in unsupported:
                     continue
