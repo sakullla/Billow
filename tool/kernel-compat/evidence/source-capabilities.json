@@ -4356,6 +4356,8 @@
           "alpn",
           "encryption: none",
           "network: tcp|ws|http|h2|grpc|xhttp",
+          "reality-opts.public-key and short-id (TCP with TLS and DNS SNI)",
+          "flow: xtls-rprx-vision (TCP with TLS, UDP via XUDP)",
           "ws-opts.path",
           "ws-opts.headers (Host override)",
           "ws-opts.v2ray-http-upgrade",
@@ -4383,26 +4385,26 @@
           "h2-opts (host, path)",
           "xhttp-opts (HTTP/1.1, HTTP/2 and HTTP/3 stream-one, stream-up, packet-up and auto)",
           "xhttp-opts.path, host, headers, no-grpc-header, uplink-http-method",
-          "xhttp-opts.session-placement, session-key, session-table (default or uuid), seq-placement, seq-key",
-          "xhttp-opts.x-padding-bytes, x-padding-obfs-mode, x-padding-key, x-padding-header, x-padding-placement, x-padding-method (repeat-x)",
+          "xhttp-opts.session-placement, session-key, session-table, session-length, seq-placement, seq-key",
+          "xhttp-opts.x-padding-bytes, x-padding-obfs-mode, x-padding-key, x-padding-header, x-padding-placement, x-padding-method (repeat-x or tokenish)",
           "xhttp-opts.uplink-data-placement, uplink-data-key, uplink-chunk-size, sc-max-each-post-bytes, sc-min-posts-interval-ms",
           "xhttp-opts.reuse-settings and download-settings.reuse-settings (XMUX with per-route carriers, bounded idle lifetime and network-change invalidation)",
           "xhttp-opts.download-settings (separate HTTP/1.1, HTTP/2 or HTTP/3 connection with path, host, headers, server, port and ordinary TLS overrides)"
         ],
         "udp": "implemented: `udp: true` uses XUDP by default (pinned `NewVless`), `packet-encoding: packetaddr|packet` selects packet-addr framing; tested against the pinned vless listener (XUDP and packet-addr)",
         "notImplemented": [
-          "xhttp-opts.session-table (custom alphabet) and session-length",
-          "xhttp-opts.x-padding-method (tokenish)",
           "xhttp-opts.download-settings (REALITY, ShadowTLS, Restls and JLS)",
-          "reality-opts",
+          "reality-opts with transports other than TCP or with certificate pins, name verification or client certificates",
           "shadow-tls-opts",
           "restls-opts",
           "jls-opts",
-          "flow (xtls-rprx-vision)",
+          "flow: xtls-rprx-vision with transports other than TCP or with UDP packet-addr",
           "ech-opts with REALITY"
         ],
         "evidence": [
           "tests/protocols.rs::vless_over_tls_sends_uuid_target_and_payload",
+          "tests/mihomo_peers.rs::vless_reality_authenticates_the_mihomo_peer_and_carries_vision",
+          "tests/mihomo_peers.rs::vless_vision_xudp_reaches_the_echo_through_mihomo",
           "tests/protocols.rs::vless_over_v2ray_http_upgrade_tunnels_raw_bytes",
           "tests/mihomo_peers.rs::vless_over_websocket_reaches_the_receiving_side_through_mihomo",
           "tests/mihomo_peers.rs::vless_over_v2ray_http_upgrade_reaches_the_receiving_side_through_mihomo",
@@ -4421,10 +4423,11 @@
           "tests/mihomo_peers/http_transports.rs::legacy_http_transports_match_mihomo_and_carry_tcp_and_udp",
           "tests/mihomo_peers/xhttp.rs::vless_xhttp_modes_reach_mihomo_with_tcp_and_udp",
           "tests/mihomo_peers/xhttp.rs::vless_xhttp_http3_reaches_pinned_peer",
+          "src/outbound/xhttp.rs::tests::tokenish_uses_the_huffman_byte_budget",
           "src/outbound/xhttp/reuse.rs::tests::recycles_idle_http1_and_rejects_connections_from_the_previous_network",
           "src/outbound/xhttp.rs::tests::stream_one_uploads_before_the_response_headers_arrive"
         ],
-        "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). `ws-headers` is declared by the pinned VlessOption but never read (WSOpts.Headers is the applied map), so it is accepted as the same inert key. ECH cannot be combined with REALITY. XHTTP supports HTTP/1.1 and HTTP/2 over TLS or cleartext and HTTP/3 over QUIC with TLS, with bounded packet batching and ordered POST acknowledgements. The pinned peer tests cover TCP and UDP, mixed upload and download protocols, dialer-proxy, separate destinations and HTTP/1.1 packet redial on Connection: close. The HTTP/3 fixture runs the pinned Mihomo XHTTP handler over QUIC and forwards the resulting stream to the pinned VLESS listener. It records physical connection reuse and rotation over HTTP/2 and HTTP/3, completed packet uploads over HTTP/1.1, and separate upload and download pools."
+        "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). `ws-headers` is declared by the pinned VlessOption but never read (WSOpts.Headers is the applied map), so it is accepted as the same inert key. ECH cannot be combined with REALITY. XHTTP supports HTTP/1.1 and HTTP/2 over TLS or cleartext and HTTP/3 over QUIC with TLS, with bounded packet batching and ordered POST acknowledgements. The pinned peer tests cover TCP and UDP, mixed upload and download protocols, dialer-proxy, separate destinations and HTTP/1.1 packet redial on Connection: close. The HTTP/3 fixture runs the pinned Mihomo XHTTP handler over QUIC and forwards the resulting stream to the pinned VLESS listener. It records physical connection reuse and rotation over HTTP/2 and HTTP/3, completed packet uploads over HTTP/1.1, and separate upload and download pools. The XHTTP peer tests also check custom session IDs and tokenish padding over HTTP/1.1, HTTP/2 and HTTP/3."
       }
     },
     {

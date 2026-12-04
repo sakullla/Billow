@@ -20,11 +20,16 @@ const MAX_HEAD: usize = 16 * 1024;
 /// The configured paths represent URL paths, as in the pinned Go client.
 /// Query delimiters and percent signs in a path are encoded as path data.
 pub(crate) fn escape_path(path: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut result = String::with_capacity(path.len() + 1);
     if !path.starts_with('/') {
         result.push('/');
     }
+    push_escaped_path(&mut result, path);
+    result
+}
+
+pub(super) fn push_escaped_path(result: &mut String, path: &str) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for byte in path.bytes() {
         if byte.is_ascii_alphanumeric() || b"-._~/:@&=+$,;".contains(&byte) {
             result.push(char::from(byte));
@@ -34,7 +39,6 @@ pub(crate) fn escape_path(path: &str) -> String {
             result.push(char::from(HEX[(byte & 15) as usize]));
         }
     }
-    result
 }
 
 pub(super) async fn http(

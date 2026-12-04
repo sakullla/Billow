@@ -20,17 +20,21 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::{Bytes, BytesMut};
 use h2::client::{ResponseFuture, SendRequest};
 use http::{HeaderMap, HeaderValue, Method, Request, Uri, header};
+use rand::seq::SliceRandom;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::sync::oneshot;
 
 use super::{
     BoxStream, DialError, DialSetup,
     h2_stream::{self, BodyReader, BodyWriter, Driver},
-    handshake, tls,
+    h3, handshake, http_mask, tls,
 };
 use crate::proxies::{
     Proxy, TlsSettings, XhttpSettings,
-    xhttp::{DataPlacement, HttpVersion, Mode, PaddingPlacement, Placement, RequestSettings},
+    xhttp::{
+        DataPlacement, HttpVersion, Mode, PaddingMethod, PaddingPlacement, Placement,
+        RequestSettings,
+    },
 };
 
 const PROTOCOL: &str = "vless xhttp";
@@ -270,16 +274,11 @@ async fn tunnel(
     settings: Arc<XhttpSettings>,
     redial: Option<Redial>,
 ) -> io::Result<Tunnel> {
-    let uuid = uuid::Uuid::new_v4();
     let mut session = None;
     let (download, download_driver) = if settings.mode == Mode::StreamOne {
         (None, None)
     } else {
-        let id = if settings.session_uuid {
-            uuid.to_string()
-        } else {
-            uuid.simple().to_string()
-        };
+        let id = settings.session_id.generate();
         let (reader, driver) =
             open_download(&mut upload, download_connection, &settings, &id).await?;
         session = Some(id);
@@ -449,7 +448,7 @@ fn request(settings: &XhttpSettings, message: Message<'_>) -> io::Result<Request
         );
     }
 
-    let padding = "X".repeat(settings.padding.sample());
+    let padding = request_padding(settings.padding_method, settings.padding.sample());
     match &settings.padding_placement {
         PaddingPlacement::Field(placement) => {
             place(placement, &padding, &mut path, &mut query, &mut headers)?
@@ -535,7 +534,10 @@ fn request(settings: &XhttpSettings, message: Message<'_>) -> io::Result<Request
                                 headers.insert(name, header_value(chunk)?);
                             }
                             DataPlacement::Cookie(_) => {
-                                cookie(&mut headers, &format!("{key}_{index}"), chunk)?
+                                headers.append(
+                                    header::COOKIE,
+                                    header_value(&format!("{key}_{index}={chunk}"))?,
+                                );
                             }
                             DataPlacement::Body => unreachable!(),
                         }
@@ -581,7 +583,7 @@ fn place(
             if !path.ends_with('/') {
                 path.push('/');
             }
-            path.push_str(value);
+            http_mask::push_escaped_path(path, value);
         }
         Placement::Query(key) => {
             query.insert(key.clone(), value.to_owned());
@@ -594,8 +596,43 @@ fn place(
     Ok(())
 }
 
+fn request_padding(method: PaddingMethod, length: usize) -> String {
+    if method == PaddingMethod::RepeatX {
+        return "X".repeat(length);
+    }
+
+    // The peer measures tokenish padding in HPACK/QPACK Huffman bytes.
+    // Each base62 symbol costs at most eight bits, so stop once the
+    // remaining bits fit in the last byte's EOS padding.
+    const BASE62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut rng = rand::thread_rng();
+    let mut padding = String::with_capacity((length * 5).div_ceil(4));
+    let mut remaining = length * 8;
+    while remaining >= 8 {
+        let symbol = *BASE62.choose(&mut rng).expect("nonempty base62 alphabet");
+        remaining -= h3::huffman_code_len(symbol);
+        padding.push(char::from(symbol));
+    }
+    padding
+}
+
 fn cookie(headers: &mut HeaderMap, name: &str, value: &str) -> io::Result<()> {
-    headers.append(header::COOKIE, header_value(&format!("{name}={value}"))?);
+    // Match the Go cookie serializer for custom session alphabets.
+    let quote = value.contains([' ', ',']);
+    let mut cookie = String::with_capacity(name.len() + value.len() + 3);
+    cookie.push_str(name);
+    cookie.push('=');
+    if quote {
+        cookie.push('"');
+    }
+    cookie.extend(value.bytes().filter_map(|byte| {
+        ((0x20..0x7f).contains(&byte) && !matches!(byte, b'"' | b';' | b'\\'))
+            .then_some(char::from(byte))
+    }));
+    if quote {
+        cookie.push('"');
+    }
+    headers.append(header::COOKIE, header_value(&cookie)?);
     Ok(())
 }
 
@@ -812,6 +849,19 @@ mod tests {
         proxies::{Protocol, VlessNetwork},
     };
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[test]
+    fn tokenish_uses_the_huffman_byte_budget() {
+        for target in [0, 1, 128, 16 * 1024] {
+            let padding = request_padding(PaddingMethod::Tokenish, target);
+            assert!(padding.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+            let bits: usize = padding.bytes().map(h3::huffman_code_len).sum();
+            assert_eq!(bits.div_ceil(8), target);
+            if target >= 128 {
+                assert!(padding.len() > target);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn stream_one_uploads_before_the_response_headers_arrive() {

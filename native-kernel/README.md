@@ -1256,8 +1256,16 @@ drains the connection as the current sessions finish. When a carrier
 cannot accept another session, the client can open a new carrier even
 after reaching the configured connection target.
 
-Custom session alphabets, tokenish padding and additional XHTTP
-security combinations remain pending.
+`session-table` accepts `uuid`, Mihomo's named alphabets such as
+`Base62` and `number`, or a custom ASCII alphabet. Named and custom
+alphabets use `session-length`, which defaults to `16-32` and accepts
+lengths up to 16,384. The default session ID uses 32 lowercase hex digits.
+With `x-padding-obfs-mode: true`, `x-padding-method: tokenish` generates
+base62 padding with the configured HPACK/QPACK Huffman byte length.
+
+VLESS REALITY and XTLS Vision work on the TCP transport with TLS.
+Vision uses XUDP for UDP traffic. XHTTP with REALITY, ShadowTLS, Restls
+or JLS remains pending.
 
 ### gRPC transport
 
@@ -1323,12 +1331,10 @@ pinned `component/wildcard` semantics (case-insensitive).
 
 Every option a proxy entry contains must be one this kernel honours: the
 loader reads only implemented keys and rejects the rest with the key named.
-With the pinned option tables that means the trojan/vless `smux` block,
-`restls-opts`, `reality-opts`,
-the XHTTP options listed above, a non-AEAD `ss-opts.method`, `plugin`/`plugin-opts`,
-`client-fingerprint` (accepted as a documented rustls approximation, counted as
-a residual rather than parity), vless `flow`/`reality-opts`/`shadow-tls-opts`/
-`restls-opts`/`jls-opts`, anytls `shadow-tls-opts: version 3`/`restls-opts`
+With the pinned option tables that includes enabled Trojan/VLESS `smux`,
+Trojan `reality-opts`, a non-AEAD `ss-opts.method`, `plugin`/`plugin-opts`,
+VLESS `flow` and `reality-opts` outside the TCP combinations above,
+VLESS `shadow-tls-opts`/`restls-opts`/`jls-opts`, anytls `shadow-tls-opts: version 3`/`restls-opts`
 (trojan shares the same JLS/ShadowTLS layer; JLS and ShadowTLS versions 1 and 2 are implemented: the JLS
 ClientHello/ServerHello random is sealed and verified over a TCP rustls
 session, ShadowTLS v1 runs the TLS 1.2 camouflage handshake and hands the raw

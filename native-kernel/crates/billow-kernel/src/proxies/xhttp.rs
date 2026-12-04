@@ -48,6 +48,35 @@ pub(crate) enum PaddingPlacement {
     QueryInHeader(HeaderName, String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PaddingMethod {
+    RepeatX,
+    Tokenish,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SessionId {
+    Hex,
+    Uuid,
+    Custom { table: String, length: Range },
+}
+
+impl SessionId {
+    pub(crate) fn generate(&self) -> String {
+        match self {
+            Self::Hex => hex::encode(rand::random::<[u8; 16]>()),
+            Self::Uuid => uuid::Uuid::new_v4().to_string(),
+            Self::Custom { table, length } => {
+                let mut rng = rand::thread_rng();
+                let len = rng.gen_range(length.0..=length.1);
+                (0..len)
+                    .map(|_| char::from(table.as_bytes()[rng.gen_range(0..table.len())]))
+                    .collect()
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DataPlacement {
     Body,
@@ -117,10 +146,11 @@ pub struct XhttpSettings {
     pub(crate) method: Method,
     pub(crate) no_grpc_header: bool,
     pub(crate) session: Placement,
-    pub(crate) session_uuid: bool,
+    pub(crate) session_id: SessionId,
     pub(crate) seq: Placement,
     pub(crate) padding: Range,
     pub(crate) padding_placement: PaddingPlacement,
+    pub(crate) padding_method: PaddingMethod,
     pub(crate) data: DataPlacement,
     pub(crate) chunk: Range,
     pub(crate) post_bytes: Range,
@@ -194,6 +224,7 @@ impl Entry<'_> {
                 "session-placement",
                 "session-key",
                 "session-table",
+                "session-length",
                 "seq-placement",
                 "seq-key",
                 "uplink-data-placement",
@@ -233,11 +264,6 @@ impl Entry<'_> {
         };
         let session = placement("session-placement", "session-key", "x-session", "x_session")?;
         let seq = placement("seq-placement", "seq-key", "x-seq", "x_seq")?;
-        let session_uuid = match get("session-table")?.as_str() {
-            "" => false,
-            "uuid" => true,
-            other => return Err(unsupported_value("session-table", other)),
-        };
         let mode = match get("mode")?.as_str() {
             "" | "auto" | "packet-up" => Mode::PacketUp,
             "stream-one" => Mode::StreamOne,
@@ -302,27 +328,53 @@ impl Entry<'_> {
                 ))),
             }
         };
-        let padding = range("x-padding-bytes", "100-1000", 0, 16 * 1024)?;
-        let padding_placement = if block_bool(self, OPT, block, "x-padding-obfs-mode")? {
-            let key = get("x-padding-key")?;
-            let header = || token("x-padding-header", &get("x-padding-header")?);
-            let method = get("x-padding-method")?;
-            if !matches!(method.as_str(), "" | "repeat-x") {
-                return Err(unsupported_value("x-padding-method", &method));
-            }
-            match get("x-padding-placement")?.as_str() {
-                "queryInHeader" => PaddingPlacement::QueryInHeader(header()?, key),
-                "header" => PaddingPlacement::Field(Placement::Header(header()?)),
-                "query" => PaddingPlacement::Field(Placement::Query(key)),
-                "cookie" => {
-                    token("x-padding-key", &key)?;
-                    PaddingPlacement::Field(Placement::Cookie(key))
+        let session_id = match get("session-table")?.as_str() {
+            "" => SessionId::Hex,
+            "uuid" => SessionId::Uuid,
+            table => {
+                let table = resolve_session_table(table);
+                if !table.is_ascii() {
+                    return Err(self.invalid(
+                        "option 'xhttp-opts.session-table' must contain only ASCII characters",
+                    ));
                 }
-                other => return Err(unsupported_value("x-padding-placement", other)),
+                let length = range("session-length", "16-32", 1, 16 * 1024)?;
+                if !enough_session_ids(table.len(), length) {
+                    return Err(self.invalid("options 'xhttp-opts.session-table' and 'xhttp-opts.session-length' must allow at least 2^31 session IDs"));
+                }
+                SessionId::Custom {
+                    table: table.into(),
+                    length,
+                }
             }
-        } else {
-            PaddingPlacement::QueryInHeader(http::header::REFERER, "x_padding".into())
         };
+        let padding = range("x-padding-bytes", "100-1000", 0, 16 * 1024)?;
+        let (padding_placement, padding_method) =
+            if block_bool(self, OPT, block, "x-padding-obfs-mode")? {
+                let key = get("x-padding-key")?;
+                let header = || token("x-padding-header", &get("x-padding-header")?);
+                let method = if get("x-padding-method")? == "tokenish" {
+                    PaddingMethod::Tokenish
+                } else {
+                    PaddingMethod::RepeatX
+                };
+                let placement = match get("x-padding-placement")?.as_str() {
+                    "queryInHeader" => PaddingPlacement::QueryInHeader(header()?, key),
+                    "header" => PaddingPlacement::Field(Placement::Header(header()?)),
+                    "query" => PaddingPlacement::Field(Placement::Query(key)),
+                    "cookie" => {
+                        token("x-padding-key", &key)?;
+                        PaddingPlacement::Field(Placement::Cookie(key))
+                    }
+                    other => return Err(unsupported_value("x-padding-placement", other)),
+                };
+                (placement, method)
+            } else {
+                (
+                    PaddingPlacement::QueryInHeader(http::header::REFERER, "x_padding".into()),
+                    PaddingMethod::RepeatX,
+                )
+            };
 
         let data_key = get("uplink-data-key")?;
         let (data, default_chunk) = match get("uplink-data-placement")?.as_str() {
@@ -352,10 +404,11 @@ impl Entry<'_> {
             method,
             no_grpc_header: block_bool(self, OPT, block, "no-grpc-header")?,
             session,
-            session_uuid,
+            session_id,
             seq,
             padding,
             padding_placement,
+            padding_method,
             data,
             chunk,
             post_bytes: range("sc-max-each-post-bytes", "1000000", 1, 16 * 1024 * 1024)?,
@@ -467,6 +520,34 @@ impl Entry<'_> {
             tls: use_tls.then_some(tls),
         })
     }
+}
+
+fn resolve_session_table(name: &str) -> &str {
+    match name {
+        "ALPHABET" => "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "Alphabet" => "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+        "BASE36" => "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "Base62" => "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+        "HEX" => "0123456789ABCDEF",
+        "alphabet" => "abcdefghijklmnopqrstuvwxyz",
+        "base36" => "0123456789abcdefghijklmnopqrstuvwxyz",
+        "hex" => "0123456789abcdef",
+        "number" => "0123456789",
+        custom => custom,
+    }
+}
+
+fn enough_session_ids(symbols: usize, Range(min, max): Range) -> bool {
+    let mut count = 0usize;
+    let mut term = symbols.saturating_pow(min as u32);
+    for _ in min..=max {
+        count = count.saturating_add(term);
+        if count >= 1 << 31 {
+            return true;
+        }
+        term = term.saturating_mul(symbols);
+    }
+    false
 }
 
 fn reuse_settings(

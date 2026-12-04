@@ -421,19 +421,47 @@ fn read_prefixed(bytes: &[u8], pos: &mut usize, prefix_bits: u8, first: u8) -> O
     }
 }
 
-/// Encode request headers with literal names and no Huffman. The Go QPACK
-/// decoder accepts this form.
+/// Encode a literal field section without a dynamic table.
 pub fn encode_field_section(headers: &[(&str, &str)]) -> Vec<u8> {
     let mut out = vec![0x00, 0x00]; // Required Insert Count 0, Delta Base 0
     for (name, value) in headers {
-        // 001 N H, then a 3-bit name length prefix in the same byte.
-        write_prefixed(&mut out, 3, 0x20, name.len());
-        out.extend_from_slice(name.as_bytes());
-        // 7-bit value length prefix.
-        write_prefixed(&mut out, 7, 0x00, value.len());
-        out.extend_from_slice(value.as_bytes());
+        write_literal(&mut out, name.as_bytes(), 3, 0x20);
+        write_literal(&mut out, value.as_bytes(), 7, 0x00);
     }
     out
+}
+
+fn write_literal(out: &mut Vec<u8>, raw: &[u8], prefix_bits: u8, flags: u8) {
+    let bytes = raw.iter().map(|&byte| huffman_code_len(byte)).sum::<usize>().div_ceil(8);
+    if bytes < raw.len() {
+        write_prefixed(out, prefix_bits, flags | (1 << prefix_bits), bytes);
+        append_huffman(out, raw);
+    } else {
+        write_prefixed(out, prefix_bits, flags, raw.len());
+        out.extend_from_slice(raw);
+    }
+}
+
+pub(super) fn huffman_code_len(byte: u8) -> usize {
+    usize::from(HUFFMAN_LENGTHS[usize::from(byte)])
+}
+
+fn append_huffman(out: &mut Vec<u8>, input: &[u8]) {
+    let mut bits = 0u64;
+    let mut pending = 0usize;
+    for &byte in input {
+        let width = huffman_code_len(byte);
+        bits = (bits << width) | u64::from(HUFFMAN_CODES[usize::from(byte)]);
+        pending += width;
+        while pending >= 8 {
+            pending -= 8;
+            out.push((bits >> pending) as u8);
+        }
+    }
+    if pending != 0 {
+        let padding = 8 - pending;
+        out.push(((bits << padding) as u8) | ((1 << padding) - 1));
+    }
 }
 
 fn decode_field_section_limited(
@@ -734,6 +762,10 @@ mod tests {
 
     #[test]
     fn field_section_round_trip_with_literals() {
+        let mut encoded = Vec::new();
+        append_huffman(&mut encoded, b"www.example.com");
+        assert_eq!(hex::encode(encoded), "f1e3c2e5f23a6ba0ab90f4ff");
+
         let headers = [
             (":method", "POST"),
             (":scheme", "https"),

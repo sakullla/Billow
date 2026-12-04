@@ -26,8 +26,8 @@ fn vless_xhttp_modes_reach_mihomo_with_tcp_and_udp() {
             false,
             true,
             "",
-            ", session-placement: header, session-key: session-id",
-            ", download-settings: {server: localhost, host: xhttp.local, headers: {X-Download: '1'}}",
+            ", session-placement: header, session-key: session-id, x-padding-obfs-mode: true, x-padding-placement: queryInHeader, x-padding-key: pad, x-padding-header: X-Session-Pad, x-padding-method: tokenish, x-padding-bytes: '96'",
+            ", session-table: Base62, session-length: '24-28', download-settings: {server: localhost, host: xhttp.local, headers: {X-Download: '1'}}",
         ),
         (
             "auto",
@@ -42,16 +42,16 @@ fn vless_xhttp_modes_reach_mihomo_with_tcp_and_udp() {
             false,
             false,
             "",
-            ", session-placement: query, seq-placement: header, uplink-data-placement: header, uplink-data-key: record, sc-max-each-post-bytes: '8192'",
-            ", uplink-chunk-size: '700-768', sc-min-posts-interval-ms: '1'",
+            ", session-placement: query, seq-placement: header, uplink-data-placement: header, uplink-data-key: record, sc-max-each-post-bytes: '8192', x-padding-obfs-mode: true, x-padding-placement: query, x-padding-key: pad, x-padding-method: tokenish, x-padding-bytes: '144'",
+            ", session-table: 'a?b_% +-', session-length: 23, uplink-chunk-size: '700-768', sc-min-posts-interval-ms: '1'",
         ),
         (
             "packet-up",
             true,
             false,
             "",
-            ", session-placement: cookie, seq-placement: query, uplink-data-placement: cookie, uplink-data-key: record, x-padding-obfs-mode: true, x-padding-placement: header, x-padding-header: x-loc-padding, x-padding-bytes: '80-96', sc-max-each-post-bytes: '8192'",
-            ", uplink-chunk-size: '1024', uplink-http-method: PUT",
+            ", session-placement: cookie, seq-placement: query, uplink-data-placement: cookie, uplink-data-key: record, x-padding-obfs-mode: true, x-padding-placement: header, x-padding-header: x-loc-padding, x-padding-method: tokenish, x-padding-bytes: '80-96', sc-max-each-post-bytes: '8192'",
+            ", session-table: 'A,B c+;', session-length: 24, uplink-chunk-size: '1024', uplink-http-method: PUT",
         ),
         ("stream-one", true, false, ", alpn: ['http/1.1']", "", ""),
         ("stream-up", false, true, ", alpn: ['http/1.1']", "", ""),
@@ -76,8 +76,8 @@ fn vless_xhttp_modes_reach_mihomo_with_tcp_and_udp() {
             false,
             true,
             ", alpn: ['http/1.1']",
-            ", uplink-data-placement: header, uplink-data-key: record, sc-max-each-post-bytes: '8192'",
-            ", sc-min-posts-interval-ms: '1'",
+            ", uplink-data-placement: header, uplink-data-key: record, sc-max-each-post-bytes: '8192', x-padding-obfs-mode: true, x-padding-placement: cookie, x-padding-key: pad, x-padding-method: tokenish, x-padding-bytes: '128'",
+            ", session-table: 'a?b%# +', session-length: 24, sc-min-posts-interval-ms: '1'",
         ),
     ];
     let ports = cases.map(|_| free_port());
@@ -293,8 +293,13 @@ fn vless_xhttp_http3_reaches_pinned_peer() {
         } else {
             ""
         };
+        let request_options = if mode == "packet-up" {
+            "path: '/tokenish', session-table: 'base36', session-length: 22, x-padding-obfs-mode: true, x-padding-placement: header, x-padding-header: X-Padding, x-padding-method: tokenish, x-padding-bytes: '128'"
+        } else {
+            "path: '/data path'"
+        };
         let proxies = format!(
-            "  - {{name: p0, type: vless, server: 127.0.0.1, port: {peer_port}, uuid: {UUID}, udp: true, tls: true, skip-cert-verify: true, alpn: ['{up}']{chain}, network: xhttp, xhttp-opts: {{mode: {mode}, path: '/data path', host: xhttp.local, sc-max-each-post-bytes: 16384, sc-min-posts-interval-ms: 1{pool}{download}}}}}\n  - {{name: relay, type: socks5, server: 127.0.0.1, port: {hop}, udp: true}}\nproxy-groups:\n  - {{name: routed, type: select, proxies: [relay]}}\n"
+            "  - {{name: p0, type: vless, server: 127.0.0.1, port: {peer_port}, uuid: {UUID}, udp: true, tls: true, skip-cert-verify: true, alpn: ['{up}']{chain}, network: xhttp, xhttp-opts: {{mode: {mode}, {request_options}, host: xhttp.local, sc-max-each-post-bytes: 16384, sc-min-posts-interval-ms: 1{pool}{download}}}}}\n  - {{name: relay, type: socks5, server: 127.0.0.1, port: {hop}, udp: true}}\nproxy-groups:\n  - {{name: routed, type: select, proxies: [relay]}}\n"
         );
         let (running, _) = start_kernel(&proxies);
         let (status, _, socket) = connect_keep(running.proxy, &target.to_string(), b"");

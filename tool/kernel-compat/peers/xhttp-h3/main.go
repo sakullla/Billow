@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/metacubex/http"
@@ -25,7 +26,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	handler, err := xhttp.NewServerHandler(xhttp.ServerOption{
+	options := xhttp.ServerOption{
 		Config: xhttp.Config{Host: "xhttp.local", Path: "/data path", Mode: "auto"},
 		ConnHandler: func(stream net.Conn) {
 			defer stream.Close()
@@ -41,12 +42,27 @@ func main() {
 			}()
 			io.Copy(stream, upstream)
 		},
-	})
+	}
+	handler, err := xhttp.NewServerHandler(options)
+	if err != nil {
+		log.Fatal(err)
+	}
+	options.Path = "/tokenish"
+	options.XPaddingBytes = "128"
+	options.XPaddingObfsMode = true
+	options.XPaddingMethod = "tokenish"
+	options.XPaddingPlacement = "header"
+	options.XPaddingHeader = "X-Padding"
+	tokenish, err := xhttp.NewServerHandler(options)
 	if err != nil {
 		log.Fatal(err)
 	}
 	traced := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		log.Printf("%s %s %s", r.Proto, r.Method, r.RemoteAddr)
+		if strings.HasPrefix(r.URL.Path, "/tokenish/") {
+			tokenish.ServeHTTP(w, r)
+			return
+		}
 		handler.ServeHTTP(w, r)
 	})
 	udp, err := net.ListenPacket("udp4", addr)
