@@ -89,6 +89,7 @@ impl GeoUpdater {
         live: &Arc<super::live::LiveGeodata>,
         selectors: &BTreeSet<Selector>,
         tls: &Arc<crate::outbound::tls::ClientTls>,
+        user_agent: &str,
         transfer: Option<Arc<Transfer>>,
     ) -> Result<(super::live::Addition, ReloadCaches, GeoJob), ConfigError> {
         let dir = self.dir.as_deref().ok_or_else(|| {
@@ -108,6 +109,7 @@ impl GeoUpdater {
             GeoDownload {
                 urls: &self.urls,
                 tls,
+                user_agent,
                 caches: &mut caches,
                 transfer: Some(&job.transfer),
             },
@@ -209,6 +211,7 @@ impl RuntimeSnapshot {
                 path.clone(),
                 kind.url(&self.config.geox_url),
                 &self.tls,
+                &self.config.resource_http.user_agent,
                 Some(transfer),
             )?;
             hashes.insert(kind, hash);

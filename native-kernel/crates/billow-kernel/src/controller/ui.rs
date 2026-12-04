@@ -133,7 +133,8 @@ pub(super) fn upgrade(state: &ControlState, only_if_empty: bool) -> io::Result<(
         .external_ui_url
         .as_deref()
         .ok_or_else(|| io::Error::other("external-ui-url is empty"))?;
-    let archive = crate::provider::http_get(url, &[], &runtime.tls, Some(48 * 1024 * 1024))
+    let archive = crate::provider::http_get(url, &[], &runtime.tls, Some(48 * 1024 * 1024),
+        &runtime.config.resource_http.user_agent)
         .map_err(io::Error::other)?;
 
     let parent = destination

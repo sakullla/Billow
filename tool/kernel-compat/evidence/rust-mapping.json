@@ -120,6 +120,23 @@
         "tool/kernel-compat/t25-differential.mjs"
       ]
     },
+    "global-ua": {
+      "status": "implemented",
+      "reason": "External resource downloads use the bundled Mihomo User-Agent by default and honor the configured value. Explicit provider User-Agent takes precedence, including routed downloads. GET /configs reports the configured value.",
+      "evidence": [
+        "tests/resources.rs::provider_download_uses_the_live_group_for_startup_and_updates",
+        "tool/kernel-compat/evidence/2026-12-03-provider-refresh.json"
+      ]
+    },
+    "etag-support": {
+      "status": "implemented",
+      "reason": "Enabled by default for manual and scheduled HTTP provider updates. Records are scoped to accepted bytes, request options and the final redirect target. A verified 304 retains the snapshot; a missing or changed cache triggers a complete download. The previous usable snapshot remains installed when an update fails.",
+      "evidence": [
+        "tests/resources.rs::periodic_refresh_recovers_from_empty_start_and_preserves_unchanged_generation",
+        "tests/resources.rs::provider_download_uses_the_live_group_for_startup_and_updates",
+        "tool/kernel-compat/evidence/2026-12-03-provider-refresh.json"
+      ]
+    },
     "rule-providers": {
       "status": "partial",
       "reason": "file/http/inline vehicles; yaml/text/mrs; domain/ipcidr/classical; provider paths are lexically confined to the configuration root or SAFE_PATHS (pinned IsSafePath); a classical provider rejects an unsupported/malformed entry by name instead of dropping it; path-in-bundle is named. Explicit update swaps snapshots and keeps the old generation on failure. Classical provider refreshes load new GEOSITE, GEOIP and IP-ASN dependencies after startup. GEO and provider caches are staged together and the live snapshot is published only after both validate. HTTP subscriptions with a positive interval refresh in the background, retain valid snapshots on failure and retry. File subscriptions watch writes, atomic replacements and recreation, including when interval is absent or zero. HTTP providers can fetch over a named outbound or the current member of a group. Cold startup uses a valid local cache even when the interval is omitted or zero. New downloads are committed only after configuration compilation and required listener binding. Without a cache, a routed request waits for the active generation; refresh cancellation closes requests from the retired generation.",

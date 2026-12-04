@@ -15,6 +15,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime};
 
+mod etag;
 mod files;
 mod http_body;
 mod links;
@@ -28,7 +29,7 @@ use self::cache_io::{InstalledCaches, StagedCache, write_http_cache};
 
 use crate::config::{
     Config, ConfigError, GeodataRequirements, ProviderVehicle,
-    ProxyProviderConfig, RuleBehavior, RuleFormat, RuleProviderConfig,
+    ProxyProviderConfig, ResourceHttp, RuleBehavior, RuleFormat, RuleProviderConfig,
 };
 use crate::domain_index::{self, IndexedDomains};
 use crate::geodata::{decode_mrs, GeoIpSource, Geodata};
@@ -136,6 +137,7 @@ pub struct RuleProviders {
     pub(crate) egress: Arc<crate::outbound::EgressDefaults>,
     base_dir: PathBuf,
     tls: Arc<ClientTls>,
+    http: ResourceHttp,
     slots: BTreeMap<String, Arc<RuleProviderSlot>>,
     commits: Mutex<ProviderCommits>,
     refreshes: BTreeMap<(Kind, String), Refresh>,
@@ -181,41 +183,6 @@ impl RuleProviders {
         }
     }
 
-    fn routed_preload(
-        &self,
-        preload: Option<Source>,
-        vehicle: &ProviderVehicle,
-        headers: &[(String, String)],
-        limit: Option<u64>,
-        proxy: Option<&str>,
-    ) -> Result<Option<Source>, ConfigError> {
-        if preload.is_some() {
-            return Ok(preload);
-        }
-        let Some(proxy) = named_route(vehicle, proxy) else {
-            return Ok(None);
-        };
-        let body = self.fetch_routed(vehicle, headers, limit, proxy, Fetch::Update)?;
-        Ok(Some(Source::Body(body)))
-    }
-
-    fn fetch_routed(
-        &self,
-        vehicle: &ProviderVehicle,
-        headers: &[(String, String)],
-        limit: Option<u64>,
-        proxy: &str,
-        fetch: Fetch<'_>,
-    ) -> Result<VehiclePayload, ConfigError> {
-        let router = self.router.get().ok_or_else(|| {
-            ConfigError::Unsupported("provider route is not running".into())
-        })?;
-        route::blocking(|| {
-            read_vehicle(vehicle, headers, limit, &self.base_dir, &self.tls, fetch, Some((router, proxy)))
-        })
-        .map_err(ConfigError::Unsupported)
-    }
-
     pub(crate) fn lock_commits(&self) -> std::sync::MutexGuard<'_, ProviderCommits> {
         self.commits.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -259,12 +226,7 @@ impl RuleProviders {
     /// Re-read one rule provider and swap its snapshot. The old generation is
     /// dropped when the last `Arc` (a session evaluation) releases it.
     pub fn update_rule_provider(&self, name: &str) -> Result<ProviderUpdate, ConfigError> {
-        let refresh = self.refreshes.get(&(Kind::Rule, name.to_owned()));
-        if let Some(Trigger::File(path)) = refresh.map(|r| &r.trigger) {
-            return self.update_file(Kind::Rule, name, path, false);
-        }
-        let _guard = refresh.map(|entry| entry.gate.lock().unwrap_or_else(|e| e.into_inner()));
-        self.egress.in_thread(|| self.update_rule_inner(name, None, None))
+        self.update_provider(Kind::Rule, name)
     }
 
     fn update_rule_inner(
@@ -284,12 +246,11 @@ impl RuleProviders {
                 updated_at: SystemTime::now(),
             });
         }
-        let preload = self.routed_preload(preload, &slot.config.vehicle, &slot.config.header,
-            slot.config.size_limit, slot.config.proxy.as_deref())?;
         let downloaded = read_rule_payload(
             &slot.config,
             &self.base_dir,
             &self.tls,
+            &self.http,
             &mut Vec::new(),
             false,
             preload,
@@ -316,7 +277,7 @@ impl RuleProviders {
                     Selector::visit(&rule.matcher, &mut |selector| { selectors.insert(selector); });
                 }
                 let (mut addition, caches, job) = updater.load_additions(
-                    &self.geodata, &selectors, &self.tls, transfer,
+                    &self.geodata, &selectors, &self.tls, &self.http.user_agent, transfer,
                 )?;
                 let compiled = compile_provider_payload(
                     name, slot.config.behavior, &downloaded.payload, |selector| addition.bind(selector), &self.slots,
@@ -400,15 +361,10 @@ impl RuleProviders {
     }
 
     pub fn update_proxy_provider(&self, name: &str) -> Result<ProviderUpdate, ConfigError> {
-        let refresh = self.refreshes.get(&(Kind::Proxy, name.to_owned()));
-        if let Some(Trigger::File(path)) = refresh.map(|r| &r.trigger) {
-            return self.update_file(Kind::Proxy, name, path, false);
-        }
-        let _guard = refresh.map(|entry| entry.gate.lock().unwrap_or_else(|e| e.into_inner()));
-        self.egress.in_thread(|| self.update_proxy_inner(name, None))
+        self.update_provider(Kind::Proxy, name)
     }
 
-    fn update_proxy_inner(&self, name: &str, preload: Option<Source>) -> Result<ProviderUpdate, ConfigError> {
+    fn update_proxy_inner(&self, name: &str, preload: Option<Source>, cache_policy: GeneratedCachePolicy) -> Result<ProviderUpdate, ConfigError> {
         let slot = self.proxy_slots.get(name).ok_or_else(|| {
             ConfigError::InvalidValue(format!("unknown proxy-provider '{name}'"))
         })?;
@@ -422,15 +378,8 @@ impl RuleProviders {
                 updated_at: SystemTime::now(),
             });
         }
-        let cache_policy = if preload.is_some() {
-            GeneratedCachePolicy::Required
-        } else {
-            GeneratedCachePolicy::BestEffort
-        };
-        let preload = self.routed_preload(preload, &slot.config.vehicle, &slot.config.header,
-            slot.config.size_limit, slot.config.proxy.as_deref())?;
         let (proxies, download) =
-            read_proxy_payload(&slot.config, &self.base_dir, &self.tls, false, &mut Vec::new(), preload)?;
+            read_proxy_payload(&slot.config, &self.base_dir, &self.tls, &self.http, false, &mut Vec::new(), preload)?;
         let refresh = self.refreshes.get(&(Kind::Proxy, name.to_owned()));
         let stamp = refresh.and_then(|_| download.as_ref().map(Stamp::from_payload));
         let mut commit = self.lock_commits();
@@ -502,9 +451,9 @@ pub(crate) struct ReloadCaches {
 }
 
 impl ReloadCaches {
-    pub(crate) fn download_geo(&mut self, path: PathBuf, url: &str, tls: &Arc<ClientTls>,
+    pub(crate) fn download_geo(&mut self, path: PathBuf, url: &str, tls: &Arc<ClientTls>, user_agent: &str,
         transfer: Option<&Transfer>) -> Result<(PathBuf, [u8; 32]), ConfigError> {
-        let (stage, source) = StagedCache::download_geo(path, url, tls, transfer)
+        let (stage, source) = StagedCache::download_geo(path, url, tls, user_agent, transfer)
             .map_err(|e| ConfigError::Unsupported(format!("cannot prepare GEO database: {e}")))?;
         let hash = stage.digest;
         self.writes.push(stage);
@@ -577,7 +526,7 @@ pub(crate) fn prepare_for(
                 scope.spawn(|| {
                     let mut results = Vec::new();
                     while let Some(index) = parallel.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                        let result = egress.in_thread(|| inputs[*index].read(base_dir, tls, mode));
+                        let result = egress.in_thread(|| inputs[*index].read(base_dir, tls, &config.resource_http, mode));
                         results.push((*index, result));
                     }
                     results
@@ -593,7 +542,7 @@ pub(crate) fn prepare_for(
     }
     for (index, input) in inputs.into_iter().enumerate() {
         let LoadedProvider { data: payload, warnings, cache, refresh } = completed.remove(&index)
-            .unwrap_or_else(|| egress.in_thread(|| input.read(base_dir, tls, mode)))?;
+            .unwrap_or_else(|| egress.in_thread(|| input.read(base_dir, tls, &config.resource_http, mode)))?;
         if let Some((key, refresh)) = refresh {
             prepared.refreshes.insert(key, refresh);
         }
@@ -660,6 +609,7 @@ impl<'a> ProviderInput<'a> {
         self,
         base_dir: &Path,
         tls: &Arc<ClientTls>,
+        http: &ResourceHttp,
         mode: Preparation,
     ) -> Result<LoadedProvider, ConfigError> {
         let (kind, name, vehicle, interval, headers, limit) = match self {
@@ -669,9 +619,9 @@ impl<'a> ProviderInput<'a> {
         let interval = interval.filter(|ttl| !ttl.is_zero() && matches!(vehicle, ProviderVehicle::Http { .. }));
         let mut warnings = Vec::new();
         let mut read = |preload, fallback| match self {
-            Self::Rule(p) => read_rule_payload(p, base_dir, tls, &mut warnings, fallback, preload)
+            Self::Rule(p) => read_rule_payload(p, base_dir, tls, http, &mut warnings, fallback, preload)
                 .map(|raw| (ProviderData::Rule(raw.payload), raw.pending_cache)),
-            Self::Proxy(p) => read_proxy_payload(p, base_dir, tls, fallback, &mut warnings, preload)
+            Self::Proxy(p) => read_proxy_payload(p, base_dir, tls, http, fallback, &mut warnings, preload)
                 .map(|(nodes, download)| (ProviderData::Proxy(nodes), download)),
         };
         let (data, download, refresh) = if let ProviderVehicle::File { path } = vehicle {
@@ -706,7 +656,7 @@ impl<'a> ProviderInput<'a> {
                 _ => read(Some(Source::Failed("waiting for the configured provider route".into())), true)?,
             };
             let stamp = download.as_ref().map(Stamp::from_payload);
-            let refresh = Refresh::new(Trigger::Http(interval.unwrap_or_default()), stamp);
+            let refresh = Refresh::new(Trigger::Http(Some(interval.unwrap_or_default())), stamp);
             (data, download, Some(refresh))
         } else {
             // On cold start, use the cache even without a refresh timer. A
@@ -723,7 +673,8 @@ impl<'a> ProviderInput<'a> {
                 Some(cache) => read(Some(Source::Body(cache)), false).or_else(|_| read(None, false))?,
                 None => read(None, true)?,
             };
-            let refresh = interval.map(|ttl| Refresh::new(Trigger::Http(ttl), download.as_ref().map(Stamp::from_payload)));
+            let refresh = matches!(vehicle, ProviderVehicle::Http { .. })
+                .then(|| Refresh::new(Trigger::Http(interval), download.as_ref().map(Stamp::from_payload)));
             (data, download, refresh)
         };
         let refresh = refresh.map(|value| ((kind, name.clone()), value));
@@ -847,6 +798,7 @@ pub fn finish(
         egress: prepared.egress,
         base_dir: base_dir.to_path_buf(),
         tls,
+        http: config.resource_http.clone(),
         commits: Mutex::new(ProviderCommits { references, ..Default::default() }),
         refreshes: prepared.refreshes,
         slots,
@@ -1054,6 +1006,7 @@ fn read_rule_payload(
     provider: &RuleProviderConfig,
     base_dir: &Path,
     tls: &Arc<ClientTls>,
+    http: &ResourceHttp,
     warnings: &mut Vec<String>,
     allow_fallback: bool,
     preload: Option<Source>,
@@ -1096,8 +1049,8 @@ fn read_rule_payload(
         provider.size_limit,
         base_dir,
         tls,
+        http,
         Fetch::for_load(allow_fallback, provider.interval),
-        None,
     ), |source| source.bytes(provider.size_limit)) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -1222,6 +1175,7 @@ fn read_proxy_payload(
     provider: &ProxyProviderConfig,
     base_dir: &Path,
     tls: &Arc<ClientTls>,
+    http: &ResourceHttp,
     allow_fallback: bool,
     warnings: &mut Vec<String>,
     preload: Option<Source>,
@@ -1241,8 +1195,8 @@ fn read_proxy_payload(
             provider.size_limit,
             base_dir,
             tls,
+            http,
             Fetch::for_load(allow_fallback, provider.interval),
-            None,
         ), |source| source.bytes(provider.size_limit)) {
             Ok(payload) => {
                 let text = std::str::from_utf8(&payload.bytes).map_err(|e| {
@@ -1477,6 +1431,8 @@ fn apply_proxy_override(
 struct VehiclePayload {
     bytes: Vec<u8>,
     cache: VehicleCache,
+    digest: std::cell::OnceCell<[u8; 32]>,
+    validator: Option<etag::Update>,
 }
 
 enum VehicleCache {
@@ -1492,31 +1448,44 @@ enum GeneratedCachePolicy {
 
 impl VehiclePayload {
     fn saved(bytes: Vec<u8>) -> Self {
-        Self { bytes, cache: VehicleCache::None }
+        Self { bytes, cache: VehicleCache::None, digest: Default::default(), validator: None }
     }
 
     fn cached(bytes: Vec<u8>, path: PathBuf) -> Self {
-        Self { bytes, cache: VehicleCache::Reused(path) }
+        Self { cache: VehicleCache::Reused(path), ..Self::saved(bytes) }
+    }
+
+    fn digest(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        *self.digest.get_or_init(|| Sha256::digest(&self.bytes).into())
+    }
+
+    fn commit_validator(self) {
+        if let Some(validator) = self.validator { validator.commit(); }
     }
 
     fn save(self, generated_policy: GeneratedCachePolicy) -> Result<(), String> {
-        if let VehicleCache::Download { path, generated } = self.cache {
-            if let Err(error) = write_http_cache(&path, &self.bytes) {
-                if !generated || matches!(generated_policy, GeneratedCachePolicy::Required) {
+        if let VehicleCache::Download { path, generated } = &self.cache {
+            if let Err(error) = write_http_cache(path, &self.bytes) {
+                if !*generated || matches!(generated_policy, GeneratedCachePolicy::Required) {
                     return Err(format!("cannot write provider cache {}: {error}", path.display()));
                 }
                 tracing::debug!(%error, "could not save automatic provider cache");
+                return Ok(());
             }
+            self.commit_validator();
         }
         Ok(())
     }
 
     fn stage(self, generated_policy: GeneratedCachePolicy) -> Result<Option<StagedCache>, String> {
+        let digest = self.digest();
         match self.cache {
             VehicleCache::None => Ok(None),
-            VehicleCache::Reused(path) => Ok(Some(StagedCache::reused(path, &self.bytes))),
+            VehicleCache::Reused(path) => Ok(Some(StagedCache::reused(path, digest))),
             VehicleCache::Download { path, generated } => StagedCache::new(
-                path.clone(), &self.bytes, !generated || matches!(generated_policy, GeneratedCachePolicy::Required),
+                path.clone(), &self.bytes, digest, self.validator,
+                !generated || matches!(generated_policy, GeneratedCachePolicy::Required),
             )
                 .map(Some)
                 .map_err(|error| format!("cannot stage provider cache {}: {error}", path.display())),
@@ -1549,13 +1518,12 @@ fn read_cached(path: &Path, limit: Option<u64>) -> Option<Vec<u8>> {
 }
 
 #[derive(Clone, Copy)]
-enum Fetch<'a> {
+enum Fetch {
     Initial(Option<Duration>),
     Update,
-    Scheduled(&'a Transfer),
 }
 
-impl Fetch<'_> {
+impl Fetch {
     fn for_load(allow_fallback: bool, interval: Option<Duration>) -> Self {
         if allow_fallback { Self::Initial(interval) } else { Self::Update }
     }
@@ -1567,8 +1535,8 @@ fn read_vehicle(
     size_limit: Option<u64>,
     base_dir: &Path,
     tls: &Arc<ClientTls>,
-    fetch: Fetch<'_>,
-    route: Option<(&route::Router, &str)>,
+    http: &ResourceHttp,
+    fetch: Fetch,
 ) -> Result<VehiclePayload, String> {
     match vehicle {
         ProviderVehicle::Inline => Err("inline providers carry their payload in the YAML".to_string()),
@@ -1583,7 +1551,6 @@ fn read_vehicle(
             // Validate before the fetch so an out-of-root cache path cannot be
             // created even when the server response is malformed.
             let cache = http_cache_path(base_dir, url, path.as_deref(), headers)?;
-            let generated = path.is_none();
             if let Fetch::Initial(Some(ttl)) = fetch {
                 let fresh = cache.metadata().and_then(|meta| meta.modified()).ok()
                     .is_some_and(|modified| modified.elapsed().unwrap_or_default() < ttl);
@@ -1593,12 +1560,12 @@ fn read_vehicle(
                     }
                 }
             }
-            let transfer = match fetch { Fetch::Scheduled(transfer) => Some(transfer), _ => None };
-            match http_get_inner(url, headers, tls, size_limit, transfer, route) {
-                Ok(bytes) => Ok(VehiclePayload {
-                    bytes,
-                    cache: VehicleCache::Download { path: cache, generated },
-                }),
+            let request = ResourceRequest {
+                headers, tls, size_limit, user_agent: &http.user_agent, transfer: None, route: None, force_full: false,
+            };
+            match download_http(&request, url, &cache, path.is_none(), base_dir, http.etag, None) {
+                Ok(HttpDownload::Body(body)) => Ok(body),
+                Ok(HttpDownload::NotModified) => unreachable!("initial fetch does not send a validator"),
                 Err(error) => {
                     if matches!(fetch, Fetch::Initial(_)) {
                         if let Some(content) = read_cached(&cache, size_limit) {
@@ -1610,6 +1577,27 @@ fn read_vehicle(
             }
         }
     }
+}
+
+enum HttpDownload {
+    Body(VehiclePayload),
+    NotModified,
+}
+
+fn download_http(request: &ResourceRequest<'_>, url: &str, cache: &Path, generated: bool,
+    base_dir: &Path, etag_enabled: bool, accepted: Option<[u8; 32]>) -> Result<HttpDownload, String> {
+    let metadata = etag_enabled.then(|| etag::Cache::new(base_dir, cache, url, request.headers,
+        effective_user_agent(request.headers, request.user_agent), request.route.map(|(_, name)| name)));
+    let validator = metadata.as_ref().zip(accepted).and_then(|(metadata, digest)| metadata.read(&digest));
+    let mut bytes = Vec::new();
+    let entity = match request.get(url, validator.as_ref(), &mut bytes)? {
+        HttpResponse::Body(entity) => entity,
+        HttpResponse::NotModified => return Ok(HttpDownload::NotModified),
+    };
+    let mut payload = VehiclePayload { cache: VehicleCache::Download { path: cache.to_path_buf(), generated },
+        ..VehiclePayload::saved(bytes) };
+    payload.validator = metadata.map(|metadata| metadata.update(entity, payload.digest()));
+    Ok(HttpDownload::Body(payload))
 }
 
 fn check_limit(len: usize, limit: Option<u64>) -> Result<(), String> {
@@ -1697,20 +1685,11 @@ pub(crate) fn http_get(
     headers: &[(String, String)],
     tls: &Arc<ClientTls>,
     size_limit: Option<u64>,
-) -> Result<Vec<u8>, String> {
-    http_get_inner(url, headers, tls, size_limit, None, None)
-}
-
-fn http_get_inner(
-    url: &str,
-    headers: &[(String, String)],
-    tls: &Arc<ClientTls>,
-    size_limit: Option<u64>,
-    transfer: Option<&Transfer>,
-    route: Option<(&route::Router, &str)>,
+    user_agent: &str,
 ) -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
-    http_get_with(url, headers, tls, size_limit, transfer, route, &mut body)?;
+    ResourceRequest { headers, tls, size_limit, user_agent, transfer: None, route: None, force_full: false }
+        .get(url, None, &mut body)?;
     Ok(body)
 }
 
@@ -1719,55 +1698,85 @@ fn http_get_into(
     headers: &[(String, String)],
     tls: &Arc<ClientTls>,
     size_limit: Option<u64>,
+    user_agent: &str,
     transfer: Option<&Transfer>,
     destination: &mut dyn Write,
 ) -> Result<(), String> {
-    http_get_with(url, headers, tls, size_limit, transfer, None, destination)
+    ResourceRequest { headers, tls, size_limit, user_agent, transfer, route: None, force_full: false }
+        .get(url, None, destination).map(drop)
 }
 
-fn http_get_with(
-    url: &str, headers: &[(String, String)], tls: &Arc<ClientTls>, size_limit: Option<u64>,
-    transfer: Option<&Transfer>, route: Option<(&route::Router, &str)>, destination: &mut dyn Write,
-) -> Result<(), String> {
-    let mut current = url.to_string();
-    for _ in 0..6 {
-        let parsed = parse_url(&current)?;
-        let stream = match route {
-            Some((router, proxy)) => Conn::Routed(router.connect(proxy, &parsed, tls, transfer)?),
-            None => direct_http_stream(&parsed, tls, transfer)?,
-        };
-        let (status, response_headers) = http_request(&parsed, headers, size_limit, stream, destination)?;
-        if (300..400).contains(&status) {
-            let location = response_headers
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case("location"))
-                .map(|(_, value)| value.clone())
-                .ok_or_else(|| format!("provider url {current} returned {status} without Location"))?;
-            current = if location.starts_with("http://") || location.starts_with("https://") {
-                location
-            } else if location.starts_with('/') {
-                format!(
-                    "{}://{}{}",
-                    if parsed.https { "https" } else { "http" },
-                    parsed.authority,
-                    location
-                )
-            } else {
-                let base = parsed.path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
-                format!(
-                    "{}://{}{base}/{location}",
-                    if parsed.https { "https" } else { "http" },
-                    parsed.authority
-                )
+enum HttpResponse {
+    Body(Option<([u8; 32], String)>),
+    NotModified,
+}
+
+struct ResourceRequest<'a> {
+    headers: &'a [(String, String)],
+    tls: &'a Arc<ClientTls>,
+    size_limit: Option<u64>,
+    user_agent: &'a str,
+    transfer: Option<&'a Transfer>,
+    route: Option<(&'a route::Router, &'a str)>,
+    force_full: bool,
+}
+
+impl ResourceRequest<'_> {
+    fn get(&self, url: &str, conditional: Option<&etag::Record>, destination: &mut dyn Write) -> Result<HttpResponse, String> {
+        let Self { tls, transfer, route, .. } = *self;
+        let mut current = url.to_string();
+        for _ in 0..6 {
+            let parsed = parse_url(&current)?;
+            if let Some(transfer) = transfer { transfer.active()?; }
+            let stream = match route {
+                Some((router, proxy)) => Conn::Routed(router.connect(proxy, &parsed, tls, transfer)?),
+                None => direct_http_stream(&parsed, tls, transfer)?,
             };
-            continue;
+            let validator = conditional.and_then(|record| record.for_target(&current));
+            let (status, response_headers) = http_request(&parsed, self, validator, stream, destination)?;
+            if status == 304 {
+                return if validator.is_some() {
+                    Ok(HttpResponse::NotModified)
+                } else {
+                    Err(format!("provider url {current} returned HTTP 304 without a matching validator"))
+                };
+            }
+            if (300..400).contains(&status) {
+                let location = response_headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("location"))
+                    .map(|(_, value)| value.clone())
+                    .ok_or_else(|| format!("provider url {current} returned {status} without Location"))?;
+                current = if location.starts_with("http://") || location.starts_with("https://") {
+                    location
+                } else if location.starts_with('/') {
+                    format!(
+                        "{}://{}{}",
+                        if parsed.https { "https" } else { "http" },
+                        parsed.authority,
+                        location
+                    )
+                } else {
+                    let base = parsed.path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
+                    format!(
+                        "{}://{}{base}/{location}",
+                        if parsed.https { "https" } else { "http" },
+                        parsed.authority
+                    )
+                };
+                continue;
+            }
+            if status != 200 {
+                return Err(format!("provider url {current} returned HTTP {status}"));
+            }
+            let entity = response_headers.into_iter().find(|(name, _)| name == "etag").map(|(_, tag)| {
+                use sha2::{Digest, Sha256};
+                (Sha256::digest(current.as_bytes()).into(), tag)
+            });
+            return Ok(HttpResponse::Body(entity));
         }
-        if status != 200 {
-            return Err(format!("provider url {current} returned HTTP {status}"));
-        }
-        return Ok(());
+        Err(format!("provider url {url} redirected more than 5 times"))
     }
-    Err(format!("provider url {url} redirected more than 5 times"))
 }
 
 fn direct_http_stream(
@@ -1802,11 +1811,17 @@ fn direct_http_stream(
     }
 }
 
+fn effective_user_agent<'a>(headers: &'a [(String, String)], fallback: &'a str) -> &'a str {
+    headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+        .map(|(_, value)| value.as_str()).filter(|value| !value.is_empty()).unwrap_or(fallback)
+}
+
 fn http_request(
-    url: &Url, headers: &[(String, String)], size_limit: Option<u64>,
+    url: &Url, settings: &ResourceRequest<'_>, validator: Option<&str>,
     mut stream: Conn, destination: &mut dyn Write,
 ) -> Result<(u16, Vec<(String, String)>), String> {
     use http_body::DEFAULT_BODY_BUDGET;
+    let ResourceRequest { headers, user_agent, size_limit, force_full, .. } = *settings;
     let addr = format!("{}:{}", url.host, url.port);
     let request_header = |name: &str| {
         headers
@@ -1819,10 +1834,18 @@ fn http_request(
     let automatic_gzip = request_header("accept-encoding").is_empty()
         && request_header("range").is_empty();
     let mut request = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: clash.meta\r\nAccept: */*\r\nConnection: close\r\n",
+        "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: */*\r\nConnection: close\r\n",
         url.path, url.authority
     );
+    let user_agent = effective_user_agent(headers, user_agent);
+    if !user_agent.is_empty() { request.push_str(&format!("User-Agent: {user_agent}\r\n")); }
+    if let Some(validator) = validator { request.push_str(&format!("If-None-Match: {validator}\r\n")); }
     for (name, value) in headers {
+        if name.eq_ignore_ascii_case("user-agent")
+            || (validator.is_some() || force_full) && name.eq_ignore_ascii_case("if-none-match")
+        {
+            continue;
+        }
         request.push_str(&format!("{name}: {value}\r\n"));
     }
     if automatic_gzip {
@@ -1983,7 +2006,7 @@ mod http_cache_tests {
             let _ = stream.write_all(&response);
             request
         });
-        let body = http_get(&url, headers, &Arc::new(ClientTls::new(&[])), limit);
+        let body = http_get(&url, headers, &Arc::new(ClientTls::new(&[])), limit, &ResourceHttp::default().user_agent);
         (body, server.join().unwrap())
     }
 
@@ -2064,13 +2087,14 @@ mod http_cache_tests {
         });
         let tls = Arc::new(ClientTls::new(&[]));
         let interval = Some(Duration::from_secs(60));
-        let payload = || read_vehicle(&vehicle, &[], None, &directory, &tls, Fetch::Initial(interval), None);
+        let http = ResourceHttp::default();
+        let payload = || read_vehicle(&vehicle, &[], None, &directory, &tls, &http, Fetch::Initial(interval));
         let first = payload().unwrap();
         assert_eq!(first.bytes, b"cache");
         first.save(GeneratedCachePolicy::BestEffort).unwrap();
         server.join().unwrap();
         assert_eq!(payload().unwrap().bytes, b"cache");
-        assert!(read_vehicle(&vehicle, &[], None, &directory, &tls, Fetch::Update, None).is_err());
+        assert!(read_vehicle(&vehicle, &[], None, &directory, &tls, &http, Fetch::Update).is_err());
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -2094,7 +2118,7 @@ mod http_cache_tests {
         let config = crate::config::load_config(&yaml, "test").unwrap().config;
         let tls = Arc::new(ClientTls::new(&[]));
         let read = |allow_cache| {
-            read_rule_payload(&config.rule_providers[0], &directory, &tls, &mut Vec::new(), allow_cache, None)?
+            read_rule_payload(&config.rule_providers[0], &directory, &tls, &config.resource_http, &mut Vec::new(), allow_cache, None)?
                 .save_cache("test", GeneratedCachePolicy::BestEffort)
         };
         let original = read(false).unwrap();
@@ -2220,6 +2244,7 @@ mod cache_io {
         replacement: Option<io::Result<TemporaryCache>>,
         pub(super) digest: [u8; 32],
         required: bool,
+        validator: Option<super::etag::Update>,
     }
 
     impl StagedCache {
@@ -2227,10 +2252,11 @@ mod cache_io {
             path: PathBuf,
             url: &str,
             tls: &std::sync::Arc<super::ClientTls>,
+            user_agent: &str,
             transfer: Option<&super::Transfer>,
         ) -> io::Result<(Self, PathBuf)> {
             let (temporary, mut file) = TemporaryCache::create(&path)?;
-            super::http_get_into(url, &[], tls, Some(128 * 1024 * 1024), transfer, &mut file)
+            super::http_get_into(url, &[], tls, Some(128 * 1024 * 1024), user_agent, transfer, &mut file)
                 .map_err(io::Error::other)?;
             drop(file);
             let mut hash = Sha256::new();
@@ -2242,13 +2268,13 @@ mod cache_io {
                 Ok(<[u8; 32]>::from(hash.finalize()) == digest)
             }).unwrap_or(false) {
                 let source = path.clone();
-                return Ok((Self { path, replacement: None, digest, required: true }, source));
+                return Ok((Self { path, replacement: None, digest, required: true, validator: None }, source));
             }
             let location = temporary.0.clone();
-            Ok((Self { path, replacement: Some(Ok(temporary)), digest, required: true }, location))
+            Ok((Self { path, replacement: Some(Ok(temporary)), digest, required: true, validator: None }, location))
         }
 
-        pub(crate) fn new(path: PathBuf, bytes: &[u8], required: bool) -> io::Result<Self> {
+        pub(super) fn new(path: PathBuf, bytes: &[u8], digest: [u8; 32], validator: Option<super::etag::Update>, required: bool) -> io::Result<Self> {
             let replacement = match TemporaryCache::write(&path, bytes) {
                 Err(error) if required => return Err(error),
                 result => result,
@@ -2256,13 +2282,14 @@ mod cache_io {
             Ok(Self {
                 path,
                 replacement: Some(replacement),
-                digest: Sha256::digest(bytes).into(),
+                digest,
                 required,
+                validator,
             })
         }
 
-        pub(crate) fn reused(path: PathBuf, bytes: &[u8]) -> Self {
-            Self { path, replacement: None, digest: Sha256::digest(bytes).into(), required: false }
+        pub(super) fn reused(path: PathBuf, digest: [u8; 32]) -> Self {
+            Self { path, replacement: None, digest, required: false, validator: None }
         }
 
         pub(crate) fn uses_existing_file(&self) -> bool {
@@ -2298,6 +2325,7 @@ mod cache_io {
     #[derive(Default)]
     pub(crate) struct InstalledCaches {
         entries: Vec<InstalledCache>,
+        validators: Vec<super::etag::Update>,
     }
 
     impl InstalledCaches {
@@ -2318,7 +2346,7 @@ mod cache_io {
             }
             drop(destinations);
             let mut installed = Self::default();
-            for StagedCache { path, replacement, required, .. } in staged {
+            for StagedCache { path, replacement, required, validator, .. } in staged {
                 let Some(replacement) = replacement else { continue };
                 let replace = || {
                     let replacement = replacement?;
@@ -2327,7 +2355,10 @@ mod cache_io {
                     Ok::<_, io::Error>(previous)
                 };
                 match replace() {
-                    Ok(previous) => installed.entries.push(InstalledCache { path, previous }),
+                    Ok(previous) => {
+                        installed.entries.push(InstalledCache { path, previous });
+                        installed.validators.extend(validator);
+                    }
                     // Optional generated caches may be unavailable on first use.
                     // Once one exists, its old bytes must not survive a successful
                     // reload publishing different in-memory rules or nodes.
@@ -2342,6 +2373,7 @@ mod cache_io {
 
         pub(crate) fn commit(mut self) {
             self.entries.clear();
+            for validator in self.validators.drain(..) { validator.commit(); }
         }
     }
 

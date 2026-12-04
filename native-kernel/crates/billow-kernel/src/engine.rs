@@ -1323,7 +1323,8 @@ fn build_runtime(
             requirements.asn,
             &requirements.geosite_keys,
             (mode != Preparation::Check).then_some(crate::geodata::GeoDownload {
-                urls: &config.geox_url, tls: &tls, caches: &mut caches, transfer: None,
+                urls: &config.geox_url, tls: &tls, user_agent: &config.resource_http.user_agent,
+                caches: &mut caches, transfer: None,
             }),
         ))?)
     };

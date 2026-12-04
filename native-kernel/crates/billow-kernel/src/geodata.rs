@@ -1807,7 +1807,7 @@ impl Geodata {
             if let Err(local_error) = kind.read_into(&path, &mut data, false) {
                 let Some(download) = &mut download else { return Err(local_error) };
                 let (stage, _) = download.caches.download_geo(
-                    path.clone(), kind.url(download.urls), download.tls, download.transfer,
+                    path.clone(), kind.url(download.urls), download.tls, download.user_agent, download.transfer,
                 ).map_err(|e| ConfigError::Unsupported(format!("{}: {local_error}; download failed: {e}", path.display())))?;
                 kind.read_into(&stage, &mut data, false)
                     .map_err(|e| ConfigError::Unsupported(format!("invalid replacement for {}: {e}", path.display())))?;
@@ -1874,7 +1874,7 @@ impl Geodata {
                 Ok(new) => new,
                 Err(local) => {
                     let (stage, _) = download.caches.download_geo(
-                        path.clone(), kind.url(download.urls), download.tls, download.transfer,
+                        path.clone(), kind.url(download.urls), download.tls, download.user_agent, download.transfer,
                     ).map_err(|error| ConfigError::Unsupported(format!("{}: {local}; download failed: {error}", path.display())))?;
                     read(&stage, true).map_err(|error| ConfigError::Unsupported(format!("invalid replacement for {}: {error}", path.display())))?
                 }
@@ -1946,6 +1946,7 @@ impl Geodata {
 pub(crate) struct GeoDownload<'a> {
     pub urls: &'a crate::config::GeoUrls,
     pub tls: &'a Arc<crate::outbound::tls::ClientTls>,
+    pub user_agent: &'a str,
     pub caches: &'a mut crate::provider::ReloadCaches,
     pub transfer: Option<&'a crate::provider::Transfer>,
 }

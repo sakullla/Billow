@@ -451,6 +451,14 @@ refresh interval is set. A failed candidate startup or reload leaves the
 downloaded caches from the last successful start in place. New downloads
 are committed after the rules compile and the required listeners bind.
 
+`global-ua` sets the User-Agent for subscription, GEO and external UI downloads.
+The default is `clash.meta/v1.19.34`, and a provider's `header.User-Agent` can
+override it. HTTP rule and node providers use `etag-support` by default.
+Manual and scheduled updates send an accepted ETag for the matching URL and
+request headers, including after a restart. A valid `304` keeps the active
+snapshot. If the cache is missing or its bytes changed, the kernel requests a
+complete replacement. Set `etag-support: false` to disable conditional requests.
+
 `authentication: ["user:pass", ...]` guards the mixed inbound (SOCKS5 RFC 1929
 and HTTP `Proxy-Authorization: Basic`). `tls: {custom-cert: [...], certificate:
 <dir>}` adds trust anchors for outbound TLS: they are built into the kernel

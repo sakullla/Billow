@@ -386,6 +386,8 @@ struct ServerState {
     status: u16,
     body: Vec<u8>,
     encoding: Option<&'static str>,
+    tag: Option<&'static str>,
+    conditional_requests: Vec<(String, Option<String>, u16)>,
 }
 
 struct TestServer {
@@ -402,6 +404,8 @@ impl TestServer {
             status: 200,
             body: body.as_bytes().to_vec(),
             encoding: None,
+            tag: None,
+            conditional_requests: Vec::new(),
         }));
         let shared = state.clone();
         std::thread::spawn(move || {
@@ -409,17 +413,35 @@ impl TestServer {
                 let Ok(mut stream) = stream else { break };
                 let state = shared.clone();
                 std::thread::spawn(move || {
-                    let mut buffer = [0u8; 8192];
-                    let _ = stream.read(&mut buffer);
-                    let (status, body, encoding) = {
+                    let mut request = Vec::new();
+                    let mut reader = BufReader::new(&mut stream).take(64 * 1024);
+                    let mut line = Vec::new();
+                    loop {
+                        line.clear();
+                        if reader.read_until(b'\n', &mut line).unwrap_or_default() == 0 || line == b"\r\n" { break; }
+                        request.extend_from_slice(&line);
+                    }
+                    let request = String::from_utf8_lossy(&request);
+                    let header = |name: &str| request.lines().filter_map(|line| line.split_once(':'))
+                        .find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.trim());
+                    let (status, body, encoding, tag) = {
                         let mut state = state.lock().unwrap();
                         state.requests += 1;
-                        (state.status, state.body.clone(), state.encoding)
+                        let validator = header("if-none-match");
+                        let status = if state.status == 200 && state.tag.is_some() && state.tag == validator {
+                            304
+                        } else { state.status };
+                        if state.tag.is_some() {
+                            state.conditional_requests.push((header("user-agent").unwrap_or_default().to_owned(), validator.map(str::to_owned), status));
+                        }
+                        let body = if status == 304 { Vec::new() } else { state.body.clone() };
+                        (status, body, state.encoding, state.tag)
                     };
                     let reason = if status == 200 { "OK" } else { "FAIL" };
                     let encoded = encoding.map_or_else(String::new, |value| format!("Content-Encoding: {value}\r\n"));
+                    let tag = tag.map_or_else(String::new, |tag| format!("ETag: {tag}\r\n"));
                     let head = format!(
-                        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\n{encoded}Connection: close\r\n\r\n",
+                        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\n{encoded}{tag}Connection: close\r\n\r\n",
                         body.len()
                     );
                     let _ = stream.write_all(head.as_bytes());
@@ -435,6 +457,7 @@ impl TestServer {
         state.status = status;
         state.body = body.as_bytes().to_vec();
         state.encoding = None;
+        state.tag = None;
     }
 
     fn set_gzip(&self, compressed: Vec<u8>) {
@@ -442,6 +465,19 @@ impl TestServer {
         state.status = 200;
         state.body = compressed;
         state.encoding = Some("gzip");
+        state.tag = None;
+    }
+
+    fn set_etag(&self, body: &str, tag: &'static str) {
+        let mut state = self.state.lock().unwrap();
+        state.status = 200;
+        state.body = body.as_bytes().to_vec();
+        state.encoding = None;
+        state.tag = Some(tag);
+    }
+
+    fn take_conditional_requests(&self) -> Vec<(String, Option<String>, u16)> {
+        std::mem::take(&mut self.state.lock().unwrap().conditional_requests)
     }
 }
 
@@ -581,6 +617,18 @@ fn provider_download_uses_the_live_group_for_startup_and_updates() {
                 stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").unwrap();
                 let request = read_head(&mut stream);
                 let line = request.lines().next().unwrap();
+                let agent = request.lines().filter_map(|line| line.split_once(':'))
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+                    .map(|(_, value)| value.trim()).collect::<Vec<_>>();
+                let validator = request.lines().filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("if-none-match"))
+                    .map(|(_, value)| value.trim());
+                if line == "GET /nodes HTTP/1.1" {
+                    assert_eq!(agent, ["node-client"], "{request}");
+                    assert!(validator.is_none(), "a validator belongs to the final URL");
+                    stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /node-list\r\nContent-Length: 0\r\n\r\n").unwrap();
+                    continue;
+                }
                 if line == "GET /stall HTTP/1.1" {
                     stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\npartial").unwrap();
                     tx.send((name, line.to_owned())).unwrap();
@@ -593,11 +641,22 @@ fn provider_download_uses_the_live_group_for_startup_and_updates() {
                     continue;
                 }
                 let response = match line {
-                    "GET /rules HTTP/1.1" => format!("payload: ['{name}.example']\n"),
-                    "GET /nodes HTTP/1.1" => format!("socks5://127.0.0.1:1080#{name}\n"),
+                    "GET /rules HTTP/1.1" => {
+                        assert_eq!(agent, ["route-agent"], "{request}");
+                        format!("payload: ['{name}.example']\n")
+                    }
+                    "GET /node-list HTTP/1.1" => {
+                        assert_eq!(agent, ["node-client"], "{request}");
+                        format!("socks5://127.0.0.1:1080#{name}\n")
+                    }
                     _ => panic!("unexpected provider request {line}"),
                 };
-                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{response}", response.len()).unwrap();
+                let tag = format!("\"{name}\"");
+                if validator == Some(tag.as_str()) {
+                    write!(stream, "HTTP/1.1 304 Not Modified\r\nETag: {tag}\r\n\r\n").unwrap();
+                } else {
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: {tag}\r\n\r\n{response}", response.len()).unwrap();
+                }
                 if tx.send((name, line.to_owned())).is_err() { break; }
             }
         });
@@ -606,6 +665,7 @@ fn provider_download_uses_the_live_group_for_startup_and_updates() {
     let [a, b] = listeners;
     let yaml = format!(r#"
 mixed-port: 0
+global-ua: route-agent
 proxies:
   - {{name: RouteA, type: http, server: 127.0.0.1, port: {a}}}
   - {{name: RouteB, type: http, server: 127.0.0.1, port: {b}}}
@@ -614,7 +674,7 @@ proxy-groups:
 rule-providers:
   remote: {{type: http, url: 'http://subscription.invalid/rules', path: rules.yaml, proxy: Download, interval: 1, behavior: domain}}
 proxy-providers:
-  sub: {{type: http, url: 'http://subscription.invalid/nodes', path: nodes.yaml, proxy: Download}}
+  sub: {{type: http, url: 'http://subscription.invalid/nodes', path: nodes.yaml, proxy: Download, header: {{'user-agent': [node-client]}}}}
 rules: ['RULE-SET,remote,REJECT', 'MATCH,DIRECT']
 "#);
     let loaded = billow_kernel::load_config(&yaml, "routed.yaml").unwrap();
@@ -625,7 +685,7 @@ rules: ['RULE-SET,remote,REJECT', 'MATCH,DIRECT']
     let (kernel, _) = Kernel::start_with_dir(&loaded, None, dir.clone(), Limits::default()).unwrap();
     let mut initial = [requests.recv_timeout(Duration::from_secs(5)).unwrap(), requests.recv_timeout(Duration::from_secs(5)).unwrap()];
     initial.sort();
-    assert_eq!(initial, [("a", "GET /nodes HTTP/1.1".into()), ("a", "GET /rules HTTP/1.1".into())]);
+    assert_eq!(initial, [("a", "GET /node-list HTTP/1.1".into()), ("a", "GET /rules HTTP/1.1".into())]);
     let providers = kernel.providers();
     let nodes = providers.proxy_provider("sub").unwrap();
     let until = std::time::Instant::now() + Duration::from_secs(4);
@@ -634,6 +694,9 @@ rules: ['RULE-SET,remote,REJECT', 'MATCH,DIRECT']
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(nodes.snapshot().proxies[0].name, "a");
+    let local = nodes.snapshot();
+    assert_eq!(kernel.update_proxy_provider("sub").unwrap().generation, local.generation);
+    assert!(Arc::ptr_eq(&local, &nodes.snapshot()));
 
     kernel.select_group("Download", "RouteB").unwrap();
     kernel.update_proxy_provider("sub").unwrap();
@@ -1770,19 +1833,66 @@ fn periodic_refresh_recovers_from_empty_start_and_preserves_unchanged_generation
     let slot = providers.rule_provider("p").unwrap();
     assert_eq!(domain_eval(&kernel, "one.example"), Action::Direct);
     let valid = "payload:\n  - DOMAIN,one.example\n";
-    server.set(200, valid);
+    server.set_etag(valid, "\"rev1\"");
     wait_for(&|| domain_eval(&kernel, "one.example") == Action::Reject);
     let snapshot = slot.snapshot();
     let first_write = cache.metadata().unwrap().modified().unwrap();
     wait_for(&|| cache.metadata().unwrap().modified().unwrap() > first_write);
     assert!(Arc::ptr_eq(&slot.snapshot(), &snapshot));
-    server.set(200, "payload: invalid");
-    std::thread::sleep(Duration::from_millis(1200));
+    let requests = server.take_conditional_requests();
+    assert!(requests.iter().any(|(agent, validator, status)| agent == "clash.meta/v1.19.34"
+        && validator.as_deref() == Some("\"rev1\"") && *status == 304), "{requests:?}");
+    server.set_etag("payload: invalid", "\"invalid\"");
+    wait_for(&|| server.take_conditional_requests().iter().any(|(_, validator, status)| {
+        validator.as_deref() == Some("\"rev1\"") && *status == 200
+    }));
+    assert!(kernel.update_rule_provider("p").is_err());
     assert!(Arc::ptr_eq(&slot.snapshot(), &snapshot));
     assert_eq!(std::fs::read_to_string(&cache).unwrap(), valid);
-    server.set(200, "payload:\n  - DOMAIN,two.example\n");
+
+    server.set_etag(valid, "\"rev1\"");
+    let accepted = kernel.update_rule_provider("p").unwrap();
+    assert_eq!(accepted.generation, snapshot.generation);
+    assert!(Arc::ptr_eq(&slot.snapshot(), &snapshot));
+    let modified = cache.metadata().unwrap().modified().unwrap();
+    std::fs::write(&cache, valid.replace("one", "bad")).unwrap();
+    std::fs::OpenOptions::new().write(true).open(&cache).unwrap().set_modified(modified).unwrap();
+    server.take_conditional_requests();
+    kernel.update_rule_provider("p").unwrap();
+    let requests = server.take_conditional_requests();
+    assert!(requests.windows(2).any(|pair| pair[0].1.as_deref() == Some("\"rev1\"") && pair[0].2 == 304
+        && pair[1].1.is_none() && pair[1].2 == 200), "{requests:?}");
+    assert_eq!(std::fs::read_to_string(&cache).unwrap(), valid);
+    assert_eq!(domain_eval(&kernel, "bad.example"), Action::Direct);
+    std::fs::remove_file(&cache).unwrap();
+    kernel.update_rule_provider("p").unwrap();
+    assert_eq!(std::fs::read_to_string(&cache).unwrap(), valid);
+    let previous = slot.snapshot().generation;
+
+    server.set_etag("payload:\n  - DOMAIN,two.example\n", "W/\"rev2\"");
     wait_for(&|| domain_eval(&kernel, "two.example") == Action::Reject);
-    assert_eq!(slot.snapshot().generation, snapshot.generation + 1);
+    assert_eq!(slot.snapshot().generation, previous + 1);
+    kernel.stop().unwrap();
+    drop(kernel);
+
+    let mut kernel = start_with_base(&yaml, None, dir.clone());
+    server.take_conditional_requests();
+    let slots = kernel.providers();
+    let generation = slots.rule_provider("p").unwrap().snapshot().generation;
+    assert_eq!(kernel.update_rule_provider("p").unwrap().generation, generation);
+    assert!(server.take_conditional_requests().iter().any(|(_, validator, status)| {
+        validator.as_deref() == Some("W/\"rev2\"") && *status == 304
+    }));
+    let disabled = format!("global-ua: local-test-agent\netag-support: false\n{yaml}");
+    kernel.reload(&disabled).unwrap();
+    kernel.update_rule_provider("p").unwrap();
+    let requests = server.take_conditional_requests();
+    assert!(requests.iter().any(|(agent, validator, status)| agent == "local-test-agent"
+        && validator.is_none() && *status == 200), "{requests:?}");
+    server.set(304, "");
+    let error = kernel.update_rule_provider("p").unwrap_err().to_string();
+    assert!(error.contains("304 without a matching validator"), "{error}");
+    assert_eq!(domain_eval(&kernel, "two.example"), Action::Reject);
     kernel.stop().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }

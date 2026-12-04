@@ -1626,6 +1626,8 @@ fn configs_json(runtime: &crate::engine::RuntimeSnapshot, tun_enabled: bool, log
     object.insert("tcp-concurrent".into(), json!(config.tcp_concurrent));
     object.insert("interface-name".into(), json!(runtime.groups.egress.interface()));
     object.insert("routing-mark".into(), json!(runtime.groups.egress.mark));
+    object.insert("global-ua".into(), json!(config.resource_http.user_agent));
+    object.insert("etag-support".into(), json!(config.resource_http.etag));
     object.insert("find-process-mode".into(), json!(runtime.process_mode.get().as_str()));
     object.insert("log-level".into(), json!(log_level.as_str()));
     object.insert("ipv6".into(), json!(runtime.groups.ipv6.enabled()));

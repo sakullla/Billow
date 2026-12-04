@@ -133,6 +133,22 @@
     },
     "rustRegression": "tests/controller.rs::rejected_config_reload_preserves_provider_caches_and_offline_routing"
   },
+  "conditionalHttp": {
+    "platform": "macOS arm64",
+    "reference": "Bundled Mihomo v1.19.34",
+    "observedOnBoth": {
+      "initialResponse": "200, no validator sent, 26-byte rule payload",
+      "unchangedResponse": "The recorded ETag was sent with the next request. The origin responded with 304 and no payload bytes.",
+      "updatedResponse": "The origin returned a new ETag and rule. Both engines stopped rejecting the loopback origin request and delivered its HTTP marker.",
+      "disabled": "No conditional header was sent and repeated responses contained the full payload.",
+      "userAgent": "The default, explicit global override and per-provider override matched in the request headers and the profile defaults were reported by GET /configs."
+    },
+    "rustRegressions": [
+      "tests/resources.rs::periodic_refresh_recovers_from_empty_start_and_preserves_unchanged_generation",
+      "tests/resources.rs::provider_download_uses_the_live_group_for_startup_and_updates"
+    ],
+    "limits": "The network probe routes both subscriptions directly. For established profiles, the reference can also select an unnamed download's outbound via the active rules. Rust uses its direct HTTP transport if no provider proxy is set."
+  },
   "t24": {
     "observedAt": "2026-12-03T07:17:57.586Z",
     "summary": {

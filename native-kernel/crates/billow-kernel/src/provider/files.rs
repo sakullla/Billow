@@ -159,7 +159,7 @@ impl RuleProviders {
         }
         let update = match kind {
             Kind::Rule => self.update_rule_inner(name, Some(source), None)?,
-            Kind::Proxy => self.update_proxy_inner(name, Some(source))?,
+            Kind::Proxy => self.update_proxy_inner(name, Some(source), GeneratedCachePolicy::Required)?,
         };
         stamp.at = update.updated_at;
         refresh.record(stamp);
@@ -280,7 +280,7 @@ impl FileIdentity {
         Ok(())
     }
 
-    fn of(meta: &std::fs::Metadata) -> Self {
+    pub(super) fn of(meta: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         Self {

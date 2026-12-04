@@ -37,6 +37,8 @@ pub const SUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
     "log-level",
     "interface-name",
     "routing-mark",
+    "global-ua",
+    "etag-support",
     "rules",
     "rule-providers",
     "proxy-providers",
@@ -73,7 +75,6 @@ pub const SUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
 /// a valid configuration must load).
 pub const KNOWN_UNSUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
     "ss-config", "vmess-config", "inbound-tfo", "inbound-mptcp",
-    "global-ua", "etag-support",
     "ntp", "tuic-server",
     "iptables", "experimental", "sniffer"
 ];
@@ -1116,6 +1117,18 @@ impl Default for TcpKeepalive {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ResourceHttp {
+    pub user_agent: String,
+    pub etag: bool,
+}
+
+impl Default for ResourceHttp {
+    fn default() -> Self {
+        Self { user_agent: "clash.meta/v1.19.34".into(), etag: true }
+    }
+}
+
 /// Parsed, validated configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
@@ -1137,6 +1150,7 @@ pub struct Config {
     pub tcp_concurrent: bool,
     pub(crate) interface_name: String,
     pub(crate) routing_mark: i32,
+    pub(crate) resource_http: ResourceHttp,
     pub find_process_mode: FindProcessMode,
     pub(crate) sniffer: crate::sniff::Sniffer,
     pub log_level: Option<String>,
@@ -1755,6 +1769,7 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
     let mut tcp_concurrent = false;
     let mut interface_name = String::new();
     let mut routing_mark = 0;
+    let mut resource_http = ResourceHttp::default();
     let mut find_process_mode = FindProcessMode::default();
     let mut sniffer = crate::sniff::Sniffer::default();
     let mut log_level = None;
@@ -1861,6 +1876,15 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
                 }
             }
             "routing-mark" => routing_mark = parse_socket_mark(value, path, key)? as i32,
+            "global-ua" if !value.is_null() => {
+                let ua = parse_string(value, path, key)?;
+                if http::HeaderValue::from_str(&ua).is_err() {
+                    return Err(ConfigError::InvalidValue(format!("{path}: {key} is not a valid HTTP header value")));
+                }
+                resource_http.user_agent = ua;
+            }
+            "etag-support" if !value.is_null() => resource_http.etag = parse_bool(value, path, key)?,
+            "global-ua" | "etag-support" => {},
             "proxies" => proxies_value = Some(value),
             "rule-providers" => rule_providers_value = Some(value),
             "proxy-providers" => proxy_providers_value = Some(value),
@@ -2182,6 +2206,7 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
         tcp_concurrent,
         interface_name,
         routing_mark,
+        resource_http,
         find_process_mode,
         sniffer,
         log_level,
@@ -3759,6 +3784,11 @@ fn parse_provider_header(
 ) -> Result<Vec<(String, String)>, ConfigError> {
     let headers = crate::provider_cache::header_pairs(optional_value(fields, "header")?)
         .map_err(|reason| ConfigError::InvalidValue(format!("{location}: {reason}")))?;
+    for (name, value) in &headers {
+        if http::HeaderName::from_bytes(name.as_bytes()).is_err() || http::HeaderValue::from_str(value).is_err() {
+            return Err(ConfigError::InvalidValue(format!("{location}: invalid HTTP header {name:?}")));
+        }
+    }
     Ok(headers.into_iter().map(|(key, value)| (key.to_string(), value.to_string())).collect())
 }
 
