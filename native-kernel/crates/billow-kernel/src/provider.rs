@@ -22,6 +22,7 @@ mod http_body;
 mod links;
 mod refresh;
 mod route;
+mod subscription;
 use files::Source;
 use refresh::{Kind, Refresh, Stamp, Trigger};
 pub(crate) use refresh::Transfer;
@@ -395,6 +396,7 @@ impl RuleProviders {
             read_proxy_payload(&slot.config, ProviderReader::new(&self.base_dir, &self.tls, &self.http), false, &mut Vec::new(), preload)?;
         let refresh = self.refreshes.get(&(Kind::Proxy, name.to_owned()));
         let stamp = refresh.and_then(|_| download.as_ref().map(Stamp::from_payload));
+        let info = download.as_ref().and_then(VehiclePayload::subscription_info);
         let mut commit = self.lock_commits();
         commit.check_active()?;
         if let Some(download) = download {
@@ -427,7 +429,7 @@ impl RuleProviders {
             updated_at,
         }, !unchanged);
         commit.revision += 1;
-        if let (Some(refresh), Some(stamp)) = (refresh, stamp) { refresh.record(stamp); }
+        if let (Some(refresh), Some(stamp)) = (refresh, stamp) { refresh.record_http(stamp, info); }
         if let (Some(groups), Some(before)) = (groups, old_catalog) { groups.smart_members_changed(before); }
         self.proxy_changes.send_replace(());
         Ok(ProviderUpdate {
@@ -674,7 +676,7 @@ impl<'a> ProviderInput<'a> {
                 Err(e) => (Source::Failed(e), None),
             };
             let (data, download) = read(Some(source), true)?;
-            (data, download, Some(Refresh::new(Trigger::File(path), stamp)))
+            (data, download, Some(Refresh::new(Trigger::File(path), stamp, None)))
         } else if mode == Preparation::Check && matches!(vehicle, ProviderVehicle::Http { .. }) {
             // A remote response and its mutable cache belong to a running
             // session. Compile the declared fallback and validate the same
@@ -687,10 +689,10 @@ impl<'a> ProviderInput<'a> {
             // temporary policy also reads only local data to avoid recursion.
             let deferred = mode == Preparation::Bootstrap || self.route().is_some();
             // A reload without a timer validates the remote replacement.
+            let cache = http_cache_path(base_dir, url, path.as_deref(), headers)
+                .map_err(ConfigError::Unsupported)?;
             let cached = if deferred || mode == Preparation::Start || interval.is_some() {
-                let cache = http_cache_path(base_dir, url, path.as_deref(), headers)
-                    .map_err(ConfigError::Unsupported)?;
-                read_cached(&cache, limit).map(|bytes| read(Some(Source::Body(VehiclePayload::cached(bytes, cache))), false))
+                read_cached(&cache, limit).map(|bytes| read(Some(Source::Body(VehiclePayload::cached(bytes, cache.clone()))), false))
             } else {
                 None
             };
@@ -702,7 +704,17 @@ impl<'a> ProviderInput<'a> {
             };
             let interval = if deferred { Some(interval.unwrap_or_default()) } else { interval };
             let stamp = download.as_ref().map(Stamp::from_payload);
-            (data, download, Some(Refresh::new(Trigger::Http(interval), stamp)))
+            let info = if kind == Kind::Proxy {
+                download.as_ref().and_then(|payload| payload.subscription_info().or_else(|| {
+                    subscription::Cache::new(
+                        base_dir, &cache, url, headers,
+                        effective_user_agent(headers, &reader.http.user_agent), self.route(),
+                    ).read()
+                }))
+            } else {
+                None
+            };
+            (data, download, Some(Refresh::new(Trigger::Http(interval), stamp, info)))
         } else {
             let (data, download) = read(None, true)?;
             (data, download, None)
@@ -1081,6 +1093,7 @@ fn read_rule_payload(
         provider.size_limit,
         reader,
         Fetch::for_load(allow_fallback, provider.interval),
+        Kind::Rule,
     ), |source| source.bytes(provider.size_limit)) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -1223,6 +1236,7 @@ fn read_proxy_payload(
             provider.size_limit,
             reader,
             Fetch::for_load(allow_fallback, provider.interval),
+            Kind::Proxy,
         ), |source| source.bytes(provider.size_limit)) {
             Ok(payload) => {
                 let text = std::str::from_utf8(&payload.bytes).map_err(|e| {
@@ -1458,7 +1472,24 @@ struct VehiclePayload {
     bytes: Vec<u8>,
     cache: VehicleCache,
     digest: std::cell::OnceCell<[u8; 32]>,
+    metadata: CacheMetadata,
+}
+
+#[derive(Debug, Default)]
+struct CacheMetadata {
     validator: Option<etag::Update>,
+    subscription: Option<subscription::Update>,
+}
+
+impl CacheMetadata {
+    fn commit(self) {
+        if let Some(validator) = self.validator {
+            validator.commit();
+        }
+        if let Some(subscription) = self.subscription {
+            subscription.commit();
+        }
+    }
 }
 
 enum VehicleCache {
@@ -1474,7 +1505,7 @@ enum GeneratedCachePolicy {
 
 impl VehiclePayload {
     fn saved(bytes: Vec<u8>) -> Self {
-        Self { bytes, cache: VehicleCache::None, digest: Default::default(), validator: None }
+        Self { bytes, cache: VehicleCache::None, digest: Default::default(), metadata: Default::default() }
     }
 
     fn cached(bytes: Vec<u8>, path: PathBuf) -> Self {
@@ -1486,8 +1517,12 @@ impl VehiclePayload {
         *self.digest.get_or_init(|| Sha256::digest(&self.bytes).into())
     }
 
-    fn commit_validator(self) {
-        if let Some(validator) = self.validator { validator.commit(); }
+    fn subscription_info(&self) -> Option<subscription::Info> {
+        self.metadata.subscription.as_ref().map(subscription::Update::info)
+    }
+
+    fn commit_metadata(self) {
+        self.metadata.commit();
     }
 
     fn save(self, generated_policy: GeneratedCachePolicy) -> Result<(), String> {
@@ -1499,7 +1534,7 @@ impl VehiclePayload {
                 tracing::debug!(%error, "could not save automatic provider cache");
                 return Ok(());
             }
-            self.commit_validator();
+            self.commit_metadata();
         }
         Ok(())
     }
@@ -1510,7 +1545,7 @@ impl VehiclePayload {
             VehicleCache::None => Ok(None),
             VehicleCache::Reused(path) => Ok(Some(StagedCache::reused(path, digest))),
             VehicleCache::Download { path, generated } => StagedCache::new(
-                path.clone(), &self.bytes, digest, self.validator,
+                path.clone(), &self.bytes, digest, self.metadata,
                 !generated || matches!(generated_policy, GeneratedCachePolicy::Required),
             )
                 .map(Some)
@@ -1561,6 +1596,7 @@ fn read_vehicle(
     size_limit: Option<u64>,
     reader: ProviderReader<'_>,
     fetch: Fetch,
+    kind: Kind,
 ) -> Result<VehiclePayload, String> {
     let ProviderReader { base_dir, tls, http, router } = reader;
     match vehicle {
@@ -1590,12 +1626,12 @@ fn read_vehicle(
                 let request = ResourceRequest {
                     headers, tls, size_limit, user_agent: &http.user_agent, transfer: None, route, force_full: false,
                 };
-                download_http(&request, url, &cache, path.is_none(), base_dir, http.etag, None)
+                download_http(&request, url, &cache, path.is_none(), base_dir, http.etag, None, kind)
             };
             let result = if router.is_some() { route::blocking(download) } else { download() };
             match result {
                 Ok(HttpDownload::Body(body)) => Ok(body),
-                Ok(HttpDownload::NotModified) => unreachable!("initial fetch does not send a validator"),
+                Ok(HttpDownload::NotModified(_)) => unreachable!("initial fetch does not send a validator"),
                 Err(error) => {
                     if matches!(fetch, Fetch::Initial(_)) {
                         if let Some(content) = read_cached(&cache, size_limit) {
@@ -1611,22 +1647,38 @@ fn read_vehicle(
 
 enum HttpDownload {
     Body(VehiclePayload),
-    NotModified,
+    NotModified(Option<subscription::Update>),
 }
 
-fn download_http(request: &ResourceRequest<'_>, url: &str, cache: &Path, generated: bool,
-    base_dir: &Path, etag_enabled: bool, accepted: Option<[u8; 32]>) -> Result<HttpDownload, String> {
-    let metadata = etag_enabled.then(|| etag::Cache::new(base_dir, cache, url, request.headers,
-        effective_user_agent(request.headers, request.user_agent), request.route.and_then(|(_, name)| name)));
-    let validator = metadata.as_ref().zip(accepted).and_then(|(metadata, digest)| metadata.read(&digest));
-    let mut bytes = Vec::new();
-    let entity = match request.get(url, validator.as_ref(), &mut bytes)? {
-        HttpResponse::Body(entity) => entity,
-        HttpResponse::NotModified => return Ok(HttpDownload::NotModified),
+fn download_http(
+    request: &ResourceRequest<'_>, url: &str, cache: &Path, generated: bool,
+    base_dir: &Path, etag_enabled: bool, accepted: Option<[u8; 32]>, kind: Kind,
+) -> Result<HttpDownload, String> {
+    let user_agent = effective_user_agent(request.headers, request.user_agent);
+    let proxy = request.route.and_then(|(_, name)| name);
+    let validator_cache = etag_enabled.then(|| etag::Cache::new(
+        base_dir, cache, url, request.headers, user_agent, proxy,
+    ));
+    let validator = validator_cache.as_ref().zip(accepted)
+        .and_then(|(metadata, digest)| metadata.read(&digest));
+    let subscription_update = |info: Option<subscription::Info>| {
+        info.filter(|_| kind == Kind::Proxy).map(|info| {
+            subscription::Cache::new(base_dir, cache, url, request.headers, user_agent, proxy).update(info)
+        })
     };
-    let mut payload = VehiclePayload { cache: VehicleCache::Download { path: cache.to_path_buf(), generated },
-        ..VehiclePayload::saved(bytes) };
-    payload.validator = metadata.map(|metadata| metadata.update(entity, payload.digest()));
+    let mut bytes = Vec::new();
+    let (entity, info) = match request.get(url, validator.as_ref(), &mut bytes)? {
+        HttpResponse::Body { entity, subscription } => (entity, subscription),
+        HttpResponse::NotModified(info) => return Ok(HttpDownload::NotModified(subscription_update(info))),
+    };
+    let mut payload = VehiclePayload {
+        cache: VehicleCache::Download { path: cache.to_path_buf(), generated },
+        ..VehiclePayload::saved(bytes)
+    };
+    payload.metadata = CacheMetadata {
+        validator: validator_cache.map(|metadata| metadata.update(entity, payload.digest())),
+        subscription: subscription_update(info),
+    };
     Ok(HttpDownload::Body(payload))
 }
 
@@ -1737,8 +1789,11 @@ fn http_get_into(
 }
 
 enum HttpResponse {
-    Body(Option<([u8; 32], String)>),
-    NotModified,
+    Body {
+        entity: Option<([u8; 32], String)>,
+        subscription: Option<subscription::Info>,
+    },
+    NotModified(Option<subscription::Info>),
 }
 
 struct ResourceRequest<'a> {
@@ -1764,9 +1819,12 @@ impl ResourceRequest<'_> {
             };
             let validator = conditional.and_then(|record| record.for_target(&current));
             let (status, response_headers) = http_request(&parsed, self, validator, stream, destination)?;
+            let subscription = || response_headers.iter()
+                .find(|(name, _)| name == "subscription-userinfo")
+                .and_then(|(_, header)| subscription::Info::from_header(header));
             if status == 304 {
                 return if validator.is_some() {
-                    Ok(HttpResponse::NotModified)
+                    Ok(HttpResponse::NotModified(subscription()))
                 } else {
                     Err(format!("provider url {current} returned HTTP 304 without a matching validator"))
                 };
@@ -1799,11 +1857,12 @@ impl ResourceRequest<'_> {
             if status != 200 {
                 return Err(format!("provider url {current} returned HTTP {status}"));
             }
+            let subscription = subscription();
             let entity = response_headers.into_iter().find(|(name, _)| name == "etag").map(|(_, tag)| {
                 use sha2::{Digest, Sha256};
                 (Sha256::digest(current.as_bytes()).into(), tag)
             });
-            return Ok(HttpResponse::Body(entity));
+            return Ok(HttpResponse::Body { entity, subscription });
         }
         Err(format!("provider url {url} redirected more than 5 times"))
     }
@@ -2119,13 +2178,13 @@ mod http_cache_tests {
         let interval = Some(Duration::from_secs(60));
         let http = ResourceHttp::default();
         let reader = ProviderReader::new(&directory, &tls, &http);
-        let payload = || read_vehicle(&vehicle, &[], None, reader, Fetch::Initial(interval));
+        let payload = || read_vehicle(&vehicle, &[], None, reader, Fetch::Initial(interval), Kind::Rule);
         let first = payload().unwrap();
         assert_eq!(first.bytes, b"cache");
         first.save(GeneratedCachePolicy::BestEffort).unwrap();
         server.join().unwrap();
         assert_eq!(payload().unwrap().bytes, b"cache");
-        assert!(read_vehicle(&vehicle, &[], None, reader, Fetch::Update).is_err());
+        assert!(read_vehicle(&vehicle, &[], None, reader, Fetch::Update, Kind::Rule).is_err());
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -2275,7 +2334,7 @@ mod cache_io {
         replacement: Option<io::Result<TemporaryCache>>,
         pub(super) digest: [u8; 32],
         required: bool,
-        validator: Option<super::etag::Update>,
+        metadata: super::CacheMetadata,
     }
 
     impl StagedCache {
@@ -2299,13 +2358,13 @@ mod cache_io {
                 Ok(<[u8; 32]>::from(hash.finalize()) == digest)
             }).unwrap_or(false) {
                 let source = path.clone();
-                return Ok((Self { path, replacement: None, digest, required: true, validator: None }, source));
+                return Ok((Self { path, replacement: None, digest, required: true, metadata: Default::default() }, source));
             }
             let location = temporary.0.clone();
-            Ok((Self { path, replacement: Some(Ok(temporary)), digest, required: true, validator: None }, location))
+            Ok((Self { path, replacement: Some(Ok(temporary)), digest, required: true, metadata: Default::default() }, location))
         }
 
-        pub(super) fn new(path: PathBuf, bytes: &[u8], digest: [u8; 32], validator: Option<super::etag::Update>, required: bool) -> io::Result<Self> {
+        pub(super) fn new(path: PathBuf, bytes: &[u8], digest: [u8; 32], metadata: super::CacheMetadata, required: bool) -> io::Result<Self> {
             let replacement = match TemporaryCache::write(&path, bytes) {
                 Err(error) if required => return Err(error),
                 result => result,
@@ -2315,12 +2374,12 @@ mod cache_io {
                 replacement: Some(replacement),
                 digest,
                 required,
-                validator,
+                metadata,
             })
         }
 
         pub(super) fn reused(path: PathBuf, digest: [u8; 32]) -> Self {
-            Self { path, replacement: None, digest, required: false, validator: None }
+            Self { path, replacement: None, digest, required: false, metadata: Default::default() }
         }
 
         pub(crate) fn uses_existing_file(&self) -> bool {
@@ -2356,7 +2415,7 @@ mod cache_io {
     #[derive(Default)]
     pub(crate) struct InstalledCaches {
         entries: Vec<InstalledCache>,
-        validators: Vec<super::etag::Update>,
+        metadata: Vec<super::CacheMetadata>,
     }
 
     impl InstalledCaches {
@@ -2377,7 +2436,7 @@ mod cache_io {
             }
             drop(destinations);
             let mut installed = Self::default();
-            for StagedCache { path, replacement, required, validator, .. } in staged {
+            for StagedCache { path, replacement, required, metadata, .. } in staged {
                 let Some(replacement) = replacement else { continue };
                 let replace = || {
                     let replacement = replacement?;
@@ -2388,7 +2447,7 @@ mod cache_io {
                 match replace() {
                     Ok(previous) => {
                         installed.entries.push(InstalledCache { path, previous });
-                        installed.validators.extend(validator);
+                        installed.metadata.push(metadata);
                     }
                     // Optional generated caches may be unavailable on first use.
                     // Once one exists, its old bytes must not survive a successful
@@ -2404,7 +2463,7 @@ mod cache_io {
 
         pub(crate) fn commit(mut self) {
             self.entries.clear();
-            for validator in self.validators.drain(..) { validator.commit(); }
+            for metadata in self.metadata.drain(..) { metadata.commit(); }
         }
     }
 

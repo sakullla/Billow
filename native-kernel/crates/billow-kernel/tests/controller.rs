@@ -1431,13 +1431,13 @@ fn provider_update_failure_keeps_the_old_snapshot() {
 
 #[test]
 fn unavailable_http_providers_remain_registered_and_can_recover() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
-    let ready = Arc::new(AtomicBool::new(false));
-    let available = ready.clone();
+    let phase = Arc::new(AtomicUsize::new(0));
+    let response_phase = phase.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
     let server = std::thread::spawn(move || {
@@ -1453,18 +1453,31 @@ fn unavailable_http_providers_remain_registered_and_can_recover() {
             };
             stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            let mut request = [0; 1024];
-            let size = stream.read(&mut request).unwrap();
-            let (status, body) = if !available.load(Ordering::Relaxed) {
-                ("404 Not Found", "")
-            } else if request[..size].starts_with(b"GET /rules ") {
-                ("200 OK", "payload: ['example.test']\n")
-            } else {
-                ("200 OK", "proxies: [{name: recovered, type: http, server: 127.0.0.1, port: 9}]\n")
+            let mut request = String::new();
+            let mut reader = BufReader::new(&mut stream);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                request.push_str(&line);
+            }
+            const NODES: &str = "proxies: [{name: recovered, type: http, server: 127.0.0.1, port: 9}]\n";
+            let (status, headers, body) = match response_phase.load(Ordering::Relaxed) {
+                0 => ("404 Not Found", "", ""),
+                _ if request.starts_with("GET /rules ") => ("200 OK", "", "payload: ['example.test']\n"),
+                1 => ("200 OK", "ETag: \"nodes-1\"\r\nSubscription-Userinfo: Upload=2.5; download=3e1; total=1000; expire=1893456000\r\n", NODES),
+                2 => {
+                    assert!(request.contains("If-None-Match: \"nodes-1\""), "{request}");
+                    ("304 Not Modified", "Subscription-Userinfo: upload=5;download=60;total=1000;expire=1893456000\r\n", "")
+                }
+                3 => ("200 OK", "", NODES),
+                4 => ("200 OK", "Subscription-Userinfo: upload=999\r\n", "proxies: ["),
+                _ => ("200 OK", "Subscription-Userinfo: upload=999\r\n", NODES),
             };
             write!(
                 stream,
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             ).unwrap();
         }
@@ -1473,23 +1486,71 @@ fn unavailable_http_providers_remain_registered_and_can_recover() {
         "mixed-port: {}\n",
         "external-controller: 127.0.0.1:0\nsecret: {}\n",
         "rule-providers:\n  ruleset: {{type: http, behavior: domain, url: 'http://{}/rules'}}\n",
-        "proxy-providers:\n  nodeset: {{type: http, url: 'http://{}/proxies'}}\n",
+        "proxy-providers:\n  nodeset: {{type: http, url: 'http://{}/proxies', path: nodes.yaml}}\n",
         "proxy-groups:\n  - {{name: Pick, type: select, use: [nodeset]}}\n",
         "rules: ['RULE-SET,ruleset,REJECT', 'MATCH,DIRECT']\n",
     ), free_port(), SECRET, addr, addr);
-    let harness = Harness::start(&yaml);
+    let dir = std::env::temp_dir().join(format!("billow-provider-quota-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("config.yaml");
+    std::fs::write(&file, &yaml).unwrap();
+    let harness = Harness::start_file(file.clone());
     let rules = || harness.authed("GET", "/providers/rules", "", SECRET).json();
     let nodes = || harness.authed("GET", "/providers/proxies/nodeset", "", SECRET).json();
     assert_eq!(rules()["providers"]["ruleset"]["ruleCount"], 0);
     assert_eq!(nodes()["proxies"], serde_json::json!([]));
     assert_eq!(harness.authed("PUT", "/providers/rules/ruleset", "", SECRET).status, 503);
-    ready.store(true, Ordering::Relaxed);
+    assert!(nodes().get("subscriptionInfo").is_none());
+    phase.store(1, Ordering::Relaxed);
     assert_eq!(harness.authed("PUT", "/providers/rules/ruleset", "", SECRET).status, 204);
     assert_eq!(harness.authed("PUT", "/providers/proxies/nodeset", "", SECRET).status, 204);
     assert_eq!(rules()["providers"]["ruleset"]["ruleCount"], 1);
     assert_eq!(nodes()["proxies"][0]["name"], "recovered");
+    assert_eq!(nodes()["subscriptionInfo"], serde_json::json!({
+        "Upload": 2, "Download": 30, "Total": 1000, "Expire": 1893456000_u64,
+    }));
+    phase.store(2, Ordering::Relaxed);
+    let refresh = || harness.authed("PUT", "/providers/proxies/nodeset", "", SECRET).status;
+    assert_eq!(refresh(), 204);
+    let updated = nodes()["subscriptionInfo"].clone();
+    assert_eq!(updated["Upload"], 5);
+    assert_eq!(updated["Download"], 60);
+
+    phase.store(3, Ordering::Relaxed);
+    assert_eq!(refresh(), 204);
+    assert_eq!(nodes()["subscriptionInfo"], updated);
+    phase.store(4, Ordering::Relaxed);
+    assert_eq!(refresh(), 503);
+    assert_eq!(nodes()["subscriptionInfo"], updated);
+    assert_eq!(nodes()["proxies"][0]["name"], "recovered");
+
+    // A rejected candidate must preserve both the live quota and the quota
+    // restored alongside the cached provider after an offline restart.
+    phase.store(5, Ordering::Relaxed);
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let new_port = occupied.local_addr().unwrap().port();
+    let old_port = harness.kernel.listen_addr().port();
+    let candidate = yaml.replacen(&format!("mixed-port: {old_port}"), &format!("mixed-port: {new_port}"), 1);
+    assert_eq!(put_reload_resources(&harness, &candidate).status, 400);
+    assert_eq!(nodes()["subscriptionInfo"], updated);
     stop.store(true, Ordering::Relaxed);
     server.join().unwrap();
+    drop(harness);
+    drop(occupied);
+
+    let offline = Harness::start_file(file.clone());
+    let restored = offline.authed("GET", "/providers/proxies/nodeset", "", SECRET).json();
+    assert_eq!(restored["proxies"][0]["name"], "recovered");
+    assert_eq!(restored["subscriptionInfo"], updated);
+    drop(offline);
+    // A different account with the same explicit cache path gets no old quota.
+    let other = yaml.replace("/proxies'", "/other-account'");
+    std::fs::write(&file, other).unwrap();
+    let isolated = Harness::start_file(file);
+    let provider = isolated.authed("GET", "/providers/proxies/nodeset", "", SECRET).json();
+    assert!(provider.get("subscriptionInfo").is_none());
+    drop(isolated);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(target_os = "macos")]

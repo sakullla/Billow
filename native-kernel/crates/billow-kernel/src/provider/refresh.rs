@@ -49,24 +49,38 @@ pub(super) enum Trigger {
 pub(super) struct Refresh {
     pub(super) trigger: Trigger,
     pub(super) gate: Mutex<()>,
-    stamp: Mutex<Option<Stamp>>,
+    state: Mutex<RefreshState>,
+}
+
+#[derive(Debug)]
+struct RefreshState {
+    stamp: Option<Stamp>,
+    subscription: Option<subscription::Info>,
 }
 
 impl Refresh {
-    pub(super) fn new(trigger: Trigger, stamp: Option<Stamp>) -> Self {
+    pub(super) fn new(trigger: Trigger, stamp: Option<Stamp>, subscription: Option<subscription::Info>) -> Self {
         Self {
             trigger,
             gate: Mutex::default(),
-            stamp: Mutex::new(stamp),
+            state: Mutex::new(RefreshState { stamp, subscription }),
         }
     }
 
     pub(super) fn stamp(&self) -> Option<Stamp> {
-        *self.stamp.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).stamp
     }
 
     pub(super) fn record(&self, stamp: Stamp) {
-        *self.stamp.lock().unwrap_or_else(|e| e.into_inner()) = Some(stamp);
+        self.record_http(stamp, None);
+    }
+
+    pub(super) fn record_http(&self, stamp: Stamp, subscription: Option<subscription::Info>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.stamp = Some(stamp);
+        if let Some(info) = subscription {
+            state.subscription = Some(info);
+        }
     }
 }
 
@@ -266,13 +280,13 @@ impl RuleProviders {
             transfer: transfer.map(Arc::as_ref), route, force_full: old.is_some() && accepted.is_none(),
         };
         let fetch = |request: &ResourceRequest<'_>, accepted| {
-            let get = || download_http(request, url, &cache, path.is_none(), &self.base_dir, self.http.etag, accepted);
+            let get = || download_http(request, url, &cache, path.is_none(), &self.base_dir, self.http.etag, accepted, kind);
             if route.is_some() { route::blocking(get) } else { get() }
                 .map_err(|error| ConfigError::Unsupported(format!("{}-provider '{name}': {error}", kind.label())))
         };
         let payload = match fetch(&request, accepted)? {
             HttpDownload::Body(payload) => payload,
-            HttpDownload::NotModified => {
+            HttpDownload::NotModified(subscription) => {
                 let mut stamp = old.expect("304 requires an accepted snapshot");
                 {
                     let commit = self.lock_commits();
@@ -280,7 +294,11 @@ impl RuleProviders {
                     active()?;
                     stamp.at = SystemTime::now();
                     if etag::verify_and_touch(&cache, stamp.digest, limit, stamp.at) {
-                        refresh.record(stamp);
+                        let info = subscription.as_ref().map(subscription::Update::info);
+                        if let Some(update) = subscription {
+                            update.commit();
+                        }
+                        refresh.record_http(stamp, info);
                         return Ok(self.unchanged_update(kind, name, "http", stamp.at));
                     }
                 }
@@ -288,8 +306,11 @@ impl RuleProviders {
                 // An unconditional response lets us repair it from the origin.
                 active()?;
                 match fetch(&ResourceRequest { force_full: true, ..request }, None)? {
-                    HttpDownload::Body(payload) => payload,
-                    HttpDownload::NotModified => unreachable!("retry does not send a validator"),
+                    HttpDownload::Body(mut payload) => {
+                        payload.metadata.subscription = payload.metadata.subscription.or(subscription);
+                        payload
+                    }
+                    HttpDownload::NotModified(_) => unreachable!("retry does not send a validator"),
                 }
             }
         };
@@ -301,16 +322,17 @@ impl RuleProviders {
             GeneratedCachePolicy::BestEffort
         };
         if (kind == Kind::Proxy || transfer.is_some()) && old.is_some_and(|old| old.digest == stamp.digest) {
+            let info = payload.subscription_info();
             let mut commit = self.lock_commits();
             commit.check_active()?;
             active()?;
             if touch_matching_cache(&cache, &payload.bytes, stamp.at) {
-                payload.commit_validator();
+                payload.commit_metadata();
             } else {
                 payload.save(cache_policy).map_err(ConfigError::Unsupported)?;
                 commit.revision += 1;
             }
-            refresh.record(stamp);
+            refresh.record_http(stamp, info);
             return Ok(self.unchanged_update(kind, name, "http", stamp.at));
         }
         let source = Some(Source::Body(payload));
@@ -340,8 +362,14 @@ impl RuleProviders {
         self.last_check(Kind::Rule, name, fallback)
     }
 
-    pub(crate) fn last_proxy_check(&self, name: &str, fallback: SystemTime) -> SystemTime {
-        self.last_check(Kind::Proxy, name, fallback)
+    pub(crate) fn proxy_refresh_info(
+        &self, name: &str, fallback: SystemTime,
+    ) -> (SystemTime, Option<subscription::Info>) {
+        self.refreshes.get(&(Kind::Proxy, name.to_owned()))
+            .map_or((fallback, None), |refresh| {
+                let state = refresh.state.lock().unwrap_or_else(|e| e.into_inner());
+                (state.stamp.map_or(fallback, |stamp| stamp.at), state.subscription)
+            })
     }
 
     fn last_check(&self, kind: Kind, name: &str, fallback: SystemTime) -> SystemTime {

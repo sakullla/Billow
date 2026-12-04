@@ -481,6 +481,12 @@ request headers, including after a restart. A valid `304` keeps the active
 snapshot. If the cache is missing or its bytes changed, the kernel requests a
 complete replacement. Set `etag-support: false` to disable conditional requests.
 
+HTTP proxy providers expose upload, download, total quota and expiration from
+`Subscription-Userinfo` through the controller's `subscriptionInfo` field. A
+verified `304` can refresh these values. The last accepted values survive
+responses that omit the header, failed updates and offline restarts with a
+matching subscription cache.
+
 `authentication: ["user:pass", ...]` guards the mixed inbound (SOCKS5 RFC 1929
 and HTTP `Proxy-Authorization: Basic`). `tls: {custom-cert: [...], certificate:
 <dir>}` adds trust anchors for outbound TLS: they are built into the kernel

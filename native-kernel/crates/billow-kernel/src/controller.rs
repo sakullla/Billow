@@ -2099,15 +2099,20 @@ fn proxy_provider_value(
 ) -> Option<Value> {
     if let Some(slot) = runtime.providers.proxy_provider(provider) {
         let snapshot = slot.snapshot();
-        return Some(json!({
+        let (updated_at, subscription) = runtime.providers.proxy_refresh_info(provider, snapshot.updated_at);
+        let mut value = json!({
             "name": provider,
             "type": "Proxy",
             "vehicleType": provider_vehicle(&slot.config.vehicle),
             "proxies": snapshot.proxies.iter().map(|proxy| proxy_json(proxy, Some(provider))).collect::<Vec<_>>(),
             "testUrl": slot.config.health_check.url.clone().unwrap_or_default(),
             "expectedStatus": slot.config.health_check.expected_status.clone(),
-            "updatedAt": system_time_rfc3339(runtime.providers.last_proxy_check(provider, snapshot.updated_at)),
-        }));
+            "updatedAt": system_time_rfc3339(updated_at),
+        });
+        if let Some(info) = subscription {
+            value["subscriptionInfo"] = json!(info);
+        }
+        return Some(value);
     }
     if provider == "default" {
         let builtins = crate::config::DEFAULT_PROXY_PROVIDER_BUILTINS.into_iter()

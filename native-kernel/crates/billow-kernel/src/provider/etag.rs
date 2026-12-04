@@ -42,37 +42,15 @@ impl Cache {
     ) -> Self {
         // Keep one small record per payload location, even if its source or
         // credentials change. Do not persist URLs or request headers.
-        let key = Sha256::digest(path.as_os_str().as_encoded_bytes());
         let path = base_dir
             .join(".billow-provider-cache")
             .join("validators")
-            .join(format!("{key:x}"));
-        let mut scope = Sha256::new();
-        for field in [url, user_agent, proxy.unwrap_or_default()]
-            .into_iter()
-            .chain(
-                headers
-                    .iter()
-                    .flat_map(|(key, value)| [key.as_str(), value.as_str()]),
-            )
-        {
-            scope.update((field.len() as u64).to_le_bytes());
-            scope.update(field.as_bytes());
-        }
-        Self {
-            path,
-            scope: scope.finalize().into(),
-        }
+            .join(cache_key(path));
+        Self { path, scope: request_scope(url, headers, user_agent, proxy) }
     }
 
     pub(super) fn read(&self, digest: &[u8; 32]) -> Option<Record> {
-        let (file, _) = open_regular(&self.path, RECORD_LIMIT, false)?;
-        let mut bytes = Vec::new();
-        file.take(RECORD_LIMIT + 1).read_to_end(&mut bytes).ok()?;
-        if bytes.len() as u64 > RECORD_LIMIT {
-            return None;
-        }
-        let record: Record = serde_json::from_slice(&bytes).ok()?;
+        let record: Record = read_record(&self.path)?;
         (record.scope == self.scope && &record.digest == digest && valid_tag(&record.tag))
             .then_some(record)
     }
@@ -113,6 +91,34 @@ impl Update {
             }
         }
     }
+}
+
+pub(super) fn cache_key(path: &Path) -> String {
+    let key = Sha256::digest(path.as_os_str().as_encoded_bytes());
+    format!("{key:x}")
+}
+
+pub(super) fn request_scope(
+    url: &str, headers: &[(String, String)], user_agent: &str, proxy: Option<&str>,
+) -> [u8; 32] {
+    let mut scope = Sha256::new();
+    for field in [url, user_agent, proxy.unwrap_or_default()].into_iter().chain(
+        headers.iter().flat_map(|(key, value)| [key.as_str(), value.as_str()]),
+    ) {
+        scope.update((field.len() as u64).to_le_bytes());
+        scope.update(field.as_bytes());
+    }
+    scope.finalize().into()
+}
+
+pub(super) fn read_record<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let (file, _) = open_regular(path, RECORD_LIMIT, false)?;
+    let mut bytes = Vec::new();
+    file.take(RECORD_LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > RECORD_LIMIT {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
 }
 
 fn valid_tag(tag: &str) -> bool {

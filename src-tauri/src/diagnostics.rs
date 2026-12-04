@@ -2002,7 +2002,7 @@ pub fn providers_from_values(proxies: &serde_json::Value, rules: &serde_json::Va
             let info = item.get("subscriptionInfo");
             let field = |key: &str| info.and_then(|info| json_u64(info.get(key)));
             let used = match (field("Upload"), field("Download")) {
-                (Some(up), Some(down)) => Some(up + down),
+                (Some(up), Some(down)) => Some(up.saturating_add(down)),
                 _ => None,
             };
             out.push(ProviderView {
@@ -3203,11 +3203,11 @@ mod tests {
 
     #[test]
     fn providers_skip_inline_ones_and_read_counts_and_usage() {
-        let proxies: serde_json::Value = serde_json::from_str(
+        let mut proxies: serde_json::Value = serde_json::from_str(
             r#"{"providers":{
                 "default":{"vehicleType":"Compatible","proxies":[{}]},
                 "机场A":{"vehicleType":"HTTP","proxies":[{},{}],"updatedAt":"2026-11-15T00:00:00Z",
-                        "subscriptionInfo":{"Upload":1,"Download":2,"Total":10,"Expire":0}}}}"#,
+                        "subscriptionInfo":{"Upload":1,"Download":2,"Total":10,"Expire":1893456000}}}}"#,
         )
         .unwrap();
         let rules: serde_json::Value = serde_json::from_str(
@@ -3218,7 +3218,9 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].kind, "proxy");
         assert_eq!(list[0].count, 2);
-        assert_eq!((list[0].used, list[0].total, list[0].expire), (Some(3), Some(10), None));
+        assert_eq!((list[0].used, list[0].total, list[0].expire), (Some(3), Some(10), Some(1893456000)));
+        proxies["providers"]["机场A"]["subscriptionInfo"]["Upload"] = serde_json::json!(u64::MAX);
+        assert_eq!(providers_from_values(&proxies, &rules)[0].used, Some(u64::MAX));
         assert_eq!(list[1].kind, "rule");
         assert_eq!(list[1].count, 120);
         assert_eq!(encode_path("机场 A"), "%E6%9C%BA%E5%9C%BA%20A");
