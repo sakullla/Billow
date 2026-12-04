@@ -871,12 +871,13 @@
       "nested": null,
       "rustMapping": {
         "status": "partial",
-        "reason": "file/http/inline vehicles; yaml/text/mrs; domain/ipcidr/classical; provider paths are lexically confined to the configuration root or SAFE_PATHS (pinned IsSafePath); a classical provider rejects an unsupported/malformed entry by name instead of dropping it; path-in-bundle is named. Explicit update swaps snapshots and keeps the old generation on failure. HTTP subscriptions with a positive interval refresh in the background, retain valid snapshots on failure and retry. File subscriptions watch writes, atomic replacements and recreation, including when interval is absent or zero. HTTP providers can fetch over a named outbound or the current member of a group. Startup reads cached or fallback data before issuing the first routed request, and refresh cancellation closes requests from the retired generation.",
+        "reason": "file/http/inline vehicles; yaml/text/mrs; domain/ipcidr/classical; provider paths are lexically confined to the configuration root or SAFE_PATHS (pinned IsSafePath); a classical provider rejects an unsupported/malformed entry by name instead of dropping it; path-in-bundle is named. Explicit update swaps snapshots and keeps the old generation on failure. Classical provider refreshes load new GEOSITE, GEOIP and IP-ASN dependencies after startup. GEO and provider caches are staged together and the live snapshot is published only after both validate. HTTP subscriptions with a positive interval refresh in the background, retain valid snapshots on failure and retry. File subscriptions watch writes, atomic replacements and recreation, including when interval is absent or zero. HTTP providers can fetch over a named outbound or the current member of a group. Startup reads cached or fallback data before issuing the first routed request, and refresh cancellation closes requests from the retired generation.",
         "evidence": [
           "tool/kernel-compat/evidence/2026-12-03-provider-refresh.json",
           "tool/kernel-compat/evidence/2026-12-03-provider-files.json",
           "tests/resources.rs",
-          "evidence/t24-differential.json"
+          "evidence/t24-differential.json",
+          "tests/resources.rs::provider_publishes_new_geo_dependencies_with_the_rules_and_cache"
         ]
       }
     },

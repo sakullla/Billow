@@ -1317,7 +1317,7 @@ fn build_runtime(
             requirements.asn,
             &requirements.geosite_keys,
             (mode != Preparation::Check).then_some(crate::geodata::GeoDownload {
-                urls: &config.geox_url, tls: &tls, caches: &mut caches,
+                urls: &config.geox_url, tls: &tls, caches: &mut caches, transfer: None,
             }),
         )?)
     };
@@ -1329,6 +1329,10 @@ fn build_runtime(
         base_dir,
         tls.clone(),
     )?;
+    let geo_update = Arc::new(crate::geodata::update::GeoUpdater::new(
+        geodata_dir.clone(), crate::provider::geodata_source(&config), config.geox_url.clone(),
+    ));
+    providers.attach_geo_updater(geo_update.clone());
     // 4. `hosts` and the DNS runtime. Hosts are always active; the DNS runtime
     //    exists only with `dns.enable: true`.
     let hosts = Arc::new(HostsTable::build(
@@ -1397,7 +1401,7 @@ fn build_runtime(
         }));
     }
     let snapshot = Arc::new(RuntimeSnapshot {
-        geo_update: Arc::new(crate::geodata::update::GeoUpdater::new(geodata_dir.clone())),
+        geo_update,
         skip_auth_prefixes: Arc::new(std::sync::RwLock::new(config.skip_auth_prefixes.clone())),
         config,
         mode,

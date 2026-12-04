@@ -218,7 +218,7 @@ impl RuleProviders {
         }
     }
 
-    fn pull_once(&self, kind: Kind, name: &str, transfer: &Transfer) -> Result<(), ConfigError> {
+    fn pull_once(&self, kind: Kind, name: &str, transfer: &Arc<Transfer>) -> Result<(), ConfigError> {
         let refresh = &self.refreshes[&(kind, name.to_owned())];
         let _guard = refresh.gate.lock().unwrap_or_else(|e| e.into_inner());
         self.lock_commits().check_active()?;
@@ -258,7 +258,7 @@ impl RuleProviders {
             return Ok(());
         }
         match kind {
-            Kind::Rule => self.update_rule_inner(name, Some(Source::Body(payload)))?,
+            Kind::Rule => self.update_rule_inner(name, Some(Source::Body(payload)), Some(transfer.clone()))?,
             Kind::Proxy => self.update_proxy_inner(name, Some(Source::Body(payload)))?,
         };
         Ok(())

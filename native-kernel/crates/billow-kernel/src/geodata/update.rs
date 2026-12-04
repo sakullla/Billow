@@ -1,14 +1,16 @@
 //! One download per configuration. Blocking DNS and HTTP run outside Tokio
 //! so retiring a configuration never has to join a resolver or connect call.
-use super::{GeoFile, GeoFiles, GeoSiteDatabase, Geodata};
-use crate::config::{ConfigError, GeodataRequirements};
+use super::{
+    live::Selector, GeoDownload, GeoFile, GeoFiles, GeoIpSource, GeoSiteDatabase, Geodata,
+};
+use crate::config::{ConfigError, GeoUrls, GeodataRequirements};
 use crate::engine::RuntimeSnapshot;
-use crate::provider::{ReloadCaches, Transfer, geodata_source};
-use std::collections::BTreeMap;
+use crate::provider::{geodata_source, ReloadCaches, Transfer};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
-use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::sync::{oneshot, watch, Semaphore};
 
 static WORKERS: Semaphore = Semaphore::const_new(2);
 
@@ -21,15 +23,96 @@ struct State {
 
 pub(crate) struct GeoUpdater {
     dir: Option<PathBuf>,
+    source: GeoIpSource,
+    urls: GeoUrls,
     state: Mutex<State>,
+    ready: Condvar,
+    requirements_changed: watch::Sender<()>,
+}
+
+impl std::fmt::Debug for GeoUpdater {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeoUpdater")
+            .field("dir", &self.dir)
+            .field("source", &self.source)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GeoUpdater {
-    pub(crate) fn new(dir: Option<PathBuf>) -> Self {
+    pub(crate) fn new(dir: Option<PathBuf>, source: GeoIpSource, urls: GeoUrls) -> Self {
         Self {
             dir,
+            source,
+            urls,
             state: Mutex::default(),
+            ready: Condvar::new(),
+            requirements_changed: watch::channel(()).0,
         }
+    }
+
+    fn begin(
+        self: &Arc<Self>,
+        transfer: Option<Arc<Transfer>>,
+        wait: bool,
+    ) -> Result<GeoJob, String> {
+        let transfer = transfer.unwrap_or_default();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if state.retired {
+                return Err("GEO configuration retired".into());
+            }
+            transfer.active()?;
+            if state.transfer.is_none() {
+                break;
+            }
+            if !wait {
+                return Err("GEO database is updating".into());
+            }
+            state = self
+                .ready
+                .wait_timeout(state, Duration::from_millis(250))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        let permit = WORKERS.try_acquire().map_err(|_| "GEO workers are busy")?;
+        state.transfer = Some(transfer.clone());
+        Ok(GeoJob {
+            updater: self.clone(),
+            transfer,
+            permit: Some(permit),
+        })
+    }
+
+    pub(crate) fn load_additions(
+        self: &Arc<Self>,
+        live: &Arc<super::live::LiveGeodata>,
+        selectors: &BTreeSet<Selector>,
+        tls: &Arc<crate::outbound::tls::ClientTls>,
+        transfer: Option<Arc<Transfer>>,
+    ) -> Result<(super::live::Addition, ReloadCaches, GeoJob), ConfigError> {
+        let dir = self.dir.as_deref().ok_or_else(|| {
+            ConfigError::Unsupported("GEOSITE/GEOIP/IP-ASN rules require --geosite-dir".into())
+        })?;
+        let job = self
+            .begin(transfer, true)
+            .map_err(ConfigError::InvalidValue)?;
+        let base = live.snapshot();
+        let mut caches = ReloadCaches::default();
+        let data = Geodata::load_additions(
+            &base,
+            dir,
+            self.source,
+            selectors,
+            &live.active_selectors(),
+            GeoDownload {
+                urls: &self.urls,
+                tls,
+                caches: &mut caches,
+                transfer: Some(&job.transfer),
+            },
+        )?;
+        Ok((live.addition(base, data), caches, job))
     }
 
     pub(crate) fn retire(&self) {
@@ -38,6 +121,36 @@ impl GeoUpdater {
         if let Some(transfer) = &state.transfer {
             transfer.cancel();
         }
+        self.ready.notify_all();
+    }
+}
+
+pub(crate) struct GeoJob {
+    updater: Arc<GeoUpdater>,
+    transfer: Arc<Transfer>,
+    permit: Option<tokio::sync::SemaphorePermit<'static>>,
+}
+
+impl GeoJob {
+    pub(crate) fn active(&self) -> Result<(), ConfigError> {
+        self.transfer.active().map_err(ConfigError::InvalidValue)
+    }
+
+    pub(crate) fn notify_requirements_changed(&self) {
+        self.updater.requirements_changed.send_replace(());
+    }
+}
+
+impl Drop for GeoJob {
+    fn drop(&mut self) {
+        drop(self.permit.take());
+        self.updater
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .transfer
+            .take();
+        self.updater.ready.notify_all();
     }
 }
 
@@ -57,49 +170,20 @@ impl RuntimeSnapshot {
         if self.geo_update.dir.is_none() {
             return Ok(());
         }
-        let (permit, transfer) = {
-            let mut state = self
-                .geo_update
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if state.retired {
-                return Err("GEO configuration retired".into());
-            }
-            if state.transfer.is_some() {
-                return Err("GEO database is updating".into());
-            }
-            let permit = WORKERS.try_acquire().map_err(|_| "GEO workers are busy")?;
-            let transfer = Arc::new(Transfer::default());
-            state.transfer = Some(transfer.clone());
-            (permit, transfer)
-        };
+        let job = self.geo_update.begin(None, false)?;
 
         let runtime = self.clone();
         let (tx, rx) = oneshot::channel();
         let worker = std::thread::Builder::new()
             .name("geo-update".into())
             .spawn(move || {
-                let _permit = permit;
-                let result = runtime.prepare_geo(&transfer).map_err(|e| e.to_string());
-                runtime
-                    .geo_update
-                    .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .transfer
-                    .take();
+                let result = runtime
+                    .prepare_geo(&job.transfer)
+                    .map_err(|e| e.to_string());
+                drop(job);
                 let _ = tx.send(result);
             });
-        if let Err(e) = worker {
-            self.geo_update
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .transfer
-                .take();
-            return Err(e.to_string());
-        }
+        worker.map_err(|error| error.to_string())?;
         rx.await
             .map_err(|_| "GEO update worker stopped".to_string())?
     }
@@ -159,6 +243,8 @@ impl RuntimeSnapshot {
             transfer.active().map_err(ConfigError::InvalidValue)?;
             kind.read_into(&source, &mut data, changed)?;
         }
+        data.geosite
+            .add_local_lists(dir, &requirements.geosite_keys)?;
         let replacement = live.prepare(data)?;
         let mut commits = self.providers.lock_commits();
         let mut state = self
@@ -189,37 +275,48 @@ impl RuntimeSnapshot {
             return;
         }
         let interval = Duration::from_secs(hours.saturating_mul(3600));
-        let files = self.geo_files(dir, &self.providers.geodata.requirements());
-        if files.remote.is_empty() {
-            return;
-        }
-        let age = files
-            .remote
-            .iter()
-            .map(|(_, path)| {
-                std::fs::metadata(path)
-                    .and_then(|file| file.modified())
-                    .ok()
-                    .map_or(interval, |mtime| mtime.elapsed().unwrap_or_default())
-            })
-            .max()
-            .unwrap_or_default();
-        let mut delay = interval.saturating_sub(age);
         let runtime = self.clone();
+        let dir = dir.clone();
+        let mut requirements = self.geo_update.requirements_changed.subscribe();
         tokio::spawn(async move {
+            let due = || {
+                runtime
+                    .geo_files(&dir, &runtime.providers.geodata.requirements())
+                    .remote
+                    .iter()
+                    .map(|(_, path)| {
+                        let age = std::fs::metadata(path)
+                            .and_then(|file| file.modified())
+                            .ok()
+                            .map_or(interval, |mtime| mtime.elapsed().unwrap_or_default());
+                        interval.saturating_sub(age)
+                    })
+                    .min()
+            };
+            let mut delay = due();
             while !*stop.borrow_and_update() {
                 tokio::select! {
                     biased;
                     _ = stop.changed() => break,
-                    _ = tokio::time::sleep(delay) => {}
+                    changed = requirements.changed() => {
+                        if changed.is_err() { break; }
+                        delay = due();
+                        continue;
+                    }
+                    _ = async {
+                        match delay {
+                            Some(delay) => tokio::time::sleep(delay).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {}
                 }
                 let result = runtime.update_geo().await;
-                delay = if let Err(error) = result {
+                delay = Some(if let Err(error) = result {
                     tracing::warn!(%error, "scheduled GEO update failed");
                     interval.min(Duration::from_secs(300))
                 } else {
                     interval
-                };
+                });
             }
         });
     }

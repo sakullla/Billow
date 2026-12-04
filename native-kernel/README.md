@@ -415,6 +415,12 @@ reason and keeps the previous generation, which is released when the last
 session that used it finishes. Inline provider updates are a timestamp-only
 no-op, as in Mihomo.
 
+A classical provider can introduce GEOSITE, GEOIP, or IP-ASN after startup.
+The kernel loads the required local databases first and fetches missing ones
+from `geox-url`. It validates the databases and rules before writing either
+cache and publishing the new rule snapshot. Existing GEO selectors keep
+their current data while the new dependencies are added.
+
 Proxy providers support `type: file|http|inline`, `url`, `path`, `header`,
 `dialer-proxy`, `size-limit`, `interval`, and the `health-check` fields.
 File and HTTP payloads can contain a YAML `proxies` list or plain or Base64

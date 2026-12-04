@@ -158,7 +158,7 @@ impl RuleProviders {
             });
         }
         let update = match kind {
-            Kind::Rule => self.update_rule_inner(name, Some(source))?,
+            Kind::Rule => self.update_rule_inner(name, Some(source), None)?,
             Kind::Proxy => self.update_proxy_inner(name, Some(source))?,
         };
         stamp.at = update.updated_at;

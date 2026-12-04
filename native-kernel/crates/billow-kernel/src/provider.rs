@@ -34,7 +34,7 @@ use crate::domain_index::{self, IndexedDomains};
 use crate::geodata::{decode_mrs, GeoIpSource, Geodata};
 use crate::outbound::tls::{self, ClientTls};
 use crate::proxies::{parse_imported_proxy_entries, Protocol, Proxy};
-use crate::rules::{compile_provider_payload, CompiledRuleSet, RuleProviderSlot, RuleProviderSnapshot};
+use crate::rules::{compile_provider_payload, parse_provider_rule, CompiledRuleSet, RuleProviderSlot, RuleProviderSnapshot};
 
 /// Provider payload before it is compiled into matchers.
 #[derive(Debug, Clone)]
@@ -142,6 +142,7 @@ pub struct RuleProviders {
     proxy_changes: tokio::sync::watch::Sender<()>,
     smart_groups: Mutex<std::sync::Weak<crate::groups::GroupRegistry>>,
     router: OnceLock<route::Router>,
+    geo_updater: OnceLock<Arc<crate::geodata::update::GeoUpdater>>,
 }
 
 #[derive(Debug, Default)]
@@ -161,6 +162,10 @@ impl ProviderCommits {
 }
 
 impl RuleProviders {
+    pub(crate) fn attach_geo_updater(&self, updater: Arc<crate::geodata::update::GeoUpdater>) {
+        let _ = self.geo_updater.set(updater);
+    }
+
     pub(crate) fn attach_router(
         &self,
         config: Arc<Config>,
@@ -258,10 +263,12 @@ impl RuleProviders {
             return self.update_file(Kind::Rule, name, path, false);
         }
         let _guard = refresh.map(|entry| entry.gate.lock().unwrap_or_else(|e| e.into_inner()));
-        self.update_rule_inner(name, None)
+        self.update_rule_inner(name, None, None)
     }
 
-    fn update_rule_inner(&self, name: &str, preload: Option<Source>) -> Result<ProviderUpdate, ConfigError> {
+    fn update_rule_inner(
+        &self, name: &str, preload: Option<Source>, transfer: Option<Arc<Transfer>>,
+    ) -> Result<ProviderUpdate, ConfigError> {
         let slot = self.slots.get(name).ok_or_else(|| {
             ConfigError::InvalidValue(format!("unknown rule-provider '{name}'"))
         })?;
@@ -288,13 +295,35 @@ impl RuleProviders {
         )?;
         let refresh = self.refreshes.get(&(Kind::Rule, name.to_owned()));
         let stamp = refresh.and_then(|_| downloaded.pending_cache.as_ref().map(Stamp::from_payload));
+        let mut missing_geo = false;
         let compiled = compile_provider_payload(
             name,
             slot.config.behavior,
             &downloaded.payload,
-            &self.geodata,
+            |selector| self.geodata.bind(selector).inspect_err(|_| missing_geo = true),
             &self.slots,
-        )?;
+        );
+        let (compiled, pending_geo) = match compiled {
+            Ok(compiled) => (compiled, None),
+            Err(error) if missing_geo => {
+                let Some(updater) = self.geo_updater.get() else { return Err(error); };
+                use crate::geodata::live::Selector;
+                let provider_names = self.slots.keys().cloned().collect();
+                let mut selectors = std::collections::BTreeSet::new();
+                for entry in &downloaded.payload.entries {
+                    let rule = parse_provider_rule(name, entry, &provider_names)?;
+                    Selector::visit(&rule.matcher, &mut |selector| { selectors.insert(selector); });
+                }
+                let (mut addition, caches, job) = updater.load_additions(
+                    &self.geodata, &selectors, &self.tls, transfer,
+                )?;
+                let compiled = compile_provider_payload(
+                    name, slot.config.behavior, &downloaded.payload, |selector| addition.bind(selector), &self.slots,
+                )?;
+                (compiled, Some((addition, caches, job)))
+            }
+            Err(error) => return Err(error),
+        };
         let references = (slot.config.behavior == RuleBehavior::Classical).then(|| {
             let mut edges = Vec::new();
             for rule in &compiled.classical {
@@ -317,7 +346,22 @@ impl RuleProviders {
                 verify_provider_references(&graph)?;
             }
         }
-        let payload = downloaded.save_cache(name, GeneratedCachePolicy::Required)?;
+        let (payload, geo_job) = if let Some((addition, mut caches, job)) = pending_geo {
+            job.active()?;
+            if let Some(download) = downloaded.pending_cache {
+                if let Some(stage) = download.stage(GeneratedCachePolicy::Required)
+                    .map_err(|error| ConfigError::Unsupported(format!("rule-provider '{name}': {error}")))?
+                {
+                    caches.writes.push(stage);
+                }
+            }
+            let installed = caches.install()?;
+            addition.install()?;
+            installed.commit();
+            (downloaded.payload, Some(job))
+        } else {
+            (downloaded.save_cache(name, GeneratedCachePolicy::Required)?, None)
+        };
         if let Some(edges) = references { commit.references.insert(name.to_owned(), edges); }
         let entries = payload.indexed.as_ref().map_or(payload.entries.len(), |index| index.count);
         let vehicle = payload.vehicle;
@@ -330,6 +374,7 @@ impl RuleProviders {
         });
         if let (Some(refresh), Some(stamp)) = (refresh, stamp) { refresh.record(stamp); }
         commit.revision += 1;
+        if let Some(job) = geo_job { job.notify_requirements_changed(); }
         Ok(ProviderUpdate {
             name: name.to_string(),
             generation,
@@ -676,7 +721,7 @@ impl<'a> ProviderInput<'a> {
         };
         let refresh = refresh.map(|value| ((kind, name.clone()), value));
         let cache = match download {
-            Some(download) if mode == Preparation::Reload => download.stage(),
+            Some(download) if mode == Preparation::Reload => download.stage(GeneratedCachePolicy::BestEffort),
             Some(download) => download.save(GeneratedCachePolicy::BestEffort).map(|()| None),
             None => Ok(None),
         }.map_err(|error| ConfigError::Unsupported(format!("{}-provider '{name}': {error}", kind.label())))?;
@@ -762,7 +807,7 @@ pub fn finish(
                 indexed: None,
             });
         let compiled =
-            compile_provider_payload(&provider.name, provider.behavior, &payload, &geodata, &slots)?;
+            compile_provider_payload(&provider.name, provider.behavior, &payload, |selector| geodata.bind(selector), &slots)?;
         let slot = slots.get(&provider.name).expect("placed above");
         slot.replace(RuleProviderSnapshot {
             generation: 1,
@@ -802,6 +847,7 @@ pub fn finish(
         proxy_changes: tokio::sync::watch::channel(()).0,
         smart_groups: Mutex::default(),
         router: OnceLock::new(),
+        geo_updater: OnceLock::new(),
     }))
 }
 
@@ -1458,11 +1504,13 @@ impl VehiclePayload {
         Ok(())
     }
 
-    fn stage(self) -> Result<Option<StagedCache>, String> {
+    fn stage(self, generated_policy: GeneratedCachePolicy) -> Result<Option<StagedCache>, String> {
         match self.cache {
             VehicleCache::None => Ok(None),
             VehicleCache::Reused(path) => Ok(Some(StagedCache::reused(path, &self.bytes))),
-            VehicleCache::Download { path, generated } => StagedCache::new(path.clone(), &self.bytes, !generated)
+            VehicleCache::Download { path, generated } => StagedCache::new(
+                path.clone(), &self.bytes, !generated || matches!(generated_policy, GeneratedCachePolicy::Required),
+            )
                 .map(Some)
                 .map_err(|error| format!("cannot stage provider cache {}: {error}", path.display())),
         }

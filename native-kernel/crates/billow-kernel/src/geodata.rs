@@ -19,7 +19,7 @@ pub(crate) mod live;
 pub(crate) mod update;
 pub use live::GeoMatch;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read};
@@ -554,7 +554,7 @@ pub struct GeoSiteEntry {
 /// names, protobuf entries use the empty tag (the pinned file has no tags).
 #[derive(Debug, Clone, Default)]
 pub struct GeoSiteDatabase {
-    entries: BTreeMap<(String, String), GeoSiteEntry>,
+    entries: Arc<BTreeMap<(String, String), Arc<GeoSiteEntry>>>,
 }
 
 impl GeoSiteDatabase {
@@ -563,6 +563,7 @@ impl GeoSiteDatabase {
     }
 
     pub fn merge_dat(&mut self, bytes: &[u8]) -> Result<(), ConfigError> {
+        let entries = Arc::make_mut(&mut self.entries);
         let list = ProtoReader::new(bytes)
             .message_fields(|field, wire, value, _at| {
                 if field == 1 && wire == 2 {
@@ -649,11 +650,10 @@ impl GeoSiteDatabase {
                         )))
                     }
                 };
-                self.entries
+                let entry = entries
                     .entry((code.to_ascii_lowercase(), String::new()))
-                    .or_default()
-                    .patterns
-                    .push((pattern, attrs));
+                    .or_default();
+                Arc::make_mut(entry).patterns.push((pattern, attrs));
             }
         }
         if found == 0 {
@@ -699,7 +699,7 @@ impl GeoSiteDatabase {
                 }
             }
         } else {
-            for ((key, _), entry) in &self.entries {
+            for ((key, _), entry) in self.entries.iter() {
                 if key != &list {
                     continue;
                 }
@@ -769,12 +769,13 @@ impl GeoSiteDatabase {
                 }
             }
         }
+        let entries = Arc::make_mut(&mut self.entries);
         for site in raw {
             for tag in site.tags {
-                let entry = self
-                    .entries
+                let entry = entries
                     .entry((site.key.to_ascii_lowercase(), tag.name.to_ascii_lowercase()))
                     .or_default();
+                let entry = Arc::make_mut(entry);
                 for rule in tag.rules {
                     if !rule.unknown.is_empty() {
                         return Err(ConfigError::Unsupported(format!(
@@ -827,7 +828,8 @@ impl GeoSiteDatabase {
         keys: &std::collections::BTreeSet<String>,
     ) -> Result<Self, ConfigError> {
         if let Some(path) = find_case_insensitive(dir, &["GeoSite.dat"]) {
-            let db = Self::read_dat(&path)?;
+            let mut db = Self::read_dat(&path)?;
+            db.add_local_lists(dir, keys)?;
             db.validate_keys(keys, &path)?;
             return Ok(db);
         }
@@ -843,8 +845,7 @@ impl GeoSiteDatabase {
 
     fn validate_keys(&self, keys: &std::collections::BTreeSet<String>, path: &Path) -> Result<(), ConfigError> {
         for key in keys {
-            let list = site_list_name(key).to_ascii_lowercase();
-            if !self.entries.keys().any(|(candidate, _)| candidate == &list) {
+            if !self.has_list(key) {
                 return Err(ConfigError::Unsupported(format!(
                     "geosite database {} does not contain key '{key}'", path.display()
                 )));
@@ -853,12 +854,31 @@ impl GeoSiteDatabase {
         Ok(())
     }
 
+    fn has_list(&self, key: &str) -> bool {
+        let list = site_list_name(key).to_ascii_lowercase();
+        self.entries.keys().any(|(candidate, _)| candidate == &list)
+    }
+
+    fn add_local_lists(&mut self, dir: &Path, keys: &BTreeSet<String>) -> Result<(), ConfigError> {
+        let paths: BTreeSet<_> = keys.iter().filter(|key| !self.has_list(key))
+            .filter_map(|key| site_text_path(dir, key)).collect();
+        let extra = Self::load_text_files(paths)?;
+        if !extra.is_empty() { extend_catalog(&mut self.entries, extra.entries); }
+        Ok(())
+    }
+
     fn load_text(dir: &Path, keys: &std::collections::BTreeSet<String>) -> Result<Self, ConfigError> {
-        let mut db = GeoSiteDatabase::default();
-        for key in keys {
-            let path = site_text_path(dir, key).ok_or_else(|| ConfigError::Unsupported(format!(
+        let paths = keys.iter().map(|key| {
+            site_text_path(dir, key).ok_or_else(|| ConfigError::Unsupported(format!(
                 "GEOSITE database '{key}' not found in {} (looked for GeoSite.dat, {key}, {key}.yaml)", dir.display()
-            )))?;
+            )))
+        }).collect::<Result<BTreeSet<_>, _>>()?;
+        Self::load_text_files(paths)
+    }
+
+    fn load_text_files(paths: BTreeSet<std::path::PathBuf>) -> Result<Self, ConfigError> {
+        let mut db = GeoSiteDatabase::default();
+        for path in paths {
             let text = std::fs::read_to_string(&path).map_err(|e| {
                 ConfigError::Unsupported(format!("cannot read {}: {e}", path.display()))
             })?;
@@ -874,6 +894,9 @@ fn site_list_name(key: &str) -> &str {
 
 fn site_text_path(dir: &Path, key: &str) -> Option<std::path::PathBuf> {
     let name = site_list_name(key);
+    if matches!(name, "" | "." | "..") || name.contains(['\\', ':']) {
+        return None;
+    }
     [dir.join(name), dir.join(format!("{name}.yaml")), dir.join(format!("{name}.json"))]
         .into_iter().find(|path| path.is_file())
 }
@@ -910,7 +933,7 @@ struct RawGeoSiteRule {
 /// `GeoIP.dat` entries keyed by lowercase country code.
 #[derive(Debug, Clone, Default)]
 pub struct GeoIpDatabase {
-    entries: BTreeMap<String, Vec<IpNet>>,
+    entries: Arc<BTreeMap<String, Arc<Vec<IpNet>>>>,
 }
 
 impl GeoIpDatabase {
@@ -919,6 +942,7 @@ impl GeoIpDatabase {
     }
 
     pub fn merge_dat(&mut self, bytes: &[u8]) -> Result<(), ConfigError> {
+        let entries = Arc::make_mut(&mut self.entries);
         let list = ProtoReader::new(bytes)
             .message_fields(|field, wire, value, _at| {
                 if field == 1 && wire == 2 {
@@ -981,10 +1005,10 @@ impl GeoIpDatabase {
                 })?;
                 parsed.push(net);
             }
-            self.entries
+            let nets = entries
                 .entry(code.to_ascii_lowercase())
-                .or_default()
-                .extend(parsed);
+                .or_default();
+            Arc::make_mut(nets).extend(parsed);
         }
         if found == 0 {
             return Err(ConfigError::Unsupported(
@@ -1013,7 +1037,7 @@ impl GeoIpDatabase {
             ))
         })?;
         Ok(GeoIpMatcher::Nets {
-            nets: nets.clone(),
+            nets: nets.as_ref().clone(),
             negate,
         })
     }
@@ -1783,12 +1807,84 @@ impl Geodata {
             if let Err(local_error) = kind.read_into(&path, &mut data, false) {
                 let Some(download) = &mut download else { return Err(local_error) };
                 let (stage, _) = download.caches.download_geo(
-                    path.clone(), kind.url(download.urls), download.tls, None,
+                    path.clone(), kind.url(download.urls), download.tls, download.transfer,
                 ).map_err(|e| ConfigError::Unsupported(format!("{}: {local_error}; download failed: {e}", path.display())))?;
                 kind.read_into(&stage, &mut data, false)
                     .map_err(|e| ConfigError::Unsupported(format!("invalid replacement for {}: {e}", path.display())))?;
             }
-            if kind == GeoFile::Site { data.geosite.validate_keys(geosite_keys, &path)?; }
+            if kind == GeoFile::Site {
+                data.geosite.add_local_lists(dir, geosite_keys)?;
+                data.geosite.validate_keys(geosite_keys, &path)?;
+            }
+        }
+        Ok(data)
+    }
+
+    pub(crate) fn load_additions(
+        base: &Self,
+        dir: &Path,
+        mode: GeoIpSource,
+        selectors: &BTreeSet<live::Selector>,
+        active: &[live::Selector],
+        download: GeoDownload<'_>,
+    ) -> Result<Self, ConfigError> {
+        let mut data = base.clone();
+        data.mode = Some(mode);
+        let mut needed = BTreeMap::<GeoFile, Vec<_>>::new();
+        for selector in selectors {
+            if selector.is_available(&data) { continue; }
+            needed.entry(GeoFile::for_selector(selector, mode)).or_default().push(selector);
+        }
+        for (kind, mut missing) in needed {
+            let local = find_case_insensitive(dir, kind.names());
+            if kind == GeoFile::Site && local.is_none() {
+                let paths: BTreeSet<_> = missing.iter().filter_map(|key| match key {
+                    live::Selector::Site(key) => site_text_path(dir, key),
+                    _ => None,
+                }).collect();
+                let local = GeoSiteDatabase::load_text_files(paths)?;
+                if !local.is_empty() {
+                    extend_catalog(&mut data.geosite.entries, local.entries);
+                }
+                missing.retain(|key| !key.is_available(&data));
+                if missing.is_empty() { continue; }
+            }
+
+            let read = |path: &Path, replacing: bool| {
+                let mut new = Self { mode: Some(mode), ..Self::default() };
+                kind.read_into(path, &mut new, false)?;
+                let retained = active.iter().filter(|selector| {
+                    replacing && GeoFile::for_selector(selector, mode) == kind
+                });
+                let required = missing.iter().copied().chain(retained);
+                if kind == GeoFile::Site {
+                    let keys = required.clone().filter_map(|key| match key {
+                        live::Selector::Site(key) => Some(key.clone()),
+                        _ => None,
+                    }).collect();
+                    new.geosite.add_local_lists(dir, &keys)?;
+                }
+                if let Some(key) = required.into_iter().find(|selector| !selector.is_available(&new)) {
+                    return Err(ConfigError::Unsupported(format!("{} does not contain GEO selector {key:?}", path.display())));
+                }
+                Ok(new)
+            };
+            let path = local.unwrap_or_else(|| dir.join(kind.names()[0]));
+            let new = match read(&path, false) {
+                Ok(new) => new,
+                Err(local) => {
+                    let (stage, _) = download.caches.download_geo(
+                        path.clone(), kind.url(download.urls), download.tls, download.transfer,
+                    ).map_err(|error| ConfigError::Unsupported(format!("{}: {local}; download failed: {error}", path.display())))?;
+                    read(&stage, true).map_err(|error| ConfigError::Unsupported(format!("invalid replacement for {}: {error}", path.display())))?
+                }
+            };
+            match kind {
+                GeoFile::Site => extend_catalog(&mut data.geosite.entries, new.geosite.entries),
+                GeoFile::CountryDat => extend_catalog(&mut data.geoip_dat.entries, new.geoip_dat.entries),
+                GeoFile::CountryMmdb => data.mmdb = new.mmdb,
+                GeoFile::Asn => data.asn = new.asn,
+            }
         }
         Ok(data)
     }
@@ -1851,12 +1947,33 @@ pub(crate) struct GeoDownload<'a> {
     pub urls: &'a crate::config::GeoUrls,
     pub tls: &'a Arc<crate::outbound::tls::ClientTls>,
     pub caches: &'a mut crate::provider::ReloadCaches,
+    pub transfer: Option<&'a crate::provider::Transfer>,
+}
+
+fn extend_catalog<K: Ord + Clone, V: Clone>(base: &mut Arc<BTreeMap<K, V>>, extra: Arc<BTreeMap<K, V>>) {
+    if base.is_empty() {
+        *base = extra;
+    } else {
+        let base = Arc::make_mut(base);
+        for (key, value) in extra.iter() {
+            base.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum GeoFile { Site, CountryDat, CountryMmdb, Asn }
 
 impl GeoFile {
+    fn for_selector(selector: &live::Selector, mode: GeoIpSource) -> Self {
+        match selector {
+            live::Selector::Site(_) => Self::Site,
+            live::Selector::Country(_) | live::Selector::DnsCountry(_) if mode == GeoIpSource::Dat => Self::CountryDat,
+            live::Selector::Country(_) | live::Selector::DnsCountry(_) => Self::CountryMmdb,
+            live::Selector::Asn => Self::Asn,
+        }
+    }
+
     fn names(self) -> &'static [&'static str] {
         match self {
             Self::Site => &["GeoSite.dat"],
@@ -1919,7 +2036,7 @@ impl GeoFiles {
         for (needed, kind) in [(site, GeoFile::Site), (country, country_kind), (asn, GeoFile::Asn)] {
             if !needed { continue }
             let local = find_case_insensitive(dir, kind.names());
-            if kind == GeoFile::Site && local.is_none() && keys.iter().any(|key| site_text_path(dir, key).is_some()) {
+            if kind == GeoFile::Site && local.is_none() && keys.iter().all(|key| site_text_path(dir, key).is_some()) {
                 files.local_sites = true;
             } else {
                 files.remote.push((kind, local.unwrap_or_else(|| dir.join(kind.names()[0]))));
@@ -2043,7 +2160,7 @@ mod tests {
         let mut db = GeoIpDatabase::default();
         let ip = IpAddr::from([10, 0, 0, 0]);
         let cidr = IpNet::new(ip, 8).unwrap();
-        db.entries.insert("cn".to_string(), vec![cidr]);
+        Arc::make_mut(&mut db.entries).insert("cn".to_string(), Arc::new(vec![cidr]));
         assert!(db.matcher("CN").unwrap().matches(ip));
         assert!(db.matcher("!cn").unwrap().matches("1.1.1.1".parse().unwrap()));
         assert!(db.matcher("lan").unwrap().matches(ip));

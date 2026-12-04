@@ -1363,6 +1363,91 @@ fn geo_repair_commits_validated_files_only_after_successful_start_or_reload() {
 }
 
 #[test]
+fn provider_publishes_new_geo_dependencies_with_the_rules_and_cache() {
+    let dir = temp_dir("provider-geo-dependencies");
+    let old_site = "key: pinned\ntags:\n  - name: all\n    rules:\n      - domain: [pinned.example]\n";
+    let old_payload = "payload: ['DOMAIN,old.example']\n";
+    let new_payload = "payload: ['GEOSITE,test', 'AND,((NETWORK,TCP),(GEOIP,zz,no-resolve))']\n";
+    std::fs::write(dir.join("pinned.yaml"), old_site).unwrap();
+    std::fs::write(dir.join("rules.yaml"), old_payload).unwrap();
+    let rules = TestServer::start(new_payload);
+    let site = TestServer::start("");
+    let country = TestServer::start("damaged database");
+    site.set_gzip(gzip_bytes(&geosite_dat()));
+    let yaml = format!(r#"
+mixed-port: 0
+geodata-mode: true
+geox-url:
+  geosite: http://127.0.0.1:{}/site
+  geoip: http://127.0.0.1:{}/country
+rule-providers:
+  remote:
+    type: http
+    url: http://127.0.0.1:{}/rules
+    path: rules.yaml
+    proxy: DIRECT
+    behavior: classical
+rules: ['GEOSITE,pinned,REJECT', 'RULE-SET,remote,REJECT', 'MATCH,DIRECT']
+"#, site.port, country.port, rules.port);
+    let kernel = start_with_base(&yaml, Some(dir.clone()), dir.clone());
+    assert_eq!(domain_eval(&kernel, "pinned.example"), Action::Reject);
+    assert_eq!(domain_eval(&kernel, "old.example"), Action::Reject);
+    assert_eq!(domain_eval(&kernel, "child.example.test"), Action::Direct);
+
+    let slot = kernel.providers().rule_provider("remote").unwrap().clone();
+    let before = slot.snapshot();
+    let unchanged = || {
+        assert!(Arc::ptr_eq(&slot.snapshot(), &before));
+        assert_eq!(std::fs::read_to_string(dir.join("rules.yaml")).unwrap(), old_payload);
+        assert!(!dir.join("GeoSite.dat").exists());
+        assert!(!dir.join("GeoIP.dat").exists());
+        assert_eq!(domain_eval(&kernel, "old.example"), Action::Reject);
+    };
+    let error = kernel.update_rule_provider("remote").unwrap_err().to_string();
+    assert!(error.contains("invalid replacement") && error.contains("GeoIP.dat"), "{error}");
+    unchanged();
+
+    country.set_gzip(gzip_bytes(&geoip_dat()));
+    rules.set(200, "payload: ['GEOSITE,test', 'GEOIP,zz', 'RULE-SET,remote']\n");
+    let error = kernel.update_rule_provider("remote").unwrap_err().to_string();
+    assert!(error.contains("circular reference"), "{error}");
+    unchanged();
+
+    std::fs::remove_file(dir.join("pinned.yaml")).unwrap();
+    rules.set(200, new_payload);
+    let error = kernel.update_rule_provider("remote").unwrap_err().to_string();
+    assert!(error.contains("invalid replacement") && error.contains("pinned"), "{error}");
+    unchanged();
+
+    // Adding a new database must not replace an already bound selector.
+    let updated_site = old_site.replace("pinned.example", "changed.example");
+    std::fs::write(dir.join("pinned.yaml"), updated_site).unwrap();
+    rules.set(200, new_payload);
+    let updated = kernel.update_rule_provider("remote").unwrap();
+    assert_eq!(updated.generation, before.generation + 1);
+    assert_eq!(domain_eval(&kernel, "pinned.example"), Action::Reject);
+    assert_eq!(domain_eval(&kernel, "changed.example"), Action::Direct);
+    assert_eq!(domain_eval(&kernel, "child.example.test"), Action::Reject);
+    assert_eq!(domain_eval(&kernel, "old.example"), Action::Direct);
+    let tcp_v4 = Target::new("10.1.2.3", None).with_network(NetworkKind::Tcp);
+    let tcp_v6 = Target::new("2001:db8::1", None).with_network(NetworkKind::Tcp);
+    assert_eq!(eval(&kernel, &tcp_v4), Action::Reject);
+    assert_eq!(eval(&kernel, &tcp_v6), Action::Reject);
+    assert_eq!(eval(&kernel, &tcp_v4.with_network(NetworkKind::Udp)), Action::Direct);
+    assert_eq!(std::fs::read(dir.join("GeoSite.dat")).unwrap(), geosite_dat());
+    assert_eq!(std::fs::read(dir.join("GeoIP.dat")).unwrap(), geoip_dat());
+    assert_eq!(std::fs::read_to_string(dir.join("rules.yaml")).unwrap(), new_payload);
+    drop(kernel);
+    std::fs::write(dir.join("pinned.yaml"), old_site).unwrap();
+    let restarted = start_with_base(&yaml, Some(dir.clone()), dir.clone());
+    assert_eq!(domain_eval(&restarted, "pinned.example"), Action::Reject);
+    assert_eq!(domain_eval(&restarted, "child.example.test"), Action::Reject);
+    assert_eq!(eval(&restarted, &tcp_v6), Action::Reject);
+    drop(restarted);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 #[ignore = "requires unpacked Country.mmdb and ASN.mmdb in BILLOW_MMDB_DIR"]
 fn downloaded_country_and_asn_route_from_committed_files() {
     let packaged = PathBuf::from(std::env::var_os("BILLOW_MMDB_DIR").unwrap());

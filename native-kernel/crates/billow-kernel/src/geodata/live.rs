@@ -1,7 +1,7 @@
 //! All GEO consumers in one configuration share one set of compiled selectors.
 //! Only currently referenced selectors have to survive a database replacement.
 use super::{DomainSet, GeoIpMatcher, GeoIpSource, Geodata, Mmdb};
-use crate::config::{ConfigError, GeodataRequirements};
+use crate::config::{ConfigError, GeodataRequirements, Matcher};
 use crate::provider::ReloadCaches;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -23,6 +23,27 @@ enum Value {
 }
 
 impl Selector {
+    pub(crate) fn is_available(&self, db: &Geodata) -> bool {
+        self.compile(db).is_ok()
+    }
+
+    pub(crate) fn visit(matcher: &Matcher, visit: &mut impl FnMut(Self)) {
+        match matcher {
+            Matcher::GeoSite(value) => visit(Self::Site(value.clone())),
+            Matcher::GeoIp { country, .. } => visit(Self::Country(country.clone())),
+            Matcher::IpAsn { .. } => visit(Self::Asn),
+            Matcher::And(children) | Matcher::Or(children) => {
+                for rule in children {
+                    Self::visit(&rule.matcher, visit);
+                }
+            }
+            Matcher::Not(rule) | Matcher::SubRule { gate: rule, .. } => {
+                Self::visit(&rule.matcher, visit)
+            }
+            _ => {}
+        }
+    }
+
     fn compile(&self, db: &Geodata) -> Result<Value, ConfigError> {
         match self {
             Self::Site(key) => {
@@ -171,6 +192,17 @@ impl LiveGeodata {
         result
     }
 
+    pub(crate) fn active_selectors(&self) -> Vec<Selector> {
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.key.strong_count() > 0)
+            .map(|(selector, _)| selector.clone())
+            .collect()
+    }
+
     pub(crate) fn prepare(&self, db: Geodata) -> Result<Replacement, ConfigError> {
         let keys: Vec<_> = self
             .0
@@ -190,6 +222,15 @@ impl LiveGeodata {
             db: Arc::new(db),
             values,
         })
+    }
+
+    pub(crate) fn addition(self: &Arc<Self>, base: Arc<Geodata>, db: Geodata) -> Addition {
+        Addition {
+            live: self.clone(),
+            base,
+            db: Arc::new(db),
+            pending: BTreeMap::new(),
+        }
     }
 
     pub(crate) fn install(
@@ -216,6 +257,58 @@ impl LiveGeodata {
         }
         state.db = next.db;
         installed.commit();
+        Ok(())
+    }
+}
+
+/// Bind new provider rules to the live catalog without exposing their GEO
+/// entries until both the rules and the staged files have passed validation.
+pub(crate) struct Addition {
+    live: Arc<LiveGeodata>,
+    base: Arc<Geodata>,
+    db: Arc<Geodata>,
+    pending: BTreeMap<Selector, Entry>,
+}
+
+impl Addition {
+    pub(crate) fn bind(&mut self, key: Selector) -> Result<GeoMatch, ConfigError> {
+        if let Some(binding) = self.pending.get(&key).and_then(|entry| entry.key.upgrade()) {
+            return Ok(GeoMatch(binding));
+        }
+        if let Ok(bound) = self.live.bind(key.clone()) {
+            return Ok(bound);
+        }
+        let value = key.compile(&self.db)?;
+        let binding = Arc::new(Binding {
+            key: key.clone(),
+            store: self.live.clone(),
+        });
+        self.pending.insert(
+            key,
+            Entry {
+                key: Arc::downgrade(&binding),
+                value,
+            },
+        );
+        Ok(GeoMatch(binding))
+    }
+
+    pub(crate) fn install(self) -> Result<(), ConfigError> {
+        let mut state = self.live.0.write().unwrap_or_else(|e| e.into_inner());
+        if !Arc::ptr_eq(&self.base, &state.db)
+            || self.pending.keys().any(|key| {
+                state
+                    .entries
+                    .get(key)
+                    .is_some_and(|entry| entry.key.strong_count() > 0)
+            })
+        {
+            return Err(ConfigError::InvalidValue(
+                "GEO data changed during provider update".into(),
+            ));
+        }
+        state.entries.extend(self.pending);
+        state.db = self.db;
         Ok(())
     }
 }

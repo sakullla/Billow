@@ -464,6 +464,11 @@ fn append_huffman(out: &mut Vec<u8>, input: &[u8]) {
     }
 }
 
+/// Decode a QPACK field section without a dynamic table.
+pub fn decode_field_section(bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
+    decode_field_section_limited(bytes, 1 << 20)
+}
+
 fn decode_field_section_limited(
     bytes: &[u8],
     limit: usize,

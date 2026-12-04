@@ -841,15 +841,23 @@ fn compile_rule(
     geodata: &Arc<LiveGeodata>,
     slots: &BTreeMap<String, Arc<RuleProviderSlot>>,
 ) -> Result<CompiledRule, ConfigError> {
+    compile_rule_with_geo(rule, &mut |selector| geodata.bind(selector), slots)
+}
+
+fn compile_rule_with_geo(
+    rule: &Rule,
+    bind: &mut impl FnMut(Selector) -> Result<GeoMatch, ConfigError>,
+    slots: &BTreeMap<String, Arc<RuleProviderSlot>>,
+) -> Result<CompiledRule, ConfigError> {
     Ok(CompiledRule {
         source: rule.clone(),
-        matcher: compile_matcher(&rule.matcher, geodata, slots)?,
+        matcher: compile_matcher(&rule.matcher, bind, slots)?,
     })
 }
 
-pub(crate) fn compile_matcher(
+fn compile_matcher(
     matcher: &Matcher,
-    geodata: &Arc<LiveGeodata>,
+    bind: &mut impl FnMut(Selector) -> Result<GeoMatch, ConfigError>,
     slots: &BTreeMap<String, Arc<RuleProviderSlot>>,
 ) -> Result<CompiledMatcher, ConfigError> {
     Ok(match matcher {
@@ -865,13 +873,13 @@ pub(crate) fn compile_matcher(
                 })?,
         ),
         Matcher::DomainWildcard(pattern) => CompiledMatcher::DomainWildcard(pattern.clone()),
-        Matcher::GeoSite(value) => CompiledMatcher::GeoSite(geodata.bind(Selector::Site(value.clone()))?),
+        Matcher::GeoSite(value) => CompiledMatcher::GeoSite(bind(Selector::Site(value.clone()))?),
         Matcher::GeoIp { country, source, .. } => CompiledMatcher::GeoIp {
-            matcher: geodata.bind(Selector::Country(country.clone()))?,
+            matcher: bind(Selector::Country(country.clone()))?,
             source: *source,
         },
         Matcher::IpAsn { asn, source, .. } => {
-            let db = geodata.bind(Selector::Asn)?;
+            let db = bind(Selector::Asn)?;
             CompiledMatcher::IpAsn {
                 asn: asn.clone(),
                 source: *source,
@@ -940,23 +948,23 @@ pub(crate) fn compile_matcher(
             }
         }
         Matcher::SubRule { gate, name } => CompiledMatcher::SubRule {
-            gate: Box::new(compile_rule(gate, geodata, slots)?),
+            gate: Box::new(compile_rule_with_geo(gate, bind, slots)?),
             name: name.clone(),
         },
         Matcher::And(rules) => CompiledMatcher::And(
             rules
                 .iter()
-                .map(|rule| compile_rule(rule, geodata, slots))
+                .map(|rule| compile_rule_with_geo(rule, bind, slots))
                 .collect::<Result<_, _>>()?,
         ),
         Matcher::Or(rules) => CompiledMatcher::Or(
             rules
                 .iter()
-                .map(|rule| compile_rule(rule, geodata, slots))
+                .map(|rule| compile_rule_with_geo(rule, bind, slots))
                 .collect::<Result<_, _>>()?,
         ),
         Matcher::Not(rule) => {
-            CompiledMatcher::Not(Box::new(compile_rule(rule, geodata, slots)?))
+            CompiledMatcher::Not(Box::new(compile_rule_with_geo(rule, bind, slots)?))
         }
         Matcher::Match => CompiledMatcher::Match,
     })
@@ -968,7 +976,7 @@ pub(crate) fn compile_provider_payload(
     name: &str,
     behavior: crate::config::RuleBehavior,
     payload: &ProviderPayload,
-    geodata: &Arc<LiveGeodata>,
+    mut bind: impl FnMut(Selector) -> Result<GeoMatch, ConfigError>,
     slots: &BTreeMap<String, Arc<RuleProviderSlot>>,
 ) -> Result<CompiledRuleSet, ConfigError> {
     let mut domain = DomainSet::default();
@@ -998,21 +1006,8 @@ pub(crate) fn compile_provider_payload(
             classical.reserve_exact(payload.entries.len());
             let names = slots.keys().cloned().collect::<std::collections::BTreeSet<_>>();
             for entry in &payload.entries {
-                let rule = crate::config::parse_rule_without_target_in(entry, &names)
-                    .map_err(|error| {
-                        // Never drop a pinned rule type silently: name the
-                        // provider, the entry and the reason so `--check`
-                        // fails instead of the rule becoming a permanent miss.
-                        ConfigError::Unsupported(format!(
-                            "rule-provider '{name}' entry {entry:?}: {error}"
-                        ))
-                    })?;
-                if matches!(rule.matcher, crate::config::Matcher::Match) {
-                    return Err(ConfigError::Unsupported(format!(
-                        "rule-provider '{name}' entry {entry:?}: MATCH is not allowed in a classical rule-provider"
-                    )));
-                }
-                classical.push(compile_rule(&rule, geodata, slots)?);
+                let rule = parse_provider_rule(name, entry, &names)?;
+                classical.push(compile_rule_with_geo(&rule, &mut bind, slots)?);
             }
         }
     }
@@ -1031,6 +1026,22 @@ pub(crate) fn compile_provider_payload(
         classical,
         indexed: payload.indexed.clone(),
     })
+}
+
+pub(crate) fn parse_provider_rule(
+    name: &str,
+    entry: &str,
+    providers: &std::collections::BTreeSet<String>,
+) -> Result<Rule, ConfigError> {
+    let rule = crate::config::parse_rule_without_target_in(entry, providers).map_err(|error| {
+        ConfigError::Unsupported(format!("rule-provider '{name}' entry {entry:?}: {error}"))
+    })?;
+    if matches!(rule.matcher, Matcher::Match) {
+        return Err(ConfigError::Unsupported(format!(
+            "rule-provider '{name}' entry {entry:?}: MATCH is not allowed in a classical rule-provider"
+        )));
+    }
+    Ok(rule)
 }
 
 /// Provider state held behind an `RwLock`; an update swaps the `Arc` and the
