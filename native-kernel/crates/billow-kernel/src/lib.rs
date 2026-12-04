@@ -47,6 +47,7 @@ pub mod identity;
 pub mod inbound;
 pub mod provider;
 mod provider_cache;
+mod share_links;
 pub mod rules;
 mod sniff;
 pub(crate) mod smart_tcp;

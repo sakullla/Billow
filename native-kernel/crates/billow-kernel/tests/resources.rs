@@ -499,6 +499,9 @@ fn http_gzip_rule_provider_update_preserves_cache_on_invalid_or_oversized_body()
 
 #[test]
 fn http_gzip_proxy_provider_load_and_update_keep_the_last_valid_snapshot() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use billow_kernel::proxies::Protocol;
+
     let server = TestServer::start("");
     let body = |name| format!("proxies:\n  - {{name: {name}, type: socks5, server: 127.0.0.1, port: 1080}}\n");
     server.set_gzip(gzip_bytes(body("first").as_bytes()));
@@ -511,14 +514,41 @@ fn http_gzip_proxy_provider_load_and_update_keep_the_last_valid_snapshot() {
     let providers = kernel.providers();
     let slot = providers.proxy_provider("sub").unwrap();
     assert_eq!(slot.snapshot().proxies[0].name, "first");
-    let second = body("second");
-    server.set_gzip(gzip_bytes(second.as_bytes()));
-    let updated = kernel.update_proxy_provider("sub").expect("gzip proxy update");
-    server.set_gzip(b"invalid gzip".to_vec());
-    assert!(kernel.update_proxy_provider("sub").is_err());
+    let plain = "\u{feff}# Provider export\r\nss://aes-256-gcm:fixture@127.0.0.1:8388/?uot=1#second\r\n";
+    server.set_gzip(gzip_bytes(plain.as_bytes()));
+    kernel.update_proxy_provider("sub").expect("plain link update");
+    let snapshot = slot.snapshot();
+    let Protocol::Shadowsocks(second) = &snapshot.proxies[0].protocol else {
+        panic!("expected Shadowsocks link");
+    };
+    assert_eq!(snapshot.proxies[0].name, "second");
+    assert!(second.udp_over_tcp);
+
+    let encoded = STANDARD.encode(concat!(
+        "socks5h://127.0.0.1:1080#third\n",
+        "ss://malformed\n",
+        "socks5://127.0.0.1:1081#third\n",
+        "tuic://fixture@127.0.0.1:443#token\n",
+        "hysteria://127.0.0.1:443?auth=fixture&up=30&down=80#legacy\n",
+    ));
+    server.set_gzip(gzip_bytes(encoded.as_bytes()));
+    let updated = kernel.update_proxy_provider("sub").expect("Base64 link update");
+    let snapshot = slot.snapshot();
+    let names: Vec<_> = snapshot.proxies.iter().map(|proxy| proxy.name.as_str()).collect();
+    assert_eq!(names, ["third", "third-01", "token", "legacy"]);
+    assert!(matches!(snapshot.proxies[2].protocol, Protocol::Tuic(_)));
+    assert!(matches!(snapshot.proxies[3].protocol, Protocol::Hysteria(_)));
+    for invalid in [
+        gzip_bytes(b"ss://invalid\n"),
+        gzip_bytes(b"vless://invalid-uuid@127.0.0.1:443#bad\n"),
+        b"invalid gzip".to_vec(),
+    ] {
+        server.set_gzip(invalid);
+        assert!(kernel.update_proxy_provider("sub").is_err());
+    }
     assert_eq!(slot.snapshot().generation, updated.generation);
-    assert_eq!(slot.snapshot().proxies[0].name, "second");
-    assert_eq!(std::fs::read(directory.join("nodes.yaml")).unwrap(), second.as_bytes());
+    assert_eq!(slot.snapshot().proxies[0].name, "third");
+    assert_eq!(std::fs::read(directory.join("nodes.yaml")).unwrap(), encoded.as_bytes());
     drop(kernel);
     std::fs::remove_dir_all(directory).unwrap();
 }

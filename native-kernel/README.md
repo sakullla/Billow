@@ -417,6 +417,10 @@ no-op, as in Mihomo.
 
 Proxy providers support `type: file|http|inline`, `url`, `path`, `header`,
 `dialer-proxy`, `size-limit`, `interval`, and the `health-check` fields.
+File and HTTP payloads can contain a YAML `proxies` list or plain or Base64
+share links. The link converter is also used by the app's custom-node importer.
+Repeated link names receive numeric suffixes. An update containing only
+invalid links leaves the previous snapshot and cache in place.
 `filter` and `exclude-filter` take backtick-separated regular expressions.
 Each `filter` expression contributes its matches in payload order before the
 next expression runs. `exclude-type` takes a `|`-separated list.
@@ -1235,8 +1239,9 @@ reached the server ends the tunnel to avoid duplicate upload data.
 
 `download-settings` can independently override the download protocol,
 path, headers, server, port and ordinary TLS options for `stream-up`
-or `packet-up`. Imported share links may retain an `extra` block. Mihomo
-and Billow accept that block without applying it.
+or `packet-up`. Share links translate recognized `extra` fields into XHTTP
+settings, including session placement, padding, XMUX and split download.
+In a YAML node, the XHTTP options are read from their explicit fields.
 
 Set `xhttp-opts.reuse-settings: {}` to enable XMUX. Configure
 `max-connections`, `max-concurrency`, `c-max-reuse-times`,

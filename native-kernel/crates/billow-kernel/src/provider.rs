@@ -17,6 +17,7 @@ use std::time::{Duration, SystemTime};
 
 mod files;
 mod http_body;
+mod links;
 mod refresh;
 use files::Source;
 use refresh::{Kind, Refresh, Stamp, Trigger};
@@ -31,7 +32,7 @@ use crate::config::{
 use crate::domain_index::{self, IndexedDomains};
 use crate::geodata::{decode_mrs, GeoIpSource, Geodata};
 use crate::outbound::tls::{self, ClientTls};
-use crate::proxies::{parse_imported_proxy_entries, Proxy};
+use crate::proxies::{parse_imported_proxy_entries, Protocol, Proxy};
 use crate::rules::{compile_provider_payload, CompiledRuleSet, RuleProviderSlot, RuleProviderSnapshot};
 
 /// Provider payload before it is compiled into matchers.
@@ -1092,8 +1093,8 @@ fn read_proxy_payload(
     let exclude_filter =
         compile_provider_filters(provider, provider.exclude_filter.as_deref(), "exclude-filter")?;
     let mut download = None;
-    let raw = if matches!(provider.vehicle, ProviderVehicle::Inline) {
-        serde_yaml::Value::Sequence(provider.payload.clone())
+    let (raw, share_links) = if matches!(provider.vehicle, ProviderVehicle::Inline) {
+        (serde_yaml::Value::Sequence(provider.payload.clone()), false)
     } else {
         validate_vehicle_path(&provider.name, "proxy-provider", &provider.vehicle, base_dir)?;
         if matches!(provider.vehicle, ProviderVehicle::Http { .. }) {
@@ -1122,34 +1123,16 @@ fn read_proxy_payload(
                         provider.name
                     ))
                 })?;
-                let mut value: serde_yaml::Value = serde_yaml::from_str(text).map_err(|e| {
-                    ConfigError::Unsupported(format!(
-                        "proxy-provider '{}': payload is not YAML: {e}",
-                        provider.name
-                    ))
-                })?;
-                value.apply_merge().map_err(|e| {
-                    ConfigError::Invalid(format!("proxy-provider '{}': invalid YAML merge: {e}", provider.name))
-                })?;
+                let proxies = links::read_payload(text, &provider.name)?;
                 download = (!matches!(payload.cache, VehicleCache::None)).then_some(payload);
-                match value.as_mapping_mut().and_then(|mapping| {
-                    mapping.remove(serde_yaml::Value::String("proxies".to_string()))
-                }) {
-                    Some(proxies) => proxies,
-                    None => {
-                        return Err(ConfigError::Unsupported(format!(
-                            "proxy-provider '{}': file must have a `proxies` field",
-                            provider.name
-                        )))
-                    }
-                }
+                proxies
             }
             Err(error) if allow_fallback && !provider.payload.is_empty() => {
                 warnings.push(format!(
                     "proxy-provider '{}' could not be read ({error}); using its payload fallback",
                     provider.name
                 ));
-                serde_yaml::Value::Sequence(provider.payload.clone())
+                (serde_yaml::Value::Sequence(provider.payload.clone()), false)
             }
             Err(error) if allow_fallback && (missing_file || matches!(provider.vehicle, ProviderVehicle::Http { .. })) => {
                 warnings.push(format!(
@@ -1246,6 +1229,12 @@ fn read_proxy_payload(
         )));
     }
     let mut proxies = parse_imported_proxy_entries(&serde_yaml::Value::Sequence(kept))?;
+    if share_links && proxies.iter().all(|proxy| matches!(proxy.protocol, Protocol::Unavailable(_))) {
+        return Err(ConfigError::Unsupported(format!(
+            "proxy-provider '{}': no usable nodes in the share links",
+            provider.name
+        )));
+    }
     // Pinned applies the provider-level dialer first, then `override` may
     // replace it. Doing this after `parse_proxies` keeps the hop lookup at
     // evaluation time (the hop may be a top-level proxy, not in this provider).

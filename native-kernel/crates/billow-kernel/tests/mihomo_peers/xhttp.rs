@@ -199,7 +199,39 @@ fn vless_xhttp_modes_reach_mihomo_with_tcp_and_udp() {
                 hop.port
             ));
         }
-        let (running, _) = start_kernel(&proxies);
+        let from_link = fields.contains("session-key: session-id");
+        let running = if from_link {
+            // Drive this case from a provider share link. Both the peer's
+            // session placement and the SOCKS hop's download target depend on extra.
+            let extra = serde_json::json!({
+                "sessionIDPlacement": "header", "sessionIDKey": "session-id",
+                "sessionIDTable": "Base62", "sessionIDLength": "24-28",
+                "xPaddingObfsMode": true, "xPaddingPlacement": "queryInHeader",
+                "xPaddingKey": "pad", "xPaddingHeader": "X-Session-Pad",
+                "xPaddingMethod": "tokenish", "xPaddingBytes": "96",
+                "xmux": {"maxConcurrency": "2-4"},
+                "downloadSettings": {
+                    "address": "localhost",
+                    "xhttpSettings": {"host": "xhttp.local", "headers": {"X-Download": "1"}}
+                }
+            }).to_string();
+            let extra: String = form_urlencoded::byte_serialize(extra.as_bytes()).collect();
+            let link = format!(
+                "vless://{UUID}@127.0.0.1:{port}?type=xhttp&host=xhttp.local&path=%2Fdata%20path&mode={mode}&extra={extra}#p0\n"
+            );
+            std::fs::write(mihomo.dir.join("share-links.txt"), link).unwrap();
+            let port = free_port();
+            let hop = hop.as_ref().unwrap().port;
+            let yaml = format!(
+                "mixed-port: {port}\nproxies:\n  - {{name: hop, type: socks5, server: 127.0.0.1, port: {hop}}}\nproxy-providers:\n  links: {{type: file, path: share-links.txt, override: {{dialer-proxy: hop}}}}\nproxy-groups:\n  - {{name: select, type: select, use: [links]}}\nrules: ['MATCH,select']\n"
+            );
+            let config = billow_kernel::load_config(&yaml, "peer.yaml").unwrap();
+            let (kernel, _) = Kernel::start_with_dir(&config, None, mihomo.dir.clone(), Limits::default())
+                .expect("kernel starts with share-link provider");
+            Running { proxy: kernel.listen_addr(), kernel: Some(kernel) }
+        } else {
+            start_kernel(&proxies).0
+        };
         let payload = (0..(131 * 1024))
             .map(|i| ((i * 43 + index) % 251) as u8)
             .collect::<Vec<_>>();
@@ -228,15 +260,17 @@ fn vless_xhttp_modes_reach_mihomo_with_tcp_and_udp() {
         if let Some(hop) = &hop {
             let targets = hop.targets.lock().unwrap();
             let upload = format!("127.0.0.1:{port}");
-            assert!(
-                targets.iter().filter(|addr| *addr == &upload).count() >= 2,
-                "{targets:?}"
-            );
+            let uploads = targets.iter().filter(|addr| *addr == &upload).count();
+            if from_link {
+                assert_eq!(uploads, 1, "link XMUX reuses the upload carrier: {targets:?}");
+            } else {
+                assert!(uploads >= 2, "{targets:?}");
+            }
             if client.contains("Connection: close") {
                 // The 131 KiB upload spans multiple 8 KiB POSTs. The peer
                 // closes each POST connection and the SOCKS hop sees each redial.
                 assert!(
-                    targets.iter().filter(|addr| *addr == &upload).count() >= 16,
+                    uploads >= 16,
                     "{targets:?}"
                 );
             } else if mode == &"packet-up" && alpn.contains("http/1.1") {
