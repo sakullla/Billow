@@ -99,6 +99,9 @@ pub(super) async fn decide_udp(
     let refusal = match candidate.selected {
         Selected::Reject => Some("group member: REJECT".to_owned()),
         Selected::RejectDrop => Some("group member: REJECT-DROP".to_owned()),
+        _ if candidate.selected.rematch().is_some() => {
+            Some("rematch does not forward datagrams".to_owned())
+        }
         _ if session.runtime.groups.path_disables_udp(&candidate.path) => {
             Some(format!("group {} sets disable-udp", candidate.path.join("->")))
         }

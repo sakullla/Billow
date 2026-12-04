@@ -16,6 +16,7 @@ use crate::config::{
 };
 use crate::geodata::{DomainPattern, DomainSet, live::{GeoMatch, LiveGeodata, Selector}};
 use crate::provider::{IndexedProvider, ProviderPayload, RuleProviders};
+use crate::proxies::RematchOutbound;
 use crate::sniff::DomainFilters;
 
 /// Destination and connection metadata available before dialling.
@@ -34,6 +35,7 @@ pub struct Target {
     pub in_type: Option<InType>,
     pub(crate) in_name: Option<Arc<str>>,
     pub(crate) in_user: Option<String>,
+    pub(crate) rematch: Option<Box<RematchOutbound>>,
     pub process_name: Option<String>,
     pub process_path: Option<String>,
     pub uid: Option<u32>,
@@ -61,6 +63,7 @@ impl Target {
             in_type: None,
             in_name: None,
             in_user: None,
+            rematch: None,
             process_name: None,
             process_path: None,
             uid: None,
@@ -73,6 +76,16 @@ impl Target {
     /// A sniffed name may drive domain matching while `host` still drives DNS.
     pub(crate) fn rule_host(&self) -> &str {
         self.sniffed_host.as_deref().unwrap_or(&self.host)
+    }
+
+    pub(crate) fn apply_rematch(&mut self, outbound: &RematchOutbound) {
+        let state = self.rematch.get_or_insert_with(Box::default);
+        if let Some(name) = &outbound.name {
+            state.name = Some(name.clone());
+        }
+        if let Some(sub_rule) = &outbound.sub_rule {
+            state.sub_rule = Some(sub_rule.clone());
+        }
     }
 
     #[cfg(feature = "device-vpn")]
@@ -228,6 +241,7 @@ pub enum CompiledMatcher {
     InType(Vec<InType>),
     InName(Vec<String>),
     InUser(Vec<String>),
+    RematchName(Vec<String>),
     Process { kind: ProcessKind, pattern: ProcessPattern },
     ProcessWildcard { kind: ProcessKind, pattern: String },
     RuleSet { name: String, source: bool },
@@ -484,14 +498,18 @@ impl RuleSet {
             find_process,
             selected: None,
         };
-        let (domain_match, mut other) = match &self.domains {
+        let special_rules = target.rematch.as_ref()
+            .and_then(|state| state.sub_rule.as_deref())
+            .and_then(|name| self.sub_rules.get(name));
+        let rules = special_rules.unwrap_or(&self.rules);
+        let (domain_match, mut other) = match self.domains.as_ref().filter(|_| special_rules.is_none()) {
             Some(index) => (
                 index.first_match(target.rule_host(), start),
                 Some(index.other[index.other.partition_point(|position| *position < start)..].iter().copied()),
             ),
             None => (None, None),
         };
-        let mut sequential = start..self.rules.len();
+        let mut sequential = start..rules.len();
         let candidates = std::iter::from_fn(|| match &mut other {
             Some(other) => other.next(),
             None => sequential.next(),
@@ -499,7 +517,7 @@ impl RuleSet {
         .take_while(|position| domain_match.is_none_or(|domain| *position < domain))
         .chain(domain_match);
         for index in candidates {
-            let rule = &self.rules[index];
+            let rule = &rules[index];
             match rule.matches_state(target, &mut state, self, true) {
                 Outcome::Resolve => return MatchStep::NeedResolve,
                 Outcome::Process => return MatchStep::NeedProcess,
@@ -696,6 +714,9 @@ impl CompiledMatcher {
             CompiledMatcher::InName(names) => names.iter().any(|name| name == target.inbound_name()),
             CompiledMatcher::InUser(users) => target.in_user.as_ref()
                 .is_some_and(|user| users.contains(user)),
+            CompiledMatcher::RematchName(names) => target.rematch.as_ref()
+                .and_then(|state| state.name.as_ref())
+                .is_some_and(|name| names.iter().any(|candidate| candidate == name.as_ref())),
             CompiledMatcher::Process {
                 kind,
                 pattern,
@@ -911,6 +932,7 @@ fn compile_matcher(
         Matcher::InType(types) => CompiledMatcher::InType(types.clone()),
         Matcher::InName(payload) => CompiledMatcher::InName(payload.split('/').map(|value| value.trim().to_owned()).collect()),
         Matcher::InUser(payload) => CompiledMatcher::InUser(payload.split('/').map(|value| value.trim().to_owned()).collect()),
+        Matcher::RematchName(payload) => CompiledMatcher::RematchName(payload.split('/').map(|value| value.trim().to_owned()).collect()),
         Matcher::Process {
             kind,
             pattern,

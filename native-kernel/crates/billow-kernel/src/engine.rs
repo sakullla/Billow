@@ -30,7 +30,7 @@ use crate::identity::Identity;
 use crate::inbound::{self, HandshakeError, InboundAuth};
 use crate::outbound::tls::ClientTls;
 use crate::outbound::{self, DialError, DirectStage};
-use crate::proxies::{IpVersion, Protocol, Proxy};
+use crate::proxies::{IpVersion, Protocol, Proxy, RematchOutbound};
 use crate::process::{FindProcessMode, LiveProcessMode, Owner, OwnerObservation};
 use crate::rules::{MatchInput, MatchStep, RuleMatch, RuleSet, Target};
 use crate::smart_udp::{TftpRequest, UdpFlow};
@@ -179,6 +179,7 @@ pub(crate) struct OpenConnection {
     pub dscp: u8,
     pub inbound_name: String,
     pub inbound_user: Option<String>,
+    pub rematch: Option<Box<RematchOutbound>>,
     pub inbound_port: u16,
     pub chains: Vec<String>,
     pub smart_decision: Option<crate::smart_tcp::FlowDecision>,
@@ -1960,6 +1961,7 @@ impl DnsRoute for EngineRoute {
     ) -> crate::dns::BoxFuture<'a, io::Result<DnsPacketRoute>> {
         Box::pin(async move {
             match self.select(host, addr.port(), Some(addr.ip()), NetworkKind::Udp, name).await? {
+                selected if selected.rematch().is_some() => Ok(DnsPacketRoute::Reject),
                 Selected::Direct => Ok(DnsPacketRoute::Direct),
                 Selected::Proxy { proxy, .. } => {
                     let hops = self.groups()?.proxy_chain(&proxy, NetworkKind::Udp).map_err(io::Error::other)?;
@@ -2176,13 +2178,26 @@ impl RuleDialPolicy<'_> {
         }
         let mut input = MatchInput::default();
         let mut start = 0;
+        let mut rematched: Vec<Arc<Proxy>> = Vec::new();
         let udp = target.network == Some(NetworkKind::Udp);
         let mut skipped_smart = None;
         loop {
             let find_process = process_available && process_mode == FindProcessMode::Strict && !target.process_checked;
             match self.rules.evaluate_with_process(target, input, start, find_process) {
                 MatchStep::Matched(found) => {
-                    let selected = groups.resolve_dial_plan(found.action, target, true, udp);
+                    let selected = groups.resolve_rule_plan(found.action, target, udp);
+                    if let Some((proxy, outbound)) = selected.as_ref().ok()
+                        .and_then(|plan| plan.primary.selected.rematch()) {
+                        if rematched.iter().any(|previous| previous.name == proxy.name) {
+                            warn!(proxy = %proxy.name, "rematch cycle detected");
+                            return (found, selected);
+                        }
+                        target.apply_rematch(outbound);
+                        rematched.push(proxy.clone());
+                        start = 0;
+                        skipped_smart = None;
+                        continue;
+                    }
                     // Explicit later rules may handle UDP. A Smart group without
                     // a usable UDP member must never introduce implicit DIRECT.
                     start = found.index + 1;
@@ -2395,6 +2410,7 @@ pub(crate) fn rule_type_name(matcher: &Matcher) -> String {
         "IN-TYPE" => "InType",
         "IN-NAME" => "InName",
         "IN-USER" => "InUser",
+        "REMATCH-NAME" => "RematchName",
         "UID" => "Uid",
         "PROCESS-NAME" => "ProcessName",
         "PROCESS-PATH" => "ProcessPath",
@@ -2646,6 +2662,7 @@ async fn serve_request(
         network: "tcp",
         inbound_name: target.inbound_name().to_owned(),
         inbound_user: target.in_user,
+        rematch: target.rematch,
         process_name: target.process_name,
         process_path: target.process_path,
         uid: target.uid,
@@ -3240,6 +3257,7 @@ fn start_pinned_udp(
         network: "udp",
         inbound_name: target.inbound_name().to_owned(),
         inbound_user: target.in_user,
+        rematch: target.rematch,
         process_name: target.process_name,
         process_path: target.process_path,
         uid: target.uid,
@@ -3799,6 +3817,9 @@ async fn serve_udp_associate_inner(
                         }
                     };
                     let candidate = selected.primary;
+                    if candidate.selected.rematch().is_some() {
+                        continue;
+                    }
                     let proxy = match &candidate.selected {
                         Selected::Direct => None,
                         Selected::Reject | Selected::RejectDrop => {
@@ -5025,6 +5046,7 @@ async fn serve_udp_associate_inner(
 fn other_type(protocol: &crate::proxies::Protocol) -> &'static str {
     match protocol {
         crate::proxies::Protocol::Direct => "direct",
+        crate::proxies::Protocol::Rematch(_) => "rematch",
         crate::proxies::Protocol::Unavailable(_) => "unavailable",
         crate::proxies::Protocol::Socks5(_) => "socks5",
         crate::proxies::Protocol::Http(_) => "http",

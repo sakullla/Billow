@@ -427,6 +427,19 @@
     }
   },
   "proxies": {
+    "rematch": {
+      "status": "partial",
+      "reason": "Sets the optional connection tag and rule-list name, then reruns rule matching before any dial. Groups can select the adapter, including during UDP rule matching through a group with disable-udp. A repeated adapter stops forwarding. Mixed TCP and SOCKS5 UDP outcomes match the pinned engine on macOS. Device TUN execution has not been independently compared.",
+      "options": ["target-rematch-name", "target-sub-rule"],
+      "evidence": [
+        "tests/controller.rs::connections_are_listed_with_metadata_and_can_be_closed",
+        "tests/controller.rs::named_socks_and_tcp_udp_tunnels_rebind_without_interrupting_tcp",
+        "tests/ios_tunnel.rs::tcp_stream_crosses_the_tunnel_after_rematch",
+        "tests/ios_tunnel.rs::named_direct_udp_crosses_the_tunnel_after_rematch",
+        "tool/kernel-compat/t24-differential.mjs",
+        "tool/kernel-compat/evidence/2026-12-04-rematch.json"
+      ]
+    },
     "socks5": {
       "status": "implemented",
       "options": [
@@ -2157,8 +2170,13 @@
       ]
     },
     "REMATCH-NAME": {
-      "status": "unimplemented",
-      "reason": "rematch rules are not implemented; rejected by name"
+      "status": "implemented",
+      "reason": "A case-sensitive, slash-separated list of connection tags. Available in main rules, sub-rules and classical rule providers, including after a rematch selects another rule list. A missing or differently cased tag falls through.",
+      "evidence": [
+        "tests/config.rs::parses_the_pinned_rule_types",
+        "tests/controller.rs::connections_are_listed_with_metadata_and_can_be_closed",
+        "tool/kernel-compat/evidence/2026-12-04-rematch.json"
+      ]
     },
     "PROCESS-NAME-WILDCARD": {
       "status": "partial",
@@ -2177,7 +2195,7 @@
     }
   },
   "familiesNotImplemented": {
-    "note": "T4 delivered 9 outbound types; T11 added gost-relay/ssh/ssr; T10 added tuic/hysteria/hysteria2 (QUIC); T14 added masque (CONNECT-UDP); T15 added shadowquic; T16 added the wireguard/openvpn transport adapters; T17/T18 added sudoku/masque-CONNECT-IP; T19 added tailscale/zerotier (partial; device/TUN remains T6/T7); T20 added the LGPL-3.0-or-later EasyTier cleartext + Noise XX/secure-datagram translation; OSPF/route and device/TUN remain out of scope. T5 owns the built-in direct/dns/reject/rematch adapters.",
+    "note": "T4 delivered 9 outbound types; T11 added gost-relay/ssh/ssr; T10 added tuic/hysteria/hysteria2 (QUIC); T14 added masque (CONNECT-UDP); T15 added shadowquic; T16 added the wireguard/openvpn transport adapters; T17/T18 added sudoku/masque-CONNECT-IP; T19 added tailscale/zerotier (partial; device/TUN remains T6/T7); T20 added the LGPL-3.0-or-later EasyTier cleartext + Noise XX/secure-datagram translation; OSPF/route and device/TUN remain out of scope. T5 owns the built-in direct/dns/reject adapters.",
     "entries": {
       "direct": {
         "owner": "T5",
@@ -2190,10 +2208,6 @@
       "reject": {
         "owner": "T5",
         "reason": "built-in; REJECT is already a rule action"
-      },
-      "rematch": {
-        "owner": "T5",
-        "reason": "rule-engine adapter"
       }
     }
   },

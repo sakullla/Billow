@@ -152,19 +152,8 @@ fn controller_listeners_secret_and_cors_are_parsed() {
 
 #[test]
 fn rejects_unimplemented_rule_types_and_outbounds() {
-    for line in [
-        "UID,1000,DIRECT",
-        "REMATCH-NAME,x,DIRECT",
-    ] {
-        if cfg!(any(target_os = "linux", target_os = "android")) && line.starts_with("UID,") {
-            continue;
-        }
-        let yaml = format!("rules: ['{line}']\n");
-        assert!(
-            err_tag(&yaml).starts_with("unsupported"),
-            "{line} must be rejected, got {}",
-            err_tag(&yaml)
-        );
+    if !cfg!(any(target_os = "linux", target_os = "android")) {
+        assert!(err_tag("rules: ['UID,1000,DIRECT']\n").starts_with("unsupported"));
     }
     // A rule naming a proxy that `proxies` does not define is not a group support claim.
     assert!(err_tag("rules: ['DOMAIN,a.example,Proxy']\n").starts_with("unsupported"));
@@ -183,7 +172,7 @@ fn dscp_rejects_values_outside_the_ip_header_field() {
 
 #[test]
 fn inbound_name_and_user_reject_empty_list_elements() {
-    for rule in ["IN-NAME,default/ ,DIRECT", "IN-USER,user//other,DIRECT"] {
+    for rule in ["IN-NAME,default/ ,DIRECT", "IN-USER,user//other,DIRECT", "REMATCH-NAME,foo//bar,DIRECT"] {
         let yaml = format!("rules: ['{rule}']\n");
         assert!(err_tag(&yaml).starts_with("invalid_value"), "{rule}");
     }
@@ -191,6 +180,8 @@ fn inbound_name_and_user_reject_empty_list_elements() {
 
 #[test]
 fn parses_the_pinned_rule_types() {
+    let rule = parse_rule("REMATCH-NAME,work/private,REJECT").unwrap();
+    assert_eq!(rule.matcher, Matcher::RematchName("work/private".into()));
     let rule = parse_rule("DOMAIN-KEYWORD,EeXample,REJECT").unwrap();
     assert_eq!(rule.matcher, Matcher::DomainKeyword("eexample".into()));
     let rule = parse_rule("DOMAIN-WILDCARD,*.Example.com,DIRECT").unwrap();

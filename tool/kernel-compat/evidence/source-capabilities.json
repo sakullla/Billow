@@ -6998,8 +6998,20 @@
         }
       ],
       "rustMapping": {
-        "status": "unimplemented",
-        "reason": "not recorded by the Rust kernel; treat as unimplemented (T4/T5 scope)"
+        "status": "partial",
+        "reason": "Sets the optional connection tag and rule-list name, then reruns rule matching before any dial. Groups can select the adapter, including during UDP rule matching through a group with disable-udp. A repeated adapter stops forwarding. Mixed TCP and SOCKS5 UDP outcomes match the pinned engine on macOS. Device TUN execution has not been independently compared.",
+        "options": [
+          "target-rematch-name",
+          "target-sub-rule"
+        ],
+        "evidence": [
+          "tests/controller.rs::connections_are_listed_with_metadata_and_can_be_closed",
+          "tests/controller.rs::named_socks_and_tcp_udp_tunnels_rebind_without_interrupting_tcp",
+          "tests/ios_tunnel.rs::tcp_stream_crosses_the_tunnel_after_rematch",
+          "tests/ios_tunnel.rs::named_direct_udp_crosses_the_tunnel_after_rematch",
+          "tool/kernel-compat/t24-differential.mjs",
+          "tool/kernel-compat/evidence/2026-12-04-rematch.json"
+        ]
       }
     },
     {
@@ -13363,8 +13375,13 @@
       "type": "REMATCH-NAME",
       "source": "rules/parser.go:80",
       "rustMapping": {
-        "status": "unimplemented",
-        "reason": "rematch rules are not implemented; rejected by name"
+        "status": "implemented",
+        "reason": "A case-sensitive, slash-separated list of connection tags. Available in main rules, sub-rules and classical rule providers, including after a rematch selects another rule list. A missing or differently cased tag falls through.",
+        "evidence": [
+          "tests/config.rs::parses_the_pinned_rule_types",
+          "tests/controller.rs::connections_are_listed_with_metadata_and_can_be_closed",
+          "tool/kernel-compat/evidence/2026-12-04-rematch.json"
+        ]
       }
     },
     {
@@ -14251,9 +14268,9 @@
     "note": "rustMapping on each entry comes from that file; partial entries name the options they reject, unimplemented entries are rejected at load time and are never compatible."
   },
   "coverage": {
-    "mapped": 66,
-    "partial": 39,
-    "unimplemented": 50,
+    "mapped": 67,
+    "partial": 40,
+    "unimplemented": 48,
     "total": 155,
     "note": "mapped counts only entries the Rust kernel implements and tests observe; partial and unimplemented entries are not compatibility claims."
   }

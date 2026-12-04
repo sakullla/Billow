@@ -141,6 +141,16 @@ pub enum Selected {
 }
 
 impl Selected {
+    pub(crate) fn rematch(&self) -> Option<(&Arc<Proxy>, &crate::proxies::RematchOutbound)> {
+        match self {
+            Selected::Proxy { proxy, .. } => match &proxy.protocol {
+                Protocol::Rematch(outbound) => Some((proxy, outbound)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Group path this selection went through (empty for a direct action).
     pub fn path(&self) -> &[String] {
         match self {
@@ -404,6 +414,7 @@ struct Resolution<'a> {
     visiting: Vec<usize>,
     previews: BTreeMap<(usize, bool), Result<DialPlan, GroupError>>,
     probe: bool,
+    peek: bool,
     smart_group: Option<usize>,
     data_plane: bool,
 }
@@ -412,6 +423,7 @@ struct Resolution<'a> {
 pub struct GroupRegistry {
     base_dir: PathBuf,
     inline: Vec<Arc<Proxy>>,
+    has_inline_rematch: bool,
     inline_index: BTreeMap<String, usize>,
     providers: Arc<RuleProviders>,
     tls: Arc<ClientTls>,
@@ -578,6 +590,7 @@ impl GroupRegistry {
 
         let mut registry = GroupRegistry {
             base_dir,
+            has_inline_rematch: inline.iter().any(|proxy| matches!(proxy.protocol, Protocol::Rematch(_))),
             inline,
             inline_index,
             egress: providers.egress.clone(),
@@ -1305,6 +1318,24 @@ impl GroupRegistry {
         )))
     }
 
+    pub(crate) fn resolve_rule_plan(
+        &self, action: Action, target: &crate::rules::Target, require_udp: bool,
+    ) -> Result<DialPlan, GroupError> {
+        if let Action::Group(index) = action {
+            if self.has_inline_rematch || self.providers.has_rematch() {
+                // Pinned rule matching unwraps the group without advancing its
+                // selection or applying its UDP restriction to a rematch.
+                let mut preview = Resolution { peek: true, ..Default::default() };
+                if let Ok(rematch) = self.group_plan(index, target, &mut preview, false, false) {
+                    if rematch.primary.selected.rematch().is_some() {
+                        return Ok(rematch);
+                    }
+                }
+            }
+        }
+        self.resolve_dial_plan(action, target, true, require_udp)
+    }
+
     fn group_plan<'a>(
         &'a self,
         position: usize,
@@ -1403,7 +1434,7 @@ impl GroupRegistry {
                     // when the caller does not touch health timers. Only an
                     // unchosen Smart preview must leave its cursor in place.
                     let speculative = context.visiting.iter().any(|i| self.groups[*i].def.kind == GroupKind::Smart);
-                    self.load_balance_member(position, &members, target, touch || !speculative)
+                    self.load_balance_member(position, &members, target, !context.peek && (touch || !speculative))
                 }
                 GroupKind::Smart => unreachable!(),
             };

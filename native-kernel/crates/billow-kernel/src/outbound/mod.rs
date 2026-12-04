@@ -473,6 +473,16 @@ async fn dial_inner(
             refuse_chain(via, "direct")?;
             dial_direct(target, destination).await
         }
+        Protocol::Rematch(_) => {
+            // An explicit route or a rematch cycle uses the adapter as a
+            // closed stream. In both cases it must never open a socket.
+            let (stream, _) = tokio::io::duplex(1);
+            Ok(Dialed {
+                stream: Box::new(stream),
+                server: SocketAddr::from(([0, 0, 0, 0], 0)),
+                setup: DialSetup::Unknown,
+            })
+        }
         Protocol::Socks5(p) => socks5::dial(p, target, via, timeout, tls).await,
         Protocol::Http(p) => {
             refuse_chain(via, "http")?;

@@ -279,6 +279,13 @@ const cases = [
   { id: 'ip-suffix-hit', expect: 'blocked', rules: ['IP-SUFFIX,0.0.0.1/8,REJECT', 'MATCH,DIRECT'], target: { host: '127.0.0.1', port: 'echo' } },
   { id: 'ip-suffix-miss', expect: 'echoed', rules: ['IP-SUFFIX,0.0.0.2/8,REJECT', 'MATCH,DIRECT'], target: { host: '127.0.0.1', port: 'echo' } },
   { id: 'first-match-wins', expect: 'echoed', rules: ['DOMAIN,localhost,DIRECT', 'DOMAIN-SUFFIX,localhost,REJECT', 'MATCH,REJECT'], target: { host: 'localhost', port: 'echo' } },
+  {
+    id: 'rematch-cycle',
+    expect: 'blocked',
+    proxies: 'proxies: [{name: classify, type: rematch, target-rematch-name: tagged}]',
+    rules: ['REMATCH-NAME,tagged,classify', 'MATCH,classify'],
+    target: { host: '127.0.0.1', port: 'echo' },
+  },
   processCase('process-name-hit', `PROCESS-NAME,${processName.toUpperCase()}`),
   processCase('process-path-hit', `PROCESS-PATH,${process.execPath}`),
   processCase('process-name-regex-hit', `PROCESS-NAME-REGEX,^(?=${processRegex}$).+$`),
@@ -496,6 +503,7 @@ function buildConfig(item, context, extra = {}) {
     lines.push('rule-providers:')
     for (const fragment of Object.values(item.ruleProviders)) lines.push(format(fragment).trimEnd())
   }
+  if (item.proxies) lines.push(format(item.proxies).trimEnd())
   if (item.subRules) lines.push(format(item.subRules).trimEnd())
   lines.push('rules:')
   lines.push(`  - DST-PORT,${context.readyPort},DIRECT`)

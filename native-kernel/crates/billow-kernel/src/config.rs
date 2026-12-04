@@ -112,6 +112,7 @@ pub const SUPPORTED_RULE_TYPES: &[&str] = &[
     "IN-TYPE",
     "IN-NAME",
     "IN-USER",
+    "REMATCH-NAME",
     "SUB-RULE",
     "AND",
     "OR",
@@ -271,6 +272,7 @@ pub enum Matcher {
     InType(Vec<InType>),
     InName(String),
     InUser(String),
+    RematchName(String),
     Process {
         kind: ProcessKind,
         pattern: String,
@@ -371,6 +373,7 @@ impl fmt::Display for Matcher {
             }
             Matcher::InName(payload) => write!(f, "IN-NAME,{payload}"),
             Matcher::InUser(payload) => write!(f, "IN-USER,{payload}"),
+            Matcher::RematchName(payload) => write!(f, "REMATCH-NAME,{payload}"),
             Matcher::Dscp { payload, .. } => write!(f, "DSCP,{payload}"),
             Matcher::Uid { payload, .. } => write!(f, "UID,{payload}"),
             Matcher::Network(kind) => write!(f, "NETWORK,{}", kind.as_str().to_ascii_uppercase()),
@@ -2632,16 +2635,16 @@ fn parse_rule_line(
             Matcher::Network(network)
         }
         "IN-TYPE" => Matcher::InType(parse_in_types(&payload)?),
-        "IN-NAME" | "IN-USER" => {
+        "IN-NAME" | "IN-USER" | "REMATCH-NAME" => {
             if payload.split('/').any(|value| value.trim().is_empty()) {
                 return Err(ConfigError::InvalidValue(format!(
                     "{rule_type} contains an empty value"
                 )));
             }
-            if rule_type == "IN-NAME" {
-                Matcher::InName(payload)
-            } else {
-                Matcher::InUser(payload)
+            match rule_type.as_str() {
+                "IN-NAME" => Matcher::InName(payload),
+                "IN-USER" => Matcher::InUser(payload),
+                _ => Matcher::RematchName(payload),
             }
         }
         "PROCESS-NAME" | "PROCESS-PATH" => Matcher::Process {

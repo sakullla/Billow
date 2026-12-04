@@ -1375,9 +1375,16 @@ impl PartialEq for ProxyInstance {
 
 impl Eq for ProxyInstance {}
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RematchOutbound {
+    pub(crate) name: Option<Arc<str>>,
+    pub(crate) sub_rule: Option<Arc<str>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Protocol {
     Direct,
+    Rematch(RematchOutbound),
     Unavailable(&'static str),
     Socks5(Socks5Outbound),
     Http(HttpOutbound),
@@ -1420,7 +1427,7 @@ impl Protocol {
         match self {
             // Pinned DirectOption decodes dialer-proxy but NewDirectWithOption
             // creates its own dialer, including for provider overrides.
-            Protocol::Direct | Protocol::Unavailable(_) => {}
+            Protocol::Direct | Protocol::Rematch(_) | Protocol::Unavailable(_) => {}
             Protocol::Socks5(p) => p.dialer_proxy = value,
             Protocol::Http(p) => p.dialer_proxy = value,
             Protocol::Shadowsocks(p) => p.dialer_proxy = value,
@@ -1451,7 +1458,7 @@ impl Protocol {
 
     fn dialer_proxy(&self) -> Option<&str> {
         match self {
-            Protocol::Direct | Protocol::Unavailable(_) => None,
+            Protocol::Direct | Protocol::Rematch(_) | Protocol::Unavailable(_) => None,
             Protocol::Socks5(p) => p.dialer_proxy.as_deref(),
             Protocol::Http(p) => p.dialer_proxy.as_deref(),
             Protocol::Shadowsocks(p) => p.dialer_proxy.as_deref(),
@@ -1501,6 +1508,7 @@ impl Proxy {
     pub fn type_name(&self) -> &'static str {
         match self.protocol {
             Protocol::Direct => "direct",
+            Protocol::Rematch(_) => "rematch",
             Protocol::Unavailable(_) => "unavailable",
             Protocol::Socks5(_) => "socks5",
             Protocol::Http(_) => "http",
@@ -1534,6 +1542,7 @@ impl Proxy {
     pub fn adapter_type_name(&self) -> &'static str {
         match self.protocol {
             Protocol::Direct => "Direct",
+            Protocol::Rematch(_) => "Rematch",
             Protocol::Unavailable(_) => "Unavailable",
             Protocol::Socks5(_) => "Socks5",
             Protocol::Http(_) => "Http",
@@ -1564,7 +1573,7 @@ impl Proxy {
 
     pub fn server(&self) -> (&str, u16) {
         match &self.protocol {
-            Protocol::Direct | Protocol::Unavailable(_) => ("", 0),
+            Protocol::Direct | Protocol::Rematch(_) | Protocol::Unavailable(_) => ("", 0),
             Protocol::Socks5(p) => (&p.server, p.port),
             Protocol::Http(p) => (&p.server, p.port),
             Protocol::Shadowsocks(p) => (&p.server, p.port),
@@ -1604,7 +1613,7 @@ impl Proxy {
     /// Whether the configured outbound advertises UDP support.
     pub fn udp_enabled(&self) -> bool {
         match &self.protocol {
-            Protocol::Direct => true,
+            Protocol::Direct | Protocol::Rematch(_) => true,
             Protocol::Socks5(p) => p.udp,
             Protocol::Shadowsocks(p) => p.udp,
             Protocol::Trojan(p) => p.udp,
@@ -2235,7 +2244,8 @@ impl<'a> Entry<'a> {
     /// marked used here so a protocol parser does not have to know about them;
     /// mesh adapters still reject the forms they cannot apply.
     fn dialer_options(&mut self) -> Result<DialerOptions, ConfigError> {
-        let (tfo, mptcp) = if self.kind == "direct" {
+        let weak_basic_options = matches!(self.kind.as_str(), "direct" | "rematch");
+        let (tfo, mptcp) = if weak_basic_options {
             (self.direct_flag("tfo")?, self.direct_flag("mptcp")?)
         } else {
             (self.bool("tfo")?.unwrap_or(false), self.bool("mptcp")?.unwrap_or(false))
@@ -2243,7 +2253,7 @@ impl<'a> Entry<'a> {
         let interface_name = self
             .string("interface-name")?
             .filter(|value| !value.is_empty());
-        let routing_mark = if self.kind == "direct" {
+        let routing_mark = if weak_basic_options {
             self.direct_routing_mark()?
         } else {
             match self.int("routing-mark")? {
@@ -2747,6 +2757,15 @@ fn parse_proxy(mapping: &serde_yaml::Mapping, index: usize) -> Result<Proxy, Con
             entry.string("dialer-proxy")?;
             Protocol::Direct
         }
+        "rematch" => {
+            entry.string("dialer-proxy")?;
+            let name = entry.string("target-rematch-name")?.map(Arc::from);
+            let sub_rule = entry.string("target-sub-rule")?.map(Arc::from);
+            if name.is_none() && sub_rule.is_none() {
+                return Err(entry.invalid("requires target-rematch-name or target-sub-rule"));
+            }
+            Protocol::Rematch(RematchOutbound { name, sub_rule })
+        }
         "socks5" => Protocol::Socks5(parse_socks5(&mut entry)?),
         "http" => Protocol::Http(parse_http(&mut entry)?),
         "ss" => Protocol::Shadowsocks(parse_shadowsocks(&mut entry)?),
@@ -2774,11 +2793,13 @@ fn parse_proxy(mapping: &serde_yaml::Mapping, index: usize) -> Result<Proxy, Con
 
         other => {
             return Err(ConfigError::Unsupported(format!(
-                "{}: protocol type '{other}' is not implemented (implemented: direct, socks5, http, ss, trojan, vless, anytls, vmess, snell, trusttunnel, gost-relay, ssh, ssr, tuic, hysteria, hysteria2, mieru, sudoku, masque, shadowquic, wireguard, openvpn, tailscale, zerotier)",
+                "{}: protocol type '{other}' is not implemented (implemented: direct, rematch, socks5, http, ss, trojan, vless, anytls, vmess, snell, trusttunnel, gost-relay, ssh, ssr, tuic, hysteria, hysteria2, mieru, sudoku, masque, shadowquic, wireguard, openvpn, tailscale, zerotier)",
                 entry.prefix()
             )))
         }
     };
+    // A rematch adapter rewrites metadata and never applies socket options.
+    let dialer = if kind == "rematch" { DialerOptions::default() } else { dialer };
     Ok(Proxy::new(name, protocol, dialer))
 }
 

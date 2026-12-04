@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime};
 
@@ -143,6 +144,7 @@ pub struct RuleProviders {
     commits: Mutex<ProviderCommits>,
     refreshes: BTreeMap<(Kind, String), Refresh>,
     proxy_slots: BTreeMap<String, Arc<ProxyProviderSlot>>,
+    has_rematch: AtomicBool,
     proxy_changes: tokio::sync::watch::Sender<()>,
     smart_groups: Mutex<std::sync::Weak<crate::groups::GroupRegistry>>,
     router: OnceLock<route::Router>,
@@ -215,6 +217,10 @@ impl RuleProviders {
 
     pub fn proxy_provider(&self, name: &str) -> Option<&Arc<ProxyProviderSlot>> {
         self.proxy_slots.get(name)
+    }
+
+    pub(crate) fn has_rematch(&self) -> bool {
+        self.has_rematch.load(Ordering::Acquire)
     }
 
     pub fn proxy_provider_names(&self) -> Vec<&str> {
@@ -396,6 +402,10 @@ impl RuleProviders {
             previous.smart_revisions.clone()
         };
         let entries = proxies.len();
+        if !self.has_rematch() && proxies.iter().any(|proxy| matches!(proxy.protocol, Protocol::Rematch(_))) {
+            // Publish the hint before a reader can see a rematch adapter from the new snapshot.
+            self.has_rematch.store(true, Ordering::Release);
+        }
         let generation = slot.replace_next(ProxyProviderSnapshot {
             generation: 0,
             smart_revisions,
@@ -781,11 +791,13 @@ pub fn finish(
         });
     }
     let mut proxy_slots = BTreeMap::new();
+    let mut has_rematch = false;
     for provider in &config.proxy_providers {
         let proxies = prepared
             .proxy
             .remove(&provider.name)
             .unwrap_or_default();
+        has_rematch = has_rematch || proxies.iter().any(|proxy| matches!(proxy.protocol, Protocol::Rematch(_)));
         proxy_slots.insert(
             provider.name.clone(),
             ProxyProviderSlot::new(
@@ -810,6 +822,7 @@ pub fn finish(
         refreshes: prepared.refreshes,
         slots,
         proxy_slots,
+        has_rematch: AtomicBool::new(has_rematch),
         proxy_changes: tokio::sync::watch::channel(()).0,
         smart_groups: Mutex::default(),
         router: OnceLock::new(),

@@ -228,6 +228,7 @@ impl SmartBinding {
             dscp: target.dscp,
             inbound_name: target.inbound_name().to_owned(),
             inbound_user: None,
+            rematch: target.rematch.clone(),
             inbound_port: session.listen_port(),
             chains,
             smart_decision: Some(flow.decision()),

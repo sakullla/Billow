@@ -365,14 +365,12 @@ fn indexed_classical_provider_keeps_resolve_order_and_switches_snapshots() {
 }
 
 #[test]
-fn classical_provider_names_unsupported_rule_types_instead_of_dropping_them() {
+fn classical_provider_names_invalid_rules_instead_of_dropping_them() {
     let dir = temp_dir("classical-reject");
     std::fs::create_dir_all(dir.join("providers")).unwrap();
-    // `REMATCH-NAME` is a pinned rule type but this kernel cannot evaluate it, so
-    // the provider must fail by name rather than load an incomplete set.
     std::fs::write(
         dir.join("providers/classical.yaml"),
-        "payload:\n  - DOMAIN-SUFFIX,dropped.example\n  - REMATCH-NAME,tun\n",
+        "payload:\n  - DOMAIN-SUFFIX,dropped.example\n  - REMATCH-NAME,work//private\n",
     )
     .unwrap();
     let yaml = format!(

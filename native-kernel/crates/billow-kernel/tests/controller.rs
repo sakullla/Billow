@@ -1496,12 +1496,27 @@ fn connections_are_listed_with_metadata_and_can_be_closed() {
     let image = std::env::current_exe().unwrap();
     let image_name = image.file_name().unwrap().to_str().unwrap();
     let rules = if cfg!(any(windows, target_os = "macos", target_os = "linux")) {
-        format!("  - PROCESS-NAME,{image_name},DIRECT\n  - MATCH,REJECT\n")
+        format!("    - PROCESS-NAME,{image_name},DIRECT\n    - MATCH,REJECT\n")
     } else {
-        "  - MATCH,DIRECT\n".into()
+        "    - MATCH,DIRECT\n".into()
     };
     let harness = Harness::start(&format!(
-        "mixed-port: {}\nexternal-controller: 127.0.0.1:0\nsecret: {SECRET}\nfind-process-mode: strict\nrules:\n{rules}",
+        r#"mixed-port: {}
+external-controller: 127.0.0.1:0
+secret: {SECRET}
+find-process-mode: strict
+proxies:
+  - {{name: mark, type: rematch, target-rematch-name: tracked, target-sub-rule: first, routing-mark: -1}}
+  - {{name: next, type: rematch, target-sub-rule: final}}
+proxy-groups:
+  - {{name: mark-group, type: select, proxies: [mark]}}
+sub-rules:
+  first:
+    - REMATCH-NAME,Tracked/tracked,next
+    - MATCH,REJECT
+  final:
+{rules}rules: ['MATCH,mark-group']
+"#,
         free_port()
     ));
     let skill = SECRET;
@@ -1551,6 +1566,8 @@ fn connections_are_listed_with_metadata_and_can_be_closed() {
         target_addr.port().to_string()
     );
     assert_eq!(row["metadata"]["inboundName"], "DEFAULT-MIXED");
+    assert_eq!(row["metadata"]["rematchName"], "tracked");
+    assert_eq!(row["metadata"]["specialRules"], "final");
     assert_eq!(row["chains"][0], "DIRECT");
     if cfg!(any(windows, target_os = "macos", target_os = "linux")) {
         assert_eq!(row["rule"], "ProcessName");
@@ -2712,8 +2729,10 @@ fn named_socks_and_tcp_udp_tunnels_rebind_without_interrupting_tcp() {
     let yaml = |port| format!(
         "external-controller: 127.0.0.1:0\nsecret: {SECRET}\nmixed-port: {mixed}\n\
          listeners:\n  - {{name: auth, type: socks, listen: 127.0.0.1, port: {socks}, users: [{{username: test, password: demo}}]}}\n\
-         tunnels:\n  - tcp/udp,127.0.0.1:{port},{destination},DIRECT\n\
-         rules: ['AND,((IN-NAME,auth),(IN-USER,test)),DIRECT', 'MATCH,REJECT']\n"
+         tunnels:\n  - tcp/udp,127.0.0.1:{port},{destination}\n\
+         proxies:\n  - {{name: mark, type: rematch, target-rematch-name: forward, target-sub-rule: missing}}\n\
+         proxy-groups:\n  - {{name: marked, type: select, proxies: [mark], disable-udp: true}}\n\
+         rules: ['AND,((IN-NAME,auth),(IN-USER,test)),DIRECT', 'REMATCH-NAME,forward,DIRECT', 'IN-TYPE,TUNNEL,marked', 'MATCH,REJECT']\n"
     );
     drop((old_tcp, old_udp));
     let harness = Harness::start(&yaml(old));

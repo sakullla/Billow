@@ -1,0 +1,23 @@
+{
+  "observedAt": "2026-12-04",
+  "platform": "macOS 27.0 arm64",
+  "reference": "Bundled Mihomo v1.19.34",
+  "fixture": "Both engines ran with separate loopback TCP and UDP echo peers. The mixed listener carried HTTP CONNECT and SOCKS5 UDP ASSOCIATE. Each allowed peer echoed PING with PONG. A rejected peer had no receipt. The controller reported the tag and rule-list name on allowed TCP connections.",
+  "resultsOnBothEngines": [
+    { "case": "A select group chooses a rematch. Two named lists run successively and a classical provider matches the retained tag.", "tcp": "echoed", "udp": "echoed", "rematchName": "work", "specialRules": "finish" },
+    { "case": "The select group sets disable-udp and MATCH,REJECT follows the group rules. Rematch still takes place before the UDP restriction.", "tcp": "echoed", "udp": "echoed", "rematchName": "work", "specialRules": "finish" },
+    { "case": "The requested sub-rule list is absent. The top-level REMATCH-NAME rule handles the tagged request.", "tcp": "echoed", "udp": "echoed", "rematchName": "work", "specialRules": "missing" },
+    { "case": "The configured tag differs from the rule by case.", "tcp": "no receipt", "udp": "no receipt" },
+    { "case": "A rule returns to the same rematch adapter.", "tcp": "no receipt", "udp": "no receipt" },
+    { "case": "A round-robin group starts with a rematch candidate and the final sub-rule permits delivery.", "tcp": "echoed", "udp": "echoed", "rematchName": "work", "specialRules": "finish" }
+  ],
+  "reproducibleChecks": [
+    "tests/controller.rs::connections_are_listed_with_metadata_and_can_be_closed",
+    "tests/controller.rs::named_socks_and_tcp_udp_tunnels_rebind_without_interrupting_tcp",
+    "tool/kernel-compat/t24-differential.mjs::rematch-cycle",
+    "tests/ios_tunnel.rs::tcp_stream_crosses_the_tunnel_after_rematch",
+    "tests/ios_tunnel.rs::named_direct_udp_crosses_the_tunnel_after_rematch"
+  ],
+  "rustPacketTunnel": "The in-process packet device carried TCP and UDP payloads to a loopback peer and returned each echo after rematching through a named sub-rule. The aarch64-apple-ios build also passed cargo check.",
+  "limits": "The cross-engine observations cover the mixed listener on macOS. The packet check used an in-process device on macOS. Physical-device TUN behavior still needs independent evidence."
+}

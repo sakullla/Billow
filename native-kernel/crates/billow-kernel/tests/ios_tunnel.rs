@@ -273,6 +273,17 @@ fn direct_config() -> String {
     format!("mixed-port: {}\nrules:\n  - MATCH,DIRECT\n", free_port())
 }
 
+fn rematch_config() -> String {
+    format!(r#"mixed-port: {}
+proxies:
+  - {{name: local, type: direct}}
+  - {{name: classify, type: rematch, target-rematch-name: tun, target-sub-rule: local-only}}
+sub-rules:
+  local-only: ['REMATCH-NAME,tun,local', 'MATCH,REJECT']
+rules: ['MATCH,classify']
+"#, free_port())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn ipv6_patch_keeps_established_tunnel_tcp_and_controls_new_flows() {
     let listener = TcpListener::bind("[::1]:0").await.unwrap();
@@ -326,7 +337,7 @@ async fn ipv6_patch_keeps_established_tunnel_tcp_and_controls_new_flows() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn tcp_stream_crosses_the_tunnel_in_both_directions() {
+async fn tcp_stream_crosses_the_tunnel_after_rematch() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -339,7 +350,7 @@ async fn tcp_stream_crosses_the_tunnel_in_both_directions() {
         read
     });
 
-    let device = Device::start(&direct_config(), TunnelOptions::default());
+    let device = Device::start(&rematch_config(), TunnelOptions::default());
     let port = device.next_port();
     device.send_tcp(port, target, 1000, 0, FLAG_SYN, &[]);
     let packets = device.tcp_packets().await;
@@ -972,12 +983,8 @@ async fn ipv6_udp_datagrams_cross_the_tunnel_in_both_directions() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn named_direct_udp_crosses_the_tunnel() {
-    let config = format!(
-        "mixed-port: {}\nproxies: [{{name: local, type: direct}}]\nrules: ['MATCH,local']\n",
-        free_port()
-    );
-    verify_udp_echo(&config, DEVICE_IP, "127.0.0.1:0").await;
+async fn named_direct_udp_crosses_the_tunnel_after_rematch() {
+    verify_udp_echo(&rematch_config(), DEVICE_IP, "127.0.0.1:0").await;
 }
 
 async fn verify_udp_echo(config: &str, device_ip: IpAddr, bind: &str) {

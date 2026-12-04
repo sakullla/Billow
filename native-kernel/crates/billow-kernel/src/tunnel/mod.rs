@@ -1412,6 +1412,7 @@ async fn tcp_flow(
         network: "tcp",
         inbound_name: target.inbound_name().to_owned(),
         inbound_user: None,
+        rematch: target.rematch.clone(),
         process_name: target.process_name.clone(),
         process_path: target.process_path.clone(),
         uid: target.uid,

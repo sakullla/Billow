@@ -368,7 +368,7 @@ Rules (T24): `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN-REGEX`,
 `IP-CIDR`, `IP-CIDR6`, `SRC-IP-CIDR`, `IP-SUFFIX`, `SRC-IP-SUFFIX`,
 `SRC-PORT`, `DST-PORT`, `IN-PORT`, `PROCESS-NAME`, `PROCESS-PATH`,
 `PROCESS-NAME-REGEX`, `PROCESS-PATH-REGEX`, `PROCESS-NAME-WILDCARD`,
-`PROCESS-PATH-WILDCARD`, `NETWORK`, `IN-TYPE`, `SUB-RULE`,
+`PROCESS-PATH-WILDCARD`, `NETWORK`, `IN-TYPE`, `REMATCH-NAME`, `SUB-RULE`,
 `AND`, `OR`, `NOT`, `RULE-SET` and `MATCH`. Outbounds are `DIRECT`, `REJECT`,
 `REJECT-DROP` (close without an inbound reply) or the name of a configured
 proxy or proxy group. The optional `no-resolve`/`src` parameters are accepted
@@ -387,6 +387,15 @@ and backreferences, including in classical rule providers. Ordinary patterns
 use the linear-time matcher. A rule that exhausts the backtracking limit is
 treated as a miss. Unsupported syntax such as .NET balancing groups is reported
 when loading the configuration or provider.
+
+An outbound with `type: rematch` sets `target-rematch-name`,
+`target-sub-rule`, or both, and then runs the rule matcher again. A named
+`target-sub-rule` replaces the top-level rule list for that pass. An empty or
+unknown list name uses the top-level rules. `REMATCH-NAME` compares the tag
+case-sensitively and takes slash-separated names, including in classical rule
+providers. A strategy group can select a rematch adapter before choosing the
+actual TCP or UDP route. Encountering the same rematch adapter again ends the
+flow without sending traffic to the target.
 
 `GEOSITE,<key>`, `GEOSITE,<key>/<tag>`, `GEOSITE,<key>@attr` and
 `GEOSITE,!<key>` read `GeoSite.dat` (protobuf, `@attr` filters attribute keys)
@@ -409,10 +418,9 @@ file's directory and must stay under it or a `SAFE_PATHS` entry; absolute paths
 outside those roots and `..` escapes are rejected by name. A domain provider
 accepts `x`, `+.x`, `.x`, `*.x` and `*` labels in the middle
 (`sub.*.example.com`, one label); an IP provider accepts CIDR prefixes. A
-classical provider parses target-less rules and **never silently drops one**:
-a pinned type this kernel cannot evaluate (DSCP/UID/IN-USER/IN-NAME/
-REMATCH-NAME) or a malformed entry fails the load with the provider, entry and
-rule type named. `http` providers use a bounded HTTP/1.1 GET over the platform
+classical provider parses target-less rules. An unsupported rule type or a
+malformed entry fails the load with the provider, entry and rule type named.
+`http` providers use a bounded HTTP/1.1 GET over the platform
 trust store and configured CA roots, with redirects, chunked bodies and `path`
 caching. `path-in-bundle` requires a 7z bundle reader and remains unsupported.
 `Kernel::update_rule_provider`/`update_all_rule_providers`
@@ -1114,7 +1122,7 @@ is silently reduced:
 | `wireguard`, `openvpn` (residual options) | the protocol halves are implemented (`src/outbound/wireguard.rs`, `src/outbound/openvpn.rs`) and TCP/UDP terminate in the shared smoltcp stack (`src/outbound/l3/`). AmneziaWG, mips/gVisor stack modes, stack DNS and endpoint refresh remain rejected by name; the OpenVPN datapath has no end-to-end server test (`--dev null` only) | **T16** transport; **T35** userspace TCP/UDP stack, multi-peer `allowed-ips` selection and both UDP consumers. WireGuard is verified end to end against the locked device; OpenVPN payload delivery is not claimed |
 | `tailscale`, `zerotier` | the protocol/configuration adapters are implemented in `src/outbound/{tailscale,zerotier}.rs` and verified against controlled peers built from the locked Go modules; the tunnel's TCP/UDP socket layer needs the T6/T7 userspace IP stack and TUN device | **T19 partial**: control/DERP and identity/planet/VL1/VL2 are available to T6/T7/T22/T23; `dial()` names the device gap; registration-only Tailscale prefs and ZeroTier TCP fallback are rejected by name |
 | `easytier` | `src/outbound/easytier.rs` is an LGPL-3.0-or-later translation of the locked EasyTier source: cleartext host/discovery, Noise XX and secure-datagram AES-GCM/ChaCha20; the userspace IP stack/TUN and OSPF/route identity belong to T6/T7 | **T20 partial**: cleartext and secure handshakes/encrypted data verified against the pinned core; distribution must honor LGPL |
-| `direct`, `dns`, `reject`, `rematch` as `proxies` entries | built-ins of Mihomo; the kernel already has `DIRECT`/`REJECT` rules, group members may name `DIRECT`/`REJECT`/`COMPATIBLE`, and there are no `dns`/`rematch` outbound adapters (T22 implements the resolver configuration, not `type: dns`) | `direct`/`dns`/`reject`/`rematch` proxy entries stay rejected by name |
+| `direct`, `dns`, `reject`, `rematch` as `proxies` entries | `DIRECT`/`REJECT` are rule actions and `DIRECT`/`REJECT`/`COMPATIBLE` are group members | Named `direct` and `rematch` outbounds are supported. Named `dns` and `reject` adapters still require implementation. |
 
 T13 delivered `mieru` in the single-session TCP slice: an independent
 implementation of the published protocol (the module is GPL-3.0, so no mieru
@@ -1386,7 +1394,7 @@ Country/ASN shapes above). Provider `health-check` fields drive the T23 health
 scheduler; `profile.store-fake-ip` is accepted with a warning (the fake-ip pool is
 in-memory; cache.db persistence is not implemented). Rule names
 `UID`, `DSCP`,
-`IN-USER`, `IN-NAME`, `REMATCH-NAME` and `PASS`/`PASS-RULE` are rejected by
+`IN-USER`, `IN-NAME` and `PASS`/`PASS-RULE` are rejected by
 name; `PROCESS-NAME-WILDCARD`/`PROCESS-PATH-WILDCARD` are implemented with the
 pinned `component/wildcard` semantics (case-insensitive).
 
