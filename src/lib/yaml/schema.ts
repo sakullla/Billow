@@ -41,7 +41,7 @@ export const RULE_TYPES = [
 ] as const
 
 /** Built-in policies every rule may target. */
-export const BUILTIN_TARGETS = ['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE'] as const
+export const BUILTIN_TARGETS = ['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'PASS-RULE', 'COMPATIBLE'] as const
 
 const PROXY: SchemaNode = {
   keys: {

@@ -1989,6 +1989,11 @@ fn proxies_map(runtime: &crate::engine::RuntimeSnapshot) -> Map<String, Value> {
     for name in ["DIRECT", "REJECT", "REJECT-DROP"] {
         map.insert(name.to_string(), builtin_json(runtime, name));
     }
+    for name in ["PASS", "PASS-RULE"] {
+        if let Some(proxy) = runtime.groups.pass_adapter(name) {
+            map.insert(name.to_owned(), proxy_json(proxy, None));
+        }
+    }
     for proxy in &runtime.config.proxies {
         map.insert(proxy.name.clone(), proxy_json(proxy, None));
     }
@@ -2014,6 +2019,9 @@ fn builtin_json(runtime: &crate::engine::RuntimeSnapshot, name: &str) -> Value {
 fn proxy_value(runtime: &crate::engine::RuntimeSnapshot, name: &str) -> Option<Value> {
     if matches!(name, "DIRECT" | "COMPATIBLE" | "REJECT" | "REJECT-DROP") {
         return Some(builtin_json(runtime, name));
+    }
+    if let Some(proxy) = runtime.groups.pass_adapter(name) {
+        return Some(proxy_json(proxy, None));
     }
     if let Some(status) = runtime.groups.group_status(name) {
         return Some(group_json(runtime, &status));

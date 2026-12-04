@@ -54,7 +54,7 @@ describe('mihomo yaml completion', () => {
       '    proxies:',
       '      - |',
     ].join('\n')
-    expect(labels(source)).toEqual(['节点选择', 'DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE', '香港 01'])
+    expect(labels(source)).toEqual(['节点选择', 'DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'PASS-RULE', 'COMPATIBLE', '香港 01'])
 
     expect(labels('rules:\n  - DOMAIN-SU|')).toEqual(['DOMAIN-SUFFIX'])
     expect(at('rules:\n  - DOMAIN-SU|')?.options[0].apply).toBe('DOMAIN-SUFFIX,')

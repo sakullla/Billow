@@ -111,6 +111,8 @@ impl DialCandidate {
 
     pub(super) fn rejected(&self) -> bool {
         matches!(self.selected, Selected::Reject | Selected::RejectDrop)
+            || matches!(self.selected.proxy_protocol(), Some(crate::proxies::Protocol::Reject
+                | crate::proxies::Protocol::Pass | crate::proxies::Protocol::PassRule))
     }
 
     pub(super) fn same_leaf(&self, other: &Self) -> bool {

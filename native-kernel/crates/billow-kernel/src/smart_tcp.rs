@@ -396,7 +396,11 @@ async fn dial_candidates<'a>(
     };
     let mut chains = vec![chosen.leaf.clone()];
     chains.extend(chosen.path.iter().rev().cloned());
-    let decision = FlowDecision::for_candidate(chosen, used_backup);
+    let decision = if chosen.selected.proxy_protocol().is_some_and(crate::proxies::Protocol::closes_stream) {
+        None
+    } else {
+        FlowDecision::for_candidate(chosen, used_backup)
+    };
     let stream = if let Some(decision) = decision.as_ref() {
         Box::new(ObservedStream {
             stream: connection.stream,

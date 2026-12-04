@@ -108,6 +108,13 @@ describe('Diagnostic tools polish (R1–R5)', () => {
           rule: 'DOMAIN-KEYWORD',
           rule_payload: 'tracker',
         }),
+        makeConnection({
+          id: 'c-pass-rule',
+          host: 'blocked.example',
+          network: 'tcp',
+          chains: ['PASS-RULE', '局部规则'],
+          outbound: '局部规则',
+        }),
       ]
       backend.state = async () => ({
         ...(await origState()),
@@ -120,17 +127,19 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       await storeOf(wrapper).refresh()
       await settle(100)
 
-      // Route filter includes 'reject' and filters REJECT / REJECT-DROP connections.
       await wrapper.find('[data-testid="connection-route-filter"] [data-value="reject"]').trigger('click')
       await settle(40)
-      expect(wrapper.find('[data-testid="connection-match-count"]').text()).toBe('1/3')
-      expect(wrapper.findAll('[data-testid="connection-row"]')).toHaveLength(1)
-      expect(wrapper.find('[data-testid="connection-row"]').text()).toContain('ads.tracker.example')
+      expect(wrapper.find('[data-testid="connection-match-count"]').text()).toBe('2/4')
+      const rejected = wrapper.findAll('[data-testid="connection-row"]')
+      expect(rejected).toHaveLength(2)
+      const rejectedRows = rejected.map((row) => row.text()).join(' ')
+      expect(rejectedRows).toContain('ads.tracker.example')
+      expect(rejectedRows).toContain('blocked.example')
 
       // Reset clears route filter.
       await wrapper.find('[data-testid="reset-connection-toolbar"]').trigger('click')
       await settle(40)
-      expect(wrapper.findAll('[data-testid="connection-row"]')).toHaveLength(3)
+      expect(wrapper.findAll('[data-testid="connection-row"]')).toHaveLength(4)
 
       // Quick filter drawer opens and persists to localStorage.
       expect(wrapper.find('[data-testid="conn-filter-drawer"]').exists()).toBe(false)
@@ -142,7 +151,7 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       // Protocol UDP chip + Top process chip combine cleanly.
       await wrapper.find('[data-testid="conn-filter-udp"]').trigger('click')
       await settle(30)
-      expect(wrapper.find('[data-testid="connection-match-count"]').text()).toBe('1/3')
+      expect(wrapper.find('[data-testid="connection-match-count"]').text()).toBe('1/4')
       expect(wrapper.find('[data-testid="conn-quick-filter-badge"]').text()).toBe('1')
 
       // Active transfer chip only visible on active tab, hidden on closed tab.

@@ -368,7 +368,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   let trafficSeed = false
   const trafficDays = new Map<string, Map<string, TrafficHistoryEntry>>()
   const trafficBaselines = new Map<string, { upload: number; download: number }>()
-  const DIRECT_POLICIES = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS'])
+  const DIRECT_POLICIES = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'PASS-RULE'])
 
   const groupsDef = (): { name: string; type: string; proxies: string[] }[] => [
     { name: '节点选择', type: 'select', proxies: ['自动选择', '故障转移', ...(state.engine === 'rust' ? ['Smart'] : []), ...(options.big ? DEMO_QUOTA_INFO : []), ...names, 'DIRECT'] },

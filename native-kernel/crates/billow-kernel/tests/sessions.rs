@@ -76,7 +76,7 @@ fn standard_limits() -> Limits {
 }
 
 #[tokio::test]
-async fn pass_rule_continues_the_current_sub_rule_list() {
+async fn pass_markers_continue_the_correct_rule_list() {
     let endpoint = spawn_endpoint(EchoMode::Echo).await;
     let cases = [
         (
@@ -104,6 +104,36 @@ async fn pass_rule_continues_the_current_sub_rule_list() {
             Action::Direct,
         ),
         (
+            "  branch: ['MATCH,PASS', 'MATCH,REJECT']\n",
+            ["SUB-RULE,(NETWORK,TCP),branch", "MATCH,DIRECT"],
+            "MATCH -> DIRECT",
+            Action::Direct,
+        ),
+        (
+            "  branch: ['MATCH,PassSwitch', 'MATCH,REJECT']\n",
+            ["SUB-RULE,(NETWORK,TCP),branch", "MATCH,DIRECT"],
+            "MATCH -> DIRECT",
+            Action::Direct,
+        ),
+        (
+            "  branch: ['MATCH,RuleSwitch', 'MATCH,DIRECT']\n",
+            ["SUB-RULE,(NETWORK,TCP),branch", "MATCH,REJECT"],
+            "SUB-RULE,(NETWORK,TCP),branch -> DIRECT",
+            Action::Direct,
+        ),
+        (
+            "  branch: ['MATCH,REJECT']\n",
+            ["MATCH,REJECT", "MATCH,DIRECT"],
+            "MATCH -> REJECT",
+            Action::Reject,
+        ),
+        (
+            "  branch: ['MATCH,REJECT']\n",
+            ["DOMAIN,localhost,PASS", "DOMAIN,localhost,DIRECT"],
+            "DOMAIN,localhost -> DIRECT",
+            Action::Direct,
+        ),
+        (
             "  branch: ['SUB-RULE,(NETWORK,TCP),inner', 'MATCH,DIRECT']\n  inner: ['DOMAIN,miss.test,PASS-RULE', 'MATCH,REJECT']\n",
             ["SUB-RULE,(NETWORK,TCP),branch", "MATCH,DIRECT"],
             "SUB-RULE,(NETWORK,TCP),branch -> REJECT",
@@ -111,7 +141,10 @@ async fn pass_rule_continues_the_current_sub_rule_list() {
         ),
     ];
     for (branches, entries, expected_label, expected_action) in cases {
-        let document = format!("{}sub-rules:\n{branches}", config_for(&entries));
+        let document = format!(
+            "{}proxy-groups:\n  - {{name: PassSwitch, type: select, proxies: [PASS]}}\n  - {{name: RuleSwitch, type: select, proxies: [PASS-RULE]}}\nsub-rules:\n{branches}",
+            config_for(&entries),
+        );
         let (running, _) = Running::start(&document, standard_limits());
         let target = Target::new("localhost", None).with_network(NetworkKind::Tcp);
         assert_eq!(

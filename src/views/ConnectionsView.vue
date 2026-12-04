@@ -286,22 +286,12 @@ function highlight(value: string) {
   return highlightTokens(value, query.value)
 }
 
-function isDirectRow(row: ConnectionRow): boolean {
-  const hops = hopsOf(row)
-  const exit = (hops[hops.length - 1] ?? row.outbound ?? '').toUpperCase()
-  return exit === 'DIRECT'
-}
+const rejectedPolicies = new Set(['REJECT', 'REJECT-DROP', 'PASS', 'PASS-RULE'])
 
-function isRejectRow(row: ConnectionRow): boolean {
-  const hops = hopsOf(row)
-  const exit = (hops[hops.length - 1] ?? row.outbound ?? '').toUpperCase()
-  return exit === 'REJECT' || exit === 'REJECT-DROP'
-}
-
-function isProxyRow(row: ConnectionRow): boolean {
-  const hops = hopsOf(row)
-  const exit = (hops[hops.length - 1] ?? row.outbound ?? '').toUpperCase()
-  return !['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS'].includes(exit)
+function connectionRoute(row: ConnectionRow): Exclude<RouteFilter, 'all'> {
+  const exit = (row.chains[0] ?? row.outbound ?? '').toUpperCase()
+  if (exit === 'DIRECT') return 'direct'
+  return rejectedPolicies.has(exit) ? 'reject' : 'proxy'
 }
 
 function networkOf(row: ConnectionRow): string {
@@ -309,15 +299,11 @@ function networkOf(row: ConnectionRow): string {
 }
 
 const routeCounts = computed(() => {
-  let proxy = 0
-  let direct = 0
-  let reject = 0
+  const counts = { proxy: 0, direct: 0, reject: 0 }
   for (const row of sourceRows.value) {
-    if (isDirectRow(row)) direct += 1
-    else if (isRejectRow(row)) reject += 1
-    else if (isProxyRow(row)) proxy += 1
+    counts[connectionRoute(row)] += 1
   }
-  return { proxy, direct, reject }
+  return counts
 })
 
 const routeOptions = computed<{ id: RouteFilter; label: string }[]>(() => [
@@ -419,9 +405,7 @@ const rows = computed(() => {
   const proc = quickProcess.value
   const host = quickHost.value
   const list = sourceRows.value.filter((row) => {
-    if (route === 'proxy' && !isProxyRow(row)) return false
-    if (route === 'direct' && !isDirectRow(row)) return false
-    if (route === 'reject' && !isRejectRow(row)) return false
+    if (route !== 'all' && connectionRoute(row) !== route) return false
     if (protocol !== 'all' && networkOf(row) !== protocol) return false
     if (onlyActive) {
       const r = rateOf(row)

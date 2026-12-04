@@ -24,7 +24,7 @@ import { highlightTokens, matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore } from '../lib/store'
 import type { NodeGroup, NodeItem } from '../lib/types'
 
-const BUILTIN_POLICIES = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS'])
+const BUILTIN_POLICIES = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'PASS-RULE'])
 const PICKER_SORT_KEY = 'billow:node-picker-sort'
 const PICKER_HIDE_FAILED_KEY = 'billow:node-picker-hide-failed'
 

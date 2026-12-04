@@ -16,7 +16,8 @@ use crate::config::{
 };
 use crate::geodata::{DomainPattern, DomainSet, live::{GeoMatch, LiveGeodata, Selector}};
 use crate::provider::{IndexedProvider, ProviderPayload, RuleProviders};
-use crate::proxies::RematchOutbound;
+use crate::groups::GroupRegistry;
+use crate::proxies::{Protocol, RematchOutbound};
 use crate::sniff::DomainFilters;
 
 /// Destination and connection metadata available before dialling.
@@ -202,7 +203,8 @@ enum Outcome {
 
 /// Per-pass resolution state: the address learned earlier (or supplied by the
 /// caller) and whether a resolution attempt already failed.
-struct ResolveState {
+struct ResolveState<'a> {
+    groups: Option<&'a GroupRegistry>,
     ip: Option<IpAddr>,
     resolved: bool,
     find_process: bool,
@@ -427,6 +429,7 @@ impl RuleSet {
                 target.host = host.to_ascii_lowercase();
                 target.in_name = Some("".into());
                 let mut state = ResolveState {
+                    groups: None,
                     ip: None,
                     resolved: true,
                     find_process: false,
@@ -462,25 +465,19 @@ impl RuleSet {
     /// never resolves a name (the caller provides `target.ip` when known), so
     /// diagnostics and tests keep the pre-DNS behaviour.
     pub fn evaluate(&self, target: &Target) -> RuleMatch {
-        match self.evaluate_step(
-            target,
-            MatchInput {
-                ip: target.ip,
-                resolved: true,
-            },
-            0,
-        ) {
-            MatchStep::Matched(found) => found,
-            MatchStep::NeedResolve | MatchStep::NeedProcess | MatchStep::Fallthrough => RuleMatch {
-                rule: Rule {
-                    matcher: Matcher::Match,
-                    action: Action::Direct,
-                    no_resolve: false,
-                },
-                index: usize::MAX,
-                action: Action::Direct,
-            },
+        self.evaluate_preview(target, None)
+    }
+
+    pub(crate) fn evaluate_preview(&self, target: &Target, groups: Option<&GroupRegistry>) -> RuleMatch {
+        let input = MatchInput { ip: target.ip, resolved: true };
+        let mut start = 0;
+        while let MatchStep::Matched(found) = self.evaluate_with_process(target, input, start, false, groups) {
+            if !groups.is_some_and(|groups| groups.rule_group_selects_pass(found.action, target, &Protocol::Pass)) {
+                return found;
+            }
+            start = found.index + 1;
         }
+        Self::fallthrough_match()
     }
 
     /// Evaluate from `start`. An IP-based rule whose `no-resolve` flag is unset
@@ -488,11 +485,27 @@ impl RuleSet {
     /// name and no address is known yet; the caller resolves and calls again
     /// with the same `start` and `resolved: true`.
     pub fn evaluate_step(&self, target: &Target, input: MatchInput, start: usize) -> MatchStep {
-        self.evaluate_with_process(target, input, start, false)
+        self.evaluate_with_process(target, input, start, false, None)
     }
 
-    pub(crate) fn evaluate_with_process(&self, target: &Target, input: MatchInput, start: usize, find_process: bool) -> MatchStep {
+    pub(crate) fn evaluate_with_process(
+        &self, target: &Target, input: MatchInput, mut start: usize,
+        find_process: bool, groups: Option<&GroupRegistry>,
+    ) -> MatchStep {
+        loop {
+            match self.scan_rules(target, input, start, find_process, groups) {
+                MatchStep::Matched(found) if found.action == Action::Pass => start = found.index + 1,
+                step => return step,
+            }
+        }
+    }
+
+    fn scan_rules(
+        &self, target: &Target, input: MatchInput, start: usize,
+        find_process: bool, groups: Option<&GroupRegistry>,
+    ) -> MatchStep {
         let mut state = ResolveState {
+            groups,
             ip: input.ip,
             resolved: input.resolved,
             find_process,
@@ -558,7 +571,9 @@ impl RuleSet {
                 pending @ (Outcome::Resolve | Outcome::Process) => return Err(pending),
                 Outcome::Yes => {
                     let action = state.selected.take().unwrap_or(rule.source.action);
-                    if action != Action::PassRule {
+                    if action != Action::PassRule && !state.groups.is_some_and(|groups| {
+                        groups.rule_group_selects_pass(action, target, &Protocol::PassRule)
+                    }) {
                         return Ok(Some(action));
                     }
                 }

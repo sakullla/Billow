@@ -157,9 +157,6 @@ fn rejects_unimplemented_rule_types_and_outbounds() {
     }
     // A rule naming a proxy that `proxies` does not define is not a group support claim.
     assert!(err_tag("rules: ['DOMAIN,a.example,Proxy']\n").starts_with("unsupported"));
-    // PASS and top-level PASS-RULE remain unsupported.
-    assert!(err_tag("rules: ['MATCH,PASS']\n").starts_with("unsupported"));
-    assert!(err_tag("rules: ['MATCH,PASS-RULE']\n").starts_with("unsupported"));
     // Unknown parameters are named instead of silently ignored.
     assert!(err_tag("rules: ['DOMAIN,a.example,DIRECT,src']\n").starts_with("unsupported"));
 }
@@ -340,8 +337,12 @@ rules:
 }
 
 #[test]
-fn pass_rule_is_scoped_to_sub_rules_and_does_not_end_the_list() {
+fn pass_markers_and_ordered_match_rules_are_parsed() {
     let yaml = r#"
+proxies: [{name: Closed, type: reject}]
+proxy-groups:
+  - {name: Switch, type: select, proxies: [PASS, PASS-RULE, Closed]}
+  - {name: Empty, type: select, include-all-proxies: true, filter: '^missing$', empty-fallback: PASS}
 sub-rules:
   branch:
     - DOMAIN,inside.example,PASS-RULE
@@ -349,8 +350,10 @@ sub-rules:
     - MATCH,DIRECT
     - DOMAIN,inside.example,REJECT
 rules:
+  - MATCH,PASS
   - SUB-RULE,(NETWORK,TCP),branch
-  - MATCH,REJECT
+  - MATCH,PASS-RULE
+  - MATCH,Closed
 "#;
     let loaded = load_config(yaml, "test.yaml").unwrap();
     let branch = &loaded.config.sub_rules["branch"];
@@ -360,14 +363,17 @@ rules:
     assert_eq!(branch[3].action, Action::Reject);
     assert_eq!(loaded.config.action_name(branch[1].action), "PASS-RULE");
 
-    assert!(err_tag("rules: ['MATCH,DIRECT', 'DOMAIN,inside.example,REJECT']\n")
-        .contains("MATCH must be the last rule"));
+    assert_eq!(loaded.config.rules[0].action, Action::Pass);
+    assert_eq!(loaded.config.rules[2].action, Action::PassRule);
+    assert_eq!(loaded.config.rules[3].action, Action::Proxy(0));
+    assert_eq!(loaded.config.proxies[0].adapter_type_name(), "Reject");
+    assert_eq!(loaded.config.proxy_groups[0].proxies, ["PASS", "PASS-RULE", "Closed"]);
+    assert_eq!(loaded.config.proxy_groups[1].proxies, ["PASS"]);
+    assert!(!loaded.config.proxy_groups.iter().find(|group| group.name == "GLOBAL")
+        .unwrap().proxies.iter().any(|name| matches!(name.as_str(), "PASS" | "PASS-RULE")));
+
     let invalid_trailing = yaml.replace("DOMAIN,inside.example,REJECT", "DOMAIN,inside.example,missing");
     assert!(err_tag(&invalid_trailing).starts_with("unsupported"));
-    let pass = yaml.replace("PASS-RULE", "PASS");
-    assert!(err_tag(&pass).starts_with("unsupported"));
-    assert!(err_tag("proxy-groups: [{name: G, type: select, proxies: [PASS-RULE]}]\n")
-        .starts_with("unsupported"));
 }
 
 #[test]

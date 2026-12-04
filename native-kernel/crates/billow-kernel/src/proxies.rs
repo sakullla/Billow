@@ -1385,6 +1385,9 @@ pub struct RematchOutbound {
 pub enum Protocol {
     Direct,
     Dns,
+    Reject,
+    Pass,
+    PassRule,
     Rematch(RematchOutbound),
     Unavailable(&'static str),
     Socks5(Socks5Outbound),
@@ -1414,6 +1417,10 @@ pub enum Protocol {
 }
 
 impl Protocol {
+    pub(crate) fn closes_stream(&self) -> bool {
+        matches!(self, Self::Reject | Self::Pass | Self::PassRule | Self::Rematch(_))
+    }
+
     pub(crate) fn grpc(&self) -> Option<&GrpcSettings> {
         match self {
             Self::Trojan(TrojanOutbound { network: TrojanNetwork::Grpc(settings), .. })
@@ -1428,7 +1435,8 @@ impl Protocol {
         match self {
             // Pinned DirectOption decodes dialer-proxy but NewDirectWithOption
             // creates its own dialer, including for provider overrides.
-            Protocol::Direct | Protocol::Dns | Protocol::Rematch(_) | Protocol::Unavailable(_) => {}
+            Protocol::Direct | Protocol::Dns | Protocol::Reject | Protocol::Pass | Protocol::PassRule
+            | Protocol::Rematch(_) | Protocol::Unavailable(_) => {}
             Protocol::Socks5(p) => p.dialer_proxy = value,
             Protocol::Http(p) => p.dialer_proxy = value,
             Protocol::Shadowsocks(p) => p.dialer_proxy = value,
@@ -1459,7 +1467,8 @@ impl Protocol {
 
     fn dialer_proxy(&self) -> Option<&str> {
         match self {
-            Protocol::Direct | Protocol::Dns | Protocol::Rematch(_) | Protocol::Unavailable(_) => None,
+            Protocol::Direct | Protocol::Dns | Protocol::Reject | Protocol::Pass | Protocol::PassRule
+            | Protocol::Rematch(_) | Protocol::Unavailable(_) => None,
             Protocol::Socks5(p) => p.dialer_proxy.as_deref(),
             Protocol::Http(p) => p.dialer_proxy.as_deref(),
             Protocol::Shadowsocks(p) => p.dialer_proxy.as_deref(),
@@ -1510,6 +1519,9 @@ impl Proxy {
         match self.protocol {
             Protocol::Direct => "direct",
             Protocol::Dns => "dns",
+            Protocol::Reject => "reject",
+            Protocol::Pass => "pass",
+            Protocol::PassRule => "pass-rule",
             Protocol::Rematch(_) => "rematch",
             Protocol::Unavailable(_) => "unavailable",
             Protocol::Socks5(_) => "socks5",
@@ -1545,6 +1557,9 @@ impl Proxy {
         match self.protocol {
             Protocol::Direct => "Direct",
             Protocol::Dns => "Dns",
+            Protocol::Reject => "Reject",
+            Protocol::Pass => "Pass",
+            Protocol::PassRule => "PassRule",
             Protocol::Rematch(_) => "Rematch",
             Protocol::Unavailable(_) => "Unavailable",
             Protocol::Socks5(_) => "Socks5",
@@ -1576,7 +1591,8 @@ impl Proxy {
 
     pub fn server(&self) -> (&str, u16) {
         match &self.protocol {
-            Protocol::Direct | Protocol::Dns | Protocol::Rematch(_) | Protocol::Unavailable(_) => ("", 0),
+            Protocol::Direct | Protocol::Dns | Protocol::Reject | Protocol::Pass | Protocol::PassRule
+            | Protocol::Rematch(_) | Protocol::Unavailable(_) => ("", 0),
             Protocol::Socks5(p) => (&p.server, p.port),
             Protocol::Http(p) => (&p.server, p.port),
             Protocol::Shadowsocks(p) => (&p.server, p.port),
@@ -1616,7 +1632,8 @@ impl Proxy {
     /// Whether the configured outbound advertises UDP support.
     pub fn udp_enabled(&self) -> bool {
         match &self.protocol {
-            Protocol::Direct | Protocol::Dns | Protocol::Rematch(_) => true,
+            Protocol::Direct | Protocol::Dns | Protocol::Reject | Protocol::Pass | Protocol::PassRule
+            | Protocol::Rematch(_) => true,
             Protocol::Socks5(p) => p.udp,
             Protocol::Shadowsocks(p) => p.udp,
             Protocol::Trojan(p) => p.udp,
@@ -1906,7 +1923,7 @@ fn validate_dialer_chain(proxies: &[Proxy], groups: &[crate::config::ProxyGroup]
                             proxy.name
                         )));
                     }
-                } else if !group_names.contains(target) && !matches!(target, "DIRECT" | "REJECT" | "REJECT-DROP" | "COMPATIBLE") {
+                } else if !group_names.contains(target) && !matches!(target, "DIRECT" | "REJECT" | "REJECT-DROP" | "COMPATIBLE" | "PASS" | "PASS-RULE") {
                     return Err(ConfigError::ConfigFailed(format!(
                         "proxies[{i}] (name={}): dialer-proxy '{target}' not found",
                         proxy.name
@@ -2744,7 +2761,7 @@ fn parse_proxy(mapping: &serde_yaml::Mapping, index: usize) -> Result<Proxy, Con
         kind,
         used: ["name", "type"].into_iter().map(str::to_string).collect(),
     };
-    if entry.kind == "direct" {
+    if matches!(entry.kind.as_str(), "direct" | "reject") {
         entry.name = match mapping.get(&key_name) {
             Some(serde_yaml::Value::String(name)) => name.clone(),
             Some(serde_yaml::Value::Number(number)) => number.to_string(),
@@ -2763,6 +2780,10 @@ fn parse_proxy(mapping: &serde_yaml::Mapping, index: usize) -> Result<Proxy, Con
         "dns" => {
             entry.string("dialer-proxy")?;
             Protocol::Dns
+        }
+        "reject" => {
+            entry.string("dialer-proxy")?;
+            Protocol::Reject
         }
         "rematch" => {
             entry.string("dialer-proxy")?;
@@ -2800,13 +2821,12 @@ fn parse_proxy(mapping: &serde_yaml::Mapping, index: usize) -> Result<Proxy, Con
 
         other => {
             return Err(ConfigError::Unsupported(format!(
-                "{}: protocol type '{other}' is not implemented (implemented: direct, dns, rematch, socks5, http, ss, trojan, vless, anytls, vmess, snell, trusttunnel, gost-relay, ssh, ssr, tuic, hysteria, hysteria2, mieru, sudoku, masque, shadowquic, wireguard, openvpn, tailscale, zerotier)",
+                "{}: protocol type '{other}' is not implemented (implemented: direct, dns, reject, rematch, socks5, http, ss, trojan, vless, anytls, vmess, snell, trusttunnel, gost-relay, ssh, ssr, tuic, hysteria, hysteria2, mieru, sudoku, masque, shadowquic, wireguard, openvpn, tailscale, zerotier)",
                 entry.prefix()
             )))
         }
     };
-    // A rematch adapter rewrites metadata and never applies socket options.
-    let dialer = if kind == "rematch" { DialerOptions::default() } else { dialer };
+    let dialer = if protocol.closes_stream() { DialerOptions::default() } else { dialer };
     Ok(Proxy::new(name, protocol, dialer))
 }
 

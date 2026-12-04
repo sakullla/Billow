@@ -1285,7 +1285,7 @@ impl Kernel {
     /// process metadata). Used by diagnostics and provider/rule tests.
     pub fn evaluate_target(&self, target: &Target) -> (Action, String) {
         let runtime = self.control.runtime.snapshot();
-        let m = runtime.rules.evaluate(target);
+        let m = runtime.rules.evaluate_preview(target, Some(&runtime.groups));
         (m.action, m.label(&runtime.config))
     }
 
@@ -1978,11 +1978,11 @@ impl DnsRoute for EngineRoute {
     ) -> crate::dns::BoxFuture<'a, io::Result<DnsPacketRoute>> {
         Box::pin(async move {
             match self.select(host, addr.port(), Some(addr.ip()), NetworkKind::Udp, name).await? {
-                selected if selected.rematch().is_some() => Ok(DnsPacketRoute::Reject),
+                selected if selected.proxy_protocol().is_some_and(Protocol::closes_stream) => Ok(DnsPacketRoute::Reject),
                 Selected::Direct => Ok(DnsPacketRoute::Direct),
                 Selected::Proxy { proxy, .. } => {
                     let hops = self.groups()?.proxy_chain(&proxy, NetworkKind::Udp).map_err(io::Error::other)?;
-                    if hops.iter().any(|hop| matches!(hop.protocol, Protocol::Dns)) {
+                    if hops.iter().any(|hop| matches!(hop.protocol, Protocol::Dns) || hop.protocol.closes_stream()) {
                         return Ok(DnsPacketRoute::Reject);
                     }
                     Ok(DnsPacketRoute::Proxy { hops, dns: self.dns()? })
@@ -2206,7 +2206,7 @@ impl RuleDialPolicy<'_> {
         let mut skipped_smart = None;
         loop {
             let find_process = process_available && process_mode == FindProcessMode::Strict && !target.process_checked;
-            match self.rules.evaluate_with_process(target, input, start, find_process) {
+            match self.rules.evaluate_with_process(target, input, start, find_process, Some(groups)) {
                 MatchStep::Matched(found) => {
                     let selected = groups.resolve_rule_plan(found.action, target, udp);
                     if let Some((proxy, outbound)) = selected.as_ref().ok()
@@ -2225,6 +2225,7 @@ impl RuleDialPolicy<'_> {
                     // a usable UDP member must never introduce implicit DIRECT.
                     start = found.index + 1;
                     match selected {
+                        Ok(plan) if matches!(plan.primary.selected.proxy_protocol(), Some(Protocol::Pass)) => {}
                         Err(crate::groups::GroupError::UdpDisabled) => {}
                         Err(error @ crate::groups::GroupError::SmartUdpDisabled(_)) => {
                             skipped_smart = Some((found, Err(error)));
@@ -3847,7 +3848,7 @@ async fn serve_udp_associate_inner(
                         }
                     };
                     let candidate = selected.primary;
-                    if candidate.selected.rematch().is_some() {
+                    if candidate.selected.proxy_protocol().is_some_and(Protocol::closes_stream) {
                         continue;
                     }
                     let proxy = match &candidate.selected {
@@ -5097,6 +5098,9 @@ fn other_type(protocol: &crate::proxies::Protocol) -> &'static str {
     match protocol {
         crate::proxies::Protocol::Direct => "direct",
         crate::proxies::Protocol::Dns => "dns",
+        crate::proxies::Protocol::Reject => "reject",
+        crate::proxies::Protocol::Pass => "pass",
+        crate::proxies::Protocol::PassRule => "pass-rule",
         crate::proxies::Protocol::Rematch(_) => "rematch",
         crate::proxies::Protocol::Unavailable(_) => "unavailable",
         crate::proxies::Protocol::Socks5(_) => "socks5",

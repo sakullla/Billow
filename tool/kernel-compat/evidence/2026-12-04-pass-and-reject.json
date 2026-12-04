@@ -1,0 +1,26 @@
+{
+  "observedAt": "2026-12-04",
+  "platform": "macOS 27.0 arm64",
+  "reference": "Bundled Mihomo v1.19.34",
+  "fixture": "The same six routing configurations were loaded into each engine. A SOCKS5 client sent payloads to controlled loopback TCP and UDP peers. The peers recorded payload receipts independently of inbound protocol replies. The test changed group selections through PUT /proxies between requests.",
+  "outcomesOnBothEngines": [
+    { "route": "PASS selected by a group from SUB-RULE or the top-level UDP rule", "tcp": "echoed", "udp": "echoed" },
+    { "route": "Group switched to PASS-RULE; following sub-rule rejects TCP, top-level UDP group disables UDP", "tcp": "closed", "udp": "echoed by later DIRECT rule" },
+    { "route": "Group switched to named reject; top-level UDP group disables UDP", "tcp": "closed", "udp": "echoed by later DIRECT rule" },
+    { "route": "Top-level PASS-RULE followed by DIRECT", "tcp": "closed", "udp": "discarded" },
+    { "route": "Named reject followed by DIRECT", "tcp": "closed", "udp": "discarded" },
+    { "route": "Explicit SUB-RULE selects a nested group with PASS-RULE and disable-udp, then DIRECT", "tcp": "echoed", "udp": "echoed" },
+    { "route": "REMATCH selects a list containing PASS, PASS-RULE, then DIRECT", "tcp": "closed", "udp": "discarded" },
+    { "route": "A MATCH selects a group with empty-fallback: PASS, followed by MATCH,DIRECT", "tcp": "echoed", "udp": "echoed" },
+    { "route": "Dedicated SOCKS inbound forces PASS", "tcp": "closed" }
+  ],
+  "replyFraming": "The SOCKS5 command response was 05 00 in all 17 cases on both engines. Blocked payloads produced zero receipts at the destinations.",
+  "controller": "PASS, PASS-RULE and Closed retained their distinct names, Pass/PassRule/Reject types, and UDP capability. GLOBAL did not automatically include either PASS marker.",
+  "regressions": [
+    "tests/config.rs::pass_markers_and_ordered_match_rules_are_parsed",
+    "tests/controller.rs::selection_delay_and_patch",
+    "tests/sessions.rs::pass_markers_continue_the_correct_rule_list",
+    "tests/ios_tunnel.rs::named_direct_udp_crosses_the_tunnel_after_rematch"
+  ],
+  "limits": "Cross-engine traffic used the mixed listener and one dedicated SOCKS listener. The TUN UDP drop was verified with an in-process device. No physical iOS device or platform TUN was used."
+}

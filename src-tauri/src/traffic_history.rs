@@ -26,7 +26,7 @@ const SAMPLES_PER_WRITE: u32 = 60;
 const VERSION: u32 = 1;
 /// Built-in policies have no profile group or exit server of their own, so their
 /// traffic is shown as one "Direct" row (R43).
-const DIRECT_POLICIES: [&str; 4] = ["DIRECT", "REJECT", "REJECT-DROP", "PASS"];
+const DIRECT_POLICIES: [&str; 5] = ["DIRECT", "REJECT", "REJECT-DROP", "PASS", "PASS-RULE"];
 
 /// One aggregated row: how much traffic one profile sent through one group and
 /// node on one local date.
@@ -699,7 +699,7 @@ mod tests {
             attribution(&single),
             Some(("香港 01", "香港 01", false))
         );
-        for policy in ["DIRECT", "REJECT", "REJECT-DROP", "PASS", "direct"] {
+        for policy in ["DIRECT", "REJECT", "REJECT-DROP", "PASS", "PASS-RULE", "direct"] {
             let chains = [policy.to_string()];
             assert_eq!(
                 attribution(&chains),

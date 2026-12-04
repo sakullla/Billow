@@ -21,7 +21,7 @@ const props = defineProps<{
   fold?: boolean
 }>()
 
-const BUILTIN_POLICIES = new Set(['direct', 'reject', 'reject-drop', 'pass', 'compatible'])
+const BUILTIN_POLICIES = new Set(['direct', 'reject', 'reject-drop', 'pass', 'pass-rule', 'compatible'])
 
 function isGroupHop(hop: string): boolean {
   if (!props.groups || props.groups.size === 0) return true

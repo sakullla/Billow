@@ -351,9 +351,24 @@ fn selection_delay_and_patch() {
             &format!("server: 127.0.0.1, port: {proxy_port}}}"),
         )
         // Keep the group's initial health check away from the one-shot peer.
-        .replace("proxies: [n1, n2], url:", "proxies: [n2], url:");
+        .replace("proxies: [n1, n2], url:", "proxies: [n2], url:")
+        .replace("\nproxy-groups:", "\n  - {name: Closed, type: reject}\nproxy-groups:")
+        .replace("proxies: [n1, n2, DIRECT]", "proxies: [n1, n2, DIRECT, PASS, PASS-RULE, Closed]");
     let harness = Harness::start(&yaml);
     let skill = SECRET;
+
+    let all = harness.authed("GET", "/proxies", "", skill).json();
+    for (name, kind) in [("PASS", "Pass"), ("PASS-RULE", "PassRule"), ("Closed", "Reject")] {
+        let selected = serde_json::json!({ "name": name }).to_string();
+        let response = harness.authed("PUT", "/proxies/Sel", &selected, skill);
+        assert_eq!(response.status, 204);
+        assert_eq!(harness.authed("GET", "/proxies/Sel", "", skill).json()["now"], name);
+        let adapter = harness.authed("GET", &format!("/proxies/{name}"), "", skill).json();
+        assert_eq!(adapter["name"], name);
+        assert_eq!(adapter["type"], kind);
+        assert_eq!(adapter["udp"], true);
+        assert_eq!(adapter, all["proxies"][name]);
+    }
 
     let response = harness.authed("PUT", "/proxies/Sel", r#"{"name":"n2"}"#, skill);
     assert_eq!(response.status, 204);

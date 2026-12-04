@@ -485,9 +485,7 @@ async fn dial_inner(
             let dns = PROXY_DNS.try_with(Arc::clone).ok();
             Ok(dial_dns(move || dns.clone()))
         }
-        Protocol::Rematch(_) => {
-            // An explicit route or a rematch cycle uses the adapter as a
-            // closed stream. In both cases it must never open a socket.
+        Protocol::Reject | Protocol::Pass | Protocol::PassRule | Protocol::Rematch(_) => {
             let (stream, _) = tokio::io::duplex(1);
             Ok(Dialed {
                 stream: Box::new(stream),

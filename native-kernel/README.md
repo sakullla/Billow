@@ -369,17 +369,22 @@ Rules (T24): `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN-REGEX`,
 `SRC-PORT`, `DST-PORT`, `IN-PORT`, `PROCESS-NAME`, `PROCESS-PATH`,
 `PROCESS-NAME-REGEX`, `PROCESS-PATH-REGEX`, `PROCESS-NAME-WILDCARD`,
 `PROCESS-PATH-WILDCARD`, `NETWORK`, `IN-TYPE`, `REMATCH-NAME`, `SUB-RULE`,
-`AND`, `OR`, `NOT`, `RULE-SET` and `MATCH`. Outbounds are `DIRECT`, `REJECT`,
-`REJECT-DROP` (close without an inbound reply) or the name of a configured
-proxy or proxy group. The optional `no-resolve`/`src` parameters are accepted
+`AND`, `OR`, `NOT`, `RULE-SET` and `MATCH`. Outbounds include `DIRECT`,
+`REJECT`, `REJECT-DROP`, `PASS`, `PASS-RULE`, and configured proxies and groups.
+The optional `no-resolve`/`src` parameters are accepted
 on IP/GEOIP/IP-ASN/RULE-SET rules. Evaluation resolves a destination name
 lazily when the first IP-based rule that is allowed to resolve is reached
 (pinned `RuleMatchHelper.ResolveIP`), then continues with that address; a
 `no-resolve` rule never queries DNS, and a failed lookup is remembered so later
-IP rules do not retry. The first matching rule wins; without a `MATCH` rule the
-built-in fallback is `DIRECT`, as in Mihomo. `SUB-RULE` uses the same
-outermost-group syntax as the pinned parser (`SUB-RULE,(NETWORK,TCP),branch`)
-and the named list selects the outbound; circular references are rejected.
+IP rules do not retry. Rules run in order and fall through to `DIRECT` when
+no rule selects an outbound. `SUB-RULE` uses the same outermost-group syntax
+as the pinned parser (`SUB-RULE,(NETWORK,TCP),branch`); circular references
+are rejected. A direct or group-selected `PASS` continues the outer list,
+including after a `MATCH`. `PASS-RULE` continues only the list called via an
+explicit `SUB-RULE`. Elsewhere `PASS-RULE` closes the connection. A named
+`type: reject` retains its name in groups and the controller, closes TCP,
+and discards UDP. Both PASS markers also close TCP and discard UDP when
+selected by a forced outbound.
 The listener binds `127.0.0.1` unless `allow-lan: true` is set.
 
 Domain and process regex rules match case-insensitively and accept lookaround
@@ -878,7 +883,7 @@ Implemented endpoints (statuses and JSON shapes follow pinned v1.19.34):
 | `/` | GET | `{"hello":"mihomo"}` |
 | `/version` | GET | `{"meta":false,"version":"<crate version>"}` (the boolean shape is pinned; the string is this kernel's version, not an upstream claim) |
 | `/configs` | GET/PATCH/PUT | GET reports `mixed-port`, `tun`, `mode`, `log-level`, `ipv6`, `authentication`, and geodata fields. PATCH updates routing and process lookup modes, log level, IPv6 dial policy, unified delay, inbound auth exceptions, HTTP/SOCKS/mixed listeners and supported desktop TUN settings. PUT with `payload` reloads the profile and its DNS listener settings |
-| `/proxies` | GET | `proxies` map: `DIRECT`/`REJECT`/`REJECT-DROP`, inline proxies, groups; provider nodes stay under `/providers/proxies` |
+| `/proxies` | GET | `proxies` map: `DIRECT`/`REJECT`/`REJECT-DROP`/`PASS`/`PASS-RULE`, inline proxies, groups; provider nodes stay under `/providers/proxies` |
 | `/proxies/:name` | GET/PUT/DELETE | detail, selector update, clear `url-test`/`fallback` fixed member (a Selector answers 400 like pinned) |
 | `/proxies/:name/delay` | GET | `timeout` required, `url`/`expected` parsed; 400/404/503/504 match pinned |
 | `/group`, `/group/:name` | GET | list or read the configured proxy groups |
@@ -1401,7 +1406,7 @@ Country/ASN shapes above). Provider `health-check` fields drive the T23 health
 scheduler; `profile.store-fake-ip` is accepted with a warning (the fake-ip pool is
 in-memory; cache.db persistence is not implemented). Rule names
 `UID`, `DSCP`,
-`IN-USER`, `IN-NAME` and `PASS`/`PASS-RULE` are rejected by
+`IN-USER` and `IN-NAME` are rejected by
 name; `PROCESS-NAME-WILDCARD`/`PROCESS-PATH-WILDCARD` are implemented with the
 pinned `component/wildcard` semantics (case-insensitive).
 

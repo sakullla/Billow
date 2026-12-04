@@ -177,7 +177,7 @@ interface QuickFilter {
   count: number
 }
 
-const BUILTIN_POLICIES = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS'])
+const BUILTIN_POLICIES = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'PASS-RULE'])
 const groupNamesSet = computed(() => new Set(catalog.value.map((group) => group.name)))
 
 const NON_PROTOCOL_TYPES = new Set([
@@ -185,6 +185,7 @@ const NON_PROTOCOL_TYPES = new Set([
   'reject',
   'reject-drop',
   'pass',
+  'passrule',
   'selector',
   'url-test',
   'urltest',

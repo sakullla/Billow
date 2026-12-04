@@ -985,6 +985,26 @@ async fn ipv6_udp_datagrams_cross_the_tunnel_in_both_directions() {
 #[tokio::test(flavor = "multi_thread")]
 async fn named_direct_udp_crosses_the_tunnel_after_rematch() {
     verify_udp_echo(&rematch_config(), DEVICE_IP, "127.0.0.1:0").await;
+
+    let blocked = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target = blocked.local_addr().unwrap();
+    let config = format!(
+        "proxies: [{{name: Closed, type: reject}}]\n\
+         proxy-groups: [{{name: Skip, type: select, proxies: [PASS-RULE], disable-udp: true}}]\n\
+         sub-rules:\n  branch: ['MATCH,Skip', 'DST-PORT,{},Closed', 'MATCH,DIRECT']\n\
+         rules: ['SUB-RULE,(NETWORK,UDP),branch', 'MATCH,DIRECT']\n",
+        target.port(),
+    );
+    let device = Device::start(&config, TunnelOptions::default());
+    let source = SocketAddr::new(DEVICE_IP, device.next_port());
+    send_tunnel_udp(&device, source, target, b"blocked");
+    wait_dropped_udp(&device, 1).await;
+    assert_eq!(device.tunnel.stats().udp_replies, 0);
+    assert_eq!(
+        blocked.try_recv_from(&mut [0; 16]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+    );
+    device.tunnel.stop();
 }
 
 async fn verify_udp_echo(config: &str, device_ip: IpAddr, bind: &str) {

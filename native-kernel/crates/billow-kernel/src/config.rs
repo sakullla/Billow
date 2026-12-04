@@ -121,7 +121,7 @@ pub const SUPPORTED_RULE_TYPES: &[&str] = &[
     "MATCH",
 ];
 /// Outbound names understood by the first slice.
-pub const SUPPORTED_OUTBOUNDS: &[&str] = &["DIRECT", "REJECT"];
+pub const SUPPORTED_OUTBOUNDS: &[&str] = &["DIRECT", "REJECT", "REJECT-DROP", "PASS", "PASS-RULE"];
 
 /// Mihomo leaves each unspecified standard listener disabled.
 pub const DEFAULT_PORT: u16 = 0;
@@ -449,7 +449,9 @@ pub enum Action {
     Reject,
     /// `REJECT-DROP`: close without sending an inbound failure reply.
     RejectDrop,
-    /// `PASS-RULE`: continue matching the current sub-rule list.
+    /// `PASS`: continue matching the enclosing route list.
+    Pass,
+    /// `PASS-RULE`: continue matching an explicit sub-rule list.
     PassRule,
     /// Index into [`Config::proxies`].
     Proxy(usize),
@@ -464,6 +466,7 @@ impl Action {
             Action::Direct => "DIRECT",
             Action::Reject => "REJECT",
             Action::RejectDrop => "REJECT-DROP",
+            Action::Pass => "PASS",
             Action::PassRule => "PASS-RULE",
             // The name is not known here; callers with a Config use `Proxy::name`.
             Action::Proxy(_) => "PROXY",
@@ -695,6 +698,8 @@ pub enum EmptyFallback {
     Direct,
     Reject,
     RejectDrop,
+    Pass,
+    PassRule,
     Proxy(usize),
 }
 
@@ -1373,7 +1378,7 @@ impl Config {
     /// Display name of a rule action (proxy names come from the list).
     pub fn action_name(&self, action: Action) -> String {
         match action {
-            Action::Direct | Action::Reject | Action::RejectDrop | Action::PassRule => {
+            Action::Direct | Action::Reject | Action::RejectDrop | Action::Pass | Action::PassRule => {
                 action.as_str().to_string()
             }
             Action::Proxy(index) => self
@@ -1391,6 +1396,11 @@ impl Config {
 
     /// Names addressable as a rule target: proxy names, then proxy groups.
     pub fn outbound_name(&self, name: &str) -> Option<Action> {
+        match name {
+            "PASS" => return Some(Action::Pass),
+            "PASS-RULE" => return Some(Action::PassRule),
+            _ => {}
+        }
         if let Some(index) = self.proxies.iter().position(|proxy| proxy.name == name) {
             return Some(Action::Proxy(index));
         }
@@ -2156,7 +2166,6 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
         groups: &proxy_groups,
         providers: &provider_names,
         sub_rules: &sub_rule_names,
-        in_sub_rule: false,
     };
     if dns.fake_ip_filter_mode == crate::dns::FakeIpFilterMode::Rule {
         for text in &dns.fake_ip_filter {
@@ -2248,7 +2257,6 @@ struct RuleContext<'a> {
     groups: &'a [ProxyGroup],
     providers: &'a BTreeSet<String>,
     sub_rules: &'a BTreeSet<String>,
-    in_sub_rule: bool,
 }
 
 impl RuleContext<'_> {
@@ -2261,7 +2269,6 @@ impl RuleContext<'_> {
             groups: &[],
             providers,
             sub_rules,
-            in_sub_rule: false,
         }
     }
 }
@@ -2288,21 +2295,6 @@ fn parse_rules(
             config_error_with_prefix(e, &prefix)
         })?);
     }
-    // Sub-rule lists permit trailing entries after a terminal match.
-    if context.in_sub_rule {
-        return Ok(rules);
-    }
-    if let Some(match_index) = rules
-        .iter()
-        .position(|rule| rule.matcher == Matcher::Match)
-    {
-        if match_index != rules.len() - 1 {
-            return Err(ConfigError::InvalidValue(format!(
-                "{path}: MATCH must be the last rule (found at {label}[{match_index}] of {})",
-                rules.len()
-            )));
-        }
-    }
     Ok(rules)
 }
 
@@ -2314,10 +2306,6 @@ fn parse_sub_rules(
     let mapping = value
         .as_mapping()
         .ok_or_else(|| ConfigError::InvalidValue(format!("{path}: sub-rules must be a mapping")))?;
-    let context = RuleContext {
-        in_sub_rule: true,
-        ..*context
-    };
     let mut out = BTreeMap::new();
     for (key, rules) in mapping {
         let name = key.as_str().ok_or_else(|| {
@@ -2325,7 +2313,7 @@ fn parse_sub_rules(
         })?;
         out.insert(
             name.to_string(),
-            parse_rules(rules, path, &context, &format!("sub-rules[{name}]"))?,
+            parse_rules(rules, path, context, &format!("sub-rules[{name}]"))?,
         );
     }
     Ok(out)
@@ -2951,13 +2939,11 @@ fn parse_action_with(raw: &str, context: &RuleContext<'_>) -> Result<Action, Con
         // Mihomo closes a REJECT-DROP connection without an inbound failure
         // reply; the engine maps this variant accordingly.
         "REJECT-DROP" => Ok(Action::RejectDrop),
-        "PASS-RULE" if context.in_sub_rule => Ok(Action::PassRule),
+        "PASS" => Ok(Action::Pass),
+        "PASS-RULE" => Ok(Action::PassRule),
         "" => Err(ConfigError::InvalidValue(
             "missing outbound in rule".to_string(),
         )),
-        "PASS" | "PASS-RULE" => Err(ConfigError::Unsupported(format!(
-            "outbound '{raw}' (only PASS-RULE in sub-rules is supported)"
-        ))),
         other => match context.proxies.iter().position(|p| p.name == other) {
             Some(index) => Ok(Action::Proxy(index)),
             None => match context.groups.iter().position(|group| group.name == other) {
@@ -2965,7 +2951,7 @@ fn parse_action_with(raw: &str, context: &RuleContext<'_>) -> Result<Action, Con
                 // A named outbound that is not a configured proxy or group
                 // (providers, built-ins of other tasks) is named explicitly.
                 None => Err(ConfigError::Unsupported(format!(
-                    "outbound '{other}' is not a configured proxy or proxy group (DIRECT, REJECT, REJECT-DROP, inline proxies and proxy groups are available)"
+                    "outbound '{other}' is not a configured proxy or proxy group (DIRECT, REJECT, REJECT-DROP, PASS, PASS-RULE, inline proxies and proxy groups are available)"
                 ))),
             },
         },
@@ -3367,15 +3353,9 @@ fn parse_proxy_groups(
             )));
         }
         for member in &proxies_list {
-            if member == "PASS" || member == "PASS-RULE" {
-                return Err(ConfigError::Unsupported(format!(
-                    "{location}: group member '{member}' (PASS markers are not implemented)"
-                )));
-            }
-            let known = member == "DIRECT"
-                || member == "REJECT"
-                || member == "REJECT-DROP"
-                || member == "COMPATIBLE"
+            let known = matches!(
+                member.as_str(), "DIRECT" | "REJECT" | "REJECT-DROP" | "COMPATIBLE" | "PASS" | "PASS-RULE"
+            )
                 || proxies.iter().any(|proxy| &proxy.name == member)
                 || group_set.contains(member);
             if !known {
@@ -3453,6 +3433,8 @@ fn parse_proxy_groups(
             "DIRECT" => EmptyFallback::Direct,
             "REJECT" => EmptyFallback::Reject,
             "REJECT-DROP" => EmptyFallback::RejectDrop,
+            "PASS" => EmptyFallback::Pass,
+            "PASS-RULE" => EmptyFallback::PassRule,
             other => match proxies.iter().position(|proxy| proxy.name == other) {
                 Some(index) => EmptyFallback::Proxy(index),
                 None => {

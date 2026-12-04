@@ -29,7 +29,7 @@ use std::net::IpAddr;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fancy_regex::Regex;
@@ -141,6 +141,13 @@ pub enum Selected {
 }
 
 impl Selected {
+    pub(crate) fn proxy_protocol(&self) -> Option<&Protocol> {
+        match self {
+            Self::Proxy { proxy, .. } => Some(&proxy.protocol),
+            _ => None,
+        }
+    }
+
     pub(crate) fn rematch(&self) -> Option<(&Arc<Proxy>, &crate::proxies::RematchOutbound)> {
         match self {
             Selected::Proxy { proxy, .. } => match &proxy.protocol {
@@ -424,6 +431,9 @@ pub struct GroupRegistry {
     base_dir: PathBuf,
     inline: Vec<Arc<Proxy>>,
     has_inline_rematch: bool,
+    has_group_pass: bool,
+    pass: OnceLock<Arc<Proxy>>,
+    pass_rule: OnceLock<Arc<Proxy>>,
     inline_index: BTreeMap<String, usize>,
     providers: Arc<RuleProviders>,
     tls: Arc<ClientTls>,
@@ -572,7 +582,7 @@ impl GroupRegistry {
                     continue;
                 };
                 if target.is_empty() || inline_index.contains_key(target) || index.contains_key(target)
-                    || matches!(target, "DIRECT" | "REJECT" | "REJECT-DROP" | "COMPATIBLE")
+                    || matches!(target, "DIRECT" | "REJECT" | "REJECT-DROP" | "COMPATIBLE" | "PASS" | "PASS-RULE")
                 {
                     continue;
                 }
@@ -591,6 +601,12 @@ impl GroupRegistry {
         let mut registry = GroupRegistry {
             base_dir,
             has_inline_rematch: inline.iter().any(|proxy| matches!(proxy.protocol, Protocol::Rematch(_))),
+            has_group_pass: groups.iter().any(|group| {
+                matches!(group.def.empty_fallback, EmptyFallback::Pass | EmptyFallback::PassRule)
+                    || group.def.proxies.iter().any(|name| matches!(name.as_str(), "PASS" | "PASS-RULE"))
+            }),
+            pass: OnceLock::new(),
+            pass_rule: OnceLock::new(),
             inline,
             inline_index,
             egress: providers.egress.clone(),
@@ -773,11 +789,21 @@ impl GroupRegistry {
         versions
     }
 
+    pub(crate) fn pass_adapter(&self, name: &str) -> Option<&Arc<Proxy>> {
+        let (slot, protocol) = match name {
+            "PASS" => (&self.pass, Protocol::Pass),
+            "PASS-RULE" => (&self.pass_rule, Protocol::PassRule),
+            _ => return None,
+        };
+        Some(slot.get_or_init(|| Arc::new(Proxy::new(name.to_owned(), protocol, Default::default()))))
+    }
+
     pub(crate) fn adapter_ref(&self, name: &str) -> Option<MemberRef> {
         match name {
             "COMPATIBLE" | "DIRECT" => Some(MemberRef::Builtin(Builtin::Direct)),
             "REJECT" => Some(MemberRef::Builtin(Builtin::Reject)),
             "REJECT-DROP" => Some(MemberRef::Builtin(Builtin::RejectDrop)),
+            "PASS" | "PASS-RULE" => self.pass_adapter(name).cloned().map(MemberRef::Proxy),
             other => self.inline_index.get(other)
                 .map(|&index| MemberRef::Proxy(self.inline[index].clone()))
                 .or_else(|| self.group_index(other).map(MemberRef::Group)),
@@ -932,6 +958,15 @@ impl GroupRegistry {
                 source: MemberSource::EmptyFallback,
                 reference: MemberRef::Builtin(Builtin::RejectDrop),
             },
+            EmptyFallback::Pass | EmptyFallback::PassRule => {
+                let name = if *fallback == EmptyFallback::Pass { "PASS" } else { "PASS-RULE" };
+                Member {
+                    name: name.to_owned(),
+                    provider_generation: None,
+                    source: MemberSource::EmptyFallback,
+                    reference: self.resolve_inline_name(name),
+                }
+            }
             EmptyFallback::Proxy(index) => {
                 let proxy = self.inline[*index].clone();
                 Member {
@@ -1247,12 +1282,10 @@ impl GroupRegistry {
             Action::Direct => (Selected::Direct, "DIRECT".to_owned()),
             Action::Reject => (Selected::Reject, "REJECT".to_owned()),
             Action::RejectDrop => (Selected::RejectDrop, "REJECT-DROP".to_owned()),
-            Action::PassRule => {
-                return Err(GroupError::NotDialable(
-                    "<rule>".into(),
-                    action.as_str().into(),
-                    "PASS-RULE is a sub-rule continuation".into(),
-                ))
+            Action::Pass | Action::PassRule => {
+                let name = action.as_str();
+                let proxy = self.pass_adapter(name).expect("PASS or PASS-RULE").clone();
+                (Selected::Proxy { proxy, path: Vec::new() }, name.to_owned())
             }
             Action::Proxy(index) => {
                 let proxy = self.inline.get(index).ok_or_else(|| {
@@ -1321,19 +1354,28 @@ impl GroupRegistry {
     pub(crate) fn resolve_rule_plan(
         &self, action: Action, target: &crate::rules::Target, require_udp: bool,
     ) -> Result<DialPlan, GroupError> {
-        if let Action::Group(index) = action {
-            if self.has_inline_rematch || self.providers.has_rematch() {
-                // Pinned rule matching unwraps the group without advancing its
-                // selection or applying its UDP restriction to a rematch.
-                let mut preview = Resolution { peek: true, ..Default::default() };
-                if let Ok(rematch) = self.group_plan(index, target, &mut preview, false, false) {
-                    if rematch.primary.selected.rematch().is_some() {
-                        return Ok(rematch);
-                    }
-                }
+        if matches!(action, Action::Group(_))
+            && (self.has_group_pass || self.has_inline_rematch || self.providers.has_rematch())
+        {
+            if let Some(plan) = self.preview_rule_group(action, target).filter(|plan| {
+                matches!(plan.primary.selected.proxy_protocol(), Some(Protocol::Pass | Protocol::Rematch(_)))
+            }) {
+                return Ok(plan);
             }
         }
         self.resolve_dial_plan(action, target, true, require_udp)
+    }
+
+    pub(crate) fn rule_group_selects_pass(&self, action: Action, target: &crate::rules::Target, marker: &Protocol) -> bool {
+        self.has_group_pass && self.preview_rule_group(action, target)
+            .is_some_and(|plan| plan.primary.selected.proxy_protocol() == Some(marker))
+    }
+
+    fn preview_rule_group(&self, action: Action, target: &crate::rules::Target) -> Option<DialPlan> {
+        let Action::Group(index) = action else { return None };
+        // Rule continuation ignores UDP restrictions and leaves group cursors alone.
+        let mut preview = Resolution { peek: true, ..Default::default() };
+        self.group_plan(index, target, &mut preview, false, false).ok()
     }
 
     fn group_plan<'a>(
@@ -1360,7 +1402,7 @@ impl GroupRegistry {
         let udp = require_udp
             || (runtime.def.kind == GroupKind::Smart
                 && target.network == Some(crate::config::NetworkKind::Udp));
-        if udp && runtime.def.disable_udp {
+        if udp && runtime.def.disable_udp && !context.peek {
             return Err(if runtime.def.kind == GroupKind::Smart {
                 GroupError::SmartUdpDisabled(runtime.def.name.clone())
             } else {
@@ -1494,6 +1536,7 @@ impl GroupRegistry {
             self.touch_group(position);
         }
         if runtime.def.disable_udp
+            && !context.peek
             && target.network == Some(crate::config::NetworkKind::Udp)
             && !plan.primary.smart.is_empty()
         {
@@ -1525,6 +1568,7 @@ impl GroupRegistry {
                 // used as a candidate of a Smart group.
                 if udp
                     && self.groups[position].def.kind == GroupKind::Smart
+                    && !context.peek
                     && (self.path_disables_udp(&plan.primary.path)
                         || matches!(&plan.primary.selected, Selected::Proxy {proxy, ..} if !proxy.udp_enabled()))
                 {
@@ -1677,10 +1721,13 @@ impl GroupRegistry {
             } else {
                 match name {
                     "DIRECT" | "COMPATIBLE" => break,
-                    "REJECT" | "REJECT-DROP" => return Err(outbound::DialError::Chain(format!("dialer '{name}' rejected the connection"))),
+                    "REJECT" | "REJECT-DROP" | "PASS" | "PASS-RULE" => return Err(outbound::DialError::Chain(format!("dialer '{name}' rejected the connection"))),
                     _ => return Err(outbound::DialError::Chain(format!("dialer-proxy '{name}' not found"))),
                 }
             };
+            if matches!(next.protocol, Protocol::Reject | Protocol::Pass | Protocol::PassRule) {
+                return Err(outbound::DialError::Chain(format!("dialer '{}' rejected the connection", next.name)));
+            }
             if hops.iter().any(|hop| Arc::ptr_eq(hop, &next) || hop == &next) {
                 return Err(outbound::DialError::Chain(format!("circular dialer-proxy dependency through '{name}'")));
             }
@@ -1738,6 +1785,8 @@ impl GroupRegistry {
                 EmptyFallback::Direct => "DIRECT".to_string(),
                 EmptyFallback::Reject => "REJECT".to_string(),
                 EmptyFallback::RejectDrop => "REJECT-DROP".to_string(),
+                EmptyFallback::Pass => "PASS".to_string(),
+                EmptyFallback::PassRule => "PASS-RULE".to_string(),
                 EmptyFallback::Proxy(index) => self.inline[index].name.clone(),
             },
             members: members

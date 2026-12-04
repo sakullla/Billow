@@ -934,7 +934,7 @@
       "nested": null,
       "rustMapping": {
         "status": "implemented",
-        "reason": "T23: select/url-test/fallback/load-balance with nested groups, `proxies` (inline/DIRECT/REJECT/REJECT-DROP/COMPATIBLE), `use` providers, include-all/include-all-proxies/include-all-providers (an empty include-all-proxies expansion uses the configured empty-fallback name (REJECT blocks instead of dialing COMPATIBLE, and DIRECT keeps the DIRECT member name; the default is COMPATIBLE)), backtick-separated filter/exclude-filter, `|`-separated exclude-type compared against the pinned adapter name, interval/timeout/lazy/max-failed-times/expected-status/tolerance, default-selected, disable-udp/hidden/icon and empty-fallback. Health checks probe once at startup and again after a provider snapshot swap regardless of lazy; group tasks use the group lastTouch, provider tasks use the provider's own lazy/lastTouch, real dials touch every group on the path (including nested groups) and their use providers. An explicit group URL registers on each `use` provider's single `HealthCheck` (one interval/ticker per provider, extra URLs deduped by URL with merged filters); registration activates a provider whose `health-check.enable` is false and the same check also probes the provider's own `hc.url`. `relay` is rejected with the pinned v1.19.34 removal message. Load-balance supports round-robin, consistent hashing and sticky sessions. Verified inbound users can pin their exit across destinations with hash-key: in-user. Anonymous flows use the default key for their strategy. Rule targets may name a group.",
+        "reason": "T23: select/url-test/fallback/load-balance with nested groups, `proxies` (inline/DIRECT/REJECT/REJECT-DROP/COMPATIBLE/PASS/PASS-RULE), `use` providers, include-all/include-all-proxies/include-all-providers (an empty include-all-proxies expansion uses the configured empty-fallback name (REJECT blocks instead of dialing COMPATIBLE, and DIRECT keeps the DIRECT member name; the default is COMPATIBLE)), backtick-separated filter/exclude-filter, `|`-separated exclude-type compared against the pinned adapter name, interval/timeout/lazy/max-failed-times/expected-status/tolerance, default-selected, disable-udp/hidden/icon and empty-fallback. Health checks probe once at startup and again after a provider snapshot swap regardless of lazy; group tasks use the group lastTouch, provider tasks use the provider's own lazy/lastTouch, real dials touch every group on the path (including nested groups) and their use providers. An explicit group URL registers on each `use` provider's single `HealthCheck` (one interval/ticker per provider, extra URLs deduped by URL with merged filters); registration activates a provider whose `health-check.enable` is false and the same check also probes the provider's own `hc.url`. `relay` is rejected with the pinned v1.19.34 removal message. Load-balance supports round-robin, consistent hashing and sticky sessions. Verified inbound users can pin their exit across destinations with hash-key: in-user. Anonymous flows use the default key for their strategy. Rule targets may name a group.",
         "evidence": [
           "tests/groups.rs",
           "tool/kernel-compat/evidence/2026-12-03-load-balance-affinity.json",
@@ -955,9 +955,12 @@
       "nested": null,
       "rustMapping": {
         "status": "implemented",
+        "reason": "Rules run in order, including after a MATCH that selects PASS. Direct and group-selected PASS continue the enclosing route list. PASS-RULE continues the list called through an explicit SUB-RULE and closes when selected in the top-level or rematch-selected rule list.",
         "evidence": [
           "tests/config.rs",
-          "tests/protocols.rs"
+          "tests/protocols.rs",
+          "tests/sessions.rs::pass_markers_continue_the_correct_rule_list",
+          "tool/kernel-compat/evidence/2026-12-04-pass-and-reject.json"
         ]
       }
     },
@@ -969,7 +972,7 @@
       "nested": null,
       "rustMapping": {
         "status": "implemented",
-        "reason": "used by SUB-RULE; circular references rejected at load",
+        "reason": "SUB-RULE can nest explicit lists. A PASS-RULE leaf continues its current list, including through nested groups with disable-udp. A PASS leaf returns control to the enclosing route list. Circular references are rejected at load.",
         "evidence": [
           "tests/config.rs",
           "tests/resources.rs"
@@ -6909,8 +6912,14 @@
         }
       ],
       "rustMapping": {
-        "status": "unimplemented",
-        "reason": "not recorded by the Rust kernel; treat as unimplemented (T4/T5 scope)"
+        "status": "implemented",
+        "reason": "Named reject adapters keep their configured name and expose type Reject. TCP returns a closed stream and UDP is discarded before transport setup. The mixed listener was compared against the pinned binary. The in-process TUN test verifies the target socket receives no UDP datagram.",
+        "evidence": [
+          "tests/config.rs::pass_markers_and_ordered_match_rules_are_parsed",
+          "tests/controller.rs::selection_delay_and_patch",
+          "tests/ios_tunnel.rs::named_direct_udp_crosses_the_tunnel_after_rematch",
+          "tool/kernel-compat/evidence/2026-12-04-pass-and-reject.json"
+        ]
       }
     },
     {
@@ -14240,7 +14249,7 @@
     {
       "kind": "rust-scope",
       "name": "*",
-      "reason": "Proxy groups (T23) are implemented per pinned outboundgroup semantics; rule targets may name them. `dialer-proxy` still resolves only inline proxy names (a group or provider proxy target is a named load rejection), and PASS/PASS-RULE markers remain rejected."
+      "reason": "Proxy groups support rule targets and dialer-proxy references. Groups may explicitly contain PASS and PASS-RULE and use them as empty fallbacks."
     },
     {
       "kind": "rust-scope",
@@ -14274,9 +14283,9 @@
     "note": "rustMapping on each entry comes from that file; partial entries name the options they reject, unimplemented entries are rejected at load time and are never compatible."
   },
   "coverage": {
-    "mapped": 67,
+    "mapped": 68,
     "partial": 41,
-    "unimplemented": 47,
+    "unimplemented": 46,
     "total": 155,
     "note": "mapped counts only entries the Rust kernel implements and tests observe; partial and unimplemented entries are not compatibility claims."
   }
