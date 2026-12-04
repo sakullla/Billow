@@ -18,9 +18,10 @@ use aes::Aes192;
 use aes_gcm::aead::consts::U12;
 use aes_gcm::aead::generic_array::GenericArray;
 use aes_gcm::aead::{AeadInPlace, KeyInit};
-use aes_gcm::{Aes128Gcm, Aes256Gcm, AesGcm};
+use aes_gcm::AesGcm;
 use chacha20poly1305::{ChaCha20Poly1305, XChaCha20Poly1305};
 use rand::RngCore;
+use ring::aead as ring_aead;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::keys::{evp_bytes_to_key, hkdf_sha1_with_salt};
@@ -35,9 +36,9 @@ const SEALED_LENGTH: usize = 2 + TAG_LEN;
 type Aes192Gcm = AesGcm<Aes192, U12>;
 
 enum Aead {
-    Aes128(Box<Aes128Gcm>),
+    // ring selects a hardware backend at runtime, including ARMv8 AES+PMULL.
+    RingAes(Box<ring_aead::LessSafeKey>),
     Aes192(Box<Aes192Gcm>),
-    Aes256(Box<Aes256Gcm>),
     Chacha(Box<ChaCha20Poly1305>),
     Xchacha(Box<XChaCha20Poly1305>),
 }
@@ -45,15 +46,11 @@ enum Aead {
 impl Aead {
     fn new(cipher: SsCipher, key: &[u8]) -> Aead {
         match cipher {
-            SsCipher::Aes128Gcm => Aead::Aes128(Box::new(
-                Aes128Gcm::new_from_slice(key).expect("16-byte key"),
-            )),
+            SsCipher::Aes128Gcm => Self::ring_aes(&ring_aead::AES_128_GCM, key),
             SsCipher::Aes192Gcm => Aead::Aes192(Box::new(
                 Aes192Gcm::new_from_slice(key).expect("24-byte key"),
             )),
-            SsCipher::Aes256Gcm => Aead::Aes256(Box::new(
-                Aes256Gcm::new_from_slice(key).expect("32-byte key"),
-            )),
+            SsCipher::Aes256Gcm => Self::ring_aes(&ring_aead::AES_256_GCM, key),
             SsCipher::Chacha20IetfPoly1305 => Aead::Chacha(Box::new(
                 ChaCha20Poly1305::new_from_slice(key).expect("32-byte key"),
             )),
@@ -63,19 +60,21 @@ impl Aead {
         }
     }
 
+    fn ring_aes(algorithm: &'static ring_aead::Algorithm, key: &[u8]) -> Self {
+        let key = ring_aead::UnboundKey::new(algorithm, key).expect("AES-GCM key length");
+        Self::RingAes(Box::new(ring_aead::LessSafeKey::new(key)))
+    }
+
     /// Seal `buffer` in place under `nonce` with no associated data (Mihomo's
     /// writer seals `length || payload` as the plaintext of one record).
     fn seal(&self, nonce: &[u8], buffer: &mut Vec<u8>) -> Result<(), io::Error> {
         let aad: &[u8] = &[];
         let failed = || io::Error::other("shadowsocks seal failed");
         let tag = match self {
-            Aead::Aes128(c) => c
-                .encrypt_in_place_detached(GenericArray::from_slice(nonce), aad, buffer)
-                .map_err(|_| failed())?,
+            Aead::RingAes(key) => return key
+                .seal_in_place_append_tag(ring_nonce(nonce), ring_aead::Aad::empty(), buffer)
+                .map_err(|_| failed()),
             Aead::Aes192(c) => c
-                .encrypt_in_place_detached(GenericArray::from_slice(nonce), aad, buffer)
-                .map_err(|_| failed())?,
-            Aead::Aes256(c) => c
                 .encrypt_in_place_detached(GenericArray::from_slice(nonce), aad, buffer)
                 .map_err(|_| failed())?,
             Aead::Chacha(c) => c
@@ -101,26 +100,30 @@ impl Aead {
             return Err(malformed());
         }
         let split = buffer.len() - TAG_LEN;
-        let tag = GenericArray::clone_from_slice(&buffer[split..]);
+        let tag: [u8; TAG_LEN] = buffer[split..].try_into().expect("tag length");
         buffer.truncate(split);
         match self {
-            Aead::Aes128(c) => c
-                .decrypt_in_place_detached(GenericArray::from_slice(nonce), aad, buffer, &tag)
+            Aead::RingAes(key) => key
+                .open_in_place_separate_tag(
+                    ring_nonce(nonce), ring_aead::Aad::empty(), tag.into(), buffer, 0..,
+                )
+                .map(|_| ())
                 .map_err(|_| malformed()),
             Aead::Aes192(c) => c
-                .decrypt_in_place_detached(GenericArray::from_slice(nonce), aad, buffer, &tag)
-                .map_err(|_| malformed()),
-            Aead::Aes256(c) => c
-                .decrypt_in_place_detached(GenericArray::from_slice(nonce), aad, buffer, &tag)
+                .decrypt_in_place_detached(GenericArray::from_slice(nonce), aad, buffer, (&tag).into())
                 .map_err(|_| malformed()),
             Aead::Chacha(c) => c
-                .decrypt_in_place_detached(GenericArray::from_slice(nonce), aad, buffer, &tag)
+                .decrypt_in_place_detached(GenericArray::from_slice(nonce), aad, buffer, (&tag).into())
                 .map_err(|_| malformed()),
             Aead::Xchacha(c) => c
-                .decrypt_in_place_detached(GenericArray::from_slice(nonce), aad, buffer, &tag)
+                .decrypt_in_place_detached(GenericArray::from_slice(nonce), aad, buffer, (&tag).into())
                 .map_err(|_| malformed()),
         }
     }
+}
+
+fn ring_nonce(nonce: &[u8]) -> ring_aead::Nonce {
+    ring_aead::Nonce::assume_unique_for_key(nonce.try_into().expect("AES-GCM nonce length"))
 }
 
 fn increment(nonce: &mut [u8]) {
