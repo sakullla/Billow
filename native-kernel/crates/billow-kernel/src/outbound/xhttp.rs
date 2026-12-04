@@ -1,6 +1,6 @@
 //! VLESS XHTTP over HTTP/1.1, HTTP/2 and HTTP/3.
 
-mod http1;
+pub(super) mod http1;
 mod http3;
 mod reuse;
 pub(super) use http1::Redial;

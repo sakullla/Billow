@@ -724,6 +724,58 @@ fn current_dialer() -> Option<DialerOptions> {
     DIALER.try_with(|options| options.clone()).ok()
 }
 
+/// Retain the original socket and resolution policy for background redials.
+struct DialContext {
+    dialer: DialerOptions,
+    keepalive: Option<TcpKeepalive>,
+    dns: Option<Arc<crate::dns::DnsService>>,
+    hosts: Option<Arc<crate::dns::HostsTable>>,
+    ipv6: Option<DialIpv6>,
+    egress: Option<Arc<EgressDefaults>>,
+}
+
+impl DialContext {
+    fn capture() -> Self {
+        Self {
+            dialer: current_dialer().unwrap_or_default(),
+            keepalive: TCP_KEEPALIVE.try_with(|value| *value).ok().flatten(),
+            dns: PROXY_DNS.try_with(Arc::clone).ok(),
+            hosts: DIRECT_HOSTS.try_with(Arc::clone).ok(),
+            ipv6: DIAL_IPV6.try_with(Clone::clone).ok(),
+            egress: current_egress(),
+        }
+    }
+
+    async fn scope<F: Future>(&self, future: F) -> F::Output {
+        let future = async {
+            if let Some(dns) = &self.dns {
+                with_proxy_dns(dns.clone(), future).await
+            } else {
+                future.await
+            }
+        };
+        let future = async {
+            if let Some(hosts) = &self.hosts {
+                with_direct_hosts(hosts.clone(), future).await
+            } else {
+                future.await
+            }
+        };
+        let future = async {
+            if let Some(ipv6) = &self.ipv6 {
+                with_dial_ipv6(ipv6.clone(), future).await
+            } else {
+                future.await
+            }
+        };
+        with_dialer(
+            self.dialer.clone(),
+            with_tcp_keepalive(self.keepalive, with_egress(self.egress.clone(), future)),
+        )
+        .await
+    }
+}
+
 /// Defaults of one installed profile. A patch affects new sockets in the same
 /// generation, including future dials from existing associations.
 #[derive(Debug, Default)]

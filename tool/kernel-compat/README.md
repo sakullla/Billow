@@ -459,7 +459,7 @@ paths), `udp-mtu` and `bbr-profile`
 (BBR initial-window mapping, profile over `cwnd`) are implemented and verified
 against the pinned hysteria2 and
 `hysteria2-realm` listeners; vmess `network: mkcp`/`kcp` (KCP over UDP with the
-pinned auth/header modes) and `network: mekya` (KCP over HTTP/2 bundle
+pinned auth/header modes) and `network: mekya` (KCP over HTTP/2 or HTTP/1.1 bundle
 requests) are implemented and verified against the pinned vmess listener;
 vmess `tlsmirror-opts` is the pinned carrier-TLS + hidden AES-GCM record layer
 (primary-key, TLS 1.3) and is verified against the pinned vmess listener's
@@ -505,8 +505,10 @@ records Mekya's idle carrier teardown. Mekya now sends uploads independently
 from staggered receive polls, so the peer can return KCP packets while the
 client is still uploading. The comparison records the exact TCP and UDP bytes
 received, including 96 KiB and 1 MiB echo requests through Reality. The TLS
-peer regression also verifies a 96 KiB transfer to an IPv6 Mekya listener
-using the URL inferred from the server address and port.
+peer regression verifies 96 KiB TCP transfers and UDP replies using inferred
+URLs, through HTTP/2 on IPv6, explicit HTTP/1.1 on IPv6, and automatic fallback
+when the TLS endpoint offers only HTTP/1.1. `h2-pool-size` still controls
+upload concurrency on a single HTTP/2 connection.
 
 Setting `reality-opts.support-x25519mlkem768: true` offers both the hybrid and
 classical shares. The [hybrid comparison](evidence/2026-12-05-reality-hybrid.json)

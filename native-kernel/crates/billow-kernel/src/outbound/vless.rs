@@ -316,12 +316,7 @@ fn xhttp_redial(
         tls: tls.clone(),
         secure: option.tls.then(|| option.tls_settings.clone()),
         security: request.security.clone(),
-        dialer: super::current_dialer().unwrap_or_default(),
-        keepalive: super::TCP_KEEPALIVE.try_with(|value| *value).ok().flatten(),
-        dns: super::PROXY_DNS.try_with(Arc::clone).ok(),
-        hosts: super::DIRECT_HOSTS.try_with(Arc::clone).ok(),
-        ipv6: super::DIAL_IPV6.try_with(Clone::clone).ok(),
-        egress: super::current_egress(),
+        dial_context: super::DialContext::capture(),
     });
     Box::new(move || {
         let route = route.clone();
@@ -336,12 +331,7 @@ struct XhttpRoute {
     tls: ClientTls,
     secure: Option<crate::proxies::TlsSettings>,
     security: crate::proxies::xhttp::Security,
-    dialer: crate::proxies::DialerOptions,
-    keepalive: Option<crate::config::TcpKeepalive>,
-    dns: Option<Arc<crate::dns::DnsService>>,
-    hosts: Option<Arc<crate::dns::HostsTable>>,
-    ipv6: Option<super::DialIpv6>,
-    egress: Option<Arc<super::EgressDefaults>>,
+    dial_context: super::DialContext,
 }
 
 impl XhttpRoute {
@@ -361,31 +351,7 @@ impl XhttpRoute {
                 &self.tls,
             )).await
         });
-        let future = async {
-            if let Some(dns) = &self.dns {
-                super::with_proxy_dns(dns.clone(), future).await
-            } else {
-                future.await
-            }
-        };
-        let future = async {
-            if let Some(hosts) = &self.hosts {
-                super::with_direct_hosts(hosts.clone(), future).await
-            } else {
-                future.await
-            }
-        };
-        let future = async {
-            if let Some(ipv6) = &self.ipv6 {
-                super::with_dial_ipv6(ipv6.clone(), future).await
-            } else {
-                future.await
-            }
-        };
-        let future = super::with_egress(self.egress.clone(), future);
-        super::with_dial_timeout(self.timeout, super::with_dialer(
-            self.dialer.clone(), super::with_tcp_keepalive(self.keepalive, future),
-        )).await?
+        super::with_dial_timeout(self.timeout, self.dial_context.scope(future)).await?
     }
 }
 

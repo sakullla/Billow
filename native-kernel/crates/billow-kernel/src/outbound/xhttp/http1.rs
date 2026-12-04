@@ -255,11 +255,7 @@ impl PacketSender {
             }
             *connection = Reader::new((self.redial)().await?);
         }
-        connection.begin_response(request.method() == http::Method::HEAD);
-        let stream = connection.io.get_mut();
-        send_head(stream, request, Framing::Length(data.len())).await?;
-        stream.write_all(&data).await?;
-        stream.flush().await?;
+        connection.send_fixed(request, &data).await?;
         // After a write, a connection error may mean the server already saw
         // this sequence number. Never replay that request on a new connection.
         self.used = true;
@@ -288,8 +284,9 @@ enum Phase {
     Eof,
 }
 
-pub(super) struct Reader<R> {
+pub(in crate::outbound) struct Reader<R> {
     io: BufReader<R>,
+    protocol: &'static str,
     scratch: Vec<u8>,
     phase: Phase,
     informational: usize,
@@ -299,8 +296,13 @@ pub(super) struct Reader<R> {
 
 impl<R: AsyncRead + Unpin> Reader<R> {
     fn new(io: R) -> Self {
+        Self::for_protocol(io, PROTOCOL)
+    }
+
+    pub(in crate::outbound) fn for_protocol(io: R, protocol: &'static str) -> Self {
         Self {
             io: BufReader::with_capacity(2048, io),
+            protocol,
             scratch: Vec::new(),
             phase: Phase::Head,
             informational: 0,
@@ -317,14 +319,15 @@ impl<R: AsyncRead + Unpin> Reader<R> {
         self.head_only = head_only;
     }
 
-    fn can_reuse(&self) -> bool {
+    pub(in crate::outbound) fn can_reuse(&self) -> bool {
         self.keep_alive && matches!(self.phase, Phase::Eof) && self.io.buffer().is_empty()
     }
 
     async fn available_for_request(&mut self) -> bool {
-        if !self.can_reuse() {
-            return false;
-        }
+        self.can_reuse() && self.is_idle().await
+    }
+
+    pub(in crate::outbound) async fn is_idle(&mut self) -> bool {
         // EOF or unsolicited bytes on an idle HTTP/1.1 connection make it
         // unsuitable for reuse. A Pending read is the normal idle state.
         poll_fn(|cx| Poll::Ready(Pin::new(&mut self.io).poll_fill_buf(cx).is_pending())).await
@@ -342,6 +345,20 @@ impl<R: AsyncRead + Unpin> Reader<R> {
             }
         })
         .await
+    }
+}
+
+impl Reader<BoxStream> {
+    pub(in crate::outbound) async fn send_fixed(
+        &mut self,
+        request: Request<()>,
+        body: &[u8],
+    ) -> io::Result<()> {
+        self.begin_response(request.method() == http::Method::HEAD);
+        let stream = self.io.get_mut();
+        send_head(stream, request, Framing::Length(body.len())).await?;
+        stream.write_all(body).await?;
+        stream.flush().await
     }
 }
 
@@ -380,8 +397,8 @@ impl<R: AsyncRead + Unpin> AsyncRead for Reader<R> {
                     if !head.status.is_success() {
                         this.phase = Phase::Eof;
                         return Poll::Ready(Err(io::Error::other(format!(
-                            "{PROTOCOL} response status {}",
-                            head.status
+                            "{} response status {}",
+                            this.protocol, head.status
                         ))));
                     }
                     this.keep_alive = head.keep_alive;

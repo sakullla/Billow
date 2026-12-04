@@ -970,6 +970,7 @@ async fn dial_command(
             config,
             option.tls,
             option.reality.as_ref(),
+            timeout,
         )
         .await
         .map_err(|e| handshake("vmess mekya", e))?;

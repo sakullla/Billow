@@ -28,19 +28,25 @@ struct Request {
     headers: Vec<(String, String)>,
 }
 
+#[derive(Clone)]
 enum Transport {
     Http,
     H2(Option<tokio_rustls::TlsAcceptor>),
+    RawHttp1(tokio_rustls::TlsAcceptor),
 }
 
-struct Front {
-    port: u16,
+pub(super) struct Front {
+    pub(super) port: u16,
     requests: Arc<Mutex<Vec<Request>>>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Front {
+    pub(super) fn mekya_http1(certs: &Path, upstream: SocketAddr) -> Self {
+        Self::start(Transport::RawHttp1(acceptor(certs, b"http/1.1")), upstream)
+    }
+
     fn start(transport: Transport, upstream: SocketAddr) -> Front {
         let listener = super::common::bind_loopback();
         let port = listener.local_addr().unwrap().port();
@@ -61,13 +67,13 @@ impl Front {
                             accepted = listener.accept() => accepted.unwrap(),
                         };
                         let log = Arc::clone(&log);
-                        let transport = match &transport {
-                            Transport::Http => Transport::Http,
-                            Transport::H2(acceptor) => Transport::H2(acceptor.clone()),
-                        };
+                        let transport = transport.clone();
                         tokio::spawn(async move {
                             let result = match transport {
                                 Transport::Http => relay_http(incoming, upstream, &log).await,
+                                Transport::RawHttp1(acceptor) => {
+                                    relay_raw_http1(incoming, acceptor, upstream).await
+                                }
                                 Transport::H2(acceptor) => {
                                     let stream: BoxStream = match acceptor {
                                         Some(acceptor) => match acceptor.accept(incoming).await {
@@ -96,6 +102,23 @@ impl Front {
             thread: Some(task),
         }
     }
+}
+
+async fn relay_raw_http1(
+    incoming: TcpStream,
+    acceptor: tokio_rustls::TlsAcceptor,
+    upstream: SocketAddr,
+) -> io::Result<()> {
+    let mut stream = acceptor.accept(incoming).await?;
+    let mut prefix = [0; 5];
+    stream.read_exact(&mut prefix).await?;
+    if &prefix != b"POST " {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "expected HTTP/1.1 POST"));
+    }
+    let mut upstream = TcpStream::connect(upstream).await?;
+    upstream.write_all(&prefix).await?;
+    aio::copy_bidirectional(&mut stream, &mut upstream).await?;
+    Ok(())
 }
 
 impl Drop for Front {
@@ -260,7 +283,7 @@ async fn relay_h2(
     Ok(())
 }
 
-fn acceptor(certs: &Path) -> tokio_rustls::TlsAcceptor {
+fn acceptor(certs: &Path, alpn: &[u8]) -> tokio_rustls::TlsAcceptor {
     let mut cert = StdBufReader::new(std::fs::File::open(certs.join("cert.pem")).unwrap());
     let mut key = StdBufReader::new(std::fs::File::open(certs.join("key.pem")).unwrap());
     let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
@@ -276,7 +299,7 @@ fn acceptor(certs: &Path) -> tokio_rustls::TlsAcceptor {
         rustls_pemfile::private_key(&mut key).unwrap().unwrap(),
     )
     .unwrap();
-    config.alpn_protocols = vec![b"h2".to_vec()];
+    config.alpn_protocols = vec![alpn.to_vec()];
     tokio_rustls::TlsAcceptor::from(Arc::new(config))
 }
 
@@ -311,7 +334,7 @@ fn legacy_http_transports_match_mihomo_and_carry_tcp_and_udp() {
                 "network: http, http-opts: {method: POST, path: ['/mask?one=two'], headers: {Host: ['cdn.example'], X-Peer: ['value']}}",
                 "POST", "/mask%3Fone=two", Some(("x-peer", "value"))),
             ("vmess", vmess, Transport::Http, "network: http", "GET", "/", None),
-            ("vless", vless, Transport::H2(Some(acceptor(&certs))),
+            ("vless", vless, Transport::H2(Some(acceptor(&certs, b"h2"))),
                 "network: h2, tls: true, servername: localhost, skip-cert-verify: true, h2-opts: {host: ['cdn.example'], path: '/upload'}",
                 "PUT", "https://cdn.example/upload", Some(("accept-encoding", "identity"))),
             ("vmess", vmess, Transport::H2(None), "network: h2",

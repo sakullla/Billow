@@ -1,26 +1,23 @@
-//! mekya (`transport/mekya`): KCP packets carried in HTTP/2 request/response
+//! mekya (`transport/mekya`): KCP packets carried in HTTP request/response
 //! bundles.
 //!
-//! The client keeps one HTTP/2 connection (TLS when `tls: true`) and runs
-//! independent upload and receive loops. Each request POSTs bundles to the
-//! configured URL with `X-Session-ID: base64url(session id)`; the response body
+//! Independent upload and receive loops share an HTTP/2 carrier, or use
+//! persistent HTTP/1.1 connections when TLS doesn't negotiate h2. Each request
+//! POSTs bundles to the URL with `X-Session-ID: base64url(session id)`; the body
 //! is a stream of the same bundles until the server's write timer or size
-//! limit. KCP runs over that packet stream, so the VMess stream is
-//! `vmess || kcp || http2 || tls`.
-//!
-//! This implements the HTTP/2 lane only: the pinned client can also fall back
-//! to HTTP/1.1 when ALPN does not select h2, but the pinned server advertises
-//! h2 for mekya and this client requests it explicitly.
+//! limit. KCP carries the VMess stream over those bundles.
 
+use std::borrow::Cow;
 use std::io;
-use std::sync::mpsc;
 use std::sync::Arc;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use h2::client::SendRequest;
 use http::{Request, Uri};
-use tokio::sync::{mpsc as async_mpsc, Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::io::AsyncReadExt;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc as async_mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
@@ -28,13 +25,17 @@ use tokio_util::sync::CancellationToken;
 use super::h2_stream::{self, Driver};
 use super::mkcp::{self, PacketIo};
 use super::tls::{self, ClientTls};
-use super::BoxStream;
+use super::xhttp::http1;
+use super::{BoxStream, DialContext, DialError};
 use crate::proxies::{MekyaOptions, RealitySettings, TlsSettings};
 
 const BUNDLE_OVERHEAD: usize = 2;
 const PACKET_QUEUE_SIZE: usize = 256;
 const DEFAULT_REQUEST_SIZE: usize = 96_000;
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const REDIAL_DELAY: Duration = Duration::from_millis(50);
+const RECEIVE_LANES: usize = 2;
+const DEFAULT_UPLOAD_LANES: usize = 2;
 
 /// Encode 16 random bytes as unpadded base64url (the pinned `X-Session-ID`).
 fn base64url(bytes: &[u8]) -> String {
@@ -97,7 +98,7 @@ struct MekyaIo {
     outgoing: async_mpsc::Sender<Bytes>,
     incoming: mpsc::Receiver<ReceivedPacket>,
     lanes: Vec<JoinHandle<()>>,
-    _driver: Driver,
+    _driver: Option<Driver>,
 }
 
 impl Drop for MekyaIo {
@@ -190,7 +191,6 @@ struct ReceivedPacket {
 
 #[derive(Clone)]
 struct Requests {
-    sender: SendRequest<Bytes>,
     uri: Uri,
     session: Arc<str>,
     incoming: mpsc::Sender<ReceivedPacket>,
@@ -207,8 +207,29 @@ fn h2_error(error: h2::Error) -> io::Error {
 }
 
 impl Requests {
-    async fn exchange(&self, body: Bytes) -> io::Result<()> {
-        match self.round_trip(body).await {
+    fn post(&self, length: usize) -> io::Result<Request<()>> {
+        Request::post(self.uri.clone())
+            .header("x-session-id", &*self.session)
+            .header("content-length", length)
+            .body(())
+            .map_err(io::Error::other)
+    }
+
+    async fn deliver(&self, data: Bytes) -> io::Result<()> {
+        // Bound the queue across the async HTTP and blocking KCP workers.
+        let slot = self
+            .slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(io::Error::other)?;
+        self.incoming
+            .send(ReceivedPacket { data, _slot: slot })
+            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+    }
+
+    async fn exchange_h2(&self, sender: &SendRequest<Bytes>, body: Bytes) -> io::Result<()> {
+        match self.round_trip_h2(sender, body).await {
             // The peer can retire one response stream while keeping the HTTP/2
             // connection open. KCP recovers any data lost with that stream.
             Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(()),
@@ -216,13 +237,9 @@ impl Requests {
         }
     }
 
-    async fn round_trip(&self, body: Bytes) -> io::Result<()> {
-        let request = Request::post(self.uri.clone())
-            .header("x-session-id", &*self.session)
-            .header("content-length", body.len())
-            .body(())
-            .map_err(io::Error::other)?;
-        let mut sender = self.sender.clone().ready().await.map_err(h2_error)?;
+    async fn round_trip_h2(&self, sender: &SendRequest<Bytes>, body: Bytes) -> io::Result<()> {
+        let request = self.post(body.len())?;
+        let mut sender = sender.clone().ready().await.map_err(h2_error)?;
         let (response, mut upload) = sender
             .send_request(request, body.is_empty())
             .map_err(h2_error)?;
@@ -246,21 +263,11 @@ impl Requests {
                 if pending.len() < BUNDLE_OVERHEAD + length {
                     break;
                 }
-                // Preserve backpressure across the async HTTP / blocking KCP
-                // boundary without blocking a Tokio worker or dropping data.
-                let slot = self
-                    .slots
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(io::Error::other)?;
                 let data = pending
                     .split_to(BUNDLE_OVERHEAD + length)
                     .freeze()
                     .slice(BUNDLE_OVERHEAD..);
-                self.incoming
-                    .send(ReceivedPacket { data, _slot: slot })
-                    .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+                self.deliver(data).await?;
             }
             response
                 .flow_control()
@@ -268,6 +275,114 @@ impl Requests {
                 .map_err(h2_error)?;
         }
         Ok(())
+    }
+
+    async fn round_trip_h1(
+        &self,
+        reader: &mut http1::Reader<BoxStream>,
+        body: Bytes,
+    ) -> io::Result<()> {
+        reader.send_fixed(self.post(body.len())?, &body).await?;
+        let mut length = [0; BUNDLE_OVERHEAD];
+        while reader.read(&mut length[..1]).await? != 0 {
+            reader.read_exact(&mut length[1..]).await?;
+            let mut packet = vec![0; usize::from(u16::from_be_bytes(length))];
+            reader.read_exact(&mut packet).await?;
+            self.deliver(packet.into()).await?;
+        }
+        Ok(())
+    }
+}
+
+enum Lane {
+    Http2(SendRequest<Bytes>),
+    Http1 {
+        connection: Option<http1::Reader<BoxStream>>,
+        connector: Arc<Http1Connector>,
+    },
+}
+
+impl Lane {
+    async fn exchange(&mut self, requests: &Requests, body: Bytes) -> io::Result<()> {
+        let (connection, connector) = match self {
+            Self::Http2(sender) => return requests.exchange_h2(sender, body).await,
+            Self::Http1 {
+                connection,
+                connector,
+            } => (connection, connector),
+        };
+        let reader = match connection.take() {
+            Some(mut reader) => {
+                if reader.is_idle().await {
+                    Ok(reader)
+                } else {
+                    connector.open().await
+                }
+            }
+            None => connector.open().await,
+        };
+        let mut reader = match reader {
+            Ok(reader) => reader,
+            Err(error) if recoverable_connection_error(&error) => {
+                time::sleep(REDIAL_DELAY).await;
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        match requests.round_trip_h1(&mut reader, body).await {
+            Ok(()) => {
+                if reader.can_reuse() {
+                    *connection = Some(reader);
+                }
+                Ok(())
+            }
+            // A failed POST may have reached the peer. Drop the socket and
+            // let KCP retransmit on a later request.
+            Err(error) if recoverable_connection_error(&error) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn recoverable_connection_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+    )
+}
+
+struct Http1Connector {
+    server: String,
+    port: u16,
+    settings: TlsSettings,
+    tls: ClientTls,
+    reality: Option<RealitySettings>,
+    dial_context: DialContext,
+    timeout: Duration,
+}
+
+impl Http1Connector {
+    async fn open(&self) -> io::Result<http1::Reader<BoxStream>> {
+        let dial = Box::pin(dial_carrier(
+            &self.server,
+            self.port,
+            &self.settings,
+            &self.tls,
+            true,
+            self.reality.as_ref(),
+        ));
+        let (stream, h2) = time::timeout(self.timeout, self.dial_context.scope(dial)).await??;
+        if h2 {
+            return Err(io::Error::other("mekya: HTTP/1.1 redial negotiated h2"));
+        }
+        Ok(http1::Reader::for_protocol(stream, "mekya"))
     }
 }
 
@@ -287,6 +402,38 @@ fn spawn_lane(
     })
 }
 
+async fn dial_carrier(
+    server: &str,
+    port: u16,
+    settings: &TlsSettings,
+    tls: &ClientTls,
+    use_tls: bool,
+    reality: Option<&RealitySettings>,
+) -> io::Result<(BoxStream, bool)> {
+    let tcp = super::connect_tcp(server, port).await.map_err(|error| {
+        let kind = match &error {
+            DialError::Resolve { source, .. } | DialError::Connect { source, .. } => source.kind(),
+            _ => io::ErrorKind::Other,
+        };
+        io::Error::new(kind, error)
+    })?;
+    if let Some(reality) = reality {
+        let stream = super::reality::connect(tcp, server, settings, reality)
+            .await
+            .map_err(|error| io::Error::new(error.kind(), format!("mekya reality: {error}")))?;
+        let h2 = stream.alpn_protocol() == Some(b"h2");
+        Ok((Box::new(stream), h2))
+    } else if use_tls {
+        let stream = tls::wrap_stream(tcp, server, settings, tls)
+            .await
+            .map_err(|error| io::Error::new(error.kind(), format!("mekya tls: {error}")))?;
+        let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+        Ok((Box::new(stream), h2))
+    } else {
+        Ok((Box::new(tcp), true))
+    }
+}
+
 /// Dial a mekya session and run KCP over it. `server`/`port` are the address the
 /// pinned client dials; the URL only supplies the HTTP authority/path.
 pub async fn connect(
@@ -297,42 +444,55 @@ pub async fn connect(
     options: &MekyaOptions,
     use_tls: bool,
     reality: Option<&RealitySettings>,
+    timeout: Duration,
 ) -> io::Result<BoxStream> {
     let uri = uri_for(&options.url, server, port)?;
-    let tcp = super::connect_tcp(server, port)
-        .await
-        .map_err(|error| io::Error::other(error.to_string()))?;
-    let stream: BoxStream = if let Some(reality) = reality {
-        Box::new(
-            super::reality::connect(Box::new(tcp) as BoxStream, server, settings, reality)
-                .await
-                .map_err(|error| io::Error::other(format!("mekya reality: {error}")))?,
-        )
-    } else if use_tls {
+    let settings = if use_tls && settings.alpn.is_empty() {
         let mut settings = settings.clone();
-        if settings.alpn.is_empty() {
-            settings.alpn = vec!["h2".to_string()];
-        } else if !settings.alpn.iter().any(|protocol| protocol == "h2") {
-            settings.alpn.insert(0, "h2".to_string());
-        }
-        Box::new(
-            tls::wrap_stream(tcp, server, &settings, tls)
-                .await
-                .map_err(|error| io::Error::other(format!("mekya tls: {error}")))?,
-        )
+        settings.alpn = vec!["h2".to_owned(), "http/1.1".to_owned()];
+        Cow::Owned(settings)
     } else {
-        Box::new(tcp)
+        Cow::Borrowed(settings)
     };
-    let (send_request, driver) = h2_stream::open(stream)
-        .await
-        .map_err(|error| io::Error::other(format!("mekya h2: {error}")))?;
+    let (stream, h2) = dial_carrier(server, port, &settings, tls, use_tls, reality).await?;
+    let (lanes, driver) = if h2 {
+        let (sender, driver) = h2_stream::open(stream)
+            .await
+            .map_err(|error| io::Error::other(format!("mekya h2: {error}")))?;
+        let uploads = if options.h2_pool_size == 0 {
+            DEFAULT_UPLOAD_LANES
+        } else {
+            options.h2_pool_size.clamp(1, 8) as usize
+        };
+        let lanes = (0..RECEIVE_LANES + uploads)
+            .map(|_| Lane::Http2(sender.clone()))
+            .collect::<Vec<_>>();
+        (lanes, Some(driver))
+    } else {
+        let connector = Arc::new(Http1Connector {
+            server: server.to_owned(),
+            port,
+            settings: settings.into_owned(),
+            tls: tls.clone(),
+            reality: reality.cloned(),
+            dial_context: DialContext::capture(),
+            timeout,
+        });
+        let mut first = Some(http1::Reader::for_protocol(stream, "mekya"));
+        let lanes = (0..RECEIVE_LANES + DEFAULT_UPLOAD_LANES)
+            .map(|_| Lane::Http1 {
+                connection: first.take(),
+                connector: connector.clone(),
+            })
+            .collect();
+        (lanes, None)
+    };
 
     let mut session_id = [0u8; 16];
     rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut session_id);
     let (outgoing_tx, packets) = async_mpsc::channel(PACKET_QUEUE_SIZE);
     let (incoming, incoming_rx) = mpsc::channel();
     let requests = Requests {
-        sender: send_request,
         uri,
         session: Arc::from(base64url(&session_id)),
         incoming,
@@ -353,34 +513,33 @@ pub async fn connect(
     } else {
         Duration::from_millis(u64::from(options.polling_interval_initial))
     };
-    let upload_lanes = if options.h2_pool_size == 0 {
-        2
-    } else {
-        options.h2_pool_size.clamp(1, 8) as usize
-    };
     let cancel = CancellationToken::new();
-    let mut lanes = Vec::with_capacity(upload_lanes + 2);
+    let mut workers = Vec::with_capacity(lanes.len());
+    let mut lanes = lanes.into_iter();
     // A peer may discard KCP output while no response is being read. Keep
     // staggered receive polls active even while uploads await queue or HTTP/2 capacity.
-    for offset in [Duration::ZERO, poll_interval / 2] {
+    for (offset, mut lane) in [Duration::ZERO, poll_interval / 2]
+        .into_iter()
+        .zip(lanes.by_ref())
+    {
         let requests = requests.clone();
-        lanes.push(spawn_lane(cancel.clone(), async move {
+        workers.push(spawn_lane(cancel.clone(), async move {
             time::sleep(offset).await;
             loop {
                 let next_poll = Instant::now() + poll_interval;
-                requests.exchange(Bytes::new()).await?;
+                lane.exchange(&requests, Bytes::new()).await?;
                 time::sleep_until(next_poll).await;
             }
         }));
     }
-    for _ in 0..upload_lanes {
+    for mut lane in lanes {
         let requests = requests.clone();
         let queue = upload_queue.clone();
-        lanes.push(spawn_lane(cancel.clone(), async move {
+        workers.push(spawn_lane(cancel.clone(), async move {
             loop {
                 let body = queue.lock().await.next_body().await;
                 let Some(body) = body else { return Ok(()) };
-                requests.exchange(body).await?;
+                lane.exchange(&requests, body).await?;
             }
         }));
     }
@@ -388,7 +547,7 @@ pub async fn connect(
         Box::new(MekyaIo {
             outgoing: outgoing_tx,
             incoming: incoming_rx,
-            lanes,
+            lanes: workers,
             _driver: driver,
         }),
         &options.kcp,

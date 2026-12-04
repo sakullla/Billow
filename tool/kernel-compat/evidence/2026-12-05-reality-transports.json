@@ -490,5 +490,98 @@
     "delayMethod": "tc netem adds 50 ms to IPv4 carrier TCP traffic in each direction by matching the Mekya listener port. The cover and echo paths have no added delay.",
     "limits": "Small-sample controlled workload on the mixed listener. Idle samples count established carrier sockets. They do not measure mobile VPN memory or end-user link loss and jitter."
   },
-  "limits": "Mixed-listener workload in controlled local networks. The sampling does not cover application or device TUN lifecycle. iOS build checks ios-vpn on aarch64-apple-ios."
+  "limits": "Mixed-listener workload in controlled local networks. The sampling does not cover application or device TUN lifecycle. iOS build checks ios-vpn on aarch64-apple-ios.",
+  "mekyaHttp1": {
+    "sourceBase": "a757fdb2105653415c94a58a8f14051ce5910f78",
+    "platform": "macOS arm64 release CLI with desktop-tun",
+    "reference": "pinned Mihomo v1.19.34 VMess Mekya listener",
+    "binarySha256": {
+      "billow": "f98cf2ea81e52cdcd5095fd18a79dfcaa6a2515470237c6185f9252c6f93a75a",
+      "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+      "tlsFront": "85d8d8f4f15b9d130aa1950b20bdb8093dec952608b89f1d561269eefa08552e",
+      "realityCoverLauncher": "705c5430e953a725e435af274ef2ee8c5231c42ad75b17be83b8918430206dca",
+      "baselineBillow": "71287dbe90a5b092d49e9513e8e29d015d35e83fe0f11ec5609c1f04c8bc2fb0"
+    },
+    "baseline": {
+      "condition": "Ordinary TLS front offers only http/1.1 and accepts only HTTP/1.1 POST requests; the client explicitly configures alpn: [http/1.1].",
+      "tcpBytes": 8193,
+      "billow": "No TCP or UDP payload reached the receiving side.",
+      "mihomo": "Exact TCP echo verified; UDP timed out in this fixture."
+    },
+    "peerRegression": "One shared Mihomo peer case verifies a 98,305-byte TCP echo and UDP reply for HTTP/2 with IPv6 defaults, explicit HTTP/1.1 on IPv6, and automatic fallback at an HTTP/1.1-only TLS front.",
+    "concurrencyMethod": "Three waves of eight concurrent tagged TCP echoes per ordinary TLS profile, 32,769 bytes per echo. The client compares the complete body and the receiving side records the request digest. CLI RSS and file descriptors are sampled during activity and after the carrier sockets close; the active sample is not a peak measurement.",
+    "profiles": [
+      {
+        "condition": "The TLS front negotiates no ALPN and only serves HTTP/1.1.",
+        "tcpBytes": 1048577,
+        "tcpSha256": "aa486dcbec4cbfdc3884b2e8f37fc67bf8aa7deda2b31768db6eebfe78783995",
+        "tcpEchoSeconds": 2.526,
+        "udpBytes": 1200,
+        "udpSha256": "a203810bb0a169e4ee011250893928705848940375eee9a251eaa05145e3a4f1",
+        "replyAndOriginVerified": true,
+        "http1PostRequests": 23771,
+        "distinctClientSocketAddresses": 104,
+        "abruptClosures": 0,
+        "verifiedConcurrentEchoes": 24,
+        "sampledActiveRssKiB": [
+          30208,
+          30384,
+          30512
+        ],
+        "settledRssKiB": [
+          30048,
+          30256,
+          30400
+        ],
+        "settledFileDescriptors": 16,
+        "settledCarrierSockets": 0,
+        "waveAndReclamationSeconds": [
+          10.68,
+          10.24,
+          9.98
+        ]
+      },
+      {
+        "condition": "The TLS front selects http/1.1, adds Connection: close to upstream responses and abruptly closes every seventeenth accepted POST before forwarding it.",
+        "tcpBytes": 98305,
+        "tcpSha256": "793ac16720fd51fd4d2e240143b72871d87e841012b127287589bb6e7d20e3c2",
+        "tcpEchoSeconds": 0.961,
+        "udpBytes": 1200,
+        "udpSha256": "a203810bb0a169e4ee011250893928705848940375eee9a251eaa05145e3a4f1",
+        "replyAndOriginVerified": true,
+        "http1PostRequests": 22159,
+        "distinctClientSocketAddresses": 10556,
+        "abruptClosures": 1303,
+        "verifiedConcurrentEchoes": 24,
+        "sampledActiveRssKiB": [
+          25792,
+          26480,
+          26656
+        ],
+        "settledRssKiB": [
+          25712,
+          26352,
+          26528
+        ],
+        "settledFileDescriptors": 16,
+        "settledCarrierSockets": 0,
+        "waveAndReclamationSeconds": [
+          9.92,
+          9.63,
+          9.94
+        ]
+      },
+      {
+        "condition": "The client explicitly offers http/1.1 on REALITY with a classical X25519 cover that only offers http/1.1.",
+        "tcpBytes": 98305,
+        "tcpSha256": "793ac16720fd51fd4d2e240143b72871d87e841012b127287589bb6e7d20e3c2",
+        "tcpEchoSeconds": 1.519,
+        "udpBytes": 1200,
+        "udpSha256": "a203810bb0a169e4ee011250893928705848940375eee9a251eaa05145e3a4f1",
+        "replyAndOriginVerified": true,
+        "authenticatedRealityHandshakes": 7
+      }
+    ],
+    "limits": "The tests use fixed ALPN behavior per endpoint. Changing ALPN across redials and physical HTTP/2 pooling are separate gaps. These loopback RSS samples do not measure iOS VPN physical footprint."
+  }
 }
