@@ -3,9 +3,10 @@ import { mkdtemp, readFile, realpath } from 'node:fs/promises'
 import { basename, isAbsolute, relative, resolve, sep } from 'node:path'
 import { isDeepStrictEqual, promisify } from 'node:util'
 import { extractBinary, resolveBaseline } from './baseline.mjs'
-import { loadFixture } from './fixture.mjs'
+import { loadFixture, requestIdentity } from './fixture.mjs'
 import { defaultCacheDir, ensureDir, sha256, writeAtomic } from './manifest.mjs'
-import { classify, runDifferential } from './runner.mjs'
+import { classify, requestOutcomeMatches, runDifferential } from './runner.mjs'
+import { socksAddress, socksReplyLength } from './process.mjs'
 
 export const shaPattern = /^[0-9a-f]{64}$/
 
@@ -103,7 +104,7 @@ async function verifyFixture(report, root, path) {
   const matches = report.cases.filter((entry) => entry.id === fixtureId && entry.fixture?.sha256 === fixture.sha256)
   if (matches.length !== 1 || !isDeepStrictEqual(matches[0].fixture.expect, fixture.expect)) throw new Error('raw result does not identify the fixed checked-in fixture')
   const raw = matches[0]
-  const requests = fixture.flow.map(({ id, method, protocol }) => ({ id, method, protocol }))
+  const requests = fixture.flow.map(requestIdentity)
   if (!isDeepStrictEqual(raw.fixture.requests, requests)) throw new Error('raw requests differ from the checked-in fixture')
   for (const engine of ['mihomo', 'rust']) {
     const observations = raw.endpoints?.filter((endpoint) => endpoint.engine === engine && endpoint.role === 'kernel') ?? []
@@ -114,8 +115,34 @@ async function verifyFixture(report, root, path) {
     if (!fixture.expect.accept) {
       const exit = observation.preflight?.check?.exit
       if (!Number.isInteger(exit) || exit === 0 || observation.preflight.check.timedOut) throw new Error(`${engine} did not reject the fixture during its config check`)
-    } else if (fixture.expect.flow.echoSawMarkers > 0) {
-      const echoes = observation.run.flow.steps.filter((step) => step.category === 'reached-echo')
+    } else {
+      const observed = observation.run.flow.steps
+      const exercised = fixture.flow.filter(({ referenceOnly }) => !referenceOnly)
+      if (observed.length !== exercised.length) throw new Error(`${engine} did not exercise every fixture request`)
+      for (const [index, request] of exercised.entries()) {
+        const step = observed[index]
+        if (step.step !== request.id || !requestOutcomeMatches(request.outcome, step)) throw new Error(`${engine} did not observe the expected result for ${request.id}`)
+        if (request.inbound !== 'mixed') {
+          const port = observation.ports?.[request.inbound]
+          const active = Object.values(observation.ports ?? {}).filter(Number.isInteger)
+          if (!Number.isInteger(port) || port < 1 || port > 65535 || step.proxyPort !== port || active.filter((other) => other === port).length !== 1) {
+            throw new Error(`${engine} did not exercise a distinct ${request.inbound} port`)
+          }
+        }
+        if (request.protocol === 'socks5') {
+          const target = request.connectHost ?? observation.markers?.[request.id]
+          const port = request.connectPort ?? report.echo?.port
+          if (typeof target !== 'string' || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error('SOCKS5 destination is missing')
+          const header = Buffer.concat([Buffer.from([5, 1, 0]), socksAddress(target), Buffer.alloc(2)])
+          header.writeUInt16BE(port, header.length - 2)
+          const reply = Buffer.from(step.socks5?.reply ?? '', 'hex')
+          if (step.socks5?.request !== header.toString('hex') || step.socks5?.method !== '0500'
+            || reply.toString('hex') !== step.socks5?.reply || reply[1] !== 0 || socksReplyLength(reply) !== reply.length) {
+            throw new Error(`${engine} did not record a successful SOCKS5 CONNECT for ${request.id}`)
+          }
+        }
+      }
+      const echoes = observed.filter((step) => step.category === 'reached-echo')
       if (echoes.length !== fixture.expect.flow.echoSawMarkers || echoes.some((step) => (
         !fixture.flow.some((request) => request.id === step.step && request.valueOf)
         || typeof step.marker !== 'string' || step.marker.length === 0 || step.marker !== observation.markers?.[step.step]
@@ -133,16 +160,26 @@ export async function verifyRuntimeRun(root, run, platform, candidate, probes) {
   const digests = await verifyDesktopBuild(root, run, platform, candidate)
   verifyProcessReport(raw, run, platform, candidate, digests)
   const proved = []
+  const issues = []
+  const checked = new Map()
   for (const probe of probes) {
     if (probe.kind !== run.kind || probe.collector !== run.collector || !probe.platforms.includes(run.platform)) continue
     // A combined report can contain other existing diagnostic fixtures. They close no rows
     // until a checked-in probe links them to the relevant capabilities and scenarios.
     if (!raw.cases.some((entry) => entry.id === `fixtures/${basename(probe.fixture)}`)) continue
-    await verifyFixture(raw, root, probe.fixture)
-    for (const id of probe.entries) proved.push({ id, case: probe.case })
+    if (!checked.has(probe.fixture)) {
+      try {
+        await verifyFixture(raw, root, probe.fixture)
+        checked.set(probe.fixture, true)
+      } catch (error) {
+        issues.push(`${probe.fixture}: ${error.message}`)
+        checked.set(probe.fixture, false)
+      }
+    }
+    if (checked.get(probe.fixture)) for (const id of probe.entries) proved.push({ id, case: probe.case })
   }
-  if (!proved.length) throw new Error('raw run has no observations for a registered fixture')
-  return proved
+  if (!proved.length && !issues.length) throw new Error('raw run has no observations for a registered fixture')
+  return { proved, issues }
 }
 
 export async function collectRuntime(root, candidate, inventory) {
@@ -162,7 +199,7 @@ export async function collectRuntime(root, candidate, inventory) {
   const archive = resolve(defaultCacheDir, 'baseline', baseline.version, baseline.asset)
   const command = cargoBuildArgs(platform.target)
   const targetDir = resolve(work, 'target')
-  const { stdout } = await promisify(execFile)('cargo', command, { cwd: root, env: { ...process.env, CARGO_TARGET_DIR: targetDir },
+  const { stdout } = await promisify(execFile)('cargo', command, { cwd: root, env: { ...process.env, CARGO_TARGET_DIR: targetDir, CARGO_INCREMENTAL: '0' },
     timeout: 30 * 60_000, maxBuffer: 64 * 1024 * 1024, windowsHide: true })
   const rust = resolve(targetDir, platform.target, 'release', name === 'windows' ? 'billow-kernel.exe' : 'billow-kernel')
   const rel = (path) => relative(root, path).replaceAll('\\', '/')

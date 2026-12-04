@@ -209,7 +209,9 @@ export async function verifyRecords(inventory, records, { root = repoRoot, candi
     try {
       const platform = inventory.platforms[run?.platform]
       if (!platform) throw new Error('run does not name a supported platform')
-      proved = await verifyRuntimeRun(root, run, platform, candidate, inventory.probes)
+      const observation = await verifyRuntimeRun(root, run, platform, candidate, inventory.probes)
+      proved = observation.proved
+      issues.push(...observation.issues.map((issue) => `${run.platform}/${issue}`))
     } catch (error) {
       issues.push(`${run?.platform ?? 'unknown platform'}/${run?.rawReport?.path ?? 'missing artifact'}: ${error.message}`)
       continue
@@ -261,11 +263,15 @@ function checkoutCandidate(commit, root) {
 }
 
 async function main(args) {
-  const [command, file, path] = args
-  if (!['--inventory', '--verify', '--collect-runtime'].includes(command) || (file && (file !== (command === '--verify' ? '--records' : '--out') || !path)) || args.length > 3) {
-    throw new Error('Usage: parity-matrix.mjs --inventory [--out <json>] | --collect-runtime [--out <json>] | --verify [--records <json>]')
+  const [command, ...options] = args
+  const flag = command === '--verify' ? '--records' : '--out'
+  if (!['--inventory', '--verify', '--collect-runtime'].includes(command)
+    || options.length % 2 || (command !== '--verify' && options.length > 2)
+    || options.some((value, index) => index % 2 === 0 ? value !== flag : !value || value.startsWith('--'))) {
+    throw new Error('Usage: parity-matrix.mjs --inventory [--out <json>] | --collect-runtime [--out <json>] | --verify [--records <json>]...')
   }
   const inventory = await readInventory()
+  const path = options[1]
   if (command === '--inventory') {
     const json = `${JSON.stringify(inventory, null, 2)}\n`
     if (path) await writeAtomic(resolve(path), json)
@@ -283,8 +289,14 @@ async function main(args) {
     else process.stdout.write(json)
     return
   }
-  const recordsPath = path ? resolve(path) : evidencePath('parity-final.json')
-  const records = await readJson(recordsPath)
+  const paths = options.filter((_, index) => index % 2 === 1)
+  const indices = await Promise.all((paths.length ? paths.map((path) => resolve(path)) : [evidencePath('parity-final.json')]).map(readJson))
+  const [first] = indices
+  if (indices.some((index) => index?.format !== 'kernel-parity-records' || index.version !== 2
+    || index.candidateCommit !== first.candidateCommit || !Array.isArray(index.runs))) {
+    throw new Error('All record indices must use kernel-parity-records version 2 and identify the same candidate commit')
+  }
+  const records = { ...first, runs: indices.flatMap((index) => index.runs) }
   const result = await verifyRecords(inventory, records)
   console.log(`Parity matrix: ${result.passed} passed, ${result.notApplicable} not applicable, ${result.required} required`)
   if (!result.ok) {

@@ -144,8 +144,15 @@ async function fixtureEvidence(t) {
 }
 
 test('ties a registered scenario to the checked-in fixture, pinned archive, fresh build and echoed payloads', async (t) => {
-  const { verify } = await fixtureEvidence(t)
+  const { verify, inventory, report, save } = await fixtureEvidence(t)
   assert.deepEqual(await verify(), { ok: true, required: 1, passed: 1, notApplicable: 0, issues: [] })
+  inventory.probes.push({ ...inventory.probes[0], fixture: 'broken-probe.yaml' })
+  report.cases.push({ id: 'fixtures/broken-probe.yaml' })
+  await save()
+  const partial = await verify()
+  assert.equal(partial.passed, 1)
+  assert.equal(partial.ok, false)
+  assert.match(partial.issues.join('\n'), /broken-probe\.yaml/)
 })
 
 test('runtime results cannot pass a package or device-only case', async (t) => {

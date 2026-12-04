@@ -8,3 +8,4 @@ x-kernel-compat:
     - {id: c, value-of: true}
   expect:
     accept: false
+    reject-message-contains: NO-SUCH-PROXY

@@ -13,8 +13,8 @@ import { resolve, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { clientHost, reserveMixedPort, reservePort } from './ports.mjs'
 import { startEcho } from './endpoint.mjs'
-import { killProcess, openTunnel, runJson, runOnce, waitConnectable, waitPortFree } from './process.mjs'
-import { loadFixture, withHosts, withPorts, tagHost } from './fixture.mjs'
+import { killProcess, openSocksTunnel, openTunnel, runJson, runOnce, waitConnectable, waitPortFree } from './process.mjs'
+import { loadFixture, requestIdentity, withHosts, withPorts, tagHost } from './fixture.mjs'
 import { probeSource } from './source.mjs'
 import { readManifests, sha256 } from './manifest.mjs'
 
@@ -98,6 +98,14 @@ async function observe(endpoint, { fixture, sandbox, nonce, probe, echo, mixedPo
     return observation
   }
   const ports = { mixed: mixedPort, controller: fixture.controlRequests.length > 0 ? await reservePort() : null }
+  for (const inbound of new Set(fixture.flow.map((step) => step.inbound))) {
+    if (inbound === 'mixed') continue
+    for (let attempt = 0; attempt < 50 && !ports[inbound]; attempt += 1) {
+      const port = await (inbound === 'socks' ? reserveMixedPort() : reservePort())
+      if (!Object.values(ports).includes(port)) ports[inbound] = port
+    }
+    if (!ports[inbound]) throw new Error(`could not allocate a distinct ${inbound} port`)
+  }
   const dir = await mkdtemp(join(sandbox, 'case-'))
   const configPath = join(dir, 'config.yaml')
   const addressesOnly = fixture.flow.every((step) => step.connectHost || step.forwardHost)
@@ -105,9 +113,9 @@ async function observe(endpoint, { fixture, sandbox, nonce, probe, echo, mixedPo
     nonce,
     addressesOnly,
     ids: [...new Set(fixture.flow.flatMap((step) => [step.id, step.valueOf].filter(Boolean)))],
-  }), { mixedPort: ports.mixed, controllerPort: ports.controller })
+  }), { mixedPort: ports.mixed, controllerPort: ports.controller, httpPort: ports.http, socksPort: ports.socks })
   await writeFile(configPath, configText)
-  observation.ports = { mixed: ports.mixed, controller: ports.controller ?? null }
+  observation.ports = ports
   observation.client = { host: clientHost }
   observation.preflight = {}
   const started = performance.now()
@@ -127,32 +135,30 @@ async function observe(endpoint, { fixture, sandbox, nonce, probe, echo, mixedPo
         ? await runOnce(endpoint.path, kernelArgs(endpoint, profile.checkArgs(dir, configPath, ports.mixed)), fixture.timeouts.config)
         : await runJson(endpoint.path, ['validate', configPath], fixture.timeouts.config)
       observation.preflight.check = kind === 'kernel'
-        ? { exit: test.exit, timedOut: test.timedOut, stderr: test.stderr.slice(-600) }
+        ? { exit: test.exit, timedOut: test.timedOut, stderr: test.stderr.slice(-600), stdout: test.stdout.slice(-600) }
         : test.json ?? { error: test.stderr.slice(-600) || 'reference produced no result' }
       await rm(dir, { recursive: true, force: true }).catch(() => null)
-      observation.run = { configAccepted: false, check: observation.preflight.check }
+      observation.run = { configAccepted: kind === 'kernel' ? test.exit === 0 : test.json?.accept === true, check: observation.preflight.check }
       return observation
     }
     let main
     if (kind === 'kernel') {
       const profile = profileFor(endpoint.engine)
       main = start(endpoint.path, kernelArgs(endpoint, profile.runArgs(dir, configPath, ports.mixed)))
-      const ready = await waitConnectable({ host: clientHost, port: ports.mixed, timeoutMs: fixture.timeouts.ready }, main.exited)
-      if (!ready.ok) {
-        run.readyError = ready.reason
-        run.diagnosticConfig = await readFile(configPath, 'utf8').catch(() => null)
-      }
     } else {
       main = start(endpoint.path, ['serve', configPath], { KC_UPSTREAM: `127.0.0.1:${echo.port}`, KC_SOURCE_ADDR: clientHost })
       run.configAccepted = await waitForJson(main.logs, fixture.timeouts.ready, () => main.exited)
       if (!run.configAccepted) run.readyError = (await Promise.race([main.exited, new Promise((resolveWait) => setTimeout(() => resolveWait(null), 0))])) ? main.logs.stderr.slice(-400) : 'reference did not report its listener'
     }
     if (run.readyError) return observation
-    const ready = await waitConnectable({ host: clientHost, port: ports.mixed, timeoutMs: fixture.timeouts.ready }, main.exited)
-    if (!ready.ok) {
-      run.configAccepted = false
-      run.readyError = ready.reason
-      return observation
+    const inbounds = kind === 'kernel' ? new Set(fixture.flow.filter((step) => !step.referenceOnly).map((step) => step.inbound)) : ['mixed']
+    for (const inbound of inbounds) {
+      const ready = await waitConnectable({ host: clientHost, port: ports[inbound], timeoutMs: fixture.timeouts.ready }, main.exited)
+      if (!ready.ok) {
+        run.configAccepted = false
+        run.readyError = ready.reason
+        return observation
+      }
     }
     if (kind === 'kernel') run.configAccepted = true
     run.readyMs = Math.round(performance.now() - started)
@@ -226,7 +232,7 @@ async function flowPhase(fixture, markers, ports, echo, echoPort) {
   const flow = { proxyAccepted: false, steps: [], markersSent: fixture.flow.length, echoSawMarkers: 0 }
   for (const step of fixture.flow) {
     const stepStart = performance.now()
-    const entry = await sendTagged({ step, marker: markers[step.id], valueOf: step.valueOf ? markers[step.valueOf] : null, fixture, port: ports.mixed, echoPort })
+    const entry = await sendTagged({ step, marker: markers[step.id], valueOf: step.valueOf ? markers[step.valueOf] : null, fixture, port: ports[step.inbound], echoPort })
     // The echo records on request end; allow a short poll so a fast kernel is not misread.
     let receipt = null
     for (let attempt = 0; attempt < 25 && !receipt; attempt += 1) {
@@ -273,14 +279,15 @@ function echoesBack(step) {
 
 async function sendTagged({ step, marker, valueOf, fixture, port, echoPort }) {
   const body = requestBody(step, marker, valueOf)
-  const tag = { step: step.id, marker }
+  const tag = { step: step.id, marker, proxyPort: port }
   if (step.method === 'forward' && step.protocol !== 'socks5') {
     // Without an injected hosts entry, the forward request uses the fixture's own hosts key
     // (first key of its hosts table) as the authority.
     const settled = await sendForward({ fixture, port, host: step.forwardHost ?? marker, echoPort: step.forwardPort ?? echoPort, body })
     return { ...tag, ...settled }
   }
-  const tunnel = await openTunnel({
+  const connect = step.protocol === 'socks5' ? openSocksTunnel : openTunnel
+  const tunnel = await connect({
     host: clientHost,
     port,
     // The fixture may name a reserved address that its rules route to DIRECT; by default the
@@ -295,9 +302,10 @@ async function sendTagged({ step, marker, valueOf, fixture, port, echoPort }) {
     return { ...tag, category: tunnel.error.name === 'TimeoutError' ? 'timeout' : 'connect-error', error: `${tunnel.error.name ?? 'Error'}: ${tunnel.error.message}` }
   }
   const head = tunnel.response.head
+  const socks = tunnel.response.socks5 ? { socks5: tunnel.response.socks5 } : {}
   if (tunnel.response.status !== 200) {
     await tunnel.close()
-    return { ...tag, category: 'connect-refused', connectStatus: tunnel.response.status, connectHead: head.split('\r\n')[0] }
+    return { ...tag, ...socks, category: 'connect-refused', connectStatus: tunnel.response.status, connectHead: head.split('\r\n')[0] }
   }
   try {
     const response = await tunnel.write(
@@ -308,11 +316,11 @@ async function sendTagged({ step, marker, valueOf, fixture, port, echoPort }) {
     const boundary = response.indexOf('\r\n\r\n')
     const statusLine = response.split('\r\n')[0]
     const status = Number(/^HTTP\/\S+\s+(\d+)/.exec(statusLine)?.[1] ?? 0)
-    return { ...tag, category: 'tunnel-response', connectStatus: 200, connectHead: head.split('\r\n')[0],
+    return { ...tag, ...socks, category: 'tunnel-response', connectStatus: 200, connectHead: head.split('\r\n')[0],
       ...responseObservation(status, response.slice(boundary + 4), statusLine) }
   } catch (error) {
     // A tunnel that returns nothing is still recorded with its status below.
-    return { ...tag, category: 'tunnel-closed', connectStatus: 200, connectHead: head.split('\r\n')[0], error: `${error.name ?? 'Error'}: ${error.message}` }
+    return { ...tag, ...socks, category: 'tunnel-closed', connectStatus: 200, connectHead: head.split('\r\n')[0], error: `${error.name ?? 'Error'}: ${error.message}` }
   } finally {
     await tunnel.close()
   }
@@ -394,7 +402,16 @@ export function classify(kernel, observation, expect) {
   const run = observation.run
   if (!run) return { status: 'fail', category: 'no-observation' }
   if (!run.configAccepted) {
-    if (expect.accept === false) return { status: 'pass', category: 'config-rejected-as-expected', detail: observation.preflight?.probe?.error ?? run.readyError ?? (run.error ? run.error.slice(-300) : null) }
+    if (expect.accept === false) {
+      const check = observation.preflight?.check
+      if (check && Object.hasOwn(check, 'exit')) {
+        if (!Number.isInteger(check.exit) || check.exit === 0 || check.timedOut) return { status: 'fail', category: 'config-check-incomplete' }
+        if (expect.rejectMessage && !`${check.stdout ?? ''}\n${check.stderr ?? ''}`.includes(expect.rejectMessage)) {
+          return { status: 'fail', category: 'config-rejection-diagnostic' }
+        }
+      }
+      return { status: 'pass', category: 'config-rejected-as-expected', detail: check?.error ?? run.readyError ?? null }
+    }
     if (observation.preflight?.probe?.accept === false) return { status: 'fail', category: 'config-rejected', detail: observation.preflight.probe.error }
     // The engine's own rejection text (stderr for the Rust CLI, stdout for mihomo's logger)
     // is the evidence; a fixture that needs a key the engine does not implement is a later
@@ -424,6 +441,16 @@ export function classify(kernel, observation, expect) {
   return { status: 'pass', category: 'observed' }
 }
 
+export function requestOutcomeMatches(expected, step) {
+  if (expected === 'echo') return step.category === 'reached-echo' && echoesBack(step)
+  if (expected === 'blocked') {
+    return !step.receipt && (['connect-refused', 'forward-error'].includes(step.category)
+      || ['connect-error', 'tunnel-closed'].includes(step.category)
+        && /socket hang up|ECONNRESET|ClosedError/.test(step.error ?? ''))
+  }
+  return true
+}
+
 // The reference is accepted when the locked parser accepted the config and the replica
 // reached the echo for every tagged request, or rejected it when the fixture expects that.
 // Control-API expectations are not exercised by the replica and are left to the kernels.
@@ -433,13 +460,13 @@ export function classifyReference(endpoint, observation, expect) {
   // not applicable instead of being counted as passes.
   // proxyAccepted and the marker counts describe kernel requests; the reference passes when
   // its own requests (including reference-only ones) each reach the echo.
-  expect = { ...expect, flow: { proxyAccepted: true }, control: {} }
   if (expect.accept && expect.flow.proxyAccepted === false) {
     return { status: 'not-applicable', category: 'reference-no-rule-engine', reason: 'the reference does not evaluate rules, so a REJECT outcome cannot be reproduced by it' }
   }
   if (Object.keys(expect.control).length > 0) {
     return { status: 'not-applicable', category: 'reference-no-control-api', reason: 'the reference exposes no controller; control results come from the kernels only' }
   }
+  expect = { ...expect, flow: { proxyAccepted: true }, control: {} }
   return classify(endpoint, { ...observation, engine: undefined, status: 'built' }, expect)
 }
 
@@ -525,16 +552,28 @@ export async function runDifferential({
     for (const fixture of fixtureFiles) {
       const entry = {
         id: fixture.path.replaceAll('\\', '/').split('/').slice(-2).join('/'),
-        fixture: { path: fixture.path, sha256: fixture.sha256, expect: fixture.expect, requests: fixture.flow.map(({ id, method, protocol }) => ({ id, method, protocol })) },
+        fixture: { path: fixture.path, sha256: fixture.sha256, expect: fixture.expect, requests: fixture.flow.map(requestIdentity) },
         endpoints: [],
         results: [],
       }
       for (const endpoint of descriptions) {
+        if (endpoint.role === 'reference' && fixture.flow.some(({ protocol, inbound }) => protocol !== 'http' || inbound !== 'mixed')) {
+          entry.results.push({ role: endpoint.role, engine: endpoint.engine, status: 'not-applicable', category: 'reference-only-mixed-http' })
+          continue
+        }
         log(`case ${entry.id} ${endpoint.role}=${endpoint.engine} status=${endpoint.status}`)
         // Every endpoint is observed on its own port, so one side can never answer for another.
         const mixedPort = await reserveMixedPort()
         const observation = await observe(endpoint, { fixture, sandbox, nonce, probe: baseline?.probe ? baseline : null, echo, mixedPort })
-        const result = endpoint.role === 'reference' ? classifyReference(endpoint, observation, fixture.expect) : classify(endpoint, observation, fixture.expect)
+        let result = endpoint.role === 'reference' ? classifyReference(endpoint, observation, fixture.expect) : classify(endpoint, observation, fixture.expect)
+        if (result.status === 'pass' && endpoint.role === 'kernel' && fixture.expect.accept) {
+          const requests = fixture.flow.filter(({ referenceOnly }) => !referenceOnly)
+          const steps = observation.run.flow?.steps
+          if (!steps || steps.length !== requests.length || requests.some((request, index) =>
+            steps[index].step !== request.id || !requestOutcomeMatches(request.outcome, steps[index]))) {
+            result = { status: 'fail', category: 'flow:request-outcome' }
+          }
+        }
         entry.endpoints.push(observation)
         entry.results.push({ role: endpoint.role, engine: endpoint.engine, ...result })
         const evidence = result.engineOutput ?? result.detail

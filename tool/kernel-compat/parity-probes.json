@@ -14,5 +14,37 @@
     "collector": "kernel-compat-report",
     "fixture": "tool/kernel-compat/fixtures/forward-echo.yaml",
     "platforms": ["windows", "macos", "linux"]
+  },
+  {
+    "entries": ["behavior/mixed-socks5-connect", "configFields/port", "configFields/socks-port", "configFields/mixed-port", "proxies/direct", "rules/MATCH"],
+    "case": "behavior",
+    "kind": "runtime",
+    "collector": "kernel-compat-report",
+    "fixture": "tool/kernel-compat/fixtures/standard-inbounds.yaml",
+    "platforms": ["windows", "macos", "linux"]
+  },
+  {
+    "entries": ["rules/DOMAIN-SUFFIX"],
+    "case": "behavior",
+    "kind": "runtime",
+    "collector": "kernel-compat-report",
+    "fixture": "tool/kernel-compat/fixtures/domain-suffix-fallback.yaml",
+    "platforms": ["windows", "macos", "linux"]
+  },
+  {
+    "entries": ["rules/DOMAIN-SUFFIX"],
+    "case": "nonmatch-fallback",
+    "kind": "runtime",
+    "collector": "kernel-compat-report",
+    "fixture": "tool/kernel-compat/fixtures/domain-suffix-fallback.yaml",
+    "platforms": ["windows", "macos", "linux"]
+  },
+  {
+    "entries": ["behavior/invalid-rule-target"],
+    "case": "config-rejection",
+    "kind": "runtime",
+    "collector": "kernel-compat-report",
+    "fixture": "tool/kernel-compat/fixtures/invalid-rule-target.yaml",
+    "platforms": ["windows", "macos", "linux"]
   }
 ]

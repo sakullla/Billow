@@ -149,6 +149,17 @@
     "verification": "Send a tagged ordinary HTTP proxy request through each mixed listener and compare the actual echo receipt"
   },
   {
+    "id": "behavior/mixed-socks5-connect",
+    "source": "listener/mixed/mixed.go",
+    "verification": "Negotiate SOCKS5 CONNECT on the mixed listener and verify the echo response and wire handshake"
+  },
+  {
+    "id": "behavior/invalid-rule-target",
+    "source": "config/config.go",
+    "verification": "Run the kernel config check for a rule that points at a nonexistent outbound and verify the diagnostic identifies the target",
+    "cases": ["config-rejection"]
+  },
+  {
     "id": "behavior/http-connect-reject-framing",
     "source": "listener/inbound/http.go",
     "verification": "Compare the client response status, close and error for an HTTP CONNECT rejected by the same rule, separately from the blocked exit observation",

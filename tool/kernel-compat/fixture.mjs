@@ -153,6 +153,9 @@ export function normalizeCompat(compat, { path, text }) {
   const kernelFields = ['proxyAccepted', 'echoSawMarkers', 'markersSent']
   const expectBlock = merged.expect ?? { accept: true }
   const expect = { accept: expectBlock.accept !== false, flow: {}, control: {} }
+  if (typeof expectBlock['reject-message-contains'] === 'string' && expectBlock['reject-message-contains'].length > 0) {
+    expect.rejectMessage = expectBlock['reject-message-contains']
+  }
   for (const key of ['proxyAccepted', 'echoSawMarkers', 'markersSent']) {
     if (expectBlock[key] === undefined || expectBlock[key] === null) continue
     // proxyAccepted is a boolean outcome; the marker counts are numbers.
@@ -168,11 +171,15 @@ export function normalizeCompat(compat, { path, text }) {
     // A value-of of "false" is a misspelling for "no"; only literal true enables it.
     const valueOf = item['value-of'] === true
     const protocol = item.protocol ?? 'http'
+    const inbound = item.inbound ?? 'mixed'
+    const outcome = item.outcome ?? null
     // socks5 is the only method valid together with the socks5 protocol; any other method
     // name must say what it sends through the TCP tunnel.
     if (!['connect', 'forward'].includes(method)) throw new Error(`${path}: request ${item.id} has unknown method ${method}`)
     if (!['http', 'socks5'].includes(protocol)) throw new Error(`${path}: request ${item.id} has unknown protocol ${protocol}`)
     if (protocol === 'socks5' && method !== 'connect') throw new Error(`${path}: request ${item.id} must use method connect for socks5`)
+    if (inbound !== 'mixed' && inbound !== (protocol === 'socks5' ? 'socks' : 'http')) throw new Error(`${path}: request ${item.id} cannot use ${protocol} on ${inbound}`)
+    if (outcome !== null && !['echo', 'blocked'].includes(outcome)) throw new Error(`${path}: invalid outcome for request ${item.id}`)
     // connect-host: the CONNECT authority for CONNECT-only engines. Default is the tag host.
     const hostOverride = item['connect-host'] ? String(item['connect-host']) : null
     // A forward fixture that brings its own hosts table names the key it routes here.
@@ -184,8 +191,10 @@ export function normalizeCompat(compat, { path, text }) {
     // reference-only: a request only the reference replica may send (it is not a pass claim
     // for a kernel; the kernel side skips it and the reference uses it to prove its exit).
     const referenceOnly = item['reference-only'] === true
-    return { id: String(item.id), valueOf: valueOf ? String(item.id) : null, method, protocol, connectHost: hostOverride, forwardHost, connectPort: portOverride, referenceOnly }
+    return { id: String(item.id), valueOf: valueOf ? String(item.id) : null, method, protocol, inbound, outcome,
+      connectHost: hostOverride, forwardHost, connectPort: portOverride, referenceOnly }
   })
+  if (new Set(flow.map(({ id }) => id)).size !== flow.length) throw new Error(`${path}: duplicate request ID`)
   if (!flow.some((step) => step.valueOf)) throw new Error(`${path}: one request must use value-of`)
   const controlRequests = (merged.control ?? []).map((item) => ({
     method: String(item.method ?? 'GET'),
@@ -222,10 +231,16 @@ export async function loadFixture(fixturePath) {
 // is never resolved by either kernel, because the rules match the domain directly.
 export const tagHost = (id, nonce) => `${markerPrefix}-${id}-${nonce}.probe.invalid`
 
-export function withPorts(config, { mixedPort, controllerPort }) {
+export function withPorts(config, { mixedPort, controllerPort, httpPort, socksPort }) {
   let text = setTopLevel(config, 'mixed-port', mixedPort)
   if (controllerPort) text = setTopLevel(text, 'external-controller', `127.0.0.1:${controllerPort}`)
+  if (httpPort) text = setTopLevel(text, 'port', httpPort)
+  if (socksPort) text = setTopLevel(text, 'socks-port', socksPort)
   return text
+}
+
+export function requestIdentity({ id, method, protocol, inbound, outcome }) {
+  return { id, method, protocol, ...(inbound === 'mixed' ? {} : { inbound }), ...(outcome ? { outcome } : {}) }
 }
 
 // Maps every tag host to the loopback echo. The port is not part of the hosts value: the

@@ -45,12 +45,13 @@ function lastJson(stdout) {
 }
 
 // Polls until the loopback port accepts a connection. Returns early when the child exits.
-export async function waitConnectable({ host = '127.0.0.1', port, timeoutMs = 15000 }, timeout, exitPromise) {
+export async function waitConnectable({ host = '127.0.0.1', port, timeoutMs = 15000 }, exited) {
   const deadline = performance.now() + timeoutMs
   while (performance.now() < deadline) {
     const probe = await probePort(host, port, 500)
     if (probe === 'connect') return { ok: true, reason: null }
-    const settled = await Promise.race([exitOf(exitPromise), sleep(100).then(() => null)])
+    const retry = sleep(100).then(() => null)
+    const settled = await (exited ? Promise.race([exited, retry]) : retry)
     if (settled) return { ok: false, reason: `kernel exited before becoming ready (${JSON.stringify(settled)})` }
   }
   return { ok: false, reason: `proxy endpoint did not accept connections within ${timeoutMs} ms` }
@@ -63,10 +64,6 @@ export async function waitPortFree(port, timeoutMs = 5000) {
     await sleep(100)
   }
   return false
-}
-
-function exitOf(promise) {
-  return Promise.race([promise, new Promise((never) => setTimeout(never, 60000))])
 }
 
 function sleep(ms) {
@@ -126,7 +123,7 @@ export function openTunnel({ method = 'CONNECT', host, port, target, connectTime
       socket.write(`${method} ${authority} HTTP/1.1\r\nHost: ${authority}\r\n${authorization}\r\n`)
     })
     const headPattern = connectHeadPattern ?? /\r\n\r\n/
-    waitUntil(() => matchIndex(buffered, headPattern), () => buffered, connectTimeoutMs).then((match) => {
+    waitUntil(() => matchIndex(buffered, headPattern), connectTimeoutMs).then((match) => {
       const head = match.startsWith('HTTP/') ? match : buffered.slice(0, buffered.indexOf(match))
       if (finished) return
       clearTimeout(timer)
@@ -141,7 +138,7 @@ export function openTunnel({ method = 'CONNECT', host, port, target, connectTime
         // CONNECT head. Headers and body length are taken from the response itself.
         async write(payload, timeoutMs) {
           live.write(payload)
-          await waitUntil(() => completeResponseLength(buffered.slice(consumed)) > 0, () => buffered, timeoutMs)
+          await waitUntil(() => completeResponseLength(buffered.slice(consumed)) > 0, timeoutMs)
           const text = buffered.slice(consumed)
           const length = completeResponseLength(text)
           const slice = text.slice(0, length)
@@ -160,12 +157,79 @@ export function openTunnel({ method = 'CONNECT', host, port, target, connectTime
   })
 }
 
+// Negotiate SOCKS5 in binary, then use the same tagged HTTP payload as a
+// CONNECT tunnel. Keep the wire frames so a report can prove the protocol.
+export async function openSocksTunnel({ host, port, target, connectTimeoutMs = 5000 }) {
+  const socket = net.connect({ host, port })
+  let pending = Buffer.alloc(0)
+  let terminal = null
+  socket.setNoDelay(true)
+  socket.on('data', (chunk) => { pending = Buffer.concat([pending, chunk]) })
+  socket.on('error', (error) => { terminal = error })
+  socket.once('end', () => { terminal ??= new Error('SOCKS socket ended before the response completed') })
+  socket.once('close', () => { terminal ??= new Error('SOCKS socket closed before the response completed') })
+  async function read(lengthOf, timeoutMs) {
+    const length = await waitUntil(() => {
+      const length = lengthOf(pending)
+      if (length > 0 && pending.length >= length) return length
+      if (terminal) throw terminal
+      return 0
+    }, timeoutMs)
+    const frame = pending.subarray(0, length)
+    pending = pending.subarray(length)
+    return frame
+  }
+  const deadline = performance.now() + connectTimeoutMs
+  const handshake = (length) => read(length, Math.max(0, deadline - performance.now()))
+  try {
+    const address = socksAddress(target.host)
+    const request = Buffer.concat([Buffer.from([5, 1, 0]), address, Buffer.alloc(2)])
+    request.writeUInt16BE(target.port, request.length - 2)
+    socket.write(Buffer.from([5, 1, 0]))
+    const method = await handshake(() => 2)
+    if (!method.equals(Buffer.from([5, 0]))) throw new Error('SOCKS5 did not select the no-authentication method')
+    socket.write(request)
+    const reply = await handshake(socksReplyLength)
+    return {
+      error: null,
+      response: { status: reply[1] === 0 ? 200 : 0, head: `SOCKS5 reply ${reply[1]}`,
+        socks5: { method: method.toString('hex'), request: request.toString('hex'), reply: reply.toString('hex') } },
+      async write(payload, timeoutMs) {
+        socket.write(payload)
+        return (await read(completeResponseLength, timeoutMs)).toString('utf8')
+      },
+      close() { socket.destroy() },
+    }
+  } catch (error) {
+    socket.destroy()
+    return { error }
+  }
+}
+
+export function socksAddress(host) {
+  if (net.isIPv4(host)) return Buffer.from([1, ...host.split('.').map(Number)])
+  const bytes = Buffer.from(host)
+  if (net.isIPv6(host) || !bytes.length || bytes.length > 255) throw new Error('SOCKS fixtures need an IPv4 address or domain name')
+  return Buffer.concat([Buffer.from([3, bytes.length]), bytes])
+}
+
+export function socksReplyLength(bytes) {
+  if (bytes.length < 4) return 0
+  if (bytes[0] !== 5 || bytes[2] !== 0) throw new Error('invalid SOCKS5 response')
+  switch (bytes[3]) {
+    case 1: return 10
+    case 4: return 22
+    case 3: return bytes.length < 5 ? 0 : 7 + bytes[4]
+    default: throw new Error('invalid SOCKS5 response address type')
+  }
+}
+
 // Total byte length of one complete HTTP response at the start of text, or 0 when the
 // response is not complete yet. HEAD, 204 and 304 carry no body.
 function completeResponseLength(text) {
   const end = text.indexOf('\r\n\r\n')
   if (end < 0) return 0
-  const head = text.slice(0, end)
+  const head = text.slice(0, end).toString()
   const status = Number(/^HTTP\/\S+\s+(\d+)/.exec(head)?.[1] ?? 0)
   if (status === 204 || status === 304) return end + 4
   const length = Number(/content-length: *(\d+)/i.exec(head)?.[1] ?? 0)
@@ -174,41 +238,15 @@ function completeResponseLength(text) {
 }
 
 // Resolves with the first value the predicate accepts, or rejects on timeout or source error.
-function waitUntil(predicate, source, timeoutMs) {
-  return new Promise((resolveWait, rejectWait) => {
-    const start = performance.now()
-    const poll = () => {
-      const value = predicate()
-      if (value) {
-        cleanup()
-        resolveWait(value)
-      } else if (performance.now() - start > timeoutMs) {
-        cleanup()
-        const error = new Error(`no response within ${timeoutMs} ms`)
-        error.name = 'TimeoutError'
-        rejectWait(error)
-      } else setTimeout(poll, 20)
-    }
-    const cleanup = () => clearTimeout(handle)
-    const handle = setTimeout(poll, 0)
-    poll()
-    void source
-  })
-}
-
-function waitFor(predicate, timeoutMs) {
-  return new Promise((resolveWait, rejectWait) => {
-    const start = performance.now()
-    const poll = () => {
-      if (predicate()) resolveWait()
-      else if (performance.now() - start > timeoutMs) {
-        const error = new Error(`no response within ${timeoutMs} ms`)
-        error.name = 'TimeoutError'
-        rejectWait(error)
-      } else setTimeout(poll, 20)
-    }
-    poll()
-  })
+async function waitUntil(predicate, timeoutMs) {
+  const deadline = performance.now() + timeoutMs
+  for (;;) {
+    const value = predicate()
+    if (value) return value
+    const remaining = deadline - performance.now()
+    if (remaining <= 0) throw Object.assign(new Error(`no response within ${timeoutMs} ms`), { name: 'TimeoutError' })
+    await sleep(Math.min(10, remaining))
+  }
 }
 
 // Stops a child: SIGTERM first, SIGKILL after the grace period, and waits for exit.

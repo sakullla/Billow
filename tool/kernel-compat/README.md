@@ -165,7 +165,8 @@ and writes the Cargo transcript and raw process observations under `.cache/relea
 Keep the output JSON and its referenced files when moving the evidence to another checkout.
 
 `node tool/kernel-compat/parity-matrix.mjs --verify` checks `evidence/parity-final.json`.
-Use `--records <json>` to select another record index. The index uses
+Use `--records <json>` to select another record index, and repeat it to verify runs
+collected on multiple hosts for the same candidate. The index uses
 `format: "kernel-parity-records"`, `version: 2`, `candidateCommit`, and `runs` from the
 collectors for that same candidate. Each artifact descriptor contains a repository-relative
 `path` and a SHA-256 digest. Text artifact digests use UTF-8 with LF line endings, and binary
@@ -176,8 +177,11 @@ and the fresh Cargo artifact in its transcript. It extracts the reference execut
 the archive pinned in the manifest and checks that both binaries match the raw process
 report. Inputs and expectations come from the fixtures registered in `parity-probes.json`.
 For a tagged request, both raw results must show the echo receipt and the client's HTTP 200
-response with the same tag, path and payload length. Report summaries, free-form pass claims
-and platform exclusions supplied by runs cannot cover rows.
+response with the same tag, path and payload length. Separate listener fixtures record the
+actual bound port, and SOCKS5 fixtures also verify the wire negotiation. The suffix-rule
+fixture verifies a denial and an allowed fallback through the same listener. A failed
+fixture leaves its own cases pending while other verified fixtures still count. Report
+summaries, free-form pass claims and platform exclusions supplied by runs cannot cover rows.
 Real package and device rows require collectors tied to those fixed cases and artifacts.
 Rows without such a collector and scenario evidence remain pending. Run the inventory and
 verifier regressions with `node --test tool/kernel-compat/parity-matrix.test.mjs`.
@@ -197,8 +201,8 @@ judgement for either:
 | mihomo | `-v` (banner) | `-t -d <dir> -f <config>` | `-d <dir> -f <config>` | SIGTERM |
 | rust (`billow-kernel`) | `--version` | `<config> --check --port <port>` | `<config> --port <port>` | SIGTERM |
 
-The Rust CLI rejects `mixed-port: 0`, so the runner always passes the allocated port with
-`--port` as well as writing it into the YAML. A Rust kernel start that fails before listening
+A configured `mixed-port: 0` disables that listener. The runner writes its allocated port
+into the YAML and passes it to Rust via `--port`. A Rust kernel start that fails before listening
 is recorded as `startup-failed` with the CLI's own stderr. The Rust mixed
 inbound accepts both HTTP CONNECT and absolute-form HTTP requests. Forward
 requests use one upstream connection per request and accept bodies with
