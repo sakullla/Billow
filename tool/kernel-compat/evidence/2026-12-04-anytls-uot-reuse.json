@@ -119,5 +119,16 @@
     "idleCheckIntervalSecs": 6,
     "streamsAfterSocksClosed": 1,
     "streamsAfterIdleExpiry": 0
+  },
+  "peerFinRetest": {
+    "candidateCommit": "a4356ef04f64bbe7f63904f8dceff5fcde926f8a",
+    "candidateSha256": "b05e09d1eb4521619f304acf3e14b8768e4e93ed8fccb90568a2877798af94b3",
+    "platform": "macOS arm64, locked release CLI with desktop-tun",
+    "peer": "anytls-go v0.0.13",
+    "peerSha256": "f8b1039d93803929f91db8a86bb5f3d566f3408b42e598323fcefee424b29bdc",
+    "workload": "In each mode the origin closes after echoing 8 KiB and three 8 MiB TCP payloads. Verify the full replies and one addressed 1200-byte UDP reply. Count connected carrier sockets and open descriptors after traffic and again at idle.",
+    "reuseOn": {"verifiedTcpBytes": 25174016, "verifiedUdpBytes": 1200, "carriersAfterTraffic": 1, "settledSeconds": 11.938, "fdsBefore": 16, "fdsAfter": 16},
+    "reuseOff": {"verifiedTcpBytes": 25174016, "verifiedUdpBytes": 1200, "carriersAfterTraffic": 0, "settledSeconds": 0.018, "fdsBefore": 16, "fdsAfter": 16},
+    "frameRegression": "The existing slow-reader test verifies all 32 maximum-size frames, then a peer FIN, EOF, a rejected post-FIN write, and a successful follow-up request on the same carrier with no intervening FIN. The pre-fix check found an extra FIN before the next SYN."
   }
 }

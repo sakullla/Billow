@@ -621,6 +621,7 @@ fn http_gzip_proxy_provider_load_and_update_keep_the_last_valid_snapshot() {
         "tuic://fixture@127.0.0.1:443#token\n",
         "hysteria://127.0.0.1:443?auth=fixture&up=30&down=80#legacy\n",
         "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:443?security=reality&sni=cover.test&pbk=BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc&support-x25519mlkem768=TRUE#reality\n",
+        "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:443?security=reality&sni=cover.test&pbk=BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc&pqv=verify-key#unsupported\n",
     ));
     server.set_gzip(gzip_bytes(encoded.as_bytes()));
     let updated = kernel.update_proxy_provider("sub").expect("Base64 link update");

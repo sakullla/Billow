@@ -1821,6 +1821,22 @@ vmess://11111111-1111-1111-1111-111111111111@reality.example.com:443?security=re
             assert_eq!(yaml["reality-opts"]["public-key"].as_str().is_some(), key_expected);
             assert!(yaml["reality-opts"]["support-x25519mlkem768"].is_null());
         }
+
+        let mut reality_links = String::new();
+        for scheme in ["vless", "vmess", "trojan"] {
+            reality_links.push_str(&format!(
+                "{scheme}://22222222-2222-2222-2222-222222222222@reality.example.com:443?security=reality&pbk=PUBKEY123&pqv=verify-key\n"
+            ));
+        }
+        reality_links.push_str(concat!(
+            "vless://22222222-2222-2222-2222-222222222222@reality.example.com:443?security=reality&pbk=PUBKEY123&pqv=\n",
+            "anytls://fixture@any.example.com:443?security=reality&insecure=1\n",
+        ));
+        let result = parse_nodes_input(&reality_links, &[]);
+        assert_eq!(result.parsed.len(), 1);
+        assert_eq!(result.errors.len(), 4);
+        assert!(result.errors[..3].iter().all(|error| error.reason.contains("ML-DSA-65")));
+        assert!(result.errors[3].reason.contains("AnyTLS 链接要求 REALITY"));
     }
 
     #[test]

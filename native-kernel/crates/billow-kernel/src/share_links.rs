@@ -175,8 +175,16 @@ fn parse_vless(rest: &str) -> Result<Mapping, String> {
     parse_v_share_link(rest, "vless")
 }
 
+fn check_reality_signature(query: &BTreeMap<String, String>) -> Result<(), String> {
+    if query_get(query, &["pqv", "mldsa65Verify", "mldsa65-verify"]).is_some() {
+        return Err("REALITY 链接要求 ML-DSA-65 签名验证（pqv），当前内核暂不支持".into());
+    }
+    Ok(())
+}
+
 fn parse_v_share_link(rest: &str, protocol: &str) -> Result<Mapping, String> {
     let parts = split_standard_uri(rest, None)?;
+    check_reality_signature(&parts.query)?;
     let uuid = parts
         .userinfo
         .as_deref()
@@ -364,6 +372,7 @@ fn parse_vmess(rest: &str) -> Result<Mapping, String> {
 
 fn parse_trojan(rest: &str) -> Result<Mapping, String> {
     let parts = split_standard_uri(rest, Some(443))?;
+    check_reality_signature(&parts.query)?;
     let password = parts
         .userinfo
         .map(|u| percent_decode(&u))
@@ -697,6 +706,11 @@ fn parse_tuic(rest: &str) -> Result<Mapping, String> {
 
 fn parse_anytls(rest: &str) -> Result<Mapping, String> {
     let parts = split_standard_uri(rest, Some(443))?;
+    if query_get(&parts.query, &["security"]).is_some_and(|value| value.eq_ignore_ascii_case("reality"))
+        || query_get(&parts.query, &["pbk", "public-key"]).is_some()
+    {
+        return Err("AnyTLS 链接要求 REALITY，当前内核暂不支持此组合".into());
+    }
     let password = parts
         .userinfo
         .as_deref()
