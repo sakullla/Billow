@@ -1254,13 +1254,18 @@ async fn tcp_flow(
         && sniffer.wants_tcp(host, key.src.ip(), ip, key.dst.port(), !host.is_empty() && ip.is_some(), rules)
     {
         let mut prefix = Vec::new();
+        let mut inspector = crate::sniff::TcpInspector::default();
         let deadline = dial_deadline.min(tokio::time::Instant::now() + Duration::from_millis(200));
         loop {
-            tcp.append_received_prefix(&mut prefix, crate::sniff::MAX_PREFIX);
-            match sniffer.inspect_tcp(&prefix, key.dst.port(), rules) {
+            let limit = inspector.limit();
+            tcp.append_received_prefix(&mut prefix, limit);
+            match sniffer.inspect_tcp_prefix(&prefix, key.dst.port(), rules, &mut inspector) {
                 crate::sniff::Inspection::Host(host, rewrite) => break Some((host, rewrite)),
                 crate::sniff::Inspection::NoHost => break None,
                 crate::sniff::Inspection::NeedMore => {}
+            }
+            if prefix.len() == limit && inspector.limit() > limit {
+                continue;
             }
             if tokio::time::Instant::now() >= deadline {
                 break None;

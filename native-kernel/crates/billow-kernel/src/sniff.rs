@@ -1,6 +1,7 @@
 //! Bounded domain sniffing for inbound traffic.
 
 mod address;
+mod http;
 pub(crate) mod quic;
 pub(crate) mod quic_header;
 
@@ -15,7 +16,19 @@ use crate::provider::RuleProviders;
 use crate::rules::RuleSet;
 use self::address::{AddressFilter, CompiledAddressFilter};
 
-pub(crate) const MAX_PREFIX: usize = 16 * 1024;
+const TLS_PREFIX_LIMIT: usize = 16 * 1024;
+const HTTP_PREFIX_LIMIT: usize = 64 * 1024;
+
+#[derive(Default)]
+pub(crate) struct TcpInspector {
+    http: Option<http::Inspector>,
+}
+
+impl TcpInspector {
+    pub(crate) fn limit(&self) -> usize {
+        if self.http.is_some() { HTTP_PREFIX_LIMIT } else { TLS_PREFIX_LIMIT }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub(crate) struct Sniffer {
@@ -202,19 +215,30 @@ impl Sniffer {
     }
 
     pub fn inspect_tcp(&self, data: &[u8], port: u16, rules: &RuleSet) -> Inspection {
+        self.inspect_tcp_prefix(data, port, rules, &mut TcpInspector::default())
+    }
+
+    pub(crate) fn inspect_tcp_prefix(
+        &self, data: &[u8], port: u16, rules: &RuleSet, inspector: &mut TcpInspector,
+    ) -> Inspection {
         let Some(first) = data.first() else { return Inspection::NeedMore };
-        let (extract, options) = if *first == 22 {
-            (inspect_tls as fn(&[u8]) -> Inspection, self.tls.as_ref())
-        } else if first.is_ascii_uppercase() {
-            (inspect_http as fn(&[u8]) -> Inspection, self.http.as_ref())
+        let options = if *first == 22 {
+            self.tls.as_ref()
+        } else if first.is_ascii_alphabetic() {
+            self.http.as_ref()
         } else {
             return Inspection::NoHost;
         };
         let Some(options) = options.filter(|entry| entry.ports.iter().any(|range| range.contains(&port))) else { return Inspection::NoHost };
-        match extract(data) {
+        let inspection = if *first == 22 {
+            inspect_tls(data)
+        } else {
+            inspector.http.get_or_insert_with(http::Inspector::default).inspect(data)
+        };
+        match inspection {
             Inspection::Host(host, _) if !rules.sniffer_filters.skip.iter().any(|filter| filter.matches(&host, rules)) => Inspection::Host(host, options.rewrite),
             Inspection::Host(_, _) => Inspection::NoHost,
-            Inspection::NeedMore if data.len() >= MAX_PREFIX => Inspection::NoHost,
+            Inspection::NeedMore if data.len() >= inspector.limit() => Inspection::NoHost,
             other => other,
         }
     }
@@ -282,25 +306,6 @@ fn validated_host(host: &str) -> Option<String> {
         .then(|| host.to_ascii_lowercase())
 }
 
-fn inspect_http(data: &[u8]) -> Inspection {
-    let Some(first_line) = data.iter().position(|byte| *byte == b'\n') else { return Inspection::NeedMore };
-    let request = &data[..first_line];
-    if !request.windows(6).any(|word| word == b" HTTP/") {
-        return Inspection::NoHost;
-    }
-    let Some(end) = data.windows(4).position(|bytes| bytes == b"\r\n\r\n") else { return Inspection::NeedMore };
-    let Ok(headers) = std::str::from_utf8(&data[first_line + 1..end + 2]) else { return Inspection::NoHost };
-    for line in headers.lines() {
-        if let Some((name, value)) = line.split_once(':') {
-            if name.eq_ignore_ascii_case("host") {
-                let host = value.trim().split(':').next().unwrap_or_default();
-                return validated_host(host).map_or(Inspection::NoHost, |host| Inspection::Host(host, false));
-            }
-        }
-    }
-    Inspection::NoHost
-}
-
 fn take<'a>(data: &mut &'a [u8], length: usize) -> Option<&'a [u8]> {
     let (prefix, rest) = data.split_at_checked(length)?;
     *data = rest;
@@ -323,7 +328,7 @@ fn inspect_tls(data: &[u8]) -> Inspection {
         if handshake.first().is_some_and(|kind| *kind != 1) { return Inspection::NoHost; }
         if handshake.len() < 4 { continue; }
         let length = handshake[1..4].iter().fold(0, |n, b| n * 256 + usize::from(*b));
-        if length > MAX_PREFIX - 4 { return Inspection::NoHost; }
+        if length > TLS_PREFIX_LIMIT - 4 { return Inspection::NoHost; }
         if handshake.len() >= length + 4 {
             return client_hello_host(&handshake[4..4+length]).map_or(Inspection::NoHost, |host| Inspection::Host(host, false));
         }
@@ -361,8 +366,15 @@ mod tests {
 
     #[test]
     fn reads_http_host_without_consuming_data() {
-        assert_eq!(inspect_http(b"GET / HTTP/1.1\r\nHo"), Inspection::NeedMore);
-        assert_eq!(inspect_http(b"GET / HTTP/1.1\r\nHost: EXAMPLE.test:80\r\n\r\nbody"), Inspection::Host("example.test".into(), false));
+        assert_eq!(http::Inspector::default().inspect(b"GET / HTTP/1.1\r\nHo"), Inspection::NeedMore);
+        for request in [
+            b"GET / HTTP/1.1\r\nHost: EXAMPLE.test:80\r\nUnfinished: ".as_slice(),
+            b"GET http://example.test/path HTTP/1.1\r\nHost: ignored.test\r\n",
+            b"CONNECT example.test:443 HTTP/1.1\r\n",
+            b"GET http://127.0.0.1/page HTTP/1.1\r\nHost: example.test\r\n",
+        ] {
+            assert_eq!(http::Inspector::default().inspect(request), Inspection::Host("example.test".into(), false));
+        }
     }
 
     #[test]

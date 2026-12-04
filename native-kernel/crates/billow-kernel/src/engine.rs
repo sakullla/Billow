@@ -34,7 +34,7 @@ use crate::proxies::{IpVersion, Protocol, Proxy, RematchOutbound};
 use crate::process::{FindProcessMode, LiveProcessMode, Owner, OwnerObservation};
 use crate::rules::{MatchInput, MatchStep, RuleMatch, RuleSet, Target};
 use crate::smart_udp::{TftpRequest, UdpFlow};
-use crate::sniff::{Inspection, Sniffer, MAX_PREFIX};
+use crate::sniff::{Inspection, Sniffer, TcpInspector};
 
 use crate::provider::{BootstrapRouter, Preparation, ReloadCaches, Router};
 
@@ -2542,9 +2542,10 @@ async fn read_sniff_prefix(
     const WAIT: Duration = Duration::from_secs(1);
     let mut deadline = dial_deadline.min(tokio::time::Instant::now() + WAIT);
     let mut prefix = Vec::new();
+    let mut inspector = TcpInspector::default();
     loop {
         let first = prefix.is_empty();
-        let remaining = MAX_PREFIX - prefix.len();
+        let remaining = inspector.limit() - prefix.len();
         if prefix.len() == prefix.capacity() {
             prefix.reserve(prefix.len().max(1024).min(remaining));
         }
@@ -2555,7 +2556,7 @@ async fn read_sniff_prefix(
             Ok(Err(error)) => return Err(error),
             Ok(Ok(_)) => {}
         }
-        match sniffer.inspect_tcp(&prefix, port, rules) {
+        match sniffer.inspect_tcp_prefix(&prefix, port, rules, &mut inspector) {
             Inspection::NeedMore => {
                 if first {
                     deadline = dial_deadline.min(tokio::time::Instant::now() + WAIT);

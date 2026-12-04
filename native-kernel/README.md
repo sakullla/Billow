@@ -342,7 +342,11 @@ authentication exemptions also apply to datagrams on the shared port.
 
 When enabled, `sniffer` inspects HTTP Host and TLS SNI on SOCKS, HTTP and
 TCP forwarding listeners as well as TUN. `override-destination: false`
-uses the name for routing while preserving the original dial target. The
+uses the name for routing while preserving the original dial target.
+The HTTP sniffer reads `Host` or the authority in HTTP/1 request targets and
+can decode `:authority` in cleartext HTTP/2 HEADERS and CONTINUATION frames.
+HPACK decoding supports the dynamic table and shares the Huffman decoder
+used by QPACK.
 TCP proxy listeners bound the read-ahead and forward any buffered bytes
 once the route is established, including when inspection times out. QUIC
 Initial sniffing also works on TUN, SOCKS5 UDP and UDP forwarding listeners.

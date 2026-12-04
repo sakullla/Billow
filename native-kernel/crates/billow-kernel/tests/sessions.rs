@@ -343,6 +343,7 @@ sniffer:
   skip-domain: [skip.test]
 rules:
   - DOMAIN,http.test,DIRECT
+  - DOMAIN,www.example.com,DIRECT
   - DOMAIN,tls.test,DIRECT
   - DOMAIN,skip.test,DIRECT
   - DST-PORT,{greeting_port},DIRECT
@@ -362,6 +363,34 @@ rules:
         assert_eq!(echoed, request);
         assert_eq!(echo_roundtrip_on(&mut socks, b"next").await, b"next");
 
+        let mut absolute = socks5_connect(running.proxy, "127.0.0.1", endpoint.port).await.unwrap();
+        let request = b"GET http://http.test/path HTTP/1.1\r\nHost: ignored.test\r\n\r\n";
+        assert_eq!(echo_roundtrip_on(&mut absolute, request).await, request);
+
+        // The first block inserts an empty :authority at dynamic index 62.
+        // A continuation finishes the indexed name and its Huffman value.
+        let mut h2 = socks5_connect(running.proxy, "127.0.0.1", endpoint.port).await.unwrap();
+        let mut wire = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        wire.extend([0, 0, 0, 4, 0, 0, 0, 0, 0]); // SETTINGS
+        wire.extend([0, 0, 14, 1, 0x28, 0, 0, 0, 1]); // padded HEADERS with priority
+        wire.extend([2, 0, 0, 0, 0, 15, 0x82, 0x86, 0x84, 0x41, 0, 0x0f, 0, 0]);
+        h2.write_all(&wire).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let first = wire.len();
+        wire.extend([0, 0, 14, 9, 4, 0, 0, 0, 1, 0x2f, 0x8c]);
+        // RFC 7541 Appendix C.4.1 encodes www.example.com in twelve bytes.
+        wire.extend(hex::decode("f1e3c2e5f23a6ba0ab90f4ff").unwrap());
+        h2.write_all(&wire[first..]).await.unwrap();
+        let mut echoed = vec![0; wire.len()];
+        h2.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(echoed, wire);
+
+        // A CONTINUATION on another stream cannot supply this connection's target.
+        let mut wrong_stream = socks5_connect(running.proxy, "127.0.0.1", endpoint.port).await.unwrap();
+        wire[first + 8] = 3;
+        wrong_stream.write_all(&wire).await.unwrap();
+        assert_eq!(wrong_stream.read(&mut [0]).await.unwrap(), 0);
+
         let address = format!("127.0.0.2:{}", endpoint.port);
         let (mut connect, reply) = http_connect(running.proxy, &address).await.unwrap();
         assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
@@ -376,7 +405,7 @@ rules:
         let mut skipped = socks5_connect(running.proxy, "127.0.0.1", endpoint.port).await.unwrap();
         skipped.write_all(b"GET / HTTP/1.1\r\nHost: skip.test\r\n\r\n").await.unwrap();
         assert_eq!(skipped.read(&mut [0]).await.unwrap(), 0);
-        assert_eq!(endpoint.connections.load(Ordering::Relaxed), 2);
+        assert_eq!(endpoint.connections.load(Ordering::Relaxed), 4);
 
         let mut reader = socks5_connect(running.proxy, "127.0.0.1", greeting_port).await.unwrap();
         let mut greeting = [0; 12];

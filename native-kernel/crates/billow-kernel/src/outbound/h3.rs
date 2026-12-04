@@ -19,7 +19,6 @@
 //! their copyright, conditions and disclaimer are in
 //! `native-kernel/THIRD_PARTY_NOTICES.md` (MIT and BSD-3-Clause).
 
-use std::collections::HashMap;
 use std::io;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -553,39 +552,58 @@ fn read_bytes(
     }
 }
 
-fn huffman_decode(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    static TABLE: OnceLock<HashMap<(u8, u32), u8>> = OnceLock::new();
+pub(crate) fn huffman_decode(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    const LEAF: u16 = 256;
+    const MISSING: u16 = u16::MAX;
+    static TABLE: OnceLock<[[u16; 2]; 256]> = OnceLock::new();
     let table = TABLE.get_or_init(|| {
-        let mut map = HashMap::new();
+        let mut tree = [[MISSING; 2]; 256];
+        let mut count = 1u16;
         for (symbol, (&code, &len)) in HUFFMAN_CODES.iter().zip(HUFFMAN_LENGTHS.iter()).enumerate()
         {
-            map.insert((len, code), symbol as u8);
+            let mut node = 0;
+            for bit in (0..len).rev() {
+                let side = ((code >> bit) & 1) as usize;
+                let edge = &mut tree[node][side];
+                if bit == 0 {
+                    *edge = LEAF + symbol as u16;
+                } else {
+                    if *edge == MISSING {
+                        *edge = count;
+                        count += 1;
+                    }
+                    node = usize::from(*edge);
+                }
+            }
         }
-        map
+        tree
     });
     let mut out = Vec::new();
-    let mut code: u32 = 0;
-    let mut len: u8 = 0;
+    let mut node = 0;
+    let mut padding = 0;
+    let mut all_ones = true;
     for byte in bytes {
         for bit in (0..8).rev() {
-            code = (code << 1) | u32::from((byte >> bit) & 1);
-            len += 1;
-            if len > 30 {
-                return Err("huffman code longer than 30 bits".to_string());
+            let side = usize::from((byte >> bit) & 1);
+            let edge = table[node][side];
+            if edge == MISSING {
+                return Err("invalid huffman code".into());
             }
-            if let Some(symbol) = table.get(&(len, code)) {
-                out.push(*symbol);
-                code = 0;
-                len = 0;
+            if edge >= LEAF {
+                out.push((edge - LEAF) as u8);
+                node = 0;
+                padding = 0;
+                all_ones = true;
+            } else {
+                node = usize::from(edge);
+                padding += 1;
+                all_ones &= side == 1;
             }
         }
     }
-    if len > 0 {
-        // RFC 7541: the remaining bits are the EOS prefix, all ones, < 8 bits.
-        let mask = (1u32 << len) - 1;
-        if len > 7 || code != mask {
-            return Err("invalid huffman padding".to_string());
-        }
+    // RFC 7541 padding is at most seven leading bits of the all-one EOS code.
+    if padding > 7 || !all_ones {
+        return Err("invalid huffman padding".into());
     }
     Ok(out)
 }
@@ -835,5 +853,10 @@ mod tests {
             0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
         ];
         assert_eq!(huffman_decode(&encoded).unwrap(), b"www.example.com");
+        let symbols: Vec<u8> = (0..=255).collect();
+        let mut encoded = Vec::new();
+        append_huffman(&mut encoded, &symbols);
+        assert_eq!(huffman_decode(&encoded).unwrap(), symbols);
+        assert!(huffman_decode(&[0xff; 4]).is_err());
     }
 }
