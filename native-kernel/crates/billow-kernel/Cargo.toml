@@ -55,6 +55,7 @@ libc.workspace = true
 psl = "2.1"
 idna = "1"
 memmap2 = "0.9"
+ml-kem = { version = "0.3.4", features = ["zeroize"] }
 notify = "8.2"
 lru = { version = "0.19", default-features = false }
 http.workspace = true
@@ -87,6 +88,7 @@ tracing.workspace = true
 typenum.workspace = true
 uuid.workspace = true
 x25519-dalek.workspace = true
+zeroize = "1"
 der = { version = "0.7", features = ["oid"] }
 
 [target.'cfg(windows)'.dependencies]

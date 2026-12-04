@@ -329,6 +329,7 @@ pub struct VlessOutbound {
 pub struct RealitySettings {
     pub public_key: [u8; 32],
     pub short_id: [u8; 8],
+    pub support_x25519mlkem768: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3916,23 +3917,18 @@ fn parse_reality(
         return Err(entry.invalid(format!("{option}.short-id cannot exceed 8 bytes")));
     }
     if block
-        .get("support-x25519mlkem768")
-        .and_then(serde_yaml::Value::as_bool)
-        == Some(true)
-        || block
-            .get("mldsa65-verify")
-            .and_then(serde_yaml::Value::as_str)
-            .is_some_and(|value| !value.trim().is_empty())
+        .get("mldsa65-verify")
+        .and_then(serde_yaml::Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty())
     {
-        return Err(entry.unsupported(format!(
-            "{option} post-quantum authentication is unavailable"
-        )));
+        return Err(entry.unsupported(format!("option '{option}.mldsa65-verify' is unavailable")));
     }
     let mut short_id = [0; 8];
     short_id[..bytes.len()].copy_from_slice(&bytes);
     Ok(Some(RealitySettings {
         public_key,
         short_id,
+        support_x25519mlkem768: block_bool(entry, option, block, "support-x25519mlkem768")?,
     }))
 }
 

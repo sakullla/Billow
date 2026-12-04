@@ -77,8 +77,11 @@ use rustls::{DigitallySignedStruct, Error as TlsError, NamedGroup, SignatureSche
 use sha2::{Digest, Sha256};
 use typenum::U32;
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroizing;
 
 use quinn::crypto::rustls::QuicClientConfig;
+
+mod hybrid;
 
 /// TLS handshake type bytes used by the JLS message walk.
 const HANDSHAKE_CLIENT_HELLO: u8 = 1;
@@ -364,20 +367,23 @@ fn forbidden_random_suffix(random: &[u8]) -> bool {
 }
 
 /// Deterministic randomness log shared by the dry and replay sessions.
-#[derive(Debug)]
 pub struct JlsRng {
     state: Mutex<RngState>,
 }
 
-#[derive(Debug)]
+impl fmt::Debug for JlsRng {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JlsRng").finish_non_exhaustive()
+    }
+}
+
 struct RngState {
     mode: RngMode,
-    calls: Vec<Vec<u8>>,
+    calls: Vec<Zeroizing<Vec<u8>>>,
     next: usize,
     key_share: Option<usize>,
 }
 
-#[derive(Debug)]
 enum RngMode {
     /// Generate fresh OS randomness and record every fill.
     Record,
@@ -435,8 +441,8 @@ impl JlsRng {
         }
         match &state.mode {
             RngMode::Record => {
-                rand::rngs::OsRng.fill_bytes(buf);
-                state.calls.push(buf.to_vec());
+                rand::rngs::OsRng.try_fill_bytes(buf).map_err(|_| GetRandomFailed)?;
+                state.calls.push(Zeroizing::new(buf.to_vec()));
                 Ok(())
             }
             RngMode::Replay {
@@ -470,11 +476,12 @@ impl JlsRng {
         Some(StaticSecret::from(seed))
     }
 
-    fn recorded_calls(&self) -> Vec<Vec<u8>> {
-        match self.state.lock() {
-            Ok(state) => state.calls.clone(),
-            Err(poisoned) => poisoned.into_inner().calls.clone(),
-        }
+    fn recorded_call_index(&self, bytes: &[u8]) -> Option<usize> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.calls.iter().position(|call| call.as_slice() == bytes)
     }
 }
 
@@ -528,16 +535,33 @@ impl fmt::Debug for JlsX25519Exchange {
     }
 }
 
-impl SupportedKxGroup for JlsX25519 {
-    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, TlsError> {
-        let mut seed = [0u8; 32];
+impl JlsX25519Exchange {
+    fn start() -> Result<Self, TlsError> {
+        let mut seed = Zeroizing::new([0u8; 32]);
         ACTIVE_RNG.with(|cell| {
-            cell.borrow().as_ref().ok_or(GetRandomFailed)?.fill_for(&mut seed, true)
+            cell.borrow().as_ref().ok_or(GetRandomFailed)?.fill_for(&mut seed[..], true)
         })
             .map_err(|_| TlsError::General("JLS: no randomness for X25519".to_string()))?;
-        let secret = StaticSecret::from(seed);
+        let secret = StaticSecret::from(*seed);
         let public = PublicKey::from(&secret).to_bytes();
-        Ok(Box::new(JlsX25519Exchange { secret, public }))
+        Ok(Self { secret, public })
+    }
+
+    fn exchange(&self, peer: &[u8]) -> Result<x25519_dalek::SharedSecret, TlsError> {
+        let peer: [u8; 32] = peer
+            .try_into()
+            .map_err(|_| rustls::PeerMisbehaved::InvalidKeyShare)?;
+        let shared = self.secret.diffie_hellman(&PublicKey::from(peer));
+        if !shared.was_contributory() {
+            return Err(rustls::PeerMisbehaved::InvalidKeyShare.into());
+        }
+        Ok(shared)
+    }
+}
+
+impl SupportedKxGroup for JlsX25519 {
+    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, TlsError> {
+        Ok(Box::new(JlsX25519Exchange::start()?))
     }
 
     fn name(&self) -> NamedGroup {
@@ -547,15 +571,7 @@ impl SupportedKxGroup for JlsX25519 {
 
 impl ActiveKeyExchange for JlsX25519Exchange {
     fn complete(self: Box<Self>, peer_pub_key: &[u8]) -> Result<SharedSecret, TlsError> {
-        let peer: [u8; 32] = peer_pub_key
-            .try_into()
-            .map_err(|_| TlsError::General("JLS: invalid X25519 peer key".to_string()))?;
-        let shared = self.secret.diffie_hellman(&PublicKey::from(peer));
-        if !shared.was_contributory() {
-            return Err(TlsError::General(
-                "JLS: X25519 shared secret is a small-order point".to_string(),
-            ));
-        }
+        let shared = self.exchange(peer_pub_key)?;
         Ok(SharedSecret::from(shared.as_bytes().as_slice()))
     }
 
@@ -572,8 +588,16 @@ impl ActiveKeyExchange for JlsX25519Exchange {
 /// signature algorithms are `ring`'s; only randomness and the key share are
 /// redirected.
 pub fn provider() -> Arc<CryptoProvider> {
+    provider_with_hybrid(false)
+}
+
+pub(super) fn provider_with_hybrid(hybrid: bool) -> Arc<CryptoProvider> {
     let mut provider = rustls::crypto::ring::default_provider();
-    provider.kx_groups = vec![&JLS_X25519];
+    provider.kx_groups = if hybrid {
+        vec![&hybrid::X25519_ML_KEM_768, &JLS_X25519]
+    } else {
+        vec![&JLS_X25519]
+    };
     provider.secure_random = &THREAD_RANDOM;
     Arc::new(provider)
 }
@@ -654,10 +678,8 @@ pub fn tcp_client(
         if forbidden_random_suffix(&sealed) {
             continue;
         }
-        let calls = dry_rng.recorded_calls();
-        let override_call = calls
-            .iter()
-            .position(|call| call.as_slice() == &message[range.clone()])
+        let override_call = dry_rng
+            .recorded_call_index(&message[range.clone()])
             .ok_or("JLS: the client hello random fill was not recorded")?;
 
         let real_rng = JlsRng::replay(&dry_rng, override_call, sealed);
@@ -696,8 +718,8 @@ pub(super) fn tcp_client_with_session_id(
         .ok_or("no complete TLS ClientHello record")?;
     let original = message.get(SESSION_ID).filter(|_| message.get(38) == Some(&32))
         .ok_or("ClientHello has no 32-byte session id")?;
-    let calls = recording.recorded_calls();
-    let override_call = calls.iter().position(|bytes| bytes == original)
+    let override_call = recording
+        .recorded_call_index(original)
         .ok_or("the session id randomness was not recorded")?;
     let secret = recording.recorded_key_share().ok_or("no recorded X25519 key share")?;
     let mut transcript = message.to_vec();
@@ -874,16 +896,9 @@ fn build_session(
         // Locate the one recorded fill that produced this random. The random
         // itself is a 32-byte fill; the session id and the X25519 key share are
         // also 32-byte fills, so match by value.
-        let calls = dry_rng.recorded_calls();
-        let mut override_call = None;
-        for (index, call) in calls.iter().enumerate() {
-            if call.as_slice() == &dry_hello[range.clone()] {
-                override_call = Some(index);
-                break;
-            }
-        }
-        let override_call =
-            override_call.ok_or("JLS: the client hello random fill was not recorded")?;
+        let override_call = dry_rng
+            .recorded_call_index(&dry_hello[range.clone()])
+            .ok_or("JLS: the client hello random fill was not recorded")?;
 
         let real_rng = JlsRng::replay(&dry_rng, override_call, sealed);
         set_active_rng(Some(real_rng));
@@ -1097,7 +1112,7 @@ mod tests {
         let mut second = [0u8; 32];
         record.fill(&mut first).unwrap();
         record.fill(&mut second).unwrap();
-        assert_eq!(record.recorded_calls().len(), 2);
+        assert_eq!(record.recorded_call_index(&second), Some(1));
 
         let replay = JlsRng::replay(&record, 1, [0xaa; 32]);
         let mut again_first = [0u8; 32];

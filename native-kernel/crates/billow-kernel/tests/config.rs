@@ -1152,7 +1152,9 @@ fn vless_security_validates_keys_credentials_and_transports() {
     let reality = vless.reality.as_ref().unwrap();
     assert_eq!(reality.public_key, [7; 32]);
     assert_eq!(reality.short_id, [0x12, 0x34, 0, 0, 0, 0, 0, 0]);
-    let profile = config(true, "grpc", &valid)
+    assert!(!reality.support_x25519mlkem768);
+    let hybrid = format!("{{public-key: '{public_key}', support-x25519mlkem768: true}}");
+    let profile = config(true, "grpc", &hybrid)
         .replace("servername: cover.example", "sni: legacy.example, servername: cover.example");
     for kind in ["vless", "vmess"] {
         let yaml = if kind == "vmess" {
@@ -1168,6 +1170,7 @@ fn vless_security_validates_keys_credentials_and_transports() {
         };
         assert_eq!(tls.sni.as_deref(), Some("cover.example"), "{kind}");
         assert_eq!(reality.as_ref().unwrap().public_key, [7; 32], "{kind}");
+        assert!(reality.as_ref().unwrap().support_x25519mlkem768, "{kind}");
     }
 
     for (tls, network, opts, field) in [

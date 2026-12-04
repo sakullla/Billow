@@ -224,7 +224,7 @@ pub(super) async fn connect<S: Stream>(
     if !matches!(name, ServerName::DnsName(_)) {
         return Err(invalid("REALITY requires a DNS server name"));
     }
-    let provider = jls::provider();
+    let provider = jls::provider_with_hybrid(settings.support_x25519mlkem768);
     let verify = Arc::new(VerifyPeer {
         provider: provider.clone(),
         key: Mutex::new(None),

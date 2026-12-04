@@ -1244,20 +1244,25 @@ fn vless_reality_authenticates_the_mihomo_peer_and_carries_vision() {
         }
     }
     let certs = cert_dir().expect("test TLS certificate");
-    let start_cover = |port| {
+    let supports_hybrid = Command::new("openssl")
+        .args(["list", "-tls-groups"])
+        .output()
+        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains("X25519MLKEM768"));
+    if !supports_hybrid {
+        skip("reality hybrid key exchange", "OpenSSL with X25519MLKEM768 is required");
+    }
+    let start_cover = |port, hybrid| {
         let address = format!("127.0.0.1:{port}");
+        let mut command = Command::new("openssl");
+        command.args([
+            "s_server", "-accept", &address, "-tls1_3", "-alpn", "h2,http/1.1", "-quiet",
+        ]);
+        if supports_hybrid {
+            command.args(["-groups", if hybrid { "X25519MLKEM768:X25519" } else { "X25519" }]);
+        }
         let process = Cover(
-            Command::new("openssl")
-                .args([
-                    "s_server",
-                    "-accept",
-                    &address,
-                    "-tls1_3",
-                    "-alpn",
-                    "h2,http/1.1",
-                    "-quiet",
-                    "-cert",
-                ])
+            command
+                .arg("-cert")
                 .arg(certs.join("cert.pem"))
                 .arg("-key")
                 .arg(certs.join("key.pem"))
@@ -1275,13 +1280,13 @@ fn vless_reality_authenticates_the_mihomo_peer_and_carries_vision() {
         process
     };
     let cover_port = free_port();
-    let _cover = start_cover(cover_port);
+    let _cover = start_cover(cover_port, true);
     // A rejected connection may still be forwarding to its cover. Give
     // XHTTP's rejection case its own OpenSSL listener.
     let xhttp_cover_port = free_port();
-    let _xhttp_cover = start_cover(xhttp_cover_port);
+    let _xhttp_cover = start_cover(xhttp_cover_port, true);
     let trojan_cover_port = free_port();
-    let _trojan_cover = start_cover(trojan_cover_port);
+    let _trojan_cover = start_cover(trojan_cover_port, false);
 
     // Fixture key material, used only on loopback.
     let secret = StaticSecret::from([0x29; 32]);
@@ -1340,18 +1345,23 @@ fn vless_reality_authenticates_the_mihomo_peer_and_carries_vision() {
     let rule = format!(
         "DST-PORT,{cover_port},DIRECT\n  - DST-PORT,{xhttp_cover_port},DIRECT\n  - DST-PORT,{trojan_cover_port},DIRECT\n  - NETWORK,udp,DIRECT\n  - MATCH,sink-http"
     );
-    with_quic_peer_rule("vless-reality", &listeners, &rule, |sink, _mihomo| {
-        let config = |uuid: &str, flow: &str, short: &str| {
+    with_quic_peer_rule("vless-reality", &listeners, &rule, |sink, mihomo| {
+        let config = |uuid: &str, flow: &str, short: &str, hybrid| {
             format!(
-                "  - {{name: p0, type: vless, server: 127.0.0.1, port: {port}, uuid: {uuid}, tls: true, servername: cover.test, {flow}reality-opts: {{public-key: '{public_key}', short-id: '{short}'}}}}\n"
+                "  - {{name: p0, type: vless, server: 127.0.0.1, port: {port}, uuid: {uuid}, tls: true, servername: cover.test, {flow}reality-opts: {{public-key: '{public_key}', short-id: '{short}', support-x25519mlkem768: {hybrid}}}}}\n"
             )
         };
+        let assert_exchange = |offset: usize, hybrid: bool, case: &str| {
+            let log = mihomo.log();
+            assert!(log[offset..].contains(&format!("using X25519MLKEM768: {hybrid}")), "{case}");
+        };
         let target = format!("127.0.0.1:{}", sink.port);
-        for (uuid, flow, marker) in [
-            (UUID, "flow: xtls-rprx-vision, ", "marker-reality-vision"),
-            (plain_uuid, "", "marker-reality-plain"),
+        for (uuid, flow, marker, hybrid) in [
+            (UUID, "flow: xtls-rprx-vision, ", "marker-reality-vision", supports_hybrid),
+            (plain_uuid, "", "marker-reality-plain", false),
         ] {
-            let (running, _) = start_kernel(&config(uuid, flow, "0123456789abcdef"));
+            let log_offset = mihomo.log().len();
+            let (running, _) = start_kernel(&config(uuid, flow, "0123456789abcdef", hybrid));
             let (status, back) = connect(running.proxy, &target, marker.as_bytes());
             assert_eq!(status, "HTTP/1.1 200 Connection Established");
             expect_marker("vless-reality", sink, marker);
@@ -1359,19 +1369,22 @@ fn vless_reality_authenticates_the_mihomo_peer_and_carries_vision() {
                 !back.is_empty() && back[0].is_ascii_graphic(),
                 "unframed REALITY response: {back:?}"
             );
+            assert_exchange(log_offset, hybrid, marker);
         }
         let udp = UdpEcho::start();
         let trojan_config = |short: &str| {
             format!(
-                "  - {{name: p0, type: trojan, server: 127.0.0.1, port: {trojan_port}, password: \"{TROJAN_PASSWORD}\", udp: true, sni: cover.test, skip-cert-verify: true, reality-opts: {{public-key: '{public_key}', short-id: '{short}'}}}}\n"
+                "  - {{name: p0, type: trojan, server: 127.0.0.1, port: {trojan_port}, password: \"{TROJAN_PASSWORD}\", udp: true, sni: cover.test, skip-cert-verify: true, reality-opts: {{public-key: '{public_key}', short-id: '{short}', support-x25519mlkem768: {supports_hybrid}}}}}\n"
             )
         };
+        let log_offset = mihomo.log().len();
         let (trojan, _) = start_kernel(&trojan_config("0123456789abcdef"));
         let marker = "marker-trojan-reality-tcp";
         let (status, back) = connect(trojan.proxy, &target, marker.as_bytes());
         assert_eq!(status, "HTTP/1.1 200 Connection Established");
         expect_marker("trojan-reality", sink, marker);
         assert!(!back.is_empty(), "Trojan REALITY reply missing");
+        assert_exchange(log_offset, false, marker);
         let (_control, relay) = udp_associate(trojan.proxy);
         let destination = ([127, 0, 0, 1], udp.port).into();
         let marker = b"marker-trojan-reality-udp";
@@ -1399,7 +1412,7 @@ fn vless_reality_authenticates_the_mihomo_peer_and_carries_vision() {
                 _ => "",
             };
             let mut profile = format!(
-                "  - {{name: p0, type: {kind}, server: 127.0.0.1, port: {port}, {options}, udp: true, network: {network}, sni: cover.test, reality-opts: {{public-key: '{public_key}', short-id: '0123456789abcdef'}}{transport}}}\n"
+                "  - {{name: p0, type: {kind}, server: 127.0.0.1, port: {port}, {options}, udp: true, network: {network}, sni: cover.test, reality-opts: {{public-key: '{public_key}', short-id: '0123456789abcdef', support-x25519mlkem768: {supports_hybrid}}}{transport}}}\n"
             );
             if let Some(hop) = &hop {
                 profile.push_str(&format!(
@@ -1407,6 +1420,7 @@ fn vless_reality_authenticates_the_mihomo_peer_and_carries_vision() {
                     hop.port
                 ));
             }
+            let log_offset = mihomo.log().len();
             let (running, _) = start_kernel(&profile);
             let marker = format!("reality-{kind}-{network}");
             let request = format!("{marker}\r\n\r\n");
@@ -1414,6 +1428,7 @@ fn vless_reality_authenticates_the_mihomo_peer_and_carries_vision() {
             assert_eq!(status, "HTTP/1.1 200 Connection Established", "{marker}");
             expect_marker("reality-transport", sink, &marker);
             assert!(!back.is_empty(), "{marker}: missing TCP response");
+            assert_exchange(log_offset, supports_hybrid, &marker);
             let (_control, relay) = udp_associate(running.proxy);
             let echoed = try_datagram(relay, destination, marker.as_bytes());
             assert_eq!(echoed.as_deref(), Some(marker.as_bytes()), "{marker}");
@@ -1440,13 +1455,13 @@ fn vless_reality_authenticates_the_mihomo_peer_and_carries_vision() {
                     "packet-up" => (
                         "http/1.1",
                         format!(
-                            "mode: packet-up, headers: {{Connection: close}}, sc-max-each-post-bytes: 16, sc-min-posts-interval-ms: 1, download-settings: {{alpn: [h2], headers: {{}}, reality-opts: {{public-key: '{public_key}', short-id: '{download_id}'}}}}"
+                            "mode: packet-up, headers: {{Connection: close}}, sc-max-each-post-bytes: 16, sc-min-posts-interval-ms: 1, download-settings: {{alpn: [h2], headers: {{}}, reality-opts: {{public-key: '{public_key}', short-id: '{download_id}', support-x25519mlkem768: {supports_hybrid}}}}}"
                         ),
                     ),
                     _ => unreachable!(),
                 };
                 let mut proxies = format!(
-                    "  - {{name: p0, type: vless, server: 127.0.0.1, port: {port}, uuid: {plain_uuid}, tls: true, udp: true, servername: cover.test, alpn: ['{alpn}'], network: xhttp, xhttp-opts: {{path: /tls, host: xhttp.local, {opts}}}, reality-opts: {{public-key: '{public_key}', short-id: '0123456789abcdef'}}{chain}}}\n"
+                    "  - {{name: p0, type: vless, server: 127.0.0.1, port: {port}, uuid: {plain_uuid}, tls: true, udp: true, servername: cover.test, alpn: ['{alpn}'], network: xhttp, xhttp-opts: {{path: /tls, host: xhttp.local, {opts}}}, reality-opts: {{public-key: '{public_key}', short-id: '0123456789abcdef', support-x25519mlkem768: {supports_hybrid}}}{chain}}}\n"
                 );
                 if let Some(hop) = &hop {
                     proxies.push_str(&format!(
@@ -1456,12 +1471,14 @@ fn vless_reality_authenticates_the_mihomo_peer_and_carries_vision() {
                 }
                 proxies
             };
+            let log_offset = mihomo.log().len();
             let (running, _) = start_kernel(&config("abcd"));
             let marker = format!("marker-reality-xhttp-{mode}");
             let (status, back) = connect(running.proxy, &target, marker.as_bytes());
             assert_eq!(status, "HTTP/1.1 200 Connection Established", "{mode}");
             expect_marker("vless-reality", sink, &marker);
             assert!(!back.is_empty(), "XHTTP reply missing for {mode}");
+            assert_exchange(log_offset, supports_hybrid, mode);
 
             let (_control, relay) = udp_associate(running.proxy);
             let destination = ([127, 0, 0, 1], udp.port).into();
@@ -1496,7 +1513,7 @@ fn vless_reality_authenticates_the_mihomo_peer_and_carries_vision() {
             }
         }
 
-        let (wrong, _) = start_kernel(&config(UUID, "flow: xtls-rprx-vision, ", "00"));
+        let (wrong, _) = start_kernel(&config(UUID, "flow: xtls-rprx-vision, ", "00", supports_hybrid));
         let (status, _) = connect(wrong.proxy, &target, b"wrong-reality-authentication");
         assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
         assert!(!sink.wait_marker("wrong-reality-authentication", Duration::from_millis(300)));

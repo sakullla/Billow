@@ -694,7 +694,7 @@ for (const type of ['trojan', 'vless', 'vmess']) {
     type,
     key: 'reality-opts',
     base: bases[type].on,
-    option: `network: grpc, ${serverName}: cover.test, client-fingerprint: chrome, reality-opts: {public-key: 'BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc', short-id: '0123'}`,
+    option: `network: grpc, ${serverName}: cover.test, client-fingerprint: chrome, reality-opts: {public-key: 'BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc', short-id: '0123', support-x25519mlkem768: true}`,
   })
 }
 

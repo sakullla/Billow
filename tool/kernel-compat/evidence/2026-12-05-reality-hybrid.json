@@ -1,0 +1,196 @@
+{
+  "date": "2026-12-05",
+  "sourceBase": "8478527",
+  "reference": "Mihomo v1.19.34, with a Go 1.26.2 TLS 1.3 cover listener controlling the selected group.",
+  "tlsWireFormat": "https://www.rfc-editor.org/rfc/rfc10024.html#section-4",
+  "workload": "Each proxy forwards a tagged 8193-byte TCP echo through HTTP CONNECT and a 1200-byte addressed SOCKS5 UDP echo. The echo sockets on ::1 verify the request digests, and the client verifies the exact reply.",
+  "policies": {
+    "hybrid": {
+      "support-x25519mlkem768": true,
+      "cover": "X25519MLKEM768 and X25519",
+      "negotiated": "X25519MLKEM768"
+    },
+    "optout": {
+      "support-x25519mlkem768": false,
+      "cover": "X25519MLKEM768 and X25519",
+      "negotiated": "X25519"
+    },
+    "fallback": {
+      "support-x25519mlkem768": true,
+      "cover": "X25519 only",
+      "negotiated": "X25519"
+    }
+  },
+  "matrix": {
+    "mac": {
+      "build": "macOS arm64, debug CLI",
+      "binarySha256": {
+        "billow": "459b53d869ced4e81c6de9c673720622bcf15fa80a8da4cf0196b1cdbb9a589f",
+        "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+        "front": "be30b9130feb00feed6feb6c7cbd8a14e88237bc8f98fa7f759eacbf8f423ba3"
+      },
+      "observedHandshakes": [
+        {
+          "policy": "hybrid",
+          "cases": {
+            "trojan/tcp": {"billow": 2, "mihomo": 2},
+            "trojan/grpc": {"billow": 1, "mihomo": 1},
+            "vless/tcp": {"billow": 2, "mihomo": 2},
+            "vless/grpc": {"billow": 1, "mihomo": 1},
+            "vmess/tcp": {"billow": 2, "mihomo": 2},
+            "vmess/grpc": {"billow": 1, "mihomo": 1},
+            "vmess/mkcp": {"billow": 2, "mihomo": 2},
+            "vmess/mekya": {"billow": 2, "mihomo": 194}
+          }
+        },
+        {
+          "policy": "optout",
+          "cases": {
+            "trojan/tcp": {"billow": 2, "mihomo": 2},
+            "trojan/grpc": {"billow": 1, "mihomo": 1},
+            "vless/tcp": {"billow": 2, "mihomo": 2},
+            "vless/grpc": {"billow": 1, "mihomo": 1},
+            "vmess/tcp": {"billow": 2, "mihomo": 2},
+            "vmess/grpc": {"billow": 1, "mihomo": 1},
+            "vmess/mkcp": {"billow": 2, "mihomo": 2},
+            "vmess/mekya": {"billow": 2, "mihomo": 415}
+          }
+        },
+        {
+          "policy": "fallback",
+          "cases": {
+            "trojan/tcp": {"billow": 2, "mihomo": 2},
+            "trojan/grpc": {"billow": 1, "mihomo": 1},
+            "vless/tcp": {"billow": 2, "mihomo": 2},
+            "vless/grpc": {"billow": 1, "mihomo": 1},
+            "vmess/tcp": {"billow": 2, "mihomo": 2},
+            "vmess/grpc": {"billow": 1, "mihomo": 1},
+            "vmess/mkcp": {"billow": 2, "mihomo": 2},
+            "vmess/mekya": {"billow": 2, "mihomo": 414}
+          }
+        }
+      ]
+    },
+    "linux": {
+      "build": "Linux arm64 in a private network namespace, release CLI",
+      "binarySha256": {
+        "billow": "a19b591785f0701b00d2af9babb2bafe7a8ec3fff80f3a099ab3bcc2850232ba",
+        "mihomo": "022da41e03ce70641a2f50c485b4f69ade8f1c7aeeece2cf1ec45c614a029441",
+        "front": "d153ba28cf80b3cd90dbb0c9e49591b85acb53e59a4ba2c5db5b0c34ff858008"
+      },
+      "observedHandshakes": [
+        {
+          "policy": "hybrid",
+          "cases": {
+            "trojan/tcp": {"billow": 2, "mihomo": 2},
+            "trojan/grpc": {"billow": 1, "mihomo": 1},
+            "vless/tcp": {"billow": 2, "mihomo": 2},
+            "vless/grpc": {"billow": 1, "mihomo": 1},
+            "vmess/tcp": {"billow": 2, "mihomo": 2},
+            "vmess/grpc": {"billow": 1, "mihomo": 1},
+            "vmess/mkcp": {"billow": 2, "mihomo": 2},
+            "vmess/mekya": {"billow": 2, "mihomo": 48}
+          }
+        },
+        {
+          "policy": "optout",
+          "cases": {
+            "trojan/tcp": {"billow": 2, "mihomo": 2},
+            "trojan/grpc": {"billow": 1, "mihomo": 1},
+            "vless/tcp": {"billow": 2, "mihomo": 2},
+            "vless/grpc": {"billow": 1, "mihomo": 1},
+            "vmess/tcp": {"billow": 2, "mihomo": 2},
+            "vmess/grpc": {"billow": 1, "mihomo": 1},
+            "vmess/mkcp": {"billow": 2, "mihomo": 2},
+            "vmess/mekya": {"billow": 2, "mihomo": 62}
+          }
+        },
+        {
+          "policy": "fallback",
+          "cases": {
+            "trojan/tcp": {"billow": 2, "mihomo": 2},
+            "trojan/grpc": {"billow": 1, "mihomo": 1},
+            "vless/tcp": {"billow": 2, "mihomo": 2},
+            "vless/grpc": {"billow": 1, "mihomo": 1},
+            "vmess/tcp": {"billow": 2, "mihomo": 2},
+            "vmess/grpc": {"billow": 1, "mihomo": 1},
+            "vmess/mkcp": {"billow": 2, "mihomo": 2},
+            "vmess/mekya": {"billow": 2, "mihomo": 53}
+          }
+        }
+      ]
+    }
+  },
+  "referenceTimeouts": [
+    {
+      "platform": "mac",
+      "policy": "hybrid",
+      "transport": "vmess/mekya",
+      "tcp": "verified",
+      "udp": "timeout"
+    },
+    {
+      "platform": "mac",
+      "policy": "fallback",
+      "transport": "vmess/mekya",
+      "tcp": "verified",
+      "udp": "timeout"
+    },
+    {
+      "platform": "linux",
+      "policy": "optout",
+      "transport": "vmess/mekya",
+      "tcp": "verified",
+      "udp": "timeout"
+    },
+    {
+      "platform": "linux",
+      "policy": "fallback",
+      "transport": "vmess/mekya",
+      "tcp": "verified",
+      "udp": "timeout"
+    }
+  ],
+  "payloads": {
+    "trojan/tcp": {
+      "tcpSha256": "7e9661c92bb211d018a04a3d1f45e75e6cfd9a42d72e421ddd4fb2729cb74084",
+      "udpSha256": "8ca005cc180629e686e0715e0ec9e4fce753e872ed363cfdf3521a7a0cbce017"
+    },
+    "trojan/grpc": {
+      "tcpSha256": "7baa75aa8dd97a52f81aeb5749b27764ce1aa30cecc2590725b385ac53eaa982",
+      "udpSha256": "db65096a5d9ff5218bc90988bcc601e46f72d7cfb496c253803a47a4b992c971"
+    },
+    "vless/tcp": {
+      "tcpSha256": "4ac3c01bf9d89cb01ec6ae99bade3dd5711a40f7b08ba969194e3f8a357cc925",
+      "udpSha256": "6ff48f05898be0bb022d69cc202cac76d8544c0015626120b85bda1ffaf8695c"
+    },
+    "vless/grpc": {
+      "tcpSha256": "2e5f4d64f4cd2ceb395faacd7e2d30520ba1ef34d6d5a41e26dad29347010f21",
+      "udpSha256": "4a57327e3a6b7e8ce88e3a310d091392649a416ec7648de35327ca04adb2d287"
+    },
+    "vmess/tcp": {
+      "tcpSha256": "2105927265104cfa8a48e15503625e46911943402e260ae102ba903408cfc546",
+      "udpSha256": "9a7876fa83ae3ec95eb3d180132ced1a42c0b2c89618df8a776af5bab88b3607"
+    },
+    "vmess/grpc": {
+      "tcpSha256": "1712d92d99c45ee91c659cc29293d5515015675c50d5f53400575c19d8118cd8",
+      "udpSha256": "f07764aed699defdb2708c4a8eb70822f2fefa6bd7c073c28f8708c262311b8f"
+    },
+    "vmess/mkcp": {
+      "tcpSha256": "643216cc6b202a05ab3999856cee11e3cf4203c5bb2f7e4d1a58bbaf27f1c91f",
+      "udpSha256": "9b496aa7fdaf2195b5d8aa8f7a95a4efbfb147332d18bf3eb9399b868546afed"
+    },
+    "vmess/mekya": {
+      "tcpSha256": "c2e2d460aada9c7d1a6ce46f39898497ae9fe2a53f229243e36c18dd43e4455e",
+      "udpSha256": "a203810bb0a169e4ee011250893928705848940375eee9a251eaa05145e3a4f1"
+    }
+  },
+  "additionalReferenceObservation": "The first macOS opt-out run also timed out in the reference Mekya TCP echo. Its repeat passed; the rerun supplies the matrix row.",
+  "otherChecks": {
+    "macPinnedPeers": "With OpenSSL cover groups, the shared REALITY test also used X25519MLKEM768 for VLESS Vision and XHTTP (including explicit download override), verified classical fallback in Trojan TCP, and checked rejection of incorrect short IDs.",
+    "compileOnly": [
+      "aarch64-apple-ios with ios-vpn",
+      "x86_64-pc-windows-gnu with desktop-tun"
+    ]
+  }
+}

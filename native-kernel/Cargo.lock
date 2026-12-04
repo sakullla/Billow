@@ -315,6 +315,7 @@ dependencies = [
  "libloading",
  "lru",
  "memmap2",
+ "ml-kem",
  "notify",
  "poly1305 0.8.0",
  "psl",
@@ -349,6 +350,7 @@ dependencies = [
  "uuid",
  "windows-sys 0.61.2",
  "x25519-dalek 2.0.1",
+ "zeroize",
  "zip",
 ]
 
