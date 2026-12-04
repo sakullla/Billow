@@ -16,17 +16,15 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::sync::mpsc as blocking_mpsc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes128Gcm, Nonce};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::sync::mpsc;
 
 use crate::proxies::{MkcpOptions, Proxy};
@@ -59,6 +57,7 @@ impl PacketIo for UdpIo {
 
 const RELAY_QUEUE: usize = 64;
 const RECEIVE_TIMEOUT: Duration = Duration::from_millis(50);
+const APP_WRITE_BUFFER: usize = 64 * 1024;
 
 /// Keep the async relay on its runtime and give the KCP worker bounded
 /// queues. Packet loss when a queue fills is recovered by KCP.
@@ -135,7 +134,7 @@ const COMMAND_PING: u8 = 3;
 const OPTION_CLOSE: u8 = 1;
 
 /// The runtime knobs `MkcpOptions` resolves to (pinned `Config` defaults).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Config {
     mtu: u32,
     tti: u32,
@@ -400,6 +399,7 @@ struct DataSegment {
     payload: Vec<u8>,
     timeout: u32,
     transmit: u32,
+    accelerated: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -457,6 +457,7 @@ fn read_segments(mut data: &[u8]) -> Vec<Segment> {
                     payload: data[14..14 + length].to_vec(),
                     timeout: 0,
                     transmit: 0,
+                    accelerated: false,
                 }));
                 data = &data[14 + length..];
             }
@@ -562,11 +563,6 @@ enum State {
     Terminated,
 }
 
-enum Outgoing {
-    Data(Vec<u8>),
-    Close,
-}
-
 struct Worker {
     io: Box<dyn PacketIo>,
     cfg: Config,
@@ -601,6 +597,40 @@ struct Worker {
 }
 
 impl Worker {
+    fn new(io: Box<dyn PacketIo>, options: &MkcpOptions, conv: u16) -> Self {
+        let cfg = Config::new(options);
+        let min_rtt = cfg.tti;
+        let control_window = cfg.sending_in_flight();
+        Self {
+            io,
+            cfg,
+            conv,
+            created: Instant::now(),
+            header: Header::new(&options.header),
+            security: Security::new(&options.seed),
+            send_window: Vec::new(),
+            send_next: 0,
+            first_unacked: 0,
+            remote_recv_win: 32,
+            total_in_flight: 0,
+            control_window,
+            first_unacked_updated: false,
+            recv_cache: HashMap::new(),
+            recv_next: 0,
+            ack_list: Vec::new(),
+            ack_dirty: false,
+            rto: 100,
+            srtt: 0,
+            rtt_variation: 0,
+            min_rtt,
+            rto_updated: 0,
+            state: State::Active,
+            state_begin: 0,
+            last_incoming: 0,
+            last_ping: 0,
+        }
+    }
+
     fn elapsed(&self) -> u32 {
         self.created.elapsed().as_millis() as u32
     }
@@ -677,8 +707,12 @@ impl Worker {
                             max_removed = removed;
                         }
                     }
-                    if max_removed && current.wrapping_sub(ack.timestamp) < 10_000 {
-                        self.update_rtt(current.wrapping_sub(ack.timestamp));
+                    if max_removed {
+                        self.accelerate_retransmission(max_ack, ack.timestamp);
+                        let rtt = current.wrapping_sub(ack.timestamp);
+                        if rtt < 10_000 {
+                            self.update_rtt(rtt);
+                        }
                     }
                 }
                 Segment::Cmd(cmd) => {
@@ -729,11 +763,7 @@ impl Worker {
 
     fn process_receiving_next(&mut self, next: u32) {
         self.send_window.retain(|segment| segment.number >= next);
-        self.first_unacked = self
-            .send_window
-            .first()
-            .map(|segment| segment.number)
-            .unwrap_or(self.send_next);
+        self.update_first_unacked();
     }
 
     fn process_ack(&mut self, number: u32) -> bool {
@@ -745,14 +775,42 @@ impl Worker {
         if let Some(index) = self.send_window.iter().position(|segment| segment.number == number) {
             self.send_window.remove(index);
             self.total_in_flight = self.total_in_flight.saturating_sub(1);
-            self.first_unacked = self
-                .send_window
-                .first()
-                .map(|segment| segment.number)
-                .unwrap_or(self.send_next);
+            self.update_first_unacked();
             return true;
         }
         false
+    }
+
+    fn update_first_unacked(&mut self) {
+        let first = self
+            .send_window
+            .first()
+            .map_or(self.send_next, |segment| segment.number);
+        self.first_unacked_updated |= self.first_unacked != first;
+        self.first_unacked = first;
+    }
+
+    fn accelerate_retransmission(&mut self, acknowledged: u32, timestamp: u32) {
+        let reduction = self.rto / 3;
+        if reduction == 0 {
+            return;
+        }
+        for segment in &mut self.send_window {
+            let distance = acknowledged.wrapping_sub(segment.number);
+            if distance == 0 || distance > 0x7fff_ffff {
+                break;
+            }
+            // A burst of selective ACKs can arrive before the retransmission
+            // has crossed the link. Shorten this transmission's timer once.
+            if segment.transmit > 0
+                && !segment.accelerated
+                && timestamp.wrapping_sub(segment.timestamp) <= 0x7fff_ffff
+                && segment.timeout > reduction
+            {
+                segment.timeout -= reduction;
+                segment.accelerated = true;
+            }
+        }
     }
 
     fn update_rtt(&mut self, rtt: u32) {
@@ -895,6 +953,7 @@ impl Worker {
                 0
             };
             segment.transmit += 1;
+            segment.accelerated = false;
             segment.timeout = current + self.rto.max(self.cfg.tti);
             segments.push(Segment::Data(segment.clone()));
             in_flight += 1;
@@ -982,11 +1041,10 @@ impl Worker {
 
 /// The async handle over the worker thread.
 struct MkcpStream {
-    outgoing: mpsc::UnboundedSender<Outgoing>,
+    outgoing: DuplexStream,
     incoming: mpsc::UnboundedReceiver<Vec<u8>>,
     buffered: Vec<u8>,
     at: usize,
-    closed: Arc<AtomicBool>,
 }
 
 impl AsyncRead for MkcpStream {
@@ -1020,24 +1078,11 @@ impl AsyncRead for MkcpStream {
 
 impl AsyncWrite for MkcpStream {
     fn poll_write(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        if self.closed.load(Ordering::Relaxed) {
-            return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
-        }
-        if self
-            .outgoing
-            .send(Outgoing::Data(buf.to_vec()))
-            .is_err()
-        {
-            return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
-        }
-        Poll::Ready(Ok(buf.len()))
+        Pin::new(&mut self.outgoing).poll_write(cx, buf)
     }
 
     fn poll_flush(
@@ -1048,11 +1093,10 @@ impl AsyncWrite for MkcpStream {
     }
 
     fn poll_shutdown(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        let _ = self.outgoing.send(Outgoing::Close);
-        Poll::Ready(Ok(()))
+        Pin::new(&mut self.outgoing).poll_shutdown(cx)
     }
 }
 
@@ -1111,90 +1155,61 @@ pub fn connect_packet_io(
     io: Box<dyn PacketIo>,
     options: &MkcpOptions,
 ) -> io::Result<super::BoxStream> {
-    let cfg = Config::new(options);
-    let mss = (cfg.mtu as usize)
-        .saturating_sub(Security::new(&options.seed).overhead() + Header::new(&options.header).size())
-        .saturating_sub(DATA_OVERHEAD)
-        .max(576);
-    let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded_channel();
+    let options = options.clone();
+    let (outgoing, app_writes) = tokio::io::duplex(APP_WRITE_BUFFER);
     let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
-    let closed = Arc::new(AtomicBool::new(false));
-    let closed_thread = closed.clone();
-    let seed = options.seed.clone();
-    let header = options.header.clone();
-    let cfg_thread = cfg.clone();
     std::thread::Builder::new()
         .name("billow-mkcp".to_string())
         .spawn(move || {
             let mut random = [0u8; 2];
             rand::thread_rng().fill_bytes(&mut random);
             let conv = u16::from_be_bytes(random);
-            let mut worker = Worker {
-                io,
-                cfg: cfg_thread,
-                conv,
-                created: Instant::now(),
-                header: Header::new(&header),
-                security: Security::new(&seed),
-                send_window: Vec::new(),
-                send_next: 0,
-                first_unacked: 0,
-                remote_recv_win: 32,
-                total_in_flight: 0,
-                control_window: cfg.sending_in_flight(),
-                first_unacked_updated: false,
-                recv_cache: HashMap::new(),
-                recv_next: 0,
-                ack_list: Vec::new(),
-                ack_dirty: false,
-                rto: 100,
-                srtt: 0,
-                rtt_variation: 0,
-                min_rtt: cfg.tti,
-                rto_updated: 0,
-                state: State::Active,
-                state_begin: 0,
-                last_incoming: 0,
-                last_ping: 0,
-            };
+            let mut worker = Worker::new(io, &options, conv);
+            let mss = (worker.cfg.mtu as usize)
+                .saturating_sub(worker.security.overhead() + worker.header.size())
+                .saturating_sub(DATA_OVERHEAD)
+                .max(576);
+            let write_window = worker.cfg.sending_buffer().max(1);
+            let interval = Duration::from_millis(u64::from(worker.cfg.tti));
             let mut buffer = vec![0u8; 64 * 1024];
-            let mut queue: Vec<u8> = Vec::new();
+            let mut write_buffer = vec![0; mss.min(APP_WRITE_BUFFER)];
+            let mut app_writes = Some(app_writes);
+            // The carrier receive timeout already wakes the worker periodically.
+            let mut cx = Context::from_waker(Waker::noop());
             let mut next_flush = Instant::now();
-            'outer: loop {
-                if closed_thread.load(Ordering::Relaxed) {
-                    break;
-                }
-                // Drain queued application writes.
-                loop {
-                    match outgoing_rx.try_recv() {
-                        Ok(Outgoing::Data(data)) => queue.extend_from_slice(&data),
-                        Ok(Outgoing::Close) => {
-                            worker.set_state(State::ReadyToClose);
-                        }
-                        Err(_) => break,
-                    }
-                }
-                while !queue.is_empty() {
-                    if worker.send_window.len() as u32 >= cfg.sending_buffer().max(1) {
+            'outer: while !incoming_tx.is_closed() {
+                while worker.state == State::Active
+                    && (worker.send_window.len() as u32) < write_window
+                {
+                    let Some(writes) = &mut app_writes else {
                         break;
+                    };
+                    let mut read = ReadBuf::new(&mut write_buffer);
+                    match Pin::new(writes).poll_read(&mut cx, &mut read) {
+                        Poll::Pending => break,
+                        Poll::Ready(Err(_)) => break 'outer,
+                        Poll::Ready(Ok(())) if read.filled().is_empty() => {
+                            worker.set_state(State::ReadyToClose);
+                            break;
+                        }
+                        Poll::Ready(Ok(())) => {}
                     }
-                    let take = queue.len().min(mss);
-                    let payload: Vec<u8> = queue.drain(..take).collect();
                     worker.send_window.push(DataSegment {
                         conv: worker.conv,
                         option: 0,
                         timestamp: 0,
                         number: worker.send_next,
                         sending_next: worker.first_unacked,
-                        payload,
+                        payload: read.filled().to_vec(),
                         timeout: 0,
                         transmit: 0,
+                        accelerated: false,
                     });
                     worker.send_next = worker.send_next.wrapping_add(1);
                 }
                 if Instant::now() >= next_flush {
                     worker.flush();
-                    next_flush = Instant::now() + Duration::from_millis(u64::from(cfg.tti));
+                    next_flush = Instant::now() + interval;
                 }
                 match worker.receive(&mut buffer) {
                     Ok(Some(segments)) => {
@@ -1208,21 +1223,19 @@ pub fn connect_packet_io(
                 if worker.state == State::Terminated {
                     break;
                 }
-                if incoming_tx.is_closed() {
-                    break 'outer;
+                if worker.state != State::Active {
+                    drop(app_writes.take());
                 }
                 // Avoid a busy spin when the socket read times out: the loop
                 // is paced by the 50 ms socket timeout.
             }
-            closed_thread.store(true, Ordering::Relaxed);
         })
         .map_err(|error| io::Error::other(format!("mkcp worker: {error}")))?;
     Ok(Box::new(MkcpStream {
-        outgoing: outgoing_tx,
+        outgoing,
         incoming: incoming_rx,
         buffered: Vec::new(),
         at: 0,
-        closed,
     }))
 }
 
@@ -1232,6 +1245,55 @@ pub type MkcpTarget = SocketAddr;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_selective_ack_accelerates_only_older_sent_segments() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut worker = Worker::new(Box::new(UdpIo { socket }), &MkcpOptions::default(), 7);
+        worker.send_window = (1..=5)
+            .map(|number| DataSegment {
+                conv: worker.conv,
+                option: 0,
+                timestamp: 0,
+                number,
+                sending_next: 1,
+                payload: vec![number as u8],
+                timeout: 120,
+                transmit: u32::from(number != 2),
+                accelerated: false,
+            })
+            .collect();
+        worker.first_unacked = 1;
+        worker.send_next = 6;
+        worker.total_in_flight = 4;
+        worker.rto = 90;
+        let (incoming, _receiver) = mpsc::unbounded_channel();
+        let ack = AckSegment {
+            conv: worker.conv,
+            option: 0,
+            receiving_window: 32,
+            receiving_next: 1,
+            // A future timestamp keeps the RTT estimator out of this case.
+            timestamp: 10_000,
+            numbers: vec![3],
+        };
+        worker.input(vec![Segment::Ack(ack.clone())], &incoming);
+        worker.input(vec![Segment::Ack(ack.clone())], &incoming);
+        worker.input(
+            vec![Segment::Ack(AckSegment {
+                numbers: vec![4],
+                ..ack
+            })],
+            &incoming,
+        );
+        assert!(worker.flush_send(89).is_empty());
+        let retries = worker.flush_send(90);
+        assert_eq!(retries.len(), 1);
+        let Segment::Data(data) = &retries[0] else {
+            panic!("expected retransmitted data");
+        };
+        assert_eq!((data.number, data.transmit), (1, 2));
+    }
 
     #[test]
     fn header_sizes_and_wireguard_layout_match_the_pinned_header() {
@@ -1268,6 +1330,7 @@ mod tests {
             payload: b"hello".to_vec(),
             timeout: 0,
             transmit: 0,
+            accelerated: false,
         });
         let bytes = serialize(&segment);
         let parsed = read_segments(&bytes);

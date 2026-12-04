@@ -517,7 +517,9 @@ VMess `network: mkcp` (or `kcp`) needs a UDP-capable `dialer-proxy` even
 for application TCP. The pinned-peer test covers SOCKS5 UDP, both hop orders
 with AnyTLS, host TUN UDP, and refusal without a direct fallback. The
 [macOS comparison](evidence/2026-12-05-reality-transports.json) records
-three 1 MiB TCP echoes, a UDP echo and relay association cleanup.
+three 1 MiB TCP echoes, a UDP echo and relay association cleanup. It also
+records loss recovery, upload backpressure and an end-to-end REALITY request
+whose response depends on the relay flushing the entire request.
 
 Setting `reality-opts.support-x25519mlkem768: true` offers both the hybrid and
 classical shares. The [hybrid comparison](evidence/2026-12-05-reality-hybrid.json)

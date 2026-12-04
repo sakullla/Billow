@@ -811,5 +811,245 @@
         0.018
       ]
     }
+  },
+  "mkcpRetransmissionAndUpload": {
+    "sourceBase": "c64cc5a1f415852fcfcdb6c3cf257e596f9468b5",
+    "platform": "macOS arm64 release CLI",
+    "sha256": {
+      "before": "b3a119fd8b0cc757862ea9f0764c40d05a114d20345fe464e5cbf75dac6ff5e2",
+      "fastAckOnly": "d23bef531ba2587418a4267b84e05aeff5609de3241c6ca0839077366047f4ca",
+      "candidate": "b0630becab52512b1204f3939b6148482f90d81e0cc5cc9b0304825553d4be01"
+    },
+    "selectiveAck": "An ACK for a later transmitted segment shortens the remaining retransmission schedule for older sent segments by one third of the current RTO, at most once per transmission. The regression exercises a duplicate ACK, two distinct later ACKs, and an earlier segment that has not been transmitted.",
+    "weakNetwork": {
+      "method": "The SOCKS5 carrier relay delays each direction by 20 to 30 ms and drops every twentieth observed packet. The application verifies exact TCP and UDP echoes from the pinned Mihomo listener.",
+      "before": [
+        {
+          "tcpBytes": [
+            98305,
+            1048576,
+            1048576,
+            1048576
+          ],
+          "tcpSeconds": [
+            0.292,
+            0.644,
+            0.631,
+            0.541
+          ],
+          "droppedCarrierDatagrams": 1405,
+          "udpBytes": 1200
+        },
+        {
+          "tcpBytes": [
+            98305,
+            1048576,
+            1048576,
+            1048576
+          ],
+          "tcpSeconds": [
+            0.261,
+            0.416,
+            0.509,
+            0.618
+          ],
+          "droppedCarrierDatagrams": 1332,
+          "udpBytes": 1200
+        }
+      ],
+      "fastAckOnly": {
+        "tcpBytes": [
+          98305,
+          1048576,
+          1048576,
+          1048576
+        ],
+        "tcpSeconds": [
+          0.226,
+          0.571,
+          0.458,
+          0.571
+        ],
+        "droppedCarrierDatagrams": 1975,
+        "udpBytes": 1200
+      },
+      "candidate": [
+        {
+          "tcpBytes": [
+            98305,
+            1048576,
+            1048576,
+            1048576
+          ],
+          "tcpSeconds": [
+            0.502,
+            0.51,
+            0.507,
+            0.456
+          ],
+          "droppedCarrierDatagrams": 1333,
+          "udpBytes": 1200
+        },
+        {
+          "tcpBytes": [
+            98305,
+            1048576,
+            1048576,
+            1048576
+          ],
+          "tcpSeconds": [
+            0.357,
+            0.566,
+            0.555,
+            0.514
+          ],
+          "droppedCarrierDatagrams": 1246,
+          "udpBytes": 1200
+        }
+      ]
+    },
+    "ordinaryNetwork": {
+      "before": [
+        {
+          "tcpBytes": [
+            98305,
+            1048576,
+            1048576,
+            1048576
+          ],
+          "tcpSeconds": [
+            0.07,
+            0.103,
+            0.095,
+            0.095
+          ],
+          "droppedCarrierDatagrams": 0,
+          "udpBytes": 1200
+        }
+      ],
+      "candidate": [
+        {
+          "tcpBytes": [
+            98305,
+            1048576,
+            1048576,
+            1048576
+          ],
+          "tcpSeconds": [
+            0.06,
+            0.219,
+            0.091,
+            0.087
+          ],
+          "droppedCarrierDatagrams": 0,
+          "udpBytes": 1200
+        }
+      ]
+    },
+    "realityMkcp": {
+      "method": "Send each complete exact-byte HTTP CONNECT payload before reading the echo. The VMess connection uses REALITY over mKCP through the recording SOCKS5 UDP relay.",
+      "beforeIdleFlush": "The intermediate candidate failed to deliver the complete 96 KiB request while the inbound TCP stream remained open. The buffered relay regression also timed out.",
+      "candidate": {
+        "tcpBytes": [
+          98305,
+          1048576,
+          1048576,
+          1048576
+        ],
+        "tcpSeconds": [
+          0.126,
+          0.28,
+          0.146,
+          0.13
+        ],
+        "droppedCarrierDatagrams": 0,
+        "udpBytes": 1200
+      }
+    },
+    "carrierTrace": {
+      "method": "The same impaired relay inspects unseeded test packets and counts repeated data by conversation, sequence and direction.",
+      "before": {
+        "out_1": 2654,
+        "out_1_bytes": 3577265,
+        "in_0": 1594,
+        "in_0_bytes": 811046,
+        "out_repeated_data": 189,
+        "in_1": 14583,
+        "in_1_bytes": 17991439,
+        "out_0": 5148,
+        "out_0_bytes": 189308,
+        "in_repeated_data": 11894,
+        "out_2": 464,
+        "out_2_bytes": 12064,
+        "in_2": 11,
+        "in_2_bytes": 286,
+        "in_3": 2,
+        "in_3_bytes": 52
+      },
+      "withoutFastAckLimit": {
+        "out_1": 21869,
+        "out_1_bytes": 29136668,
+        "in_0": 3663,
+        "in_0_bytes": 1898961,
+        "out_repeated_data": 19366,
+        "in_1": 15178,
+        "in_1_bytes": 18841225,
+        "out_0": 5361,
+        "out_0_bytes": 196851,
+        "in_repeated_data": 12489,
+        "out_2": 1176,
+        "out_2_bytes": 30576,
+        "in_2": 9,
+        "in_2_bytes": 234,
+        "in_3": 4,
+        "in_3_bytes": 104
+      },
+      "candidate": {
+        "out_1": 3631,
+        "out_1_bytes": 4805636,
+        "in_0": 2225,
+        "in_0_bytes": 1135335,
+        "out_repeated_data": 1123,
+        "in_1": 12455,
+        "in_1_bytes": 15508153,
+        "out_0": 5075,
+        "out_0_bytes": 188269,
+        "out_3": 9,
+        "out_3_bytes": 234,
+        "in_repeated_data": 9770,
+        "in_2": 374,
+        "in_2_bytes": 9724,
+        "in_3": 1,
+        "in_3_bytes": 26,
+        "out_2": 4,
+        "out_2_bytes": 104
+      }
+    },
+    "stalledUpload": {
+      "method": "The relay discards every carrier packet for one TCP upload and forwards a second connection normally. The offered upload is 64 MiB. The client stops sending when its socket is blocked for 0.8 seconds. RSS is sampled under pressure and after relay cleanup.",
+      "before": {
+        "acceptedApplicationBytes": 67156296,
+        "initialRssKiB": 17952,
+        "pressuredRssKiB": 159536,
+        "settledRssKiB": 159824,
+        "initialFds": 16,
+        "settledFds": 16,
+        "closedAssociations": 2,
+        "freshRequestSeconds": 0.062,
+        "cleanupSeconds": 23.392
+      },
+      "candidate": {
+        "acceptedApplicationBytes": 3080012,
+        "initialRssKiB": 17984,
+        "pressuredRssKiB": 23232,
+        "settledRssKiB": 23616,
+        "initialFds": 16,
+        "settledFds": 16,
+        "closedAssociations": 2,
+        "freshRequestSeconds": 0.054,
+        "cleanupSeconds": 49.328
+      }
+    },
+    "limits": "The stalled-upload change bounds application transmit staging. These controlled samples cover macOS release CLI traffic. Linux ARM64 peer checks of selective ACKs and bounded uploading used the host device-vpn data plane. The final relay flush fix additionally passed the macOS-hosted iOS and Android data-plane suites and the iOS ARM64 extension compile check."
   }
 }

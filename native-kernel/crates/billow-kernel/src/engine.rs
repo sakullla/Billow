@@ -5703,6 +5703,8 @@ where
     use tokio::io::ReadBuf;
 
     let mut totals = RelayTotals { counter: total, pending: 0 };
+    // The caller may already have written a buffered request header or prefix.
+    let mut needs_flush = true;
     loop {
         let mut pending = Vec::new();
         // A pending read holds no flow buffer. Try the write in the same poll
@@ -5716,6 +5718,10 @@ where
                 let result = Pin::new(&mut reader).poll_read(cx, &mut read);
                 if result.is_pending() {
                     totals.flush();
+                    if needs_flush {
+                        ready!(Pin::new(&mut writer).poll_flush(cx))?;
+                        needs_flush = false;
+                    }
                 }
                 match ready!(result) {
                     Ok(()) => {}
@@ -5754,6 +5760,7 @@ where
                 return true;
             }
         }
+        needs_flush = true;
         bytes.fetch_add(n as u64, Ordering::Relaxed);
         // The per-flow counter stays live. Batch writes to the shared counter
         // while the socket is actively draining without waiting.
@@ -5770,4 +5777,30 @@ where
         }
         RelayEnd::Flush => writer.flush().await.is_err(),
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn tcp_relay_flushes_a_buffered_request_before_waiting_for_more() {
+    use tokio::io::BufWriter;
+
+    let (mut client, reader) = tokio::io::duplex(64);
+    let (writer, mut origin) = tokio::io::duplex(64);
+    let relay = tokio::spawn(copy_half(
+        reader,
+        BufWriter::with_capacity(64, writer),
+        64,
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        RelayEnd::Shutdown,
+    ));
+    client.write_all(b"request").await.unwrap();
+    let mut request = [0; 7];
+    tokio::time::timeout(Duration::from_secs(1), origin.read_exact(&mut request))
+        .await
+        .expect("the request reaches the peer while the client stays open")
+        .unwrap();
+    assert_eq!(&request, b"request");
+    client.shutdown().await.unwrap();
+    assert!(!relay.await.unwrap());
 }

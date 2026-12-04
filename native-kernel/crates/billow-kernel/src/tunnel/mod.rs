@@ -1425,6 +1425,7 @@ async fn tcp_flow(
     let mut pending_write = None;
     let mut write_offset = 0;
     let mut upstream_half_closed = false;
+    let mut upstream_needs_flush = false;
     loop {
         if let Some(error) = tcp.failure() {
             tracing::debug!(dst = %key.dst, error = %error, "tunnel TCP flow failed");
@@ -1436,7 +1437,7 @@ async fn tcp_flow(
         }
         flush(inner, &mut tcp);
         let shutdown_due = tcp.peer_closed() && !upstream_half_closed;
-        if tcp.finished() && pending_write.is_none() && !shutdown_due {
+        if tcp.finished() && pending_write.is_none() && !shutdown_due && !upstream_needs_flush {
             break;
         }
         let deadline = tcp.next_timer().unwrap_or(idle).min(idle);
@@ -1463,20 +1464,29 @@ async fn tcp_flow(
                 if let Some(data) = &pending_write {
                     // write is cancellation safe; retain the offset across polls.
                     write_half.write(&data[write_offset..]).await.map(Some)
-                } else {
+                } else if shutdown_due {
                     write_half.shutdown().await.map(|()| None)
+                } else {
+                    write_half.flush().await.map(|()| None)
                 }
-            }, if pending_write.is_some() || shutdown_due => match write {
+            }, if pending_write.is_some() || shutdown_due || upstream_needs_flush => match write {
                 Ok(Some(written)) if written > 0 => {
                     idle = Instant::now() + idle_limit;
+                    upstream_needs_flush = true;
                     upload.fetch_add(written as u64, Ordering::Relaxed);
                     write_offset += written;
                     if pending_write.as_ref().is_some_and(|data| write_offset == data.len()) {
                         pending_write = None;
                     }
                 }
-                Ok(None) => upstream_half_closed = true,
-                _ if pending_write.is_none() => upstream_half_closed = true,
+                Ok(None) => {
+                    upstream_needs_flush = false;
+                    upstream_half_closed |= shutdown_due;
+                }
+                _ if shutdown_due && pending_write.is_none() => {
+                    upstream_needs_flush = false;
+                    upstream_half_closed = true;
+                }
                 _ => {
                     tcp.reset();
                     flush(inner, &mut tcp);

@@ -778,14 +778,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VmessStream<S> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if let Poll::Ready(Err(error)) = self.poll_drain(cx) {
-            return Poll::Ready(Err(error));
-        }
-        // Bytes already queued are still ours; accepting more keeps the
-        // relay simple and the queue is bounded by the caller's buffer.
+        ready!(self.poll_drain(cx))?;
         let overhead = self.write_cipher.overhead();
         let max_payload = CHUNK_SIZE - overhead;
-        let mut framed = Vec::with_capacity(buf.len() + 2 * buf.len().div_ceil(max_payload) + 32);
+        let mut framed = std::mem::take(&mut self.write_buf);
+        framed.reserve(buf.len() + 2 * buf.len().div_ceil(max_payload) + 32);
         for chunk in buf.chunks(max_payload) {
             let nonce = chunk_nonce(self.write_count, &self.write_iv);
             self.write_count = self.write_count.wrapping_add(1);
@@ -796,13 +793,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VmessStream<S> {
             framed.extend_from_slice(&((sealed.len()) as u16).to_be_bytes());
             framed.extend_from_slice(&sealed);
         }
-        if self.write_pos < self.write_buf.len() {
-            // Keep the pending bytes first: append behind them.
-            self.write_buf.extend_from_slice(&framed);
-        } else {
-            self.write_buf = framed;
-            self.write_pos = 0;
-        }
+        self.write_buf = framed;
         match self.poll_drain(cx) {
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
             _ => Poll::Ready(Ok(buf.len())),
@@ -1172,6 +1163,27 @@ mod tests {
         let mut reply = [0; 5];
         stream.read_exact(&mut reply).await.unwrap();
         assert_eq!(&reply, b"reply");
+
+        stream.write_all(&[b'a'; 128]).await.unwrap();
+        let pending = poll_fn(|cx| {
+            Poll::Ready(Pin::new(&mut stream).poll_write(cx, b"tail").is_pending())
+        })
+        .await;
+        assert!(pending, "another record must wait for the blocked wire");
+
+        let mut forwarded = [0; 136];
+        let (write, read) = tokio::join!(
+            async {
+                stream.write_all(b"tail").await?;
+                stream.flush().await
+            },
+            peer.read_exact(&mut forwarded),
+        );
+        write.unwrap();
+        read.unwrap();
+        assert_eq!(&forwarded[..2], &[0, 128]);
+        assert_eq!(&forwarded[2..130], &[b'a'; 128]);
+        assert_eq!(&forwarded[130..], b"\x00\x04tail");
     }
 
     fn hex(bytes: &[u8]) -> String {
