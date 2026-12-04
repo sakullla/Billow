@@ -350,7 +350,7 @@ pub(crate) fn uses_quic_relay(protocol: &Protocol) -> bool {
 
 fn needs_transport_dial(protocol: &Protocol) -> bool {
     uses_quic_relay(protocol)
-        || matches!(protocol, Protocol::Vmess(option) if matches!(option.network, VmessNetwork::Mekya(_)))
+        || matches!(protocol, Protocol::Vmess(option) if matches!(option.network, VmessNetwork::Mkcp(_) | VmessNetwork::Mekya(_)))
         || matches!(protocol, Protocol::Vless(option)
             if matches!(&option.network, crate::proxies::VlessNetwork::Xhttp(settings) if settings.needs_transport_dial()))
 }

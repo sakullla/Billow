@@ -2726,6 +2726,7 @@ fn grpc_carries_tcp_and_udp_through_mihomo_and_honors_pool_limits() {
 #[test]
 fn vmess_over_mkcp_reaches_the_receiving_side_through_mihomo() {
     let port = free_port();
+    let anytls_port = free_port();
     let seed = "vmess-mkcp-seed";
     let listeners = listener(
         "vmess",
@@ -2734,7 +2735,15 @@ fn vmess_over_mkcp_reaches_the_receiving_side_through_mihomo() {
             ", users: [{{username: u, uuid: {UUID}, alterId: 0}}], mkcp-config: {{enable: true, seed: \"{seed}\", header: srtp}}"
         ),
     );
-    with_quic_peer("vmess-mkcp", &listeners, |sink, _mihomo| {
+    let echo = UdpEcho::start();
+    let destination = SocketAddr::from(([127, 0, 0, 1], echo.port));
+    let rule = format!("DST-PORT,{},DIRECT\n  - DST-PORT,{anytls_port},DIRECT\n  - MATCH,sink-http", echo.port);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    with_quic_peer_rule("vmess-mkcp", &listeners, &rule, |sink, _mihomo| {
         let (running, _) = start_kernel(&format!(
             "  - {{name: p0, type: vmess, server: 127.0.0.1, port: {port}, uuid: {UUID}, alterId: 0, cipher: auto, network: mkcp, mkcp-opts: {{seed: \"{seed}\", header: srtp}}}}\n"
         ));
@@ -2746,6 +2755,95 @@ fn vmess_over_mkcp_reaches_the_receiving_side_through_mihomo() {
             || expect_marker("vmess-mkcp", sink, marker),
         );
         assert_eq!(status, "HTTP/1.1 200 Connection Established");
+
+        let hop = runtime.block_on(common::UdpHop::start(SocketAddr::from(([127, 0, 0, 1], port))));
+        // The advertised server is an unused port. Only the SOCKS relay can
+        // reach Mihomo, so forwarding directly cannot satisfy this case.
+        let advertised = hop.advertised.port();
+        let config = format!(
+            "  - {{name: p0, type: vmess, server: 127.0.0.1, port: {advertised}, uuid: {UUID}, alterId: 0, cipher: auto, udp: true, network: mkcp, mkcp-opts: {{seed: '{seed}', header: srtp}}, dialer-proxy: via}}\n  - {{name: hop, type: socks5, server: 127.0.0.1, port: {}, udp: true}}\nproxy-groups:\n  - {{name: via, type: select, proxies: [hop]}}\n",
+            hop.address.port()
+        );
+        let (running, _yaml) = start_kernel(&config);
+        let sink_addr = format!("127.0.0.1:{}", sink.port);
+        let marker = "marker-vmess-mkcp-via-udp";
+        let (status, back) = connect(running.proxy, &sink_addr, format!("{marker}\r\n\r\n").as_bytes());
+        assert_eq!(status, "HTTP/1.1 200 Connection Established");
+        expect_marker("vmess-mkcp-via-udp", sink, marker);
+        assert!(!back.is_empty());
+        let (_control, relay) = udp_associate(running.proxy);
+        assert_eq!(try_datagram(relay, destination, marker.as_bytes()).as_deref(), Some(marker.as_bytes()));
+        assert_eq!(hop.associations.load(Ordering::Relaxed), 2);
+        hop.assert_no_direct_datagrams();
+
+        // Even an application TCP connection requires a UDP-capable group
+        // for mKCP's carrier.
+        let disabled = config.replace("proxies: [hop]}", "proxies: [hop], disable-udp: true}");
+        let (blocked, _) = start_kernel(&disabled);
+        let (status, _) = connect(blocked.proxy, &sink_addr, b"mkcp-disabled-must-not-arrive");
+        assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
+        assert_eq!(hop.associations.load(Ordering::Relaxed), 2);
+        assert!(!sink.wait_marker("mkcp-disabled-must-not-arrive", Duration::from_millis(200)));
+
+        hop.refuse_next.store(true, Ordering::Relaxed);
+        let (status, _) = connect(running.proxy, &sink_addr, b"mkcp-refused-must-not-arrive");
+        assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
+        assert_eq!(hop.refusals.load(Ordering::Relaxed), 1);
+        assert_eq!(hop.associations.load(Ordering::Relaxed), 2);
+        hop.assert_no_direct_datagrams();
+
+        #[cfg(feature = "device-vpn")]
+        {
+            drop(_control);
+            drop(running);
+            verify_tun_udp_chain(&_yaml, destination);
+            assert_eq!(hop.associations.load(Ordering::Relaxed), 3);
+        }
+
+        // A separate peer forwards AnyTLS packets to the mKCP listener so
+        // Mihomo's loopback detector sees two independent proxies.
+        let anytls = listener(
+            "anytls",
+            anytls_port,
+            &format!(", certificate: CERT, private-key: KEY, users: {{user: '{ANYTLS_PASSWORD}'}}"),
+        );
+        let _anytls_peer = start_mihomo_quic(
+            mihomo_bin().unwrap(),
+            cert_dir().unwrap(),
+            sink.port,
+            &anytls,
+            "MATCH,DIRECT",
+        )
+        .expect("AnyTLS peer");
+        let outer = Socks5Hop::start();
+        let (nested, _) = start_kernel(&format!(
+            "  - {{name: p0, type: vmess, server: 127.0.0.1, port: {port}, uuid: {UUID}, alterId: 0, cipher: auto, udp: true, network: mkcp, mkcp-opts: {{seed: '{seed}', header: srtp}}, dialer-proxy: at}}\n  - {{name: at, type: anytls, server: 127.0.0.1, port: {anytls_port}, password: '{ANYTLS_PASSWORD}', udp: true, skip-cert-verify: true, disable-reuse: true, dialer-proxy: outer}}\n  - {{name: outer, type: socks5, server: 127.0.0.1, port: {}}}\n",
+            outer.port
+        ));
+        let marker = "mkcp-via-anytls-and-socks";
+        let (status, back) = connect(nested.proxy, &sink_addr, format!("{marker}\r\n\r\n").as_bytes());
+        assert_eq!(status, "HTTP/1.1 200 Connection Established");
+        expect_marker("mkcp-via-anytls-and-socks", sink, marker);
+        assert!(!back.is_empty());
+        let (_control, relay) = udp_associate(nested.proxy);
+        assert_eq!(try_datagram(relay, destination, marker.as_bytes()).as_deref(), Some(marker.as_bytes()));
+        assert_eq!(outer.targets(), vec![format!("127.0.0.1:{anytls_port}"); 2]);
+
+        // Reverse the two protocols to exercise mKCP as a stream dialer.
+        let before = hop.associations.load(Ordering::Relaxed);
+        let (reversed, _) = start_kernel(&format!(
+            "  - {{name: p0, type: anytls, server: 127.0.0.1, port: {anytls_port}, password: '{ANYTLS_PASSWORD}', udp: true, skip-cert-verify: true, disable-reuse: true, dialer-proxy: vm}}\n  - {{name: vm, type: vmess, server: 127.0.0.1, port: {advertised}, uuid: {UUID}, alterId: 0, cipher: auto, udp: true, network: mkcp, mkcp-opts: {{seed: '{seed}', header: srtp}}, dialer-proxy: hop}}\n  - {{name: hop, type: socks5, server: 127.0.0.1, port: {}, udp: true}}\n",
+            hop.address.port()
+        ));
+        let marker = "anytls-via-mkcp-and-socks";
+        let (status, back) = connect(reversed.proxy, &sink_addr, format!("{marker}\r\n\r\n").as_bytes());
+        assert_eq!(status, "HTTP/1.1 200 Connection Established");
+        expect_marker("anytls-via-mkcp-and-socks", sink, marker);
+        assert!(!back.is_empty());
+        let (_control, relay) = udp_associate(reversed.proxy);
+        assert_eq!(try_datagram(relay, destination, marker.as_bytes()).as_deref(), Some(marker.as_bytes()));
+        assert_eq!(hop.associations.load(Ordering::Relaxed), before + 2);
+        hop.assert_no_direct_datagrams();
     });
 }
 

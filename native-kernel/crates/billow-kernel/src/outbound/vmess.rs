@@ -971,22 +971,7 @@ async fn dial_command(
         .await
         .map_err(|e| handshake("vmess mekya", e))?
     } else if let VmessNetwork::Mkcp(config) = &option.network {
-        // mKCP is a UDP transport; a `dialer-proxy` chain would need the
-        // pinned UDP hop dialer, which this kernel does not implement.
-        if via.len() > 1 {
-            return Err(handshake(
-                "vmess mkcp",
-                io::Error::other("network 'mkcp' cannot be reached through a dialer-proxy chain"),
-            ));
-        }
-        let server = super::resolve(&option.server, option.port).await?;
-        let ip_version = super::current_dialer().map_or(Default::default(), |options| options.ip_version);
-        let server = super::socket_dial_address(server, ip_version)
-            .map_err(|e| handshake("vmess mkcp", e))?;
-        (
-            super::mkcp::connect_resolved(server, config).map_err(|e| handshake("vmess mkcp", e))?,
-            server,
-        )
+        super::mkcp::connect_via(&option.server, option.port, config, hops, timeout, tls).await?
     } else {
         match via.len() {
             0 | 1 => {

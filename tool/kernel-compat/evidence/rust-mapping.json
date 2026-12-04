@@ -914,6 +914,7 @@
         "tests/protocols.rs::anytls_setup_tracks_two_pool_hits_and_reconnect_after_carrier_loss",
         "tool/kernel-compat/evidence/2026-12-04-anytls-uot-reuse.json",
         "tests/mihomo_peers.rs::chained_anytls_udp_with_a_dead_hop_never_reaches_the_echo",
+        "tests/mihomo_peers.rs::vmess_over_mkcp_reaches_the_receiving_side_through_mihomo",
         "tests/config.rs::anytls_session_intervals_match_the_pinned_normalisation",
         "src/outbound/jls.rs::tests::tcp_client_seals_the_serialised_client_hello",
         "src/outbound/shadow_tls.rs::tests::framing_prefixes_the_hmac_and_uses_application_data_records",
@@ -976,7 +977,7 @@
         "h2-opts (host, path)"
       ],
       "tcp": "TCP allows the client to send application data before the VMess response header arrives. Rust authenticates the response header on first read, including headers split across transport reads.",
-      "udp": "implemented: `command 2` UDP with one record per datagram, plus packet-addr (magic destination) and XUDP (mux frames); plain `command 2` opens one association per destination (pinned packet conn), and the server connection honours the TCP `dialer-proxy` chain; tested against the pinned vmess listener",
+      "udp": "implemented: `command 2` UDP with one record per datagram, plus packet-addr (magic destination) and XUDP (mux frames); plain `command 2` opens one association per destination (pinned packet conn), and the server connection uses the selected `dialer-proxy` chain (UDP carrier for mKCP, TCP carrier for the stream transports); tested against the pinned vmess listener",
       "notImplemented": [
         "alterId > 0",
         "global-padding",
@@ -1021,7 +1022,7 @@
         "tool/kernel-compat/evidence/2026-12-05-reality-hybrid.json"
       ],
       "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name).",
-      "reason": " `network: mkcp`/`kcp` uses KCP over UDP, seed AES-128-GCM or FNV-1a auth and all six camouflage headers. `network: mekya` uses independent receive polls and upload requests. Cleartext uses HTTP/2. TLS honors an explicit ALPN list, defaults to h2 and http/1.1, and re-evaluates the version on redial within the same KCP session. Per-outbound h2-pool-size controls physical HTTP/2 slots shared by TCP and UDP sessions on the same resolved dialer-proxy chain. The slots open on demand and expire after 30 seconds of idle time, checked every five seconds. The HTTP/1.1 lanes reuse connections while the peer keeps them open. Redials preserve the session's resolved proxy hops and socket and DNS policy. Packet queues are bounded and uploads aggregate without splitting KCP bundles. The pinned-peer comparison covers large TCP echoes, short sessions and UDP, including Reality. `tlsmirror-opts` provides the pinned carrier-TLS + hidden AES-GCM record layer (primary-key; TLS 1.3; padding/enrollment/traffic-generation extras stay named)."
+      "reason": " `network: mkcp`/`kcp` uses KCP over UDP, seed AES-128-GCM or FNV-1a auth and all six camouflage headers. Both application TCP and UDP require a UDP-capable next hop, with bounded carrier queues and no direct fallback. The pinned-peer regression exercises SOCKS5 UDP, a UDP-disabled group, association refusal, host TUN and mKCP with AnyTLS in both hop orders. `network: mekya` uses independent receive polls and upload requests. Cleartext uses HTTP/2. TLS honors an explicit ALPN list, defaults to h2 and http/1.1, and re-evaluates the version on redial within the same KCP session. Per-outbound h2-pool-size controls physical HTTP/2 slots shared by TCP and UDP sessions on the same resolved dialer-proxy chain. The slots open on demand and expire after 30 seconds of idle time, checked every five seconds. The HTTP/1.1 lanes reuse connections while the peer keeps them open. Redials preserve the session's resolved proxy hops and socket and DNS policy. Packet queues are bounded and uploads aggregate without splitting KCP bundles. The pinned-peer comparison covers large TCP echoes, short sessions and UDP, including Reality. `tlsmirror-opts` provides the pinned carrier-TLS + hidden AES-GCM record layer (primary-key; TLS 1.3; padding/enrollment/traffic-generation extras stay named)."
     },
     "snell": {
       "status": "implemented",

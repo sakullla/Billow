@@ -115,14 +115,14 @@ impl Drop for MekyaIo {
 }
 
 impl PacketIo for MekyaIo {
-    fn send(&mut self, packet: &[u8]) -> io::Result<()> {
+    fn send(&mut self, packet: Vec<u8>) -> io::Result<()> {
         let slot = self.outgoing.try_reserve().map_err(|error| match error {
             async_mpsc::error::TrySendError::Full(_) => io::Error::from(io::ErrorKind::WouldBlock),
             async_mpsc::error::TrySendError::Closed(_) => {
                 io::Error::from(io::ErrorKind::BrokenPipe)
             }
         })?;
-        slot.send(Bytes::copy_from_slice(packet));
+        slot.send(Bytes::from(packet));
         Ok(())
     }
 

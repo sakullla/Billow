@@ -513,6 +513,12 @@ resolved `dialer-proxy` chain and sends requests round-robin. A redial can
 select a different HTTP version within the same KCP session and uses that
 session's original proxy hops.
 
+VMess `network: mkcp` (or `kcp`) needs a UDP-capable `dialer-proxy` even
+for application TCP. The pinned-peer test covers SOCKS5 UDP, both hop orders
+with AnyTLS, host TUN UDP, and refusal without a direct fallback. The
+[macOS comparison](evidence/2026-12-05-reality-transports.json) records
+three 1 MiB TCP echoes, a UDP echo and relay association cleanup.
+
 Setting `reality-opts.support-x25519mlkem768: true` offers both the hybrid and
 classical shares. The [hybrid comparison](evidence/2026-12-05-reality-hybrid.json)
 records the key-exchange group selected by the pinned server as well as

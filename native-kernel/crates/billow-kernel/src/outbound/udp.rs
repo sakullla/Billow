@@ -400,7 +400,10 @@ pub(super) enum PacketRelay {
 
 /// Network required from the next hop for this outbound's server connection.
 pub(crate) fn dialer_network(protocol: &Protocol, requested: NetworkKind) -> NetworkKind {
-    if super::uses_quic_relay(protocol) {
+    if super::uses_quic_relay(protocol)
+        || matches!(protocol, Protocol::Vmess(option)
+            if matches!(option.network, crate::proxies::VmessNetwork::Mkcp(_)))
+    {
         return NetworkKind::Udp;
     }
     if requested == NetworkKind::Tcp {
@@ -414,12 +417,8 @@ pub(crate) fn dialer_network(protocol: &Protocol, requested: NetworkKind) -> Net
         | Protocol::Mieru(_)
         | Protocol::Sudoku(_)
         | Protocol::Snell(_)
-        | Protocol::GostRelay(_) => NetworkKind::Tcp,
-        Protocol::Vmess(option)
-            if !matches!(option.network, crate::proxies::VmessNetwork::Mkcp(_)) =>
-        {
-            NetworkKind::Tcp
-        }
+        | Protocol::GostRelay(_)
+        | Protocol::Vmess(_) => NetworkKind::Tcp,
         Protocol::Shadowsocks(option) if option.udp_over_tcp => NetworkKind::Tcp,
         _ => NetworkKind::Udp,
     }

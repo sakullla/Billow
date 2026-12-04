@@ -717,5 +717,99 @@
         "fds": 17
       }
     }
+  },
+  "mkcpDialerProxy": {
+    "sourceBase": "8566e8323c59df036e041f55288276473f1e4abe",
+    "platform": "macOS arm64 release CLI",
+    "reference": "Mihomo v1.19.34 as both the reference client and receiving peer",
+    "method": "Advertise an unused UDP port and allow only the recording SOCKS5 UDP relay to forward to the actual mKCP server. Check the exact TCP and UDP payloads, SOCKS5 association lifetimes and process file descriptors. The loss run drops the first client-to-peer carrier datagram of each association.",
+    "baseline": "Billow returned HTTP 502 when starting the chained mKCP TCP flow on the source base.",
+    "peerRegression": "The existing VMess mKCP peer test covers direct TCP, SOCKS5 relay TCP and UDP, host device-vpn UDP, both hop orders with an independent AnyTLS peer, UDP-disabled group selection and relay refusal without direct bypass. REALITY and Mekya peer regressions pass.",
+    "binarySha256": {
+      "billow": "b3a119fd8b0cc757862ea9f0764c40d05a114d20345fe464e5cbf75dac6ff5e2",
+      "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
+    },
+    "limits": "Controlled local network and short-lived transfer sample. The reference cleanup observation ended at 50 seconds. RSS is a point sample. iOS arm64 was compile-checked and requires separate on-device verification.",
+    "tcpPayloads": [
+      {
+        "bytes": 98305,
+        "sha256": "e82055a3ee2116e7d1f24f1c6fd270fc98bcd94b44eb61fd616efac40146255e"
+      },
+      {
+        "bytes": 1048576,
+        "sha256": "82282a7465778523727a551681e8d580315901a21ab3583b10fb5611973a7354"
+      },
+      {
+        "bytes": 1048576,
+        "sha256": "0550c70d1bf620b4fdbf9ece5f88bd64051b085133842f21ef8061ad85efb054"
+      },
+      {
+        "bytes": 1048576,
+        "sha256": "9707392ead5f77d91b824cf041559d0fdd97ece4b84246dbaf5957a73e3d0b21"
+      }
+    ],
+    "udpPayload": {
+      "bytes": 1200,
+      "sha256": "95c2b4fa8a37e9b259e2c297810696618c2a8f4226739af61ea643b4be2e1597"
+    },
+    "billow": {
+      "initial": {
+        "rssKiB": 17984,
+        "fds": 16
+      },
+      "relayAssociationsOpened": 5,
+      "droppedCarrierDatagrams": 0,
+      "relayAssociationsClosed": 5,
+      "secondsToClose": 8.172,
+      "settled": {
+        "rssKiB": 29264,
+        "fds": 16
+      },
+      "tcpSeconds": [
+        0.06,
+        0.089,
+        0.174,
+        0.095
+      ]
+    },
+    "billowWithCarrierLoss": {
+      "initial": {
+        "rssKiB": 17968,
+        "fds": 16
+      },
+      "relayAssociationsOpened": 5,
+      "droppedCarrierDatagrams": 5,
+      "relayAssociationsClosed": 5,
+      "secondsToClose": 8.176,
+      "settled": {
+        "rssKiB": 28480,
+        "fds": 16
+      },
+      "tcpSeconds": [
+        0.155,
+        0.185,
+        0.181,
+        0.198
+      ]
+    },
+    "mihomo": {
+      "initial": {
+        "rssKiB": 33376,
+        "fds": 9
+      },
+      "relayAssociationsOpened": 5,
+      "relayAssociationsClosed": 4,
+      "secondsToClose": 50.151,
+      "settled": {
+        "rssKiB": 42032,
+        "fds": 11
+      },
+      "tcpSeconds": [
+        0.005,
+        0.023,
+        0.019,
+        0.018
+      ]
+    }
   }
 }

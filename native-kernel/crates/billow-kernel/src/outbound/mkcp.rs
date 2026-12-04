@@ -9,9 +9,8 @@
 //! The state machine is a direct translation of the pinned `conn.go` subset a
 //! client needs: the send window with retransmission, ACK assembly, receive
 //! reordering, the ping/terminate commands and the RTT estimator. Congestion
-//! control follows the pinned `congestion` flag. The worker thread owns the
-//! blocking UDP socket; the async stream exchanges buffers with it over
-//! unbounded channels.
+//! control follows the pinned `congestion` flag. The worker owns a blocking
+//! UDP socket or exchanges datagrams with an async relay when a dialer is set.
 
 use std::collections::HashMap;
 use std::io;
@@ -19,6 +18,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::mpsc as blocking_mpsc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -29,13 +29,17 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 
-use crate::proxies::MkcpOptions;
+use crate::proxies::{MkcpOptions, Proxy};
+
+use super::tls::ClientTls;
+use super::udp::{MAX_DATAGRAM, PacketTransport};
+use super::{BoxStream, DialError, handshake};
 
 /// The packet transport under KCP. mKCP uses a connected UDP socket; mekya
 /// uses HTTP/2 bundles over a TLS connection. `recv` returns
 /// `WouldBlock` on its short poll timeout so the worker can still flush.
 pub trait PacketIo: Send {
-    fn send(&mut self, packet: &[u8]) -> io::Result<()>;
+    fn send(&mut self, packet: Vec<u8>) -> io::Result<()>;
     fn recv(&mut self, buffer: &mut [u8]) -> io::Result<usize>;
 }
 
@@ -44,12 +48,82 @@ struct UdpIo {
 }
 
 impl PacketIo for UdpIo {
-    fn send(&mut self, packet: &[u8]) -> io::Result<()> {
-        self.socket.send(packet).map(|_| ())
+    fn send(&mut self, packet: Vec<u8>) -> io::Result<()> {
+        self.socket.send(&packet).map(|_| ())
     }
 
     fn recv(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         self.socket.recv(buffer)
+    }
+}
+
+const RELAY_QUEUE: usize = 64;
+const RECEIVE_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Keep the async relay on its runtime and give the KCP worker bounded
+/// queues. Packet loss when a queue fills is recovered by KCP.
+struct RelayedIo {
+    outgoing: mpsc::Sender<Vec<u8>>,
+    incoming: blocking_mpsc::Receiver<io::Result<Vec<u8>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl RelayedIo {
+    fn new(mut transport: PacketTransport, timeout: Duration) -> Self {
+        let (outgoing, mut writes) = mpsc::channel::<Vec<u8>>(RELAY_QUEUE);
+        let (reads, incoming) = blocking_mpsc::sync_channel(RELAY_QUEUE);
+        let task = tokio::spawn(async move {
+            let mut buffer = vec![0; MAX_DATAGRAM];
+            let error = loop {
+                tokio::select! {
+                    packet = writes.recv() => {
+                        let Some(packet) = packet else { return };
+                        match tokio::time::timeout(timeout, transport.send(&packet)).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => break error,
+                            Err(error) => break io::Error::new(io::ErrorKind::TimedOut, error),
+                        }
+                    }
+                    result = transport.recv(&mut buffer) => match result {
+                        Ok(read) => {
+                            if let Err(blocking_mpsc::TrySendError::Disconnected(_)) =
+                                reads.try_send(Ok(buffer[..read].to_vec()))
+                            {
+                                return;
+                            }
+                        }
+                        Err(error) => break error,
+                    }
+                }
+            };
+            let _ = reads.try_send(Err(error));
+        });
+        Self { outgoing, incoming, task }
+    }
+}
+
+impl Drop for RelayedIo {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl PacketIo for RelayedIo {
+    fn send(&mut self, packet: Vec<u8>) -> io::Result<()> {
+        self.outgoing.try_send(packet).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => io::ErrorKind::WouldBlock,
+            mpsc::error::TrySendError::Closed(_) => io::ErrorKind::BrokenPipe,
+        }).map_err(io::Error::from)
+    }
+
+    fn recv(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let packet = self.incoming.recv_timeout(RECEIVE_TIMEOUT).map_err(|error| match error {
+            blocking_mpsc::RecvTimeoutError::Timeout => io::ErrorKind::WouldBlock,
+            blocking_mpsc::RecvTimeoutError::Disconnected => io::ErrorKind::BrokenPipe,
+        })??;
+        let count = packet.len().min(buffer.len());
+        buffer[..count].copy_from_slice(&packet[..count]);
+        Ok(count)
     }
 }
 
@@ -885,7 +959,7 @@ impl Worker {
         self.header.serialize(&mut packet);
         let sealed = self.security.seal(&payload);
         packet.extend_from_slice(&sealed);
-        let _ = self.io.send(&packet);
+        let _ = self.io.send(packet);
     }
 
     fn receive(&mut self, buffer: &mut [u8]) -> io::Result<Option<Vec<Segment>>> {
@@ -996,20 +1070,38 @@ pub async fn connect(
     connect_resolved(super::socket_dial_address(target, ip_version)?, options)
 }
 
+pub(super) async fn connect_via(
+    address: &str,
+    port: u16,
+    options: &MkcpOptions,
+    hops: &[&Proxy],
+    timeout: Duration,
+    tls: &ClientTls,
+) -> Result<(BoxStream, SocketAddr), DialError> {
+    // The first packet hop sends to the mKCP server. The remaining hops
+    // control how its own relay socket is reached.
+    let dialer = hops.first().map(|hop| hop.dialer.clone())
+        .or_else(super::current_dialer).unwrap_or_default();
+    let target = super::with_dialer(dialer.clone(), super::resolve(address, port)).await?;
+    let target = super::socket_dial_address(target, dialer.ip_version)
+        .map_err(|error| handshake("vmess mkcp", error))?;
+    let stream = if hops.is_empty() {
+        connect_resolved(target, options)
+    } else {
+        let transport = PacketTransport::connect_resolved(vec![target], hops, timeout, tls).await?;
+        connect_packet_io(Box::new(RelayedIo::new(transport, timeout)), options)
+    }.map_err(|error| handshake("vmess mkcp", error))?;
+    Ok((stream, target))
+}
+
 pub(super) fn connect_resolved(
     target: SocketAddr,
     options: &MkcpOptions,
 ) -> io::Result<super::BoxStream> {
-    let socket = super::udp_socket_std_blocking(
-        if target.is_ipv4() {
-            "0.0.0.0:0".parse().expect("literal")
-        } else {
-            "[::]:0".parse().expect("literal")
-        },
-        &crate::proxies::DialerOptions::default(),
-    )?;
+    let socket = super::peer_udp_socket(target, &super::current_dialer().unwrap_or_default())?;
+    socket.set_nonblocking(false)?;
     socket.connect(target)?;
-    socket.set_read_timeout(Some(Duration::from_millis(50)))?;
+    socket.set_read_timeout(Some(RECEIVE_TIMEOUT))?;
     connect_packet_io(Box::new(UdpIo { socket }), options)
 }
 
