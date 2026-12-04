@@ -1051,5 +1051,70 @@
       }
     },
     "limits": "The stalled-upload change bounds application transmit staging. These controlled samples cover macOS release CLI traffic. Linux ARM64 peer checks of selective ACKs and bounded uploading used the host device-vpn data plane. The final relay flush fix additionally passed the macOS-hosted iOS and Android data-plane suites and the iOS ARM64 extension compile check."
+  },
+  "mkcpReceiveWindow": {
+    "sourceBase": "35046f0cbb251567f58dc8f87cb515b7db044ad5",
+    "platform": "macOS arm64 release CLI and the pinned Mihomo v1.19.34 receiving peer",
+    "candidateSha256": "36d2da97191718370f7ff842fe0ec6feab2831ea82ae457fbf6338e7686943fb",
+    "method": "The HTTP CONNECT client requests 64 MiB, pauses reads for five seconds with a small socket buffer, and then verifies all payload bytes. The SOCKS5 UDP hop counts distinct server-to-client mKCP data sequence numbers. The unseeded carrier permits counting bytes in the controlled trace.",
+    "downloadBytes": 67108864,
+    "downloadSha256": "53d2e4691145edf05511a9249c4618ebb257c534b423d68824f6665e6d644cf0",
+    "cases": {
+      "priorBillow64KiB": {
+        "firstPausedCarrierBytes": 7431214,
+        "lastPausedCarrierBytes": 40470288,
+        "pausedPeakRssKiB": 66560,
+        "initialRssKiB": 17760,
+        "settledRssKiB": 66784,
+        "downloadSecondsAfterResume": 4.198,
+        "initialAndSettledFds": 16
+      },
+      "mihomo64KiB": {
+        "firstPausedCarrierBytes": 12464430,
+        "lastPausedCarrierBytes": 67219890,
+        "pausedPeakRssKiB": 323104,
+        "initialRssKiB": 33184,
+        "settledRssKiB": 323136,
+        "downloadSecondsAfterResume": 0.037,
+        "initialAndSettledFds": 9
+      },
+      "billow64KiB": {
+        "firstPausedCarrierBytes": 2069994,
+        "lastPausedCarrierBytes": 2069994,
+        "pausedPeakRssKiB": 19472,
+        "initialRssKiB": 18000,
+        "settledRssKiB": 19792,
+        "downloadSecondsAfterResume": 17.739,
+        "initialAndSettledFds": 16
+      },
+      "billowDefault": {
+        "firstPausedCarrierBytes": 2986438,
+        "lastPausedCarrierBytes": 2986438,
+        "pausedPeakRssKiB": 20576,
+        "initialRssKiB": 18080,
+        "settledRssKiB": 20944,
+        "downloadSecondsAfterResume": 9.536,
+        "initialAndSettledFds": 16
+      }
+    },
+    "tcpEchoSeconds1MiB": {
+      "clean": [
+        0.199,
+        0.179,
+        0.235
+      ],
+      "loss5pctAndRtt40To60ms": [
+        0.553,
+        0.572,
+        0.483
+      ],
+      "reality": [
+        0.231,
+        0.136,
+        0.259
+      ]
+    },
+    "verification": "The unit regression checks out-of-order reception, repeated data, a full window, a window update when the application reads, a window refresh on a peer ping and draining the final bytes after the worker exits. macOS and Linux ARM64 pass the pinned VMess mKCP and Mekya peer regressions. The iOS ARM64 extension kernel compiles.",
+    "limits": "The carrier-byte counts include TCP socket staging and VMess framing. RSS measures the CLI process. Each pressure configuration is a single controlled run. Device Physical Footprint requires a separate measurement."
   }
 }

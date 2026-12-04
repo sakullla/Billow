@@ -17,6 +17,7 @@ use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::pin::Pin;
 use std::sync::mpsc as blocking_mpsc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -142,6 +143,7 @@ struct Config {
     downlink_capacity: u32,
     congestion: bool,
     write_buffer: u32,
+    read_buffer: u32,
 }
 
 impl Config {
@@ -165,6 +167,11 @@ impl Config {
             } else {
                 options.write_buffer
             },
+            read_buffer: if options.read_buffer == 0 {
+                2 * 1024 * 1024
+            } else {
+                options.read_buffer
+            },
         }
     }
 
@@ -178,6 +185,11 @@ impl Config {
 
     fn sending_buffer(&self) -> u32 {
         self.write_buffer / self.mtu
+    }
+
+    fn receive_slots(&self) -> u32 {
+        self.receiving_in_flight()
+            .min((self.read_buffer / self.mtu).max(1))
     }
 }
 
@@ -548,9 +560,70 @@ fn serialize(segment: &Segment) -> Vec<u8> {
 
 #[derive(Debug)]
 struct AckItem {
-    number: u32,
     timestamp: u32,
     next_flush: u32,
+}
+
+/// Share the reorder buffer with the reader. Bytes stay charged to the
+/// window until the application reads them, including after the worker exits.
+#[derive(Default)]
+struct Received {
+    packets: HashMap<u32, Vec<u8>>,
+    bytes: usize,
+    next_received: u32,
+    next_read: u32,
+    offset: usize,
+    closed: bool,
+    reader: Option<Waker>,
+}
+
+impl Received {
+    fn insert(&mut self, number: u32, payload: Vec<u8>, slots: u32, capacity: usize) -> bool {
+        if number.wrapping_sub(self.next_read) >= slots {
+            return false;
+        }
+        if self.packets.contains_key(&number) {
+            return true;
+        }
+        // Always leave a path for the packet that unblocks the reader, even
+        // if the peer's datagram exceeds our available byte allowance.
+        if number != self.next_read && payload.len() > capacity.saturating_sub(self.bytes) {
+            return false;
+        }
+        self.bytes += payload.len();
+        self.packets.insert(number, payload);
+        while self.packets.contains_key(&self.next_received) {
+            self.next_received = self.next_received.wrapping_add(1);
+        }
+        true
+    }
+
+    fn read(&mut self, cx: &Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let before = buf.filled().len();
+        while let Some(payload) = self.packets.get(&self.next_read) {
+            let count = (payload.len() - self.offset).min(buf.remaining());
+            buf.put_slice(&payload[self.offset..self.offset + count]);
+            self.offset += count;
+            if self.offset == payload.len() {
+                // A partial read still retains its original Vec allocation.
+                self.bytes -= payload.len();
+                self.packets.remove(&self.next_read);
+                self.next_read = self.next_read.wrapping_add(1);
+                self.offset = 0;
+            }
+            if buf.remaining() == 0 {
+                break;
+            }
+        }
+        if buf.filled().len() != before || self.closed {
+            return Poll::Ready(Ok(()));
+        }
+        self.reader = Some(cx.waker().clone());
+        Poll::Pending
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -579,9 +652,9 @@ struct Worker {
     control_window: u32,
     first_unacked_updated: bool,
 
-    recv_cache: HashMap<u32, Vec<u8>>,
-    recv_next: u32,
-    ack_list: Vec<AckItem>,
+    incoming: Arc<Mutex<Received>>,
+    advertised_window: u32,
+    ack_list: HashMap<u32, AckItem>,
     ack_dirty: bool,
 
     rto: u32,
@@ -601,6 +674,7 @@ impl Worker {
         let cfg = Config::new(options);
         let min_rtt = cfg.tti;
         let control_window = cfg.sending_in_flight();
+        let advertised_window = cfg.receive_slots();
         Self {
             io,
             cfg,
@@ -615,9 +689,9 @@ impl Worker {
             total_in_flight: 0,
             control_window,
             first_unacked_updated: false,
-            recv_cache: HashMap::new(),
-            recv_next: 0,
-            ack_list: Vec::new(),
+            incoming: Arc::new(Mutex::new(Received::default())),
+            advertised_window,
+            ack_list: HashMap::new(),
             ack_dirty: false,
             rto: 100,
             srtt: 0,
@@ -658,7 +732,7 @@ impl Worker {
         }
     }
 
-    fn input(&mut self, segments: Vec<Segment>, incoming: &mpsc::UnboundedSender<Vec<u8>>) {
+    fn input(&mut self, segments: Vec<Segment>) {
         if segments.is_empty() || self.state == State::Terminated {
             return;
         }
@@ -677,17 +751,7 @@ impl Worker {
                 Segment::Data(data) => {
                     self.handle_option(data.option);
                     self.process_sending_next(data.sending_next);
-                    let index = data.number.wrapping_sub(self.recv_next);
-                    if index < self.cfg.receiving_in_flight() {
-                        self.ack_list.push(AckItem {
-                            number: data.number,
-                            timestamp: data.timestamp,
-                            next_flush: 0,
-                        });
-                        self.ack_dirty = true;
-                        self.recv_cache.entry(data.number).or_insert(data.payload);
-                    }
-                    self.deliver(incoming);
+                    self.receive_data(data);
                 }
                 Segment::Ack(ack) => {
                     self.handle_option(ack.option);
@@ -730,6 +794,7 @@ impl Worker {
                     self.process_receiving_next(cmd.receiving_next);
                     self.process_sending_next(cmd.sending_next);
                     self.update_peer_rto(cmd.peer_rto);
+                    self.ack_dirty |= cmd.cmd == COMMAND_PING;
                 }
             }
         }
@@ -745,20 +810,35 @@ impl Worker {
         }
     }
 
-    fn deliver(&mut self, incoming: &mpsc::UnboundedSender<Vec<u8>>) {
-        while let Some(payload) = self.recv_cache.remove(&self.recv_next) {
-            self.recv_next = self.recv_next.wrapping_add(1);
-            if incoming.send(payload).is_err() {
-                self.set_state(State::Terminated);
+    fn receive_data(&mut self, data: DataSegment) {
+        let wake = {
+            let mut incoming = self.incoming.lock().expect("mKCP receive buffer");
+            let prior_next = incoming.next_received;
+            if !incoming.insert(
+                data.number,
+                data.payload,
+                self.cfg.receive_slots(),
+                self.cfg.read_buffer as usize,
+            ) {
                 return;
             }
+            if incoming.next_received != prior_next {
+                incoming.reader.take()
+            } else {
+                None
+            }
+        };
+        self.ack_list.entry(data.number).or_insert(AckItem {
+            timestamp: data.timestamp,
+            next_flush: 0,
+        });
+        if let Some(waker) = wake {
+            waker.wake();
         }
     }
 
     fn process_sending_next(&mut self, next: u32) {
-        if !self.ack_list.is_empty() {
-            self.ack_list.retain(|ack| ack.number >= next);
-        }
+        self.ack_list.retain(|number, _| number.wrapping_sub(next) <= 0x7fff_ffff);
     }
 
     fn process_receiving_next(&mut self, next: u32) {
@@ -886,30 +966,44 @@ impl Worker {
     }
 
     fn flush_acks(&mut self, current: u32) -> Vec<Segment> {
-        if self.ack_list.is_empty() {
+        let (next_received, next_read) = {
+            let incoming = self.incoming.lock().expect("mKCP receive buffer");
+            (incoming.next_received, incoming.next_read)
+        };
+        let slots = self.cfg.receive_slots();
+        // Receipt advances the cumulative ACK. Reads advance the right edge.
+        let limit = next_read.wrapping_add(slots);
+        let oldest = next_read.wrapping_sub(slots);
+        // Retain a recent selective-ACK history alongside the active window.
+        self.ack_list
+            .retain(|number, _| number.wrapping_sub(oldest) < slots.saturating_mul(2));
+        let window_changed = limit != self.advertised_window;
+        if self.ack_list.is_empty() && !self.ack_dirty && !window_changed {
             return Vec::new();
         }
         let mut segments = Vec::new();
-        let mut ack = self.new_ack();
-        for index in 0..self.ack_list.len() {
-            let item = &mut self.ack_list[index];
+        let template = self.new_ack(next_received, limit);
+        let mut ack = template.clone();
+        for (&number, item) in &mut self.ack_list {
             if item.next_flush > current {
                 continue;
             }
-            ack.numbers.push(item.number);
+            ack.numbers.push(number);
             if item.timestamp.wrapping_sub(ack.timestamp) < 0x7fff_ffff {
                 ack.timestamp = item.timestamp;
             }
             item.next_flush = current + (self.rto / 2).max(20);
             if ack.numbers.len() == 128 {
                 segments.push(Segment::Ack(ack));
-                ack = self.new_ack();
-                self.ack_dirty = false;
+                ack = template.clone();
             }
         }
-        if self.ack_dirty || !ack.numbers.is_empty() {
+        if !ack.numbers.is_empty() || (segments.is_empty() && (self.ack_dirty || window_changed)) {
             segments.push(Segment::Ack(ack));
+        }
+        if !segments.is_empty() {
             self.ack_dirty = false;
+            self.advertised_window = limit;
         }
         segments
     }
@@ -981,7 +1075,7 @@ impl Worker {
             .min(2 * self.cfg.sending_in_flight());
     }
 
-    fn new_ack(&self) -> AckSegment {
+    fn new_ack(&self, receiving_next: u32, receiving_window: u32) -> AckSegment {
         AckSegment {
             conv: self.conv,
             option: if self.state == State::ReadyToClose {
@@ -989,8 +1083,8 @@ impl Worker {
             } else {
                 0
             },
-            receiving_window: self.recv_next.wrapping_add(self.cfg.receiving_in_flight()),
-            receiving_next: self.recv_next,
+            receiving_window,
+            receiving_next,
             timestamp: 0,
             numbers: Vec::new(),
         }
@@ -998,6 +1092,11 @@ impl Worker {
 
     fn ping(&mut self, cmd: u8, current: u32) -> Segment {
         self.last_ping = current;
+        let receiving_next = self
+            .incoming
+            .lock()
+            .expect("mKCP receive buffer")
+            .next_received;
         Segment::Cmd(CmdSegment {
             conv: self.conv,
             cmd,
@@ -1007,7 +1106,7 @@ impl Worker {
                 0
             },
             sending_next: self.first_unacked,
-            receiving_next: self.recv_next,
+            receiving_next,
             peer_rto: self.rto,
         })
     }
@@ -1039,40 +1138,35 @@ impl Worker {
     }
 }
 
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let waker = {
+            let mut incoming = self.incoming.lock().expect("mKCP receive buffer");
+            incoming.closed = true;
+            incoming.reader.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
 /// The async handle over the worker thread.
 struct MkcpStream {
     outgoing: DuplexStream,
-    incoming: mpsc::UnboundedReceiver<Vec<u8>>,
-    buffered: Vec<u8>,
-    at: usize,
+    incoming: Arc<Mutex<Received>>,
 }
 
 impl AsyncRead for MkcpStream {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        loop {
-            if self.at < self.buffered.len() {
-                let take = (self.buffered.len() - self.at).min(buf.remaining());
-                buf.put_slice(&self.buffered[self.at..self.at + take]);
-                self.at += take;
-                if self.at == self.buffered.len() {
-                    self.buffered.clear();
-                    self.at = 0;
-                }
-                return Poll::Ready(Ok(()));
-            }
-            match self.incoming.poll_recv(cx) {
-                Poll::Ready(Some(payload)) => {
-                    self.buffered = payload;
-                    self.at = 0;
-                }
-                Poll::Ready(None) => return Poll::Ready(Ok(())),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
+        self.incoming
+            .lock()
+            .expect("mKCP receive buffer")
+            .read(cx, buf)
     }
 }
 
@@ -1155,16 +1249,13 @@ pub fn connect_packet_io(
     io: Box<dyn PacketIo>,
     options: &MkcpOptions,
 ) -> io::Result<super::BoxStream> {
-    let options = options.clone();
     let (outgoing, app_writes) = tokio::io::duplex(APP_WRITE_BUFFER);
-    let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+    let conv = rand::thread_rng().next_u32() as u16;
+    let mut worker = Worker::new(io, options, conv);
+    let incoming = worker.incoming.clone();
     std::thread::Builder::new()
         .name("billow-mkcp".to_string())
         .spawn(move || {
-            let mut random = [0u8; 2];
-            rand::thread_rng().fill_bytes(&mut random);
-            let conv = u16::from_be_bytes(random);
-            let mut worker = Worker::new(io, &options, conv);
             let mss = (worker.cfg.mtu as usize)
                 .saturating_sub(worker.security.overhead() + worker.header.size())
                 .saturating_sub(DATA_OVERHEAD)
@@ -1177,7 +1268,7 @@ pub fn connect_packet_io(
             // The carrier receive timeout already wakes the worker periodically.
             let mut cx = Context::from_waker(Waker::noop());
             let mut next_flush = Instant::now();
-            'outer: while !incoming_tx.is_closed() {
+            'outer: while Arc::strong_count(&worker.incoming) > 1 {
                 while worker.state == State::Active
                     && (worker.send_window.len() as u32) < write_window
                 {
@@ -1213,7 +1304,7 @@ pub fn connect_packet_io(
                 }
                 match worker.receive(&mut buffer) {
                     Ok(Some(segments)) => {
-                        worker.input(segments, &incoming_tx);
+                        worker.input(segments);
                         worker.flush();
                     }
                     Ok(None) => {}
@@ -1231,12 +1322,7 @@ pub fn connect_packet_io(
             }
         })
         .map_err(|error| io::Error::other(format!("mkcp worker: {error}")))?;
-    Ok(Box::new(MkcpStream {
-        outgoing,
-        incoming: incoming_rx,
-        buffered: Vec::new(),
-        at: 0,
-    }))
+    Ok(Box::new(MkcpStream { outgoing, incoming }))
 }
 
 /// Expose the resolved server address type for callers that need it.
@@ -1267,7 +1353,6 @@ mod tests {
         worker.send_next = 6;
         worker.total_in_flight = 4;
         worker.rto = 90;
-        let (incoming, _receiver) = mpsc::unbounded_channel();
         let ack = AckSegment {
             conv: worker.conv,
             option: 0,
@@ -1277,15 +1362,12 @@ mod tests {
             timestamp: 10_000,
             numbers: vec![3],
         };
-        worker.input(vec![Segment::Ack(ack.clone())], &incoming);
-        worker.input(vec![Segment::Ack(ack.clone())], &incoming);
-        worker.input(
-            vec![Segment::Ack(AckSegment {
-                numbers: vec![4],
-                ..ack
-            })],
-            &incoming,
-        );
+        worker.input(vec![Segment::Ack(ack.clone())]);
+        worker.input(vec![Segment::Ack(ack.clone())]);
+        worker.input(vec![Segment::Ack(AckSegment {
+            numbers: vec![4],
+            ..ack
+        })]);
         assert!(worker.flush_send(89).is_empty());
         let retries = worker.flush_send(90);
         assert_eq!(retries.len(), 1);
@@ -1293,6 +1375,79 @@ mod tests {
             panic!("expected retransmitted data");
         };
         assert_eq!((data.number, data.transmit), (1, 2));
+    }
+
+    #[test]
+    fn receive_window_follows_the_reader_and_preserves_the_tail_on_close() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let options = MkcpOptions {
+            read_buffer: 2700,
+            ..MkcpOptions::default()
+        };
+        let mut worker = Worker::new(Box::new(UdpIo { socket }), &options, 7);
+        let incoming = worker.incoming.clone();
+        let data = |number, payload: &[u8]| Segment::Data(DataSegment {
+            conv: 7,
+            option: 0,
+            timestamp: 0,
+            number,
+            sending_next: 0,
+            payload: payload.to_vec(),
+            timeout: 0,
+            transmit: 0,
+            accelerated: false,
+        });
+
+        worker.input(vec![data(1, b"tail"), data(1, b"tail"), data(2, b"more")]);
+        let acks = worker.flush_acks(0);
+        let [Segment::Ack(first)] = acks.as_slice() else {
+            panic!("expected one ACK");
+        };
+        assert_eq!((first.receiving_next, first.receiving_window), (0, 2));
+        assert_eq!(first.numbers, vec![1]);
+
+        worker.input(vec![data(0, b"head")]);
+        let acks = worker.flush_acks(1);
+        let [Segment::Ack(full)] = acks.as_slice() else {
+            panic!("expected one ACK");
+        };
+        assert_eq!((full.receiving_next, full.receiving_window), (2, 2));
+
+        let cx = Context::from_waker(Waker::noop());
+        let mut head = [0; 4];
+        let mut buf = ReadBuf::new(&mut head);
+        assert!(incoming.lock().unwrap().read(&cx, &mut buf).is_ready());
+        assert_eq!(buf.filled(), b"head");
+        let acks = worker.flush_acks(2);
+        let [Segment::Ack(reopened)] = acks.as_slice() else {
+            panic!("expected a window update");
+        };
+        assert_eq!((reopened.receiving_next, reopened.receiving_window), (2, 3));
+        assert!(reopened.numbers.is_empty());
+
+        worker.input(vec![Segment::Cmd(CmdSegment {
+            conv: 7,
+            cmd: COMMAND_PING,
+            option: 0,
+            sending_next: 2,
+            receiving_next: 0,
+            peer_rto: 100,
+        })]);
+        let acks = worker.flush_acks(3);
+        let [Segment::Ack(retried)] = acks.as_slice() else {
+            panic!("expected the window update to be repeated for the peer's ping");
+        };
+        assert_eq!(retried.receiving_window, 3);
+
+        worker.input(vec![data(2, b"more")]);
+        drop(worker);
+        let mut tail = [0; 8];
+        let mut buf = ReadBuf::new(&mut tail);
+        assert!(incoming.lock().unwrap().read(&cx, &mut buf).is_ready());
+        assert_eq!(buf.filled(), b"tailmore");
+        buf.clear();
+        assert!(incoming.lock().unwrap().read(&cx, &mut buf).is_ready());
+        assert!(buf.filled().is_empty());
     }
 
     #[test]
