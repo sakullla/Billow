@@ -37,6 +37,8 @@ use billow_kernel::{Kernel, Limits};
 mod common;
 #[path = "mihomo_peers/http_transports.rs"]
 mod http_transports;
+#[path = "mihomo_peers/xhttp.rs"]
+mod xhttp;
 
 /// Set `KC_KERNEL_LOG=1` to see the kernel's own warnings (an outbound dial
 /// failure is logged there, which is what a failing case needs).

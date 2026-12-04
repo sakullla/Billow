@@ -16,6 +16,7 @@ pub mod easytier;
 pub mod gost_relay;
 pub(crate) mod grpc;
 mod h2_stream;
+mod xhttp;
 pub mod h3;
 pub mod http;
 pub(crate) mod http_mask;
@@ -304,7 +305,7 @@ async fn dial_through(
     if let Protocol::Anytls(option) = &exit.protocol {
         return anytls::dial_via(option, target, tls, timeout, chain).await;
     }
-    if hops.is_empty() || uses_quic_relay(&exit.protocol) || exit.protocol.grpc().is_some() {
+    if hops.is_empty() || needs_transport_dial(&exit.protocol) || exit.protocol.grpc().is_some() {
         return dial_inner(&exit.protocol, target, hops, timeout, tls, destination).await;
     }
     if let Protocol::Sudoku(option) = &exit.protocol {
@@ -338,6 +339,11 @@ pub(crate) fn uses_quic_relay(protocol: &Protocol) -> bool {
     )
 }
 
+fn needs_transport_dial(protocol: &Protocol) -> bool {
+    uses_quic_relay(protocol) || matches!(protocol, Protocol::Vless(option)
+        if matches!(&option.network, crate::proxies::VlessNetwork::Xhttp(settings) if settings.download.is_some()))
+}
+
 fn exit_over_stream_error(exit: &Proxy) -> DialError {
     DialError::Chain(format!(
         "dialer-proxy exit {}({}) is not supported: its protocol cannot run over a connection established through a hop",
@@ -358,10 +364,10 @@ pub(crate) async fn connect_via_hops(
     let Some(last) = hops.last() else {
         return Err(DialError::Chain("empty dialer-proxy hop list".to_string()));
     };
-    // At the first QUIC hop, its server transport is UDP. Let it establish
-    // the suffix through the packet path, then wrap the preceding TCP layers.
+    // QUIC and split XHTTP create their own server transports through the
+    // remaining hops. Wrap the preceding TCP layers after that dial.
     let base = hops.iter()
-        .position(|hop| uses_quic_relay(&hop.protocol))
+        .position(|hop| needs_transport_dial(&hop.protocol))
         .unwrap_or(hops.len() - 1);
     let (inner, suffix) = hops.split_at(base);
     for hop in inner {

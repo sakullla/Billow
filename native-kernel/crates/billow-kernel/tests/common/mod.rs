@@ -30,8 +30,11 @@ pub fn free_port() -> u16 {
     for _ in 0..64 {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
         let port = listener.local_addr().expect("local addr").port();
-        if reserve_port(port) {
-            return port;
+        // Mixed and SOCKS listeners also bind UDP on the assigned port.
+        if let Ok(_udp) = std::net::UdpSocket::bind(("127.0.0.1", port)) {
+            if reserve_port(port) {
+                return port;
+            }
         }
     }
     panic!("no unused loopback port in 64 attempts");

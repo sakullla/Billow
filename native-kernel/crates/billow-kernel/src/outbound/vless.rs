@@ -13,7 +13,7 @@ use std::{net::SocketAddr, time::Duration};
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use super::{connect_tcp, grpc, handshake, http_mask, tls, ws, BoxStream, DialError, DialSetup, Dialed, Target};
+use super::{connect_tcp, grpc, handshake, http_mask, tls, ws, xhttp, BoxStream, DialError, DialSetup, Dialed, Target};
 use crate::proxies::{GrpcSettings, Proxy, VlessNetwork, VlessOutbound};
 
 use super::tls::ClientTls;
@@ -99,6 +99,13 @@ pub(super) async fn dial_via(
             setup,
         });
     }
+    if let VlessNetwork::Xhttp(settings) = &option.network {
+        if settings.download.is_some() {
+            let header = request_header(&option.uuid, target);
+            let (stream, server) = Box::pin(dial_xhttp_split(option, hops, timeout, tls, &header)).await?;
+            return Ok(Dialed { stream: strip_response(stream), server, setup: DialSetup::Fresh });
+        }
+    }
     super::refuse_chain(hops, "vless")?;
     let tcp = connect_tcp(&option.server, option.port).await?;
     let server = tcp.peer_addr().map_err(|e| handshake("vless", e))?;
@@ -130,6 +137,17 @@ pub(super) async fn open_transport(
     tls: &ClientTls,
     header: &[u8],
 ) -> Result<BoxStream, DialError> {
+    if let VlessNetwork::Xhttp(settings) = &option.network {
+        let stream = Box::pin(xhttp::open(
+            stream,
+            None,
+            settings.clone(),
+            &option.server,
+            option.tls.then_some(&option.tls_settings),
+            tls,
+        )).await?;
+        return send_header(stream, header).await;
+    }
     if let VlessNetwork::Grpc(settings) = &option.network {
         let address = Target {
             host: option.server.clone(),
@@ -178,6 +196,43 @@ pub(super) async fn open_transport(
         }
         _ => send_header(stream, header).await,
     }
+}
+
+pub(super) async fn dial_xhttp_split(
+    option: &VlessOutbound,
+    hops: &[&Proxy],
+    timeout: Duration,
+    tls: &ClientTls,
+    header: &[u8],
+) -> Result<(BoxStream, SocketAddr), DialError> {
+    let VlessNetwork::Xhttp(settings) = &option.network else { unreachable!() };
+    let download = settings.download.as_ref().expect("split XHTTP transport");
+    let upload = connect_xhttp_server(&option.server, option.port, hops, timeout, tls);
+    let download = connect_xhttp_server(&download.server, download.port, hops, timeout, tls);
+    let ((upload, server), (download, _)) = tokio::try_join!(Box::pin(upload), Box::pin(download))?;
+    let stream = xhttp::open(
+        upload, Some(download), settings.clone(), &option.server,
+        option.tls.then_some(&option.tls_settings), tls,
+    ).await?;
+    Ok((send_header(stream, header).await?, server))
+}
+
+async fn connect_xhttp_server(
+    server: &str,
+    port: u16,
+    hops: &[&Proxy],
+    timeout: Duration,
+    tls: &ClientTls,
+) -> Result<(BoxStream, SocketAddr), DialError> {
+    if hops.is_empty() {
+        let (tcp, peer) = super::connect_hop(server, port).await?;
+        return Ok((Box::new(tcp), peer));
+    }
+    let destination = Target { host: server.to_owned(), port };
+    let stream = super::connect_via_hops(hops, &destination, timeout, tls).await?;
+    let peer = server.parse().map(|ip| SocketAddr::new(ip, port))
+        .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], port)));
+    Ok((stream, peer))
 }
 
 pub(super) async fn dial_grpc(

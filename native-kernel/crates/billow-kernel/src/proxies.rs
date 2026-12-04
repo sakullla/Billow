@@ -25,6 +25,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+pub(crate) mod xhttp;
+pub use xhttp::XhttpSettings;
+
 use crate::config::ConfigError;
 use crate::keys::{parse_uuid, Secret};
 use crate::outbound::ipstack::IpPrefix;
@@ -334,6 +337,7 @@ pub enum VlessNetwork {
     Grpc(Arc<GrpcSettings>),
     Http(Arc<HttpMaskSettings>),
     H2(Arc<H2MaskSettings>),
+    Xhttp(Arc<XhttpSettings>),
 }
 
 /// The TLS-layer security mode shared by the outbounds whose pinned type
@@ -3668,7 +3672,8 @@ fn parse_vless(entry: &mut Entry<'_>) -> Result<VlessOutbound, ConfigError> {
         "http" => VlessNetwork::Http(entry.http_mask_settings()?),
         "h2" => VlessNetwork::H2(entry.h2_mask_settings()?),
         "grpc" => VlessNetwork::Grpc(entry.grpc_settings(&server, port, tls_settings.sni.as_deref())?),
-        other => return Err(entry.unsupported(format!("option 'network' value '{other}' is not implemented (tcp, ws, http, h2, grpc)"))),
+        "xhttp" => VlessNetwork::Xhttp(entry.xhttp_settings(&server, port, tls, &tls_settings)?),
+        other => return Err(entry.unsupported(format!("option 'network' value '{other}' is not implemented (tcp, ws, http, h2, grpc, xhttp)"))),
     };
     if flow.is_some() && (!tls || !matches!(network, VlessNetwork::Tcp)) {
         return Err(entry.unsupported("option 'flow' value 'xtls-rprx-vision' requires TCP with tls: true"));

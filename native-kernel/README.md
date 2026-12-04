@@ -1216,6 +1216,24 @@ The HTTP/2 transport uses a PUT stream with `Accept-Encoding: identity`.
 TLS uses ALPN `h2` and keeps the configured certificate verification and
 ECH behavior. The HTTP/2 connection is released with the tunnel.
 
+### VLESS XHTTP
+
+`network: xhttp` supports TCP and UDP over HTTP/2 (TLS or h2c), including
+through `dialer-proxy`. Set `xhttp-opts.mode` to `stream-one`, `stream-up`,
+or `packet-up`. The default `auto` uses `packet-up` for ordinary TLS and
+cleartext. The client can upload before the download response headers arrive.
+Packet uploads are bounded, numbered and acknowledged in order.
+
+`xhttp-opts` controls the HTTP host, path, headers, session and sequence
+placement, body/header/cookie uploads, padding, and the size and timing of
+packet batches. `download-settings` opens a second HTTP/2 connection through
+the same dialer chain for `stream-up` or `packet-up`. It can override the
+download path, headers, server, port and ordinary TLS options independently.
+
+The XHTTP client currently requires HTTP/2. HTTP/1.1, HTTP/3, XMUX
+(`reuse-settings`), custom session alphabets, tokenish padding and additional
+XHTTP security combinations remain pending.
+
 ### gRPC transport
 
 Trojan, VLESS and VMess support `network: grpc` for TCP and UDP. Trojan
@@ -1282,7 +1300,7 @@ Every option a proxy entry contains must be one this kernel honours: the
 loader reads only implemented keys and rejects the rest with the key named.
 With the pinned option tables that means the trojan/vless `smux` block,
 `restls-opts`, `reality-opts`,
-`xhttp-opts`, a non-AEAD `ss-opts.method`, `plugin`/`plugin-opts`,
+the XHTTP options listed above, a non-AEAD `ss-opts.method`, `plugin`/`plugin-opts`,
 `client-fingerprint` (accepted as a documented rustls approximation, counted as
 a residual rather than parity), vless `flow`/`reality-opts`/`shadow-tls-opts`/
 `restls-opts`/`jls-opts`, anytls `shadow-tls-opts: version 3`/`restls-opts`
@@ -1435,7 +1453,7 @@ default) as security modes, while ShadowTLS version 3 stays a registered
 rejection with the field named.
 
 A transport block for a transport the configuration did not select is ignored
-even when it has content. VLESS `network: xhttp` is still rejected by name.
+even when it has content.
 
 `tool/kernel-compat/option-probe.mjs` runs the matrix against the pinned
 Mihomo `-t`: every no-op form (including unknown keys and disabled switches
