@@ -1226,11 +1226,14 @@ fn vless_vision_client_exchanges_payload_with_a_mihomo_peer() {
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
 #[test]
 fn vless_reality_authenticates_the_mihomo_peer_and_carries_vision() {
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use x25519_dalek::{PublicKey, StaticSecret};
 
     if mihomo_bin().is_none() {
-        skip("vless-reality", "set KC_MIHOMO_BIN to the pinned Mihomo binary");
+        skip(
+            "vless-reality",
+            "set KC_MIHOMO_BIN to the pinned Mihomo binary",
+        );
         return;
     }
     struct Cover(Child);
@@ -1241,18 +1244,42 @@ fn vless_reality_authenticates_the_mihomo_peer_and_carries_vision() {
         }
     }
     let certs = cert_dir().expect("test TLS certificate");
+    let start_cover = |port| {
+        let address = format!("127.0.0.1:{port}");
+        let process = Cover(
+            Command::new("openssl")
+                .args([
+                    "s_server",
+                    "-accept",
+                    &address,
+                    "-tls1_3",
+                    "-alpn",
+                    "h2,http/1.1",
+                    "-quiet",
+                    "-cert",
+                ])
+                .arg(certs.join("cert.pem"))
+                .arg("-key")
+                .arg(certs.join("key.pem"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("local cover TLS server"),
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while TcpStream::connect(&address).is_err() {
+            assert!(Instant::now() < deadline, "cover TLS server did not start");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        process
+    };
     let cover_port = free_port();
-    let cover = format!("127.0.0.1:{cover_port}");
-    let _cover = Cover(Command::new("openssl")
-        .args(["s_server", "-accept", &cover, "-tls1_3", "-quiet", "-cert"])
-        .arg(certs.join("cert.pem")).arg("-key").arg(certs.join("key.pem"))
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-        .spawn().expect("local cover TLS server"));
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while TcpStream::connect(&cover).is_err() {
-        assert!(Instant::now() < deadline, "cover TLS server did not start");
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    let _cover = start_cover(cover_port);
+    // A rejected connection may still be forwarding to its cover. Give
+    // XHTTP's rejection case its own OpenSSL listener.
+    let xhttp_cover_port = free_port();
+    let _xhttp_cover = start_cover(xhttp_cover_port);
 
     // Fixture key material, used only on loopback.
     let secret = StaticSecret::from([0x29; 32]);
@@ -1260,14 +1287,35 @@ fn vless_reality_authenticates_the_mihomo_peer_and_carries_vision() {
     let public_key = URL_SAFE_NO_PAD.encode(PublicKey::from(&secret).to_bytes());
     let port = free_port();
     let plain_uuid = "749f7168-c173-43d0-af38-625e6b2a4d90";
-    let listeners = listener("vless", port, &format!(
-        ", users: [{{username: vision, uuid: {UUID}, flow: xtls-rprx-vision}}, {{username: plain, uuid: {plain_uuid}}}], reality-config: {{dest: '{cover}', private-key: '{private_key}', short-id: ['0123456789abcdef'], server-names: ['cover.test']}}"
-    ));
-    let rule = format!("DST-PORT,{cover_port},DIRECT\n  - MATCH,sink-http");
+    let reality = format!("private-key: '{private_key}', server-names: ['cover.test']");
+    let mut listeners = listener(
+        "vless",
+        port,
+        &format!(
+            ", users: [{{username: vision, uuid: {UUID}, flow: xtls-rprx-vision}}, {{username: plain, uuid: {plain_uuid}}}], reality-config: {{dest: '127.0.0.1:{cover_port}', {reality}, short-id: ['0123456789abcdef']}}"
+        ),
+    );
+    let xhttp_peers = ["stream-one", "stream-up", "packet-up"].map(|mode| {
+        let port = free_port();
+        let accepted_ids = if mode == "packet-up" {
+            "'0123456789abcdef', 'abcd'"
+        } else {
+            "'0123456789abcdef'"
+        };
+        listeners.push_str(&listener("vless", port, &format!(
+            ", users: [{{username: plain, uuid: {plain_uuid}}}], reality-config: {{dest: '127.0.0.1:{xhttp_cover_port}', {reality}, short-id: [{accepted_ids}]}}, xhttp-config: {{path: /tls, host: xhttp.local, mode: {mode}}}"
+        )).replacen("name: in-vless", &format!("name: xhttp-{mode}"), 1));
+        (port, mode)
+    });
+    let rule = format!(
+        "DST-PORT,{cover_port},DIRECT\n  - DST-PORT,{xhttp_cover_port},DIRECT\n  - NETWORK,udp,DIRECT\n  - MATCH,sink-http"
+    );
     with_peer_rule("vless-reality", &listeners, &rule, |sink, _mihomo, _| {
-        let config = |uuid: &str, flow: &str, short: &str| format!(
-            "  - {{name: p0, type: vless, server: 127.0.0.1, port: {port}, uuid: {uuid}, tls: true, servername: cover.test, {flow}reality-opts: {{public-key: '{public_key}', short-id: '{short}'}}}}\n"
-        );
+        let config = |uuid: &str, flow: &str, short: &str| {
+            format!(
+                "  - {{name: p0, type: vless, server: 127.0.0.1, port: {port}, uuid: {uuid}, tls: true, servername: cover.test, {flow}reality-opts: {{public-key: '{public_key}', short-id: '{short}'}}}}\n"
+            )
+        };
         let target = format!("127.0.0.1:{}", sink.port);
         for (uuid, flow, marker) in [
             (UUID, "flow: xtls-rprx-vision, ", "marker-reality-vision"),
@@ -1277,8 +1325,85 @@ fn vless_reality_authenticates_the_mihomo_peer_and_carries_vision() {
             let (status, back) = connect(running.proxy, &target, marker.as_bytes());
             assert_eq!(status, "HTTP/1.1 200 Connection Established");
             expect_marker("vless-reality", sink, marker);
-            assert!(!back.is_empty() && back[0].is_ascii_graphic(), "unframed REALITY response: {back:?}");
+            assert!(
+                !back.is_empty() && back[0].is_ascii_graphic(),
+                "unframed REALITY response: {back:?}"
+            );
         }
+        let udp = UdpEcho::start();
+        for (port, mode) in xhttp_peers {
+            let hop = (mode == "packet-up").then(Socks5Hop::start);
+            let chain = if hop.is_some() {
+                ", dialer-proxy: hop"
+            } else {
+                ""
+            };
+            let config = |download_id: &str| {
+                let (alpn, opts) = match mode {
+                    "stream-one" => ("h2", "mode: auto".into()),
+                    "stream-up" => (
+                        "http/1.1",
+                        "mode: auto, download-settings: {alpn: [h2]}".into(),
+                    ),
+                    "packet-up" => (
+                        "http/1.1",
+                        format!(
+                            "mode: packet-up, headers: {{Connection: close}}, sc-max-each-post-bytes: 16, sc-min-posts-interval-ms: 1, download-settings: {{alpn: [h2], headers: {{}}, reality-opts: {{public-key: '{public_key}', short-id: '{download_id}'}}}}"
+                        ),
+                    ),
+                    _ => unreachable!(),
+                };
+                let mut proxies = format!(
+                    "  - {{name: p0, type: vless, server: 127.0.0.1, port: {port}, uuid: {plain_uuid}, tls: true, udp: true, servername: cover.test, alpn: ['{alpn}'], network: xhttp, xhttp-opts: {{path: /tls, host: xhttp.local, {opts}}}, reality-opts: {{public-key: '{public_key}', short-id: '0123456789abcdef'}}{chain}}}\n"
+                );
+                if let Some(hop) = &hop {
+                    proxies.push_str(&format!(
+                        "  - {{name: hop, type: socks5, server: 127.0.0.1, port: {}}}\n",
+                        hop.port
+                    ));
+                }
+                proxies
+            };
+            let (running, _) = start_kernel(&config("abcd"));
+            let marker = format!("marker-reality-xhttp-{mode}");
+            let (status, back) = connect(running.proxy, &target, marker.as_bytes());
+            assert_eq!(status, "HTTP/1.1 200 Connection Established", "{mode}");
+            expect_marker("vless-reality", sink, &marker);
+            assert!(!back.is_empty(), "XHTTP reply missing for {mode}");
+
+            let (_control, relay) = udp_associate(running.proxy);
+            let destination = ([127, 0, 0, 1], udp.port).into();
+            let marker = format!("marker-reality-xhttp-udp-{mode}");
+            let echoed = try_datagram(relay, destination, marker.as_bytes());
+            assert_eq!(echoed.as_deref(), Some(marker.as_bytes()), "{mode}");
+
+            if let Some(hop) = &hop {
+                // Both the VLESS header and the marker span multiple
+                // batches. Connection: close forces a REALITY redial.
+                let hop_target = format!("127.0.0.1:{port}");
+                let targets = hop.targets.lock().unwrap();
+                assert!(
+                    targets
+                        .iter()
+                        .filter(|address| *address == &hop_target)
+                        .count()
+                        >= 4,
+                    "{targets:?}"
+                );
+                drop(targets);
+
+                let wrong_profile = config("00").replace(
+                    "servername: cover.test",
+                    "servername: cover.test, skip-cert-verify: true",
+                );
+                let (wrong, _) = start_kernel(&wrong_profile);
+                let token = "marker-reality-xhttp-wrong-download";
+                let (status, _) = connect(wrong.proxy, &target, token.as_bytes());
+                assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
+                assert!(!sink.wait_marker(token, Duration::from_millis(300)));
+            }
+        }
+
         let (wrong, _) = start_kernel(&config(UUID, "flow: xtls-rprx-vision, ", "00"));
         let (status, _) = connect(wrong.proxy, &target, b"wrong-reality-authentication");
         assert_eq!(status, "HTTP/1.1 502 Bad Gateway");

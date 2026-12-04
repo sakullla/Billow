@@ -195,6 +195,10 @@ impl<S: Stream> TlsIo<S> {
         })
     }
 
+    pub(super) fn alpn_protocol(&self) -> Option<&[u8]> {
+        self.connection.alpn_protocol()
+    }
+
     /// Hand back the raw stream and the SHA-1 HMAC of every byte read so far.
     pub fn into_parts(self) -> (S, Option<ReadHash>) {
         (self.io, self.read_hash)

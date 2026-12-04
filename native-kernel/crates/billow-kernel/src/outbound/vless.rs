@@ -124,7 +124,9 @@ pub(super) async fn connect_stream(
     target: &Target,
     tls: &ClientTls,
 ) -> Result<BoxStream, DialError> {
-    if option.flow.as_deref() == Some(VISION_FLOW) || option.reality.is_some() {
+    if matches!(option.network, VlessNetwork::Tcp)
+        && (option.flow.as_deref() == Some(VISION_FLOW) || option.reality.is_some())
+    {
         return protected_client(stream, option, Some(target), CMD_TCP, tls).await;
     }
     let header = request_header(&option.uuid, target);
@@ -256,7 +258,7 @@ pub(super) async fn dial_xhttp(
             .and_then(|download| download.lease.clone());
         let redial = (settings.mode == Mode::PacketUp
             && settings.request.version == HttpVersion::H1)
-            .then(|| xhttp_redial(option, hops, timeout, tls));
+            .then(|| xhttp_redial(option, &settings.request, hops, timeout, tls));
         match xhttp::open_session(
             upload.connection,
             upload.lease,
@@ -304,6 +306,7 @@ async fn connect_xhttp(
 
 fn xhttp_redial(
     option: &VlessOutbound,
+    request: &crate::proxies::xhttp::RequestSettings,
     hops: &[&Proxy],
     timeout: Duration,
     tls: &ClientTls,
@@ -316,6 +319,7 @@ fn xhttp_redial(
         timeout,
         tls: tls.clone(),
         secure: option.tls.then(|| option.tls_settings.clone()),
+        reality: request.reality.clone(),
         dialer: super::current_dialer().unwrap_or_default(),
         keepalive: super::TCP_KEEPALIVE.try_with(|value| *value).ok().flatten(),
         concurrent: super::tcp_concurrent(),
@@ -335,6 +339,7 @@ struct XhttpRoute {
     timeout: Duration,
     tls: ClientTls,
     secure: Option<crate::proxies::TlsSettings>,
+    reality: Option<crate::proxies::RealitySettings>,
     dialer: crate::proxies::DialerOptions,
     keepalive: Option<crate::config::TcpKeepalive>,
     concurrent: bool,
@@ -351,7 +356,14 @@ impl XhttpRoute {
             let (stream, _) = Box::pin(connect_xhttp_server(
                 &self.target.host, self.target.port, &hops, self.timeout, &self.tls,
             )).await?;
-            Box::pin(xhttp::wrap_tls(stream, &self.target.host, self.secure.as_ref(), HttpVersion::H1, &self.tls)).await
+            Box::pin(xhttp::wrap_tls(
+                stream,
+                &self.target.host,
+                self.secure.as_ref(),
+                self.reality.as_ref(),
+                HttpVersion::H1,
+                &self.tls,
+            )).await
         });
         let future = async {
             if let Some(dns) = &self.dns {

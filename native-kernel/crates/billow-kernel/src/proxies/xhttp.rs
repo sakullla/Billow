@@ -6,7 +6,8 @@ use rand::Rng;
 use serde_yaml::{Mapping, Value};
 
 use super::{
-    ConfigError, Entry, TlsSettings, block_bool, block_int, block_string, reject_block_keys,
+    ConfigError, Entry, RealitySettings, TlsSettings, block_bool, block_int, block_string,
+    parse_reality, reject_block_keys, validate_reality,
 };
 use crate::outbound::xhttp::Pool;
 
@@ -113,6 +114,7 @@ pub(crate) struct RequestSettings {
     pub(crate) path: String,
     pub(crate) headers: HeaderMap,
     pub(crate) pool: Option<Arc<Pool>>,
+    pub(crate) reality: Option<RealitySettings>,
     keep_alive: i64,
 }
 
@@ -197,6 +199,7 @@ impl Entry<'_> {
         port: u16,
         tls_enabled: bool,
         tls: &TlsSettings,
+        reality: Option<&RealitySettings>,
     ) -> Result<Arc<XhttpSettings>, ConfigError> {
         const OPT: &str = "xhttp-opts";
         let empty = Mapping::new();
@@ -237,6 +240,9 @@ impl Entry<'_> {
             ],
         )?;
         let version = http_version(self, tls, tls_enabled, "alpn")?;
+        if reality.is_some() {
+            validate_xhttp_reality(self, "reality-opts", server, tls_enabled, tls, version)?;
+        }
         let get = |key| block_string(self, OPT, block, key);
         let unsupported_value = |key: &str, value: &str| {
             self.unsupported(format!(
@@ -264,7 +270,17 @@ impl Entry<'_> {
         };
         let session = placement("session-placement", "session-key", "x-session", "x_session")?;
         let seq = placement("seq-placement", "seq-key", "x-seq", "x_seq")?;
+        let download_block = block
+            .get("download-settings")
+            .filter(|value| !value.is_null());
         let mode = match get("mode")?.as_str() {
+            "" | "auto" if reality.is_some() => {
+                if download_block.is_some() {
+                    Mode::StreamUp
+                } else {
+                    Mode::StreamOne
+                }
+            }
             "" | "auto" | "packet-up" => Mode::PacketUp,
             "stream-one" => Mode::StreamOne,
             "stream-up" => Mode::StreamUp,
@@ -279,10 +295,11 @@ impl Entry<'_> {
             path: path(get("path")?, path_meta),
             headers: headers(self, OPT, block)?.unwrap_or_default(),
             pool,
+            reality: reality.cloned(),
             keep_alive,
         };
-        let download = match block.get("download-settings") {
-            None | Some(Value::Null) => None,
+        let download = match download_block {
+            None => None,
             Some(Value::Mapping(download)) if mode != Mode::StreamOne => {
                 Some(self.xhttp_download(
                     download,
@@ -449,6 +466,7 @@ impl Entry<'_> {
                 "client-fingerprint",
                 "ech-opts",
                 "reuse-settings",
+                "reality-opts",
             ],
         )?;
         let has = |key: &str| block.get(key).is_some_and(|value| !value.is_null());
@@ -500,6 +518,21 @@ impl Entry<'_> {
         if has("client-fingerprint") {
             tls.client_fingerprint = entry.client_fingerprint()?;
         }
+        let reality = if has("reality-opts") {
+            parse_reality(&mut entry, "xhttp-opts.download-settings.reality-opts")?
+        } else {
+            upload.reality.clone()
+        };
+        if reality.is_some() {
+            validate_xhttp_reality(
+                self,
+                "xhttp-opts.download-settings.reality-opts",
+                &server,
+                use_tls,
+                &tls,
+                version,
+            )?;
+        }
         let host = entry.string("host")?.unwrap_or_else(|| upload_host.into());
         let (pool, keep_alive) = reuse_settings(self, OPT, block, upload.keep_alive)?;
         let request = RequestSettings {
@@ -511,6 +544,7 @@ impl Entry<'_> {
                 .unwrap_or_else(|| upload.path.clone()),
             headers: headers(self, OPT, block)?.unwrap_or_else(|| upload.headers.clone()),
             pool,
+            reality,
             keep_alive,
         };
         Ok(DownloadSettings {
@@ -520,6 +554,22 @@ impl Entry<'_> {
             tls: use_tls.then_some(tls),
         })
     }
+}
+
+fn validate_xhttp_reality(
+    entry: &Entry<'_>,
+    field: &str,
+    server: &str,
+    use_tls: bool,
+    tls: &TlsSettings,
+    version: HttpVersion,
+) -> Result<(), ConfigError> {
+    if version == HttpVersion::H3 {
+        return Err(entry.unsupported(format!(
+            "option '{field}' is unavailable with XHTTP over HTTP/3"
+        )));
+    }
+    validate_reality(entry, field, server, use_tls, tls)
 }
 
 fn resolve_session_table(name: &str) -> &str {

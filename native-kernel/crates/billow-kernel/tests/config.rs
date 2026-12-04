@@ -1098,16 +1098,20 @@ fn noop_option_forms_mihomo_accepts_are_loaded() {
 
 #[test]
 fn vless_reality_validates_key_short_id_and_transport() {
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use billow_kernel::proxies::Protocol;
 
     let public_key = URL_SAFE_NO_PAD.encode([7u8; 32]);
-    let config = |tls: bool, network: &str, opts: &str| format!(
-        "proxies:\n  - {{name: v, type: vless, server: 127.0.0.1, port: 443, servername: cover.example, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, tls: {tls}, network: {network}, reality-opts: {opts}}}\nrules: ['MATCH,v']\n"
-    );
+    let config = |tls: bool, network: &str, opts: &str| {
+        format!(
+            "proxies:\n  - {{name: v, type: vless, server: 127.0.0.1, port: 443, servername: cover.example, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, tls: {tls}, network: {network}, reality-opts: {opts}}}\nrules: ['MATCH,v']\n"
+        )
+    };
     let valid = format!("{{public-key: '{public_key}', short-id: 1234}}");
     let loaded = load_config(&config(true, "tcp", &valid), "t").unwrap();
-    let Protocol::Vless(vless) = &loaded.config.proxies[0].protocol else { panic!("expected VLESS") };
+    let Protocol::Vless(vless) = &loaded.config.proxies[0].protocol else {
+        panic!("expected VLESS")
+    };
     let reality = vless.reality.as_ref().unwrap();
     assert_eq!(reality.public_key, [7; 32]);
     assert_eq!(reality.short_id, [0x12, 0x34, 0, 0, 0, 0, 0, 0]);
@@ -1119,10 +1123,54 @@ fn vless_reality_validates_key_short_id_and_transport() {
         (true, "tcp", "{public-key: eA}", "32 bytes"),
     ] {
         let error = proxy_err(&config(tls, network, opts));
-        assert!(error.to_ascii_lowercase().contains(&field.to_ascii_lowercase()), "{error}");
+        assert!(
+            error
+                .to_ascii_lowercase()
+                .contains(&field.to_ascii_lowercase()),
+            "{error}"
+        );
     }
     let malformed_short = format!("{{public-key: '{public_key}', short-id: 'abc'}}");
     assert!(proxy_err(&config(true, "tcp", &malformed_short)).contains("short-id"));
+
+    assert_eq!(proxy_err(&config(true, "xhttp", &valid)), "ok");
+    let xhttp = |options: &str| {
+        config(true, "xhttp", &valid)
+            .replace("network: xhttp,", &format!("network: xhttp, {options},"))
+    };
+    for (options, field) in [
+        ("alpn: [h3]", "reality-opts"),
+        (
+            "xhttp-opts: {download-settings: {alpn: [h3]}}",
+            "download-settings.reality-opts",
+        ),
+        (
+            "xhttp-opts: {download-settings: {tls: false}}",
+            "download-settings.reality-opts",
+        ),
+        (
+            "xhttp-opts: {mode: stream-one, download-settings: {}}",
+            "download-settings",
+        ),
+        (
+            "xhttp-opts: {download-settings: {reality-opts: {public-key: 'bad'}}}",
+            "download-settings.reality-opts.public-key",
+        ),
+    ] {
+        let error = proxy_err(&xhttp(options));
+        assert!(error.contains(field), "{options}: {error}");
+    }
+    assert_eq!(
+        proxy_err(&xhttp("xhttp-opts: {download-settings: {alpn: ['h2']}}")),
+        "ok"
+    );
+    assert_eq!(
+        proxy_err(&xhttp(
+            "xhttp-opts: {download-settings: {alpn: [h3], reality-opts: {public-key: ''}}}"
+        )),
+        "ok"
+    );
+    assert_eq!(proxy_err(&config(true, "tcp", "{public-key: ''}")), "ok");
 }
 
 #[test]

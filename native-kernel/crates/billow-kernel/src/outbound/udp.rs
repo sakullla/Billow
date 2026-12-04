@@ -1006,7 +1006,9 @@ impl VlessUdp {
     ) -> Result<VlessUdp, DialError> {
         debug_assert!(option.udp);
         let vision = option.flow.as_deref() == Some(super::vless::VISION_FLOW);
-        if vision || option.reality.is_some() {
+        if matches!(option.network, crate::proxies::VlessNetwork::Tcp)
+            && (vision || option.reality.is_some())
+        {
             let stream = server_stream(&option.server, option.port, via, timeout, tls).await?;
             if vision && !option.xudp {
                 return Err(handshake("vless vision UDP", io::Error::new(io::ErrorKind::Unsupported, "Vision UDP requires XUDP")));

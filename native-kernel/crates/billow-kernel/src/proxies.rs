@@ -3659,7 +3659,7 @@ fn parse_vless(entry: &mut Entry<'_>) -> Result<VlessOutbound, ConfigError> {
     if tls_settings.sni.is_none() {
         tls_settings.sni = entry.string("servername")?.filter(|value| !value.is_empty());
     }
-    let reality = parse_reality(entry)?;
+    let reality = parse_reality(entry, "reality-opts")?;
     let dialer_proxy = entry.string("dialer-proxy")?.filter(|s| !s.is_empty());
     let network = entry
         .string("network")?
@@ -3672,26 +3672,17 @@ fn parse_vless(entry: &mut Entry<'_>) -> Result<VlessOutbound, ConfigError> {
         "http" => VlessNetwork::Http(entry.http_mask_settings()?),
         "h2" => VlessNetwork::H2(entry.h2_mask_settings()?),
         "grpc" => VlessNetwork::Grpc(entry.grpc_settings(&server, port, tls_settings.sni.as_deref())?),
-        "xhttp" => VlessNetwork::Xhttp(entry.xhttp_settings(&server, port, tls, &tls_settings)?),
+        "xhttp" => VlessNetwork::Xhttp(entry.xhttp_settings(&server, port, tls, &tls_settings, reality.as_ref())?),
         other => return Err(entry.unsupported(format!("option 'network' value '{other}' is not implemented (tcp, ws, http, h2, grpc, xhttp)"))),
     };
     if flow.is_some() && (!tls || !matches!(network, VlessNetwork::Tcp)) {
         return Err(entry.unsupported("option 'flow' value 'xtls-rprx-vision' requires TCP with tls: true"));
     }
     if reality.is_some() {
-        if tls_settings.ech.is_some() {
-            return Err(entry.unsupported("option 'ech-opts' with REALITY is not implemented"));
-        }
-        if !tls || !matches!(network, VlessNetwork::Tcp) {
-            return Err(entry.unsupported("reality-opts requires TCP with tls: true"));
-        }
-        if tls_settings.sni.as_deref().unwrap_or(&server).parse::<IpAddr>().is_ok() {
-            return Err(entry.invalid("reality-opts requires a DNS servername or sni"));
-        }
-        if tls_settings.fingerprint.is_some() || tls_settings.name_cert_verify.is_some()
-            || tls_settings.certificate.is_some() || tls_settings.private_key.is_some()
-        {
-            return Err(entry.unsupported("reality-opts authenticates the peer itself and cannot be combined with certificate pins, name verification or client certificates"));
+        match network {
+            VlessNetwork::Tcp => validate_reality(entry, "reality-opts", &server, tls, &tls_settings)?,
+            VlessNetwork::Xhttp(_) => {}
+            _ => return Err(entry.unsupported("reality-opts requires a TCP or XHTTP transport")),
         }
     }
     if matches!(network, VlessNetwork::Ws(_)) && !tls {
@@ -3772,33 +3763,101 @@ fn parse_vless(entry: &mut Entry<'_>) -> Result<VlessOutbound, ConfigError> {
     })
 }
 
-fn parse_reality(entry: &mut Entry<'_>) -> Result<Option<RealitySettings>, ConfigError> {
-    use base64::{engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD}, Engine};
+fn validate_reality(
+    entry: &Entry<'_>,
+    option: &str,
+    server: &str,
+    use_tls: bool,
+    tls: &TlsSettings,
+) -> Result<(), ConfigError> {
+    if !use_tls {
+        return Err(entry.unsupported(format!("option '{option}' requires TLS")));
+    }
+    if tls.ech.is_some() {
+        return Err(entry.unsupported(format!("option '{option}' cannot be combined with ECH")));
+    }
+    if tls
+        .sni
+        .as_deref()
+        .unwrap_or(server)
+        .parse::<IpAddr>()
+        .is_ok()
+    {
+        return Err(entry.invalid(format!(
+            "option '{option}' requires a DNS servername or sni"
+        )));
+    }
+    if tls.fingerprint.is_some()
+        || tls.name_cert_verify.is_some()
+        || tls.certificate.is_some()
+        || tls.private_key.is_some()
+    {
+        return Err(entry.unsupported(format!(
+            "option '{option}' authenticates the peer itself and cannot be combined with certificate pins, name verification or client certificates"
+        )));
+    }
+    Ok(())
+}
 
-    let Some(block) = entry.block("reality-opts")? else { return Ok(None) };
-    let key = block.get("public-key").and_then(serde_yaml::Value::as_str)
-        .ok_or_else(|| entry.invalid("reality-opts.public-key is required"))?;
-    let key = URL_SAFE_NO_PAD.decode(key.trim()).or_else(|_| URL_SAFE.decode(key.trim()))
-        .map_err(|_| entry.invalid("reality-opts.public-key must be base64url"))?;
-    let public_key = key.try_into().map_err(|_| entry.invalid("reality-opts.public-key must contain 32 bytes"))?;
+fn parse_reality(
+    entry: &mut Entry<'_>,
+    option: &str,
+) -> Result<Option<RealitySettings>, ConfigError> {
+    use base64::{
+        Engine,
+        engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
+    };
+
+    let Some(block) = entry.block("reality-opts")? else {
+        return Ok(None);
+    };
+    let key = block
+        .get("public-key")
+        .and_then(serde_yaml::Value::as_str)
+        .ok_or_else(|| entry.invalid(format!("{option}.public-key is required")))?;
+    if key.is_empty() {
+        return Ok(None);
+    }
+    let key = URL_SAFE_NO_PAD
+        .decode(key.trim())
+        .or_else(|_| URL_SAFE.decode(key.trim()))
+        .map_err(|_| entry.invalid(format!("{option}.public-key must be base64url")))?;
+    let public_key = key
+        .try_into()
+        .map_err(|_| entry.invalid(format!("{option}.public-key must contain 32 bytes")))?;
     let short = match block.get("short-id") {
         None | Some(serde_yaml::Value::Null) => String::new(),
         Some(serde_yaml::Value::String(value)) => value.trim().to_string(),
         Some(serde_yaml::Value::Number(value)) if value.as_u64().is_some() => value.to_string(),
-        _ => return Err(entry.invalid("reality-opts.short-id must be hexadecimal")),
+        _ => return Err(entry.invalid(format!("{option}.short-id must be hexadecimal"))),
     };
-    let bytes = hex::decode(short).map_err(|_| entry.invalid("reality-opts.short-id must contain pairs of hexadecimal digits"))?;
+    let bytes = hex::decode(short).map_err(|_| {
+        entry.invalid(format!(
+            "{option}.short-id must contain pairs of hexadecimal digits"
+        ))
+    })?;
     if bytes.len() > 8 {
-        return Err(entry.invalid("reality-opts.short-id cannot exceed 8 bytes"));
+        return Err(entry.invalid(format!("{option}.short-id cannot exceed 8 bytes")));
     }
-    if block.get("support-x25519mlkem768").and_then(serde_yaml::Value::as_bool) == Some(true)
-        || block.get("mldsa65-verify").and_then(serde_yaml::Value::as_str).is_some_and(|value| !value.trim().is_empty())
+    if block
+        .get("support-x25519mlkem768")
+        .and_then(serde_yaml::Value::as_bool)
+        == Some(true)
+        || block
+            .get("mldsa65-verify")
+            .and_then(serde_yaml::Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
     {
-        return Err(entry.unsupported("reality-opts post-quantum authentication is unavailable"));
+        return Err(entry.unsupported(format!(
+            "{option} post-quantum authentication is unavailable"
+        )));
     }
     let mut short_id = [0; 8];
     short_id[..bytes.len()].copy_from_slice(&bytes);
-    Ok(Some(RealitySettings { public_key, short_id }))
+    Ok(Some(RealitySettings {
+        public_key,
+        short_id,
+    }))
 }
 
 /// The pinned `session.NewClient` normalisation: `<= 5s` becomes 30s.

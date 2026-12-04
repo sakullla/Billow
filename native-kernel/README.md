@@ -1263,9 +1263,16 @@ lengths up to 16,384. The default session ID uses 32 lowercase hex digits.
 With `x-padding-obfs-mode: true`, `x-padding-method: tokenish` generates
 base62 padding with the configured HPACK/QPACK Huffman byte length.
 
-VLESS REALITY and XTLS Vision work on the TCP transport with TLS.
-Vision uses XUDP for UDP traffic. XHTTP with REALITY, ShadowTLS, Restls
-or JLS remains pending.
+XHTTP over HTTP/1.1 or HTTP/2 supports `reality-opts` with TLS and a
+DNS server name. With REALITY on upload, `auto` selects `stream-one`
+for a shared endpoint and `stream-up` when `download-settings` is set.
+The download endpoint inherits the upload credentials unless it supplies
+its own `reality-opts`. Set `download-settings.reality-opts.public-key`
+to an empty string to disable REALITY on that endpoint. Use ordinary TLS
+for an HTTP/3 endpoint.
+
+XTLS Vision uses the TCP transport with TLS and carries UDP through XUDP.
+XHTTP with ShadowTLS, Restls or JLS remains pending.
 
 ### gRPC transport
 
@@ -1333,7 +1340,8 @@ Every option a proxy entry contains must be one this kernel honours: the
 loader reads only implemented keys and rejects the rest with the key named.
 With the pinned option tables that includes enabled Trojan/VLESS `smux`,
 Trojan `reality-opts`, a non-AEAD `ss-opts.method`, `plugin`/`plugin-opts`,
-VLESS `flow` and `reality-opts` outside the TCP combinations above,
+VLESS `flow` outside the TCP combination and `reality-opts` outside
+the TCP and XHTTP combinations above,
 VLESS `shadow-tls-opts`/`restls-opts`/`jls-opts`, anytls `shadow-tls-opts: version 3`/`restls-opts`
 (trojan shares the same JLS/ShadowTLS layer; JLS and ShadowTLS versions 1 and 2 are implemented: the JLS
 ClientHello/ServerHello random is sealed and verified over a TCP rustls

@@ -4,6 +4,8 @@
 package main
 
 import (
+	"context"
+	"encoding/base64"
 	"io"
 	"log"
 	"net"
@@ -12,14 +14,16 @@ import (
 	"time"
 
 	"github.com/metacubex/http"
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/transport/xhttp"
 	"github.com/metacubex/quic-go/http3"
 	"github.com/metacubex/tls"
+	utls "github.com/metacubex/utls"
 )
 
 func main() {
-	if len(os.Args) != 5 {
-		log.Fatal("usage: xhttp-h3 LISTEN VLESS_TARGET CERT KEY")
+	if len(os.Args) != 5 && len(os.Args) != 7 {
+		log.Fatal("usage: xhttp-h3 LISTEN VLESS_TARGET CERT KEY [REALITY_LISTEN REALITY_KEY]")
 	}
 	addr, target, certFile, keyFile := os.Args[1], os.Args[2], os.Args[3], os.Args[4]
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
@@ -76,5 +80,44 @@ func main() {
 	h3 := http3.Server{Handler: traced, TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}}}
 	h12 := http.Server{Handler: traced}
 	go func() { log.Fatal(h12.ServeTLS(tcp, certFile, keyFile)) }()
+	if len(os.Args) == 7 {
+		go serveReality(os.Args[5], os.Args[6], addr, traced)
+	}
 	log.Fatal(h3.Serve(udp))
+}
+
+// The separate REALITY leg shares the same XHTTP session table as HTTP/3.
+func serveReality(addr, rawKey, cover string, handler http.Handler) {
+	key, err := base64.RawURLEncoding.DecodeString(rawKey)
+	if err != nil || len(key) != 32 {
+		log.Fatal("invalid fixture REALITY key")
+	}
+	listener, err := net.Listen("tcp4", addr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+	config := &utls.RealityConfig{
+		Type:        "tcp",
+		Dest:        cover,
+		DialContext: dialer.DialContext,
+		ServerNames: map[string]bool{"cover.test": true},
+		PrivateKey:  key,
+		ShortIds:    map[[8]byte]bool{{0xab, 0xcd}: true},
+		Config:      utls.Config{SessionTicketsDisabled: true},
+	}
+	protected := N.NewHandleContextListener(context.Background(), listener, func(ctx context.Context, conn net.Conn) (net.Conn, error) {
+		return utls.RealityServer(ctx, conn, config)
+	}, func(failure any) { log.Printf("REALITY fixture: %v", failure) })
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+	server := http.Server{
+		Protocols: protocols,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			log.Printf("REALITY %s %s", r.Proto, r.Method)
+			handler.ServeHTTP(w, r)
+		}),
+	}
+	log.Fatal(server.Serve(protected))
 }

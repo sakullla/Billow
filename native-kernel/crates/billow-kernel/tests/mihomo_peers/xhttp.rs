@@ -230,6 +230,13 @@ fn vless_xhttp_http3_reaches_pinned_peer() {
     )
     .expect("plain Mihomo VLESS listener and SOCKS5 relay start");
 
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use x25519_dalek::{PublicKey, StaticSecret};
+
+    let fixture_key = StaticSecret::from([0x42; 32]);
+    let private_key = URL_SAFE_NO_PAD.encode(fixture_key.to_bytes());
+    let public_key = URL_SAFE_NO_PAD.encode(PublicKey::from(&fixture_key).to_bytes());
+    let reality_port = free_port();
     let peer_port = free_port();
     let peer_log = mihomo.dir.join("xhttp-h3.log");
     let log = std::fs::File::create(&peer_log).unwrap();
@@ -239,13 +246,18 @@ fn vless_xhttp_http3_reaches_pinned_peer() {
             .arg(format!("127.0.0.1:{inbound}"))
             .arg(certs.join("cert.pem"))
             .arg(certs.join("key.pem"))
+            .arg(format!("127.0.0.1:{reality_port}"))
+            .arg(private_key)
             .stderr(log)
             .spawn()
             .expect("start pinned XHTTP H3 peer"),
     );
     let log = || std::fs::read_to_string(&peer_log).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while TcpStream::connect(("127.0.0.1", peer_port)).is_err() {
+    while [peer_port, reality_port]
+        .iter()
+        .any(|port| TcpStream::connect(("127.0.0.1", *port)).is_err())
+    {
         assert!(
             peer.0.try_wait().unwrap().is_none() && Instant::now() < deadline,
             "{}",
@@ -265,7 +277,7 @@ fn vless_xhttp_http3_reaches_pinned_peer() {
     let echo = std::thread::spawn(move || {
         // Two multiplexed cases each hold three TCP sessions concurrently.
         // The HTTP/1.1 case returns a completed packet upload between two sessions.
-        for _ in 0..cases.len() + 8 {
+        for _ in 0..cases.len() + 10 {
             let (mut reader, _) = tcp.accept().unwrap();
             std::thread::spawn(move || {
                 let mut writer = reader.try_clone().unwrap();
@@ -406,6 +418,47 @@ fn vless_xhttp_http3_reaches_pinned_peer() {
         peers.len() >= 2 && peers.iter().all(|peer| peer == &peers[0]),
         "{events}"
     );
+    let reality = format!("reality-opts: {{public-key: '{public_key}', short-id: 'abcd'}}");
+    for (port, alpn, upload, download, reality_request, quic_request) in [
+        (
+            peer_port,
+            "h3",
+            String::new(),
+            format!("port: {reality_port}, alpn: [h2], {reality}"),
+            "REALITY HTTP/2.0 GET",
+            "HTTP/3.0 POST",
+        ),
+        (
+            reality_port,
+            "http/1.1",
+            format!(", {reality}"),
+            format!("port: {peer_port}, alpn: [h3], reality-opts: {{public-key: ''}}"),
+            "REALITY HTTP/1.1 POST",
+            "HTTP/3.0 GET",
+        ),
+    ] {
+        let before = log().len();
+        let proxies = format!(
+            "  - {{name: p0, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, udp: true, tls: true, skip-cert-verify: true, servername: cover.test, alpn: ['{alpn}'], network: xhttp{upload}, xhttp-opts: {{mode: auto, host: xhttp.local, path: '/data path', sc-min-posts-interval-ms: 1, download-settings: {{{download}}}}}}}\n"
+        );
+        let (running, _) = start_kernel(&proxies);
+        close_gracefully(xmux_connect(running.proxy, target, b"reality-mixed", &log));
+        let (_control, relay) = udp_associate(running.proxy);
+        let destination = ([127, 0, 0, 1], udp.port).into();
+        let marker = b"reality-mixed-udp";
+        assert_eq!(
+            try_datagram(relay, destination, marker).as_deref(),
+            Some(marker.as_slice()),
+            "{}",
+            log()
+        );
+        let events = log();
+        let events = &events[before..];
+        assert!(
+            events.contains(reality_request) && events.contains(quic_request),
+            "{events}"
+        );
+    }
     echo.join().unwrap();
 }
 

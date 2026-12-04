@@ -4356,7 +4356,7 @@
           "alpn",
           "encryption: none",
           "network: tcp|ws|http|h2|grpc|xhttp",
-          "reality-opts.public-key and short-id (TCP with TLS and DNS SNI)",
+          "reality-opts.public-key and short-id (TCP or XHTTP HTTP/1.1 and HTTP/2 with TLS and DNS SNI)",
           "flow: xtls-rprx-vision (TCP with TLS, UDP via XUDP)",
           "ws-opts.path",
           "ws-opts.headers (Host override)",
@@ -4389,12 +4389,13 @@
           "xhttp-opts.x-padding-bytes, x-padding-obfs-mode, x-padding-key, x-padding-header, x-padding-placement, x-padding-method (repeat-x or tokenish)",
           "xhttp-opts.uplink-data-placement, uplink-data-key, uplink-chunk-size, sc-max-each-post-bytes, sc-min-posts-interval-ms",
           "xhttp-opts.reuse-settings and download-settings.reuse-settings (XMUX with per-route carriers, bounded idle lifetime and network-change invalidation)",
+          "xhttp-opts.download-settings.reality-opts (inherited, overridden or disabled with an empty public-key)",
           "xhttp-opts.download-settings (separate HTTP/1.1, HTTP/2 or HTTP/3 connection with path, host, headers, server, port and ordinary TLS overrides)"
         ],
         "udp": "implemented: `udp: true` uses XUDP by default (pinned `NewVless`), `packet-encoding: packetaddr|packet` selects packet-addr framing; tested against the pinned vless listener (XUDP and packet-addr)",
         "notImplemented": [
-          "xhttp-opts.download-settings (REALITY, ShadowTLS, Restls and JLS)",
-          "reality-opts with transports other than TCP or with certificate pins, name verification or client certificates",
+          "xhttp-opts.download-settings (ShadowTLS, Restls and JLS)",
+          "reality-opts with transports other than TCP and XHTTP, or with certificate pins, name verification or client certificates",
           "shadow-tls-opts",
           "restls-opts",
           "jls-opts",
@@ -4427,7 +4428,7 @@
           "src/outbound/xhttp/reuse.rs::tests::recycles_idle_http1_and_rejects_connections_from_the_previous_network",
           "src/outbound/xhttp.rs::tests::stream_one_uploads_before_the_response_headers_arrive"
         ],
-        "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). `ws-headers` is declared by the pinned VlessOption but never read (WSOpts.Headers is the applied map), so it is accepted as the same inert key. ECH cannot be combined with REALITY. XHTTP supports HTTP/1.1 and HTTP/2 over TLS or cleartext and HTTP/3 over QUIC with TLS, with bounded packet batching and ordered POST acknowledgements. The pinned peer tests cover TCP and UDP, mixed upload and download protocols, dialer-proxy, separate destinations and HTTP/1.1 packet redial on Connection: close. The HTTP/3 fixture runs the pinned Mihomo XHTTP handler over QUIC and forwards the resulting stream to the pinned VLESS listener. It records physical connection reuse and rotation over HTTP/2 and HTTP/3, completed packet uploads over HTTP/1.1, and separate upload and download pools. The XHTTP peer tests also check custom session IDs and tokenish padding over HTTP/1.1, HTTP/2 and HTTP/3."
+        "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). `ws-headers` is declared by the pinned VlessOption but never read (WSOpts.Headers is the applied map), so it is accepted as the same inert key. ECH cannot be combined with REALITY. The peer tests exercise XHTTP REALITY over HTTP/1.1 and HTTP/2, inherited and overridden download authentication, incorrect short IDs with certificate skipping enabled, packet redial and separate ordinary QUIC endpoints in both directions. XHTTP supports HTTP/1.1 and HTTP/2 over TLS or cleartext and HTTP/3 over QUIC with TLS, with bounded packet batching and ordered POST acknowledgements. The pinned peer tests cover TCP and UDP, mixed upload and download protocols, dialer-proxy, separate destinations and HTTP/1.1 packet redial on Connection: close. The HTTP/3 fixture runs the pinned Mihomo XHTTP handler over QUIC and forwards the resulting stream to the pinned VLESS listener. It records physical connection reuse and rotation over HTTP/2 and HTTP/3, completed packet uploads over HTTP/1.1, and separate upload and download pools. The XHTTP peer tests also check custom session IDs and tokenish padding over HTTP/1.1, HTTP/2 and HTTP/3."
       }
     },
     {

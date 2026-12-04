@@ -226,6 +226,9 @@ Two checked-in files describe what the Rust kernel does with the pinned version:
   the resulting streams to the pinned Mihomo VLESS listener. Build it from
   the cached source checkout and pass its absolute path to the peer suite.
 
+  The fixture also exposes a REALITY-protected TCP endpoint so both directions
+  of a split REALITY and HTTP/3 session use the same pinned XHTTP session table.
+
   ```sh
   root=$(pwd)
   go -C tool/kernel-compat/.cache/source/tree-v1.19.34 build -mod=readonly \

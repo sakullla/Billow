@@ -27,10 +27,10 @@ use tokio::sync::oneshot;
 use super::{
     BoxStream, DialError, DialSetup,
     h2_stream::{self, BodyReader, BodyWriter, Driver},
-    h3, handshake, http_mask, tls,
+    h3, handshake, http_mask, reality, tls,
 };
 use crate::proxies::{
-    Proxy, TlsSettings, XhttpSettings,
+    Proxy, RealitySettings, TlsSettings, XhttpSettings,
     xhttp::{
         DataPlacement, HttpVersion, Mode, PaddingMethod, PaddingPlacement, Placement,
         RequestSettings,
@@ -54,6 +54,7 @@ pub(super) async fn wrap_tls(
     stream: BoxStream,
     server: &str,
     secure: Option<&TlsSettings>,
+    reality: Option<&RealitySettings>,
     version: HttpVersion,
     tls: &tls::ClientTls,
 ) -> Result<BoxStream, DialError> {
@@ -63,20 +64,26 @@ pub(super) async fn wrap_tls(
     let mut secure = secure.clone();
     let alpn = version.alpn();
     secure.alpn = vec![alpn.into()];
+    let check_alpn = |negotiated: Option<&[u8]>| {
+        if negotiated.is_some_and(|value| value != alpn.as_bytes()) {
+            return Err(handshake(
+                PROTOCOL,
+                io::Error::other("unexpected XHTTP ALPN"),
+            ));
+        }
+        Ok(())
+    };
+    if let Some(settings) = reality {
+        let stream = Box::pin(reality::connect(stream, server, &secure, settings))
+            .await
+            .map_err(|error| handshake(PROTOCOL, error))?;
+        check_alpn(stream.alpn_protocol())?;
+        return Ok(Box::new(stream));
+    }
     let stream = tls::wrap_stream(stream, server, &secure, tls)
         .await
         .map_err(|error| handshake(PROTOCOL, error))?;
-    if stream
-        .get_ref()
-        .1
-        .alpn_protocol()
-        .is_some_and(|p| p != alpn.as_bytes())
-    {
-        return Err(handshake(
-            PROTOCOL,
-            io::Error::other("unexpected XHTTP ALPN"),
-        ));
-    }
+    check_alpn(stream.get_ref().1.alpn_protocol())?;
     Ok(Box::new(stream))
 }
 
@@ -123,7 +130,15 @@ impl Connection {
         secure: Option<&TlsSettings>,
         tls: &tls::ClientTls,
     ) -> Result<Self, DialError> {
-        let stream = wrap_tls(stream, server, secure, settings.version, tls).await?;
+        let stream = wrap_tls(
+            stream,
+            server,
+            secure,
+            settings.reality.as_ref(),
+            settings.version,
+            tls,
+        )
+        .await?;
         match settings.version {
             HttpVersion::H1 => Ok(Self::H1(stream)),
             HttpVersion::H2 => {
