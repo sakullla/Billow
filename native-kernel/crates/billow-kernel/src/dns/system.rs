@@ -349,7 +349,9 @@ mod tests {
     #[tokio::test]
     #[ignore = "temporarily writes the system hosts file on an isolated Windows runner"]
     async fn windows_dns_system_hosts_answers_queries() {
-        use crate::dns::{build_query, parse_message, read_dns_stream, write_dns_stream, Question};
+        use crate::dns::{
+            build_query, dns_tcp_loop, parse_message, read_dns_stream, write_dns_stream, Question,
+        };
         use std::io::Write;
         use std::path::PathBuf;
 
@@ -374,17 +376,20 @@ mod tests {
             name.to_ascii_uppercase(),
         ).unwrap();
         for enabled in [true, false] {
-            let listen = (0..128).find_map(|_| {
-                let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-                let addr = udp.local_addr().unwrap();
-                std::net::TcpListener::bind(addr).ok().map(|_| addr)
-            }).expect("free TCP and UDP DNS listener");
-
             let yaml = format!(
-                "mixed-port: 0\nipv6: true\ndns: {{enable: true, ipv6: true, listen: '{listen}', use-system-hosts: {enabled}, nameserver: ['rcode://name_error']}}",
+                "mixed-port: 0\nipv6: true\ndns: {{enable: true, ipv6: true, use-system-hosts: {enabled}, nameserver: ['rcode://name_error']}}",
             );
             let (mut kernel, _) =
                 crate::Kernel::start_from_yaml(&yaml, None, crate::Limits::default()).unwrap();
+            let dns = kernel.dns().unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listen = listener.local_addr().unwrap();
+            let (stop, stopped) = tokio::sync::watch::channel(false);
+            let server = tokio::spawn(dns_tcp_loop(
+                Arc::new(move || Some(dns.clone())),
+                Arc::new(listener),
+                stopped,
+            ));
             let mut stream = tokio::net::TcpStream::connect(listen).await.unwrap();
             for (host, qtype, ip) in [(&alias, 1, "192.0.2.41"), (&name, 28, "2001:db8::41")] {
                 let request = build_query(qtype, &Question { name: host.clone(), qtype });
@@ -401,6 +406,8 @@ mod tests {
                 }
             }
             drop(stream);
+            stop.send(true).unwrap();
+            server.await.unwrap();
             kernel.stop().unwrap();
         }
     }
