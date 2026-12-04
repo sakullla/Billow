@@ -743,7 +743,7 @@ impl GroupRegistry {
         let runtime = &self.groups[position];
         let is_current = |cache: &MemberCache| {
             runtime.def.use_providers.iter()
-                .map(|name| self.providers.proxy_provider(name).map_or(0, |slot| slot.generation()))
+                .map(|name| self.providers.proxy_provider(name).map_or(0, |slot| slot.membership_generation()))
                 .eq(cache.versions.iter().copied())
         };
         {
@@ -821,7 +821,7 @@ impl GroupRegistry {
                 continue;
             };
             let snapshot = slot.snapshot();
-            versions.push(snapshot.generation);
+            versions.push(snapshot.membership_generation);
             let to_member = |proxy: &Proxy| Member {
                 name: proxy.name.clone(),
                 source: MemberSource::Provider(provider_name.clone()),

@@ -69,6 +69,8 @@ pub struct ProviderUpdate {
 #[derive(Debug)]
 pub struct ProxyProviderSnapshot {
     pub generation: u64,
+    /// Last publication that changed the effective ordered proxy list.
+    pub(crate) membership_generation: u64,
     // An unchanged refresh keeps every active Smart UDP socket. Allocate
     // per-member revisions only after the first actual membership change.
     smart_revisions: Option<Arc<BTreeMap<String, u64>>>,
@@ -121,16 +123,21 @@ impl ProxyProviderSlot {
         self.state.read().unwrap_or_else(|poisoned| poisoned.into_inner()).generation
     }
 
+    pub(crate) fn membership_generation(&self) -> u64 {
+        self.state.read().unwrap_or_else(|poisoned| poisoned.into_inner()).membership_generation
+    }
+
     /// Swaps in a new snapshot and returns the generation it was stamped with.
     /// The `+1` happens under the write lock: two concurrent updates must not
     /// both derive the same generation from the same old snapshot.
-    fn replace_next(&self, mut snapshot: ProxyProviderSnapshot) -> u64 {
+    fn replace_next(&self, mut snapshot: ProxyProviderSnapshot, membership_changed: bool) -> u64 {
         let mut state = self
             .state
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let generation = state.generation + 1;
         snapshot.generation = generation;
+        snapshot.membership_generation = if membership_changed { generation } else { state.membership_generation };
         *state = Arc::new(snapshot);
         generation
     }
@@ -410,13 +417,15 @@ impl RuleProviders {
             // Publish the hint before a reader can see a rematch adapter from the new snapshot.
             self.has_rematch.store(true, Ordering::Release);
         }
+        let updated_at = SystemTime::now();
         let generation = slot.replace_next(ProxyProviderSnapshot {
             generation: 0,
+            membership_generation: 0,
             smart_revisions,
             // A refresh of the same configuration keeps the adapter history.
             proxies: if unchanged { previous.proxies.clone() } else { proxies },
-            updated_at: SystemTime::now(),
-        });
+            updated_at,
+        }, !unchanged);
         commit.revision += 1;
         if let (Some(refresh), Some(stamp)) = (refresh, stamp) { refresh.record(stamp); }
         if let (Some(groups), Some(before)) = (groups, old_catalog) { groups.smart_members_changed(before); }
@@ -426,7 +435,7 @@ impl RuleProviders {
             generation,
             entries,
             vehicle: slot.config.vehicle.as_str(),
-            updated_at: SystemTime::now(),
+            updated_at,
         })
     }
 }
@@ -809,6 +818,7 @@ pub fn finish(
                 provider.clone(),
                 ProxyProviderSnapshot {
                     generation: 1,
+                    membership_generation: 1,
                     smart_revisions: None,
                     proxies,
                     updated_at: SystemTime::now(),

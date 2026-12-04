@@ -132,30 +132,16 @@ impl RuleProviders {
                     path.display()
                 ))
             })?;
-        if automatic
+        if (kind == Kind::Proxy || automatic)
             && refresh
                 .stamp()
                 .is_some_and(|old| old.digest == stamp.digest)
         {
-            let (generation, entries) = match kind {
-                Kind::Rule => {
-                    let current = self.slots[name].snapshot();
-                    (current.generation, current.compiled.count)
-                }
-                Kind::Proxy => {
-                    let current = self.proxy_slots[name].snapshot();
-                    (current.generation, current.proxies.len())
-                }
-            };
+            let commit = self.lock_commits();
+            commit.check_active()?;
             stamp.at = SystemTime::now();
             refresh.record(stamp);
-            return Ok(ProviderUpdate {
-                name: name.to_owned(),
-                generation,
-                entries,
-                vehicle: "file",
-                updated_at: stamp.at,
-            });
+            return Ok(self.unchanged_update(kind, name, "file", stamp.at));
         }
         let update = match kind {
             Kind::Rule => self.update_rule_inner(name, Some(source), None)?,

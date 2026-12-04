@@ -281,7 +281,7 @@ impl RuleProviders {
                     stamp.at = SystemTime::now();
                     if etag::verify_and_touch(&cache, stamp.digest, limit, stamp.at) {
                         refresh.record(stamp);
-                        return Ok(self.unchanged_http(kind, name, stamp.at));
+                        return Ok(self.unchanged_update(kind, name, "http", stamp.at));
                     }
                 }
                 // The local body was removed or modified during the request.
@@ -295,30 +295,34 @@ impl RuleProviders {
         };
         active()?;
         let stamp = Stamp::from_payload(&payload);
-        if transfer.is_some() && old.is_some_and(|old| old.digest == stamp.digest) {
+        let cache_policy = if transfer.is_some() {
+            GeneratedCachePolicy::Required
+        } else {
+            GeneratedCachePolicy::BestEffort
+        };
+        if (kind == Kind::Proxy || transfer.is_some()) && old.is_some_and(|old| old.digest == stamp.digest) {
             let mut commit = self.lock_commits();
             commit.check_active()?;
             active()?;
             if touch_matching_cache(&cache, &payload.bytes, stamp.at) {
                 payload.commit_validator();
             } else {
-                payload.save(GeneratedCachePolicy::Required).map_err(ConfigError::Unsupported)?;
+                payload.save(cache_policy).map_err(ConfigError::Unsupported)?;
                 commit.revision += 1;
             }
             refresh.record(stamp);
-            return Ok(self.unchanged_http(kind, name, stamp.at));
+            return Ok(self.unchanged_update(kind, name, "http", stamp.at));
         }
         let source = Some(Source::Body(payload));
         match kind {
             Kind::Rule => self.update_rule_inner(name, source, transfer.cloned()),
-            Kind::Proxy => {
-                let policy = if transfer.is_some() { GeneratedCachePolicy::Required } else { GeneratedCachePolicy::BestEffort };
-                self.update_proxy_inner(name, source, policy)
-            }
+            Kind::Proxy => self.update_proxy_inner(name, source, cache_policy),
         }
     }
 
-    fn unchanged_http(&self, kind: Kind, name: &str, updated_at: SystemTime) -> ProviderUpdate {
+    pub(super) fn unchanged_update(
+        &self, kind: Kind, name: &str, vehicle: &'static str, updated_at: SystemTime,
+    ) -> ProviderUpdate {
         let (generation, entries) = match kind {
             Kind::Rule => {
                 let snapshot = self.slots[name].snapshot();
@@ -329,7 +333,7 @@ impl RuleProviders {
                 (snapshot.generation, snapshot.proxies.len())
             }
         };
-        ProviderUpdate { name: name.to_owned(), generation, entries, vehicle: "http", updated_at }
+        ProviderUpdate { name: name.to_owned(), generation, entries, vehicle, updated_at }
     }
 
     pub(crate) fn last_rule_check(&self, name: &str, fallback: SystemTime) -> SystemTime {

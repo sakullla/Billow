@@ -390,6 +390,7 @@ struct ServerState {
     requests: usize,
     status: u16,
     body: Vec<u8>,
+    next_bodies: std::collections::VecDeque<Vec<u8>>,
     encoding: Option<&'static str>,
     tag: Option<&'static str>,
     conditional_requests: Vec<(String, Option<String>, u16)>,
@@ -408,6 +409,7 @@ impl TestServer {
             requests: 0,
             status: 200,
             body: body.as_bytes().to_vec(),
+            next_bodies: Default::default(),
             encoding: None,
             tag: None,
             conditional_requests: Vec::new(),
@@ -432,6 +434,9 @@ impl TestServer {
                     let (status, body, encoding, tag) = {
                         let mut state = state.lock().unwrap();
                         state.requests += 1;
+                        if let Some(body) = state.next_bodies.pop_front() {
+                            state.body = body;
+                        }
                         let validator = header("if-none-match");
                         let status = if state.status == 200 && state.tag.is_some() && state.tag == validator {
                             304
@@ -579,6 +584,14 @@ fn http_gzip_proxy_provider_load_and_update_keep_the_last_valid_snapshot() {
     assert_eq!(names, ["third", "third-01", "token", "legacy"]);
     assert!(matches!(snapshot.proxies[2].protocol, Protocol::Tuic(_)));
     assert!(matches!(snapshot.proxies[3].protocol, Protocol::Hysteria(_)));
+    // A manual HTTP refresh with an identical 200 body reuses the snapshot,
+    // including when it needs to repair a missing cache file.
+    let cache = directory.join("nodes.yaml");
+    assert_eq!(kernel.update_proxy_provider("sub").unwrap().generation, updated.generation);
+    std::fs::remove_file(&cache).unwrap();
+    assert_eq!(kernel.update_proxy_provider("sub").unwrap().generation, updated.generation);
+    assert!(Arc::ptr_eq(&slot.snapshot(), &snapshot));
+    assert_eq!(std::fs::read(&cache).unwrap(), encoded.as_bytes());
     for invalid in [
         gzip_bytes(b"ss://invalid\n"),
         gzip_bytes(b"vless://invalid-uuid@127.0.0.1:443#bad\n"),
@@ -1051,11 +1064,10 @@ fn concurrent_provider_updates_stamp_unique_generations() {
     // health scheduler that keys off generation changes.
     let server = TestServer::start("payload:\n  - +.first.example\n");
     let dir = temp_dir("provider-generation-race");
-    std::fs::write(
-        dir.join("proxies.yaml"),
-        "proxies:\n  - {name: only, type: ss, server: 127.0.0.1, port: 8388, cipher: aes-256-gcm, password: p}\n",
-    )
-    .unwrap();
+    let proxy_payload = |port| format!(
+        "proxies:\n  - {{name: only, type: ss, server: 127.0.0.1, port: {port}, cipher: aes-256-gcm, password: p}}\n"
+    );
+    let proxy_server = TestServer::start(&proxy_payload(8388));
     let yaml = format!(
         r#"
 mixed-port: {}
@@ -1068,16 +1080,22 @@ rule-providers:
     interval: 60
 proxy-providers:
   sub:
-    type: file
+    type: http
     path: proxies.yaml
+    url: http://127.0.0.1:{}/proxies.yaml
 rules:
   - RULE-SET,remote,REJECT
   - MATCH,DIRECT
 "#,
         free_port(),
-        server.port
+        server.port,
+        proxy_server.port,
     );
     let mut kernel = start_with_base(&yaml, None, dir.clone());
+    // Distinct payloads must each publish exactly once. Concurrent identical
+    // refreshes now share the existing publication.
+    proxy_server.state.lock().unwrap().next_bodies =
+        (8389..=8396).map(|port| proxy_payload(port).into_bytes()).collect();
     let (mut rules, mut proxies) = std::thread::scope(|scope| {
         let mut handles = Vec::new();
         for _ in 0..8 {
@@ -2000,9 +2018,26 @@ fn missing_file_subscription_joins_the_group_after_sync_and_keeps_unchanged_node
     let snapshot = slot.snapshot();
     assert_eq!(snapshot.proxies[0].name, "synced");
     assert_eq!(groups.group_status("selected").unwrap().all, ["synced"]);
+    let position = groups.group_index("selected").unwrap();
+    let group_proxy = || match groups.members(position).remove(0).reference {
+        billow_kernel::groups::MemberRef::Proxy(proxy) => proxy,
+        _ => panic!("expected subscribed proxy"),
+    };
+    let selected = group_proxy();
     std::fs::write(&path, valid).unwrap();
     std::thread::sleep(Duration::from_millis(350));
+    let refreshed = kernel.update_proxy_provider("subscription").unwrap();
+    assert_eq!(refreshed.generation, snapshot.generation);
+    assert!(refreshed.updated_at >= snapshot.updated_at);
     assert!(Arc::ptr_eq(&snapshot, &slot.snapshot()));
+    let mut reformatted = b"# changed file header\n".to_vec();
+    reformatted.extend_from_slice(valid);
+    std::fs::write(&path, reformatted).unwrap();
+    let refreshed = kernel.update_proxy_provider("subscription").unwrap();
+    assert_eq!(refreshed.generation, snapshot.generation + 1);
+    assert!(Arc::ptr_eq(&selected, &group_proxy()));
+
+    let snapshot = slot.snapshot();
     std::fs::write(&path, "proxies: [").unwrap();
     std::thread::sleep(Duration::from_millis(350));
     assert!(Arc::ptr_eq(&snapshot, &slot.snapshot()));

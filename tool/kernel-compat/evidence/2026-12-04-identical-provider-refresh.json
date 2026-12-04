@@ -1,0 +1,38 @@
+{
+  "observedAt": "2026-12-04",
+  "platform": "macOS 27.0 arm64",
+  "reference": "Bundled Mihomo v1.19.34",
+  "fixture": "A select group reads one named direct outbound from a file provider or from a loopback HTTP server without an ETag. A separate loopback endpoint records provider health checks. The controller manually refreshes the provider after startup, after a comment-only edit, and after changing the outbound name. The changes are spaced apart to let the reference health check complete.",
+  "resultsOnBothEngines": {
+    "identicalFileAndHttp200": {
+      "updatedAtAdvanced": true,
+      "extraProbes": 0,
+      "selection": "first"
+    },
+    "commentOnlyEdit": {
+      "updatedAtAdvanced": true,
+      "scheduledProbeObserved": true,
+      "selection": "first"
+    },
+    "changedOutbound": {
+      "scheduledProbeObserved": true,
+      "selection": "next"
+    }
+  },
+  "rustAllocationBenchmark": {
+    "baselineCommit": "ad62ce7bad69cd98e2c35c55f902cca70d1b5531",
+    "method": "Warm a select group supplied by a file provider with 512 named direct adapters. Wrap the system allocator with a thread-local counter during GroupRegistry::resolve_dial_plan. Numbers capture requested bytes and allocation calls in the dev-profile route-selection call.",
+    "warmBefore": { "allocations": 10, "bytes": 253 },
+    "firstSelectionAfterIdenticalManualRefreshBefore": { "allocations": 2061, "bytes": 529977 },
+    "firstSelectionAfterIdenticalManualRefreshAfter": { "allocations": 10, "bytes": 253 },
+    "firstSelectionAfterCommentOnlyEditAfter": { "allocations": 10, "bytes": 253 },
+    "warmAfter": { "allocations": 10, "bytes": 253 }
+  },
+  "regressions": [
+    "tests/resources.rs::http_gzip_proxy_provider_load_and_update_keep_the_last_valid_snapshot",
+    "tests/resources.rs::concurrent_provider_updates_stamp_unique_generations",
+    "tests/resources.rs::missing_file_subscription_joins_the_group_after_sync_and_keeps_unchanged_nodes",
+    "tests/groups.rs::smart_provider_refresh_keeps_unchanged_flow_identity_and_readding_a_leaf_retires_it"
+  ],
+  "limits": "The allocation sample covers the first route selection after refresh. An edited payload still needs to be parsed on the refresh path. This probe does not measure process resident memory."
+}
