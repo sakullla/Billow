@@ -20,7 +20,7 @@
 //!   [suffix padding]`; the nonce appears only on the first segment of each
 //!   direction, and `prefix padding` only exists for data/ack metadata.
 //! - session: the client opens it with `openSessionRequest` carrying a SOCKS5
-//!   CONNECT request (the first bytes the peer reads), the peer answers with
+//!   CONNECT or UDP ASSOCIATE request, the peer answers with
 //!   `openSessionResponse` and its own SOCKS5 reply, then both directions
 //!   carry `data*` segments with an increasing sequence number.
 //!
@@ -33,7 +33,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chacha20poly1305::aead::{Aead as _, KeyInit};
@@ -44,6 +44,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 
 use super::{connect_tcp, handshake, BoxStream, DialError, DialSetup, Dialed, Target};
 use crate::proxies::{MieruOutbound, MieruTransport};
@@ -54,6 +55,9 @@ const META_LEN: usize = 32;
 const MAX_PAYLOAD: usize = 32 * 1024;
 /// Upper bound of one encoded segment queued in front of the socket.
 const MAX_SEGMENT: usize = MAX_PAYLOAD + META_LEN + NONCE_LEN + TAG_LEN * 2 + 255;
+// Two maximum incoming records. Stop reading the underlay when the
+// application falls behind so TCP supplies backpressure.
+const MAX_RECEIVE_BUFFER: usize = 2 * (u16::MAX as usize + 1);
 
 // Protocol types (metadata byte 0).
 const OPEN_SESSION_REQUEST: u8 = 2;
@@ -313,10 +317,40 @@ struct Shared {
     writer: tokio::sync::Mutex<SendHalf>,
     inbox: Mutex<Inbox>,
     closed: Mutex<Option<io::Result<()>>>,
-    notify: Notify,
+    reader_waker: Mutex<Option<Waker>>,
+    space: Notify,
     /// A data segment is being written; the heartbeat must not interleave a
     /// frame inside it.
     pending_active: AtomicBool,
+}
+
+impl Shared {
+    async fn enqueue(&self, payload: &[u8]) {
+        loop {
+            {
+                let mut inbox = self.inbox.lock().expect("mieru inbox");
+                let delivered = inbox.delivered;
+                let unread = inbox.bytes.len() - delivered;
+                if unread + payload.len() <= MAX_RECEIVE_BUFFER {
+                    if inbox.bytes.len() + payload.len() > MAX_RECEIVE_BUFFER {
+                        inbox.bytes.drain(..delivered);
+                        inbox.delivered = 0;
+                    }
+                    inbox.bytes.extend_from_slice(payload);
+                    break;
+                }
+            }
+            self.space.notified().await;
+        }
+        self.wake_reader();
+    }
+
+    fn wake_reader(&self) {
+        let waker = self.reader_waker.lock().expect("mieru reader").take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
 }
 
 struct SendHalf {
@@ -407,14 +441,8 @@ async fn read_loop(
             Ok(segment) => match segment.proto {
                 DATA_SERVER_TO_CLIENT => {
                     if !segment.payload.is_empty() {
-                        let mut inbox = shared.inbox.lock().expect("mieru inbox");
-                        if inbox.delivered == inbox.bytes.len() {
-                            inbox.bytes.clear();
-                            inbox.delivered = 0;
-                        }
-                        inbox.bytes.extend_from_slice(&segment.payload);
+                        shared.enqueue(&segment.payload).await;
                     }
-                    shared.notify.notify_waiters();
                 }
                 CLOSE_SESSION_REQUEST => {
                     let mut writer = shared.writer.lock().await;
@@ -476,19 +504,25 @@ fn set_closed(shared: &Arc<Shared>, result: io::Result<()>) {
         *closed = Some(result);
     }
     drop(closed);
-    shared.notify.notify_waiters();
+    shared.wake_reader();
 }
 
 /// The proxy connection handed to the relay.
 pub struct MieruStream {
     shared: Arc<Shared>,
+    reader: JoinHandle<()>,
+    heartbeat: JoinHandle<()>,
     /// Encoded bytes accepted from the caller but not yet written.
     pending: Vec<u8>,
     pending_at: usize,
     shutdown_sent: bool,
-    /// A close was already reported, so later reads return EOF instead of
-    /// waiting forever.
-    eof_returned: bool,
+}
+
+impl Drop for MieruStream {
+    fn drop(&mut self) {
+        self.reader.abort();
+        self.heartbeat.abort();
+    }
 }
 
 impl MieruStream {
@@ -631,43 +665,41 @@ impl AsyncRead for MieruStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        loop {
-            // Register with the notifier before looking at the shared state:
-            // `notify_waiters` stores no permit, so a notification between a
-            // state check and the registration would otherwise be lost.
-            let notified = this.shared.notify.notified();
-            tokio::pin!(notified);
-            let _ = std::future::Future::poll(notified.as_mut(), cx);
-            {
-                let mut inbox = this.shared.inbox.lock().expect("mieru inbox");
-                if inbox.delivered < inbox.bytes.len() {
-                    let remaining = &inbox.bytes[inbox.delivered..];
-                    let n = buf.remaining().min(remaining.len());
-                    buf.put_slice(&remaining[..n]);
-                    inbox.delivered += n;
-                    if inbox.delivered == inbox.bytes.len() {
-                        inbox.bytes.clear();
-                        inbox.delivered = 0;
-                    }
-                    return Poll::Ready(Ok(()));
-                }
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        // Keep the registration alive across polls, and check buffered bytes
+        // and closure after registration so a concurrent update cannot be lost.
+        *this.shared.reader_waker.lock().expect("mieru reader") = Some(cx.waker().clone());
+        let mut inbox = this.shared.inbox.lock().expect("mieru inbox");
+        if inbox.delivered < inbox.bytes.len() {
+            let remaining = &inbox.bytes[inbox.delivered..];
+            let n = buf.remaining().min(remaining.len());
+            buf.put_slice(&remaining[..n]);
+            inbox.delivered += n;
+            if inbox.delivered == inbox.bytes.len() {
                 inbox.bytes.clear();
                 inbox.delivered = 0;
             }
-            if this.eof_returned {
-                return Poll::Ready(Ok(()));
-            }
-            if let Some(result) = this.shared.closed.lock().expect("mieru closed").take() {
-                this.eof_returned = true;
-                return Poll::Ready(result.map(|()| ()));
-            }
-            return Poll::Pending;
+            this.shared.space.notify_one();
+            return Poll::Ready(Ok(()));
+        }
+        drop(inbox);
+        match this.shared.closed.lock().expect("mieru closed").as_mut() {
+            Some(result) => Poll::Ready(std::mem::replace(result, Ok(()))),
+            None => Poll::Pending,
         }
     }
 }
 
-fn socks_request(target: &Target) -> Vec<u8> {
-    let mut out = vec![5u8, 1, 0];
+#[derive(Clone, Copy)]
+enum SocksCommand {
+    Connect = 1,
+    Associate = 3,
+}
+
+fn socks_request(target: &Target, command: SocksCommand) -> Vec<u8> {
+    let mut out = vec![5, command as u8, 0];
     out.extend_from_slice(&super::SocksAddr::encode(target));
     out
 }
@@ -711,7 +743,12 @@ fn parse_socks_reply(bytes: &[u8]) -> io::Result<Option<usize>> {
     Ok(Some(len))
 }
 
-async fn dial_port(option: &MieruOutbound, port: u16, target: &Target) -> Result<Dialed, DialError> {
+async fn dial_port(
+    option: &MieruOutbound,
+    port: u16,
+    target: &Target,
+    command: SocksCommand,
+) -> Result<Dialed, DialError> {
     let socket = connect_tcp(&option.server, port).await?;
     let server = socket
         .peer_addr()
@@ -746,7 +783,7 @@ async fn dial_port(option: &MieruOutbound, port: u16, target: &Target) -> Result
         seq: 0,
         recv_seq: 0,
     };
-    let request = socks_request(target);
+    let request = socks_request(target, command);
     let open = writer.encode_session(OPEN_SESSION_REQUEST, 0, 0, &request);
     writer.seq = 1;
     writer
@@ -841,18 +878,18 @@ async fn dial_port(option: &MieruOutbound, port: u16, target: &Target) -> Result
             delivered: 0,
         }),
         closed: Mutex::new(None),
-        notify: Notify::new(),
+        reader_waker: Mutex::new(None),
+        space: Notify::new(),
         pending_active: AtomicBool::new(false),
     });
     let stream = MieruStream {
-        shared: shared.clone(),
+        reader: tokio::spawn(read_loop(read_half, shared.clone(), receiver, session_id)),
+        heartbeat: tokio::spawn(heartbeat(shared.clone())),
+        shared,
         pending: Vec::new(),
         pending_at: 0,
         shutdown_sent: false,
-        eof_returned: false,
     };
-    tokio::spawn(read_loop(read_half, Arc::clone(&shared), receiver, session_id));
-    tokio::spawn(heartbeat(shared));
     Ok(Dialed {
         setup: DialSetup::Fresh,
         stream: Box::new(stream) as BoxStream,
@@ -888,6 +925,21 @@ fn candidate_ports(option: &MieruOutbound) -> Vec<u16> {
 }
 
 pub async fn dial(option: &MieruOutbound, target: &Target) -> Result<Dialed, DialError> {
+    dial_with_command(option, target, SocksCommand::Connect).await
+}
+
+pub(super) async fn dial_udp(option: &MieruOutbound, target: &Target) -> Result<BoxStream, DialError> {
+    debug_assert!(option.udp);
+    dial_with_command(option, target, SocksCommand::Associate)
+        .await
+        .map(|dialed| dialed.stream)
+}
+
+async fn dial_with_command(
+    option: &MieruOutbound,
+    target: &Target,
+    command: SocksCommand,
+) -> Result<Dialed, DialError> {
     if option.transport != MieruTransport::Tcp {
         return Err(DialError::Chain(
             "mieru: only the TCP transport is implemented (transport: UDP is rejected at load)".into(),
@@ -899,7 +951,7 @@ pub async fn dial(option: &MieruOutbound, target: &Target) -> Result<Dialed, Dia
     }
     let mut last: Option<DialError> = None;
     for port in ports {
-        match dial_port(option, port, target).await {
+        match dial_port(option, port, target, command).await {
             Ok(mut dialed) => {
                 if last.is_some() {
                     dialed.setup = DialSetup::Unknown;
@@ -985,6 +1037,7 @@ mod tests {
             port,
             port_range: range,
             transport: MieruTransport::Tcp,
+            udp: false,
             username: crate::keys::Secret::new("u"),
             password: crate::keys::Secret::new("p"),
             dialer_proxy: None,

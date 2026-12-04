@@ -488,11 +488,15 @@ ShadowQUIC and masque alike), and sudoku `udp: true` implements the KIP
 remaining rust-only disagreements are named residuals: masque `network: h2`,
 `h3-l4proxy` and `ip-stack.mode: gvisor` (the latter needs the pinned
 `with_gvisor` build-tagged stack, `adapter/outbound/wireguard.go:164`), mieru
-`udp`/`multiplexing`/`traffic-pattern` (`adapter/outbound/mieru.go:88-99`,
-`:279-284`, `:287-289`, `:345-352`) and sudoku `http-mask-mode`
+`multiplexing`/`traffic-pattern` (`adapter/outbound/mieru.go:279-289,345-352`)
+and sudoku `http-mask-mode`
 (`transport/sudoku/obfs/httpmask/`). Each is registered in
 `rust-mapping.json` (`notImplemented`) and cited with its pinned source path in
 `evidence/t33-option-closure.{json,md}`.
+
+Mieru `udp: true` over the TCP carrier is verified with exact IPv4, IPv6
+and hosts-alias payloads through the mixed listener and Linux TUN.
+See [the Mieru UDP comparison](evidence/2026-12-05-mieru-udp.json).
 
 `runner.test.mjs` checks both files: every mapping entry must name an entry that exists in
 the pinned source, every `implemented`/`partial` claim must cite at least one test, every

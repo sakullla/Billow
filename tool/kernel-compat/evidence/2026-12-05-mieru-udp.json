@@ -1,0 +1,185 @@
+{
+  "date": "2026-12-05",
+  "platform": "Linux arm64, kernel 6.8.0-117-generic, separate client and peer network namespaces",
+  "binaries": {
+    "billow": {
+      "version": "0.1.17",
+      "base": "1f12701",
+      "profile": "release",
+      "features": [
+        "desktop-tun"
+      ],
+      "sha256": "d7f8c74979ce6111c45cf3f60cc830762467153644f39191993d07d74b72a242"
+    },
+    "mihomo": {
+      "version": "v1.19.34",
+      "mieru": "v3.39.0",
+      "sha256": "022da41e03ce70641a2f50c485b4f69ade8f1c7aeeece2cf1ec45c614a029441"
+    }
+  },
+  "fixture": {
+    "outbound": {
+      "type": "mieru",
+      "transport": "TCP",
+      "udp": true
+    },
+    "referencePeer": "Mihomo Mieru TCP listener at 192.0.2.2:19711",
+    "originPorts": {
+      "198.51.100.80": 19740,
+      "2001:db8:b::80": 19760
+    },
+    "tun": {
+      "device": "mierutun0",
+      "stack": "mixed",
+      "mtu": 1400,
+      "splitRoutes": [
+        "198.51.100.80/32",
+        "2001:db8:b::80/128"
+      ]
+    },
+    "payloadGeneration": "SHAKE-256 over UTF-8 <mixed|tun>/<zero-based index>, truncated to the specified length"
+  },
+  "checks": [
+    "The client checked exact echoed bytes and the reported source for each request. The origin checked exact bytes, destination, and that the sender was the peer namespace.",
+    "The SOCKS5 UDP association reused one peer-side UDP source port across both addresses and the hosts alias on each engine.",
+    "The operating system routed both destination addresses through the TUN interface while the engine was active. IPv4 and IPv6 routes and policy rules returned to baseline after exit."
+  ],
+  "linux": {
+    "mixed": {
+      "routeStateRestored": {
+        "billow": true,
+        "mihomo": true
+      },
+      "payloads": [
+        {
+          "destination": "198.51.100.80",
+          "source": "198.51.100.80",
+          "bytes": 29,
+          "sha256": "805588843a986e5932f75a50e1488b44c7a544dfd3c6505428786e531218836e",
+          "originObserved": {
+            "billow": {
+              "sourceIP": "198.51.100.80",
+              "sourcePort": 50642
+            },
+            "mihomo": {
+              "sourceIP": "198.51.100.80",
+              "sourcePort": 49851
+            }
+          }
+        },
+        {
+          "destination": "2001:db8:b::80",
+          "source": "2001:db8:b::80",
+          "bytes": 1300,
+          "sha256": "a64c945df4d4e08049dcb03c41258248f39f1b93894ba88bf3bccd7f6a5e8111",
+          "originObserved": {
+            "billow": {
+              "sourceIP": "2001:db8:b::80",
+              "sourcePort": 50642
+            },
+            "mihomo": {
+              "sourceIP": "2001:db8:b::80",
+              "sourcePort": 49851
+            }
+          }
+        },
+        {
+          "destination": "mieru-udp.invalid",
+          "source": "198.51.100.80",
+          "bytes": 16360,
+          "sha256": "8dab1ca5218d4ae3de8ea78dea40d865ee05c392c9a5ff1ef686f3528c2358f6",
+          "originObserved": {
+            "billow": {
+              "sourceIP": "198.51.100.80",
+              "sourcePort": 50642
+            },
+            "mihomo": {
+              "sourceIP": "198.51.100.80",
+              "sourcePort": 49851
+            }
+          }
+        }
+      ]
+    },
+    "tun": {
+      "routeStateRestored": {
+        "billow": true,
+        "mihomo": true
+      },
+      "payloads": [
+        {
+          "destination": "198.51.100.80",
+          "source": "198.51.100.80",
+          "bytes": 29,
+          "sha256": "dd4a556ab743b94bf4e8ac7d1048b89b1c9605a20e3260c9c241a71676c81e1c",
+          "originObserved": {
+            "billow": {
+              "sourceIP": "198.51.100.80",
+              "sourcePort": 54311
+            },
+            "mihomo": {
+              "sourceIP": "198.51.100.80",
+              "sourcePort": 44606
+            }
+          }
+        },
+        {
+          "destination": "2001:db8:b::80",
+          "source": "2001:db8:b::80",
+          "bytes": 1300,
+          "sha256": "b352ddf1072b9575735d0b80f38d86fd553f0239c9d2a8d7bd5731c3a11e121a",
+          "originObserved": {
+            "billow": {
+              "sourceIP": "2001:db8:b::80",
+              "sourcePort": 56247
+            },
+            "mihomo": {
+              "sourceIP": "2001:db8:b::80",
+              "sourcePort": 44606
+            }
+          }
+        },
+        {
+          "destination": "198.51.100.80",
+          "source": "198.51.100.80",
+          "bytes": 512,
+          "sha256": "1a94eefb6a3adbf798ca21ceef0f1091d2b0249cb24a8763f308f8aed00e97a2",
+          "originObserved": {
+            "billow": {
+              "sourceIP": "198.51.100.80",
+              "sourcePort": 33648
+            },
+            "mihomo": {
+              "sourceIP": "198.51.100.80",
+              "sourcePort": 54747
+            }
+          }
+        }
+      ]
+    }
+  },
+  "oversizeMixedIngress": {
+    "ipv4PayloadBytes": 33000,
+    "billow": {
+      "originBytes": 0,
+      "clientResult": "no reply within 5 s"
+    },
+    "mihomo": {
+      "originBytes": 16374,
+      "clientResult": "truncated echo"
+    },
+    "result": "No complete round trip with either client at this size."
+  },
+  "additionalChecks": {
+    "macosArm64": {
+      "kernelLibraryTestsPassed": 331,
+      "configTestsPassed": 1,
+      "pinnedMieruPeerTestsPassed": 5
+    },
+    "iosArm64": "cargo check with feature ios-vpn"
+  },
+  "pending": [
+    "Native Mieru UDP carrier, enabled multiplexing, custom traffic patterns and dialer-proxy for the Mieru server.",
+    "Windows, Android, macOS system TUN and iOS physical device runtime for this outbound."
+  ]
+}

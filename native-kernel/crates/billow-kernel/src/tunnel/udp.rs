@@ -107,6 +107,7 @@ async fn stream_association_task(
     let ip_only = match &proxy.protocol {
         Protocol::Vless(option) => option.packet_addr && !option.xudp,
         Protocol::Vmess(option) => option.packet_addr && !option.xudp,
+        Protocol::Mieru(_) => true,
         _ => false,
     };
     let mut resolved = None;

@@ -3618,9 +3618,10 @@ fn mieru_listener(port: u16) -> String {
 fn mieru_tcp_session_reaches_the_receiving_side_through_mihomo() {
     let port = free_port();
     let listeners = mieru_listener(port);
-    with_peer("mieru-tcp", &listeners, |sink, _mihomo, _| {
+    let rules = "NETWORK,udp,DIRECT\n  - MATCH,sink-http";
+    with_peer_rule("mieru-tcp", &listeners, rules, |sink, _mihomo, _| {
         let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: mieru, server: 127.0.0.1, port: {port}, transport: TCP, username: {MIERU_USER}, password: \"{MIERU_PASSWORD}\"}}\n"
+            "  - {{name: p0, type: mieru, server: 127.0.0.1, port: {port}, transport: TCP, udp: true, username: {MIERU_USER}, password: \"{MIERU_PASSWORD}\"}}\n"
         ));
         let marker = "marker-mieru-tcp-through-mihomo";
         let status = connect_while(
@@ -3630,6 +3631,15 @@ fn mieru_tcp_session_reaches_the_receiving_side_through_mihomo() {
             || expect_marker("mieru-tcp", sink, marker),
         );
         assert_eq!(status, "HTTP/1.1 200 Connection Established");
+        let (_control, relay) = udp_associate(running.proxy);
+        let first = UdpEcho::start();
+        let second = UdpEcho::start();
+        let large = vec![0x5c; 2048];
+        let marker = b"mieru-udp-first";
+        send_two_targets(relay, (([127, 0, 0, 1], first.port).into(), marker),
+            (([127, 0, 0, 1], second.port).into(), &large));
+        let first_source = first.source_of(marker).expect("first echo received the marker");
+        assert_eq!(second.source_of(&large), Some(first_source));
     });
 }
 

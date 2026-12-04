@@ -411,6 +411,7 @@ pub(crate) fn dialer_network(protocol: &Protocol, requested: NetworkKind) -> Net
         | Protocol::Anytls(_)
         | Protocol::Vless(_)
         | Protocol::TrustTunnel(_)
+        | Protocol::Mieru(_)
         | Protocol::Sudoku(_)
         | Protocol::Snell(_)
         | Protocol::GostRelay(_) => NetworkKind::Tcp,
@@ -1794,6 +1795,7 @@ pub(crate) fn addressed_uot(protocol: &Protocol) -> bool {
         Protocol::Anytls(option) => option.udp,
         Protocol::Shadowsocks(option) => option.udp && option.udp_over_tcp,
         Protocol::Tuic(option) => option.udp_over_stream,
+        Protocol::Mieru(option) => option.udp,
         _ => false,
     }
 }
@@ -1823,6 +1825,23 @@ pub(crate) async fn connect_addressed_uot(
                 .await?
                 .into_halves();
             Ok((UotReader::Tuic(reader), UotWriter::Tuic(writer)))
+        }
+        Protocol::Mieru(option) => {
+            super::refuse_chain(hops.get(1..).unwrap_or_default(), "mieru")?;
+            let stream = tokio::time::timeout(timeout, super::mieru::dial_udp(option, target))
+                .await
+                .map_err(|_| DialError::Timeout(timeout))??;
+            let (read, write) = tokio::io::split(stream);
+            Ok((
+                UotReader::Mieru(MieruUdpReader {
+                    read,
+                    packet: Vec::new(),
+                }),
+                UotWriter::Mieru(MieruUdpWriter {
+                    write,
+                    packet: Vec::new(),
+                }),
+            ))
         }
         _ => unreachable!("addressed_uot checked before dispatch"),
     }
@@ -1947,6 +1966,7 @@ pub enum UotWriter {
     Anytls(AnyUotWriter),
     SsUot(SsUotWriter),
     Tuic(TuicUotWriter),
+    Mieru(MieruUdpWriter),
     Vmess(super::vmess::VmessPacketWriter),
 }
 
@@ -1956,6 +1976,7 @@ impl UotWriter {
             UotWriter::Anytls(writer) => writer.send(target, payload).await,
             UotWriter::SsUot(writer) => writer.send(target, payload).await,
             UotWriter::Tuic(writer) => writer.send(target, payload).await,
+            UotWriter::Mieru(writer) => writer.send(target, payload).await,
             UotWriter::Vmess(writer) => writer.send(payload).await,
         }
     }
@@ -1966,6 +1987,7 @@ pub enum UotReader {
     Anytls(AnyUotReader),
     SsUot(SsUotReader),
     Tuic(TuicUotReader),
+    Mieru(MieruUdpReader),
     Vmess {
         reader: super::vmess::VmessPacketReader,
         /// Plain `command 2` carries no source address on replies; the pinned
@@ -1985,11 +2007,78 @@ impl UotReader {
             UotReader::Anytls(reader) => reader.read_frame(buffer).await,
             UotReader::SsUot(reader) => reader.read_frame(buffer).await,
             UotReader::Tuic(reader) => reader.read_frame(buffer).await,
+            UotReader::Mieru(reader) => reader.read_frame(buffer).await,
             UotReader::Vmess { reader, bound } => reader
                 .recv(buffer.space(MAX_DATAGRAM)?)
                 .await
                 .map(|read| read.map(|length| (bound.clone(), length))),
         }
+    }
+}
+
+/// Mieru v3 packet-over-stream carries the RFC 1928 UDP header inside a
+/// marked, length-prefixed frame. One association serves several destinations.
+pub struct MieruUdpWriter {
+    write: tokio::io::WriteHalf<BoxStream>,
+    packet: Vec<u8>,
+}
+
+impl MieruUdpWriter {
+    async fn send(&mut self, target: &Target, payload: &[u8]) -> io::Result<()> {
+        let header = reply_header(target);
+        let length = u16::try_from(header.len() + payload.len()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "UDP packet exceeds the Mieru frame size",
+            )
+        })?;
+        self.packet.clear();
+        self.packet.push(0);
+        self.packet.extend_from_slice(&length.to_be_bytes());
+        self.packet.extend_from_slice(&header);
+        self.packet.extend_from_slice(payload);
+        self.packet.push(0xff);
+        self.write.write_all(&self.packet).await?;
+        self.write.flush().await
+    }
+}
+
+pub struct MieruUdpReader {
+    read: tokio::io::ReadHalf<BoxStream>,
+    packet: Vec<u8>,
+}
+
+impl MieruUdpReader {
+    async fn read_frame<B: DatagramBuffer + ?Sized>(
+        &mut self,
+        buffer: &mut B,
+    ) -> io::Result<Option<(Target, usize)>> {
+        match self.read.read_u8().await {
+            Ok(0) => {}
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid Mieru UDP frame prefix",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        let length = self.read.read_u16().await? as usize;
+        self.read.read_exact(self.packet.space(length)?).await?;
+        if self.read.read_u8().await? != 0xff {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid Mieru UDP frame suffix",
+            ));
+        }
+        let packet = &self.packet[..length];
+        let reply = parse_datagram(packet).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid Mieru SOCKS5 UDP header")
+        })?;
+        let payload = &packet[reply.offset..];
+        buffer.space(payload.len())?.copy_from_slice(payload);
+        Ok(Some((reply.target, payload.len())))
     }
 }
 

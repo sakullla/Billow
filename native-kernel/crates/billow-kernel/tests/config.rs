@@ -2467,6 +2467,7 @@ fn mieru_options_are_strict() {
         "port-range: 2090-2099, transport: TCP, username: u, password: p".to_string(),
         "port: 2999, transport: TCP, username: u, password: p, handshake-mode: HANDSHAKE_NO_WAIT".to_string(),
         "port: 2999, transport: TCP, username: u, password: p, multiplexing: MULTIPLEXING_OFF".to_string(),
+        "port: 2999, transport: TCP, username: u, password: p, udp: true".to_string(),
     ] {
         let yaml = format!("proxies:\n  - {{name: m, type: mieru, server: x, {body}}}\nrules: ['MATCH,m']\n");
         load_config(&yaml, "t").unwrap_or_else(|e| panic!("{body}: {e}"));
@@ -2475,10 +2476,6 @@ fn mieru_options_are_strict() {
         (
             "port: 2999, transport: UDP, username: u, password: p",
             "transport' value 'UDP'",
-        ),
-        (
-            "port: 2999, transport: TCP, username: u, password: p, udp: true",
-            "option 'udp' is not implemented",
         ),
         (
             "port: 2999, transport: TCP, username: u, password: p, multiplexing: MULTIPLEXING_LOW",

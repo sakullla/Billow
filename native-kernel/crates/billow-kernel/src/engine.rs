@@ -2516,8 +2516,8 @@ fn preferred_udp_address(addrs: &[IpAddr], ip_version: IpVersion) -> Option<IpAd
 /// a literal is checked against the proxy's `ip-version`, and a name goes
 /// through the session `hosts` table and DNS runtime before the system
 /// resolver, with `ip-version` filtering/preference (pinned
-/// `resolveIPWithResolver`). Used for `trusttunnel`, whose `_udp2` record has
-/// no address-type field for a name.
+/// `resolveIPWithResolver`). Used by TrustTunnel and by Mieru's pinned UDP
+/// outbound, which resolves the destination before opening the association.
 pub(crate) async fn proxy_udp_destination(
     context: &SessionContext,
     ip_version: IpVersion,
@@ -4400,6 +4400,30 @@ async fn serve_udp_associate_inner(
                                 .await
                         }
                         protocol if outbound::udp::addressed_uot(protocol) => {
+                            let outgoing = if matches!(protocol, Protocol::Mieru(_)) {
+                                match udp
+                                    .resolve_peer(proxy_udp_destination(
+                                        context,
+                                        proxy.dialer.ip_version,
+                                        &outgoing.host,
+                                        ip,
+                                        outgoing.port,
+                                    ))
+                                    .await
+                                {
+                                    Ok(address) => outbound::Target {
+                                        host: address.ip().to_string(),
+                                        port: address.port(),
+                                    },
+                                    Err(error) => {
+                                        debug!(session = id, proxy = %proxy.name, "mieru UDP destination: {error}");
+                                        failed = true;
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                outgoing
+                            };
                             let key = outbound::udp::UotKey {
                                 proxy: proxy.name.clone(),
                                 target: None,

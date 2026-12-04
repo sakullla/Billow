@@ -225,7 +225,6 @@ const t10Enabled = [
 // booleans (`multiplexing: MULTIPLEXING_LOW`, `http-mask-mode: stream`) and
 // the generic `{enabled: true}` shape would be a YAML type error.
 const t13Enabled = [
-  ['mieru', 'udp', 'udp: true'],
   ['mieru', 'multiplexing', 'multiplexing: MULTIPLEXING_LOW'],
   ['mieru', 'traffic-pattern', 'traffic-pattern: AbCd'],
   // sudoku: `multiplex: on` is implemented (session mux) and T33 added the UoT
@@ -703,6 +702,7 @@ for (const [type, key, base, option] of [
   ['masque', 'bbr-profile', bases.masque.off, 'bbr-profile: standard'],
   ['masque', 'congestion-controller:bbr_meta_v1', bases.masque.off, 'congestion-controller: bbr_meta_v1'],
   ['sudoku', 'udp', bases.sudoku.off, 'udp: true'],
+  ['mieru', 'udp', bases.mieru.off, 'udp: true'],
 ]) {
   implemented.push({ type, key, base, option })
 }

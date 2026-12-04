@@ -1238,12 +1238,13 @@
     },
     "mieru": {
       "status": "partial",
-      "reason": "TCP single sessions are implemented and the shared stream dialer applies `tfo`/`mptcp`/`interface-name`/`routing-mark`/`ip-version` (T28); the UDP transport, `udp: true` (UDP associate), the multiplexing levels and `traffic-pattern` are rejected at load with the reason recorded (T13 scope)",
+      "reason": "TCP single sessions and SOCKS5 UDP ASSOCIATE over `transport: TCP` use the shared stream dialer. The UDP path carries a SOCKS5 datagram inside the pinned packet-over-stream frame and resolves names through the configured session DNS before dispatch. The stream wakes readers on incoming data, bounds queued receive data and stops its internal tasks on drop. The native UDP transport, enabled multiplexing levels and traffic-pattern are rejected at load.",
       "options": [
         "server",
         "port",
         "port-range",
         "transport",
+        "udp",
         "username",
         "password",
         "multiplexing",
@@ -1255,12 +1256,12 @@
         "routing-mark",
         "ip-version"
       ],
-      "udp": "not implemented: `udp: true` (the UDP-associate wrapper) is rejected; TCP sessions only",
+      "udp": "`udp: true` with `transport: TCP` opens a UDP association. The SOCKS5 UDP source address and payload survive the packet-over-stream framing. One mixed-listener association serves multiple targets. The device path uses the shared framed UDP reader and writer.",
       "notImplemented": [
         "transport: UDP",
-        "udp: true",
         "multiplexing: MULTIPLEXING_LOW/MIDDLE/HIGH",
-        "traffic-pattern"
+        "traffic-pattern",
+        "Mieru server connections through a dialer-proxy hop"
       ],
       "notes": [
         "the mieru module is GPL-3.0, so the client is an independent implementation of docs/protocol.md (PBKDF2-SHA256 time salt, XChaCha20-Poly1305 implicit nonce with the user hint, 32-byte metadata, session/data segments, one TCP session per underlay); no mieru code is vendored or linked",
@@ -1268,6 +1269,7 @@
         "port-range picks a random member per dial (up to four tries) because any port in the range is a valid server endpoint"
       ],
       "evidence": [
+        "tool/kernel-compat/evidence/2026-12-05-mieru-udp.json",
         "tests/mihomo_peers.rs::mieru_tcp_session_reaches_the_receiving_side_through_mihomo",
         "tests/mihomo_peers.rs::mieru_port_range_session_reaches_the_receiving_side_through_mihomo",
         "tests/mihomo_peers.rs::mieru_wrong_password_never_reaches_the_sink",

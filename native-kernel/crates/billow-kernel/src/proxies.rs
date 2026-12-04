@@ -535,6 +535,7 @@ pub struct MieruOutbound {
     pub transport: MieruTransport,
     pub username: Secret,
     pub password: Secret,
+    pub udp: bool,
     pub dialer_proxy: Option<String>,
 }
 
@@ -1644,6 +1645,7 @@ impl Proxy {
             Protocol::GostRelay(p) => p.udp,
             Protocol::TrustTunnel(p) => p.udp,
             Protocol::Masque(p) => p.udp,
+            Protocol::Mieru(p) => p.udp,
             // Hysteria2 enables UDP unconditionally in the pinned outbound
             // (`UDP: true`); the option has no `udp` field, so a config's
             // `udp: true` is a tolerated no-op and `udp: false` is ignored.
@@ -4681,11 +4683,7 @@ fn finish_mieru(
     };
     let username = entry.required_string("username")?;
     let password = entry.required_string("password")?;
-    if entry.bool("udp")?.unwrap_or(false) {
-        return Err(entry.unsupported(
-            "option 'udp' is not implemented for mieru: the UDP associate wrapper is not ported",
-        ));
-    }
+    let udp = entry.bool("udp")?.unwrap_or(false);
     if let Some(multiplexing) = entry.string("multiplexing")?.filter(|v| !v.is_empty()) {
         match multiplexing.as_str() {
             "MULTIPLEXING_DEFAULT" | "MULTIPLEXING_OFF" => {}
@@ -4743,6 +4741,7 @@ fn finish_mieru(
         transport,
         username: Secret::new(username),
         password: Secret::new(password),
+        udp,
         dialer_proxy,
     })
 }
