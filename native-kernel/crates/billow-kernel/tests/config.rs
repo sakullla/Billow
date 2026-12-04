@@ -703,6 +703,17 @@ fn validates_modes_and_levels() {
         "{}",
         err_tag("[unclosed")
     );
+
+    let custom_global = "mode: global\nproxy-groups: [{name: GLOBAL, type: select, proxies: [COMPATIBLE]}]\nrules: ['MATCH,GLOBAL']\n";
+    let config = load_config(custom_global, "test.yaml").unwrap().config;
+    assert_eq!(config.proxy_groups.len(), 1);
+    assert_eq!(config.proxy_groups[0].proxies, ["COMPATIBLE"]);
+    assert_eq!(config.rules[0].action, Action::Group(0));
+    assert_eq!(config.outbound_name("COMPATIBLE"), Some(Action::Compatible));
+    assert!(err_tag("proxy-groups: [{name: GLOBAL, type: select, proxies: [GLOBAL]}]")
+        .contains("loop detected"));
+    assert!(err_tag("proxy-providers: {default: {type: inline, payload: []}}")
+        .contains("reserved"));
 }
 
 #[test]

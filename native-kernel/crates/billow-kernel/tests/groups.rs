@@ -1641,13 +1641,13 @@ async fn exclude_type_compares_the_pinned_adapter_name() {
             http_proxy_line("node-a", node.port),
             format!("  - {{name: socks-a, type: socks5, server: 127.0.0.1, port: {}}}\n", free_port())
         ),
-        "  - {name: SEL, type: select, proxies: [node-a, socks-a], exclude-type: 'Http'}\n",
+        "  - {name: SEL, type: select, proxies: [node-a, socks-a, DIRECT, COMPATIBLE], exclude-type: 'Http|Compatible'}\n",
         "  - MATCH,SEL\n",
     );
     let dir = temp_dir("exclude-type");
     let (mut kernel, _) = start(&yaml, &dir, None);
     let status = kernel.groups().group_status("SEL").expect("status");
-    assert_eq!(status.all, ["socks-a"], "pinned compares 'Socks5'/'Http'");
+    assert_eq!(status.all, ["socks-a", "DIRECT"]);
     // Selection is now the socks member; the rule still resolves.
     let _ = connect_through(&kernel, format!("127.0.0.1:{}", echo.port).parse().unwrap()).await;
     assert_eq!(node.connections.load(Ordering::Relaxed), 0);

@@ -526,7 +526,7 @@ pub(crate) fn prepare_for<'a>(
         .collect();
     for input in &inputs {
         if let Some(proxy) = input.route() {
-            if route::action(config, proxy).is_none() {
+            if config.outbound_name(proxy).is_none() {
                 let (kind, name) = match input {
                     ProviderInput::Rule(p) => ("rule", &p.name),
                     ProviderInput::Proxy(p) => ("proxy", &p.name),

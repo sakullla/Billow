@@ -290,7 +290,7 @@ const rejectedPolicies = new Set(['REJECT', 'REJECT-DROP', 'PASS', 'PASS-RULE'])
 
 function connectionRoute(row: ConnectionRow): Exclude<RouteFilter, 'all'> {
   const exit = (row.chains[0] ?? row.outbound ?? '').toUpperCase()
-  if (exit === 'DIRECT') return 'direct'
+  if (exit === 'DIRECT' || exit === 'COMPATIBLE') return 'direct'
   return rejectedPolicies.has(exit) ? 'reject' : 'proxy'
 }
 

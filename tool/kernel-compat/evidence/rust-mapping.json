@@ -74,10 +74,12 @@
       ]
     },
     "mode": {
-      "status": "partial",
-      "reason": "only 'rule'; global/direct are rejected",
+      "status": "implemented",
+      "reason": "rule, global and direct modes load and switch live. Global mode dials the configured or automatic GLOBAL group's selected outbound. In rule mode disable-udp skips an ordinary group for UDP rules. Global dispatch dials the selected adapter without that rule check. Native Smart continues to check its own UDP restrictions.",
       "evidence": [
-        "tests/config.rs"
+        "tests/config.rs::validates_modes_and_levels",
+        "tests/controller.rs::compatible_provider_nodes_and_healthchecks_resolve_members",
+        "tool/kernel-compat/evidence/2026-12-04-custom-global.json"
       ]
     },
     "log-level": {
@@ -2401,7 +2403,7 @@
       },
       "/providers/proxies": {
         "status": "implemented",
-        "reason": "real providers plus Compatible group/default entries; update failure keeps the old snapshot; Compatible providers resolve member nodes and healthchecks through the group member list / all adapters",
+        "reason": "real providers plus each group's inline Compatible provider and the reserved default provider. The default provider uses configuration order and includes a custom GLOBAL when declared. Node detail and healthcheck require actual provider membership. Failed updates preserve the previous snapshot.",
         "evidence": [
           "tests/controller.rs::provider_update_failure_keeps_the_old_snapshot",
           "tests/controller.rs::compatible_provider_nodes_and_healthchecks_resolve_members"
@@ -2494,7 +2496,6 @@
       "PUT /configs can rebind TCP/TLS listeners, but control Unix socket and Windows pipe address changes require a restart. Moving a listener onto an overlapping live socket can fail while preparing its replacement.",
       "TUN PATCH supports only settings the desktop runner can apply. GET reports the effective Linux policy table and priority defaults (2022 and 9000); stack names remain compatibility labels for the Billow userspace stack.",
       "GET /configs reports only fields this kernel honours; pinned General keys with no equivalent (routing-mark, sniffing) are omitted rather than fabricated.",
-      "The /proxies map omits pinned's GLOBAL/PASS/COMPATIBLE builtins; the kernel's routing has no such adapters.",
       "Rule hit statistics (`extra` in /rules) are not tracked.",
       "external-controller-tls advertises http/1.1 only and serves HTTP/1.1 only; pinned also offers h2 and serves it through Go's http server.",
       "A control listener that cannot bind is logged and skipped without failing kernel start (pinned behaviour); the mixed inbound and the other control listeners keep running.",

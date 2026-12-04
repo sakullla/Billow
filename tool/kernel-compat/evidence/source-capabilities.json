@@ -235,10 +235,12 @@
       },
       "nested": null,
       "rustMapping": {
-        "status": "partial",
-        "reason": "only 'rule'; global/direct are rejected",
+        "status": "implemented",
+        "reason": "rule, global and direct modes load and switch live. Global mode dials the configured or automatic GLOBAL group's selected outbound. In rule mode disable-udp skips an ordinary group for UDP rules. Global dispatch dials the selected adapter without that rule check. Native Smart continues to check its own UDP restrictions.",
         "evidence": [
-          "tests/config.rs"
+          "tests/config.rs::validates_modes_and_levels",
+          "tests/controller.rs::compatible_provider_nodes_and_healthchecks_resolve_members",
+          "tool/kernel-compat/evidence/2026-12-04-custom-global.json"
         ]
       }
     },
@@ -14283,8 +14285,8 @@
     "note": "rustMapping on each entry comes from that file; partial entries name the options they reject, unimplemented entries are rejected at load time and are never compatible."
   },
   "coverage": {
-    "mapped": 68,
-    "partial": 41,
+    "mapped": 69,
+    "partial": 40,
     "unimplemented": 46,
     "total": 155,
     "note": "mapped counts only entries the Rust kernel implements and tests observe; partial and unimplemented entries are not compatibility claims."

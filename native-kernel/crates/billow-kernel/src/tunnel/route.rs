@@ -103,7 +103,7 @@ pub(super) async fn decide_udp(
         _ if candidate.selected.proxy_protocol().is_some_and(Protocol::closes_stream) => {
             Some(format!("group member: {}", candidate.leaf))
         }
-        _ if session.runtime.groups.path_disables_udp(&candidate.path) => {
+        _ if rule.matched_rule() && session.runtime.groups.path_disables_udp(&candidate.path) => {
             Some(format!("group {} sets disable-udp", candidate.path.join("->")))
         }
         _ => None,

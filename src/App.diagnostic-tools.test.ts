@@ -93,8 +93,8 @@ describe('Diagnostic tools polish (R1–R5)', () => {
           host: 'mirrors.tuna.tsinghua.edu.cn',
           network: 'udp',
           process: '/usr/bin/chrome',
-          chains: ['DIRECT'],
-          outbound: 'DIRECT',
+          chains: ['COMPATIBLE'],
+          outbound: 'COMPATIBLE',
           rule: 'DOMAIN-SUFFIX',
           rule_payload: 'tsinghua.edu.cn',
         }),
@@ -135,6 +135,11 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       const rejectedRows = rejected.map((row) => row.text()).join(' ')
       expect(rejectedRows).toContain('ads.tracker.example')
       expect(rejectedRows).toContain('blocked.example')
+
+      await wrapper.find('[data-testid="connection-route-filter"] [data-value="direct"]').trigger('click')
+      await settle(40)
+      expect(wrapper.find('[data-testid="connection-match-count"]').text()).toBe('1/4')
+      expect(wrapper.find('[data-testid="connection-row"]').text()).toContain('mirrors.tuna.tsinghua.edu.cn')
 
       // Reset clears route filter.
       await wrapper.find('[data-testid="reset-connection-toolbar"]').trigger('click')

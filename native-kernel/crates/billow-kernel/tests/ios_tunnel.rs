@@ -985,6 +985,13 @@ async fn ipv6_udp_datagrams_cross_the_tunnel_in_both_directions() {
 #[tokio::test(flavor = "multi_thread")]
 async fn named_direct_udp_crosses_the_tunnel_after_rematch() {
     verify_udp_echo(&rematch_config(), DEVICE_IP, "127.0.0.1:0").await;
+    verify_udp_echo(
+        "mode: global\n\
+         proxy-groups: [{name: GLOBAL, type: select, proxies: [COMPATIBLE], disable-udp: true}]\n\
+         rules: ['MATCH,REJECT']\n",
+        DEVICE_IP,
+        "127.0.0.1:0",
+    ).await;
 
     let blocked = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let target = blocked.local_addr().unwrap();

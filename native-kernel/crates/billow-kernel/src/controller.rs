@@ -1324,17 +1324,15 @@ impl Route {
             Route::ProxyProviderHealth(name) => {
                 let runtime = core.runtime.snapshot();
                 if runtime.providers.proxy_provider(name).is_none() {
-                    if let Some(_status) = runtime.groups.group_status(name) {
-                        // Compatible providers probe their members in the
-                        // background and answer 204 immediately, like pinned.
+                    if name == "default" {
+                        return Response::empty(204, "No Content");
+                    }
+                    if runtime.groups.compatible_provider_group(name).is_some() {
                         let groups = runtime.groups.clone();
                         let name = name.clone();
                         tokio::spawn(async move {
-                            let _ = groups.probe_group_named(&name).await;
+                            groups.probe_compatible_provider(&name).await;
                         });
-                        return Response::empty(204, "No Content");
-                    }
-                    if name == "default" {
                         return Response::empty(204, "No Content");
                     }
                     return Response::message(404, "Not Found", "Resource not found");
@@ -1935,11 +1933,7 @@ fn group_json(
         "smart" => "Smart",
         other => other,
     };
-    let definition = runtime
-        .config
-        .proxy_groups
-        .iter()
-        .find(|group| group.name == status.name);
+    let definition = runtime.groups.group_definition(&status.name);
     let udp = definition.map(|group| !group.disable_udp).unwrap_or(true);
     let mut object = adapter_fields(&status.name, group_type, udp, None, None, false);
     if let Some(reference) = runtime.groups.adapter_ref(&status.name) {
@@ -1986,7 +1980,7 @@ fn group_json(
 
 fn proxies_map(runtime: &crate::engine::RuntimeSnapshot) -> Map<String, Value> {
     let mut map = Map::new();
-    for name in ["DIRECT", "REJECT", "REJECT-DROP"] {
+    for name in ["DIRECT", "REJECT", "REJECT-DROP", "COMPATIBLE"] {
         map.insert(name.to_string(), builtin_json(runtime, name));
     }
     for name in ["PASS", "PASS-RULE"] {
@@ -2008,10 +2002,10 @@ fn builtin_json(runtime: &crate::engine::RuntimeSnapshot, name: &str) -> Value {
         "DIRECT" => "Direct",
         "REJECT" => "Reject",
         "REJECT-DROP" => "RejectDrop",
+        "COMPATIBLE" => "Compatible",
         _ => "Direct",
     };
-    let label = if name == "COMPATIBLE" { "DIRECT" } else { name };
-    let mut object = adapter_fields(label, kind, true, None, None, true);
+    let mut object = adapter_fields(name, kind, true, None, None, true);
     apply_probe_history(&mut object, runtime.groups.builtin_probe_history(name));
     Value::Object(object)
 }
@@ -2026,8 +2020,8 @@ fn proxy_value(runtime: &crate::engine::RuntimeSnapshot, name: &str) -> Option<V
     if let Some(status) = runtime.groups.group_status(name) {
         return Some(group_json(runtime, &status));
     }
-    if let Some(proxy) = runtime.config.proxies.iter().find(|proxy| proxy.name == name) {
-        return Some(proxy_json(proxy, None));
+    if let Some(crate::groups::MemberRef::Proxy(proxy)) = runtime.groups.adapter_ref(name) {
+        return Some(proxy_json(&proxy, None));
     }
     None
 }
@@ -2115,75 +2109,48 @@ fn proxy_provider_value(
             "updatedAt": system_time_rfc3339(runtime.providers.last_proxy_check(provider, snapshot.updated_at)),
         }));
     }
-    if let Some(status) = runtime.groups.group_status(provider) {
-        let mut nodes = Vec::new();
-        for name in &status.all {
-            if let Some(value) = proxy_value(runtime, name) {
-                nodes.push(value);
-            }
-        }
-        let test_url = if status.test_url == crate::config::DEFAULT_TEST_URL {
-            String::new()
-        } else {
-            status.test_url.clone()
-        };
-        return Some(json!({
-            "name": provider,
-            "type": "Proxy",
-            "vehicleType": "Compatible",
-            "proxies": nodes,
-            "testUrl": test_url,
-            "expectedStatus": status.expected_status,
-            "updatedAt": system_time_rfc3339(SystemTime::UNIX_EPOCH),
-        }));
-    }
     if provider == "default" {
-        let mut nodes = Vec::new();
-        for name in ["DIRECT", "REJECT", "REJECT-DROP"] {
-            nodes.push(builtin_json(runtime, name));
-        }
-        for proxy in &runtime.config.proxies {
-            nodes.push(proxy_json(proxy, None));
-        }
-        for status in runtime.groups.snapshot() {
-            nodes.push(group_json(runtime, &status));
-        }
-        return Some(json!({
-            "name": "default",
-            "type": "Proxy",
-            "vehicleType": "Compatible",
-            "proxies": nodes,
-            "testUrl": "",
-            "expectedStatus": "*",
-            "updatedAt": system_time_rfc3339(SystemTime::UNIX_EPOCH),
-        }));
+        let builtins = crate::config::DEFAULT_PROXY_PROVIDER_BUILTINS.into_iter()
+            .map(|name| builtin_json(runtime, name));
+        let proxies = runtime.config.proxies.iter().map(|proxy| proxy_json(proxy, None));
+        let groups = runtime.config.proxy_groups.iter().filter(|group| !group.synthetic)
+            .filter_map(|group| runtime.groups.group_status(&group.name))
+            .map(|status| group_json(runtime, &status));
+        let nodes = builtins.chain(proxies).chain(groups).collect();
+        return Some(compatible_provider_json(provider, nodes, "", "*"));
     }
-    None
+    let group = runtime.groups.compatible_provider_group(provider)?;
+    let nodes = group.proxies.iter().filter_map(|name| proxy_value(runtime, name)).collect();
+    Some(compatible_provider_json(provider, nodes, &group.url, &group.expected_status.as_spec()))
+}
+
+fn compatible_provider_json(name: &str, nodes: Vec<Value>, url: &str, expected_status: &str) -> Value {
+    json!({
+        "name": name,
+        "type": "Proxy",
+        "vehicleType": "Compatible",
+        "proxies": nodes,
+        "testUrl": url,
+        "expectedStatus": expected_status,
+        "updatedAt": "0001-01-01T00:00:00Z",
+    })
 }
 
 fn provider_is_compatible(runtime: &crate::engine::RuntimeSnapshot, provider: &str) -> bool {
-    provider == "default" || runtime.groups.group_status(provider).is_some()
+    provider == "default" || runtime.groups.compatible_provider_group(provider).is_some()
 }
 
-/// Whether a Compatible provider (a group or the reserved `default`) exposes
-/// `name` as one of its adapters. Pinned registers the reserved `default`
-/// provider over every proxy/group and each group's explicit `proxies:` list
-/// as its own Compatible provider, so `/providers/proxies/<group>/<node>` and
-/// `<node>/healthcheck` resolve members through it.
 fn compatible_provider_has_node(
     runtime: &crate::engine::RuntimeSnapshot,
     provider: &str,
     name: &str,
 ) -> bool {
-    if let Some(status) = runtime.groups.group_status(provider) {
-        return status.all.iter().any(|member| member == name);
-    }
     if provider == "default" {
-        return matches!(name, "DIRECT" | "COMPATIBLE" | "REJECT" | "REJECT-DROP")
-            || runtime.config.proxies.iter().any(|proxy| proxy.name == name)
-            || runtime.groups.group_status(name).is_some();
+        return crate::config::default_proxy_provider_names(&runtime.config.proxies, &runtime.config.proxy_groups)
+            .any(|member| member == name);
     }
-    false
+    runtime.groups.compatible_provider_group(provider)
+        .is_some_and(|group| group.proxies.iter().any(|member| member == name))
 }
 
 fn proxy_providers_map(runtime: &crate::engine::RuntimeSnapshot) -> Map<String, Value> {
@@ -2193,9 +2160,12 @@ fn proxy_providers_map(runtime: &crate::engine::RuntimeSnapshot) -> Map<String, 
             map.insert(provider.to_string(), value);
         }
     }
-    for status in runtime.groups.snapshot() {
-        if let Some(value) = proxy_provider_value(runtime, &status.name) {
-            map.insert(status.name.clone(), value);
+    for group in &runtime.config.proxy_groups {
+        if group.synthetic || group.proxies.is_empty() || group.name == "default" {
+            continue;
+        }
+        if let Some(value) = proxy_provider_value(runtime, &group.name) {
+            map.insert(group.name.clone(), value);
         }
     }
     if let Some(value) = proxy_provider_value(runtime, "default") {
@@ -2544,7 +2514,7 @@ async fn measure_delay(
     };
     let target = Target::new(&host, host.parse().ok()).with_port(port);
     let selected = match node {
-        MemberRef::Builtin(Builtin::Direct) => Selected::Direct,
+        MemberRef::Builtin(Builtin::Direct | Builtin::Compatible) => Selected::Direct,
         MemberRef::Builtin(Builtin::Reject) => Selected::Reject,
         MemberRef::Builtin(Builtin::RejectDrop) => Selected::RejectDrop,
         MemberRef::Proxy(proxy) => Selected::Proxy {

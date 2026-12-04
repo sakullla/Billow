@@ -315,6 +315,8 @@ fn auth_routes_and_config_shapes_match_the_pinned_api() {
     assert_eq!(proxies["n2"]["type"], "Http");
     // Provider nodes stay under /providers/proxies, like pinned `tunnel.Proxies`.
     assert!(proxies.get("pn1").is_none());
+    assert_eq!(proxies["COMPATIBLE"]["type"], "Compatible");
+    assert_eq!(proxies["COMPATIBLE"]["name"], "COMPATIBLE");
     assert!(proxies["Sel"].get("id").is_none());
     assert!(proxies["n1"].get("id").is_some());
 
@@ -326,6 +328,15 @@ fn auth_routes_and_config_shapes_match_the_pinned_api() {
     assert_eq!(providers["pp"]["proxies"][0]["name"], "pn1");
     assert_eq!(providers["Sel"]["vehicleType"], "Compatible");
     assert_eq!(providers["default"]["vehicleType"], "Compatible");
+    assert!(providers.get("GLOBAL").is_none());
+    let ordered = |value: &serde_json::Value| value["proxies"].as_array().unwrap()
+        .iter().map(|node| node["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    let default_nodes = ordered(&providers["default"]);
+    assert_eq!(default_nodes, ["DIRECT", "REJECT", "n1", "n2", "Sel", "Fast"]);
+    assert_eq!(proxies["GLOBAL"]["all"], serde_json::json!(default_nodes));
+    for path in ["/providers/proxies/GLOBAL", "/providers/proxies/default/GLOBAL", "/providers/proxies/default/COMPATIBLE", "/providers/proxies/default/REJECT-DROP"] {
+        assert_eq!(harness.authed("GET", path, "", skill).status, 404, "{path}");
+    }
     let response = harness.authed("GET", "/providers/rules", "", skill);
     let rules = &response.json()["providers"];
     assert_eq!(rules["rp"]["behavior"], "Classical");
@@ -2549,7 +2560,22 @@ fn compatible_provider_nodes_and_healthchecks_resolve_members() {
         }
     });
     let harness = Harness::start(&format!(
-        "mixed-port: {}\nexternal-controller: 127.0.0.1:0\nsecret: {SECRET}\nproxies:\n  - {{name: n1, type: socks5, server: 127.0.0.1, port: 1}}\nproxy-groups:\n  - {{name: Sel, type: select, proxies: [n1, DIRECT]}}\nrules:\n  - MATCH,Sel\n",
+        r#"mixed-port: {}
+external-controller: 127.0.0.1:0
+secret: {SECRET}
+mode: global
+proxies:
+  - {{name: n1, type: socks5, server: 127.0.0.1, port: 1}}
+proxy-providers:
+  Sub:
+    type: inline
+    payload: [{{name: FromSub, type: direct}}]
+proxy-groups:
+  - {{name: GLOBAL, type: select, proxies: [COMPATIBLE, REJECT, Sel], use: [Sub], default-selected: REJECT}}
+  - {{name: Sel, type: select, proxies: [n1, DIRECT]}}
+  - {{name: OnlySub, type: select, use: [Sub]}}
+rules: ['MATCH,COMPATIBLE']
+"#,
         free_port()
     ));
 
@@ -2579,6 +2605,40 @@ fn compatible_provider_nodes_and_healthchecks_resolve_members() {
         assert!(response.json()["delay"].is_u64());
     }
     responder.join().unwrap();
+
+    let global = harness.authed("GET", "/proxies/GLOBAL", "", SECRET).json();
+    assert_eq!(global["all"], serde_json::json!(["COMPATIBLE", "REJECT", "Sel", "FromSub"]));
+    assert_eq!(global["now"], "REJECT");
+    let providers = harness.authed("GET", "/providers/proxies", "", SECRET).json();
+    let names = |provider: &str| providers["providers"][provider]["proxies"].as_array().unwrap()
+        .iter().map(|node| node["name"].as_str().unwrap()).collect::<Vec<_>>();
+    assert_eq!(names("GLOBAL"), ["COMPATIBLE", "REJECT", "Sel"]);
+    assert_eq!(names("default"), ["DIRECT", "REJECT", "n1", "GLOBAL", "Sel", "OnlySub"]);
+    assert!(providers["providers"].get("OnlySub").is_none());
+    assert_eq!(harness.authed("GET", "/providers/proxies/GLOBAL/FromSub", "", SECRET).status, 404);
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let receipts = Arc::new(AtomicUsize::new(0));
+    let origin_receipts = receipts.clone();
+    let origin = ReloadHttpFixture::start(move |_| {
+        origin_receipts.fetch_add(1, Ordering::Relaxed);
+        "global-route".to_owned()
+    });
+    let send = || request(
+        harness.kernel.listen_addr(), "GET", &format!("http://{}/marker", origin.addr), &[], "",
+    );
+    assert_eq!(send().status, 502);
+    assert_eq!(receipts.load(Ordering::Relaxed), 0);
+    let choose = |node: &str| {
+        let body = serde_json::json!({ "name": node }).to_string();
+        assert_eq!(harness.authed("PUT", "/proxies/GLOBAL", &body, SECRET).status, 204);
+    };
+    choose("COMPATIBLE");
+    assert_eq!(send().body, "global-route");
+    choose("REJECT");
+    assert_eq!(harness.authed("PATCH", "/configs", r#"{ "mode": "rule" }"#, SECRET).status, 204);
+    assert_eq!(send().body, "global-route");
+    assert_eq!(receipts.load(Ordering::Relaxed), 2);
 }
 
 /// `external-controller: ":PORT"` is a hostless listen (pinned

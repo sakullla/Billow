@@ -148,6 +148,10 @@ pub struct RuleMatch {
 }
 
 impl RuleMatch {
+    pub(crate) fn matched_rule(&self) -> bool {
+        self.index != usize::MAX
+    }
+
     /// `DOMAIN-SUFFIX,x -> s1`; proxy names are resolved through the config.
     pub fn label(&self, config: &Config) -> String {
         format!(

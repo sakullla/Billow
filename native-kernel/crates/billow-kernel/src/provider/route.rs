@@ -7,7 +7,6 @@ use tokio::runtime::Handle;
 use tokio::sync::watch;
 
 use super::{Transfer, Url};
-use crate::config::{Action, Config};
 use crate::engine::ProviderRouting;
 use crate::outbound::{self, BoxStream};
 
@@ -16,15 +15,6 @@ pub(crate) struct Router {
     routing: ProviderRouting,
     handle: Handle,
     stop: watch::Receiver<bool>,
-}
-
-pub(super) fn action(config: &Config, name: &str) -> Option<Action> {
-    match name {
-        "DIRECT" | "COMPATIBLE" => Some(Action::Direct),
-        "REJECT" => Some(Action::Reject),
-        "REJECT-DROP" => Some(Action::RejectDrop),
-        _ => config.outbound_name(name),
-    }
 }
 
 pub(super) fn blocking<T: Send>(
@@ -57,7 +47,7 @@ impl Router {
         tls: &outbound::tls::ClientTls,
         transfer: Option<&Transfer>,
     ) -> Result<RoutedStream, String> {
-        let action = proxy.map(|proxy| action(&self.routing.config, proxy)
+        let action = proxy.map(|proxy| self.routing.config.outbound_name(proxy)
             .ok_or_else(|| format!("provider route '{proxy}' not found"))).transpose()?;
         let mut stop = self.stop.clone();
         let mut cancel = transfer.map(Transfer::subscribe);

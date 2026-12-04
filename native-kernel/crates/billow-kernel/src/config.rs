@@ -121,7 +121,7 @@ pub const SUPPORTED_RULE_TYPES: &[&str] = &[
     "MATCH",
 ];
 /// Outbound names understood by the first slice.
-pub const SUPPORTED_OUTBOUNDS: &[&str] = &["DIRECT", "REJECT", "REJECT-DROP", "PASS", "PASS-RULE"];
+pub const SUPPORTED_OUTBOUNDS: &[&str] = &["DIRECT", "REJECT", "REJECT-DROP", "COMPATIBLE", "PASS", "PASS-RULE"];
 
 /// Mihomo leaves each unspecified standard listener disabled.
 pub const DEFAULT_PORT: u16 = 0;
@@ -446,6 +446,7 @@ impl fmt::Display for Matcher {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Direct,
+    Compatible,
     Reject,
     /// `REJECT-DROP`: close without sending an inbound failure reply.
     RejectDrop,
@@ -461,9 +462,22 @@ pub enum Action {
 }
 
 impl Action {
+    fn from_builtin(name: &str) -> Option<Self> {
+        Some(match name {
+            "DIRECT" => Self::Direct,
+            "COMPATIBLE" => Self::Compatible,
+            "REJECT" => Self::Reject,
+            "REJECT-DROP" => Self::RejectDrop,
+            "PASS" => Self::Pass,
+            "PASS-RULE" => Self::PassRule,
+            _ => return None,
+        })
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Action::Direct => "DIRECT",
+            Action::Compatible => "COMPATIBLE",
             Action::Reject => "REJECT",
             Action::RejectDrop => "REJECT-DROP",
             Action::Pass => "PASS",
@@ -716,6 +730,8 @@ pub(crate) enum FallbackOrigin {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProxyGroup {
     pub name: String,
+    /// The automatically created GLOBAL selector uses the default provider.
+    pub(crate) synthetic: bool,
     pub kind: GroupKind,
     /// `proxies` in declaration order (includes the include-all expansion).
     pub proxies: Vec<String>,
@@ -752,6 +768,18 @@ pub struct ProxyGroup {
     pub icon: String,
     pub empty_fallback: EmptyFallback,
     pub(crate) fallback_origin: FallbackOrigin,
+}
+
+pub(crate) const DEFAULT_PROXY_PROVIDER_BUILTINS: [&str; 2] = ["DIRECT", "REJECT"];
+
+/// The reserved default provider preserves the original configuration order.
+pub(crate) fn default_proxy_provider_names<'a>(
+    proxies: &'a [crate::proxies::Proxy],
+    groups: &'a [ProxyGroup],
+) -> impl Iterator<Item = &'a str> {
+    DEFAULT_PROXY_PROVIDER_BUILTINS.into_iter()
+        .chain(proxies.iter().map(|proxy| proxy.name.as_str()))
+        .chain(groups.iter().filter(|group| !group.synthetic).map(|group| group.name.as_str()))
 }
 
 /// `profile` (the selection cache switch; `store-fake-ip` belongs to DNS/T22).
@@ -1378,7 +1406,7 @@ impl Config {
     /// Display name of a rule action (proxy names come from the list).
     pub fn action_name(&self, action: Action) -> String {
         match action {
-            Action::Direct | Action::Reject | Action::RejectDrop | Action::Pass | Action::PassRule => {
+            Action::Direct | Action::Compatible | Action::Reject | Action::RejectDrop | Action::Pass | Action::PassRule => {
                 action.as_str().to_string()
             }
             Action::Proxy(index) => self
@@ -1394,12 +1422,10 @@ impl Config {
         }
     }
 
-    /// Names addressable as a rule target: proxy names, then proxy groups.
+    /// Resolve a built-in, configured proxy or group by name.
     pub fn outbound_name(&self, name: &str) -> Option<Action> {
-        match name {
-            "PASS" => return Some(Action::Pass),
-            "PASS-RULE" => return Some(Action::PassRule),
-            _ => {}
+        if let Some(action) = Action::from_builtin(name) {
+            return Some(action);
         }
         if let Some(index) = self.proxies.iter().position(|proxy| proxy.name == name) {
             return Some(Action::Proxy(index));
@@ -2106,11 +2132,10 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
     // Mihomo exposes a built-in GLOBAL selector in configuration/rule mode
     // too, so an API mode change can use the same groups without reloading.
     if !proxy_groups.iter().any(|group| group.name == "GLOBAL") {
-        let mut members = vec!["DIRECT".to_string(), "REJECT".to_string()];
-        members.extend(proxies.iter().map(|proxy| proxy.name.clone()));
-        members.extend(proxy_groups.iter().map(|group| group.name.clone()));
+        let members = default_proxy_provider_names(&proxies, &proxy_groups).map(str::to_owned).collect();
         proxy_groups.push(ProxyGroup {
             name: "GLOBAL".into(),
+            synthetic: true,
             kind: GroupKind::Select,
             proxies: members,
             use_providers: Vec::new(),
@@ -2933,14 +2958,10 @@ fn parse_logic_groups(payload: &str) -> Result<Vec<String>, ConfigError> {
 }
 
 fn parse_action_with(raw: &str, context: &RuleContext<'_>) -> Result<Action, ConfigError> {
+    if let Some(action) = Action::from_builtin(raw) {
+        return Ok(action);
+    }
     match raw {
-        "DIRECT" => Ok(Action::Direct),
-        "REJECT" => Ok(Action::Reject),
-        // Mihomo closes a REJECT-DROP connection without an inbound failure
-        // reply; the engine maps this variant accordingly.
-        "REJECT-DROP" => Ok(Action::RejectDrop),
-        "PASS" => Ok(Action::Pass),
-        "PASS-RULE" => Ok(Action::PassRule),
         "" => Err(ConfigError::InvalidValue(
             "missing outbound in rule".to_string(),
         )),
@@ -2951,7 +2972,7 @@ fn parse_action_with(raw: &str, context: &RuleContext<'_>) -> Result<Action, Con
                 // A named outbound that is not a configured proxy or group
                 // (providers, built-ins of other tasks) is named explicitly.
                 None => Err(ConfigError::Unsupported(format!(
-                    "outbound '{other}' is not a configured proxy or proxy group (DIRECT, REJECT, REJECT-DROP, PASS, PASS-RULE, inline proxies and proxy groups are available)"
+                    "outbound '{other}' is not a configured proxy or proxy group (DIRECT, REJECT, REJECT-DROP, COMPATIBLE, PASS, PASS-RULE, inline proxies and proxy groups are available)"
                 ))),
             },
         },
@@ -3047,6 +3068,9 @@ fn parse_proxy_providers(
         let name = key.as_str().ok_or_else(|| {
             ConfigError::InvalidValue(format!("{path}: proxy-providers keys must be strings"))
         })?;
+        if name == "default" {
+            return Err(ConfigError::InvalidValue(format!("{path}: proxy-provider 'default' is reserved")));
+        }
         if name.is_empty() {
             return Err(ConfigError::InvalidValue(format!(
                 "{path}: proxy-providers name must not be empty"
@@ -3214,7 +3238,7 @@ fn parse_proxy_groups(
         }
         if matches!(
             name.as_str(),
-            "DIRECT" | "REJECT" | "REJECT-DROP" | "COMPATIBLE" | "PASS" | "PASS-RULE" | "GLOBAL"
+            "DIRECT" | "REJECT" | "REJECT-DROP" | "COMPATIBLE" | "PASS" | "PASS-RULE"
         ) || proxies.iter().any(|proxy| &proxy.name == name)
         {
             return Err(ConfigError::InvalidValue(format!(
@@ -3364,6 +3388,9 @@ fn parse_proxy_groups(
                 )));
             }
         }
+        if !proxies_list.is_empty() && provider_names.contains(&name) {
+            return Err(ConfigError::InvalidValue(format!("{location}: duplicate proxy-provider name '{name}'")));
+        }
         for provider in &use_providers {
             if !provider_names.contains(provider) {
                 return Err(ConfigError::InvalidValue(format!(
@@ -3446,6 +3473,7 @@ fn parse_proxy_groups(
         };
         groups.push(ProxyGroup {
             name,
+            synthetic: false,
             kind,
             proxies: proxies_list,
             use_providers,

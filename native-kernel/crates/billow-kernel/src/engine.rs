@@ -401,7 +401,7 @@ impl ProviderRouting {
             let rules = self.rules.upgrade().ok_or("provider route stopped")?;
             let policy = RuleDialPolicy {
                 process_mode: FindProcessMode::Off,
-                config: &self.config, mode: current_mode(&self.mode), groups: &groups,
+                mode: current_mode(&self.mode), groups: &groups,
                 rules: &rules, hosts: &hosts, dns: dns.as_ref(),
             };
             policy.evaluate(&mut target, None).await.1
@@ -1936,7 +1936,7 @@ struct EngineRoute {
 
 impl DnsRoute for EngineRoute {
     fn has_named_proxy(&self, name: &str) -> bool {
-        matches!(name, "REJECT" | "REJECT-DROP") || self.config.outbound_name(name).is_some()
+        self.config.outbound_name(name).is_some()
     }
 
     fn connect<'a>(
@@ -2010,19 +2010,15 @@ impl EngineRoute {
             .with_process(None, None);
         let groups = self.groups()?;
         let plan = if let Some(name) = name {
-            let action = match name {
-                "REJECT" => Action::Reject,
-                "REJECT-DROP" => Action::RejectDrop,
-                _ => self.config.outbound_name(name).ok_or_else(|| io::Error::new(
-                    io::ErrorKind::NotFound, format!("DNS proxy or group '{name}' does not exist"),
-                ))?,
-            };
+            let action = self.config.outbound_name(name).ok_or_else(|| io::Error::new(
+                io::ErrorKind::NotFound, format!("DNS proxy or group '{name}' does not exist"),
+            ))?;
             groups.resolve_dial_plan(action, &target, true, network == NetworkKind::Udp)
         } else {
             let dns = self.dns()?;
             let policy = RuleDialPolicy {
                 process_mode: self.process_mode.get(),
-                config: &self.config, mode: current_mode(&self.mode), groups: &groups,
+                mode: current_mode(&self.mode), groups: &groups,
                 rules: &self.rules, hosts: &self.hosts, dns: Some(&dns),
             };
             policy.evaluate(&mut target, None).await.1
@@ -2133,14 +2129,13 @@ pub(crate) async fn rule_dial_plan(
     let runtime = &context.runtime;
     RuleDialPolicy {
         process_mode: runtime.process_mode.get(),
-        config: &runtime.config, mode: runtime.mode(), groups: &runtime.groups,
+        mode: runtime.mode(), groups: &runtime.groups,
         rules: &runtime.rules, hosts: &runtime.hosts, dns: runtime.dns.as_ref(),
     }.evaluate(target, cached_owner).await
 }
 
 struct RuleDialPolicy<'a> {
     process_mode: FindProcessMode,
-    config: &'a Config,
     mode: RoutingMode,
     groups: &'a GroupRegistry,
     rules: &'a RuleSet,
@@ -2180,15 +2175,12 @@ impl RuleDialPolicy<'_> {
         let action = match self.mode {
             RoutingMode::Rule => None,
             RoutingMode::Direct => Some(Action::Direct),
-            RoutingMode::Global => Some(self.config.proxy_groups.iter()
-                .position(|group| group.name == "GLOBAL").map_or(Action::Direct, Action::Group)),
+            RoutingMode::Global => Some(groups.group_index("GLOBAL").map_or(Action::Direct, Action::Group)),
         };
         if let Some(action) = action {
-            let mut decision = RuleSet::fallthrough_match();
-            decision.action = action;
-            decision.rule.action = action;
-            let require_udp = target.network == Some(NetworkKind::Udp);
-            return (decision, groups.resolve_dial_plan(action, target, true, require_udp));
+            // Pinned global mode dials the selected adapter directly. Rule-mode
+            // UDP group restrictions are applied when a rule picks the group.
+            return (forced_action(action), groups.resolve_dial_plan(action, target, true, false));
         }
 
         // Pinned `resolveMetadata` applies a hosts entry to `DstIP` before the
@@ -3858,7 +3850,9 @@ async fn serve_udp_associate_inner(
                             continue;
                         }
                         Selected::Proxy { proxy, path } => {
-                            if context.runtime.groups.path_disables_udp(path) {
+                            if (forced_proxy.is_some() || decision.matched_rule())
+                                && context.runtime.groups.path_disables_udp(path)
+                            {
                                 debug!(
                                     session = id, target = %datagram.target.host, group = %path.join("->"),
                                     "UDP datagram dropped: the group sets disable-udp"

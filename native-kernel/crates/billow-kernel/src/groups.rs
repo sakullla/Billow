@@ -123,6 +123,7 @@ pub enum MemberRef {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Builtin {
     Direct,
+    Compatible,
     Reject,
     RejectDrop,
 }
@@ -800,7 +801,8 @@ impl GroupRegistry {
 
     pub(crate) fn adapter_ref(&self, name: &str) -> Option<MemberRef> {
         match name {
-            "COMPATIBLE" | "DIRECT" => Some(MemberRef::Builtin(Builtin::Direct)),
+            "DIRECT" => Some(MemberRef::Builtin(Builtin::Direct)),
+            "COMPATIBLE" => Some(MemberRef::Builtin(Builtin::Compatible)),
             "REJECT" => Some(MemberRef::Builtin(Builtin::Reject)),
             "REJECT-DROP" => Some(MemberRef::Builtin(Builtin::RejectDrop)),
             "PASS" | "PASS-RULE" => self.pass_adapter(name).cloned().map(MemberRef::Proxy),
@@ -925,7 +927,8 @@ impl GroupRegistry {
                 GroupKind::LoadBalance => "LoadBalance",
                 GroupKind::Smart => "Smart",
             },
-            MemberRef::Builtin(Builtin::Direct) => "Compatible",
+            MemberRef::Builtin(Builtin::Direct) => "Direct",
+            MemberRef::Builtin(Builtin::Compatible) => "Compatible",
             MemberRef::Builtin(Builtin::Reject) => "Reject",
             MemberRef::Builtin(Builtin::RejectDrop) => "RejectDrop",
         }
@@ -938,7 +941,7 @@ impl GroupRegistry {
                 name: "COMPATIBLE".to_string(),
                 provider_generation: None,
                 source: MemberSource::EmptyFallback,
-                reference: MemberRef::Builtin(Builtin::Direct),
+                reference: MemberRef::Builtin(Builtin::Compatible),
             },
             EmptyFallback::Direct => Member {
                 name: "DIRECT".to_string(),
@@ -1279,7 +1282,7 @@ impl GroupRegistry {
         require_udp: bool,
     ) -> Result<DialPlan, GroupError> {
         let (selected, name) = match action {
-            Action::Direct => (Selected::Direct, "DIRECT".to_owned()),
+            Action::Direct | Action::Compatible => (Selected::Direct, action.as_str().to_owned()),
             Action::Reject => (Selected::Reject, "REJECT".to_owned()),
             Action::RejectDrop => (Selected::RejectDrop, "REJECT-DROP".to_owned()),
             Action::Pass | Action::PassRule => {
@@ -1576,7 +1579,7 @@ impl GroupRegistry {
                 }
                 return Ok(plan);
             }
-            MemberRef::Builtin(Builtin::Direct) => {
+            MemberRef::Builtin(Builtin::Direct | Builtin::Compatible) => {
                 let def = &self.groups[position].def;
                 let implicit = match def.fallback_origin {
                     FallbackOrigin::Configured => false,
@@ -1743,6 +1746,15 @@ impl GroupRegistry {
             .enumerate()
             .map(|(position, runtime)| self.status(position, runtime))
             .collect()
+    }
+
+    pub(crate) fn group_definition(&self, name: &str) -> Option<&ProxyGroup> {
+        Some(&self.groups[*self.index.get(name)?].def)
+    }
+
+    pub(crate) fn compatible_provider_group(&self, name: &str) -> Option<&ProxyGroup> {
+        let def = self.group_definition(name)?;
+        (!def.synthetic && !def.proxies.is_empty()).then_some(def)
     }
 
     pub fn group_status(&self, name: &str) -> Option<GroupStatus> {
@@ -1954,9 +1966,20 @@ impl GroupRegistry {
         });
     }
 
-    /// Probe every inline member of one group at the group URL once and update
-    /// the health records. Returns the probe results.
+    pub(crate) async fn probe_compatible_provider(self: &Arc<Self>, name: &str) {
+        if let Some(&position) = self.index.get(name) {
+            self.probe_group_members(position, self.inline_members(position)).await;
+        }
+    }
+
+    /// Probe the resolved group at its configured URL once.
     pub async fn probe_group(self: &Arc<Self>, position: usize) -> Vec<MemberHealth> {
+        self.probe_group_members(position, self.members(position)).await
+    }
+
+    async fn probe_group_members(
+        self: &Arc<Self>, position: usize, members: Vec<Member>,
+    ) -> Vec<MemberHealth> {
         let runtime = &self.groups[position];
         let expected = runtime.def.expected_status.clone();
         let timeout = Duration::from_millis(if runtime.def.timeout == 0 {
@@ -1964,7 +1987,6 @@ impl GroupRegistry {
         } else {
             runtime.def.timeout
         });
-        let members = self.members(position);
         self.probe_members(members, runtime.def.url.clone(), expected, timeout, Vec::new(), None)
             .await
             .into_iter()
@@ -2177,7 +2199,7 @@ impl GroupRegistry {
                 .with_port(parsed.port)
                 .with_network(crate::config::NetworkKind::Tcp);
             let selected = match &member.reference {
-                MemberRef::Builtin(Builtin::Direct) => Selected::Direct,
+                MemberRef::Builtin(Builtin::Direct | Builtin::Compatible) => Selected::Direct,
                 MemberRef::Builtin(_) => return Err("reject member".to_string()),
                 // Pinned `Proxy.URLTest` on a nested group goes through that
                 // group's own `DialContext` (`URLTest.DialContext` calls

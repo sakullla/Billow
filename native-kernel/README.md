@@ -370,7 +370,7 @@ Rules (T24): `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN-REGEX`,
 `PROCESS-NAME-REGEX`, `PROCESS-PATH-REGEX`, `PROCESS-NAME-WILDCARD`,
 `PROCESS-PATH-WILDCARD`, `NETWORK`, `IN-TYPE`, `REMATCH-NAME`, `SUB-RULE`,
 `AND`, `OR`, `NOT`, `RULE-SET` and `MATCH`. Outbounds include `DIRECT`,
-`REJECT`, `REJECT-DROP`, `PASS`, `PASS-RULE`, and configured proxies and groups.
+`REJECT`, `REJECT-DROP`, `COMPATIBLE`, `PASS`, `PASS-RULE`, and configured proxies and groups.
 The optional `no-resolve`/`src` parameters are accepted
 on IP/GEOIP/IP-ASN/RULE-SET rules. Evaluation resolves a destination name
 lazily when the first IP-based rule that is allowed to resolve is reached
@@ -751,6 +751,13 @@ exactly as pinned. An empty result selects `empty-fallback` (default
 in any order; cycles are rejected (`loop detected`) and the member list is
 rebuilt when a provider generation changes.
 
+A configured `GLOBAL` group keeps its own members and selection in both rule
+and global modes. Without one, the automatic selector uses `DIRECT`, `REJECT`,
+inline outbounds and configured groups in declaration order. In global mode
+Mihomo dials the chosen outbound directly. In rule mode a group with
+`disable-udp: true` is skipped for UDP rules. Billow Smart continues to apply
+its own checks for a usable UDP exit.
+
 Types: `select` (first member, `default-selected`, or a fixed selection),
 `url-test` (the pinned `fast()` algorithm: lowest `LastDelayForTestUrl` among
 alive members, `tolerance` keeps the current node, a fixed selection wins while
@@ -883,7 +890,7 @@ Implemented endpoints (statuses and JSON shapes follow pinned v1.19.34):
 | `/` | GET | `{"hello":"mihomo"}` |
 | `/version` | GET | `{"meta":false,"version":"<crate version>"}` (the boolean shape is pinned; the string is this kernel's version, not an upstream claim) |
 | `/configs` | GET/PATCH/PUT | GET reports `mixed-port`, `tun`, `mode`, `log-level`, `ipv6`, `authentication`, and geodata fields. PATCH updates routing and process lookup modes, log level, IPv6 dial policy, unified delay, inbound auth exceptions, HTTP/SOCKS/mixed listeners and supported desktop TUN settings. PUT with `payload` reloads the profile and its DNS listener settings |
-| `/proxies` | GET | `proxies` map: `DIRECT`/`REJECT`/`REJECT-DROP`/`PASS`/`PASS-RULE`, inline proxies, groups; provider nodes stay under `/providers/proxies` |
+| `/proxies` | GET | `proxies` map: `DIRECT`/`REJECT`/`REJECT-DROP`/`COMPATIBLE`/`PASS`/`PASS-RULE`, inline proxies, groups; provider nodes stay under `/providers/proxies` |
 | `/proxies/:name` | GET/PUT/DELETE | detail, selector update, clear `url-test`/`fallback` fixed member (a Selector answers 400 like pinned) |
 | `/proxies/:name/delay` | GET | `timeout` required, `url`/`expected` parsed; 400/404/503/504 match pinned |
 | `/group`, `/group/:name` | GET | list or read the configured proxy groups |
@@ -896,10 +903,10 @@ Implemented endpoints (statuses and JSON shapes follow pinned v1.19.34):
 | `/upgrade/ui` | POST | install a ZIP or tar.gz dashboard from `external-ui-url` |
 | `/rules` | GET | index/type/payload/proxy/size; pinned `extra` hit counters are not tracked and omitted |
 | `/connections` | GET/DELETE | live routed tunnels with pinned metadata keys, byte counters, chains, rule; DELETE closes one/all; `connections: null` when empty |
-| `/providers/proxies` | GET | real proxy providers plus `Compatible` group/default providers |
+| `/providers/proxies` | GET | real proxy providers, groups' inline `proxies` providers, and the reserved `default` provider |
 | `/providers/proxies/:name` | GET/PUT | detail and update; a failed update is 503 and keeps the old snapshot |
-| `/providers/proxies/:name/healthcheck` | GET | provider health check (a `Compatible` group probes its members in the background; `default` is a 204 no-op) |
-| `/providers/proxies/:p/:name` | GET/healthcheck | provider node detail/latency; for a `Compatible` provider (group or `default`) the node resolves through the group's member list / all adapters, so group members and `DIRECT` keep the pinned 200 shape instead of 404 |
+| `/providers/proxies/:name/healthcheck` | GET | provider health check (a `Compatible` group probes its inline members in the background; `default` is a 204 no-op) |
+| `/providers/proxies/:p/:name` | GET/healthcheck | provider node detail/latency; a group's `Compatible` provider exposes its inline members. `default` exposes `DIRECT`, `REJECT`, inline outbounds and configured groups in declaration order |
 | `/providers/rules` | GET | behavior/format/ruleCount/vehicleType/updatedAt (inline providers report `format: ""` and `payload`) |
 | `/providers/rules/:name` | PUT | re-read one provider; 503 on failure with the old snapshot kept |
 | `/logs` | GET (stream/WS) | NDJSON `{"type","payload"}` (or `format=structured`), level filter; `level` is validated against the pinned `error`/`warning`/`info`/`debug`/`silent` keys before the 200 stream starts (a bogus level is the pinned 400 `Body invalid`), and the CLI forwards tracing events to the bus |
@@ -1123,8 +1130,7 @@ The pinned parser lists 28 outbound types, matching the status recorded in
   XX/secure-datagram AES-GCM/ChaCha20, translated from the locked LGPL source
   and verified against the pinned core; the tunnel needs T6/T7);
 - **built-ins (4)**: `direct`, `dns`, `reject` and `rematch` as `proxies`
-  entries (the `dns` proxy adapter is separate from the T22 resolver; none of
-  the four is implemented as an outbound).
+  entries. The `dns` adapter sends selected traffic to the T22 resolver.
 
 Every unimplemented type is rejected by name at load time, so no configuration
 is silently reduced:
@@ -1134,7 +1140,6 @@ is silently reduced:
 | `wireguard`, `openvpn` (residual options) | the protocol halves are implemented (`src/outbound/wireguard.rs`, `src/outbound/openvpn.rs`) and TCP/UDP terminate in the shared smoltcp stack (`src/outbound/l3/`). AmneziaWG, mips/gVisor stack modes, stack DNS and endpoint refresh remain rejected by name; the OpenVPN datapath has no end-to-end server test (`--dev null` only) | **T16** transport; **T35** userspace TCP/UDP stack, multi-peer `allowed-ips` selection and both UDP consumers. WireGuard is verified end to end against the locked device; OpenVPN payload delivery is not claimed |
 | `tailscale`, `zerotier` | the protocol/configuration adapters are implemented in `src/outbound/{tailscale,zerotier}.rs` and verified against controlled peers built from the locked Go modules; the tunnel's TCP/UDP socket layer needs the T6/T7 userspace IP stack and TUN device | **T19 partial**: control/DERP and identity/planet/VL1/VL2 are available to T6/T7/T22/T23; `dial()` names the device gap; registration-only Tailscale prefs and ZeroTier TCP fallback are rejected by name |
 | `easytier` | `src/outbound/easytier.rs` is an LGPL-3.0-or-later translation of the locked EasyTier source: cleartext host/discovery, Noise XX and secure-datagram AES-GCM/ChaCha20; the userspace IP stack/TUN and OSPF/route identity belong to T6/T7 | **T20 partial**: cleartext and secure handshakes/encrypted data verified against the pinned core; distribution must honor LGPL |
-| `direct`, `dns`, `reject`, `rematch` as `proxies` entries | `DIRECT`/`REJECT` are rule actions and `DIRECT`/`REJECT`/`COMPATIBLE` are group members | Named `direct`, `dns` and `rematch` outbounds are supported. Named `reject` adapters still require implementation. |
 
 T13 delivered `mieru` in the single-session TCP slice: an independent
 implementation of the published protocol (the module is GPL-3.0, so no mieru

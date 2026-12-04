@@ -1,0 +1,22 @@
+{
+  "observedAt": "2026-12-04",
+  "platform": "macOS 27.0 arm64",
+  "reference": "Bundled Mihomo v1.19.34",
+  "fixture": "Both engines loaded an explicit GLOBAL selector with a default selection of COMPATIBLE, a nested group, PASS, a named reject adapter and an inline subscription. GLOBAL had disable-udp enabled. The test changed selections and routing modes through the controller, then measured TCP and UDP receipts using separate loopback destinations.",
+  "resultsOnBothEngines": [
+    { "state": "Global mode, COMPATIBLE by default", "tcp": "echoed", "udp": "echoed" },
+    { "state": "Global mode, nested group selected", "tcp": "echoed", "udp": "echoed" },
+    { "state": "Global mode, PASS selected", "tcp": "closed", "udp": "discarded" },
+    { "state": "Rule mode, PASS still selected", "tcp": "echoed by later COMPATIBLE rule", "udp": "discarded by later reject rule" },
+    { "state": "Rule mode, COMPATIBLE selected", "tcp": "echoed", "udp": "discarded by later reject rule" },
+    { "state": "Reloaded without an explicit GLOBAL group", "tcp": "echoed", "udp": "echoed" }
+  ],
+  "controller": "The explicit selector kept its declared order and expanded its subscription members. Its Compatible provider listed only the inline members. The reserved default provider listed DIRECT, REJECT, inline proxies and configured groups in the original order. The automatic selector used the same order and did not register a separate Compatible provider. A cyclic GLOBAL reload failed and preserved the selection.",
+  "regressions": [
+    "tests/config.rs::validates_modes_and_levels",
+    "tests/controller.rs::auth_routes_and_config_shapes_match_the_pinned_api",
+    "tests/controller.rs::compatible_provider_nodes_and_healthchecks_resolve_members",
+    "tests/ios_tunnel.rs::named_direct_udp_crosses_the_tunnel_after_rematch"
+  ],
+  "limits": "The comparison used mixed-listener TCP and SOCKS5 UDP. The TUN test used an in-process device. Smart has no Mihomo reference implementation and retains its own UDP capability checks."
+}
