@@ -2966,6 +2966,7 @@ async fn serve_request(
         upstream,
         prefix,
         body_len,
+        opened.supports_half_close,
         limits.buffer_size,
         limits.half_close_timeout,
         upload,
@@ -5542,6 +5543,7 @@ async fn relay(
     upstream: Box<dyn outbound::Stream>,
     prefix: Vec<u8>,
     body_len: Option<u64>,
+    supports_half_close: bool,
     buffer_size: usize,
     linger: Duration,
     up_bytes: Arc<AtomicU64>,
@@ -5565,11 +5567,16 @@ async fn relay(
         // A forward request owns one outbound decision. Stop after its body
         // so extra requests on the same socket cannot reuse that decision.
         match body_len {
-            Some(limit) => copy_half(client_r.take(limit), upstream_w, buffer_size, up_bytes.clone(), total_up).await,
-            None => copy_half(client_r, upstream_w, buffer_size, up_bytes.clone(), total_up).await,
+            Some(limit) => {
+                // The HTTP body already has a known boundary. On a transport
+                // such as AnyTLS, FIN would also close the response direction.
+                let end = if supports_half_close { RelayEnd::Shutdown } else { RelayEnd::Flush };
+                copy_half(client_r.take(limit), upstream_w, buffer_size, up_bytes.clone(), total_up, end).await
+            }
+            None => copy_half(client_r, upstream_w, buffer_size, up_bytes.clone(), total_up, RelayEnd::Shutdown).await,
         }
     };
-    let download = copy_half(upstream_r, client_w, buffer_size, down_bytes.clone(), total_down);
+    let download = copy_half(upstream_r, client_w, buffer_size, down_bytes.clone(), total_down, RelayEnd::Shutdown);
     tokio::pin!(upload);
     tokio::pin!(download);
 
@@ -5642,12 +5649,18 @@ impl Drop for RelayTotals {
     }
 }
 
+enum RelayEnd {
+    Shutdown,
+    Flush,
+}
+
 async fn copy_half<R, W>(
     mut reader: R,
     mut writer: W,
     buffer_size: usize,
     bytes: Arc<AtomicU64>,
     total: Arc<AtomicU64>,
+    end: RelayEnd,
 ) -> bool
 where
     R: AsyncRead + Unpin,
@@ -5719,7 +5732,11 @@ where
         }
     }
     totals.flush();
-    // Shuts the write side only; the peer observes a FIN (half-close).
-    let _ = writer.shutdown().await;
-    false
+    match end {
+        RelayEnd::Shutdown => {
+            let _ = writer.shutdown().await;
+            false
+        }
+        RelayEnd::Flush => writer.flush().await.is_err(),
+    }
 }

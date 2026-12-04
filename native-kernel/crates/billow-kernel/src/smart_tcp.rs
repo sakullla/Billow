@@ -93,6 +93,7 @@ impl Serialize for FlowDecision {
 
 pub(crate) struct OpenedTcp {
     pub stream: BoxStream,
+    pub supports_half_close: bool,
     pub chains: Vec<String>,
     pub outbound: String,
     pub smart_decision: Option<FlowDecision>,
@@ -396,7 +397,8 @@ async fn dial_candidates<'a>(
     };
     let mut chains = vec![chosen.leaf.clone()];
     chains.extend(chosen.path.iter().rev().cloned());
-    let decision = if chosen.selected.proxy_protocol().is_some_and(crate::proxies::Protocol::closes_stream) {
+    let protocol = chosen.selected.proxy_protocol();
+    let decision = if protocol.is_some_and(crate::proxies::Protocol::closes_stream) {
         None
     } else {
         FlowDecision::for_candidate(chosen, used_backup)
@@ -418,6 +420,7 @@ async fn dial_candidates<'a>(
     };
     Ok(OpenedTcp {
         stream,
+        supports_half_close: !matches!(protocol, Some(crate::proxies::Protocol::Anytls(_))),
         chains,
         outbound: connection.outbound,
         smart_decision: decision,

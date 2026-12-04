@@ -1,0 +1,435 @@
+{
+  "host": {
+    "cpu": "Apple M3",
+    "platform": "macOS-27.0-arm64-arm-64bit-Mach-O"
+  },
+  "candidate": {
+    "base": "136ff78a6f28d8b059ad70a73eabd8b077b97b30",
+    "change": "Flush the bounded HTTP request body on an AnyTLS stream and let the response finish before closing it.",
+    "build": "cargo build --manifest-path native-kernel/Cargo.toml --locked --release -p billow-kernel-cli --features desktop-tun"
+  },
+  "reference": "Mihomo v1.19.34",
+  "method": "Use the same pinned VLESS Reality and AnyTLS listeners, HTTP origin, certificate-verified TLS 1.3 HTTPS origin, and payloads. Run 16 and 128 MiB downloads through SOCKS5 and HTTP CONNECT with both origin types, and through HTTP forward with the HTTP origin. Check bytes, SHA-256, a server-side forwarding record, and origin receipt. HTTP timings use curl total time. HTTPS timings use a Python TLS client and stream the SHA-256 check.",
+  "beforeFix": {
+    "startedAt": "2026-12-04T15:01:06Z",
+    "engines": {
+      "billow-candidate": {
+        "sha256": "31e87ae9a5e0280b053a63eff55bd300db838883eac9838f339e1c7f22c27e68"
+      },
+      "billow-0.1.17": {
+        "sha256": "6c1c418c6fcfdae048ac77d5d1bb8940496e5037863e0cdf4020af43ccd8c10f"
+      },
+      "mihomo": {
+        "sha256": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
+      }
+    },
+    "anytlsHttpForward": {
+      "billow-candidate": {
+        "passed": 0,
+        "total": 6,
+        "failedReceivedBytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "billow-0.1.17": {
+        "passed": 0,
+        "total": 6,
+        "failedReceivedBytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "mihomo": {
+        "passed": 6,
+        "total": 6,
+        "failedReceivedBytes": []
+      }
+    },
+    "cause": "A complete HTTP request triggered AnyTLS FIN before its response. Mihomo handles cmdFIN by deleting and closing the entire logical stream.",
+    "anytlsEstablishedPortsObservedPerRound": {
+      "billow-candidate": [
+        3,
+        3,
+        3
+      ],
+      "billow-0.1.17": [
+        3,
+        3,
+        3
+      ],
+      "mihomo": [
+        1,
+        1,
+        1
+      ]
+    }
+  },
+  "afterFix": {
+    "startedAt": "2026-12-04T15:09:18Z",
+    "finishedAt": "2026-12-04T15:09:38Z",
+    "engines": {
+      "billow-candidate": {
+        "sha256": "e65e78b7c57d3a94f933c29d3a10d320a5ed31f3a2eb2e349f95c6a01ac08aff"
+      },
+      "mihomo": {
+        "sha256": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
+      }
+    },
+    "payloadSha256BySizeMiB": {
+      "16": "87634277d5cfabdda780f0e028076c762bd495e583e480fcfc3875d10b57ba35",
+      "128": "54189812d2a2bb44cf0a5a01d48d23672426eb41a49694c456738b268b035b06"
+    },
+    "verifiedTransfers": 144,
+    "elapsedSecondsByCaseEngineOriginIngressAndSizeMiB": {
+      "reality-vision": {
+        "billow-candidate": {
+          "HTTP": {
+            "SOCKS5": {
+              "16": [
+                0.022886,
+                0.022473,
+                0.02137
+              ],
+              "128": [
+                0.104311,
+                0.10664,
+                0.101596
+              ]
+            },
+            "HTTP CONNECT": {
+              "16": [
+                0.013905,
+                0.015572,
+                0.014242
+              ],
+              "128": [
+                0.089654,
+                0.09258,
+                0.091205
+              ]
+            },
+            "HTTP forward": {
+              "16": [
+                0.013582,
+                0.015927,
+                0.014741
+              ],
+              "128": [
+                0.088687,
+                0.096449,
+                0.091059
+              ]
+            }
+          },
+          "HTTPS": {
+            "SOCKS5": {
+              "16": [
+                0.013622,
+                0.016588,
+                0.013248
+              ],
+              "128": [
+                0.091352,
+                0.091842,
+                0.090577
+              ]
+            },
+            "HTTP CONNECT": {
+              "16": [
+                0.013614,
+                0.015429,
+                0.013377
+              ],
+              "128": [
+                0.090854,
+                0.089969,
+                0.090443
+              ]
+            }
+          }
+        },
+        "mihomo": {
+          "HTTP": {
+            "SOCKS5": {
+              "16": [
+                0.021195,
+                0.02208,
+                0.021553
+              ],
+              "128": [
+                0.104546,
+                0.10883,
+                0.104543
+              ]
+            },
+            "HTTP CONNECT": {
+              "16": [
+                0.014935,
+                0.014826,
+                0.014152
+              ],
+              "128": [
+                0.093617,
+                0.090716,
+                0.093384
+              ]
+            },
+            "HTTP forward": {
+              "16": [
+                0.015399,
+                0.014838,
+                0.014306
+              ],
+              "128": [
+                0.093442,
+                0.093252,
+                0.092258
+              ]
+            }
+          },
+          "HTTPS": {
+            "SOCKS5": {
+              "16": [
+                0.016086,
+                0.016362,
+                0.015938
+              ],
+              "128": [
+                0.09358,
+                0.093816,
+                0.094786
+              ]
+            },
+            "HTTP CONNECT": {
+              "16": [
+                0.014767,
+                0.01459,
+                0.015056
+              ],
+              "128": [
+                0.089284,
+                0.088847,
+                0.088716
+              ]
+            }
+          }
+        }
+      },
+      "reality-plain": {
+        "billow-candidate": {
+          "HTTPS": {
+            "SOCKS5": {
+              "16": [
+                0.022284,
+                0.021178,
+                0.022202
+              ],
+              "128": [
+                0.099259,
+                0.099856,
+                0.100169
+              ]
+            },
+            "HTTP CONNECT": {
+              "16": [
+                0.013756,
+                0.014271,
+                0.013742
+              ],
+              "128": [
+                0.09313,
+                0.091784,
+                0.092334
+              ]
+            }
+          }
+        },
+        "mihomo": {
+          "HTTPS": {
+            "SOCKS5": {
+              "16": [
+                0.021051,
+                0.022933,
+                0.022301
+              ],
+              "128": [
+                0.100516,
+                0.103361,
+                0.104001
+              ]
+            },
+            "HTTP CONNECT": {
+              "16": [
+                0.015005,
+                0.014984,
+                0.015832
+              ],
+              "128": [
+                0.091126,
+                0.091477,
+                0.093377
+              ]
+            }
+          }
+        }
+      },
+      "anytls": {
+        "billow-candidate": {
+          "HTTP": {
+            "SOCKS5": {
+              "16": [
+                0.020193,
+                0.018174,
+                0.022462
+              ],
+              "128": [
+                0.107213,
+                0.101017,
+                0.100478
+              ]
+            },
+            "HTTP CONNECT": {
+              "16": [
+                0.012967,
+                0.012405,
+                0.013799
+              ],
+              "128": [
+                0.08975,
+                0.093377,
+                0.091094
+              ]
+            },
+            "HTTP forward": {
+              "16": [
+                0.013155,
+                0.012663,
+                0.012929
+              ],
+              "128": [
+                0.091517,
+                0.094974,
+                0.092574
+              ]
+            }
+          },
+          "HTTPS": {
+            "SOCKS5": {
+              "16": [
+                0.014971,
+                0.014714,
+                0.014361
+              ],
+              "128": [
+                0.095594,
+                0.094029,
+                0.094432
+              ]
+            },
+            "HTTP CONNECT": {
+              "16": [
+                0.014662,
+                0.01496,
+                0.016024
+              ],
+              "128": [
+                0.094797,
+                0.095375,
+                0.093575
+              ]
+            }
+          }
+        },
+        "mihomo": {
+          "HTTP": {
+            "SOCKS5": {
+              "16": [
+                0.021274,
+                0.019462,
+                0.01955
+              ],
+              "128": [
+                0.105075,
+                0.098778,
+                0.100777
+              ]
+            },
+            "HTTP CONNECT": {
+              "16": [
+                0.013712,
+                0.012573,
+                0.012696
+              ],
+              "128": [
+                0.092401,
+                0.090102,
+                0.090118
+              ]
+            },
+            "HTTP forward": {
+              "16": [
+                0.012764,
+                0.012651,
+                0.012677
+              ],
+              "128": [
+                0.093165,
+                0.090309,
+                0.089744
+              ]
+            }
+          },
+          "HTTPS": {
+            "SOCKS5": {
+              "16": [
+                0.014215,
+                0.015084,
+                0.013975
+              ],
+              "128": [
+                0.094622,
+                0.093321,
+                0.093191
+              ]
+            },
+            "HTTP CONNECT": {
+              "16": [
+                0.013605,
+                0.01385,
+                0.013928
+              ],
+              "128": [
+                0.093343,
+                0.094012,
+                0.094085
+              ]
+            }
+          }
+        }
+      }
+    },
+    "anytlsEstablishedPortsObservedPerRound": {
+      "billow-candidate": [
+        1,
+        1,
+        1
+      ],
+      "mihomo": [
+        1,
+        1,
+        1
+      ]
+    }
+  },
+  "regression": "tests/mihomo_peers.rs::anytls_http_forward_keeps_the_stream_open_for_the_response (GET and POST)",
+  "additionalRuntimeCheck": "UDP through SOCKS5 and AnyTLS, and through a nested SOCKS5 hop and AnyTLS, echoed on the macOS release candidate. The separate debug peer test for that chain overflows the default worker stack and passes with RUST_MIN_STACK=8388608."
+}

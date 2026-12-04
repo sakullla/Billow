@@ -1564,6 +1564,55 @@ fn anytls_uses_ech_discovery_and_refuses_an_unaccepted_config() {
 
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
 #[test]
+fn anytls_http_forward_keeps_the_stream_open_for_the_response() {
+    let port = free_port();
+    let listeners = listener(
+        "anytls",
+        port,
+        &format!(", certificate: CERT, private-key: KEY, users: {{user1: \"{ANYTLS_PASSWORD}\"}}"),
+    );
+    with_peer_rule("anytls-http-forward", &listeners, "MATCH,DIRECT", |_, _, _| {
+        let (running, _) = start_kernel(&format!(
+            "  - {{name: p0, type: anytls, server: 127.0.0.1, port: {port}, password: \"{ANYTLS_PASSWORD}\", skip-cert-verify: true}}\n"
+        ));
+        let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        origin.set_nonblocking(true).unwrap();
+        let addr = origin.local_addr().unwrap();
+        for (method, body) in [("GET", ""), ("POST", "hello")] {
+            let mut client = TcpStream::connect(running.proxy).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let length = body.len();
+            write!(client, "{method} http://{addr}/ HTTP/1.1\r\nContent-Length: {length}\r\n\r\n{body}").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut upstream = loop {
+                match origin.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "{method} did not reach the origin");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("origin accept: {error}"),
+                }
+            };
+            upstream.set_nonblocking(false).unwrap();
+            upstream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let expected = format!("{method} / HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}");
+            let mut received = vec![0; expected.len()];
+            upstream.read_exact(&mut received).unwrap();
+            assert_eq!(received, expected.as_bytes());
+            std::thread::sleep(Duration::from_millis(100));
+            let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            upstream.write_all(response).unwrap();
+            upstream.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut received = vec![0; response.len()];
+            client.read_exact(&mut received).unwrap();
+            assert_eq!(received, response);
+        }
+    });
+}
+
+#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
+#[test]
 fn anytls_wrong_password_and_untrusted_certificate_never_reach_the_sink() {
     let port = free_port();
     let listeners = listener(
