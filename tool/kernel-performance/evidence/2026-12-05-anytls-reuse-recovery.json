@@ -939,5 +939,350 @@
       "verifiedShort": 40
     },
     "interpretation": "Mihomo peer logs show that its loopback detector rejected origins on the shared address. Separating carrier and origin addresses corrects the fixture. The first two Billow handshake failures had no peer trace for attribution."
+  },
+  "macosCancellation": {
+    "sourceBase": "f5be2f2312440d5ad8dc5bb1b5cfc81c9b5003d6",
+    "build": "macOS arm64 release, desktop-tun",
+    "reference": "Mihomo v1.19.34 AnyTLS listener",
+    "binarySha256": {
+      "before": "5b3a64747830959a44fa0822dbcb60050a0d4e99b6f0b0c166e5ecf2f95c86cf",
+      "after": "71287dbe90a5b092d49e9513e8e29d015d35e83fe0f11ec5609c1f04c8bc2fb0",
+      "mihomo-a55a9073f9b7": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
+    },
+    "cancellationMethod": "Warm the v2 AnyTLS carrier with a verified HTTP request. A local TCP bridge then drops traffic in both directions only on that carrier. Issue HTTP CONNECT, wait for the bridge to observe the attempted reuse, and close the local client before acknowledgement. Wait up to 350 ms for retirement and then issue a new request with a 900 ms client read timeout. Verify an origin receipt and the complete 8 KiB response. Repeat three times, alternating build order.",
+    "cancellationRuns": [
+      {
+        "before": {
+          "firstCarrierClosedWithin350Ms": false,
+          "elapsedFromCancellationMs": 1258.516,
+          "nextRequestVerified": false,
+          "nextRequestMs": 901.939,
+          "error": "TimeoutError",
+          "openedCarriers": 1
+        },
+        "after": {
+          "firstCarrierClosedWithin350Ms": true,
+          "elapsedFromCancellationMs": 5.29,
+          "nextRequestVerified": true,
+          "nextRequestMs": 4.559,
+          "error": null,
+          "openedCarriers": 2
+        }
+      },
+      {
+        "after": {
+          "firstCarrierClosedWithin350Ms": true,
+          "elapsedFromCancellationMs": 4.535,
+          "nextRequestVerified": true,
+          "nextRequestMs": 4.165,
+          "error": null,
+          "openedCarriers": 2
+        },
+        "before": {
+          "firstCarrierClosedWithin350Ms": false,
+          "elapsedFromCancellationMs": 1263.351,
+          "nextRequestVerified": false,
+          "nextRequestMs": 903.204,
+          "error": "TimeoutError",
+          "openedCarriers": 1
+        }
+      },
+      {
+        "before": {
+          "firstCarrierClosedWithin350Ms": false,
+          "elapsedFromCancellationMs": 1262.914,
+          "nextRequestVerified": false,
+          "nextRequestMs": 903.52,
+          "error": "TimeoutError",
+          "openedCarriers": 1
+        },
+        "after": {
+          "firstCarrierClosedWithin350Ms": true,
+          "elapsedFromCancellationMs": 5.373,
+          "nextRequestVerified": true,
+          "nextRequestMs": 4.81,
+          "error": null,
+          "openedCarriers": 2
+        }
+      }
+    ],
+    "concurrencyMethod": "Three alternating loopback runs per build. Each run warms 32 simultaneous requests and sends eight waves of 32 short HTTP requests with two overlapping 8 MiB downloads, verifying bytes and origin receipts. Sample CLI RSS, CPU time, file descriptors, carrier sockets and logical connections at startup, after warming, after the last wave and once the pool returns to idle. Both idle timeout and check interval are six seconds.",
+    "concurrencySummary": {
+      "before": {
+        "verifiedRequests": 870,
+        "medianEightMiBMs": 10.6855,
+        "medianSampledEndOfActivityRssKiB": 25056,
+        "medianSettledRssKiB": 25232,
+        "shortTtfbP95RangeMs": [
+          7.826,
+          8.144
+        ]
+      },
+      "after": {
+        "verifiedRequests": 870,
+        "medianEightMiBMs": 10.393,
+        "medianSampledEndOfActivityRssKiB": 25088,
+        "medianSettledRssKiB": 25136,
+        "shortTtfbP95RangeMs": [
+          7.196,
+          10.131
+        ]
+      }
+    },
+    "concurrencyRuns": [
+      {
+        "round": 1,
+        "candidate": "before",
+        "initial": {
+          "rssKiB": 18240,
+          "cpu": "0:00.07",
+          "fds": 17,
+          "carriers": 0,
+          "active": 0
+        },
+        "warmed": {
+          "rssKiB": 24128,
+          "cpu": "0:00.08",
+          "fds": 49,
+          "carriers": 32,
+          "active": 0
+        },
+        "endOfActivity": {
+          "rssKiB": 25328,
+          "cpu": "0:00.13",
+          "fds": 49,
+          "carriers": 32,
+          "active": 0
+        },
+        "settled": {
+          "rssKiB": 25488,
+          "cpu": "0:00.14",
+          "fds": 17,
+          "carriers": 0,
+          "active": 0
+        },
+        "secondsToSettle": 12.115,
+        "payloadsVerified": 290,
+        "shortTtfbMs": {
+          "50": 4.495,
+          "95": 7.826
+        },
+        "eightMiBRequestsMs": [
+          12.428,
+          9.812
+        ]
+      },
+      {
+        "round": 1,
+        "candidate": "after",
+        "initial": {
+          "rssKiB": 17824,
+          "cpu": "0:00.07",
+          "fds": 17,
+          "carriers": 0,
+          "active": 0
+        },
+        "warmed": {
+          "rssKiB": 23936,
+          "cpu": "0:00.09",
+          "fds": 49,
+          "carriers": 32,
+          "active": 0
+        },
+        "endOfActivity": {
+          "rssKiB": 25152,
+          "cpu": "0:00.14",
+          "fds": 49,
+          "carriers": 32,
+          "active": 0
+        },
+        "settled": {
+          "rssKiB": 25136,
+          "cpu": "0:00.14",
+          "fds": 17,
+          "carriers": 0,
+          "active": 0
+        },
+        "secondsToSettle": 11.876,
+        "payloadsVerified": 290,
+        "shortTtfbMs": {
+          "50": 4.532,
+          "95": 7.196
+        },
+        "eightMiBRequestsMs": [
+          12.784,
+          10.428
+        ]
+      },
+      {
+        "round": 2,
+        "candidate": "after",
+        "initial": {
+          "rssKiB": 17984,
+          "cpu": "0:00.07",
+          "fds": 17,
+          "carriers": 0,
+          "active": 0
+        },
+        "warmed": {
+          "rssKiB": 23824,
+          "cpu": "0:00.08",
+          "fds": 49,
+          "carriers": 32,
+          "active": 0
+        },
+        "endOfActivity": {
+          "rssKiB": 25088,
+          "cpu": "0:00.13",
+          "fds": 50,
+          "carriers": 33,
+          "active": 0
+        },
+        "settled": {
+          "rssKiB": 25232,
+          "cpu": "0:00.14",
+          "fds": 17,
+          "carriers": 0,
+          "active": 0
+        },
+        "secondsToSettle": 12.031,
+        "payloadsVerified": 290,
+        "shortTtfbMs": {
+          "50": 4.708,
+          "95": 10.131
+        },
+        "eightMiBRequestsMs": [
+          10.358,
+          9.857
+        ]
+      },
+      {
+        "round": 2,
+        "candidate": "before",
+        "initial": {
+          "rssKiB": 18208,
+          "cpu": "0:00.07",
+          "fds": 17,
+          "carriers": 0,
+          "active": 0
+        },
+        "warmed": {
+          "rssKiB": 24048,
+          "cpu": "0:00.08",
+          "fds": 49,
+          "carriers": 32,
+          "active": 0
+        },
+        "endOfActivity": {
+          "rssKiB": 25056,
+          "cpu": "0:00.13",
+          "fds": 49,
+          "carriers": 32,
+          "active": 0
+        },
+        "settled": {
+          "rssKiB": 25232,
+          "cpu": "0:00.14",
+          "fds": 17,
+          "carriers": 0,
+          "active": 0
+        },
+        "secondsToSettle": 11.913,
+        "payloadsVerified": 290,
+        "shortTtfbMs": {
+          "50": 4.729,
+          "95": 8.144
+        },
+        "eightMiBRequestsMs": [
+          10.456,
+          9.247
+        ]
+      },
+      {
+        "round": 3,
+        "candidate": "before",
+        "initial": {
+          "rssKiB": 18128,
+          "cpu": "0:00.07",
+          "fds": 17,
+          "carriers": 0,
+          "active": 0
+        },
+        "warmed": {
+          "rssKiB": 23840,
+          "cpu": "0:00.08",
+          "fds": 49,
+          "carriers": 32,
+          "active": 0
+        },
+        "endOfActivity": {
+          "rssKiB": 24928,
+          "cpu": "0:00.13",
+          "fds": 49,
+          "carriers": 32,
+          "active": 0
+        },
+        "settled": {
+          "rssKiB": 25088,
+          "cpu": "0:00.14",
+          "fds": 17,
+          "carriers": 0,
+          "active": 0
+        },
+        "secondsToSettle": 12.008,
+        "payloadsVerified": 290,
+        "shortTtfbMs": {
+          "50": 4.455,
+          "95": 8.123
+        },
+        "eightMiBRequestsMs": [
+          11.761,
+          10.915
+        ]
+      },
+      {
+        "round": 3,
+        "candidate": "after",
+        "initial": {
+          "rssKiB": 17776,
+          "cpu": "0:00.07",
+          "fds": 17,
+          "carriers": 0,
+          "active": 0
+        },
+        "warmed": {
+          "rssKiB": 23792,
+          "cpu": "0:00.08",
+          "fds": 49,
+          "carriers": 32,
+          "active": 0
+        },
+        "endOfActivity": {
+          "rssKiB": 24496,
+          "cpu": "0:00.13",
+          "fds": 49,
+          "carriers": 32,
+          "active": 0
+        },
+        "settled": {
+          "rssKiB": 24624,
+          "cpu": "0:00.14",
+          "fds": 17,
+          "carriers": 0,
+          "active": 0
+        },
+        "secondsToSettle": 12.006,
+        "payloadsVerified": 290,
+        "shortTtfbMs": {
+          "50": 4.522,
+          "95": 10.077
+        },
+        "eightMiBRequestsMs": [
+          10.528,
+          10.148
+        ]
+      }
+    ],
+    "interpretation": "The cancelled unconfirmed stream retires its stalled carrier before the next request. Both builds meet the loopback download and reclamation checks. The overlapping timing and RSS measurements do not establish a process-wide throughput or memory improvement."
   }
 }

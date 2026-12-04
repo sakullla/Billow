@@ -113,18 +113,27 @@ struct StreamState {
 }
 
 impl StreamState {
-    async fn enqueue(&self, data: &[u8]) {
+    async fn enqueue(&self, data: Vec<u8>) {
+        if data.is_empty() {
+            return;
+        }
         loop {
             {
                 let mut inbox = self.inbox.lock().expect("anytls inbox");
                 let Some(inbox) = inbox.as_mut() else { return };
                 if data.len() <= RECEIVE_BUFFER - inbox.len() {
                     let needed = inbox.len() + data.len();
-                    if needed > inbox.capacity() {
-                        let capacity = (inbox.capacity() * 2).clamp(needed, RECEIVE_BUFFER);
-                        inbox.reserve_exact(capacity - inbox.len());
+                    if inbox.is_empty() && needed > inbox.capacity() {
+                        // Take ownership of the frame when there is no queued
+                        // data and the inbox would need a new allocation.
+                        *inbox = VecDeque::from(data);
+                    } else {
+                        if needed > inbox.capacity() {
+                            let capacity = (inbox.capacity() * 2).clamp(needed, RECEIVE_BUFFER);
+                            inbox.reserve_exact(capacity - inbox.len());
+                        }
+                        inbox.extend(data);
                     }
-                    inbox.extend(data);
                     break;
                 }
             }
@@ -378,7 +387,13 @@ impl<W> Drop for AnytlsStream<W> {
     fn drop(&mut self) {
         // A cancelled dial may leave a partially written SYN/destination on
         // this carrier. Only a fully opened stream may return it to the pool.
-        if !self.opening_flushed {
+        // An unacknowledged v2 open may also indicate a stalled carrier.
+        let awaiting_ack = self
+            .session
+            .pending_open_ack
+            .borrow()
+            .is_some_and(|(sid, _)| sid == self.sid);
+        if !self.opening_flushed || awaiting_ack {
             self.session.close();
         } else if !self.fin_sent && !self.session.is_closed() {
             // A cancelled relay can drop an open stream before poll_shutdown.
@@ -504,8 +519,8 @@ async fn recv_frames<R: AsyncRead + Unpin>(reader: &mut R, session: &Session) {
             .cloned();
         match cmd {
             CMD_PSH => {
-                if let Some(state) = &state {
-                    state.enqueue(&data).await;
+                if let Some(state) = state {
+                    state.enqueue(data).await;
                 }
             }
             CMD_SYNACK => {
@@ -1101,6 +1116,21 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(session.is_closed());
+        worker.await.unwrap();
+
+        let (session, mut peer, worker) = start_mock_session(1024, Weak::new());
+        peer.write_all(&frame(CMD_SERVER_SETTINGS, 0, b"v=2")).await.unwrap();
+        let mut stream = open_stream(session.clone(), &target).await.unwrap();
+        peer.write_all(&frame(CMD_PSH, 1, b"x")).await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), b'x');
+        drop(stream);
+        assert!(!session.is_closed());
+
+        // The local caller gives up before the acknowledgement deadline.
+        let stream = open_stream(session.clone(), &target).await.unwrap();
+        assert!(session.pending_open_ack.borrow().is_some());
+        drop(stream);
+        assert!(session.is_closed(), "a cancelled unconfirmed stream must retire its carrier");
         worker.await.unwrap();
     }
 
