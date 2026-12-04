@@ -8,11 +8,12 @@
 //!   HMAC-SHA256 `kdf(cmdKey, label, authID, nonce)` and `cmdKey` is
 //!   `MD5(uuid || "c48619fe-8f02-49e0-b9e9-edf763e17e21")`;
 //! - header body: version `1`, request IV (16), request key (16), response V,
-//!   option `1` (chunk stream), `p<<4 | security`, reserved `0`, command `1`
+//!   chunk option bits, `p<<4 | security`, reserved `0`, command `1`
 //!   (TCP), port (BE), address type (`1` IPv4, `2` domain, `3` IPv6), address,
 //!   `p` padding bytes and the FNV-1a-32 checksum of everything before it;
-//! - body: `u16-BE length || AEAD_seal(payload)` records of at most
-//!   `16384 - tag` bytes, with the AEAD nonce `count(BE) || iv[2..12]`;
+//! - body: a length field, an AEAD-sealed payload and optional random padding.
+//!   The length can be a plain or SHAKE128-masked u16, or an AEAD record.
+//!   The body AEAD nonce is `count(BE) || iv[2..12]`;
 //! - response: AEAD-sealed `u16` length then AEAD-sealed 4-byte header, with
 //!   the body key/IV derived as `sha256(request key/IV)[..16]`.
 //!
@@ -23,6 +24,7 @@
 use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{ready, Context, Poll};
 
 use aes::cipher::{BlockEncrypt, KeyInit as BlockKeyInit};
@@ -31,7 +33,8 @@ use aes_gcm::Aes128Gcm;
 use chacha20poly1305::ChaCha20Poly1305;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use shake::{ExtendableOutput, Shake128, Shake128Reader, Update, XofReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::tls::ClientTls;
 use super::{connect_tcp, grpc, h2_stream::ClientSecurity, handshake, http_mask, tls, ws, BoxStream, DialError, DialSetup, Dialed, Target};
@@ -40,6 +43,9 @@ use crate::proxies::{VmessCipher, VmessNetwork, VmessOutbound};
 
 const VERSION: u8 = 1;
 const OPTION_CHUNK_STREAM: u8 = 1;
+const OPTION_CHUNK_MASKING: u8 = 4;
+const OPTION_GLOBAL_PADDING: u8 = 8;
+const OPTION_AUTHENTICATED_LENGTH: u8 = 16;
 const COMMAND_TCP: u8 = 1;
 const COMMAND_UDP: u8 = 2;
 const COMMAND_MUX: u8 = 3;
@@ -49,6 +55,8 @@ const ATYP_IPV6: u8 = 3;
 const CHUNK_SIZE: usize = 1 << 14;
 pub(super) const MAX_RECORD: usize = 17 * 1024;
 const TAG_LEN: usize = 16;
+const MAX_PADDING: usize = 63;
+const MAX_LENGTH_FIELD: usize = 2 + TAG_LEN;
 
 const KDF_SALT: &[u8] = b"VMess AEAD KDF";
 const SALT_AUTH_ID: &[u8] = b"AES Auth ID Encryption";
@@ -260,6 +268,18 @@ pub fn request_body_command(
     target: &Target,
     command: u8,
 ) -> Vec<u8> {
+    request_body_with_options(req_iv, req_key, resp_v, cipher, target, command, OPTION_CHUNK_STREAM)
+}
+
+fn request_body_with_options(
+    req_iv: &[u8; 16],
+    req_key: &[u8; 16],
+    resp_v: u8,
+    cipher: VmessCipher,
+    target: &Target,
+    command: u8,
+    options: u8,
+) -> Vec<u8> {
     let security = match cipher {
         VmessCipher::Aes128Gcm => 3u8,
         VmessCipher::Chacha20Poly1305 => 4u8,
@@ -270,7 +290,7 @@ pub fn request_body_command(
     out.extend_from_slice(req_iv);
     out.extend_from_slice(req_key);
     out.push(resp_v);
-    out.push(OPTION_CHUNK_STREAM);
+    out.push(options);
     let mut padding = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut padding);
     let p = padding[0] & 0x0f;
@@ -383,22 +403,194 @@ fn chunk_nonce(count: u16, iv: &[u8; 16]) -> [u8; 12] {
     nonce
 }
 
+/// Both authenticated length directions use the original request key and IV.
+struct LengthAuth {
+    cipher: BodyCipher,
+    iv: [u8; 16],
+}
+
+struct RecordCodec {
+    body: BodyCipher,
+    iv: [u8; 16],
+    count: u16,
+    options: u8,
+    shake: Option<Box<Shake128Reader>>,
+    auth: Option<Arc<LengthAuth>>,
+}
+
+impl RecordCodec {
+    fn new(
+        cipher: VmessCipher,
+        iv: [u8; 16],
+        key: &[u8; 16],
+        options: u8,
+        auth: Option<Arc<LengthAuth>>,
+    ) -> Self {
+        let shake = (options & OPTION_GLOBAL_PADDING != 0
+            || auth.is_none() && options & OPTION_CHUNK_MASKING != 0)
+            .then(|| {
+                let mut shake = Shake128::default();
+                shake.update(&iv);
+                Box::new(shake.finalize_xof())
+            });
+        Self {
+            body: BodyCipher::new(cipher, key),
+            iv,
+            count: 0,
+            options,
+            shake,
+            auth,
+        }
+    }
+
+    fn length_field_size(&self) -> usize {
+        if self.auth.is_some() { MAX_LENGTH_FIELD } else { 2 }
+    }
+
+    fn max_payload(&self) -> usize {
+        let padding = if self.options & OPTION_GLOBAL_PADDING != 0 {
+            MAX_PADDING
+        } else {
+            0
+        };
+        CHUNK_SIZE - self.body.overhead() - padding
+    }
+
+    fn next_mask(&mut self) -> u16 {
+        let mut bytes = [0; 2];
+        if let Some(shake) = &mut self.shake {
+            shake.read(&mut bytes);
+        }
+        u16::from_be_bytes(bytes)
+    }
+
+    fn next_padding(&mut self) -> usize {
+        if self.options & OPTION_GLOBAL_PADDING != 0 {
+            (self.next_mask() as usize) % (MAX_PADDING + 1)
+        } else {
+            0
+        }
+    }
+
+    fn encode(&mut self, payload: &[u8], framed: &mut Vec<u8>) -> io::Result<()> {
+        let padding = self.next_padding();
+        let sealed = self.body.seal(&chunk_nonce(self.count, &self.iv), payload)?;
+        let length = sealed.len() + padding;
+        if let Some(auth) = &self.auth {
+            let field = ((length - TAG_LEN) as u16).to_be_bytes();
+            let protected = auth.cipher.seal(&chunk_nonce(self.count, &auth.iv), &field)?;
+            framed.extend_from_slice(&protected);
+        } else {
+            let length = (length as u16) ^ self.next_mask();
+            framed.extend_from_slice(&length.to_be_bytes());
+        }
+        framed.extend_from_slice(&sealed);
+        if padding > 0 {
+            let start = framed.len();
+            framed.resize(start + padding, 0);
+            rand::thread_rng().fill_bytes(&mut framed[start..]);
+        }
+        self.count = self.count.wrapping_add(1);
+        Ok(())
+    }
+
+    fn decode_length(&mut self, field: &[u8]) -> io::Result<(usize, usize)> {
+        let padding = self.next_padding();
+        let wire_len = if let Some(auth) = &self.auth {
+            let nonce = chunk_nonce(self.count, &auth.iv);
+            let length = auth.cipher.open(&nonce, field).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "vmess length authentication failed")
+            })?;
+            usize::from(u16::from_be_bytes([length[0], length[1]])) + TAG_LEN
+        } else {
+            usize::from(u16::from_be_bytes([field[0], field[1]]) ^ self.next_mask())
+        };
+        let data_len = wire_len.checked_sub(padding).filter(|len| *len >= self.body.overhead());
+        match data_len {
+            Some(data_len) if wire_len <= MAX_RECORD => Ok((wire_len, data_len)),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "vmess record length out of range")),
+        }
+    }
+
+    fn decode(&mut self, sealed: &[u8]) -> io::Result<Vec<u8>> {
+        let opened = self.body.open(&chunk_nonce(self.count, &self.iv), sealed)?;
+        self.count = self.count.wrapping_add(1);
+        Ok(opened)
+    }
+}
+
 enum ReadState {
     Response(ResponseHeader),
-    Header { size: [u8; 2], filled: usize },
-    Body { buf: Vec<u8>, filled: usize },
+    Length { field: [u8; MAX_LENGTH_FIELD], filled: usize },
+    Body { buf: Vec<u8>, data_len: usize, filled: usize },
+}
+
+impl ReadState {
+    fn next_length() -> Self {
+        Self::Length { field: [0; MAX_LENGTH_FIELD], filled: 0 }
+    }
+}
+
+struct RecordReader {
+    codec: RecordCodec,
+    state: ReadState,
+}
+
+impl RecordReader {
+    fn poll_record<S: AsyncRead + Unpin>(
+        &mut self,
+        cx: &mut Context<'_>,
+        stream: &mut S,
+    ) -> Poll<io::Result<Option<Vec<u8>>>> {
+        loop {
+            match &mut self.state {
+                ReadState::Response(response) => {
+                    ready!(response.poll(cx, stream, &self.codec.iv))?;
+                    self.state = ReadState::next_length();
+                }
+                ReadState::Length { field, filled } => {
+                    let field = &mut field[..self.codec.length_field_size()];
+                    match ready!(poll_fill(cx, stream, field, filled)) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof && *filled == 0 => {
+                            return Poll::Ready(Ok(None));
+                        }
+                        Err(error) => return Poll::Ready(Err(error)),
+                    }
+                    let (wire_len, data_len) = self.codec.decode_length(field)?;
+                    self.state = ReadState::Body { buf: vec![0; wire_len], data_len, filled: 0 };
+                }
+                ReadState::Body { buf, data_len, filled } => {
+                    ready!(poll_fill(cx, stream, buf, filled))?;
+                    let plain = self.codec.decode(&buf[..*data_len])?;
+                    self.state = ReadState::next_length();
+                    return Poll::Ready(Ok(Some(plain)));
+                }
+            }
+        }
+    }
+
+    async fn read_packet<S: AsyncRead + Unpin>(
+        &mut self,
+        stream: &mut S,
+        buffer: &mut [u8],
+    ) -> io::Result<Option<usize>> {
+        let Some(packet) = poll_fn(|cx| self.poll_record(cx, stream)).await? else {
+            return Ok(None);
+        };
+        if packet.len() > buffer.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "vmess UDP datagram larger than the buffer"));
+        }
+        buffer[..packet.len()].copy_from_slice(&packet);
+        Ok(Some(packet.len()))
+    }
 }
 
 /// VMess record layer over an established server stream.
 pub struct VmessStream<S> {
     inner: S,
-    read_cipher: BodyCipher,
-    write_cipher: BodyCipher,
-    read_iv: [u8; 16],
-    write_iv: [u8; 16],
-    read_count: u16,
-    write_count: u16,
-    read_state: ReadState,
+    reader: RecordReader,
+    writer: RecordCodec,
     read_buf: Vec<u8>,
     read_pos: usize,
     write_buf: Vec<u8>,
@@ -414,69 +606,41 @@ impl<S> VmessStream<S> {
         read_iv: [u8; 16],
         read_key: [u8; 16],
         resp_v: u8,
-    ) -> VmessStream<S> {
-        VmessStream {
+        options: u8,
+    ) -> Self {
+        let auth = (options & OPTION_AUTHENTICATED_LENGTH != 0).then(|| {
+            let key = kdf(&write_key, &[b"auth_len"]);
+            let key = key[..16].try_into().expect("16-byte length key");
+            Arc::new(LengthAuth { cipher: BodyCipher::new(cipher, &key), iv: write_iv })
+        });
+        Self {
             inner,
-            read_cipher: BodyCipher::new(cipher, &read_key),
-            write_cipher: BodyCipher::new(cipher, &write_key),
-            read_iv,
-            write_iv,
-            read_count: 0,
-            write_count: 0,
-            read_state: ReadState::Response(ResponseHeader {
-                key: read_key,
-                v: resp_v,
-                length: [0; 2 + TAG_LEN],
-                payload: Vec::new(),
-                filled: 0,
-            }),
+            reader: RecordReader {
+                codec: RecordCodec::new(cipher, read_iv, &read_key, options, auth.clone()),
+                state: ReadState::Response(ResponseHeader {
+                    key: read_key,
+                    v: resp_v,
+                    length: [0; 2 + TAG_LEN],
+                    payload: Vec::new(),
+                    filled: 0,
+                }),
+            },
+            writer: RecordCodec::new(cipher, write_iv, &write_key, options, auth),
             read_buf: Vec::new(),
             read_pos: 0,
             write_buf: Vec::new(),
             write_pos: 0,
         }
     }
-
 }
 
 impl<S: AsyncRead + Unpin> VmessStream<S> {
-    fn poll_response(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let ReadState::Response(response) = &mut self.read_state {
-            ready!(response.poll(cx, &mut self.inner, &self.read_iv))?;
-            self.read_state = ReadState::Header {
-                size: [0; 2],
-                filled: 0,
-            };
-        }
-        Poll::Ready(Ok(()))
-    }
-
-    /// Read exactly one body record (one VMess chunk). The UDP packet modes
-    /// put one datagram in each record; this API keeps that boundary instead
-    /// of concatenating records like the `AsyncRead` implementation.
+    /// Read one datagram without concatenating records.
     pub async fn read_record(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        let mut length = [0u8; 2];
-        self.inner.read_exact(&mut length).await?;
-        let length = u16::from_be_bytes(length) as usize;
-        if length > MAX_RECORD || length < self.read_cipher.overhead() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "vmess UDP record length out of range",
-            ));
-        }
-        let mut sealed = vec![0u8; length];
-        self.inner.read_exact(&mut sealed).await?;
-        let nonce = chunk_nonce(self.read_count, &self.read_iv);
-        self.read_count = self.read_count.wrapping_add(1);
-        let plain = self.read_cipher.open(&nonce, &sealed)?;
-        if plain.len() > out.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "vmess UDP datagram larger than the buffer",
-            ));
-        }
-        out[..plain.len()].copy_from_slice(&plain);
-        Ok(plain.len())
+        self.reader
+            .read_packet(&mut self.inner, out)
+            .await?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "vmess peer closed the stream"))
     }
 }
 
@@ -496,134 +660,61 @@ struct ResponseHeader {
 
 impl VmessPacket {
     pub async fn send(&mut self, payload: &[u8]) -> io::Result<()> {
-        if payload.len() > CHUNK_SIZE - self.stream.write_cipher.overhead() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "vmess UDP datagram exceeds one record",
-            ));
-        }
+        check_datagram_size(&self.stream.writer, payload)?;
         self.stream.write_all(payload).await?;
         self.stream.flush().await
     }
 
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<usize>> {
-        poll_fn(|cx| self.stream.poll_response(cx)).await?;
-        match self.stream.read_record(buffer).await {
-            Ok(length) => Ok(Some(length)),
-            // A clean EOF ends the association; a broken/forged record is an
-            // error so the relay marks the session failed instead of spinning.
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
-            Err(error) => Err(error),
-        }
+        self.stream.reader.read_packet(&mut self.stream.inner, buffer).await
     }
 
-    /// Split a plain (`command 2`) association into independent read and write
-    /// halves so one destination's replies can be read while another
-    /// destination is being written. The pinned outbound opens one packet
-    /// connection per destination; the engine keeps those halves per target.
+    /// Split a plain association so the engine can read and write independently.
     pub fn into_halves(self) -> (VmessPacketReader, VmessPacketWriter) {
-        let VmessPacket { stream } = self;
-        let VmessStream {
-            inner,
-            read_cipher,
-            write_cipher,
-            read_iv,
-            write_iv,
-            read_count,
-            write_count,
-            read_state,
-            ..
-        } = stream;
-        let response = match read_state {
-            ReadState::Response(response) => Some(response),
-            _ => None,
-        };
+        let VmessStream { inner, reader, writer, write_buf, .. } = self.stream;
         let (read, write) = tokio::io::split(inner);
         (
-            VmessPacketReader {
-                inner: read,
-                read_cipher,
-                read_iv,
-                read_count,
-                response,
-            },
-            VmessPacketWriter {
-                inner: write,
-                write_cipher,
-                write_iv,
-                write_count,
-            },
+            VmessPacketReader { inner: read, reader },
+            VmessPacketWriter { inner: write, writer, frame: write_buf },
         )
     }
 }
 
-/// Read half of one plain VMess UDP association (one destination).
+fn check_datagram_size(codec: &RecordCodec, payload: &[u8]) -> io::Result<()> {
+    if payload.len() > codec.max_payload() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "vmess UDP datagram exceeds one record",
+        ));
+    }
+    Ok(())
+}
+
+/// Read half of one plain VMess UDP association.
 pub struct VmessPacketReader {
     inner: tokio::io::ReadHalf<BoxStream>,
-    read_cipher: BodyCipher,
-    read_iv: [u8; 16],
-    read_count: u16,
-    response: Option<ResponseHeader>,
+    reader: RecordReader,
 }
 
 impl VmessPacketReader {
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<usize>> {
-        if let Some(response) = &mut self.response {
-            poll_fn(|cx| response.poll(cx, &mut self.inner, &self.read_iv)).await?;
-            self.response = None;
-        }
-        let mut length = [0u8; 2];
-        match self.inner.read_exact(&mut length).await {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(error) => return Err(error),
-        }
-        let length = u16::from_be_bytes(length) as usize;
-        if length > MAX_RECORD || length < self.read_cipher.overhead() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "vmess UDP record length out of range",
-            ));
-        }
-        let mut sealed = vec![0u8; length];
-        self.inner.read_exact(&mut sealed).await?;
-        let nonce = chunk_nonce(self.read_count, &self.read_iv);
-        self.read_count = self.read_count.wrapping_add(1);
-        let plain = self.read_cipher.open(&nonce, &sealed)?;
-        if plain.len() > buffer.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "vmess UDP datagram larger than the buffer",
-            ));
-        }
-        buffer[..plain.len()].copy_from_slice(&plain);
-        Ok(Some(plain.len()))
+        self.reader.read_packet(&mut self.inner, buffer).await
     }
 }
 
-/// Write half of one plain VMess UDP association (one destination).
+/// Write half of one plain VMess UDP association.
 pub struct VmessPacketWriter {
     inner: tokio::io::WriteHalf<BoxStream>,
-    write_cipher: BodyCipher,
-    write_iv: [u8; 16],
-    write_count: u16,
+    writer: RecordCodec,
+    frame: Vec<u8>,
 }
 
 impl VmessPacketWriter {
     pub async fn send(&mut self, payload: &[u8]) -> io::Result<()> {
-        if payload.len() > CHUNK_SIZE - self.write_cipher.overhead() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "vmess UDP datagram exceeds one record",
-            ));
-        }
-        let nonce = chunk_nonce(self.write_count, &self.write_iv);
-        self.write_count = self.write_count.wrapping_add(1);
-        let sealed = self.write_cipher.seal(&nonce, payload)?;
-        let mut framed = Vec::with_capacity(2 + sealed.len());
-        framed.extend_from_slice(&(sealed.len() as u16).to_be_bytes());
-        framed.extend_from_slice(&sealed);
-        self.inner.write_all(&framed).await?;
+        check_datagram_size(&self.writer, payload)?;
+        self.frame.clear();
+        self.writer.encode(payload, &mut self.frame)?;
+        self.inner.write_all(&self.frame).await?;
         self.inner.flush().await
     }
 }
@@ -684,7 +775,6 @@ impl<S: AsyncRead + Unpin> AsyncRead for VmessStream<S> {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        ready!(self.poll_response(cx))?;
         loop {
             if self.read_pos < self.read_buf.len() {
                 let available = &self.read_buf[self.read_pos..];
@@ -698,73 +788,15 @@ impl<S: AsyncRead + Unpin> AsyncRead for VmessStream<S> {
                 return Poll::Ready(Ok(()));
             }
 
-            let mut state = std::mem::replace(
-                &mut self.read_state,
-                ReadState::Header {
-                    size: [0, 0],
-                    filled: 0,
-                },
-            );
-            match &mut state {
-                ReadState::Response(_) => unreachable!("response header is already read"),
-                ReadState::Header { size, filled } => {
-                    let this = &mut *self;
-                    match poll_fill(cx, &mut this.inner, size, filled) {
-                        Poll::Ready(Ok(())) => {
-                            let len = u16::from_be_bytes(*size) as usize;
-                            if len > MAX_RECORD {
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    format!("vmess record of {len} bytes exceeds the maximum"),
-                                )));
-                            }
-                            if len < this.read_cipher.overhead() {
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "vmess record shorter than its authentication tag",
-                                )));
-                            }
-                            self.read_state = ReadState::Body {
-                                buf: vec![0u8; len],
-                                filled: 0,
-                            };
-                        }
-                        Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                        Poll::Pending => {
-                            self.read_state = state;
-                            return Poll::Pending;
-                        }
-                    }
-                }
-                ReadState::Body { buf: body, filled } => {
-                    let this = &mut *self;
-                    match poll_fill(cx, &mut this.inner, body, filled) {
-                        Poll::Ready(Ok(())) => {
-                            let nonce = chunk_nonce(this.read_count, &this.read_iv);
-                            this.read_count = this.read_count.wrapping_add(1);
-                            let mut sealed = std::mem::take(body);
-                            let opened = this.read_cipher.open(&nonce, &sealed);
-                            sealed.clear();
-                            match opened {
-                                Ok(plain) => {
-                                    this.read_buf = plain;
-                                    this.read_pos = 0;
-                                    this.read_state = ReadState::Header {
-                                        size: [0, 0],
-                                        filled: 0,
-                                    };
-                                }
-                                Err(error) => return Poll::Ready(Err(error)),
-                            }
-                        }
-                        Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                        Poll::Pending => {
-                            self.read_state = state;
-                            return Poll::Pending;
-                        }
-                    }
-                }
-            }
+            let this = &mut *self;
+            let Some(record) = ready!(this.reader.poll_record(cx, &mut this.inner))? else {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "vmess peer closed the stream",
+                )));
+            };
+            this.read_buf = record;
+            this.read_pos = 0;
         }
     }
 }
@@ -779,19 +811,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VmessStream<S> {
             return Poll::Ready(Ok(0));
         }
         ready!(self.poll_drain(cx))?;
-        let overhead = self.write_cipher.overhead();
-        let max_payload = CHUNK_SIZE - overhead;
         let mut framed = std::mem::take(&mut self.write_buf);
-        framed.reserve(buf.len() + 2 * buf.len().div_ceil(max_payload) + 32);
+        let max_payload = self.writer.max_payload();
+        framed.reserve(buf.len() + self.writer.length_field_size() * buf.len().div_ceil(max_payload) + 32);
         for chunk in buf.chunks(max_payload) {
-            let nonce = chunk_nonce(self.write_count, &self.write_iv);
-            self.write_count = self.write_count.wrapping_add(1);
-            let sealed = match self.write_cipher.seal(&nonce, chunk) {
-                Ok(sealed) => sealed,
-                Err(error) => return Poll::Ready(Err(error)),
-            };
-            framed.extend_from_slice(&((sealed.len()) as u16).to_be_bytes());
-            framed.extend_from_slice(&sealed);
+            self.writer.encode(chunk, &mut framed)?;
         }
         self.write_buf = framed;
         match self.poll_drain(cx) {
@@ -1084,7 +1108,17 @@ async fn start_session(
     resp_iv.copy_from_slice(&Sha256::digest(req_iv)[..16]);
 
     let key = cmd_key(&option.uuid);
-    let header = request_body_command(&req_iv, &req_key, resp_v, option.cipher, target, command);
+    let mut options = OPTION_CHUNK_STREAM;
+    // The pinned client applies both options only to AEAD body ciphers.
+    if !matches!(option.cipher, VmessCipher::None) {
+        if option.global_padding {
+            options |= OPTION_CHUNK_MASKING | OPTION_GLOBAL_PADDING;
+        }
+        if option.authenticated_length {
+            options |= OPTION_CHUNK_MASKING | OPTION_AUTHENTICATED_LENGTH;
+        }
+    }
+    let header = request_body_with_options(&req_iv, &req_key, resp_v, option.cipher, target, command, options);
     let unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -1111,20 +1145,21 @@ async fn start_session(
         }
     }
     Ok(VmessStream::new(
-        stream, option.cipher, req_iv, req_key, resp_iv, resp_key, resp_v,
+        stream, option.cipher, req_iv, req_key, resp_iv, resp_key, resp_v, options,
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
 
     #[tokio::test]
     async fn tcp_writes_before_the_fragmented_response_header_arrives() {
         let key = [0x12; 16];
         let iv = [0x34; 16];
         let (mut peer, io) = tokio::io::duplex(64);
-        let mut stream = VmessStream::new(io, VmessCipher::None, iv, key, iv, key, 17);
+        let mut stream = VmessStream::new(io, VmessCipher::None, iv, key, iv, key, 17, OPTION_CHUNK_STREAM);
         let response = {
             let len_key = kdf(&key, &[SALT_RESP_LEN_KEY]);
             let len_iv = kdf(&iv, &[SALT_RESP_LEN_IV]);
@@ -1188,6 +1223,79 @@ mod tests {
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[tokio::test]
+    async fn vmess_extended_records_match_the_pinned_go_writer() {
+        // Produced by sing-vmess v0.2.5 CreateWriter using distinct request
+        // and response keys and IVs. The fixture omits the random padding.
+        let cases = [
+            (VmessCipher::Aes128Gcm, OPTION_GLOBAL_PADDING, [
+                (33, "eeb8101dfe32c7ab8a1721013db7db0a62be06665de0967a2267b3da72"),
+                (63, "763f5e0d77aa95d3b34d5b43ecf4c19781f41498f88f8b23"),
+            ]),
+            (VmessCipher::Chacha20Poly1305, OPTION_AUTHENTICATED_LENGTH, [
+                (0, "f1c8174dceb3bb2d51ffaddd9ca1788663ca2bf61fb8eb79c7d72ec3116e513236369b2a91f2399df32e348e2a"),
+                (0, "c69da63b318d077f975b8cd5257ca37121af1e98c17b7924360733acb8a73fa8c5980bd6a36fa909"),
+            ]),
+            (VmessCipher::Aes128Gcm, OPTION_GLOBAL_PADDING | OPTION_AUTHENTICATED_LENGTH, [
+                (33, "8d4f8d24541d0585cf5466e96e29a0af4054101dfe32c7ab8a1721013db7db0a62be06665de0967a2267b3da72"),
+                (4, "da8ece2115b11bd9118e1cb51971948ac45d5e0d77aa95d3b34d5b43ecf4c19781f41498f88f8b23"),
+            ]),
+            (VmessCipher::Chacha20Poly1305, OPTION_GLOBAL_PADDING | OPTION_AUTHENTICATED_LENGTH, [
+                (33, "f1ef754ff36a8563d09ac04d162a8119ce852bf61fb8eb79c7d72ec3116e513236369b2a91f2399df32e348e2a"),
+                (4, "c6918d7f2907a5ba49ee9b4e3078109a907f1e98c17b7924360733acb8a73fa8c5980bd6a36fa909"),
+            ]),
+        ];
+        let request_key: [u8; 16] = std::array::from_fn(|i| i as u8 + 1);
+        let request_iv = std::array::from_fn(|i| i as u8 + 0xa0);
+        let key = std::array::from_fn(|i| i as u8 + 0x20);
+        let iv = std::array::from_fn(|i| i as u8 + 0x40);
+        let payloads = [b"hello-vmess".as_slice(), b"second".as_slice()];
+        for (cipher, flags, expected) in cases {
+            let options = OPTION_CHUNK_STREAM | OPTION_CHUNK_MASKING | flags;
+            let auth = (flags & OPTION_AUTHENTICATED_LENGTH != 0).then(|| {
+                let derived = kdf(&request_key, &[b"auth_len"]);
+                Arc::new(LengthAuth {
+                    cipher: BodyCipher::new(cipher, derived[..16].try_into().unwrap()),
+                    iv: request_iv,
+                })
+            });
+            let mut writer = RecordCodec::new(cipher, iv, &key, options, auth.clone());
+            let mut wire = Vec::new();
+            for (payload, (padding, expected_prefix)) in payloads.iter().zip(expected) {
+                let start = wire.len();
+                writer.encode(payload, &mut wire).unwrap();
+                assert_eq!(hex(&wire[start..wire.len() - padding]), expected_prefix);
+            }
+            if auth.is_some() {
+                let mut corrupt = [0; MAX_LENGTH_FIELD];
+                corrupt.copy_from_slice(&wire[..MAX_LENGTH_FIELD]);
+                corrupt[0] ^= 1;
+                let mut invalid = RecordCodec::new(cipher, iv, &key, options, auth.clone());
+                assert_eq!(invalid.decode_length(&corrupt).unwrap_err().kind(), io::ErrorKind::InvalidData);
+            }
+
+            let mut reader = RecordReader {
+                codec: RecordCodec::new(cipher, iv, &key, options, auth),
+                state: ReadState::next_length(),
+            };
+            // Let the short pipe divide both the length field and the body.
+            let (mut tx, mut rx) = tokio::io::duplex(7);
+            let write = async {
+                tx.write_all(&wire).await.unwrap();
+                tx.shutdown().await.unwrap();
+            };
+            let read = async {
+                let mut out = [0; 32];
+                for payload in payloads {
+                    let len = reader.read_packet(&mut rx, &mut out).await.unwrap().unwrap();
+                    assert_eq!(&out[..len], payload);
+                }
+                assert_eq!(reader.read_packet(&mut rx, &mut out).await.unwrap(), None);
+            };
+            tokio::join!(write, read);
+        }
     }
 
     #[test]

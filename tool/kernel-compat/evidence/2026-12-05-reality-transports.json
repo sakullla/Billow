@@ -1116,5 +1116,89 @@
     },
     "verification": "The unit regression checks out-of-order reception, repeated data, a full window, a window update when the application reads, a window refresh on a peer ping and draining the final bytes after the worker exits. macOS and Linux ARM64 pass the pinned VMess mKCP and Mekya peer regressions. The iOS ARM64 extension kernel compiles.",
     "limits": "The carrier-byte counts include TCP socket staging and VMess framing. RSS measures the CLI process. Each pressure configuration is a single controlled run. Device Physical Footprint requires a separate measurement."
+  },
+  "vmessRecordOptions": {
+    "sourceBase": "24980325f694813da33b92bd264d250834376786",
+    "build": "macOS arm64 release, desktop-tun",
+    "reference": "Mihomo v1.19.34",
+    "candidateSha256": "75f54391a0c2c4b3ce5a6b9ef13830f70e6ea93e48bd4310f55fa44c0efda3f3",
+    "referenceSha256": {
+      "macOS": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+      "linuxArm64": "022da41e03ce70641a2f50c485b4f69ade8f1c7aeeece2cf1ec45c614a029441"
+    },
+    "method": "Use VMess AES-GCM with global-padding and authenticated-length through a SOCKS5 UDP hop to the pinned mKCP listener. Verify each echo at the client and the origin, rule out a direct hop and measure time until the carrier and file descriptors are reclaimed.",
+    "tcpEchoes": [
+      {
+        "bytes": 98305,
+        "sha256": "e82055a3ee2116e7d1f24f1c6fd270fc98bcd94b44eb61fd616efac40146255e"
+      },
+      {
+        "bytes": 1048576,
+        "sha256": "82282a7465778523727a551681e8d580315901a21ab3583b10fb5611973a7354"
+      },
+      {
+        "bytes": 1048576,
+        "sha256": "0550c70d1bf620b4fdbf9ece5f88bd64051b085133842f21ef8061ad85efb054"
+      },
+      {
+        "bytes": 1048576,
+        "sha256": "9707392ead5f77d91b824cf041559d0fdd97ece4b84246dbaf5957a73e3d0b21"
+      }
+    ],
+    "udpEcho": {
+      "bytes": 1200,
+      "sha256": "95c2b4fa8a37e9b259e2c297810696618c2a8f4226739af61ea643b4be2e1597"
+    },
+    "plainMkcp": {
+      "initial": {
+        "rssKiB": 17856,
+        "fds": 16,
+        "carriers": 0
+      },
+      "relayAssociationsClosed": 5,
+      "secondsToClose": 12.093,
+      "settled": {
+        "rssKiB": 20432,
+        "fds": 16,
+        "carriers": 0
+      }
+    },
+    "realityMkcp": {
+      "initial": {
+        "rssKiB": 17952,
+        "fds": 16,
+        "carriers": 0
+      },
+      "relayAssociationsClosed": 5,
+      "secondsToClose": 0.255,
+      "settled": {
+        "rssKiB": 24016,
+        "fds": 16,
+        "carriers": 0
+      }
+    },
+    "slowReader": {
+      "method": "Pause the client for 5 seconds, then verify a 64 MiB download with the default 2 MiB mKCP read buffer and both VMess options. Compare the received SHA-256 with the expected payload hash.",
+      "bytes": 67108864,
+      "sha256": "53d2e4691145edf05511a9249c4618ebb257c534b423d68824f6665e6d644cf0",
+      "secondsAfterReadResumed": 9.556,
+      "initial": {
+        "rssKiB": 18144,
+        "fds": 16,
+        "carriers": 0
+      },
+      "peakSampledPauseRssKiB": 20880,
+      "settled": {
+        "rssKiB": 21216,
+        "fds": 16,
+        "carriers": 0
+      }
+    },
+    "nativePeerTests": {
+      "macOS": "12 VMess cases and 13 AnyTLS/REALITY cases passed",
+      "linuxArm64": "25 combined cases passed on rerun. Earlier runs timed out once each on cipher-none VMess and HTTP forwarding through an imported AnyTLS node. Both cases passed five focused reruns and on the previous revision.",
+      "iosArm64": "compile check"
+    },
+    "recordVectors": "Two consecutive pinned sing-vmess v0.2.5 records per mode; AES-GCM and ChaCha20-Poly1305, partial reads and authenticated-length tampering."
   }
 }

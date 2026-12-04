@@ -928,7 +928,7 @@
         "src/outbound/anytls.rs::tests::reused_carrier_expires_only_when_its_v2_open_goes_unacknowledged",
         "tool/kernel-performance/evidence/2026-12-05-anytls-reuse-recovery.json"
       ],
-      "notes": "Idle sessions are pooled per outbound and dialer route. Reuse selects the newest carrier by creation order, matching transport/anytls/session/client.go. disable-reuse closes the carrier when its stream ends. The periodic sweep uses min-idle-session and idle-session-timeout, and a closed carrier removes itself from the pool even at the minimum count. Intervals and timeouts at or below 5 seconds normalise to 30 seconds. A v2 peer has 3 seconds to acknowledge a stream on a reused carrier. If the caller drops the stream before acknowledgement, the carrier is retired immediately. The settings frame carries client-metadata and the padding scheme digest. Authentication and early session writes use the default scheme or the last valid update received from that peer. The configured outbound shares updates with reused and fresh carriers. SOCKS5 UDP uses one addressed UoT association per selected outbound and sends the source address in each reply. BasicOption stream socket settings and the selected dialer-proxy apply when establishing the connection. The share-link importer accepts hpkp certificate pins.",
+      "notes": "Idle sessions are pooled per outbound and dialer route. Reuse selects the newest carrier by creation order, matching transport/anytls/session/client.go. disable-reuse closes the carrier when its stream ends. The periodic sweep uses min-idle-session and idle-session-timeout, and a closed carrier removes itself from the pool even at the minimum count. Intervals and timeouts at or below 5 seconds normalise to 30 seconds. A v2 peer has 3 seconds to acknowledge a stream on a reused carrier. If the caller drops the stream before acknowledgement, the carrier is retired immediately. The settings frame carries client-metadata and the padding scheme digest. Authentication and early session writes use the default scheme or the last valid update received from that peer. The configured outbound shares updates with reused and fresh carriers. SOCKS5 UDP uses one addressed UoT association per selected outbound and sends the source address in each reply. BasicOption stream socket settings and the selected dialer-proxy apply when establishing the connection. The share-link importer accepts hpkp certificate pins. Pinned Mihomo v1.19.34 does not declare reality-opts for AnyTLS.",
       "security": "implemented for jls-opts and shadow-tls-opts versions 1 and 2: the JLS ClientHello/ServerHello random is sealed and verified over a TCP rustls session built from the recorded-random provider (`src/outbound/jls.rs::tcp_client`, `src/outbound/tls_io.rs`), ShadowTLS v1 runs the TLS 1.2 camouflage handshake and then hands the raw stream back (pinned `serverV1` splices raw traffic), and ShadowTLS v2 frames `HMAC-SHA1(read bytes)[..8]` inside the first TLS application-data record with TLS 1.3 session tickets disabled so the pinned server's write hash boundary matches. All three are verified end to end against the pinned anytls listener (`jls-config`/`shadow-tls` inbound blocks). ShadowTLS v3 stays a named rejection: the account lives in the ClientHello session id and the post-handshake records chain HMAC/kdf state, but rustls generates the session id internally (rewriting it invalidates the transcript). Restls stays a named rejection because it rewrites TLS handshake bytes rustls has already authenticated."
     },
     "vmess": {
@@ -961,6 +961,8 @@
         "xudp",
         "packet-encoding: packetaddr|packet|xudp",
         "client-fingerprint (approximation: closest rustls profile, counted as residual)",
+        "global-padding",
+        "authenticated-length",
         "mkcp-opts",
         "mekya-opts.url, kcp, h2-pool-size, max-request-size, max-write-delay, polling-interval-initial",
         "reality-opts.public-key and short-id (TCP, HTTP, H2, gRPC, mKCP and Mekya HTTP/1.1 and HTTP/2)",
@@ -976,12 +978,10 @@
         "http-opts (method, path, headers)",
         "h2-opts (host, path)"
       ],
-      "tcp": "TCP allows the client to send application data before the VMess response header arrives. Rust authenticates the response header on first read, including headers split across transport reads.",
+      "tcp": "TCP allows the client to send application data before the VMess response header arrives. Rust authenticates the response header on first read, including headers split across transport reads. global-padding and authenticated-length work separately and together for AES-GCM and ChaCha20-Poly1305. Both options are inactive with cipher none, matching the pinned client. The mKCP release-client comparison also covers both options with and without REALITY.",
       "udp": "implemented: `command 2` UDP with one record per datagram, plus packet-addr (magic destination) and XUDP (mux frames); plain `command 2` opens one association per destination (pinned packet conn), and the server connection uses the selected `dialer-proxy` chain (UDP carrier for mKCP, TCP carrier for the stream transports); tested against the pinned vmess listener",
       "notImplemented": [
         "alterId > 0",
-        "global-padding",
-        "authenticated-length",
         "reality-opts with WebSocket, TLSMirror, or certificate pins, name verification or client certificates",
         "shadow-tls-opts",
         "restls-opts",
@@ -989,6 +989,7 @@
       ],
       "evidence": [
         "src/outbound/vmess.rs::tests::request_body_layout_is_fixed",
+        "src/outbound/vmess.rs::tests::vmess_extended_records_match_the_pinned_go_writer",
         "src/outbound/vmess.rs::tests::tcp_writes_before_the_fragmented_response_header_arrives",
         "tests/mihomo_peers.rs::vmess_outbound_reaches_the_receiving_side_through_mihomo",
         "tests/mihomo_peers.rs::vmess_chacha20_poly1305_reaches_the_receiving_side_through_mihomo",

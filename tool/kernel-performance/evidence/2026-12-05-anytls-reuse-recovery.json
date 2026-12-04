@@ -1284,5 +1284,91 @@
       }
     ],
     "interpretation": "The cancelled unconfirmed stream retires its stalled carrier before the next request. Both builds meet the loopback download and reclamation checks. The overlapping timing and RSS measurements do not establish a process-wide throughput or memory improvement."
+  },
+  "macosVmessRecordOptionsRecheck": {
+    "sourceBase": "24980325f694813da33b92bd264d250834376786",
+    "build": "macOS arm64 release, desktop-tun",
+    "reference": "Mihomo v1.19.34 AnyTLS listener",
+    "binarySha256": {
+      "before": "36d2da97191718370f7ff842fe0ec6feab2831ea82ae457fbf6338e7686943fb",
+      "after": "75f54391a0c2c4b3ce5a6b9ef13830f70e6ea93e48bd4310f55fa44c0efda3f3",
+      "mihomo-a55a9073f9b7": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
+    },
+    "loadMethod": "Two alternating runs per build. Each warms 32 concurrent requests and runs eight waves of 32 short requests with two overlapping 8 MiB downloads. Verify origin receipts and exact payloads. Set pool timeout and check interval to 6 seconds.",
+    "cancelledReuse": {
+      "before": {
+        "firstCarrierClosedWithin350Ms": true,
+        "elapsedFromCancellationMs": 2.353,
+        "nextRequestVerified": true,
+        "nextRequestMs": 2.099,
+        "error": null,
+        "openedCarriers": 2
+      },
+      "after": {
+        "firstCarrierClosedWithin350Ms": true,
+        "elapsedFromCancellationMs": 4.351,
+        "nextRequestVerified": true,
+        "nextRequestMs": 3.395,
+        "error": null,
+        "openedCarriers": 2
+      }
+    },
+    "limits": "Mac loopback only. These samples cover idle resource reclamation and reuse after cancelling a stalled stream. Throughput and RSS ranges overlap.",
+    "loadSummary": {
+      "before": {
+        "verifiedRequests": 580,
+        "eightMiBRequestsMs": [
+          12.778,
+          8.736,
+          11.278,
+          11.843
+        ],
+        "shortTtfbP95Ms": [
+          7.619,
+          7.181
+        ],
+        "endOfActivityRssKiB": [
+          24480,
+          24848
+        ],
+        "settledRssKiB": [
+          24624,
+          24992
+        ],
+        "secondsToSettle": [
+          12.062,
+          12.031
+        ],
+        "settledFileDescriptors": 17,
+        "settledPhysicalAndLogicalConnections": 0
+      },
+      "after": {
+        "verifiedRequests": 580,
+        "eightMiBRequestsMs": [
+          10.565,
+          9.698,
+          12.518,
+          11.339
+        ],
+        "shortTtfbP95Ms": [
+          7.201,
+          8.821
+        ],
+        "endOfActivityRssKiB": [
+          25056,
+          24656
+        ],
+        "settledRssKiB": [
+          25232,
+          24816
+        ],
+        "secondsToSettle": [
+          12.052,
+          11.962
+        ],
+        "settledFileDescriptors": 17,
+        "settledPhysicalAndLogicalConnections": 0
+      }
+    }
   }
 }

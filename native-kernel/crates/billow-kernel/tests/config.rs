@@ -1612,15 +1612,23 @@ fn t30_datagram_and_fingerprint_options_are_accepted() {
 
 #[test]
 fn vmess_options_are_strict() {
+    use billow_kernel::proxies::Protocol;
+
     let ok = "proxies:\n  - {name: vm, type: vmess, server: 127.0.0.1, port: 443, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, alterId: 0, cipher: auto, tls: true, sni: vm.example, network: ws, ws-opts: {path: /vm}}\nrules: ['MATCH,vm']\n";
     let loaded = load_config(ok, "t").expect("vmess accepted");
     assert_eq!(loaded.config.proxies[0].type_name(), "vmess");
+    let configured = ok.replace("cipher: auto", "cipher: auto, global-padding: true, authenticated-length: true");
+    let loaded = load_config(&configured, "t").expect("VMess framing options load");
+    let Protocol::Vmess(option) = &loaded.config.proxies[0].protocol else {
+        panic!("expected a VMess outbound");
+    };
+    assert!(option.global_padding && option.authenticated_length);
     for (field, value) in [
         ("alterId", "1"),
         ("cipher", "rc4-md5"),
         ("network", "xhttp"),
-        ("global-padding", "true"),
-        ("authenticated-length", "true"),
+        ("global-padding", "invalid"),
+        ("authenticated-length", "invalid"),
         ("reality-opts", "{public-key: BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc}"),
     ] {
         let base = if field == "alterId" {

@@ -2473,18 +2473,26 @@ fn vmess_outbound_reaches_the_receiving_side_through_mihomo() {
     let listeners = vmess_listener(port, UUID, 0);
     // The origin waits for application data before responding.
     with_peer_rule("vmess", &listeners, "MATCH,DIRECT", |sink, _mihomo, _| {
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: vmess, server: 127.0.0.1, port: {port}, uuid: {UUID}, alterId: 0, cipher: auto}}\n"
-        ));
-        let marker = "marker-vmess-through-mihomo";
-        let (status, reply, _stream) = connect_keep(
-            running.proxy,
-            &format!("127.0.0.1:{}", sink.port),
-            format!("{marker}\r\n\r\n").as_bytes(),
-        );
-        assert_eq!(status, "HTTP/1.1 200 Connection Established");
-        expect_marker("vmess", sink, marker);
-        assert!(reply.starts_with(b"HTTP/1.1 200"), "{reply:?}");
+        for (case, cipher, options) in [
+            ("plain", "auto", ""),
+            ("padding", "aes-128-gcm", ", global-padding: true"),
+            ("length", "chacha20-poly1305", ", authenticated-length: true"),
+            ("both-aes", "aes-128-gcm", ", global-padding: true, authenticated-length: true"),
+            ("both-chacha", "chacha20-poly1305", ", global-padding: true, authenticated-length: true"),
+        ] {
+            let (running, _) = start_kernel(&format!(
+                "  - {{name: p0, type: vmess, server: 127.0.0.1, port: {port}, uuid: {UUID}, alterId: 0, cipher: {cipher}{options}}}\n"
+            ));
+            let marker = format!("marker-vmess-{case}.");
+            let (status, reply, _stream) = connect_keep(
+                running.proxy,
+                &format!("127.0.0.1:{}", sink.port),
+                format!("{marker}\r\n\r\n").as_bytes(),
+            );
+            assert_eq!(status, "HTTP/1.1 200 Connection Established", "{case}");
+            expect_marker("vmess", sink, &marker);
+            assert!(reply.starts_with(b"HTTP/1.1 200"), "{case}: {reply:?}");
+        }
     });
 }
 
@@ -4767,14 +4775,18 @@ fn vmess_udp_modes_reach_the_echo_through_mihomo() {
     let port = free_port();
     let listeners = vmess_listener(port, UUID, 0);
     with_udp_peer("vmess-udp", &listeners, |_mihomo, _| {
-        for extra in [
-            "",
-            ", packet-encoding: packetaddr",
-            ", packet-encoding: xudp",
+        for (cipher, extra) in [
+            ("auto", ""),
+            ("auto", ", packet-encoding: packetaddr"),
+            ("auto", ", packet-encoding: xudp"),
+            ("aes-128-gcm", ", global-padding: true, authenticated-length: true"),
+            ("chacha20-poly1305", ", packet-encoding: packetaddr, global-padding: true"),
+            ("chacha20-poly1305", ", packet-encoding: xudp, authenticated-length: true"),
+            ("none", ", global-padding: true, authenticated-length: true"),
         ] {
             let echo = UdpEcho::start();
             let (running, _) = start_kernel(&format!(
-                "  - {{name: p0, type: vmess, server: 127.0.0.1, port: {port}, uuid: {UUID}, alterId: 0, cipher: auto, udp: true{extra}}}\n"
+                "  - {{name: p0, type: vmess, server: 127.0.0.1, port: {port}, uuid: {UUID}, alterId: 0, cipher: {cipher}, udp: true{extra}}}\n"
             ));
             let (_control, relay) = udp_associate(running.proxy);
             let target: SocketAddr = format!("127.0.0.1:{}", echo.port).parse().unwrap();

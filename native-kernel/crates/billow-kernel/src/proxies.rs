@@ -492,6 +492,8 @@ pub struct VmessOutbound {
     /// rejected at load time.
     pub alter_id: u16,
     pub cipher: VmessCipher,
+    pub global_padding: bool,
+    pub authenticated_length: bool,
     pub tls: bool,
     pub tls_settings: TlsSettings,
     pub reality: Option<RealitySettings>,
@@ -4507,11 +4509,8 @@ fn parse_vmess(entry: &mut Entry<'_>) -> Result<VmessOutbound, ConfigError> {
             "option 'tlsmirror-opts' requires 'tls: true' (the pinned security mode is TLS-only)",
         ));
     }
-    for key in ["global-padding", "authenticated-length"] {
-        if entry.bool(key)?.unwrap_or(false) {
-            return Err(entry.unsupported(format!("option '{key}' is not implemented")));
-        }
-    }
+    let global_padding = entry.bool("global-padding")?.unwrap_or(false);
+    let authenticated_length = entry.bool("authenticated-length")?.unwrap_or(false);
     let allowed = [
         "dialer-proxy",
         "name",
@@ -4559,6 +4558,8 @@ fn parse_vmess(entry: &mut Entry<'_>) -> Result<VmessOutbound, ConfigError> {
         uuid,
         alter_id: alter_id as u16,
         cipher,
+        global_padding,
+        authenticated_length,
         tls,
         tls_settings,
         network,
