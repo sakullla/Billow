@@ -891,6 +891,7 @@ pub struct ProxyProviderConfig {
     pub header: Vec<(String, String)>,
     pub health_check: HealthCheckConfig,
     pub payload: Vec<serde_yaml::Value>,
+    pub(crate) age_identities: Option<crate::age_config::AgeIdentities>,
 }
 
 /// A `proxy-name` rewrite from a proxy provider's `override` block.
@@ -1773,8 +1774,11 @@ pub fn load_profile_config(yaml: &str, path: &str) -> Result<LoadedConfig, Confi
 }
 
 fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedConfig, ConfigError> {
-    let mut raw: serde_yaml::Value =
-        serde_yaml::from_str(yaml).map_err(|e| ConfigError::Invalid(format!("{path}: {e}")))?;
+    let mut raw: serde_yaml::Value = {
+        let bytes = crate::age_config::decrypt_armored(yaml.as_bytes(), None)
+            .map_err(|error| ConfigError::Invalid(format!("{path}: {error}")))?;
+        serde_yaml::from_slice(&bytes).map_err(|e| ConfigError::Invalid(format!("{path}: {e}")))?
+    };
     raw.apply_merge().map_err(|e| ConfigError::Invalid(format!("{path}: {e}")))?;
     let mapping = match raw {
         serde_yaml::Value::Mapping(m) => m,
@@ -3104,13 +3108,12 @@ fn parse_proxy_providers(
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        if let Some(secret) = optional_string(fields, "age-secret-key")? {
-            if !secret.trim().is_empty() {
-                return Err(ConfigError::Unsupported(format!(
-                    "{location}: age-secret-key is not implemented (age-encrypted provider payloads cannot be decrypted)"
-                )));
-            }
-        }
+        let age_identities = match optional_string(fields, "age-secret-key")? {
+            Some(secret) => crate::age_config::AgeIdentities::parse(secret).map_err(|error| {
+                ConfigError::InvalidValue(format!("{location}: age-secret-key: {error}"))
+            })?,
+            None => None,
+        };
         let overrides = parse_proxy_override(fields, &location)?;
         let health_check = parse_health_check(fields, &location)?;
         let payload = match optional_value(fields, "payload")? {
@@ -3136,6 +3139,7 @@ fn parse_proxy_providers(
             header: parse_provider_header(fields, &location)?,
             health_check,
             payload,
+            age_identities,
         });
     }
     Ok(providers)

@@ -132,6 +132,11 @@ profile. It routes HTTP requests through a subscription-backed VMess/gRPC
 proxy and checks the peer's TCP source address after the previous path stops
 returning packets.
 
+Pass `--age-peer MIHOMO` to `provider-refresh.py BINARY` to exercise encrypted
+configuration, file and HTTP providers. The fixture uses classic and hybrid
+keys, corrupts one HTTP update, verifies the cached ciphertext, and checks
+that the recovered cache routes a request after an offline restart.
+
 ## Release compatibility inventory
 
 `node tool/kernel-compat/parity-matrix.mjs --inventory` emits the reviewable release inventory.

@@ -1239,13 +1239,21 @@ fn read_proxy_payload(
             Kind::Proxy,
         ), |source| source.bytes(provider.size_limit)) {
             Ok(payload) => {
-                let text = std::str::from_utf8(&payload.bytes).map_err(|e| {
+                let plaintext = crate::age_config::decrypt_armored(
+                    &payload.bytes,
+                    provider.age_identities.as_ref(),
+                )
+                .map_err(|error| ConfigError::InvalidValue(format!(
+                    "proxy-provider '{}': {error}", provider.name
+                )))?;
+                let text = std::str::from_utf8(&plaintext).map_err(|e| {
                     ConfigError::Unsupported(format!(
                         "proxy-provider '{}': payload is not UTF-8: {e}",
                         provider.name
                     ))
                 })?;
                 let proxies = links::read_payload(text, &provider.name)?;
+                drop(plaintext);
                 download = (!matches!(payload.cache, VehicleCache::None)).then_some(payload);
                 proxies
             }

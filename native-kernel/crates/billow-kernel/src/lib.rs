@@ -33,6 +33,7 @@
 //! # }
 //! ```
 
+mod age_config;
 pub mod config;
 mod process;
 pub(crate) mod controller;

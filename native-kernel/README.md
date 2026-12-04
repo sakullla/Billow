@@ -485,10 +485,15 @@ next expression runs. `exclude-type` takes a `|`-separated list.
 `skip-cert-verify`, `name-cert-verify`, `interface-name`, `routing-mark`,
 `ip-version`, `dialer-proxy`, `additional-prefix`, `additional-suffix` and
 `proxy-name`. These options use the same protocol and platform behavior as on
-inline nodes. `dialer-proxy: ''` clears the node's hop. `override-expr` and
-`age-secret-key` remain unsupported. Provider nodes are available to group
+inline nodes. `dialer-proxy: ''` clears the node's hop. Provider nodes are available to group
 `use` and latency probes. Failed provider updates preserve the previous
 snapshot.
+
+File and HTTP proxy providers can read ASCII-armored age payloads with an
+`age-secret-key` block containing X25519 or hybrid ML-KEM-768/X25519 private
+keys. `CLASH_AGE_SECRET_KEY` provides additional keys and can also decrypt an
+ASCII-armored kernel configuration. The HTTP provider cache stores the source
+ciphertext and an unsuccessful refresh keeps the previous cache and nodes.
 
 HTTP rule and node subscriptions without `proxy` follow the current routing
 mode and rules as `IN-TYPE,INNER` traffic. An explicit `proxy` takes precedence
@@ -1450,7 +1455,7 @@ value named):
 `listeners`/`tunnels`,
 `geo-auto-update: true`,
 an HTTP provider fetched through a configured `proxy`, compressed provider
-responses, `path-in-bundle`, `age-secret-key`, unsupported `override.<field>`
+responses, `path-in-bundle`, `override-expr`, unsupported `override.<field>`
 values, and unknown MaxMind DB data types (the reader covers the
 Country/ASN shapes above). Provider `health-check` fields drive the T23 health
 scheduler; `profile.store-fake-ip` is accepted with a warning (the fake-ip pool is

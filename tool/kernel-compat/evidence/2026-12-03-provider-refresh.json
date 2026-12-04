@@ -232,6 +232,27 @@
     "nodeTestsPassed": 58,
     "frontendBuild": "passed"
   },
+  "ageProviders": {
+    "date": "2026-12-04",
+    "rustBaselineCommit": "05bdcd05f60b10b160b9e50a5a2f9c8017bb4f30",
+    "reference": "Mihomo v1.19.34",
+    "platform": "macOS arm64",
+    "probe": "python3 tool/kernel-compat/provider-refresh.py BINARY --age-peer MIHOMO",
+    "inputs": {
+      "configurationAndFileProvider": "ASCII-armored hybrid ML-KEM-768/X25519, decrypted by CLASH_AGE_SECRET_KEY",
+      "httpInitial": "ASCII-armored X25519, decrypted by proxy-providers.age-secret-key",
+      "httpFailure": "HTTP 200 with a changed, corrupted ciphertext",
+      "httpRecovery": "ASCII-armored hybrid ML-KEM-768/X25519, decrypted by CLASH_AGE_SECRET_KEY"
+    },
+    "baseline": "Mihomo accepted a profile with age-secret-key. The previous Rust kernel rejected the field.",
+    "bothKernels": {
+      "fileNodes": ["local"],
+      "httpNodesBeforeAfterCorruptionAndRecovery": [["initial"], ["initial"], ["next"]],
+      "successfulRoutedRequestsBeforeAfterCorruptionAndRecovery": [true, true, true],
+      "cacheMatchesOriginalCiphertextBeforeAfterCorruptionAndRecovery": [true, true, true],
+      "offlineRestartRoutedFromCache": true
+    }
+  },
   "limits": [
     "The periodic fetch and lifecycle probes ran on macOS arm64. The iOS build was checked without a device runtime test.",
     "File provider filesystem notifications and HTTP downloads through a configured proxy remain separate compatibility gaps."
