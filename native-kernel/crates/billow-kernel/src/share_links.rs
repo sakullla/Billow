@@ -172,17 +172,22 @@ fn default_node_name(fragment: Option<String>, host: &str, port: u16) -> String 
 }
 
 fn parse_vless(rest: &str) -> Result<Mapping, String> {
+    parse_v_share_link(rest, "vless")
+}
+
+fn parse_v_share_link(rest: &str, protocol: &str) -> Result<Mapping, String> {
     let parts = split_standard_uri(rest, None)?;
     let uuid = parts
         .userinfo
-        .map(|u| percent_decode(&u))
+        .as_deref()
+        .map(|info| percent_decode(info.split_once(':').map_or(info, |(username, _)| username)))
         .filter(|u| !u.is_empty())
-        .ok_or_else(|| "VLESS 链接缺少 UUID".to_string())?;
+        .ok_or_else(|| format!("{} 链接缺少 UUID", protocol.to_ascii_uppercase()))?;
     let name = default_node_name(parts.fragment, &parts.host, parts.port);
 
     let mut map = Mapping::new();
     set_str(&mut map, "name", &name);
-    set_str(&mut map, "type", "vless");
+    set_str(&mut map, "type", protocol);
     set_str(&mut map, "server", &parts.host);
     set_u64(&mut map, "port", u64::from(parts.port));
     set_str(&mut map, "uuid", &uuid);
@@ -192,22 +197,34 @@ fn parse_vless(rest: &str) -> Result<Mapping, String> {
         query_bool(&parts.query, &["udp"]).unwrap_or(true),
     );
 
-    if let Some(flow) = query_get(&parts.query, &["flow"]) {
-        set_str(&mut map, "flow", flow);
-    }
-    if let Some(encryption) = query_get(&parts.query, &["encryption"]) {
-        if !encryption.eq_ignore_ascii_case("none") {
+    let encryption = query_get(&parts.query, &["encryption"]);
+    let packet_encoding = query_get(&parts.query, &["packetEncoding", "packet-encoding"]);
+    if protocol == "vless" {
+        if let Some(flow) = query_get(&parts.query, &["flow"]) {
+            set_str(&mut map, "flow", flow);
+        }
+        if let Some(encryption) = encryption.filter(|value| !value.eq_ignore_ascii_case("none")) {
             set_str(&mut map, "encryption", encryption);
         }
-    }
-    if let Some(packet_encoding) = query_get(&parts.query, &["packetEncoding", "packet-encoding"]) {
-        set_str(&mut map, "packet-encoding", packet_encoding);
+        if let Some(packet_encoding) = packet_encoding {
+            set_str(&mut map, "packet-encoding", packet_encoding);
+        }
+    } else {
+        set_u64(&mut map, "alterId", 0);
+        set_str(&mut map, "cipher", encryption.unwrap_or("auto"));
+        match packet_encoding {
+            Some("none") => {}
+            Some("packet" | "packetaddr") => set_bool(&mut map, "packet-addr", true),
+            _ => set_bool(&mut map, "xudp", true),
+        }
     }
 
     let security = query_get(&parts.query, &["security"])
         .unwrap_or("")
         .to_ascii_lowercase();
-    if security == "tls" || security == "reality" {
+    let public_key = query_get(&parts.query, &["pbk", "public-key"]);
+    let has_reality = security == "reality" || public_key.is_some();
+    if security.ends_with("tls") || has_reality {
         set_bool(&mut map, "tls", true);
     }
     if let Some(sni) = query_get(&parts.query, &["sni", "servername"]) {
@@ -215,8 +232,10 @@ fn parse_vless(rest: &str) -> Result<Mapping, String> {
     }
     if let Some(fp) = query_get(&parts.query, &["fp", "client-fingerprint"]) {
         set_str(&mut map, "client-fingerprint", fp);
+    } else if has_reality || (protocol == "vmess" && security.ends_with("tls")) {
+        set_str(&mut map, "client-fingerprint", "chrome");
     }
-    if let Some(pin) = query_get(&parts.query, &["fingerprint", "pinSHA256"]) {
+    if let Some(pin) = query_get(&parts.query, &["pcs", "fingerprint", "pinSHA256"]) {
         set_str(&mut map, "fingerprint", pin);
     }
     if query_bool(
@@ -232,10 +251,19 @@ fn parse_vless(rest: &str) -> Result<Mapping, String> {
             map.insert(Value::String("alpn".to_string()), Value::Sequence(list));
         }
     }
-    if security == "reality" {
+    if has_reality {
         let mut reality = Mapping::new();
-        if let Some(pbk) = query_get(&parts.query, &["pbk", "public-key"]) {
+        if let Some(pbk) = public_key {
             set_str(&mut reality, "public-key", pbk);
+            // Match Mihomo's strconv.ParseBool without trimming or folding case.
+            let hybrid = match parts.query.get("support-x25519mlkem768").map(String::as_str) {
+                Some("1" | "t" | "T" | "true" | "TRUE" | "True") => Some(true),
+                Some("0" | "f" | "F" | "false" | "FALSE" | "False") => Some(false),
+                _ => None,
+            };
+            if let Some(enabled) = hybrid {
+                set_bool(&mut reality, "support-x25519mlkem768", enabled);
+            }
         }
         if let Some(sid) = query_get(&parts.query, &["sid", "short-id"]) {
             set_str(&mut reality, "short-id", sid);
@@ -254,6 +282,9 @@ fn parse_vless(rest: &str) -> Result<Mapping, String> {
 
 fn parse_vmess(rest: &str) -> Result<Mapping, String> {
     let encoded = rest.trim();
+    if encoded.split(['/', '?', '#']).next().is_some_and(|authority| authority.contains('@')) {
+        return parse_v_share_link(encoded, "vmess");
+    }
     let decoded =
         try_decode_base64_text(encoded).ok_or_else(|| "VMess 链接 Base64 解码失败".to_string())?;
     let json: serde_json::Value =
@@ -668,7 +699,8 @@ fn parse_anytls(rest: &str) -> Result<Mapping, String> {
     let parts = split_standard_uri(rest, Some(443))?;
     let password = parts
         .userinfo
-        .map(|u| percent_decode(&u))
+        .as_deref()
+        .map(|info| percent_decode(info.split_once(':').map_or(info, |(_, password)| password)))
         .filter(|u| !u.is_empty())
         .ok_or_else(|| "AnyTLS 链接缺少密码".to_string())?;
     let name = default_node_name(parts.fragment, &parts.host, parts.port);
@@ -691,7 +723,7 @@ fn parse_anytls(rest: &str) -> Result<Mapping, String> {
     if let Some(fp) = query_get(&parts.query, &["fp", "client-fingerprint"]) {
         set_str(&mut map, "client-fingerprint", fp);
     }
-    if let Some(pin) = query_get(&parts.query, &["fingerprint", "pinSHA256"]) {
+    if let Some(pin) = query_get(&parts.query, &["hpkp", "fingerprint", "pinSHA256"]) {
         set_str(&mut map, "fingerprint", pin);
     }
     if query_bool(

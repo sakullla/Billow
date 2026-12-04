@@ -620,14 +620,19 @@ fn http_gzip_proxy_provider_load_and_update_keep_the_last_valid_snapshot() {
         "socks5://127.0.0.1:1081#third\n",
         "tuic://fixture@127.0.0.1:443#token\n",
         "hysteria://127.0.0.1:443?auth=fixture&up=30&down=80#legacy\n",
+        "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:443?security=reality&sni=cover.test&pbk=BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc&support-x25519mlkem768=TRUE#reality\n",
     ));
     server.set_gzip(gzip_bytes(encoded.as_bytes()));
     let updated = kernel.update_proxy_provider("sub").expect("Base64 link update");
     let snapshot = slot.snapshot();
     let names: Vec<_> = snapshot.proxies.iter().map(|proxy| proxy.name.as_str()).collect();
-    assert_eq!(names, ["third", "third-01", "token", "legacy"]);
+    assert_eq!(names, ["third", "third-01", "token", "legacy", "reality"]);
     assert!(matches!(snapshot.proxies[2].protocol, Protocol::Tuic(_)));
     assert!(matches!(snapshot.proxies[3].protocol, Protocol::Hysteria(_)));
+    let Protocol::Vless(reality) = &snapshot.proxies[4].protocol else {
+        panic!("expected VLESS Reality link");
+    };
+    assert!(reality.reality.as_ref().unwrap().support_x25519mlkem768);
     // A manual HTTP refresh with an identical 200 body reuses the snapshot,
     // including when it needs to repair a missing cache file.
     let cache = directory.join("nodes.yaml");

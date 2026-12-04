@@ -509,6 +509,15 @@ records the key-exchange group selected by the pinned server as well as
 verified TCP and UDP traffic when enabled, disabled, and used with an
 X25519-only cover.
 
+VLESS and VMess AEAD share links preserve an explicit
+`support-x25519mlkem768` value when a Reality public key is supplied. The
+existing `vless_reality_authenticates_the_mihomo_peer_and_carries_vision` peer
+test checks the negotiated group and forwarding from plain VLESS and
+Base64-wrapped VMess subscriptions. The AnyTLS HTTP forwarding and certificate
+rejection cases exercise `hpkp` with the test server's real certificate and a
+wrong pin respectively. These subscription cases passed on macOS against
+Mihomo v1.19.34.
+
 `runner.test.mjs` checks both files: every mapping entry must name an entry that exists in
 the pinned source, every `implemented`/`partial` claim must cite at least one test, every
 `partial` claim must say what is missing, and every family in the peer matrix must have a

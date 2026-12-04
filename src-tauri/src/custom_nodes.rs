@@ -1746,24 +1746,25 @@ rules:
 
         let input = format!(
             "\
-vless://22222222-2222-2222-2222-222222222222@vless.example.com:443?security=reality&sni=www.microsoft.com&fp=chrome&pbk=PUBKEY123&sid=abcd&flow=xtls-rprx-vision#VLESS%20Reality
+vless://22222222-2222-2222-2222-222222222222@vless.example.com:443?security=reality&sni=www.microsoft.com&fp=chrome&pbk=PUBKEY123&sid=abcd&flow=xtls-rprx-vision&support-x25519mlkem768=T#VLESS%20Reality
 vmess://{vmess_b64}
 trojan://trpass@trojan.example.com:443?sni=trojan.example.com&alpn=h2,http/1.1#Trojan%20SG
 ss://{ss_cred}@ss.example.com:8388#SS%20HK
 hysteria2://hy2pass@hy2.example.com:8443?sni=hy2.example.com&obfs=salamander&obfs-password=obfspw&insecure=1#Hy2%20US
 hy2://hy2short@hy2b.example.com:443#Hy2%20Short
 tuic://33333333-3333-3333-3333-333333333333:tuicpw@tuic.example.com:443?congestion_control=bbr&udp_relay_mode=native&alpn=h3#TUIC%20UK
-anytls://anypass@any.example.com:443?sni=any.example.com&fp=chrome&alpn=h2&insecure=1&idle-session-check-interval=30&idle-session-timeout=60&min-idle-session=2#AnyTLS%20JP
+anytls://user:any%3Apass@any.example.com:443?sni=any.example.com&fp=chrome&hpkp=sha256pin&alpn=h2&insecure=1&idle-session-check-interval=30&idle-session-timeout=60&min-idle-session=2#AnyTLS%20JP
 socks5://alice:bob@1.2.3.4:1080#Socks%20Resi
 socks://5.6.7.8:1081#Socks%20Plain
 http://u1:p1@9.10.11.12:8080#HTTP%20Proxy
 https://u2:p2@proxy.example.com:8443?sni=proxy.example.com#HTTPS%20Proxy
+vmess://11111111-1111-1111-1111-111111111111@reality.example.com:443?security=reality&sni=cover.test&pbk=PUBKEY123&support-x25519mlkem768=False&encryption=chacha20-poly1305#VMess%20Reality
 "
         );
 
         let res = parse_nodes_input(&input, &[]);
         assert!(res.errors.is_empty(), "unexpected errors: {:?}", res.errors);
-        assert_eq!(res.parsed.len(), 12);
+        assert_eq!(res.parsed.len(), 13);
 
         let protocols: Vec<&str> = res.parsed.iter().map(|n| n.protocol.as_str()).collect();
         assert_eq!(
@@ -1780,7 +1781,8 @@ https://u2:p2@proxy.example.com:8443?sni=proxy.example.com#HTTPS%20Proxy
                 "socks5",
                 "socks5",
                 "http",
-                "http"
+                "http",
+                "vmess"
             ]
         );
 
@@ -1790,7 +1792,8 @@ https://u2:p2@proxy.example.com:8443?sni=proxy.example.com#HTTPS%20Proxy
         let any_val: Value = serde_yaml::from_str(&anytls.raw_yaml).unwrap();
         let any_map = any_val.as_mapping().unwrap();
         assert_eq!(map_str(any_map, "type"), Some("anytls"));
-        assert_eq!(map_str(any_map, "password"), Some("anypass"));
+        assert_eq!(map_str(any_map, "password"), Some("any:pass"));
+        assert_eq!(map_str(any_map, "fingerprint"), Some("sha256pin"));
         assert_eq!(map_str(any_map, "sni"), Some("any.example.com"));
         assert_eq!(map_str(any_map, "client-fingerprint"), Some("chrome"));
         assert_eq!(map_bool(any_map, "skip-cert-verify"), Some(true));
@@ -1800,6 +1803,24 @@ https://u2:p2@proxy.example.com:8443?sni=proxy.example.com#HTTPS%20Proxy
                 .and_then(Value::as_u64),
             Some(2)
         );
+
+        let vless: Value = serde_yaml::from_str(&res.parsed[0].raw_yaml).unwrap();
+        assert_eq!(vless["reality-opts"]["support-x25519mlkem768"].as_bool(), Some(true));
+        let vmess: Value = serde_yaml::from_str(&res.parsed[12].raw_yaml).unwrap();
+        assert_eq!(vmess["reality-opts"]["support-x25519mlkem768"].as_bool(), Some(false));
+        assert_eq!(vmess["alterId"].as_u64(), Some(0));
+        assert_eq!(vmess["cipher"].as_str(), Some("chacha20-poly1305"));
+        for (options, key_expected) in [
+            ("pbk=PUBKEY123&support-x25519mlkem768=yes", true),
+            ("pbk=PUBKEY123&support-x25519mlkem768=", true),
+            ("support-x25519mlkem768=true", false),
+        ] {
+            let link = format!("vless://22222222-2222-2222-2222-222222222222@vless.example.com:443?security=reality&{options}");
+            let result = parse_nodes_input(&link, &[]);
+            let yaml: Value = serde_yaml::from_str(&result.parsed[0].raw_yaml).unwrap();
+            assert_eq!(yaml["reality-opts"]["public-key"].as_str().is_some(), key_expected);
+            assert!(yaml["reality-opts"]["support-x25519mlkem768"].is_null());
+        }
     }
 
     #[test]

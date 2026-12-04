@@ -381,6 +381,21 @@ fn start_kernel_with_limits(proxies: &str, limits: Limits) -> (Running, String) 
     )
 }
 
+fn start_kernel_with_subscription(dir: &std::path::Path, body: &str) -> Running {
+    let port = free_port();
+    let path = format!("subscription-{port}.txt");
+    let file = dir.join(&path);
+    std::fs::write(&file, body).expect("write subscription fixture");
+    let yaml = format!(
+        "mixed-port: {port}\nproxy-providers:\n  links: {{type: file, path: {path}}}\nproxy-groups:\n  - {{name: selected, type: select, use: [links]}}\nrules: ['MATCH,selected']\n"
+    );
+    let loaded = billow_kernel::load_config(&yaml, "subscription.yaml").unwrap();
+    let result = Kernel::start_with_dir(&loaded, None, dir.to_owned(), Limits::default());
+    std::fs::remove_file(file).expect("remove subscription fixture");
+    let (kernel, _) = result.expect("kernel starts with imported node");
+    Running { proxy: kernel.listen_addr(), kernel: Some(kernel) }
+}
+
 /// HTTP CONNECT through the kernel; returns (status line, bytes read back).
 fn connect(proxy: SocketAddr, target: &str, payload: &[u8]) -> (String, Vec<u8>) {
     let (status, back, stream) = connect_keep(proxy, target, payload);
@@ -1226,7 +1241,7 @@ fn vless_vision_client_exchanges_payload_with_a_mihomo_peer() {
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
 #[test]
 fn vless_reality_authenticates_the_mihomo_peer_and_carries_vision() {
-    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use base64::{Engine, engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}};
     use x25519_dalek::{PublicKey, StaticSecret};
 
     if mihomo_bin().is_none() {
@@ -1357,11 +1372,14 @@ fn vless_reality_authenticates_the_mihomo_peer_and_carries_vision() {
         };
         let target = format!("127.0.0.1:{}", sink.port);
         for (uuid, flow, marker, hybrid) in [
-            (UUID, "flow: xtls-rprx-vision, ", "marker-reality-vision", supports_hybrid),
+            (UUID, "&flow=xtls-rprx-vision", "marker-reality-vision", supports_hybrid),
             (plain_uuid, "", "marker-reality-plain", false),
         ] {
             let log_offset = mihomo.log().len();
-            let (running, _) = start_kernel(&config(uuid, flow, "0123456789abcdef", hybrid));
+            let link = format!(
+                "vless://{uuid}@127.0.0.1:{port}?security=reality&sni=cover.test&pbk={public_key}&sid=0123456789abcdef&support-x25519mlkem768={hybrid}{flow}#p0\n"
+            );
+            let running = start_kernel_with_subscription(&certs, &link);
             let (status, back) = connect(running.proxy, &target, marker.as_bytes());
             assert_eq!(status, "HTTP/1.1 200 Connection Established");
             expect_marker("vless-reality", sink, marker);
@@ -1421,7 +1439,14 @@ fn vless_reality_authenticates_the_mihomo_peer_and_carries_vision() {
                 ));
             }
             let log_offset = mihomo.log().len();
-            let (running, _) = start_kernel(&profile);
+            let running = if (kind, network) == ("vmess", "tcp") {
+                let link = format!(
+                    "vmess://{plain_uuid}@127.0.0.1:{port}?security=reality&sni=cover.test&pbk={public_key}&sid=0123456789abcdef&support-x25519mlkem768={supports_hybrid}#p0\n"
+                );
+                start_kernel_with_subscription(&certs, &STANDARD.encode(link))
+            } else {
+                start_kernel(&profile).0
+            };
             let marker = format!("reality-{kind}-{network}");
             let request = format!("{marker}\r\n\r\n");
             let (status, back, tcp) = connect_keep(running.proxy, &target, request.as_bytes());
@@ -1681,9 +1706,10 @@ fn anytls_http_forward_keeps_the_stream_open_for_the_response() {
         &format!(", certificate: CERT, private-key: KEY, users: {{user1: \"{ANYTLS_PASSWORD}\"}}"),
     );
     with_peer_rule("anytls-http-forward", &listeners, "MATCH,DIRECT", |_, _, _| {
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: anytls, server: 127.0.0.1, port: {port}, password: \"{ANYTLS_PASSWORD}\", skip-cert-verify: true}}\n"
-        ));
+        let certs = cert_dir().expect("test TLS certificate");
+        let pin = certificate_pin(&certs);
+        let link = format!("anytls://user1:{ANYTLS_PASSWORD}@127.0.0.1:{port}?hpkp={pin}#p0\n");
+        let running = start_kernel_with_subscription(&certs, &link);
         let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         origin.set_nonblocking(true).unwrap();
         let addr = origin.local_addr().unwrap();
@@ -1750,6 +1776,14 @@ fn anytls_wrong_password_and_untrusted_certificate_never_reach_the_sink() {
         );
         assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
         expect_not_reached("anytls-untrusted-certificate", sink);
+
+        let certs = cert_dir().expect("test TLS certificate");
+        let wrong_pin = "00".repeat(32);
+        let link = format!("anytls://{ANYTLS_PASSWORD}@127.0.0.1:{port}?hpkp={wrong_pin}&insecure=1#p0\n");
+        let running = start_kernel_with_subscription(&certs, &link);
+        let (status, _) = connect(running.proxy, &format!("127.0.0.1:{}", sink.port), b"must-not-arrive");
+        assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
+        expect_not_reached("anytls-wrong-certificate-pin", sink);
     });
 }
 

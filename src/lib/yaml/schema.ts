@@ -61,7 +61,14 @@ const PROXY: SchemaNode = {
     alpn: list('ALPN'),
     network: one('传输层', ['tcp', 'ws', 'http', 'h2', 'grpc', 'xhttp']),
     flow: one('VLESS 流控', ['xtls-rprx-vision']),
-    'reality-opts': { doc: 'REALITY', keys: { 'public-key': text('公钥'), 'short-id': text('Short ID') } },
+    'reality-opts': {
+      doc: 'REALITY',
+      keys: {
+        'public-key': text('公钥'),
+        'short-id': text('Short ID'),
+        'support-x25519mlkem768': bool('启用 X25519MLKEM768 混合密钥交换'),
+      },
+    },
     'ws-opts': { doc: 'WebSocket', keys: { path: text('路径'), headers: text('请求头') } },
     'grpc-opts': { doc: 'gRPC', keys: { 'grpc-service-name': text('服务名') } },
     'dialer-proxy': { doc: '前置代理', names: 'targets' },
