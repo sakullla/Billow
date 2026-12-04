@@ -336,12 +336,13 @@ pub(crate) fn uses_quic_relay(protocol: &Protocol) -> bool {
     matches!(
         protocol,
         Protocol::Tuic(_) | Protocol::Hysteria(_) | Protocol::Hysteria2(_) | Protocol::ShadowQuic(_)
-    )
+    ) || matches!(protocol, Protocol::Vless(option)
+        if matches!(&option.network, crate::proxies::VlessNetwork::Xhttp(settings) if settings.uses_quic()))
 }
 
 fn needs_transport_dial(protocol: &Protocol) -> bool {
     uses_quic_relay(protocol) || matches!(protocol, Protocol::Vless(option)
-        if matches!(&option.network, crate::proxies::VlessNetwork::Xhttp(settings) if settings.needs_split()))
+        if matches!(&option.network, crate::proxies::VlessNetwork::Xhttp(settings) if settings.needs_transport_dial()))
 }
 
 fn exit_over_stream_error(exit: &Proxy) -> DialError {

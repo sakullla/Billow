@@ -1,6 +1,6 @@
 //! Minimal HTTP/3 client used by the Hysteria2 authentication request
 //! (`sing-quic/hysteria2/client.go` posts to `https://hysteria/auth`) and the
-//! MASQUE CONNECT-UDP request (RFC 9298).
+//! MASQUE CONNECT-UDP request (RFC 9298), and the VLESS XHTTP transport.
 //!
 //! It implements exactly the subset those exchanges need: a client control
 //! stream with SETTINGS, QPACK encoder/decoder streams, one request stream with
@@ -11,8 +11,8 @@
 //! QPACK encoder (github.com/metacubex/qpack) uses the static table and Huffman
 //! literals only, so the decoder here supports indexed static fields, literal
 //! names/references and Huffman strings; a dynamic-table insert count is
-//! rejected instead of being guessed. There is no request body, server push,
-//! trailers or 0-RTT.
+//! rejected instead of being guessed. XHTTP handles request and response
+//! bodies on the returned QUIC streams.
 //!
 //! The static table and the RFC 7541 Huffman table are copied from the pinned
 //! Go modules (`qpack@v0.6.0/static_table.go`, `x/net/http2/hpack/tables.go`);
@@ -208,8 +208,16 @@ async fn control_streams(
 /// Read the response HEADERS frame of a request stream, skipping other frames
 /// and 1xx informational responses.
 pub async fn read_response(recv: &mut RecvStream) -> io::Result<Response> {
+    read_response_limited(recv, 1 << 20, usize::MAX).await
+}
+
+pub(super) async fn read_response_limited(
+    recv: &mut RecvStream,
+    max_frame: u64,
+    max_fields: usize,
+) -> io::Result<Response> {
     loop {
-        let Some((frame_type, payload)) = read_frame(recv).await? else {
+        let Some((frame_type, payload)) = read_frame_limited(recv, max_frame).await? else {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "HTTP/3 stream ended before HEADERS",
@@ -219,7 +227,7 @@ pub async fn read_response(recv: &mut RecvStream) -> io::Result<Response> {
             // DATA, SETTINGS and unknown extension frames are skipped.
             continue;
         }
-        let fields = decode_field_section(&payload)
+        let fields = decode_field_section_limited(&payload, max_fields)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("QPACK: {e}")))?;
         let status = fields
             .iter()
@@ -338,12 +346,8 @@ pub fn decode_varint(bytes: &[u8], pos: &mut usize) -> Option<u64> {
 
 pub async fn read_varint_async(recv: &mut RecvStream) -> io::Result<Option<u64>> {
     let mut first = [0u8; 1];
-    match recv.read_exact(&mut first).await {
-        Ok(()) => {}
-        Err(e) if e.to_string().contains("closed") || e.to_string().contains("finished") => {
-            return Ok(None)
-        }
-        Err(_) => return Ok(None),
+    if recv.read(&mut first).await.map_err(map_io)?.is_none() {
+        return Ok(None);
     }
     let length = 1usize << (first[0] >> 6);
     let mut value = u64::from(first[0] & 0x3f);
@@ -407,7 +411,10 @@ pub fn encode_field_section(headers: &[(&str, &str)]) -> Vec<u8> {
     out
 }
 
-pub fn decode_field_section(bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
+fn decode_field_section_limited(
+    bytes: &[u8],
+    limit: usize,
+) -> Result<Vec<(String, String)>, String> {
     let mut pos = 0;
     let required = read_prefixed(bytes, &mut pos, 8, *bytes.first().ok_or("empty block")?)
         .ok_or("bad insert count")?;
@@ -420,15 +427,16 @@ pub fn decode_field_section(bytes: &[u8]) -> Result<Vec<(String, String)>, Strin
     let _ = read_prefixed(bytes, &mut pos, 7, base).ok_or("bad delta base")?;
 
     let mut headers = Vec::new();
+    let mut remaining = limit;
     while pos < bytes.len() {
         let first = bytes[pos];
-        if first & 0x80 != 0 {
+        let (name, value) = if first & 0x80 != 0 {
             let index = read_prefixed(bytes, &mut pos, 6, first).ok_or("bad indexed field")?;
             if first & 0x40 == 0 {
                 return Err("dynamic indexed field is not supported".to_string());
             }
             let (name, value) = static_entry(index)?;
-            headers.push((name.to_string(), value.to_string()));
+            (name.to_string(), value.to_string())
         } else if first & 0x40 != 0 {
             let index = read_prefixed(bytes, &mut pos, 4, first).ok_or("bad name reference")?;
             if first & 0x10 == 0 {
@@ -436,7 +444,7 @@ pub fn decode_field_section(bytes: &[u8]) -> Result<Vec<(String, String)>, Strin
             }
             let (name, _) = static_entry(index)?;
             let value = read_value_string(bytes, &mut pos)?;
-            headers.push((name.to_string(), value));
+            (name.to_string(), value)
         } else if first & 0x20 != 0 {
             let huffman = first & 0x08 != 0;
             let name_len = read_prefixed(bytes, &mut pos, 3, first).ok_or("bad literal name")?;
@@ -444,10 +452,14 @@ pub fn decode_field_section(bytes: &[u8]) -> Result<Vec<(String, String)>, Strin
             let name =
                 String::from_utf8(name).map_err(|_| "literal name is not UTF-8".to_string())?;
             let value = read_value_string(bytes, &mut pos)?;
-            headers.push((name, value));
+            (name, value)
         } else {
             return Err("post-base / dynamic field line is not supported".to_string());
-        }
+        };
+        // RFC 9114 includes a 32-byte overhead per field in the decoded size.
+        remaining = remaining.checked_sub(name.len() + value.len() + 32)
+            .ok_or("field section exceeds the advertised size")?;
+        headers.push((name, value));
     }
     Ok(headers)
 }
@@ -706,7 +718,9 @@ mod tests {
             ("hysteria-padding", &"a".repeat(300)[..]),
         ];
         let block = encode_field_section(&headers);
-        let decoded = decode_field_section(&block).unwrap();
+        let size = headers.iter().map(|(name, value)| name.len() + value.len() + 32).sum::<usize>();
+        let decoded = decode_field_section_limited(&block, size).unwrap();
+        assert!(decode_field_section_limited(&block, size - 1).is_err());
         assert_eq!(decoded.len(), headers.len());
         assert_eq!(decoded[0], (":method".to_string(), "POST".to_string()));
         assert_eq!(

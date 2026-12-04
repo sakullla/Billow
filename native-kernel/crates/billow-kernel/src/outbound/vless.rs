@@ -101,9 +101,9 @@ pub(super) async fn dial_via(
         });
     }
     if let VlessNetwork::Xhttp(settings) = &option.network {
-        if settings.needs_split() {
+        if settings.needs_transport_dial() {
             let header = request_header(&option.uuid, target);
-            let (stream, server) = Box::pin(dial_xhttp_split(option, hops, timeout, tls, &header)).await?;
+            let (stream, server) = Box::pin(dial_xhttp(option, hops, timeout, tls, &header)).await?;
             return Ok(Dialed { stream: strip_response(stream), server, setup: DialSetup::Fresh });
         }
     }
@@ -141,12 +141,10 @@ pub(super) async fn open_transport(
     if let VlessNetwork::Xhttp(settings) = &option.network {
         let stream = Box::pin(xhttp::open(
             stream,
-            None,
             settings.clone(),
             &option.server,
             option.tls.then_some(&option.tls_settings),
             tls,
-            None,
         )).await?;
         return send_header(stream, header).await;
     }
@@ -200,7 +198,7 @@ pub(super) async fn open_transport(
     }
 }
 
-pub(super) async fn dial_xhttp_split(
+pub(super) async fn dial_xhttp(
     option: &VlessOutbound,
     hops: &[&Proxy],
     timeout: Duration,
@@ -208,18 +206,43 @@ pub(super) async fn dial_xhttp_split(
     header: &[u8],
 ) -> Result<(BoxStream, SocketAddr), DialError> {
     let VlessNetwork::Xhttp(settings) = &option.network else { unreachable!() };
-    let (download_server, download_port) = settings.download.as_ref()
-        .map_or((option.server.as_str(), option.port), |download| (download.server.as_str(), download.port));
-    let upload = connect_xhttp_server(&option.server, option.port, hops, timeout, tls);
-    let download = connect_xhttp_server(download_server, download_port, hops, timeout, tls);
-    let ((upload, server), (download, _)) = tokio::try_join!(Box::pin(upload), Box::pin(download))?;
+    let secure = option.tls.then_some(&option.tls_settings);
+    let upload = connect_xhttp(
+        &option.server, option.port, settings.request.version, secure, hops, timeout, tls,
+    );
+    let download = async {
+        if !settings.needs_split() {
+            return Ok(None);
+        }
+        let (server, port, secure) = settings.download.as_ref().map_or(
+            (option.server.as_str(), option.port, secure),
+            |download| (download.server.as_str(), download.port, download.tls.as_ref()),
+        );
+        connect_xhttp(server, port, settings.download_request().version, secure, hops, timeout, tls)
+            .await.map(|(connection, _)| Some(connection))
+    };
+    let ((upload, server), download) = tokio::try_join!(Box::pin(upload), Box::pin(download))?;
     let redial = (settings.mode == Mode::PacketUp && settings.request.version == HttpVersion::H1)
         .then(|| xhttp_redial(option, hops, timeout, tls));
-    let stream = xhttp::open(
-        upload, Some(download), settings.clone(), &option.server,
-        option.tls.then_some(&option.tls_settings), tls, redial,
-    ).await?;
+    let stream = xhttp::open_session(upload, download, settings.clone(), redial).await?;
     Ok((send_header(stream, header).await?, server))
+}
+
+async fn connect_xhttp(
+    server: &str,
+    port: u16,
+    version: HttpVersion,
+    secure: Option<&crate::proxies::TlsSettings>,
+    hops: &[&Proxy],
+    timeout: Duration,
+    tls: &ClientTls,
+) -> Result<(xhttp::Connection, SocketAddr), DialError> {
+    if version == HttpVersion::H3 {
+        return Box::pin(xhttp::Connection::over_quic(server, port, secure, tls, hops, timeout)).await;
+    }
+    let (stream, peer) = connect_xhttp_server(server, port, hops, timeout, tls).await?;
+    let connection = xhttp::Connection::over_tcp(stream, version, server, secure, tls).await?;
+    Ok((connection, peer))
 }
 
 fn xhttp_redial(

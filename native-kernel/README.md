@@ -1218,9 +1218,11 @@ ECH behavior. The HTTP/2 connection is released with the tunnel.
 
 ### VLESS XHTTP
 
-`network: xhttp` supports TCP and UDP over HTTP/2 and HTTP/1.1, with TLS
-or cleartext, including through `dialer-proxy`. Select HTTP/1.1 with
-`alpn: [http/1.1]`. Set `xhttp-opts.mode` to `stream-one`, `stream-up`, or
+`network: xhttp` supports TCP and UDP through `dialer-proxy` over
+HTTP/1.1, HTTP/2 and HTTP/3. Select HTTP/1.1 with `alpn: [http/1.1]`
+or HTTP/3 with `tls: true` and `alpn: [h3]`. The HTTP/3 endpoint
+requires UDP reachability from the selected dialer. HTTP/1.1 and
+HTTP/2 also accept cleartext. Set `xhttp-opts.mode` to `stream-one`, `stream-up`, or
 `packet-up`. The default `auto` uses `packet-up` with ordinary TLS and
 cleartext. The client can upload before the download response headers arrive.
 Packet uploads are bounded, numbered and acknowledged in order.
@@ -1237,8 +1239,10 @@ path, headers, server, port and ordinary TLS options for `stream-up`
 or `packet-up`. Imported share links may retain an `extra` block. Mihomo
 and Billow accept that block without applying it.
 
-HTTP/3, XMUX (`reuse-settings`), custom session alphabets, tokenish padding
-and additional XHTTP security combinations remain pending.
+XMUX (`reuse-settings`), custom session alphabets, tokenish padding and
+additional XHTTP security combinations remain pending. HTTP/3 reuses its
+QUIC connection across requests in one XHTTP session and releases it when
+the tunnel ends.
 
 ### gRPC transport
 

@@ -221,6 +221,19 @@ Two checked-in files describe what the Rust kernel does with the pinned version:
   after many cases in one test process, so the suite is run serially and rerun once in that
   case — a rerun is never recorded as a first-attempt pass.
 
+  The optional XHTTP HTTP/3 matrix uses the same pinned Go modules as
+  Mihomo's client and serves its XHTTP handler over HTTP/3. The fixture feeds
+  the resulting streams to the pinned Mihomo VLESS listener. Build it from
+  the cached source checkout and pass its absolute path to the peer suite.
+
+  ```sh
+  root=$(pwd)
+  go -C tool/kernel-compat/.cache/source/tree-v1.19.34 build -mod=readonly \
+    -o /tmp/billow-xhttp-h3-peer "$root/tool/kernel-compat/peers/xhttp-h3/main.go"
+  KC_XHTTP_H3_PEER=/tmp/billow-xhttp-h3-peer \
+    tool/kernel-compat/peer-tests.sh vless_xhttp_http3 --nocapture
+  ```
+
   T10 added TUIC v5 and Hysteria2 to the same pinned-Mihomo matrix (their
   listeners are UDP-only, so the readiness check waits for the process instead
   of a TCP connect), plus Hysteria v1 against a controlled `quinn` server in

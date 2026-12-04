@@ -191,3 +191,171 @@ fn vless_xhttp_modes_reach_mihomo_with_tcp_and_udp() {
     }
     echo.join().unwrap();
 }
+
+#[ignore = "set KC_MIHOMO_BIN and KC_XHTTP_H3_PEER and run with --ignored"]
+#[test]
+fn vless_xhttp_http3_reaches_pinned_peer() {
+    let Some(bin) = mihomo_bin() else {
+        skip("xhttp-h3", "set KC_MIHOMO_BIN");
+        return;
+    };
+    let Some(h3_bin) = std::env::var_os("KC_XHTTP_H3_PEER") else {
+        skip(
+            "xhttp-h3",
+            "build tool/kernel-compat/peers/xhttp-h3 and set KC_XHTTP_H3_PEER",
+        );
+        return;
+    };
+    install_kernel_log();
+    let certs = cert_dir().expect("test certificate");
+    let udp = UdpEcho::start();
+    let tcp = common::bind_loopback();
+    let target = tcp.local_addr().unwrap();
+    let inbound = free_port();
+    let hop = free_port();
+    let mihomo = start_mihomo(
+        bin,
+        certs.clone(),
+        target.port(),
+        &format!(
+            "{}  - {{name: socks5-hop, type: mixed, listen: 127.0.0.1, port: {hop}}}\n",
+            listener(
+                "vless",
+                inbound,
+                &format!(", allow-insecure: true, users: [{{username: user, uuid: {UUID}}}]")
+            )
+        ),
+        "MATCH,DIRECT",
+        None,
+    )
+    .expect("plain Mihomo VLESS listener and SOCKS5 relay start");
+
+    let peer_port = free_port();
+    let peer_log = mihomo.dir.join("xhttp-h3.log");
+    let log = std::fs::File::create(&peer_log).unwrap();
+    let mut peer = Peer(
+        Command::new(h3_bin)
+            .arg(format!("127.0.0.1:{peer_port}"))
+            .arg(format!("127.0.0.1:{inbound}"))
+            .arg(certs.join("cert.pem"))
+            .arg(certs.join("key.pem"))
+            .stderr(log)
+            .spawn()
+            .expect("start pinned XHTTP H3 peer"),
+    );
+    let log = || std::fs::read_to_string(&peer_log).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while TcpStream::connect(("127.0.0.1", peer_port)).is_err() {
+        assert!(
+            peer.0.try_wait().unwrap().is_none() && Instant::now() < deadline,
+            "{}",
+            log()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Both mixed directions use the same upstream XHTTP session table.
+    let cases = [
+        ("stream-one", "h3", "h3", true),
+        ("stream-up", "h3", "h3", false),
+        ("packet-up", "h3", "h2", false),
+        ("stream-up", "http/1.1", "h3", true),
+        ("auto", "h3", "h3", false),
+    ];
+    let echo = std::thread::spawn(move || {
+        for _ in cases {
+            let (mut reader, _) = tcp.accept().unwrap();
+            let mut writer = reader.try_clone().unwrap();
+            let _ = std::io::copy(&mut reader, &mut writer);
+        }
+    });
+    let payload = (0..768 * 1024).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    for (mode, up, down, chained) in cases {
+        eprintln!("XHTTP H3 case {mode}, {up}/{down}, chained={chained}");
+        let before = log().len();
+        let before_route = mihomo.log().len();
+        let download = if up == down {
+            String::new()
+        } else {
+            format!(", download-settings: {{server: 127.0.0.1, alpn: ['{down}']}}")
+        };
+        let chain = if chained {
+            ", dialer-proxy: routed"
+        } else {
+            ""
+        };
+        let proxies = format!(
+            "  - {{name: p0, type: vless, server: 127.0.0.1, port: {peer_port}, uuid: {UUID}, udp: true, tls: true, skip-cert-verify: true, alpn: ['{up}']{chain}, network: xhttp, xhttp-opts: {{mode: {mode}, path: '/data path', host: xhttp.local, sc-max-each-post-bytes: 16384, sc-min-posts-interval-ms: 1{download}}}}}\n  - {{name: relay, type: socks5, server: 127.0.0.1, port: {hop}, udp: true}}\nproxy-groups:\n  - {{name: routed, type: select, proxies: [relay]}}\n"
+        );
+        let (running, _) = start_kernel(&proxies);
+        let (status, _, socket) = connect_keep(running.proxy, &target.to_string(), b"");
+        assert!(
+            status.starts_with("HTTP/1.1 200 "),
+            "{mode} {up}/{down}: {status}\n{}",
+            log()
+        );
+        let mut socket = socket.unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        socket
+            .set_write_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        std::thread::scope(|scope| {
+            let mut writer = socket.try_clone().unwrap();
+            let payload = payload.as_slice();
+            let send = scope.spawn(move || writer.write_all(payload));
+            let mut received = vec![0; payload.len()];
+            socket.read_exact(&mut received).unwrap_or_else(|error| {
+                panic!("{mode} {up}/{down}: {error}\n{}\n{}", log(), mihomo.log())
+            });
+            send.join().unwrap().unwrap();
+            assert_eq!(received, payload, "{mode} {up}/{down}");
+        });
+        drop(socket);
+
+        let (_control, relay) = udp_associate(running.proxy);
+        let destination = ([127, 0, 0, 1], udp.port).into();
+        let client = common::bind_loopback_udp();
+        for marker in [b"xhttp-h3-udp-1", b"xhttp-h3-udp-2"] {
+            udp_exchange_associations(destination, &[(&client, relay, marker)]);
+        }
+        let requests = log();
+        let requests = &requests[before..];
+        let proto = |alpn| match alpn {
+            "h3" => "HTTP/3.0",
+            "h2" => "HTTP/2.0",
+            "http/1.1" => "HTTP/1.1",
+            _ => unreachable!(),
+        };
+        assert!(
+            requests.contains(&format!("{} POST", proto(up))),
+            "{requests}"
+        );
+        if mode != "stream-one" {
+            assert!(
+                requests.contains(&format!("{} GET", proto(down))),
+                "{requests}"
+            );
+        }
+        if chained {
+            let route_log = mihomo.log();
+            let route_log = &route_log[before_route..];
+            assert!(
+                route_log.lines().any(|line| line.contains("[UDP]")
+                    && line.contains(&format!("--> 127.0.0.1:{peer_port} "))),
+                "{route_log}"
+            );
+        }
+    }
+    echo.join().unwrap();
+}
+
+struct Peer(Child);
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}

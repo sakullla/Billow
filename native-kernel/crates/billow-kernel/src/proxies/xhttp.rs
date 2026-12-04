@@ -17,6 +17,7 @@ pub(crate) enum Mode {
 pub(crate) enum HttpVersion {
     H1,
     H2,
+    H3,
 }
 
 impl HttpVersion {
@@ -24,6 +25,7 @@ impl HttpVersion {
         match self {
             Self::H1 => "http/1.1",
             Self::H2 => "h2",
+            Self::H3 => "h3",
         }
     }
 }
@@ -98,6 +100,15 @@ impl XhttpSettings {
             || (self.mode != Mode::StreamOne && self.request.version == HttpVersion::H1)
     }
 
+    pub(crate) fn uses_quic(&self) -> bool {
+        self.request.version == HttpVersion::H3
+            || self.download_request().version == HttpVersion::H3
+    }
+
+    pub(crate) fn needs_transport_dial(&self) -> bool {
+        self.needs_split() || self.uses_quic()
+    }
+
     pub(crate) fn download_request(&self) -> &RequestSettings {
         self.download
             .as_ref()
@@ -149,7 +160,7 @@ impl Entry<'_> {
                 "download-settings",
             ],
         )?;
-        let version = http_version(self, tls, "alpn")?;
+        let version = http_version(self, tls, tls_enabled, "alpn")?;
         let get = |key| block_string(self, OPT, block, key);
         let unsupported_value = |key: &str, value: &str| {
             self.unsupported(format!(
@@ -362,7 +373,7 @@ impl Entry<'_> {
         if has("alpn") {
             tls.alpn = parsed.alpn;
         }
-        let version = http_version(self, &tls, "xhttp-opts.download-settings.alpn")?;
+        let version = http_version(self, &tls, use_tls, "xhttp-opts.download-settings.alpn")?;
         if has("servername") {
             tls.sni = entry.string("servername")?.filter(|s| !s.is_empty());
         }
@@ -417,12 +428,14 @@ fn default(value: String, fallback: &str) -> String {
 fn http_version(
     entry: &Entry<'_>,
     tls: &TlsSettings,
+    use_tls: bool,
     key: &str,
 ) -> Result<HttpVersion, ConfigError> {
     match tls.alpn.as_slice() {
         [protocol] if protocol == "http/1.1" => Ok(HttpVersion::H1),
-        [protocol] if protocol == "h3" => Err(entry.unsupported(format!(
-            "option '{key}' with VLESS XHTTP does not support HTTP/3 yet"
+        [protocol] if protocol == "h3" && use_tls => Ok(HttpVersion::H3),
+        [protocol] if protocol == "h3" => Err(entry.invalid(format!(
+            "option '{key}' requires TLS for VLESS XHTTP over HTTP/3"
         ))),
         _ => Ok(HttpVersion::H2),
     }
