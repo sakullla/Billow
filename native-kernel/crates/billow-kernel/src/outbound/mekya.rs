@@ -18,7 +18,8 @@ use bytes::{Bytes, BytesMut};
 use h2::client::SendRequest;
 use http::{Request, Uri};
 use tokio::io::AsyncReadExt;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, watch};
+use tokio::task::JoinSet;
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -38,6 +39,8 @@ const DEFAULT_REQUEST_SIZE: usize = 96_000;
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const REDIAL_DELAY: Duration = Duration::from_millis(50);
 const DEFAULT_UPLOAD_LANES: usize = 2;
+const EXTRA_RECEIVE_POLLS: usize = 4;
+const POLL_AFTER_UPLOAD: Duration = Duration::from_millis(400);
 
 /// Encode 16 random bytes as unpadded base64url (the pinned `X-Session-ID`).
 fn base64url(bytes: &[u8]) -> String {
@@ -383,6 +386,43 @@ fn spawn_lane(
     });
 }
 
+/// Cover gaps between the regular polls while a request is in flight. Keep the
+/// extra polls on already-open H2 carriers with spare stream capacity.
+async fn poll_after_upload(
+    connector: Arc<Connector>,
+    requests: Requests,
+    mut activity: watch::Receiver<Option<Instant>>,
+    interval: Duration,
+) -> io::Result<()> {
+    let mut spacing = time::interval(interval.saturating_mul(2));
+    spacing.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut polls = JoinSet::new();
+    loop {
+        let recent_upload = activity
+            .borrow_and_update()
+            .is_some_and(|when| when.elapsed() < POLL_AFTER_UPLOAD);
+        tokio::select! {
+            update = activity.changed() => {
+                if update.is_err() { return Ok(()) }
+                if !recent_upload { spacing.reset_immediately() }
+            }
+            _ = spacing.tick(), if recent_upload && polls.len() < EXTRA_RECEIVE_POLLS => {
+                if !activity.borrow().is_some_and(|when| when.elapsed() < POLL_AFTER_UPLOAD) {
+                    continue;
+                }
+                if let Some((lease, permit)) = connector.pool.try_extra_poll(connector.pool_size) {
+                    let requests = requests.clone();
+                    polls.spawn(async move {
+                        let _permit = permit;
+                        let _ = requests.round_trip_h2(lease.sender(), Bytes::new()).await;
+                    });
+                }
+            }
+            _ = polls.join_next(), if !polls.is_empty() => {}
+        }
+    }
+}
+
 fn carrier_dial_error(error: DialError) -> io::Error {
     let kind = match &error {
         DialError::Resolve { source, .. }
@@ -456,6 +496,11 @@ pub(super) async fn connect(
         Duration::from_millis(u64::from(options.polling_interval_initial))
     };
     let cancel = connector.generation.child_token();
+    let (activity, active_upload) = watch::channel(None);
+    spawn_lane(
+        cancel.clone(),
+        poll_after_upload(connector.clone(), requests.clone(), active_upload, poll_interval),
+    );
     let mut first = Some(first);
     // A peer may discard KCP output while no response is being read. Keep
     // staggered receive polls active even while uploads await queue or HTTP/2 capacity.
@@ -478,11 +523,13 @@ pub(super) async fn connect(
         let requests = requests.clone();
         let queue = upload_queue.clone();
         let connector = connector.clone();
+        let activity = activity.clone();
         let mut lane = Lane::default();
         spawn_lane(cancel.clone(), async move {
             loop {
                 let body = queue.lock().await.next_body().await;
                 let Some(body) = body else { return Ok(()) };
+                activity.send_replace(Some(Instant::now()));
                 lane.exchange(&connector, &requests, body).await?;
             }
         });

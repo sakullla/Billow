@@ -1190,6 +1190,19 @@ fn vless_security_validates_keys_credentials_and_transports() {
     let malformed_short = format!("{{public-key: '{public_key}', short-id: 'abc'}}");
     assert!(proxy_err(&config(true, "tcp", &malformed_short)).contains("short-id"));
 
+    for (key, verification) in [
+        ("mldsa65-verify", "'required'"),
+        ("mldsa65-verify", "1234"),
+        ("pqv", "'required'"),
+        ("mldsa65Verify", "'required'"),
+    ] {
+        for public_key in ["", public_key.as_str()] {
+            let options = format!("{{public-key: '{public_key}', {key}: {verification}}}");
+            let error = proxy_err(&config(true, "tcp", &options));
+            assert!(error.contains(key), "{options}: {error}");
+        }
+    }
+
     assert_eq!(proxy_err(&config(true, "xhttp", &valid)), "ok");
     let xhttp = |options: &str| {
         config(true, "xhttp", &valid)
@@ -1212,6 +1225,10 @@ fn vless_security_validates_keys_credentials_and_transports() {
         (
             "xhttp-opts: {download-settings: {reality-opts: {public-key: 'bad'}}}",
             "download-settings.reality-opts.public-key",
+        ),
+        (
+            "xhttp-opts: {download-settings: {reality-opts: {public-key: '', mldsa65-verify: 'required'}}}",
+            "download-settings.reality-opts.mldsa65-verify",
         ),
     ] {
         let error = proxy_err(&xhttp(options));
@@ -1403,11 +1420,14 @@ fn anytls_options_are_strict() {
         ("shadow-tls-opts", "{password: p, version: 3}"),
         ("shadow-tls-opts", "{password: p, version: 4}"),
         ("jls-opts", "{}"),
+        ("reality-opts", "{public-key: BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc}"),
     ] {
         let yaml = format!("proxies:\n  - {{name: at, type: anytls, server: x, port: 1, password: p, {field}: {value}}}\nrules: ['MATCH,at']\n");
         let e = proxy_err(&yaml);
         assert!(e.contains(&format!("option '{field}'")), "{field}: {e}");
     }
+    let empty_reality = ok.replace("alpn: [h2]", "reality-opts: {}");
+    assert_eq!(proxy_err(&empty_reality), "ok");
     // ShadowTLS v1/v2 and JLS are implemented security modes: their enabled
     // forms load with the parsed mode (behaviour is covered by the peer tests).
     use billow_kernel::proxies::{TlsSecurity, Protocol};

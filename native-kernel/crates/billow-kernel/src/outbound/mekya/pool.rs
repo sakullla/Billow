@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use h2::client::SendRequest;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
@@ -16,6 +17,7 @@ use crate::outbound::quic::DialRoute;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+const EXTRA_POLLS_PER_CARRIER: usize = 32;
 
 /// An outbound can resolve different dialer-proxy chains over time.
 #[derive(Default)]
@@ -34,6 +36,7 @@ pub(super) struct RoutePool {
 #[derive(Default)]
 struct State {
     next_slot: u32,
+    next_extra_slot: u32,
     http1: bool,
     carriers: HashMap<u32, Arc<Http2>>,
     generation: CancellationToken,
@@ -99,6 +102,7 @@ struct Http2 {
     driver: h2_stream::Driver,
     peer: SocketAddr,
     last_used: Mutex<Instant>,
+    extra_polls: Arc<Semaphore>,
 }
 
 pub(super) struct Lease {
@@ -131,6 +135,23 @@ impl RoutePool {
         self.state.lock().expect("Mekya pool").http1
     }
 
+    pub(super) fn try_extra_poll(&self, pool_size: u32) -> Option<(Lease, OwnedSemaphorePermit)> {
+        let mut state = self.state.lock().expect("Mekya pool");
+        if state.http1 || state.generation.is_cancelled() {
+            return None;
+        }
+        let slot = state.next_extra_slot % pool_size;
+        state.next_extra_slot = (slot + 1) % pool_size;
+        let lease = state.lease(slot)?;
+        // Count the cached carrier and the new lease along with existing
+        // checkouts. Keep at least one stream slot for ordinary requests.
+        if Arc::strong_count(&lease.carrier) >= lease.sender().current_max_send_streams() {
+            return None;
+        }
+        let permit = lease.carrier.extra_polls.clone().try_acquire_owned().ok()?;
+        Some((lease, permit))
+    }
+
     fn invalidate(&self) {
         let (carriers, sweeper) = {
             let mut state = self.state.lock().expect("Mekya pool");
@@ -150,6 +171,7 @@ impl RoutePool {
             let mut state = self.state.lock().expect("Mekya pool");
             state.route_revision = state.route_revision.wrapping_add(1);
             state.next_slot = 0;
+            state.next_extra_slot = 0;
             state.http1 = false;
             std::mem::take(&mut state.carriers)
         };
@@ -237,6 +259,7 @@ impl RoutePool {
             driver,
             peer,
             last_used: Mutex::new(Instant::now()),
+            extra_polls: Arc::new(Semaphore::new(EXTRA_POLLS_PER_CARRIER)),
         });
         state.carriers.insert(slot, carrier.clone());
         if state.sweeper.is_none() {
@@ -306,5 +329,47 @@ async fn sweep(pool: Weak<RoutePool>, generation: CancellationToken) {
             state.sweeper = None;
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn extra_poll_respects_the_peer_limit_and_leaves_a_stream_for_regular_requests() {
+        let pool = RoutePool::default();
+        assert!(pool.try_extra_poll(1).is_none());
+        let (client, server) = tokio::io::duplex(4096);
+        let peer = tokio::spawn(async move {
+            let mut server = h2::server::Builder::new()
+                .max_concurrent_streams(4)
+                .handshake::<_, Bytes>(server)
+                .await
+                .unwrap();
+            assert!(server.accept().await.is_none());
+        });
+        let (sender, driver) = h2_stream::open(client).await.unwrap();
+        time::timeout(Duration::from_secs(1), async {
+            while sender.current_max_send_streams() != 4 {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        pool.state.lock().unwrap().carriers.insert(0, Arc::new(Http2 {
+            sender,
+            driver,
+            peer: ([127, 0, 0, 1], 443).into(),
+            last_used: Mutex::new(Instant::now()),
+            extra_polls: Arc::new(Semaphore::new(EXTRA_POLLS_PER_CARRIER)),
+        }));
+        let regular = pool.state.lock().unwrap().lease(0).unwrap();
+        let extra = pool.try_extra_poll(1).unwrap();
+        assert!(pool.try_extra_poll(1).is_none());
+        drop(regular);
+        assert!(pool.try_extra_poll(1).is_some());
+        drop(extra);
+        pool.state.lock().unwrap().http1 = true;
+        assert!(pool.try_extra_poll(1).is_none());
+        peer.abort();
     }
 }

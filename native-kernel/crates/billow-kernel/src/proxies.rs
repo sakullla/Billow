@@ -3903,6 +3903,14 @@ fn parse_reality(
     let Some(block) = entry.block("reality-opts")? else {
         return Ok(None);
     };
+    // Check verification even if an empty public key would disable REALITY.
+    for key in ["mldsa65-verify", "pqv", "mldsa65Verify"] {
+        if !block_string(entry, option, block, key)?.trim().is_empty() {
+            return Err(entry.unsupported(format!(
+                "option '{option}.{key}' requires unavailable ML-DSA-65 verification"
+            )));
+        }
+    }
     let key = block
         .get("public-key")
         .and_then(serde_yaml::Value::as_str)
@@ -3931,13 +3939,6 @@ fn parse_reality(
     if bytes.len() > 8 {
         return Err(entry.invalid(format!("{option}.short-id cannot exceed 8 bytes")));
     }
-    if block
-        .get("mldsa65-verify")
-        .and_then(serde_yaml::Value::as_str)
-        .is_some_and(|value| !value.trim().is_empty())
-    {
-        return Err(entry.unsupported(format!("option '{option}.mldsa65-verify' is unavailable")));
-    }
     let mut short_id = [0; 8];
     short_id[..bytes.len()].copy_from_slice(&bytes);
     Ok(Some(RealitySettings {
@@ -3956,6 +3957,12 @@ fn normalize_anytls_seconds(value: Option<i64>) -> u64 {
 }
 
 fn parse_anytls(entry: &mut Entry<'_>) -> Result<AnytlsOutbound, ConfigError> {
+    if entry
+        .get("reality-opts")
+        .is_some_and(|value| !is_noop_value(value))
+    {
+        return Err(entry.unsupported("option 'reality-opts' cannot be combined with AnyTLS"));
+    }
     let server = entry.server()?;
     let port = entry.port()?;
     let password = Secret::new(entry.required_string("password")?);

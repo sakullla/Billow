@@ -131,6 +131,13 @@
     "reuseOff": {"verifiedTcpBytes": 25174016, "verifiedUdpBytes": 1200, "carriersAfterTraffic": 0, "settledSeconds": 0.018, "fdsBefore": 16, "fdsAfter": 16},
     "frameRegression": "The existing slow-reader test verifies all 32 maximum-size frames, then a peer FIN, EOF, a rejected post-FIN write, and a successful follow-up request on the same carrier with no intervening FIN. The pre-fix check found an extra FIN before the next SYN."
   },
+  "yamlRealityRequirement": {
+    "reference": "https://github.com/MetaCubeX/Meta-Docs/blob/main/docs/config/proxies/anytls.en.md",
+    "workload": "Load an AnyTLS node with an explicit REALITY public key and route an HTTP CONNECT request to it. A local TCP listener records any attempted connection to the node endpoint.",
+    "before": "Billow ignored the block and the listener saw an ordinary TLS handshake.",
+    "candidate": "Billow marks the node unavailable. The local client receives HTTP 502 and the listener sees zero connections. The existing AnyTLS configuration test also preserves plain AnyTLS with an empty REALITY block.",
+    "supportedPeerRegression": "The existing macOS suite covers AnyTLS HTTP forwarding, JLS, ShadowTLS v1/v2, UoT, ECH, authentication failure and both SOCKS5 and QUIC routes through AnyTLS."
+  },
   "shareLinkRetest": {
     "baseCommit": "8b7a00078d9c4371510683eefbad92ba57932521",
     "candidateShareLinksSourceBlob": "315af62d7e7c5ee03fb03c701fbbccd22698429b",

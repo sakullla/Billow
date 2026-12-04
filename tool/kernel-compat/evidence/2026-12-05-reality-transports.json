@@ -1427,10 +1427,34 @@
     },
     "verification": "387 native library tests passed with desktop-tun. Four pinned Mihomo peer tests passed on each of macOS and Linux. Linux skipped the optional hybrid cover assertion because its OpenSSL lacks X25519MLKEM768. The iOS arm64 ios-vpn and Windows x64 GNU desktop-tun targets compiled."
   },
+  "mekyaSupplementalReceivePolls": {
+    "baseCommit": "fe7fa8571a43af99e1cf8aa33231bc03ec776577",
+    "workload": "Locked release CLI with desktop-tun and a pinned Mihomo v1.19.34 VMess Mekya listener over JLS/H2. Each round starts a 1 MiB TCP echo, then an 8193-byte TCP echo and a 1200-byte UDP echo. All completed replies must match byte for byte, including the UDP reply source.",
+    "diagnosis": "With a zero-size peer packet-writing-buffer, the origin had written the short reply in 55–75 ms even when the caller took 5.428 s. A separately instrumented pinned receiver logged 103 sampled drops when no response writer was available. With the base client, a server queue of 64 packets reduced the eight-round short median to 0.134 s. Increasing only the server response duration from 20 to 120 ms yielded a 0.427 s median in six rounds.",
+    "macosArm64": {
+      "binarySha256": {"before": "ab16912b3bfa91e5cf7aea034c88761244bab7ab655ed4b8444d71cbbae9c7ed", "candidate": "aac3025fea3cba85f2f17a7e5fa75f28f28517aa7853a908afbb317df6b6e91d"},
+      "delayedByteRelay": "50 ms each way across locally terminated TCP legs. The default comparison uses a peer queue of zero and 20 ms response writers. This shapes application bytes.",
+      "before": {"trials": 8, "shortTcpComplete": 8, "shortTcpMedianSeconds": 2.766, "shortTcpMaxSeconds": 5.428, "longTcpComplete": 7, "longTcpMedianSecondsAmongCompleted": 11.311, "udpComplete": 8, "udpMedianSeconds": 0.130},
+      "candidate": {"trials": 8, "shortTcpComplete": 8, "shortTcpMedianSeconds": 1.016, "shortTcpMaxSeconds": 3.156, "longTcpComplete": 8, "longTcpMedianSecondsAmongCompleted": 8.245, "udpComplete": 8, "udpMedianSeconds": 0.175},
+      "bufferedSingleWriter": {"trialsPerBuild": 5, "completePerBuild": 5, "shortTcpMedianSecondsBefore": 0.125, "shortTcpMedianSecondsCandidate": 0.126, "serverQueuedPackets": 64, "serverWriteDurationMs": 120},
+      "resourceCheck": {"verifiedOpenStreams": 48, "activeThreadsBefore": 7, "activeThreadsCandidate": 7, "activeRssKiBBefore": 26512, "activeRssKiBCandidate": 26784, "settledRssKiBBefore": 27056, "settledRssKiBCandidate": 27264, "settledCarriers": 0, "fdsBeforeOpen": 16, "fdsAfterClose": 16},
+      "redial": {"sequence": ["h2", "http/1.1", "h2"], "oldStreamBytes": 294915, "newTcpBytes": 98305, "newUdpBytes": 1200, "unavailableHopStatus": 502, "idleSeconds": 36.963, "fdsBefore": 17, "fdsAfter": 17}
+    },
+    "linuxArm64": {
+      "binarySha256": {"before": "9e84745a6ff91a9bb930e85d1935453d04774ace1d2687bfa9b62ae1013054f6", "candidate": "01cd6e97ef3e8fd09b22bcbb1bef9fd4ad5107fa1a41bb44b3519f0a97fc2a29"},
+      "netem": "50 ms per direction on TCP carrier packets in private network namespaces. Six rounds per condition, with independent 0.2% loss on each direction in the loss condition. Random loss differed by run.",
+      "delayBefore": {"longTcpComplete": 0, "shortTcpComplete": 6, "shortTcpMedianSeconds": 1.359, "shortTcpMaxSeconds": 4.554, "udpComplete": 6, "udpMedianSeconds": 0.108, "packetsSent": 21673, "packetDrops": 0},
+      "delayCandidate": {"longTcpComplete": 6, "longTcpMedianSecondsAmongCompleted": 8.210, "shortTcpComplete": 6, "shortTcpMedianSeconds": 0.855, "shortTcpMaxSeconds": 2.387, "udpComplete": 6, "udpMedianSeconds": 0.211, "packetsSent": 19527, "packetDrops": 0},
+      "lossBefore": {"longTcpComplete": 1, "longTcpMedianSecondsAmongCompleted": 17.670, "shortTcpComplete": 6, "shortTcpMedianSeconds": 1.321, "shortTcpMaxSeconds": 2.915, "udpComplete": 6, "udpMedianSeconds": 0.162, "packetsSent": 18803, "packetDrops": 32},
+      "lossCandidate": {"longTcpComplete": 6, "longTcpMedianSecondsAmongCompleted": 8.259, "shortTcpComplete": 6, "shortTcpMedianSeconds": 0.403, "shortTcpMaxSeconds": 1.253, "udpComplete": 6, "udpMedianSeconds": 0.158, "packetsSent": 17920, "packetDrops": 34}
+    },
+    "limits": "The macOS and Linux delay-only UDP medians increased. The 48-stream macOS comparison showed higher RSS with the candidate. These are short controlled runs with a single workload and small samples. They leave platform runtime, iOS Physical Footprint and longevity open."
+  },
   "realitySignatureLinkImport": {
     "shareLinkSpec": "https://github.com/XTLS/Xray-core/discussions/716",
     "manualImport": "Nonempty pqv requests ML-DSA-65 server signature verification. The previous importer accepted the VLESS, VMessAEAD and Trojan fixture links after discarding that requirement. Those links now report an unsupported verification mode. An empty value remains optional. Links explicitly asking for AnyTLS with REALITY report the unsupported combination.",
     "provider": "The existing gzip and Base64 subscription regression verifies that a VLESS link with pqv is excluded while the ordinary REALITY link and the other supported nodes remain available.",
+    "yaml": "The existing VLESS config regression reproduced acceptance of an explicit ML-DSA-65 verification requirement with an empty REALITY public key. The shared parser now checks the requirement first and validates its type. The same test covers all three spellings across empty and populated keys, and an independent XHTTP download override.",
     "trojan": "The existing pinned-peer test imports a Trojan REALITY URI through a file provider and verifies TCP and UDP payloads. It rejects a different short ID with HTTP 502 and confirms the sink received no payload. The pre-fix valid URI got HTTP 502 because it discarded the REALITY options. The revised URI passes on macOS and Linux arm64. The Linux container's stock OpenSSL lacks the optional hybrid-group cover check; the macOS peer matrix covers hybrid exchange."
   }
 }
