@@ -3793,6 +3793,7 @@
           "reality-opts.public-key and short-id (TCP, HTTP, H2, gRPC, mKCP and Mekya HTTP/1.1 and HTTP/2)",
           "reality-opts.support-x25519mlkem768",
           "tlsmirror-opts (primary-key)",
+          "shadow-tls-opts versions 1 and 2 and jls-opts (TCP, WebSocket, HTTP, H2 and gRPC with TLS)",
           "ech-opts",
           "ws-opts.v2ray-http-upgrade",
           "ws-opts.max-early-data",
@@ -3808,11 +3809,14 @@
         "notImplemented": [
           "alterId > 0",
           "reality-opts with WebSocket, TLSMirror, or certificate pins, name verification or client certificates",
-          "shadow-tls-opts",
+          "shadow-tls-opts version 3",
           "restls-opts",
-          "jls-opts"
+          "VMess Mekya with ShadowTLS or JLS",
+          "ech-opts with REALITY, ShadowTLS or JLS"
         ],
         "evidence": [
+          "tests/mihomo_peers.rs::vmess_and_vless_use_shadow_tls_and_jls_for_tcp_and_udp",
+          "tool/kernel-compat/evidence/2026-12-05-stream-security.json",
           "src/outbound/vmess.rs::tests::request_body_layout_is_fixed",
           "src/outbound/vmess.rs::tests::vmess_extended_records_match_the_pinned_go_writer",
           "src/outbound/vmess.rs::tests::tcp_writes_before_the_fragmented_response_header_arrives",
@@ -4504,20 +4508,21 @@
           "xhttp-opts.reuse-settings and download-settings.reuse-settings (XMUX with per-route carriers, bounded idle lifetime and network-change invalidation)",
           "xhttp-opts.download-settings.reality-opts (inherited, overridden or disabled with an empty public-key)",
           "xhttp-opts.download-settings.reality-opts.support-x25519mlkem768",
-          "shadow-tls-opts versions 1 and 2 and jls-opts (XHTTP HTTP/1.1 and HTTP/2 with TLS)",
+          "shadow-tls-opts versions 1 and 2 and jls-opts (TCP, WebSocket, HTTP, H2, gRPC, or XHTTP HTTP/1.1 and HTTP/2 with TLS)",
           "xhttp-opts.download-settings.shadow-tls-opts and jls-opts (inherit, override or disable independently)",
           "xhttp-opts.download-settings (separate HTTP/1.1, HTTP/2 or HTTP/3 connection with path, host, headers, server, port and ordinary TLS overrides)"
         ],
         "udp": "implemented: `udp: true` uses XUDP by default (pinned `NewVless`), `packet-encoding: packetaddr|packet` selects packet-addr framing; tested against the pinned vless listener (XUDP and packet-addr)",
         "notImplemented": [
           "reality-opts with WebSocket, or certificate pins, name verification or client certificates",
-          "shadow-tls-opts version 3, and ShadowTLS versions 1 and 2 outside XHTTP HTTP/1.1 and HTTP/2",
+          "shadow-tls-opts version 3",
           "restls-opts (including XHTTP download settings)",
-          "jls-opts outside XHTTP HTTP/1.1 and HTTP/2",
-          "flow: xtls-rprx-vision with transports other than TCP or with UDP packet-addr",
+          "flow: xtls-rprx-vision with transports other than TCP, UDP packet-addr, ShadowTLS, or JLS",
           "ech-opts with REALITY, ShadowTLS or JLS"
         ],
         "evidence": [
+          "tests/mihomo_peers.rs::vmess_and_vless_use_shadow_tls_and_jls_for_tcp_and_udp",
+          "tool/kernel-compat/evidence/2026-12-05-stream-security.json",
           "tests/protocols.rs::vless_over_tls_sends_uuid_target_and_payload",
           "tests/mihomo_peers.rs::vless_reality_authenticates_the_mihomo_peer_and_carries_vision",
           "tests/mihomo_peers.rs::vless_vision_xudp_reaches_the_echo_through_mihomo",

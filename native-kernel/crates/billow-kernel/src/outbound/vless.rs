@@ -143,7 +143,7 @@ pub(super) async fn open_transport(
     let security = ClientSecurity::new(
         option.tls.then_some(&option.tls_settings),
         option.reality.as_ref(),
-    );
+    ).with_camouflage(&option.security);
     if let VlessNetwork::Xhttp(settings) = &option.network {
         let stream = Box::pin(xhttp::open(
             stream,
@@ -172,6 +172,16 @@ pub(super) async fn open_transport(
                 .await
                 .map_err(|error| handshake("vless reality", error))?,
         )
+    } else if matches!(security, ClientSecurity::Camouflage(..)) {
+        security.wrap(
+            stream,
+            &option.server,
+            tls,
+            matches!(option.network, VlessNetwork::Ws(_)).then_some("http/1.1"),
+            false,
+        )
+        .await
+        .map_err(|error| handshake("vless tls", error))?
     } else if option.tls {
         Box::new(
             tls::wrap_stream(stream, &option.server, &option.tls_settings, tls)
@@ -388,7 +398,8 @@ pub(super) async fn dial_grpc(
     let (stream, server, setup) = grpc::dial(
         settings,
         &address,
-        ClientSecurity::new(option.tls.then_some(&option.tls_settings), option.reality.as_ref()),
+        ClientSecurity::new(option.tls.then_some(&option.tls_settings), option.reality.as_ref())
+            .with_camouflage(&option.security),
         hops,
         timeout,
         tls,

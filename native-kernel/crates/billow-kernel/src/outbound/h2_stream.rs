@@ -12,14 +12,15 @@ use h2::{Ping, PingPong, RecvStream, SendStream, client::ResponseFuture};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::{self, Instant};
 
-use super::{BoxStream, reality, tls};
-use crate::proxies::{RealitySettings, TlsSettings};
+use super::{BoxStream, jls::JlsCredentials, reality, shadow_tls, tls, tls_io};
+use crate::proxies::{RealitySettings, TlsSecurity, TlsSettings};
 
 #[derive(Clone, Copy)]
 pub(super) enum ClientSecurity<'a> {
     Plain,
     Tls(&'a TlsSettings),
     Reality(&'a TlsSettings, &'a RealitySettings),
+    Camouflage(&'a TlsSettings, &'a TlsSecurity),
 }
 
 impl<'a> ClientSecurity<'a> {
@@ -31,6 +32,15 @@ impl<'a> ClientSecurity<'a> {
         }
     }
 
+    pub(super) fn with_camouflage(self, security: &'a TlsSecurity) -> Self {
+        match (self, security) {
+            (Self::Tls(tls), TlsSecurity::ShadowTls { .. } | TlsSecurity::Jls { .. }) => {
+                Self::Camouflage(tls, security)
+            }
+            _ => self,
+        }
+    }
+
     pub(super) async fn connect(
         self,
         stream: BoxStream,
@@ -38,27 +48,66 @@ impl<'a> ClientSecurity<'a> {
         tls: &tls::ClientTls,
         require_alpn: bool,
     ) -> io::Result<BoxStream> {
+        self.wrap(stream, server, tls, Some("h2"), require_alpn).await
+    }
+
+    pub(super) async fn wrap(
+        self,
+        stream: BoxStream,
+        server: &str,
+        tls: &tls::ClientTls,
+        alpn: Option<&str>,
+        require_alpn: bool,
+    ) -> io::Result<BoxStream> {
+        let configure_alpn = |settings: &'a TlsSettings| match alpn {
+            None => std::borrow::Cow::Borrowed(settings),
+            Some(alpn) => {
+                let mut settings = settings.clone();
+                settings.alpn = vec![alpn.to_owned()];
+                std::borrow::Cow::Owned(settings)
+            }
+        };
+        let check_alpn = |negotiated: Option<&[u8]>| match alpn {
+            None => Ok(()),
+            Some(expected) if negotiated == Some(expected.as_bytes()) => Ok(()),
+            Some(_) if negotiated.is_none() && !require_alpn => Ok(()),
+            Some(expected) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("TLS peer did not negotiate {expected}"),
+            )),
+        };
+        // Allocate the selected handshake on demand so its state does not
+        // inflate every caller's future, including nested proxy chains.
         match self {
             Self::Plain => Ok(stream),
             Self::Tls(settings) => {
-                let mut settings = settings.clone();
-                settings.alpn = vec!["h2".to_owned()];
-                let stream = tls::wrap_stream(stream, server, &settings, tls).await?;
-                match stream.get_ref().1.alpn_protocol() {
-                    Some(b"h2") => Ok(Box::new(stream)),
-                    None if !require_alpn => Ok(Box::new(stream)),
-                    _ => Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "TLS peer did not negotiate h2",
-                    )),
-                }
+                let stream = Box::pin(tls::wrap_stream(stream, server, &configure_alpn(settings), tls)).await?;
+                check_alpn(stream.get_ref().1.alpn_protocol())?;
+                Ok(Box::new(stream))
             }
             Self::Reality(settings, authentication) => {
                 // Mihomo serves HTTP/2 inside authenticated REALITY without
                 // requiring the cover server to have negotiated h2.
-                let stream = reality::connect(stream, server, settings, authentication).await?;
+                let stream = Box::pin(reality::connect(stream, server, settings, authentication)).await?;
                 Ok(Box::new(stream))
             }
+            Self::Camouflage(settings, TlsSecurity::ShadowTls { password, version }) => {
+                Box::pin(shadow_tls::wrap(
+                    stream, server, &configure_alpn(settings), tls, password.expose(), *version,
+                )).await
+            }
+            Self::Camouflage(settings, TlsSecurity::Jls { username, password }) => {
+                let credentials = JlsCredentials {
+                    username: username.expose().to_owned(),
+                    password: password.expose().to_owned(),
+                };
+                let stream = Box::pin(tls_io::connect_jls(
+                    stream, server, &configure_alpn(settings), tls, &credentials,
+                )).await?;
+                check_alpn(stream.alpn_protocol())?;
+                Ok(Box::new(stream))
+            }
+            Self::Camouflage(_, TlsSecurity::None) => unreachable!("camouflage requires a security mode"),
         }
     }
 }

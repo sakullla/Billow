@@ -314,6 +314,7 @@ pub struct VlessOutbound {
     pub flow: Option<String>,
     pub tls: bool,
     pub tls_settings: TlsSettings,
+    pub security: TlsSecurity,
     pub reality: Option<RealitySettings>,
     pub network: VlessNetwork,
     /// `udp: true`: the pinned server accepts the UDP command, XUDP or the
@@ -342,9 +343,7 @@ pub enum VlessNetwork {
     Xhttp(Arc<XhttpSettings>),
 }
 
-/// The TLS-layer security mode shared by the outbounds whose pinned type
-/// declares `shadow-tls-opts` / `jls-opts` (`anytls`, `trojan`): a camouflage
-/// TLS handshake instead of the plain rustls one. At most one may be set.
+/// TLS-layer security selected by `shadow-tls-opts` or `jls-opts`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TlsSecurity {
     None,
@@ -496,6 +495,7 @@ pub struct VmessOutbound {
     pub authenticated_length: bool,
     pub tls: bool,
     pub tls_settings: TlsSettings,
+    pub security: TlsSecurity,
     pub reality: Option<RealitySettings>,
     pub network: VmessNetwork,
     /// `udp: true` with `xudp`/`packet-addr` (Mihomo's VMess UDP modes).
@@ -3746,8 +3746,19 @@ fn parse_vless(entry: &mut Entry<'_>) -> Result<VlessOutbound, ConfigError> {
         "xhttp" => VlessNetwork::Xhttp(entry.xhttp_settings(&server, port, tls, &tls_settings, reality.as_ref())?),
         other => return Err(entry.unsupported(format!("option 'network' value '{other}' is not implemented (tcp, ws, http, h2, grpc, xhttp)"))),
     };
+    // XHTTP parses protection for each request direction, including download overrides.
+    let security = if matches!(network, VlessNetwork::Xhttp(_)) {
+        TlsSecurity::None
+    } else {
+        let security = parse_tls_security(entry, "")?;
+        validate_stream_security(entry, &security, tls, &tls_settings, reality.is_some())?;
+        security
+    };
     if flow.is_some() && (!tls || !matches!(network, VlessNetwork::Tcp)) {
         return Err(entry.unsupported("option 'flow' value 'xtls-rprx-vision' requires TCP with tls: true"));
+    }
+    if flow.is_some() && !matches!(security, TlsSecurity::None) {
+        return Err(entry.unsupported("option 'flow' value 'xtls-rprx-vision' with ShadowTLS or JLS is not implemented"));
     }
     if reality.is_some() {
         match network {
@@ -3833,6 +3844,7 @@ fn parse_vless(entry: &mut Entry<'_>) -> Result<VlessOutbound, ConfigError> {
         flow,
         tls,
         tls_settings,
+        security,
         reality,
         network,
         udp,
@@ -4020,7 +4032,31 @@ fn parse_anytls(entry: &mut Entry<'_>) -> Result<AnytlsOutbound, ConfigError> {
     })
 }
 
-/// Parse the TLS camouflage modes shared by AnyTLS, Trojan and VLESS XHTTP.
+fn validate_stream_security(
+    entry: &Entry<'_>,
+    security: &TlsSecurity,
+    tls: bool,
+    settings: &TlsSettings,
+    reality: bool,
+) -> Result<(), ConfigError> {
+    let key = match security {
+        TlsSecurity::None => return Ok(()),
+        TlsSecurity::ShadowTls { .. } => "shadow-tls-opts",
+        TlsSecurity::Jls { .. } => "jls-opts",
+    };
+    if !tls {
+        return Err(entry.unsupported(format!("option '{key}' requires 'tls: true'")));
+    }
+    if reality {
+        return Err(entry.invalid(format!("option '{key}' is mutually exclusive with 'reality-opts'")));
+    }
+    if settings.ech.is_some() {
+        return Err(entry.unsupported(format!("option '{key}' cannot be combined with 'ech-opts'")));
+    }
+    Ok(())
+}
+
+/// Parse the TLS camouflage modes shared across stream outbounds.
 fn parse_tls_security(entry: &mut Entry<'_>, prefix: &str) -> Result<TlsSecurity, ConfigError> {
     let shadow_option = format!("{prefix}shadow-tls-opts");
     let jls_option = format!("{prefix}jls-opts");
@@ -4493,6 +4529,18 @@ fn parse_vmess(entry: &mut Entry<'_>) -> Result<VmessOutbound, ConfigError> {
     }
     let tlsmirror = parse_tlsmirror_options(entry)?;
     let reality = parse_reality(entry, "reality-opts")?;
+    let security = parse_tls_security(entry, "")?;
+    validate_stream_security(entry, &security, tls, &tls_settings, reality.is_some())?;
+    if !matches!(security, TlsSecurity::None) {
+        if tlsmirror.is_some() {
+            return Err(entry.invalid("option 'tlsmirror-opts' cannot be combined with ShadowTLS or JLS"));
+        }
+        if matches!(network, VmessNetwork::Mkcp(_) | VmessNetwork::Mekya(_)) {
+            return Err(entry.unsupported(format!(
+                "option 'network: {selected}' with ShadowTLS or JLS is not implemented"
+            )));
+        }
+    }
     if reality.is_some() {
         if matches!(network, VmessNetwork::Ws(_)) {
             return Err(
@@ -4562,6 +4610,7 @@ fn parse_vmess(entry: &mut Entry<'_>) -> Result<VmessOutbound, ConfigError> {
         authenticated_length,
         tls,
         tls_settings,
+        security,
         network,
         udp,
         packet_addr,

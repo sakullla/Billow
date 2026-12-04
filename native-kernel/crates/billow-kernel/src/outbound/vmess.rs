@@ -959,7 +959,8 @@ async fn dial_command(
         let (stream, server, setup) = grpc::dial(
             settings,
             &address,
-            ClientSecurity::new(option.tls.then_some(&option.tls_settings), option.reality.as_ref()),
+            ClientSecurity::new(option.tls.then_some(&option.tls_settings), option.reality.as_ref())
+                .with_camouflage(&option.security),
             hops,
             timeout,
             tls,
@@ -1056,7 +1057,7 @@ async fn open_transport(
         return Ok(stream);
     }
     let secure = option.tls.then_some(&option.tls_settings);
-    let security = ClientSecurity::new(secure, option.reality.as_ref());
+    let security = ClientSecurity::new(secure, option.reality.as_ref()).with_camouflage(&option.security);
     match &option.network {
         VmessNetwork::Grpc(settings) => {
             let address = Target {
@@ -1077,6 +1078,16 @@ async fn open_transport(
                 .await
                 .map_err(|error| handshake("vmess reality", error))?,
         ))
+    } else if matches!(security, ClientSecurity::Camouflage(..)) {
+        security.wrap(
+            stream,
+            &option.server,
+            tls,
+            matches!(option.network, VmessNetwork::Ws(_)).then_some("http/1.1"),
+            false,
+        )
+        .await
+        .map_err(|error| handshake("vmess tls", error))
     } else if let Some(settings) = secure {
         Ok(Box::new(
             tls::wrap_stream(stream, &option.server, settings, tls)

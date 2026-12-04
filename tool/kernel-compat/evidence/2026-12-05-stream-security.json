@@ -1,0 +1,165 @@
+{
+  "date": "2026-12-05",
+  "sourceBase": "323dc1b68be9d8a920eda766bc6bfba2697cc3fd",
+  "platform": "macOS arm64",
+  "candidateBuild": "release CLI, desktop-tun",
+  "reference": "Mihomo v1.19.34",
+  "binarySha256": {
+    "candidate": "d3c9d6ff69e31f7a32f9dab5f9aa9178aa23bb0c2b94ba11e2029c0fa2e43a48",
+    "previous": "75f54391a0c2c4b3ce5a6b9ef13830f70e6ea93e48bd4310f55fa44c0efda3f3",
+    "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+    "httpFront": "cbf235e8aaee5169ec40e0c8dced364f13a69f08e504247a6da3f096d5534dd9"
+  },
+  "method": "Start controlled IPv6 loopback echo services. Forward application TCP through HTTP CONNECT and UDP through SOCKS5. Verify exact echoed bytes and record SHA-256. Use pinned Mihomo listeners for TCP, WebSocket and gRPC. For HTTP and H2, a front built from the pinned ShadowTLS and JLS server packages removes the carrier and forwards to the pinned raw VLESS/VMess listeners. The reference H2 client can open separate PUT streams on its initial UDP read and write, so H2 uses reference TCP plus Billow TCP and UDP evidence.",
+  "before": "The previous Billow build reported the exit as unavailable and returned HTTP 502 for all 18 direct pinned listener cases.",
+  "candidateCases": 30,
+  "tcpBytesPerCase": 65537,
+  "udpBytesPerCase": 1200,
+  "payloadSha256": {
+    "vless-tcp-shadow1": [
+      "8e9f51410b09b715696d52aa791b48175358bcdc0c378ca41e4e8976f81a1421",
+      "42f6fb1d6ab45a41a0d4a20b904fb8a6bc123857f9c52ed2f1c8d62ea1977c63"
+    ],
+    "vless-tcp-shadow2": [
+      "1ea2c2b98c3dab19e93a634ede1ece571a950d2759c15a593a10837298e46bf0",
+      "b88b128e13d80346cdcb6f1d8788f7bf1ea97ae2e98cedefec353d12dbe26cf0"
+    ],
+    "vless-tcp-jls": [
+      "d9ad9a8441a088eee64525b90ae63fd26d0aeacdd94490f1061eebe8ec67a9d3",
+      "b29bc123577af9806f6b590ef374800d1dc05b80aacb09719285834990003988"
+    ],
+    "vless-ws-shadow1": [
+      "801af25ada3064874c904fbc11ced222ce69f99da9c6a84ca1fb84c4998b9e22",
+      "fe0e8162a8588c3f8d24a0a8a99de80383656eb8299dd26122867036167ec384"
+    ],
+    "vless-ws-shadow2": [
+      "f73ed7acc4be8bd1d02ce51ec3aebd4f32429e26699b00f9bdab1ba69887b6ea",
+      "a7044cb19896e50e318b896f7a08d33b489618e4b324a43292d612d27c39a547"
+    ],
+    "vless-ws-jls": [
+      "99f5b88feceb2baf36e08ac5c45d211d5a5f213473f029589c180fdd0233eaa6",
+      "a6aeae43146ee677aeb9acd49bacee4294330abac3328d02671ac818c5bc206d"
+    ],
+    "vless-grpc-shadow1": [
+      "78a8a9aef60b76d4a57b633773c6da9c41c08dfbec710c0621718a9a50b89cf3",
+      "4f0e1c5e0e1eea1185ee9463644ad91cb6749d5f2f2414db569ab1708360c558"
+    ],
+    "vless-grpc-shadow2": [
+      "978fa42d420d517726ca33b8a047ee68a6cba4b8a60d947d96223a32d35ab18a",
+      "798a64b2151956db85785152d4479084883722f9de65eb308d752a1805d4704b"
+    ],
+    "vless-grpc-jls": [
+      "d69a93b009eb65721c4fb4978ad03ed2937f7c6187ada52f5523962b038e6bb8",
+      "84d650a578503b4c0194f5c62d747fcf834418e0ba7be6ceb8e9b81a679de7f1"
+    ],
+    "vmess-tcp-shadow1": [
+      "bb4b51a152c14f4b032d55b81e148ae95cade0238cc76cc15f404a9a36043d0e",
+      "ffa9026cf061628402c7f910558240efe5b0da4ca229328fd865614aef29a581"
+    ],
+    "vmess-tcp-shadow2": [
+      "8abf9c223778004203c4820784a3768b8d240caedb17db79a7c33f4a6167471d",
+      "9449ca6cd06ce087f969144bf19184c7948b6fd6f93311eaeed6e8f8221b28ac"
+    ],
+    "vmess-tcp-jls": [
+      "dccc0339df989cc1c2e248c21c5a174c8ad5c64cf79377de68769be403db40b4",
+      "ea479d40c258d13dca8a63eed0f5fa8ad8da7275bb5bf9a74da1c55c4840b4b3"
+    ],
+    "vmess-ws-shadow1": [
+      "f1d9c174362428835c2407b01af567583b4f380978629ed285504c3c53500e9c",
+      "7f1ad968188b83ba16f93e9fa08ac1e883144213a2bde38f6e5b385f5d6311f1"
+    ],
+    "vmess-ws-shadow2": [
+      "a251506f968aa76d80c51112e0d1ab2b1fc49f763c6a9928816920b5efc21a88",
+      "48401bdbe2c80652e688fa5218a271f46dced3785c7b588bde626df8b9c51ea9"
+    ],
+    "vmess-ws-jls": [
+      "8c9bb94adcb43500ec2d23cacd79c2b2683c817a171f98b405d3020f483eb511",
+      "b32e2e2d9d9b0489ec412e34f50eb09424b80704eee7da0e17e4c2e0950cb6cf"
+    ],
+    "vmess-grpc-shadow1": [
+      "ace1967ff797f2c6a4aa6b55188b1744120fcb13d1cebe0eeb5ecf50385b59e4",
+      "88134917b3d30d6d888e14252aa720fdab2b29e0543aa2638668184c21418007"
+    ],
+    "vmess-grpc-shadow2": [
+      "2811c8f0894acb97209de7f910d7b1a14b87800ce350dd6a1a3f089830c18e12",
+      "d8a8349b7277074227cf86f73be15ec07657a0b63e4a398d6602a9d7f41daeee"
+    ],
+    "vmess-grpc-jls": [
+      "640dc4e5582a342e91b84939a137fb1ba5ca04b00f9d6f72492e645375b51920",
+      "1cb18b1f056ec0a6ce4168104d488ee0a4ea2fcb2cee323279c4d863d4d3b8ac"
+    ],
+    "vless-http-shadow1": [
+      "de446ed44a0252216b77aded36781cbffc4b48e792ebb7f7c14d821cd22a612b",
+      "0d5819d91e35e2664ce56e965a006439404a91221c389b4f4c7e7621253231a6"
+    ],
+    "vless-http-shadow2": [
+      "2953cf2702525934611419ec7a030443db2affefeeb4274194ec87519fe56807",
+      "bdbbe48834a0b17788b52157ab9e2bcc8640a822a7dafd9d4e9cf76d03874ac5"
+    ],
+    "vless-http-jls": [
+      "e1fbf319a535f31128cc539b6dd9c3e03db426b6db53a7d04adc6c9c2b4df8b4",
+      "94b6538a417d3aeccbfec40585d8d474c8a5cd45cbd03ad1590747a150cdc1dc"
+    ],
+    "vless-h2-shadow1": [
+      "ccaf6f420eca1bb862ed8b48705e4e494afe077180efffd65520a8d798e2bbe8",
+      "1affd960cef0e90f22fb37970f8b0e985f174990cbee70a2cc07bd9bb6f54033"
+    ],
+    "vless-h2-shadow2": [
+      "7c71b74f3acb0f0546efd980388c3b64fd9a3b0b05eb83ed51a0b651c25739ca",
+      "fce94b738257cb1726d09ee4364545e7b4ccfc8d800752fcb6cf91a9d7b6ec5f"
+    ],
+    "vless-h2-jls": [
+      "8b5a0661c0e5b9101d51cb229ecb29c6baaa9303c131dee658a2e96a4d92034d",
+      "1b72963c69b39348bb9f95180042442684d5a192fe64e13ff4cca946688d5b9b"
+    ],
+    "vmess-http-shadow1": [
+      "26721a33440569d6b7b12474fbe95647b5ff8d3783750fabfc4b000ee9bf6262",
+      "fd7b890ee1aebb3cc83239e943420dee436cad785c82187333c6670b82033800"
+    ],
+    "vmess-http-shadow2": [
+      "edd66455629723598375e110d8f5dfa8b605f7c7cdf24ca739555ee9946961ac",
+      "968aeb0a0129608b10bbaa054cf2347e1082f172f50c715bdbe25deec743f5c2"
+    ],
+    "vmess-http-jls": [
+      "f75b82b9923a862a3de44b33e600c1332d835d954d0cf4187c74386cbcccb465",
+      "63a36a50af0436b3d17008c91ca6a734024437f34f7daa5f173b79d9ead9a90c"
+    ],
+    "vmess-h2-shadow1": [
+      "91ac543785ab1be32a16e98dd9e52e4c1e342b606e06a8eb29d8a0688d1d9a6c",
+      "7214772670914d2edc265e7bba6e3fc44c091b8591c49c69f2b5bb0735cc9f12"
+    ],
+    "vmess-h2-shadow2": [
+      "f662efe85e668a2e4123aa81d82cfdaf10907c57f6690dc3dedfad3671c73a8a",
+      "eaf923abb0609b8ece9c7a12854479cbc9abbbf3de61a3f992e091a127c40e90"
+    ],
+    "vmess-h2-jls": [
+      "cd34af009942b23f1a09a06b5f9a404a41cc1967bde4d9a7c52444891d8e4b3b",
+      "70852ae3444d052dfb9d0e96c32d7e985f838879bbc970924a9c392b23243497"
+    ]
+  },
+  "largePayloads": {
+    "vless-grpc-jls": {
+      "tcpBytes": 8388608,
+      "tcpSha256": "60bf7f415c11a18383de971ac1e33d703f96f39e366c8c821e8d9a3b11af038c",
+      "completeTransfers": 3,
+      "udpBytes": 1200,
+      "udpSha256": "84d650a578503b4c0194f5c62d747fcf834418e0ba7be6ceb8e9b81a679de7f1"
+    },
+    "vmess-ws-shadow2": {
+      "tcpBytes": 8388608,
+      "tcpSha256": "dbf0d3aef3302f92d5bddaf86c07a66e1b106b5d1bfeb9811cb8a79c25111559",
+      "completeTransfers": 3,
+      "udpBytes": 1200,
+      "udpSha256": "48401bdbe2c80652e688fa5218a271f46dced3785c7b588bde626df8b9c51ea9"
+    }
+  },
+  "regression": {
+    "macOS": "44 filtered pinned-peer cases plus 2 existing gRPC and HTTP transport cases passed",
+    "linuxArm64": "37 filtered pinned-peer cases passed in Colima",
+    "iosArm64": "compile check with ios-vpn",
+    "config": "66 cases passed",
+    "runner": "11 cases passed",
+    "wrongJlsAccount": "HTTP 502 and unchanged origin connection count"
+  },
+  "stackRegression": "The first wrapper enlarged the shared async future and overflowed the debug worker stack on the existing VMess mKCP multi-hop case. The final implementation boxes only the selected handshake, and the original case passed in the full macOS and Linux reruns."
+}

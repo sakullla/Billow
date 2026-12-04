@@ -929,7 +929,7 @@ fn every_unimplemented_proxy_option_is_rejected_with_its_field() {
         (
             "vless",
             "server: 127.0.0.1, port: 1, uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, tls: true",
-            "shadow-tls-opts: {password: p}",
+            "shadow-tls-opts: {password: p, version: 3}",
         ),
         (
             "vless",

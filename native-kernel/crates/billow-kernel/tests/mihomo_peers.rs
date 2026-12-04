@@ -1813,6 +1813,77 @@ fn anytls_camouflage_listener(port: u16) -> String {
 
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
 #[test]
+fn vmess_and_vless_use_shadow_tls_and_jls_for_tcp_and_udp() {
+    let camo = free_port();
+    let mut listeners = anytls_camouflage_listener(camo);
+    let mut clients = Vec::new();
+    for (protocol, network, shadow_version) in [
+        ("vless", "tcp", Some(1)),
+        ("vless", "ws", None),
+        ("vless", "grpc", Some(2)),
+        ("vmess", "tcp", Some(2)),
+        ("vmess", "ws", Some(1)),
+        ("vmess", "grpc", None),
+    ] {
+        let case = format!("{protocol}-{network}");
+        let port = free_port();
+        let (peer_transport, client_transport) = match network {
+            "ws" => (", ws-path: /lab", ", ws-opts: {path: /lab}"),
+            "grpc" => (", grpc-service-name: Lab", ", grpc-opts: {grpc-service-name: Lab}"),
+            _ => ("", ""),
+        };
+        let (peer_security, client_security) = match shadow_version {
+            Some(version) => (
+                format!("shadow-tls: {{enable: true, version: {version}, password: '{ANYTLS_SHADOW_TLS_PASSWORD}', handshake: {{dest: '127.0.0.1:{camo}', proxy: DIRECT}}}}"),
+                format!("shadow-tls-opts: {{version: {version}, password: '{ANYTLS_SHADOW_TLS_PASSWORD}'}}"),
+            ),
+            None => (
+                format!("jls-config: {{enable: true, users: [{{username: {ANYTLS_JLS_USER}, password: '{ANYTLS_JLS_PASSWORD}'}}], sni: localhost, dest: '127.0.0.1:{camo}', proxy: DIRECT}}"),
+                format!("jls-opts: {{username: {ANYTLS_JLS_USER}, password: '{ANYTLS_JLS_PASSWORD}'}}"),
+            ),
+        };
+        let (peer_protocol, client_protocol) = if protocol == "vmess" {
+            (", alterId: 0", ", alterId: 0, cipher: auto")
+        } else {
+            ("", "")
+        };
+        listeners.push_str(&listener(protocol, port, &format!(
+            ", users: [{{username: test, uuid: {UUID}{peer_protocol}}}]{peer_transport}, {peer_security}"
+        )).replace(&format!("in-{protocol}"), &case));
+        let client = format!(
+            "  - {{name: p0, type: {protocol}, server: 127.0.0.1, port: {port}, uuid: {UUID}, tls: true, servername: localhost, skip-cert-verify: true, udp: true, network: {network}{client_protocol}{client_transport}, {client_security}}}\n"
+        );
+        clients.push((case, client));
+    }
+    with_peer_rule("vmess-vless-security", &listeners, "MATCH,DIRECT", |sink, _, _| {
+        let target = format!("127.0.0.1:{}", sink.port);
+        for (case, client) in clients {
+            if case == "vless-ws" {
+                let previous = sink.accepted.load(Ordering::Relaxed);
+                let (rejected, _) = start_kernel(&client.replace(ANYTLS_JLS_PASSWORD, "wrong-jls-password"));
+                let (status, _) = connect(rejected.proxy, &target, b"must-not-arrive\r\n\r\n");
+                assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
+                assert_eq!(sink.accepted.load(Ordering::Relaxed), previous);
+            }
+            let (running, _) = start_kernel(&client);
+            let (status, reply, _stream) = connect_keep(
+                running.proxy, &target, format!("{case}\r\n\r\n").as_bytes(),
+            );
+            assert_eq!(status, "HTTP/1.1 200 Connection Established", "{case}");
+            expect_marker(&case, sink, &case);
+            assert!(reply.starts_with(b"HTTP/1.1 200"), "{case}: {reply:?}");
+
+            let echo = UdpEcho::start();
+            let (_control, relay) = udp_associate(running.proxy);
+            let destination = SocketAddr::from(([127, 0, 0, 1], echo.port));
+            send_datagrams(relay, destination, &[case.as_bytes()]);
+            assert_eq!(echo.received(), vec![case.into_bytes()]);
+        }
+    });
+}
+
+#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
+#[test]
 fn anytls_over_jls_reaches_the_receiving_side_through_mihomo() {
     let port = free_port();
     let camo = free_port();
