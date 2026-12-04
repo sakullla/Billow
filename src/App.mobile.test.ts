@@ -319,6 +319,7 @@ describe('phone layout', () => {
 
   it('keeps the compact proxies top bar uncluttered and reveals quick filters and group jump inside options', async () => {
     const { wrapper } = await mountPhone()
+    expect(wrapper.find('[data-testid="mobile-open-palette"]').exists()).toBe(false)
     storeOf(wrapper).go('proxies')
     await settle(100)
 
@@ -343,11 +344,6 @@ describe('phone layout', () => {
     await activePill.trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="active-quick-filter-pill"]').exists()).toBe(false)
-  })
-
-  it('keeps compact mobile layout free of floating command-palette search button', async () => {
-    const { wrapper } = await mountPhone()
-    expect(wrapper.find('[data-testid="mobile-open-palette"]').exists()).toBe(false)
   })
 
   it('keeps home, proxies, profiles and dock free of distracting status and badge dots', async () => {

@@ -4,7 +4,9 @@
 //! Every accepted connection is tracked until its task has returned, so after
 //! [`Kernel::stop`] returns there are no live sessions, tasks or buffers.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::future::poll_fn;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -13,8 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
@@ -2645,14 +2647,35 @@ enum UdpSource {
     },
 }
 
+// Pending sockets share a full-size read buffer per worker. Each session's
+// buffer grows only when it receives a datagram that needs more capacity.
+async fn recv_udp_packet(socket: &UdpSocket, packet: &mut Vec<u8>) -> io::Result<SocketAddr> {
+    thread_local! {
+        static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+    poll_fn(|cx| {
+        SCRATCH.with_borrow_mut(|scratch| {
+            scratch.resize(outbound::udp::MAX_DATAGRAM, 0);
+            let mut buffer = ReadBuf::new(scratch);
+            socket.poll_recv_from(cx, &mut buffer).map(|result| {
+                result.map(|peer| {
+                    packet.clear();
+                    packet.extend_from_slice(buffer.filled());
+                    peer
+                })
+            })
+        })
+    })
+    .await
+}
+
 impl UdpSource {
     async fn recv<'a>(&mut self, scratch: &'a mut Vec<u8>) -> io::Result<(std::borrow::Cow<'a, [u8]>, SocketAddr)> {
         use std::borrow::Cow;
         match self {
             Self::Socks { relay, .. } => {
-                scratch.resize(outbound::udp::MAX_DATAGRAM, 0);
-                let (size, peer) = relay.recv_from(scratch).await?;
-                Ok((Cow::Borrowed(&scratch[..size]), peer))
+                let peer = recv_udp_packet(relay, scratch).await?;
+                Ok((Cow::Borrowed(scratch), peer))
             }
             Self::Pinned { route, queue } => {
                 let packet = queue.recv().await.ok_or(io::ErrorKind::UnexpectedEof)?;
@@ -3360,7 +3383,7 @@ async fn serve_udp_associate_inner(
     // that is actually used: a direct-only association never allocates the ss
     // or trojan buffer.
     let mut client_buf = Vec::new();
-    let mut direct_buf: Option<Vec<u8>> = None;
+    let mut direct_buf = Vec::new();
     let mut socks5_buf: Option<Vec<u8>> = None;
     let mut ss_buf: Option<Vec<u8>> = None;
     let mut vless_buf: Option<Vec<u8>> = None;
@@ -3411,7 +3434,7 @@ async fn serve_udp_associate_inner(
         }
         if direct_eof {
             direct = None;
-            direct_buf = None;
+            direct_buf = Vec::new();
             direct_eof = false;
         }
         if socks5_eof {
@@ -3725,7 +3748,7 @@ async fn serve_udp_associate_inner(
                                     direct_v4 = wants_v4;
                                     direct_proxy = proxy;
                                     direct_peer = None;
-                                    direct_buf = Some(vec![0u8; outbound::udp::MAX_DATAGRAM]);
+                                    direct_buf = Vec::new();
                                     direct_eof = false;
                                 }
                                 Err(e) => {
@@ -4535,9 +4558,9 @@ async fn serve_udp_associate_inner(
                 }
             }
             received = async {
-                match (direct.as_ref(), direct_buf.as_mut()) {
-                    (Some(socket), Some(buffer)) => socket.recv_from(buffer.as_mut_slice()).await,
-                    _ => std::future::pending().await,
+                match direct.as_ref() {
+                    Some(socket) => recv_udp_packet(socket, &mut direct_buf).await,
+                    None => std::future::pending().await,
                 }
             }, if direct.is_some() && !direct_eof => {
                 if let Err(error) = &received {
@@ -4545,13 +4568,13 @@ async fn serve_udp_associate_inner(
                     direct_eof = true;
                     failed = true;
                 }
-                if let (Ok((read, from)), Some(buffer)) = (received, direct_buf.as_ref()) {
+                if let Ok(from) = received {
                     if let Some(client_udp) = client_udp {
                         let target = outbound::Target {
                             host: from.ip().to_string(),
                             port: from.port(),
                         };
-                        udp.send_reply(&target, &buffer[..read], client_udp, counters).await;
+                        udp.send_reply(&target, &direct_buf, client_udp, counters).await;
                     }
                 }
             }

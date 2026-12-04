@@ -450,6 +450,7 @@ describe('Daily UI/UX workflows (R1–R5)', () => {
       await body().find('[data-testid="open-conn-group"]').trigger('click')
       await flushPromises()
       expect(storeOf(wrapper).page.value).toBe('proxies')
+      expect(body().find('.modal').exists()).toBe(false)
 
       // New connections arrive while away, including another connection with the exact same host as conn-5!
       liveConnections = [

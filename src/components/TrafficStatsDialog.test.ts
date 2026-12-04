@@ -222,7 +222,7 @@ describe('demo traffic history (R43)', () => {
   const sum = (recorded: TrafficHistoryView) =>
     recorded.entries.reduce((total, entry) => total + entry.upload + entry.download, 0)
 
-  it('records only while the switch is on and keeps the rows after it is turned off', async () => {
+  it('records only while enabled and resumes without counting old bytes twice', async () => {
     const backend = createDemoBackend()
     await backend.connect()
     await backend.state()
@@ -240,21 +240,6 @@ describe('demo traffic history (R43)', () => {
     const recorded = await backend.trafficHistory('today')
     expect(recorded.entries.length).toBeGreaterThan(0)
     const before = sum(recorded)
-
-    await backend.setTrafficRecording(false)
-    await backend.state()
-    await backend.state()
-    expect(sum(await backend.trafficHistory('today'))).toBe(before)
-  })
-
-  it('does not re-count recorded bytes when recording is turned off and on', async () => {
-    const backend = createDemoBackend()
-    await backend.connect()
-    await backend.setTrafficRecording(true)
-    await backend.state() // adopts the open connections
-    await backend.state() // records their growth
-    const before = sum(await backend.trafficHistory('today'))
-    expect(before).toBeGreaterThan(0)
 
     await backend.setTrafficRecording(false)
     await backend.state()

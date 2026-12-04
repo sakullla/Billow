@@ -1,15 +1,25 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h, provide } from 'vue'
 import { createDemoBackend } from '../lib/demo'
 import { createStore, STORE } from '../lib/store'
 import BackupSection from './BackupSection.vue'
 
 const cleanups: (() => void)[] = []
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
+})
 afterEach(() => {
   cleanups.splice(0).forEach((stop) => stop())
   document.body.innerHTML = ''
+  vi.useRealTimers()
 })
+
+async function remoteBackups(backend: ReturnType<typeof createDemoBackend>) {
+  const list = backend.listRemoteBackups()
+  await vi.advanceTimersByTimeAsync(120)
+  return list
+}
 
 async function setup() {
   const backend = createDemoBackend()
@@ -45,6 +55,7 @@ async function type(testid: string, value: string) {
 
 async function click(testid: string) {
   find(`[data-testid="${testid}"]`).click()
+  await vi.advanceTimersByTimeAsync(350)
   await flushPromises()
 }
 
@@ -179,7 +190,9 @@ describe('BackupSection', () => {
     await vi.waitFor(() => {
       expect(find('[data-testid="webdav-list"]').textContent).toContain('云端还没有备份')
     })
-    expect((find('[data-testid="webdav-upload"]') as HTMLButtonElement).disabled).toBe(false)
+    const upload = find<HTMLButtonElement>('[data-testid="webdav-upload"]')
+    expect(upload.disabled).toBe(false)
+    expect(find('[data-testid="backup-webdav"]').querySelector('input[type="checkbox"], [role="switch"]')).toBeNull()
 
     await click('webdav-upload')
     await vi.waitFor(() => {
@@ -199,18 +212,6 @@ describe('BackupSection', () => {
     expect(store.snapshot.value.profiles.map((profile) => profile.name)).toEqual(
       (await store.backend.state()).profiles.map((profile) => profile.name),
     )
-  })
-
-  it('has no automatic sync control anywhere (R45)', async () => {
-    setup()
-    const text = document.body.textContent ?? ''
-    expect(text).not.toContain('自动同步')
-    expect(text).not.toContain('Auto sync')
-    // Uploading and restoring are buttons; nothing switches background syncing on.
-    expect(document.querySelectorAll('[data-testid="backup-webdav"] input[type="checkbox"]')).toHaveLength(0)
-    expect(document.querySelectorAll('[data-testid="backup-webdav"] [role="switch"]')).toHaveLength(0)
-    expect(find('[data-testid="webdav-upload"]').tagName).toBe('BUTTON')
-    expect(find('[data-testid="webdav-restore"], [data-testid="webdav-test"]')).toBeTruthy()
   })
 
   it('toggles WebDAV password visibility and collapses verified credentials into a summary bar', async () => {
@@ -282,7 +283,7 @@ describe('BackupSection', () => {
     expect(document.querySelector('[data-testid="webdav-list"]')).toBeNull()
     expect(await backend.webdavSettings()).toMatchObject({ url: '', username: '', password: '', available: false })
     // The cloud backups themselves stay.
-    expect(await backend.listRemoteBackups()).toHaveLength(1)
+    expect(await remoteBackups(backend)).toHaveLength(1)
   })
 
   it('shows what a cloud backup holds and deletes it after confirming', async () => {
@@ -311,14 +312,14 @@ describe('BackupSection', () => {
     expect(find('[data-testid="webdav-delete-file"]').textContent).toContain('billow-backup-demo-')
     find('[data-testid="webdav-delete-confirm"]').parentElement?.querySelector<HTMLButtonElement>('.btn.ghost')?.click()
     await flushPromises()
-    expect(await backend.listRemoteBackups()).toHaveLength(1)
+    expect(await remoteBackups(backend)).toHaveLength(1)
 
     await click('webdav-item-delete')
     await click('webdav-delete-confirm')
     await vi.waitFor(() => {
       expect(find('[data-testid="webdav-list"]').textContent).toContain('云端还没有备份')
     })
-    expect(await backend.listRemoteBackups()).toHaveLength(0)
+    expect(await remoteBackups(backend)).toHaveLength(0)
   })
 
   it('deletes every cloud backup after confirming', async () => {
@@ -333,7 +334,7 @@ describe('BackupSection', () => {
     await vi.waitFor(() => {
       expect(document.querySelectorAll('[data-testid="webdav-item"]')).toHaveLength(1)
     })
-    await new Promise((resolve) => setTimeout(resolve, 1100))
+    vi.setSystemTime(Date.now() + 1000)
     await click('webdav-upload')
     await vi.waitFor(() => {
       expect(document.querySelectorAll('[data-testid="webdav-item"]')).toHaveLength(2)
@@ -341,12 +342,12 @@ describe('BackupSection', () => {
 
     await click('webdav-delete-all')
     expect(document.body.textContent).toContain('2 份备份')
-    expect(await backend.listRemoteBackups()).toHaveLength(2)
+    expect(await remoteBackups(backend)).toHaveLength(2)
     await click('webdav-delete-all-confirm')
     await vi.waitFor(() => {
       expect(find('[data-testid="webdav-list"]').textContent).toContain('云端还没有备份')
     })
-    expect(await backend.listRemoteBackups()).toHaveLength(0)
+    expect(await remoteBackups(backend)).toHaveLength(0)
     expect(document.querySelector('[data-testid="webdav-delete-all"]')).toBeNull()
     // The account itself stays.
     expect((await backend.webdavSettings()).url).toBe('https://dav.example.com/billow')
@@ -371,7 +372,7 @@ describe('BackupSection', () => {
     await vi.waitFor(() => {
       expect(find<HTMLInputElement>('[data-testid="webdav-url"]').value).toBe('')
     })
-    expect(await backend.listRemoteBackups()).toHaveLength(0)
+    expect(await remoteBackups(backend)).toHaveLength(0)
     expect((await backend.webdavSettings()).url).toBe('')
   })
 

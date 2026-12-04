@@ -707,18 +707,6 @@ describe('App', () => {
     }
   })
 
-  it('shows connections after connecting and filters them', async () => {
-    const { wrapper } = await mountApp()
-    await wrapper.find('[data-testid="power"]').trigger('click')
-    await settle(1500)
-    await wrapper.find('.sidebar [data-page="connections"]').trigger('click')
-    await settle(1100)
-    expect(wrapper.findAll('[data-testid="connection-row"]').length).toBeGreaterThan(0)
-    await wrapper.find('[data-testid="connection-search"]').setValue('zzz-no-such-host')
-    expect(wrapper.findAll('[data-testid="connection-row"]')).toHaveLength(0)
-    expect(wrapper.text()).toContain('没有匹配的连接')
-  })
-
   it('keeps Android access control in Settings with bypass and allowlist modes', async () => {
     const { wrapper, backend } = await mountApp({ platform: 'android' }, 390)
     const save = vi.spyOn(backend, 'setAppRules')
@@ -2512,11 +2500,11 @@ describe('App', () => {
     expect(wrapper.findAll('.log-line')).toHaveLength(21)
   })
 
-  it('keeps follow-tail and user position at the 1000-line cap', async () => {
+  it('follows, scrolls and filters logs at the 1000-line cap', async () => {
     const demo = createDemoBackend()
     const read = demo.state
     let logs: LogLine[] = Array.from({ length: 1000 }, (_, index) => ({
-      level: 'info',
+      level: index % 10 === 9 ? 'warning' : 'info',
       message: `cap-${index}`,
       time_ms: 1000 + index,
     }))
@@ -2586,6 +2574,19 @@ describe('App', () => {
     await appendOne(4)
     expect(gap()).toBe(0)
     expect(wrapper.find('[data-testid="log-jump"]').exists()).toBe(false)
+
+    await wrapper.find('.toolbar [data-value="warning"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="log-match-count"]').text()).toBe('100/1000')
+    const warningRows = wrapper.findAll('.log-line')
+    expect(warningRows.length).toBeGreaterThan(0)
+    expect(warningRows.length).toBeLessThan(100)
+    expect(warningRows.every((row) => row.classes().includes('warning'))).toBe(true)
+
+    await wrapper.find('.toolbar [data-value="all"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="log-match-count"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="log-count"]').text()).toBe('1000 条')
   })
 
   it('exports logs, toggles wrapping and confirms before clearing', async () => {
@@ -2663,37 +2664,6 @@ describe('App', () => {
     expect(wrapper.findAll('.log-line').length).toBeLessThan(51)
     expect((wrapper.find('[data-testid="log-scroll"]').element as HTMLElement).scrollTop).toBe(1200)
     expect(wrapper.find('[data-testid="log-jump"]').exists()).toBe(true)
-  })
-
-  it('keeps a 1000-line log buffer usable for filtering', async () => {
-    const demo = createDemoBackend()
-    const read = demo.state
-    const logs: LogLine[] = Array.from({ length: 1000 }, (_, index) => ({
-      level: index % 10 === 0 ? 'warning' : 'info',
-      message: `bulk-${index}`,
-      time_ms: 1000 + index,
-    }))
-    demo.state = async () => ({ ...(await read.call(demo)), logs: logs.map((line) => ({ ...line })) })
-    const wrapper = await mountWith(demo)
-    await openPage(wrapper, 'logs')
-    await flushPromises()
-    expect(wrapper.find('[data-testid="log-count"]').text()).toBe('1000 条')
-    expect(wrapper.findAll('.log-line').length).toBeGreaterThan(0)
-    expect(wrapper.findAll('.log-line').length).toBeLessThan(100)
-
-    await wrapper.find('.toolbar [data-value="warning"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('[data-testid="log-match-count"]').text()).toBe('100/1000')
-    expect(wrapper.findAll('.log-line').length).toBeGreaterThan(0)
-    expect(wrapper.findAll('.log-line').length).toBeLessThan(100)
-    expect(wrapper.findAll('.log-line').every((row) => row.classes().includes('warning'))).toBe(true)
-
-    await wrapper.find('.toolbar [data-value="all"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('[data-testid="log-match-count"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="log-count"]').text()).toBe('1000 条')
-    expect(wrapper.findAll('.log-line').length).toBeGreaterThan(0)
-    expect(wrapper.findAll('.log-line').length).toBeLessThan(100)
   })
 
   it('keeps log row keys stable when the capped buffer trims from the front', async () => {
@@ -2854,75 +2824,11 @@ describe('App', () => {
     expect(wrapper.text()).toContain('new.example')
   })
 
-  it('windows 500 connections and 300 rules to keep the DOM small', async () => {
+  it('windows large connection and rule lists and resets after filters or reconnect', async () => {
     const demo = createDemoBackend()
     const read = demo.state
     const now = Date.now()
     const connections: ConnectionRow[] = Array.from({ length: 500 }, (_, index) => ({
-      id: `c${index}`,
-      host: `host${index}.example.com`,
-      outbound: '节点选择',
-      network: 'tcp',
-      conn_type: 'HTTP Connect',
-      destination: `10.0.${Math.floor(index / 250)}.${index % 250}:443`,
-      source: `127.0.0.1:${10000 + index}`,
-      process: 'chrome',
-      rule: 'Match',
-      rule_payload: '',
-      chains: ['节点选择'],
-      upload: index,
-      download: index * 10,
-      start: new Date(now - index * 1000).toISOString(),
-    }))
-    demo.state = async () => ({
-      ...(await read.call(demo)),
-      connected: true,
-      kernel_running: true,
-      connections,
-      connection_total: 500,
-    })
-    demo.rules = async () => ({
-      rules: Array.from({ length: 300 }, (_, index) => ({
-        kind: index % 2 ? 'DomainSuffix' : 'GeoIP',
-        payload: `rule-${index}.com`,
-        proxy: index % 3 ? '节点选择' : 'DIRECT',
-        hit_count: index,
-        last_hit: new Date(now - index * 60_000).toISOString(),
-        key: `k${index}`,
-        disabled: false,
-      })),
-      error: null,
-      disabled: [],
-    })
-
-    const wrapper = await mountWith(demo)
-    await openPage(wrapper, 'connections')
-    const rendered = wrapper.findAll('[data-testid="connection-row"]')
-    expect(rendered.length).toBeGreaterThan(10)
-    expect(rendered.length).toBeLessThan(80)
-    expect(wrapper.find('[data-testid="connection-summary"]').text()).toContain('500 个活动连接')
-
-    const scroller = wrapper.find('[data-testid="connection-scroll"]')
-    ;(scroller.element as HTMLElement).scrollTop = 4000
-    await scroller.trigger('scroll')
-    const firstIndex = Number(
-      wrapper.find('[data-testid="connection-row"]').attributes('data-row-index'),
-    )
-    expect(firstIndex).toBeGreaterThan(80)
-
-    await openPage(wrapper, 'rules')
-    await settle(400)
-    const rows = wrapper.findAll('[data-testid="rule-row"]')
-    expect(rows.length).toBeGreaterThan(10)
-    expect(rows.length).toBeLessThan(80)
-    expect(wrapper.findAll('[data-rule-hit]').length).toBe(rows.length)
-  })
-
-  it('resets windowed lists after filters, empty states and a reconnect', async () => {
-    const demo = createDemoBackend()
-    const read = demo.state
-    const now = Date.now()
-    const connections: ConnectionRow[] = Array.from({ length: 200 }, (_, index) => ({
       id: `c${index}`,
       host: `${index < 120 ? 'keep' : 'other'}-${index}.example.com`,
       outbound: '节点选择',
@@ -2962,6 +2868,11 @@ describe('App', () => {
 
     const wrapper = await mountWith(demo)
     await openPage(wrapper, 'connections')
+    const connectionRows = () => wrapper.findAll('[data-testid="connection-row"]')
+    expect(connectionRows().length).toBeGreaterThan(10)
+    expect(connectionRows().length).toBeLessThan(80)
+    expect(wrapper.find('[data-testid="connection-summary"]').text()).toContain('500 个活动连接')
+
     const scroller = () => wrapper.find('[data-testid="connection-scroll"]')
     ;(scroller().element as HTMLElement).scrollTop = 3000
     await scroller().trigger('scroll')
@@ -2998,6 +2909,11 @@ describe('App', () => {
 
     await openPage(wrapper, 'rules')
     await settle(400)
+    const rows = wrapper.findAll('[data-testid="rule-row"]')
+    expect(rows.length).toBeGreaterThan(10)
+    expect(rows.length).toBeLessThan(80)
+    expect(wrapper.findAll('[data-rule-hit]')).toHaveLength(rows.length)
+
     const ruleScroller = () => wrapper.find('[data-testid="rule-scroll"]')
     ;(ruleScroller().element as HTMLElement).scrollTop = 5000
     await ruleScroller().trigger('scroll')

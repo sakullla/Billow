@@ -3093,7 +3093,7 @@ fn udp_exchange(
     socket.set_read_timeout(Some(wait)).ok()?;
     let mut buffer = [0u8; 65535];
     let (read, _) = socket.recv_from(&mut buffer).ok()?;
-    assert!(read > 10, "reply too short: {read}");
+    assert!(read >= 10, "reply too short: {read}");
     assert_eq!(buffer[3], 0x01, "reply header: {:02x?}", &buffer[..read]);
     Some(buffer[10..read].to_vec())
 }
@@ -3775,10 +3775,16 @@ async fn socks5_udp_associate_forwards_datagrams_and_honours_reject() {
     let target: SocketAddr = format!("127.0.0.1:{echo_port}").parse().unwrap();
     let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
 
-    let reply = udp_exchange(&client, relay, target, b"udp-tagged", Duration::from_secs(3))
-        .expect("a DIRECT datagram must come back through the relay");
-    assert_eq!(reply, b"udp-tagged");
-    wait_for(&received, b"udp-tagged".len() as u64).await;
+    let large = vec![0x5a; 8_000];
+    let payloads = [b"udp-tagged".as_slice(), large.as_slice(), b"", b"after-large"];
+    let mut expected_bytes = 0;
+    for payload in payloads {
+        let reply = udp_exchange(&client, relay, target, payload, Duration::from_secs(3))
+            .expect("a DIRECT datagram must come back through the relay");
+        assert_eq!(reply, payload);
+        expected_bytes += payload.len() as u64;
+    }
+    wait_for(&received, expected_bytes).await;
 
     // A destination the rules REJECT is dropped before it reaches the echo.
     let blocked: SocketAddr = format!("127.0.0.2:{echo_port}").parse().unwrap();
@@ -3787,7 +3793,7 @@ async fn socks5_udp_associate_forwards_datagrams_and_honours_reject() {
         "REJECT must not produce a reply"
     );
     let seen = received.load(Ordering::Relaxed);
-    assert_eq!(seen, b"udp-tagged".len() as u64);
+    assert_eq!(seen, expected_bytes);
 
     // The association ends with its control connection; no session stays active.
     drop(control);

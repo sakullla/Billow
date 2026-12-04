@@ -3,6 +3,7 @@
 mod history;
 mod profile_cache;
 
+use std::cmp::Ordering as CmpOrdering;
 use std::io;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -576,6 +577,15 @@ struct Rated {
     dial_baseline: Option<Duration>,
 }
 
+impl Rated {
+    fn preference(&self, other: &Self) -> CmpOrdering {
+        self.cooling
+            .cmp(&other.cooling)
+            .then_with(|| self.prior.total_cmp(&other.prior))
+            .then_with(|| self.index.cmp(&other.index))
+    }
+}
+
 struct HistoryTarget {
     root: PathBuf,
     profile: String,
@@ -1049,7 +1059,7 @@ impl SmartState {
         group: &str,
         target: &Target,
         udp: bool,
-        options: Vec<OptionRoute>,
+        mut options: Vec<OptionRoute>,
         touch: bool,
         restore: bool,
         now: Instant,
@@ -1117,27 +1127,29 @@ impl SmartState {
                     .map(|ms| Duration::from_secs_f64(ms / 1000.0)),
             });
         }
-        // Stable ordering preserves configuration order for equal cold priors.
-        rated.sort_by(|a, b| {
-            a.cooling
-                .cmp(&b.cooling)
-                .then_with(|| a.prior.total_cmp(&b.prior))
-        });
+        // Each decision needs only its preferred eligible route. Ties keep
+        // configuration order, including when both routes are cooling down.
+        let preferred = |a: &&Rated, b: &&Rated| a.preference(b);
         let old = self
             .affinity
             .peek(&site_key)
             .filter(|a| now.saturating_duration_since(a.updated) < HISTORY_TTL);
         let exploration_trials = old.map_or(0, |a| a.exploration_trials);
         let incumbent = old.and_then(|a| rated.iter().find(|opt| opt.id == a.chosen));
-        let mut best = &rated[0];
+        let first = || rated.iter().min_by(preferred).expect("Smart options are non-empty");
+        let mut best;
         let mut reason = SmartReason::ColdStart;
         if let Some(current) = incumbent {
             best = current;
             reason = SmartReason::Affinity;
             if current.cooling {
-                best = &rated[0];
+                best = first();
                 reason = SmartReason::Degraded;
-            } else if let Some(probe) = rated.iter().find(|r| r.retry && r.index != current.index) {
+            } else if let Some(probe) = rated
+                .iter()
+                .filter(|r| r.retry && r.index != current.index)
+                .min_by(preferred)
+            {
                 best = probe;
                 reason = SmartReason::Recovery;
             } else {
@@ -1147,7 +1159,11 @@ impl SmartState {
                     .iter()
                     .filter(|r| !r.cooling && r.index != current.index)
                     .filter(|r| materially_faster(r, current))
-                    .min_by(|a, b| measured_cost(a).total_cmp(&measured_cost(b)));
+                    .min_by(|a, b| {
+                        measured_cost(a)
+                            .total_cmp(&measured_cost(b))
+                            .then_with(|| preferred(a, b))
+                    });
                 if let Some(candidate) = better {
                     best = candidate;
                     reason = SmartReason::Degraded;
@@ -1166,7 +1182,7 @@ impl SmartState {
                     let last_trial = rated.iter().map(|r| r.last_trial).max().unwrap_or(0);
                     let latest_bulk = rated.iter().map(|r| r.transfer.order).max().unwrap_or(0);
                     let bulk_available = last_trial == 0 || latest_bulk > last_trial;
-                    if let Some(candidate) = rated.iter().find(|r| {
+                    if let Some(candidate) = rated.iter().filter(|r| {
                         if r.cooling || r.index == current.index
                             || options[r.index].plan.primary.rejected()
                         {
@@ -1182,12 +1198,14 @@ impl SmartState {
                             && r.response.needs_trial(
                                 &current.response, compare_response, current.response_degraded, budget,
                             ))
-                    }) {
+                    }).min_by(preferred) {
                         best = candidate;
                         reason = SmartReason::Explore;
                     }
                 }
             }
+        } else {
+            best = first();
         }
         let trial_in_flight = old
             .and_then(|a| a.trial.as_ref())
@@ -1247,21 +1265,39 @@ impl SmartState {
             revision,
             conditional: false,
         };
-        let mut result = options[best_index].plan.clone();
+        let primary = &options[best_index].plan.primary;
+        let mut alternate = None;
+        if !primary.rejected() {
+            for route in &rated {
+                if route.index == best_index
+                    || alternate.is_some_and(|other| route.preference(other).is_ge())
+                {
+                    continue;
+                }
+                let candidate = &options[route.index].plan.primary;
+                if !candidate.rejected() && !candidate.same_leaf(primary) {
+                    alternate = Some(route);
+                }
+            }
+        }
+        let OptionRoute { plan: mut result, name, .. } = options.swap_remove(best_index);
         result.primary.smart.insert(0, mk_token(best, reason));
         if result.primary.rejected() {
             result.backup = None;
-        } else if let Some(alt) = rated.iter().find(|r| {
-            let candidate = &options[r.index].plan.primary;
-            !candidate.rejected() && !candidate.same_leaf(&result.primary)
-        }) {
-            let mut backup = options[alt.index].plan.primary.clone();
+        } else if let Some(alt) = alternate {
+            // Removing the primary moved the last option into its slot.
+            let index = if alt.index == options.len() {
+                best_index
+            } else {
+                alt.index
+            };
+            let mut backup = options.swap_remove(index).plan.primary;
             backup.smart.insert(0, mk_token(alt, SmartReason::Backup));
             result.backup = Some(backup);
         } else if let Some(backup) = &mut result.backup {
             // Nested Smart supplied both leaves of the same outer member.
             let mut token = mk_token(best, SmartReason::Backup);
-            token.route = RouteId::new(&options[best_index].name, backup, &mut self.identities);
+            token.route = RouteId::new(&name, backup, &mut self.identities);
             backup.smart.insert(0, token);
         }
         result

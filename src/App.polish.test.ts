@@ -746,23 +746,6 @@ describe('UI/UX polish', () => {
       expect(wrapper.findAll('[data-testid="rule-row"]')[0]!.find('.rule-payload').text()).toBe(defaultFirst)
     })
 
-    it('jumps from connection detail to its entry proxy group', async () => {
-      const { wrapper } = await mountApp()
-      await connect(wrapper)
-      await openPage(wrapper, 'connections')
-      await settle(500)
-
-      const proxied = wrapper.findAll('[data-testid="connection-row"]').find((r) => !r.text().includes('DIRECT'))!
-      await proxied.trigger('click')
-      await flushPromises()
-      const jump = body().find('[data-testid="open-conn-group"]')
-      expect(jump.exists()).toBe(true)
-      await jump.trigger('click')
-      await flushPromises()
-      expect(storeOf(wrapper).page.value).toBe('proxies')
-      expect(body().find('.modal').exists()).toBe(false)
-    })
-
     it('opens overrides in one click from profile cards or error banners, and saves dirty settings with Ctrl+S', async () => {
       const { wrapper, backend } = await mountApp()
       const saveSpy = vi.spyOn(backend, 'saveSettings')
