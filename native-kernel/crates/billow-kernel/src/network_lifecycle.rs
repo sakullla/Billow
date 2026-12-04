@@ -39,6 +39,10 @@ impl ControlCore {
     }
 
     pub(crate) fn network_event(&self, event: NetworkEvent) {
+        self.apply_network_event(event, true);
+    }
+
+    fn apply_network_event(&self, event: NetworkEvent, reset_client_flows: bool) {
         self.update_runtime(|runtime| {
             if event == NetworkEvent::Sleep {
                 return runtime.groups.suspend_health_probes();
@@ -49,6 +53,9 @@ impl ControlCore {
             match event {
                 NetworkEvent::Changed | NetworkEvent::Offline => {
                     runtime.groups.invalidate_outbound_carriers();
+                    if !reset_client_flows {
+                        return;
+                    }
                     self.connections.close_all();
                     #[cfg(feature = "device-vpn")]
                     if let Some(tunnel) = self
@@ -216,7 +223,7 @@ mod desktop {
     }
 
     impl Kernel {
-        /// Watch the path for desktop TUN, Smart groups and network-dependent DNS upstreams.
+        /// Watch the path for desktop proxies, TUN and network-dependent DNS upstreams.
         /// The timer also detects wake and resolver changes without a route signal.
         pub async fn monitor_desktop_smart_network(&self) {
             let core = self.control();
@@ -235,6 +242,8 @@ mod desktop {
                 reloads.borrow_and_update();
                 let snapshot = core.runtime.snapshot();
                 let smart = snapshot.groups.has_smart();
+                let proxies = !snapshot.config.proxies.is_empty()
+                    || !snapshot.config.proxy_providers.is_empty();
                 let system_dns = snapshot.config.dns.uses_system();
                 let dhcp_dns = snapshot.config.dns.dhcp_interfaces().next().is_some();
                 let tun = &snapshot.config.tun;
@@ -244,7 +253,8 @@ mod desktop {
                 if !system_dns {
                     system = SystemDnsChanges::default();
                 }
-                if !smart && !system_dns && !dhcp_dns && !tun_uplink {
+                let reset_client_flows = smart || tun_uplink;
+                if !proxies && !system_dns && !dhcp_dns && !reset_client_flows {
                     drop(snapshot);
                     signals = None;
                     #[cfg(feature = "desktop-tun")]
@@ -283,7 +293,14 @@ mod desktop {
                     .is_some_and(|dns| dns.dhcp_links_changed(snapshot.config.dns.dhcp_interfaces()));
                 if std::sync::Arc::ptr_eq(&snapshot, &core.runtime.snapshot()) {
                     if let Some(event) = event {
-                        core.network_event(if smart || tun_uplink { event } else { NetworkEvent::Dns });
+                        // A regular proxy profile can still have live LAN or
+                        // direct sessions when its default route changes.
+                        let event = if reset_client_flows || (proxies && event == NetworkEvent::Changed) {
+                            event
+                        } else {
+                            NetworkEvent::Dns
+                        };
+                        core.apply_network_event(event, reset_client_flows);
                     } else if dns_changed || dhcp_changed {
                         core.network_event(NetworkEvent::Dns);
                     }

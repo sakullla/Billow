@@ -2273,18 +2273,20 @@ fn vmess_listener(port: u16, uuid: &str, alter_id: u32) -> String {
 fn vmess_outbound_reaches_the_receiving_side_through_mihomo() {
     let port = free_port();
     let listeners = vmess_listener(port, UUID, 0);
-    with_peer("vmess", &listeners, |sink, _mihomo, _| {
+    // The origin waits for application data before responding.
+    with_peer_rule("vmess", &listeners, "MATCH,DIRECT", |sink, _mihomo, _| {
         let (running, _) = start_kernel(&format!(
             "  - {{name: p0, type: vmess, server: 127.0.0.1, port: {port}, uuid: {UUID}, alterId: 0, cipher: auto}}\n"
         ));
         let marker = "marker-vmess-through-mihomo";
-        let status = connect_while(
+        let (status, reply, _stream) = connect_keep(
             running.proxy,
             &format!("127.0.0.1:{}", sink.port),
-            marker.as_bytes(),
-            || expect_marker("vmess", sink, marker),
+            format!("{marker}\r\n\r\n").as_bytes(),
         );
         assert_eq!(status, "HTTP/1.1 200 Connection Established");
+        expect_marker("vmess", sink, marker);
+        assert!(reply.starts_with(b"HTTP/1.1 200"), "{reply:?}");
     });
 }
 
@@ -2322,8 +2324,7 @@ fn vmess_wrong_uuid_never_reaches_the_sink() {
             &format!("127.0.0.1:{}", sink.port),
             b"must-not-arrive",
         );
-        // The kernel sends the header, then the server rejects the auth id and
-        // closes; the client sees the inbound failure reply.
+        // The server can reject the request after the inbound handshake.
         assert!(status.contains("502") || status.contains("200"), "{status}");
         expect_not_reached("vmess-wrong-uuid", sink);
     });
@@ -2506,8 +2507,19 @@ fn grpc_carries_tcp_and_udp_through_mihomo_and_honors_pool_limits() {
             "  - {{name: p0, type: vmess, server: 127.0.0.1, port: {vmess}, uuid: {UUID}, alterId: 0, cipher: auto, network: grpc, grpc-opts: {{grpc-service-name: other}}}}\n"
         ));
         let marker = "wrong-grpc-service";
-        let (status, _) = connect(wrong_path.proxy, &format!("127.0.0.1:{}", sink.port), marker.as_bytes());
-        assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
+        let (status, reply, stream) = connect_keep(
+            wrong_path.proxy,
+            &format!("127.0.0.1:{}", sink.port),
+            marker.as_bytes(),
+        );
+        assert_eq!(status, "HTTP/1.1 200 Connection Established");
+        assert!(reply.is_empty(), "{reply:?}");
+        let closed = stream.unwrap().read(&mut [0]);
+        assert!(
+            matches!(closed, Ok(0))
+                || closed.as_ref().is_err_and(|err| err.kind() == std::io::ErrorKind::ConnectionReset),
+            "the rejected gRPC stream closed after CONNECT: {closed:?}"
+        );
         assert!(!sink.wait_marker(marker, Duration::from_millis(200)));
     });
 }

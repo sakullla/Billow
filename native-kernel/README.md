@@ -221,7 +221,9 @@ monitors the uplink when auto-route or auto-detection is active, including
 profiles without Smart or system DNS. When auto-detection is enabled, new
 outbound sockets use the newly selected interface. Path-change events clear
 upstream DNS state and retire reusable carriers for proxy and TUN traffic.
-Wake on an unchanged path leaves active streams intact. The Linux
+Desktop proxy profiles, including subscription-backed groups, detect the
+change without TUN and leave unrelated DIRECT connections alone. Wake on an
+unchanged path leaves active streams intact. The Linux
 `tool/kernel-compat/linux-tun-policy.py --handover` probe verifies that the
 remote server sees the expected source address after a switch in either
 direction. WireGuard and

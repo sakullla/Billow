@@ -85,5 +85,24 @@
       "routesAndRulesRestored": true
     },
     "timing": "One controlled run per binary. Times include polling for the first successful HTTP response."
+  },
+  "desktopProxyHandover": {
+    "date": "2026-12-04",
+    "baselineCommit": "c961d1e89b1169564534ccb67538dbb8619bb169",
+    "peer": "Mihomo v1.19.34 on Linux arm64",
+    "probe": "python3 tool/kernel-compat/linux-tun-policy.py BINARY --proxy-handover MIHOMO_PEER",
+    "profile": "Inline subscription, select group and VMess/gRPC. No TUN, Smart or kernel DNS. The previous route stops returning packets at each handover.",
+    "vmessClientFirst": {
+      "baseline": "The remote VMess listener opened its origin connection. HTTP traffic did not complete within the five-second retry window.",
+      "candidateAndMihomo": "The HTTP origin returned its expected body on both requests with raw VMess TCP. For a wrong gRPC service name, CONNECT succeeded, the proxy stream closed and no origin payload passed."
+    },
+    "firstRequestAfterChangingTheRoute": {
+      "rustWithOnlyTheVmessFix": "Initial HTTP succeeded. No response on the new path within five seconds.",
+      "mihomoV1_19_34": "Initial HTTP succeeded. No response on the new path within five seconds.",
+      "candidatePeerSawSource": ["192.0.2.1", "198.51.100.1", "192.0.2.1"],
+      "candidateElapsedMs": [113, 1036, 347],
+      "routesAndRulesRestored": true
+    },
+    "directSession": "A separate loopback DIRECT flow sent and received bytes on its original TCP connection after both proxy path changes."
   }
 }

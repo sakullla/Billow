@@ -851,6 +851,7 @@
         "http-opts (method, path, headers)",
         "h2-opts (host, path)"
       ],
+      "tcp": "TCP allows the client to send application data before the VMess response header arrives. Rust authenticates the response header on first read, including headers split across transport reads.",
       "udp": "implemented: `command 2` UDP with one record per datagram, plus packet-addr (magic destination) and XUDP (mux frames); plain `command 2` opens one association per destination (pinned packet conn), and the server connection honours the TCP `dialer-proxy` chain; tested against the pinned vmess listener",
       "notImplemented": [
         "alterId > 0",
@@ -863,6 +864,7 @@
       ],
       "evidence": [
         "src/outbound/vmess.rs::tests::request_body_layout_is_fixed",
+        "src/outbound/vmess.rs::tests::tcp_writes_before_the_fragmented_response_header_arrives",
         "tests/mihomo_peers.rs::vmess_outbound_reaches_the_receiving_side_through_mihomo",
         "tests/mihomo_peers.rs::vmess_chacha20_poly1305_reaches_the_receiving_side_through_mihomo",
         "tests/mihomo_peers.rs::vmess_cipher_none_reaches_the_receiving_side_through_mihomo",

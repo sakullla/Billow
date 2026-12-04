@@ -17,12 +17,13 @@
 //!   the body key/IV derived as `sha256(request key/IV)[..16]`.
 //!
 //! `cipher: none` keeps the AEAD header but sends plain `u16 || payload`
-//! records, exactly as the pinned client does. UDP (command `2`) and the
-//! legacy MD5 header (`alterId > 0`) are rejected at load time, not ignored.
+//! records, exactly as the pinned client does. The legacy MD5 header
+//! (`alterId > 0`) is rejected at load time.
 
+use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{ready, Context, Poll};
 
 use aes::cipher::{BlockEncrypt, KeyInit as BlockKeyInit};
 use aes_gcm::aead::{Aead, Payload};
@@ -383,6 +384,7 @@ fn chunk_nonce(count: u16, iv: &[u8; 16]) -> [u8; 12] {
 }
 
 enum ReadState {
+    Response(ResponseHeader),
     Header { size: [u8; 2], filled: usize },
     Body { buf: Vec<u8>, filled: usize },
 }
@@ -411,6 +413,7 @@ impl<S> VmessStream<S> {
         write_key: [u8; 16],
         read_iv: [u8; 16],
         read_key: [u8; 16],
+        resp_v: u8,
     ) -> VmessStream<S> {
         VmessStream {
             inner,
@@ -420,10 +423,13 @@ impl<S> VmessStream<S> {
             write_iv,
             read_count: 0,
             write_count: 0,
-            read_state: ReadState::Header {
-                size: [0, 0],
+            read_state: ReadState::Response(ResponseHeader {
+                key: read_key,
+                v: resp_v,
+                length: [0; 2 + TAG_LEN],
+                payload: Vec::new(),
                 filled: 0,
-            },
+            }),
             read_buf: Vec::new(),
             read_pos: 0,
             write_buf: Vec::new(),
@@ -434,15 +440,15 @@ impl<S> VmessStream<S> {
 }
 
 impl<S: AsyncRead + Unpin> VmessStream<S> {
-    /// Consume the server's response header (the pinned packet connections do
-    /// this lazily on their first read, not when the request is written).
-    pub(crate) async fn read_response_header(
-        &mut self,
-        key: &[u8; 16],
-        iv: &[u8; 16],
-        resp_v: u8,
-    ) -> io::Result<()> {
-        read_response(&mut self.inner, key, iv, resp_v).await
+    fn poll_response(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let ReadState::Response(response) = &mut self.read_state {
+            ready!(response.poll(cx, &mut self.inner, &self.read_iv))?;
+            self.read_state = ReadState::Header {
+                size: [0; 2],
+                filled: 0,
+            };
+        }
+        Poll::Ready(Ok(()))
     }
 
     /// Read exactly one body record (one VMess chunk). The UDP packet modes
@@ -478,13 +484,14 @@ impl<S: AsyncRead + Unpin> VmessStream<S> {
 /// record.
 pub struct VmessPacket {
     stream: VmessStream<BoxStream>,
-    response: Option<ResponseState>,
 }
 
-struct ResponseState {
+struct ResponseHeader {
     key: [u8; 16],
-    iv: [u8; 16],
     v: u8,
+    length: [u8; 2 + TAG_LEN],
+    payload: Vec<u8>,
+    filled: usize,
 }
 
 impl VmessPacket {
@@ -500,13 +507,7 @@ impl VmessPacket {
     }
 
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<usize>> {
-        if let Some(response) = self.response.take() {
-            // The pinned packet connections read the response header lazily on
-            // their first read; the server only writes it with the first reply.
-            self.stream
-                .read_response_header(&response.key, &response.iv, response.v)
-                .await?;
-        }
+        poll_fn(|cx| self.stream.poll_response(cx)).await?;
         match self.stream.read_record(buffer).await {
             Ok(length) => Ok(Some(length)),
             // A clean EOF ends the association; a broken/forged record is an
@@ -521,7 +522,7 @@ impl VmessPacket {
     /// destination is being written. The pinned outbound opens one packet
     /// connection per destination; the engine keeps those halves per target.
     pub fn into_halves(self) -> (VmessPacketReader, VmessPacketWriter) {
-        let VmessPacket { stream, response } = self;
+        let VmessPacket { stream } = self;
         let VmessStream {
             inner,
             read_cipher,
@@ -530,8 +531,13 @@ impl VmessPacket {
             write_iv,
             read_count,
             write_count,
+            read_state,
             ..
         } = stream;
+        let response = match read_state {
+            ReadState::Response(response) => Some(response),
+            _ => None,
+        };
         let (read, write) = tokio::io::split(inner);
         (
             VmessPacketReader {
@@ -557,15 +563,14 @@ pub struct VmessPacketReader {
     read_cipher: BodyCipher,
     read_iv: [u8; 16],
     read_count: u16,
-    response: Option<ResponseState>,
+    response: Option<ResponseHeader>,
 }
 
 impl VmessPacketReader {
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<usize>> {
-        if let Some(response) = self.response.take() {
-            // The server writes its response header with the first reply, as
-            // the pinned packet connection reads it lazily.
-            read_response(&mut self.inner, &response.key, &response.iv, response.v).await?;
+        if let Some(response) = &mut self.response {
+            poll_fn(|cx| response.poll(cx, &mut self.inner, &self.read_iv)).await?;
+            self.response = None;
         }
         let mut length = [0u8; 2];
         match self.inner.read_exact(&mut length).await {
@@ -676,6 +681,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for VmessStream<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        ready!(self.poll_response(cx))?;
         loop {
             if self.read_pos < self.read_buf.len() {
                 let available = &self.read_buf[self.read_pos..];
@@ -697,6 +706,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for VmessStream<S> {
                 },
             );
             match &mut state {
+                ReadState::Response(_) => unreachable!("response header is already read"),
                 ReadState::Header { size, filled } => {
                     let this = &mut *self;
                     match poll_fill(cx, &mut this.inner, size, filled) {
@@ -816,50 +826,55 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VmessStream<S> {
     }
 }
 
-/// Read the server's response header (AEAD-sealed length then header).
-async fn read_response<S: AsyncRead + Unpin>(
-    stream: &mut S,
-    key: &[u8; 16],
-    iv: &[u8; 16],
-    resp_v: u8,
-) -> io::Result<()> {
-    let len_key = kdf(key, &[SALT_RESP_LEN_KEY]);
-    let len_iv = kdf(iv, &[SALT_RESP_LEN_IV]);
-    let mut sealed_len = [0u8; 18];
-    stream.read_exact(&mut sealed_len).await?;
-    let length = open_with(&len_key[..16], &len_iv[..12], &sealed_len, None)?;
-    if length.len() != 2 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "vmess response header length is not two bytes",
-        ));
-    }
-    let size = u16::from_be_bytes([length[0], length[1]]) as usize;
+impl ResponseHeader {
+    /// The peer can send this with its first reply. Keep partial bytes
+    /// while the independent write side sends the client's request.
+    fn poll<S: AsyncRead + Unpin>(
+        &mut self,
+        cx: &mut Context<'_>,
+        stream: &mut S,
+        iv: &[u8; 16],
+    ) -> Poll<io::Result<()>> {
+        if self.payload.is_empty() {
+            ready!(poll_fill(cx, stream, &mut self.length, &mut self.filled))?;
+            let key = kdf(&self.key, &[SALT_RESP_LEN_KEY]);
+            let nonce = kdf(iv, &[SALT_RESP_LEN_IV]);
+            let length = open_with(&key[..16], &nonce[..12], &self.length, None)?;
+            let [high, low] = length.as_slice() else {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "vmess response header length is not two bytes",
+                )));
+            };
+            let size = u16::from_be_bytes([*high, *low]) as usize;
+            self.payload.resize(size + TAG_LEN, 0);
+            self.filled = 0;
+        }
 
-    let payload_key = kdf(key, &[SALT_RESP_KEY]);
-    let payload_iv = kdf(iv, &[SALT_RESP_IV]);
-    let mut sealed = vec![0u8; size + TAG_LEN];
-    stream.read_exact(&mut sealed).await?;
-    let header = open_with(&payload_key[..16], &payload_iv[..12], &sealed, None)?;
-    if header.len() < 4 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "vmess response header shorter than four bytes",
-        ));
+        ready!(poll_fill(cx, stream, &mut self.payload, &mut self.filled))?;
+        let key = kdf(&self.key, &[SALT_RESP_KEY]);
+        let nonce = kdf(iv, &[SALT_RESP_IV]);
+        let header = open_with(&key[..16], &nonce[..12], &self.payload, None)?;
+        if header.len() < 4 {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "vmess response header shorter than four bytes",
+            )));
+        }
+        if header[0] != self.v {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "vmess response header carries an unexpected response V",
+            )));
+        }
+        if header[2] != 0 {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "vmess dynamic port in the response header is not supported",
+            )));
+        }
+        Poll::Ready(Ok(()))
     }
-    if header[0] != resp_v {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "vmess response header carries an unexpected response V",
-        ));
-    }
-    if header[2] != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "vmess dynamic port in the response header is not supported",
-        ));
-    }
-    Ok(())
 }
 
 pub async fn dial(
@@ -869,7 +884,7 @@ pub async fn dial(
     timeout: std::time::Duration,
     tls: &ClientTls,
 ) -> Result<Dialed, DialError> {
-    let (stream, server, _, setup) =
+    let (stream, server, setup) =
         dial_command(option, target, via, timeout, tls, COMMAND_TCP).await?;
     Ok(Dialed {
         setup,
@@ -888,9 +903,9 @@ pub async fn dial_packet(
     timeout: std::time::Duration,
     tls: &ClientTls,
 ) -> Result<VmessPacket, DialError> {
-    let (stream, _, response, _) =
+    let (stream, _, _) =
         dial_command(option, target, via, timeout, tls, COMMAND_UDP).await?;
-    Ok(VmessPacket { stream, response })
+    Ok(VmessPacket { stream })
 }
 
 /// XUDP: command mux (3) and the mux frames carry the UDP destinations.
@@ -901,9 +916,9 @@ pub async fn dial_mux(
     timeout: std::time::Duration,
     tls: &ClientTls,
 ) -> Result<VmessPacket, DialError> {
-    let (stream, _, response, _) =
+    let (stream, _, _) =
         dial_command(option, target, via, timeout, tls, COMMAND_MUX).await?;
-    Ok(VmessPacket { stream, response })
+    Ok(VmessPacket { stream })
 }
 
 async fn dial_command(
@@ -913,15 +928,7 @@ async fn dial_command(
     timeout: std::time::Duration,
     tls: &ClientTls,
     command: u8,
-) -> Result<
-    (
-        VmessStream<BoxStream>,
-        std::net::SocketAddr,
-        Option<ResponseState>,
-        DialSetup,
-    ),
-    DialError,
-> {
+) -> Result<(VmessStream<BoxStream>, std::net::SocketAddr, DialSetup), DialError> {
     if let VmessNetwork::Grpc(settings) = &option.network {
         let address = Target {
             host: option.server.clone(),
@@ -941,8 +948,8 @@ async fn dial_command(
             tls,
         )
         .await?;
-        let (stream, response) = start_session(stream, option, target, command).await?;
-        return Ok((stream, server, response, setup));
+        let stream = start_session(stream, option, target, command).await?;
+        return Ok((stream, server, setup));
     }
     // A TCP transport can use the same stream dialer as other chained exits.
     let (stream, server): (BoxStream, std::net::SocketAddr) = if let VmessNetwork::Mekya(config) =
@@ -1006,8 +1013,8 @@ async fn dial_command(
     } else {
         DialSetup::Unknown
     };
-    let (stream, response) = start_session(stream, option, target, command).await?;
-    Ok((stream, server, response, setup))
+    let stream = start_session(stream, option, target, command).await?;
+    Ok((stream, server, setup))
 }
 
 pub(super) async fn connect_stream(
@@ -1017,7 +1024,7 @@ pub(super) async fn connect_stream(
     tls: &ClientTls,
 ) -> Result<BoxStream, DialError> {
     let stream = open_transport(stream, option, tls).await?;
-    let (stream, _) = start_session(stream, option, target, COMMAND_TCP).await?;
+    let stream = start_session(stream, option, target, COMMAND_TCP).await?;
     Ok(Box::new(stream))
 }
 
@@ -1081,7 +1088,7 @@ async fn start_session(
     option: &VmessOutbound,
     target: &Target,
     command: u8,
-) -> Result<(VmessStream<BoxStream>, Option<ResponseState>), DialError> {
+) -> Result<VmessStream<BoxStream>, DialError> {
     let mut random = [0u8; 33];
     rand::thread_rng().fill_bytes(&mut random);
     let mut req_iv = [0u8; 16];
@@ -1122,29 +1129,60 @@ async fn start_session(
             stream.flush().await.map_err(|e| handshake("vmess", e))?;
         }
     }
-    // TCP reads the response header now (the pinned client does it on its
-    // first read, and the header precedes the first payload byte). The packet
-    // connections must defer it: the server writes it with the first reply.
-    let pending = if command == COMMAND_TCP {
-        read_response(&mut stream, &resp_key, &resp_iv, resp_v)
-            .await
-            .map_err(|e| handshake("vmess response", e))?;
-        None
-    } else {
-        Some(ResponseState {
-            key: resp_key,
-            iv: resp_iv,
-            v: resp_v,
-        })
-    };
-
-    let stream = VmessStream::new(stream, option.cipher, req_iv, req_key, resp_iv, resp_key);
-    Ok((stream, pending))
+    Ok(VmessStream::new(
+        stream, option.cipher, req_iv, req_key, resp_iv, resp_key, resp_v,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn tcp_writes_before_the_fragmented_response_header_arrives() {
+        let key = [0x12; 16];
+        let iv = [0x34; 16];
+        let (mut peer, io) = tokio::io::duplex(64);
+        let mut stream = VmessStream::new(io, VmessCipher::None, iv, key, iv, key, 17);
+        let response = {
+            let len_key = kdf(&key, &[SALT_RESP_LEN_KEY]);
+            let len_iv = kdf(&iv, &[SALT_RESP_LEN_IV]);
+            let header_key = kdf(&key, &[SALT_RESP_KEY]);
+            let header_iv = kdf(&iv, &[SALT_RESP_IV]);
+            let mut response = seal_with(&len_key[..16], &len_iv[..12], &[0, 4], None);
+            response.extend(seal_with(
+                &header_key[..16],
+                &header_iv[..12],
+                &[17, 0, 0, 0],
+                None,
+            ));
+            response.extend_from_slice(b"\x00\x05reply");
+            response
+        };
+
+        for fragment in [&response[..7], &response[7..23]] {
+            peer.write_all(fragment).await.unwrap();
+            let mut bytes = [0; 5];
+            let mut read = ReadBuf::new(&mut bytes);
+            let pending = poll_fn(|cx| {
+                Poll::Ready(Pin::new(&mut stream).poll_read(cx, &mut read).is_pending())
+            })
+            .await;
+            assert!(pending);
+            assert!(read.filled().is_empty());
+        }
+
+        stream.write_all(b"request").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut request = [0; 9];
+        peer.read_exact(&mut request).await.unwrap();
+        assert_eq!(&request, b"\x00\x07request");
+
+        peer.write_all(&response[23..]).await.unwrap();
+        let mut reply = [0; 5];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"reply");
+    }
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()

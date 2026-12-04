@@ -6,6 +6,7 @@ a TUN device and permission to create a second network namespace for the LAN pee
 import argparse
 import errno
 from contextlib import ExitStack, contextmanager
+import http.client
 import http.server
 import json
 from pathlib import Path
@@ -344,23 +345,68 @@ def patch_case(binary, args, cfg, config, before, mihomo):
     return rows
 
 
-def handover_case(binary, args, cfg, config, peer_namespace):
+def grpc_handover_peer(stack, mihomo, cfg, root, peer_command):
+    port, uuid = 24443, "00112233-4455-6677-8899-aabbccddeeff"
+    peer_config = root / "peer.yaml"
+    peer_config.write_text(json.dumps({
+        "listeners": [{"name": "grpc", "type": "vmess", "port": port, "listen": "0.0.0.0",
+                       "users": [{"username": "test", "uuid": uuid, "alterId": 0}],
+                       "grpc-service-name": "handover"}],
+        "rules": ["MATCH,DIRECT"],
+    }))
+    peer = stack.enter_context(control["child"]([
+        *peer_command, mihomo, "-d", str(root / "peer"), "-f", str(peer_config),
+    ]))
+    node = {"name": "exit", "type": "vmess", "server": PUBLIC4, "port": port,
+            "uuid": uuid, "alterId": 0, "cipher": "auto", "network": "grpc",
+            "grpc-opts": {"grpc-service-name": "handover"}}
+    cfg.pop("tun")
+    cfg.update({
+        "profile": {"store-selected": False},
+        "proxy-providers": {"subscription": {"type": "inline", "payload": [node]}},
+        "proxy-groups": [{"name": "Proxy", "type": "select", "use": ["subscription"]}],
+        "rules": ["MATCH,Proxy"],
+    })
+
+    def request_via(expected):
+        if peer.poll() is not None:
+            raise RuntimeError("Mihomo gRPC peer exited")
+        client = http.client.HTTPConnection("127.0.0.1", cfg["mixed-port"], timeout=0.45)
+        try:
+            client.request("GET", "http://127.0.0.1:8081/handover", headers={"Connection": "close"})
+            response = client.getresponse()
+            if response.status != 200 or response.read(len(b"physical")) != b"physical":
+                return False
+        except (OSError, http.client.HTTPException):
+            return False
+        finally:
+            client.close()
+        sockets = subprocess.check_output([
+            *peer_command, "ss", "-Hnt", "state", "established", f"sport = :{port}",
+        ], text=True)
+        return any(row.split()[-1].startswith((f"{expected}:", f"[::ffff:{expected}]:"))
+                   for row in sockets.splitlines())
+
+    return request_via
+
+
+def handover_case(binary, args, cfg, config, peer_namespace, proxy_peer=None):
     second_host, second_peer = "198.51.100.1", "198.51.100.2"
     ip = route["ip"]
+    peer_command = ["nsenter", "-t", str(peer_namespace), "-n", "--"]
     ip("link", "add", "backup", "type", "veth", "peer", "name", "backup-peer")
     ip("link", "set", "backup-peer", "netns", str(peer_namespace))
     for command in [
         ["link", "set", "backup-peer", "up"],
         ["addr", "add", second_peer + "/24", "dev", "backup-peer"],
     ]:
-        subprocess.run(["nsenter", "-t", str(peer_namespace), "-n", "ip", *command], check=True)
+        subprocess.run([*peer_command, "ip", *command], check=True)
     ip("addr", "add", second_host + "/24", "dev", "backup")
     ip("link", "set", "backup", "up")
 
     cfg.update({"rules": ["MATCH,DIRECT"], "ipv6": False})
     cfg.pop("proxies")
     cfg.pop("dns")
-    config.write_text(json.dumps(cfg))
     wait_for(lambda: not ip("-6", "addr", "show", "tentative"), "IPv6 link-local addresses are still tentative")
     before = snapshot()
 
@@ -372,22 +418,32 @@ def handover_case(binary, args, cfg, config, peer_namespace):
         return observed == expected
 
     receipts = []
-    with control["child"]([binary, *args]) as kernel:
-        for interface, gateway, expected in [
-            ("uplink", LAN4, "192.0.2.1"),
-            ("backup", second_peer, second_host),
-            ("uplink", LAN4, "192.0.2.1"),
+    with ExitStack() as stack:
+        if proxy_peer:
+            request_via = grpc_handover_peer(stack, proxy_peer, cfg, config.parent, peer_command)
+        config.write_text(json.dumps(cfg))
+        kernel = stack.enter_context(control["child"]([binary, *args]))
+        primary = "192.0.2.1"
+        for interface, gateway, expected, lost in [
+            ("uplink", LAN4, primary, None),
+            ("backup", second_peer, second_host, primary),
+            ("uplink", LAN4, primary, second_host),
         ]:
             ip("route", "replace", "default", "via", gateway, "dev", interface)
+            if proxy_peer and lost:
+                if expected == primary:
+                    subprocess.run([*peer_command, "ip", "route", "del", "blackhole", f"{expected}/32"], check=True)
+                subprocess.run([*peer_command, "ip", "route", "replace", "blackhole", f"{lost}/32"], check=True)
             started = time.monotonic()
 
             def ready():
                 if kernel.poll() is not None:
                     raise RuntimeError("kernel exited during uplink handover")
-                return ("billow0" in ip("route", "get", PUBLIC4).split()
-                        and request_via(expected))
+                if not proxy_peer and "billow0" not in ip("route", "get", PUBLIC4).split():
+                    return False
+                return request_via(expected)
 
-            wait_for(ready, f"TUN traffic did not reach the peer from {expected}")
+            wait_for(ready, f"traffic did not reach the peer from {expected}; received {receipts}")
             receipts.append({"uplink": interface, "peerSawSource": expected,
                              "elapsedMs": round((time.monotonic() - started) * 1000)})
     after = snapshot()
@@ -395,7 +451,7 @@ def handover_case(binary, args, cfg, config, peer_namespace):
     return {"receipts": receipts, "routesRestored": True}
 
 
-def exercise(binary, mihomo, strict=False, patch=False, handover=False):
+def exercise(binary, mihomo, strict=False, patch=False, handover=False, proxy_peer=None):
     if {p.name for p in Path("/sys/class/net").iterdir()} != {"lo"}:
         raise RuntimeError("requires an isolated Linux network namespace with only loopback")
     ip = route["ip"]
@@ -442,9 +498,10 @@ def exercise(binary, mihomo, strict=False, patch=False, handover=False):
                "rules": ["MATCH,exit"]}
         config = root / "config.yaml"
         config.write_text(json.dumps(cfg))
-        args = ["-d", str(root), "-f", str(config)] if mihomo else [str(config), "--tun"]
-        if handover:
-            return handover_case(binary, args, cfg, config, peer.pid)
+        args = (["-d", str(root), "-f", str(config)] if mihomo
+                else [str(config)] if proxy_peer else [str(config), "--tun"])
+        if handover or proxy_peer:
+            return handover_case(binary, args, cfg, config, peer.pid, proxy_peer)
         if patch:
             return patch_case(binary, args, cfg, config, before, mihomo)
         if strict:
@@ -499,15 +556,16 @@ if __name__ == "__main__":
     scenarios.add_argument("--strict", action="store_true")
     scenarios.add_argument("--patch", action="store_true")
     scenarios.add_argument("--handover", action="store_true")
+    scenarios.add_argument("--proxy-handover", metavar="MIHOMO_PEER")
     args = parser.parse_args()
     if args.peer:
         with DualStackUDP(("::", 8081), UdpPeer) as udp, DualStackHTTP(("::", 8081), Peer) as server:
             threading.Thread(target=udp.serve_forever, daemon=True).start()
             server.serve_forever()
     else:
-        result = exercise(args.binary, args.mihomo, args.strict, args.patch, args.handover)
+        result = exercise(args.binary, args.mihomo, args.strict, args.patch, args.handover, args.proxy_handover)
         print(json.dumps(result, indent=2))
-        if args.strict or args.patch or args.handover:
+        if args.strict or args.patch or args.handover or args.proxy_handover:
             sys.exit(0)
         for family in ("-4", "-6"):
             assert result[family] == {"lanTcp": "physical", "publicTcp": "tunnel", "boundTcp": "physical",

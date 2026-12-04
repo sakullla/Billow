@@ -127,6 +127,11 @@ reference binary. The server records the source address of real HTTP connections
 before changing the default route, after switching to a second interface and after
 switching back. The profile uses automatic TUN routing and DIRECT.
 
+The same harness accepts `--proxy-handover MIHOMO_PEER` for a desktop proxy
+profile. It routes HTTP requests through a subscription-backed VMess/gRPC
+proxy and checks the peer's TCP source address after the previous path stops
+returning packets.
+
 ## Release compatibility inventory
 
 `node tool/kernel-compat/parity-matrix.mjs --inventory` emits the reviewable release inventory.
