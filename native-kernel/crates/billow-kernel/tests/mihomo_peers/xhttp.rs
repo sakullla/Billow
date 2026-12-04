@@ -13,7 +13,13 @@ fn vless_xhttp_modes_reach_mihomo_with_tcp_and_udp() {
     let tcp = common::bind_loopback();
     let target = tcp.local_addr().unwrap();
     let cases = [
-        ("stream-one", true, false, "", ", no-grpc-header: true"),
+        (
+            "stream-one",
+            true,
+            false,
+            "",
+            ", no-grpc-header: true, extra: {scMaxEachPostBytes: 100000}",
+        ),
         (
             "stream-up",
             false,

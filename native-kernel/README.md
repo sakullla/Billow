@@ -1229,6 +1229,8 @@ placement, body/header/cookie uploads, padding, and the size and timing of
 packet batches. `download-settings` opens a second HTTP/2 connection through
 the same dialer chain for `stream-up` or `packet-up`. It can override the
 download path, headers, server, port and ordinary TLS options independently.
+Imported share links may retain an `extra` block. The pinned Mihomo option
+table leaves that block unused, and Billow also accepts it without applying it.
 
 The XHTTP client currently requires HTTP/2. HTTP/1.1, HTTP/3, XMUX
 (`reuse-settings`), custom session alphabets, tokenish padding and additional

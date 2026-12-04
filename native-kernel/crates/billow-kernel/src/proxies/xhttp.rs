@@ -92,6 +92,9 @@ impl Entry<'_> {
             OPT,
             block,
             &[
+                // Imported Xray links retain this field. Mihomo's pinned
+                // XHTTPOptions has no extra field and does not apply it.
+                "extra",
                 "path",
                 "host",
                 "mode",
