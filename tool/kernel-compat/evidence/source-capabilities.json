@@ -354,10 +354,11 @@
       "source": "config/config.go:426",
       "nested": null,
       "rustMapping": {
-        "status": "unimplemented",
-        "reason": "Windows named pipe is not implemented; rejected by name (use TCP, Unix or TLS).",
+        "status": "implemented",
+        "reason": "Windows named pipe using the operating system's local access controls. The pipe address is set at startup.",
         "evidence": [
-          "crates/billow-kernel-cli/tests/cli.rs::process_rejects_unimplemented_config_and_exits_non_zero"
+          "tests/controller.rs::windows_pipe_serves_local_http_and_closes_on_stop",
+          "tool/kernel-compat/t25-differential.mjs"
         ]
       }
     },
@@ -383,9 +384,10 @@
       "source": "config/config.go:428",
       "nested": null,
       "rustMapping": {
-        "status": "implemented",
-        "reason": "TLS listener using the pinned top-level tls.certificate/tls.private-key PEMs; ALPN h2/http1.1 advertised, HTTP/1.1 served.",
+        "status": "partial",
+        "reason": "TLS listener using the top-level server identity and optional client certificate authentication. Billow serves HTTP/1.1. Mihomo also serves HTTP/2.",
         "evidence": [
+          "tests/controller.rs::tls_controller_serves_http11_and_applies_client_auth_on_reload",
           "tool/kernel-compat/t25-differential.mjs"
         ]
       }
@@ -439,10 +441,10 @@
       "source": "config/config.go:430",
       "nested": null,
       "rustMapping": {
-        "status": "unimplemented",
-        "reason": "no UI file server; rejected by name",
+        "status": "implemented",
+        "reason": "Serves static dashboard assets at /ui/ from a directory under the profile or SAFE_PATHS.",
         "evidence": [
-          "tests/config.rs::rejects_every_unimplemented_top_level_key"
+          "tests/controller.rs::local_external_ui_serves_static_assets_and_blocks_traversal"
         ]
       }
     },
@@ -457,8 +459,11 @@
       },
       "nested": null,
       "rustMapping": {
-        "status": "unimplemented",
-        "reason": "not recorded by the Rust kernel; treat as unimplemented (T4/T5 scope)"
+        "status": "partial",
+        "reason": "Explicit HTTP(S) archive URL for dashboard initialization and updates. Billow requires a configured URL for downloads.",
+        "evidence": [
+          "crates/billow-kernel/src/controller/ui.rs"
+        ]
       }
     },
     {
@@ -468,8 +473,11 @@
       "source": "config/config.go:432",
       "nested": null,
       "rustMapping": {
-        "status": "unimplemented",
-        "reason": "not recorded by the Rust kernel; treat as unimplemented (T4/T5 scope)"
+        "status": "implemented",
+        "reason": "Selects a dashboard subdirectory for the static file server and archive installation.",
+        "evidence": [
+          "tests/controller.rs::local_external_ui_serves_static_assets_and_blocks_traversal"
+        ]
       }
     },
     {
@@ -2456,9 +2464,10 @@
       },
       "rustMapping": {
         "status": "partial",
-        "reason": "Inline PEM entries in tls.custom-certifactes extend client trust. The Rust custom-cert input also accepts PEM files. tls.certificate and tls.private-key configure the controller identity. The pinned client-auth and ECH server fields remain unsupported.",
+        "reason": "Inline PEM entries in tls.custom-certifactes extend client trust. The Rust custom-cert input also accepts PEM files. tls.certificate and tls.private-key configure the controller identity. tls.client-auth-type supports request, require-any, verify-if-given and require-and-verify. tls.client-auth-cert accepts inline PEM or a safe profile path. The server-side ECH key is still unsupported.",
         "evidence": [
           "tests/config.rs::tls_roots_are_loaded_and_unknown_tls_keys_fail",
+          "tests/controller.rs::tls_controller_serves_http11_and_applies_client_auth_on_reload",
           "tool/kernel-compat/evidence/2026-12-03-encrypted-dns.json",
           "tool/kernel-compat/t25-differential.mjs"
         ]
@@ -14343,9 +14352,9 @@
     "note": "rustMapping on each entry comes from that file; partial entries name the options they reject, unimplemented entries are rejected at load time and are never compatible."
   },
   "coverage": {
-    "mapped": 69,
-    "partial": 51,
-    "unimplemented": 35,
+    "mapped": 71,
+    "partial": 53,
+    "unimplemented": 31,
     "total": 155,
     "note": "mapped counts only entries the Rust kernel implements and tests observe; partial and unimplemented entries are not compatibility claims."
   }

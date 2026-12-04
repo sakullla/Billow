@@ -33,6 +33,7 @@ use crate::rules::Target;
 #[cfg(windows)]
 mod pipe;
 mod storage;
+mod tls;
 mod ui;
 
 pub use crate::logging::{LogBus, LogRecord};
@@ -254,10 +255,17 @@ fn build_tls_config(
         }
     };
     let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = match tls::client_verifier(config, &core.base_dir, provider.clone()) {
+        Ok(verifier) => verifier,
+        Err(error) => {
+            core.log_bus.publish("error", format!("External controller TLS client authentication: {error}"));
+            return None;
+        }
+    };
     match rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .ok()?
-        .with_no_client_auth()
+        .with_client_cert_verifier(verifier)
         .with_single_cert(certs, private_key)
     {
         Ok(mut server) => {

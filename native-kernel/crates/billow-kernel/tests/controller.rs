@@ -2391,7 +2391,7 @@ fn pem_block(pem: &str) -> String {
 /// listener only speaks HTTP/1.1, so ALPN must settle on `http/1.1` instead of
 /// selecting h2 (which a client then reads as missing SETTINGS).
 #[test]
-fn tls_alpn_advertises_only_http11_and_serves_version() {
+fn tls_controller_serves_http11_and_applies_client_auth_on_reload() {
     #[derive(Debug)]
     struct NoVerify(Arc<rustls::crypto::CryptoProvider>);
 
@@ -2442,55 +2442,84 @@ fn tls_alpn_advertises_only_http11_and_serves_version() {
         }
     }
 
-    let yaml = format!(
-        "mixed-port: {}\nexternal-controller-tls: 127.0.0.1:0\nsecret: {SECRET}\ntls:\n  certificate: |\n{}\n  private-key: |\n{}\nrules:\n  - MATCH,DIRECT\n",
-        free_port(),
-        pem_block(TLS_CERT_PEM),
-        pem_block(TLS_KEY_PEM)
+    let profile = |client_auth: &str| format!(
+        "external-controller-tls: 127.0.0.1:0\nsecret: {SECRET}\ntls:\n  certificate: |\n{}\n  private-key: |\n{}\n{client_auth}",
+        pem_block(TLS_CERT_PEM), pem_block(TLS_KEY_PEM)
     );
-    let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, Limits::default())
-        .expect("kernel starts with an inline TLS certificate");
+    let base = std::env::temp_dir().join(format!("billow-controller-tls-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&base).unwrap();
+    let ca_pem = include_str!("data/controller-client-ca.pem");
+    std::fs::write(base.join("client-ca.pem"), ca_pem).unwrap();
+    let (mut kernel, _) =
+        Kernel::start_from_yaml(&profile(""), Some(base.clone()), Limits::default())
+            .expect("kernel starts with an inline TLS certificate");
     let (_, tls, _) = kernel.controller_addrs();
     let addr = tls.expect("TLS controller listener");
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut config = rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
-        .with_no_client_auth();
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
-    let conn = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
-    let tcp = TcpStream::connect(addr).unwrap();
-    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let mut stream = rustls::StreamOwned::new(conn, tcp);
-    let head = format!(
-        "GET /version HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer {SECRET}\r\n\r\n"
-    );
-    stream.write_all(head.as_bytes()).unwrap();
-    stream.flush().unwrap();
-    let alpn = stream
-        .conn
-        .alpn_protocol()
-        .map(|protocol| String::from_utf8_lossy(protocol).to_string());
-    let mut raw = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => raw.extend_from_slice(&chunk[..n]),
-            // The server drops the TLS session without a close_notify after
-            // `Connection: close`; rustls reports that as UnexpectedEof.
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(error) => panic!("TLS read failed: {error}"),
+    let connect = |certificate: Option<&str>, secret: &str| -> std::io::Result<u16> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions().unwrap().dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerify(provider)));
+        let mut config = if let Some(pem) = certificate {
+            let certs = rustls_pemfile::certs(&mut pem.as_bytes()).collect::<Result<_, _>>().unwrap();
+            let key = rustls_pemfile::private_key(&mut TLS_KEY_PEM.as_bytes()).unwrap().unwrap();
+            builder.with_client_auth_cert(certs, key).unwrap()
+        } else {
+            builder.with_no_client_auth()
+        };
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let conn = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+        let tcp = TcpStream::connect(addr)?;
+        tcp.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut stream = rustls::StreamOwned::new(conn, tcp);
+        let head = format!(
+            "GET /version HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer {secret}\r\n\r\n"
+        );
+        stream.write_all(head.as_bytes())?;
+        stream.flush()?;
+        let mut raw = Vec::new();
+        if let Err(error) = stream.read_to_end(&mut raw) {
+            // The HTTP server may drop the TLS session without close_notify.
+            if raw.is_empty() || error.kind() != std::io::ErrorKind::UnexpectedEof {
+                return Err(error);
+            }
+        }
+        assert!(!raw.is_empty(), "TLS accepted without an HTTP response");
+        assert_eq!(stream.conn.alpn_protocol(), Some(b"http/1.1".as_slice()));
+        Ok(parse_response(&raw).status)
+    };
+
+    assert_eq!(connect(None, SECRET).unwrap(), 200);
+    let root = pem_block(ca_pem);
+    let trusted = include_str!("data/controller-client.pem");
+    let ca = format!("  client-auth-cert: |\n{root}\n");
+    let cases = [
+        ("  client-auth-type: request\n".to_string(), [true, true, true]),
+        ("  client-auth-type: require-any\n".to_string(), [false, true, true]),
+        (format!("  client-auth-type: verify-if-given\n{ca}"), [true, true, false]),
+        (format!("  client-auth-type: require-and-verify\n{ca}"), [false, true, false]),
+        ("  client-auth-cert: client-ca.pem\n".to_string(), [false, true, false]),
+    ];
+    for (settings, expected) in cases {
+        kernel.reload(&profile(&settings)).unwrap();
+        assert_eq!(kernel.controller_addrs().1, Some(addr));
+        for (cert, accepted) in [None, Some(trusted), Some(TLS_CERT_PEM)].into_iter().zip(expected) {
+            let result = connect(cert, SECRET);
+            if accepted {
+                assert_eq!(result.unwrap(), 200, "{settings}");
+            } else {
+                assert!(result.is_err(), "unexpected HTTP result {result:?} for {settings}");
+            }
         }
     }
-    let response = parse_response(&raw);
-    assert_eq!(alpn.as_deref(), Some("http/1.1"), "ALPN must not select h2");
-    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(connect(Some(trusted), "wrong-token").unwrap(), 401);
+    assert!(kernel.reload(&profile("  client-auth-type: require-and-verify\n")).is_err());
+    assert!(connect(None, SECRET).is_err());
+    assert_eq!(connect(Some(trusted), SECRET).unwrap(), 200);
     kernel.stop().unwrap();
+    std::fs::remove_dir_all(base).unwrap();
 }
 
 /// Provider http(s) reads use blocking sockets. A `PUT /providers/...` must

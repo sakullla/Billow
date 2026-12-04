@@ -1329,7 +1329,10 @@ fn tls_roots_are_loaded_and_unknown_tls_keys_fail() {
     // `tls.private-key` is parsed for the controller TLS listener; a missing
     // file is an invalid value, and an unknown tls key is still named.
     assert!(err_tag("tls:\n  private-key: /nonexistent/billow.key\n").starts_with("invalid_value"));
-    let e = err_tag("tls:\n  client-auth-type: require-and-verify\n");
+    let client_auth = load_config("tls: {client-auth-type: require-and-verify, client-auth-cert: root.pem}\n", "test.yaml").unwrap();
+    assert_eq!(client_auth.config.controller.client_auth, billow_kernel::config::ClientAuthMode::RequireAndVerify);
+    assert_eq!(client_auth.config.controller.client_auth_cert, "root.pem");
+    let e = err_tag("tls:\n  ech-key: unsupported\n");
     assert!(e.starts_with("unsupported"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
 }

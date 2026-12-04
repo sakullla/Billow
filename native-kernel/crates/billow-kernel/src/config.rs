@@ -850,6 +850,18 @@ pub struct ControllerConfig {
     pub cors: CorsConfig,
     pub certificate: Option<Vec<u8>>,
     pub private_key: Option<Vec<u8>>,
+    pub client_auth: ClientAuthMode,
+    pub client_auth_cert: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ClientAuthMode {
+    #[default]
+    None,
+    Request,
+    RequireAny,
+    VerifyIfGiven,
+    RequireAndVerify,
 }
 
 impl ControllerConfig {
@@ -2015,6 +2027,8 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
                 tls_roots = parsed.roots;
                 controller.certificate = parsed.server_certificate;
                 controller.private_key = parsed.server_private_key;
+                controller.client_auth = parsed.client_auth;
+                controller.client_auth_cert = parsed.client_auth_cert;
             }
             "external-controller" => {
                 controller.external_controller = Some(parse_controller_addr(value, path, key)?)
@@ -3972,6 +3986,8 @@ struct ParsedTls {
     server_certificate: Option<Vec<u8>>,
     /// Top-level `tls.private-key` (controller TLS).
     server_private_key: Option<Vec<u8>>,
+    client_auth: ClientAuthMode,
+    client_auth_cert: String,
 }
 
 fn parse_tls(
@@ -3987,6 +4003,8 @@ fn parse_tls(
     let mut roots = Vec::new();
     let mut server_certificate = None;
     let mut server_private_key = None;
+    let mut client_auth = ClientAuthMode::default();
+    let mut client_auth_cert = String::new();
     let resolve = |raw: &str| -> std::path::PathBuf {
         let candidate = std::path::PathBuf::from(raw);
         match (&base, candidate.is_absolute()) {
@@ -4090,9 +4108,22 @@ fn parse_tls(
                     })?
                 });
             }
+            Some("client-auth-type") if !item.is_null() => {
+                client_auth = match parse_string(item, path, "tls.client-auth-type")?.as_str() {
+                    "request" => ClientAuthMode::Request,
+                    "require-any" => ClientAuthMode::RequireAny,
+                    "verify-if-given" => ClientAuthMode::VerifyIfGiven,
+                    "require-and-verify" => ClientAuthMode::RequireAndVerify,
+                    _ => ClientAuthMode::None,
+                };
+            }
+            Some("client-auth-cert") if !item.is_null() => {
+                client_auth_cert = parse_string(item, path, "tls.client-auth-cert")?;
+            }
+            Some("client-auth-type" | "client-auth-cert") => {}
             Some(other) => {
                 return Err(ConfigError::Unsupported(format!(
-                    "{path}: tls.{other} is not implemented (supported keys: custom-certifactes, custom-cert, certificate, private-key)"
+                    "{path}: tls.{other} is not implemented"
                 )))
             }
             None => return Err(ConfigError::InvalidValue(format!("{path}: tls keys must be strings"))),
@@ -4105,6 +4136,8 @@ fn parse_tls(
         roots,
         server_certificate,
         server_private_key,
+        client_auth,
+        client_auth_cert,
     })
 }
 

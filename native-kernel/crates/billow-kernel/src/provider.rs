@@ -1026,6 +1026,10 @@ fn validate_vehicle_path(
 /// `filepath.IsLocal(filepath.Rel(...))`; it rejects absolute paths outside the
 /// roots and any `..` that escapes them.
 fn resolve_provider_path(base_dir: &Path, path: &Path) -> Result<PathBuf, String> {
+    resolve_profile_path(base_dir, path, "provider")
+}
+
+pub(crate) fn resolve_profile_path(base_dir: &Path, path: &Path, label: &str) -> Result<PathBuf, String> {
     let root = absolute_from(base_dir, Path::new(""));
     let candidate = absolute_from(&root, path);
     let mut allowed = vec![root.clone()];
@@ -1044,7 +1048,7 @@ fn resolve_provider_path(base_dir: &Path, path: &Path) -> Result<PathBuf, String
         return Ok(candidate);
     }
     Err(format!(
-        "provider path {} is not a subpath of the provider root {} or SAFE_PATHS (pinned Mihomo IsSafePath rule)",
+        "{label} path {} is not a subpath of the {label} root {} or SAFE_PATHS (pinned Mihomo IsSafePath rule)",
         candidate.display(),
         root.display()
     ))
