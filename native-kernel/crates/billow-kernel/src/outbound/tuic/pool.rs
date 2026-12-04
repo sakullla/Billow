@@ -65,7 +65,6 @@ impl TuicPool {
         Ok(lease)
     }
 
-    #[cfg(feature = "device-vpn")]
     pub(crate) fn invalidate(&self) {
         for lane in [self.streams.get(), self.packets.get()]
             .into_iter()

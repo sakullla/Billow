@@ -121,6 +121,12 @@ guesses: pass the built path with `--rust`.
 plan. It downloads the pinned baseline and source on first use and caches them under
 `tool/kernel-compat/.cache/` (gitignored); no source tree or binary is committed.
 
+On Linux, run `python3 tool/kernel-compat/linux-tun-policy.py BINARY --handover`
+in a disposable network namespace with TUN access. Add `--mihomo` for the pinned
+reference binary. The server records the source address of real HTTP connections
+before changing the default route, after switching to a second interface and after
+switching back. The profile uses automatic TUN routing and DIRECT.
+
 ## Release compatibility inventory
 
 `node tool/kernel-compat/parity-matrix.mjs --inventory` emits the reviewable release inventory.

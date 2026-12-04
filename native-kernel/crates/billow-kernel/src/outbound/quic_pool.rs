@@ -311,7 +311,6 @@ impl<T: Send + Sync + 'static> QuicPool<T> {
         Ok((lease, setup, send, recv))
     }
 
-    #[cfg(feature = "device-vpn")]
     pub(crate) fn invalidate(&self) {
         let mut state = self.state.lock().expect("QUIC pool");
         state.generation += 1;

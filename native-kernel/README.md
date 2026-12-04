@@ -216,7 +216,15 @@ semantics in a warning. `auto-detect-interface` parses
 `route -n get default` / `ip route show default` / the Windows PowerShell route
 probe and installs that interface as the process-wide default bind for
 kernel-originated sockets: proxy-server dials, DIRECT TCP/UDP, DNS queries,
-mKCP, provider downloads and group/controller DIRECT probes. WireGuard and
+mKCP, provider downloads and group/controller DIRECT probes. Desktop TUN
+monitors the uplink when auto-route or auto-detection is active, including
+profiles without Smart or system DNS. When auto-detection is enabled, new
+outbound sockets use the newly selected interface. Path-change events clear
+upstream DNS state and retire reusable carriers for proxy and TUN traffic.
+Wake on an unchanged path leaves active streams intact. The Linux
+`tool/kernel-compat/linux-tun-policy.py --handover` probe verifies that the
+remote server sees the expected source address after a switch in either
+direction. WireGuard and
 OpenVPN carrier sockets now bind through `outbound::bind_udp` /
 `udp_socket_std_blocking` / `tcp_stream_std_blocking`, so a desktop TUN does not
 capture them (T35); Tailscale/EasyTier server/control connections still use

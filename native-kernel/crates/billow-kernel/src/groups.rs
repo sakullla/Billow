@@ -42,7 +42,7 @@ use crate::config::{
 };
 use crate::outbound::tls::ClientTls;
 use crate::outbound::{self, Target as DialTarget};
-use crate::proxies::{Protocol, Proxy, TlsSettings};
+use crate::proxies::{Protocol, Proxy, TlsSettings, VlessNetwork, VlessOutbound};
 use crate::provider::RuleProviders;
 
 /// `timeout` default (milliseconds) of a health check.
@@ -480,22 +480,51 @@ impl std::fmt::Debug for GroupRegistry {
 }
 
 impl GroupRegistry {
-    pub(crate) fn invalidate_idle_carriers(&self) {
-        let invalidate = |proxy: &Proxy| match &proxy.protocol {
-            Protocol::Anytls(option) => option.session_pool.invalidate(),
-            Protocol::Snell(option) => {
-                if let Some(config) = &option.v6 { config.invalidate(); }
-            }
-            _ => {}
-        };
+    fn for_each_proxy(&self, mut visit: impl FnMut(&Proxy)) {
         for proxy in &self.inline {
-            invalidate(proxy);
+            visit(proxy);
         }
         for name in self.providers.proxy_provider_names() {
             if let Some(slot) = self.providers.proxy_provider(name) {
-                slot.snapshot().proxies.iter().for_each(invalidate);
+                for proxy in &slot.snapshot().proxies {
+                    visit(proxy);
+                }
             }
         }
+    }
+
+    fn invalidate_idle_carrier(protocol: &Protocol) {
+        match protocol {
+            Protocol::Anytls(option) => option.session_pool.invalidate(),
+            Protocol::Snell(option) => {
+                if let Some(config) = &option.v6 {
+                    config.invalidate();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn invalidate_idle_carriers(&self) {
+        self.for_each_proxy(|proxy| Self::invalidate_idle_carrier(&proxy.protocol));
+    }
+
+    pub(crate) fn invalidate_outbound_carriers(&self) {
+        self.for_each_proxy(|proxy| match &proxy.protocol {
+            Protocol::Tuic(option) => option.pool.invalidate(),
+            Protocol::Hysteria(option) => option.pool.invalidate(),
+            Protocol::Hysteria2(option) => option.pool.invalidate(),
+            Protocol::ShadowQuic(option) => option.pool.invalidate(),
+            Protocol::Vless(VlessOutbound { network: VlessNetwork::Xhttp(settings), .. }) => {
+                settings.invalidate_pools()
+            }
+            protocol => {
+                Self::invalidate_idle_carrier(protocol);
+                if let Some(settings) = protocol.grpc() {
+                    settings.pool.invalidate();
+                }
+            }
+        });
     }
 
     pub(crate) async fn connect_provider(

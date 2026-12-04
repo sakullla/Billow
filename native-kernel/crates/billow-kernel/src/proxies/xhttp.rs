@@ -191,7 +191,6 @@ impl XhttpSettings {
         self.needs_split() || self.uses_quic() || self.request.pool.is_some()
     }
 
-    #[cfg(feature = "device-vpn")]
     pub(crate) fn invalidate_pools(&self) {
         for request in std::iter::once(&self.request)
             .chain(self.download.as_ref().map(|download| &download.request))

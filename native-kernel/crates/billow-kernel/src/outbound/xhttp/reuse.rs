@@ -297,7 +297,6 @@ impl Pool {
         }
     }
 
-    #[cfg(any(test, feature = "device-vpn"))]
     pub(crate) fn invalidate(&self) {
         let mut state = self.state.lock().expect("XHTTP pool");
         state.generation = state.generation.wrapping_add(1);

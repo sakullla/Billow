@@ -67,5 +67,23 @@
     "rulesAndRoutesRestored": true,
     "proxyRequests": 4
   },
-  "rustConflictChecks": "An existing IPv4 rule at base+1 or IPv6 rule at base+10 prevented startup; the prior rules and routes remained intact, no billow0 survived, and both LAN HTTP servers stayed reachable."
+  "rustConflictChecks": "An existing IPv4 rule at base+1 or IPv6 rule at base+10 prevented startup; the prior rules and routes remained intact, no billow0 survived, and both LAN HTTP servers stayed reachable.",
+  "uplinkHandover": {
+    "date": "2026-12-04",
+    "baselineCommit": "57a9ab0773506e69baf8e6e3c1468b9628697825",
+    "probe": "python3 tool/kernel-compat/linux-tun-policy.py BINARY --handover [--mihomo]",
+    "profile": "Linux arm64 desktop TUN, IPv4 DIRECT, auto-route and auto-detect-interface enabled, no Smart or kernel DNS",
+    "baseline": "Initial HTTP reached the peer from 192.0.2.1, then no request reached the peer through the new interface within 5 seconds.",
+    "candidate": {
+      "peerSawSource": ["192.0.2.1", "198.51.100.1", "192.0.2.1"],
+      "elapsedMs": [53, 327, 285],
+      "routesAndRulesRestored": true
+    },
+    "mihomoV1_19_34": {
+      "peerSawSource": ["192.0.2.1", "198.51.100.1", "192.0.2.1"],
+      "elapsedMs": [55, 1035, 962],
+      "routesAndRulesRestored": true
+    },
+    "timing": "One controlled run per binary. Times include polling for the first successful HTTP response."
+  }
 }

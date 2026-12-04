@@ -137,7 +137,6 @@ impl Multiplex {
         }
     }
 
-    #[cfg(any(test, feature = "device-vpn"))]
     fn close(&self) {
         match self {
             Self::H2(_, driver) => driver.abort(),

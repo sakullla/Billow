@@ -584,7 +584,7 @@ rules: ['MATCH,t1']
     let mut overflow = dial(&ip).await.unwrap();
     assert_eq!([first.setup, second.setup, overflow.setup], [DialSetup::Fresh, DialSetup::Reused, DialSetup::Fresh]);
 
-    async fn echo(stream: &mut billow_kernel::outbound::BoxStream, payload: &[u8]) {
+    async fn echo(stream: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin), payload: &[u8]) {
         stream.write_all(payload).await.unwrap();
         let mut response = vec![0u8; payload.len()];
         tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut response))
@@ -614,6 +614,57 @@ rules: ['MATCH,t1']
     assert_eq!(recovered.setup, DialSetup::Fresh);
     echo(&mut recovered.stream, b"recovered").await;
     assert_eq!(carriers.lock().unwrap().len(), 3);
+
+    // Exercise the same peer through the kernel's normal proxy-only entry point.
+    // A path change leaves the remote server reachable but retires local carriers.
+    let yaml = format!(
+        "external-controller: 127.0.0.1:0
+profile: {{store-selected: false}}
+proxy-providers:
+  peers:
+    type: inline
+    payload:
+      - {{name: t1, type: tuic, server: 127.0.0.1, port: {peer_port}, uuid: {UUID}, password: {PASSWORD}, skip-cert-verify: true}}
+proxy-groups:
+  - {{name: daily, type: select, use: [peers]}}
+rules: ['MATCH,daily']
+"
+    );
+    let mut kernel = start_quic_kernel(&yaml, limits());
+    let mut connected = socks5_connect(kernel.listen_addr(), &domain.host, domain.port)
+        .await
+        .unwrap();
+    echo(&mut connected, b"before").await;
+    let previous = carriers.lock().unwrap().last().unwrap().clone();
+    assert_eq!(carriers.lock().unwrap().len(), 4);
+
+    for (event, expected_carriers) in [("resume", 4), ("changed", 5)] {
+        let mut controller = tokio::net::TcpStream::connect(kernel.controller_addrs().0.unwrap())
+            .await
+            .unwrap();
+        let request = format!(
+            "POST /network/{event} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        controller.write_all(request.as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        tokio::time::timeout(Duration::from_secs(3), controller.read_to_string(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reply.starts_with("HTTP/1.1 204"), "{event}: {reply}");
+        if event == "resume" {
+            echo(&mut connected, b"still connected").await;
+        }
+        assert_eq!(
+            roundtrip(&kernel, &domain.host, domain.port, b"again").await.unwrap(),
+            b"again"
+        );
+        assert_eq!(carriers.lock().unwrap().len(), expected_carriers, "{event}");
+    }
+    tokio::time::timeout(Duration::from_secs(3), previous.closed())
+        .await
+        .expect("the carrier on the previous path was released");
+    kernel.stop().unwrap();
 }
 
 #[tokio::test]

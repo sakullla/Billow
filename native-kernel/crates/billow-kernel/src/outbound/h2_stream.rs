@@ -21,7 +21,6 @@ impl Driver {
         self.0.is_finished()
     }
 
-    #[cfg(any(test, feature = "device-vpn"))]
     pub(super) fn abort(&self) {
         self.0.abort();
     }

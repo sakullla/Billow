@@ -1054,29 +1054,12 @@ impl Drop for Tunnel {
 impl Inner {
     pub(crate) fn reset_flows(&self) {
         if let Some(session) = self.session() {
-            session.runtime.groups.invalidate_idle_carriers();
-            let invalidate = |proxy: &crate::proxies::Proxy| match &proxy.protocol {
-                crate::proxies::Protocol::Tuic(option) => option.pool.invalidate(),
-                crate::proxies::Protocol::Hysteria(option) => option.pool.invalidate(),
-                crate::proxies::Protocol::ShadowQuic(option) => option.pool.invalidate(),
-                crate::proxies::Protocol::Hysteria2(option) => option.pool.invalidate(),
-                crate::proxies::Protocol::Vless(option) => match &option.network {
-                    crate::proxies::VlessNetwork::Xhttp(settings) => settings.invalidate_pools(),
-                    crate::proxies::VlessNetwork::Grpc(settings) => settings.pool.invalidate(),
-                    _ => {}
-                },
-                _ => {
-                    if let Some(config) = proxy.protocol.grpc() { config.pool.invalidate(); }
-                }
-            };
-            session.runtime.config.proxies.iter().for_each(invalidate);
-            let providers = &session.runtime.providers;
-            for name in providers.proxy_provider_names() {
-                if let Some(slot) = providers.proxy_provider(name) {
-                    slot.snapshot().proxies.iter().for_each(invalidate);
-                }
-            }
+            session.runtime.groups.invalidate_outbound_carriers();
         }
+        self.clear_flows();
+    }
+
+    pub(crate) fn clear_flows(&self) {
         self
             .tcp
             .lock()

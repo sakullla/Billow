@@ -1165,7 +1165,7 @@ impl Route {
                 }
             }
             Route::GroupDelay(name) => {
-                let group = core.update_group_selection(|runtime| {
+                let group = core.update_runtime(|runtime| {
                     let position = runtime.groups.group_index(name)?;
                     runtime.groups.clear_fixed_selection(position);
                     Some((runtime, position))
@@ -2042,7 +2042,7 @@ fn put_selection(request: &Request, state: &ControlState, group: &str) -> Respon
     let Some(name) = body.get("name").and_then(Value::as_str) else {
         return Response::message(400, "Bad Request", "Body invalid");
     };
-    let selection = state.core.update_group_selection(|runtime| runtime.groups.select(group, name));
+    let selection = state.core.update_runtime(|runtime| runtime.groups.select(group, name));
     match selection {
         Ok(true) => {
             state.core.log_bus.publish(
@@ -2069,7 +2069,7 @@ fn put_selection(request: &Request, state: &ControlState, group: &str) -> Respon
 }
 
 fn delete_selection(group: &str, state: &ControlState) -> Response {
-    state.core.update_group_selection(|runtime| {
+    state.core.update_runtime(|runtime| {
         if let Some(position) = runtime.groups.group_index(group) {
             if runtime.groups.clear_fixed_selection(position) {
                 return Response::empty(204, "No Content");

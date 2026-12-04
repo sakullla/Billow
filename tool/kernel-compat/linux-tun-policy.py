@@ -29,7 +29,10 @@ class Peer(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"physical")
+        if self.path == "/source":
+            self.wfile.write(str(self.client_address[0]).removeprefix("::ffff:").encode())
+        else:
+            self.wfile.write(b"physical")
 
     def log_message(self, *args):
         pass
@@ -39,10 +42,10 @@ class DualStackHTTP(http.server.HTTPServer):
     address_family = socket.AF_INET6
 
 
-def request(target, source=None):
-    with socket.create_connection((target, 8081), timeout=3,
+def request(target, source=None, path="/tunnel", timeout=3):
+    with socket.create_connection((target, 8081), timeout=timeout,
                                   source_address=(source, 0) if source else None) as client:
-        client.sendall(b"GET /tunnel HTTP/1.0\r\nHost: test.invalid\r\n\r\n")
+        client.sendall(f"GET {path} HTTP/1.0\r\nHost: test.invalid\r\n\r\n".encode())
         with client.makefile("rb") as response:
             assert b"200 OK" in response.readline()
             route["read_headers"](response)
@@ -341,7 +344,58 @@ def patch_case(binary, args, cfg, config, before, mihomo):
     return rows
 
 
-def exercise(binary, mihomo, strict=False, patch=False):
+def handover_case(binary, args, cfg, config, peer_namespace):
+    second_host, second_peer = "198.51.100.1", "198.51.100.2"
+    ip = route["ip"]
+    ip("link", "add", "backup", "type", "veth", "peer", "name", "backup-peer")
+    ip("link", "set", "backup-peer", "netns", str(peer_namespace))
+    for command in [
+        ["link", "set", "backup-peer", "up"],
+        ["addr", "add", second_peer + "/24", "dev", "backup-peer"],
+    ]:
+        subprocess.run(["nsenter", "-t", str(peer_namespace), "-n", "ip", *command], check=True)
+    ip("addr", "add", second_host + "/24", "dev", "backup")
+    ip("link", "set", "backup", "up")
+
+    cfg.update({"rules": ["MATCH,DIRECT"], "ipv6": False})
+    cfg.pop("proxies")
+    cfg.pop("dns")
+    config.write_text(json.dumps(cfg))
+    wait_for(lambda: not ip("-6", "addr", "show", "tentative"), "IPv6 link-local addresses are still tentative")
+    before = snapshot()
+
+    def request_via(expected):
+        try:
+            observed = request(PUBLIC4, path="/source", timeout=0.45)
+        except OSError:
+            return False
+        return observed == expected
+
+    receipts = []
+    with control["child"]([binary, *args]) as kernel:
+        for interface, gateway, expected in [
+            ("uplink", LAN4, "192.0.2.1"),
+            ("backup", second_peer, second_host),
+            ("uplink", LAN4, "192.0.2.1"),
+        ]:
+            ip("route", "replace", "default", "via", gateway, "dev", interface)
+            started = time.monotonic()
+
+            def ready():
+                if kernel.poll() is not None:
+                    raise RuntimeError("kernel exited during uplink handover")
+                return ("billow0" in ip("route", "get", PUBLIC4).split()
+                        and request_via(expected))
+
+            wait_for(ready, f"TUN traffic did not reach the peer from {expected}")
+            receipts.append({"uplink": interface, "peerSawSource": expected,
+                             "elapsedMs": round((time.monotonic() - started) * 1000)})
+    after = snapshot()
+    assert after == before, {"before": before, "after": after, "receipts": receipts}
+    return {"receipts": receipts, "routesRestored": True}
+
+
+def exercise(binary, mihomo, strict=False, patch=False, handover=False):
     if {p.name for p in Path("/sys/class/net").iterdir()} != {"lo"}:
         raise RuntimeError("requires an isolated Linux network namespace with only loopback")
     ip = route["ip"]
@@ -389,6 +443,8 @@ def exercise(binary, mihomo, strict=False, patch=False):
         config = root / "config.yaml"
         config.write_text(json.dumps(cfg))
         args = ["-d", str(root), "-f", str(config)] if mihomo else [str(config), "--tun"]
+        if handover:
+            return handover_case(binary, args, cfg, config, peer.pid)
         if patch:
             return patch_case(binary, args, cfg, config, before, mihomo)
         if strict:
@@ -439,17 +495,19 @@ if __name__ == "__main__":
     parser.add_argument("binary", nargs="?")
     parser.add_argument("--mihomo", action="store_true")
     parser.add_argument("--peer", action="store_true")
-    parser.add_argument("--strict", action="store_true")
-    parser.add_argument("--patch", action="store_true")
+    scenarios = parser.add_mutually_exclusive_group()
+    scenarios.add_argument("--strict", action="store_true")
+    scenarios.add_argument("--patch", action="store_true")
+    scenarios.add_argument("--handover", action="store_true")
     args = parser.parse_args()
     if args.peer:
         with DualStackUDP(("::", 8081), UdpPeer) as udp, DualStackHTTP(("::", 8081), Peer) as server:
             threading.Thread(target=udp.serve_forever, daemon=True).start()
             server.serve_forever()
     else:
-        result = exercise(args.binary, args.mihomo, args.strict, args.patch)
+        result = exercise(args.binary, args.mihomo, args.strict, args.patch, args.handover)
         print(json.dumps(result, indent=2))
-        if args.strict or args.patch:
+        if args.strict or args.patch or args.handover:
             sys.exit(0)
         for family in ("-4", "-6"):
             assert result[family] == {"lanTcp": "physical", "publicTcp": "tunnel", "boundTcp": "physical",

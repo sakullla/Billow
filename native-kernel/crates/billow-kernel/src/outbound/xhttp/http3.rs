@@ -89,7 +89,6 @@ impl Carrier {
                 .is_none_or(|control| control.first_rejected.load(Ordering::Acquire) == u64::MAX)
     }
 
-    #[cfg(any(test, feature = "device-vpn"))]
     pub(super) fn invalidate(&self) {
         self.session.close(H3_NO_ERROR, "network changed");
     }

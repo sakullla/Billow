@@ -39,29 +39,33 @@ impl ControlCore {
     }
 
     pub(crate) fn network_event(&self, event: NetworkEvent) {
-        match event {
-            NetworkEvent::Offline => self.set_smart_network(false),
-            NetworkEvent::Changed => self.set_smart_network(true),
-            NetworkEvent::Resume => self.resume_smart_network(),
-            NetworkEvent::Sleep => return self.suspend_smart_probes(),
-            NetworkEvent::Dns => {}
-        }
-        if let Some(dns) = &self.runtime.snapshot().dns {
-            dns.reset_network();
-        }
-        // A wake or resolver change on the same path can preserve a live call.
-        if matches!(event, NetworkEvent::Changed | NetworkEvent::Offline) {
-            self.connections.close_all();
-            #[cfg(feature = "device-vpn")]
-            if let Some(tunnel) = self
-                .device_tunnel
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .upgrade()
-            {
-                tunnel.reset_flows();
+        self.update_runtime(|runtime| {
+            if event == NetworkEvent::Sleep {
+                return runtime.groups.suspend_health_probes();
             }
-        }
+            if let Some(dns) = &runtime.dns {
+                dns.reset_network();
+            }
+            match event {
+                NetworkEvent::Changed | NetworkEvent::Offline => {
+                    runtime.groups.invalidate_outbound_carriers();
+                    self.connections.close_all();
+                    #[cfg(feature = "device-vpn")]
+                    if let Some(tunnel) = self
+                        .device_tunnel
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .upgrade()
+                    {
+                        tunnel.clear_flows();
+                    }
+                    runtime.groups.set_smart_network(event == NetworkEvent::Changed);
+                }
+                // A wake on the same path can preserve a live call.
+                NetworkEvent::Resume => runtime.groups.resume_smart_network(),
+                NetworkEvent::Dns | NetworkEvent::Sleep => {}
+            }
+        });
     }
 }
 
@@ -177,8 +181,8 @@ mod desktop {
             if !check {
                 return false;
             }
-            let (device, bound, can_bind) = match core.auto_tun_binding() {
-                Some((name, bound)) => (name, bound, true),
+            let (device, bound, can_bind) = match core.desktop_tun_uplink() {
+                Some(uplink) => uplink,
                 None if !snapshot.config.tun.enable => (String::new(), None, false),
                 None => {
                     self.0 = None;
@@ -212,7 +216,7 @@ mod desktop {
     }
 
     impl Kernel {
-        /// Watch the path for Smart groups and network-dependent DNS upstreams.
+        /// Watch the path for desktop TUN, Smart groups and network-dependent DNS upstreams.
         /// The timer also detects wake and resolver changes without a route signal.
         pub async fn monitor_desktop_smart_network(&self) {
             let core = self.control();
@@ -233,10 +237,14 @@ mod desktop {
                 let smart = snapshot.groups.has_smart();
                 let system_dns = snapshot.config.dns.uses_system();
                 let dhcp_dns = snapshot.config.dns.dhcp_interfaces().next().is_some();
+                let tun = &snapshot.config.tun;
+                let tun_uplink = cfg!(feature = "desktop-tun")
+                    && tun.enable
+                    && (tun.auto_route || tun.auto_detect_interface);
                 if !system_dns {
                     system = SystemDnsChanges::default();
                 }
-                if !smart && !system_dns && !dhcp_dns {
+                if !smart && !system_dns && !dhcp_dns && !tun_uplink {
                     drop(snapshot);
                     signals = None;
                     #[cfg(feature = "desktop-tun")]
@@ -275,7 +283,7 @@ mod desktop {
                     .is_some_and(|dns| dns.dhcp_links_changed(snapshot.config.dns.dhcp_interfaces()));
                 if std::sync::Arc::ptr_eq(&snapshot, &core.runtime.snapshot()) {
                     if let Some(event) = event {
-                        core.network_event(if smart { event } else { NetworkEvent::Dns });
+                        core.network_event(if smart || tun_uplink { event } else { NetworkEvent::Dns });
                     } else if dns_changed || dhcp_changed {
                         core.network_event(NetworkEvent::Dns);
                     }

@@ -609,19 +609,25 @@ pub(crate) struct ConfigPatch {
 }
 
 impl ControlCore {
-    pub(crate) fn update_group_selection<T>(&self, update: impl FnOnce(Arc<RuntimeSnapshot>) -> T) -> T {
+    pub(crate) fn update_runtime<T>(&self, update: impl FnOnce(Arc<RuntimeSnapshot>) -> T) -> T {
         let _guard = self.reload_lock.lock().unwrap_or_else(|error| error.into_inner());
         update(self.runtime.snapshot())
     }
 
     #[cfg(feature = "desktop-tun")]
-    pub(crate) fn auto_tun_binding(&self) -> Option<(String, Option<String>)> {
+    pub(crate) fn desktop_tun_uplink(&self) -> Option<(String, Option<String>, bool)> {
         let tun = self.desktop_tun.lock().unwrap_or_else(|p| p.into_inner());
         let lifecycle = tun.as_ref()?;
         let current = lifecycle.config.as_ref()?;
-        if !current.tun.auto_detect_interface { return None; }
+        if !(current.tun.auto_route || current.tun.auto_detect_interface) {
+            return None;
+        }
         let active = lifecycle.active.as_ref()?;
-        Some((active.device_name().to_owned(), active.bound_interface().map(str::to_owned)))
+        Some((
+            active.device_name().to_owned(),
+            active.bound_interface().map(str::to_owned),
+            current.tun.auto_detect_interface,
+        ))
     }
 
     #[cfg(feature = "desktop-tun")]
@@ -801,21 +807,6 @@ impl ControlCore {
         runtime.groups.clear_smart().map(|()| true)
     }
 
-    pub(crate) fn suspend_smart_probes(&self) {
-        let _guard = self.reload_lock.lock().unwrap_or_else(|p| p.into_inner());
-        self.runtime.snapshot().groups.suspend_health_probes();
-    }
-
-    pub(crate) fn resume_smart_network(&self) {
-        let _guard = self.reload_lock.lock().unwrap_or_else(|p| p.into_inner());
-        self.runtime.snapshot().groups.resume_smart_network();
-    }
-
-    pub(crate) fn set_smart_network(&self, online: bool) {
-        let _guard = self.reload_lock.lock().unwrap_or_else(|p| p.into_inner());
-        self.runtime.snapshot().groups.set_smart_network(online);
-    }
-
     fn session_for(&self, runtime: Arc<RuntimeSnapshot>) -> Arc<SessionContext> {
         Arc::new(SessionContext {
             runtime,
@@ -932,6 +923,9 @@ impl ControlCore {
         }
         if let Some(next) = next {
             self.runtime.replace(next);
+        }
+        if change_tun {
+            self.controller_updates.send_modify(|_| {});
         }
         if let Some(listeners) = listeners {
             let mut identity = self.identity();
@@ -1279,7 +1273,7 @@ impl Kernel {
 
     /// Fix a group's selection; `Ok(false)` means the member does not exist.
     pub fn select_group(&self, group: &str, member: &str) -> Result<bool, crate::groups::GroupError> {
-        self.control.update_group_selection(|runtime| runtime.groups.select(group, member))
+        self.control.update_runtime(|runtime| runtime.groups.select(group, member))
     }
 
     /// Re-read one rule provider. On failure the old snapshot stays in use.

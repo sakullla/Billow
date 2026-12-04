@@ -61,7 +61,6 @@ impl PartialEq for Pool {
 impl Eq for Pool {}
 
 impl Pool {
-    #[cfg(any(test, feature = "device-vpn"))]
     pub(crate) fn invalidate(&self) {
         let mut state = self.state.lock().unwrap();
         state.generation = state.generation.wrapping_add(1);
