@@ -10,7 +10,8 @@
 //! Each carrier handles one active stream at a time. We send no optional
 //! padding frames, and the initial padding length is 0.
 
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::marker::PhantomData;
@@ -18,11 +19,12 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{ready, Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ring::digest::{digest, SHA256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::Instant;
 use tokio_util::sync::PollSender;
 
 use super::{connect_tcp, handshake, tls, BoxStream, DialError, DialSetup, Dialed, Target};
@@ -147,6 +149,7 @@ struct WriteCommand {
 }
 
 struct Session {
+    sequence: u64,
     /// Chained carriers include the exit and every resolved dialer instance.
     /// Direct carriers use the outbound's original empty route.
     route: Box<[u64]>,
@@ -164,8 +167,9 @@ struct Session {
 }
 
 impl Session {
-    fn new(writes: mpsc::Sender<WriteCommand>, route: Box<[u64]>) -> Self {
+    fn new(writes: mpsc::Sender<WriteCommand>, route: Box<[u64]>, sequence: u64) -> Self {
         Self {
+            sequence,
             route,
             writes,
             streams: Mutex::new(HashMap::new()),
@@ -431,7 +435,7 @@ where
         pool.idle
             .lock()
             .expect("anytls pool")
-            .retain(|entry| !Arc::ptr_eq(&entry.session, &session));
+            .remove(&Reverse(session.sequence));
     }
 }
 
@@ -552,15 +556,17 @@ struct IdleSession {
 /// `client-metadata` is sent in the settings frame of every new session;
 /// `disable-reuse` never pools (a stream's session is closed when it ends);
 /// a background ticker sweeps expired sessions every
-/// `idle-session-check-interval` (with a lazy sweep on acquire/release as a
-/// fallback outside a runtime), and `idle-session-timeout` / `min-idle-session`
+/// `idle-session-check-interval`, and `idle-session-timeout` / `min-idle-session`
 /// decide which idle sessions are kept. The pool is runtime state, not part of
 /// the configuration, so equality ignores it and dropping it aborts the ticker
 /// and closes idle sessions.
 #[derive(Default)]
 pub struct AnytlsPool {
     generation: AtomicU64,
-    idle: Mutex<Vec<IdleSession>>,
+    next_sequence: AtomicU64,
+    // The reference prefers the newest carrier by creation order, even if
+    // an older carrier finished its last request more recently.
+    idle: Mutex<BTreeMap<Reverse<u64>, IdleSession>>,
     check_interval: u64,
     timeout: u64,
     min_idle: usize,
@@ -597,7 +603,8 @@ impl AnytlsPool {
     ) -> Arc<AnytlsPool> {
         Arc::new(AnytlsPool {
             generation: AtomicU64::new(0),
-            idle: Mutex::new(Vec::new()),
+            next_sequence: AtomicU64::new(0),
+            idle: Mutex::new(BTreeMap::new()),
             check_interval,
             timeout,
             min_idle,
@@ -615,11 +622,8 @@ impl AnytlsPool {
         let now = Instant::now();
         let timeout = Duration::from_secs(self.timeout);
         let mut idle = self.idle.lock().expect("anytls pool");
-        // The pinned skip list iterates newest-idle first; keep that order so
-        // `min-idle-session` retains the most recently returned sessions.
-        idle.sort_by(|a, b| b.since.cmp(&a.since));
         let mut index = 0;
-        idle.retain_mut(|entry| {
+        idle.retain(|_, entry| {
             if entry.session.is_closed() { return false }
             let keep_minimum = index < self.min_idle;
             index += 1;
@@ -637,29 +641,30 @@ impl AnytlsPool {
     pub(crate) fn invalidate(&self) {
         let mut idle = self.idle.lock().expect("anytls pool");
         self.generation.fetch_add(1, Ordering::AcqRel);
-        for entry in idle.drain(..) { entry.session.close(); }
+        let retired = std::mem::take(&mut *idle);
+        drop(idle);
+        for entry in retired.into_values() {
+            entry.session.close();
+        }
     }
 
     fn take(&self, route: &[&Proxy]) -> Option<(Arc<Session>, std::net::SocketAddr)> {
-        self.sweep();
         let mut idle = self.idle.lock().expect("anytls pool");
-        // sweep sorts newest first. Other routes' carriers remain available.
-        let index = idle.iter().position(|entry| {
+        let sequence = *idle.iter().find(|(_, entry)| {
             !entry.session.is_closed()
                 && entry.session.route.iter().copied().eq(route.iter().map(|node| node.instance_id()))
-        })?;
-        let entry = idle.remove(index);
+        })?.0;
+        let entry = idle.remove(&sequence).expect("selected idle carrier");
         Some((entry.session, entry.server))
     }
 
     fn put(self: &Arc<Self>, session: Arc<Session>, server: std::net::SocketAddr, generation: u64) {
-        self.sweep();
         let mut idle = self.idle.lock().expect("anytls pool");
         if generation != self.generation.load(Ordering::Acquire) || session.is_closed() {
             session.close();
             return;
         }
-        idle.push(IdleSession { session, server, since: Instant::now() });
+        idle.insert(Reverse(session.sequence), IdleSession { session, server, since: Instant::now() });
         drop(idle);
         self.ensure_ticker();
     }
@@ -675,8 +680,6 @@ impl AnytlsPool {
         let interval = Duration::from_secs(self.check_interval.max(1));
         let weak = Arc::downgrade(self);
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            // No runtime (configuration parsing/drop outside Tokio): the lazy
-            // sweep on acquire/release still applies the timeout.
             return;
         };
         *ticker = Some(handle.spawn(async move {
@@ -712,7 +715,7 @@ impl Drop for AnytlsPool {
             .idle
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for session in idle.drain(..) {
+        for session in std::mem::take(idle).into_values() {
             session.session.close();
         }
     }
@@ -783,7 +786,8 @@ async fn start_session(
         || (None, Box::default()),
         |(generation, route)| (Some(generation), route),
     );
-    let session = Arc::new(Session::new(tx, route));
+    let sequence = generation.map_or(0, |_| option.session_pool.next_sequence.fetch_add(1, Ordering::Relaxed));
+    let session = Arc::new(Session::new(tx, route, sequence));
     let weak_pool = generation.map_or_else(Weak::new, |_| Arc::downgrade(&option.session_pool));
     tokio::spawn(run_session(
         reader,
@@ -959,7 +963,8 @@ mod tests {
         let (client, peer) = tokio::io::duplex(capacity);
         let (reader, writer) = tokio::io::split(client);
         let (tx, rx) = mpsc::channel(1);
-        let session = Arc::new(Session::new(tx, Box::default()));
+        let sequence = pool.upgrade().map_or(0, |pool| pool.next_sequence.fetch_add(1, Ordering::Relaxed));
+        let session = Arc::new(Session::new(tx, Box::default(), sequence));
         let worker = tokio::spawn(run_session(reader, writer, rx, session.clone(), pool));
         (session, peer, worker)
     }
@@ -967,18 +972,26 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn closed_idle_carrier_is_evicted_even_with_a_minimum_idle_count() {
         let pool = AnytlsPool::new(30, 30, 1, false);
-        let (session, peer, worker) = start_mock_session(1024, Arc::downgrade(&pool));
+        let (older, _older_peer, older_worker) = start_mock_session(1024, Arc::downgrade(&pool));
+        let (newer, newer_peer, newer_worker) = start_mock_session(1024, Arc::downgrade(&pool));
         let server = ([127, 0, 0, 1], 443).into();
-        pool.put(session.clone(), server, 0);
-        assert_eq!(pool.idle.lock().unwrap().len(), 1);
+        pool.put(newer.clone(), server, 0);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        pool.put(older.clone(), server, 0);
+        let (chosen, _) = pool.take(&[]).unwrap();
+        assert!(Arc::ptr_eq(&chosen, &newer));
+        pool.put(chosen, server, 0);
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_secs(31)).await;
         tokio::task::yield_now().await;
+        older_worker.await.unwrap();
+        assert!(older.is_closed());
+        assert_eq!(pool.idle.lock().unwrap().len(), 1);
         assert!(pool.ticker.lock().unwrap().is_none());
 
-        drop(peer);
-        worker.await.unwrap();
-        assert!(session.is_closed());
+        drop(newer_peer);
+        newer_worker.await.unwrap();
+        assert!(newer.is_closed());
         assert!(pool.idle.lock().unwrap().is_empty());
     }
 
@@ -1000,7 +1013,7 @@ mod tests {
     #[tokio::test]
     async fn dropped_stream_closes_carrier_when_its_fin_cannot_be_queued() {
         let (writes, mut commands) = mpsc::channel(1);
-        let session = Arc::new(Session::new(writes, Box::default()));
+        let session = Arc::new(Session::new(writes, Box::default(), 0));
         let target = Target { host: "account.test".into(), port: 443 };
         let acknowledge_open = async {
             let opening = commands.recv().await.unwrap();
