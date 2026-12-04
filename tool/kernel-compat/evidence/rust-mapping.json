@@ -1969,10 +1969,12 @@
       ]
     },
     "DOMAIN-REGEX": {
-      "status": "implemented",
+      "status": "partial",
+      "reason": "Case-insensitive matching supports lookaround, backreferences and comma quantifiers in profile and classical provider rules. Ordinary regexes use the linear-time matcher. Advanced matches have a backtracking limit. The pinned regexp2 accepts additional constructs such as balancing groups.",
       "evidence": [
-        "tests/config.rs",
-        "tests/resources.rs"
+        "tests/resources.rs",
+        "tool/kernel-compat/t24-differential.mjs",
+        "tool/kernel-compat/evidence/2026-12-04-rule-regex.json"
       ]
     },
     "DOMAIN-WILDCARD": {
@@ -2063,17 +2065,20 @@
     },
     "PROCESS-NAME-REGEX": {
       "status": "partial",
-      "reason": "Desktop executable names and Android package names can be matched. The Rust regex engine rejects look-around and backreferences.",
+      "reason": "Desktop executable names and Android package names can be matched with case-insensitive regexes, including lookaround and backreferences. Advanced matching is bounded and iOS lacks process lookup.",
       "evidence": [
-        "tests/config.rs",
-        "tests/resources.rs"
+        "tests/resources.rs",
+        "tool/kernel-compat/process-mode.py",
+        "tool/kernel-compat/evidence/2026-12-04-rule-regex.json"
       ]
     },
     "PROCESS-PATH-REGEX": {
       "status": "partial",
-      "reason": "Linux, Windows and macOS supply executable paths. The Rust regex engine rejects look-around and backreferences.",
+      "reason": "Linux, Windows and macOS supply executable paths for case-insensitive regexes, including lookaround and backreferences. Advanced matching is bounded. Android and iOS lack native executable paths.",
       "evidence": [
-        "tests/resources.rs"
+        "tests/resources.rs",
+        "tool/kernel-compat/process-mode.py",
+        "tool/kernel-compat/evidence/2026-12-04-rule-regex.json"
       ]
     },
     "NETWORK": {

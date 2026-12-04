@@ -1,0 +1,24 @@
+{
+  "observedAt": "2026-12-04",
+  "platform": "macOS 27.0 arm64",
+  "reference": "Bundled Mihomo v1.19.34",
+  "domainRegex": {
+    "probe": "tool/kernel-compat/t24-differential.mjs, domain-regex-hit",
+    "rule": "DOMAIN-REGEX,^(l)o[a-z]{2,2}\\1(?=host$),REJECT",
+    "target": "localhost",
+    "referenceAndRust": "Both logged the regex rule and closed the CONNECT before the target could receive the request.",
+    "differentialSummary": { "passed": 55, "skipped": 8, "routingDifferences": 0, "framingDifferences": 9 }
+  },
+  "processRegex": {
+    "probe": "python3 tool/kernel-compat/process-mode.py <binary> [--mihomo] --owner-rule <name-regex|path-regex> --verify",
+    "client": "curl",
+    "referenceAndRust": "For both expressions, strict and always mode matched the real executable and delivered an HTTP GET to the loopback origin. Off mode prevented the match and no request reached the origin. Established traffic survived mode changes.",
+    "processLookup": "The process-owner observations are scoped to the local macOS host."
+  },
+  "rustRegressions": [
+    "tests/resources.rs::every_rule_type_matches_with_the_pinned_metadata",
+    "tests/resources.rs::http_classical_provider_rejects_bad_update_without_losing_the_offline_route"
+  ],
+  "compiledRuleLayoutBytes": { "before": 144, "after": 128 },
+  "limits": "Advanced matching has a backtracking limit. The pinned engine accepts the balancing-group pattern ^(?<x>a)(?<-x>b)$ while Rust reports an unsupported regex."
+}

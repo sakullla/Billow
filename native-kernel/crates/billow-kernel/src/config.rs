@@ -2532,7 +2532,7 @@ fn parse_rule_line(
             }
         }
         "DOMAIN-REGEX" => {
-            validate_regex(&payload)?;
+            RuleRegex::compile(&payload)?;
             Matcher::DomainRegex(payload)
         }
         "GEOSITE" => {
@@ -2654,7 +2654,7 @@ fn parse_rule_line(
             regex: false,
         },
         "PROCESS-NAME-REGEX" | "PROCESS-PATH-REGEX" => {
-            validate_regex(&payload)?;
+            RuleRegex::compile(&payload)?;
             Matcher::Process {
                 kind: if rule_type == "PROCESS-NAME-REGEX" {
                     ProcessKind::Name
@@ -2780,24 +2780,45 @@ fn parse_rule_params(
     Ok((is_src, no_resolve))
 }
 
-fn validate_regex(pattern: &str) -> Result<(), ConfigError> {
-    regex::RegexBuilder::new(pattern)
-        .case_insensitive(true)
-        // The pinned engine's regexp2 supports look-around; Rust's regex does
-        // not. Reject those constructs with the pattern named rather than load
-        // a rule that can never match.
-        .build()
-        .map(|_| ())
-        .map_err(|e| {
-            ConfigError::Unsupported(format!("rule regex {pattern:?} is not supported: {e}"))
-        })
+const REGEX_BACKTRACK_LIMIT: usize = 100_000;
+
+/// A case-insensitive regular expression compiled for a routing rule.
+#[derive(Clone, Debug)]
+pub enum RuleRegex {
+    Regular(regex::Regex),
+    Extended(Box<fancy_regex::Regex>),
+}
+
+impl RuleRegex {
+    pub(crate) fn compile(pattern: &str) -> Result<Self, ConfigError> {
+        // Keep the linear-time matcher for ordinary rules. Use the bounded
+        // backtracking engine for constructs such as lookaround and backreferences.
+        if let Ok(regex) = regex::RegexBuilder::new(pattern).case_insensitive(true).build() {
+            return Ok(Self::Regular(regex));
+        }
+        fancy_regex::RegexBuilder::new(pattern)
+            .case_insensitive(true)
+            .backtrack_limit(REGEX_BACKTRACK_LIMIT)
+            .build()
+            .map(|regex| Self::Extended(Box::new(regex)))
+            .map_err(|error| {
+                ConfigError::Unsupported(format!("rule regex {pattern:?} is not supported: {error}"))
+            })
+    }
+
+    pub fn is_match(&self, value: &str) -> bool {
+        match self {
+            Self::Regular(regex) => regex.is_match(value),
+            Self::Extended(regex) => regex.is_match(value).unwrap_or(false),
+        }
+    }
 }
 
 /// Proxy names are matched case-sensitively unless the pattern opts in to
 /// case folding. Bound the work of lookaround and backreferences.
 pub(crate) fn compile_proxy_filter(pattern: &str) -> Result<fancy_regex::Regex, ConfigError> {
     fancy_regex::RegexBuilder::new(pattern)
-        .backtrack_limit(100_000)
+        .backtrack_limit(REGEX_BACKTRACK_LIMIT)
         .build()
         .map_err(|error| ConfigError::Unsupported(format!("invalid proxy filter: {error}")))
 }

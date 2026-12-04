@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import sys
@@ -81,11 +82,15 @@ def compare(args):
         plain, filtered, forced, keep = (listener(stack) for _ in range(4))
         with ExitStack() as ports:
             mixed, controller, named = (listener(ports).getsockname()[1] for _ in range(3))
+        owner_kind, _, regex = args.owner_rule.partition("-")
         owner_rule = "PROCESS-NAME,curl"
-        if args.owner_rule == "path":
+        if owner_kind == "path":
             owner_rule = "PROCESS-PATH," + str(Path(shutil.which("curl")).resolve())
-        elif args.owner_rule == "uid":
+        elif owner_kind == "uid":
             owner_rule = f"UID,{os.getuid()}"
+        if regex:
+            rule_type, value = owner_rule.split(",", 1)
+            owner_rule = f"{rule_type}-REGEX,^(?={re.escape(value)}$).+$"
         yaml = (f"mixed-port: {mixed}\nexternal-controller: 127.0.0.1:{controller}\n"
                 f"listeners: [{{name: fixed, type: mixed, listen: 127.0.0.1, port: {named}, proxy: DIRECT}}]\n"
                 f"find-process-mode: strict\nrules: ['DST-PORT,{plain.getsockname()[1]},DIRECT',"
@@ -140,7 +145,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary")
     parser.add_argument("--mihomo", action="store_true")
-    parser.add_argument("--owner-rule", choices=["name", "path", "uid"], default="name")
+    parser.add_argument("--owner-rule", choices=["name", "path", "uid", "name-regex", "path-regex"], default="name")
     parser.add_argument("--verify", action="store_true")
     args = parser.parse_args()
     result = compare(args)

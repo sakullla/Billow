@@ -12,7 +12,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::config::{
     Action, Config, ConfigError, InType, Matcher, NetworkKind, PortKind, PortRange, ProcessKind,
-    Rule, RuleBehavior,
+    Rule, RuleBehavior, RuleRegex,
 };
 use crate::geodata::{DomainPattern, DomainSet, live::{GeoMatch, LiveGeodata, Selector}};
 use crate::provider::{IndexedProvider, ProviderPayload, RuleProviders};
@@ -210,7 +210,7 @@ pub enum CompiledMatcher {
     Domain(String),
     DomainSuffix(String),
     DomainKeyword(String),
-    DomainRegex(regex::Regex),
+    DomainRegex(RuleRegex),
     DomainWildcard(String),
     GeoSite(GeoMatch),
     GeoIp { matcher: GeoMatch, source: bool },
@@ -228,7 +228,7 @@ pub enum CompiledMatcher {
     InType(Vec<InType>),
     InName(Vec<String>),
     InUser(Vec<String>),
-    Process { kind: ProcessKind, pattern: String, regex: Option<regex::Regex> },
+    Process { kind: ProcessKind, pattern: ProcessPattern },
     ProcessWildcard { kind: ProcessKind, pattern: String },
     RuleSet { name: String, source: bool },
     SubRule { gate: Box<CompiledRule>, name: String },
@@ -236,6 +236,13 @@ pub enum CompiledMatcher {
     Or(Vec<CompiledRule>),
     Not(Box<CompiledRule>),
     Match,
+}
+
+/// A process name or path matcher.
+#[derive(Debug, Clone)]
+pub enum ProcessPattern {
+    Exact(String),
+    Regex(RuleRegex),
 }
 
 /// A provider snapshot compiled into a matcher, replaced atomically on update.
@@ -692,16 +699,15 @@ impl CompiledMatcher {
             CompiledMatcher::Process {
                 kind,
                 pattern,
-                regex,
             } => {
                 if state.find_process { return Outcome::Process; }
                 let value = match kind {
                     ProcessKind::Name => target.process_name.as_deref(),
                     ProcessKind::Path => target.process_path.as_deref(),
                 }.unwrap_or_default();
-                match regex {
-                    Some(regex) => regex.is_match(value),
-                    None => value.eq_ignore_ascii_case(pattern),
+                match pattern {
+                    ProcessPattern::Exact(pattern) => value.eq_ignore_ascii_case(pattern),
+                    ProcessPattern::Regex(regex) => regex.is_match(value),
                 }
             }
             CompiledMatcher::ProcessWildcard { kind, pattern } => {
@@ -864,14 +870,7 @@ fn compile_matcher(
         Matcher::Domain(value) => CompiledMatcher::Domain(value.clone()),
         Matcher::DomainSuffix(value) => CompiledMatcher::DomainSuffix(value.clone()),
         Matcher::DomainKeyword(value) => CompiledMatcher::DomainKeyword(value.clone()),
-        Matcher::DomainRegex(pattern) => CompiledMatcher::DomainRegex(
-            regex::RegexBuilder::new(pattern)
-                .case_insensitive(true)
-                .build()
-                .map_err(|e| {
-                    ConfigError::Unsupported(format!("DOMAIN-REGEX {pattern:?}: {e}"))
-                })?,
-        ),
+        Matcher::DomainRegex(pattern) => CompiledMatcher::DomainRegex(RuleRegex::compile(pattern)?),
         Matcher::DomainWildcard(pattern) => CompiledMatcher::DomainWildcard(pattern.clone()),
         Matcher::GeoSite(value) => CompiledMatcher::GeoSite(bind(Selector::Site(value.clone()))?),
         Matcher::GeoIp { country, source, .. } => CompiledMatcher::GeoIp {
@@ -918,18 +917,10 @@ fn compile_matcher(
             regex,
         } => CompiledMatcher::Process {
             kind: *kind,
-            pattern: pattern.clone(),
-            regex: if *regex {
-                Some(
-                    regex::RegexBuilder::new(pattern)
-                        .case_insensitive(true)
-                        .build()
-                        .map_err(|e| {
-                            ConfigError::Unsupported(format!("process regex {pattern:?}: {e}"))
-                        })?,
-                )
+            pattern: if *regex {
+                ProcessPattern::Regex(RuleRegex::compile(pattern)?)
             } else {
-                None
+                ProcessPattern::Exact(pattern.clone())
             },
         },
         Matcher::ProcessWildcard { kind, pattern } => CompiledMatcher::ProcessWildcard {

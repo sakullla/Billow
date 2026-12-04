@@ -82,6 +82,9 @@ fn every_rule_type_matches_with_the_pinned_metadata() {
     assert_eq!(domain_eval(&start(&one_rule("DOMAIN-WILDCARD,*.wild.example,REJECT"), None), "a.wild.example"), Action::Reject);
     assert_eq!(domain_eval(&start(&one_rule("DOMAIN-WILDCARD,*.wild.example,REJECT"), None), "a.b.wild.example"), Action::Reject);
     assert_eq!(domain_eval(&start(&one_rule("DOMAIN-REGEX,^ads?[0-9]+\\.example$,REJECT"), None), "ads12.example"), Action::Reject);
+    let kernel = start(&one_rule(r"DOMAIN-REGEX,^([a-z]{2,8})\.\1(?=\.example$),REJECT"), None);
+    assert_eq!(domain_eval(&kernel, "foo.foo.example"), Action::Reject);
+    assert_eq!(domain_eval(&kernel, "foo.bar.example"), Action::Direct);
 
     // Destination/source ports, networks and inbound metadata.
     let kernel = start(&one_rule("DST-PORT,443-444,REJECT"), None);
@@ -109,8 +112,12 @@ fn every_rule_type_matches_with_the_pinned_metadata() {
     let kernel = start(&one_rule("PROCESS-NAME,curl,REJECT"), None);
     assert_eq!(eval(&kernel, &Target::new("a.example", None).with_process(Some("CURL"), None)), Action::Reject);
     assert_eq!(eval(&kernel, &Target::new("a.example", None).with_process(Some("wget"), None)), Action::Direct);
-    let kernel = start(&one_rule("PROCESS-PATH-REGEX,/usr/bin/curl$,REJECT"), None);
-    assert_eq!(eval(&kernel, &Target::new("a.example", None).with_process(None, Some("/usr/bin/curl"))), Action::Reject);
+    let kernel = start(&one_rule("PROCESS-NAME-REGEX,^(?!curler$)cur.*$,REJECT"), None);
+    assert_eq!(eval(&kernel, &Target::new("a.example", None).with_process(Some("CuRL"), None)), Action::Reject);
+    assert_eq!(eval(&kernel, &Target::new("a.example", None).with_process(Some("curler"), None)), Action::Direct);
+    let kernel = start(&one_rule("PROCESS-PATH-REGEX,(?<=/bin/)curl$,REJECT"), None);
+    assert_eq!(eval(&kernel, &Target::new("a.example", None).with_process(None, Some("/usr/bin/CuRL"))), Action::Reject);
+    assert_eq!(eval(&kernel, &Target::new("a.example", None).with_process(None, Some("/usr/share/curl"))), Action::Direct);
     let kernel = start(&one_rule("PROCESS-NAME-WILDCARD,cu*?l,REJECT"), None);
     assert_eq!(eval(&kernel, &Target::new("a.example", None).with_process(Some("CURL"), None)), Action::Reject);
     assert_eq!(eval(&kernel, &Target::new("a.example", None).with_process(Some("wget"), None)), Action::Direct);
@@ -885,7 +892,7 @@ fn verify_classical_route(kernel: &Kernel, echo: &TcpListener, host: &str, permi
 #[test]
 fn http_classical_provider_rejects_bad_update_without_losing_the_offline_route() {
     const FIRST: &str = "payload:\n  - DOMAIN,first.probe.invalid\n";
-    const SECOND: &str = "payload:\n  - DOMAIN,second.probe.invalid\n";
+    const SECOND: &str = "payload:\n  - 'DOMAIN-REGEX,^second(?=\\.probe\\.invalid$)'\n";
     const INVALID: &str = "payload:\n  - MATCH\n";
     let (upstream, upstream_thread) = classical_provider_responses(
         [FIRST, INVALID, SECOND, INVALID].map(str::to_owned).to_vec(),

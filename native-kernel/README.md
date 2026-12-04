@@ -382,6 +382,12 @@ outermost-group syntax as the pinned parser (`SUB-RULE,(NETWORK,TCP),branch`)
 and the named list selects the outbound; circular references are rejected.
 The listener binds `127.0.0.1` unless `allow-lan: true` is set.
 
+Domain and process regex rules match case-insensitively and accept lookaround
+and backreferences, including in classical rule providers. Ordinary patterns
+use the linear-time matcher. A rule that exhausts the backtracking limit is
+treated as a miss. Unsupported syntax such as .NET balancing groups is reported
+when loading the configuration or provider.
+
 `GEOSITE,<key>`, `GEOSITE,<key>/<tag>`, `GEOSITE,<key>@attr` and
 `GEOSITE,!<key>` read `GeoSite.dat` (protobuf, `@attr` filters attribute keys)
 or the text `domain`/`sub_domain`/`domain_keyword` form from `--geosite-dir`.
@@ -1375,8 +1381,7 @@ value named):
 `geo-auto-update: true`,
 an HTTP provider fetched through a configured `proxy`, compressed provider
 responses, `path-in-bundle`, `age-secret-key`, unsupported `override.<field>`
-values, geosite/process regex look-around or backreferences that Rust `regex`
-cannot express, and unknown MaxMind DB data types (the reader covers the
+values, and unknown MaxMind DB data types (the reader covers the
 Country/ASN shapes above). Provider `health-check` fields drive the T23 health
 scheduler; `profile.store-fake-ip` is accepted with a warning (the fake-ip pool is
 in-memory; cache.db persistence is not implemented). Rule names
