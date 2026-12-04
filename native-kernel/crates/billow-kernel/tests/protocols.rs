@@ -6211,6 +6211,18 @@ async fn socks5_udp_association_reaches_the_peer_relay() {
     kernel.stop().unwrap();
 }
 
+async fn read_anytls_auth(reader: &mut (impl AsyncRead + Unpin), password: &str, expected_padding: u16) {
+    use sha2::{Digest, Sha256};
+
+    let mut password_hash = [0; 32];
+    reader.read_exact(&mut password_hash).await.unwrap();
+    assert_eq!(password_hash.as_slice(), Sha256::digest(password.as_bytes()).as_slice());
+    assert_eq!(reader.read_u16().await.unwrap(), expected_padding);
+    let mut padding = vec![0xff; usize::from(expected_padding)];
+    reader.read_exact(&mut padding).await.unwrap();
+    assert!(padding.iter().all(|&byte| byte == 0));
+}
+
 #[tokio::test]
 async fn anytls_setup_tracks_two_pool_hits_and_reconnect_after_carrier_loss() {
     use billow_kernel::outbound::{anytls, dial_chain, tls::ClientTls, DialSetup, Target};
@@ -6224,6 +6236,17 @@ async fn anytls_setup_tracks_two_pool_hits_and_reconnect_after_carrier_loss() {
         (command, sid, bytes)
     }
 
+    async fn read_command(reader: &mut (impl AsyncRead + Unpin)) -> (u8, u32, Vec<u8>) {
+        loop {
+            let frame = read_frame(reader).await;
+            if frame.0 != 0 {
+                return frame;
+            }
+            assert_eq!(frame.1, 0);
+            assert!(frame.2.iter().all(|&byte| byte == 0));
+        }
+    }
+
     let (listener, address) = spawn_tcp().await;
     let acceptor = tls_acceptor(&require_cert("anytls-setup"));
     let yaml = format!(
@@ -6235,23 +6258,46 @@ async fn anytls_setup_tracks_two_pool_hits_and_reconnect_after_carrier_loss() {
     let target = Target { host: "account.test".into(), port: 443 };
     let destination = anytls::write_destination(&target);
     let peer = tokio::spawn(async move {
+        let scheme = b"stop=4\n0=51-51\n1=220-220\n2=200-200\n3=4-4,c,80-80";
         // Close the first TCP/TLS connection after its third logical stream.
-        for stream_count in [3, 1] {
+        for (stream_count, padding, digest) in [
+            (3, 30, "75cff2ad89aadf5e257059ee571ebe11"),
+            (1, 51, "84d8a269c20a12d0a31dcbb62be36767"),
+        ] {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut carrier = acceptor.accept(tcp).await.unwrap();
-            let mut opening = [0; 34];
-            carrier.read_exact(&mut opening).await.unwrap();
-            assert_eq!(opening.as_slice(), anytls::hello("pool-test"));
-            let (cmd, sid, _) = read_frame(&mut carrier).await;
+            read_anytls_auth(&mut carrier, "pool-test", padding).await;
+            let (cmd, sid, settings) = read_command(&mut carrier).await;
             assert_eq!((cmd, sid), (4, 0)); // SETTINGS
+            assert!(std::str::from_utf8(&settings).unwrap().lines().any(|line| {
+                line.strip_prefix("padding-md5=") == Some(digest)
+            }));
             for sid in 1..=stream_count {
-                assert_eq!(read_frame(&mut carrier).await, (1, sid, vec![])); // SYN
-                assert_eq!(read_frame(&mut carrier).await, (2, sid, destination.clone())); // PSH
+                assert_eq!(read_command(&mut carrier).await, (1, sid, vec![])); // SYN
+                assert_eq!(read_command(&mut carrier).await, (2, sid, destination.clone())); // PSH
+                let updates: &[&[u8]] = match (stream_count, sid) {
+                    (3, 1) => &[scheme],
+                    (3, 2) => &[
+                        b"stop=wat",
+                        b"stop=4\n0=70000-70000",
+                        b"stop=4\n2=40000-40000,40000-40000",
+                    ],
+                    _ => &[],
+                };
+                for update in updates {
+                    carrier.write_u8(6).await.unwrap();
+                    carrier.write_u32(0).await.unwrap();
+                    carrier.write_u16(update.len() as u16).await.unwrap();
+                    carrier.write_all(update).await.unwrap();
+                }
                 carrier.write_all(&[2, 0, 0, 0, sid as u8, 0, 1, b'y']).await.unwrap();
                 carrier.flush().await.unwrap();
                 if sid < stream_count {
                     // Dropping an open stream releases its remote destination before reuse.
-                    assert_eq!(read_frame(&mut carrier).await, (3, sid, vec![])); // FIN
+                    assert_eq!(read_command(&mut carrier).await, (3, sid, vec![])); // FIN
+                    if sid == 1 {
+                        assert_eq!(read_frame(&mut carrier).await, (0, 0, vec![0; 186]));
+                    }
                 }
             }
         }
@@ -6289,9 +6335,7 @@ async fn anytls_chain_reuses_one_carrier_for_tcp_and_uot_only_on_the_same_route(
             let (count, destination, magic) = (count.clone(), destination.clone(), magic.clone());
             tokio::spawn(async move {
                 let mut carrier = acceptor.accept(tcp).await.unwrap();
-                let mut opening = [0; 34];
-                carrier.read_exact(&mut opening).await.unwrap();
-                assert_eq!(opening.as_slice(), anytls::hello("route-test"));
+                read_anytls_auth(&mut carrier, "route-test", 30).await;
                 count.fetch_add(1, Ordering::SeqCst);
                 let mut need_destination = false;
                 let mut need_uot_request = false;

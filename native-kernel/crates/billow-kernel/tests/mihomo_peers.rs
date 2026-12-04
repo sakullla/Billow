@@ -1703,7 +1703,7 @@ fn anytls_http_forward_keeps_the_stream_open_for_the_response() {
     let listeners = listener(
         "anytls",
         port,
-        &format!(", certificate: CERT, private-key: KEY, users: {{user1: \"{ANYTLS_PASSWORD}\"}}"),
+        &format!(", certificate: CERT, private-key: KEY, users: {{user1: \"{ANYTLS_PASSWORD}\"}}, padding-scheme: \"stop=5\\n0=51-51\\n1=160-160\\n2=73-73,c,200-200\\n3=90-90\\n4=100-100\""),
     );
     with_peer_rule("anytls-http-forward", &listeners, "MATCH,DIRECT", |_, _, _| {
         let certs = cert_dir().expect("test TLS certificate");

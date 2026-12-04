@@ -518,6 +518,15 @@ rejection cases exercise `hpkp` with the test server's real certificate and a
 wrong pin respectively. These subscription cases passed on macOS against
 Mihomo v1.19.34.
 
+AnyTLS starts with the protocol's default authentication and session padding
+and applies a valid server update to that outbound. The carrier reuse test
+verifies the default digest, an updated padding frame on an existing TLS
+carrier, and the updated authentication size and digest after redial. The
+macOS peer test also completes HTTP GET and POST through the pinned Mihomo
+listener with a custom `padding-scheme`. The last accepted scheme remains in
+use if an update would exceed one TLS record for authentication or one maximum
+AnyTLS frame of padding per session write.
+
 `runner.test.mjs` checks both files: every mapping entry must name an entry that exists in
 the pinned source, every `implemented`/`partial` claim must cite at least one test, every
 `partial` claim must say what is missing, and every family in the peer matrix must have a

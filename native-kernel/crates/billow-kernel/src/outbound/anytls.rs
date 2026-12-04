@@ -7,8 +7,10 @@
 //! port - as `sing`'s SocksaddrSerializer writes it), then `PSH` frames.
 //!
 //! Frame: `cmd(1) | stream id(4, BE) | length(2, BE) | data`.
-//! Each carrier handles one active stream at a time. We send no optional
-//! padding frames, and the initial padding length is 0.
+//! Each carrier handles one active stream at a time. A peer's padding update
+//! is shared with subsequent connections to that outbound.
+
+mod padding;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -44,6 +46,7 @@ const CMD_HEART_REQUEST: u8 = 8;
 const CMD_HEART_RESPONSE: u8 = 9;
 const CMD_SERVER_SETTINGS: u8 = 10;
 
+const AUTH_HEADER: usize = 34;
 const HEADER: usize = 7;
 const MAX_FRAME: usize = 0xFF_FF;
 const RECEIVE_BUFFER: usize = MAX_FRAME + 1;
@@ -82,18 +85,23 @@ pub fn write_destination(target: &Target) -> Vec<u8> {
     out
 }
 
-/// The first bytes of a session: password hash and the (empty) padding header.
-pub fn hello(password: &str) -> Vec<u8> {
-    let mut out = digest(&SHA256, password.as_bytes()).as_ref().to_vec();
-    out.extend_from_slice(&0u16.to_be_bytes());
+/// The first TLS write contains only authentication and its padding.
+fn hello(password: &str, padding: u16) -> Vec<u8> {
+    let message_len = AUTH_HEADER + usize::from(padding);
+    let mut out = Vec::with_capacity(message_len);
+    out.extend_from_slice(digest(&SHA256, password.as_bytes()).as_ref());
+    out.extend_from_slice(&padding.to_be_bytes());
+    out.resize(message_len, 0);
     out
 }
 
-fn settings(client_metadata: Option<&str>) -> Vec<u8> {
+fn settings(client_metadata: Option<&str>, padding_digest: &str) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"client=");
     out.extend_from_slice(client_metadata.unwrap_or("").as_bytes());
-    out.extend_from_slice(b"\npadding-md5=\nv=2");
+    out.extend_from_slice(b"\npadding-md5=");
+    out.extend_from_slice(padding_digest.as_bytes());
+    out.extend_from_slice(b"\nv=2");
     out
 }
 
@@ -150,6 +158,7 @@ struct WriteCommand {
 
 struct Session {
     sequence: u64,
+    padding: Option<Arc<padding::Padding>>,
     /// Chained carriers include the exit and every resolved dialer instance.
     /// Direct carriers use the outbound's original empty route.
     route: Box<[u64]>,
@@ -167,9 +176,15 @@ struct Session {
 }
 
 impl Session {
-    fn new(writes: mpsc::Sender<WriteCommand>, route: Box<[u64]>, sequence: u64) -> Self {
+    fn new(
+        writes: mpsc::Sender<WriteCommand>,
+        route: Box<[u64]>,
+        sequence: u64,
+        padding: Option<Arc<padding::Padding>>,
+    ) -> Self {
         Self {
             sequence,
+            padding,
             route,
             writes,
             streams: Mutex::new(HashMap::new()),
@@ -409,6 +424,7 @@ async fn run_session<R, W>(
     mut writes: mpsc::Receiver<WriteCommand>,
     session: Arc<Session>,
     pool: Weak<AnytlsPool>,
+    initial_settings: Vec<u8>,
 )
 where
     R: AsyncRead + Unpin,
@@ -417,7 +433,7 @@ where
     let failure = tokio::select! {
         biased;
         _ = session.shutdown.notified() => None,
-        result = send_frames(&mut writer, &mut writes) =>
+        result = send_frames(&mut writer, &mut writes, session.padding.as_deref(), initial_settings) =>
             Some(result.err().unwrap_or_else(writer_closed)),
         _ = recv_frames(&mut reader, &session) =>
             Some(io::Error::new(io::ErrorKind::UnexpectedEof, "anytls session closed")),
@@ -442,10 +458,13 @@ where
 async fn send_frames<W: AsyncWrite + Unpin>(
     writer: &mut W,
     writes: &mut mpsc::Receiver<WriteCommand>,
+    padding: Option<&padding::Padding>,
+    initial_settings: Vec<u8>,
 ) -> io::Result<()> {
+    let mut framing = padding::Writer::new(initial_settings);
     while let Some(command) = writes.recv().await {
         let result = async {
-            writer.write_all(&command.bytes).await?;
+            framing.write(writer, padding, command.bytes).await?;
             // Flush at explicit barriers or the end of a burst. The carrier
             // can buffer several records without a flush between each one.
             if command.flushed.is_some() || writes.is_empty() {
@@ -535,7 +554,12 @@ async fn recv_frames<R: AsyncRead + Unpin>(reader: &mut R, session: &Session) {
                     session.peer_supports_ack.store(version >= 2, Ordering::Release);
                 }
             }
-            CMD_UPDATE_PADDING | CMD_SETTINGS | CMD_WASTE | CMD_HEART_RESPONSE => {}
+            CMD_UPDATE_PADDING => {
+                if let Some(padding) = &session.padding {
+                    padding.update(&data);
+                }
+            }
+            CMD_SETTINGS | CMD_WASTE | CMD_HEART_RESPONSE => {}
             _ => {}
         }
     }
@@ -564,6 +588,7 @@ struct IdleSession {
 pub struct AnytlsPool {
     generation: AtomicU64,
     next_sequence: AtomicU64,
+    padding: Arc<padding::Padding>,
     // The reference prefers the newest carrier by creation order, even if
     // an older carrier finished its last request more recently.
     idle: Mutex<BTreeMap<Reverse<u64>, IdleSession>>,
@@ -604,6 +629,7 @@ impl AnytlsPool {
         Arc::new(AnytlsPool {
             generation: AtomicU64::new(0),
             next_sequence: AtomicU64::new(0),
+            padding: Arc::default(),
             idle: Mutex::new(BTreeMap::new()),
             check_interval,
             timeout,
@@ -768,12 +794,9 @@ async fn start_session(
             )
         }
     };
-    let mut opening = hello(option.password.expose());
-    opening.extend_from_slice(&frame(
-        CMD_SETTINGS,
-        0,
-        &settings(option.client_metadata.as_deref()),
-    ));
+    let padding = option.session_pool.padding.clone();
+    let scheme = padding.current();
+    let opening = hello(option.password.expose(), scheme.authentication_size());
     stream
         .write_all(&opening)
         .await
@@ -787,7 +810,12 @@ async fn start_session(
         |(generation, route)| (Some(generation), route),
     );
     let sequence = generation.map_or(0, |_| option.session_pool.next_sequence.fetch_add(1, Ordering::Relaxed));
-    let session = Arc::new(Session::new(tx, route, sequence));
+    let initial_settings = frame(
+        CMD_SETTINGS,
+        0,
+        &settings(option.client_metadata.as_deref(), scheme.digest()),
+    );
+    let session = Arc::new(Session::new(tx, route, sequence, Some(padding)));
     let weak_pool = generation.map_or_else(Weak::new, |_| Arc::downgrade(&option.session_pool));
     tokio::spawn(run_session(
         reader,
@@ -795,6 +823,7 @@ async fn start_session(
         rx,
         session.clone(),
         weak_pool.clone(),
+        initial_settings,
     ));
     // Install the return/close hook once the session exists.
     let weak_session = Arc::downgrade(&session);
@@ -964,8 +993,8 @@ mod tests {
         let (reader, writer) = tokio::io::split(client);
         let (tx, rx) = mpsc::channel(1);
         let sequence = pool.upgrade().map_or(0, |pool| pool.next_sequence.fetch_add(1, Ordering::Relaxed));
-        let session = Arc::new(Session::new(tx, Box::default(), sequence));
-        let worker = tokio::spawn(run_session(reader, writer, rx, session.clone(), pool));
+        let session = Arc::new(Session::new(tx, Box::default(), sequence, None));
+        let worker = tokio::spawn(run_session(reader, writer, rx, session.clone(), pool, Vec::new()));
         (session, peer, worker)
     }
 
@@ -1013,7 +1042,7 @@ mod tests {
     #[tokio::test]
     async fn dropped_stream_closes_carrier_when_its_fin_cannot_be_queued() {
         let (writes, mut commands) = mpsc::channel(1);
-        let session = Arc::new(Session::new(writes, Box::default(), 0));
+        let session = Arc::new(Session::new(writes, Box::default(), 0, None));
         let target = Target { host: "account.test".into(), port: 443 };
         let acknowledge_open = async {
             let opening = commands.recv().await.unwrap();
