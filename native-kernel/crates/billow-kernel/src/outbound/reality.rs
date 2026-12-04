@@ -237,11 +237,13 @@ pub(super) async fn connect<S: Stream>(
         .with_custom_certificate_verifier(verify.clone())
         .with_no_client_auth();
     config.resumption = rustls::client::Resumption::disabled();
-    config.alpn_protocols = tls
-        .alpn
-        .iter()
-        .map(|entry| entry.as_bytes().to_vec())
-        .collect();
+    // REALITY mirrors a TLS handshake with the cover server. The reference
+    // browser handshake offers HTTP/2 and HTTP/1.1 even on a raw VLESS stream.
+    config.alpn_protocols = if tls.alpn.is_empty() {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    } else {
+        tls.alpn.iter().map(|entry| entry.as_bytes().to_vec()).collect()
+    };
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?
