@@ -121,6 +121,18 @@
       0.51
     ]
   },
+  "coldStart": {
+    "observedAt": "2026-12-04",
+    "platform": "macOS arm64",
+    "scenario": "Seed valid rule and node caches, omit the rule interval, set the node interval to zero, and run a server offering different content.",
+    "referenceAndRust": {
+      "subscriptionRequests": 0,
+      "node": "cached-node",
+      "routing": "The local HTTP origin received the request allowed by the cached CIDR. The address listed in the server's replacement rules was rejected.",
+      "cacheBytesPreserved": true
+    },
+    "rustRegression": "tests/controller.rs::rejected_config_reload_preserves_provider_caches_and_offline_routing"
+  },
   "t24": {
     "observedAt": "2026-12-03T07:17:57.586Z",
     "summary": {

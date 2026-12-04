@@ -446,6 +446,11 @@ becomes available. The first fetch, scheduled refresh and manual update use
 the group's current selection. Reload and stop cancel transfers owned by the
 retired generation.
 
+HTTP rule and node providers start from a usable local cache even when no
+refresh interval is set. A failed candidate startup or reload leaves the
+downloaded caches from the last successful start in place. New downloads
+are committed after the rules compile and the required listeners bind.
+
 `authentication: ["user:pass", ...]` guards the mixed inbound (SOCKS5 RFC 1929
 and HTTP `Proxy-Authorization: Basic`). `tls: {custom-cert: [...], certificate:
 <dir>}` adds trust anchors for outbound TLS: they are built into the kernel

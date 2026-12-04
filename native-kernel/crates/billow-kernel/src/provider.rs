@@ -483,7 +483,8 @@ pub struct PreparedProviders {
     pub warnings: Vec<String>,
 }
 
-/// Read the rule and proxy providers declared by `config`, without compiling.
+/// Read the rule and proxy providers declared by `config`, without compiling
+/// them or publishing their downloaded caches.
 pub fn prepare(
     config: &Config,
     base_dir: &Path,
@@ -703,14 +704,15 @@ impl<'a> ProviderInput<'a> {
             let refresh = Refresh::new(Trigger::Http(interval.unwrap_or_default()), stamp);
             (data, download, Some(refresh))
         } else {
-            // A configured timer can refresh an expired cache after startup. If the
-            // on-disk format is unreadable, give the upstream a chance to repair it.
-            let cached = if let (Some(_), ProviderVehicle::Http { url, path }) = (interval, vehicle) {
-                let cache = http_cache_path(base_dir, url, path.as_deref(), headers)
-                    .map_err(ConfigError::Unsupported)?;
-                read_cached(&cache, limit).map(|bytes| VehiclePayload::cached(bytes, cache))
-            } else {
-                None
+            // On cold start, use the cache even without a refresh timer. A
+            // configured timer can refresh an expired cache after startup.
+            let cached = match vehicle {
+                ProviderVehicle::Http { url, path } if mode == Preparation::Start || interval.is_some() => {
+                    let cache = http_cache_path(base_dir, url, path.as_deref(), headers)
+                        .map_err(ConfigError::Unsupported)?;
+                    read_cached(&cache, limit).map(|bytes| VehiclePayload::cached(bytes, cache))
+                }
+                _ => None,
             };
             let (data, download) = match cached {
                 Some(cache) => read(Some(Source::Body(cache)), false).or_else(|_| read(None, false))?,
@@ -721,8 +723,7 @@ impl<'a> ProviderInput<'a> {
         };
         let refresh = refresh.map(|value| ((kind, name.clone()), value));
         let cache = match download {
-            Some(download) if mode == Preparation::Reload => download.stage(GeneratedCachePolicy::BestEffort),
-            Some(download) => download.save(GeneratedCachePolicy::BestEffort).map(|()| None),
+            Some(download) => download.stage(GeneratedCachePolicy::BestEffort),
             None => Ok(None),
         }.map_err(|error| ConfigError::Unsupported(format!("{}-provider '{name}': {error}", kind.label())))?;
         Ok(LoadedProvider { data, warnings, cache, refresh })

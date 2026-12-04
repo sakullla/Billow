@@ -935,6 +935,7 @@ proxy-providers:
     type: http
     url: http://{nodes}/nodes
     path: cache/nodes.yaml
+    interval: 0
 rules: [ 'RULE-SET,sample,DIRECT', 'MATCH,REJECT' ]
 "#)
 }
@@ -1059,6 +1060,33 @@ fn rejected_config_reload_preserves_provider_caches_and_offline_routing() {
     assert_eq!(cache_files.len(), 3, "leaked staged or backup files: {cache_files:?}");
 
     drop(harness);
+    let cold = original.replace("cache/", "cold-cache/");
+    let cold_error = |yaml: &str| {
+        let loaded = billow_kernel::load_config(yaml, "cold.yaml").unwrap();
+        let error = Kernel::start_with_dir(&loaded, None, dir.clone(), Limits::default())
+            .err()
+            .expect("cold start should fail");
+        let cache = dir.join("cold-cache");
+        if cache.exists() {
+            assert!(std::fs::read_dir(cache).unwrap().next().is_none());
+        }
+        error.to_string()
+    };
+    phase.store(1, Ordering::SeqCst);
+    assert!(cold_error(&cold).contains("MATCH"));
+    phase.store(2, Ordering::SeqCst);
+    let blocked_start = cold.replace(
+        &format!("mixed-port: {mixed}"),
+        &format!("mixed-port: {moved}"),
+    );
+    assert!(cold_error(&blocked_start).contains("bind"));
+
+    let previous_hits = hits.load(Ordering::SeqCst);
+    let cached = Harness::start_file(file.clone());
+    assert_resource_caches(&dir, "old");
+    assert_resource_route(&cached, target.addr, "old", "next");
+    assert_eq!(hits.load(Ordering::SeqCst), previous_hits);
+    drop(cached);
     drop(provider);
     let offline = Harness::start_file(file.clone());
     assert_resource_caches(&dir, "old");
