@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use ring::digest::{digest, SHA256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::PollSender;
 
 use super::{connect_tcp, handshake, tls, BoxStream, DialError, DialSetup, Dialed, Target};
@@ -46,6 +46,7 @@ const HEADER: usize = 7;
 const MAX_FRAME: usize = 0xFF_FF;
 const RECEIVE_BUFFER: usize = MAX_FRAME + 1;
 const WRITE_FRAME: usize = 16 * 1024;
+const REUSED_STREAM_ACK_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn frame(cmd: u8, sid: u32, data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER + data.len());
@@ -152,6 +153,8 @@ struct Session {
     writes: mpsc::Sender<WriteCommand>,
     streams: Mutex<HashMap<u32, Arc<StreamState>>>,
     next_sid: AtomicU32,
+    peer_supports_ack: AtomicBool,
+    pending_open_ack: watch::Sender<Option<(u32, tokio::time::Instant)>>,
     active: AtomicUsize,
     closed: AtomicBool,
     shutdown: tokio::sync::Notify,
@@ -167,6 +170,8 @@ impl Session {
             writes,
             streams: Mutex::new(HashMap::new()),
             next_sid: AtomicU32::new(0),
+            peer_supports_ack: AtomicBool::new(false),
+            pending_open_ack: watch::Sender::new(None),
             active: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             shutdown: tokio::sync::Notify::new(),
@@ -176,6 +181,20 @@ impl Session {
 
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    async fn reused_stream_ack_timeout(&self) -> io::Error {
+        let mut pending = self.pending_open_ack.subscribe();
+        loop {
+            let (_, deadline) = (*pending.wait_for(Option::is_some).await.expect("AnyTLS ACK sender")).unwrap();
+            tokio::select! {
+                biased;
+                _ = pending.changed() => {}
+                _ = tokio::time::sleep_until(deadline) => {
+                    return io::Error::new(io::ErrorKind::TimedOut, "AnyTLS peer did not confirm the reused stream");
+                }
+            }
+        }
     }
 
     /// Stop the receive loop and fail every open stream. Frames already queued
@@ -391,6 +410,7 @@ where
             result.err().unwrap_or_else(writer_closed),
         _ = recv_frames(&mut reader, &session) =>
             io::Error::new(io::ErrorKind::UnexpectedEof, "anytls session closed"),
+        timeout = session.reused_stream_ack_timeout() => timeout,
     };
     session.closed.store(true, Ordering::Release);
     for state in session.streams.lock().expect("anytls streams").values() {
@@ -449,6 +469,14 @@ async fn recv_frames<R: AsyncRead + Unpin>(reader: &mut R, session: &Session) {
                 }
             }
             CMD_SYNACK => {
+                session.pending_open_ack.send_if_modified(|pending| {
+                    if pending.is_some_and(|(expected, _)| expected == sid) {
+                        *pending = None;
+                        true
+                    } else {
+                        false
+                    }
+                });
                 if let Some(state) = state.filter(|_| !data.is_empty()) {
                     state.fail(io::Error::new(
                         io::ErrorKind::ConnectionRefused,
@@ -478,8 +506,15 @@ async fn recv_frames<R: AsyncRead + Unpin>(reader: &mut R, session: &Session) {
                     break;
                 }
             }
-            CMD_SERVER_SETTINGS | CMD_UPDATE_PADDING | CMD_SETTINGS | CMD_WASTE
-            | CMD_HEART_RESPONSE => {}
+            CMD_SERVER_SETTINGS => {
+                if let Some(version) = std::str::from_utf8(&data).ok()
+                    .and_then(|settings| settings.lines().find_map(|line| line.strip_prefix("v=")))
+                    .and_then(|version| version.parse::<u8>().ok())
+                {
+                    session.peer_supports_ack.store(version >= 2, Ordering::Release);
+                }
+            }
+            CMD_UPDATE_PADDING | CMD_SETTINGS | CMD_WASTE | CMD_HEART_RESPONSE => {}
             _ => {}
         }
     }
@@ -811,6 +846,12 @@ async fn open_stream(
         fin_sent: false,
         writer_type: PhantomData,
     };
+    // Leave the stream usable immediately. If a v2 peer does not confirm the
+    // open on a reused carrier, close it without replaying the request.
+    if sid > 1 && stream.session.peer_supports_ack.load(Ordering::Acquire) {
+        let deadline = tokio::time::Instant::now() + REUSED_STREAM_ACK_TIMEOUT;
+        stream.session.pending_open_ack.send_replace(Some((sid, deadline)));
+    }
     if let Err(error) = stream.session.send(opening).await {
         stream.session.close();
         return Err(handshake("anytls", error));
@@ -947,6 +988,33 @@ mod tests {
             .unwrap().unwrap().unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
         session.close();
+        worker.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reused_carrier_expires_only_when_its_v2_open_goes_unacknowledged() {
+        let (session, mut peer, worker) = start_mock_session(1024);
+        let target = Target { host: "example.test".into(), port: 443 };
+        peer.write_all(&frame(CMD_SERVER_SETTINGS, 0, b"v=2")).await.unwrap();
+
+        for sid in [1, 2] {
+            let mut stream = open_stream(session.clone(), &target).await.unwrap();
+            peer.write_all(&frame(CMD_SYNACK, sid, &[])).await.unwrap();
+            peer.write_all(&frame(CMD_PSH, sid, b"x")).await.unwrap();
+            assert_eq!(stream.read_u8().await.unwrap(), b'x');
+            drop(stream);
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            assert!(!session.is_closed());
+        }
+
+        let mut stream = open_stream(session.clone(), &target).await.unwrap();
+        // A late ACK for an earlier stream cannot make this carrier healthy.
+        peer.write_all(&frame(CMD_SYNACK, 2, &[])).await.unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(4), stream.read_u8()).await
+            .expect("unacknowledged reuse must finish within four seconds")
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(session.is_closed());
         worker.await.unwrap();
     }
 
