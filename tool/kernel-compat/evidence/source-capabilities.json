@@ -1847,8 +1847,8 @@
           "tests/desktop_tunnel.rs::dns_hijack_matching_is_exact_or_unspecified",
           "tests/desktop_tunnel.rs::native_dns_mode_appends_the_device_dns_address_to_an_empty_hijack_set",
           "tests/desktop_tunnel.rs::a_listed_dns_target_is_hijacked_and_an_unlisted_one_is_not",
-          "tests/desktop_tunnel.rs::an_unspecified_dns_hijack_entry_answers_any_port_53_target",
-          "tests/desktop_tunnel.rs::a_tcp_dns_query_is_hijacked_only_for_a_matching_target",
+          "tests/desktop_tunnel.rs::udp_dns_hijack_and_named_outbound_answer_on_the_original_address",
+          "tests/desktop_tunnel.rs::tcp_dns_hijack_and_named_outbound_relay_dns_frames",
           "tests/desktop_tunnel.rs::route_plan_follows_pinned_auto_route_and_exclusion",
           "tests/desktop_tunnel.rs::ipv6_false_and_custom_inet6_addresses_change_the_plan",
           "tests/desktop_tunnel.rs::device_address_comes_from_fake_ip_range",
@@ -6816,8 +6816,14 @@
         }
       ],
       "rustMapping": {
-        "status": "unimplemented",
-        "reason": "not recorded by the Rust kernel; treat as unimplemented (T4/T5 scope)"
+        "status": "partial",
+        "reason": "A named DNS adapter relays TCP frames and UDP datagrams from the mixed listener and TUN to the current DNS service without opening the advertised destination. Existing relay connections use the replacement DNS service after reload. Oversized UDP input and malformed packets are dropped. UDP replies respect EDNS and the 2048-byte limit. Disabled DNS and an upstream route back into the same relay yield SERVFAIL. Mixed listener behavior was compared on macOS and TUN was exercised with an in-process device. Physical-device behavior and use as a transport hop for another adapter remain unverified.",
+        "evidence": [
+          "tests/dns.rs::named_dns_outbound_relays_tcp_and_udp_without_contacting_the_destination",
+          "tests/desktop_tunnel.rs::udp_dns_hijack_and_named_outbound_answer_on_the_original_address",
+          "tests/desktop_tunnel.rs::tcp_dns_hijack_and_named_outbound_relay_dns_frames",
+          "tool/kernel-compat/evidence/2026-12-04-named-dns-outbound.json"
+        ]
       }
     },
     {
@@ -14269,8 +14275,8 @@
   },
   "coverage": {
     "mapped": 67,
-    "partial": 40,
-    "unimplemented": 48,
+    "partial": 41,
+    "unimplemented": 47,
     "total": 155,
     "note": "mapped counts only entries the Rust kernel implements and tests observe; partial and unimplemented entries are not compatibility claims."
   }

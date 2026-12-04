@@ -2048,6 +2048,38 @@ async fn forward_datagram(
             crate::groups::Selected::Proxy { proxy, .. } => Some(proxy.clone()),
             _ => None, // decide_udp rejects both REJECT forms.
         };
+        if proxy.as_ref().is_some_and(|proxy| matches!(proxy.protocol, crate::proxies::Protocol::Dns)) {
+            relay.direct = None;
+            relay.proxy = None;
+            if datagram.payload.len() > crate::dns::relay::UDP_LIMIT {
+                return true;
+            }
+            let Ok(slot) = inner.dns_slots.clone().try_acquire_owned() else {
+                inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
+                return true;
+            };
+            let dns = session.current_dns();
+            let replies = udp::ReplySender {
+                inner: inner.clone(), flow: key, id: relay.id, smart: None,
+                epoch: datagram.epoch.clone(), replies: reply_tx.clone(),
+            };
+            inner.spawn(async move {
+                let _slot = slot;
+                if !replies.inner.udp_epoch_current(&datagram.epoch) {
+                    return;
+                }
+                replies.inner.stats.dns_queries.fetch_add(1, Ordering::Relaxed);
+                match crate::dns::relay::answer(dns.as_deref(), &datagram.payload, true).await {
+                    Some(answer) => {
+                        replies.send(udp::ReplySource::verified(datagram.dst), &answer);
+                    }
+                    None => {
+                        replies.inner.stats.dns_failures.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+            return true;
+        }
         if let Some(flow) = crate::smart_udp::UdpFlow::new(session.runtime.groups.clone(), candidate, target.port) {
             let mut flows = inner.udp_flows.lock().unwrap_or_else(|e| e.into_inner());
             let Some(entry) = flows.get_mut(&key).filter(|entry| entry.id == relay.id) else { return false };

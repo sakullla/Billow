@@ -1,0 +1,20 @@
+{
+  "observedAt": "2026-12-04",
+  "platform": "macOS 27.0 arm64",
+  "reference": "Bundled Mihomo v1.19.34",
+  "fixture": "A select group contains a named DNS outbound. A SOCKS5 client sends DNS-over-TCP frames and UDP datagrams to two reachable loopback destinations on nonstandard ports. Each origin is monitored separately. DNS service options provide a hosts answer and a name_error upstream.",
+  "resultsOnBothEngines": {
+    "enabled": { "tcpRcodes": [0, 3], "udpRcode": 0, "queryIdPreserved": true, "udpSourcePreserved": true, "originReceipts": 0 },
+    "disabled": { "tcpRcodes": [2, 2], "udpRcode": 2, "originReceipts": 0 },
+    "laterQueriesOnExistingConnectionsAfterDisablingDns": { "tcpRcodes": [0, 2], "udpRcodes": [0, 2] },
+    "largeUdpResponse": "The client advertised 4096 bytes. Both engines set TC and returned at most 2048 DNS payload bytes.",
+    "malformedUdpRequest": "Both engines dropped the malformed request and answered the next valid query on the same association."
+  },
+  "rustRegressions": [
+    "tests/dns.rs::named_dns_outbound_relays_tcp_and_udp_without_contacting_the_destination",
+    "tests/desktop_tunnel.rs::tcp_dns_hijack_and_named_outbound_relay_dns_frames",
+    "tests/desktop_tunnel.rs::udp_dns_hijack_and_named_outbound_answer_on_the_original_address"
+  ],
+  "otherRustObservations": "The named relay uses the configured Fake-IP pool. An upstream route that selects the same relay returns SERVFAIL with zero receipts at the upstream endpoint. The in-process TUN answers TCP and UDP selected by a rule while dns-hijack is empty.",
+  "limits": "The cross-engine comparison covered the mixed listener on macOS. TUN was tested using an in-process device. The iOS target was compile-checked. Using the DNS adapter as a datagram transport hop for another adapter remains outside this coverage."
+}

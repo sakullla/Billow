@@ -55,6 +55,7 @@ mod cache;
 mod dhcp;
 mod doh;
 mod interface_addresses;
+pub(crate) mod relay;
 mod stream_pool;
 pub(crate) mod system;
 use cache::Resolver;
@@ -4501,12 +4502,22 @@ async fn read_dns_stream<S>(stream: &mut S) -> Result<Vec<u8>, String>
 where
     S: tokio::io::AsyncRead + Unpin,
 {
+    read_dns_stream_with_limit(stream, DNS_MAX_MESSAGE).await
+}
+
+async fn read_dns_stream_with_limit<S>(stream: &mut S, limit: usize) -> Result<Vec<u8>, String>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
     let mut len = [0u8; 2];
     stream
         .read_exact(&mut len)
         .await
         .map_err(|e| format!("read DNS length: {e}"))?;
     let len = u16::from_be_bytes(len) as usize;
+    if len > limit {
+        return Err("DNS frame exceeds the stream limit".into());
+    }
     let mut body = vec![0u8; len];
     stream
         .read_exact(&mut body)

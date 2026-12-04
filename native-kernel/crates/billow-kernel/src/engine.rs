@@ -11,7 +11,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -138,6 +138,7 @@ pub struct Stats {
 #[derive(Default)]
 pub(crate) struct Counters {
     smart_udp_budget: std::sync::OnceLock<PinnedUdpBudget>,
+    udp_dns_slots: OnceLock<Arc<tokio::sync::Semaphore>>,
     pub(crate) accepted: AtomicU64,
     active: AtomicU64,
     completed: AtomicU64,
@@ -422,6 +423,7 @@ impl ProviderRouting {
 #[derive(Clone)]
 pub(crate) struct SessionContext {
     pub(crate) runtime: Arc<RuntimeSnapshot>,
+    live_runtime: Weak<SharedRuntime>,
     pub(crate) limits: Limits,
     pub(crate) counters: Arc<Counters>,
     pub(crate) connections: Arc<ConnectionRegistry>,
@@ -430,6 +432,15 @@ pub(crate) struct SessionContext {
 impl SessionContext {
     pub(crate) fn listen_port(&self) -> u16 {
         self.runtime.listen_port()
+    }
+
+    pub(crate) fn current_dns(&self) -> Option<Arc<DnsService>> {
+        self.live_runtime.upgrade()?.dns()
+    }
+
+    pub(crate) fn dns_provider(&self) -> impl Fn() -> Option<Arc<DnsService>> + Send + 'static {
+        let runtime = self.live_runtime.clone();
+        move || runtime.upgrade()?.dns()
     }
 }
 
@@ -441,6 +452,10 @@ pub(crate) struct SharedRuntime {
 }
 
 impl SharedRuntime {
+    fn dns(&self) -> Option<Arc<DnsService>> {
+        self.current.read().unwrap_or_else(|error| error.into_inner()).dns.clone()
+    }
+
     pub fn snapshot(&self) -> Arc<RuntimeSnapshot> {
         self.current
             .read()
@@ -766,6 +781,7 @@ impl ControlCore {
     fn session_for(&self, runtime: Arc<RuntimeSnapshot>) -> Arc<SessionContext> {
         Arc::new(SessionContext {
             runtime,
+            live_runtime: Arc::downgrade(&self.runtime),
             limits: self.limits,
             counters: self.counters.clone(),
             connections: self.connections.clone(),
@@ -1007,15 +1023,16 @@ impl Kernel {
         let counters = Arc::new(Counters::default());
         let connections = Arc::new(ConnectionRegistry::default());
         let (stop_tx, stop_rx) = watch::channel(false);
-        let context = Arc::new(SessionContext {
-            runtime: runtime.clone(),
-            limits,
-            counters: counters.clone(),
-            connections: connections.clone(),
-        });
         let shared = Arc::new(SharedRuntime {
             current: std::sync::RwLock::new(runtime.clone()),
             scheduler_stop: Mutex::new(Some(scheduler_stop)),
+        });
+        let context = Arc::new(SessionContext {
+            runtime: runtime.clone(),
+            live_runtime: Arc::downgrade(&shared),
+            limits,
+            counters: counters.clone(),
+            connections: connections.clone(),
         });
         runtime.providers.attach_router(
             &runtime, runtime_handle.clone(), scheduler_rx.clone(),
@@ -1965,6 +1982,9 @@ impl DnsRoute for EngineRoute {
                 Selected::Direct => Ok(DnsPacketRoute::Direct),
                 Selected::Proxy { proxy, .. } => {
                     let hops = self.groups()?.proxy_chain(&proxy, NetworkKind::Udp).map_err(io::Error::other)?;
+                    if hops.iter().any(|hop| matches!(hop.protocol, Protocol::Dns)) {
+                        return Ok(DnsPacketRoute::Reject);
+                    }
                     Ok(DnsPacketRoute::Proxy { hops, dns: self.dns()? })
                 }
                 Selected::Reject | Selected::RejectDrop => Ok(DnsPacketRoute::Reject),
@@ -2045,6 +2065,9 @@ impl EngineRoute {
                 }
                 Selected::Proxy { proxy, .. } => {
                     let chain = self.groups()?.proxy_chain(&proxy, NetworkKind::Tcp).map_err(io::Error::other)?;
+                    if chain.iter().any(|hop| matches!(hop.protocol, Protocol::Dns)) {
+                        return Err(io::Error::new(io::ErrorKind::InvalidInput, "DNS upstream route points to the local DNS relay"));
+                    }
                     let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                     let host = match &proxy.protocol {
                         Protocol::Direct | Protocol::Masque(_) | Protocol::Wireguard(_)
@@ -3535,6 +3558,7 @@ async fn serve_udp_associate_inner(
         tokio::sync::mpsc::channel::<outbound::udp::UotEvent>(32);
     let mut uot_map: HashMap<outbound::udp::UotKey, UotEntry> = HashMap::new();
     let mut uot_next_id: u64 = 0;
+    let mut dns_queries: Option<JoinSet<(outbound::Target, Option<Vec<u8>>)>> = None;
     // One datagram buffer for the client, plus one reply buffer per transport
     // that is actually used: a direct-only association never allocates the ss
     // or trojan buffer.
@@ -3713,6 +3737,12 @@ async fn serve_udp_associate_inner(
                     None => {}
                 }
             }
+            reply = async { dns_queries.as_mut().unwrap().join_next().await },
+                if dns_queries.as_ref().is_some_and(|queries| !queries.is_empty()) => {
+                if let (Some(Ok((from, Some(answer)))), Some(peer)) = (reply, client_udp) {
+                    udp.send_reply(&from, &answer, peer, counters).await;
+                }
+            }
             received = udp.recv(&mut client_buf) => {
                 let (packet, source) = match received {
                     Ok(pair) => pair,
@@ -3838,6 +3868,26 @@ async fn serve_udp_associate_inner(
                             Some(proxy.clone())
                         }
                     };
+                    if proxy.as_ref().is_some_and(|proxy| matches!(proxy.protocol, Protocol::Dns)) {
+                        if payload.len() > crate::dns::relay::UDP_LIMIT {
+                            continue;
+                        }
+                        let queries = dns_queries.get_or_insert_with(JoinSet::new);
+                        if queries.len() >= 8 {
+                            continue;
+                        }
+                        let slots = counters.udp_dns_slots.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(64)));
+                        let Ok(slot) = slots.clone().try_acquire_owned() else { continue };
+                        let dns = context.current_dns();
+                        let query = payload.to_vec();
+                        let destination = datagram.target;
+                        counters.bytes_up.fetch_add(query.len() as u64, Ordering::Relaxed);
+                        queries.spawn(async move {
+                            let _slot = slot;
+                            (destination, crate::dns::relay::answer(dns.as_deref(), &query, true).await)
+                        });
+                        continue;
+                    }
                     if let Some((task, _)) = continuation {
                         let same_group = task.flow.candidate().smart.first().zip(candidate.smart.first())
                             .is_some_and(|(original, current)| original.group == current.group);
@@ -5046,6 +5096,7 @@ async fn serve_udp_associate_inner(
 fn other_type(protocol: &crate::proxies::Protocol) -> &'static str {
     match protocol {
         crate::proxies::Protocol::Direct => "direct",
+        crate::proxies::Protocol::Dns => "dns",
         crate::proxies::Protocol::Rematch(_) => "rematch",
         crate::proxies::Protocol::Unavailable(_) => "unavailable",
         crate::proxies::Protocol::Socks5(_) => "socks5",

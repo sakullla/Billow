@@ -214,6 +214,14 @@ pub async fn dial_chain(
     dial_chain_for(chain, target, timeout, tls, TcpDestination::Internal).await
 }
 
+pub(crate) fn dial_dns(provider: impl Fn() -> Option<Arc<crate::dns::DnsService>> + Send + 'static) -> Dialed {
+    Dialed {
+        stream: Box::new(crate::dns::relay::open(provider)),
+        server: SocketAddr::from(([127, 0, 0, 1], 53)),
+        setup: DialSetup::Unknown,
+    }
+}
+
 /// Hosts mapped by the inbound tunnel become IP destinations before the exit
 /// dials. Internal probes and proxy-hop names use the resolver's hosts table.
 #[derive(Clone, Copy)]
@@ -472,6 +480,10 @@ async fn dial_inner(
         Protocol::Direct => {
             refuse_chain(via, "direct")?;
             dial_direct(target, destination).await
+        }
+        Protocol::Dns => {
+            let dns = PROXY_DNS.try_with(Arc::clone).ok();
+            Ok(dial_dns(move || dns.clone()))
         }
         Protocol::Rematch(_) => {
             // An explicit route or a rematch cycle uses the adapter as a

@@ -704,6 +704,13 @@ The built-in `localhost -> 127.0.0.1` exists even without a `hosts` block.
   and include authority and additional sections. UDP replies fit the client's
   advertised EDNS size (512 bytes by default) and set TC when records are
   omitted.
+- **Named DNS outbound**: A proxy with `type: dns` can be selected by a rule
+  or group. It answers TCP DNS frames and UDP datagrams through the current
+  DNS service, including on existing relay connections after a reload.
+  `dns.listen` and TUN `dns-hijack` can be omitted. Replies carry the original
+  transaction ID and UDP target address. UDP answers also observe the
+  2048-byte relay limit. A disabled DNS service or a route that sends a DNS
+  upstream back into the relay returns `SERVFAIL`.
 - **respect-rules** applies rule and mode selection to UDP, TCP, TLS, DoQ
   and HTTPS upstreams, including forced HTTP/3. UDP rules see the original
   upstream name and its bootstrapped IP. Packet relays receive the numeric
@@ -1122,7 +1129,7 @@ is silently reduced:
 | `wireguard`, `openvpn` (residual options) | the protocol halves are implemented (`src/outbound/wireguard.rs`, `src/outbound/openvpn.rs`) and TCP/UDP terminate in the shared smoltcp stack (`src/outbound/l3/`). AmneziaWG, mips/gVisor stack modes, stack DNS and endpoint refresh remain rejected by name; the OpenVPN datapath has no end-to-end server test (`--dev null` only) | **T16** transport; **T35** userspace TCP/UDP stack, multi-peer `allowed-ips` selection and both UDP consumers. WireGuard is verified end to end against the locked device; OpenVPN payload delivery is not claimed |
 | `tailscale`, `zerotier` | the protocol/configuration adapters are implemented in `src/outbound/{tailscale,zerotier}.rs` and verified against controlled peers built from the locked Go modules; the tunnel's TCP/UDP socket layer needs the T6/T7 userspace IP stack and TUN device | **T19 partial**: control/DERP and identity/planet/VL1/VL2 are available to T6/T7/T22/T23; `dial()` names the device gap; registration-only Tailscale prefs and ZeroTier TCP fallback are rejected by name |
 | `easytier` | `src/outbound/easytier.rs` is an LGPL-3.0-or-later translation of the locked EasyTier source: cleartext host/discovery, Noise XX and secure-datagram AES-GCM/ChaCha20; the userspace IP stack/TUN and OSPF/route identity belong to T6/T7 | **T20 partial**: cleartext and secure handshakes/encrypted data verified against the pinned core; distribution must honor LGPL |
-| `direct`, `dns`, `reject`, `rematch` as `proxies` entries | `DIRECT`/`REJECT` are rule actions and `DIRECT`/`REJECT`/`COMPATIBLE` are group members | Named `direct` and `rematch` outbounds are supported. Named `dns` and `reject` adapters still require implementation. |
+| `direct`, `dns`, `reject`, `rematch` as `proxies` entries | `DIRECT`/`REJECT` are rule actions and `DIRECT`/`REJECT`/`COMPATIBLE` are group members | Named `direct`, `dns` and `rematch` outbounds are supported. Named `reject` adapters still require implementation. |
 
 T13 delivered `mieru` in the single-session TCP slice: an independent
 implementation of the published protocol (the module is GPL-3.0, so no mieru

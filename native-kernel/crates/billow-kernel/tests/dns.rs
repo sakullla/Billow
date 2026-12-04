@@ -2182,13 +2182,108 @@ fn dns_query_packet(name: &str, qtype: u16) -> Vec<u8> {
 async fn dns_query_tcp(addr: SocketAddr, name: &str, qtype: u16) -> Vec<u8> {
     let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect dns tcp");
     let query = dns_query_packet(name, qtype);
+    query_dns_stream(&mut stream, &query).await
+}
+
+async fn query_dns_stream(stream: &mut tokio::net::TcpStream, query: &[u8]) -> Vec<u8> {
     stream.write_all(&(query.len() as u16).to_be_bytes()).await.unwrap();
-    stream.write_all(&query).await.unwrap();
+    stream.write_all(query).await.unwrap();
     let mut len = [0u8; 2];
     stream.read_exact(&mut len).await.expect("dns length");
     let mut body = vec![0u8; u16::from_be_bytes(len) as usize];
     stream.read_exact(&mut body).await.expect("dns body");
     body
+}
+
+#[tokio::test]
+async fn named_dns_outbound_relays_tcp_and_udp_without_contacting_the_destination() {
+    async fn socks(inbound: SocketAddr, command: u8, port: u16) -> (tokio::net::TcpStream, SocketAddr) {
+        let mut stream = tokio::net::TcpStream::connect(inbound).await.unwrap();
+        stream.write_all(&[5, 1, 0]).await.unwrap();
+        let mut auth = [0; 2];
+        stream.read_exact(&mut auth).await.unwrap();
+        assert_eq!(auth, [5, 0]);
+        let [hi, lo] = port.to_be_bytes();
+        stream.write_all(&[5, command, 0, 1, 127, 0, 0, 1, hi, lo]).await.unwrap();
+        let mut reply = [0; 10];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[..4], [5, 0, 0, 1]);
+        (stream, SocketAddr::from(([127, 0, 0, 1], u16::from_be_bytes([reply[8], reply[9]]))))
+    }
+
+    let tcp_origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    tcp_origin.set_nonblocking(true).unwrap();
+    let udp_origin = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp_origin.set_nonblocking(true).unwrap();
+    let tcp_port = tcp_origin.local_addr().unwrap().port();
+    let udp_port = udp_origin.local_addr().unwrap().port();
+    let many_addresses: Vec<_> = (1..=240).map(|last| format!("192.0.2.{last}")).collect();
+    let mixed = free_port();
+    let yaml = format!(r#"mixed-port: {mixed}
+hosts:
+  local.relay.test: 192.0.2.42
+  large.relay.test: [{}]
+proxies:
+  - {{name: intercept, type: dns}}
+proxy-groups:
+  - {{name: resolver, type: select, proxies: [intercept]}}
+rules: ['DST-PORT,{tcp_port}/{udp_port},resolver', 'MATCH,REJECT']
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter: ['recursive.relay.test']
+  respect-rules: true
+  nameserver: ['udp://127.0.0.1:{udp_port}']
+  proxy-server-nameserver: ['udp://127.0.0.1:{udp_port}']
+"#, many_addresses.join(", "));
+    let mut kernel = start_kernel(&yaml);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut tcp, _) = socks(kernel.listen_addr(), 1, tcp_port).await;
+        let query = dns_query_packet("local.relay.test", TYPE_A);
+        let reply = query_dns_stream(&mut tcp, &query).await;
+        assert_eq!(&reply[..2], &query[..2]);
+        assert_eq!(first_answer_ip(&reply), Some("192.0.2.42".parse().unwrap()));
+        let fake = dns_query_packet("fake.relay.test", TYPE_A);
+        let reply = query_dns_stream(&mut tcp, &fake).await;
+        assert_eq!(first_answer_ip(&reply), Some("198.18.0.4".parse().unwrap()));
+        // The same connection handles another DNS frame. This query needs an
+        // upstream and that route points back into the relay, so it fails locally.
+        let recursive = dns_query_packet("recursive.relay.test", TYPE_A);
+        let reply = query_dns_stream(&mut tcp, &recursive).await;
+        assert_eq!(reply[3] & 15, 2);
+
+        let (_control, relay) = socks(kernel.listen_addr(), 3, 0).await;
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let [hi, lo] = udp_port.to_be_bytes();
+        let header = [0, 0, 0, 1, 127, 0, 0, 1, hi, lo];
+        let mut query = dns_query_packet("large.relay.test", TYPE_A);
+        query[11] = 1;
+        // EDNS permits 4096 bytes. The DNS outbound still caps the UDP size at 2048.
+        query.extend_from_slice(&[0, 0, 41, 0x10, 0, 0, 0, 0, 0, 0, 0]);
+        udp.send_to(&[header.as_slice(), &query].concat(), relay).await.unwrap();
+        let mut reply = [0; 4096];
+        let (received, _) = udp.recv_from(&mut reply).await.unwrap();
+        assert_eq!(reply[..header.len()], header);
+        let dns = &reply[header.len()..received];
+        assert_eq!(&dns[..2], &query[..2]);
+        assert!(dns.len() <= 2048);
+        assert_ne!(dns[2] & 2, 0);
+
+        kernel.reload(&yaml.replace("  enable: true", "  enable: false")).unwrap();
+        let local = dns_query_packet("local.relay.test", TYPE_A);
+        let reply = query_dns_stream(&mut tcp, &local).await;
+        assert_eq!(reply[3] & 15, 2, "an existing TCP relay uses the replacement DNS service");
+        udp.send_to(&[header.as_slice(), &local].concat(), relay).await.unwrap();
+        let mut reply = [0; 512];
+        let (received, _) = udp.recv_from(&mut reply).await.unwrap();
+        assert!(received >= header.len() + 12);
+        assert_eq!(reply[13] & 15, 2, "an existing UDP association uses the replacement DNS service");
+    }).await.expect("DNS outbound answered each accepted frame or datagram");
+    assert_eq!(tcp_origin.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(udp_origin.recv_from(&mut [0; 512]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    kernel.stop().unwrap();
 }
 
 fn first_answer_ip(message: &[u8]) -> Option<IpAddr> {

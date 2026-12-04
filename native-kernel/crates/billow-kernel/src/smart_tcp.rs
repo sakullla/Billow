@@ -194,6 +194,9 @@ async fn open(
             let hops: Vec<_> = hops.iter().map(Arc::as_ref).collect();
             let dial = outbound::dial_chain_for(&hops, &target, timeout, &session.runtime.tls, outbound::TcpDestination::Client);
             let result = outbound::with_dial_timeout(timeout, async {
+                if matches!(proxy.protocol, crate::proxies::Protocol::Dns) {
+                    return Ok(outbound::dial_dns(session.dns_provider()));
+                }
                 match &session.runtime.dns {
                     Some(dns) => outbound::with_proxy_dns(dns.clone(), dial).await,
                     None => dial.await,

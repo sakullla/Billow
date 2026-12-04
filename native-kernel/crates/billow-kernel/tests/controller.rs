@@ -2507,8 +2507,7 @@ fn config_reload_stall_does_not_freeze_the_control_plane() {
 #[test]
 fn logs_level_is_validated_before_streaming() {
     let harness = Harness::start(&format!(
-        "mixed-port: {}\nexternal-controller: 127.0.0.1:0\nsecret: {SECRET}\nrules:\n  - MATCH,DIRECT\n",
-        free_port()
+        "mixed-port: 0\nexternal-controller: 127.0.0.1:0\nsecret: {SECRET}\nrules:\n  - MATCH,DIRECT\n",
     ));
     for level in ["bogus", "warn", "INFO"] {
         let response = harness.authed("GET", &format!("/logs?level={level}"), "", SECRET);

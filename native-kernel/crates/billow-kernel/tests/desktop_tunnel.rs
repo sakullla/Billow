@@ -368,6 +368,15 @@ fn native_dns_config(upstream: SocketAddr, hijack: &str) -> String {
     )
 }
 
+fn named_dns_config(upstream: SocketAddr) -> String {
+    format!(r#"mixed-port: {}
+dns: {{enable: true, nameserver: ['{upstream}']}}
+tun: {{enable: true, auto-route: false, auto-detect-interface: false, dns-hijack: []}}
+proxies: [{{name: intercept, type: dns}}]
+rules: ['DST-PORT,5353,intercept', 'MATCH,REJECT']
+"#, free_port())
+}
+
 fn start_tunnel_with_config(config: &str, dir: &std::path::Path) -> Tunnel {
     let loaded = load_config(config, "desktop-tunnel").expect("config");
     let addresses = DeviceAddresses::from_config(&loaded.config);
@@ -430,16 +439,23 @@ fn a_listed_dns_target_is_hijacked_and_an_unlisted_one_is_not() {
 }
 
 #[test]
-fn an_unspecified_dns_hijack_entry_answers_any_port_53_target() {
+fn udp_dns_hijack_and_named_outbound_answer_on_the_original_address() {
+    assert_tunnel_udp_dns(false);
+    assert_tunnel_udp_dns(true);
+}
+
+fn assert_tunnel_udp_dns(named: bool) {
     let (upstream, upstream_thread) = dns_upstream();
     let dir = test_dir("dns-hit");
-    let config = dns_config(upstream, "'any:53'");
+    let (config, port) = if named { (named_dns_config(upstream), 5353) }
+        else { (dns_config(upstream, "'any:53'"), 53) };
     let tunnel = start_tunnel_with_config(&config, &dir);
+    let destination = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53));
     let packet = ipstack::build_udp_packet(
         IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2)),
-        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53)),
+        destination,
         40_000,
-        53,
+        port,
         &dns_query(),
         64,
     )
@@ -460,7 +476,8 @@ fn an_unspecified_dns_hijack_entry_answers_any_port_53_target() {
     };
     let parsed = ipstack::parse_ip_packet(&reply).unwrap();
     let udp = ipstack::parse_udp(&parsed).unwrap();
-    assert_eq!(udp.src_port, 53);
+    assert_eq!(udp.src, destination);
+    assert_eq!(udp.src_port, port);
     assert_eq!(udp.dst_port, 40_000);
     assert_eq!(udp.payload[2] & 0x80, 0x80, "QR bit set by the upstream");
     upstream_thread.join().unwrap();
@@ -520,15 +537,23 @@ fn native_dns_mode_appends_the_device_dns_address_to_an_empty_hijack_set() {
 /// narrow `dns-hijack` list plus `dns-mode: native` still matches the device
 /// DNS address (pinned appends tun4+1:53).
 #[test]
-fn a_tcp_dns_query_is_hijacked_only_for_a_matching_target() {
+fn tcp_dns_hijack_and_named_outbound_relay_dns_frames() {
+    assert_tunnel_tcp_dns(false);
+    assert_tunnel_tcp_dns(true);
+}
+
+fn assert_tunnel_tcp_dns(named: bool) {
     let (upstream, upstream_thread) = dns_upstream();
     let dir = test_dir("dns-tcp");
-    let config = native_dns_config(upstream, "'1.1.1.1:53'");
-    let tunnel = start_tunnel_with_config(&config, &dir);
     let device_ip = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2));
-    let target = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2));
+    let (config, target, target_port) = if named {
+        (named_dns_config(upstream), "192.0.2.53".parse().unwrap(), 5353)
+    } else {
+        (native_dns_config(upstream, "'1.1.1.1:53'"), device_ip, 53)
+    };
+    let tunnel = start_tunnel_with_config(&config, &dir);
     let port = 40_000u16;
-    let syn = tcp_packet(device_ip, target, port, 53, 1000, 0, FLAG_SYN, &[]);
+    let syn = tcp_packet(device_ip, target, port, target_port, 1000, 0, FLAG_SYN, &[]);
     tunnel.ingest(&syn);
     let deadline = Instant::now() + Duration::from_secs(5);
     let our_iss = loop {
@@ -550,7 +575,7 @@ fn a_tcp_dns_query_is_hijacked_only_for_a_matching_target() {
         device_ip,
         target,
         port,
-        53,
+        target_port,
         1001,
         our_iss.wrapping_add(1),
         FLAG_ACK | FLAG_PSH,
@@ -572,7 +597,9 @@ fn a_tcp_dns_query_is_hijacked_only_for_a_matching_target() {
     };
     assert_eq!(u16::from_be_bytes([reply[0], reply[1]]) as usize, reply.len() - 2);
     upstream_thread.join().unwrap();
-    assert!(tunnel.stats().dns_queries >= 1);
+    if !named {
+        assert!(tunnel.stats().dns_queries >= 1);
+    }
     tunnel.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }

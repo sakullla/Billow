@@ -275,7 +275,7 @@ pub(super) struct ReplySource {
 }
 
 impl ReplySource {
-    fn verified(address: SocketAddr) -> Self {
+    pub(super) fn verified(address: SocketAddr) -> Self {
         Self {
             address,
             proxy_peer: None,
@@ -373,7 +373,7 @@ impl ReplySender {
 
     /// A full device queue is a local drop. An actual upstream reply still
     /// rules out a black hole even when the device cannot consume it.
-    fn send(&self, source: ReplySource, payload: &[u8]) -> bool {
+    pub(super) fn send(&self, source: ReplySource, payload: &[u8]) -> bool {
         let path = ReplyPath {
             flow: self.flow,
             id: self.id,
