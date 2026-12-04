@@ -1,6 +1,5 @@
 use std::future::Future;
 use std::io::{self, Read, Write};
-use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -9,15 +8,14 @@ use tokio::sync::watch;
 
 use super::{Transfer, Url};
 use crate::config::{Action, Config};
-use crate::groups::GroupRegistry;
+use crate::engine::ProviderRouting;
 use crate::outbound::{self, BoxStream};
 
 #[derive(Debug)]
-pub(super) struct Router {
-    pub(super) config: Arc<Config>,
-    pub(super) groups: Weak<GroupRegistry>,
-    pub(super) handle: Handle,
-    pub(super) stop: watch::Receiver<bool>,
+pub(crate) struct Router {
+    routing: ProviderRouting,
+    handle: Handle,
+    stop: watch::Receiver<bool>,
 }
 
 pub(super) fn action(config: &Config, name: &str) -> Option<Action> {
@@ -48,24 +46,24 @@ pub(super) fn blocking<T: Send>(
 }
 
 impl Router {
+    pub(crate) fn new(runtime: &crate::engine::RuntimeSnapshot, handle: Handle, stop: watch::Receiver<bool>) -> Self {
+        Self { routing: runtime.provider_routing(), handle, stop }
+    }
+
     pub(super) fn connect(
         &self,
-        proxy: &str,
+        proxy: Option<&str>,
         url: &Url,
         tls: &outbound::tls::ClientTls,
         transfer: Option<&Transfer>,
     ) -> Result<RoutedStream, String> {
-        let action = action(&self.config, proxy)
-            .ok_or_else(|| format!("provider route '{proxy}' not found"))?;
-        let groups = self
-            .groups
-            .upgrade()
-            .ok_or_else(|| "provider route stopped".to_owned())?;
+        let action = proxy.map(|proxy| action(&self.routing.config, proxy)
+            .ok_or_else(|| format!("provider route '{proxy}' not found"))).transpose()?;
         let mut stop = self.stop.clone();
         let mut cancel = transfer.map(Transfer::subscribe);
         let dial = async {
-            let stream = groups
-                .connect_provider(action, &url.host, url.port)
+            let stream = self.routing
+                .connect(action, &url.host, url.port)
                 .await
                 .map_err(io::Error::other)?;
             if url.https {
@@ -79,7 +77,7 @@ impl Router {
         let stream = self
             .handle
             .block_on(operation(&mut stop, &mut cancel, dial))
-            .map_err(|error| format!("connect provider via '{proxy}': {error}"))?;
+            .map_err(|error| format!("connect provider via {}: {error}", proxy.unwrap_or("routing rules")))?;
         Ok(RoutedStream {
             stream,
             handle: self.handle.clone(),

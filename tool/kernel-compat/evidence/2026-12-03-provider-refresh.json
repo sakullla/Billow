@@ -147,7 +147,24 @@
       "tests/resources.rs::periodic_refresh_recovers_from_empty_start_and_preserves_unchanged_generation",
       "tests/resources.rs::provider_download_uses_the_live_group_for_startup_and_updates"
     ],
-    "limits": "The network probe routes both subscriptions directly. For established profiles, the reference can also select an unnamed download's outbound via the active rules. Rust uses its direct HTTP transport if no provider proxy is set."
+    "scope": "The conditional-request probe routed both subscriptions directly. Subscription routing was compared separately."
+  },
+  "downloadRouting": {
+    "observedAt": "2026-12-04",
+    "platform": "macOS arm64",
+    "reference": "Bundled Mihomo v1.19.34",
+    "scenario": "Run both engines with two recording HTTP CONNECT peers and a reachable loopback origin. Cold start with an empty cache, switch the select group, reject a manual update, then patch the running mode and mixed port.",
+    "observedOnBoth": {
+      "implicitProxy": "The INNER rule selected peer A at cold start and peer B after switching the group. Direct mode then sent the request to the origin.",
+      "explicitProxy": "The named select group took precedence over the INNER rejection rule and over direct mode.",
+      "rejectedUpdate": "Neither recording peer nor the reachable origin received a request. The controller still reported the last accepted provider node."
+    },
+    "rustRegressions": [
+      "tests/resources.rs::provider_download_uses_the_live_group_for_startup_and_updates",
+      "tests/resources.rs::overdue_http_cache_serves_while_refreshing_and_cancels_on_reload_or_stop",
+      "tests/controller.rs::late_provider_updates_cannot_overwrite_reloaded_caches"
+    ],
+    "limits": "The policy used before installation reads local files, cached HTTP providers and inline data. Ordering between two uncached subscriptions still differs when one needs the other's downloaded data to select a route."
   },
   "t24": {
     "observedAt": "2026-12-03T07:17:57.586Z",

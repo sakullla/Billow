@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use billow_kernel::{Action, InType, Kernel, Limits, NetworkKind, Target};
+use billow_kernel::{Action, InType, Kernel, KernelOptions, Limits, NetworkKind, Target};
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -591,6 +591,11 @@ fn http_gzip_proxy_provider_load_and_update_keep_the_last_valid_snapshot() {
 
 #[test]
 fn provider_download_uses_the_live_group_for_startup_and_updates() {
+    verify_provider_download_route(false);
+    verify_provider_download_route(true);
+}
+
+fn verify_provider_download_route(named: bool) {
     fn read_head(stream: &mut TcpStream) -> String {
         let mut buf = Vec::new();
         let mut byte = [0; 1];
@@ -663,6 +668,8 @@ fn provider_download_uses_the_live_group_for_startup_and_updates() {
         port
     });
     let [a, b] = listeners;
+    let route = if named { ", proxy: Download" } else { "" };
+    let inner = if named { "REJECT" } else { "Download" };
     let yaml = format!(r#"
 mixed-port: 0
 global-ua: route-agent
@@ -672,24 +679,27 @@ proxies:
 proxy-groups:
   - {{name: Download, type: select, proxies: [RouteA, RouteB, REJECT]}}
 rule-providers:
-  remote: {{type: http, url: 'http://subscription.invalid/rules', path: rules.yaml, proxy: Download, interval: 1, behavior: domain}}
+  remote: {{type: http, url: 'http://subscription.invalid/rules', path: rules.yaml{route}, interval: 1, behavior: domain}}
 proxy-providers:
-  sub: {{type: http, url: 'http://subscription.invalid/nodes', path: nodes.yaml, proxy: Download, header: {{'user-agent': [node-client]}}}}
-rules: ['RULE-SET,remote,REJECT', 'MATCH,DIRECT']
+  sub: {{type: http, url: 'http://subscription.invalid/nodes', path: nodes.yaml{route}, header: {{'user-agent': [node-client]}}}}
+rules: ['IN-TYPE,INNER,{inner}', 'RULE-SET,remote,REJECT', 'MATCH,DIRECT']
 "#);
     let loaded = billow_kernel::load_config(&yaml, "routed.yaml").unwrap();
     Kernel::check_config(&loaded, None, dir.clone(), Limits::default()).unwrap();
     assert!(requests.try_recv().is_err(), "preflight must stay offline");
     assert!(!dir.join("nodes.yaml").exists());
 
-    let (kernel, _) = Kernel::start_with_dir(&loaded, None, dir.clone(), Limits::default()).unwrap();
+    let options = KernelOptions { cache_dir: Some(dir.clone()), ..KernelOptions::default() };
+    let (kernel, _) = Kernel::start_with_options(&loaded, None, dir.clone(), Limits::default(), &options).unwrap();
     let mut initial = [requests.recv_timeout(Duration::from_secs(5)).unwrap(), requests.recv_timeout(Duration::from_secs(5)).unwrap()];
     initial.sort();
     assert_eq!(initial, [("a", "GET /node-list HTTP/1.1".into()), ("a", "GET /rules HTTP/1.1".into())]);
     let providers = kernel.providers();
     let nodes = providers.proxy_provider("sub").unwrap();
     let until = std::time::Instant::now() + Duration::from_secs(4);
-    while nodes.snapshot().generation == 1 || domain_eval(&kernel, "a.example") != Action::Reject {
+    while nodes.snapshot().proxies.first().is_none_or(|node| node.name != "a")
+        || domain_eval(&kernel, "a.example") != Action::Reject
+    {
         assert!(std::time::Instant::now() < until, "initial provider data not published");
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -718,9 +728,19 @@ rules: ['RULE-SET,remote,REJECT', 'MATCH,DIRECT']
     assert_eq!(nodes.snapshot().generation, generation);
     assert_eq!(std::fs::read(dir.join("nodes.yaml")).unwrap(), b"socks5://127.0.0.1:1080#b\n");
 
-    let with_stalled_provider = yaml.replace("rules: ['RULE-SET", concat!(
+    if !named {
+        kernel.select_group("Download", "RouteB").unwrap();
+        let reloaded = yaml.replace("path: nodes.yaml", "path: reloaded-nodes.yaml");
+        kernel.reload(&reloaded).unwrap();
+        assert_eq!(std::fs::read(dir.join("reloaded-nodes.yaml")).unwrap(), b"socks5://127.0.0.1:1080#b\n");
+        drop(kernel);
+        std::fs::remove_dir_all(dir).unwrap();
+        return;
+    }
+
+    let with_stalled_provider = yaml.replace("rules: ['IN-TYPE", concat!(
         "  stalled: {type: http, url: 'http://subscription.invalid/stall', path: stall.yaml, proxy: RouteB}\n",
-        "rules: ['RULE-SET",
+        "rules: ['IN-TYPE",
     ));
     let wait_for_stall = || loop {
         let (_, request) = requests.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -811,7 +831,7 @@ fn classical_provider_responses(responses: Vec<String>) -> (SocketAddr, JoinHand
 fn cached_classical_provider(addr: SocketAddr, extra: &str, cache: Option<&str>) -> String {
     let path = cache.map_or_else(String::new, |path| format!("    path: {path}\n"));
     format!(
-        "mixed-port: {}\n{extra}rule-providers:\n  remote:\n    type: http\n    behavior: classical\n    format: yaml\n    url: http://{addr}/rules.yaml\n{path}    interval: 3600\nrules: ['RULE-SET,remote,DIRECT', 'MATCH,REJECT']\n",
+        "mixed-port: {}\n{extra}rule-providers:\n  remote:\n    type: http\n    behavior: classical\n    format: yaml\n    url: http://{addr}/rules.yaml\n{path}    interval: 3600\nrules: ['IN-TYPE,INNER,DIRECT', 'RULE-SET,remote,DIRECT', 'MATCH,REJECT']\n",
         free_port()
     )
 }

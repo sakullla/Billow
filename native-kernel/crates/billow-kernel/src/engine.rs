@@ -11,7 +11,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -35,7 +35,7 @@ use crate::process::{FindProcessMode, LiveProcessMode, Owner, OwnerObservation};
 use crate::rules::{MatchInput, MatchStep, RuleMatch, RuleSet, Target};
 use crate::smart_udp::{TftpRequest, UdpFlow};
 
-use crate::provider::{Preparation, ReloadCaches};
+use crate::provider::{BootstrapRouter, Preparation, ReloadCaches, Router};
 
 mod forward_udp;
 
@@ -312,6 +312,12 @@ struct PreparedReload {
     base_cache_revision: u64,
 }
 
+struct StartupDownloads<'a> {
+    handle: &'a tokio::runtime::Handle,
+    stop: watch::Receiver<bool>,
+    previous: Option<&'a GroupRegistry>,
+}
+
 impl RuntimeSnapshot {
     fn skip_inbound_auth(&self, entry: &ExtraInbound, address: IpAddr) -> bool {
         if entry.auth.is_some() {
@@ -352,6 +358,58 @@ impl RuntimeSnapshot {
 
     pub fn listen_port(&self) -> u16 {
         self.config.listen.port()
+    }
+
+    pub(crate) fn provider_routing(&self) -> ProviderRouting {
+        ProviderRouting {
+            config: self.config.clone(),
+            mode: self.mode.clone(),
+            hosts: Arc::downgrade(&self.hosts),
+            groups: Arc::downgrade(&self.groups),
+            rules: Arc::downgrade(&self.rules),
+            dns: self.dns.as_ref().map(Arc::downgrade),
+        }
+    }
+}
+
+/// The provider registry also belongs to the groups and rule set. A download
+/// must not keep its owning profile alive after that profile is retired.
+#[derive(Debug)]
+pub(crate) struct ProviderRouting {
+    pub(crate) config: Arc<Config>,
+    mode: Arc<AtomicU8>,
+    hosts: std::sync::Weak<HostsTable>,
+    groups: std::sync::Weak<GroupRegistry>,
+    rules: std::sync::Weak<RuleSet>,
+    dns: Option<std::sync::Weak<DnsService>>,
+}
+
+impl ProviderRouting {
+    pub(crate) async fn connect(&self, action: Option<Action>, host: &str, port: u16) -> Result<outbound::BoxStream, String> {
+        let groups = self.groups.upgrade().ok_or("provider route stopped")?;
+        let hosts = self.hosts.upgrade().ok_or("provider route stopped")?;
+        let dns = self.dns.as_ref().and_then(std::sync::Weak::upgrade);
+        let (host, ip) = prepare_destination(dns.as_deref(), &hosts, host, None)?;
+        let mut target = Target::new(&host, ip)
+            .with_port(port).with_network(NetworkKind::Tcp).with_inbound(0, InType::Inner)
+            .with_process(Some("mihomo"), None);
+        let plan = if let Some(action) = action {
+            groups.resolve_dial_plan(action, &target, true, false)
+        } else {
+            let rules = self.rules.upgrade().ok_or("provider route stopped")?;
+            let policy = RuleDialPolicy {
+                process_mode: FindProcessMode::Off,
+                config: &self.config, mode: current_mode(&self.mode), groups: &groups,
+                rules: &rules, hosts: &hosts, dns: dns.as_ref(),
+            };
+            policy.evaluate(&mut target, None).await.1
+        }.map_err(|error| error.to_string())?;
+        let host = if target.host.is_empty() {
+            target.ip.map(|ip| ip.to_string()).ok_or("provider destination is missing")?
+        } else {
+            target.host
+        };
+        groups.connect_provider(plan.primary.selected, &host, port).await
     }
 }
 
@@ -539,7 +597,15 @@ impl ControlCore {
 
     /// Validate `yaml` against the live generation and build a replacement.
     fn build_reload(&self, loaded: &LoadedConfig) -> Result<PreparedReload, StartError> {
-        let current = self.runtime.snapshot();
+        let (current, handle, stop) = {
+            let _guard = self.reload_lock.lock().unwrap_or_else(|error| error.into_inner());
+            let handle = self.runtime_handle.lock().unwrap_or_else(|error| error.into_inner()).clone()
+                .ok_or_else(|| StartError::Limits("listener runtime has stopped".into()))?;
+            let stop = self.runtime.scheduler_stop.lock().unwrap_or_else(|error| error.into_inner())
+                .as_ref().map(watch::Sender::subscribe)
+                .ok_or_else(|| StartError::Limits("listener runtime has stopped".into()))?;
+            (self.runtime.snapshot(), handle, stop)
+        };
         if !loaded.config.controller.same_local_listeners(&current.config.controller) {
             return Err(StartError::Config(ConfigError::Unsupported(
                 "external-controller-unix and external-controller-pipe cannot change on reload; restart the kernel"
@@ -557,6 +623,7 @@ impl ControlCore {
             self.limits,
             &self.options,
             Preparation::Reload,
+            Some(StartupDownloads { handle: &handle, stop, previous: Some(&current.groups) }),
         )?;
         Ok(PreparedReload { next, caches, base_providers, base_cache_revision })
     }
@@ -624,7 +691,7 @@ impl ControlCore {
         self.log_bus.set_output_level(crate::logging::LogLevel::from_config(&next.config));
         let (scheduler_stop, scheduler_rx) = watch::channel(false);
         next.providers.attach_router(
-            next.config.clone(), &next.groups, handle.clone(), scheduler_rx.clone(),
+            &next, handle.clone(), scheduler_rx.clone(),
         );
         let old = self.runtime.replace(next.clone());
         installed_caches.commit();
@@ -898,6 +965,7 @@ impl Kernel {
             limits,
             &KernelOptions::default(),
             Preparation::Check,
+            None,
         )?;
         Ok(())
     }
@@ -910,19 +978,34 @@ impl Kernel {
         limits: Limits,
         options: &KernelOptions,
     ) -> Result<(Kernel, Vec<String>), StartError> {
-        let (runtime, warnings, caches) = build_runtime(
+        let supervisor_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("billow-kernel")
+            .enable_all()
+            .build()
+            .map_err(|error| StartError::Limits(format!("supervisor runtime: {error}")))?;
+        let runtime_handle = supervisor_runtime.handle().clone();
+        let (scheduler_stop, scheduler_rx) = watch::channel(false);
+        let built = build_runtime(
             loaded,
             &geodata_dir,
             &base_dir,
             limits,
             options,
             Preparation::Start,
-        )?;
+            Some(StartupDownloads { handle: &runtime_handle, stop: scheduler_rx.clone(), previous: None }),
+        );
+        let (runtime, warnings, caches) = match built {
+            Ok(built) => built,
+            Err(error) => {
+                supervisor_runtime.shutdown_background();
+                return Err(error);
+            }
+        };
         let config = runtime.config.clone();
         let counters = Arc::new(Counters::default());
         let connections = Arc::new(ConnectionRegistry::default());
         let (stop_tx, stop_rx) = watch::channel(false);
-        let (scheduler_stop, scheduler_rx) = watch::channel(false);
         let context = Arc::new(SessionContext {
             runtime: runtime.clone(),
             limits,
@@ -933,15 +1016,8 @@ impl Kernel {
             current: std::sync::RwLock::new(runtime.clone()),
             scheduler_stop: Mutex::new(Some(scheduler_stop)),
         });
-        let supervisor_runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("billow-kernel")
-            .enable_all()
-            .build()
-            .map_err(|error| StartError::Limits(format!("supervisor runtime: {error}")))?;
-        let runtime_handle = supervisor_runtime.handle().clone();
         runtime.providers.attach_router(
-            config.clone(), &runtime.groups, runtime_handle.clone(), scheduler_rx.clone(),
+            &runtime, runtime_handle.clone(), scheduler_rx.clone(),
         );
         let bound = {
             let _runtime = runtime_handle.enter();
@@ -1286,6 +1362,7 @@ fn build_runtime(
     limits: Limits,
     options: &KernelOptions,
     mode: Preparation,
+    downloads: Option<StartupDownloads<'_>>,
 ) -> Result<(Arc<RuntimeSnapshot>, Vec<String>, ReloadCaches), StartError> {
     validate_limits(&limits)?;
     let config = Arc::new(loaded.config.clone());
@@ -1298,15 +1375,43 @@ fn build_runtime(
 
     // 1. Read every provider vehicle. The payloads decide which geodata files
     //    are needed (a classical provider may use GEOSITE/GEOIP).
-    let (prepared, mut caches) = crate::provider::prepare_for(&config, base_dir, &tls, mode)?;
+    // Only build the pre-install routing policy when a provider really needs
+    // the network. Keep it alive for those fetches and release it before
+    // compiling the final rules and groups. Its files are never committed.
+    let provisional = OnceLock::new();
+    let router = || -> Result<&Router, String> {
+        let downloads = downloads.as_ref().ok_or("provider route is not running")?;
+        let route = provisional.get_or_init(|| {
+            let (bootstrap, _, caches) = build_runtime(
+                loaded, geodata_dir, base_dir, limits, options, Preparation::Bootstrap, None,
+            ).map_err(|error| error.to_string())?;
+            if let Some(previous) = downloads.previous {
+                bootstrap.groups.inherit_selections(previous);
+            }
+            let router = Router::new(&bootstrap, downloads.handle.clone(), downloads.stop.clone());
+            Ok::<_, String>((router, bootstrap, caches))
+        });
+        route.as_ref().map(|(router, ..)| router).map_err(Clone::clone)
+    };
+    let router = downloads.is_some().then_some(&router as &BootstrapRouter<'_>);
+    let (prepared, mut caches) = crate::provider::prepare_for(&config, base_dir, &tls, mode, router)?;
     warnings.extend(prepared.warnings.iter().cloned());
     let requirements = prepared.requirements.clone();
+    // Reuse the local GEO data if the downloaded rules require the same data.
+    // Newly downloaded GEO files still need to be staged by the final policy.
+    let bootstrap_geodata = provisional.into_inner().and_then(Result::ok).and_then(|(_, bootstrap, staged)| {
+        let geodata = &bootstrap.providers.geodata;
+        (!staged.changes_files() && geodata.requirements() == requirements).then(|| geodata.snapshot())
+    });
     // 2. Load only the referenced geodata. A missing file is a named error.
     let geodata = if requirements.geosite_keys.is_empty()
         && !requirements.geoip
         && !requirements.asn
     {
         Arc::new(crate::geodata::Geodata::default())
+    } else if let Some(geodata) = bootstrap_geodata {
+        caches.uses_cache = true;
+        geodata
     } else {
         let dir = geodata_dir.as_ref().ok_or_else(|| {
             StartError::Config(ConfigError::Unsupported(
@@ -1969,16 +2074,22 @@ pub(crate) async fn pre_handle_destination(
     host: &str,
     ip: Option<IpAddr>,
 ) -> Result<(String, Option<IpAddr>), String> {
+    prepare_destination(context.runtime.dns.as_deref(), &context.runtime.hosts, host, ip)
+}
+
+fn prepare_destination(
+    dns: Option<&DnsService>, hosts: &HostsTable, host: &str, ip: Option<IpAddr>,
+) -> Result<(String, Option<IpAddr>), String> {
     // Pinned `fixMetadata`: an IP literal in `Host` becomes `DstIP` and the
     // host string is cleared before `preHandleMetadata` runs.
     let (host, ip) = match host.parse::<IpAddr>() {
         Ok(literal) => (String::new(), Some(literal)),
         Err(_) => (host.to_string(), ip),
     };
-    match &context.runtime.dns {
+    match dns {
         Some(dns) => dns.pre_handle(&host, ip),
         None => {
-            if let Some((HostValue::Domain(domain), _)) = context.runtime.hosts.search(&host, true) {
+            if let Some((HostValue::Domain(domain), _)) = hosts.search(&host, true) {
                 Ok((domain, ip))
             } else {
                 Ok((host, ip))

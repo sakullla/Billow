@@ -24,6 +24,7 @@ mod route;
 use files::Source;
 use refresh::{Kind, Refresh, Stamp, Trigger};
 pub(crate) use refresh::Transfer;
+pub(crate) use route::Router;
 
 use self::cache_io::{InstalledCaches, StagedCache, write_http_cache};
 
@@ -171,15 +172,12 @@ impl RuleProviders {
 
     pub(crate) fn attach_router(
         &self,
-        config: Arc<Config>,
-        groups: &Arc<crate::groups::GroupRegistry>,
+        runtime: &crate::engine::RuntimeSnapshot,
         handle: tokio::runtime::Handle,
         stop: tokio::sync::watch::Receiver<bool>,
     ) {
-        if self.slots.values().any(|slot| named_route(&slot.config.vehicle, slot.config.proxy.as_deref()).is_some())
-            || self.proxy_slots.values().any(|slot| named_route(&slot.config.vehicle, slot.config.proxy.as_deref()).is_some())
-        {
-            let _ = self.router.set(route::Router { config, groups: Arc::downgrade(groups), handle, stop });
+        if self.refreshes.values().any(|refresh| matches!(refresh.trigger, Trigger::Http(_))) {
+            let _ = self.router.set(Router::new(runtime, handle, stop));
         }
     }
 
@@ -248,9 +246,7 @@ impl RuleProviders {
         }
         let downloaded = read_rule_payload(
             &slot.config,
-            &self.base_dir,
-            &self.tls,
-            &self.http,
+            ProviderReader::new(&self.base_dir, &self.tls, &self.http),
             &mut Vec::new(),
             false,
             preload,
@@ -379,7 +375,7 @@ impl RuleProviders {
             });
         }
         let (proxies, download) =
-            read_proxy_payload(&slot.config, &self.base_dir, &self.tls, &self.http, false, &mut Vec::new(), preload)?;
+            read_proxy_payload(&slot.config, ProviderReader::new(&self.base_dir, &self.tls, &self.http), false, &mut Vec::new(), preload)?;
         let refresh = self.refreshes.get(&(Kind::Proxy, name.to_owned()));
         let stamp = refresh.and_then(|_| download.as_ref().map(Stamp::from_payload));
         let mut commit = self.lock_commits();
@@ -441,7 +437,7 @@ pub fn prepare(
     base_dir: &Path,
     tls: &Arc<ClientTls>,
 ) -> Result<PreparedProviders, ConfigError> {
-    prepare_for(config, base_dir, tls, Preparation::Start).map(|(prepared, _)| prepared)
+    prepare_for(config, base_dir, tls, Preparation::Start, None).map(|(prepared, _)| prepared)
 }
 
 #[derive(Default)]
@@ -475,13 +471,32 @@ pub(crate) enum Preparation {
     Start,
     Reload,
     Check,
+    /// Compile the cached and inline policy for requests before installation.
+    Bootstrap,
 }
 
-pub(crate) fn prepare_for(
-    config: &Config,
-    base_dir: &Path,
-    tls: &Arc<ClientTls>,
+pub(crate) type BootstrapRouter<'a> = dyn Fn() -> Result<&'a Router, String> + Sync + 'a;
+
+#[derive(Clone, Copy)]
+struct ProviderReader<'a> {
+    base_dir: &'a Path,
+    tls: &'a Arc<ClientTls>,
+    http: &'a ResourceHttp,
+    router: Option<&'a BootstrapRouter<'a>>,
+}
+
+impl<'a> ProviderReader<'a> {
+    fn new(base_dir: &'a Path, tls: &'a Arc<ClientTls>, http: &'a ResourceHttp) -> Self {
+        Self { base_dir, tls, http, router: None }
+    }
+}
+
+pub(crate) fn prepare_for<'a>(
+    config: &'a Config,
+    base_dir: &'a Path,
+    tls: &'a Arc<ClientTls>,
     mode: Preparation,
+    router: Option<&'a BootstrapRouter<'a>>,
 ) -> Result<(PreparedProviders, ReloadCaches), ConfigError> {
     let mut prepared = PreparedProviders {
         egress: crate::outbound::EgressDefaults::new(config),
@@ -516,9 +531,10 @@ pub(crate) fn prepare_for(
     let mut completed = BTreeMap::new();
     let mut caches = ReloadCaches::default();
     let egress = &prepared.egress;
+    let reader = ProviderReader { router, ..ProviderReader::new(base_dir, tls, &config.resource_http) };
     // Packet Tunnel has a separate memory budget. Bound simultaneous MRS
     // decompression and YAML parsing buffers during extension startup.
-    if mode != Preparation::Check && parallel.len() > 1 {
+    if matches!(mode, Preparation::Start | Preparation::Reload) && parallel.len() > 1 {
         let concurrency = if cfg!(target_os = "ios") { 2 } else { 4 };
         let next = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|scope| {
@@ -526,7 +542,7 @@ pub(crate) fn prepare_for(
                 scope.spawn(|| {
                     let mut results = Vec::new();
                     while let Some(index) = parallel.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                        let result = egress.in_thread(|| inputs[*index].read(base_dir, tls, &config.resource_http, mode));
+                        let result = egress.in_thread(|| inputs[*index].read(reader, mode));
                         results.push((*index, result));
                     }
                     results
@@ -542,7 +558,7 @@ pub(crate) fn prepare_for(
     }
     for (index, input) in inputs.into_iter().enumerate() {
         let LoadedProvider { data: payload, warnings, cache, refresh } = completed.remove(&index)
-            .unwrap_or_else(|| egress.in_thread(|| input.read(base_dir, tls, &config.resource_http, mode)))?;
+            .unwrap_or_else(|| egress.in_thread(|| input.read(reader, mode)))?;
         if let Some((key, refresh)) = refresh {
             prepared.refreshes.insert(key, refresh);
         }
@@ -607,11 +623,10 @@ impl<'a> ProviderInput<'a> {
 
     fn read(
         self,
-        base_dir: &Path,
-        tls: &Arc<ClientTls>,
-        http: &ResourceHttp,
+        reader: ProviderReader<'_>,
         mode: Preparation,
     ) -> Result<LoadedProvider, ConfigError> {
+        let base_dir = reader.base_dir;
         let (kind, name, vehicle, interval, headers, limit) = match self {
             Self::Rule(p) => (Kind::Rule, &p.name, &p.vehicle, p.interval, &p.header, p.size_limit),
             Self::Proxy(p) => (Kind::Proxy, &p.name, &p.vehicle, p.interval, &p.header, p.size_limit),
@@ -619,9 +634,9 @@ impl<'a> ProviderInput<'a> {
         let interval = interval.filter(|ttl| !ttl.is_zero() && matches!(vehicle, ProviderVehicle::Http { .. }));
         let mut warnings = Vec::new();
         let mut read = |preload, fallback| match self {
-            Self::Rule(p) => read_rule_payload(p, base_dir, tls, http, &mut warnings, fallback, preload)
+            Self::Rule(p) => read_rule_payload(p, reader, &mut warnings, fallback, preload)
                 .map(|raw| (ProviderData::Rule(raw.payload), raw.pending_cache)),
-            Self::Proxy(p) => read_proxy_payload(p, base_dir, tls, http, fallback, &mut warnings, preload)
+            Self::Proxy(p) => read_proxy_payload(p, reader, fallback, &mut warnings, preload)
                 .map(|(nodes, download)| (ProviderData::Proxy(nodes), download)),
         };
         let (data, download, refresh) = if let ProviderVehicle::File { path } = vehicle {
@@ -644,38 +659,30 @@ impl<'a> ProviderInput<'a> {
             let deferred = Source::Failed("HTTP fetch deferred until start".into());
             let (data, _) = read(Some(deferred), true)?;
             (data, None, None)
-        } else if let (ProviderVehicle::Http { url, path }, Some(_)) = (vehicle, self.route()) {
-            // Named routes may depend on installed groups and provider members.
-            // Compile local data first, then let the active generation fetch over its route.
-            let cache = http_cache_path(base_dir, url, path.as_deref(), headers)
-                .map_err(ConfigError::Unsupported)?;
-            let cached = read_cached(&cache, limit)
-                .map(|bytes| read(Some(Source::Body(VehiclePayload::cached(bytes, cache))), false));
+        } else if let ProviderVehicle::Http { url, path } = vehicle {
+            // Named routes can depend on installed group members. The
+            // temporary policy also reads only local data to avoid recursion.
+            let deferred = mode == Preparation::Bootstrap || self.route().is_some();
+            // A reload without a timer validates the remote replacement.
+            let cached = if deferred || mode == Preparation::Start || interval.is_some() {
+                let cache = http_cache_path(base_dir, url, path.as_deref(), headers)
+                    .map_err(ConfigError::Unsupported)?;
+                read_cached(&cache, limit).map(|bytes| read(Some(Source::Body(VehiclePayload::cached(bytes, cache))), false))
+            } else {
+                None
+            };
             let (data, download) = match cached {
                 Some(Ok(loaded)) => loaded,
-                _ => read(Some(Source::Failed("waiting for the configured provider route".into())), true)?,
-            };
-            let stamp = download.as_ref().map(Stamp::from_payload);
-            let refresh = Refresh::new(Trigger::Http(Some(interval.unwrap_or_default())), stamp);
-            (data, download, Some(refresh))
-        } else {
-            // On cold start, use the cache even without a refresh timer. A
-            // configured timer can refresh an expired cache after startup.
-            let cached = match vehicle {
-                ProviderVehicle::Http { url, path } if mode == Preparation::Start || interval.is_some() => {
-                    let cache = http_cache_path(base_dir, url, path.as_deref(), headers)
-                        .map_err(ConfigError::Unsupported)?;
-                    read_cached(&cache, limit).map(|bytes| VehiclePayload::cached(bytes, cache))
-                }
-                _ => None,
-            };
-            let (data, download) = match cached {
-                Some(cache) => read(Some(Source::Body(cache)), false).or_else(|_| read(None, false))?,
+                _ if deferred => read(Some(Source::Failed("waiting for the configured provider route".into())), true)?,
+                Some(Err(_)) => read(None, false)?,
                 None => read(None, true)?,
             };
-            let refresh = matches!(vehicle, ProviderVehicle::Http { .. })
-                .then(|| Refresh::new(Trigger::Http(interval), download.as_ref().map(Stamp::from_payload)));
-            (data, download, refresh)
+            let interval = if deferred { Some(interval.unwrap_or_default()) } else { interval };
+            let stamp = download.as_ref().map(Stamp::from_payload);
+            (data, download, Some(Refresh::new(Trigger::Http(interval), stamp)))
+        } else {
+            let (data, download) = read(None, true)?;
+            (data, download, None)
         };
         let refresh = refresh.map(|value| ((kind, name.clone()), value));
         let cache = match download {
@@ -1004,9 +1011,7 @@ impl RulePayloadRead {
 
 fn read_rule_payload(
     provider: &RuleProviderConfig,
-    base_dir: &Path,
-    tls: &Arc<ClientTls>,
-    http: &ResourceHttp,
+    reader: ProviderReader<'_>,
     warnings: &mut Vec<String>,
     allow_fallback: bool,
     preload: Option<Source>,
@@ -1022,7 +1027,7 @@ fn read_rule_payload(
     }
     // A path outside the root is a configuration error, not a reason to use
     // the payload fallback: pinned `ParseRuleProvider` rejects it up front.
-    validate_vehicle_path(&provider.name, "rule-provider", &provider.vehicle, base_dir)?;
+    validate_vehicle_path(&provider.name, "rule-provider", &provider.vehicle, reader.base_dir)?;
     let preload = if let Some(Source::Indexable(mut file, identity)) = preload {
         if let Some(indexed) = domain_index::index_file(&mut file, provider.format).map_err(|error|
             ConfigError::Unsupported(format!("rule-provider '{}' could not build its domain index: {error}", provider.name)))? {
@@ -1047,9 +1052,7 @@ fn read_rule_payload(
         &provider.vehicle,
         provider.header.as_slice(),
         provider.size_limit,
-        base_dir,
-        tls,
-        http,
+        reader,
         Fetch::for_load(allow_fallback, provider.interval),
     ), |source| source.bytes(provider.size_limit)) {
         Ok(bytes) => bytes,
@@ -1173,9 +1176,7 @@ fn parse_rule_payload_bytes(
 
 fn read_proxy_payload(
     provider: &ProxyProviderConfig,
-    base_dir: &Path,
-    tls: &Arc<ClientTls>,
-    http: &ResourceHttp,
+    reader: ProviderReader<'_>,
     allow_fallback: bool,
     warnings: &mut Vec<String>,
     preload: Option<Source>,
@@ -1187,15 +1188,13 @@ fn read_proxy_payload(
     let (raw, share_links) = if matches!(provider.vehicle, ProviderVehicle::Inline) {
         (serde_yaml::Value::Sequence(provider.payload.clone()), false)
     } else {
-        validate_vehicle_path(&provider.name, "proxy-provider", &provider.vehicle, base_dir)?;
+        validate_vehicle_path(&provider.name, "proxy-provider", &provider.vehicle, reader.base_dir)?;
         let missing_file = matches!(preload, Some(Source::Missing(_)));
         match preload.map_or_else(|| read_vehicle(
             &provider.vehicle,
             &provider.header,
             provider.size_limit,
-            base_dir,
-            tls,
-            http,
+            reader,
             Fetch::for_load(allow_fallback, provider.interval),
         ), |source| source.bytes(provider.size_limit)) {
             Ok(payload) => {
@@ -1533,11 +1532,10 @@ fn read_vehicle(
     vehicle: &ProviderVehicle,
     headers: &[(String, String)],
     size_limit: Option<u64>,
-    base_dir: &Path,
-    tls: &Arc<ClientTls>,
-    http: &ResourceHttp,
+    reader: ProviderReader<'_>,
     fetch: Fetch,
 ) -> Result<VehiclePayload, String> {
+    let ProviderReader { base_dir, tls, http, router } = reader;
     match vehicle {
         ProviderVehicle::Inline => Err("inline providers carry their payload in the YAML".to_string()),
         ProviderVehicle::File { path } => {
@@ -1560,10 +1558,15 @@ fn read_vehicle(
                     }
                 }
             }
-            let request = ResourceRequest {
-                headers, tls, size_limit, user_agent: &http.user_agent, transfer: None, route: None, force_full: false,
+            let download = || {
+                let route = router.map(|get| get().map(|route| (route, None))).transpose()?;
+                let request = ResourceRequest {
+                    headers, tls, size_limit, user_agent: &http.user_agent, transfer: None, route, force_full: false,
+                };
+                download_http(&request, url, &cache, path.is_none(), base_dir, http.etag, None)
             };
-            match download_http(&request, url, &cache, path.is_none(), base_dir, http.etag, None) {
+            let result = if router.is_some() { route::blocking(download) } else { download() };
+            match result {
                 Ok(HttpDownload::Body(body)) => Ok(body),
                 Ok(HttpDownload::NotModified) => unreachable!("initial fetch does not send a validator"),
                 Err(error) => {
@@ -1587,7 +1590,7 @@ enum HttpDownload {
 fn download_http(request: &ResourceRequest<'_>, url: &str, cache: &Path, generated: bool,
     base_dir: &Path, etag_enabled: bool, accepted: Option<[u8; 32]>) -> Result<HttpDownload, String> {
     let metadata = etag_enabled.then(|| etag::Cache::new(base_dir, cache, url, request.headers,
-        effective_user_agent(request.headers, request.user_agent), request.route.map(|(_, name)| name)));
+        effective_user_agent(request.headers, request.user_agent), request.route.and_then(|(_, name)| name)));
     let validator = metadata.as_ref().zip(accepted).and_then(|(metadata, digest)| metadata.read(&digest));
     let mut bytes = Vec::new();
     let entity = match request.get(url, validator.as_ref(), &mut bytes)? {
@@ -1717,7 +1720,7 @@ struct ResourceRequest<'a> {
     size_limit: Option<u64>,
     user_agent: &'a str,
     transfer: Option<&'a Transfer>,
-    route: Option<(&'a route::Router, &'a str)>,
+    route: Option<(&'a route::Router, Option<&'a str>)>,
     force_full: bool,
 }
 
@@ -2088,13 +2091,14 @@ mod http_cache_tests {
         let tls = Arc::new(ClientTls::new(&[]));
         let interval = Some(Duration::from_secs(60));
         let http = ResourceHttp::default();
-        let payload = || read_vehicle(&vehicle, &[], None, &directory, &tls, &http, Fetch::Initial(interval));
+        let reader = ProviderReader::new(&directory, &tls, &http);
+        let payload = || read_vehicle(&vehicle, &[], None, reader, Fetch::Initial(interval));
         let first = payload().unwrap();
         assert_eq!(first.bytes, b"cache");
         first.save(GeneratedCachePolicy::BestEffort).unwrap();
         server.join().unwrap();
         assert_eq!(payload().unwrap().bytes, b"cache");
-        assert!(read_vehicle(&vehicle, &[], None, &directory, &tls, &http, Fetch::Update).is_err());
+        assert!(read_vehicle(&vehicle, &[], None, reader, Fetch::Update).is_err());
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -2118,7 +2122,7 @@ mod http_cache_tests {
         let config = crate::config::load_config(&yaml, "test").unwrap().config;
         let tls = Arc::new(ClientTls::new(&[]));
         let read = |allow_cache| {
-            read_rule_payload(&config.rule_providers[0], &directory, &tls, &config.resource_http, &mut Vec::new(), allow_cache, None)?
+            read_rule_payload(&config.rule_providers[0], ProviderReader::new(&directory, &tls, &config.resource_http), &mut Vec::new(), allow_cache, None)?
                 .save_cache("test", GeneratedCachePolicy::BestEffort)
         };
         let original = read(false).unwrap();

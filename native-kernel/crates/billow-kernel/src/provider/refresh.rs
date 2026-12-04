@@ -251,10 +251,11 @@ impl RuleProviders {
         let ProviderVehicle::Http { url, path } = vehicle else {
             unreachable!("only HTTP providers have an HTTP refresh entry")
         };
-        let route = named_route(vehicle, proxy).map(|proxy| {
-            self.router.get().map(|router| (router, proxy))
-                .ok_or_else(|| ConfigError::Unsupported("provider route is not running".into()))
-        }).transpose()?;
+        let proxy = named_route(vehicle, proxy);
+        let route = self.router.get().map(|router| (router, proxy));
+        if route.is_none() && proxy.is_some() {
+            return Err(ConfigError::Unsupported("provider route is not running".into()));
+        }
         let cache = http_cache_path(&self.base_dir, url, path.as_deref(), headers)
             .map_err(ConfigError::Unsupported)?;
         let old = refresh.stamp();

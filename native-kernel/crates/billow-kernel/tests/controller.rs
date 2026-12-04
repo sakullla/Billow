@@ -936,7 +936,7 @@ proxy-providers:
     url: http://{nodes}/nodes
     path: cache/nodes.yaml
     interval: 0
-rules: [ 'RULE-SET,sample,DIRECT', 'MATCH,REJECT' ]
+rules: [ 'IN-TYPE,INNER,DIRECT', 'RULE-SET,sample,DIRECT', 'MATCH,REJECT' ]
 "#)
 }
 
@@ -1168,7 +1168,7 @@ fn late_provider_updates_cannot_overwrite_reloaded_caches() {
         release_nodes.send(()).unwrap();
         for response in [rule_update.join().unwrap(), proxy_update.join().unwrap()] {
             assert_eq!(response.status, 503, "{}", response.body);
-            assert!(response.body.contains("provider generation changed"), "{}", response.body);
+            assert!(response.body.contains("provider route stopped"), "{}", response.body);
         }
     });
     assert_resource_caches(&dir, "next");

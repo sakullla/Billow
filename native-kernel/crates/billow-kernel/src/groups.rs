@@ -479,15 +479,11 @@ impl GroupRegistry {
     }
 
     pub(crate) async fn connect_provider(
-        &self, action: Action, host: &str, port: u16,
+        &self, selected: Selected, host: &str, port: u16,
     ) -> Result<outbound::BoxStream, String> {
-        let target = crate::rules::Target::new(host, host.parse().ok())
-            .with_port(port).with_inbound(0, crate::config::InType::Inner);
-        let plan = self.resolve_dial_plan(action, &target, true, false)
-            .map_err(|error| error.to_string())?;
         let destination = outbound::Target { host: host.to_owned(), port };
         let dial = async {
-            let dialed = match plan.primary.selected {
+            let dialed = match selected {
                 Selected::Direct => outbound::dial_direct(&destination, outbound::TcpDestination::Internal).await,
                 Selected::Proxy { proxy, .. } => {
                     let chain = self.proxy_chain(&proxy, crate::config::NetworkKind::Tcp)

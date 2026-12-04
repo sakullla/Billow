@@ -440,11 +440,14 @@ inline nodes. `dialer-proxy: ''` clears the node's hop. `override-expr` and
 `use` and latency probes. Failed provider updates preserve the previous
 snapshot.
 
-Both provider types accept `proxy` on HTTP sources. On startup the engine uses
-the local cache or inline fallback while the configured outbound or group
-becomes available. The first fetch, scheduled refresh and manual update use
-the group's current selection. Reload and stop cancel transfers owned by the
-retired generation.
+HTTP rule and node subscriptions without `proxy` follow the current routing
+mode and rules as `IN-TYPE,INNER` traffic. An explicit `proxy` takes precedence
+and uses the configured outbound or the group's current selection. On startup,
+explicit routes use the local cache or inline fallback until the active
+generation can fetch them. The policy for a default-route fetch during startup
+or reload can use local files, caches and inline providers. Dependencies on
+other uncached subscriptions may need a later refresh. Reload and stop cancel
+transfers owned by the retired generation.
 
 HTTP rule and node providers start from a usable local cache even when no
 refresh interval is set. A failed candidate startup or reload leaves the
