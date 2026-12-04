@@ -140,9 +140,14 @@ async fn pass_markers_continue_the_correct_rule_list() {
             Action::Reject,
         ),
     ];
+    // Exercise ordering through the production domain index as well as the
+    // rules that require the ordered scan.
+    let nonmatching: String = (0..64)
+        .map(|index| format!("  - DOMAIN,placeholder-{index}.invalid,REJECT\n"))
+        .collect();
     for (branches, entries, expected_label, expected_action) in cases {
         let document = format!(
-            "{}proxy-groups:\n  - {{name: PassSwitch, type: select, proxies: [PASS]}}\n  - {{name: RuleSwitch, type: select, proxies: [PASS-RULE]}}\nsub-rules:\n{branches}",
+            "{}{nonmatching}proxy-groups:\n  - {{name: PassSwitch, type: select, proxies: [PASS]}}\n  - {{name: RuleSwitch, type: select, proxies: [PASS-RULE]}}\nsub-rules:\n{branches}",
             config_for(&entries),
         );
         let (running, _) = Running::start(&document, standard_limits());

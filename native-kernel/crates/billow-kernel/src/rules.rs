@@ -6,7 +6,7 @@
 //! target is the outbound, `SUB-RULE` lets the named list choose it, and a
 //! configuration without `MATCH` falls through to DIRECT.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{hash_map::Entry, BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
 
@@ -353,8 +353,10 @@ pub struct RuleSet {
 /// complex rule that might match or require DNS before the first domain hit.
 #[derive(Debug, Default)]
 struct DomainRuleIndex {
-    exact: HashMap<String, Vec<usize>>,
-    suffix: HashMap<String, Vec<usize>>,
+    exact: HashMap<Box<str>, usize>,
+    suffix: HashMap<Box<str>, usize>,
+    /// Only duplicate names need a list. Its key is the first rule position.
+    repeats: HashMap<usize, Vec<usize>>,
     other: Vec<usize>,
 }
 
@@ -368,21 +370,30 @@ impl DomainRuleIndex {
         }
         let mut index = Self::default();
         for (position, rule) in rules.iter().enumerate() {
-            match &rule.matcher {
-                CompiledMatcher::Domain(name) => {
-                    index.exact.entry(name.clone()).or_default().push(position);
+            let (map, name) = match &rule.matcher {
+                CompiledMatcher::Domain(name) => (&mut index.exact, name),
+                CompiledMatcher::DomainSuffix(name) => (&mut index.suffix, name),
+                _ => {
+                    index.other.push(position);
+                    continue;
                 }
-                CompiledMatcher::DomainSuffix(name) => {
-                    index.suffix.entry(name.clone()).or_default().push(position);
+            };
+            match map.entry(name.as_str().into()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(position);
                 }
-                _ => index.other.push(position),
+                Entry::Occupied(entry) => index.repeats.entry(*entry.get()).or_default().push(position),
             }
         }
         Some(index)
     }
 
     fn first_match(&self, host: &str, start: usize) -> Option<usize> {
-        let next = |positions: &Vec<usize>| {
+        let next = |&first: &usize| {
+            if first >= start {
+                return Some(first);
+            }
+            let positions = self.repeats.get(&first)?;
             positions.get(positions.partition_point(|position| *position < start)).copied()
         };
         let exact = self.exact.get(host).and_then(next);
