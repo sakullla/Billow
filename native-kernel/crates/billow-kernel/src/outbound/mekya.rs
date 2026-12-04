@@ -58,16 +58,18 @@ fn base64url(bytes: &[u8]) -> String {
 }
 
 fn default_url(server: &str, port: u16) -> String {
-    if server.parse::<std::net::IpAddr>().is_ok() {
-        format!("https://{server}:{port}/")
-    } else {
-        format!("https://{server}:{port}/")
-    }
+    let authority = match server.parse::<std::net::IpAddr>() {
+        Ok(ip) => std::net::SocketAddr::new(ip, port).to_string(),
+        Err(_) => format!("{server}:{port}"),
+    };
+    format!("https://{authority}/")
 }
 
 fn uri_for(url: &str, server: &str, port: u16) -> io::Result<Uri> {
     let url = if url.is_empty() {
         default_url(server, port)
+    } else if url.starts_with("//") {
+        format!("https:{url}")
     } else {
         url.to_string()
     };
@@ -434,5 +436,10 @@ mod tests {
     #[test]
     fn default_url_keeps_the_configured_port() {
         assert_eq!(default_url("127.0.0.1", 443), "https://127.0.0.1:443/");
+        let ipv6 = uri_for("", "::1", 8443).unwrap();
+        assert_eq!(ipv6.authority().unwrap().as_str(), "[::1]:8443");
+        assert_eq!(ipv6.path(), "/");
+        let custom = uri_for("//peer.example:8443/mekya", "::1", 443).unwrap();
+        assert_eq!(custom, "https://peer.example:8443/mekya");
     }
 }

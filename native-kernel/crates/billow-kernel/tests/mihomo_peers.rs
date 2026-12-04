@@ -2746,17 +2746,19 @@ fn vmess_over_mkcp_reaches_the_receiving_side_through_mihomo() {
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
 #[test]
 fn vmess_over_mekya_reaches_the_receiving_side_through_mihomo() {
-    let port = free_port();
+    let reserved = std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).unwrap();
+    let port = reserved.local_addr().unwrap().port();
+    drop(reserved);
     let listeners = listener(
         "vmess",
         port,
         &format!(
             ", users: [{{username: u, uuid: {UUID}, alterId: 0}}], certificate: CERT, private-key: KEY, mekya-config: {{enable: true, max-write-duration-ms: 20}}"
         ),
-    );
+    ).replace("listen: 127.0.0.1", "listen: '::1'");
     with_quic_peer_rule("vmess-mekya", &listeners, "MATCH,DIRECT", |_, _| {
         let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: vmess, server: 127.0.0.1, port: {port}, uuid: {UUID}, alterId: 0, cipher: auto, tls: true, skip-cert-verify: true, network: mekya, mekya-opts: {{url: \"https://127.0.0.1:{port}/\"}}}}\n"
+            "  - {{name: p0, type: vmess, server: '::1', port: {port}, uuid: {UUID}, alterId: 0, cipher: auto, tls: true, skip-cert-verify: true, network: mekya}}\n"
         ));
         const TRANSFER_SIZE: usize = 96 * 1024 + 1;
         let echo = common::bind_loopback();

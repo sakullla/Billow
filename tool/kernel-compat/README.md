@@ -504,7 +504,9 @@ covers VLESS and VMess HTTP/1.1 and HTTP/2, VMess TCP, mKCP and Mekya, and
 records Mekya's idle carrier teardown. Mekya now sends uploads independently
 from staggered receive polls, so the peer can return KCP packets while the
 client is still uploading. The comparison records the exact TCP and UDP bytes
-received, including 96 KiB and 1 MiB echo requests through Reality.
+received, including 96 KiB and 1 MiB echo requests through Reality. The TLS
+peer regression also verifies a 96 KiB transfer to an IPv6 Mekya listener
+using the URL inferred from the server address and port.
 
 Setting `reality-opts.support-x25519mlkem768: true` offers both the hybrid and
 classical shares. The [hybrid comparison](evidence/2026-12-05-reality-hybrid.json)
