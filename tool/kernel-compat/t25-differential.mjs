@@ -17,6 +17,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import http from 'node:http'
 import https from 'node:https'
+import http2 from 'node:http2'
 import net from 'node:net'
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
@@ -163,6 +164,50 @@ function fetchTls(port, method, path, headers = {}, body = null) {
     },
     body
   )
+}
+
+async function probeTlsHttp2(port, auth) {
+  const session = http2.connect(`https://localhost:${port}`, {
+    rejectUnauthorized: false,
+    lookup: (_host, options, callback) => {
+      if (options.all) callback(null, [{ address: '127.0.0.1', family: 4 }])
+      else callback(null, '127.0.0.1', 4)
+    },
+  })
+  session.on('error', () => {})
+  const timer = setTimeout(() => session.destroy(new Error('HTTP/2 probe timed out')), 7000)
+  async function request(path, headers, firstLine = false) {
+    const stream = session.request({ ':path': path, ...headers })
+    let status
+    stream.on('response', (response) => { status = response[':status'] })
+    let body = ''
+    stream.setEncoding('utf8')
+    for await (const chunk of stream) {
+      body += chunk
+      if (firstLine && body.includes('\n')) break
+    }
+    return { status, body }
+  }
+  try {
+    const [version, unauthorized, traffic] = await Promise.all([
+      request('/version', auth),
+      request('/version', {}),
+      request('/traffic', auth, true),
+    ])
+    const first = JSON.parse(traffic.body.split('\n')[0])
+    return {
+      protocol: session.alpnProtocol,
+      version: version.status,
+      unauthorized: unauthorized.status,
+      traffic: traffic.status,
+      trafficCounters: ['up', 'down', 'upTotal', 'downTotal'].every((key) => Number.isFinite(first[key])),
+    }
+  } catch (error) {
+    return { protocol: session.alpnProtocol, error: String(error) }
+  } finally {
+    clearTimeout(timer)
+    session.destroy()
+  }
 }
 
 async function firstStreamLine(port, path, headers) {
@@ -907,6 +952,18 @@ async function main() {
         equal: leftNoAuth.status === rightNoAuth.status,
         mihomo: { status: leftNoAuth.status },
         rust: { status: rightNoAuth.status },
+      })
+      const [leftH2, rightH2] = await Promise.all([
+        probeTlsHttp2(engines.mihomo.tlsPort, auth),
+        probeTlsHttp2(engines.rust.tlsPort, auth),
+      ])
+      results.push({
+        id: 'tls-controller-http2',
+        equal: [leftH2, rightH2].every((result) => result.protocol === 'h2'
+          && result.version === 200 && result.unauthorized === 401
+          && result.traffic === 200 && result.trafficCounters),
+        mihomo: leftH2,
+        rust: rightH2,
       })
     }
 

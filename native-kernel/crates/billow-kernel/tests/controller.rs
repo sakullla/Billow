@@ -2387,11 +2387,8 @@ fn pem_block(pem: &str) -> String {
         .join("\n")
 }
 
-/// `curl -k https://127.0.0.1:PORT/version` offers `h2,http/1.1`. The Rust
-/// listener only speaks HTTP/1.1, so ALPN must settle on `http/1.1` instead of
-/// selecting h2 (which a client then reads as missing SETTINGS).
 #[test]
-fn tls_controller_serves_http11_and_applies_client_auth_on_reload() {
+fn tls_controller_negotiates_both_protocols_and_reloads_client_auth() {
     #[derive(Debug)]
     struct NoVerify(Arc<rustls::crypto::CryptoProvider>);
 
@@ -2443,11 +2440,13 @@ fn tls_controller_serves_http11_and_applies_client_auth_on_reload() {
     }
 
     let profile = |client_auth: &str| format!(
-        "external-controller-tls: 127.0.0.1:0\nsecret: {SECRET}\ntls:\n  certificate: |\n{}\n  private-key: |\n{}\n{client_auth}",
+        "external-controller-tls: 127.0.0.1:0\nsecret: {SECRET}\nexternal-ui: ui\ntls:\n  certificate: |\n{}\n  private-key: |\n{}\n{client_auth}",
         pem_block(TLS_CERT_PEM), pem_block(TLS_KEY_PEM)
     );
     let base = std::env::temp_dir().join(format!("billow-controller-tls-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir(&base).unwrap();
+    std::fs::create_dir_all(base.join("ui")).unwrap();
+    let asset = vec![b'x'; 96 * 1024];
+    std::fs::write(base.join("ui").join("large.js"), &asset).unwrap();
     let ca_pem = include_str!("data/controller-client-ca.pem");
     std::fs::write(base.join("client-ca.pem"), ca_pem).unwrap();
     let (mut kernel, _) =
@@ -2456,19 +2455,22 @@ fn tls_controller_serves_http11_and_applies_client_auth_on_reload() {
     let (_, tls, _) = kernel.controller_addrs();
     let addr = tls.expect("TLS controller listener");
 
-    let connect = |certificate: Option<&str>, secret: &str| -> std::io::Result<u16> {
+    let client_config = |certificate: Option<&str>| {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions().unwrap().dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerify(provider)));
-        let mut config = if let Some(pem) = certificate {
+        if let Some(pem) = certificate {
             let certs = rustls_pemfile::certs(&mut pem.as_bytes()).collect::<Result<_, _>>().unwrap();
             let key = rustls_pemfile::private_key(&mut TLS_KEY_PEM.as_bytes()).unwrap().unwrap();
             builder.with_client_auth_cert(certs, key).unwrap()
         } else {
             builder.with_no_client_auth()
-        };
-        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        }
+    };
+    let connect = |certificate: Option<&str>, secret: &str| -> std::io::Result<u16> {
+        let mut config = client_config(certificate);
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
         let conn = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
         let tcp = TcpStream::connect(addr)?;
@@ -2518,6 +2520,54 @@ fn tls_controller_serves_http11_and_applies_client_auth_on_reload() {
     assert!(kernel.reload(&profile("  client-auth-type: require-and-verify\n")).is_err());
     assert!(connect(None, SECRET).is_err());
     assert_eq!(connect(Some(trusted), SECRET).unwrap(), 200);
+
+    let mut config = client_config(Some(trusted));
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+            let tls = connector.connect(name, socket).await.unwrap();
+            assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+            let (mut client, connection) = h2::client::handshake(tls).await.unwrap();
+            let driver = tokio::spawn(connection);
+            let request = |path: &str| http::Request::builder().uri(format!("https://localhost{path}"));
+            let auth = format!("Bearer {SECRET}");
+            let logs = request("/logs?level=error").header("authorization", &auth).body(()).unwrap();
+            let (logs, mut log_sender) = client.send_request(logs, true).unwrap();
+            let mut logs = logs.await.unwrap().into_body();
+
+            let request_ui = request("/ui/large.js").body(()).unwrap();
+            let (response, _) = client.send_request(request_ui, true).unwrap();
+            let unauthorized = request("/version").body(()).unwrap();
+            let (unauthorized, _) = client.send_request(unauthorized, true).unwrap();
+            let mut response = response.await.unwrap();
+            assert_eq!(response.version(), http::Version::HTTP_2);
+            assert_eq!(response.headers()["vary"], "Origin");
+            assert_eq!(unauthorized.await.unwrap().status(), 401);
+            let mut actual = Vec::new();
+            while let Some(chunk) = response.body_mut().data().await {
+                let chunk = chunk.unwrap();
+                actual.extend_from_slice(&chunk);
+                response.body_mut().flow_control().release_capacity(chunk.len()).unwrap();
+            }
+            assert_eq!(actual, asset);
+
+            kernel.log_bus().publish("error", "packet tunnel disconnected");
+            let record = logs.data().await.unwrap().unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&record).unwrap()["payload"], "packet tunnel disconnected");
+            log_sender.send_reset(h2::Reason::CANCEL);
+            drop(logs);
+            let patch = request("/configs").method("PATCH").header("authorization", &auth).body(()).unwrap();
+            let (updated, mut request_body) = client.send_request(patch, false).unwrap();
+            request_body.send_data(bytes::Bytes::from_static(b"{\"log-level\":"), false).unwrap();
+            request_body.send_data(bytes::Bytes::from_static(b"\"warning\"}"), true).unwrap();
+            assert_eq!(updated.await.unwrap().status(), 204);
+            driver.abort();
+        }).await.expect("HTTP/2 controller request stalled");
+    });
     kernel.stop().unwrap();
     std::fs::remove_dir_all(base).unwrap();
 }

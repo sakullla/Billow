@@ -384,10 +384,11 @@
       "source": "config/config.go:428",
       "nested": null,
       "rustMapping": {
-        "status": "partial",
-        "reason": "TLS listener using the top-level server identity and optional client certificate authentication. Billow serves HTTP/1.1. Mihomo also serves HTTP/2.",
+        "status": "implemented",
+        "reason": "Negotiates HTTP/2 and HTTP/1.1 with ALPN using the top-level server identity and client certificate policy. Both use the same controller routes and authentication. HTTP/2 multiplexes REST and NDJSON streams.",
         "evidence": [
-          "tests/controller.rs::tls_controller_serves_http11_and_applies_client_auth_on_reload",
+          "tests/controller.rs::tls_controller_negotiates_both_protocols_and_reloads_client_auth",
+          "tool/kernel-compat/evidence/2026-12-04-controller-http2.json",
           "tool/kernel-compat/t25-differential.mjs"
         ]
       }
@@ -2467,7 +2468,7 @@
         "reason": "Inline PEM entries in tls.custom-certifactes extend client trust. The Rust custom-cert input also accepts PEM files. tls.certificate and tls.private-key configure the controller identity. tls.client-auth-type supports request, require-any, verify-if-given and require-and-verify. tls.client-auth-cert accepts inline PEM or a safe profile path. The server-side ECH key is still unsupported.",
         "evidence": [
           "tests/config.rs::tls_roots_are_loaded_and_unknown_tls_keys_fail",
-          "tests/controller.rs::tls_controller_serves_http11_and_applies_client_auth_on_reload",
+          "tests/controller.rs::tls_controller_negotiates_both_protocols_and_reloads_client_auth",
           "tool/kernel-compat/evidence/2026-12-03-encrypted-dns.json",
           "tool/kernel-compat/t25-differential.mjs"
         ]
@@ -14352,8 +14353,8 @@
     "note": "rustMapping on each entry comes from that file; partial entries name the options they reject, unimplemented entries are rejected at load time and are never compatible."
   },
   "coverage": {
-    "mapped": 71,
-    "partial": 53,
+    "mapped": 72,
+    "partial": 52,
     "unimplemented": 31,
     "total": 155,
     "note": "mapped counts only entries the Rust kernel implements and tests observe; partial and unimplemented entries are not compatibility claims."

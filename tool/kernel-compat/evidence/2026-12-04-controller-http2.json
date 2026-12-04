@@ -1,0 +1,35 @@
+{
+  "host": "macOS arm64",
+  "probe": "tool/kernel-compat/t25-differential.mjs",
+  "case": "tls-controller-http2",
+  "scenario": "On one TLS connection offering HTTP/2, concurrently query the authenticated version, the version without credentials, and the first authenticated traffic record.",
+  "reference": {
+    "version": "Mihomo v1.19.34",
+    "sha256": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+    "protocol": "h2",
+    "versionStatus": 200,
+    "unauthorizedStatus": 401,
+    "trafficStatus": 200,
+    "trafficCounters": true
+  },
+  "before": {
+    "version": "Billow Rust 0.1.17 for macOS arm64",
+    "sha256": "6c1c418c6fcfdae048ac77d5d1bb8940496e5037863e0cdf4020af43ccd8c10f",
+    "error": "TLS alert: no application protocol"
+  },
+  "after": {
+    "build": "locked local debug CLI",
+    "sha256": "97cb76c4033daa64c1b6bc26a92593b6931f00c512588696ec678c553aa50d3e",
+    "protocol": "h2",
+    "versionStatus": 200,
+    "unauthorizedStatus": 401,
+    "trafficStatus": 200,
+    "trafficCounters": true
+  },
+  "comparisons": {
+    "beforePassed": 51,
+    "afterPassed": 52,
+    "total": 52
+  },
+  "regression": "tests/controller.rs::tls_controller_negotiates_both_protocols_and_reloads_client_auth"
+}

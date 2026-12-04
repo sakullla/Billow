@@ -2,8 +2,8 @@
 //! Billow consumes, with the pinned response shapes and status codes.
 //!
 //! The server speaks HTTP/1.1 over TCP (`external-controller`), a Unix socket
-//! (`external-controller-unix`) and TLS (`external-controller-tls`, using the
-//! top-level `tls.certificate`/`tls.private-key`). Authentication, CORS,
+//! (`external-controller-unix`). The TLS listener negotiates HTTP/2 or HTTP/1.1
+//! using the top-level `tls.certificate`/`tls.private-key`. Authentication, CORS,
 //! streaming (`/logs`, `/traffic`, `/memory`) and WebSocket upgrades follow
 //! the pinned `hub/route` handlers. A reload swaps the live runtime generation
 //! (see `engine::ControlCore`); the previous one is released by its last
@@ -25,11 +25,12 @@ use tokio::sync::broadcast;
 
 use crate::config::{Action, ControllerConfig, NetworkKind, ProviderVehicle};
 use crate::engine::{
-    rule_payload_text, rule_type_name, ControlCore, Kernel, OpenConnection, VERSION,
+    rule_payload_text, rule_type_name, ControlCore, Counters, Kernel, OpenConnection, Stats, VERSION,
 };
 use crate::proxies::Proxy;
 use crate::rules::Target;
 
+mod http2;
 #[cfg(windows)]
 mod pipe;
 mod storage;
@@ -68,6 +69,7 @@ impl Controller {
         let state = Arc::new(ControlState {
             core: core.clone(),
             ui_update: std::sync::Mutex::new(()),
+            h2_request_bytes: tokio::sync::Semaphore::new(MAX_REQUEST_BODY_BYTES),
             storage: Arc::new(storage::Storage::load(
                 core.options.cache_dir.as_ref().map(|dir| dir.join("controller-storage.json")),
             )),
@@ -162,7 +164,10 @@ struct ControlState {
     core: Arc<ControlCore>,
     ui_update: std::sync::Mutex<()>,
     storage: Arc<storage::Storage>,
+    h2_request_bytes: tokio::sync::Semaphore,
 }
+
+const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 fn bind_tcp(spec: &str, routing_mark: isize) -> io::Result<std::net::TcpListener> {
     use std::net::ToSocketAddrs;
@@ -269,12 +274,7 @@ fn build_tls_config(
         .with_single_cert(certs, private_key)
     {
         Ok(mut server) => {
-            // This listener speaks HTTP/1.1 only. Pinned advertises
-            // `["h2","http/1.1"]` because Go's http server also serves h2;
-            // advertising h2 here would make an h2-only client negotiate a
-            // protocol the router never speaks. Offer only http/1.1 so curl
-            // and h2-capable clients fall back to the implemented protocol.
-            server.alpn_protocols = vec![b"http/1.1".to_vec()];
+            server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
             Some(Arc::new(server))
         }
         Err(error) => {
@@ -427,17 +427,19 @@ async fn accept_tcp(
         let local = stream.peer_addr().is_ok_and(|addr| addr.ip().to_canonical().is_loopback());
         let state = state.clone();
         sessions.spawn(async move {
-            let conn: BoxConn = match tls {
-                Some(config) => {
-                    let acceptor = tokio_rustls::TlsAcceptor::from(config);
-                    match tokio::time::timeout(Duration::from_secs(15), acceptor.accept(stream)).await {
-                        Ok(Ok(stream)) => Box::new(stream),
-                        _ => return,
-                    }
+            if let Some(config) = tls {
+                let acceptor = tokio_rustls::TlsAcceptor::from(config);
+                let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(15), acceptor.accept(stream)).await else {
+                    return;
+                };
+                if stream.get_ref().1.alpn_protocol() == Some(b"h2") {
+                    http2::serve(stream, state, local).await;
+                } else {
+                    serve_connection(Box::new(stream), state, true, local).await;
                 }
-                None => Box::new(stream),
-            };
-            serve_connection(conn, state, true, local).await;
+            } else {
+                serve_connection(Box::new(stream), state, true, local).await;
+            }
         });
     }
 }
@@ -503,7 +505,10 @@ async fn serve_connection(mut conn: BoxConn, state: Arc<ControlState>, enforce_a
         }
         Err(_) => return,
     };
-    handle_request(conn, state, request, enforce_auth, local).await;
+    match dispatch(&request, &state, enforce_auth, local).await {
+        Dispatch::Reply(response) => write_response(&mut conn, &request, &state, response).await,
+        Dispatch::Stream(kind) => run_stream(&mut conn, &request, &state, kind).await,
+    }
 }
 
 async fn read_request(conn: &mut BoxConn) -> Result<Option<Request>, String> {
@@ -557,7 +562,7 @@ async fn read_request(conn: &mut BoxConn) -> Result<Option<Request>, String> {
         .get("content-length")
         .and_then(|value| value.trim().parse::<usize>().ok())
     {
-        if length > 32 * 1024 * 1024 {
+        if length > MAX_REQUEST_BODY_BYTES {
             return Err("request body too large".to_string());
         }
         while body.len() < length {
@@ -885,13 +890,17 @@ fn segments(path: &str) -> Vec<String> {
         .collect()
 }
 
-async fn handle_request(
-    mut conn: BoxConn,
-    state: Arc<ControlState>,
-    request: Request,
+enum Dispatch {
+    Reply(Response),
+    Stream(StreamKind),
+}
+
+async fn dispatch(
+    request: &Request,
+    state: &Arc<ControlState>,
     enforce_auth: bool,
     local: bool,
-) {
+) -> Dispatch {
     // CORS preflight is answered before routing/auth, like the pinned `chi/cors`
     // middleware. An OPTIONS request without the preflight headers falls through
     // to the router (and usually gets 405).
@@ -899,9 +908,7 @@ async fn handle_request(
         && request.header("origin").is_some()
         && request.header("access-control-request-method").is_some()
     {
-        let response = preflight_response(&request, &state);
-        write_response(&mut conn, &request, &state, response).await;
-        return;
+        return Dispatch::Reply(preflight_response(request, state));
     }
     let parts = segments(&request.path);
     if parts.first().is_some_and(|path| path == "ui") {
@@ -909,12 +916,11 @@ async fn handle_request(
         let config = &runtime.config.controller;
         if config.external_ui.is_some() || config.external_ui_name.is_some() {
             let dir = ui::directory(config);
-            let response = ui::serve(&request, state.core.base_dir.clone(), dir, &parts[1..]).await;
-            write_response(&mut conn, &request, &state, response).await;
-            return;
+            let response = ui::serve(request, state.core.base_dir.clone(), dir, &parts[1..]).await;
+            return Dispatch::Reply(response);
         }
     }
-    let route = match resolve_route(&request, &parts) {
+    let route = match resolve_route(request, &parts) {
         Ok(route) => route,
         Err(response) => {
             let runtime = state.core.runtime.snapshot();
@@ -925,40 +931,25 @@ async fn handle_request(
                         .is_some_and(|suffix| suffix.starts_with('/'))
                 })
             {
-                let response = serve_doh(&request, runtime.dns.as_deref()).await;
-                write_response(&mut conn, &request, &state, response).await;
-                return;
+                return Dispatch::Reply(serve_doh(request, runtime.dns.as_deref()).await);
             }
-            write_response(&mut conn, &request, &state, response).await;
-            return;
+            return Dispatch::Reply(response);
         }
     };
     // Authentication comes after routing, exactly like the pinned group
     // middleware: an unknown path is a 404 even without a secret, a known
     // method without credentials is a 401.
-    if enforce_auth && !authenticated(&request, &state) {
-        write_response(
-            &mut conn,
-            &request,
-            &state,
-            Response::message(401, "Unauthorized", "Unauthorized"),
-        )
-        .await;
-        return;
+    if enforce_auth && !authenticated(request, state) {
+        return Dispatch::Reply(Response::message(401, "Unauthorized", "Unauthorized"));
     }
     if matches!(route, Route::SmartCacheCheckpoint) && !local {
-        write_response(&mut conn, &request, &state, Response::message(403, "Forbidden", "Local host required")).await;
-        return;
+        return Dispatch::Reply(Response::message(403, "Forbidden", "Local host required"));
     }
-    if let Some(stream) = route.stream(&request) {
-        match stream {
-            Err(response) => write_response(&mut conn, &request, &state, response).await,
-            Ok(kind) => run_stream(&mut conn, &request, &state, kind).await,
-        }
-        return;
+    match route.stream(request) {
+        Some(Ok(kind)) => Dispatch::Stream(kind),
+        Some(Err(response)) => Dispatch::Reply(response),
+        None => Dispatch::Reply(route.respond(request, state).await),
     }
-    let response = route.respond(&request, &state).await;
-    write_response(&mut conn, &request, &state, response).await;
 }
 
 async fn serve_doh(request: &Request, dns: Option<&crate::dns::DnsService>) -> Response {
@@ -2794,24 +2785,30 @@ async fn log_peer_event(reader: &mut (impl AsyncRead + Unpin), websocket: bool) 
     }
 }
 
+fn traffic_sample(counters: &Counters, last: &mut Stats) -> Value {
+    let stats = counters.snapshot();
+    let value = json!({
+        "up": stats.bytes_up.saturating_sub(last.bytes_up),
+        "down": stats.bytes_down.saturating_sub(last.bytes_down),
+        "upTotal": stats.bytes_up,
+        "downTotal": stats.bytes_down,
+    });
+    *last = stats;
+    value
+}
+
+fn memory_sample() -> Value {
+    json!({"inuse": rss_bytes(), "oslimit": 0})
+}
+
 async fn ndjson_traffic(conn: &mut BoxConn, state: &ControlState) {
-    let counters = state.core.counters.clone();
+    let counters = &state.core.counters;
     let mut last_total = counters.snapshot();
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
-        let stats = counters.snapshot();
-        let up = stats.bytes_up.saturating_sub(last_total.bytes_up);
-        let down = stats.bytes_down.saturating_sub(last_total.bytes_down);
-        last_total = stats;
-        let value = json!({
-            "up": up,
-            "down": down,
-            "upTotal": stats.bytes_up,
-            "downTotal": stats.bytes_down,
-        });
-        let mut bytes = serde_json::to_vec(&value).unwrap_or_default();
+        let mut bytes = serde_json::to_vec(&traffic_sample(counters, &mut last_total)).unwrap_or_default();
         bytes.push(b'\n');
         if write_chunk(conn, &bytes).await.is_err() {
             break;
@@ -2820,22 +2817,12 @@ async fn ndjson_traffic(conn: &mut BoxConn, state: &ControlState) {
 }
 
 async fn websocket_traffic(conn: &mut BoxConn, state: &ControlState) {
-    let counters = state.core.counters.clone();
+    let counters = &state.core.counters;
     let mut last_total = counters.snapshot();
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     loop {
         ticker.tick().await;
-        let stats = counters.snapshot();
-        let up = stats.bytes_up.saturating_sub(last_total.bytes_up);
-        let down = stats.bytes_down.saturating_sub(last_total.bytes_down);
-        last_total = stats;
-        let bytes = serde_json::to_vec(&json!({
-            "up": up,
-            "down": down,
-            "upTotal": stats.bytes_up,
-            "downTotal": stats.bytes_down,
-        }))
-        .unwrap_or_default();
+        let bytes = serde_json::to_vec(&traffic_sample(counters, &mut last_total)).unwrap_or_default();
         if write_ws_text(conn, &bytes).await.is_err() {
             break;
         }
@@ -2847,8 +2834,7 @@ async fn ndjson_memory(conn: &mut BoxConn, state: &ControlState) {
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     loop {
         ticker.tick().await;
-        let mut bytes = serde_json::to_vec(&json!({"inuse": rss_bytes(), "oslimit": 0}))
-            .unwrap_or_default();
+        let mut bytes = serde_json::to_vec(&memory_sample()).unwrap_or_default();
         bytes.push(b'\n');
         if write_chunk(conn, &bytes).await.is_err() {
             break;
@@ -2861,8 +2847,7 @@ async fn websocket_memory(conn: &mut BoxConn, state: &ControlState) {
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     loop {
         ticker.tick().await;
-        let bytes = serde_json::to_vec(&json!({"inuse": rss_bytes(), "oslimit": 0}))
-            .unwrap_or_default();
+        let bytes = serde_json::to_vec(&memory_sample()).unwrap_or_default();
         if write_ws_text(conn, &bytes).await.is_err() {
             break;
         }
