@@ -277,7 +277,7 @@ fn vless_xhttp_http3_reaches_pinned_peer() {
     let echo = std::thread::spawn(move || {
         // Two multiplexed cases each hold three TCP sessions concurrently.
         // The HTTP/1.1 case returns a completed packet upload between two sessions.
-        for _ in 0..cases.len() + 10 {
+        for _ in 0..cases.len() + 11 {
             let (mut reader, _) = tcp.accept().unwrap();
             std::thread::spawn(move || {
                 let mut writer = reader.try_clone().unwrap();
@@ -314,31 +314,9 @@ fn vless_xhttp_http3_reaches_pinned_peer() {
             "  - {{name: p0, type: vless, server: 127.0.0.1, port: {peer_port}, uuid: {UUID}, udp: true, tls: true, skip-cert-verify: true, alpn: ['{up}']{chain}, network: xhttp, xhttp-opts: {{mode: {mode}, {request_options}, host: xhttp.local, sc-max-each-post-bytes: 16384, sc-min-posts-interval-ms: 1{pool}{download}}}}}\n  - {{name: relay, type: socks5, server: 127.0.0.1, port: {hop}, udp: true}}\nproxy-groups:\n  - {{name: routed, type: select, proxies: [relay]}}\n"
         );
         let (running, _) = start_kernel(&proxies);
-        let (status, _, socket) = connect_keep(running.proxy, &target.to_string(), b"");
-        assert!(
-            status.starts_with("HTTP/1.1 200 "),
-            "{mode} {up}/{down}: {status}\n{}",
-            log()
-        );
-        let mut socket = socket.unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(8)))
-            .unwrap();
-        socket
-            .set_write_timeout(Some(Duration::from_secs(8)))
-            .unwrap();
-        std::thread::scope(|scope| {
-            let mut writer = socket.try_clone().unwrap();
-            let payload = payload.as_slice();
-            let send = scope.spawn(move || writer.write_all(payload));
-            let mut received = vec![0; payload.len()];
-            socket.read_exact(&mut received).unwrap_or_else(|error| {
-                panic!("{mode} {up}/{down}: {error}\n{}\n{}", log(), mihomo.log())
-            });
-            send.join().unwrap().unwrap();
-            assert_eq!(received, payload, "{mode} {up}/{down}");
+        assert_xhttp_bulk(running.proxy, target, &payload, || {
+            format!("{mode} {up}/{down}\n{}\n{}", log(), mihomo.log())
         });
-        drop(socket);
 
         let (_control, relay) = udp_associate(running.proxy);
         let destination = ([127, 0, 0, 1], udp.port).into();
@@ -459,7 +437,45 @@ fn vless_xhttp_http3_reaches_pinned_peer() {
             "{events}"
         );
     }
+    // The TLS underlay receives more ciphertext than one rustls read can
+    // consume. Exercise that path with a bulk HTTP/2 REALITY stream.
+    let proxies = format!(
+        "  - {{name: p0, type: vless, server: 127.0.0.1, port: {reality_port}, uuid: {UUID}, tls: true, servername: cover.test, alpn: [h2], network: xhttp, {reality}, xhttp-opts: {{mode: auto, host: xhttp.local, path: '/data path', reuse-settings: {{}}}}}}\n"
+    );
+    let (running, _) = start_kernel(&proxies);
+    assert_xhttp_bulk(running.proxy, target, &payload, &log);
     echo.join().unwrap();
+}
+
+fn assert_xhttp_bulk(
+    proxy: SocketAddr,
+    target: SocketAddr,
+    payload: &[u8],
+    diagnostics: impl Fn() -> String,
+) {
+    let (status, _, socket) = connect_keep(proxy, &target.to_string(), b"");
+    assert!(
+        status.starts_with("HTTP/1.1 200 "),
+        "{status}\n{}",
+        diagnostics()
+    );
+    let mut socket = socket.unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .unwrap();
+    socket
+        .set_write_timeout(Some(Duration::from_secs(8)))
+        .unwrap();
+    std::thread::scope(|scope| {
+        let mut writer = socket.try_clone().unwrap();
+        let send = scope.spawn(move || writer.write_all(payload));
+        let mut received = vec![0; payload.len()];
+        socket
+            .read_exact(&mut received)
+            .unwrap_or_else(|error| panic!("{error}\n{}", diagnostics()));
+        send.join().unwrap().unwrap();
+        assert_eq!(received, payload, "{}", diagnostics());
+    });
 }
 
 fn xmux_connect(

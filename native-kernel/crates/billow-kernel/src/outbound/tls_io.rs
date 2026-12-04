@@ -19,7 +19,7 @@
 use std::io::{self, Read as _, Write as _};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use sha1::Sha1;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -155,6 +155,7 @@ pub struct TlsIo<S = BoxStream> {
     connection: rustls::ClientConnection,
     io: S,
     read_scratch: Vec<u8>,
+    read_pending: std::ops::Range<usize>,
     write_scratch: Vec<u8>,
     write_pending: std::ops::Range<usize>,
     watch: Option<JlsWatch>,
@@ -187,6 +188,7 @@ impl<S: Stream> TlsIo<S> {
             connection,
             io,
             read_scratch: vec![0u8; 16 * 1024],
+            read_pending: 0..0,
             write_scratch: vec![0u8; 20 * 1024],
             write_pending: 0..0,
             watch,
@@ -241,34 +243,34 @@ impl<S: Stream> TlsIo<S> {
     }
 
     fn read_io(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
-        let mut buf = ReadBuf::new(&mut self.read_scratch);
-        match Pin::new(&mut self.io).poll_read(cx, &mut buf) {
-            Poll::Ready(Ok(())) => {
-                let filled = buf.filled();
-                if filled.is_empty() {
-                    self.eof = true;
-                    return Poll::Ready(Ok(0));
-                }
-                if let Some(hash) = self.read_hash.as_mut() {
-                    use hmac::Mac;
-                    hash.update(filled);
-                }
-                if let Some(watch) = self.watch.as_mut() {
-                    watch.observe(filled)?;
-                }
-                let mut slice: &[u8] = filled;
-                let read = self
-                    .connection
-                    .read_tls(&mut slice)
-                    .map_err(|e| invalid_owned(format!("tls: {e}")))?;
-                self.connection
-                    .process_new_packets()
-                    .map_err(|e| invalid_owned(format!("tls: {e}")))?;
-                Poll::Ready(Ok(read))
+        if self.read_pending.is_empty() {
+            let mut buf = ReadBuf::new(&mut self.read_scratch);
+            ready!(Pin::new(&mut self.io).poll_read(cx, &mut buf))?;
+            let filled = buf.filled();
+            if filled.is_empty() {
+                self.eof = true;
+                return Poll::Ready(Ok(0));
             }
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Pending => Poll::Pending,
+            if let Some(hash) = self.read_hash.as_mut() {
+                use hmac::Mac;
+                hash.update(filled);
+            }
+            if let Some(watch) = self.watch.as_mut() {
+                watch.observe(filled)?;
+            }
+            self.read_pending = 0..filled.len();
         }
+
+        // rustls can accept only part of a socket read, for example as its
+        // internal record buffer grows in 4 KiB increments. Keep the tail
+        // until the caller has drained any plaintext and can read it.
+        let mut cipher = &self.read_scratch[self.read_pending.clone()];
+        let read = self.connection.read_tls(&mut cipher)
+            .map_err(|e| invalid_owned(format!("tls: {e}")))?;
+        self.read_pending.start += read;
+        self.connection.process_new_packets()
+            .map_err(|e| invalid_owned(format!("tls: {e}")))?;
+        Poll::Ready(Ok(read))
     }
 
     fn write_io(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
