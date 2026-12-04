@@ -80,7 +80,7 @@ impl Controller {
             unix_path: None,
         };
         let _runtime = handle.enter();
-        if let Ok(listeners) = TcpControllers::prepare(&config, &core, &TcpControllers::default(), true) {
+        if let Ok(listeners) = TcpControllers::prepare(&runtime.config, &core, &TcpControllers::default(), true) {
             core.controller_updates.send_replace(listeners);
         }
         handle.spawn(accept_tcp(updates, state.clone()));
@@ -169,28 +169,14 @@ struct ControlState {
 
 const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
 
-fn bind_tcp(spec: &str, routing_mark: isize) -> io::Result<std::net::TcpListener> {
+fn bind_tcp(spec: &str, routing_mark: isize, options: crate::inbound_tcp::Options) -> io::Result<std::net::TcpListener> {
     use std::net::ToSocketAddrs;
-    let bind = |addr: SocketAddr| -> io::Result<std::net::TcpListener> {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        if routing_mark != 0 {
-            use socket2::{Domain, Protocol, Socket, Type};
-
-            let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
-            socket.set_mark(routing_mark as u32)?;
-            socket.set_reuse_address(true)?;
-            socket.bind(&addr.into())?;
-            socket.listen(128)?;
-            return Ok(socket.into());
-        }
-        let _ = routing_mark;
-        std::net::TcpListener::bind(addr)
-    };
+    let bind = |addr| crate::inbound_tcp::bind(addr, routing_mark as u32, options);
     // Pinned passes the string straight to `net.Listen("tcp", addr)`, so a
     // hostless `:9090` binds every interface (`[::]` with the platform's
     // dual-stack default). `to_socket_addrs` rejects that form, so resolve it
     // explicitly and fall back to IPv4 wildcard where IPv6 is unavailable.
-    let listener = if let Some(port) = spec.strip_prefix(':') {
+    if let Some(port) = spec.strip_prefix(':') {
         let port: u16 = port.parse().map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -198,7 +184,7 @@ fn bind_tcp(spec: &str, routing_mark: isize) -> io::Result<std::net::TcpListener
             )
         })?;
         bind((std::net::Ipv6Addr::UNSPECIFIED, port).into())
-            .or_else(|_| bind((std::net::Ipv4Addr::UNSPECIFIED, port).into()))?
+            .or_else(|_| bind((std::net::Ipv4Addr::UNSPECIFIED, port).into()))
     } else {
         let mut addrs = spec.to_socket_addrs()?;
         let addr = addrs.next().ok_or_else(|| {
@@ -207,10 +193,8 @@ fn bind_tcp(spec: &str, routing_mark: isize) -> io::Result<std::net::TcpListener
                 format!("external-controller '{spec}' resolved to no address"),
             )
         })?;
-        bind(addr)?
-    };
-    listener.set_nonblocking(true)?;
-    Ok(listener)
+        bind(addr)
+    }
 }
 
 #[cfg(unix)]
@@ -302,11 +286,13 @@ pub(crate) struct TcpControllers {
 
 impl TcpControllers {
     pub(crate) fn prepare(
-        config: &crate::config::ControllerConfig,
+        config: &crate::config::Config,
         core: &ControlCore,
         previous: &Self,
         startup: bool,
     ) -> Result<Self, crate::StartError> {
+        let options = config.inbound_tcp;
+        let config = &config.controller;
         let mut available = [previous.plain.as_ref(), previous.tls.as_ref()];
         let mut bind = |spec: &Option<String>, tls: Option<Arc<rustls::ServerConfig>>, secure| {
             let Some(spec) = spec else { return Ok(None) };
@@ -323,13 +309,13 @@ impl TcpControllers {
                     // The pinned /configs reload leaves existing controller sockets alone.
                     Ok(old.listener.clone())
                 } else {
-                    let listener = bind_tcp(spec, config.routing_mark);
+                    let listener = bind_tcp(spec, config.routing_mark, options);
                     #[cfg(any(target_os = "ios", all(target_os = "macos", feature = "ios-vpn")))]
                     let listener = listener.or_else(|error| {
                         if startup && !secure && error.kind() == io::ErrorKind::AddrInUse
                             && spec.parse::<SocketAddr>().is_ok_and(|addr| addr.ip().is_loopback())
                         {
-                            return bind_tcp("127.0.0.1:0", config.routing_mark);
+                            return bind_tcp("127.0.0.1:0", config.routing_mark, options);
                         }
                         Err(error)
                     });
@@ -1620,8 +1606,8 @@ fn configs_json(runtime: &crate::engine::RuntimeSnapshot, tun_enabled: bool, log
     }
     object.insert("allow-lan".into(), json!(config.allow_lan));
     object.insert("bind-address".into(), json!(config.listen.ip().to_string()));
-    object.insert("inbound-tfo".into(), json!(false));
-    object.insert("inbound-mptcp".into(), json!(false));
+    object.insert("inbound-tfo".into(), json!(config.inbound_tcp.fast_open));
+    object.insert("inbound-mptcp".into(), json!(config.inbound_tcp.multipath));
     object.insert("mode".into(), json!(runtime.mode().as_str()));
     object.insert("unified-delay".into(), json!(runtime.groups.unified_delay()));
     object.insert("tcp-concurrent".into(), json!(runtime.groups.egress.tcp_concurrent()));
@@ -1740,6 +1726,8 @@ async fn patch_configs(request: &Request, state: &ControlState) -> Response {
         let unsupported = |detail: String| Response::message(400, "Bad Request", detail);
         match key.as_str() {
             "tun" if value.is_null() => {}
+            // The pinned PATCH request has no fields for listener TCP options.
+            "inbound-tfo" | "inbound-mptcp" => {}
             "tun" => {
                 let Some(tun) = value.as_object() else {
                     return unsupported("tun must be a mapping".into());

@@ -2884,9 +2884,17 @@ fn live_settings_survive_listener_replacement_and_failed_patches() {
 
 #[test]
 fn standard_ports_can_be_enabled_and_disabled_without_losing_the_controller() {
-    let harness = Harness::start("external-controller: 127.0.0.1:0\n");
+    let fast_open = cfg!(any(target_os = "linux", target_os = "macos"));
+    let harness = Harness::start(&format!(
+        "external-controller: 127.0.0.1:0\ninbound-tfo: {fast_open}\ninbound-mptcp: true\n"
+    ));
     assert_eq!(harness.kernel.listen_addr().port(), 0);
     let patch = |body: serde_json::Value| harness.request("PATCH", "/configs", &[], &body.to_string());
+    let response = patch(serde_json::json!({"inbound-tfo": false, "inbound-mptcp": false}));
+    assert_eq!(response.status, 204, "{}", response.body);
+    let config = harness.request("GET", "/configs", &[], "").json();
+    assert_eq!(config["inbound-tfo"], fast_open);
+    assert_eq!(config["inbound-mptcp"], true);
     let port_state = || {
         let body = harness.request("GET", "/configs", &[], "").json();
         [body["mixed-port"].as_u64().unwrap(), body["port"].as_u64().unwrap(), body["socks-port"].as_u64().unwrap()]

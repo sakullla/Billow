@@ -4602,37 +4602,27 @@ fn base64_url(input: &[u8]) -> String {
 /// Run the UDP and TCP DNS listeners until `stop` fires. Binding happens in
 /// [`bind_dns_listeners`] so a bad address fails kernel start, not a task.
 pub fn bind_dns_listeners(addr: SocketAddr) -> io::Result<(std::net::UdpSocket, std::net::TcpListener)> {
-    let udp = std::net::UdpSocket::bind(addr)?;
-    udp.set_nonblocking(true)?;
-    let tcp = std::net::TcpListener::bind(udp.local_addr()?)?;
-    tcp.set_nonblocking(true)?;
-    Ok((udp, tcp))
+    bind_dns_listeners_marked(addr, 0, crate::inbound_tcp::Options::default())
 }
 
 pub(crate) fn bind_dns_listeners_marked(
     addr: SocketAddr,
     mark: u32,
+    options: crate::inbound_tcp::Options,
 ) -> io::Result<(std::net::UdpSocket, std::net::TcpListener)> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    if mark != 0 {
+    let udp = if mark != 0 && crate::inbound_tcp::MARK_SUPPORTED {
         use socket2::{Domain, Protocol, Socket, Type};
 
-        let domain = Domain::for_address(addr);
-        let udp = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-        udp.set_mark(mark)?;
+        let udp = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+        crate::inbound_tcp::set_mark(&udp, mark)?;
         udp.bind(&addr.into())?;
-        udp.set_nonblocking(true)?;
-
-        let tcp = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-        tcp.set_mark(mark)?;
-        tcp.set_reuse_address(true)?;
-        tcp.bind(&udp.local_addr()?)?;
-        tcp.listen(128)?;
-        tcp.set_nonblocking(true)?;
-        return Ok((udp.into(), tcp.into()));
-    }
-    let _ = mark;
-    bind_dns_listeners(addr)
+        std::net::UdpSocket::from(udp)
+    } else {
+        std::net::UdpSocket::bind(addr)?
+    };
+    udp.set_nonblocking(true)?;
+    let tcp = crate::inbound_tcp::bind(udp.local_addr()?, mark, options)?;
+    Ok((udp, tcp))
 }
 
 /// Serve DNS until the stop channel fires.

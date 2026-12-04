@@ -428,6 +428,22 @@
         "tests/dns.rs::ipv6_disabled_aaaa"
       ]
     },
+    "inbound-tfo": {
+      "status": "partial",
+      "reason": "The top-level option applies at bind time to supported TCP listeners, named forwarding, TCP DNS and the TCP/TLS controllers. Same-address reloads keep their sockets. PATCH leaves the option unchanged; PUT changes it for newly bound listeners. Linux verifies the listener's TFO setting and echo traffic with payload in SYN. macOS verifies startup and forwarding. Windows and mobile still need runtime verification.",
+      "evidence": [
+        "tests/controller.rs::standard_ports_can_be_enabled_and_disabled_without_losing_the_controller",
+        "tool/kernel-compat/evidence/2026-12-04-inbound-tcp-options.json"
+      ]
+    },
+    "inbound-mptcp": {
+      "status": "partial",
+      "reason": "Linux and Android try native MPTCP for supported TCP listeners, named forwarding, TCP DNS and TCP/TLS controllers. Linux verifies negotiated MPTCP forwarding, fallback when MPTCP is unavailable, and same-address reloads. macOS uses standard TCP. Billow applies the options before binding the controller; the observed Mihomo controller bound before global options took effect. Android and Windows need runtime verification.",
+      "evidence": [
+        "tests/controller.rs::standard_ports_can_be_enabled_and_disabled_without_losing_the_controller",
+        "tool/kernel-compat/evidence/2026-12-04-inbound-tcp-options.json"
+      ]
+    },
     "external-controller-unix": {
       "status": "implemented",
       "reason": "Unix socket listener; starts with the pinned empty secret semantics (socket permission 0666) and is removed before binding.",

@@ -25,6 +25,8 @@ pub const SUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
     "redir-port",
     "tproxy-port",
     "allow-lan",
+    "inbound-tfo",
+    "inbound-mptcp",
     "keep-alive-idle",
     "keep-alive-interval",
     "disable-keep-alive",
@@ -77,7 +79,7 @@ pub const SUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
 /// Mihomo key at all and is ignored exactly as Mihomo's decoder ignores it (R2:
 /// a valid configuration must load).
 pub const KNOWN_UNSUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
-    "ss-config", "vmess-config", "inbound-tfo", "inbound-mptcp",
+    "ss-config", "vmess-config",
     "ntp", "tuic-server",
     "iptables", "experimental"
 ];
@@ -1199,6 +1201,7 @@ pub struct Config {
     pub(crate) bind_ip: Option<IpAddr>,
     pub(crate) extra_inbounds: Vec<extra_inbound::ExtraInbound>,
     pub(crate) inbound_admission: InboundAdmission,
+    pub(crate) inbound_tcp: crate::inbound_tcp::Options,
     /// Retained for API compatibility. Each standard port now binds independently.
     pub port_rebound_from: Option<u16>,
     pub mode: Option<String>,
@@ -1861,6 +1864,7 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
     let mut tproxy_port = DEFAULT_PORT;
     let mut allow_lan: Option<bool> = None;
     let mut inbound_admission = InboundAdmission::default();
+    let mut inbound_tcp = crate::inbound_tcp::Options::default();
     let mut bind: Option<String> = None;
     let mut mode = None;
     let mut unified_delay = false;
@@ -1900,6 +1904,8 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
             "socks-port" => socks_port = parse_port(value, path, key)?,
             "redir-port" => redir_port = transparent_port(key, parse_port(value, path, key)?)?,
             "tproxy-port" => tproxy_port = transparent_port(key, parse_port(value, path, key)?)?,
+            "inbound-tfo" => inbound_tcp.fast_open = parse_bool(value, path, key)?,
+            "inbound-mptcp" => inbound_tcp.multipath = parse_bool(value, path, key)?,
             "keep-alive-idle" | "keep-alive-interval" => {
                 let secs = value
                     .as_u64()
@@ -2294,6 +2300,7 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
         bind_ip: bind.as_deref().and_then(|ip| ip.parse().ok()),
         extra_inbounds: extra_inbound::parse(listener_configs, tunnel_configs, &context)?,
         inbound_admission,
+        inbound_tcp,
         port_rebound_from: None,
         mode,
         unified_delay,

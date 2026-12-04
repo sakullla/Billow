@@ -126,8 +126,12 @@
       "source": "config/config.go:412",
       "nested": null,
       "rustMapping": {
-        "status": "unimplemented",
-        "reason": "not recorded by the Rust kernel; treat as unimplemented (T4/T5 scope)"
+        "status": "partial",
+        "reason": "The top-level option applies at bind time to supported TCP listeners, named forwarding, TCP DNS and the TCP/TLS controllers. Same-address reloads keep their sockets. PATCH leaves the option unchanged; PUT changes it for newly bound listeners. Linux verifies the listener's TFO setting and echo traffic with payload in SYN. macOS verifies startup and forwarding. Windows and mobile still need runtime verification.",
+        "evidence": [
+          "tests/controller.rs::standard_ports_can_be_enabled_and_disabled_without_losing_the_controller",
+          "tool/kernel-compat/evidence/2026-12-04-inbound-tcp-options.json"
+        ]
       }
     },
     {
@@ -137,8 +141,12 @@
       "source": "config/config.go:413",
       "nested": null,
       "rustMapping": {
-        "status": "unimplemented",
-        "reason": "not recorded by the Rust kernel; treat as unimplemented (T4/T5 scope)"
+        "status": "partial",
+        "reason": "Linux and Android try native MPTCP for supported TCP listeners, named forwarding, TCP DNS and TCP/TLS controllers. Linux verifies negotiated MPTCP forwarding, fallback when MPTCP is unavailable, and same-address reloads. macOS uses standard TCP. Billow applies the options before binding the controller; the observed Mihomo controller bound before global options took effect. Android and Windows need runtime verification.",
+        "evidence": [
+          "tests/controller.rs::standard_ports_can_be_enabled_and_disabled_without_losing_the_controller",
+          "tool/kernel-compat/evidence/2026-12-04-inbound-tcp-options.json"
+        ]
       }
     },
     {
@@ -14354,8 +14362,8 @@
   },
   "coverage": {
     "mapped": 72,
-    "partial": 52,
-    "unimplemented": 31,
+    "partial": 54,
+    "unimplemented": 29,
     "total": 155,
     "note": "mapped counts only entries the Rust kernel implements and tests observe; partial and unimplemented entries are not compatibility claims."
   }

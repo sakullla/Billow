@@ -7,20 +7,8 @@ use tracing::warn;
 
 use super::{InboundListeners, StartError};
 
-const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "android"));
-
-pub(super) fn set_mark(socket: &Socket, mark: u32) -> io::Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    return socket
-        .set_mark(mark)
-        .map_err(|error| io::Error::new(error.kind(), format!("routing-mark: {error}")));
-
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    {
-        let _ = (socket, mark);
-        Ok(())
-    }
-}
+pub(super) use crate::inbound_tcp::set_mark;
+use crate::inbound_tcp::MARK_SUPPORTED;
 
 pub(super) fn socket(
     addr: SocketAddr,
@@ -28,7 +16,7 @@ pub(super) fn socket(
     protocol: Protocol,
     mark: u32,
 ) -> io::Result<Option<Socket>> {
-    if !SUPPORTED || mark == 0 {
+    if !MARK_SUPPORTED || mark == 0 {
         return Ok(None);
     }
     let socket = Socket::new(Domain::for_address(addr), kind, Some(protocol))?;
@@ -47,7 +35,7 @@ impl<'a> PendingMarks<'a> {
         next: &InboundListeners,
     ) -> Result<Self, StartError> {
         let mut pending = Self::default();
-        let Some(previous) = previous.filter(|_| SUPPORTED) else {
+        let Some(previous) = previous.filter(|_| MARK_SUPPORTED) else {
             return Ok(pending);
         };
         for (socket, old) in &previous.tcp {

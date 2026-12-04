@@ -1,0 +1,48 @@
+{
+  "reference": "Mihomo v1.19.34",
+  "comparison": "Start each engine with inbound-tfo and inbound-mptcp enabled. Send HTTP CONNECT traffic through the standard mixed and named HTTP listeners. Confirm that a PATCH cannot switch these options. Disable them with PUT, preserve existing sockets, then move the mixed port and verify forwarding through the replacement while an established connection remains open.",
+  "before": {
+    "build": "Billow Rust 0.1.17 macOS arm64 release",
+    "started": false,
+    "error": "config rejects inbound-tfo as unsupported"
+  },
+  "macosArm64": {
+    "bothStart": true,
+    "bothForward": true,
+    "bothKeepEstablishedConnections": true
+  },
+  "linuxArm64": {
+    "kernel": "6.8.0-117-generic",
+    "pairs": ["SO_PROTOCOL", "TCP_FASTOPEN backlog"],
+    "mihomo": {
+      "mixed": [262, 4096],
+      "namedHttp": [262, 4096],
+      "namedTunnel": [262, 4096],
+      "dnsTcp": [262, 4096],
+      "httpController": [6, 0],
+      "replacementAfterDisable": [6, 0]
+    },
+    "billow": {
+      "mixed": [262, 4096],
+      "namedHttp": [262, 4096],
+      "namedTunnel": [262, 4096],
+      "dnsTcp": [262, 4096],
+      "httpController": [262, 4096],
+      "replacementAfterDisable": [6, 0]
+    },
+    "bothReuseSameAddressSockets": true,
+    "bothKeepEstablishedConnections": true,
+    "bothForwardOverNegotiatedMptcp": true,
+    "mptcpClientFlagsAfterEcho": 2,
+    "fastOpenWithMptcpDisabled": {
+      "isolatedNetworkNamespaces": true,
+      "sysctls": {"net.ipv4.tcp_fastopen": 3, "net.mptcp.enabled": 0},
+      "bothNamedTunnels": [6, 4096],
+      "mihomoSynPayloadOnRepeatedConnections": [false, true, true],
+      "billowSynPayloadOnRepeatedConnections": [false, true, true],
+      "allPayloadsEchoed": true
+    },
+    "controllerStartup": "The observed Mihomo controller bound before global options took effect. Billow binds it after loading those options."
+  },
+  "regression": "tests/controller.rs::standard_ports_can_be_enabled_and_disabled_without_losing_the_controller"
+}

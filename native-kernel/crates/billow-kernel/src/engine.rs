@@ -717,7 +717,7 @@ impl ControlCore {
         let next_listeners = InboundListeners::prepare(next_context, previous_listeners.as_deref())?;
         let next_addr = next_listeners.listen_addr();
         let controllers = crate::controller::TcpControllers::prepare(
-            &next.config.controller, &self, &self.controller_updates.borrow(), false,
+            &next.config, &self, &self.controller_updates.borrow(), false,
         )?;
         let dns_changed = dns_addr(&next) != dns_addr(&current);
         let dns = if dns_changed { prepare_dns(&next)? } else { None };
@@ -1766,6 +1766,7 @@ impl InboundListeners {
             // A nonzero address can switch protocol without disrupting its
             // clients. Ephemeral listeners also need their name to distinguish
             // multiple requests for the same address and port zero.
+            // Global TCP options apply when binding a new socket.
             if let Some(index) = available.iter().position(|(_, old)| {
                 old.addr == addr && (addr.port() != 0 || old.name == entry.name)
                     && (old.kind == InboundKind::Tproxy) == (entry.kind == InboundKind::Tproxy)
@@ -1778,18 +1779,9 @@ impl InboundListeners {
                 if entry.kind.is_transparent() {
                     return transparent::bind_tcp(addr, entry.kind == InboundKind::Tproxy);
                 }
-                let listener = if let Some(socket) = listener_marks::socket(
-                    addr, socket2::Type::STREAM, socket2::Protocol::TCP, entry.routing_mark,
-                )? {
-                    socket.set_reuse_address(true)?;
-                    socket.bind(&addr.into())?;
-                    socket.listen(128)?;
-                    socket.into()
-                } else {
-                    std::net::TcpListener::bind(addr)?
-                };
-                listener.set_nonblocking(true)?;
-                TcpListener::from_std(listener)
+                TcpListener::from_std(crate::inbound_tcp::bind(
+                    addr, entry.routing_mark, config.inbound_tcp,
+                )?)
             };
             bind()
                 .map(InboundSocket::new)
@@ -1850,7 +1842,9 @@ fn dns_addr(runtime: &RuntimeSnapshot) -> Option<SocketAddr> {
 
 fn prepare_dns(runtime: &RuntimeSnapshot) -> Result<Option<DnsListeners>, StartError> {
     dns_addr(runtime).map(|addr| {
-        crate::dns::bind_dns_listeners_marked(addr, runtime.config.dns.listen_routing_mark)
+        crate::dns::bind_dns_listeners_marked(
+            addr, runtime.config.dns.listen_routing_mark, runtime.config.inbound_tcp,
+        )
             .and_then(|(udp, tcp)| Ok((
                 Arc::new(tokio::net::UdpSocket::from_std(udp)?),
                 Arc::new(TcpListener::from_std(tcp)?),
