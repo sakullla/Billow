@@ -929,15 +929,17 @@ async fn dial_command(
     tls: &ClientTls,
     command: u8,
 ) -> Result<(VmessStream<BoxStream>, std::net::SocketAddr, DialSetup), DialError> {
+    // TCP dispatch passes only the dialers; UDP associations pass the exit
+    // as their first element.
+    let hops = if command == COMMAND_TCP {
+        via
+    } else {
+        via.get(1..).unwrap_or_default()
+    };
     if let VmessNetwork::Grpc(settings) = &option.network {
         let address = Target {
             host: option.server.clone(),
             port: option.port,
-        };
-        let hops = if command == COMMAND_TCP {
-            via
-        } else {
-            via.get(1..).unwrap_or_default()
         };
         let (stream, server, setup) = grpc::dial(
             settings,
@@ -955,12 +957,6 @@ async fn dial_command(
     let (stream, server): (BoxStream, std::net::SocketAddr) = if let VmessNetwork::Mekya(config) =
         &option.network
     {
-        if via.len() > 1 {
-            return Err(handshake(
-                "vmess mekya",
-                io::Error::other("network 'mekya' cannot be reached through a dialer-proxy chain"),
-            ));
-        }
         super::mekya::connect(
             &option.server,
             option.port,
@@ -969,6 +965,7 @@ async fn dial_command(
             config,
             option.tls,
             option.reality.as_ref(),
+            hops,
             timeout,
         )
         .await

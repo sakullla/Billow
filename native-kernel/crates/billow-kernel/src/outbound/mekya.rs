@@ -26,12 +26,13 @@ use tokio_util::sync::CancellationToken;
 
 use super::h2_stream;
 use super::mkcp::{self, PacketIo};
+use super::quic::DialRoute;
 use super::tls::{self, ClientTls};
 use super::xhttp::http1;
-use super::{BoxStream, DialContext, DialError};
-use crate::proxies::{MekyaOptions, RealitySettings, TlsSettings};
-use pool::Connection;
+use super::{BoxStream, DialContext, DialError, Target};
+use crate::proxies::{MekyaOptions, Proxy, RealitySettings, TlsSettings};
 pub(crate) use pool::Pool;
+use pool::{Connection, RoutePool};
 
 const BUNDLE_OVERHEAD: usize = 2;
 const PACKET_QUEUE_SIZE: usize = 256;
@@ -362,13 +363,13 @@ fn recoverable_connection_error(error: &io::Error) -> bool {
 }
 
 struct Connector {
-    server: String,
-    port: u16,
+    target: Target,
+    hops: Vec<Proxy>,
     settings: TlsSettings,
     tls: ClientTls,
     reality: Option<RealitySettings>,
     use_tls: bool,
-    pool: Arc<Pool>,
+    pool: Arc<RoutePool>,
     pool_size: u32,
     generation: CancellationToken,
     dial_context: DialContext,
@@ -388,19 +389,49 @@ impl Connector {
     }
 
     async fn open(&self) -> io::Result<(BoxStream, SocketAddr, bool)> {
-        let dial = Box::pin(dial_carrier(
-            &self.server,
-            self.port,
-            &self.settings,
-            &self.tls,
-            self.use_tls,
-            self.reality.as_ref(),
-        ));
+        let dial = Box::pin(self.open_carrier());
         tokio::select! {
             result = time::timeout(self.timeout, self.dial_context.scope(dial)) => result?,
             _ = self.generation.cancelled() => {
                 Err(io::Error::new(io::ErrorKind::NotConnected, "Mekya network changed"))
             }
+        }
+    }
+
+    async fn open_carrier(&self) -> io::Result<(BoxStream, SocketAddr, bool)> {
+        let server = &self.target.host;
+        let (stream, peer): (BoxStream, _) = if let Some(hop) = self.hops.first() {
+            let hops: Vec<_> = self.hops.iter().collect();
+            let stream = Box::pin(super::connect_via_hops(
+                &hops,
+                &self.target,
+                self.timeout,
+                &self.tls,
+            ))
+            .await
+            .map_err(carrier_dial_error)?;
+            (stream, super::peer_of(hop))
+        } else {
+            let tcp = super::connect_tcp(server, self.target.port)
+                .await
+                .map_err(carrier_dial_error)?;
+            let peer = tcp.peer_addr()?;
+            (Box::new(tcp), peer)
+        };
+        if let Some(reality) = &self.reality {
+            let stream = super::reality::connect(stream, server, &self.settings, reality)
+                .await
+                .map_err(|error| io::Error::new(error.kind(), format!("mekya reality: {error}")))?;
+            let h2 = stream.alpn_protocol() == Some(b"h2");
+            Ok((Box::new(stream), peer, h2))
+        } else if self.use_tls {
+            let stream = tls::wrap_stream(stream, server, &self.settings, &self.tls)
+                .await
+                .map_err(|error| io::Error::new(error.kind(), format!("mekya tls: {error}")))?;
+            let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+            Ok((Box::new(stream), peer, h2))
+        } else {
+            Ok((stream, peer, true))
         }
     }
 }
@@ -421,37 +452,17 @@ fn spawn_lane(
     })
 }
 
-async fn dial_carrier(
-    server: &str,
-    port: u16,
-    settings: &TlsSettings,
-    tls: &ClientTls,
-    use_tls: bool,
-    reality: Option<&RealitySettings>,
-) -> io::Result<(BoxStream, SocketAddr, bool)> {
-    let tcp = super::connect_tcp(server, port).await.map_err(|error| {
-        let kind = match &error {
-            DialError::Resolve { source, .. } | DialError::Connect { source, .. } => source.kind(),
-            _ => io::ErrorKind::Other,
-        };
-        io::Error::new(kind, error)
-    })?;
-    let peer = tcp.peer_addr()?;
-    if let Some(reality) = reality {
-        let stream = super::reality::connect(tcp, server, settings, reality)
-            .await
-            .map_err(|error| io::Error::new(error.kind(), format!("mekya reality: {error}")))?;
-        let h2 = stream.alpn_protocol() == Some(b"h2");
-        Ok((Box::new(stream), peer, h2))
-    } else if use_tls {
-        let stream = tls::wrap_stream(tcp, server, settings, tls)
-            .await
-            .map_err(|error| io::Error::new(error.kind(), format!("mekya tls: {error}")))?;
-        let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
-        Ok((Box::new(stream), peer, h2))
-    } else {
-        Ok((Box::new(tcp), peer, true))
-    }
+fn carrier_dial_error(error: DialError) -> io::Error {
+    let kind = match &error {
+        DialError::Resolve { source, .. }
+        | DialError::Connect { source, .. }
+        | DialError::Handshake { source, .. } => source.kind(),
+        DialError::Timeout(_)
+        | DialError::DirectResolveTimeout(_)
+        | DialError::DirectConnectTimeout(_) => io::ErrorKind::TimedOut,
+        DialError::Chain(_) => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, error)
 }
 
 /// Dial a mekya session and run KCP over it. `server`/`port` are the address the
@@ -464,6 +475,7 @@ pub async fn connect(
     options: &MekyaOptions,
     use_tls: bool,
     reality: Option<&RealitySettings>,
+    hops: &[&Proxy],
     timeout: Duration,
 ) -> io::Result<(BoxStream, SocketAddr)> {
     let uri = uri_for(&options.url, server, port)?;
@@ -471,16 +483,20 @@ pub async fn connect(
     if use_tls && settings.alpn.is_empty() {
         settings.alpn = vec!["h2".to_owned(), "http/1.1".to_owned()];
     }
+    let pool = options.pool.route(DialRoute::current(hops, tls));
     let connector = Arc::new(Connector {
-        server: server.to_owned(),
-        port,
+        target: Target {
+            host: server.to_owned(),
+            port,
+        },
+        hops: hops.iter().map(|hop| (*hop).clone()).collect(),
         settings,
         tls: tls.clone(),
         reality: reality.cloned(),
         use_tls,
-        pool: options.pool.clone(),
+        generation: pool.generation(),
+        pool,
         pool_size: options.h2_pool_size.max(1),
-        generation: options.pool.generation(),
         dial_context: DialContext::capture(),
         timeout,
     });

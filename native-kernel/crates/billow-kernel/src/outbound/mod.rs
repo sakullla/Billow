@@ -79,7 +79,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
 use crate::config::TcpKeepalive;
-use crate::proxies::{DialerOptions, IpVersion, Protocol, Proxy};
+use crate::proxies::{DialerOptions, IpVersion, Protocol, Proxy, VmessNetwork};
 
 use self::tls::ClientTls;
 
@@ -349,8 +349,10 @@ pub(crate) fn uses_quic_relay(protocol: &Protocol) -> bool {
 }
 
 fn needs_transport_dial(protocol: &Protocol) -> bool {
-    uses_quic_relay(protocol) || matches!(protocol, Protocol::Vless(option)
-        if matches!(&option.network, crate::proxies::VlessNetwork::Xhttp(settings) if settings.needs_transport_dial()))
+    uses_quic_relay(protocol)
+        || matches!(protocol, Protocol::Vmess(option) if matches!(option.network, VmessNetwork::Mekya(_)))
+        || matches!(protocol, Protocol::Vless(option)
+            if matches!(&option.network, crate::proxies::VlessNetwork::Xhttp(settings) if settings.needs_transport_dial()))
 }
 
 fn exit_over_stream_error(exit: &Proxy) -> DialError {
@@ -513,7 +515,7 @@ fn dial_inner<'a>(
             anytls::dial(p, target, tls, timeout).await
         }),
         Protocol::Vmess(p) => Box::pin(async move {
-            if protocol.grpc().is_none() {
+            if protocol.grpc().is_none() && !needs_transport_dial(protocol) {
                 refuse_chain(via, "vmess")?;
             }
             vmess::dial(p, target, via, timeout, tls).await

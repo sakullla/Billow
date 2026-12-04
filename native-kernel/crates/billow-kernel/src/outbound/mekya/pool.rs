@@ -12,14 +12,21 @@ use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 
 use super::{BoxStream, Connector, h2_stream, http1};
+use crate::outbound::quic::DialRoute;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Each outbound assigns POSTs round-robin across its HTTP/2 carriers. Slots
-/// are allocated on the first POST that uses them.
+/// An outbound can resolve different dialer-proxy chains over time.
 #[derive(Default)]
 pub(crate) struct Pool {
+    routes: Mutex<Vec<(DialRoute, Arc<RoutePool>)>>,
+}
+
+/// Each concrete route negotiates its own ALPN and assigns HTTP/2 POSTs
+/// round-robin across its physical carriers.
+#[derive(Default)]
+pub(super) struct RoutePool {
     state: Mutex<State>,
     opening: tokio::sync::Mutex<()>,
 }
@@ -47,6 +54,31 @@ impl PartialEq for Pool {
 }
 
 impl Eq for Pool {}
+
+impl Pool {
+    pub(super) fn route(&self, key: DialRoute) -> Arc<RoutePool> {
+        let mut routes = self.routes.lock().expect("Mekya routes");
+        routes.retain(|(_, pool)| Arc::strong_count(pool) > 1 || pool.has_carriers());
+        if let Some((_, pool)) = routes.iter().find(|(existing, _)| existing.matches(&key)) {
+            return pool.clone();
+        }
+        let pool = Arc::<RoutePool>::default();
+        routes.push((key, pool.clone()));
+        pool
+    }
+
+    pub(crate) fn invalidate(&self) {
+        for (_, pool) in self.routes.lock().expect("Mekya routes").drain(..) {
+            pool.invalidate();
+        }
+    }
+
+    pub(crate) fn retire_cached(&self) {
+        for (_, pool) in self.routes.lock().expect("Mekya routes").iter() {
+            pool.retire_cached();
+        }
+    }
+}
 
 pub(super) enum Connection {
     Http1(http1::Reader<BoxStream>, SocketAddr),
@@ -86,7 +118,11 @@ impl Drop for Lease {
     }
 }
 
-impl Pool {
+impl RoutePool {
+    fn has_carriers(&self) -> bool {
+        !self.state.lock().expect("Mekya pool").carriers.is_empty()
+    }
+
     pub(super) fn generation(&self) -> CancellationToken {
         self.state.lock().expect("Mekya pool").generation.clone()
     }
@@ -95,21 +131,21 @@ impl Pool {
         self.state.lock().expect("Mekya pool").http1
     }
 
-    pub(crate) fn invalidate(&self) {
-        let old = {
+    fn invalidate(&self) {
+        let (carriers, sweeper) = {
             let mut state = self.state.lock().expect("Mekya pool");
             state.generation.cancel();
-            std::mem::take(&mut *state)
+            (std::mem::take(&mut state.carriers), state.sweeper.take())
         };
-        if let Some(sweeper) = old.sweeper {
+        if let Some(sweeper) = sweeper {
             sweeper.abort();
         }
-        for carrier in old.carriers.into_values() {
+        for carrier in carriers.into_values() {
             carrier.driver.abort();
         }
     }
 
-    pub(crate) fn retire_cached(&self) {
+    fn retire_cached(&self) {
         let old = {
             let mut state = self.state.lock().expect("Mekya pool");
             state.route_revision = state.route_revision.wrapping_add(1);
@@ -213,7 +249,7 @@ impl Pool {
     }
 }
 
-impl Drop for Pool {
+impl Drop for RoutePool {
     fn drop(&mut self) {
         if let Some(sweeper) = self.state.get_mut().expect("Mekya pool").sweeper.take() {
             sweeper.abort();
@@ -248,7 +284,7 @@ impl State {
     }
 }
 
-async fn sweep(pool: Weak<Pool>, generation: CancellationToken) {
+async fn sweep(pool: Weak<RoutePool>, generation: CancellationToken) {
     loop {
         time::sleep(SWEEP_INTERVAL).await;
         let Some(pool) = pool.upgrade() else { return };

@@ -1423,10 +1423,11 @@ fn vless_reality_authenticates_the_mihomo_peer_and_carries_vision() {
                 "vmess" => format!("uuid: {plain_uuid}, alterId: 0, cipher: auto, tls: true"),
                 _ => format!("uuid: {plain_uuid}, tls: true"),
             };
-            let hop = (network == "grpc").then(Socks5Hop::start);
+            let hop = matches!(network, "grpc" | "mekya").then(Socks5Hop::start);
             let transport = match network {
                 "grpc" => ", grpc-opts: {grpc-service-name: Reality}, dialer-proxy: hop",
                 "mkcp" => ", mkcp-opts: {seed: lab}",
+                "mekya" => ", dialer-proxy: hop",
                 _ => "",
             };
             let mut profile = format!(
@@ -1458,7 +1459,12 @@ fn vless_reality_authenticates_the_mihomo_peer_and_carries_vision() {
             let echoed = try_datagram(relay, destination, marker.as_bytes());
             assert_eq!(echoed.as_deref(), Some(marker.as_bytes()), "{marker}");
             if let Some(hop) = hop {
-                assert_eq!(hop.targets(), vec![format!("127.0.0.1:{port}")], "{marker}");
+                let targets = hop.targets();
+                let endpoint = format!("127.0.0.1:{port}");
+                assert!(!targets.is_empty() && targets.iter().all(|target| target == &endpoint), "{marker}: {targets:?}");
+                if network == "grpc" {
+                    assert_eq!(targets.len(), 1, "{marker}");
+                }
             }
             close_gracefully(tcp.unwrap());
         }
@@ -2144,7 +2150,7 @@ fn verify_tun_udp_chain(yaml: &str, target: SocketAddr) {
     )
     .unwrap();
     let source = "10.0.0.2".parse().unwrap();
-    let payload = b"tun-udp-via-anytls";
+    let payload = b"tun-udp-via-chain";
     let packet =
         ipstack::build_udp_packet(source, target.ip(), 50000, target.port(), payload, 64).unwrap();
     assert_eq!(device.ingest(&packet), Ingest::Accepted);
@@ -2762,6 +2768,10 @@ fn vmess_over_mekya_reaches_the_receiving_side_through_mihomo() {
         let certs = cert_dir().unwrap();
         let front = http_transports::Front::mekya_http1(&certs, plain);
         let h2_front = http_transports::Front::mekya_http2(&certs, plain);
+        let first = Socks5Hop::start();
+        let outer = Socks5Hop::start();
+        let second = Socks5Hop::start();
+        let unavailable = free_port();
         const TRANSFER_SIZE: usize = 96 * 1024 + 1;
         let payload: Vec<u8> = (0..TRANSFER_SIZE).map(|i| (i % 251) as u8).collect();
         let udp = UdpEcho::start();
@@ -2769,12 +2779,24 @@ fn vmess_over_mekya_reaches_the_receiving_side_through_mihomo() {
             ("h2", "::1", port, "[h2]", 0, 1),
             ("explicit-http1", "::1", port, "[http/1.1]", 0, 1),
             ("fallback-http1", "127.0.0.1", front.port, "[]", 0, 1),
-            ("h2-pooled", "127.0.0.1", h2_front.port, "[]", 2, 2),
+            ("h2-pooled", "127.0.0.1", h2_front.port, "[]", 2, 3),
         ] {
-            let (running, _) = start_kernel(&format!(
-                "  - {{name: p0, type: vmess, server: '{server}', port: {port}, uuid: {UUID}, alterId: 0, cipher: auto, udp: true, tls: true, skip-cert-verify: true, alpn: {alpn}, network: mekya, mekya-opts: {{h2-pool-size: {pool}}}}}\n"
-            ));
-            for _ in 0..repetitions {
+            let chain = if case == "h2-pooled" { ", dialer-proxy: hop" } else { "" };
+            let mut config = format!(
+                "  - {{name: p0, type: vmess, server: '{server}', port: {port}, uuid: {UUID}, alterId: 0, cipher: auto, udp: true, tls: true, skip-cert-verify: true, alpn: {alpn}, network: mekya, mekya-opts: {{h2-pool-size: {pool}}}{chain}}}\n"
+            );
+            if !chain.is_empty() {
+                config.push_str(&format!(
+                    "  - {{name: first, type: socks5, server: 127.0.0.1, port: {}, dialer-proxy: outer}}\n  - {{name: outer, type: socks5, server: 127.0.0.1, port: {}}}\n  - {{name: second, type: socks5, server: 127.0.0.1, port: {}}}\n  - {{name: unavailable, type: socks5, server: 127.0.0.1, port: {unavailable}}}\nproxy-groups:\n  - {{name: hop, type: select, proxies: [first, second, unavailable]}}\n",
+                    first.port, outer.port, second.port,
+                ));
+            }
+            let (running, _yaml) = start_kernel(&config);
+            for round in 0..repetitions {
+                if !chain.is_empty() && round > 0 {
+                    let member = if round == 1 { "second" } else { "first" };
+                    assert!(running.kernel().select_group("hop", member).unwrap());
+                }
                 let echo = common::bind_loopback();
                 let target = echo.local_addr().unwrap().to_string();
                 let origin = std::thread::spawn(move || {
@@ -2809,9 +2831,41 @@ fn vmess_over_mekya_reaches_the_receiving_side_through_mihomo() {
                     Some(case.as_bytes()),
                     "{case}",
                 );
+                if !chain.is_empty() {
+                    assert_eq!(first.targets().len(), 2);
+                    assert_eq!(outer.targets().len(), 2);
+                    assert_eq!(second.targets().len(), if round == 0 { 0 } else { 2 });
+                }
+            }
+            if !chain.is_empty() {
+                assert!(running.kernel().select_group("hop", "unavailable").unwrap());
+                let destination = SocketAddr::from(([127, 0, 0, 1], udp.port));
+                let (status, _) = connect(running.proxy, &destination.to_string(), &[]);
+                assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
+                let (_control, relay) = udp_associate(running.proxy);
+                let marker = b"mekya-must-not-bypass-dialer";
+                assert!(try_datagram(relay, destination, marker).is_none());
+                assert!(!udp.received().iter().any(|packet| packet == marker));
+
+                let exit = format!("127.0.0.1:{}", h2_front.port);
+                let first_addr = format!("127.0.0.1:{}", first.port);
+                assert_eq!(h2_front.opened_carriers(), 4);
+                assert_eq!(first.targets(), vec![exit.clone(); 2]);
+                assert_eq!(second.targets(), vec![exit.clone(); 2]);
+                assert_eq!(outer.targets(), vec![first_addr.clone(); 2]);
+                #[cfg(feature = "device-vpn")]
+                {
+                    drop(running);
+                    verify_tun_udp_chain(&_yaml, destination);
+                    let first = first.targets();
+                    let outer = outer.targets();
+                    assert!((3..=4).contains(&first.len()));
+                    assert_eq!(outer.len(), first.len());
+                    assert_eq!(first, vec![exit; first.len()]);
+                    assert_eq!(outer, vec![first_addr; outer.len()]);
+                }
             }
         }
-        assert_eq!(h2_front.opened_carriers(), 2);
     });
 }
 

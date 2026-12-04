@@ -667,5 +667,55 @@
     },
     "peerRegression": "The existing Mekya fixture checks that two TCP and two UDP logical sessions can share exactly two physical HTTP/2 connections. HTTP/1.1 fallback, explicit HTTP/1.1 and IPv6 URI inference also remain covered.",
     "limits": "The socket reclamation sample uses CLI process RSS and local traffic. iOS VPN peak physical footprint requires on-device collection."
+  },
+  "mekyaDialerProxy": {
+    "sourceBase": "e6bb456848729d17585f101821d933c72f820f48",
+    "platform": "macOS arm64 release CLI with desktop-tun",
+    "reference": "Mihomo v1.19.34 VMess Mekya listener",
+    "method": "Warm an HTTP/2 session through two recording SOCKS5 hops. Change the selected dialer to a separate one-hop SOCKS5 route and verify fresh TCP and UDP sessions through that route. Keep the original TCP session open. Close the physical carriers twice at the TLS front, selecting HTTP/1.1 and then HTTP/2. Check the recorded CONNECT targets and compare each echoed segment with the exact origin bytes and digest.",
+    "semantics": "A Billow KCP session keeps the resolved route over its lifetime. Selector changes affect newly opened sessions. The pinned client uses its named dialer when opening a carrier.",
+    "baseline": "The same two-hop VMess Mekya configuration returns HTTP 502 on e6bb456 when opening its initial TCP session.",
+    "peerRegression": "TCP and UDP transfers verify isolated HTTP/2 pools across route changes and reuse after selecting the first route again. A selected unavailable hop yields HTTP 502 for TCP and the UDP marker never reaches the echo peer. The device-vpn fixture verifies UDP through the two-hop route. The existing REALITY fixture verifies TCP and UDP over a SOCKS5 hop using the pinned receiver.",
+    "result": {
+      "binarySha256": {
+        "billow": "073925eeb2387b29de13e04e91887976cd7c3c212687a42f8ce30fcb00edd67d",
+        "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+        "front": "5959b0acd00170b72df76836963fb229dee6dd0556bc5cbfcfc9cb8a29b7256b"
+      },
+      "first": {
+        "first": 2,
+        "outer": 2,
+        "second": 0
+      },
+      "afterSelectingSecond": {
+        "first": 2,
+        "outer": 2,
+        "second": 2
+      },
+      "afterOriginalStreamH1Redial": {
+        "first": 6,
+        "outer": 6,
+        "second": 2
+      },
+      "afterOriginalStreamH2Redial": {
+        "first": 8,
+        "outer": 8,
+        "second": 2
+      },
+      "oldStreamBytes": 294915,
+      "oldStreamSha256": "2b5ef3b46b9f16b75ac2c7a86f09724fcc9fea46ed39f3afeecc065896134a6c",
+      "newTcpBytes": 98305,
+      "newUdpBytes": 1200,
+      "unavailableDialerHttpStatus": 502,
+      "idleSeconds": 42.159,
+      "initial": {
+        "rssKiB": 18256,
+        "fds": 17
+      },
+      "settled": {
+        "rssKiB": 24048,
+        "fds": 17
+      }
+    }
   }
 }
