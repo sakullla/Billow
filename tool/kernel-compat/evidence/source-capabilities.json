@@ -60,8 +60,11 @@
       "source": "config/config.go:407",
       "nested": null,
       "rustMapping": {
-        "status": "unimplemented",
-        "reason": "not recorded by the Rust kernel; treat as unimplemented (T4/T5 scope)"
+        "status": "partial",
+        "reason": "On Linux the standard port receives REDIRECT TCP and TPROXY UDP, recovers the original IPv4 or IPv6 destination, and supports runtime port changes. Other hosts reject enabled Rust REDIR ports.",
+        "evidence": [
+          "tool/kernel-compat/evidence/2026-12-04-linux-transparent-inbound.json"
+        ]
       }
     },
     {
@@ -71,8 +74,11 @@
       "source": "config/config.go:408",
       "nested": null,
       "rustMapping": {
-        "status": "unimplemented",
-        "reason": "not recorded by the Rust kernel; treat as unimplemented (T4/T5 scope)"
+        "status": "partial",
+        "reason": "On Linux the standard port accepts transparent IPv4 and IPv6 TCP and UDP, reports ingress metadata and supports runtime port changes. Each original UDP destination receives its own routing decision, including packets from a reused client port.",
+        "evidence": [
+          "tool/kernel-compat/evidence/2026-12-04-linux-transparent-inbound.json"
+        ]
       }
     },
     {
@@ -9579,8 +9585,11 @@
         }
       ],
       "rustMapping": {
-        "status": "unimplemented",
-        "reason": "not recorded by the Rust kernel; treat as unimplemented (T4/T5 scope)"
+        "status": "partial",
+        "reason": "Named Linux TPROXY listeners accept IPv4 and IPv6 TCP and UDP. The UDP path retains destination-specific policy and returns replies from the original destination.",
+        "evidence": [
+          "tool/kernel-compat/evidence/2026-12-04-linux-transparent-inbound.json"
+        ]
       }
     },
     {
@@ -9614,8 +9623,11 @@
         }
       ],
       "rustMapping": {
-        "status": "unimplemented",
-        "reason": "not recorded by the Rust kernel; treat as unimplemented (T4/T5 scope)"
+        "status": "partial",
+        "reason": "Named Linux REDIR listeners accept TCP and expose the configured inbound name and original IP and port. Native PF REDIR on macOS and FreeBSD is outside this implementation.",
+        "evidence": [
+          "tool/kernel-compat/evidence/2026-12-04-linux-transparent-inbound.json"
+        ]
       }
     },
     {
@@ -14312,8 +14324,8 @@
   },
   "coverage": {
     "mapped": 69,
-    "partial": 44,
-    "unimplemented": 42,
+    "partial": 48,
+    "unimplemented": 38,
     "total": 155,
     "note": "mapped counts only entries the Rust kernel implements and tests observe; partial and unimplemented entries are not compatibility claims."
   }

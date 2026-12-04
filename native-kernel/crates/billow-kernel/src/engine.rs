@@ -40,6 +40,8 @@ use crate::sniff::{Inspection, Sniffer, TcpInspector};
 use crate::provider::{BootstrapRouter, Preparation, ReloadCaches, Router};
 
 mod forward_udp;
+#[cfg(target_os = "linux")]
+mod transparent;
 mod udp_sniff;
 
 /// Version of this kernel (crate version).
@@ -607,6 +609,8 @@ pub(crate) struct ConfigPatch {
     pub mixed_port: Option<u16>,
     pub http_port: Option<u16>,
     pub socks_port: Option<u16>,
+    pub redir_port: Option<u16>,
+    pub tproxy_port: Option<u16>,
     pub allow_lan: Option<bool>,
     pub bind_ip: Option<Option<IpAddr>>,
     pub lan_allowed_ips: Option<Vec<IpNet>>,
@@ -860,6 +864,7 @@ impl ControlCore {
             .ok_or_else(|| StartError::Limits("listener runtime has stopped".into()))?;
         let current = self.runtime.snapshot();
         let move_listener = patch.mixed_port.is_some() || patch.http_port.is_some() || patch.socks_port.is_some()
+            || patch.redir_port.is_some() || patch.tproxy_port.is_some()
             || patch.allow_lan.is_some() || patch.bind_ip.is_some();
         let config = &current.config;
         let mut warnings = Vec::new();
@@ -881,6 +886,8 @@ impl ControlCore {
                 if let Some(port) = patch.mixed_port { next.set_mixed_port(port); }
                 next.http_port = patch.http_port.unwrap_or(config.http_port);
                 next.socks_port = patch.socks_port.unwrap_or(config.socks_port);
+                next.redir_port = patch.redir_port.unwrap_or(config.redir_port);
+                next.tproxy_port = patch.tproxy_port.unwrap_or(config.tproxy_port);
             }
             if let Some(tun) = tun {
                 next.tun = tun;
@@ -1678,14 +1685,21 @@ impl InboundListeners {
             // multiple requests for the same address and port zero.
             if let Some(index) = available.iter().position(|(_, old)| {
                 old.addr == addr && (addr.port() != 0 || old.name == entry.name)
+                    && (old.kind == InboundKind::Tproxy) == (entry.kind == InboundKind::Tproxy)
+                    && old.kind.is_transparent() == entry.kind.is_transparent()
             }) {
                 return Ok(available.swap_remove(index).0);
             }
-            std::net::TcpListener::bind(addr)
-                .and_then(|listener| {
-                    listener.set_nonblocking(true)?;
-                    TcpListener::from_std(listener)
-                })
+            let bind = || {
+                #[cfg(target_os = "linux")]
+                if entry.kind.is_transparent() {
+                    return transparent::bind_tcp(addr, entry.kind == InboundKind::Tproxy);
+                }
+                let listener = std::net::TcpListener::bind(addr)?;
+                listener.set_nonblocking(true)?;
+                TcpListener::from_std(listener)
+            };
+            bind()
                 .map(Arc::new)
                 .map_err(|source| StartError::Bind { addr, source: Arc::new(source) })
         };
@@ -1693,6 +1707,9 @@ impl InboundListeners {
         let mut previous_udp: Vec<_> = previous.into_iter().flat_map(|set| &set.udp).collect();
         let mut bind_udp = |entry: &ExtraInbound, addr: SocketAddr| {
             let previous = previous_udp.iter().position(|old| {
+                if old.entry.kind.is_transparent() != entry.kind.is_transparent() {
+                    return false;
+                }
                 if addr.port() == 0 {
                     old.entry.addr == addr && old.entry.name == entry.name
                 } else {
@@ -1701,7 +1718,7 @@ impl InboundListeners {
             });
             match previous {
                 Some(index) => Ok(previous_udp.swap_remove(index).socket.clone()),
-                None => forward_udp::bind(addr).map(Arc::new),
+                None => forward_udp::bind(addr, &entry.kind).map(Arc::new),
             }
         };
         let mut udp = Vec::new();
@@ -1834,7 +1851,7 @@ async fn listen_loop(
                 }
             }
             accepted = accept_inbound(&listeners.tcp, &mut next_listener), if has_session_slot(&listeners.context) => {
-                let (stream, peer, entry) = accepted?;
+                let (stream, peer, entry, listener_addr) = accepted?;
                 let session = listeners.context.clone();
                 let Some(skip_auth) = session.runtime.inbound_auth_exemption(&entry, peer.ip()) else {
                     continue;
@@ -1852,7 +1869,7 @@ async fn listen_loop(
                         session.runtime.groups.ipv6.clone(),
                         outbound::with_direct_hosts(
                             session.runtime.hosts.clone(),
-                            serve(stream, peer, session_id, session, stop.clone(), entry, skip_auth, listener_updates.clone()),
+                            serve(stream, peer, session_id, session, stop.clone(), entry, listener_addr, skip_auth, listener_updates.clone()),
                         ),
                     ),
                 )));
@@ -1876,14 +1893,17 @@ async fn listen_loop(
 async fn accept_inbound(
     listeners: &[(Arc<TcpListener>, Arc<ExtraInbound>)],
     next: &mut usize,
-) -> io::Result<(TcpStream, SocketAddr, Arc<ExtraInbound>)> {
+) -> io::Result<(TcpStream, SocketAddr, Arc<ExtraInbound>, SocketAddr)> {
     std::future::poll_fn(|cx| {
         for offset in 0..listeners.len() {
             let index = (*next + offset) % listeners.len();
             let (listener, entry) = &listeners[index];
             if let std::task::Poll::Ready(result) = listener.poll_accept(cx) {
                 *next = index + 1;
-                return std::task::Poll::Ready(result.map(|(stream, peer)| (stream, peer, entry.clone())));
+                return std::task::Poll::Ready(result.and_then(|(stream, peer)| {
+                    let bound = if entry.kind.is_transparent() { listener.local_addr()? } else { entry.addr };
+                    Ok((stream, peer, entry.clone(), bound))
+                }));
             }
         }
         std::task::Poll::Pending
@@ -1897,9 +1917,12 @@ async fn serve(
     context: Arc<SessionContext>,
     mut stop: watch::Receiver<bool>,
     entry: Arc<ExtraInbound>,
+    listener_addr: SocketAddr,
     skip_auth: bool,
     listeners: watch::Receiver<Option<Arc<InboundListeners>>>,
 ) {
+    #[cfg(target_os = "linux")]
+    let peer = if entry.kind.is_transparent() { transparent::canonical_addr(peer) } else { peer };
     let no_auth = InboundAuth::none();
     let configured_auth = entry.auth.as_ref().unwrap_or(&context.runtime.auth);
     let auth = if skip_auth {
@@ -1913,15 +1936,17 @@ async fn serve(
     let session = async {
         let kind = &entry.kind;
         let request = match kind {
-            InboundKind::Forward { host, port } => Ok(inbound::Request {
-                host: host.clone(),
-                port: *port,
-                protocol: inbound::Protocol::Forward,
-                command: inbound::Command::Connect,
-                headers: Vec::new(),
-                http_forward: None,
-                auth_user: None,
-            }),
+            InboundKind::Forward { host, port } => Ok(forward_request(host.clone(), *port)),
+            #[cfg(target_os = "linux")]
+            InboundKind::Redir | InboundKind::Tproxy => {
+                match transparent::tcp_target(&stream, listener_addr, *kind == InboundKind::Tproxy) {
+                    Ok(target) => Ok(forward_request(target.ip().to_string(), target.port())),
+                    Err(err) => {
+                        debug!(session = id, %peer, %err, "transparent TCP destination unavailable");
+                        return Err(SessionOutcome::Failed);
+                    }
+                }
+            }
             _ => tokio::time::timeout(
                 context.limits.handshake_timeout,
                 inbound::accept_filtered_request(
@@ -1929,7 +1954,7 @@ async fn serve(
                 ),
             ).await.unwrap_or(Err(HandshakeError::TooLarge)),
         };
-        serve_request(stream, peer, id, request, &context, &closed, auth, &entry, listeners).await
+        serve_request(stream, peer, id, request, &context, &closed, auth, &entry, listener_addr, listeners).await
     };
     let outcome = tokio::select! {
         biased;
@@ -1960,6 +1985,18 @@ async fn serve(
         }
     }
     counters.active.fetch_sub(1, Ordering::Relaxed);
+}
+
+fn forward_request(host: String, port: u16) -> inbound::Request {
+    inbound::Request {
+        host,
+        port,
+        protocol: inbound::Protocol::Forward,
+        command: inbound::Command::Connect,
+        headers: Vec::new(),
+        http_forward: None,
+        auth_user: None,
+    }
 }
 
 enum SessionOutcome {
@@ -2591,6 +2628,7 @@ async fn serve_request(
     closed: &Arc<tokio::sync::Notify>,
     auth: &InboundAuth,
     entry: &ExtraInbound,
+    listener_addr: SocketAddr,
     listeners: watch::Receiver<Option<Arc<InboundListeners>>>,
 ) -> Result<(), SessionOutcome> {
     let limits = context.limits;
@@ -2670,7 +2708,11 @@ async fn serve_request(
         target.apply_sniffed_host(host, rewrite);
     }
     let dial_ip = target.ip;
-    let inbound_port = client.local_addr().map(|address| address.port()).unwrap_or(context.listen_port());
+    let inbound_port = if entry.kind.is_transparent() {
+        listener_addr.port()
+    } else {
+        client.local_addr().map(|address| address.port()).unwrap_or(context.listen_port())
+    };
     let mut target = target
         .with_port(request.port)
         .with_network(NetworkKind::Tcp)
@@ -2683,7 +2725,11 @@ async fn serve_request(
                 inbound::Protocol::Socks5 => InType::Socks5,
                 inbound::Protocol::HttpConnect => InType::Https,
                 inbound::Protocol::HttpForward => InType::Http,
-                inbound::Protocol::Forward => InType::Tunnel,
+                inbound::Protocol::Forward => match entry.kind {
+                    InboundKind::Redir => InType::Redir,
+                    InboundKind::Tproxy => InType::Tproxy,
+                    _ => InType::Tunnel,
+                },
             },
         );
     target.in_name = entry.route_name.clone();
@@ -2801,7 +2847,11 @@ async fn serve_request(
             inbound::Protocol::Socks5 => "Socks5",
             inbound::Protocol::HttpConnect => "HTTPS",
             inbound::Protocol::HttpForward => "HTTP",
-            inbound::Protocol::Forward => "Tunnel",
+            inbound::Protocol::Forward => match entry.kind {
+                InboundKind::Redir => "Redir",
+                InboundKind::Tproxy => "TProxy",
+                _ => "Tunnel",
+            },
         },
         network: "tcp",
         inbound_name: target.inbound_name().to_owned(),
@@ -2936,6 +2986,8 @@ enum UdpSource {
         relay: Arc<tokio::net::UdpSocket>,
         peer: SocketAddr,
         fixed_target: Option<outbound::Target>,
+        original_destination: Option<SocketAddr>,
+        dscp: Option<u8>,
         queue: tokio::sync::mpsc::Receiver<forward_udp::Packet>,
     },
     Pinned {
@@ -2980,8 +3032,9 @@ impl UdpSource {
                 route.packet_target = packet.transfer;
                 Ok((Cow::Owned(packet.payload), route.peer))
             }
-            Self::Listener { queue, peer, .. } => {
+            Self::Listener { queue, peer, dscp, .. } => {
                 let packet = queue.recv().await.ok_or(io::ErrorKind::UnexpectedEof)?;
+                *dscp = packet.dscp;
                 Ok((Cow::Owned(packet.payload), *peer))
             }
         }
@@ -3016,6 +3069,14 @@ impl UdpSource {
         match self {
             Self::Pinned { route, .. } => Some(route),
             _ => None,
+        }
+    }
+
+    fn original_destination(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Listener { original_destination, .. } => *original_destination,
+            Self::Pinned { route, .. } => route.original_destination,
+            Self::Socks { .. } => None,
         }
     }
 
@@ -3169,6 +3230,13 @@ impl UdpSource {
         counters
             .bytes_down
             .fetch_add(payload.len() as u64, Ordering::Relaxed);
+        #[cfg(target_os = "linux")]
+        if let Some(source) = self.original_destination() {
+            if let Err(err) = transparent::udp_reply(source, peer, payload).await {
+                debug!(%source, %peer, %err, "transparent UDP reply failed");
+            }
+            return;
+        }
         if socks {
             let mut reply = outbound::udp::reply_header(reply_from);
             reply.extend_from_slice(payload);
@@ -3183,6 +3251,7 @@ impl UdpSource {
 /// replies and any destination rewrite tied to that target.
 struct PinnedUdpRoute {
     original: outbound::Target,
+    original_destination: Option<SocketAddr>,
     rewrite: bool,
     restore_source: bool,
     packet_target: Option<outbound::Target>,
@@ -3437,7 +3506,7 @@ fn start_pinned_udp(
         destination_port: original.port,
         source_ip: peer.ip(),
         source_port: peer.port(),
-        kind: if socks { "Socks5" } else { "Tunnel" },
+        kind: if socks { "Socks5" } else if source.original_destination().is_some() { "TProxy" } else { "Tunnel" },
         network: "udp",
         inbound_name: target.inbound_name().to_owned(),
         inbound_user: target.in_user,
@@ -3462,6 +3531,7 @@ fn start_pinned_udp(
         rewrite,
         restore_source: rewrite && original.host.parse::<IpAddr>().is_ok(),
         original,
+        original_destination: source.original_destination(),
         transfers: transfers.clone(),
         packet_target: None,
         host,
@@ -3661,7 +3731,21 @@ async fn serve_udp_associate_inner(
         UdpSource::Pinned { route, .. } => route.relay.local_addr().ok(),
     };
     let forwarding = matches!(udp, UdpSource::Listener { fixed_target: Some(_), .. });
-    let in_type = if forwarding { InType::Tunnel } else { InType::Socks5 };
+    let in_type = if udp.original_destination().is_some() {
+        InType::Tproxy
+    } else if forwarding {
+        InType::Tunnel
+    } else {
+        InType::Socks5
+    };
+    let in_name = entry.and_then(|entry| {
+        // The pinned standard REDIR UDP socket belongs to the TPROXY listener.
+        if entry.name == "DEFAULT-REDIR" && entry.kind == InboundKind::Redir {
+            Some("DEFAULT-TPROXY".into())
+        } else {
+            entry.route_name.clone()
+        }
+    });
     let forced_proxy = entry.and_then(|entry| entry.proxy);
     macro_rules! resolve_chain {
         ($proxy:ident, $failed:ident) => {{
@@ -4006,7 +4090,10 @@ async fn serve_udp_associate_inner(
                     if let Some(name) = sniffed {
                         udp_target.apply_sniffed_host(name.host.clone(), false);
                     }
-                    udp_target.in_name = entry.and_then(|entry| entry.route_name.clone());
+                    udp_target.in_name = in_name.clone();
+                    if let UdpSource::Listener { dscp, .. } = udp {
+                        udp_target.dscp = dscp.unwrap_or_default();
+                    }
                     let cached = process_owners.as_mut()
                         .and_then(|owners| owners.get(&datagram.target))
                         .and_then(OwnerObservation::recent);
@@ -4099,7 +4186,7 @@ async fn serve_udp_associate_inner(
                             }
                         }
                     }
-                    if sniffed.is_some() || !candidate.smart.is_empty() {
+                    if sniffed.is_some() || !candidate.smart.is_empty() || in_type == InType::Tproxy {
                         pinned_tasks.retain(|_, task| !task.queue.is_closed() && task.flow.is_current());
                         let rewrite = sniffed.is_some_and(|name| name.rewrite);
                         if let Some(task) = start_pinned_udp(udp, context, id, source, datagram.target.clone(), host, ip, udp_target, decision, candidate, payload, rewrite) {

@@ -1,0 +1,81 @@
+{
+  "date": "2026-12-04",
+  "platform": "Linux arm64, three network namespaces in Colima",
+  "reference": "Pinned Mihomo v1.19.34 linux-aarch64",
+  "candidateBase": "8313028812d4f7093b063066fc108eb714c8d0fe",
+  "build": "cargo build --locked --manifest-path native-kernel/Cargo.toml -p billow-kernel-cli --features desktop-tun",
+  "binarySha256": {
+    "mihomo": "022da41e03ce70641a2f50c485b4f69ade8f1c7aeeece2cf1ec45c614a029441",
+    "billow-kernel": "7457f6f8ab46f799473b873ee9b6b3744c58a6478bf3a3878b72b37512ee5b63"
+  },
+  "method": ["Separate client, router and echo server namespaces connected by two veth pairs. The client addresses are 198.18.0.2 and fd42:1::2; server addresses are 198.18.1.2 and fd42:2::2.", "In the router namespace, PREROUTING REDIRECT captures TCP port 24400. PREROUTING TPROXY captures TCP 24401 and 24402 and UDP 24400 through 24402. Policy routing delivers mark 1 to local sockets. Named REDIR accepts TCP only.", "Client verifies the application payload. UDP also verifies the source IP and port and sends DSCP 46. GET /connections samples the original destination, ingress metadata and DSCP before client teardown.", "Start uses standard listeners, patched changes both ports via PATCH /configs, and named replaces both with named listeners via PUT /configs. Rules accept the expected ingress and reject 24402."],
+  "matchedCases": 34,
+  "sameSourcePortCases": 4,
+  "sameSourcePortDifference": "With one UDP client socket and one server IP, pinned Mihomo keeps using its first association for later destination ports. Billow creates a distinct flow for each original destination so the third datagram still obeys REJECT.",
+  "metadataColumns": ["type", "inboundName", "inboundPort", "destinationIP", "destinationPort", "dscp"],
+  "caseColumns": ["echo", "connections"],
+  "matchedObservations": {
+    "start": {
+      "4-tcp-24400": [[true], [["Redir", "DEFAULT-REDIR", "23400", "198.18.1.2", "24400", 0]]],
+      "4-tcp-24401": [[true], [["TProxy", "DEFAULT-TPROXY", "23401", "198.18.1.2", "24401", 0]]],
+      "4-tcp-24402": [[false], []],
+      "4-udp-24401": [[true], [["TProxy", "DEFAULT-TPROXY", "23401", "198.18.1.2", "24401", 46]]],
+      "4-udp-24402": [[false], []],
+      "4-udp-24400": [[true], [["TProxy", "DEFAULT-TPROXY", "23400", "198.18.1.2", "24400", 46]]],
+      "6-tcp-24400": [[true], [["Redir", "DEFAULT-REDIR", "23400", "fd42:2::2", "24400", 0]]],
+      "6-tcp-24401": [[true], [["TProxy", "DEFAULT-TPROXY", "23401", "fd42:2::2", "24401", 0]]],
+      "6-tcp-24402": [[false], []],
+      "6-udp-24401": [[true], [["TProxy", "DEFAULT-TPROXY", "23401", "fd42:2::2", "24401", 46]]],
+      "6-udp-24402": [[false], []],
+      "6-udp-24400": [[true], [["TProxy", "DEFAULT-TPROXY", "23400", "fd42:2::2", "24400", 46]]]
+    },
+    "patched": {
+      "4-tcp-24400": [[true], [["Redir", "DEFAULT-REDIR", "23410", "198.18.1.2", "24400", 0]]],
+      "4-tcp-24401": [[true], [["TProxy", "DEFAULT-TPROXY", "23411", "198.18.1.2", "24401", 0]]],
+      "4-tcp-24402": [[false], []],
+      "4-udp-24401": [[true], [["TProxy", "DEFAULT-TPROXY", "23411", "198.18.1.2", "24401", 46]]],
+      "4-udp-24402": [[false], []],
+      "4-udp-24400": [[true], [["TProxy", "DEFAULT-TPROXY", "23410", "198.18.1.2", "24400", 46]]],
+      "6-tcp-24400": [[true], [["Redir", "DEFAULT-REDIR", "23410", "fd42:2::2", "24400", 0]]],
+      "6-tcp-24401": [[true], [["TProxy", "DEFAULT-TPROXY", "23411", "fd42:2::2", "24401", 0]]],
+      "6-tcp-24402": [[false], []],
+      "6-udp-24401": [[true], [["TProxy", "DEFAULT-TPROXY", "23411", "fd42:2::2", "24401", 46]]],
+      "6-udp-24402": [[false], []],
+      "6-udp-24400": [[true], [["TProxy", "DEFAULT-TPROXY", "23410", "fd42:2::2", "24400", 46]]]
+    },
+    "named": {
+      "4-tcp-24400": [[true], [["Redir", "named-redir", "23420", "198.18.1.2", "24400", 0]]],
+      "4-tcp-24401": [[true], [["TProxy", "named-tproxy", "23421", "198.18.1.2", "24401", 0]]],
+      "4-tcp-24402": [[false], []],
+      "4-udp-24401": [[true], [["TProxy", "named-tproxy", "23421", "198.18.1.2", "24401", 46]]],
+      "4-udp-24402": [[false], []],
+      "6-tcp-24400": [[true], [["Redir", "named-redir", "23420", "fd42:2::2", "24400", 0]]],
+      "6-tcp-24401": [[true], [["TProxy", "named-tproxy", "23421", "fd42:2::2", "24401", 0]]],
+      "6-tcp-24402": [[false], []],
+      "6-udp-24401": [[true], [["TProxy", "named-tproxy", "23421", "fd42:2::2", "24401", 46]]],
+      "6-udp-24402": [[false], []]
+    }
+  },
+  "destinationIsolationObservations": {
+    "start": {
+      "4-udp-24400,24401,24402": {
+        "mihomo": [[true, true, true], [["TProxy", "DEFAULT-TPROXY", "23400", "198.18.1.2", "24400", 46]]],
+        "billowRust": [[true, true, false], [["TProxy", "DEFAULT-TPROXY", "23400", "198.18.1.2", "24400", 46], ["TProxy", "DEFAULT-TPROXY", "23401", "198.18.1.2", "24401", 46]]]
+      },
+      "6-udp-24400,24401,24402": {
+        "mihomo": [[true, true, true], [["TProxy", "DEFAULT-TPROXY", "23400", "fd42:2::2", "24400", 46]]],
+        "billowRust": [[true, true, false], [["TProxy", "DEFAULT-TPROXY", "23400", "fd42:2::2", "24400", 46], ["TProxy", "DEFAULT-TPROXY", "23401", "fd42:2::2", "24401", 46]]]
+      }
+    },
+    "patched": {
+      "4-udp-24400,24401,24402": {
+        "mihomo": [[true, true, true], [["TProxy", "DEFAULT-TPROXY", "23410", "198.18.1.2", "24400", 46]]],
+        "billowRust": [[true, true, false], [["TProxy", "DEFAULT-TPROXY", "23410", "198.18.1.2", "24400", 46], ["TProxy", "DEFAULT-TPROXY", "23411", "198.18.1.2", "24401", 46]]]
+      },
+      "6-udp-24400,24401,24402": {
+        "mihomo": [[true, true, true], [["TProxy", "DEFAULT-TPROXY", "23410", "fd42:2::2", "24400", 46]]],
+        "billowRust": [[true, true, false], [["TProxy", "DEFAULT-TPROXY", "23410", "fd42:2::2", "24400", 46], ["TProxy", "DEFAULT-TPROXY", "23411", "fd42:2::2", "24401", 46]]]
+      }
+    }
+  }
+}

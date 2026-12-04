@@ -91,9 +91,7 @@ rule-providers:
 #[test]
 fn billow_launcher_keys_are_inert_or_named() {
     // Billow's `apply_settings` injects these into every Android/desktop
-    // artifact. The disabled/neutral forms must keep the file loadable while
-    // the tuning they request is named as a gap; a value that would need the
-    // missing implementation is still a named rejection.
+    // artifact. The disabled forms keep the file loadable on any host.
     let loaded = load_config(
         "mixed-port: 1\nsocks-port: 0\nredir-port: 0\ntproxy-port: 0\nunified-delay: true\ntcp-concurrent: true\nfind-process-mode: off\nkeep-alive-idle: 60\nkeep-alive-interval: 30\ndisable-keep-alive: false\n",
         "test.yaml",
@@ -105,7 +103,8 @@ fn billow_launcher_keys_are_inert_or_named() {
         "mixed-port: 1\nredir-port: 7892\n",
         "mixed-port: 1\ntproxy-port: 7893\n",
     ] {
-        assert!(err_tag(yaml).starts_with("unsupported"), "{yaml}: {}", err_tag(yaml));
+        let expected = if cfg!(target_os = "linux") { "ok" } else { "unsupported" };
+        assert!(err_tag(yaml).starts_with(expected), "{yaml}: {}", err_tag(yaml));
     }
 }
 

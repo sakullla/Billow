@@ -60,6 +60,16 @@
         "tool/kernel-compat/inbound-ports.py"
       ]
     },
+    "redir-port": {
+      "status": "partial",
+      "reason": "On Linux the standard port receives REDIRECT TCP and TPROXY UDP, recovers the original IPv4 or IPv6 destination, and supports runtime port changes. Other hosts reject enabled Rust REDIR ports.",
+      "evidence": ["tool/kernel-compat/evidence/2026-12-04-linux-transparent-inbound.json"]
+    },
+    "tproxy-port": {
+      "status": "partial",
+      "reason": "On Linux the standard port accepts transparent IPv4 and IPv6 TCP and UDP, reports ingress metadata and supports runtime port changes. Each original UDP destination receives its own routing decision, including packets from a reused client port.",
+      "evidence": ["tool/kernel-compat/evidence/2026-12-04-linux-transparent-inbound.json"]
+    },
     "allow-lan": {
       "status": "implemented",
       "evidence": [
@@ -1905,6 +1915,16 @@
     }
   },
   "listeners": {
+    "redir": {
+      "status": "partial",
+      "reason": "Named Linux REDIR listeners accept TCP and expose the configured inbound name and original IP and port. Native PF REDIR on macOS and FreeBSD is outside this implementation.",
+      "evidence": ["tool/kernel-compat/evidence/2026-12-04-linux-transparent-inbound.json"]
+    },
+    "tproxy": {
+      "status": "partial",
+      "reason": "Named Linux TPROXY listeners accept IPv4 and IPv6 TCP and UDP. The UDP path retains destination-specific policy and returns replies from the original destination.",
+      "evidence": ["tool/kernel-compat/evidence/2026-12-04-linux-transparent-inbound.json"]
+    },
     "mixed": {
       "status": "partial",
       "reason": "one mixed port (HTTP CONNECT + SOCKS5 CONNECT + SOCKS5 UDP ASSOCIATE) from `mixed-port`/`socks-port`; the top-level `listeners:` section is rejected until T5",

@@ -12,7 +12,15 @@ pub(crate) enum InboundKind {
     Mixed,
     Http,
     Socks,
+    Redir,
+    Tproxy,
     Forward { host: String, port: u16 },
+}
+
+impl InboundKind {
+    pub(crate) fn is_transparent(&self) -> bool {
+        matches!(self, Self::Redir | Self::Tproxy)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,7 +37,7 @@ pub(crate) struct ExtraInbound {
 
 impl ExtraInbound {
     pub(crate) fn uses_global_admission(&self) -> bool {
-        self.auth.is_none() && !matches!(self.kind, InboundKind::Forward { .. })
+        self.auth.is_none() && !self.kind.is_transparent() && !matches!(self.kind, InboundKind::Forward { .. })
     }
 }
 
@@ -119,12 +127,18 @@ pub(super) fn parse(
                     "mixed" => InboundKind::Mixed,
                     "http" => InboundKind::Http,
                     "socks" => InboundKind::Socks,
+                    "redir" if cfg!(target_os = "linux") => InboundKind::Redir,
+                    "tproxy" if cfg!(target_os = "linux") => InboundKind::Tproxy,
                     other => {
                         return Err(ConfigError::Unsupported(format!(
                             "{at}: listener type '{other}'"
                         )))
                     }
                 };
+                if kind.is_transparent() && raw.users.is_some() {
+                    return Err(invalid("transparent listeners cannot accept proxy credentials".into()));
+                }
+                let udp = kind != InboundKind::Redir && raw.udp.unwrap_or(true);
                 ExtraInbound {
                     addr: SocketAddr::new(raw.listen, raw.port),
                     route_name: Some(Arc::from(raw.name.as_str())),
@@ -138,7 +152,7 @@ pub(super) fn parse(
                     }),
                     proxy: parse_proxy(raw.proxy, context)?,
                     tcp: true,
-                    udp: raw.udp.unwrap_or(true),
+                    udp,
                 }
             } else {
                 let raw: RawTunnel = if let Some(spec) = value.as_str() {

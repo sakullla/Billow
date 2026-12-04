@@ -23,9 +23,17 @@ impl Listener {
         // authentication uses the private relay negotiated on its TCP socket.
         let auth = self.entry.auth.as_ref().unwrap_or(&runtime.auth);
         matches!(self.entry.kind, InboundKind::Forward { .. })
+            || self.entry.kind.is_transparent()
             || !auth.is_enabled()
             || skip_auth
     }
+}
+
+struct Received {
+    size: usize,
+    peer: SocketAddr,
+    original_destination: Option<SocketAddr>,
+    dscp: Option<u8>,
 }
 
 struct Flow {
@@ -37,19 +45,21 @@ struct Flow {
 
 pub(super) struct Packet {
     pub payload: Vec<u8>,
+    pub dscp: Option<u8>,
     _capacity: OwnedSemaphorePermit,
 }
 
-pub(super) fn bind(addr: SocketAddr) -> Result<UdpSocket, StartError> {
-    std::net::UdpSocket::bind(addr)
-        .and_then(|socket| {
-            socket.set_nonblocking(true)?;
-            UdpSocket::from_std(socket)
-        })
-        .map_err(|source| StartError::Bind {
-            addr,
-            source: Arc::new(source),
-        })
+pub(super) fn bind(addr: SocketAddr, _kind: &InboundKind) -> Result<UdpSocket, StartError> {
+    let bind = || {
+        #[cfg(target_os = "linux")]
+        if _kind.is_transparent() {
+            return super::transparent::bind_udp(addr);
+        }
+        let socket = std::net::UdpSocket::bind(addr)?;
+        socket.set_nonblocking(true)?;
+        UdpSocket::from_std(socket)
+    };
+    bind().map_err(|source| StartError::Bind { addr, source: Arc::new(source) })
 }
 
 pub(super) async fn serve(
@@ -64,7 +74,7 @@ pub(super) async fn serve(
         };
         let max_flows = listeners.context.limits.max_sessions.min(512);
         let mut tasks = JoinSet::new();
-        let mut flows: HashMap<(SocketAddr, SocketAddr), Flow> = HashMap::new();
+        let mut flows: HashMap<(SocketAddr, SocketAddr, Option<SocketAddr>), Flow> = HashMap::new();
         let mut generation = 0u64;
         let mut next_listener = 0;
         if !listeners.udp.is_empty() {
@@ -80,7 +90,7 @@ pub(super) async fn serve(
                     if !same { break }
                     // A live admission change keeps the runtime. Retain the
                     // transport of each peer that still meets admission.
-                    flows.retain(|(_, peer), flow| {
+                    flows.retain(|(_, peer, _), flow| {
                         let keep = listeners.udp[flow.listener].admits(*peer, &listeners.context.runtime);
                         if !keep { flow.task.abort(); }
                         keep
@@ -97,14 +107,14 @@ pub(super) async fn serve(
                 }
                 incoming = receive(&listeners.udp, &mut next_listener, &mut buffer), if !listeners.udp.is_empty() => incoming,
             };
-            let Ok((index, size, peer)) = received else {
+            let Ok((index, Received { size, peer, original_destination, dscp })) = received else {
                 continue;
             };
             let listener = &listeners.udp[index];
             let Ok(local) = listener.socket.local_addr() else {
                 continue;
             };
-            let key = (local, peer);
+            let key = (local, peer, original_destination);
             let session = &listeners.context;
             if !listener.admits(peer, &session.runtime) {
                 continue;
@@ -116,6 +126,7 @@ pub(super) async fn serve(
                     .ok()?;
                 Some(Packet {
                     payload: buffer[..size].to_vec(),
+                    dscp,
                     _capacity: permit,
                 })
             };
@@ -142,6 +153,13 @@ pub(super) async fn serve(
                     }
                     None
                 }
+                InboundKind::Redir | InboundKind::Tproxy => {
+                    let Some(destination) = original_destination else { continue };
+                    Some(crate::outbound::Target {
+                        host: destination.ip().to_string(),
+                        port: destination.port(),
+                    })
+                }
                 InboundKind::Http => continue,
             };
             let Some(packet) = packet() else { continue };
@@ -153,6 +171,8 @@ pub(super) async fn serve(
                 relay: listener.socket.clone(),
                 peer,
                 fixed_target,
+                original_destination,
+                dscp,
                 queue,
             };
             let config = &session.runtime.config;
@@ -198,17 +218,35 @@ async fn receive(
     listeners: &[Listener],
     next: &mut usize,
     bytes: &mut [u8],
-) -> io::Result<(usize, usize, SocketAddr)> {
+) -> io::Result<(usize, Received)> {
     std::future::poll_fn(|cx| {
         for offset in 0..listeners.len() {
             let index = (*next + offset) % listeners.len();
             let listener = &listeners[index];
+            #[cfg(target_os = "linux")]
+            if listener.entry.kind.is_transparent() {
+                if let std::task::Poll::Ready(result) = super::transparent::poll_udp(&listener.socket, cx, bytes) {
+                    *next = index + 1;
+                    return std::task::Poll::Ready(result.map(|packet| (index, Received {
+                        size: packet.size,
+                        peer: packet.peer,
+                        original_destination: Some(packet.target),
+                        dscp: packet.dscp,
+                    })));
+                }
+                continue;
+            }
             let mut buffer = tokio::io::ReadBuf::new(bytes);
             if let std::task::Poll::Ready(result) = listener.socket.poll_recv_from(cx, &mut buffer)
             {
                 *next = index + 1;
                 return std::task::Poll::Ready(
-                    result.map(|peer| (index, buffer.filled().len(), peer)),
+                    result.map(|peer| (index, Received {
+                        size: buffer.filled().len(),
+                        peer,
+                        original_destination: None,
+                        dscp: None,
+                    })),
                 );
             }
         }

@@ -22,6 +22,8 @@ pub const SUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
     "mixed-port",
     "socks-port",
     "port",
+    "redir-port",
+    "tproxy-port",
     "allow-lan",
     "keep-alive-idle",
     "keep-alive-interval",
@@ -196,6 +198,8 @@ pub enum InType {
     Socks5,
     Inner,
     Tunnel,
+    Redir,
+    Tproxy,
     /// A device TUN / Packet Tunnel (the pinned `C.TUN`, matched by the
     /// `device-vpn` iOS Packet Tunnel and Android VpnService data planes;
     /// desktop TUN is T6).
@@ -211,6 +215,8 @@ impl InType {
             InType::Socks4 => "SOCKS4",
             InType::Socks5 => "SOCKS5",
             InType::Tunnel => "TUNNEL",
+            InType::Redir => "REDIR",
+            InType::Tproxy => "TPROXY",
             InType::Inner => "INNER",
             InType::Tun => "TUN",
         }
@@ -1175,6 +1181,8 @@ pub struct Config {
     ephemeral_mixed: bool,
     pub(crate) http_port: u16,
     pub(crate) socks_port: u16,
+    pub(crate) redir_port: u16,
+    pub(crate) tproxy_port: u16,
     pub(crate) allow_lan: bool,
     pub(crate) bind_ip: Option<IpAddr>,
     pub(crate) extra_inbounds: Vec<extra_inbound::ExtraInbound>,
@@ -1361,12 +1369,19 @@ impl Config {
             ("DEFAULT-MIXED", self.listen.port(), InboundKind::Mixed),
             ("DEFAULT-HTTP", self.http_port, InboundKind::Http),
             ("DEFAULT-SOCKS", self.socks_port, InboundKind::Socks),
+            ("DEFAULT-REDIR", self.redir_port, InboundKind::Redir),
+            ("DEFAULT-TPROXY", self.tproxy_port, InboundKind::Tproxy),
         ].into_iter().filter_map(|(name, port, kind)| {
             if port == 0 && !(kind == InboundKind::Mixed && self.ephemeral_mixed) {
                 return None;
             }
+            let ip = if kind.is_transparent() && self.allow_lan && self.bind_ip.is_none() {
+                Ipv6Addr::UNSPECIFIED.into()
+            } else {
+                self.listen.ip()
+            };
             Some(ExtraInbound {
-                addr: SocketAddr::new(self.listen.ip(), port),
+                addr: SocketAddr::new(ip, port),
                 name: name.to_owned(),
                 // The standard mixed socket uses the protocol-specific default name.
                 route_name: (kind != InboundKind::Mixed).then(|| name.into()),
@@ -1414,6 +1429,8 @@ impl Config {
         }
         if self.http_port != 0 { listeners.push("http-inbound"); }
         if self.socks_port != 0 { listeners.push("socks-inbound"); }
+        if self.redir_port != 0 { listeners.push("redir-inbound"); }
+        if self.tproxy_port != 0 { listeners.push("tproxy-inbound"); }
         if !self.extra_inbounds.is_empty() { listeners.push("configured-inbounds"); }
         if listeners.is_empty() { listeners.push("proxy-listeners=off"); }
         let listeners = listeners.join(",");
@@ -1826,6 +1843,8 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
     let mut mixed_port = DEFAULT_PORT;
     let mut http_port = DEFAULT_PORT;
     let mut socks_port = DEFAULT_PORT;
+    let mut redir_port = DEFAULT_PORT;
+    let mut tproxy_port = DEFAULT_PORT;
     let mut allow_lan: Option<bool> = None;
     let mut inbound_admission = InboundAdmission::default();
     let mut bind: Option<String> = None;
@@ -1865,17 +1884,8 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
             "mixed-port" => mixed_port = parse_port(value, path, key)?,
             "port" => http_port = parse_port(value, path, key)?,
             "socks-port" => socks_port = parse_port(value, path, key)?,
-            "redir-port" | "tproxy-port" => {
-                // Billow's Android artifact disables the legacy listeners with
-                // `0`; the kernel has no redir/tproxy path (T6/T7 own device
-                // routing), so only the disabled form is inert.
-                let port = parse_port(value, path, key)?;
-                if port != 0 {
-                    return Err(ConfigError::Unsupported(format!(
-                        "top-level key '{key}' is set to {port} (redir/tproxy listeners belong to the device/TUN layer, T6/T7)"
-                    )));
-                }
-            }
+            "redir-port" => redir_port = transparent_port(key, parse_port(value, path, key)?)?,
+            "tproxy-port" => tproxy_port = transparent_port(key, parse_port(value, path, key)?)?,
             "keep-alive-idle" | "keep-alive-interval" => {
                 let secs = value
                     .as_u64()
@@ -2262,6 +2272,8 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
         ephemeral_mixed: false,
         http_port,
         socks_port,
+        redir_port,
+        tproxy_port,
         allow_lan: allow_lan.unwrap_or_default(),
         bind_ip: bind.as_deref().and_then(|ip| ip.parse().ok()),
         extra_inbounds: extra_inbound::parse(listener_configs, tunnel_configs, &context)?,
@@ -2927,6 +2939,8 @@ fn parse_in_types(payload: &str) -> Result<Vec<InType>, ConfigError> {
             "TUN" => types.push(InType::Tun),
             "INNER" => types.push(InType::Inner),
             "TUNNEL" => types.push(InType::Tunnel),
+            "REDIR" => types.push(InType::Redir),
+            "TPROXY" => types.push(InType::Tproxy),
             other => {
                 return Err(ConfigError::Unsupported(format!(
                     "IN-TYPE '{other}'"
@@ -4213,6 +4227,13 @@ fn parse_authentication(
         users.push((user.to_string(), pass.to_string()));
     }
     Ok(users)
+}
+
+pub(crate) fn transparent_port(key: &str, port: u16) -> Result<u16, ConfigError> {
+    if port != 0 && !cfg!(target_os = "linux") {
+        return Err(ConfigError::Unsupported(format!("{key} requires a Linux host")));
+    }
+    Ok(port)
 }
 
 fn parse_port(value: &serde_yaml::Value, path: &str, key: &str) -> Result<u16, ConfigError> {

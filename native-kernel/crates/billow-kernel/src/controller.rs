@@ -1557,8 +1557,8 @@ fn configs_json(runtime: &crate::engine::RuntimeSnapshot, tun_enabled: bool, log
     let mut object = Map::new();
     object.insert("port".into(), json!(config.http_port));
     object.insert("socks-port".into(), json!(config.socks_port));
-    object.insert("redir-port".into(), json!(0));
-    object.insert("tproxy-port".into(), json!(0));
+    object.insert("redir-port".into(), json!(config.redir_port));
+    object.insert("tproxy-port".into(), json!(config.tproxy_port));
     object.insert("mixed-port".into(), json!(config.listen.port()));
     let mut tun = json!({
         "enable": tun_enabled,
@@ -1812,13 +1812,23 @@ async fn patch_configs(request: &Request, state: &ControlState) -> Response {
                 };
                 patch.log_level = Some(level);
             }
-            "port" | "socks-port" | "mixed-port" => {
+            "port" | "socks-port" | "mixed-port" | "redir-port" | "tproxy-port" => {
                 let Some(port) = value.as_u64().and_then(|n| u16::try_from(n).ok()) else {
                     return unsupported(format!("{key} must be between 0 and 65535"));
                 };
                 match key.as_str() {
                     "port" => patch.http_port = Some(port),
                     "socks-port" => patch.socks_port = Some(port),
+                    "redir-port" | "tproxy-port" => {
+                        if let Err(error) = crate::config::transparent_port(key, port) {
+                            return unsupported(error.to_string());
+                        }
+                        if key == "redir-port" {
+                            patch.redir_port = Some(port);
+                        } else {
+                            patch.tproxy_port = Some(port);
+                        }
+                    }
                     _ => patch.mixed_port = Some(port),
                 }
             }
