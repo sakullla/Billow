@@ -1,20 +1,23 @@
-"""Compare DNS and HTTP(S) controller replies under Linux socket-mark routing rules."""
+"""Compare DNS, controller and proxy listeners under Linux socket-mark routing rules."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import http.client
 import json
 from pathlib import Path
 import runpy
 import socket
+import socketserver
 import ssl
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 control = runpy.run_path(str(Path(__file__).with_name("process-mode.py")))
+inbound = runpy.run_path(str(Path(__file__).with_name("inbound-ports.py")))
 SERVER = "192.0.2.1"
 CLIENT = "192.0.2.2"
 NETNS = "billow-dns-mark-peer"
@@ -110,6 +113,105 @@ def query_peer(port, transport):
     ).strip()
 
 
+def proxy_query(port, protocol, origin):
+    try:
+        if protocol in ("udp", "associate"):
+            return inbound["udp_replies"](port, [origin], protocol == "associate", SERVER)[0]
+        if protocol == "tunnel-udp":
+            with closing(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)) as client:
+                client.settimeout(0.6)
+                client.sendto(b"echo", (SERVER, port))
+                return client.recvfrom(32) == (b"echo", (SERVER, port))
+        client = (socket.create_connection((SERVER, port), timeout=0.6) if protocol == "tunnel-tcp"
+                  else inbound["tunnel"](port, protocol, origin, SERVER))
+        with client:
+            client.sendall(b"echo")
+            return recv_exact(client, 4) == b"echo"
+    except (OSError, ValueError):
+        return False
+
+
+class TcpEcho(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.sendall(recv_exact(self.request, 4))
+
+
+@contextmanager
+def proxy_echo():
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), TcpEcho) as tcp, ExitStack() as stack:
+        port = tcp.server_address[1]
+        udp = stack.enter_context(closing(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)))
+        udp.bind(("127.0.0.1", port))
+        stop = threading.Event()
+        for target, args, signal in ((tcp.serve_forever, (), tcp.shutdown),
+                                     (inbound["udp_echo"], (udp, stop), stop.set)):
+            worker = threading.Thread(target=target, args=args)
+            worker.start()
+            stack.callback(worker.join)
+            stack.callback(signal)
+        yield port
+
+
+def proxy_run(binary, reference, origin):
+    controller = 19041
+    listeners = {"mixed": 19553, "http": 19554, "socks": 19555, "tunnel": 19556}
+    protocols = {"mixed": ("http", "udp", "associate"), "http": ("http",),
+                 "socks": ("socks", "udp"), "tunnel": ("tunnel-tcp", "tunnel-udp")}
+
+    def config(mark):
+        return f"external-controller: 127.0.0.1:{controller}\nrules: ['MATCH,DIRECT']\nlisteners:\n" + "".join(
+            f"  - {{name: {kind}, type: {kind}, listen: {SERVER}, port: {port}, routing-mark: {mark}"
+            + (f", network: [tcp, udp], target: '127.0.0.1:{origin}'" if kind == "tunnel" else "")
+            + (", udp: true" if kind in ("mixed", "socks") else "") + "}\n"
+            for kind, port in listeners.items()
+        )
+
+    def probe(kind, protocol):
+        result = subprocess.check_output(["ip", "netns", "exec", NETNS, sys.executable,
+            __file__, "--proxy-query", str(listeners[kind]), protocol, str(origin)], text=True)
+        return json.loads(result)
+
+    def observe(blocked=None):
+        with ExitStack() as stack:
+            if blocked is not None:
+                stack.enter_context(block_mark(blocked))
+            return {f"{kind}/{protocol}": probe(kind, protocol)
+                    for kind, supported in protocols.items() for protocol in supported}
+
+    def reload(payload):
+        return control["api"](controller, "PUT", "/configs?force=true", {"payload": payload})[0]
+
+    with tempfile.TemporaryDirectory() as home:
+        path = Path(home) / "config.yaml"
+        path.write_text(config(OLD_MARK))
+        command = [binary, "-d", home, "-f", str(path)] if reference else [binary, str(path)]
+        with control["child"](command) as kernel:
+            assert any(probe("mixed", "http") for _ in range(8)), "proxy listener did not start"
+            rows = {"withoutBlock": observe(), "oldMark": observe(OLD_MARK)}
+            signed_new_mark = NEW_MARK - 2**32
+            assert reload(config(signed_new_mark)) == 204
+            assert any(probe("mixed", "http") for _ in range(8)), "proxy listener did not reload"
+            rows["oldMarkAfterReload"] = observe(OLD_MARK)
+            rows["newMarkAfterReload"] = observe(NEW_MARK)
+            if not reference:
+                with closing(socket.socket()) as busy:
+                    busy.bind((SERVER, 0))
+                    busy.listen()
+                    port = busy.getsockname()[1]
+                    assert reload(config(OLD_MARK) + f"  - {{name: busy, type: http, listen: {SERVER}, port: {port}}}\n") == 400
+                rows["newMarkAfterRejectedReload"] = observe(NEW_MARK)
+                if not Path("/dev/net/tun").exists():
+                    status, error = control["api"](controller, "PUT", "/configs?force=true",
+                        {"payload": config(OLD_MARK) + "tun: {enable: true, auto-route: false}\n"})
+                    assert status == 400 and "/dev/net/tun" in error["message"], (status, error)
+                    rows["newMarkAfterTunFailure"] = observe(NEW_MARK)
+            assert reload(config(0)) == 204
+            assert any(probe("mixed", "http") for _ in range(8)), "proxy listener did not clear mark"
+            rows["zeroAfterReload"] = observe(NEW_MARK)
+            assert kernel.poll() is None
+            return rows
+
+
 def run(binary, reference):
     controller, mixed, old_port, new_port = 19041, 19042, 19553, 19554
     tls_port = 19043
@@ -203,14 +305,33 @@ rules: ['MATCH,DIRECT']
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--query", nargs=2, metavar=("PORT", "TRANSPORT"))
+    parser.add_argument("--proxy-query", nargs=3, metavar=("PORT", "PROTOCOL", "ORIGIN"))
+    parser.add_argument("--proxy-listeners", action="store_true")
     parser.add_argument("--mihomo")
     parser.add_argument("--rust")
     args = parser.parse_args()
     if args.query:
         print(query(int(args.query[0]), args.query[1]))
         sys.exit()
+    if args.proxy_query:
+        port, protocol, origin = args.proxy_query
+        print(json.dumps(proxy_query(int(port), protocol, int(origin))))
+        sys.exit()
     if not args.mihomo or not args.rust:
         parser.error("provide --mihomo and --rust")
+    if args.proxy_listeners:
+        with peer(), proxy_echo() as origin:
+            reference = proxy_run(args.mihomo, True, origin)
+            candidate = proxy_run(args.rust, False, origin)
+        print(json.dumps({"mihomo": reference, "rust": candidate}, indent=2))
+        rollback = candidate.pop("newMarkAfterRejectedReload")
+        tun_rollback = candidate.pop("newMarkAfterTunFailure", rollback)
+        assert reference == candidate
+        for case, observations in candidate.items():
+            expected = case not in ("oldMark", "newMarkAfterReload")
+            assert all(result == expected for result in observations.values()), case
+        assert rollback == tun_rollback == candidate["newMarkAfterReload"]
+        sys.exit()
     with peer():
         reference = run(args.mihomo, True)
         candidate = run(args.rust, False)

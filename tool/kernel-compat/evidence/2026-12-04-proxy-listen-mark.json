@@ -1,0 +1,101 @@
+{
+  "reference": "Mihomo v1.19.34",
+  "host": "Linux 6.8.0-117-generic aarch64",
+  "baseCommit": "a9b583893056b4849e1790522eaae5ddf2002725",
+  "candidateBuild": "cargo build --locked --manifest-path native-kernel/Cargo.toml -p billow-kernel-cli --features desktop-tun",
+  "sha256": {
+    "mihomo": "022da41e03ce70641a2f50c485b4f69ade8f1c7aeeece2cf1ec45c614a029441",
+    "rust": "cb647491482abeca84669b8a8a89fc14ad65c6723b16fc3916f9df1c58ef5571"
+  },
+  "source": [
+    "listener/inbound/base.go",
+    "adapter/inbound/listen.go",
+    "listener/inbound/redir.go",
+    "listener/inbound/tproxy.go"
+  ],
+  "command": "python3 tool/kernel-compat/linux-dns-listen-mark.py --proxy-listeners --mihomo <pinned-binary> --rust <candidate>",
+  "condition": "Isolated Linux networking with a veth peer and an ip rule blackholing one mark at a time. Every successful probe returns the same payload from a local TCP or UDP echo peer. The TUN rollback run hides /dev/net/tun in a private mount namespace.",
+  "observationTrueMeans": "The original payload was echoed back to the client.",
+  "identicalObservations": {
+    "withoutBlock": {
+      "mixed/http": true,
+      "mixed/udp": true,
+      "mixed/associate": true,
+      "http/http": true,
+      "socks/socks": true,
+      "socks/udp": true,
+      "tunnel/tunnel-tcp": true,
+      "tunnel/tunnel-udp": true
+    },
+    "oldMark": {
+      "mixed/http": false,
+      "mixed/udp": false,
+      "mixed/associate": false,
+      "http/http": false,
+      "socks/socks": false,
+      "socks/udp": false,
+      "tunnel/tunnel-tcp": false,
+      "tunnel/tunnel-udp": false
+    },
+    "oldMarkAfterReload": {
+      "mixed/http": true,
+      "mixed/udp": true,
+      "mixed/associate": true,
+      "http/http": true,
+      "socks/socks": true,
+      "socks/udp": true,
+      "tunnel/tunnel-tcp": true,
+      "tunnel/tunnel-udp": true
+    },
+    "newMarkAfterReload": {
+      "mixed/http": false,
+      "mixed/udp": false,
+      "mixed/associate": false,
+      "http/http": false,
+      "socks/socks": false,
+      "socks/udp": false,
+      "tunnel/tunnel-tcp": false,
+      "tunnel/tunnel-udp": false
+    },
+    "zeroAfterReload": {
+      "mixed/http": true,
+      "mixed/udp": true,
+      "mixed/associate": true,
+      "http/http": true,
+      "socks/socks": true,
+      "socks/udp": true,
+      "tunnel/tunnel-tcp": true,
+      "tunnel/tunnel-udp": true
+    }
+  },
+  "rustOnly": {
+    "newMarkAfterRejectedReload": {
+      "mixed/http": false,
+      "mixed/udp": false,
+      "mixed/associate": false,
+      "http/http": false,
+      "socks/socks": false,
+      "socks/udp": false,
+      "tunnel/tunnel-tcp": false,
+      "tunnel/tunnel-udp": false
+    },
+    "newMarkAfterTunFailure": {
+      "mixed/http": false,
+      "mixed/udp": false,
+      "mixed/associate": false,
+      "http/http": false,
+      "socks/socks": false,
+      "socks/udp": false,
+      "tunnel/tunnel-tcp": false,
+      "tunnel/tunnel-udp": false
+    },
+    "existingSocksUdpAssociationAfterLiveReload": {
+      "before": true,
+      "blockedOld": false,
+      "afterReloadWithOldBlocked": true,
+      "blockedNew": false,
+      "afterUnblock": true
+    },
+    "withoutMarkPrivilege": "Configuration check succeeded. Starting the marked listener without CAP_NET_ADMIN or CAP_NET_RAW exited with a bind permission error."
+  }
+}

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_yaml::Value;
 
-use super::{parse_action_with, parse_unsigned_ranges, Action, ConfigError, RuleContext};
+use super::{parse_action_with, parse_socket_mark, parse_unsigned_ranges, Action, ConfigError, RuleContext};
 use crate::inbound::{parse_authority, InboundAuth};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +30,7 @@ pub(crate) struct ExtraInbound {
     pub name: String,
     pub route_name: Option<Arc<str>>,
     pub rule: Option<Arc<str>>,
+    pub routing_mark: u32,
     pub kind: InboundKind,
     pub auth: Option<InboundAuth>,
     pub proxy: Option<Action>,
@@ -53,6 +54,8 @@ struct RawListener {
     listen: IpAddr,
     port: Option<ListenerPorts>,
     rule: Option<String>,
+    #[serde(default, rename = "routing-mark")]
+    routing_mark: Value,
     proxy: Option<String>,
     users: Option<Vec<User>>,
     udp: Option<bool>,
@@ -137,6 +140,7 @@ pub(super) fn parse(
                 let ports = listener_ports(raw.port, &at)?;
                 let addr = SocketAddr::new(raw.listen, ports[0]);
                 let rule = raw.rule.filter(|name| !name.is_empty()).map(Arc::from);
+                let routing_mark = parse_socket_mark(&raw.routing_mark, &at, "routing-mark")? as u32;
                 let mut entry = if raw.kind == "tunnel" {
                     forward(
                         RawTunnel {
@@ -179,6 +183,7 @@ pub(super) fn parse(
                         addr,
                         route_name: None,
                         rule: None,
+                        routing_mark: 0,
                         name: raw.name,
                         kind,
                         auth: raw.users.map(|users| InboundAuth {
@@ -194,6 +199,11 @@ pub(super) fn parse(
                 };
                 entry.route_name = Some(Arc::from(entry.name.as_str()));
                 entry.rule = rule;
+                // Mihomo's REDIR and TPROXY constructors bypass the marked
+                // inbound ListenConfig used by HTTP, SOCKS, mixed and tunnel.
+                if !entry.kind.is_transparent() {
+                    entry.routing_mark = routing_mark;
+                }
                 (entry, ports)
             } else {
                 let raw: RawTunnel = if let Some(spec) = value.as_str() {
@@ -272,6 +282,7 @@ fn forward(
         name,
         route_name: None,
         rule: None,
+        routing_mark: 0,
         kind: InboundKind::Forward { host, port },
         auth: None,
         proxy: parse_proxy(raw.proxy, context)?,

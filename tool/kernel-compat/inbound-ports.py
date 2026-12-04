@@ -38,8 +38,8 @@ def ready(process, controller, timeout=3):
     raise TimeoutError("controller startup")
 
 
-def tunnel(port, protocol, target):
-    client = socket.create_connection(("127.0.0.1", port), timeout=0.6)
+def tunnel(port, protocol, target, host="127.0.0.1"):
+    client = socket.create_connection((host, port), timeout=0.6)
     try:
         reader = client.makefile("rb")
         with reader:
@@ -163,13 +163,13 @@ def udp_echo(target, stop):
             pass
 
 
-def udp_replies(port, origins, associate):
+def udp_replies(port, origins, associate, host="127.0.0.1"):
     replies = []
     try:
         with ExitStack() as stack:
             relay_port = port
             if associate:
-                control = stack.enter_context(socket.create_connection(("127.0.0.1", port), timeout=1))
+                control = stack.enter_context(socket.create_connection((host, port), timeout=1))
                 reader = stack.enter_context(control.makefile("rb"))
                 control.sendall(bytes([5, 1, 0]))
                 if reader.read(2) != bytes([5, 0]):
@@ -185,10 +185,10 @@ def udp_replies(port, origins, associate):
             for index, origin in enumerate(origins):
                 marker = b"udp-ping" if len(origins) == 1 else f"udp-ping-{index}".encode()
                 packet = bytes([0, 0, 0, 1, 127, 0, 0, 1]) + origin.to_bytes(2, "big") + marker
-                client.sendto(packet, ("127.0.0.1", relay_port))
+                client.sendto(packet, (host, relay_port))
                 try:
                     reply, source = client.recvfrom(1500)
-                    replies.append(reply == packet and source == ("127.0.0.1", relay_port))
+                    replies.append(reply == packet and source == (host, relay_port))
                 except TimeoutError:
                     replies.append(False)
     except OSError:

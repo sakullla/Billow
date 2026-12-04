@@ -7,7 +7,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
-use super::{route_udp, ExtraInbound, InboundKind, InboundListeners, InboundSocket, StartError, UdpSource};
+use super::{listener_marks, route_udp, ExtraInbound, InboundKind, InboundListeners, InboundSocket, StartError, UdpSource};
 
 pub(super) struct Listener {
     pub socket: Arc<InboundSocket<UdpSocket>>,
@@ -49,13 +49,20 @@ pub(super) struct Packet {
     _capacity: OwnedSemaphorePermit,
 }
 
-pub(super) fn bind(addr: SocketAddr, _kind: &InboundKind) -> Result<UdpSocket, StartError> {
+pub(super) fn bind(addr: SocketAddr, _kind: &InboundKind, routing_mark: u32) -> Result<UdpSocket, StartError> {
     let bind = || {
         #[cfg(target_os = "linux")]
         if _kind.is_transparent() {
             return super::transparent::bind_udp(addr);
         }
-        let socket = std::net::UdpSocket::bind(addr)?;
+        let socket = if let Some(socket) = listener_marks::socket(
+            addr, socket2::Type::DGRAM, socket2::Protocol::UDP, routing_mark,
+        )? {
+            socket.bind(&addr.into())?;
+            socket.into()
+        } else {
+            std::net::UdpSocket::bind(addr)?
+        };
         socket.set_nonblocking(true)?;
         UdpSocket::from_std(socket)
     };

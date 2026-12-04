@@ -18,6 +18,19 @@ fn free_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
+fn bind_tcp_udp() -> (TcpListener, UdpSocket, SocketAddr) {
+    for _ in 0..50 {
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = udp.local_addr().unwrap();
+        match TcpListener::bind(address) {
+            Ok(tcp) => return (tcp, udp, address),
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AddrInUse) => continue,
+            Err(error) => panic!("cannot bind TCP at {address}: {error}"),
+        }
+    }
+    panic!("cannot allocate a shared TCP and UDP port");
+}
+
 struct Harness {
     kernel: Kernel,
     addr: SocketAddr,
@@ -840,7 +853,7 @@ listeners:
 
 #[test]
 fn reload_swaps_generation_and_keeps_the_old_one_on_failure() {
-    let mixed = free_port();
+    let mixed = bind_tcp_udp().2.port();
     let harness = Harness::start(&sample_yaml(mixed, 0));
     let skill = SECRET;
     let configs = harness.authed("GET", "/configs", "", skill).json();
@@ -872,7 +885,7 @@ fn reload_swaps_generation_and_keeps_the_old_one_on_failure() {
     let response = reload(&harness, &sample_yaml(occupied.local_addr().unwrap().port(), 0));
     assert_eq!(response.status, 400);
     assert_eq!(harness.kernel.listen_addr().port(), mixed);
-    let moved = free_port();
+    let moved = bind_tcp_udp().2.port();
     let response = reload(&harness, &sample_yaml(moved, 0));
     assert_eq!(response.status, 204, "{}", response.body);
     let mut socket = TcpStream::connect(("127.0.0.1", moved)).unwrap();
@@ -2276,8 +2289,7 @@ fn unix_socket_serves_without_bearer() {
         free_port()
     ));
     let yaml = format!(
-        "mixed-port: {}\nexternal-controller-unix: {}\nsecret: {SECRET}\nrules:\n  - MATCH,DIRECT\n",
-        free_port(),
+        "external-controller-unix: {}\nsecret: {SECRET}\n",
         socket.display()
     );
     let (kernel, _) = Kernel::start_from_yaml(&yaml, None, Limits::default()).unwrap();
@@ -2896,21 +2908,7 @@ fn busy_controller_port_does_not_fail_kernel_start() {
 
 #[test]
 fn named_socks_and_tcp_udp_tunnels_rebind_without_interrupting_tcp() {
-    use std::net::UdpSocket;
-
-    let bind_both = || {
-        for _ in 0..50 {
-            let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-            let address = udp.local_addr().unwrap();
-            match TcpListener::bind(address) {
-                Ok(tcp) => return (tcp, udp, address),
-                Err(error) if matches!(error.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AddrInUse) => continue,
-                Err(error) => panic!("cannot bind TCP at {address}: {error}"),
-            }
-        }
-        panic!("cannot allocate a shared TCP and UDP port");
-    };
-    let (echo, udp_echo, _) = bind_both();
+    let (echo, udp_echo, _) = bind_tcp_udp();
     let destination = echo.local_addr().unwrap();
     udp_echo.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
     let udp_worker = std::thread::spawn(move || {
@@ -2929,11 +2927,12 @@ fn named_socks_and_tcp_udp_tunnels_rebind_without_interrupting_tcp() {
             });
         }
     });
-    let (old_tcp, old_udp, old) = bind_both();
-    let (moved_tcp, moved_udp, moved) = bind_both();
+    let (old_tcp, old_udp, old) = bind_tcp_udp();
+    let (moved_tcp, moved_udp, moved) = bind_tcp_udp();
     let (old, moved) = (old.port(), moved.port());
-    let socks = free_port();
-    let mixed = free_port();
+    let socks = bind_tcp_udp().2.port();
+    let mixed = bind_tcp_udp().2.port();
+    let mark = if cfg!(any(target_os = "linux", target_os = "android")) { 0 } else { 513 };
     let common = format!(
         "external-controller: 127.0.0.1:0
 secret: {SECRET}
@@ -2942,7 +2941,7 @@ sub-rules:
   office: ['AND,((IN-NAME,auth),(IN-USER,test)),DIRECT', 'MATCH,REJECT']
   forward: ['IN-NAME,forward,DIRECT', 'MATCH,REJECT']
 listeners:
-  - {{name: auth, type: socks, listen: 127.0.0.1, port: '{socks}', rule: office, users: [{{username: test, password: demo}}]}}
+  - {{name: auth, type: socks, listen: 127.0.0.1, port: '{socks}', rule: office, routing-mark: {mark}, users: [{{username: test, password: demo}}]}}
 "
     );
     let initial = format!(
@@ -3003,7 +3002,7 @@ rules: ['REMATCH-NAME,forward,DIRECT', 'IN-TYPE,TUNNEL,marked', 'MATCH,REJECT']
     round_trip(&mut existing);
     probe(old);
     let replacement = format!(
-        "{common}  - {{name: forward, type: tunnel, listen: 127.0.0.1, port: {moved}, target: '{destination}', network: [tcp, udp], rule: forward}}
+        "{common}  - {{name: forward, type: tunnel, listen: 127.0.0.1, port: {moved}, target: '{destination}', network: [tcp, udp], rule: forward, routing-mark: {mark}}}
 rules: ['MATCH,REJECT']
 "
     );

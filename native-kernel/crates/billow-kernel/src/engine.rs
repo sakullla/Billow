@@ -40,6 +40,7 @@ use crate::sniff::{Inspection, Sniffer, TcpInspector};
 use crate::provider::{BootstrapRouter, Preparation, ReloadCaches, Router};
 
 mod forward_udp;
+mod listener_marks;
 #[cfg(target_os = "linux")]
 mod transparent;
 mod udp_sniff;
@@ -712,7 +713,8 @@ impl ControlCore {
         }
         let _runtime = handle.enter();
         let next_context = self.session_for(next.clone());
-        let next_listeners = InboundListeners::prepare(next_context, self.listener_updates.borrow().as_deref())?;
+        let previous_listeners = self.listener_updates.borrow().clone();
+        let next_listeners = InboundListeners::prepare(next_context, previous_listeners.as_deref())?;
         let next_addr = next_listeners.listen_addr();
         let controllers = crate::controller::TcpControllers::prepare(
             &next.config.controller, &self, &self.controller_updates.borrow(), false,
@@ -730,7 +732,11 @@ impl ControlCore {
             )));
         }
         let installed_caches = caches.install()?;
+        let marks =
+            listener_marks::PendingMarks::stage(previous_listeners.as_deref(), &next_listeners)?;
         self.apply_tun(next.config.clone(), false)?;
+        marks.commit();
+        drop(previous_listeners);
         if let Some(dns) = &next.dns {
             dns.install_fake_ip(
                 current.dns.as_deref(),
@@ -898,15 +904,33 @@ impl ControlCore {
             None
         };
         let runtime = next.as_ref().unwrap_or(&current);
-        let listeners = if move_listener {
-            let _runtime = handle.enter();
-            Some(InboundListeners::prepare(self.session_for(runtime.clone()), self.listener_updates.borrow().as_deref())?)
+        let previous_listeners = if move_listener {
+            self.listener_updates.borrow().clone()
         } else {
             None
         };
-        if change_tun {
-            self.apply_tun(runtime.config.clone(), true)?;
+        let listeners = if move_listener {
+            let _runtime = handle.enter();
+            Some(InboundListeners::prepare(
+                self.session_for(runtime.clone()),
+                previous_listeners.as_deref(),
+            )?)
+        } else {
+            None
+        };
+        {
+            let marks = listeners
+                .as_ref()
+                .map(|next| listener_marks::PendingMarks::stage(previous_listeners.as_deref(), next))
+                .transpose()?;
+            if change_tun {
+                self.apply_tun(runtime.config.clone(), true)?;
+            }
+            if let Some(marks) = marks {
+                marks.commit();
+            }
         }
+        drop(previous_listeners);
         if let Some(enabled) = patch.ipv6 {
             runtime.groups.ipv6.set(enabled);
         }
@@ -1754,7 +1778,16 @@ impl InboundListeners {
                 if entry.kind.is_transparent() {
                     return transparent::bind_tcp(addr, entry.kind == InboundKind::Tproxy);
                 }
-                let listener = std::net::TcpListener::bind(addr)?;
+                let listener = if let Some(socket) = listener_marks::socket(
+                    addr, socket2::Type::STREAM, socket2::Protocol::TCP, entry.routing_mark,
+                )? {
+                    socket.set_reuse_address(true)?;
+                    socket.bind(&addr.into())?;
+                    socket.listen(128)?;
+                    socket.into()
+                } else {
+                    std::net::TcpListener::bind(addr)?
+                };
                 listener.set_nonblocking(true)?;
                 TcpListener::from_std(listener)
             };
@@ -1778,7 +1811,7 @@ impl InboundListeners {
             });
             match previous {
                 Some(index) => Ok(previous_udp.swap_remove(index).socket.clone()),
-                None => forward_udp::bind(addr, &entry.kind).map(InboundSocket::new).map(Arc::new),
+                None => forward_udp::bind(addr, &entry.kind, entry.routing_mark).map(InboundSocket::new).map(Arc::new),
             }
         };
         let mut udp = Vec::new();
@@ -2972,7 +3005,11 @@ async fn serve_udp_associate(
     mut listeners: watch::Receiver<Option<Arc<InboundListeners>>>,
 ) -> Result<(), SessionOutcome> {
     let local = client.local_addr().map_err(|_| SessionOutcome::Failed)?;
-    let relay = match tokio::net::UdpSocket::bind((local.ip(), 0)).await {
+    let relay = match forward_udp::bind(
+        SocketAddr::new(local.ip(), 0),
+        &entry.kind,
+        entry.routing_mark,
+    ) {
         Ok(socket) => socket,
         Err(error) => {
             warn!(session = id, "UDP associate: cannot bind relay: {error}");
@@ -2985,10 +3022,12 @@ async fn serve_udp_associate(
         .await
         .map_err(|_| SessionOutcome::Failed)?;
     info!(session = id, peer = %peer, relay = %relay_addr, config = %context.runtime.config.digest, "UDP association established");
+    let relay = Arc::new(InboundSocket::new(relay));
     let mut source = UdpSource::Socks {
-        relay: Arc::new(InboundSocket::new(relay)),
+        relay: relay.clone(),
         peer,
     };
+    let mut relay_mark = entry.routing_mark;
     let mut association = UdpClientState::new(context.limits.udp_idle_timeout);
     loop {
         let active = listeners
@@ -2996,6 +3035,14 @@ async fn serve_udp_associate(
             .clone()
             .ok_or(SessionOutcome::Rejected)?;
         let current_entry = active.socks_udp_entry(local, peer, entry, authenticated)?;
+        if relay_mark != current_entry.routing_mark {
+            let socket = socket2::SockRef::from(&relay.socket);
+            if let Err(error) = listener_marks::set_mark(&socket, current_entry.routing_mark) {
+                warn!(session = id, %error, "UDP associate: cannot update the relay routing mark");
+                return Err(SessionOutcome::Failed);
+            }
+            relay_mark = current_entry.routing_mark;
+        }
         let context = &active.context;
         let config = &context.runtime.config;
         // Only the client-facing relay, bound sender and idle deadline outlive

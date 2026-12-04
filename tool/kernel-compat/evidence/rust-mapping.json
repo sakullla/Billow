@@ -62,12 +62,13 @@
     },
     "listeners": {
       "status": "partial",
-      "reason": "Named mixed, SOCKS, HTTP and TCP/UDP tunnel listeners are available, with REDIR and TPROXY on Linux. Named listeners accept numeric and string ports, lists, inclusive ranges and ephemeral ports. One name and rule scope are shared across the expanded ports. Known rule scopes replace the global rules in rule mode and fall through to DIRECT when exhausted. Unknown scopes use the global rules. Live reload updates the policy for new flows and preserves active TCP flows. Billow limits the combined listeners and tunnels to 64 additional port entries and rejects duplicates within a list.",
-      "notImplemented": ["per-listener routing-mark", "listener TLS and Reality", "additional listener types listed in the capability index"],
+      "reason": "Named mixed, SOCKS, HTTP and TCP/UDP tunnel listeners are available, with REDIR and TPROXY on Linux. Named listeners accept numeric and string ports, lists, inclusive ranges and ephemeral ports. One name and rule scope are shared across the expanded ports. Known rule scopes replace the global rules in rule mode and fall through to DIRECT when exhausted. Unknown scopes use the global rules. Live reload updates the policy for new flows and preserves active TCP flows. Linux and Android apply routing-mark to the mixed, SOCKS, HTTP and tunnel listener sockets and to Billow's private SOCKS UDP relay. It is a no-op for REDIR and TPROXY and on other hosts. Billow limits the combined listeners and tunnels to 64 additional port entries and rejects duplicates within a list.",
+      "notImplemented": ["listener TLS and Reality", "additional listener types listed in the capability index"],
       "evidence": [
         "tests/controller.rs::named_socks_and_tcp_udp_tunnels_rebind_without_interrupting_tcp",
         "tool/kernel-compat/evidence/2026-12-04-listener-sub-rules.json",
-        "tool/kernel-compat/evidence/2026-12-04-linux-transparent-inbound.json"
+        "tool/kernel-compat/evidence/2026-12-04-linux-transparent-inbound.json",
+        "tool/kernel-compat/evidence/2026-12-04-proxy-listen-mark.json"
       ]
     },
     "tunnels": {
@@ -1933,59 +1934,58 @@
   "listeners": {
     "tunnel": {
       "status": "partial",
-      "reason": "Named tunnels forward raw TCP and UDP to a fixed target and apply the listener name and rule scope. They accept the same port forms as named mixed listeners.",
-      "notImplemented": ["routing-mark"],
-      "evidence": ["tests/controller.rs::named_socks_and_tcp_udp_tunnels_rebind_without_interrupting_tcp"]
+      "reason": "Named tunnels forward raw TCP and UDP to a fixed target and apply the listener name and rule scope. They share the 64-port budget and IP listen-address requirement of named mixed listeners. Linux and Android apply per-listener routing-mark to both transports, including after same-address reload.",
+      "evidence": ["tests/controller.rs::named_socks_and_tcp_udp_tunnels_rebind_without_interrupting_tcp", "tool/kernel-compat/evidence/2026-12-04-proxy-listen-mark.json"]
     },
     "redir": {
       "status": "partial",
-      "reason": "Named Linux REDIR listeners accept TCP and expose the configured inbound name and original IP and port. Native PF REDIR on macOS and FreeBSD is outside this implementation.",
+      "reason": "Named Linux REDIR listeners accept TCP and expose the configured inbound name and original IP and port. Per-listener routing-mark is accepted without setting a socket mark, matching the pinned constructor. Native PF REDIR on macOS and FreeBSD is outside this implementation.",
       "evidence": ["tool/kernel-compat/evidence/2026-12-04-linux-transparent-inbound.json"]
     },
     "tproxy": {
       "status": "partial",
-      "reason": "Named Linux TPROXY listeners accept IPv4 and IPv6 TCP and UDP. The UDP path retains destination-specific policy and returns replies from the original destination.",
+      "reason": "Named Linux TPROXY listeners accept IPv4 and IPv6 TCP and UDP. The UDP path retains destination-specific policy and returns replies from the original destination. Per-listener routing-mark is accepted without setting a socket mark, matching the pinned constructor.",
       "evidence": ["tool/kernel-compat/evidence/2026-12-04-linux-transparent-inbound.json"]
     },
     "mixed": {
       "status": "partial",
-      "reason": "Named and standard mixed listeners accept HTTP CONNECT and forward requests, SOCKS4/4a CONNECT and SOCKS5 CONNECT and UDP. Named listeners can set their own users, proxy or rule scope.",
+      "reason": "Named and standard mixed listeners accept HTTP CONNECT and forward requests, SOCKS4/4a CONNECT and SOCKS5 CONNECT and UDP. Named listeners can set their own users, proxy or rule scope. Linux and Android apply listener routing-mark to TCP and UDP.",
       "notImplemented": [
         "certificate/private-key, client authentication and ECH",
-        "reality-config",
-        "routing-mark"
+        "reality-config"
       ],
       "evidence": [
         "tests/sessions.rs",
         "tests/protocols.rs::socks5_udp_associate_forwards_datagrams_and_honours_reject",
-        "tool/kernel-compat/evidence/2026-12-04-listener-sub-rules.json"
+        "tool/kernel-compat/evidence/2026-12-04-listener-sub-rules.json",
+        "tool/kernel-compat/evidence/2026-12-04-proxy-listen-mark.json"
       ]
     },
     "socks": {
       "status": "partial",
-      "reason": "Dedicated and named SOCKS listeners accept SOCKS4/4a CONNECT, SOCKS5 CONNECT and SOCKS5 UDP. Named listeners can set their own users, proxy or rule scope.",
+      "reason": "Dedicated and named SOCKS listeners accept SOCKS4/4a CONNECT, SOCKS5 CONNECT and SOCKS5 UDP. Named listeners can set their own users, proxy or rule scope. Linux and Android apply listener routing-mark to TCP, UDP and the negotiated relay.",
       "notImplemented": [
         "certificate/private-key, client authentication and ECH",
-        "reality-config",
-        "routing-mark"
+        "reality-config"
       ],
       "evidence": [
         "tests/controller.rs::named_socks_and_tcp_udp_tunnels_rebind_without_interrupting_tcp",
         "tests/protocols.rs::socks5_udp_associate_forwards_datagrams_and_honours_reject",
-        "tool/kernel-compat/evidence/2026-12-03-inbound-ports.json"
+        "tool/kernel-compat/evidence/2026-12-03-inbound-ports.json",
+        "tool/kernel-compat/evidence/2026-12-04-proxy-listen-mark.json"
       ]
     },
     "http": {
       "status": "partial",
-      "reason": "Named HTTP listeners and the standard HTTP port serve CONNECT and plain HTTP forward requests. Named listeners can set their own users, proxy or rule scope.",
+      "reason": "Named HTTP listeners and the standard HTTP port serve CONNECT and plain HTTP forward requests. Named listeners can set their own users, proxy or rule scope. Linux and Android apply listener routing-mark to TCP.",
       "notImplemented": [
         "certificate/private-key, client authentication and ECH",
-        "reality-config",
-        "routing-mark"
+        "reality-config"
       ],
       "evidence": [
         "tests/sessions.rs::http_forward_applies_rules_and_rewrites_the_request",
-        "tests/controller.rs::lan_admission_lists_and_auth_exemptions_apply_to_live_listeners"
+        "tests/controller.rs::lan_admission_lists_and_auth_exemptions_apply_to_live_listeners",
+        "tool/kernel-compat/evidence/2026-12-04-proxy-listen-mark.json"
       ]
     }
   },

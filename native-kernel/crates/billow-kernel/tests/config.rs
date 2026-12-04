@@ -143,11 +143,15 @@ fn controller_listeners_secret_and_cors_are_parsed() {
     );
     assert_eq!(controller.external_controller_tls.as_deref(), Some("127.0.0.1:9443"));
     for (yaml_value, mark) in [("-2147483134", -2147483134), ("1.5", 1), ("null", 0)] {
+        let named = format!("{yaml}listeners: [{{name: office, type: http, port: 2, routing-mark: {yaml_value}}}]\n");
+        load_config(&named, "t").expect("named listener accepts a numeric mark");
         let yaml = format!("{yaml}external-controller-routing-mark: {yaml_value}\n");
         assert_eq!(load_config(&yaml, "t").unwrap().config.controller.routing_mark, mark);
     }
     let error = err_tag("external-controller-routing-mark: 'foo'\n");
     assert!(error.contains("external-controller-routing-mark"), "{error}");
+    let error = err_tag("listeners: [{name: office, type: http, port: 2, routing-mark: 'foo'}]\n");
+    assert!(error.contains("listeners[0]") && error.contains("routing-mark"), "{error}");
     assert_eq!(controller.secret, "s3cr3t");
     assert_eq!(controller.cors.allow_origins, ["http://localhost:1420"]);
     assert!(!controller.cors.allow_private_network);
