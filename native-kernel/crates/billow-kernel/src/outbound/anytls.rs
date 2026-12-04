@@ -292,6 +292,12 @@ impl<W> AsyncWrite for AnytlsStream<W> {
         if !self.fin_sent {
             ready!(self.poll_frame(cx, CMD_FIN, &[]))?;
             self.fin_sent = true;
+            // FIN ends the logical stream in both directions. A peer may
+            // close it locally without returning another FIN.
+            self.state.inbox.lock().expect("anytls inbox").take();
+            self.state.closed.lock().expect("anytls closed").get_or_insert(Ok(()));
+            self.state.space.notify_one();
+            self.state.wake();
         }
         self.poll_flush(cx)
     }
@@ -1071,6 +1077,7 @@ mod tests {
             stream.flush().await.unwrap();
             stream.shutdown().await.unwrap();
             stream.shutdown().await.unwrap();
+            assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
         };
         let receiver = async {
             let mut opening = frame(CMD_SYN, 1, &[]);
