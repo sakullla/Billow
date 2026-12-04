@@ -1753,7 +1753,7 @@ ss://{ss_cred}@ss.example.com:8388#SS%20HK
 hysteria2://hy2pass@hy2.example.com:8443?sni=hy2.example.com&obfs=salamander&obfs-password=obfspw&insecure=1#Hy2%20US
 hy2://hy2short@hy2b.example.com:443#Hy2%20Short
 tuic://33333333-3333-3333-3333-333333333333:tuicpw@tuic.example.com:443?congestion_control=bbr&udp_relay_mode=native&alpn=h3#TUIC%20UK
-anytls://user:any%3Apass@any.example.com:443?sni=any.example.com&fp=chrome&hpkp=sha256pin&alpn=h2&insecure=1&idle-session-check-interval=30&idle-session-timeout=60&min-idle-session=2#AnyTLS%20JP
+anytls://user:any%3Apass@any.example.com:443?sni=any.example.com&fp=chrome&hpkp=sha256pin&alpn=h2&insecure=1&idle-session-check-interval=30&idle-session-timeout=60&min-idle-session=2&disable-reuse=true&client-metadata=Fixture%20Client#AnyTLS%20JP
 socks5://alice:bob@1.2.3.4:1080#Socks%20Resi
 socks://5.6.7.8:1081#Socks%20Plain
 http://u1:p1@9.10.11.12:8080#HTTP%20Proxy
@@ -1797,6 +1797,8 @@ vmess://11111111-1111-1111-1111-111111111111@reality.example.com:443?security=re
         assert_eq!(map_str(any_map, "sni"), Some("any.example.com"));
         assert_eq!(map_str(any_map, "client-fingerprint"), Some("chrome"));
         assert_eq!(map_bool(any_map, "skip-cert-verify"), Some(true));
+        assert_eq!(map_bool(any_map, "disable-reuse"), Some(true));
+        assert_eq!(map_str(any_map, "client-metadata"), Some("Fixture Client"));
         assert_eq!(
             any_map
                 .get(Value::String("min-idle-session".to_string()))
@@ -1810,15 +1812,11 @@ vmess://11111111-1111-1111-1111-111111111111@reality.example.com:443?security=re
         assert_eq!(vmess["reality-opts"]["support-x25519mlkem768"].as_bool(), Some(false));
         assert_eq!(vmess["alterId"].as_u64(), Some(0));
         assert_eq!(vmess["cipher"].as_str(), Some("chacha20-poly1305"));
-        for (options, key_expected) in [
-            ("pbk=PUBKEY123&support-x25519mlkem768=yes", true),
-            ("pbk=PUBKEY123&support-x25519mlkem768=", true),
-            ("support-x25519mlkem768=true", false),
-        ] {
+        for options in ["pbk=PUBKEY123&support-x25519mlkem768=yes", "pbk=PUBKEY123&support-x25519mlkem768="] {
             let link = format!("vless://22222222-2222-2222-2222-222222222222@vless.example.com:443?security=reality&{options}");
             let result = parse_nodes_input(&link, &[]);
             let yaml: Value = serde_yaml::from_str(&result.parsed[0].raw_yaml).unwrap();
-            assert_eq!(yaml["reality-opts"]["public-key"].as_str().is_some(), key_expected);
+            assert_eq!(yaml["reality-opts"]["public-key"].as_str(), Some("PUBKEY123"));
             assert!(yaml["reality-opts"]["support-x25519mlkem768"].is_null());
         }
 
@@ -1831,12 +1829,19 @@ vmess://11111111-1111-1111-1111-111111111111@reality.example.com:443?security=re
         reality_links.push_str(concat!(
             "vless://22222222-2222-2222-2222-222222222222@reality.example.com:443?security=reality&pbk=PUBKEY123&pqv=\n",
             "anytls://fixture@any.example.com:443?security=reality&insecure=1\n",
+            "trojan://fixture@reality.example.com:443?security=reality&sni=cover.test&pbk=PUBKEY123&sid=0012&support-x25519mlkem768=True\n",
+            "vless://22222222-2222-2222-2222-222222222222@reality.example.com:443?security=reality&support-x25519mlkem768=true\n",
         ));
         let result = parse_nodes_input(&reality_links, &[]);
-        assert_eq!(result.parsed.len(), 1);
-        assert_eq!(result.errors.len(), 4);
+        assert_eq!(result.parsed.len(), 2);
+        assert_eq!(result.errors.len(), 5);
         assert!(result.errors[..3].iter().all(|error| error.reason.contains("ML-DSA-65")));
         assert!(result.errors[3].reason.contains("AnyTLS 链接要求 REALITY"));
+        assert!(result.errors[4].reason.contains("缺少公钥"));
+        let trojan: Value = serde_yaml::from_str(&result.parsed[1].raw_yaml).unwrap();
+        assert_eq!(trojan["reality-opts"]["public-key"].as_str(), Some("PUBKEY123"));
+        assert_eq!(trojan["reality-opts"]["short-id"].as_str(), Some("0012"));
+        assert_eq!(trojan["reality-opts"]["support-x25519mlkem768"].as_bool(), Some(true));
     }
 
     #[test]

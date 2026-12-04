@@ -175,16 +175,36 @@ fn parse_vless(rest: &str) -> Result<Mapping, String> {
     parse_v_share_link(rest, "vless")
 }
 
-fn check_reality_signature(query: &BTreeMap<String, String>) -> Result<(), String> {
+fn reality_link_options(query: &BTreeMap<String, String>) -> Result<Option<Mapping>, String> {
     if query_get(query, &["pqv", "mldsa65Verify", "mldsa65-verify"]).is_some() {
         return Err("REALITY 链接要求 ML-DSA-65 签名验证（pqv），当前内核暂不支持".into());
     }
-    Ok(())
+    let Some(public_key) = query_get(query, &["pbk", "public-key"]) else {
+        if query_get(query, &["security"]).is_some_and(|value| value.eq_ignore_ascii_case("reality")) {
+            return Err("REALITY 链接缺少公钥（pbk）".into());
+        }
+        return Ok(None);
+    };
+    let mut reality = Mapping::new();
+    set_str(&mut reality, "public-key", public_key);
+    if let Some(short_id) = query_get(query, &["sid", "short-id"]) {
+        set_str(&mut reality, "short-id", short_id);
+    }
+    // Match Mihomo's strconv.ParseBool without trimming or folding case.
+    let hybrid = match query.get("support-x25519mlkem768").map(String::as_str) {
+        Some("1" | "t" | "T" | "true" | "TRUE" | "True") => Some(true),
+        Some("0" | "f" | "F" | "false" | "FALSE" | "False") => Some(false),
+        _ => None,
+    };
+    if let Some(enabled) = hybrid {
+        set_bool(&mut reality, "support-x25519mlkem768", enabled);
+    }
+    Ok(Some(reality))
 }
 
 fn parse_v_share_link(rest: &str, protocol: &str) -> Result<Mapping, String> {
     let parts = split_standard_uri(rest, None)?;
-    check_reality_signature(&parts.query)?;
+    let reality = reality_link_options(&parts.query)?;
     let uuid = parts
         .userinfo
         .as_deref()
@@ -230,8 +250,7 @@ fn parse_v_share_link(rest: &str, protocol: &str) -> Result<Mapping, String> {
     let security = query_get(&parts.query, &["security"])
         .unwrap_or("")
         .to_ascii_lowercase();
-    let public_key = query_get(&parts.query, &["pbk", "public-key"]);
-    let has_reality = security == "reality" || public_key.is_some();
+    let has_reality = reality.is_some();
     if security.ends_with("tls") || has_reality {
         set_bool(&mut map, "tls", true);
     }
@@ -259,29 +278,8 @@ fn parse_v_share_link(rest: &str, protocol: &str) -> Result<Mapping, String> {
             map.insert(Value::String("alpn".to_string()), Value::Sequence(list));
         }
     }
-    if has_reality {
-        let mut reality = Mapping::new();
-        if let Some(pbk) = public_key {
-            set_str(&mut reality, "public-key", pbk);
-            // Match Mihomo's strconv.ParseBool without trimming or folding case.
-            let hybrid = match parts.query.get("support-x25519mlkem768").map(String::as_str) {
-                Some("1" | "t" | "T" | "true" | "TRUE" | "True") => Some(true),
-                Some("0" | "f" | "F" | "false" | "FALSE" | "False") => Some(false),
-                _ => None,
-            };
-            if let Some(enabled) = hybrid {
-                set_bool(&mut reality, "support-x25519mlkem768", enabled);
-            }
-        }
-        if let Some(sid) = query_get(&parts.query, &["sid", "short-id"]) {
-            set_str(&mut reality, "short-id", sid);
-        }
-        if !reality.is_empty() {
-            map.insert(
-                Value::String("reality-opts".to_string()),
-                Value::Mapping(reality),
-            );
-        }
+    if let Some(reality) = reality {
+        map.insert(Value::String("reality-opts".into()), Value::Mapping(reality));
     }
 
     apply_transport_opts(&mut map, &parts.query);
@@ -372,7 +370,7 @@ fn parse_vmess(rest: &str) -> Result<Mapping, String> {
 
 fn parse_trojan(rest: &str) -> Result<Mapping, String> {
     let parts = split_standard_uri(rest, Some(443))?;
-    check_reality_signature(&parts.query)?;
+    let reality = reality_link_options(&parts.query)?;
     let password = parts
         .userinfo
         .map(|u| percent_decode(&u))
@@ -397,6 +395,8 @@ fn parse_trojan(rest: &str) -> Result<Mapping, String> {
     }
     if let Some(fp) = query_get(&parts.query, &["fp", "client-fingerprint"]) {
         set_str(&mut map, "client-fingerprint", fp);
+    } else if reality.is_some() {
+        set_str(&mut map, "client-fingerprint", "chrome");
     }
     if let Some(pin) = query_get(&parts.query, &["fingerprint", "pinSHA256"]) {
         set_str(&mut map, "fingerprint", pin);
@@ -413,6 +413,9 @@ fn parse_trojan(rest: &str) -> Result<Mapping, String> {
         if !list.is_empty() {
             map.insert(Value::String("alpn".to_string()), Value::Sequence(list));
         }
+    }
+    if let Some(reality) = reality {
+        map.insert(Value::String("reality-opts".into()), Value::Mapping(reality));
     }
 
     apply_transport_opts(&mut map, &parts.query);
@@ -763,6 +766,12 @@ fn parse_anytls(rest: &str) -> Result<Mapping, String> {
                 set_u64(&mut map, key, num);
             }
         }
+    }
+    if let Some(disable_reuse) = query_bool(&parts.query, &["disable-reuse"]) {
+        set_bool(&mut map, "disable-reuse", disable_reuse);
+    }
+    if let Some(metadata) = query_get(&parts.query, &["client-metadata"]) {
+        set_str(&mut map, "client-metadata", metadata);
     }
 
     Ok(map)

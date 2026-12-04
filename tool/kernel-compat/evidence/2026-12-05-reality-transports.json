@@ -1390,12 +1390,20 @@
         "shortTcpSeconds": [2.853, 5.676, 1.437, 3.165, 1.301, 1.965],
         "udpComplete": 6
       },
-      "repeatability": "An earlier six-round run with a 65535-byte window also completed all six short requests. In a five-round run with TCP_NODELAY on both relay sockets, one short request timed out and the five long and UDP requests completed. The prototype changes the receive window for the entire connection. The benchmark does not establish the scheduler responsible for the short-request stalls or the prototype's device memory cost."
+      "repeatability": "An earlier six-round run with a 65535-byte window also completed all six short requests. In a five-round run with TCP_NODELAY on both relay sockets, one short request timed out and the five long and UDP requests completed. The prototype changes the receive window for the entire connection. The benchmark does not establish the scheduler responsible for the short-request stalls or the prototype's device memory cost.",
+      "linuxCarrierNetem": {
+        "commit": "8b7a00078d9c4371510683eefbad92ba57932521",
+        "binarySha256": "610b3037509ad575b7edbfc5fd53695bb4e4a7585ad08fec22abb5fc574ccd78",
+        "method": "Linux arm64 release CLI and the pinned Mihomo listener in an isolated network namespace. Match actual carrier TCP packets by the server port and apply 50 ms in each direction on loopback. Keep the default HTTP/2 receive window and the same concurrent TCP and UDP requests.",
+        "zeroDelay": {"trialsVerified": 2, "longTcpSeconds": [1.506, 1.199], "shortTcpSeconds": [0.354, 0.355], "udpSeconds": [0.054, 0.004], "observedTcpCarriers": 1},
+        "delay": {"trialsVerified": 5, "longTcpSeconds": [11.617, 9.633, 11.088, 14.042, 8.159], "shortTcpSeconds": [1.556, 4.26, 2.108, 1.861, 0.481], "udpSeconds": [0.212, 0.338, 0.278, 0.283, 0.105], "observedTcpCarriers": 1, "netemPackets": [9146, 5973], "netemDrops": 0}
+      }
     }
   },
   "realitySignatureLinkImport": {
     "shareLinkSpec": "https://github.com/XTLS/Xray-core/discussions/716",
     "manualImport": "Nonempty pqv requests ML-DSA-65 server signature verification. The previous importer accepted the VLESS, VMessAEAD and Trojan fixture links after discarding that requirement. Those links now report an unsupported verification mode. An empty value remains optional. Links explicitly asking for AnyTLS with REALITY report the unsupported combination.",
-    "provider": "The existing gzip and Base64 subscription regression verifies that a VLESS link with pqv is excluded while the ordinary REALITY link and the other supported nodes remain available."
+    "provider": "The existing gzip and Base64 subscription regression verifies that a VLESS link with pqv is excluded while the ordinary REALITY link and the other supported nodes remain available.",
+    "trojan": "The existing pinned-peer test imports a Trojan REALITY URI through a file provider and verifies TCP and UDP payloads. It rejects a different short ID with HTTP 502 and confirms the sink received no payload. The pre-fix valid URI got HTTP 502 because it discarded the REALITY options. The revised URI passes on macOS and Linux arm64. The Linux container's stock OpenSSL lacks the optional hybrid-group cover check; the macOS peer matrix covers hybrid exchange."
   }
 }

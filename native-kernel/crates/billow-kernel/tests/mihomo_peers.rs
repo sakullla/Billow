@@ -1390,13 +1390,13 @@ fn vless_reality_authenticates_the_mihomo_peer_and_carries_vision() {
             assert_exchange(log_offset, hybrid, marker);
         }
         let udp = UdpEcho::start();
-        let trojan_config = |short: &str| {
+        let trojan_link = |short: &str| {
             format!(
-                "  - {{name: p0, type: trojan, server: 127.0.0.1, port: {trojan_port}, password: \"{TROJAN_PASSWORD}\", udp: true, sni: cover.test, skip-cert-verify: true, reality-opts: {{public-key: '{public_key}', short-id: '{short}', support-x25519mlkem768: {supports_hybrid}}}}}\n"
+                "trojan://{TROJAN_PASSWORD}@127.0.0.1:{trojan_port}?security=reality&sni=cover.test&pbk={public_key}&sid={short}&support-x25519mlkem768={supports_hybrid}#p0\n"
             )
         };
         let log_offset = mihomo.log().len();
-        let (trojan, _) = start_kernel(&trojan_config("0123456789abcdef"));
+        let trojan = start_kernel_with_subscription(&certs, &trojan_link("0123456789abcdef"));
         let marker = "marker-trojan-reality-tcp";
         let (status, back) = connect(trojan.proxy, &target, marker.as_bytes());
         assert_eq!(status, "HTTP/1.1 200 Connection Established");
@@ -1411,7 +1411,7 @@ fn vless_reality_authenticates_the_mihomo_peer_and_carries_vision() {
             Some(marker.as_slice())
         );
 
-        let (wrong_trojan, _) = start_kernel(&trojan_config("00"));
+        let wrong_trojan = start_kernel_with_subscription(&certs, &trojan_link("00"));
         let wrong_marker = "marker-trojan-reality-bad-short-id";
         let (status, _) = connect(wrong_trojan.proxy, &target, wrong_marker.as_bytes());
         assert_eq!(status, "HTTP/1.1 502 Bad Gateway");

@@ -130,5 +130,17 @@
     "reuseOn": {"verifiedTcpBytes": 25174016, "verifiedUdpBytes": 1200, "carriersAfterTraffic": 1, "settledSeconds": 11.938, "fdsBefore": 16, "fdsAfter": 16},
     "reuseOff": {"verifiedTcpBytes": 25174016, "verifiedUdpBytes": 1200, "carriersAfterTraffic": 0, "settledSeconds": 0.018, "fdsBefore": 16, "fdsAfter": 16},
     "frameRegression": "The existing slow-reader test verifies all 32 maximum-size frames, then a peer FIN, EOF, a rejected post-FIN write, and a successful follow-up request on the same carrier with no intervening FIN. The pre-fix check found an extra FIN before the next SYN."
+  },
+  "shareLinkRetest": {
+    "baseCommit": "8b7a00078d9c4371510683eefbad92ba57932521",
+    "candidateShareLinksSourceBlob": "315af62d7e7c5ee03fb03c701fbbccd22698429b",
+    "candidateSha256": "8c33a2d6d82b438de5312c67428ec77898d5e5b88daa4eee39a5dbae33713a69",
+    "platform": "macOS arm64, locked release CLI with desktop-tun",
+    "peer": "anytls-go v0.0.13 with the same padding and echo fixture as peerFinRetest",
+    "workload": "Load a plaintext file subscription with an anytls URI, set disable-reuse separately to false and true, and check exact TCP and UDP replies. The existing gzip/Base64 subscription test verifies client-metadata is decoded and reaches the typed AnyTLS option.",
+    "verifiedTcpBytesPerMode": 25174016,
+    "verifiedUdpBytesPerMode": 1200,
+    "before": {"reuseOnCarriersAfterTraffic": 1, "reuseOffCarriersAfterTraffic": 1, "reuseOffSecondsToSettle": 11.953, "fdsBefore": 16, "fdsAfter": 16},
+    "candidate": {"reuseOnCarriersAfterTraffic": 1, "reuseOffCarriersAfterTraffic": 0, "reuseOffSecondsToSettle": 0.018, "fdsBefore": 16, "fdsAfter": 16}
   }
 }
