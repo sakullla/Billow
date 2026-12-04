@@ -31,7 +31,7 @@
       "reason": "Profile loading and PATCH /configs support strict, always and off. Linux, Windows, macOS and the Android VPN host support local socket owner lookup. iOS lacks a socket-owner source.",
       "evidence": [
         "tool/kernel-compat/process-mode.py",
-        "tests/controller.rs::process_mode_survives_listener_replacement_and_failed_patches"
+        "tests/controller.rs::live_settings_survive_listener_replacement_and_failed_patches"
       ]
     },
     "mixed-port": {
@@ -374,6 +374,22 @@
       "reason": "Windows named pipe is not implemented; rejected by name (use TCP, Unix or TLS).",
       "evidence": [
         "crates/billow-kernel-cli/tests/cli.rs::process_rejects_unimplemented_config_and_exits_non_zero"
+      ]
+    },
+    "interface-name": {
+      "status": "partial",
+      "reason": "Per-profile default for shared TCP, UDP, QUIC and DNS socket paths and HTTP provider downloads. An explicit node or DNS interface wins, then the profile default, then the desktop TUN uplink. GET and PATCH /configs expose the live value. Linux arm64 verifies the default, the failed connection on an unavailable interface, the node override and clearing the interface. Other platforms and adapters with independent devices have not all been verified.",
+      "evidence": [
+        "tests/controller.rs::live_settings_survive_listener_replacement_and_failed_patches",
+        "tool/kernel-compat/evidence/2026-12-04-dns-listen-mark.json"
+      ]
+    },
+    "routing-mark": {
+      "status": "partial",
+      "reason": "Per-profile default Linux SO_MARK for shared outbound socket paths. A nonzero node mark takes precedence. The mark is exposed by GET /configs and applied on profile load or replacement. Linux arm64 confirms the mark on real TCP and UDP DNS traffic and observes successful traffic for a node with a different mark. Adapters that maintain independent devices or their own sockets have remaining gaps.",
+      "evidence": [
+        "tests/controller.rs::live_settings_survive_listener_replacement_and_failed_patches",
+        "tool/kernel-compat/evidence/2026-12-04-dns-listen-mark.json"
       ]
     },
     "external-controller-routing-mark": {

@@ -12,6 +12,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 
@@ -481,6 +482,7 @@ impl DesktopTunControl {
 #[derive(Default)]
 pub(crate) struct ConfigPatch {
     pub ipv6: Option<bool>,
+    pub interface_name: Option<String>,
     pub log_level: Option<crate::logging::LogLevel>,
     pub mode: Option<RoutingMode>,
     pub process_mode: Option<FindProcessMode>,
@@ -780,6 +782,10 @@ impl ControlCore {
         }
         if let Some(enabled) = patch.ipv6 {
             runtime.groups.ipv6.set(enabled);
+        }
+        if patch.interface_name.is_some_and(|name| runtime.groups.egress.set_interface(name)) {
+            runtime.groups.invalidate_idle_carriers();
+            if let Some(dns) = &runtime.dns { dns.reset_network(); }
         }
         if let Some(level) = patch.log_level {
             self.log_bus.set_output_level(level);
@@ -1309,7 +1315,7 @@ fn build_runtime(
             ))
         })?;
         caches.uses_cache = true;
-        Arc::new(crate::geodata::Geodata::load_resources(
+        Arc::new(prepared.egress.in_thread(|| crate::geodata::Geodata::load_resources(
             dir,
             crate::provider::geodata_source(&config),
             !requirements.geosite_keys.is_empty(),
@@ -1319,7 +1325,7 @@ fn build_runtime(
             (mode != Preparation::Check).then_some(crate::geodata::GeoDownload {
                 urls: &config.geox_url, tls: &tls, caches: &mut caches, transfer: None,
             }),
-        )?)
+        ))?)
     };
     // 3. Compile provider snapshots, then the rule list that references them.
     let providers = crate::provider::finish(
@@ -1346,6 +1352,7 @@ fn build_runtime(
                 ipv6: outbound::DialIpv6::new(config.ipv6),
                 tcp_concurrent: config.tcp_concurrent,
                 tcp_keepalive: config.tcp_keepalive,
+                egress: Some(providers.egress.clone()),
             },
             hosts.clone(),
             tls.clone(),
@@ -1665,7 +1672,8 @@ async fn listen_loop(
                 let _ = stream.set_nodelay(true);
                 let keepalive = session.runtime.config.tcp_keepalive;
                 outbound::apply_tcp_keepalive(&stream, keepalive);
-                set.spawn(outbound::with_tcp_settings(
+                let egress = session.runtime.groups.egress.clone();
+                set.spawn(egress.scope(outbound::with_tcp_settings(
                     keepalive,
                     session.runtime.config.tcp_concurrent,
                     outbound::with_dial_ipv6(
@@ -1675,7 +1683,7 @@ async fn listen_loop(
                             serve(stream, peer, session_id, session, stop.clone(), entry, listener_updates.clone()),
                         ),
                     ),
-                ));
+                )));
             }
         }
     }
@@ -2607,7 +2615,7 @@ async fn serve_udp_associate(
         // Only the client-facing relay, bound sender and idle deadline outlive
         // a routing generation. Dropping the route cancels old readers and
         // transport queues. Never resubmit a datagram already read by it.
-        let route = outbound::with_tcp_settings(
+        let route = context.runtime.groups.egress.scope(outbound::with_tcp_settings(
             config.tcp_keepalive,
             config.tcp_concurrent,
             outbound::with_dial_ipv6(
@@ -2625,7 +2633,7 @@ async fn serve_udp_associate(
                     ),
                 ),
             ),
-        );
+        ));
         tokio::pin!(route);
         loop {
             tokio::select! {
@@ -2666,23 +2674,24 @@ enum UdpSource {
 // Pending sockets share a full-size read buffer per worker. Each session's
 // buffer grows only when it receives a datagram that needs more capacity.
 async fn recv_udp_packet(socket: &UdpSocket, packet: &mut Vec<u8>) -> io::Result<SocketAddr> {
+    poll_fn(|cx| poll_udp_packet(socket, packet, cx)).await
+}
+
+fn poll_udp_packet(socket: &UdpSocket, packet: &mut Vec<u8>, cx: &mut Context<'_>) -> Poll<io::Result<SocketAddr>> {
     thread_local! {
         static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     }
-    poll_fn(|cx| {
-        SCRATCH.with_borrow_mut(|scratch| {
-            scratch.resize(outbound::udp::MAX_DATAGRAM, 0);
-            let mut buffer = ReadBuf::new(scratch);
-            socket.poll_recv_from(cx, &mut buffer).map(|result| {
-                result.map(|peer| {
-                    packet.clear();
-                    packet.extend_from_slice(buffer.filled());
-                    peer
-                })
+    SCRATCH.with_borrow_mut(|scratch| {
+        scratch.resize(outbound::udp::MAX_DATAGRAM, 0);
+        let mut buffer = ReadBuf::new(scratch);
+        socket.poll_recv_from(cx, &mut buffer).map(|result| {
+            result.map(|peer| {
+                packet.clear();
+                packet.extend_from_slice(buffer.filled());
+                peer
             })
         })
     })
-    .await
 }
 
 impl UdpSource {
@@ -3166,14 +3175,14 @@ fn start_pinned_udp(
     );
     // Tokio task-local dial settings do not cross a spawn boundary.
     let config = &context.runtime.config;
-    let task = tokio::spawn(outbound::with_tcp_settings(
+    let task = tokio::spawn(context.runtime.groups.egress.scope(outbound::with_tcp_settings(
         config.tcp_keepalive,
         config.tcp_concurrent,
         outbound::with_dial_ipv6(
             context.runtime.groups.ipv6.clone(),
             outbound::with_direct_hosts(context.runtime.hosts.clone(), pump),
         ),
-    ));
+    )));
     Some(PinnedUdpTask {
         action: decision.action,
         transfers,
@@ -3311,6 +3320,13 @@ async fn send_on_uot(
     result
 }
 
+struct DirectUdpSocket {
+    socket: UdpSocket,
+    ipv4: bool,
+    proxy: Option<Arc<crate::proxies::Proxy>>,
+    peer: Option<SocketAddr>,
+}
+
 async fn serve_udp_associate_inner(
     mut client: Option<&mut TcpStream>,
     udp: &mut UdpSource,
@@ -3358,15 +3374,9 @@ async fn serve_udp_associate_inner(
     }
 
     let mut client_udp = client_state.endpoint;
-    let mut direct: Option<tokio::net::UdpSocket> = None;
-    // The DIRECT socket is bound to the wildcard of the destination's family,
-    // so a loopback-bound listener can still reach remote UDP targets (a socket
-    // bound to 127.0.0.1 cannot). A destination of the other family recreates
-    // it; in-flight replies of the previous family are dropped, which the log
-    // records.
-    let mut direct_v4 = true;
-    let mut direct_proxy = None;
-    let mut direct_peer = None;
+    // Loopback and remote datagrams use separate sockets because only the
+    // remote socket may be bound to an outbound interface.
+    let mut direct: [Option<DirectUdpSocket>; 2] = [None, None];
     let mut socks5: Option<outbound::socks5::Socks5Udp> = None;
     let mut ss: Option<outbound::udp::SsUdp> = None;
     let mut vless: Option<outbound::udp::StreamRelay> = None;
@@ -3421,7 +3431,6 @@ async fn serve_udp_associate_inner(
     // A transport that reported EOF/error is dropped outside the `select`, so
     // its branch cannot be polled again against a dead stream (which would spin
     // on an immediate EOF).
-    let mut direct_eof = false;
     let mut socks5_eof = false;
     let mut ss_eof = false;
     let mut vless_eof = false;
@@ -3447,11 +3456,6 @@ async fn serve_udp_associate_inner(
             if !route.flow.is_current() {
                 break;
             }
-        }
-        if direct_eof {
-            direct = None;
-            direct_buf = Vec::new();
-            direct_eof = false;
         }
         if socks5_eof {
             socks5 = None;
@@ -3756,16 +3760,12 @@ async fn serve_udp_associate_inner(
                                 continue;
                             }
                         };
-                        let wants_v4 = destination.is_ipv4();
-                        if direct.is_none() || wants_v4 != direct_v4 || proxy != direct_proxy {
+                        let ipv4 = destination.is_ipv4();
+                        let slot = &mut direct[usize::from(destination.ip().to_canonical().is_loopback())];
+                        if slot.as_ref().is_none_or(|current| current.ipv4 != ipv4 || current.proxy != proxy) {
                             match outbound::bind_direct_udp(destination, proxy.as_deref()).await {
                                 Ok(socket) => {
-                                    direct = Some(socket);
-                                    direct_v4 = wants_v4;
-                                    direct_proxy = proxy;
-                                    direct_peer = None;
-                                    direct_buf = Vec::new();
-                                    direct_eof = false;
+                                    *slot = Some(DirectUdpSocket { socket, ipv4, proxy, peer: None });
                                 }
                                 Err(e) => {
                                     warn!(session = id, "UDP direct socket: {e}");
@@ -3774,19 +3774,19 @@ async fn serve_udp_associate_inner(
                                 }
                             }
                         }
-                        let socket = direct.as_ref().expect("bound above");
+                        let route = slot.as_mut().expect("bound above");
                         if forwarding || udp.pinned().is_some_and(|route| !route.socks) {
-                            if direct_peer != Some(destination) {
-                                if let Err(error) = socket.connect(destination).await {
+                            if route.peer != Some(destination) {
+                                if let Err(error) = route.socket.connect(destination).await {
                                     debug!(session = id, "UDP tunnel connect: {error}");
                                     failed = true;
                                     continue;
                                 }
-                                direct_peer = Some(destination);
+                                route.peer = Some(destination);
                             }
-                            socket.send(payload).await.map(|_| ())
+                            route.socket.send(payload).await.map(|_| ())
                         } else {
-                            socket.send_to(payload, destination).await.map(|_| ())
+                            route.socket.send_to(payload, destination).await.map(|_| ())
                         }
                     }
                     Some(proxy) => match &proxy.protocol {
@@ -4573,15 +4573,19 @@ async fn serve_udp_associate_inner(
                     }
                 }
             }
-            received = async {
-                match direct.as_ref() {
-                    Some(socket) => recv_udp_packet(socket, &mut direct_buf).await,
-                    None => std::future::pending().await,
+            (index, received) = poll_fn(|cx| {
+                for (index, route) in direct.iter().enumerate() {
+                    let Some(route) = route else { continue };
+                    if let Poll::Ready(received) = poll_udp_packet(&route.socket, &mut direct_buf, cx) {
+                        return Poll::Ready((index, received));
+                    }
                 }
-            }, if direct.is_some() && !direct_eof => {
+                Poll::Pending
+            }), if direct.iter().any(Option::is_some) => {
                 if let Err(error) = &received {
                     udp.transport_error(error, UdpFlow::read_failed);
-                    direct_eof = true;
+                    direct[index] = None;
+                    if direct.iter().all(Option::is_none) { direct_buf = Vec::new(); }
                     failed = true;
                 }
                 if let Ok(from) = received {

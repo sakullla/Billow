@@ -28,5 +28,16 @@
     }
   },
   "baseline": "The older Rust binary rejected the nonzero DNS listener mark at config validation.",
-  "withoutSocketMarkCapability": "Rust refused to start the requested marked DNS listener with EPERM."
+  "withoutSocketMarkCapability": "Rust refused to start the requested marked DNS listener with EPERM.",
+  "outboundDefaults": {
+    "platform": "Linux arm64 network namespace with a veth origin and UDP DNS server",
+    "reference": "Bundled Mihomo v1.19.34 Linux arm64, digest daaf78a6240a282cdfd75bcbf98fe321f6bd52765cc29e79f344191198f0b50f for the compressed asset",
+    "observedOnBoth": {
+      "configuredInterface": "The rule subscription downloaded over the veth at startup. HTTP DIRECT and UDP DNS reached the peer.",
+      "dropSocketMark77": "The egress filter stopped HTTP DIRECT and UDP DNS. A named DIRECT node explicitly using mark 78 continued to retrieve the HTTP marker.",
+      "patchInterface": "An unavailable interface stopped new built-in DIRECT connections. The named node with an explicit interface stayed reachable. Clearing the default restored DIRECT."
+    },
+    "mixedUdpAssociation": "Both engines returned interleaved localhost and remote SOCKS UDP replies on a healthy uplink. With an unavailable interface, both returned the localhost reply. Rust enforced the configured interface for the subsequent remote datagram. Mihomo reused the unbound socket and reached the peer.",
+    "rustRegression": "tests/controller.rs::live_settings_survive_listener_replacement_and_failed_patches"
+  }
 }

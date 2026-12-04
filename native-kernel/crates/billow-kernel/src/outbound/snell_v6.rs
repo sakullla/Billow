@@ -47,7 +47,6 @@ pub struct Config {
 }
 
 impl Config {
-    #[cfg(feature = "device-vpn")]
     pub(crate) fn invalidate(&self) {
         if let Some(pool) = &self.pool {
             let mut idle = pool.idle.lock().unwrap_or_else(|error| error.into_inner());

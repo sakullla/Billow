@@ -250,15 +250,11 @@ impl PacketTransport {
     }
 
     async fn direct(server: SocketAddr) -> Result<Self, DialError> {
-        let bind = if server.is_ipv4() {
-            "0.0.0.0:0"
-        } else {
-            "[::]:0"
-        };
-        let socket = super::bind_udp_str(bind)
-            .await
+        let options = super::current_dialer().unwrap_or_default();
+        let socket = super::peer_udp_socket(server, &options)
+            .and_then(UdpSocket::from_std)
             .map_err(|source| DialError::Connect {
-                addr: bind.to_string(),
+                addr: server.to_string(),
                 source,
             })?;
         Ok(Self(PacketSocket::Direct { socket, server }))

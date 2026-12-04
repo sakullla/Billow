@@ -1054,15 +1054,12 @@ impl Drop for Tunnel {
 impl Inner {
     pub(crate) fn reset_flows(&self) {
         if let Some(session) = self.session() {
+            session.runtime.groups.invalidate_idle_carriers();
             let invalidate = |proxy: &crate::proxies::Proxy| match &proxy.protocol {
-                crate::proxies::Protocol::Anytls(option) => option.session_pool.invalidate(),
                 crate::proxies::Protocol::Tuic(option) => option.pool.invalidate(),
                 crate::proxies::Protocol::Hysteria(option) => option.pool.invalidate(),
                 crate::proxies::Protocol::ShadowQuic(option) => option.pool.invalidate(),
                 crate::proxies::Protocol::Hysteria2(option) => option.pool.invalidate(),
-                crate::proxies::Protocol::Snell(option) => {
-                    if let Some(config) = &option.v6 { config.invalidate(); }
-                }
                 crate::proxies::Protocol::Vless(option) => match &option.network {
                     crate::proxies::VlessNetwork::Xhttp(settings) => settings.invalidate_pools(),
                     crate::proxies::VlessNetwork::Grpc(settings) => settings.pool.invalidate(),
@@ -1325,7 +1322,7 @@ async fn tcp_flow(
     let routed = {
         // The dial can hold DNS, TLS and nested proxy handshakes. Keep its
         // state out of the long-lived relay task and release it after dialing.
-        let mut dial = Box::pin(crate::outbound::with_tcp_settings(
+        let mut dial = Box::pin(session.runtime.groups.egress.scope(crate::outbound::with_tcp_settings(
             session.runtime.config.tcp_keepalive,
             session.runtime.config.tcp_concurrent,
             crate::outbound::with_dial_ipv6(
@@ -1335,7 +1332,7 @@ async fn tcp_flow(
                     route::dial_tcp(&session, &mut target, dial_deadline),
                 ),
             ),
-        ));
+        )));
         loop {
             let deadline = tcp.next_timer().unwrap_or(idle).min(idle);
             tokio::select! {
@@ -2102,7 +2099,9 @@ async fn forward_datagram(
                     inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
                     return false;
                 }
-                match crate::outbound::bind_direct_udp(address, proxy.as_deref()).await {
+                match session.runtime.groups.egress.scope(
+                    crate::outbound::bind_direct_udp(address, proxy.as_deref())
+                ).await {
                     Ok(socket) => {
                         if !relay.smart.as_ref().is_some_and(Feedback::tftp) {
                             if let Err(error) = socket.connect(address).await {

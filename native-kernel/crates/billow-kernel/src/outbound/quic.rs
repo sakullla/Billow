@@ -45,7 +45,6 @@ pub(super) use brutal_pacing::BrutalSendRate;
 #[derive(Clone)]
 pub(super) struct DialRoute {
     dialer: DialerOptions,
-    default_interface: Option<String>,
     ipv6: bool,
     hops: Vec<u64>,
     roots: Arc<rustls::RootCertStore>,
@@ -53,24 +52,19 @@ pub(super) struct DialRoute {
 
 impl DialRoute {
     pub(super) fn current(hops: &[&Proxy], tls: &ClientTls) -> Self {
-        use super::{PROXY_DNS, current_dialer, default_interface, dial_ipv6};
+        use super::{PROXY_DNS, current_dialer, dial_ipv6, merge_egress_defaults};
 
         let dialer = hops
             .last()
             .map(|hop| hop.dialer.clone())
             .or_else(current_dialer)
             .unwrap_or_default();
-        let default_interface = dialer
-            .interface_name
-            .is_none()
-            .then(default_interface)
-            .flatten();
+        let dialer = merge_egress_defaults(&dialer, IpAddr::from([0; 4]));
         let ipv6 = PROXY_DNS
             .try_with(|dns| dial_ipv6(Some(dns)))
             .unwrap_or_else(|_| dial_ipv6(None));
         Self {
             dialer,
-            default_interface,
             ipv6,
             hops: hops.iter().map(|proxy| proxy.instance_id()).collect(),
             roots: Arc::clone(tls.trust_store()),
@@ -80,7 +74,6 @@ impl DialRoute {
     pub(super) fn matches(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.roots, &other.roots)
             && self.dialer == other.dialer
-            && self.default_interface == other.default_interface
             && self.ipv6 == other.ipv6
             && self.hops == other.hops
     }
@@ -1731,15 +1724,10 @@ fn direct_socket(
     target: SocketAddr,
     dialer: &DialerOptions,
 ) -> Result<std::net::UdpSocket, DialError> {
-    let bind: SocketAddr = if target.is_ipv4() {
-        SocketAddr::new(IpAddr::from([0, 0, 0, 0]), 0)
-    } else {
-        SocketAddr::new(IpAddr::from([0u16; 8]), 0)
-    };
     // The endpoint owns the UDP socket; create it here so interface-name and
     // routing-mark are applied before QUIC sends anything.
-    super::udp_socket_std(bind, dialer).map_err(|source| DialError::Connect {
-        addr: bind.to_string(),
+    super::peer_udp_socket(target, dialer).map_err(|source| DialError::Connect {
+        addr: target.to_string(),
         source,
     })
 }
@@ -1916,12 +1904,12 @@ pub(super) fn start_socket_hopping<T: Send + Sync + 'static>(
             None => worker.await,
         }
     };
-    tokio::spawn(async move {
+    tokio::spawn(super::inherit_egress(async move {
         match dns {
             Some(dns) => super::with_proxy_dns(dns, worker).await,
             None => worker.await,
         }
-    });
+    }));
 }
 
 async fn connect_with_async_socket(

@@ -133,6 +133,7 @@ impl ProxyProviderSlot {
 #[derive(Debug)]
 pub struct RuleProviders {
     pub(crate) geodata: Arc<crate::geodata::live::LiveGeodata>,
+    pub(crate) egress: Arc<crate::outbound::EgressDefaults>,
     base_dir: PathBuf,
     tls: Arc<ClientTls>,
     slots: BTreeMap<String, Arc<RuleProviderSlot>>,
@@ -263,7 +264,7 @@ impl RuleProviders {
             return self.update_file(Kind::Rule, name, path, false);
         }
         let _guard = refresh.map(|entry| entry.gate.lock().unwrap_or_else(|e| e.into_inner()));
-        self.update_rule_inner(name, None, None)
+        self.egress.in_thread(|| self.update_rule_inner(name, None, None))
     }
 
     fn update_rule_inner(
@@ -404,7 +405,7 @@ impl RuleProviders {
             return self.update_file(Kind::Proxy, name, path, false);
         }
         let _guard = refresh.map(|entry| entry.gate.lock().unwrap_or_else(|e| e.into_inner()));
-        self.update_proxy_inner(name, None)
+        self.egress.in_thread(|| self.update_proxy_inner(name, None))
     }
 
     fn update_proxy_inner(&self, name: &str, preload: Option<Source>) -> Result<ProviderUpdate, ConfigError> {
@@ -476,6 +477,7 @@ impl RuleProviders {
 /// compiles the matchers.
 #[derive(Debug)]
 pub struct PreparedProviders {
+    pub(crate) egress: Arc<crate::outbound::EgressDefaults>,
     refreshes: BTreeMap<(Kind, String), Refresh>,
     pub rule: BTreeMap<String, ProviderPayload>,
     pub proxy: BTreeMap<String, Vec<Proxy>>,
@@ -533,6 +535,7 @@ pub(crate) fn prepare_for(
     mode: Preparation,
 ) -> Result<(PreparedProviders, ReloadCaches), ConfigError> {
     let mut prepared = PreparedProviders {
+        egress: crate::outbound::EgressDefaults::new(config),
         refreshes: BTreeMap::new(),
         rule: BTreeMap::new(),
         proxy: BTreeMap::new(),
@@ -563,6 +566,7 @@ pub(crate) fn prepare_for(
         .collect();
     let mut completed = BTreeMap::new();
     let mut caches = ReloadCaches::default();
+    let egress = &prepared.egress;
     // Packet Tunnel has a separate memory budget. Bound simultaneous MRS
     // decompression and YAML parsing buffers during extension startup.
     if mode != Preparation::Check && parallel.len() > 1 {
@@ -573,7 +577,8 @@ pub(crate) fn prepare_for(
                 scope.spawn(|| {
                     let mut results = Vec::new();
                     while let Some(index) = parallel.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                        results.push((*index, inputs[*index].read(base_dir, tls, mode)));
+                        let result = egress.in_thread(|| inputs[*index].read(base_dir, tls, mode));
+                        results.push((*index, result));
                     }
                     results
                 })
@@ -588,7 +593,7 @@ pub(crate) fn prepare_for(
     }
     for (index, input) in inputs.into_iter().enumerate() {
         let LoadedProvider { data: payload, warnings, cache, refresh } = completed.remove(&index)
-            .unwrap_or_else(|| input.read(base_dir, tls, mode))?;
+            .unwrap_or_else(|| egress.in_thread(|| input.read(base_dir, tls, mode)))?;
         if let Some((key, refresh)) = refresh {
             prepared.refreshes.insert(key, refresh);
         }
@@ -839,6 +844,7 @@ pub fn finish(
     }
     Ok(Arc::new(RuleProviders {
         geodata,
+        egress: prepared.egress,
         base_dir: base_dir.to_path_buf(),
         tls,
         commits: Mutex::new(ProviderCommits { references, ..Default::default() }),

@@ -1624,6 +1624,8 @@ fn configs_json(runtime: &crate::engine::RuntimeSnapshot, tun_enabled: bool, log
     object.insert("mode".into(), json!(runtime.mode().as_str()));
     object.insert("unified-delay".into(), json!(runtime.groups.unified_delay()));
     object.insert("tcp-concurrent".into(), json!(config.tcp_concurrent));
+    object.insert("interface-name".into(), json!(runtime.groups.egress.interface()));
+    object.insert("routing-mark".into(), json!(runtime.groups.egress.mark));
     object.insert("find-process-mode".into(), json!(runtime.process_mode.get().as_str()));
     object.insert("log-level".into(), json!(log_level.as_str()));
     object.insert("ipv6".into(), json!(runtime.groups.ipv6.enabled()));
@@ -1750,6 +1752,14 @@ async fn patch_configs(request: &Request, state: &ControlState) -> Response {
                 patch.unified_delay = value.as_bool();
                 if patch.unified_delay.is_none() {
                     return unsupported("unified-delay must be a boolean".into());
+                }
+            }
+            "interface-name" => {
+                if !value.is_null() {
+                    let Some(name) = value.as_str() else {
+                        return unsupported("interface-name must be a string".into());
+                    };
+                    patch.interface_name = Some(name.to_owned());
                 }
             }
             "skip-auth-prefixes" => {
@@ -2463,6 +2473,7 @@ async fn proxy_delay(
         measure_delay(&runtime, &node, url, timeout, &tls),
     );
     let measure = crate::outbound::with_dial_ipv6(runtime.groups.ipv6.clone(), measure);
+    let measure = runtime.groups.egress.scope(measure);
     let result = tokio::time::timeout(timeout, crate::outbound::with_tcp_settings(
         runtime.config.tcp_keepalive,
         runtime.config.tcp_concurrent,

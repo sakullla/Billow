@@ -582,7 +582,6 @@ impl AnytlsPool {
         });
     }
 
-    #[cfg(feature = "device-vpn")]
     pub(crate) fn invalidate(&self) {
         let mut idle = self.idle.lock().expect("anytls pool");
         self.generation.fetch_add(1, Ordering::AcqRel);

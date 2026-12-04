@@ -188,7 +188,8 @@ impl RuleProviders {
                 .name("provider-refresh".into())
                 .spawn(move || {
                     let _permit = permit;
-                    let _ = tx.send(registry.pull_once(kind, &worker_name, &transfer));
+                    let result = registry.egress.in_thread(|| registry.pull_once(kind, &worker_name, &transfer));
+                    let _ = tx.send(result);
                 });
             let success = if worker.is_err() {
                 false

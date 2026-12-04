@@ -35,6 +35,8 @@ pub const SUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
     "unified-delay",
     "find-process-mode",
     "log-level",
+    "interface-name",
+    "routing-mark",
     "rules",
     "rule-providers",
     "proxy-providers",
@@ -71,7 +73,6 @@ pub const SUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
 /// a valid configuration must load).
 pub const KNOWN_UNSUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
     "ss-config", "vmess-config", "inbound-tfo", "inbound-mptcp",
-    "interface-name", "routing-mark",
     "global-ua", "etag-support",
     "ntp", "tuic-server",
     "iptables", "experimental", "sniffer"
@@ -1134,6 +1135,8 @@ pub struct Config {
     pub mode: Option<String>,
     pub unified_delay: bool,
     pub tcp_concurrent: bool,
+    pub(crate) interface_name: String,
+    pub(crate) routing_mark: i32,
     pub find_process_mode: FindProcessMode,
     pub(crate) sniffer: crate::sniff::Sniffer,
     pub log_level: Option<String>,
@@ -1750,6 +1753,8 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
     let mut mode = None;
     let mut unified_delay = false;
     let mut tcp_concurrent = false;
+    let mut interface_name = String::new();
+    let mut routing_mark = 0;
     let mut find_process_mode = FindProcessMode::default();
     let mut sniffer = crate::sniff::Sniffer::default();
     let mut log_level = None;
@@ -1850,6 +1855,12 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
                 log_level = Some(level.as_str().into());
             }
             "rules" => rules_value = Some(value),
+            "interface-name" => {
+                if !value.is_null() {
+                    interface_name = parse_string(value, path, key)?;
+                }
+            }
+            "routing-mark" => routing_mark = parse_socket_mark(value, path, key)? as i32,
             "proxies" => proxies_value = Some(value),
             "rule-providers" => rule_providers_value = Some(value),
             "proxy-providers" => proxy_providers_value = Some(value),
@@ -1915,7 +1926,7 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
                 controller.external_controller_tls = Some(parse_controller_addr(value, path, key)?)
             }
             "external-controller-routing-mark" => {
-                controller.routing_mark = parse_controller_mark(value, path)?;
+                controller.routing_mark = parse_socket_mark(value, path, key)?;
             }
             "external-controller-pipe" => {
                 let name = parse_string(value, path, key)?;
@@ -2169,6 +2180,8 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
         mode,
         unified_delay,
         tcp_concurrent,
+        interface_name,
+        routing_mark,
         find_process_mode,
         sniffer,
         log_level,
@@ -3984,7 +3997,7 @@ fn parse_tls(
     })
 }
 
-fn parse_controller_mark(value: &serde_yaml::Value, path: &str) -> Result<isize, ConfigError> {
+fn parse_socket_mark(value: &serde_yaml::Value, path: &str, key: &str) -> Result<isize, ConfigError> {
     use serde_yaml::Value;
 
     // Mihomo decodes a Go int, including numeric YAML floats and null.
@@ -4000,7 +4013,7 @@ fn parse_controller_mark(value: &serde_yaml::Value, path: &str) -> Result<isize,
     };
     mark.ok_or_else(|| {
         ConfigError::InvalidValue(format!(
-            "{path}: external-controller-routing-mark must be a numeric socket mark"
+            "{path}: {key} must be a numeric socket mark"
         ))
     })
 }

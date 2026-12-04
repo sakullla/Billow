@@ -147,6 +147,7 @@ async fn stream_association_task(
                 proxy.dialer.clone(),
                 connect_stream_udp(proxy, &target, &hops, timeout, &session.runtime.tls),
             );
+            let connect = session.runtime.groups.egress.scope(connect);
             let connect = async {
                 match &session.runtime.dns {
                     Some(dns) => outbound::with_proxy_dns(dns.clone(), connect).await,
@@ -702,6 +703,7 @@ pub(super) async fn association_task(
         }
     });
     let connect = outbound::with_tcp_keepalive(session.runtime.config.tcp_keepalive, connect);
+    let connect = session.runtime.groups.egress.scope(connect);
     let transport = match proxy_dns {
         Some(dns) => outbound::with_proxy_dns(dns, connect).await,
         None => connect.await,

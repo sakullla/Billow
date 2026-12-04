@@ -2723,6 +2723,7 @@ pub(crate) struct DnsDialOptions {
     pub ipv6: crate::outbound::DialIpv6,
     pub tcp_concurrent: bool,
     pub tcp_keepalive: Option<crate::config::TcpKeepalive>,
+    pub egress: Option<Arc<crate::outbound::EgressDefaults>>,
 }
 
 struct ResolverState {
@@ -4047,9 +4048,10 @@ impl ExchangeContext {
             edited.append(&mut option);
             edited
         });
-        let result = tokio::time::timeout(
-            DNS_TIMEOUT, self.exchange_once(server, query.as_deref().unwrap_or(raw)),
-        ).await;
+        let exchange = crate::outbound::with_egress(
+            self.resolver.dial.egress.clone(), self.exchange_once(server, query.as_deref().unwrap_or(raw)),
+        );
+        let result = tokio::time::timeout(DNS_TIMEOUT, exchange).await;
         let bytes = match result {
             Err(_) => {
                 return Err(DnsError::Timeout(
@@ -4385,7 +4387,7 @@ async fn query_local_resolvers(
     for addr in servers {
         let query = raw.clone();
         let options = options.clone();
-        pending.spawn(async move {
+        pending.spawn(crate::outbound::inherit_egress(async move {
             let mut reply = local_exchange_packet(NameServerNet::Udp, addr, &query, options.as_ref()).await.ok()?;
             if reply.get(..2) != query.get(..2) { return None; }
             if reply.get(2).is_some_and(|flags| flags & 2 != 0) {
@@ -4393,7 +4395,7 @@ async fn query_local_resolvers(
             }
             let message = parse_message(&reply).ok()?;
             (reply.get(..2) == query.get(..2) && message.completes_upstream_race()).then_some(reply)
-        });
+        }));
     }
     while let Some(result) = pending.join_next().await {
         if let Ok(Some(reply)) = result { return Some(reply); }
@@ -4416,11 +4418,9 @@ async fn local_exchange_packet(
         write_dns_stream(&mut stream, raw).await?;
         return read_dns_stream(&mut stream).await;
     }
-    let bind: SocketAddr = if addr.is_ipv4() { ([0; 4], 0).into() } else { ([0; 8], 0).into() };
-    let socket = match options {
-        Some(options) => crate::outbound::udp_socket_std(bind, options).and_then(UdpSocket::from_std),
-        None => crate::outbound::bind_udp(bind).await,
-    }.map_err(|e| format!("bind UDP: {e}"))?;
+    let default = crate::proxies::DialerOptions::default();
+    let socket = crate::outbound::peer_udp_socket(addr, options.unwrap_or(&default))
+        .and_then(UdpSocket::from_std).map_err(|e| format!("bind UDP: {e}"))?;
     socket
         .connect(addr)
         .await

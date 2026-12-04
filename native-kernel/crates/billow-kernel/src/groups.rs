@@ -42,7 +42,7 @@ use crate::config::{
 };
 use crate::outbound::tls::ClientTls;
 use crate::outbound::{self, Target as DialTarget};
-use crate::proxies::{Proxy, TlsSettings};
+use crate::proxies::{Protocol, Proxy, TlsSettings};
 use crate::provider::RuleProviders;
 
 /// `timeout` default (milliseconds) of a health check.
@@ -418,6 +418,7 @@ pub struct GroupRegistry {
     dial_timeout: Duration,
     tcp_keepalive: Option<crate::config::TcpKeepalive>,
     tcp_concurrent: bool,
+    pub(crate) egress: Arc<outbound::EgressDefaults>,
     pub(crate) ipv6: outbound::DialIpv6,
     unified_delay: AtomicBool,
     /// DNS runtime for proxy server names and DIRECT probe targets (T22);
@@ -459,6 +460,24 @@ impl std::fmt::Debug for GroupRegistry {
 }
 
 impl GroupRegistry {
+    pub(crate) fn invalidate_idle_carriers(&self) {
+        let invalidate = |proxy: &Proxy| match &proxy.protocol {
+            Protocol::Anytls(option) => option.session_pool.invalidate(),
+            Protocol::Snell(option) => {
+                if let Some(config) = &option.v6 { config.invalidate(); }
+            }
+            _ => {}
+        };
+        for proxy in &self.inline {
+            invalidate(proxy);
+        }
+        for name in self.providers.proxy_provider_names() {
+            if let Some(slot) = self.providers.proxy_provider(name) {
+                slot.snapshot().proxies.iter().for_each(invalidate);
+            }
+        }
+    }
+
     pub(crate) async fn connect_provider(
         &self, action: Action, host: &str, port: u16,
     ) -> Result<outbound::BoxStream, String> {
@@ -483,6 +502,7 @@ impl GroupRegistry {
         let dial = outbound::with_tcp_settings(self.tcp_keepalive, self.tcp_concurrent,
             outbound::with_direct_hosts(self.hosts.clone(), dial));
         let dial = outbound::with_dial_ipv6(self.ipv6.clone(), dial);
+        let dial = self.egress.scope(dial);
         match &self.dns {
             Some(dns) => outbound::with_proxy_dns(dns.clone(), dial).await,
             None => dial.await,
@@ -564,6 +584,7 @@ impl GroupRegistry {
             base_dir,
             inline,
             inline_index,
+            egress: providers.egress.clone(),
             providers,
             tls,
             dial_timeout,
@@ -2145,6 +2166,7 @@ impl GroupRegistry {
             outbound::with_direct_hosts(self.hosts.clone(), probe),
         );
         let probe = outbound::with_dial_ipv6(self.ipv6.clone(), probe);
+        let probe = self.egress.scope(probe);
         let result = match &self.dns {
             Some(dns) => {
                 tokio::time::timeout_at(deadline, outbound::with_proxy_dns(dns.clone(), probe)).await

@@ -177,8 +177,7 @@ impl RuntimeSnapshot {
         let worker = std::thread::Builder::new()
             .name("geo-update".into())
             .spawn(move || {
-                let result = runtime
-                    .prepare_geo(&job.transfer)
+                let result = runtime.groups.egress.in_thread(|| runtime.prepare_geo(&job.transfer))
                     .map_err(|e| e.to_string());
                 drop(job);
                 let _ = tx.send(result);

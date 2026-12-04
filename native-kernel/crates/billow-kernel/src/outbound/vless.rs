@@ -326,6 +326,7 @@ fn xhttp_redial(
         dns: super::PROXY_DNS.try_with(Arc::clone).ok(),
         hosts: super::DIRECT_HOSTS.try_with(Arc::clone).ok(),
         ipv6: super::DIAL_IPV6.try_with(Clone::clone).ok(),
+        egress: super::current_egress(),
     });
     Box::new(move || {
         let route = route.clone();
@@ -346,6 +347,7 @@ struct XhttpRoute {
     dns: Option<Arc<crate::dns::DnsService>>,
     hosts: Option<Arc<crate::dns::HostsTable>>,
     ipv6: Option<super::DialIpv6>,
+    egress: Option<Arc<super::EgressDefaults>>,
 }
 
 impl XhttpRoute {
@@ -386,6 +388,7 @@ impl XhttpRoute {
                 future.await
             }
         };
+        let future = super::with_egress(self.egress.clone(), future);
         super::with_dial_timeout(self.timeout, super::with_dialer(
             self.dialer.clone(), super::with_tcp_settings(self.keepalive, self.concurrent, future),
         )).await?

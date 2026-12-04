@@ -2572,25 +2572,31 @@ fn hostless_controller_address_binds_all_interfaces() {
 }
 
 #[test]
-fn process_mode_survives_listener_replacement_and_failed_patches() {
-    let harness = Harness::start("external-controller: 127.0.0.1:0\nfind-process-mode: OfF\n");
-    let setting = || harness.request("GET", "/configs", &[], "").json()["find-process-mode"].clone();
+fn live_settings_survive_listener_replacement_and_failed_patches() {
+    let harness = Harness::start("external-controller: 127.0.0.1:0\nfind-process-mode: OfF\ninterface-name: initial\nrouting-mark: 0x80000202\n");
+    let settings = || harness.request("GET", "/configs", &[], "").json();
     let patch = |body: serde_json::Value| harness.request("PATCH", "/configs", &[], &body.to_string()).status;
 
-    assert_eq!(setting(), "off");
-    assert_eq!(patch(serde_json::json!({"find-process-mode": "AlWaYs"})), 204);
+    assert_eq!(settings()["find-process-mode"], "off");
+    assert_eq!(settings()["interface-name"], "initial");
+    assert_eq!(settings()["routing-mark"], -2147483134i64);
+    assert_eq!(patch(serde_json::json!({"find-process-mode": "AlWaYs", "interface-name": "other"})), 204);
     assert_eq!(patch(serde_json::json!({"port": free_port()})), 204);
-    assert_eq!(setting(), "always");
+    assert_eq!(settings()["find-process-mode"], "always");
+    assert_eq!(settings()["interface-name"], "other");
 
     let busy = TcpListener::bind("127.0.0.1:0").unwrap();
     let busy_port = busy.local_addr().unwrap().port();
-    assert_eq!(patch(serde_json::json!({"find-process-mode": "off", "port": busy_port})), 400);
+    assert_eq!(patch(serde_json::json!({"find-process-mode": "off", "interface-name": "bad", "port": busy_port})), 400);
     assert_eq!(patch(serde_json::json!({"find-process-mode": false})), 400);
-    assert_eq!(patch(serde_json::json!({"find-process-mode": null})), 204);
-    assert_eq!(setting(), "always");
+    assert_eq!(patch(serde_json::json!({"interface-name": false})), 400);
+    assert_eq!(patch(serde_json::json!({"find-process-mode": null, "interface-name": null})), 204);
+    assert_eq!(settings()["find-process-mode"], "always");
+    assert_eq!(settings()["interface-name"], "other");
 
-    assert_eq!(patch(serde_json::json!({"port": 0, "find-process-mode": "Strict"})), 204);
-    assert_eq!(setting(), "strict");
+    assert_eq!(patch(serde_json::json!({"port": 0, "find-process-mode": "Strict", "interface-name": ""})), 204);
+    assert_eq!(settings()["find-process-mode"], "strict");
+    assert_eq!(settings()["interface-name"], "");
 }
 
 #[test]

@@ -989,6 +989,17 @@ connect on other platforms. The mesh adapters
 (wireguard/openvpn/masque/mieru/sudoku/shadowquic/easytier) still name forms
 they cannot apply. T27 evidence: `tool/kernel-compat/evidence/t27-option-parity.md`.
 
+Top-level `interface-name` and `routing-mark` set the defaults for shared
+outbound sockets, DNS, probes and provider downloads. Explicit node settings
+take precedence, followed by profile defaults and then the TUN uplink for
+interface selection. `GET /configs` reports both values. `PATCH /configs`
+changes `interface-name` for new sockets, and an empty string restores
+automatic interface selection. Established sockets keep their original
+binding. Marking uses Linux `SO_MARK`. Adapters that manage their own sockets
+or keep their own tunnel registry still have coverage gaps for these defaults.
+SOCKS UDP keeps local and remote destinations on separate sockets so a
+loopback request cannot bypass the remote destination's interface binding.
+
 `dialer-proxy` can name an inline proxy, a group or a built-in outbound.
 For a group, the kernel selects a member for the next proxy's server when
 establishing a connection. Selectors and provider-backed groups use their
@@ -1349,7 +1360,7 @@ with ECH.
 Configuration-plane gaps not claimed by T24 (each is rejected with the key or
 value named):
 `external-controller-pipe`, `external-ui*`,
-`listeners`/`tunnels`, the top-level `interface-name` and `routing-mark`,
+`listeners`/`tunnels`,
 `geo-auto-update: true`,
 an HTTP provider fetched through a configured `proxy`, compressed provider
 responses, `path-in-bundle`, `age-secret-key`, unsupported `override.<field>`

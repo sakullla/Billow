@@ -708,6 +708,58 @@ fn current_dialer() -> Option<DialerOptions> {
     DIALER.try_with(|options| options.clone()).ok()
 }
 
+/// Defaults of one installed profile. A patch affects new sockets in the same
+/// generation, including future dials from existing associations.
+#[derive(Debug, Default)]
+pub(crate) struct EgressDefaults {
+    interface: std::sync::RwLock<String>,
+    pub(crate) mark: i32,
+}
+
+impl EgressDefaults {
+    pub(crate) fn new(config: &crate::config::Config) -> Arc<Self> {
+        Arc::new(Self {
+            interface: std::sync::RwLock::new(config.interface_name.clone()),
+            mark: config.routing_mark,
+        })
+    }
+
+    pub(crate) fn interface(&self) -> String {
+        self.interface.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) fn set_interface(&self, name: String) -> bool {
+        let mut previous = self.interface.write().unwrap_or_else(|e| e.into_inner());
+        if *previous == name {
+            return false;
+        }
+        *previous = name;
+        true
+    }
+
+    pub(crate) fn scope<F: Future>(self: &Arc<Self>, future: F) -> impl Future<Output = F::Output> + use<F> {
+        with_egress(Some(self.clone()), future)
+    }
+
+    pub(crate) fn in_thread<T>(self: &Arc<Self>, run: impl FnOnce() -> T) -> T {
+        EGRESS.sync_scope(Some(self.clone()), run)
+    }
+}
+
+tokio::task_local! { static EGRESS: Option<Arc<EgressDefaults>>; }
+
+pub(crate) fn inherit_egress<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    with_egress(current_egress(), future)
+}
+
+fn current_egress() -> Option<Arc<EgressDefaults>> {
+    EGRESS.try_with(Clone::clone).ok().flatten()
+}
+
+pub(crate) fn with_egress<F: Future>(defaults: Option<Arc<EgressDefaults>>, future: F) -> impl Future<Output = F::Output> {
+    EGRESS.scope(defaults, future)
+}
+
 fn default_interface_slot() -> &'static Mutex<Option<String>> {
     static SLOT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
     SLOT.get_or_init(|| Mutex::new(None))
@@ -732,10 +784,19 @@ pub fn default_interface() -> Option<String> {
         .clone()
 }
 
-/// Fill `interface-name` from the process-wide physical binding when the proxy
-/// did not configure one itself.
-pub(crate) fn merge_default_interface(options: &DialerOptions, address: IpAddr) -> DialerOptions {
+/// Socket options take precedence over the profile and TUN defaults.
+pub(crate) fn merge_egress_defaults(options: &DialerOptions, address: IpAddr) -> DialerOptions {
     let mut merged = options.clone();
+    let _ = EGRESS.try_with(|defaults| {
+        let Some(defaults) = defaults else { return };
+        if merged.routing_mark == 0 {
+            merged.routing_mark = defaults.mark as u32;
+        }
+        if merged.interface_name.is_none() && !address.to_canonical().is_loopback() {
+            let name = defaults.interface();
+            merged.interface_name = (!name.is_empty()).then_some(name);
+        }
+    });
     if merged.interface_name.is_none() && !address.to_canonical().is_loopback() {
         merged.interface_name = default_interface();
     }
@@ -978,7 +1039,7 @@ where
     loop {
         while pending.len() < CONCURRENT_ADDRESSES {
             let Some(addr) = addresses.next() else { break };
-            pending.spawn(with_tcp_keepalive(keepalive, connect(addr)));
+            pending.spawn(inherit_egress(with_tcp_keepalive(keepalive, connect(addr))));
         }
         match pending.join_next().await {
             Some(Ok(Ok(stream))) => return Ok(stream),
@@ -1038,20 +1099,11 @@ async fn dial_named_direct_address(
     addr: SocketAddr,
     options: &DialerOptions,
 ) -> Result<Dialed, DialError> {
-    let options = merge_default_interface(options, addr.ip());
-    // Mihomo's Linux bind and mark controls skip non-global-unicast
-    // destinations, including loopback. Private unicast still uses them.
-    #[cfg(target_os = "linux")]
-    let options = if is_global_unicast(addr.ip()) {
-        options
-    } else {
-        DialerOptions { interface_name: None, routing_mark: 0, ..options }
-    };
     // Android DIRECT may have to read a server greeting before it has
     // anything to write. TCP_FASTOPEN_CONNECT can defer its SYN until write.
     #[cfg(target_os = "android")]
-    let options = DialerOptions { tfo: false, ..options };
-    let stream = connect_socket(addr, &options)
+    let options = &DialerOptions { tfo: false, ..options.clone() };
+    let stream = connect_resolved(addr, options)
         .await
         .map_err(|source| DialError::Connect { addr: addr.to_string(), source })?;
     let _ = stream.set_nodelay(true);
@@ -1141,8 +1193,18 @@ pub(crate) async fn connect_resolved(
     addr: SocketAddr,
     options: &DialerOptions,
 ) -> io::Result<TcpStream> {
-    let options = merge_default_interface(options, addr.ip());
+    let options = tcp_options(options, addr.ip());
     connect_socket(addr, &options).await
+}
+
+fn tcp_options(options: &DialerOptions, address: IpAddr) -> DialerOptions {
+    let options = merge_egress_defaults(options, address);
+    // Linux skips SO_BINDTODEVICE and SO_MARK for non-unicast TCP targets.
+    #[cfg(target_os = "linux")]
+    if !is_global_unicast(address) {
+        return DialerOptions { interface_name: None, routing_mark: 0, ..options };
+    }
+    options
 }
 
 async fn connect_socket(addr: SocketAddr, options: &DialerOptions) -> io::Result<TcpStream> {
@@ -1193,20 +1255,9 @@ pub(crate) async fn connect_bound_candidates(
 /// Bind a UDP socket with the in-scope BasicOption knobs (interface-name and
 /// routing-mark; tfo/mptcp are TCP-only).
 pub(crate) async fn bind_udp(addr: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
-    let options = merge_default_interface(&current_dialer().unwrap_or_default(), addr.ip());
-    if options == DialerOptions::default() {
-        return tokio::net::UdpSocket::bind(addr).await;
-    }
+    let options = current_dialer().unwrap_or_default();
     let socket = udp_socket_std(addr, &options)?;
     tokio::net::UdpSocket::from_std(socket)
-}
-
-/// [`bind_udp`] for the `"0.0.0.0:0"` / `"[::]:0"` literals the outbounds use.
-pub(crate) async fn bind_udp_str(bind: &str) -> io::Result<tokio::net::UdpSocket> {
-    let addr: SocketAddr = bind.parse().map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidInput, format!("invalid bind address '{bind}'"))
-    })?;
-    bind_udp(addr).await
 }
 
 /// Bind a local UDP socket for a direct route. Mihomo chooses the interface
@@ -1215,19 +1266,26 @@ pub(crate) async fn bind_direct_udp(
     destination: SocketAddr,
     proxy: Option<&Proxy>,
 ) -> io::Result<tokio::net::UdpSocket> {
+    let default = DialerOptions::default();
+    let options = proxy.map_or(&default, |proxy| &proxy.dialer);
+    tokio::net::UdpSocket::from_std(peer_udp_socket(destination, options)?)
+}
+
+/// A datagram socket for a known peer. A loopback peer stays accessible even
+/// when the profile or desktop TUN selects a physical uplink.
+pub(crate) fn peer_udp_socket(destination: SocketAddr, options: &DialerOptions) -> io::Result<std::net::UdpSocket> {
     let bind = if destination.is_ipv4() {
         SocketAddr::from(([0; 4], 0))
     } else {
         SocketAddr::from(([0; 8], 0))
     };
-    let Some(proxy) = proxy else { return bind_udp(bind).await };
-    let mut options = merge_default_interface(&proxy.dialer, destination.ip());
+    let mut options = merge_egress_defaults(options, destination.ip());
     if destination.ip().to_canonical().is_loopback() {
         options.interface_name = None;
     }
     let socket = udp_socket_with_options(bind, &options)?;
     socket.set_nonblocking(true)?;
-    tokio::net::UdpSocket::from_std(socket.into())
+    Ok(socket.into())
 }
 
 /// The raw bound socket for QUIC endpoints, which need to own the socket.
@@ -1248,7 +1306,7 @@ pub(crate) fn udp_socket_std_blocking(
 }
 
 fn build_udp_socket(addr: SocketAddr, options: &DialerOptions) -> io::Result<socket2::Socket> {
-    let options = merge_default_interface(options, addr.ip());
+    let options = merge_egress_defaults(options, addr.ip());
     udp_socket_with_options(addr, &options)
 }
 
@@ -1271,7 +1329,7 @@ pub(crate) fn tcp_stream_std_blocking(
     addr: SocketAddr,
     timeout: Duration,
 ) -> io::Result<std::net::TcpStream> {
-    let options = merge_default_interface(&DialerOptions::default(), addr.ip());
+    let options = tcp_options(&DialerOptions::default(), addr.ip());
     let domain = if addr.is_ipv4() {
         socket2::Domain::IPV4
     } else {
@@ -2044,18 +2102,29 @@ mod tests {
         set_default_interface(Some(interface.to_string()));
         assert_eq!(default_interface().as_deref(), Some(interface));
         let remote = "192.0.2.1".parse().unwrap();
-        let merged = merge_default_interface(&DialerOptions::default(), remote);
+        let merged = merge_egress_defaults(&DialerOptions::default(), remote);
         for ip in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
-            assert!(merge_default_interface(&DialerOptions::default(), ip.parse().unwrap()).interface_name.is_none());
+            assert!(merge_egress_defaults(&DialerOptions::default(), ip.parse().unwrap()).interface_name.is_none());
         }
         assert_eq!(merged.interface_name.as_deref(), Some(interface));
+        let config = crate::config::load_config("interface-name: profile\nrouting-mark: 75\n", "egress").unwrap();
+        let defaults = EgressDefaults::new(&config.config);
+        defaults.in_thread(|| {
+            let merged = merge_egress_defaults(&DialerOptions::default(), remote);
+            assert_eq!(merged.interface_name.as_deref(), Some("profile"));
+            assert_eq!(merged.routing_mark, 75);
+            let node = DialerOptions { interface_name: Some("node".into()), routing_mark: 23, ..Default::default() };
+            assert_eq!(merge_egress_defaults(&node, remote), node);
+            assert!(defaults.set_interface(String::new()));
+            assert_eq!(merge_egress_defaults(&DialerOptions::default(), remote).interface_name.as_deref(), Some(interface));
+        });
         // A per-proxy value wins over the process default.
         let configured = DialerOptions {
             interface_name: Some("en0".to_string()),
             ..DialerOptions::default()
         };
         assert_eq!(
-            merge_default_interface(&configured, remote).interface_name.as_deref(),
+            merge_egress_defaults(&configured, remote).interface_name.as_deref(),
             Some("en0")
         );
         // For a named direct link-local dial, the caller clears the
