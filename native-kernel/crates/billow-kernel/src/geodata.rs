@@ -1031,7 +1031,11 @@ impl GeoIpDatabase {
                 GeoIpMatcher::Lan
             });
         }
-        let nets = self.entries.get(&name).ok_or_else(|| {
+        self.listed_matcher(country, &name, negate)
+    }
+
+    fn listed_matcher(&self, country: &str, name: &str, negate: bool) -> Result<GeoIpMatcher, ConfigError> {
+        let nets = self.entries.get(name).ok_or_else(|| {
             ConfigError::Unsupported(format!(
                 "GEOIP country '{country}' is not present in GeoIP.dat"
             ))
@@ -1907,20 +1911,33 @@ impl Geodata {
                         GeoIpMatcher::Lan
                     });
                 }
-                let db = self.mmdb.clone().ok_or_else(|| {
-                    ConfigError::Unsupported(format!(
-                        "GEOIP,{country} needs a loaded Country.mmdb"
-                    ))
-                })?;
-                if !db.supports_country() {
-                    return Err(ConfigError::Unsupported(format!(
-                        "GEOIP,{country}: Country.mmdb database type '{}' is not a country database",
-                        db.database_type()
-                    )));
-                }
-                Ok(GeoIpMatcher::Mmdb { code, negate, db })
+                self.mmdb_matcher(country, code, negate)
             }
         }
+    }
+
+    pub(crate) fn geoip_address_matcher(&self, country: &str) -> Result<GeoIpMatcher, ConfigError> {
+        let code = country.to_ascii_lowercase();
+        if self.mode == Some(GeoIpSource::Dat) {
+            let (code, negate) = code.strip_prefix('!').map_or((code.as_str(), false), |name| (name, true));
+            self.geoip_dat.listed_matcher(country, code, negate)
+        } else {
+            // Mihomo's GEOIP.MatchIp compares MMDB codes literally.
+            self.mmdb_matcher(country, code, false)
+        }
+    }
+
+    fn mmdb_matcher(&self, country: &str, code: String, negate: bool) -> Result<GeoIpMatcher, ConfigError> {
+        let db = self.mmdb.clone().ok_or_else(|| {
+            ConfigError::Unsupported(format!("GEOIP,{country} needs a loaded Country.mmdb"))
+        })?;
+        if !db.supports_country() {
+            return Err(ConfigError::Unsupported(format!(
+                "GEOIP,{country}: Country.mmdb database type '{}' is not a country database",
+                db.database_type()
+            )));
+        }
+        Ok(GeoIpMatcher::Mmdb { code, negate, db })
     }
 
     pub fn country_codes(&self, ip: IpAddr) -> Vec<String> {
@@ -1969,8 +1986,12 @@ impl GeoFile {
     fn for_selector(selector: &live::Selector, mode: GeoIpSource) -> Self {
         match selector {
             live::Selector::Site(_) => Self::Site,
-            live::Selector::Country(_) | live::Selector::DnsCountry(_) if mode == GeoIpSource::Dat => Self::CountryDat,
-            live::Selector::Country(_) | live::Selector::DnsCountry(_) => Self::CountryMmdb,
+            live::Selector::Country(_) | live::Selector::AddressCountry(_) | live::Selector::DnsCountry(_) => {
+                match mode {
+                    GeoIpSource::Dat => Self::CountryDat,
+                    GeoIpSource::Mmdb => Self::CountryMmdb,
+                }
+            }
             live::Selector::Asn => Self::Asn,
         }
     }

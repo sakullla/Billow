@@ -268,29 +268,33 @@ fn sniffer_filters_read_the_latest_rule_provider_snapshot() {
     let dir = test_dir();
     let force_path = dir.join("force.txt");
     let skip_path = dir.join("skip.txt");
+    let source_path = dir.join("source.txt");
     std::fs::write(&force_path, "original.test\n").unwrap();
-    std::fs::write(&skip_path, "DOMAIN,blocked.test\nIP-CIDR,0.0.0.0/0,no-resolve\n").unwrap();
-    let yaml = format!(
-        r#"
-mixed-port: {}
+    std::fs::write(&skip_path, "DOMAIN,blocked.test\nIP-CIDR,198.51.100.2/32,no-resolve\n").unwrap();
+    std::fs::write(&source_path, "198.18.0.3/32\n").unwrap();
+    let yaml = r#"
 rule-providers:
-  Force: {{type: file, behavior: domain, format: text, path: force.txt}}
-  Skip: {{type: file, behavior: classical, format: text, path: skip.txt}}
+  Force: {type: file, behavior: domain, format: text, path: force.txt}
+  Skip: {type: file, behavior: classical, format: text, path: skip.txt}
+  Source: {type: file, behavior: ipcidr, format: text, path: source.txt}
 sniffer:
   enable: true
-  sniff: {{HTTP: {{ports: [80], override-destination: true}}}}
+  sniff: {HTTP: {ports: [80], override-destination: true}, QUIC: {ports: [443]}}
   force-domain: ['rule-set:Force', '+.manual.test']
   skip-domain: ['rule-set:Skip', '*.literal.test']
-"#,
-        free_port()
-    );
-    let tunnel = Tunnel::start(&yaml, dir.clone(), TunnelOptions::default(), None).unwrap();
+  skip-src-address: ['192.0.2.0/24', 'rule-set:Source']
+  skip-dst-address: ['rule-set:Skip', 'GeoIP:LAN']
+"#;
+    let tunnel = Tunnel::start(yaml, dir.clone(), TunnelOptions::default(), None).unwrap();
     let session = tunnel.inner.session().unwrap();
     let sniffer = &session.runtime.config.sniffer;
     let rules = &session.runtime.rules;
     let source = "198.18.0.2".parse().unwrap();
-    let destination = "127.0.0.1".parse().unwrap();
+    let destination = "198.51.100.1".parse().unwrap();
+    let blocked_source = "198.18.0.3".parse().unwrap();
+    let blocked_destination = "198.51.100.2".parse().unwrap();
     let wants = |host| sniffer.wants_tcp(host, source, Some(destination), 80, false, rules);
+    let wants_quic = |source, destination| sniffer.wants_quic("", source, Some(destination), 443, rules);
     let inspect = |host: &str| {
         let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
         sniffer.inspect_tcp(request.as_bytes(), 80, rules)
@@ -298,16 +302,29 @@ sniffer:
     assert!(wants("original.test"));
     assert!(!wants("updated.test"));
     assert!(wants("sub.manual.test"));
+    assert!(wants_quic(source, destination));
+    assert!(!wants_quic(blocked_source, destination));
+    assert!(!wants_quic(source, blocked_destination));
+    assert!(!wants_quic("192.0.2.123".parse().unwrap(), destination));
+    for address in ["127.0.0.1", "224.0.0.1", "0.0.0.0", "::1", "fe80::1"] {
+        assert!(!wants_quic(source, address.parse().unwrap()), "GEOIP,LAN should match {address}");
+    }
+    assert!(!sniffer.wants_tcp("original.test", blocked_source, Some(destination), 80, false, rules));
     assert_eq!(inspect("blocked.test"), crate::sniff::Inspection::NoHost);
     assert_eq!(inspect("one.literal.test"), crate::sniff::Inspection::NoHost);
     assert_eq!(inspect("allowed.test"), crate::sniff::Inspection::Host("allowed.test".into(), true));
 
     std::fs::write(&force_path, "updated.test\n").unwrap();
-    std::fs::write(&skip_path, "DOMAIN,allowed.test\n").unwrap();
+    std::fs::write(&skip_path, "DOMAIN,allowed.test\nIP-CIDR,198.51.100.1/32\n").unwrap();
+    std::fs::write(&source_path, "198.18.0.2/32\n").unwrap();
     session.runtime.providers.update_rule_provider("Force").unwrap();
     session.runtime.providers.update_rule_provider("Skip").unwrap();
-    assert!(!wants("original.test"));
-    assert!(wants("updated.test"));
+    session.runtime.providers.update_rule_provider("Source").unwrap();
+    assert!(!sniffer.wants_tcp("original.test", blocked_source, Some(blocked_destination), 80, false, rules));
+    assert!(sniffer.wants_tcp("updated.test", blocked_source, Some(blocked_destination), 80, false, rules));
+    assert!(wants_quic(blocked_source, blocked_destination));
+    assert!(!wants_quic(source, blocked_destination));
+    assert!(!wants_quic(blocked_source, destination));
     assert_eq!(inspect("blocked.test"), crate::sniff::Inspection::Host("blocked.test".into(), true));
     assert_eq!(inspect("allowed.test"), crate::sniff::Inspection::NoHost);
     tunnel.stop();
@@ -366,14 +383,20 @@ fn sniffer_filters_preserve_explicit_no_destination_override() {
     for settings in [
         "override-destination: false\n  sniff: {HTTP: {ports: [80]}}",
         "sniff: {HTTP: {ports: [80], override-destination: false}}",
+        "sniff: {HTTP: {override-destination: false}}",
+        "override-destination: false\n  sniff: {}\n  sniffing: [HTTP]",
     ] {
-        let yaml = format!("mixed-port: {}\nsniffer:\n  enable: true\n  {settings}\n", free_port());
+        let yaml = format!("sniffer:\n  enable: true\n  {settings}\n");
         let tunnel = Tunnel::start(&yaml, dir.clone(), TunnelOptions::default(), None).unwrap();
         let session = tunnel.inner.session().unwrap();
         let request = b"GET / HTTP/1.1\r\nHost: known.test\r\n\r\n";
         assert_eq!(
             session.runtime.config.sniffer.inspect_tcp(request, 80, &session.runtime.rules),
             crate::sniff::Inspection::Host("known.test".into(), false),
+        );
+        assert_eq!(
+            session.runtime.config.sniffer.inspect_tcp(request, 8080, &session.runtime.rules),
+            crate::sniff::Inspection::NoHost,
         );
         tunnel.stop();
     }

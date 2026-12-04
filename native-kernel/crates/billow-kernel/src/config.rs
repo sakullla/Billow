@@ -1261,6 +1261,7 @@ impl Config {
     /// provider payloads add their references when the providers are read.
     pub fn geodata_requirements(&self) -> GeodataRequirements {
         let mut requirements = GeodataRequirements::default();
+        requirements.geoip = self.sniffer.needs_geoip();
         requirements.geosite_keys.extend(self.sniffer.geosite_keys().map(str::to_owned));
         for rule in &self.rules {
             requirements.visit_matcher(&rule.matcher);

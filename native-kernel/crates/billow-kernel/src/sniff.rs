@@ -1,5 +1,6 @@
 //! Bounded domain sniffing for inbound traffic.
 
+mod address;
 pub(crate) mod quic;
 pub(crate) mod quic_header;
 
@@ -9,10 +10,10 @@ use std::ops::RangeInclusive;
 use serde_yaml::{Mapping, Value};
 
 use crate::config::{ConfigError, RuleBehavior, RuleProviderConfig};
-use crate::config::ipnet_like::IpNet;
 use crate::domain_filter::{self, CompiledDomainFilter, DomainFilter};
 use crate::provider::RuleProviders;
 use crate::rules::RuleSet;
+use self::address::{AddressFilter, CompiledAddressFilter};
 
 pub(crate) const MAX_PREFIX: usize = 16 * 1024;
 
@@ -26,14 +27,16 @@ pub(crate) struct Sniffer {
     quic: Option<Protocol>,
     force: Vec<DomainFilter>,
     skip: Vec<DomainFilter>,
-    skip_src: Vec<IpNet>,
-    skip_dst: Vec<IpNet>,
+    skip_src: Vec<AddressFilter>,
+    skip_dst: Vec<AddressFilter>,
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct DomainFilters {
+pub(crate) struct Filters {
     force: Vec<CompiledDomainFilter>,
     skip: Vec<CompiledDomainFilter>,
+    skip_src: Vec<CompiledAddressFilter>,
+    skip_dst: Vec<CompiledAddressFilter>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +62,8 @@ impl Sniffer {
             enabled,
             force: parse_domain_filters(map, "force-domain")?,
             skip: parse_domain_filters(map, "skip-domain")?,
+            skip_src: parse_address_filters(map, "skip-src-address")?,
+            skip_dst: parse_address_filters(map, "skip-dst-address")?,
             ..Self::default()
         };
         if !enabled {
@@ -67,10 +72,10 @@ impl Sniffer {
         let rewrite = flag(map, "override-destination")?.unwrap_or(true);
         sniffer.pure_ip = flag(map, "parse-pure-ip")?.unwrap_or(true);
         sniffer.dns_mapping = flag(map, "force-dns-mapping")?.unwrap_or(true);
-        sniffer.skip_src = prefixes(map.get("skip-src-address"))?;
-        sniffer.skip_dst = prefixes(map.get("skip-dst-address"))?;
-        if let Some(options) = map.get("sniff").filter(|options| !options.is_null()) {
-            let protocols = options.as_mapping().ok_or_else(|| error("sniff must be a mapping"))?;
+        let protocols = map.get("sniff").filter(|options| !options.is_null())
+            .map(|options| options.as_mapping().ok_or_else(|| error("sniff must be a mapping")))
+            .transpose()?;
+        if let Some(protocols) = protocols.filter(|protocols| !protocols.is_empty()) {
             for (name, value) in protocols {
                 let name = name.as_str().ok_or_else(|| error("sniff protocol must be a string"))?;
                 let options = value.as_mapping();
@@ -97,19 +102,32 @@ impl Sniffer {
         providers: &[RuleProviderConfig],
         warnings: &mut Vec<String>,
     ) -> Result<(), ConfigError> {
-        for (field, filters) in [("force-domain", &self.force), ("skip-domain", &self.skip)] {
+        let mut validate = |field: &str, index: usize, name: &str, expected: RuleBehavior| {
+            let provider = providers.iter().find(|provider| provider.name == name)
+                .ok_or_else(|| domain_filter::missing_rule_set(field, index, name))?;
+            let expected_name = expected.as_str();
+            match provider.behavior {
+                RuleBehavior::Classical => warnings.push(format!(
+                    "{field}[{index}]: rule-set '{name}' is classical and will be matched with {expected_name} metadata"
+                )),
+                actual if actual != expected => return Err(ConfigError::InvalidValue(format!(
+                    "{field}[{index}]: rule-set '{name}' expects {expected_name} behavior, found {}", actual.as_str()
+                ))),
+                _ => {}
+            }
+            Ok(())
+        };
+        for (field, filters) in [("sniffer.force-domain", &self.force), ("sniffer.skip-domain", &self.skip)] {
             for filter in filters {
-                let DomainFilter::RuleSet { index, name } = filter else { continue };
-                let provider = providers.iter().find(|provider| provider.name == *name)
-                    .ok_or_else(|| domain_filter::missing_rule_set(&format!("sniffer.{field}"), *index, name))?;
-                match provider.behavior {
-                    RuleBehavior::Domain => {}
-                    RuleBehavior::Classical => warnings.push(format!(
-                        "sniffer.{field}[{index}]: rule-set '{name}' is classical and will be matched with domain metadata"
-                    )),
-                    RuleBehavior::IpCidr => return Err(ConfigError::InvalidValue(format!(
-                        "sniffer.{field}[{index}]: rule-set '{name}' expects domain behavior, found ipcidr"
-                    ))),
+                if let DomainFilter::RuleSet { index, name } = filter {
+                    validate(field, *index, name, RuleBehavior::Domain)?;
+                }
+            }
+        }
+        for (field, filters) in [("sniffer.skip-src-address", &self.skip_src), ("sniffer.skip-dst-address", &self.skip_dst)] {
+            for filter in filters {
+                if let AddressFilter::RuleSet { index, name } = filter {
+                    validate(field, *index, name, RuleBehavior::IpCidr)?;
                 }
             }
         }
@@ -123,25 +141,32 @@ impl Sniffer {
         })
     }
 
-    pub(crate) fn compile_filters(&self, providers: &RuleProviders) -> Result<DomainFilters, ConfigError> {
-        Ok(DomainFilters {
+    pub(crate) fn needs_geoip(&self) -> bool {
+        self.skip_src.iter().chain(&self.skip_dst).any(|filter| {
+            matches!(filter, AddressFilter::GeoIp { code, .. } if code != "lan")
+        })
+    }
+
+    pub(crate) fn compile_filters(&self, providers: &RuleProviders) -> Result<Filters, ConfigError> {
+        Ok(Filters {
             force: domain_filter::compile("sniffer.force-domain", &self.force, providers)?,
             skip: domain_filter::compile("sniffer.skip-domain", &self.skip, providers)?,
+            skip_src: address::compile("sniffer.skip-src-address", &self.skip_src, providers)?,
+            skip_dst: address::compile("sniffer.skip-dst-address", &self.skip_dst, providers)?,
         })
     }
 
     fn set_protocol(&mut self, name: &str, mut protocol: Protocol) -> Result<(), ConfigError> {
-        match name.to_ascii_uppercase().as_str() {
-            "HTTP" => self.http = Some(protocol),
-            "TLS" => self.tls = Some(protocol),
-            "QUIC" => {
-                if protocol.ports.is_empty() {
-                    protocol.ports.push(443..=443);
-                }
-                self.quic = Some(protocol);
-            }
+        let (slot, default_port) = match name.to_ascii_uppercase().as_str() {
+            "HTTP" => (&mut self.http, 80),
+            "TLS" => (&mut self.tls, 443),
+            "QUIC" => (&mut self.quic, 443),
             _ => return Err(ConfigError::InvalidValue(format!("unknown sniffer protocol '{name}'"))),
+        };
+        if protocol.ports.is_empty() {
+            protocol.ports.push(default_port..=default_port);
         }
+        *slot = Some(protocol);
         Ok(())
     }
 
@@ -166,8 +191,9 @@ impl Sniffer {
         dns_mapped: bool,
         rules: &RuleSet,
     ) -> bool {
-        if !self.enabled || self.skip_src.iter().any(|net| net.contains(source)) ||
-            destination.is_some_and(|ip| self.skip_dst.iter().any(|net| net.contains(ip))) {
+        let filters = &rules.sniffer_filters;
+        if !self.enabled || filters.skip_src.iter().any(|filter| filter.matches(source, rules)) ||
+            destination.is_some_and(|ip| filters.skip_dst.iter().any(|filter| filter.matches(ip, rules))) {
             return false;
         }
         (host.is_empty() && self.pure_ip)
@@ -184,7 +210,7 @@ impl Sniffer {
         } else {
             return Inspection::NoHost;
         };
-        let Some(options) = options.filter(|entry| entry.ports.is_empty() || entry.ports.iter().any(|range| range.contains(&port))) else { return Inspection::NoHost };
+        let Some(options) = options.filter(|entry| entry.ports.iter().any(|range| range.contains(&port))) else { return Inspection::NoHost };
         match extract(data) {
             Inspection::Host(host, _) if !rules.sniffer_filters.skip.iter().any(|filter| filter.matches(&host, rules)) => Inspection::Host(host, options.rewrite),
             Inspection::Host(_, _) => Inspection::NoHost,
@@ -213,6 +239,13 @@ fn parse_domain_filters(map: &Mapping, field: &str) -> Result<Vec<DomainFilter>,
     crate::domain_filter::parse(&items, &location)
 }
 
+fn parse_address_filters(map: &Mapping, field: &str) -> Result<Vec<AddressFilter>, ConfigError> {
+    let location = format!("sniffer.{field}");
+    let items = strings(map.get(field))
+        .map_err(|error| ConfigError::InvalidValue(format!("{location}: {error}")))?;
+    address::parse(&items, &location)
+}
+
 fn flag(map: &Mapping, name: &str) -> Result<Option<bool>, ConfigError> {
     map.get(name).map(|value| value.as_bool().ok_or_else(|| ConfigError::InvalidValue(format!("sniffer.{name} must be a boolean")))).transpose()
 }
@@ -227,12 +260,6 @@ fn strings(value: Option<&Value>) -> Result<Vec<String>, ConfigError> {
     }).collect()
 }
 
-fn prefixes(value: Option<&Value>) -> Result<Vec<IpNet>, ConfigError> {
-    strings(value)?.into_iter().map(|value| value.parse().map_err(|error| {
-        ConfigError::InvalidValue(format!("sniffer CIDR '{value}': {error}"))
-    })).collect()
-}
-
 fn ports(value: Option<&Value>) -> Result<Vec<RangeInclusive<u16>>, ConfigError> {
     strings(value)?.iter().flat_map(|value| value.split(',')).map(|value| {
         let (start, end) = value.trim().split_once('-').unwrap_or((value, value));
@@ -245,7 +272,7 @@ fn ports(value: Option<&Value>) -> Result<Vec<RangeInclusive<u16>>, ConfigError>
 }
 
 fn matches_port(protocol: &Option<Protocol>, port: u16) -> bool {
-    protocol.as_ref().is_some_and(|entry| entry.ports.is_empty() || entry.ports.iter().any(|range| range.contains(&port)))
+    protocol.as_ref().is_some_and(|entry| entry.ports.iter().any(|range| range.contains(&port)))
 }
 
 fn validated_host(host: &str) -> Option<String> {

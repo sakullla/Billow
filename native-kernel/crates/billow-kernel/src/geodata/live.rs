@@ -11,6 +11,7 @@ use std::sync::{Arc, RwLock, Weak};
 pub(crate) enum Selector {
     Site(String),
     Country(String),
+    AddressCountry(String),
     DnsCountry(String),
     Asn,
 }
@@ -63,6 +64,7 @@ impl Selector {
                 }))
             }
             Self::Country(code) | Self::DnsCountry(code) => Ok(Value::Ips(db.geoip_matcher(code)?)),
+            Self::AddressCountry(code) => Ok(Value::Ips(db.geoip_address_matcher(code)?)),
             Self::Asn => db.asn_db().map(Value::Asn).ok_or_else(|| {
                 ConfigError::Unsupported("IP-ASN needs ASN.mmdb in the geodata directory".into())
             }),
@@ -186,6 +188,7 @@ impl LiveGeodata {
                 Selector::Country(code) | Selector::DnsCountry(code) => {
                     result.geoip |= !code.trim_start_matches('!').eq_ignore_ascii_case("lan");
                 }
+                Selector::AddressCountry(_) => result.geoip = true,
                 Selector::Asn => result.asn = true,
             }
         }

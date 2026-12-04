@@ -18,7 +18,7 @@ use crate::geodata::{DomainPattern, DomainSet, live::{GeoMatch, LiveGeodata, Sel
 use crate::provider::{IndexedProvider, ProviderPayload, RuleProviders};
 use crate::groups::GroupRegistry;
 use crate::proxies::{Protocol, RematchOutbound};
-use crate::sniff::DomainFilters;
+use crate::sniff::Filters as SnifferFilters;
 
 /// Destination and connection metadata available before dialling.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -330,7 +330,7 @@ pub struct RuleSet {
     domains: Option<DomainRuleIndex>,
     sub_rules: BTreeMap<String, Vec<CompiledRule>>,
     pub providers: Arc<RuleProviders>,
-    pub(crate) sniffer_filters: DomainFilters,
+    pub(crate) sniffer_filters: SnifferFilters,
 }
 
 /// Skip unrelated DOMAIN and DOMAIN-SUFFIX entries without reordering a
@@ -390,14 +390,14 @@ impl RuleSet {
         sub: &BTreeMap<String, Vec<Rule>>,
         providers: Arc<RuleProviders>,
     ) -> Result<Arc<Self>, ConfigError> {
-        Self::compile_with_filters(source, sub, providers, DomainFilters::default())
+        Self::compile_with_filters(source, sub, providers, SnifferFilters::default())
     }
 
     fn compile_with_filters(
         source: &[Rule],
         sub: &BTreeMap<String, Vec<Rule>>,
         providers: Arc<RuleProviders>,
-        sniffer_filters: DomainFilters,
+        sniffer_filters: SnifferFilters,
     ) -> Result<Arc<Self>, ConfigError> {
         let geodata = &providers.geodata;
         let slots = providers.slots();
@@ -427,24 +427,36 @@ impl RuleSet {
         match snapshot.compiled.behavior {
             RuleBehavior::Domain => snapshot.compiled.domain.matches(host),
             RuleBehavior::IpCidr => false,
-            RuleBehavior::Classical => {
-                // Pinned RuleSet.MatchDomain supplies only Host; the Go
-                // metadata defaults are TCP/HTTP and the helper cannot resolve IPs.
-                let mut target = Target::new("", None)
-                    .with_network(NetworkKind::Tcp)
-                    .with_inbound(0, InType::Http);
-                target.host = host.to_ascii_lowercase();
-                target.in_name = Some("".into());
-                let mut state = ResolveState {
-                    groups: None,
-                    ip: None,
-                    resolved: true,
-                    find_process: false,
-                    selected: None,
-                };
-                matches!(snapshot.compiled.matches_state(&target, &mut state, self, false, false), Outcome::Yes)
-            }
+            RuleBehavior::Classical => self.matches_classical_filter(&snapshot.compiled, host, None),
         }
+    }
+
+    pub(crate) fn matches_provider_ip(&self, slot: &RuleProviderSlot, ip: IpAddr) -> bool {
+        let snapshot = slot.snapshot();
+        match snapshot.compiled.behavior {
+            RuleBehavior::Domain => false,
+            RuleBehavior::IpCidr => snapshot.compiled.cidr.iter().any(|prefix| prefix.contains(ip)),
+            RuleBehavior::Classical => self.matches_classical_filter(&snapshot.compiled, "", Some(ip)),
+        }
+    }
+
+    fn matches_classical_filter(&self, compiled: &CompiledRuleSet, host: &str, ip: Option<IpAddr>) -> bool {
+        // MatchDomain and MatchIp supply one field. Mihomo's other metadata
+        // defaults are TCP/HTTP, with no DNS or process lookup helper.
+        static EMPTY_INBOUND: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+        let mut target = Target::new("", ip)
+            .with_network(NetworkKind::Tcp)
+            .with_inbound(0, InType::Http);
+        target.host = host.to_ascii_lowercase();
+        target.in_name = Some(EMPTY_INBOUND.get_or_init(|| "".into()).clone());
+        let mut state = ResolveState {
+            groups: None,
+            ip: None,
+            resolved: true,
+            find_process: false,
+            selected: None,
+        };
+        matches!(compiled.matches_state(&target, &mut state, self, false, false), Outcome::Yes)
     }
 
     pub fn rule_count(&self) -> usize {

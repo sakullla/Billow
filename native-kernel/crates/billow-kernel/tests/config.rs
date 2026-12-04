@@ -39,16 +39,19 @@ fn omitted_ports_leave_proxy_listeners_disabled() {
 }
 
 #[test]
-fn sniffer_domain_filters_validate_resource_references() {
+fn sniffer_filters_validate_resource_references() {
     let loaded = load_config(
         r#"
 sniffer:
   enable: false
   force-domain: ['GeoSite:ListA@flag@extra,!ListB', 'RULE-SET:Mixed,Other']
   skip-domain: ['+.plain.test']
+  skip-src-address: ['RULE-SET:Mixed,Local', '192.0.2.0/24']
+  skip-dst-address: ['GeoIP:ZZ,!YY']
 rule-providers:
   Mixed: {type: inline, behavior: classical, payload: ['DOMAIN,mixed.test']}
   Other: {type: inline, behavior: domain, payload: ['other.test']}
+  Local: {type: inline, behavior: ipcidr, payload: ['127.0.0.0/8']}
 "#,
         "sniffer.yaml",
     )
@@ -58,6 +61,9 @@ rule-providers:
         ["!listb", "lista@flag,extra"],
     );
     assert!(loaded.warnings.iter().any(|warning| warning.contains("Mixed") && warning.contains("classical")));
+    assert!(loaded.config.geodata_requirements().geoip);
+    let lan = load_config("sniffer: {enable: true, skip-dst-address: ['GeoIP:LAN']}\n", "lan.yaml").unwrap();
+    assert!(!lan.config.geodata_requirements().geoip);
 
     let missing = err_tag("sniffer: {enable: false, skip-domain: ['RULE-SET:missing']}\n");
     assert!(missing.contains("sniffer.skip-domain[0]") && missing.contains("missing"), "{missing}");
@@ -67,6 +73,14 @@ rule-providers:
          sniffer: {enable: true, force-domain: ['rule-set:ip']}\n",
     );
     assert!(wrong_type.contains("sniffer.force-domain[0]") && wrong_type.contains("ipcidr"), "{wrong_type}");
+
+    let wrong_address_type = err_tag(
+        "rule-providers: {names: {type: inline, behavior: domain, payload: ['example.test']}}\n\
+         sniffer: {enable: true, skip-src-address: ['rule-set:names']}\n",
+    );
+    assert!(wrong_address_type.contains("sniffer.skip-src-address[0]") && wrong_address_type.contains("found domain"), "{wrong_address_type}");
+    let malformed_address = err_tag("sniffer: {enable: true, skip-dst-address: ['GeoIP:']}\n");
+    assert!(malformed_address.contains("sniffer.skip-dst-address[0]") && malformed_address.contains("code is empty"), "{malformed_address}");
 
     for malformed in ["geosite:!", "geosite:a,", "broken.*x.test", "domain.test."] {
         let error = err_tag(&format!("sniffer: {{enable: true, force-domain: ['{malformed}']}}"));

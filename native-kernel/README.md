@@ -352,6 +352,12 @@ client's original reply address when rewriting the target.
 `/connections` reports the name in
 `metadata.sniffHost`. `PATCH /configs` can suspend or resume sniffing for
 new flows while the profile enables it.
+`skip-src-address` and `skip-dst-address` accept CIDRs, `geoip:` codes and
+`rule-set:` references to IP-CIDR or classical rule providers. Address checks
+use the IP already present on the flow. Rule-provider and GEO updates apply
+to new flows as soon as the replacement is accepted.
+An omitted or empty port list selects port 80 for HTTP and port 443 for
+TLS and QUIC.
 
 Billow's `profile.rs` effective YAML (`prepare`/`apply_settings`/
 `strip_launcher_tun`/`ensure_tun_dns`/`finish_yaml_for`) is the input shape this

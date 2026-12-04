@@ -659,7 +659,7 @@ async fn tcp_missing_fake_ip_mapping_without_usable_sniff_does_not_dial() {
         ("disabled", "  enable: false".into(), SNIFFED_HTTP),
         (
             "pure IP disabled",
-            format!("  enable: true\n  force-dns-mapping: true\n  sniff: {{HTTP: {{ports: [{port}]}}}}"),
+            format!("  enable: true\n  parse-pure-ip: false\n  force-dns-mapping: true\n  sniff: {{HTTP: {{ports: [{port}]}}}}"),
             SNIFFED_HTTP,
         ),
         (
