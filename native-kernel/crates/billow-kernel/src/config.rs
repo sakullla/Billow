@@ -2050,7 +2050,7 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
                     warnings.push("global-client-fingerprint was removed; set client-fingerprint on individual proxies".to_string());
                 }
             }
-            "sniffer" => sniffer = crate::sniff::Sniffer::parse(value, &mut warnings)?,
+            "sniffer" => sniffer = crate::sniff::Sniffer::parse(value)?,
             "geox-url" => {
                 geox_url = serde_yaml::from_value(value.clone()).map_err(|e| {
                     ConfigError::InvalidValue(format!("{path}: geox-url must be a mapping of database URLs: {e}"))

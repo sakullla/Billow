@@ -155,7 +155,7 @@ impl UdpSniffs {
                         .payload
                         .first()
                         .is_some_and(|flags| flags & 0xc0 == 0xc0)
-                    && sniffer.wants_tun_quic(datagram.src, datagram.dst) =>
+                    && sniffer.wants_quic("", datagram.src.ip(), Some(datagram.dst.ip()), datagram.dst.port(), &session.runtime.rules) =>
             {
                 let Ok(slot) = self.slots.clone().try_acquire_owned() else {
                     return Receive::Plain(datagram);

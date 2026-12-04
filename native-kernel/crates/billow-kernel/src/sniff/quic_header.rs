@@ -15,7 +15,6 @@ pub(crate) struct LongHeader<'a> {
 }
 
 impl<'a> LongHeader<'a> {
-    #[cfg(any(feature = "device-vpn", test))]
     pub fn parse(wire: &'a [u8]) -> Option<Self> {
         Self::parse_header(wire, true)
     }

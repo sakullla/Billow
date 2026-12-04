@@ -1,12 +1,9 @@
 //! Bounded domain sniffing for inbound traffic.
 
-#[cfg(any(feature = "device-vpn", test))]
 pub(crate) mod quic;
 pub(crate) mod quic_header;
 
 use std::net::IpAddr;
-#[cfg(feature = "device-vpn")]
-use std::net::SocketAddr;
 use std::ops::RangeInclusive;
 
 use serde_yaml::{Mapping, Value};
@@ -53,7 +50,7 @@ pub(crate) enum Inspection {
 }
 
 impl Sniffer {
-    pub fn parse(value: &Value, warnings: &mut Vec<String>) -> Result<Self, ConfigError> {
+    pub fn parse(value: &Value) -> Result<Self, ConfigError> {
         let error = |message: &str| ConfigError::InvalidValue(format!("sniffer: {message}"));
         if value.is_null() { return Ok(Self::default()); }
         let map = value.as_mapping().ok_or_else(|| error("expected a mapping"))?;
@@ -84,12 +81,12 @@ impl Sniffer {
                     ports: ports(options.and_then(|map| map.get("ports")))?,
                     rewrite: options.map(|map| flag(map, "override-destination")).transpose()?.flatten().unwrap_or(rewrite),
                 };
-                sniffer.set_protocol(name, protocol, warnings)?;
+                sniffer.set_protocol(name, protocol)?;
             }
         } else {
             let ports = ports(map.get("port-whitelist"))?;
             for name in strings(map.get("sniffing"))? {
-                sniffer.set_protocol(&name, Protocol { ports: ports.clone(), rewrite }, warnings)?;
+                sniffer.set_protocol(&name, Protocol { ports: ports.clone(), rewrite })?;
             }
         }
         Ok(sniffer)
@@ -133,7 +130,7 @@ impl Sniffer {
         })
     }
 
-    fn set_protocol(&mut self, name: &str, mut protocol: Protocol, warnings: &mut Vec<String>) -> Result<(), ConfigError> {
+    fn set_protocol(&mut self, name: &str, mut protocol: Protocol) -> Result<(), ConfigError> {
         match name.to_ascii_uppercase().as_str() {
             "HTTP" => self.http = Some(protocol),
             "TLS" => self.tls = Some(protocol),
@@ -142,9 +139,6 @@ impl Sniffer {
                     protocol.ports.push(443..=443);
                 }
                 self.quic = Some(protocol);
-                if !cfg!(feature = "device-vpn") {
-                    warnings.push("sniffer: QUIC inspection is unavailable in this kernel".to_string());
-                }
             }
             _ => return Err(ConfigError::InvalidValue(format!("unknown sniffer protocol '{name}'"))),
         }
@@ -160,8 +154,19 @@ impl Sniffer {
         dns_mapped: bool,
         rules: &RuleSet,
     ) -> bool {
-        if !self.enabled || (!matches_port(&self.http, port) && !matches_port(&self.tls, port)) ||
-            self.skip_src.iter().any(|net| net.contains(source)) ||
+        (matches_port(&self.http, port) || matches_port(&self.tls, port))
+            && self.wants_destination(host, source, destination, dns_mapped, rules)
+    }
+
+    fn wants_destination(
+        &self,
+        host: &str,
+        source: IpAddr,
+        destination: Option<IpAddr>,
+        dns_mapped: bool,
+        rules: &RuleSet,
+    ) -> bool {
+        if !self.enabled || self.skip_src.iter().any(|net| net.contains(source)) ||
             destination.is_some_and(|ip| self.skip_dst.iter().any(|net| net.contains(ip))) {
             return false;
         }
@@ -188,16 +193,12 @@ impl Sniffer {
         }
     }
 
-    #[cfg(feature = "device-vpn")]
-    pub fn wants_tun_quic(&self, source: SocketAddr, destination: SocketAddr) -> bool {
-        // Like Mihomo, apply UDP eligibility to the original TUN metadata.
-        // The DNS mapping precheck is a separate gate for a raw IP packet.
-        self.enabled && self.pure_ip && matches_port(&self.quic, destination.port())
-            && !self.skip_src.iter().any(|net| net.contains(source.ip()))
-            && !self.skip_dst.iter().any(|net| net.contains(destination.ip()))
+    pub fn wants_quic(&self, host: &str, source: IpAddr, destination: Option<IpAddr>, port: u16, rules: &RuleSet) -> bool {
+        // UDP applies the sniff policy to the original metadata. DNS mapping
+        // is checked for a valid destination before sniffing and applied at routing.
+        matches_port(&self.quic, port) && self.wants_destination(host, source, destination, false, rules)
     }
 
-    #[cfg(feature = "device-vpn")]
     pub fn quic_rewrite(&self, host: &str, rules: &RuleSet) -> Option<bool> {
         let protocol = self.quic.as_ref()?;
         (!rules.sniffer_filters.skip.iter().any(|filter| filter.matches(host, rules)))

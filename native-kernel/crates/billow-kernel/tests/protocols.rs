@@ -3607,7 +3607,7 @@ rules: ['MATCH,Daily']
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn smart_udp_global_and_forced_socks_filter_members_for_real_quic() {
+async fn socks5_udp_routes_real_quic_through_smart_and_sniffed_targets() {
     let (cert, ca) = make_ca_signed_cert("smart-udp-quic").unwrap();
     let mut key = std::io::BufReader::new(std::fs::File::open(&cert.key).unwrap());
     let key = rustls_pemfile::private_key(&mut key).unwrap().unwrap();
@@ -3641,6 +3641,11 @@ async fn smart_udp_global_and_forced_socks_filter_members_for_real_quic() {
     let domain_header =
         billow_kernel::outbound::udp::reply_header(&billow_kernel::outbound::Target {
             host: "remote.invalid".into(),
+            port: target.port(),
+        });
+    let rewritten_header =
+        billow_kernel::outbound::udp::reply_header(&billow_kernel::outbound::Target {
+            host: "127.0.0.2".into(),
             port: target.port(),
         });
     let proxy_request = domain_header.clone();
@@ -3683,16 +3688,29 @@ rules: ['MATCH,REJECT']
     );
     let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, limits()).unwrap();
     for (listener, global) in [
-        (kernel.listen_addr(), "Daily"),
-        (SocketAddr::from(([127, 0, 0, 1], forced)), "REJECT"),
-        (kernel.listen_addr(), "Remote"),
+        (kernel.listen_addr(), Some("Daily")),
+        (SocketAddr::from(([127, 0, 0, 1], forced)), Some("REJECT")),
+        (kernel.listen_addr(), Some("Remote")),
+        (kernel.listen_addr(), None),
     ] {
-        let (request_header, leaf, group) = if global == "Remote" {
-            (&domain_header, "remote", "Remote")
-        } else {
-            (&reply_header, "loopback", "Daily")
+        let (request_header, response_header, leaf, group) = match global {
+            Some("Remote") => (&domain_header, &reply_header, "remote", Some("Remote")),
+            Some(_) => (&reply_header, &reply_header, "loopback", Some("Daily")),
+            None => {
+                let config = yaml.replace("mode: global", "mode: rule").replace(
+                    "rules: ['MATCH,REJECT']",
+                    &format!(
+                        "hosts: {{localhost: 127.0.0.1}}\nsniffer: {{enable: true, sniff: {{QUIC: {{ports: [{}]}}}}}}\nrules: ['DOMAIN,localhost,DIRECT', 'MATCH,REJECT']",
+                        target.port(),
+                    ),
+                );
+                kernel.reload(&config).unwrap();
+                (&rewritten_header, &rewritten_header, "DIRECT", None)
+            }
         };
-        kernel.select_group("GLOBAL", global).unwrap();
+        if let Some(global) = global {
+            kernel.select_group("GLOBAL", global).unwrap();
+        }
         let (_control, relay) = udp_associate(listener);
         let socks = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         socks.connect(relay).await.unwrap();
@@ -3731,7 +3749,7 @@ rules: ['MATCH,REJECT']
                     }
                     result = socks.recv(&mut from_socks) => {
                         let n = result.unwrap();
-                        let payload = from_socks[..n].strip_prefix(reply_header.as_slice()).expect("same remote target");
+                        let payload = from_socks[..n].strip_prefix(response_header.as_slice()).expect("same remote target");
                         bridge.send_to(payload, client_addr).await.unwrap();
                     }
                 }
@@ -3744,12 +3762,14 @@ rules: ['MATCH,REJECT']
         .expect("QUIC handshake and application datagram over SOCKS5");
         let row = explicit_udp_connection(&kernel, socks.local_addr().unwrap()).await;
         assert_eq!(row["chains"][0], leaf);
-        assert_eq!(row["smartDecision"]["group"], group);
-        assert_eq!(
-            row["smartDecision"]["phase"], "bidirectional",
-            "decision {}",
-            row["smartDecision"]
-        );
+        if let Some(group) = group {
+            assert_eq!(row["smartDecision"]["group"], group);
+            assert_eq!(row["smartDecision"]["phase"], "bidirectional");
+        } else {
+            assert_eq!(row["metadata"]["sniffHost"], "localhost");
+            assert_eq!(row["rulePayload"], "localhost");
+            assert!(row.get("smartDecision").is_none());
+        }
     }
     remote_relay.abort();
     kernel.stop().unwrap();

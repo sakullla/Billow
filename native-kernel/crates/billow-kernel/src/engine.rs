@@ -39,6 +39,7 @@ use crate::sniff::{Inspection, Sniffer, MAX_PREFIX};
 use crate::provider::{BootstrapRouter, Preparation, ReloadCaches, Router};
 
 mod forward_udp;
+mod udp_sniff;
 
 /// Version of this kernel (crate version).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -138,7 +139,8 @@ pub struct Stats {
 
 #[derive(Default)]
 pub(crate) struct Counters {
-    smart_udp_budget: std::sync::OnceLock<PinnedUdpBudget>,
+    pinned_udp_budget: OnceLock<PinnedUdpBudget>,
+    udp_sniff_budget: OnceLock<udp_sniff::Budget>,
     udp_dns_slots: OnceLock<Arc<tokio::sync::Semaphore>>,
     pub(crate) accepted: AtomicU64,
     active: AtomicU64,
@@ -3013,7 +3015,7 @@ impl UdpSource {
     /// Only a confirmed transport refusal/break supplies target failure evidence.
     /// DNS errors, local socket/binding constraints and cancellations stay neutral.
     fn transport_error(&self, error: &(dyn std::error::Error + 'static), observe: fn(&UdpFlow)) {
-        let Some(route) = self.pinned() else { return };
+        let Some(flow) = self.pinned().and_then(|route| route.flow.smart()) else { return };
         let mut cause = Some(error);
         while let Some(error) = cause {
             if matches!(
@@ -3035,7 +3037,7 @@ impl UdpSource {
                         | io::ErrorKind::BrokenPipe
                         | io::ErrorKind::UnexpectedEof
                 ) {
-                    observe(&route.flow);
+                    observe(flow);
                 }
                 return;
             }
@@ -3044,8 +3046,8 @@ impl UdpSource {
     }
 
     fn transport_closed(&self) {
-        if let Some(route) = self.pinned() {
-            route.flow.read_failed();
+        if let Some(flow) = self.pinned().and_then(|route| route.flow.smart()) {
+            flow.read_failed();
         }
     }
 
@@ -3089,6 +3091,7 @@ impl UdpSource {
         peer: SocketAddr,
         counters: &Counters,
     ) {
+        let mut reply_from = from;
         let (relay, socks) = match self {
             Self::Socks { relay, .. } => (relay, true),
             Self::Listener { relay, fixed_target, .. } => (relay, fixed_target.is_none()),
@@ -3126,15 +3129,13 @@ impl UdpSource {
                             .unwrap_or_else(|e| e.into_inner())
                             .accept_reply(from, payload, known_host)
                     {
-                        route.flow.received(payload);
+                        if let Some(flow) = route.flow.smart() { flow.received(payload); }
                     }
                 } else if known_host {
-                    route.flow.received(payload);
+                    if let Some(flow) = route.flow.smart() { flow.received(payload); }
                 } else if remote_dns {
-                    if let Some(ip) = source_ip {
-                        route
-                            .flow
-                            .received_from_proxy(payload, SocketAddr::new(ip, from.port));
+                    if let (Some(flow), Some(ip)) = (route.flow.smart(), source_ip) {
+                        flow.received_from_proxy(payload, SocketAddr::new(ip, from.port));
                     }
                 } else if !route.socks {
                     return;
@@ -3148,6 +3149,9 @@ impl UdpSource {
                         .lock()
                         .unwrap_or_else(|error| error.into_inner()) =
                         Some(tokio::time::Instant::now());
+                    if route.restore_source && from.port == route.original.port {
+                        reply_from = &route.original;
+                    }
                 }
                 route
                     .download
@@ -3159,7 +3163,7 @@ impl UdpSource {
             .bytes_down
             .fetch_add(payload.len() as u64, Ordering::Relaxed);
         if socks {
-            let mut reply = outbound::udp::reply_header(from);
+            let mut reply = outbound::udp::reply_header(reply_from);
             reply.extend_from_slice(payload);
             let _ = relay.send_to(&reply, peer).await;
         } else {
@@ -3168,23 +3172,54 @@ impl UdpSource {
     }
 }
 
-/// One Smart target owns an upstream packet association. A late packet from a
-/// retired leaf can therefore never be read by a newly selected leaf, even if
-/// their protocol and display name coincide.
+/// An upstream association for one ingress target. Separate transports keep
+/// replies and any destination rewrite tied to that target.
 struct PinnedUdpRoute {
     original: outbound::Target,
+    rewrite: bool,
+    restore_source: bool,
     packet_target: Option<outbound::Target>,
     transfers: Arc<Mutex<TftpTransfers>>,
     host: String,
     ip: Option<IpAddr>,
     bound_peer: Option<SocketAddr>,
     last_reply: Arc<Mutex<Option<tokio::time::Instant>>>,
-    flow: UdpFlow,
+    flow: PinnedUdpSelection,
     relay: Arc<tokio::net::UdpSocket>,
     socks: bool,
     peer: SocketAddr,
     upload: Arc<AtomicU64>,
     download: Arc<AtomicU64>,
+}
+
+#[derive(Clone)]
+enum PinnedUdpSelection {
+    Fixed(Arc<DialCandidate>),
+    Smart(UdpFlow),
+}
+
+impl PinnedUdpSelection {
+    fn candidate(&self) -> &DialCandidate {
+        match self {
+            Self::Fixed(candidate) => candidate,
+            Self::Smart(flow) => flow.candidate(),
+        }
+    }
+
+    fn smart(&self) -> Option<&UdpFlow> {
+        match self {
+            Self::Fixed(_) => None,
+            Self::Smart(flow) => Some(flow),
+        }
+    }
+
+    fn is_current(&self) -> bool {
+        self.smart().is_none_or(UdpFlow::is_current)
+    }
+
+    fn end(&self) {
+        if let Some(flow) = self.smart() { flow.end(); }
+    }
 }
 
 struct PinnedUdpBudget {
@@ -3294,7 +3329,7 @@ struct PinnedUdpTask {
     bytes: Arc<tokio::sync::Semaphore>,
     abort: tokio::task::AbortHandle,
     last_reply: Arc<Mutex<Option<tokio::time::Instant>>>,
-    flow: UdpFlow,
+    flow: PinnedUdpSelection,
 }
 
 impl PinnedUdpTask {
@@ -3358,10 +3393,11 @@ fn start_pinned_udp(
     decision: RuleMatch,
     candidate: DialCandidate,
     payload: &[u8],
+    rewrite: bool,
 ) -> Option<PinnedUdpTask> {
     let budget = context
         .counters
-        .smart_udp_budget
+        .pinned_udp_budget
         .get_or_init(|| PinnedUdpBudget {
             tasks: Arc::new(tokio::sync::Semaphore::new(context.limits.max_sessions)),
             // Match the bounded UDP payload queue used by the forwarding listener.
@@ -3376,7 +3412,11 @@ fn start_pinned_udp(
     };
     let mut chains = vec![candidate.leaf.clone()];
     chains.extend(candidate.path.iter().rev().cloned());
-    let flow = UdpFlow::new(context.runtime.groups.clone(), candidate, original.port)?;
+    let flow = if candidate.smart.is_empty() {
+        PinnedUdpSelection::Fixed(Arc::new(candidate))
+    } else {
+        PinnedUdpSelection::Smart(UdpFlow::new(context.runtime.groups.clone(), candidate, original.port)?)
+    };
     let close = Arc::new(tokio::sync::Notify::new());
     let upload = Arc::new(AtomicU64::new(0));
     let download = Arc::new(AtomicU64::new(0));
@@ -3384,8 +3424,8 @@ fn start_pinned_udp(
     let connection = context.connections.register(OpenConnection {
         id: uuid::Uuid::new_v4().to_string(),
         host: host.clone(),
-        sniffed_host: None,
-        sniffed_dns_mode: None,
+        sniffed_dns_mode: context.runtime.sniffed_dns_mode(&target),
+        sniffed_host: target.sniffed_host.clone(),
         destination_ip: ip,
         destination_port: original.port,
         source_ip: peer.ip(),
@@ -3401,7 +3441,7 @@ fn start_pinned_udp(
         dscp: target.dscp,
         inbound_port,
         chains,
-        smart_decision: Some(flow.decision()),
+        smart_decision: flow.smart().map(UdpFlow::decision),
         rule: rule_type_name(&decision.rule.matcher),
         rule_payload: rule_payload_text(&decision.rule.matcher),
         start: std::time::SystemTime::now(),
@@ -3412,6 +3452,8 @@ fn start_pinned_udp(
     let last_reply = Arc::new(Mutex::new(None));
     let transfers = Arc::new(Mutex::new(TftpTransfers::new(context.limits.udp_idle_timeout)));
     let route = PinnedUdpRoute {
+        rewrite,
+        restore_source: rewrite && original.host.parse::<IpAddr>().is_ok(),
         original,
         transfers: transfers.clone(),
         packet_target: None,
@@ -3426,7 +3468,8 @@ fn start_pinned_udp(
         upload,
         download,
     };
-    let (queue, receiver) = tokio::sync::mpsc::channel(8);
+    let capacity = 8 + target.sniffed_host.as_ref().map_or(0, |_| udp_sniff::MAX_FLOW_DATAGRAMS);
+    let (queue, receiver) = tokio::sync::mpsc::channel(capacity);
     queue.try_send(packet).ok()?;
     let pump = run_pinned_udp(
         UdpSource::Pinned {
@@ -3716,6 +3759,7 @@ async fn serve_udp_associate_inner(
     let mut l3_eof = false;
 
     let mut pinned_tasks: HashMap<outbound::Target, PinnedUdpTask> = HashMap::new();
+    let mut sniffs = udp_sniff::Sniffs::default();
     // client_udp fixes the sender. Keep a bounded set of recently observed
     // destinations for interleaved datagrams; allocate only on actual lookup.
     let mut process_owners: Option<lru::LruCache<outbound::Target, OwnerObservation>> = None;
@@ -3857,9 +3901,13 @@ async fn serve_udp_associate_inner(
                     udp.send_reply(&from, &answer, peer, counters).await;
                 }
             }
-            received = udp.recv(&mut client_buf) => {
-                let (packet, source) = match received {
-                    Ok(pair) => pair,
+            received = sniffs.recv(udp, &mut client_buf) => {
+                let (packet, source, replayed, sniff_name, _reservation) = match received {
+                    Ok(udp_sniff::Incoming::Wire(packet, source)) => (packet, source, false, None, None),
+                    Ok(udp_sniff::Incoming::Replay(buffered, name)) => {
+                        let (packet, source, reservation) = buffered.into_parts();
+                        (std::borrow::Cow::Owned(packet), source, true, name, Some(reservation))
+                    }
                     Err(e) => {
                         debug!(session = id, "UDP relay read failed: {e}");
                         failed = true;
@@ -3923,12 +3971,35 @@ async fn serve_udp_associate_inner(
                             continue;
                         }
                     };
+                    let observed = if replayed {
+                        None
+                    } else {
+                        match sniffs.inspect(context, &datagram.target, source, &packet, payload) {
+                            udp_sniff::Outcome::Route(name) => name,
+                            udp_sniff::Outcome::Queued => continue,
+                        }
+                    };
+                    let sniffed = sniff_name.as_deref().or(observed.as_ref());
+                    let (host, ip) = match sniffed.filter(|name| name.rewrite) {
+                        Some(name) => match pre_handle_destination(context, &name.host, None).await {
+                            Ok(destination) => destination,
+                            Err(reason) => {
+                                debug!(session = id, host = %name.host, "UDP sniffed destination mapping failed: {reason}");
+                                failed = true;
+                                continue;
+                            }
+                        },
+                        None => (host, ip),
+                    };
                     let mut udp_target = Target::new(&host, ip)
                         .with_port(datagram.target.port)
                         .with_network(NetworkKind::Udp)
                         .with_source(source.ip(), source.port())
                         .with_process_peer(relay_addr)
                         .with_inbound(inbound_port, in_type);
+                    if let Some(name) = sniffed {
+                        udp_target.apply_sniffed_host(name.host.clone(), false);
+                    }
                     udp_target.in_name = entry.and_then(|entry| entry.route_name.clone());
                     let cached = process_owners.as_mut()
                         .and_then(|owners| owners.get(&datagram.target))
@@ -4022,9 +4093,10 @@ async fn serve_udp_associate_inner(
                             }
                         }
                     }
-                    if !candidate.smart.is_empty() {
+                    if sniffed.is_some() || !candidate.smart.is_empty() {
                         pinned_tasks.retain(|_, task| !task.queue.is_closed() && task.flow.is_current());
-                        if let Some(task) = start_pinned_udp(udp, context, id, source, datagram.target.clone(), host, ip, udp_target, decision, candidate, payload) {
+                        let rewrite = sniffed.is_some_and(|name| name.rewrite);
+                        if let Some(task) = start_pinned_udp(udp, context, id, source, datagram.target.clone(), host, ip, udp_target, decision, candidate, payload, rewrite) {
                             pinned_tasks.insert(datagram.target, task);
                         }
                         continue;
@@ -4039,6 +4111,11 @@ async fn serve_udp_associate_inner(
                 let outgoing = outbound::Target {
                     host: dial_host,
                     port: datagram.target.port,
+                };
+                let framed_target = if udp.pinned().is_some_and(|route| route.rewrite) {
+                    &outgoing
+                } else {
+                    &datagram.target
                 };
                 let direct_host = if ip.is_some() { "" } else { &host };
                 let sent = match proxy {
@@ -4398,7 +4475,7 @@ async fn serve_udp_associate_inner(
                             }
                             ssr.as_mut()
                                 .expect("connected above")
-                                .send(&datagram.target, payload)
+                                .send(framed_target, payload)
                                 .await
                         }
                         crate::proxies::Protocol::GostRelay(option) if option.udp => {
@@ -4467,7 +4544,7 @@ async fn serve_udp_associate_inner(
                             masque
                                 .as_mut()
                                 .expect("connected above")
-                                .send(&datagram.target, payload)
+                                .send(framed_target, payload)
                                 .await
                         }
                         crate::proxies::Protocol::Snell(option) if option.udp => {
@@ -4617,7 +4694,7 @@ async fn serve_udp_associate_inner(
                             shadowquic
                                 .as_mut()
                                 .expect("connected above")
-                                .send(&datagram.target, payload)
+                                .send(framed_target, payload)
                                 .await
                         }
                         crate::proxies::Protocol::Hysteria(option) => {
@@ -4849,7 +4926,7 @@ async fn serve_udp_associate_inner(
                 match sent {
                     Ok(()) => {
                         if let Some(route) = udp.pinned() {
-                            route.flow.sent(payload);
+                            if let Some(flow) = route.flow.smart() { flow.sent(payload); }
                             if let Some(peer) = &route.packet_target {
                                 let mut transfers = route.transfers.lock().unwrap_or_else(|e| e.into_inner());
                                 if let Some(binding) = transfers.binding(peer, payload) {

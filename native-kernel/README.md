@@ -344,8 +344,12 @@ When enabled, `sniffer` inspects HTTP Host and TLS SNI on SOCKS, HTTP and
 TCP forwarding listeners as well as TUN. `override-destination: false`
 uses the name for routing while preserving the original dial target. The
 TCP proxy listeners bound the read-ahead and forward any buffered bytes
-once the route is established, including when inspection times out. TUN
-also supports QUIC Initial inspection. `/connections` reports the name in
+once the route is established, including when inspection times out. QUIC
+Initial sniffing also works on TUN, SOCKS5 UDP and UDP forwarding listeners.
+The SOCKS5 relay assembles fragmented ClientHello data per destination,
+falls back to ordinary routing after three seconds, and preserves the
+client's original reply address when rewriting the target.
+`/connections` reports the name in
 `metadata.sniffHost`. `PATCH /configs` can suspend or resume sniffing for
 new flows while the profile enables it.
 
