@@ -117,6 +117,10 @@ impl ProxyProviderSlot {
             .clone()
     }
 
+    pub(crate) fn generation(&self) -> u64 {
+        self.state.read().unwrap_or_else(|poisoned| poisoned.into_inner()).generation
+    }
+
     /// Swaps in a new snapshot and returns the generation it was stamped with.
     /// The `+1` happens under the write lock: two concurrent updates must not
     /// both derive the same generation from the same old snapshot.

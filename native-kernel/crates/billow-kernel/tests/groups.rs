@@ -242,6 +242,7 @@ proxies:
 proxy-groups:
   - {name: all, type: select, include-all: true, filter: '^A'}
   - {name: all-no-filter, type: select, include-all-proxies: true}
+  - {name: all-filtered, type: select, include-all-proxies: true, filter: '^Z`^A`^Al'}
 rules: ['MATCH,DIRECT']
 "#;
     let loaded = billow_kernel::load_config(yaml, "g.yaml").expect("include-all loads");
@@ -251,6 +252,7 @@ rules: ['MATCH,DIRECT']
         loaded.config.proxy_groups[1].proxies,
         ["Alpha", "Zebra"]
     );
+    assert_eq!(loaded.config.proxy_groups[2].proxies, ["Alpha", "Alpha", "Zebra"]);
 }
 
 #[test]
@@ -937,6 +939,8 @@ async fn direct_provider_update_wakes_a_sleeping_health_scheduler() {
 async fn check_provider_update(through_kernel: bool) {
     let dir = temp_dir(if through_kernel { "provider-update-health" } else { "provider-update-direct" });
     let echo = spawn_endpoint(EchoMode::Echo).await;
+    let traffic = spawn_endpoint(EchoMode::Echo).await;
+    let authority = format!("127.0.0.1:{}", traffic.port);
     let slow = spawn_http_proxy_node(ProxyNodeMode::Health {
         delay: Duration::from_millis(200),
         status: 204,
@@ -956,7 +960,8 @@ async fn check_provider_update(through_kernel: bool) {
     let port = free_port();
     let url = format!("http://127.0.0.1:{}/generate_204", echo.port);
     let yaml = format!(
-        "mixed-port: {port}\nlog-level: silent\nproxy-providers:\n  remote:\n    type: file\n    path: nodes.yaml\n    health-check:\n      enable: true\n      url: '{url}'\nproxy-groups:\n  - {{name: AUTO, type: url-test, use: [remote]}}\nrules:\n  - MATCH,AUTO\n"
+        "mixed-port: {port}\nlog-level: silent\nproxy-providers:\n  remote:\n    type: file\n    path: nodes.yaml\n    health-check:\n      enable: true\n      url: '{url}'\nproxy-groups:\n  - {{name: AUTO, type: url-test, use: [remote]}}\n  - {{name: MANUAL, type: select, use: [remote]}}\nrules:\n  - DST-PORT,{},MANUAL\n  - MATCH,AUTO\n",
+        traffic.port,
     );
     let (mut kernel, _) = start(&yaml, &dir, None);
     let groups = kernel.groups().clone();
@@ -967,11 +972,19 @@ async fn check_provider_update(through_kernel: bool) {
             .unwrap_or(false)
     })
     .await);
+    let (mut existing, status) = http_connect(kernel.listen_addr(), &authority).await.unwrap();
+    assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+    let mut receipt = [0; 6];
+    existing.write_all(b"before").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), existing.read_exact(&mut receipt))
+        .await.unwrap().unwrap();
+    assert_eq!(&receipt, b"before");
+
     std::fs::write(
         dir.join("nodes.yaml"),
         format!(
-            "proxies:\n  - {{name: slow, type: http, server: 127.0.0.1, port: {}}}\n  - {{name: fast, type: http, server: 127.0.0.1, port: {}}}\n",
-            slow.port, fast.port
+            "proxies:\n  - {{name: fast, type: http, server: 127.0.0.1, port: {}}}\n  - {{name: slow, type: http, server: 127.0.0.1, port: {}}}\n",
+            fast.port, slow.port
         ),
     )
     .expect("provider file update");
@@ -980,6 +993,16 @@ async fn check_provider_update(through_kernel: bool) {
     } else {
         kernel.providers().update_proxy_provider("remote")
     }.expect("provider update");
+    assert_eq!(connect_through(&kernel, authority.parse().unwrap()).await, "ping");
+    for node in [&slow, &fast] {
+        assert_eq!(node.heads.lock().unwrap().iter().filter(|head| head.contains(&authority)).count(), 1);
+    }
+    existing.write_all(b"active").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), existing.read_exact(&mut receipt))
+        .await.unwrap().unwrap();
+    assert_eq!(&receipt, b"active");
+    drop(existing);
+
     let picked = wait_until(Duration::from_secs(5), || {
         groups
             .group_status("AUTO")

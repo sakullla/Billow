@@ -3340,20 +3340,22 @@ fn parse_proxy_groups(
         }
         let filter = split_backtick(optional_string(mapping, "filter")?);
         let exclude_filter = split_backtick(optional_string(mapping, "exclude-filter")?);
-        for (key, patterns) in [("filter", &filter), ("exclude-filter", &exclude_filter)] {
-            for pattern in patterns {
-                compile_proxy_filter(pattern).map_err(|e| {
-                    config_error_with_prefix(e, &format!("{location}: {key} {pattern:?}"))
-                })?;
-            }
+        let filter_regexes = filter.iter().map(|pattern| {
+            compile_proxy_filter(pattern).map_err(|e| {
+                config_error_with_prefix(e, &format!("{location}: filter {pattern:?}"))
+            })
+        }).collect::<Result<Vec<_>, _>>()?;
+        for pattern in &exclude_filter {
+            compile_proxy_filter(pattern).map_err(|e| {
+                config_error_with_prefix(e, &format!("{location}: exclude-filter {pattern:?}"))
+            })?;
         }
         if include_all_proxies {
             if filter.is_empty() {
                 proxies_list.extend(all_proxy_names.iter().cloned());
             } else {
-                for pattern in &filter {
-                    let regex = compile_proxy_filter(pattern).expect("validated above");
-                    for candidate in &all_proxy_names {
+                for candidate in &all_proxy_names {
+                    for regex in &filter_regexes {
                         if regex.is_match(candidate).unwrap_or(false) {
                             proxies_list.push(candidate.clone());
                         }

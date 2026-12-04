@@ -1,0 +1,31 @@
+{
+  "observedAt": "2026-12-04",
+  "platform": "macOS 27.0 arm64",
+  "reference": "Bundled Mihomo v1.19.34",
+  "compatibility": {
+    "fixture": "A mixed listener sends TCP through an include-all-proxies selector and UDP through a file-provider selector. The configured inline proxy names are Zebra and Alpha. The filter expressions start with Zebra, then match Alpha twice. The file provider changes the type of a node named Stable from direct to reject and back to direct.",
+    "bothEngines": {
+      "filteredMemberOrder": ["Alpha", "Alpha", "Zebra"],
+      "selectedMember": "Alpha",
+      "filteredTcpPayloadReceived": true,
+      "udpPayloadReceivedAfterEachProviderRevision": [true, false, true]
+    },
+    "rustRegression": "The file-provider regression sends TCP through the first member of a select group, installs a new first member, and verifies the next TCP flow uses that member. The previous TCP flow still echoes and the provider update still runs its health check. Another regression checks that an initially missing file moves the selector from COMPATIBLE to the restored member, and an invalid refresh preserves it."
+  },
+  "allocationBenchmark": {
+    "baselineCommit": "03cfac4abeef12de66c9a53662a14f5354dc6853",
+    "method": "Warm a select group of named direct proxies, then call GroupRegistry::resolve_dial_plan 1500 times in the Cargo dev profile. A thread-local counter around the system allocator records allocation and reallocation calls and requested bytes. The counter covers route selection only and excludes startup, network sockets, probes and resident process memory.",
+    "results": [
+      { "members": 1, "beforeAllocations": 9, "afterAllocations": 7, "beforeBytes": 330, "afterBytes": 244 },
+      { "members": 64, "beforeAllocations": 72, "afterAllocations": 7, "beforeBytes": 5802, "afterBytes": 244 },
+      { "members": 256, "beforeAllocations": 264, "afterAllocations": 7, "beforeBytes": 22662, "afterBytes": 244 },
+      { "members": 512, "beforeAllocations": 520, "afterAllocations": 7, "beforeBytes": 45190, "afterBytes": 244 }
+    ]
+  },
+  "tests": [
+    "tests/groups.rs::include_all_expands_sorted_proxy_and_provider_names",
+    "tests/groups.rs::provider_snapshot_update_triggers_a_health_check",
+    "tests/groups.rs::direct_provider_update_wakes_a_sleeping_health_scheduler",
+    "tests/resources.rs::missing_file_subscription_joins_the_group_after_sync_and_keeps_unchanged_nodes"
+  ]
+}

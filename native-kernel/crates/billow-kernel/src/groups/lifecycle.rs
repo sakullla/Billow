@@ -331,7 +331,7 @@ impl GroupRegistry {
                 digest(format_args!("group {name:?}")),
                 format_args!("{:?} {}", def.kind, def.disable_udp),
             );
-            for m in self.members(pos) {
+            for m in self.member_snapshot(pos).iter() {
                 let slot = digest(format_args!("leaf {name:?} {:?} {:?}", m.source, m.name));
                 let origin = match &m.source {
                     MemberSource::Provider(source) => self
@@ -340,14 +340,14 @@ impl GroupRegistry {
                         .map(|slot| &slot.config.vehicle),
                     _ => None,
                 };
-                match m.reference {
+                match &m.reference {
                     MemberRef::Builtin(b) => catalog.add(slot, format_args!("{b:?}")),
                     MemberRef::Group(i) => {
                         catalog.add(
                             digest(format_args!("edge {name:?} {:?}", m.name)),
                             format_args!("nested"),
                         );
-                        pending.insert(i);
+                        pending.insert(*i);
                     }
                     MemberRef::Proxy(p) => {
                         let via = p.dialer_proxy().map(|v| {
@@ -386,7 +386,7 @@ impl GroupRegistry {
                     "group {name:?} {:?} {}",
                     def.kind, def.disable_udp
                 )));
-                for m in self.members(i) {
+                for m in self.member_snapshot(i).iter() {
                     let origin = match &m.source {
                         MemberSource::Provider(src) => self
                             .providers
@@ -394,7 +394,7 @@ impl GroupRegistry {
                             .map(|s| &s.config.vehicle),
                         _ => None,
                     };
-                    match m.reference {
+                    match &m.reference {
                         MemberRef::Builtin(b) => {
                             facts.insert(digest(format_args!(
                                 "builtin {name:?} {:?} {b:?}",
@@ -403,7 +403,7 @@ impl GroupRegistry {
                         }
                         MemberRef::Group(j) => {
                             facts.insert(digest(format_args!("edge {name:?} {:?}", m.name)));
-                            pending.push(self.groups[j].def.name.clone());
+                            pending.push(self.groups[*j].def.name.clone());
                         }
                         MemberRef::Proxy(p) => {
                             facts.insert(digest(format_args!(

@@ -1988,6 +1988,8 @@ fn missing_file_subscription_joins_the_group_after_sync_and_keeps_unchanged_node
     let providers = kernel.providers();
     let slot = providers.proxy_provider("subscription").unwrap();
     assert!(slot.snapshot().proxies.is_empty());
+    let groups = kernel.groups();
+    assert_eq!(groups.group_status("selected").unwrap().all, ["COMPATIBLE"]);
     let valid = b"proxies:\n  - {name: synced, type: socks5, server: 127.0.0.1, port: 9}\n";
     std::fs::write(&path, valid).unwrap();
     let deadline = Instant::now() + Duration::from_secs(4);
@@ -1997,12 +1999,14 @@ fn missing_file_subscription_joins_the_group_after_sync_and_keeps_unchanged_node
     }
     let snapshot = slot.snapshot();
     assert_eq!(snapshot.proxies[0].name, "synced");
+    assert_eq!(groups.group_status("selected").unwrap().all, ["synced"]);
     std::fs::write(&path, valid).unwrap();
     std::thread::sleep(Duration::from_millis(350));
     assert!(Arc::ptr_eq(&snapshot, &slot.snapshot()));
     std::fs::write(&path, "proxies: [").unwrap();
     std::thread::sleep(Duration::from_millis(350));
     assert!(Arc::ptr_eq(&snapshot, &slot.snapshot()));
+    assert_eq!(groups.group_status("selected").unwrap().now, "synced");
     kernel.stop().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }

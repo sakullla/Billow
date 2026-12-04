@@ -746,10 +746,13 @@ name, and `exclude-type` (`|`-separated) compares the pinned adapter name
 with multiple filters reorder the combined list by filter and append the rest,
 exactly as pinned. An empty result selects `empty-fallback` (default
 `COMPATIBLE`, which routes like `DIRECT`). `include-all` implies both
-`include-all-proxies` (sorted proxy names through `filter`) and
-`include-all-providers` (sorted provider names). Nested groups may be declared
-in any order; cycles are rejected (`loop detected`) and the member list is
-rebuilt when a provider generation changes.
+`include-all-proxies` and `include-all-providers`. Inline expansion visits
+proxy names in sorted order and appends a member for each matching filter.
+Provider names are also sorted. Nested groups may be declared in any order
+and cycles are rejected (`loop detected`). Routing, status reads and health
+checks share a group's immutable member list. After a provider update, the
+group rebuilds the list using the same provider snapshots that supply its
+generation numbers.
 
 A configured `GLOBAL` group keeps its own members and selection in both rule
 and global modes. Without one, the automatic selector uses `DIRECT`, `REJECT`,

@@ -325,7 +325,7 @@ struct GroupState {
 #[derive(Debug)]
 struct MemberCache {
     versions: Vec<u64>,
-    members: Vec<Member>,
+    members: Arc<[Member]>,
 }
 
 struct GroupRuntime {
@@ -334,7 +334,7 @@ struct GroupRuntime {
     def: ProxyGroup,
     filter: Vec<Regex>,
     exclude_filter: Vec<Regex>,
-    members: RwLock<MemberCache>,
+    members: RwLock<Option<MemberCache>>,
     state: Mutex<GroupState>,
     touched: Mutex<Option<Instant>>,
     probe_history: ProbeHistory,
@@ -355,10 +355,7 @@ impl GroupRuntime {
             def,
             filter,
             exclude_filter,
-            members: RwLock::new(MemberCache {
-                versions: Vec::new(),
-                members: Vec::new(),
-            }),
+            members: RwLock::new(None),
             state: Mutex::new(GroupState::default()),
             touched: Mutex::new(None),
             probe_history: ProbeHistory::default(),
@@ -645,7 +642,7 @@ impl GroupRegistry {
         // Validate member references and build the initial caches so a broken
         // nested reference fails at start, not on the first packet.
         for position in 0..registry.groups.len() {
-            registry.members(position);
+            registry.member_snapshot(position);
         }
         registry.tasks = registry.build_tasks()?;
         let registry = Arc::new(registry);
@@ -737,26 +734,34 @@ impl GroupRegistry {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Member names in pinned `all` order.
+    /// Members in pinned `all` order.
     pub fn members(&self, position: usize) -> Vec<Member> {
+        self.member_snapshot(position).to_vec()
+    }
+
+    fn member_snapshot(&self, position: usize) -> Arc<[Member]> {
         let runtime = &self.groups[position];
-        let versions = self.member_versions(&runtime.def);
+        let is_current = |cache: &MemberCache| {
+            runtime.def.use_providers.iter()
+                .map(|name| self.providers.proxy_provider(name).map_or(0, |slot| slot.generation()))
+                .eq(cache.versions.iter().copied())
+        };
         {
-            let cache = runtime
-                .members
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if cache.versions == versions && !cache.members.is_empty() {
-                return cache.members.clone();
+            let cache = runtime.members.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(current) = cache.as_ref().filter(|current| is_current(current)) {
+                return current.members.clone();
             }
         }
-        let members = self.expand_members(runtime);
-        let mut cache = runtime
-            .members
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cache.versions = versions;
-        cache.members = members.clone();
+
+        // Serialize rebuilds for this group. The versions below are captured
+        // from the same snapshots as the members they describe.
+        let mut cache = runtime.members.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(current) = cache.as_ref().filter(|current| is_current(current)) {
+            return current.members.clone();
+        }
+        let rebuilt = self.build_member_cache(position);
+        let members = rebuilt.members.clone();
+        *cache = Some(rebuilt);
         members
     }
 
@@ -775,19 +780,6 @@ impl GroupRegistry {
                 reference: self.resolve_inline_name(name),
             })
             .collect()
-    }
-
-    fn member_versions(&self, def: &ProxyGroup) -> Vec<u64> {
-        let mut versions = Vec::with_capacity(def.use_providers.len());
-        for name in &def.use_providers {
-            versions.push(
-                self.providers
-                    .proxy_provider(name)
-                    .map(|slot| slot.snapshot().generation)
-                    .unwrap_or(0),
-            );
-        }
-        versions
     }
 
     pub(crate) fn pass_adapter(&self, name: &str) -> Option<&Arc<Proxy>> {
@@ -817,54 +809,33 @@ impl GroupRegistry {
         self.adapter_ref(name).unwrap_or(MemberRef::Builtin(Builtin::Reject))
     }
 
-    fn expand_members(&self, runtime: &GroupRuntime) -> Vec<Member> {
+    fn build_member_cache(&self, position: usize) -> MemberCache {
+        let runtime = &self.groups[position];
         let def = &runtime.def;
-        let mut blocks: Vec<(bool, Vec<Member>)> = Vec::new();
-        if !def.proxies.is_empty() {
-            let members = def
-                .proxies
-                .iter()
-                .map(|name| Member {
-                    name: name.clone(),
-                    provider_generation: None,
-                    source: MemberSource::Inline,
-                    reference: self.resolve_inline_name(name),
-                })
-                .collect();
-            blocks.push((true, members));
-        }
+        let mut versions = Vec::with_capacity(def.use_providers.len());
+        let mut proxies = self.inline_members(position);
+        let block_count = usize::from(!proxies.is_empty()) + def.use_providers.len();
         for provider_name in &def.use_providers {
-            let mut members = Vec::new();
-            if let Some(slot) = self.providers.proxy_provider(provider_name) {
-                let snapshot = slot.snapshot();
-                for proxy in &snapshot.proxies {
-                    members.push(Member {
-                        name: proxy.name.clone(),
-                        source: MemberSource::Provider(provider_name.clone()),
-                        provider_generation: snapshot.smart_revision(&proxy.name),
-                        reference: MemberRef::Proxy(Arc::new(proxy.clone())),
-                    });
-                }
-            }
-            blocks.push((false, members));
-        }
-
-        let mut proxies: Vec<Member> = Vec::new();
-        if runtime.filter.is_empty() {
-            for (_, members) in &blocks {
-                proxies.extend(members.iter().cloned());
-            }
-        } else {
-            for (compatible, members) in &blocks {
-                if *compatible {
-                    proxies.extend(members.iter().cloned());
-                    continue;
-                }
+            let Some(slot) = self.providers.proxy_provider(provider_name) else {
+                versions.push(0);
+                continue;
+            };
+            let snapshot = slot.snapshot();
+            versions.push(snapshot.generation);
+            let to_member = |proxy: &Proxy| Member {
+                name: proxy.name.clone(),
+                source: MemberSource::Provider(provider_name.clone()),
+                provider_generation: snapshot.smart_revision(&proxy.name),
+                reference: MemberRef::Proxy(Arc::new(proxy.clone())),
+            };
+            if runtime.filter.is_empty() {
+                proxies.extend(snapshot.proxies.iter().map(to_member));
+            } else {
                 let mut seen = BTreeSet::new();
                 for regex in &runtime.filter {
-                    for member in members {
-                        if regex.is_match(&member.name).unwrap_or(false) && seen.insert(member.name.clone()) {
-                            proxies.push(member.clone());
+                    for proxy in &snapshot.proxies {
+                        if regex.is_match(&proxy.name).unwrap_or(false) && seen.insert(proxy.name.as_str()) {
+                            proxies.push(to_member(proxy));
                         }
                     }
                 }
@@ -873,7 +844,7 @@ impl GroupRegistry {
 
         // Multiple providers and filters: order the combined list by filter,
         // then append the unmatched rest (pinned `GroupBase.GetProxies`).
-        if blocks.len() > 1 && runtime.filter.len() > 1 {
+        if block_count > 1 && runtime.filter.len() > 1 {
             let identity = |m: &Member| (
                 (def.kind == GroupKind::Smart).then(|| m.source.clone()), m.name.clone()
             );
@@ -914,7 +885,7 @@ impl GroupRegistry {
         if proxies.is_empty() {
             proxies.extend(self.empty_fallback(&def.empty_fallback));
         }
-        proxies
+        MemberCache { versions, members: proxies.into() }
     }
 
     fn member_type_name(&self, reference: &MemberRef) -> &'static str {
@@ -1039,13 +1010,12 @@ impl GroupRegistry {
         }
     }
 
-    fn now(&self, position: usize) -> Option<Member> {
+    fn now(&self, position: usize, members: &[Member]) -> Option<Member> {
         let runtime = &self.groups[position];
-        let members = self.members(position);
         match runtime.def.kind {
-            GroupKind::Select => self.select_member(runtime, &members),
-            GroupKind::UrlTest => self.fast_member(position, &members),
-            GroupKind::Fallback => self.fallback_member(runtime, &members),
+            GroupKind::Select => self.select_member(runtime, members),
+            GroupKind::UrlTest => self.fast_member(position, members),
+            GroupKind::Fallback => self.fallback_member(runtime, members),
             GroupKind::LoadBalance | GroupKind::Smart => None,
         }
     }
@@ -1416,11 +1386,11 @@ impl GroupRegistry {
             self.touch_group(position);
         }
         context.visiting.push(position);
-        let members = self.members(position);
+        let members = self.member_snapshot(position);
         let result = if runtime.def.kind == GroupKind::Smart {
             let mut options = Vec::new();
             let mut last_error = GroupError::Empty(runtime.def.name.clone());
-            for member in &members {
+            for member in members.iter() {
                 match self.member_plan(position, member, target, context, false, udp) {
                     Ok(plan) => options.push(OptionRoute {
                         name: member.name.clone(),
@@ -1514,7 +1484,7 @@ impl GroupRegistry {
                     let child = &self.groups[index];
                     if child.def.kind == GroupKind::LoadBalance {
                         let selected = plan.primary.path.get(i + 1).unwrap_or(&plan.primary.leaf);
-                        let members = self.members(index);
+                        let members = self.member_snapshot(index);
                         if let Some(chosen) = members.iter().position(|m| &m.name == selected) {
                             let mut state = child.state.lock().unwrap_or_else(|p| p.into_inner());
                             match child.def.strategy {
@@ -1764,12 +1734,12 @@ impl GroupRegistry {
     }
 
     fn status(&self, position: usize, runtime: &GroupRuntime) -> GroupStatus {
-        let members = self.members(position);
+        let members = self.member_snapshot(position);
         let now = if runtime.def.kind == GroupKind::Smart {
             self.smart.lock().unwrap_or_else(|p| p.into_inner())
                 .most_used(&runtime.def.name, &members, self.clock_now()).unwrap_or_default()
         } else {
-            self.now(position).map(|member| member.name).unwrap_or_default()
+            self.now(position, &members).map(|member| member.name).unwrap_or_default()
         };
         let state = runtime
             .state
@@ -1822,7 +1792,7 @@ impl GroupRegistry {
                 format!("{} groups have no selection", runtime.def.kind.as_str()),
             ));
         }
-        let members = self.members(position);
+        let members = self.member_snapshot(position);
         if !members.iter().any(|entry| entry.name == member) {
             return Err(GroupError::UnknownMember(
                 group.to_string(),
@@ -1968,17 +1938,17 @@ impl GroupRegistry {
 
     pub(crate) async fn probe_compatible_provider(self: &Arc<Self>, name: &str) {
         if let Some(&position) = self.index.get(name) {
-            self.probe_group_members(position, self.inline_members(position)).await;
+            self.probe_group_members(position, self.inline_members(position).into()).await;
         }
     }
 
     /// Probe the resolved group at its configured URL once.
     pub async fn probe_group(self: &Arc<Self>, position: usize) -> Vec<MemberHealth> {
-        self.probe_group_members(position, self.members(position)).await
+        self.probe_group_members(position, self.member_snapshot(position)).await
     }
 
     async fn probe_group_members(
-        self: &Arc<Self>, position: usize, members: Vec<Member>,
+        self: &Arc<Self>, position: usize, members: Arc<[Member]>,
     ) -> Vec<MemberHealth> {
         let runtime = &self.groups[position];
         let expected = runtime.def.expected_status.clone();
@@ -2009,7 +1979,7 @@ impl GroupRegistry {
     ) -> BTreeMap<String, u16> {
         let deadline = tokio::time::Instant::now() + timeout;
         self.probe_members(
-            self.members(position),
+            self.member_snapshot(position),
             url,
             expected,
             timeout,
@@ -2054,7 +2024,7 @@ impl GroupRegistry {
         let Some(slot) = self.providers.proxy_provider(provider) else {
             return Vec::new();
         };
-        let members = slot
+        let members: Arc<[Member]> = slot
             .snapshot()
             .proxies
             .iter()
@@ -2064,7 +2034,8 @@ impl GroupRegistry {
                 provider_generation: None,
                 reference: MemberRef::Proxy(Arc::new(proxy.clone())),
             })
-            .collect::<Vec<_>>();
+            .collect::<Vec<_>>()
+            .into();
         let mut results = Vec::new();
         for probe in &task.probes {
             results.extend(
@@ -2092,7 +2063,7 @@ impl GroupRegistry {
 
     async fn probe_members(
         self: &Arc<Self>,
-        members: Vec<Member>,
+        members: Arc<[Member]>,
         url: String,
         expected: ExpectedStatus,
         timeout: Duration,
@@ -2105,7 +2076,7 @@ impl GroupRegistry {
         if !self.health_probes_enabled() { return Vec::new(); }
         let mut results = Vec::new();
         let mut iter = members
-            .into_iter()
+            .iter()
             .enumerate()
             .filter(|(_, member)| {
                 filter.is_empty() || filter.iter().any(|regex| regex.is_match(&member.name).unwrap_or(false))
@@ -2116,9 +2087,10 @@ impl GroupRegistry {
                 if deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
                     break;
                 }
-                let Some((index, member)) = iter.next() else {
+                let Some((index, _)) = iter.next() else {
                     break;
                 };
+                let members = members.clone();
                 let registry = self.clone();
                 let url = url.clone();
                 let expected = expected.clone();
@@ -2127,9 +2099,9 @@ impl GroupRegistry {
                         deadline.saturating_duration_since(tokio::time::Instant::now())
                     });
                     let outcome = registry
-                        .probe_one(&member, &url, &expected, timeout, epoch, configured)
+                        .probe_one(&members[index], &url, &expected, timeout, epoch, configured)
                         .await;
-                    (index, member, outcome)
+                    (index, outcome)
                 });
             }
             let next = tokio::select! {
@@ -2138,11 +2110,11 @@ impl GroupRegistry {
                 next = set.join_next() => next,
             };
             match next {
-                Some(Ok((index, member, (alive, elapsed)))) => {
+                Some(Ok((index, (alive, elapsed)))) => {
                     results.push((
                         index,
                         MemberHealth {
-                            name: member.name,
+                            name: members[index].name.clone(),
                             alive,
                             delay: (alive && elapsed != 0).then_some(elapsed),
                         },
@@ -2460,7 +2432,7 @@ impl GroupRegistry {
                 next_due: Mutex::new(Instant::now()),
                 running: AtomicBool::new(false),
                 initial: AtomicBool::new(true),
-                generation: AtomicU64::new(slot.snapshot().generation),
+                generation: AtomicU64::new(slot.generation()),
             });
         }
         Ok(tasks)
@@ -2569,7 +2541,7 @@ impl GroupRegistry {
                 let current = self
                     .providers
                     .proxy_provider(name)
-                    .map(|slot| slot.snapshot().generation)
+                    .map(|slot| slot.generation())
                     .unwrap_or(0);
                 if current != task.generation.load(Ordering::Relaxed) {
                     task.generation.store(current, Ordering::Relaxed);
@@ -2642,7 +2614,7 @@ impl GroupRegistry {
 
     async fn run_task(self: &Arc<Self>, index: usize) {
         let task = &self.tasks[index];
-        let members = match &task.targets {
+        let members: Arc<[Member]> = match &task.targets {
             HealthTarget::Inline(position) => self.inline_members(*position),
             HealthTarget::Provider(name) => match self.providers.proxy_provider(name) {
                 Some(slot) => slot
@@ -2658,7 +2630,7 @@ impl GroupRegistry {
                     .collect(),
                 None => Vec::new(),
             },
-        };
+        }.into();
         tracing::debug!(
             task = %task.label,
             probes = task.probes.len(),
