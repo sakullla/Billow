@@ -974,13 +974,9 @@ async fn dial_command(
         &option.network
     {
         super::mekya::connect(
-            &option.server,
-            option.port,
-            &option.tls_settings,
+            option,
             tls,
             config,
-            option.tls,
-            option.reality.as_ref(),
             hops,
             timeout,
         )

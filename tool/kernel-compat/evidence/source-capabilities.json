@@ -3793,7 +3793,7 @@
           "reality-opts.public-key and short-id (TCP, HTTP, H2, gRPC, mKCP and Mekya HTTP/1.1 and HTTP/2)",
           "reality-opts.support-x25519mlkem768",
           "tlsmirror-opts (primary-key)",
-          "shadow-tls-opts versions 1 and 2 and jls-opts (TCP, WebSocket, HTTP, H2 and gRPC with TLS)",
+          "shadow-tls-opts versions 1 and 2 and jls-opts (TCP, WebSocket, HTTP, H2, gRPC and Mekya with TLS)",
           "ech-opts",
           "ws-opts.v2ray-http-upgrade",
           "ws-opts.max-early-data",
@@ -3811,7 +3811,6 @@
           "reality-opts with WebSocket, TLSMirror, or certificate pins, name verification or client certificates",
           "shadow-tls-opts version 3",
           "restls-opts",
-          "VMess Mekya with ShadowTLS or JLS",
           "ech-opts with REALITY, ShadowTLS or JLS"
         ],
         "evidence": [
@@ -3855,7 +3854,7 @@
           "tool/kernel-compat/evidence/2026-12-05-reality-hybrid.json"
         ],
         "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name).",
-        "reason": " `network: mkcp`/`kcp` uses KCP over UDP, seed AES-128-GCM or FNV-1a auth and all six camouflage headers. Both application TCP and UDP require a UDP-capable next hop, with bounded carrier queues and no direct fallback. The pinned-peer regression exercises SOCKS5 UDP, a UDP-disabled group, association refusal, host TUN and mKCP with AnyTLS in both hop orders. Selective ACKs accelerate retransmission of older sent segments at most once per transmission in the shared KCP worker. The worker stages application writes in a 64 KiB pipe behind the configured send window. VMess applies backpressure when its preceding record is still pending. The shared KCP receive window advances as applications read and uses the configured read-buffer (2 MiB by default). It retains contiguous data for the reader after the worker exits. `network: mekya` uses independent receive polls and upload requests. Cleartext uses HTTP/2. TLS honors an explicit ALPN list, defaults to h2 and http/1.1, and re-evaluates the version on redial within the same KCP session. Per-outbound h2-pool-size controls physical HTTP/2 slots shared by TCP and UDP sessions on the same resolved dialer-proxy chain. The slots open on demand and expire after 30 seconds of idle time, checked every five seconds. The HTTP/1.1 lanes reuse connections while the peer keeps them open. Redials preserve the session's resolved proxy hops and socket and DNS policy. Packet queues are bounded and uploads aggregate without splitting KCP bundles. The pinned-peer comparison covers large TCP echoes, short sessions and UDP, including Reality. `tlsmirror-opts` provides the pinned carrier-TLS + hidden AES-GCM record layer (primary-key; TLS 1.3; padding/enrollment/traffic-generation extras stay named)."
+        "reason": " `network: mkcp`/`kcp` uses KCP over UDP, seed AES-128-GCM or FNV-1a auth and all six camouflage headers. Both application TCP and UDP require a UDP-capable next hop, with bounded carrier queues and no direct fallback. The pinned-peer regression exercises SOCKS5 UDP, a UDP-disabled group, association refusal, host TUN and mKCP with AnyTLS in both hop orders. Selective ACKs accelerate retransmission of older sent segments at most once per transmission in the shared KCP worker. The worker stages application writes in a 64 KiB pipe behind the configured send window. VMess applies backpressure when its preceding record is still pending. The shared KCP receive window advances as applications read and uses the configured read-buffer (2 MiB by default). It retains contiguous data for the reader after the worker exits. `network: mekya` uses independent receive polls and upload requests. Cleartext uses HTTP/2. TLS honors an explicit ALPN list, defaults to h2 and http/1.1, and re-evaluates the version on redial within the same KCP session. Per-outbound h2-pool-size controls physical HTTP/2 slots shared by TCP and UDP sessions on the same resolved dialer-proxy chain. The slots open on demand and expire after 30 seconds of idle time, checked every five seconds. The HTTP/1.1 lanes reuse connections while the peer keeps them open. Redials preserve the session's resolved proxy hops, authentication, and socket and DNS policy. ShadowTLS v1/v2 carriers use HTTP/2 prior knowledge, and JLS uses the negotiated ALPN on each new carrier. Packet queues are bounded and uploads aggregate without splitting KCP bundles. The pinned-peer comparison covers large TCP echoes, short sessions and UDP, including Reality. `tlsmirror-opts` provides the pinned carrier-TLS + hidden AES-GCM record layer (primary-key; TLS 1.3; padding/enrollment/traffic-generation extras stay named)."
       }
     },
     {

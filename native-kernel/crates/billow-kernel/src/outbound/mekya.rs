@@ -24,13 +24,13 @@ use tokio::task::JoinHandle;
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 
-use super::h2_stream;
+use super::h2_stream::{self, ClientSecurity};
 use super::mkcp::{self, PacketIo};
 use super::quic::DialRoute;
-use super::tls::{self, ClientTls};
+use super::tls::ClientTls;
 use super::xhttp::http1;
 use super::{BoxStream, DialContext, DialError, Target};
-use crate::proxies::{MekyaOptions, Proxy, RealitySettings, TlsSettings};
+use crate::proxies::{MekyaOptions, Proxy, RealitySettings, TlsSecurity, TlsSettings, VmessOutbound};
 pub(crate) use pool::Pool;
 use pool::{Connection, RoutePool};
 
@@ -368,6 +368,7 @@ struct Connector {
     settings: TlsSettings,
     tls: ClientTls,
     reality: Option<RealitySettings>,
+    security: TlsSecurity,
     use_tls: bool,
     pool: Arc<RoutePool>,
     pool_size: u32,
@@ -418,21 +419,12 @@ impl Connector {
             let peer = tcp.peer_addr()?;
             (Box::new(tcp), peer)
         };
-        if let Some(reality) = &self.reality {
-            let stream = super::reality::connect(stream, server, &self.settings, reality)
-                .await
-                .map_err(|error| io::Error::new(error.kind(), format!("mekya reality: {error}")))?;
-            let h2 = stream.alpn_protocol() == Some(b"h2");
-            Ok((Box::new(stream), peer, h2))
-        } else if self.use_tls {
-            let stream = tls::wrap_stream(stream, server, &self.settings, &self.tls)
-                .await
-                .map_err(|error| io::Error::new(error.kind(), format!("mekya tls: {error}")))?;
-            let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
-            Ok((Box::new(stream), peer, h2))
-        } else {
-            Ok((stream, peer, true))
-        }
+        let security = ClientSecurity::new(self.use_tls.then_some(&self.settings), self.reality.as_ref())
+            .with_camouflage(&self.security);
+        let (stream, h2) = security.negotiate(stream, server, &self.tls, None, false)
+            .await
+            .map_err(|error| io::Error::new(error.kind(), format!("mekya TLS handshake: {error}")))?;
+        Ok((stream, peer, h2))
     }
 }
 
@@ -465,35 +457,32 @@ fn carrier_dial_error(error: DialError) -> io::Error {
     io::Error::new(kind, error)
 }
 
-/// Dial a mekya session and run KCP over it. `server`/`port` are the address the
+/// Dial a Mekya session and run KCP over it. `server`/`port` are the address the
 /// pinned client dials; the URL only supplies the HTTP authority/path.
-pub async fn connect(
-    server: &str,
-    port: u16,
-    settings: &TlsSettings,
+pub(super) async fn connect(
+    outbound: &VmessOutbound,
     tls: &ClientTls,
     options: &MekyaOptions,
-    use_tls: bool,
-    reality: Option<&RealitySettings>,
     hops: &[&Proxy],
     timeout: Duration,
 ) -> io::Result<(BoxStream, SocketAddr)> {
-    let uri = uri_for(&options.url, server, port)?;
-    let mut settings = settings.clone();
-    if use_tls && settings.alpn.is_empty() {
+    let uri = uri_for(&options.url, &outbound.server, outbound.port)?;
+    let mut settings = outbound.tls_settings.clone();
+    if outbound.tls && settings.alpn.is_empty() {
         settings.alpn = vec!["h2".to_owned(), "http/1.1".to_owned()];
     }
     let pool = options.pool.route(DialRoute::current(hops, tls));
     let connector = Arc::new(Connector {
         target: Target {
-            host: server.to_owned(),
-            port,
+            host: outbound.server.clone(),
+            port: outbound.port,
         },
         hops: hops.iter().map(|hop| (*hop).clone()).collect(),
         settings,
         tls: tls.clone(),
-        reality: reality.cloned(),
-        use_tls,
+        reality: outbound.reality.clone(),
+        security: outbound.security.clone(),
+        use_tls: outbound.tls,
         generation: pool.generation(),
         pool,
         pool_size: options.h2_pool_size.max(1),

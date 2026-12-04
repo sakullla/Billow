@@ -1200,5 +1200,175 @@
       "iosArm64": "compile check"
     },
     "recordVectors": "Two consecutive pinned sing-vmess v0.2.5 records per mode; AES-GCM and ChaCha20-Poly1305, partial reads and authenticated-length tampering."
+  },
+  "mekyaTlsSecurity": {
+    "sourceBase": "3d1302f5520c8900695bd5071d717f3a4211fb8b",
+    "build": "macOS arm64 release, desktop-tun",
+    "reference": "Mihomo v1.19.34",
+    "verifiedModes": [
+      "ShadowTLS v1",
+      "ShadowTLS v2",
+      "JLS HTTP/2",
+      "JLS HTTP/1.1"
+    ],
+    "loopbackMethod": "Each trial verifies a TCP echo and a 1,200-byte UDP echo against the pinned Mekya listener. Use three consecutive trials per mode and size without restarting the client between trials. Compare both clients at 1 MiB, then exercise Billow at 8 MiB.",
+    "oneMiB": {
+      "sha256Pairs": {
+        "vmess-mekya-shadow1": [
+          [
+            "87e6ea2fdc8c9b6080bf5674a7b5ffdf60ac5617fe00292fb1b681302b533fa7",
+            "fc73550c1c7ec1510e4020e3fa974948387959e62a845ba06d03a94d54d1c9b5"
+          ],
+          [
+            "29476b78dc467248448ba817eec845d52435bfb0e5467361eb9f06520e8d0bfe",
+            "48665811ce952270f65e03cb769045c22d58c2a8690d7b0b63f97a66b3ccfe84"
+          ],
+          [
+            "0ffc573d6be053bf9e5f0713fab66f5d1325ba01b18edf0a6c2cdf707e194b53",
+            "4362be97573fc7df7ec6fc4e90f2ff98c1f43d1a4b8041766d50031d705bb8f1"
+          ]
+        ],
+        "vmess-mekya-shadow2": [
+          [
+            "873b828a50e2ce1c14733d38254b14a7c4b6e412f19ce4cd4e36952a84ad1b6c",
+            "7b1a8a20920f5c279fcfd02302250640e1936be635e0194d72a8a02d3cc607cf"
+          ],
+          [
+            "cd70201941bfe56336ac661fd39584e941930543f462251ac218d319370c0210",
+            "6b9cf8b7453d7aaec60a00c733f5992df9a84a79e3b5840c9358fb22c16a3970"
+          ],
+          [
+            "8416049a8b121a2a460f8ed85e96bc7fa61af57412a30436d92a83bee28e2c1a",
+            "9309f7c75c9bde07cb99e41a59fafdeaa33ae78de93bfdbf3277eef9f316b0a3"
+          ]
+        ],
+        "vmess-mekya-jls": [
+          [
+            "b6b0f7772e24572b8d9fefacda2d3fa98c59c3e30c368bbb5b2e30f7c524eedd",
+            "a1cd79f790e0a7401643af803a60f892e3c72b43e9f755fc761718e87ed4b7ed"
+          ],
+          [
+            "ede44c8f393f9c0e22bbc0b6994ff571390b5cc0dbf161ad48564fa89c66cc99",
+            "c5db74a2c590e81b051b756cbf3b6b5e23edacd756601fa40a84120779780082"
+          ],
+          [
+            "4ce7a69f984b8a8ca26e893112309d6792efa6c48d96234e113438c276483365",
+            "9f6040ad9c565777ed1fd2ccacc76edbed6dc3ea608142432f7f2e17001700be"
+          ]
+        ],
+        "vmess-mekya-jls-http1": [
+          [
+            "9a236c34edb827cd366bbd2c541277dbe432483601ea2a09c3320ea8832de8a0",
+            "94eb0a3aec97287c1edcdc8b3b23ed1e5f378f4798322e2d1a28810f581d100c"
+          ],
+          [
+            "1eb3c6ca3465e4d31b83cedd12a639e631d47be3d8f430fd30dd793a45e899d5",
+            "a61e04b3798717bc5e59a03553c756406718ea5c1aa88a3265e34223d20a103d"
+          ],
+          [
+            "47411a8bce29098ff3bab1d3fd0bf83af36f9193347e9e0bb0cea8a450cad75e",
+            "6e19d7c26c6a8bd7db881d0c6216a2c6b335d20464817aac9e9626955f4a7ea4"
+          ]
+        ]
+      },
+      "reference": {
+        "vmess-mekya-shadow1": [
+          "verified",
+          "client read 0 of 1048576",
+          "client read 0 of 1048576"
+        ],
+        "vmess-mekya-shadow2": [
+          "verified",
+          "client read 0 of 1048576",
+          "client read 0 of 1048576"
+        ],
+        "vmess-mekya-jls": [
+          "verified",
+          "verified",
+          "verified"
+        ],
+        "vmess-mekya-jls-http1": [
+          "client read 0 of 1048576",
+          "client read 0 of 1048576",
+          "client read 0 of 1048576"
+        ]
+      }
+    },
+    "eightMiBTcpSha256": {
+      "vmess-mekya-shadow1": [
+        "02954e57e0f5e0ae32654f6a3891c9afa843e14eebeb77707edfaca7d556bf34",
+        "2df7a693909f3cfef623a5e525036bc008bf5b776e69ca00da0f0703dfb57fb7",
+        "f5e1bbb8ee5cd090c9070d75183b1243988041b0fe52882326eb6572643b6d5b"
+      ],
+      "vmess-mekya-shadow2": [
+        "7f220f7a53d93d91c61ab827fa9f6cf2de31f3ed8b6189e6b42a57934a98716a",
+        "e253ba714b5dc01cfccb163596bdb5437231c978557a29f12c71ac7612c49382",
+        "54e071220c8822f9d276ad77f5b7e0f553bcb28c7cc8756ea4fe7587a7f1e33b"
+      ],
+      "vmess-mekya-jls": [
+        "6458fa4580bb2f6615b343cbe9875979bfdd6e4aa4f74e630b67aaa749ce887d",
+        "7cb2d5a06ce5448cd41079f4375e56446fe66961781bbf67cb8b39c66a5a5355",
+        "5318eec133bc3c02e33edd4414f43691739a87b6dcae47b280eb7ed75a2b889a"
+      ],
+      "vmess-mekya-jls-http1": [
+        "099443eaf5bd70d2f0491d27507c6b35806c69785e192c24cc0f3e22619b0930",
+        "c2c175f8bfe013bcb814b53b8ab98d2f7c6816830a191a5af05615b4ee557f72",
+        "fea39b862fe2f12403efc9c4cfcc58eef847b8778803f24f8eadabe8b3966ee6"
+      ]
+    },
+    "redialMethod": "Use the pinned JLS server code to terminate and authenticate each physical carrier in front of a pinned cleartext Mekya listener. Start an HTTP/2 session over a two-hop SOCKS chain. Switch the selected SOCKS route and check a new TCP and UDP session. Drop the original physical carriers, negotiate HTTP/1.1, then drop them again and negotiate HTTP/2 while preserving the original KCP stream and its route. Verify all bytes and wait for idle resource reclamation.",
+    "redial": {
+      "binarySha256": {
+        "billow": "9eccc97fe56e98d4437b90fd96ebfcc5d445e3b44e187261213af777eff346d1",
+        "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+        "front": "360984112764b022dbd2d7b3cd9b6cdd429b3f3f1d0596adbbbfc59ecf365a4e"
+      },
+      "first": {
+        "first": 2,
+        "outer": 2,
+        "second": 0
+      },
+      "afterSelectingSecond": {
+        "first": 2,
+        "outer": 2,
+        "second": 2
+      },
+      "afterOriginalStreamH1Redial": {
+        "first": 6,
+        "outer": 6,
+        "second": 2
+      },
+      "afterOriginalStreamH2Redial": {
+        "first": 8,
+        "outer": 8,
+        "second": 2
+      },
+      "oldStreamBytes": 294915,
+      "oldStreamSha256": "2b5ef3b46b9f16b75ac2c7a86f09724fcc9fea46ed39f3afeecc065896134a6c",
+      "newTcpBytes": 98305,
+      "newUdpBytes": 1200,
+      "unavailableDialerHttpStatus": 502,
+      "idleSeconds": 44.922,
+      "initial": {
+        "rssKiB": 18496,
+        "fds": 17,
+        "carriers": 0
+      },
+      "settled": {
+        "rssKiB": 16720,
+        "fds": 17,
+        "carriers": 0
+      }
+    },
+    "incorrectJlsPassword": {
+      "http2": 502,
+      "http1": 502
+    },
+    "nativePeerTests": {
+      "macOS": "Five filtered pinned-peer cases passed, including the expanded nine-combination case.",
+      "linuxArm64": "Four filtered pinned-peer cases passed on rerun. Earlier, the unchanged VLESS TCP ShadowTLS v1 case timed out. It then passed five focused reruns.",
+      "iosArm64": "compile check with ios-vpn",
+      "windowsX64": "GNU target compile check with desktop-tun"
+    }
   }
 }

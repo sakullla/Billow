@@ -4535,10 +4535,8 @@ fn parse_vmess(entry: &mut Entry<'_>) -> Result<VmessOutbound, ConfigError> {
         if tlsmirror.is_some() {
             return Err(entry.invalid("option 'tlsmirror-opts' cannot be combined with ShadowTLS or JLS"));
         }
-        if matches!(network, VmessNetwork::Mkcp(_) | VmessNetwork::Mekya(_)) {
-            return Err(entry.unsupported(format!(
-                "option 'network: {selected}' with ShadowTLS or JLS is not implemented"
-            )));
+        if matches!(network, VmessNetwork::Mkcp(_)) {
+            return Err(entry.unsupported("option 'network: mkcp' with ShadowTLS or JLS requires a TCP transport"));
         }
     }
     if reality.is_some() {

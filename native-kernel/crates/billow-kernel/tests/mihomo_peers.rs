@@ -1824,12 +1824,20 @@ fn vmess_and_vless_use_shadow_tls_and_jls_for_tcp_and_udp() {
         ("vmess", "tcp", Some(2)),
         ("vmess", "ws", Some(1)),
         ("vmess", "grpc", None),
+        ("vmess", "mekya", Some(1)),
+        ("vmess", "mekya", Some(2)),
+        ("vmess", "mekya", None),
     ] {
-        let case = format!("{protocol}-{network}");
+        let security = shadow_version.map_or("jls".to_owned(), |version| format!("shadow{version}"));
+        let case = format!("{protocol}-{network}-{security}");
         let port = free_port();
         let (peer_transport, client_transport) = match network {
             "ws" => (", ws-path: /lab", ", ws-opts: {path: /lab}"),
             "grpc" => (", grpc-service-name: Lab", ", grpc-opts: {grpc-service-name: Lab}"),
+            "mekya" => (
+                ", mekya-config: {enable: true, max-write-duration-ms: 20}",
+                if shadow_version.is_none() { ", alpn: [http/1.1]" } else { "" },
+            ),
             _ => ("", ""),
         };
         let (peer_security, client_security) = match shadow_version {
@@ -1858,7 +1866,7 @@ fn vmess_and_vless_use_shadow_tls_and_jls_for_tcp_and_udp() {
     with_peer_rule("vmess-vless-security", &listeners, "MATCH,DIRECT", |sink, _, _| {
         let target = format!("127.0.0.1:{}", sink.port);
         for (case, client) in clients {
-            if case == "vless-ws" {
+            if case == "vless-ws-jls" {
                 let previous = sink.accepted.load(Ordering::Relaxed);
                 let (rejected, _) = start_kernel(&client.replace(ANYTLS_JLS_PASSWORD, "wrong-jls-password"));
                 let (status, _) = connect(rejected.proxy, &target, b"must-not-arrive\r\n\r\n");
