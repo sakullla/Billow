@@ -913,35 +913,44 @@ mod tests {
     }
 
     #[test]
-    fn staging_copies_referenced_rule_sets_into_the_home_and_rewrites_paths() {
+    fn staging_keeps_provider_paths_distinct_and_copies_external_files() {
         let root = stage_dir("providers");
         let home = root.join("versions").join("v1");
         std::fs::create_dir_all(&home).unwrap();
         let outside = root.join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("ads.mrs"), b"mrs-bytes").unwrap();
-        let mrs = outside.join("ads.mrs");
+        std::fs::create_dir_all(outside.join("other")).unwrap();
+        std::fs::write(outside.join("other/ads.mrs"), b"other-bytes").unwrap();
+        for (name, payload) in [("one", b"payload: [one.example]"), ("two", b"payload: [two.example]")] {
+            let directory = home.join(name);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("rules.yaml"), payload).unwrap();
+        }
         let yaml = format!(
             "mixed-port: 17892\n\
-             rule-providers:\n  ads:\n    type: file\n    behavior: domain\n    format: mrs\n    path: '{}'\n\
+             rule-providers:\n  ads:\n    type: file\n    behavior: domain\n    format: mrs\n    path: '{}'\n  other:\n    type: file\n    behavior: domain\n    format: mrs\n    path: '{}'\n  one:\n    type: file\n    behavior: domain\n    path: one/rules.yaml\n  two:\n    type: file\n    behavior: domain\n    path: two/rules.yaml\n\
              proxy-providers:\n  local:\n    type: file\n    path: '{}'\n\
              rules:\n  - RULE-SET,ads,DIRECT\n  - MATCH,DIRECT\n",
-            mrs.display(),
+            outside.join("ads.mrs").display(),
+            outside.join("other/ads.mrs").display(),
             outside.join("proxies.yaml").display()
         );
         std::fs::write(outside.join("proxies.yaml"), b"proxies: []\n").unwrap();
         let staged = stage_apple_config(&home, &yaml).unwrap();
         let value: serde_yaml::Value = serde_yaml::from_str(&staged.yaml).unwrap();
-        assert_eq!(
-            value["rule-providers"]["ads"]["path"],
-            serde_yaml::Value::String("ads.mrs".to_string())
-        );
-        assert_eq!(
-            value["proxy-providers"]["local"]["path"],
-            serde_yaml::Value::String("proxies.yaml".to_string())
-        );
-        assert_eq!(std::fs::read(home.join("ads.mrs")).unwrap(), b"mrs-bytes");
-        assert!(home.join("proxies.yaml").is_file());
+        let first = Path::new(value["rule-providers"]["ads"]["path"].as_str().unwrap());
+        let second = Path::new(value["rule-providers"]["other"]["path"].as_str().unwrap());
+        assert_ne!(first, second);
+        for (relative, bytes) in [(first, b"mrs-bytes".as_slice()), (second, b"other-bytes".as_slice())] {
+            assert!(relative.starts_with(".billow-staged-providers"));
+            assert_eq!(relative.file_name().unwrap(), "ads.mrs");
+            assert_eq!(std::fs::read(home.join(relative)).unwrap(), bytes);
+        }
+        assert_eq!(value["rule-providers"]["one"]["path"].as_str(), Some("one/rules.yaml"));
+        assert_eq!(value["rule-providers"]["two"]["path"].as_str(), Some("two/rules.yaml"));
+        let proxies = value["proxy-providers"]["local"]["path"].as_str().unwrap();
+        assert_eq!(std::fs::read(home.join(proxies)).unwrap(), b"proxies: []\n");
         let _ = std::fs::remove_dir_all(&root);
     }
 

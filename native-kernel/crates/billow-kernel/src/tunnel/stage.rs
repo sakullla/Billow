@@ -9,12 +9,13 @@
 //!   to [`crate::android_vpn`] and passes it as a launch argument, never as a
 //!   configuration key. The shared file keeps the block for Mihomo;
 //! * `rule-providers.*.path` / `proxy-providers.*.path` files referenced
-//!   outside the version directory are copied next to the config and the path
-//!   is rewritten to the basename (a sandboxed extension cannot read the host
-//!   sandbox);
+//!   inside the version directory retain their relative paths. Existing
+//!   external files are copied into a directory specific to their source;
 //! * the result is written to `config.rust.yaml` beside the shared file.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+use sha2::{Digest, Sha256};
 
 use crate::config::{parse_config_document, PACKET_CONFIG_JSON};
 
@@ -53,6 +54,7 @@ pub fn stage_config(home: &Path, yaml: &str, store_fake_ip_default: bool) -> Res
                 .or_insert(serde_yaml::Value::Bool(true));
         }
     }
+    let canonical_home = home.canonicalize().ok();
     for group in ["rule-providers", "proxy-providers"] {
         let Some(providers) = mapping
             .get_mut(serde_yaml::Value::String(group.into()))
@@ -60,7 +62,7 @@ pub fn stage_config(home: &Path, yaml: &str, store_fake_ip_default: bool) -> Res
         else {
             continue;
         };
-        for (_name, provider) in providers.iter_mut() {
+        for (_, provider) in providers.iter_mut() {
             let Some(entry) = provider.as_mapping_mut() else {
                 continue;
             };
@@ -68,23 +70,30 @@ pub fn stage_config(home: &Path, yaml: &str, store_fake_ip_default: bool) -> Res
             let Some(raw) = entry.get(&key).and_then(serde_yaml::Value::as_str) else {
                 continue;
             };
-            let raw = raw.to_string();
-            let source = if Path::new(&raw).is_absolute() {
-                PathBuf::from(&raw)
-            } else {
-                home.join(&raw)
-            };
-            let Some(name) = source.file_name().and_then(|name| name.to_str()) else {
+            let source = home.join(raw);
+            let Ok(file) = source.canonicalize() else {
                 continue;
             };
-            if source.is_file() {
-                let destination = home.join(name);
-                if source != destination {
-                    std::fs::copy(&source, &destination).map_err(|error| {
-                        format!("device-staging: copy {}: {error}", source.display())
-                    })?;
-                }
-                entry.insert(key, serde_yaml::Value::String(name.to_string()));
+            if !file.is_file() {
+                continue;
+            }
+            let relative = if let Some(local) = canonical_home.as_ref().and_then(|root| file.strip_prefix(root).ok()) {
+                // The original name can determine a provider's format even
+                // when the in-directory source is a symbolic link.
+                source.strip_prefix(home).ok()
+                    .filter(|path| path.components().all(|component| matches!(component, Component::Normal(_))))
+                    .unwrap_or(local)
+                    .to_path_buf()
+            } else {
+                let Some(name) = source.file_name() else { continue };
+                let source_id = Sha256::digest(file.as_os_str().as_encoded_bytes());
+                let relative = PathBuf::from(".billow-staged-providers").join(format!("{source_id:x}")).join(name);
+                crate::provider::copy_provider_file(&file, &home.join(&relative))
+                    .map_err(|error| format!("device-staging: copy {}: {error}", source.display()))?;
+                relative
+            };
+            if let Some(relative) = relative.to_str() {
+                entry.insert(key, serde_yaml::Value::String(relative.to_owned()));
             }
         }
     }

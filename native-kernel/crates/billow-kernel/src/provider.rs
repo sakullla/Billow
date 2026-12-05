@@ -2244,6 +2244,9 @@ mod http_cache_tests {
     }
 }
 
+#[cfg(feature = "device-vpn")]
+pub(crate) use cache_io::copy_provider_file;
+
 // The host also compiles provider_cache.rs for cache path lookup.
 mod cache_io {
     use std::fs::{self, OpenOptions};
@@ -2348,6 +2351,15 @@ mod cache_io {
     pub(crate) fn write_http_cache(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let temporary = TemporaryCache::write(path, bytes)?;
         fs::rename(&temporary.0, path)
+    }
+
+    #[cfg(feature = "device-vpn")]
+    pub(crate) fn copy_provider_file(source: &Path, destination: &Path) -> io::Result<()> {
+        let mut source = fs::File::open(source)?;
+        let (temporary, mut output) = TemporaryCache::create(destination)?;
+        io::copy(&mut source, &mut output)?;
+        drop(output);
+        fs::rename(&temporary.0, destination)
     }
 
     /// Downloaded bytes staged beside their destination. Rejected candidates can
