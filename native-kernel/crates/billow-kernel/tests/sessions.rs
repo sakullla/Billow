@@ -82,8 +82,11 @@ async fn ip4p_converts_at_connect_time_and_follows_profile_reload() {
     let inbound = free_port();
     let supplied_port = if echo.port == 9 { 1 } else { 9 };
     let authority = format!("[{encoded}]:{supplied_port}");
+    // A host VPN may accept the unconverted IPv6 connection. Reject non-loopback
+    // dials at interface binding while keeping the converted echo target local.
     let config = |convert: bool| format!(
-        "mixed-port: {inbound}\nlog-level: silent\nexperimental: {{dialer-ip4p-convert: {convert}}}\n\
+        "mixed-port: {inbound}\nlog-level: silent\ninterface-name: billow-ip4p-x\n\
+         experimental: {{dialer-ip4p-convert: {convert}}}\n\
          hosts: {{ip4p.test: '{encoded}', only-v6.test: '{encoded}'}}\n\
          proxies: [{{name: V6, type: direct, ip-version: ipv6}}]\n\
          rules: ['DOMAIN,ip4p.test,DIRECT', 'DOMAIN,only-v6.test,V6', 'IP-CIDR6,2001::/32,DIRECT,no-resolve', 'MATCH,REJECT']\n"
