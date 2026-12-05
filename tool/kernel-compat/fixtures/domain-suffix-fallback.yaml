@@ -1,0 +1,17 @@
+# The generated tag host matches the suffix. The numeric loopback request
+# through the same listener misses the rule and must reach the echo via MATCH.
+mixed-port: 0
+allow-lan: true
+lan-allowed-ips: [0.0.0.0/0, "::/0"]
+rules:
+  - DOMAIN-SUFFIX,probe.invalid,REJECT
+  - MATCH,DIRECT
+x-kernel-compat:
+  requests:
+    - {id: blocked, method: forward, value-of: true, outcome: blocked}
+    - {id: fallback, method: forward, forward-host: 127.0.0.1, value-of: true, outcome: echo}
+  expect:
+    accept: true
+    proxyAccepted: false
+    echoSawMarkers: 1
+    markersSent: 2

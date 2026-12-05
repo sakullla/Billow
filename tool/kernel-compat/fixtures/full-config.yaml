@@ -1,0 +1,21 @@
+# A hosts entry and selector group route a tagged HTTP forward request to the
+# controlled origin. The runner checks the response and the origin receipt.
+mixed-port: 0
+mode: rule
+log-level: debug
+hosts:
+  "static.probe.invalid": 127.0.0.1
+proxies:
+  - {name: probe-direct, type: direct}
+proxy-groups:
+  - {name: Probe, type: select, proxies: [probe-direct]}
+rules:
+  - MATCH,Probe
+x-kernel-compat:
+  requests:
+    - {id: a, method: forward, forward-host: static.probe.invalid, value-of: true}
+  expect:
+    accept: true
+    proxyAccepted: true
+    echoSawMarkers: 1
+    markersSent: 1
