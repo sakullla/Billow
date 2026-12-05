@@ -19,7 +19,7 @@ use clap::Parser;
     about = "Billow native Rust kernel (first slice: mixed HTTP CONNECT + SOCKS5, DIRECT/REJECT)"
 )]
 struct Args {
-    /// Clash-style YAML; only the implemented subset is accepted, other keys fail.
+    /// Clash-style YAML profile.
     config: PathBuf,
     /// Override the mixed listener port (diagnostic; recorded in the identity).
     #[arg(long)]
@@ -54,6 +54,9 @@ struct Args {
     /// Validate the configuration and rule set, then exit without listening.
     #[arg(long)]
     check: bool,
+    /// With --check, reject unsupported inline proxy definitions.
+    #[arg(long, requires = "check")]
+    strict: bool,
     /// Run the Android VpnService data plane on an inherited TUN fd: read
     /// device IP packets from it and write emitted packets back instead of
     /// only serving the mixed listener. The host passes the fd number after
@@ -114,7 +117,12 @@ fn real_main(mut args: Args) -> Result<ExitCode, String> {
         return run_android_tunnel(&args, &yaml, &base_dir, fd);
     }
     // Validate before starting threads so a rejected configuration exits non-zero with its explicit reason.
-    let mut loaded = billow_kernel::load_profile_config(&yaml, &args.config.display().to_string())
+    let load = if args.strict {
+        billow_kernel::load_config
+    } else {
+        billow_kernel::load_profile_config
+    };
+    let mut loaded = load(&yaml, &args.config.display().to_string())
         .map_err(|e| format!("[{}] {e}", e.tag()))?;
     drop(yaml);
     let log_bus = billow_kernel::LogBus::new();

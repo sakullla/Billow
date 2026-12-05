@@ -414,6 +414,26 @@ fn process_rejects_unimplemented_config_and_exits_non_zero() {
     assert!(!output.status.success(), "{stderr}");
     assert!(stderr.contains("[unsupported]"), "{stderr}");
     assert!(stderr.contains("rule type 'UNSUPPORTED-RULE'"), "{stderr}");
+
+    let profile = "proxies: [{name: p, type: ss, server: 127.0.0.1, port: 1, cipher: aes-256-gcm, password: p, plugin: obfs, plugin-opts: {mode: tls}}]\nrules: ['MATCH,p']\n";
+    for (yaml, strict, reject) in [
+        (profile.replace("mode: tls", "mode: invalid"), false, false),
+        (profile.replace("mode: tls", "mode: invalid"), true, true),
+        (profile.to_string(), true, false),
+    ] {
+        std::fs::write(&config, yaml).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_billow-kernel"));
+        command.arg(&config).args(["--check", "--port", "0"]);
+        if strict {
+            command.arg("--strict");
+        }
+        let output = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(!output.status.success(), reject, "{stderr}");
+        if reject {
+            assert!(stderr.contains("'plugin-opts.mode'"), "{stderr}");
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -734,6 +734,10 @@ function parseArgs(argv) {
 const options = parseArgs(process.argv.slice(2))
 const binary = resolve(options.rust)
 const mihomo = options.mihomo ? resolve(options.mihomo) : null
+const help = spawnSync(binary, ['--help'], { encoding: 'utf8' })
+if (help.status !== 0 || !help.stdout.includes('--strict')) {
+  throw new Error('the Rust option probe needs a billow-kernel binary with --check --strict')
+}
 const dir = mkdtempSync(join(tmpdir(), 'kernel-option-probe-'))
 const lines = []
 const problems = []
@@ -746,7 +750,7 @@ function runCase({ type, key, base, option }, expectReject, group) {
     `mixed-port: 1\nproxies:\n  - {name: p, type: ${type}, ${base}, ${option}}\nrules:\n  - 'MATCH,p'\n`,
   )
   rustPort = rustPort === 17991 ? 17992 : 17991
-  const rust = spawnSync(binary, [config, '--check', '--port', String(rustPort)], { encoding: 'utf8' })
+  const rust = spawnSync(binary, [config, '--check', '--strict', '--port', String(rustPort)], { encoding: 'utf8' })
   const rustRejected = rust.status !== 0
   const rustNamed = `${rust.stderr}`.includes(`'${key}'`)
   let mihomoVerdict = '-'
@@ -777,7 +781,7 @@ function runImplemented({ type, key, base, option, extra = '' }) {
     `mixed-port: 1\nproxies:\n  - {name: p, type: ${type}, ${base}, ${option}}\n${extra}rules:\n  - 'MATCH,p'\n`,
   )
   rustPort = rustPort === 17991 ? 17992 : 17991
-  const rust = spawnSync(binary, [config, '--check', '--port', String(rustPort)], { encoding: 'utf8' })
+  const rust = spawnSync(binary, [config, '--check', '--strict', '--port', String(rustPort)], { encoding: 'utf8' })
   const rustRejected = rust.status !== 0
   let mihomoVerdict = '-'
   if (mihomo) {

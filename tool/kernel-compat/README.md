@@ -38,8 +38,8 @@ tool/kernel-compat/family-peers.sh
 python3 tool/kernel-compat/sudoku-observe.py probe
 python3 tool/kernel-compat/sudoku-observe.py reject
 
-# Option matrix: no-op forms must load in both engines, enabled forms must be
-# rejected by the kernel with the field named (exit 1 on any violation)
+# Option matrix: Billow uses --check --strict so an unavailable inline
+# proxy counts as a rejection. No-op forms must load in both engines.
 node tool/kernel-compat/option-probe.mjs --rust <path-to-billow-kernel> \
   --mihomo <path-to-mihomo> --out tool/kernel-compat/evidence/option-matrix.txt
 
