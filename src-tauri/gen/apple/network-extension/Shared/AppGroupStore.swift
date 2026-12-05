@@ -149,7 +149,7 @@ final class AppGroupStore {
         }
     }
 
-    private func validate(_ dir: URL, version: String, engine: String) throws -> SharedManifest {
+    private func readManifest(_ dir: URL, version: String, engine: String) throws -> SharedManifest {
         let manifestURL = dir.appendingPathComponent(AppGroupLayout.manifestFile)
         guard let data = try? Data(contentsOf: manifestURL),
               let manifest = try? JSONDecoder().decode(SharedManifest.self, from: data)
@@ -158,6 +158,11 @@ final class AppGroupStore {
         }
         guard manifest.version == version else { throw AppGroupError.corruptManifest }
         guard manifest.engines.contains(engine) else { throw AppGroupError.engineMismatch }
+        return manifest
+    }
+
+    private func validate(_ dir: URL, version: String, engine: String) throws -> SharedManifest {
+        let manifest = try readManifest(dir, version: version, engine: engine)
         for (path, entry) in manifest.files {
             let fileURL = dir.appendingPathComponent(path)
             guard let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
@@ -208,12 +213,14 @@ final class AppGroupStore {
         }
     }
 
-    func activateVersion(_ version: String, expectedEngine: String) throws {
+    /// Called after the live provider confirms it started from this version.
+    /// The provider already validated the files and can now be updating GEO.
+    func activateRunningVersion(_ version: String, expectedEngine: String) throws {
         guard !version.isEmpty, !version.contains("/"), !version.contains("..") else {
             throw AppGroupError.corruptManifest
         }
         try withResourceLock(LOCK_EX) {
-            _ = try validate(versionURL(version), version: version, engine: expectedEngine)
+            _ = try readManifest(versionURL(version), version: version, engine: expectedEngine)
             try writeActiveVersion(version)
         }
     }

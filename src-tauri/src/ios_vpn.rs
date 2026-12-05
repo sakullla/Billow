@@ -421,9 +421,7 @@ pub(crate) fn apply_rust_tunnel(
     } else {
         HostRequest::new("reload").engine("rust")
     };
-    let result = dispatch(transport, &command)
-        .and_then(|_| confirm_rust_tunnel(transport, version))
-        .and_then(|_| activate_rust_resources(transport, version));
+    let result = dispatch(transport, &command).and_then(|_| activate_rust_resources(transport, version));
     if let Err(error) = result {
         if start {
             let rollback = || {
@@ -431,7 +429,6 @@ pub(crate) fn apply_rust_tunnel(
                 disconnect_tunnel(transport)?;
                 if let Some(previous) = live_version.filter(|version| !version.is_empty()) {
                     dispatch(transport, &HostRequest::new("connect").engine("rust").version(previous))?;
-                    confirm_rust_tunnel(transport, previous)?;
                     activate_rust_resources(transport, previous)?;
                 }
                 Ok::<(), IosVpnError>(())
@@ -446,16 +443,6 @@ pub(crate) fn apply_rust_tunnel(
     let keeping = live_version.into_iter().map(str::to_string).collect();
     let _ = dispatch(transport, &HostRequest::new("prune").keeping(keeping));
     Ok(())
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn confirm_rust_tunnel(transport: &impl HostTransport, version: &str) -> Result<(), IosVpnError> {
-    let active = status(transport, "rust")?;
-    if active.is_some_and(|row| row.running && row.version.as_deref() == Some(version)) {
-        Ok(())
-    } else {
-        Err(IosVpnError::host(format!("Rust Packet Tunnel did not activate resources {version}")))
-    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -649,9 +636,9 @@ mod tests {
                         }
                         Value::Null
                     }
-                    "status" => json!({"engine":"rust","extensionId":"app.rust","running":true,"version":*self.live.borrow()}),
                     "activate" => {
                         assert_eq!(self.live.borrow().as_deref(), version);
+                        if fails && version == Some("new") { return Err(IosVpnError::host("confirmation failed")); }
                         self.active.replace(request.version);
                         Value::Null
                     }
@@ -662,12 +649,13 @@ mod tests {
         }
 
         for (live, force, fail, commands) in [
-            (None, false, None, vec!["prepare", "connect", "status", "activate", "prune"]),
-            (Some("old"), false, None, vec!["prepare", "disconnect", "connect", "status", "activate", "prune"]),
-            (Some("new"), false, None, vec!["prepare", "reload", "status", "activate", "prune"]),
-            (Some("new"), true, None, vec!["prepare", "disconnect", "connect", "status", "activate", "prune"]),
+            (None, false, None, vec!["prepare", "connect", "activate", "prune"]),
+            (Some("old"), false, None, vec!["prepare", "disconnect", "connect", "activate", "prune"]),
+            (Some("new"), false, None, vec!["prepare", "reload", "activate", "prune"]),
+            (Some("new"), true, None, vec!["prepare", "disconnect", "connect", "activate", "prune"]),
             (Some("old"), false, Some("prepare"), vec!["prepare"]),
-            (Some("old"), false, Some("connect"), vec!["prepare", "disconnect", "connect", "disconnect", "connect", "status", "activate"]),
+            (Some("old"), false, Some("connect"), vec!["prepare", "disconnect", "connect", "disconnect", "connect", "activate"]),
+            (Some("old"), false, Some("activate"), vec!["prepare", "disconnect", "connect", "activate", "disconnect", "connect", "activate"]),
         ] {
             let host = SwitchHost {
                 live: RefCell::new(live.map(str::to_owned)),

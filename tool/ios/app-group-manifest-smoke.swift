@@ -89,9 +89,9 @@ enum ManifestSmoke {
         check(candidate.version != next.version, "changed assets get another resource version")
         check((try? store.activeVersion()) == "v1", "preparing a candidate leaves the current resources active")
         _ = try store.validatedResources(candidate.version, expectedEngine: "rust")
-        try store.activateVersion(next.version, expectedEngine: "rust")
+        try store.activateRunningVersion(next.version, expectedEngine: "rust")
         check((try? store.activeVersion()) == next.version, "confirmed candidate becomes active")
-        try store.activateVersion("v1", expectedEngine: "rust")
+        try store.activateRunningVersion("v1", expectedEngine: "rust")
         check((try? store.activeVersion()) == "v1", "previous resources can be restored")
 
         // A missing file is still a named validation failure.

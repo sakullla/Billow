@@ -559,10 +559,14 @@ enum BillowMobileHost {
             case "activate":
                 let engine = try engine(object)
                 let version = try string(object, "version")
-                guard let store = AppGroupStore(groupId: BillowVPNManager.shared.appGroupId) else {
+                let manager = BillowVPNManager.shared
+                guard let live = try await manager.status(of: engine), live.version == version else {
+                    throw BillowVPNError.make(.engineStartFailed, "VPN did not confirm resource version \(version)")
+                }
+                guard let store = AppGroupStore(groupId: manager.appGroupId) else {
                     throw BillowVPNError.make(.resourceInvalid, "App Group unavailable")
                 }
-                try store.activateVersion(version, expectedEngine: engine.rawValue)
+                try store.activateRunningVersion(version, expectedEngine: engine.rawValue)
                 return success([:])
             #endif
 
