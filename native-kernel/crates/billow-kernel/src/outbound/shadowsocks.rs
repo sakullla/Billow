@@ -483,6 +483,11 @@ where
                 Box::new(inner), &option.server, settings, tls, &credentials,
             )).await?)
         }
+        Some(SsPlugin::WebSocket(plugin)) => {
+            Box::pin(super::ss_websocket::connect(
+                Box::new(inner), &option.server, plugin, tls,
+            )).await?
+        }
     };
     connect_cipher(stream, option, target).await
 }

@@ -1047,5 +1047,200 @@
       }
     },
     "limits": "Short macOS CLI experiments. Billow returned to its initial descriptor count with no established TCP carriers after each sampled pause. Warm process RSS remained above its cold start value. Device VPN peak Physical Footprint and longevity require separate measurements."
+  },
+  "shadowsocksWebSocketPlugins": {
+    "platform": "macOS arm64, debug CLI with desktop-tun",
+    "baseCommit": "cd583f944538f38d002c4c0570bb2638fdc79b18",
+    "baselineSha256": "8db1381305fd0935f99425363782ccddde3b965cab24d96e367a8be1ac0ae060",
+    "candidateSha256": "cd5309600399ab0d5afc289430e3f215d626fc021c40f6d6094cdefc62a52ee8",
+    "reference": "Mihomo v1.19.34",
+    "peerRegression": "The pinned Mihomo listener receives TCP and UoT after its WebSocket upgrade server, pinned smux or an independent single-session V2Ray mux peer. Tests cover both mux defaults, both plain WebSocket modes without mux, WSS and SNI with a Host override, path and query handling, WebSocket early data, SIP002 and raw HTTP fast-open. The fast-open fixture waits for application bytes before sending HTTP 101. It also checks native UDP bypass and certificate pin failure before HTTP upgrade.",
+    "idle": {
+      "method": "Five alternating starts per CLI and locally generated profile. Every profile uses MATCH,DIRECT with health checks disabled and no application traffic. Measure with vmmap -summary approximately 0.4 seconds after startup and count established TCP connections with lsof.",
+      "binaryFileBytes": {
+        "before": 115272080,
+        "after": 115407952
+      },
+      "physicalFootprint": {
+        "direct": {
+          "before": [
+            "8977K",
+            "8881K",
+            "8977K",
+            "8833K",
+            "8881K"
+          ],
+          "after": [
+            "8865K",
+            "8865K",
+            "8865K",
+            "8625K",
+            "8801K"
+          ]
+        },
+        "500-plain": {
+          "before": [
+            "11.3M",
+            "11.0M",
+            "11.3M",
+            "11.3M",
+            "11.4M"
+          ],
+          "after": [
+            "11.1M",
+            "11.1M",
+            "11.1M",
+            "11.1M",
+            "11.1M"
+          ]
+        },
+        "500-jls": {
+          "before": [
+            "13.0M",
+            "13.4M",
+            "13.4M",
+            "13.1M",
+            "13.3M"
+          ],
+          "after": [
+            "13.1M",
+            "12.9M",
+            "13.0M",
+            "13.0M",
+            "13.1M"
+          ]
+        },
+        "500-websocket": {
+          "after": [
+            "13.8M",
+            "13.7M",
+            "13.5M",
+            "13.8M",
+            "13.6M"
+          ]
+        }
+      },
+      "establishedTcpAcrossAllSamples": 0,
+      "500-websocketOneMinute": {
+        "secondsAfterStartup": [1, 15, 30, 60],
+        "physicalFootprint": ["13.3M", "13.2M", "13.2M", "13.2M"],
+        "establishedTcp": [0, 0, 0, 0]
+      },
+      "other500NodeProfiles": {
+        "method": "Same five-start method with VLESS REALITY or AnyTLS nodes. Each sample had seven threads and no established TCP connections.",
+        "realityPhysicalFootprint": {
+          "before": ["12.8M", "12.4M", "12.4M", "12.3M", "12.3M"],
+          "after": ["12.5M", "12.5M", "12.5M", "12.5M", "12.4M"]
+        },
+        "anytlsPhysicalFootprint": {
+          "before": ["11.6M", "11.4M", "11.2M", "11.2M", "11.4M"],
+          "after": ["11.1M", "11.2M", "11.3M", "11.4M", "11.3M"]
+        }
+      },
+      "threads": {
+        "direct": {
+          "before": [
+            6
+          ],
+          "after": [
+            6
+          ]
+        },
+        "500-plain": {
+          "before": [
+            7
+          ],
+          "after": [
+            7
+          ]
+        },
+        "500-jls": {
+          "before": [
+            7
+          ],
+          "after": [
+            7
+          ]
+        },
+        "500-websocket": {
+          "after": [
+            7
+          ]
+        }
+      }
+    },
+    "aead2017DownloadAt100msRtt": {
+      "tcpBytes": 33554432,
+      "udpBytes": 1200,
+      "method": "Both clients use their default mux with UoT v2. V2Ray uses WebSocket, Gost uses WSS. Verify every TCP byte, UDP payload and source with origin receipts.",
+      "originTcpSha256": "b5f2515fa59a643fcbba35d84db0e0d2743031448835198187d1d8301a929fb4",
+      "seconds": {
+        "v2ray-billow": [
+          3.404,
+          3.393,
+          3.419
+        ],
+        "v2ray-mihomo": [
+          3.408,
+          3.364,
+          3.402
+        ],
+        "gost-billow": [
+          3.516,
+          3.536,
+          3.562
+        ],
+        "gost-mihomo": [
+          3.513,
+          3.536,
+          3.534
+        ]
+      },
+      "billowIdleAfterOneSecond": {
+        "v2ray-billow": {
+          "rssKiB": 38368,
+          "fds": 16,
+          "carriers": 0
+        },
+        "gost-billow": {
+          "rssKiB": 39968,
+          "fds": 16,
+          "carriers": 0
+        }
+      }
+    },
+    "aead2022ParallelEchoAndUotV1": {
+      "rounds": 6,
+      "tcpStreamsPerRound": 8,
+      "tcpBytesEachWayPerStream": 1048576,
+      "udpBytesPerRound": 1200,
+      "billowIdleEveryThreeRounds": {
+        "v2ray-billow": [
+          {
+            "rssKiB": 40096,
+            "fds": 16,
+            "carriers": 0
+          },
+          {
+            "rssKiB": 40272,
+            "fds": 16,
+            "carriers": 0
+          }
+        ],
+        "gost-billow": [
+          {
+            "rssKiB": 42912,
+            "fds": 16,
+            "carriers": 0
+          },
+          {
+            "rssKiB": 43280,
+            "fds": 16,
+            "carriers": 0
+          }
+        ]
+      }
+    },
+    "limits": "Short loopback client-process measurements. The configured WebSocket settings are shared and no carrier is opened for unselected nodes in these profiles. Configured health checks can use nodes independently of routing selection. This does not measure the iOS VPN extension or its longevity."
   }
 }

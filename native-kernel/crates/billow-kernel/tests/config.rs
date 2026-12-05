@@ -905,6 +905,8 @@ fn unimplemented_protocol_and_option_name_the_field() {
     for (plugin, options, field) in [
         ("obfs", "{}", "plugin-opts.mode"),
         ("obfs", "{mode: websocket}", "plugin-opts.mode"),
+        ("v2ray-plugin", "{mode: quic}", "plugin-opts.mode"),
+        ("gost-plugin", "{mode: websocket, headers: {Host: [invalid]}}", "plugin-opts.headers"),
         ("shadow-tls", "{}", "plugin-opts.host"),
         ("shadow-tls", "{host: cover.test, version: 4}", "plugin-opts.version"),
         ("shadow-tls", "{host: cover.test, fingerprint: bad}", "fingerprint"),

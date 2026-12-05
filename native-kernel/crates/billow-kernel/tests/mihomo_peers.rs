@@ -5370,3 +5370,148 @@ fn smart_udp_ineligible_members_require_an_explicit_fallback_rule_for_direct() {
         kernel.stop().unwrap();
     }
 }
+
+#[ignore = "set KC_MIHOMO_BIN and KC_SS_WEBSOCKET_PEER and run with --ignored"]
+#[test]
+fn shadowsocks_websocket_plugins_carry_tcp_and_udp() {
+    let Some(front) = std::env::var_os("KC_SS_WEBSOCKET_PEER") else {
+        skip(
+            "ss-websocket",
+            "build tool/kernel-compat/peers/ss-websocket and set KC_SS_WEBSOCKET_PEER",
+        );
+        return;
+    };
+    let backend = free_port();
+    let listen = listener(
+        "shadowsocks",
+        backend,
+        &format!(", cipher: aes-256-gcm, password: '{SS_PASSWORD}'"),
+    );
+    with_udp_peer("ss-websocket", &listen, |mihomo, _| {
+        struct Peer(Child);
+        impl Drop for Peer {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let clear = free_port();
+        let secure = free_port();
+        let at = |port| format!("127.0.0.1:{port}");
+        let logfile = mihomo.dir.join("ss-websocket.log");
+        let mut peer = Peer(
+            Command::new(front)
+                .args([at(clear), at(secure), at(backend)])
+                .arg(mihomo.dir.join("cert.pem"))
+                .arg(mihomo.dir.join("key.pem"))
+                .stderr(std::fs::File::create(&logfile).unwrap())
+                .spawn()
+                .expect("start WebSocket peer"),
+        );
+        let log = || std::fs::read_to_string(&logfile).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while [clear, secure]
+            .iter()
+            .any(|port| TcpStream::connect(at(*port)).is_err())
+        {
+            assert!(
+                peer.0.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                "{}",
+                log()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let pin = certificate_pin(&mihomo.dir);
+        let cases = [
+            (clear, "v2ray-plugin", "path: '/v2ray?ed=256&q=alpha'", "path=/v2ray host=bing.com marker=fixture query=q=alpha key=true early=true tls=false"),
+            (secure, "gost-plugin", "path: /gost, host: ignored.test, tls: true", "path=/gost host=localhost marker=fixture query= key=true early=false tls=true"),
+            (secure, "v2ray-plugin", "path: '/plain%20escaped?ed=64&q=x%20y', mux: false, tls: true", "path=/plain%20escaped host=localhost marker=fixture query=q=x+y key=true early=true tls=true"),
+            (clear, "gost-plugin", "path: /plain, mux: false", "path=/plain host=localhost marker=fixture query= key=true early=false tls=false"),
+            (clear, "v2ray-plugin", "path: /raw, mux: false, v2ray-http-upgrade: true", "path=/raw host=localhost marker=fixture query= key=false early=false tls=false"),
+            (secure, "v2ray-plugin", "path: /fast, mux: false, tls: true, v2ray-http-upgrade: true, v2ray-http-upgrade-fast-open: true", "path=/fast host=localhost marker= query= key=false early=false tls=true"),
+        ];
+        let echo = common::bind_loopback();
+        let target = echo.local_addr().unwrap();
+        let echo_task = std::thread::spawn(move || {
+            for _ in 0..cases.len() {
+                let (mut stream, _) = echo.accept().unwrap();
+                std::thread::spawn(move || {
+                    let mut writer = stream.try_clone().unwrap();
+                    let _ = std::io::copy(&mut stream, &mut writer);
+                });
+            }
+        });
+        let payload: Vec<u8> = (0..512 * 1024).map(|index| (index % 251) as u8).collect();
+        let udp = UdpEcho::start();
+        let destination = ([127, 0, 0, 1], udp.port).into();
+        let profile = |port, plugin, options: &str, headers: &str, fingerprint: &str, uot: &str| {
+            format!("  - {{name: p0, type: ss, server: 127.0.0.1, port: {port}, cipher: aes-256-gcm, password: '{SS_PASSWORD}', udp: true{uot}, plugin: {plugin}, plugin-opts: {{mode: websocket, {options}, headers: {{{headers}}}, fingerprint: '{fingerprint}'}}}}\n")
+        };
+        for (index, (port, plugin, options, expected)) in cases.into_iter().enumerate() {
+            let headers = if index == 0 {
+                "X-Test: fixture"
+            } else {
+                "Host: localhost, X-Test: fixture"
+            };
+            let uot = format!(
+                ", udp-over-tcp: true, udp-over-tcp-version: {}",
+                index % 2 + 1
+            );
+            let running = if index == 5 {
+                use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+                let auth = URL_SAFE_NO_PAD.encode(format!("aes-256-gcm:{SS_PASSWORD}"));
+                let plugin = format!("v2ray-plugin;mode=websocket;host=localhost;path=/fast;mux=false;tls;fingerprint={pin};v2ray-http-upgrade;v2ray-http-upgrade-fast-open");
+                let escaped: String = form_urlencoded::byte_serialize(plugin.as_bytes()).collect();
+                start_kernel_with_subscription(&mihomo.dir, &format!("ss://{auth}@127.0.0.1:{port}/?plugin={escaped}&uot=1&udp-over-tcp-version=2#fast\n"))
+            } else {
+                start_kernel(&profile(port, plugin, options, headers, &pin, &uot)).0
+            };
+            xhttp::assert_tcp_echo(running.proxy, target, &payload, || {
+                format!("{options}\n{}\n{}", log(), mihomo.log())
+            });
+            let (_control, relay) = udp_associate(running.proxy);
+            let tag = format!("websocket-udp-{index}");
+            let client = common::bind_loopback_udp();
+            udp_exchange_associations(destination, &[(&client, relay, tag.as_bytes())]);
+            assert!(udp
+                .received()
+                .iter()
+                .any(|received| received == tag.as_bytes()));
+            assert!(log().contains(expected), "{expected}\n{}", log());
+        }
+        assert!(log().contains("smux stream accepted"));
+        assert!(log().contains("v2ray mux stream accepted"));
+        assert!(log().contains("tls sni=localhost"));
+        assert!(log().contains("raw payload received before upgrade confirmation"));
+        echo_task.join().unwrap();
+
+        let (native, _) = start_kernel(&profile(
+            backend,
+            "gost-plugin",
+            "path: /plain",
+            "X-Test: native",
+            &pin,
+            "",
+        ));
+        let (_control, relay) = udp_associate(native.proxy);
+        let client = common::bind_loopback_udp();
+        udp_exchange_associations(
+            destination,
+            &[(&client, relay, b"native UDP bypasses the TCP plugin")],
+        );
+        assert!(!log().contains("marker=native"));
+
+        let (wrong, _) = start_kernel(&profile(
+            secure,
+            "v2ray-plugin",
+            "path: /plain, mux: false, tls: true",
+            "Host: localhost, X-Test: wrong-pin",
+            &"a".repeat(64),
+            "",
+        ));
+        let (status, _) = connect(wrong.proxy, &target.to_string(), b"wrong certificate");
+        assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
+        assert!(!log().contains("marker=wrong-pin"));
+    });
+}

@@ -148,7 +148,7 @@ const valueFor = (key) => {
   if (key === 'name-cert-verify') return 'example.org'
   if (key === 'udp-over-tcp-version') return '2'
   if (key === 'flow') return 'xtls-rprx-vision'
-  if (key === 'plugin') return 'obfs'
+  if (key === 'plugin') return 'kcptun'
   if (key === 'interface-name') return 'eth0'
   if (key === 'routing-mark') return '100'
   if (key === 'client-metadata') return 'm'
@@ -596,6 +596,8 @@ for (const [type, key, base, option] of [
   ['ss', 'udp-over-tcp-version', bases.ss.off, 'udp-over-tcp: true, udp-over-tcp-version: 2'],
   ['ss', 'plugin: obfs/http', bases.ss.off, 'plugin: obfs, plugin-opts: {mode: http, host: cover.test}'],
   ['ss', 'plugin: obfs/tls', bases.ss.off, 'plugin: obfs, plugin-opts: {mode: tls}'],
+  ['ss', 'plugin: v2ray-plugin', bases.ss.off, 'plugin: v2ray-plugin, plugin-opts: {mode: websocket, v2ray-http-upgrade: true, v2ray-http-upgrade-fast-open: true}'],
+  ['ss', 'plugin: gost-plugin', bases.ss.off, 'plugin: gost-plugin, plugin-opts: {mode: websocket, tls: true, host: cover.test}'],
   ['vmess', 'udp', bases.vmess.off, 'udp: true'],
   ['vmess', 'packet-addr', bases.vmess.off, 'udp: true, packet-encoding: packetaddr'],
   ['vmess', 'xudp', bases.vmess.off, 'udp: true, packet-encoding: xudp'],

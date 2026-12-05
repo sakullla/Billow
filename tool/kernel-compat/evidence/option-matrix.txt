@@ -1,7 +1,7 @@
 # Proxy option matrix: no-op forms must load, enabled forms must be rejected.
-# rust: /tmp/billow-strict-option-candidate
+# rust: /tmp/billow-ss-ws-candidate
 # mihomo: /Users/yanggeng/github/Billow/tool/kernel-compat/.cache/baseline/mihomo-a55a9073f9b7
-# no-op cases: 288, implemented cases: 128, enabled cases: 63, problems: 0
+# no-op cases: 288, implemented cases: 130, enabled cases: 63, problems: 0
 # note: client-fingerprint `impl` rows are approximations (closest rustls profile, no uTLS ClientHello); see t30-option-closure.json `approximations_counted_as_residual`.
 # command: node tool/kernel-compat/option-probe.mjs --rust <billow-kernel> --mihomo <mihomo>
 
@@ -364,6 +364,8 @@ impl    ss      udp-over-tcp                 rust=accept mihomo=accept
 impl    ss      udp-over-tcp-version         rust=accept mihomo=accept
 impl    ss      plugin: obfs/http            rust=accept mihomo=accept
 impl    ss      plugin: obfs/tls             rust=accept mihomo=accept
+impl    ss      plugin: v2ray-plugin         rust=accept mihomo=accept
+impl    ss      plugin: gost-plugin          rust=accept mihomo=accept
 impl    vmess   udp                          rust=accept mihomo=accept
 impl    vmess   packet-addr                  rust=accept mihomo=accept
 impl    vmess   xudp                         rust=accept mihomo=accept

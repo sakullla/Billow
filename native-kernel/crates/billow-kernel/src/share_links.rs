@@ -514,7 +514,7 @@ fn parse_ss(rest: &str) -> Result<Mapping, String> {
                         let val = v.trim();
                         if matches!(
                             key,
-                            "tls" | "mux" | "skip-cert-verify" | "v2ray-http-upgrade"
+                            "tls" | "mux" | "skip-cert-verify" | "v2ray-http-upgrade" | "v2ray-http-upgrade-fast-open"
                         ) || normalized == "restls" && key == "force-tls12" {
                             match val.to_ascii_lowercase().as_str() {
                                 "1" | "true" | "yes" => set_bool(&mut opts, key, true),
@@ -530,7 +530,7 @@ fn parse_ss(rest: &str) -> Result<Mapping, String> {
                         } else {
                             set_str(&mut opts, key, val);
                         }
-                    } else if matches!(kv, "tls" | "mux" | "skip-cert-verify")
+                    } else if matches!(kv, "tls" | "mux" | "skip-cert-verify" | "v2ray-http-upgrade" | "v2ray-http-upgrade-fast-open")
                         || normalized == "restls" && kv == "force-tls12"
                     {
                         set_bool(&mut opts, kv, true);
@@ -1045,7 +1045,7 @@ fn json_u16(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Opti
         .filter(|&p| p > 0)
 }
 
-fn percent_decode(input: &str) -> String {
+pub(crate) fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

@@ -293,6 +293,22 @@ pub(crate) enum SsPlugin {
         username: Secret,
         password: Secret,
     },
+    WebSocket(std::sync::Arc<SsWebSocket>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SsWebSocket {
+    pub host: String,
+    pub ws: WsSettings,
+    pub tls: Option<TlsSettings>,
+    pub mux: SsWebSocketMux,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SsWebSocketMux {
+    Disabled,
+    V2ray,
+    Gost,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3578,6 +3594,8 @@ fn parse_shadowsocks(entry: &mut Entry<'_>) -> Result<ShadowsocksOutbound, Confi
     let plugin = entry.string("plugin")?;
     let plugin = match plugin.as_deref() {
         Some("obfs") => Some(Box::new(parse_ss_obfs(entry)?)),
+        Some("v2ray-plugin") => Some(Box::new(parse_ss_websocket(entry, SsWebSocketMux::V2ray)?)),
+        Some("gost-plugin") => Some(Box::new(parse_ss_websocket(entry, SsWebSocketMux::Gost)?)),
         Some("shadow-tls") => Some(Box::new(parse_ss_shadow_tls(entry)?)),
         Some("restls") => Some(Box::new(parse_ss_restls(entry)?)),
         Some("jls") => Some(Box::new(parse_ss_jls(entry)?)),
@@ -3639,6 +3657,136 @@ fn parse_ss_obfs(entry: &mut Entry<'_>) -> Result<SsPlugin, ConfigError> {
         "tls" => Err(entry.invalid("option 'plugin-opts.host' exceeds 256 bytes for simple-obfs TLS")),
         _ => Err(entry.invalid("option 'plugin-opts.mode' must be http or tls")),
     }
+}
+
+fn parse_ss_websocket(
+    entry: &mut Entry<'_>,
+    default_mux: SsWebSocketMux,
+) -> Result<SsPlugin, ConfigError> {
+    const KEY: &str = "plugin-opts";
+    let block = entry
+        .block(KEY)?
+        .ok_or_else(|| entry.invalid("plugin requires 'plugin-opts.mode'"))?;
+    if block_string(entry, KEY, block, "mode")? != "websocket" {
+        return Err(entry.invalid("option 'plugin-opts.mode' must be websocket"));
+    }
+    let host = match block.get("host") {
+        None | Some(serde_yaml::Value::Null) => "bing.com".into(),
+        _ => block_string(entry, KEY, block, "host")?,
+    };
+    if host
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(entry.invalid("option 'plugin-opts.host' contains whitespace or control bytes"));
+    }
+    let headers = match block.get("headers") {
+        None | Some(serde_yaml::Value::Null) => Vec::new(),
+        Some(serde_yaml::Value::Mapping(headers)) => headers
+            .iter()
+            .map(|(name, value)| {
+                let valid = name.as_str().zip(value.as_str()).filter(|(name, value)| {
+                    http::HeaderName::from_bytes(name.as_bytes()).is_ok()
+                        && http::HeaderValue::from_str(value).is_ok()
+                });
+                valid
+                    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                    .ok_or_else(|| {
+                        entry
+                            .invalid("option 'plugin-opts.headers' must contain valid HTTP headers")
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        _ => return Err(entry.invalid("option 'plugin-opts.headers' must be a mapping")),
+    };
+    let mux = match block.get("mux") {
+        None | Some(serde_yaml::Value::Null) => default_mux,
+        _ if block_bool(entry, KEY, block, "mux")? => default_mux,
+        _ => SsWebSocketMux::Disabled,
+    };
+    let path = block_string(entry, KEY, block, "path")?;
+    let path = path.split_once('#').map_or(path.as_str(), |(path, _)| path);
+    let absolute;
+    let path = if path.contains("://") {
+        absolute = path
+            .parse::<http::Uri>()
+            .map_err(|_| entry.invalid("option 'plugin-opts.path' has an invalid URL"))?;
+        absolute
+            .path_and_query()
+            .map_or("/", http::uri::PathAndQuery::as_str)
+    } else {
+        path
+    };
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    let decoded = crate::share_links::percent_decode(path);
+    let mut path = crate::outbound::http_mask::escape_path(&decoded);
+    if query
+        .bytes()
+        .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    {
+        return Err(
+            entry.invalid("option 'plugin-opts.path' contains an unescaped query character")
+        );
+    }
+    let mut early = 0;
+    let mut parameters = form_urlencoded::parse(query.as_bytes()).collect::<Vec<_>>();
+    if let Some(limit) = parameters
+        .iter()
+        .find(|(key, _)| key == "ed")
+        .and_then(|(_, value)| value.parse::<i64>().ok())
+    {
+        early = u64::try_from(limit).unwrap_or_default();
+        parameters.retain(|(key, _)| key != "ed");
+        if !parameters.is_empty() {
+            parameters.sort_by(|a, b| a.0.cmp(&b.0));
+            path.push('?');
+            path.push_str(
+                &form_urlencoded::Serializer::new(String::new())
+                    .extend_pairs(parameters)
+                    .finish(),
+            );
+        }
+    } else if !query.is_empty() {
+        path.push('?');
+        path.push_str(query);
+    }
+    let is_v2ray = default_mux == SsWebSocketMux::V2ray;
+    let ws = WsSettings {
+        path,
+        headers,
+        max_early_data: early,
+        early_data_header_name: (early != 0).then(|| "Sec-WebSocket-Protocol".into()),
+        v2ray_http_upgrade: is_v2ray && block_bool(entry, KEY, block, "v2ray-http-upgrade")?,
+        v2ray_http_upgrade_fast_open: is_v2ray
+            && block_bool(entry, KEY, block, "v2ray-http-upgrade-fast-open")?,
+    };
+    let tls = if block_bool(entry, KEY, block, "tls")? {
+        let mut settings = Entry {
+            mapping: block,
+            index: entry.index,
+            name: entry.name.clone(),
+            kind: "ss plugin-opts".into(),
+            used: Default::default(),
+        };
+        let mut tls = settings.tls_settings(false, false, true)?;
+        tls.ech = settings.ech_options()?;
+        tls.alpn = vec!["http/1.1".into()];
+        tls.sni = Some(
+            ws.headers
+                .iter()
+                .find(|(name, value)| name.eq_ignore_ascii_case("host") && !value.is_empty())
+                .map_or_else(|| host.clone(), |(_, value)| value.clone()),
+        );
+        Some(tls)
+    } else {
+        None
+    };
+    Ok(SsPlugin::WebSocket(std::sync::Arc::new(SsWebSocket {
+        host,
+        ws,
+        tls,
+        mux,
+    })))
 }
 
 fn parse_ss_shadow_tls(entry: &mut Entry<'_>) -> Result<SsPlugin, ConfigError> {

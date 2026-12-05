@@ -259,6 +259,19 @@ Two checked-in files describe what the Rust kernel does with the pinned version:
     tool/kernel-compat/peer-tests.sh vless_xhttp_http3 --nocapture
   ```
 
+  The Shadowsocks WebSocket front uses the pinned Mihomo WebSocket server and
+  smux library, plus a single-session Mux.Cool peer. It forwards the resulting
+  stream to the pinned Shadowsocks listener. Its HTTP fast-open case confirms
+  the upgrade only after receiving the first application byte.
+
+  ```sh
+  root=$(pwd)
+  go -C tool/kernel-compat/.cache/source/tree-v1.19.34 build -mod=readonly \
+    -o /tmp/billow-ss-websocket-peer "$root/tool/kernel-compat/peers/ss-websocket/main.go"
+  KC_SS_WEBSOCKET_PEER=/tmp/billow-ss-websocket-peer \
+    tool/kernel-compat/peer-tests.sh shadowsocks_websocket_plugins --nocapture
+  ```
+
   T10 added TUIC v5 and Hysteria2 to the same pinned-Mihomo matrix (their
   listeners are UDP-only, so the readiness check waits for the process instead
   of a TCP connect), plus Hysteria v1 against a controlled `quinn` server in

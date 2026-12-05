@@ -670,6 +670,8 @@
         "udp-over-tcp",
         "udp-over-tcp-version: 1|2",
         "plugin: obfs (HTTP and TLS modes, optional host defaults to bing.com)",
+        "plugin: v2ray-plugin or gost-plugin (WebSocket/WSS, path, headers, TLS verification and DNS/inline ECH options, default mux on)",
+        "v2ray-plugin URL ed, v2ray-http-upgrade and v2ray-http-upgrade-fast-open; gost-plugin URL ed and smux v1",
         "plugin: shadow-tls versions 1–3",
         "shadow-tls plugin-opts (host, password, version, alpn and TLS certificate identity)",
         "plugin: restls (TLS 1.2 and TLS 1.3, including TLS 1.2 ticket resumption)",
@@ -677,11 +679,12 @@
         "plugin: jls (host, username, password and ALPN)",
         "client-fingerprint with plugin: shadow-tls, restls or jls (rustls approximation)"
       ],
-      "udp": "AEAD 2017 and 2022 datagrams require udp: true. udp-over-tcp selects sing UoT (v1 by default, optional v2). Ordinary SOCKS5 UDP routing shares one stream for destinations using the same selected Shadowsocks outbound. A single SOCKS5 dialer hop can carry native UDP. Simple-obfs, ShadowTLS, ResTLS and JLS apply to TCP and UDP-over-TCP. Native UDP datagrams use the same Shadowsocks packet codec as an outbound without a plugin.",
+      "udp": "AEAD 2017 and 2022 datagrams require udp: true. udp-over-tcp selects sing UoT (v1 by default, optional v2). Ordinary SOCKS5 UDP routing shares one stream for destinations using the same selected Shadowsocks outbound. A single SOCKS5 dialer hop can carry native UDP. Simple-obfs, v2ray-plugin, gost-plugin, ShadowTLS, ResTLS and JLS apply to TCP and UDP-over-TCP. Native UDP datagrams use the same Shadowsocks packet codec as an outbound without a plugin.",
       "cipherNamedRejections": "Unsupported methods are rejected by name, including stream ciphers, none, extra AEADs, Shadowsocks 2022 ChaCha8 and AES-CCM.",
       "notImplemented": [
         "ResTLS force-tls12: true, legacy cover cipher suites outside the Rustls provider",
-        "plugin: v2ray-plugin, gost-plugin, kcptun"
+        "plugin: kcptun",
+        "WebSocket plugin WSS with an explicitly empty TLS name and no Host header"
       ],
       "evidence": [
         "tests/protocols.rs::shadowsocks_aes_128_gcm_wrong_password_fails_authentication",
@@ -692,6 +695,7 @@
         "tests/protocols.rs::shadowsocks_udp_datagram_roundtrip_and_tamper_detection",
         "tests/protocols.rs::shadowsocks_udp_datagrams_are_forwarded_with_the_peers_aead",
         "tests/mihomo_peers.rs::shadowsocks_outbound_reaches_the_receiving_side_through_mihomo",
+        "tests/mihomo_peers.rs::shadowsocks_websocket_plugins_carry_tcp_and_udp",
         "tool/kernel-compat/evidence/2026-12-05-stream-security.json",
         "tests/mihomo_peers.rs::shadowsocks_udp_reaches_the_receiving_side_through_mihomo",
         "tests/mihomo_peers.rs::shadowsocks_udp_wrong_password_never_reaches_the_echo",

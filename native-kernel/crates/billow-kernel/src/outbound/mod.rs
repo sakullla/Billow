@@ -47,6 +47,7 @@ pub mod snell_v6;
 mod snell_v6_profile;
 pub mod socks5;
 pub mod smux;
+mod ss_websocket;
 pub mod sudoku;
 pub mod ssh;
 pub mod ssr;

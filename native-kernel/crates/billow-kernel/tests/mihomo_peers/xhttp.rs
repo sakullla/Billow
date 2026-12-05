@@ -246,7 +246,7 @@ fn vless_xhttp_modes_reach_mihomo_with_tcp_and_udp() {
         let payload = (0..(131 * 1024))
             .map(|i| ((i * 43 + index) % 251) as u8)
             .collect::<Vec<_>>();
-        assert_xhttp_bulk(running.proxy, target, &payload, || {
+        assert_tcp_echo(running.proxy, target, &payload, || {
             format!("{mode} {fields}\n{}", mihomo.log())
         });
 
@@ -431,7 +431,7 @@ fn vless_xhttp_http3_reaches_pinned_peer() {
             "  - {{name: p0, type: vless, server: 127.0.0.1, port: {peer_port}, uuid: {UUID}, udp: true, tls: true, skip-cert-verify: true, alpn: ['{up}']{chain}, network: xhttp, xhttp-opts: {{mode: {mode}, {request_options}, host: xhttp.local, sc-max-each-post-bytes: 16384, sc-min-posts-interval-ms: 1{pool}{download}}}}}\n  - {{name: relay, type: socks5, server: 127.0.0.1, port: {hop}, udp: true}}\nproxy-groups:\n  - {{name: routed, type: select, proxies: [relay]}}\n"
         );
         let (running, _) = start_kernel(&proxies);
-        assert_xhttp_bulk(running.proxy, target, &payload, || {
+        assert_tcp_echo(running.proxy, target, &payload, || {
             format!("{mode} {up}/{down}\n{}\n{}", log(), mihomo.log())
         });
 
@@ -597,7 +597,7 @@ fn vless_xhttp_http3_reaches_pinned_peer() {
         );
         let (running, _) = start_kernel(&proxies);
         if up_request.starts_with("ResTLS") {
-            assert_xhttp_bulk(running.proxy, target, &payload, &log);
+            assert_tcp_echo(running.proxy, target, &payload, &log);
         } else {
             close_gracefully(xmux_connect(
                 running.proxy,
@@ -628,11 +628,11 @@ fn vless_xhttp_http3_reaches_pinned_peer() {
         "  - {{name: p0, type: vless, server: 127.0.0.1, port: {reality_port}, uuid: {UUID}, tls: true, servername: cover.test, alpn: [h2], network: xhttp, {reality}, xhttp-opts: {{mode: auto, host: xhttp.local, path: '/data path', reuse-settings: {{}}}}}}\n"
     );
     let (running, _) = start_kernel(&proxies);
-    assert_xhttp_bulk(running.proxy, target, &payload, &log);
+    assert_tcp_echo(running.proxy, target, &payload, &log);
     echo.join().unwrap();
 }
 
-fn assert_xhttp_bulk(
+pub(super) fn assert_tcp_echo(
     proxy: SocketAddr,
     target: SocketAddr,
     payload: &[u8],

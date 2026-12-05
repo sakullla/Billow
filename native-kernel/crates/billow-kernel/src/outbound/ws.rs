@@ -17,7 +17,7 @@
 
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{ready, Context, Poll};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use rand::RngCore;
@@ -71,15 +71,7 @@ pub(super) async fn connect_with_prefix<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let limit = usize::try_from(options.max_early_data).unwrap_or(usize::MAX);
-    let sent = prefix.len().min(limit);
-    let early = (sent > 0).then(|| {
-        let name = options
-            .early_data_header_name
-            .as_deref()
-            .filter(|name| !name.is_empty());
-        (name, URL_SAFE_NO_PAD.encode(&prefix[..sent]))
-    });
+    let (early, prefix) = early_data(options, prefix);
     let mode = if options.v2ray_http_upgrade {
         UpgradeMode::Raw {
             fast_open: options.v2ray_http_upgrade_fast_open,
@@ -94,9 +86,25 @@ where
         &options.headers,
         mode,
         early,
-        &prefix[sent..],
+        prefix,
     )
     .await
+}
+
+fn early_data<'a, 'b>(
+    options: &'a WsSettings,
+    prefix: &'b [u8],
+) -> (Option<(Option<&'a str>, String)>, &'b [u8]) {
+    let limit = usize::try_from(options.max_early_data).unwrap_or(usize::MAX);
+    let sent = prefix.len().min(limit);
+    let encoded = (sent > 0).then(|| {
+        let name = options
+            .early_data_header_name
+            .as_deref()
+            .filter(|name| !name.is_empty());
+        (name, URL_SAFE_NO_PAD.encode(&prefix[..sent]))
+    });
+    (encoded, &prefix[sent..])
 }
 
 async fn upgrade<S>(
@@ -111,58 +119,13 @@ async fn upgrade<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    // A `headers` entry named Host overrides the TLS/SNI-derived value, as in
-    // the pinned client. The upgrade owns the other protocol headers.
-    let host = headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("host"))
-        .map(|(_, value)| value.as_str())
-        .unwrap_or(host_header);
-    let mut key = String::new();
-    let mut request = String::from("GET ");
-    if let Some((None, encoded)) = &early {
-        let (path, query) = path.split_once('?').unwrap_or((path, ""));
-        request.push_str(path);
-        request.push_str(encoded);
-        if !query.is_empty() {
-            request.push('?');
-            request.push_str(query);
-        }
-    } else {
-        request.push_str(path);
-    }
-    request.push_str(&format!(
-        " HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-    ));
-    if matches!(mode, UpgradeMode::Framed) {
-        let mut key_bytes = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut key_bytes);
-        key = super::base64(&key_bytes);
-        request.push_str(&format!(
-            "Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
-        ));
-    }
-    for (name, value) in headers {
-        if name.eq_ignore_ascii_case("host")
-            || name.eq_ignore_ascii_case("upgrade")
-            || name.eq_ignore_ascii_case("connection")
-            || name.eq_ignore_ascii_case("sec-websocket-key")
-            || name.eq_ignore_ascii_case("sec-websocket-version")
-            || name.eq_ignore_ascii_case("sec-websocket-protocol")
-            || early
-                .as_ref()
-                .and_then(|(name, _)| *name)
-                .is_some_and(|early_name| name.eq_ignore_ascii_case(early_name))
-        {
-            continue;
-        }
-        request.push_str(&format!("{name}: {value}\r\n"));
-    }
-    if let Some((Some(name), encoded)) = early {
-        request.push_str(&format!("{name}: {encoded}\r\n"));
-    }
-    request.push_str("\r\n");
-    let mut request = request.into_bytes();
+    let (mut request, key) = request_bytes(
+        host_header,
+        path,
+        headers,
+        matches!(mode, UpgradeMode::Framed),
+        early,
+    );
     let prefix = if matches!(mode, UpgradeMode::Raw { fast_open: true }) {
         request.extend_from_slice(prefix);
         &[]
@@ -207,7 +170,102 @@ where
             break scan + offset + 4;
         }
     };
-    let text = String::from_utf8_lossy(&head[..head_end]);
+    let framed = matches!(mode, UpgradeMode::Framed);
+    validate_upgrade(&head[..head_end], framed.then_some(key.as_str()))?;
+    if !framed {
+        if !prefix.is_empty() {
+            stream.write_all(prefix).await?;
+            stream.flush().await?;
+        }
+        return Ok(Tunnel::Raw(stream));
+    }
+    let raw = if head_end < head.len() {
+        head.split_off(head_end)
+    } else {
+        Vec::new()
+    };
+    let mut stream = WebSocketStream {
+        inner: stream,
+        raw,
+        read_buf: Vec::new(),
+        read_pos: 0,
+        fragment: Vec::new(),
+        pending_write: Vec::new(),
+        write_pos: 0,
+        pending_len: 0,
+        control: Vec::new(),
+        control_pos: 0,
+        closed: false,
+    };
+    if !prefix.is_empty() {
+        stream.write_all(prefix).await?;
+        stream.flush().await?;
+    }
+    Ok(Tunnel::Framed(stream))
+}
+
+fn request_bytes(
+    host_header: &str,
+    path: &str,
+    headers: &[(String, String)],
+    framed: bool,
+    early: Option<(Option<&str>, String)>,
+) -> (Vec<u8>, String) {
+    // A `headers` entry named Host overrides the TLS/SNI-derived value, as in
+    // the pinned client. The upgrade owns the other protocol headers.
+    let host = headers
+        .iter()
+        .find(|(name, value)| name.eq_ignore_ascii_case("host") && !value.is_empty())
+        .map(|(_, value)| value.as_str())
+        .unwrap_or(host_header);
+    let mut key = String::new();
+    let mut request = String::from("GET ");
+    if let Some((None, encoded)) = &early {
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
+        request.push_str(path);
+        request.push_str(encoded);
+        if !query.is_empty() {
+            request.push('?');
+            request.push_str(query);
+        }
+    } else {
+        request.push_str(path);
+    }
+    request.push_str(&format!(
+        " HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    ));
+    if framed {
+        let mut key_bytes = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut key_bytes);
+        key = super::base64(&key_bytes);
+        request.push_str(&format!(
+            "Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+        ));
+    }
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("host")
+            || name.eq_ignore_ascii_case("upgrade")
+            || name.eq_ignore_ascii_case("connection")
+            || name.eq_ignore_ascii_case("sec-websocket-key")
+            || name.eq_ignore_ascii_case("sec-websocket-version")
+            || early
+                .as_ref()
+                .and_then(|(name, _)| *name)
+                .is_some_and(|early_name| name.eq_ignore_ascii_case(early_name))
+        {
+            continue;
+        }
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if let Some((Some(name), encoded)) = early {
+        request.push_str(&format!("{name}: {encoded}\r\n"));
+    }
+    request.push_str("\r\n");
+    (request.into_bytes(), key)
+}
+
+fn validate_upgrade(head: &[u8], key: Option<&str>) -> io::Result<()> {
+    let text = String::from_utf8_lossy(head);
     let mut lines = text.split('\n').map(|l| l.trim_end_matches('\r'));
     let status = lines.next().unwrap_or_default();
     let code = status
@@ -235,7 +293,7 @@ where
             }
         }
     }
-    if matches!(mode, UpgradeMode::Raw { .. }) {
+    let Some(key) = key else {
         // The pinned server answers a key-less upgrade with the same header
         // pair and then treats the stream as raw bytes.
         if !upgrade
@@ -250,12 +308,8 @@ where
                 "v2ray HTTP upgrade: response is not a websocket upgrade",
             ));
         }
-        if !prefix.is_empty() {
-            stream.write_all(prefix).await?;
-            stream.flush().await?;
-        }
-        return Ok(Tunnel::Raw(stream));
-    }
+        return Ok(());
+    };
     let expected = base64_sha1(format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes());
     if accept.as_deref() != Some(expected.as_str()) {
         return Err(io::Error::new(
@@ -263,29 +317,134 @@ where
             "WebSocket upgrade: bad Sec-WebSocket-Accept",
         ));
     }
-    let raw = if head_end < head.len() {
-        head.split_off(head_end)
-    } else {
-        Vec::new()
-    };
-    let mut stream = WebSocketStream {
-        inner: stream,
-        raw,
-        read_buf: Vec::new(),
-        read_pos: 0,
-        fragment: Vec::new(),
-        pending_write: Vec::new(),
-        write_pos: 0,
-        pending_len: 0,
-        control: Vec::new(),
-        control_pos: 0,
-        closed: false,
-    };
-    if !prefix.is_empty() {
-        stream.write_all(prefix).await?;
-        stream.flush().await?;
+    Ok(())
+}
+
+/// Open the transport used by the Shadowsocks plugins. With HTTP fast-open,
+/// only the read half waits for the server to confirm the upgrade.
+pub(super) async fn connect_plugin(
+    mut stream: super::BoxStream,
+    host: &str,
+    options: &WsSettings,
+    prefix: &[u8],
+) -> io::Result<super::BoxStream> {
+    if !(options.v2ray_http_upgrade && options.v2ray_http_upgrade_fast_open) {
+        return Ok(Box::new(
+            connect_with_prefix(stream, host, options, prefix).await?,
+        ));
     }
-    Ok(Tunnel::Framed(stream))
+    let (early, remaining) = early_data(options, prefix);
+    let (mut request, _) = request_bytes(host, &options.path, &options.headers, false, early);
+    request.extend_from_slice(remaining);
+    stream.write_all(&request).await?;
+    stream.flush().await?;
+    Ok(Box::new(FastOpen {
+        inner: stream,
+        response: FastOpenRead::Header(Vec::new()),
+    }))
+}
+
+enum FastOpenRead {
+    Header(Vec<u8>),
+    Buffered { bytes: Vec<u8>, offset: usize },
+    Raw,
+    Failed,
+}
+
+struct FastOpen {
+    inner: super::BoxStream,
+    response: FastOpenRead,
+}
+
+impl AsyncRead for FastOpen {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let this = self.get_mut();
+        loop {
+            match &mut this.response {
+                FastOpenRead::Raw => return Pin::new(&mut this.inner).poll_read(cx, buf),
+                FastOpenRead::Failed => {
+                    return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()))
+                }
+                FastOpenRead::Buffered { bytes, offset } => {
+                    let count = (bytes.len() - *offset).min(buf.remaining());
+                    buf.put_slice(&bytes[*offset..*offset + count]);
+                    *offset += count;
+                    if *offset == bytes.len() {
+                        this.response = FastOpenRead::Raw;
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                FastOpenRead::Header(head) => {
+                    let allowed = (MAX_HEAD_BYTES - head.len()).min(512);
+                    if allowed == 0 {
+                        this.response = FastOpenRead::Failed;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "WebSocket response head too large",
+                        )));
+                    }
+                    let mut scratch = [0; 512];
+                    let mut read = ReadBuf::new(&mut scratch[..allowed]);
+                    ready!(Pin::new(&mut this.inner).poll_read(cx, &mut read))?;
+                    if read.filled().is_empty() {
+                        this.response = FastOpenRead::Failed;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "WebSocket upgrade closed without a response",
+                        )));
+                    }
+                    let scan = head.len().saturating_sub(3);
+                    head.extend_from_slice(read.filled());
+                    if let Some(end) = head[scan..]
+                        .windows(4)
+                        .position(|bytes| bytes == b"\r\n\r\n")
+                    {
+                        let offset = scan + end + 4;
+                        if let Err(error) = validate_upgrade(&head[..offset], None) {
+                            this.response = FastOpenRead::Failed;
+                            return Poll::Ready(Err(error));
+                        }
+                        this.response = if offset < head.len() {
+                            FastOpenRead::Buffered {
+                                bytes: std::mem::take(head),
+                                offset,
+                            }
+                        } else {
+                            FastOpenRead::Raw
+                        };
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for FastOpen {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if matches!(self.response, FastOpenRead::Failed) {
+            return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+        }
+        Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 /// The transport a `network: ws` dial ends up with.
