@@ -668,7 +668,7 @@ impl ControlCore {
     }
 
     /// Validate `yaml` against the live generation and build a replacement.
-    fn build_reload(&self, loaded: &LoadedConfig) -> Result<PreparedReload, StartError> {
+    fn build_reload(&self, loaded: LoadedConfig) -> Result<PreparedReload, StartError> {
         let (current, handle, stop) = {
             let _guard = self.reload_lock.lock().unwrap_or_else(|error| error.into_inner());
             let handle = self.runtime_handle.lock().unwrap_or_else(|error| error.into_inner()).clone()
@@ -689,7 +689,8 @@ impl ControlCore {
         let base_providers = current.providers.clone();
         let base_cache_revision = base_providers.lock_commits().revision;
         let (next, _, caches) = build_runtime(
-            loaded,
+            Arc::new(loaded.config),
+            loaded.warnings,
             &self.geodata_dir,
             &self.base_dir,
             self.limits,
@@ -1022,7 +1023,7 @@ impl ControlCore {
     pub fn reload(self: &Arc<Self>, yaml: &str) -> Result<Vec<String>, StartError> {
         let loaded = crate::config::load_profile_config(yaml, "<reload>")?;
         let warnings = loaded.warnings.clone();
-        let next = self.build_reload(&loaded)?;
+        let next = self.build_reload(loaded)?;
         self.install_reload(next)?;
         Ok(warnings)
     }
@@ -1088,7 +1089,8 @@ impl Kernel {
         limits: Limits,
     ) -> Result<(), StartError> {
         build_runtime(
-            loaded,
+            Arc::new(loaded.config.clone()),
+            loaded.warnings.clone(),
             &geodata_dir,
             &base_dir,
             limits,
@@ -1116,7 +1118,8 @@ impl Kernel {
         let runtime_handle = supervisor_runtime.handle().clone();
         let (scheduler_stop, scheduler_rx) = watch::channel(false);
         let built = build_runtime(
-            loaded,
+            Arc::new(loaded.config.clone()),
+            loaded.warnings.clone(),
             &geodata_dir,
             &base_dir,
             limits,
@@ -1486,7 +1489,8 @@ impl Drop for Kernel {
 /// rules) without binding a listener. The initial start and a reload share it,
 /// so a rejected reload cannot leave a half-built generation behind.
 fn build_runtime(
-    loaded: &LoadedConfig,
+    config: Arc<Config>,
+    mut warnings: Vec<String>,
     geodata_dir: &Option<PathBuf>,
     base_dir: &PathBuf,
     limits: Limits,
@@ -1495,8 +1499,6 @@ fn build_runtime(
     downloads: Option<StartupDownloads<'_>>,
 ) -> Result<(Arc<RuntimeSnapshot>, Vec<String>, ReloadCaches), StartError> {
     validate_limits(&limits)?;
-    let config = Arc::new(loaded.config.clone());
-    let mut warnings = loaded.warnings.clone();
     // The configuration's own anchors are part of the kernel instance: they
     // are installed before the listener exists, so no dial can run without
     // them, and a second kernel in this process cannot inherit the first one's
@@ -1513,7 +1515,7 @@ fn build_runtime(
         let downloads = downloads.as_ref().ok_or("provider route is not running")?;
         let route = provisional.get_or_init(|| {
             let (bootstrap, _, caches) = build_runtime(
-                loaded, geodata_dir, base_dir, limits, options, Preparation::Bootstrap, None,
+                config.clone(), Vec::new(), geodata_dir, base_dir, limits, options, Preparation::Bootstrap, None,
             ).map_err(|error| error.to_string())?;
             if let Some(previous) = downloads.previous {
                 bootstrap.groups.inherit_selections(previous);
@@ -1646,6 +1648,9 @@ fn build_runtime(
         geo_update,
         inbound_admission: Arc::new(RwLock::new(config.inbound_admission.clone())),
         sniffing: Arc::new(AtomicBool::new(config.sniffer.enabled)),
+        auth: InboundAuth {
+            users: config.inbound_users.clone(),
+        },
         config,
         mode,
         process_mode,
@@ -1655,9 +1660,6 @@ fn build_runtime(
         tls,
         dns,
         hosts,
-        auth: InboundAuth {
-            users: loaded.config.inbound_users.clone(),
-        },
     });
     Ok((snapshot, warnings, caches))
 }
