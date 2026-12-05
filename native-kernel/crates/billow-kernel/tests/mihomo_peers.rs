@@ -367,17 +367,19 @@ fn start_kernel(proxies: &str) -> (Running, String) {
 }
 
 fn start_kernel_with_limits(proxies: &str, limits: Limits) -> (Running, String) {
-    let port = free_port();
-    let yaml =
-        format!("mixed-port: {port}\nlog-level: warn\nproxies:\n{proxies}rules:\n  - 'MATCH,p0'\n");
-    let (kernel, _) = Kernel::start_from_yaml(&yaml, None, limits).expect("kernel starts");
+    let yaml = format!("log-level: warn\nproxies:\n{proxies}rules:\n  - 'MATCH,p0'\n");
+    let mut loaded = billow_kernel::load_profile_config(&yaml, "peer fixture").unwrap();
+    // Bind the mixed TCP/UDP port in the kernel instead of handing over a
+    // number that other fixtures can claim after the reservation is released.
+    loaded.config.override_mixed_port(0);
+    let (kernel, _) = Kernel::start_with_yaml(&loaded, None, limits).expect("kernel starts");
     let proxy = kernel.listen_addr();
     (
         Running {
             kernel: Some(kernel),
             proxy,
         },
-        yaml,
+        format!("mixed-port: {}\n{yaml}", proxy.port()),
     )
 }
 

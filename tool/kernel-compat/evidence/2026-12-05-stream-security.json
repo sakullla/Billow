@@ -908,6 +908,15 @@
         "b3b81adeb372e559d9872ed0d9edc2fd822d183f73717abd819bda82572843a3"
       ]
     },
-    "limits": "Old-window 32 MiB timestamps were captured with debug logging. The 8 MiB old/new runs and both new-window runs used reduced logging. With 64 KiB POSTs, a 32 MiB packet-up round trip exceeded the 35-second socket timeout on both engines. These short desktop runs verify socket and descriptor return to the measured idle baseline on Billow. iOS peak Physical Footprint and longevity remain open."
+    "pausedReaders": {
+      "method": "Four waves of eight concurrent 4 MiB downloads with readers paused for three seconds, plus one addressed 1,200-byte UDP exchange per wave. HTTP/2 download reuse is limited to one carrier. The delay bridge's listen backlog was raised to 128 after its default backlog dropped concurrent dials.",
+      "verifiedTcpDownloads": 32,
+      "tcpPayloadSha256": "54b0c379020cacae1842a4183c85548b6c25e59808b194d64e9cd837cd67ac17",
+      "pausedRssKiB": [43840, 44800, 45104, 45104],
+      "pausedCarriersPerWave": 1,
+      "before": {"rssKiB": 32560, "fds": 16, "carriers": 0},
+      "after33SecondsIdle": {"rssKiB": 45104, "fds": 16, "carriers": 0}
+    },
+    "limits": "Old-window 32 MiB timestamps were captured with debug logging. The 8 MiB old/new runs and both new-window runs used reduced logging. With 64 KiB POSTs, a 32 MiB packet-up round trip exceeded the 35-second socket timeout on both engines. The short desktop tests verify socket and descriptor return to baseline on Billow. RSS in the paused-reader test remained above its cold-start baseline after the sockets closed. iOS peak Physical Footprint and longevity remain open."
   }
 }

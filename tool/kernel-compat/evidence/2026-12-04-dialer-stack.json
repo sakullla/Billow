@@ -20,5 +20,12 @@
     "defaultWorkerStack": "The pinned peer case passed with exact replies for both datagrams."
   },
   "regression": "tests/mihomo_peers.rs::socks5_udp_uses_an_anytls_dialer_group",
-  "measurement": "Stack-frame sizes come from the arm64 Debug binary function prologues. They are individual frame sizes."
+  "measurement": "Stack-frame sizes come from the arm64 Debug binary function prologues. They are individual frame sizes.",
+  "vmessMkcpOverAnytls": {
+    "base": "f68e24e0a66a1133651cba837f039e80d0fb9a76",
+    "scenario": "The pinned VMess/mKCP case opens SOCKS5 UDP through an AnyTLS dialer. macOS arm64 Debug, Rust 1.98.1, default kernel worker stack.",
+    "before": "Both the full peer suite and a separate VMess/mKCP run aborted. The macOS crash reports show the stack guard firing in webpki certificate parsing, under the AnyTLS TLS handshake and nested UDP dial. An older build also aborted in connect_via_hops on the same AnyTLS path.",
+    "change": "Box the plain TLS handshake and chained transport dial futures at the AnyTLS boundary to reduce inline state in the nested dial. Keep the default worker stack.",
+    "regression": "tests/mihomo_peers.rs::vmess_over_mkcp_reaches_the_receiving_side_through_mihomo. The exact previously aborting case now completes with its TCP and UDP payload checks. The AnyTLS library and TCP/UoT protocol tests also pass."
+  }
 }

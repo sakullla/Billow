@@ -781,7 +781,7 @@ async fn start_session(
 ) -> Result<Arc<Session>, DialError> {
     let mut stream: BoxStream = match &option.security {
         crate::proxies::TlsSecurity::None => Box::new(
-            tls::wrap_stream(stream, &option.server, &option.tls_settings, tls)
+            Box::pin(tls::wrap_stream(stream, &option.server, &option.tls_settings, tls))
                 .await
                 .map_err(|e| handshake("anytls tls", e))?,
         ),
@@ -903,7 +903,12 @@ async fn dial_pooled_stream(
         let server = stream.peer_addr().map_err(|e| handshake("anytls", e))?;
         (Box::new(stream), server, DialSetup::Fresh)
     } else {
-        let stream = super::udp::server_stream(&option.server, option.port, via, timeout, tls).await?;
+        // A UDP relay can already be several handshakes deep when it opens
+        // this hop. Keep the nested transport future out of the dial frame.
+        let stream = Box::pin(super::udp::server_stream(
+            &option.server, option.port, via, timeout, tls,
+        ))
+        .await?;
         (stream, super::peer_of(via[0]), DialSetup::Unknown)
     };
     let session = start_session(option, tls, stream, server, reuse).await?;
