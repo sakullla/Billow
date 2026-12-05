@@ -930,13 +930,14 @@ mod tests {
         let yaml = format!(
             "mixed-port: 17892\n\
              rule-providers:\n  ads:\n    type: file\n    behavior: domain\n    format: mrs\n    path: '{}'\n  other:\n    type: file\n    behavior: domain\n    format: mrs\n    path: '{}'\n  one:\n    type: file\n    behavior: domain\n    path: one/rules.yaml\n  two:\n    type: file\n    behavior: domain\n    path: two/rules.yaml\n\
-             proxy-providers:\n  local:\n    type: file\n    path: '{}'\n\
+             proxy-providers:\n  local:\n    type: file\n    path: '{}'\n  cloud:\n    type: http\n    url: https://example.test/proxies.yaml\n    path: seed.yaml\n\
              rules:\n  - RULE-SET,ads,DIRECT\n  - MATCH,DIRECT\n",
             outside.join("ads.mrs").display(),
             outside.join("other/ads.mrs").display(),
             outside.join("proxies.yaml").display()
         );
         std::fs::write(outside.join("proxies.yaml"), b"proxies: []\n").unwrap();
+        std::fs::write(home.join("seed.yaml"), b"proxies: []\n").unwrap();
         let staged = stage_apple_config(&home, &yaml).unwrap();
         let value: serde_yaml::Value = serde_yaml::from_str(&staged.yaml).unwrap();
         let first = Path::new(value["rule-providers"]["ads"]["path"].as_str().unwrap());
@@ -951,6 +952,13 @@ mod tests {
         assert_eq!(value["rule-providers"]["two"]["path"].as_str(), Some("two/rules.yaml"));
         let proxies = value["proxy-providers"]["local"]["path"].as_str().unwrap();
         assert_eq!(std::fs::read(home.join(proxies)).unwrap(), b"proxies: []\n");
+        let cache = Path::new(value["proxy-providers"]["cloud"]["path"].as_str().unwrap());
+        assert!(cache.starts_with(".billow-http-provider-caches"));
+        assert_eq!(std::fs::read(home.join(cache)).unwrap(), b"proxies: []\n");
+        std::fs::write(home.join(cache), b"updated cache").unwrap();
+        stage_apple_config(&home, &yaml).unwrap();
+        assert_eq!(std::fs::read(home.join(cache)).unwrap(), b"updated cache");
+        assert_eq!(std::fs::read(home.join("seed.yaml")).unwrap(), b"proxies: []\n");
         let _ = std::fs::remove_dir_all(&root);
     }
 

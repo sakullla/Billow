@@ -2245,7 +2245,7 @@ mod http_cache_tests {
 }
 
 #[cfg(feature = "device-vpn")]
-pub(crate) use cache_io::copy_provider_file;
+pub(crate) use cache_io::{copy_provider_file, seed_provider_cache};
 
 // The host also compiles provider_cache.rs for cache path lookup.
 mod cache_io {
@@ -2355,11 +2355,28 @@ mod cache_io {
 
     #[cfg(feature = "device-vpn")]
     pub(crate) fn copy_provider_file(source: &Path, destination: &Path) -> io::Result<()> {
+        let temporary = stage_provider_copy(source, destination)?;
+        fs::rename(&temporary.0, destination)
+    }
+
+    #[cfg(feature = "device-vpn")]
+    pub(crate) fn seed_provider_cache(source: &Path, destination: &Path) -> io::Result<()> {
+        if destination.is_file() {
+            return Ok(());
+        }
+        let temporary = stage_provider_copy(source, destination)?;
+        match fs::hard_link(&temporary.0, destination) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && destination.is_file() => Ok(()),
+            result => result,
+        }
+    }
+
+    #[cfg(feature = "device-vpn")]
+    fn stage_provider_copy(source: &Path, destination: &Path) -> io::Result<TemporaryCache> {
         let mut source = fs::File::open(source)?;
         let (temporary, mut output) = TemporaryCache::create(destination)?;
         io::copy(&mut source, &mut output)?;
-        drop(output);
-        fs::rename(&temporary.0, destination)
+        Ok(temporary)
     }
 
     /// Downloaded bytes staged beside their destination. Rejected candidates can

@@ -28,7 +28,7 @@ pub struct Staged {
 
 /// Stages `yaml` into `home/config.rust.yaml` and returns both the in-memory
 /// text and the file path the tunnel reloads from.
-pub fn stage_config(home: &Path, yaml: &str, store_fake_ip_default: bool) -> Result<Staged, String> {
+pub fn stage_config(home: &Path, yaml: &str, is_apple_tunnel: bool) -> Result<Staged, String> {
     let mut value = parse_config_document(yaml.as_bytes())
         .map_err(|error| format!("device-staging: config.yaml is not YAML: {error}"))?;
     let mapping = value
@@ -40,7 +40,7 @@ pub fn stage_config(home: &Path, yaml: &str, store_fake_ip_default: bool) -> Res
             "tun.enable was removed for the Rust engine: the device tunnel owns the TUN"
         );
     }
-    if store_fake_ip_default && mapping.get("dns").is_some_and(|dns| {
+    if is_apple_tunnel && mapping.get("dns").is_some_and(|dns| {
         dns.get("enable").and_then(serde_yaml::Value::as_bool) == Some(true)
             && dns.get("enhanced-mode").and_then(serde_yaml::Value::as_str) == Some("fake-ip")
     }) {
@@ -80,10 +80,21 @@ pub fn stage_config(home: &Path, yaml: &str, store_fake_ip_default: bool) -> Res
             let relative = if let Some(local) = canonical_home.as_ref().and_then(|root| file.strip_prefix(root).ok()) {
                 // The original name can determine a provider's format even
                 // when the in-directory source is a symbolic link.
-                source.strip_prefix(home).ok()
+                let relative = source.strip_prefix(home).ok()
                     .filter(|path| path.components().all(|component| matches!(component, Component::Normal(_))))
-                    .unwrap_or(local)
-                    .to_path_buf()
+                    .unwrap_or(local);
+                // Packet Tunnel validates the host's files again on restart.
+                // Downloads must update a writable cache beside those files.
+                if is_apple_tunnel && entry.get("type").and_then(serde_yaml::Value::as_str) == Some("http") {
+                    let Some(name) = relative.file_name() else { continue };
+                    let cache_id = Sha256::digest(relative.as_os_str().as_encoded_bytes());
+                    let cache = PathBuf::from(".billow-http-provider-caches").join(format!("{cache_id:x}")).join(name);
+                    crate::provider::seed_provider_cache(&file, &home.join(&cache))
+                        .map_err(|error| format!("device-staging: seed {}: {error}", source.display()))?;
+                    cache
+                } else {
+                    relative.to_path_buf()
+                }
             } else {
                 let Some(name) = source.file_name() else { continue };
                 let source_id = Sha256::digest(file.as_os_str().as_encoded_bytes());
