@@ -303,7 +303,7 @@
     },
     "wrongPassword": "HTTP 502 with zero payloads reaching the test origins. The existing combined AnyTLS peer test also checks zero origin TCP connections.",
     "regressions": "338 native unit tests, 66 config tests, 12 AnyTLS pinned-peer tests, and the existing REALITY peer matrix passed on macOS. iOS arm64 ios-vpn compiled.",
-    "remaining": "ResTLS TLS 1.2 (including resumption), VMess mKCP, and peer verification for HTTP and H2 remain open. See shadowsocksResTls for the next plugin and split XHTTP checks. Browser ClientHello fingerprints remain approximations."
+    "remaining": "Peer verification for HTTP and H2 remains open. See shadowsocksResTls and resTls12 for later plugin, split XHTTP, and TLS 1.2 results. Browser ClientHello fingerprints remain approximations."
   },
   "shadowsocksResTls": {
     "sourceBase": "9f2efba2918c3992a2bb6a4d2f2e0ec63a6e001c",
@@ -398,5 +398,156 @@
       "streamUpPairs": 3,
       "packetUpPairs": 3
     }
+  },
+  "resTls12": {
+    "sourceBase": "c6ce0b2900c3c95b4dd2b1da3f33f130fa56122c",
+    "reference": "Mihomo v1.19.34, restls-client-go v0.1.9, and a threaded OpenSSL TLS 1.2 cover.",
+    "referenceSource": "https://pkg.go.dev/github.com/metacubex/restls-client-go@v0.1.9",
+    "build": "macOS arm64 debug CLI",
+    "binarySha256": {
+      "billow": "ceb335c4e945d67e9a76de354d9924581c4d51227791099e42529cda70a4316b",
+      "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
+    },
+    "mechanism": "Authenticate the client key share for the selected TLS 1.2 group and bind ticket resumption to the offered RFC 5077 ticket. Rustls validates the cover certificate and Finished. The first proxied client record binds the resumed ClientFinished. The per-outbound cache retains one authenticated ticket and leaves a fresh handshake available if the cover rejects it.",
+    "shadowsocksExactEcho": {
+      "tcpBytes": 1048576,
+      "udpBytes": 1200,
+      "udpMode": "UoT v2",
+      "trials": {
+        "X25519": {
+          "exactPairs": 4,
+          "fullHandshakes": 2,
+          "resumedHandshakes": 6
+        },
+        "prime256v1": {
+          "exactPairs": 4,
+          "fullHandshakes": 2,
+          "resumedHandshakes": 6
+        },
+        "secp384r1": {
+          "exactPairs": 4,
+          "fullHandshakes": 2,
+          "resumedHandshakes": 6
+        },
+        "chacha": {
+          "exactPairs": 4,
+          "fullHandshakes": 2,
+          "resumedHandshakes": 6
+        },
+        "2022": {
+          "exactPairs": 4,
+          "fullHandshakes": 2,
+          "resumedHandshakes": 6
+        }
+      },
+      "withoutTickets": {
+        "exactPairs": 4,
+        "fullHandshakes": 8,
+        "resumedHandshakes": 0
+      },
+      "ticketKeyRotation": {
+        "exactPairs": 5,
+        "coverHandshakeCountAfterRotation": 6,
+        "resumedAfterRotation": 4
+      }
+    },
+    "otherNativeTransports": {
+      "method": "Use a sizing-only script in both directions. The IPv6 origin checks input digests and clients check byte-for-byte TCP and addressed UDP replies.",
+      "exactPairsPerTransport": {
+        "anytls-tcp": 3,
+        "trojan-tcp": 3,
+        "trojan-grpc": 3,
+        "trojan-ws": 3,
+        "vless-tcp": 3,
+        "vless-grpc": 3,
+        "vless-ws": 3,
+        "vless-xhttp": 3,
+        "vmess-tcp": 3,
+        "vmess-grpc": 3,
+        "vmess-ws": 3,
+        "vmess-mekya": 3
+      }
+    },
+    "download": {
+      "tcpBytes": 33554432,
+      "udpBytes": 1200,
+      "delayPerDirectionMs": 50,
+      "completeTrialsPerClient": 3,
+      "billowSeconds": [
+        3.63,
+        3.516,
+        3.498
+      ],
+      "mihomoSeconds": [
+        3.616,
+        3.479,
+        3.47
+      ],
+      "tcpSha256": "b5f2515fa59a643fcbba35d84db0e0d2743031448835198187d1d8301a929fb4"
+    },
+    "eightStreamWaves": {
+      "workload": "Eight simultaneous 1 MiB TCP echoes and one 1,200-byte UoT echo per wave.",
+      "completeWavesPerClient": 48,
+      "billowBefore": {
+        "rssKiB": 32160,
+        "fds": 16,
+        "carriers": 0
+      },
+      "billowIdleSamples": [
+        {
+          "wave": 6,
+          "rssKiB": 42480,
+          "fds": 16,
+          "carriers": 0
+        },
+        {
+          "wave": 12,
+          "rssKiB": 42784,
+          "fds": 16,
+          "carriers": 0
+        },
+        {
+          "wave": 18,
+          "rssKiB": 42800,
+          "fds": 16,
+          "carriers": 0
+        },
+        {
+          "wave": 24,
+          "rssKiB": 38880,
+          "fds": 16,
+          "carriers": 0
+        },
+        {
+          "wave": 30,
+          "rssKiB": 39056,
+          "fds": 16,
+          "carriers": 0
+        },
+        {
+          "wave": 36,
+          "rssKiB": 39072,
+          "fds": 16,
+          "carriers": 0
+        },
+        {
+          "wave": 42,
+          "rssKiB": 39088,
+          "fds": 16,
+          "carriers": 0
+        },
+        {
+          "wave": 48,
+          "rssKiB": 38896,
+          "fds": 16,
+          "carriers": 0
+        }
+      ],
+      "priorCandidateRun": "An earlier run of the same binary alongside other fixtures completed seven waves, then two dials ended with handshake EOF. The 48-wave retest completed for both clients. The cause of those initial closes remains open.",
+      "limits": "Short macOS debug workload. Descriptor and carrier counts returned to baseline at every measured pause. Device longevity, peak Physical Footprint and general failure rate remain unverified."
+    },
+    "negative": "Wrong ResTLS password and a TLS 1.3 cover with version-hint: tls12 return HTTP 502, and the origins receive zero payloads.",
+    "regression": "338 unit tests, 66 config tests and 19 Mihomo peer regressions with device-vpn, including a server-observed TLS 1.2 ticket resumption and the existing TLS 1.3, REALITY and VMess mKCP paths.",
+    "remaining": "force-tls12: true and legacy cover cipher suites outside the Rustls provider. Separate TLS 1.2 XHTTP download endpoints and HTTP/H2 still need peer verification. Mihomo and Billow reject ResTLS with VMess mKCP during configuration."
   }
 }

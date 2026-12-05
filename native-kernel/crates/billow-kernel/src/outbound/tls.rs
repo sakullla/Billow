@@ -460,6 +460,18 @@ pub(super) fn restls_client_config(
     client_config_with_provider(settings, tls, &settings.alpn, Versions::Tls13Only, true, false, None, provider)
 }
 
+pub(super) fn restls_tls12_config(
+    settings: &TlsSettings,
+    tls: &ClientTls,
+) -> io::Result<Arc<ClientConfig>> {
+    let mut provider = provider_for(settings.client_fingerprint.as_deref());
+    super::jls::record_x25519(Arc::make_mut(&mut provider));
+    super::restls::tls12_groups(Arc::make_mut(&mut provider));
+    // Keep TLS 1.3's compatibility session ID in the ClientHello. The
+    // ResTLS handshake checks that the cover selects the configured TLS 1.2.
+    client_config_with_provider(settings, tls, &settings.alpn, Versions::Any, true, false, None, provider)
+}
+
 /// TLS client configuration for a QUIC handshake: QUIC requires TLS 1.3 and a
 /// non-empty ALPN list, and `disable-sni` (TUIC) turns SNI off while keeping the
 /// certificate name for verification.

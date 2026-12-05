@@ -2661,14 +2661,14 @@
           "udp-over-tcp-version: 1|2",
           "plugin: shadow-tls versions 1–3",
           "shadow-tls plugin-opts (host, password, version, alpn and TLS certificate identity)",
-          "plugin: restls (TLS 1.3)",
+          "plugin: restls (TLS 1.2 and TLS 1.3, including TLS 1.2 ticket resumption)",
           "restls plugin-opts (host, password, version-hint, restls-script, certificate pin or name, skip-cert-verify)",
           "client-fingerprint with plugin: shadow-tls or restls (rustls approximation)"
         ],
         "udp": "AEAD 2017 and 2022 datagrams require udp: true. udp-over-tcp selects sing UoT (v1 by default, optional v2). Ordinary SOCKS5 UDP routing shares one stream for destinations using the same selected Shadowsocks outbound. A single SOCKS5 dialer hop can carry native UDP. ShadowTLS and ResTLS apply to TCP and UDP-over-TCP. Native UDP datagrams use the same Shadowsocks packet codec as an outbound without a plugin.",
         "cipherNamedRejections": "Unsupported methods are rejected by name, including stream ciphers, none, extra AEADs, Shadowsocks 2022 ChaCha8 and AES-CCM.",
         "notImplemented": [
-          "ResTLS TLS 1.2 (version-hint: tls12 or force-tls12: true)",
+          "ResTLS force-tls12: true, legacy cover cipher suites outside the Rustls provider",
           "plugins other than shadow-tls and restls"
         ],
         "evidence": [
@@ -3809,14 +3809,14 @@
           "grpc-opts (grpc-service-name, grpc-user-agent, ping-interval, max-connections, min-streams, max-streams)",
           "http-opts (method, path, headers)",
           "h2-opts (host, path)",
-          "restls-opts (TLS 1.3, TCP, WebSocket, gRPC and Mekya)"
+          "restls-opts (TLS 1.2 and TLS 1.3, TCP, WebSocket, gRPC and Mekya)"
         ],
         "tcp": "TCP allows the client to send application data before the VMess response header arrives. Rust authenticates the response header on first read, including headers split across transport reads. global-padding and authenticated-length work separately and together for AES-GCM and ChaCha20-Poly1305. Both options are inactive with cipher none, matching the pinned client. The mKCP release-client comparison also covers both options with and without REALITY.",
         "udp": "implemented: `command 2` UDP with one record per datagram, plus packet-addr (magic destination) and XUDP (mux frames); plain `command 2` opens one association per destination (pinned packet conn), and the server connection uses the selected `dialer-proxy` chain (UDP carrier for mKCP, TCP carrier for the stream transports); tested against the pinned vmess listener",
         "notImplemented": [
           "alterId > 0",
           "reality-opts with WebSocket, TLSMirror, or certificate pins, name verification or client certificates",
-          "restls-opts version-hint: tls12, ResTLS over mKCP, and peer verification for ResTLS over HTTP and H2",
+          "peer verification for ResTLS over HTTP and H2",
           "ech-opts with REALITY, ShadowTLS or JLS"
         ],
         "evidence": [
@@ -3861,7 +3861,7 @@
           "tool/kernel-compat/evidence/2026-12-05-reality-hybrid.json"
         ],
         "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name).",
-        "reason": " `network: mkcp`/`kcp` uses KCP over UDP, seed AES-128-GCM or FNV-1a auth and all six camouflage headers. Both application TCP and UDP require a UDP-capable next hop, with bounded carrier queues and no direct fallback. The pinned-peer regression exercises SOCKS5 UDP, a UDP-disabled group, association refusal, host TUN and mKCP with AnyTLS in both hop orders. Selective ACKs accelerate retransmission of older sent segments at most once per transmission in the shared KCP worker. The worker stages application writes in a 64 KiB pipe behind the configured send window. VMess applies backpressure when its preceding record is still pending. The shared KCP receive window advances as applications read and uses the configured read-buffer (2 MiB by default). It retains contiguous data for the reader after the worker exits. `network: mekya` runs KCP on Tokio with independent receive polls, upload requests and bounded packet queues. Application writes and carrier packets wake the KCP task, and its timer handles retransmission. After an upload, bounded supplemental receive polls use spare stream capacity on cached HTTP/2 carriers; the ordinary lanes retain room to run. Cleartext uses HTTP/2. TLS honors an explicit ALPN list, defaults to h2 and http/1.1, and re-evaluates the version on redial within the same KCP session. Per-outbound h2-pool-size controls physical HTTP/2 slots shared by TCP and UDP sessions on the same resolved dialer-proxy chain. The slots open on demand and expire after 30 seconds of idle time, checked every five seconds. The HTTP/1.1 lanes reuse connections while the peer keeps them open. Redials preserve the session's resolved proxy hops, authentication, and socket and DNS policy. ShadowTLS carriers use HTTP/2 prior knowledge, and JLS uses the negotiated ALPN on each new carrier. Uploads aggregate without splitting KCP bundles. The pinned-peer comparison covers large TCP echoes, short sessions and UDP, including Reality. `tlsmirror-opts` provides the pinned carrier-TLS + hidden AES-GCM record layer (primary-key; TLS 1.3; padding/enrollment/traffic-generation extras stay named)."
+        "reason": " `network: mkcp`/`kcp` uses KCP over UDP, seed AES-128-GCM or FNV-1a auth and all six camouflage headers. Both application TCP and UDP require a UDP-capable next hop, with bounded carrier queues and no direct fallback. The pinned adapter and Billow reject mKCP with ResTLS, ShadowTLS, and JLS. The pinned-peer regression exercises SOCKS5 UDP, a UDP-disabled group, association refusal, host TUN and mKCP with AnyTLS in both hop orders. Selective ACKs accelerate retransmission of older sent segments at most once per transmission in the shared KCP worker. The worker stages application writes in a 64 KiB pipe behind the configured send window. VMess applies backpressure when its preceding record is still pending. The shared KCP receive window advances as applications read and uses the configured read-buffer (2 MiB by default). It retains contiguous data for the reader after the worker exits. `network: mekya` runs KCP on Tokio with independent receive polls, upload requests and bounded packet queues. Application writes and carrier packets wake the KCP task, and its timer handles retransmission. After an upload, bounded supplemental receive polls use spare stream capacity on cached HTTP/2 carriers; the ordinary lanes retain room to run. Cleartext uses HTTP/2. TLS honors an explicit ALPN list, defaults to h2 and http/1.1, and re-evaluates the version on redial within the same KCP session. Per-outbound h2-pool-size controls physical HTTP/2 slots shared by TCP and UDP sessions on the same resolved dialer-proxy chain. The slots open on demand and expire after 30 seconds of idle time, checked every five seconds. The HTTP/1.1 lanes reuse connections while the peer keeps them open. Redials preserve the session's resolved proxy hops, authentication, and socket and DNS policy. ShadowTLS carriers use HTTP/2 prior knowledge, and JLS uses the negotiated ALPN on each new carrier. Uploads aggregate without splitting KCP bundles. The pinned-peer comparison covers large TCP echoes, short sessions and UDP, including Reality. `tlsmirror-opts` provides the pinned carrier-TLS + hidden AES-GCM record layer (primary-key; TLS 1.3; padding/enrollment/traffic-generation extras stay named)."
       }
     },
     {
@@ -4517,12 +4517,12 @@
           "shadow-tls-opts versions 1, 2 and 3 and jls-opts (TCP, WebSocket, HTTP, H2, gRPC, or XHTTP HTTP/1.1 and HTTP/2 with TLS)",
           "xhttp-opts.download-settings.shadow-tls-opts and jls-opts (inherit, override or disable independently)",
           "xhttp-opts.download-settings (separate HTTP/1.1, HTTP/2 or HTTP/3 connection with path, host, headers, server, port and ordinary TLS overrides)",
-          "restls-opts (TLS 1.3, TCP, WebSocket, gRPC and XHTTP stream-one, stream-up and packet-up over HTTP/1.1 and HTTP/2)"
+          "restls-opts (TLS 1.2 and TLS 1.3 for TCP, WebSocket, gRPC and XHTTP stream-one; TLS 1.3 split XHTTP over HTTP/1.1 and HTTP/2)"
         ],
         "udp": "implemented: `udp: true` uses XUDP by default (pinned `NewVless`), `packet-encoding: packetaddr|packet` selects packet-addr framing; tested against the pinned vless listener (XUDP and packet-addr)",
         "notImplemented": [
           "reality-opts with WebSocket, or certificate pins, name verification or client certificates",
-          "restls-opts version-hint: tls12; peer verification remains open for HTTP, H2 and an independent ResTLS download endpoint or password in XHTTP",
+          "ResTLS peer verification remains open for HTTP, H2, split XHTTP over TLS 1.2, and an independent ResTLS download endpoint or password in XHTTP",
           "flow: xtls-rprx-vision with transports other than TCP, UDP packet-addr, ShadowTLS, or JLS",
           "ech-opts with REALITY, ShadowTLS or JLS"
         ],
@@ -5032,13 +5032,13 @@
           "ws-opts.path ?ed=",
           "ws-opts.v2ray-http-upgrade-fast-open",
           "grpc-opts (grpc-service-name, grpc-user-agent, ping-interval, max-connections, min-streams, max-streams)",
-          "restls-opts (TLS 1.3, TCP, WebSocket and gRPC)"
+          "restls-opts (TLS 1.2 and TLS 1.3, TCP, WebSocket and gRPC)"
         ],
         "udp": "implemented: command 3 over TLS with `addr|length|CRLF|payload` frames; the server connection is established through the `dialer-proxy` chain exactly like TCP (one socks5 hop)",
         "ssOptsCipherNamedRejections": "Pinned `core.PickCipher` accepts 21 method names for `ss-opts.method`: the five implemented AEADs, `chacha8-ietf-poly1305`, `xchacha8-ietf-poly1305`, `aes-128/192/256-ccm`, the ten shadowstream ciphers and the `DUMMY` passthrough. The other 16 are rejected by name: chacha8-ietf-poly1305, xchacha8-ietf-poly1305, aes-128/192/256-ccm, shadowstream (aes-128/192/256-ctr, aes-128/192/256-cfb, rc4-md5, chacha20-ietf, xchacha20, chacha20) and `DUMMY` (case-insensitive). `core.PickCipher` also rejects rabbit128-poly1305, aes-128/256-gcm-siv, aegis-128l, aegis-256, aez-384, deoxys-ii-256-128, lea-128/192/256-gcm, ascon128 and ascon128a (`mihomo -t` reports `cipher not supported` for each), as well as `none` and the six 2022-blake3-* methods; this kernel rejects those too. The full value matrix is in evidence/t28-option-parity.{md,json}.",
         "notImplemented": [
           "reality-opts with WebSocket, or certificate pins, name verification or client certificates",
-          "restls-opts version-hint: tls12 and default-script reliability on Trojan TCP (also reproduced with the pinned client)",
+          "ResTLS default-script reliability on Trojan TCP (also reproduced with the pinned client)",
           "ech-opts with ShadowTLS or JLS",
           "network: grpc with ShadowTLS or JLS"
         ],
@@ -7693,11 +7693,10 @@
           "shadow-tls-opts version 2 (password; the pinned default)",
           "shadow-tls-opts version 3 (password)",
           "ech-opts",
-          "restls-opts (TLS 1.3, including configured record scripts and UoT)"
+          "restls-opts (TLS 1.2 and TLS 1.3, including configured record scripts and UoT)"
         ],
         "udp": "`udp: true` opens an unconnected UoT v2 stream through the TCP dialer-proxy chain. Each frame carries its own address. Ordinary SOCKS5 UDP routing shares a stream for destinations using the same selected outbound, and the idle-session pool follows the configured reuse options.",
         "notImplemented": [
-          "restls-opts version-hint: tls12",
           "ech-opts with ShadowTLS, JLS or ResTLS",
           "peer padding rules exceeding one TLS record for authentication or 65,542 encoded padding bytes for a session write"
         ],
@@ -7731,7 +7730,7 @@
           "tool/kernel-performance/evidence/2026-12-05-anytls-reuse-recovery.json"
         ],
         "notes": "Idle sessions are pooled per outbound and dialer route. Reuse selects the newest carrier by creation order, matching transport/anytls/session/client.go. disable-reuse closes the carrier when its stream ends. The periodic sweep uses min-idle-session and idle-session-timeout, and a closed carrier removes itself from the pool even at the minimum count. Intervals and timeouts at or below 5 seconds normalise to 30 seconds. A v2 peer has 3 seconds to acknowledge a stream on a reused carrier. If the caller drops the stream before acknowledgement, the carrier is retired immediately. Peer FIN ends the logical stream, preserves buffered data for the reader, and leaves the carrier available for reuse without a reciprocal FIN. The settings frame carries client-metadata and the padding scheme digest. Authentication and early session writes use the default scheme or the last valid update received from that peer. The configured outbound shares updates with reused and fresh carriers. SOCKS5 UDP uses one addressed UoT association per selected outbound and sends the source address in each reply. BasicOption stream socket settings and the selected dialer-proxy apply when establishing the connection. The share-link importer accepts hpkp certificate pins, disable-reuse and client-metadata. Pinned Mihomo v1.19.34 does not declare reality-opts for AnyTLS.",
-        "security": "AnyTLS with an explicit REALITY requirement is rejected in YAML and share links. JLS seals the TLS handshake randoms. ShadowTLS v1 uses TLS 1.2 then returns the raw stream. ShadowTLS v2 hashes the received handshake and authenticates the transition in the first application record. ShadowTLS v3 authenticates the ClientHello session ID and chains HMAC tags on application records. ResTLS uses TLS 1.3 for the cover handshake, then authenticates its application records and applies its configured response script. The pinned AnyTLS listener verifies these modes."
+        "security": "AnyTLS with an explicit REALITY requirement is rejected in YAML and share links. JLS seals the TLS handshake randoms. ShadowTLS v1 uses TLS 1.2 then returns the raw stream. ShadowTLS v2 hashes the received handshake and authenticates the transition in the first application record. ShadowTLS v3 authenticates the ClientHello session ID and chains HMAC tags on application records. ResTLS uses TLS 1.2 or TLS 1.3 for the cover handshake, then authenticates its application records and applies its configured response script. The pinned AnyTLS listener verifies these modes."
       }
     },
     {

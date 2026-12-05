@@ -1,5 +1,6 @@
-//! ResTLS over a TLS 1.3 cover connection, interoperable with the pinned
-//! Mihomo carrier. Rustls validates the TLS transcript and cover identity.
+//! ResTLS over a TLS cover connection. Rustls validates the TLS transcript
+//! and cover identity before the authenticated application records start.
+mod legacy;
 mod script;
 
 use std::future::Future as _;
@@ -15,16 +16,20 @@ use tokio::sync::{oneshot, watch};
 use zeroize::Zeroizing;
 
 use super::{BoxStream, jls, tls};
-use crate::proxies::TlsSettings;
+use crate::proxies::{RestlsSettings, TlsSettings};
 
+pub(crate) use legacy::Tls12;
+pub(super) use legacy::tls12_groups;
 pub(crate) use script::Script;
 
 const HEADER: usize = 5;
 const HANDSHAKE: u8 = 22;
+const CHANGE_CIPHER: u8 = 20;
 const DATA: u8 = 23;
 const ALERT: u8 = 21;
 const AUTH: usize = 8;
-const BODY: usize = HEADER + AUTH + 4;
+const OVERHEAD: usize = AUTH + 4;
+const NONCE: usize = 8;
 const LIMIT: usize = 16_384;
 const PIPE_CAPACITY: usize = 32 * 1024;
 const SERVER: &[u8] = b"server-to-client";
@@ -112,8 +117,7 @@ pub(super) async fn connect(
     server: &str,
     settings: &TlsSettings,
     tls: &tls::ClientTls,
-    password: &str,
-    script: &Script,
+    security: &RestlsSettings,
 ) -> io::Result<BoxStream> {
     let host = settings.sni.as_deref().unwrap_or(server);
     let name = if host.is_empty() {
@@ -134,8 +138,11 @@ pub(super) async fn connect(
     };
     let key = Arc::new(Zeroizing::new(blake3::derive_key(
         "restls-traffic-key",
-        password.as_bytes(),
+        security.password.expose().as_bytes(),
     )));
+    if let Some(legacy) = &security.tls12 {
+        return Box::pin(legacy.connect(stream, settings, tls, name, key, &security.script)).await;
+    }
     let config = tls::restls_client_config(settings, tls)?;
     let (mut connection, greeting) =
         jls::tcp_client_with_session_id(&config, name, |hello, _, id| sign_hello(hello, &key, id))
@@ -202,29 +209,43 @@ pub(super) async fn connect(
         &random,
         SERVER,
         encrypted_from_server.saturating_sub(expected),
+        false,
     );
-    let outgoing = Direction::new(key, &random, CLIENT, 0);
+    let outgoing = Direction::new(key, &random, CLIENT, 0, false);
     Ok(Box::new(start(
         stream,
         connection,
         incoming,
         outgoing,
         finished,
-        script.clone(),
+        security.script.clone(),
     )))
 }
 
 struct Direction {
     seed: blake3::Hasher,
     next: u64,
+    explicit_nonce: bool,
 }
 
 impl Direction {
-    fn new(key: Key, random: &[u8; 32], direction: &[u8], next: u64) -> Self {
+    fn new(key: Key, random: &[u8; 32], direction: &[u8], next: u64, explicit_nonce: bool) -> Self {
         let mut seed = blake3::Hasher::new_keyed(&key);
         seed.update(random);
         seed.update(direction);
-        Self { seed, next }
+        Self {
+            seed,
+            next,
+            explicit_nonce,
+        }
+    }
+
+    fn header(&self) -> usize {
+        HEADER + if self.explicit_nonce { NONCE } else { 0 }
+    }
+
+    fn max_data(&self) -> usize {
+        LIMIT + HEADER - self.header() - OVERHEAD
     }
 
     fn hash(&self) -> blake3::Hasher {
@@ -234,32 +255,38 @@ impl Direction {
     }
 
     fn decode(&self, record: &mut [u8]) -> io::Result<Option<(usize, u8)>> {
-        if record.len() < BODY || record[..3] != [DATA, 3, 3] {
+        let header = self.header();
+        let fields = header + AUTH;
+        let body = header + OVERHEAD;
+        if record.len() < body || record[..3] != [DATA, 3, 3] {
+            return Ok(None);
+        }
+        if self.explicit_nonce && record[HEADER..header] != (self.next + 1).to_be_bytes() {
             return Ok(None);
         }
         let base = self.hash();
         let mut auth = base.clone();
-        auth.update(&record[..HEADER]);
-        auth.update(&record[HEADER + AUTH..]);
-        if !bool::from(auth.finalize().as_bytes()[..AUTH].ct_eq(&record[HEADER..HEADER + AUTH])) {
+        auth.update(&record[..header]);
+        auth.update(&record[fields..]);
+        if !bool::from(auth.finalize().as_bytes()[..AUTH].ct_eq(&record[header..fields])) {
             return Ok(None);
         }
         let mut mask = base;
-        mask.update(&record[BODY..][..(record.len() - BODY).min(32)]);
-        for (byte, mask) in record[HEADER + AUTH..BODY]
+        mask.update(&record[body..][..(record.len() - body).min(32)]);
+        for (byte, mask) in record[fields..body]
             .iter_mut()
             .zip(mask.finalize().as_bytes())
         {
             *byte ^= mask;
         }
-        let fields = &record[HEADER + AUTH..BODY];
+        let fields = &record[fields..body];
         let n = u16::from_be_bytes([fields[0], fields[1]]) as usize;
         let responses = match fields[2] {
             0 => 0,
             1 => fields[3],
             _ => return Err(invalid("ResTLS peer sent an unknown response command")),
         };
-        if n > record.len() - BODY {
+        if n > record.len() - body {
             return Err(invalid("ResTLS payload length exceeds the record"));
         }
         Ok(Some((n, responses)))
@@ -273,27 +300,32 @@ impl Direction {
         response: Option<u8>,
         finished: &[u8],
     ) {
-        let length = length.min(LIMIT - (BODY - HEADER));
-        let payload_len = BODY - HEADER + length;
+        let header = self.header();
+        let fields = header + AUTH;
+        let body = header + OVERHEAD;
+        let length = length.min(self.max_data());
+        let payload_len = body - HEADER + length;
         output.clear();
         output.extend_from_slice(&[DATA, 3, 3]);
         output.extend_from_slice(&(payload_len as u16).to_be_bytes());
-        output.resize(BODY, 0);
-        output[HEADER + AUTH..HEADER + AUTH + 2]
-            .copy_from_slice(&(data.len() as u16).to_be_bytes());
+        if self.explicit_nonce {
+            output.extend_from_slice(&(self.next + 1).to_be_bytes());
+        }
+        output.resize(body, 0);
+        output[fields..fields + 2].copy_from_slice(&(data.len() as u16).to_be_bytes());
         if let Some(response) = response {
-            output[BODY - 2..BODY].copy_from_slice(&[1, response]);
+            output[body - 2..body].copy_from_slice(&[1, response]);
         }
         output.extend_from_slice(data);
         let end = output.len();
-        if end < BODY + length {
-            output.resize(BODY + length, 0);
+        if end < body + length {
+            output.resize(body + length, 0);
             rand::thread_rng().fill_bytes(&mut output[end..]);
         }
         let base = self.hash();
         let mut mask = base.clone();
-        mask.update(&output[BODY..][..length.min(32)]);
-        for (byte, mask) in output[HEADER + AUTH..BODY]
+        mask.update(&output[body..][..length.min(32)]);
+        for (byte, mask) in output[fields..body]
             .iter_mut()
             .zip(mask.finalize().as_bytes())
         {
@@ -301,9 +333,9 @@ impl Direction {
         }
         let mut auth = base;
         auth.update(finished);
-        auth.update(&output[..HEADER]);
-        auth.update(&output[HEADER + AUTH..]);
-        output[HEADER..HEADER + AUTH].copy_from_slice(&auth.finalize().as_bytes()[..AUTH]);
+        auth.update(&output[..header]);
+        auth.update(&output[fields..]);
+        output[header..fields].copy_from_slice(&auth.finalize().as_bytes()[..AUTH]);
     }
 }
 
@@ -321,6 +353,8 @@ async fn receive(
     mut direction: Direction,
 ) -> io::Result<()> {
     let mut record = Vec::new();
+    let body = direction.header() + OVERHEAD;
+    let mut cover_nonce = 0u64;
     while read_record(&mut wire, &mut record).await? {
         if record[0] == ALERT {
             break;
@@ -334,8 +368,12 @@ async fn receive(
                 control.received += 1;
                 control.responses += u64::from(response);
             });
-            app.write_all(&record[BODY..BODY + n]).await?;
+            app.write_all(&record[body..body + n]).await?;
         } else {
+            if direction.explicit_nonce && record.len() >= HEADER + NONCE {
+                cover_nonce += 1;
+                record[HEADER..HEADER + NONCE].copy_from_slice(&cover_nonce.to_be_bytes());
+            }
             let state = feed_tls(&mut cover, &record)?;
             if state.peer_has_closed() {
                 break;
@@ -363,7 +401,7 @@ async fn send(
     mut finished: Vec<u8>,
     script: Script,
 ) -> io::Result<()> {
-    let mut input = vec![0; LIMIT - (BODY - HEADER)];
+    let mut input = vec![0; direction.max_data()];
     let mut output = Vec::new();
     let (mut pending, mut end) = (0, 0);
     let mut wait_after = None;

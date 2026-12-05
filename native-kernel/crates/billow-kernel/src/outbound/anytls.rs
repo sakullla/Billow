@@ -804,7 +804,7 @@ async fn start_session(
         crate::proxies::TlsSecurity::Restls(option_tls) => {
             Box::pin(super::restls::connect(
                 stream, &option.server, &option.tls_settings, tls,
-                option_tls.password.expose(), &option_tls.script,
+                option_tls,
             )).await.map_err(|e| handshake("anytls restls", e))?
         }
         crate::proxies::TlsSecurity::Jls { username, password } => {

@@ -465,7 +465,7 @@ where
         Some(SsPlugin::Restls { tls: settings, security }) => {
             Box::pin(super::restls::connect(
                 Box::new(inner), &option.server, settings, tls,
-                security.password.expose(), &security.script,
+                security,
             )).await?
         }
     };

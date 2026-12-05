@@ -1032,13 +1032,20 @@ fn shadowsocks_outbound_reaches_the_receiving_side_through_mihomo() {
             ", cipher: aes-256-gcm, password: '{SS_PASSWORD}', udp: true, shadow-tls: {{enable: true, version: {version}, {credentials}, handshake: {{dest: '127.0.0.1:{cover}', proxy: DIRECT}}}}"
         )).replace("in-shadowsocks", &format!("in-shadow-{version}")));
     }
+    let certs = cert_dir().unwrap();
+    let legacy_cover = tls12_cover(&certs);
     let restls_port = free_port();
+    let legacy_port = free_port();
     let restls_password = "fixture-ss-restls";
     let script = "97<2,113~11,180?14,200";
-    listeners.push_str(&listener("shadowsocks", restls_port, &format!(
-        ", cipher: aes-256-gcm, password: '{SS_PASSWORD}', udp: true, res-tls: {{enable: true, password: '{restls_password}', dest: '127.0.0.1:{cover}', proxy: DIRECT, restls-script: '{script}'}}"
-    )).replace("in-shadowsocks", "in-ss-restls"));
-    let certs = cert_dir().unwrap();
+    for (port, cover, name) in [
+        (restls_port, cover, "in-ss-restls-tls13"),
+        (legacy_port, legacy_cover.port, "in-ss-restls-tls12"),
+    ] {
+        listeners.push_str(&listener("shadowsocks", port, &format!(
+            ", cipher: aes-256-gcm, password: '{SS_PASSWORD}', udp: true, res-tls: {{enable: true, password: '{restls_password}', dest: '127.0.0.1:{cover}', proxy: DIRECT, restls-script: '{script}'}}"
+        )).replace("in-shadowsocks", name));
+    }
     let fingerprint = certificate_pin(&certs);
     let rules = "NETWORK,udp,DIRECT\n  - MATCH,sink-http";
     with_peer_rule("shadowsocks", &listeners, rules, |sink, _, _| {
@@ -1055,17 +1062,19 @@ fn shadowsocks_outbound_reaches_the_receiving_side_through_mihomo() {
                 ", plugin: shadow-tls, client-fingerprint: chrome, plugin-opts: {{host: localhost, password: '{password}'{version}, fingerprint: '{fingerprint}', alpn: []}}"
             )
         };
-        let restls = |password: &str| format!(
-            ", plugin: restls, client-fingerprint: chrome, plugin-opts: {{host: localhost, password: '{password}', version-hint: TLS13, fingerprint: '{fingerprint}', restls-script: '{script}'}}"
+        let restls = |password: &str, version| format!(
+            ", plugin: restls, client-fingerprint: chrome, plugin-opts: {{host: localhost, password: '{password}', version-hint: {version}, fingerprint: '{fingerprint}', restls-script: '{script}'}}"
         );
         let (wrong, _) = start_kernel(&client(shadow_ports[2], &shadow(3, "wrong")));
         let (status, _) = connect(wrong.proxy, &target, b"must-not-arrive");
         assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
         assert_eq!(sink.accepted.load(Ordering::Relaxed), 0);
-        let (wrong, _) = start_kernel(&client(restls_port, &restls("wrong")));
-        let (status, _) = connect(wrong.proxy, &target, b"must-not-arrive");
-        assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
-        assert_eq!(sink.accepted.load(Ordering::Relaxed), 0);
+        for (port, version) in [(restls_port, "tls13"), (legacy_port, "tls12")] {
+            let (wrong, _) = start_kernel(&client(port, &restls("wrong", version)));
+            let (status, _) = connect(wrong.proxy, &target, b"must-not-arrive");
+            assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
+            assert_eq!(sink.accepted.load(Ordering::Relaxed), 0);
+        }
 
         for (version, port) in (0..=3).zip(std::iter::once(port).chain(shadow_ports)) {
             let options = if version == 0 {
@@ -1111,6 +1120,25 @@ fn shadowsocks_outbound_reaches_the_receiving_side_through_mihomo() {
             assert_eq!(status, "HTTP/1.1 200 Connection Established");
         }
 
+        {
+            let options = format!(
+                "{}, udp: true, udp-over-tcp: true, udp-over-tcp-version: 2",
+                restls(restls_password, "tls12"),
+            );
+            let (running, _) = start_kernel(&client(legacy_port, &options));
+            let marker = "marker-ss-restls-tls12";
+            let status = connect_while(running.proxy, &target, marker.as_bytes(), || {
+                expect_marker("shadowsocks", sink, marker)
+            });
+            assert_eq!(status, "HTTP/1.1 200 Connection Established");
+            let echo = UdpEcho::start();
+            let (_control, relay) = udp_associate(running.proxy);
+            let target = ([127, 0, 0, 1], echo.port).into();
+            send_datagram(relay, target, b"restls-tls12-resumed");
+            assert_eq!(echo.received(), vec![b"restls-tls12-resumed".to_vec()]);
+            assert_eq!(legacy_cover.resumed.load(Ordering::Relaxed), 1);
+        }
+
         let udp_modes = [
             (b"native".as_slice(), ""),
             (b"uot-v1".as_slice(), ", udp-over-tcp: true"),
@@ -1118,7 +1146,7 @@ fn shadowsocks_outbound_reaches_the_receiving_side_through_mihomo() {
         ];
         for (port, plugin) in [
             (shadow_ports[2], shadow(3, ANYTLS_SHADOW_TLS_PASSWORD)),
-            (restls_port, restls(restls_password)),
+            (restls_port, restls(restls_password, "tls13")),
         ] {
             let echo = UdpEcho::start();
             let target = ([127, 0, 0, 1], echo.port).into();
@@ -1131,6 +1159,66 @@ fn shadowsocks_outbound_reaches_the_receiving_side_through_mihomo() {
             assert_eq!(echo.received(), udp_modes.map(|(payload, _)| payload));
         }
     });
+}
+
+struct Tls12Cover {
+    port: u16,
+    resumed: Arc<std::sync::atomic::AtomicUsize>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Tls12Cover {
+    fn drop(&mut self) {
+        self.stop.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn tls12_cover(certs: &std::path::Path) -> Tls12Cover {
+    use tokio::io::{copy, sink};
+
+    let listener = common::bind_loopback();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let cert = std::fs::read(certs.join("cert.pem")).unwrap();
+    let key = std::fs::read(certs.join("key.pem")).unwrap();
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS12]).unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            rustls_pemfile::certs(&mut cert.as_slice()).collect::<Result<_, _>>().unwrap(),
+            rustls_pemfile::private_key(&mut key.as_slice()).unwrap().unwrap(),
+        ).unwrap();
+    config.ticketer = rustls::crypto::ring::Ticketer::new().unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let (stop, mut stopped) = tokio::sync::oneshot::channel();
+    let resumed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&resumed);
+    let worker = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            loop {
+                let (incoming, _) = tokio::select! {
+                    _ = &mut stopped => break,
+                    result = listener.accept() => result.unwrap(),
+                };
+                let acceptor = acceptor.clone();
+                let count = Arc::clone(&count);
+                tokio::spawn(async move {
+                    if let Ok(mut conn) = acceptor.accept(incoming).await {
+                        if conn.get_ref().1.handshake_kind() == Some(rustls::HandshakeKind::Resumed) {
+                            count.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let _ = copy(&mut conn, &mut sink()).await;
+                    }
+                });
+            }
+        });
+    });
+    Tls12Cover { port, resumed, stop: Some(stop), worker: Some(worker) }
 }
 
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]

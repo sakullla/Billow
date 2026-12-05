@@ -252,6 +252,7 @@ pub(super) async fn connect<S: Stream>(
         u32::try_from(now).map_err(|_| invalid("REALITY: time is outside the protocol range"))?;
     let (connection, hello) =
         jls::tcp_client_with_session_id(&Arc::new(config), name, |hello, secret, _| {
+            let secret = secret.ok_or("no recorded X25519 key share")?;
             let (id, key) = seal_session_id(hello, secret, settings, now)?;
             *verify
                 .key

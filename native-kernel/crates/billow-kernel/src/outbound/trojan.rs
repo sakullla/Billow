@@ -181,7 +181,7 @@ pub async fn wrap_security(
             };
             Box::pin(super::restls::connect(
                 stream, &option.server, &settings, tls,
-                security.password.expose(), &security.script,
+                security,
             )).await.map_err(|e| handshake("trojan restls", e))
         }
         TlsSecurity::Jls { username, password } => {

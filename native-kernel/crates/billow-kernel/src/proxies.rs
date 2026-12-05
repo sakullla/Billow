@@ -372,11 +372,22 @@ pub enum TlsSecurity {
     Restls(Box<RestlsSettings>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct RestlsSettings {
     pub(crate) password: Secret,
     pub(crate) script: crate::outbound::restls::Script,
+    pub(crate) tls12: Option<Arc<crate::outbound::restls::Tls12>>,
 }
+
+impl PartialEq for RestlsSettings {
+    fn eq(&self, other: &Self) -> bool {
+        self.password == other.password
+            && self.script == other.script
+            && self.tls12.is_some() == other.tls12.is_some()
+    }
+}
+
+impl Eq for RestlsSettings {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnytlsOutbound {
@@ -3650,7 +3661,7 @@ fn parse_ss_restls(entry: &mut Entry<'_>) -> Result<SsPlugin, ConfigError> {
         }
     }
     if block_bool(entry, option, block, "force-tls12")? {
-        return Err(entry.unsupported("option 'plugin-opts.force-tls12' requires ResTLS TLS 1.2"));
+        return Err(entry.unsupported("option 'plugin-opts.force-tls12' is unavailable"));
     }
     let security = restls_settings(
         entry, option, block_string(entry, option, block, "password")?,
@@ -4244,14 +4255,18 @@ fn restls_settings(
     version: &str,
     script: &str,
 ) -> Result<RestlsSettings, ConfigError> {
-    if !version.eq_ignore_ascii_case("tls13") {
+    let tls12 = if version.eq_ignore_ascii_case("tls12") {
+        Some(Arc::default())
+    } else if version.eq_ignore_ascii_case("tls13") {
+        None
+    } else {
         return Err(entry.unsupported(format!(
-            "option '{option}' requires version-hint: tls13"
+            "option '{option}' requires version-hint: tls12 or tls13"
         )));
-    }
+    };
     let script = crate::outbound::restls::Script::parse(script)
         .map_err(|error| entry.invalid(format!("option '{option}.restls-script': {error}")))?;
-    Ok(RestlsSettings { password: Secret::new(password), script })
+    Ok(RestlsSettings { password: Secret::new(password), script, tls12 })
 }
 
 fn reject_block_keys(

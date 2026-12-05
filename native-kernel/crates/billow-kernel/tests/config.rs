@@ -910,7 +910,7 @@ fn unimplemented_protocol_and_option_name_the_field() {
         ("shadow-tls", "{host: cover.test, fingerprint: bad}", "fingerprint"),
         ("restls", "{host: cover.test, version-hint: tls13}", "plugin-opts.password"),
         ("restls", "{password: p, version-hint: tls13}", "plugin-opts.host"),
-        ("restls", "{host: cover.test, password: p, version-hint: tls12}", "version-hint"),
+        ("restls", "{host: cover.test, password: p, version-hint: tls11}", "version-hint"),
         ("restls", "{host: cover.test, password: p, version-hint: tls13, force-tls12: true}", "plugin-opts.force-tls12"),
         ("restls", "{host: cover.test, password: p, version-hint: tls13, restls-script: '80<255'}", "plugin-opts.restls-script"),
     ] {
@@ -953,7 +953,7 @@ fn every_unimplemented_proxy_option_is_rejected_with_its_field() {
         (
             "anytls",
             "server: 127.0.0.1, port: 1, password: p",
-            "restls-opts: {password: p, version-hint: tls12}",
+            "restls-opts: {password: p, version-hint: tls11}",
         ),
             ];
     for (kind, base, option) in cases {

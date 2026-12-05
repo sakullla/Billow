@@ -99,7 +99,7 @@ pub(super) async fn wrap_tls(
         .await
         .map_err(|error| handshake("vless xhttp shadow-tls", error)),
         Security::Tls(TlsSecurity::Restls(security)) => Box::pin(super::restls::connect(
-            stream, server, &secure, tls, security.password.expose(), &security.script,
+            stream, server, &secure, tls, security,
         )).await.map_err(|error| handshake("vless xhttp restls", error)),
         Security::Tls(TlsSecurity::Jls { username, password }) => {
             let credentials = jls::JlsCredentials {

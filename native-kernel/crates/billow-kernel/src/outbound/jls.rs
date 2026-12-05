@@ -525,7 +525,8 @@ struct JlsX25519 {
 }
 
 static JLS_X25519: JlsX25519 = JlsX25519 { allow_later_exchange: false };
-static SESSION_ID_X25519: JlsX25519 = JlsX25519 { allow_later_exchange: true };
+pub(super) static SESSION_ID_X25519: &dyn SupportedKxGroup =
+    &JlsX25519 { allow_later_exchange: true };
 
 struct JlsX25519Exchange {
     secret: StaticSecret,
@@ -613,7 +614,7 @@ pub(super) fn provider_with_hybrid(hybrid: bool) -> Arc<CryptoProvider> {
 pub(super) fn record_x25519(provider: &mut CryptoProvider) {
     for group in &mut provider.kx_groups {
         if group.name() == NamedGroup::X25519 {
-            *group = &SESSION_ID_X25519;
+            *group = SESSION_ID_X25519;
         }
     }
     provider.secure_random = &THREAD_RANDOM;
@@ -724,7 +725,7 @@ pub fn tcp_client(
 pub(super) fn tcp_client_with_session_id(
     config: &Arc<rustls::ClientConfig>,
     server_name: ServerName<'static>,
-    seal: impl FnOnce(&[u8], StaticSecret, [u8; 32]) -> Result<[u8; 32], String>,
+    seal: impl FnOnce(&[u8], Option<StaticSecret>, [u8; 32]) -> Result<[u8; 32], String>,
 ) -> Result<(rustls::ClientConnection, Vec<u8>), String> {
     const SESSION_ID: std::ops::Range<usize> = 39..71;
     let recording = JlsRng::recording();
@@ -738,7 +739,7 @@ pub(super) fn tcp_client_with_session_id(
     let override_call = recording
         .recorded_call_index(original)
         .ok_or("the session id randomness was not recorded")?;
-    let secret = recording.recorded_key_share().ok_or("no recorded X25519 key share")?;
+    let secret = recording.recorded_key_share();
     let mut transcript = message.to_vec();
     transcript[SESSION_ID].fill(0);
     let session_id = seal(&transcript, secret, original.try_into().expect("32-byte session id"))?;

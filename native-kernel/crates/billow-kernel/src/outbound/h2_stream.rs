@@ -117,7 +117,7 @@ impl<'a> ClientSecurity<'a> {
             Self::Camouflage(settings, TlsSecurity::Restls(security)) => {
                 let stream = Box::pin(super::restls::connect(
                     stream, server, &configure_alpn(settings), tls,
-                    security.password.expose(), &security.script,
+                    security,
                 )).await?;
                 Ok((stream, true))
             }
