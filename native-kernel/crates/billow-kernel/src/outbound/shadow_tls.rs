@@ -62,6 +62,24 @@ pub async fn wrap(
     password: &str,
     version: u8,
 ) -> io::Result<BoxStream> {
+    // Stream security blocks use the default ALPN when no list is set. The
+    // Shadowsocks plugin distinguishes a missing list from an empty list.
+    if settings.alpn.is_empty() {
+        let mut settings = settings.clone();
+        settings.alpn = vec!["h2".into(), "http/1.1".into()];
+        return wrap_configured(stream, server, &settings, tls, password, version).await;
+    }
+    wrap_configured(stream, server, settings, tls, password, version).await
+}
+
+pub(super) async fn wrap_configured(
+    stream: BoxStream,
+    server: &str,
+    settings: &TlsSettings,
+    tls: &ClientTls,
+    password: &str,
+    version: u8,
+) -> io::Result<BoxStream> {
     let version = Version::from_number(i64::from(version))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unknown ShadowTLS version"))?;
     let name = settings.sni.clone().unwrap_or_else(|| server.to_string());
@@ -73,14 +91,8 @@ pub async fn wrap(
             )
         })?
         .to_owned();
-    // Pinned `NewShadowTLS`: an unset ALPN becomes the browser-ish default the
-    // camouflage handshake advertises.
-    let mut settings = settings.clone();
-    if settings.alpn.is_empty() {
-        settings.alpn = vec!["h2".to_string(), "http/1.1".to_string()];
-    }
     if version == Version::V3 {
-        let config = tls::shadow_tls_client_config(&settings, tls, true)?;
+        let config = tls::shadow_tls_client_config(settings, tls, true)?;
         // Keep the v3 handshake out of the futures for other carriers and
         // dialer chains. Its record/HMAC state is allocated only for v3.
         return Box::pin(v3::connect(stream, &config, server_name, password)).await;
@@ -92,9 +104,9 @@ pub async fn wrap(
     // Pinned `NewShadowTLS`: version 1 caps the camouflage handshake at
     // TLS 1.2 (its relay cannot follow a TLS 1.3 server flight).
     let config = if version == Version::V1 {
-        tls::client_config_tls12(&settings, tls)?
+        tls::client_config_tls12(settings, tls)?
     } else {
-        tls::shadow_tls_client_config(&settings, tls, false)?
+        tls::shadow_tls_client_config(settings, tls, false)?
     };
     let connection = rustls::ClientConnection::new(config, server_name)
         .map_err(|error| io::Error::other(format!("shadow-tls: {error}")))?;

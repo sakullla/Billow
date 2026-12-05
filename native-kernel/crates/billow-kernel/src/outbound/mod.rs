@@ -442,7 +442,7 @@ async fn dial_over(
     let stream = match &proxy.protocol {
         Protocol::Socks5(option) => socks5::connect_stream(stream, option, target, tls).await?,
         Protocol::Http(option) => http::connect_stream(stream, option, target, tls).await?,
-        Protocol::Shadowsocks(option) => shadowsocks::connect_outbound(stream, option, target)
+        Protocol::Shadowsocks(option) => shadowsocks::connect_outbound(stream, option, target, tls)
             .await
             .map_err(|error| handshake("ss", error))?,
         Protocol::Anytls(option) => {
@@ -506,7 +506,7 @@ fn dial_inner<'a>(
         }),
         Protocol::Shadowsocks(p) => Box::pin(async move {
             refuse_chain(via, "ss")?;
-            shadowsocks::dial(p, target).await
+            shadowsocks::dial(p, target, tls).await
         }),
         Protocol::Trojan(p) => Box::pin(trojan::dial_via(p, target, via, timeout, tls)),
         Protocol::Vless(p) => Box::pin(vless::dial_via(p, target, via, timeout, tls)),

@@ -668,13 +668,15 @@
         "routing-mark",
         "ip-version",
         "udp-over-tcp",
-        "udp-over-tcp-version: 1|2"
+        "udp-over-tcp-version: 1|2",
+        "plugin: shadow-tls versions 1–3",
+        "shadow-tls plugin-opts (host, password, version, alpn and TLS certificate identity)",
+        "client-fingerprint with plugin: shadow-tls (rustls approximation)"
       ],
-      "udp": "AEAD 2017 and 2022 datagrams require udp: true. udp-over-tcp selects sing UoT (v1 by default, optional v2). Ordinary SOCKS5 UDP routing shares one stream for destinations using the same selected Shadowsocks outbound. A single SOCKS5 dialer hop can carry native UDP.",
+      "udp": "AEAD 2017 and 2022 datagrams require udp: true. udp-over-tcp selects sing UoT (v1 by default, optional v2). Ordinary SOCKS5 UDP routing shares one stream for destinations using the same selected Shadowsocks outbound. A single SOCKS5 dialer hop can carry native UDP. The ShadowTLS plugin applies to TCP and UDP-over-TCP. Native UDP datagrams use the same Shadowsocks packet codec as an outbound without a plugin.",
       "cipherNamedRejections": "Unsupported methods are rejected by name, including stream ciphers, none, extra AEADs, Shadowsocks 2022 ChaCha8 and AES-CCM.",
       "notImplemented": [
-        "plugin",
-        "plugin-opts"
+        "plugins other than shadow-tls"
       ],
       "evidence": [
         "tests/protocols.rs::shadowsocks_aes_128_gcm_wrong_password_fails_authentication",
@@ -685,6 +687,7 @@
         "tests/protocols.rs::shadowsocks_udp_datagram_roundtrip_and_tamper_detection",
         "tests/protocols.rs::shadowsocks_udp_datagrams_are_forwarded_with_the_peers_aead",
         "tests/mihomo_peers.rs::shadowsocks_outbound_reaches_the_receiving_side_through_mihomo",
+        "tool/kernel-compat/evidence/2026-12-05-stream-security.json",
         "tests/mihomo_peers.rs::shadowsocks_udp_reaches_the_receiving_side_through_mihomo",
         "tests/mihomo_peers.rs::shadowsocks_udp_wrong_password_never_reaches_the_echo",
         "tests/protocols.rs::basic_dialer_options_are_applied_to_the_proxy_connection",

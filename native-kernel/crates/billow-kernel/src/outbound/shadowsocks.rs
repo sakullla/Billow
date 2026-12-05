@@ -434,16 +434,40 @@ fn read_exact_poll<R: AsyncRead + Unpin>(
 pub async fn dial(
     option: &ShadowsocksOutbound,
     target: &super::Target,
+    tls: &super::tls::ClientTls,
 ) -> Result<super::Dialed, super::DialError> {
     let tcp = super::connect_tcp(&option.server, option.port).await?;
     let server = tcp.peer_addr().map_err(|e| super::handshake("ss", e))?;
-    let stream = connect_outbound(tcp, option, target)
+    let stream = connect_outbound(tcp, option, target, tls)
         .await
         .map_err(|e| super::handshake("ss", e))?;
     Ok(super::Dialed { stream, server, setup: super::DialSetup::Fresh })
 }
 
 pub(super) async fn connect_outbound<S>(
+    inner: S,
+    option: &ShadowsocksOutbound,
+    target: &super::Target,
+    tls: &super::tls::ClientTls,
+) -> io::Result<super::BoxStream>
+where
+    S: super::Stream + 'static,
+{
+    if let Some(plugin) = &option.shadow_tls {
+        let stream = Box::pin(super::shadow_tls::wrap_configured(
+            Box::new(inner),
+            &option.server,
+            &plugin.tls,
+            tls,
+            plugin.password.expose(),
+            plugin.version,
+        )).await?;
+        return connect_cipher(stream, option, target).await;
+    }
+    connect_cipher(inner, option, target).await
+}
+
+async fn connect_cipher<S>(
     inner: S,
     option: &ShadowsocksOutbound,
     target: &super::Target,

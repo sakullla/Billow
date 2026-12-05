@@ -187,5 +187,30 @@
     "linuxArm64": "AnyTLS v2/v3 and VMess mKCP peer tests passed on the first run. The shared XHTTP test initially failed its existing plain TLS stream-one case before reaching ShadowTLS. The isolated XHTTP rerun completed every case, including the v3 split stream. Both iOS arm64 ios-vpn and Windows x64 GNU desktop-tun compile checks passed.",
     "stackRegression": "The first inline v3 handshake overflowed the existing VMess mKCP multi-hop test's debug worker stack. Boxing the selected v3 handshake restores the stack budget of the shared carrier path. The existing mKCP peer test then passes.",
     "knownLimits": "ResTLS remains a separate compatibility gap. The controlled tests do not exercise device TUN lifecycles or iOS Physical Footprint. The pinned Mihomo VLESS/gRPC client did not complete the TCP echo in the loopback comparison, so it provides no latency baseline for that case."
+  },
+  "shadowsocksShadowTls": {
+    "sourceBase": "5f79eb2a8509052eedd7067488dcdd30c2fc8c6a",
+    "referenceSource": "https://github.com/MetaCubeX/mihomo/blob/v1.19.34/adapter/outbound/shadowsocks.go",
+    "peerRegression": "The existing Shadowsocks TCP peer case exercises the plain cipher, ShadowTLS v1, the implicit v2 default, and a pinned-certificate v3 node imported through a percent-encoded SIP002 file subscription. A wrong v3 password returns HTTP 502 before the origin sees a connection.",
+    "udp": "The same fixture verifies native Shadowsocks UDP and both UDP-over-TCP versions while v3 is selected. Native UDP uses the Shadowsocks datagram path. UDP-over-TCP goes through the configured plugin, matching the pinned outbound.",
+    "releaseCli": {
+      "platform": "macOS arm64 with desktop-tun",
+      "binarySha256": {"billow": "f1c89de7731846ad48d76d25af511b8171773de902c88e1bbd41a278967ba6b5", "priorBillow": "92f5e99f38b4549d9a6b3462e349461f2001054c1cb2273fab7892d19a99542c", "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"},
+      "workload": "Verify an 8 MiB TCP echo and the exact payload and source of a 1,200-byte UDP-over-TCP v2 echo. For the three trials per cipher and client over ShadowTLS v3, add a 50 ms byte delay per direction with jitter across two locally terminated TCP legs. Run the plain AES-GCM control five times per Billow revision on loopback.",
+      "delayedAes256Gcm": {"billowSeconds": [1.949, 1.855, 1.816], "mihomoSeconds": [1.846, 1.846, 1.856], "successfulPerEngine": 3},
+      "delayed2022Aes256Gcm": {"billowSeconds": [1.941, 1.845, 1.951], "mihomoSeconds": [1.962, 1.849, 1.840], "successfulPerEngine": 3},
+      "plainAes256Gcm": {"billowMedianSeconds": 0.022, "priorBillowMedianSeconds": 0.023, "successfulPerEngine": 5},
+      "repeatedV3": {"waves": 24, "verifiedTcpPerWave": 8, "tcpBytesPerStream": 1048576, "verifiedUdpPerWave": 1, "sampleWaves": [0, 6, 12, 18, 24], "settledRssKiB": [18144, 23296, 23440, 23536, 23600], "settledFds": [16, 16, 16, 16, 16], "settledCarriers": [0, 0, 0, 0, 0]},
+      "limits": "Short macOS samples with one workload. RSS rises during warm-up and grows another 304 KiB between waves 6 and 24. This exercise does not establish a long-run or iOS Physical Footprint bound."
+    },
+    "verification": "The existing Shadowsocks and SS2022 peer regressions passed on macOS and Linux arm64. The Linux run also passed VMess mKCP multi-hop. Windows GNU desktop-tun and iOS arm64 ios-vpn compile checks passed."
+  },
+  "resTlsReference": {
+    "source": "Mihomo v1.19.34 and its github.com/metacubex/restls-client-go v0.1.9 dependency",
+    "sourceUrl": "https://pkg.go.dev/github.com/metacubex/restls-client-go@v0.1.9",
+    "upstreamCoverage": "The pinned module's TLS 1.3, TLS 1.2, TLS 1.2 resumption, response wait and fake response tests pass. The main handshake tests include explicit record scripts and client profiles.",
+    "mihomoLoopback": "Paired Mihomo AnyTLS client/listener with a local OpenSSL cover forced to TLS 1.3 or TLS 1.2 and the default ResTLS script. Each mode completed 3/3 byte-for-byte 1 MiB TCP echoes. A concurrent 1,200-byte SOCKS5 UDP echo timed out in all six trials.",
+    "sequentialControl": "With a TLS 1.3 cover, an unwrapped AnyTLS control completed two sequential TCP and UDP pairs. ResTLS completed the first pair and hit a broken pipe during the second TCP in both the default reuse and disable-reuse runs. The observed failures do not establish a normative UDP behavior.",
+    "remaining": "Rust still rejects active restls-opts. Interoperability needs bidirectional record scripts, TLS 1.2 session resumption and bounded pending writes, in addition to the TLS 1.2 and TLS 1.3 handshake paths."
   }
 }

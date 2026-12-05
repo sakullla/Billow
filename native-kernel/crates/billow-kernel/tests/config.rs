@@ -904,6 +904,15 @@ fn unimplemented_protocol_and_option_name_the_field() {
     );
     let e = proxy_err("proxies:\n  - {name: s, type: ss, server: x, port: 1, cipher: aes-256-gcm, password: p, plugin: obfs, plugin-opts: {mode: tls}}\nrules: ['MATCH,DIRECT']\n");
     assert!(e.contains("option 'plugin' value 'obfs'"), "{e}");
+    for (plugin, field) in [
+        ("{}", "plugin-opts.host"),
+        ("{host: cover.test, version: 4}", "plugin-opts.version"),
+        ("{host: cover.test, fingerprint: bad}", "fingerprint"),
+    ] {
+        let yaml = format!("proxies:\n  - {{name: s, type: ss, server: x, port: 1, cipher: aes-256-gcm, password: p, plugin: shadow-tls, plugin-opts: {plugin}}}\nrules: ['MATCH,DIRECT']\n");
+        let error = proxy_err(&yaml);
+        assert!(error.contains(field), "{plugin}: {error}");
+    }
     let e = proxy_err("proxies:\n  - {name: v, type: vless, server: x, port: 1, uuid: 9d0cb9d0964f4ef6897d6c6b3ccf9e68, flow: xtls-rprx-vision}\nrules: ['MATCH,DIRECT']\n");
     assert!(e.contains("option 'flow' value 'xtls-rprx-vision'"), "{e}");
     // `udp-over-tcp` belongs to ss, not socks5: Mihomo ignores it there, so

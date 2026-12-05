@@ -1602,7 +1602,7 @@ impl SsUot {
             },
             port: 0,
         };
-        let mut stream = super::shadowsocks::connect_outbound(server, option, &magic)
+        let mut stream = super::shadowsocks::connect_outbound(server, option, &magic, tls)
         .await
         .map_err(|e| handshake("ss-uot", e))?;
         if option.udp_over_tcp_version != 1 {

@@ -271,7 +271,15 @@ pub struct ShadowsocksOutbound {
     /// stream (`sing` UoT v1 by default, with optional `udp-over-tcp-version: 2`).
     pub udp_over_tcp: bool,
     pub udp_over_tcp_version: u8,
+    pub(crate) shadow_tls: Option<Box<SsShadowTls>>,
     pub dialer_proxy: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SsShadowTls {
+    pub tls: TlsSettings,
+    pub password: Secret,
+    pub version: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3537,9 +3545,17 @@ fn parse_shadowsocks(entry: &mut Entry<'_>) -> Result<ShadowsocksOutbound, Confi
     };
     let dialer_proxy = entry.string("dialer-proxy")?.filter(|s| !s.is_empty());
     let plugin = entry.string("plugin")?;
-    // `plugin-opts` is only read when a plugin is configured (see
-    // `option_is_noop`); with no plugin it is a no-op, as in Mihomo.
-    let _ = entry.get("plugin-opts");
+    let shadow_tls = match plugin.as_deref() {
+        Some("shadow-tls") => Some(Box::new(parse_ss_shadow_tls(entry)?)),
+        None | Some("") => {
+            // The pinned client ignores plugin-opts when no plugin is set.
+            let _ = entry.get("plugin-opts");
+            None
+        }
+        Some(plugin) => return Err(entry.unsupported(format!(
+            "option 'plugin' value '{plugin}' is not implemented"
+        ))),
+    };
     let allowed = [
         "dialer-proxy",
         "name",
@@ -3557,11 +3573,6 @@ fn parse_shadowsocks(entry: &mut Entry<'_>) -> Result<ShadowsocksOutbound, Confi
         "ip-version",
     ];
     entry.reject_unknown(&allowed, false, None)?;
-    if let Some(plugin) = plugin.filter(|p| !p.is_empty()) {
-        return Err(entry.unsupported(format!(
-            "option 'plugin' value '{plugin}' is not implemented"
-        )));
-    }
     Ok(ShadowsocksOutbound {
         server,
         port,
@@ -3570,8 +3581,47 @@ fn parse_shadowsocks(entry: &mut Entry<'_>) -> Result<ShadowsocksOutbound, Confi
         udp,
         udp_over_tcp,
         udp_over_tcp_version,
+        shadow_tls,
         dialer_proxy,
     })
+}
+
+fn parse_ss_shadow_tls(entry: &mut Entry<'_>) -> Result<SsShadowTls, ConfigError> {
+    let fingerprint = entry.client_fingerprint()?;
+    let block = entry.block("plugin-opts")?.ok_or_else(|| {
+        entry.invalid("plugin 'shadow-tls' requires 'plugin-opts.host'")
+    })?;
+    reject_block_keys(entry, "plugin-opts", block, &[
+        "host", "password", "version", "alpn", "skip-cert-verify",
+        "name-cert-verify", "fingerprint", "certificate", "private-key",
+    ])?;
+    let host = block_string(entry, "plugin-opts", block, "host")?;
+    if host.is_empty() {
+        return Err(entry.invalid("plugin 'shadow-tls' requires 'plugin-opts.host'"));
+    }
+    let version = if block.get("version").is_none_or(serde_yaml::Value::is_null) {
+        2
+    } else {
+        block_int(entry, "plugin-opts", block, "version")?
+    };
+    if !(1..=3).contains(&version) {
+        return Err(entry.invalid("option 'plugin-opts.version' must be 1, 2 or 3"));
+    }
+    let password = Secret::new(block_string(entry, "plugin-opts", block, "password")?);
+    let mut options = Entry {
+        mapping: block,
+        index: entry.index,
+        name: entry.name.clone(),
+        kind: "ss shadow-tls plugin-opts".into(),
+        used: Default::default(),
+    };
+    let mut tls = options.tls_settings(false, true, true)?;
+    tls.sni = Some(host);
+    tls.client_fingerprint = fingerprint;
+    if block.get("alpn").is_none_or(serde_yaml::Value::is_null) {
+        tls.alpn = vec!["h2".into(), "http/1.1".into()];
+    }
+    Ok(SsShadowTls { tls, password, version: version as u8 })
 }
 
 fn parse_trojan(entry: &mut Entry<'_>) -> Result<TrojanOutbound, ConfigError> {

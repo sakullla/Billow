@@ -1013,25 +1013,87 @@ fn dialer_proxy_chain_with_a_closed_first_hop_never_reaches_the_sink() {
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
 #[test]
 fn shadowsocks_outbound_reaches_the_receiving_side_through_mihomo() {
+    let cover = free_port();
     let port = free_port();
-    let listeners = listener(
+    let mut listeners = anytls_camouflage_listener(cover);
+    listeners.push_str(&listener(
         "shadowsocks",
         port,
         &format!(", cipher: aes-256-gcm, password: \"{SS_PASSWORD}\""),
-    );
-    with_peer("shadowsocks", &listeners, |sink, _mihomo, _| {
-        let (running, _) = start_kernel(&format!(
-            "  - {{name: p0, type: ss, server: 127.0.0.1, port: {port}, cipher: aes-256-gcm, password: \"{SS_PASSWORD}\"}}\n"
-        ));
-        let marker = "marker-ss-through-mihomo";
-        // The client stays open while the receiving side is checked.
-        let status = connect_while(
-            running.proxy,
-            &format!("127.0.0.1:{}", sink.port),
-            marker.as_bytes(),
-            || expect_marker("shadowsocks", sink, marker),
+    ));
+    let shadow_ports = [free_port(), free_port(), free_port()];
+    for (version, shadow_port) in (1..=3).zip(shadow_ports) {
+        let credentials = if version == 3 {
+            format!("users: [{{name: shadow, password: '{ANYTLS_SHADOW_TLS_PASSWORD}'}}]")
+        } else {
+            format!("password: '{ANYTLS_SHADOW_TLS_PASSWORD}'")
+        };
+        listeners.push_str(&listener("shadowsocks", shadow_port, &format!(
+            ", cipher: aes-256-gcm, password: '{SS_PASSWORD}', udp: true, shadow-tls: {{enable: true, version: {version}, {credentials}, handshake: {{dest: '127.0.0.1:{cover}', proxy: DIRECT}}}}"
+        )).replace("in-shadowsocks", &format!("in-shadow-{version}")));
+    }
+    let certs = cert_dir().unwrap();
+    let fingerprint = certificate_pin(&certs);
+    with_peer("shadowsocks", &listeners, |sink, _, _| {
+        let target = format!("127.0.0.1:{}", sink.port);
+        let client = |port, options: &str| format!(
+            "  - {{name: p0, type: ss, server: 127.0.0.1, port: {port}, cipher: aes-256-gcm, password: '{SS_PASSWORD}'{options}}}\n"
         );
-        assert_eq!(status, "HTTP/1.1 200 Connection Established");
+        let shadow = |version, password: &str| {
+            let version = match version {
+                2 => String::new(),
+                other => format!(", version: {other}"),
+            };
+            format!(
+                ", plugin: shadow-tls, client-fingerprint: chrome, plugin-opts: {{host: localhost, password: '{password}'{version}, fingerprint: '{fingerprint}', alpn: []}}"
+            )
+        };
+        let (wrong, _) = start_kernel(&client(shadow_ports[2], &shadow(3, "wrong")));
+        let (status, _) = connect(wrong.proxy, &target, b"must-not-arrive");
+        assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
+        assert_eq!(sink.accepted.load(Ordering::Relaxed), 0);
+
+        for (version, port) in (0..=3).zip(std::iter::once(port).chain(shadow_ports)) {
+            let options = if version == 0 {
+                String::new()
+            } else {
+                shadow(version, ANYTLS_SHADOW_TLS_PASSWORD)
+            };
+            let running = if version == 3 {
+                use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+                let auth = URL_SAFE_NO_PAD.encode(format!("aes-256-gcm:{SS_PASSWORD}"));
+                let plugin = format!(
+                    "shadow-tls%3Bhost%3Dlocalhost%3Bpassword%3D{ANYTLS_SHADOW_TLS_PASSWORD}%3Bversion%3D3%3Bfingerprint%3D{fingerprint}"
+                );
+                start_kernel_with_subscription(
+                    &certs,
+                    &format!("ss://{auth}@127.0.0.1:{port}?plugin={plugin}#shadow\n"),
+                )
+            } else {
+                start_kernel(&client(port, &options)).0
+            };
+            let marker = format!("marker-ss-{version}-through-mihomo");
+            let status = connect_while(running.proxy, &target, marker.as_bytes(), || {
+                expect_marker("shadowsocks", sink, &marker)
+            });
+            assert_eq!(status, "HTTP/1.1 200 Connection Established");
+        }
+
+        let echo = UdpEcho::start();
+        let target = ([127, 0, 0, 1], echo.port).into();
+        let options = shadow(3, ANYTLS_SHADOW_TLS_PASSWORD);
+        let udp_modes = [
+            (b"native".as_slice(), ""),
+            (b"uot-v1".as_slice(), ", udp-over-tcp: true"),
+            (b"uot-v2".as_slice(), ", udp-over-tcp: true, udp-over-tcp-version: 2"),
+        ];
+        for (payload, mode) in udp_modes {
+            let settings = format!("{options}, udp: true{mode}");
+            let (running, _) = start_kernel(&client(shadow_ports[2], &settings));
+            let (_control, relay) = udp_associate(running.proxy);
+            send_datagram(relay, target, payload);
+        }
+        assert_eq!(echo.received(), udp_modes.map(|(payload, _)| payload));
     });
 }
 
