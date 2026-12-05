@@ -271,15 +271,21 @@ pub struct ShadowsocksOutbound {
     /// stream (`sing` UoT v1 by default, with optional `udp-over-tcp-version: 2`).
     pub udp_over_tcp: bool,
     pub udp_over_tcp_version: u8,
-    pub(crate) shadow_tls: Option<Box<SsShadowTls>>,
+    pub(crate) plugin: Option<Box<SsPlugin>>,
     pub dialer_proxy: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SsShadowTls {
-    pub tls: TlsSettings,
-    pub password: Secret,
-    pub version: u8,
+pub(crate) enum SsPlugin {
+    ShadowTls {
+        tls: TlsSettings,
+        password: Secret,
+        version: u8,
+    },
+    Restls {
+        tls: TlsSettings,
+        security: RestlsSettings,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3552,8 +3558,9 @@ fn parse_shadowsocks(entry: &mut Entry<'_>) -> Result<ShadowsocksOutbound, Confi
     };
     let dialer_proxy = entry.string("dialer-proxy")?.filter(|s| !s.is_empty());
     let plugin = entry.string("plugin")?;
-    let shadow_tls = match plugin.as_deref() {
+    let plugin = match plugin.as_deref() {
         Some("shadow-tls") => Some(Box::new(parse_ss_shadow_tls(entry)?)),
+        Some("restls") => Some(Box::new(parse_ss_restls(entry)?)),
         None | Some("") => {
             // The pinned client ignores plugin-opts when no plugin is set.
             let _ = entry.get("plugin-opts");
@@ -3588,12 +3595,12 @@ fn parse_shadowsocks(entry: &mut Entry<'_>) -> Result<ShadowsocksOutbound, Confi
         udp,
         udp_over_tcp,
         udp_over_tcp_version,
-        shadow_tls,
+        plugin,
         dialer_proxy,
     })
 }
 
-fn parse_ss_shadow_tls(entry: &mut Entry<'_>) -> Result<SsShadowTls, ConfigError> {
+fn parse_ss_shadow_tls(entry: &mut Entry<'_>) -> Result<SsPlugin, ConfigError> {
     let fingerprint = entry.client_fingerprint()?;
     let block = entry.block("plugin-opts")?.ok_or_else(|| {
         entry.invalid("plugin 'shadow-tls' requires 'plugin-opts.host'")
@@ -3628,7 +3635,46 @@ fn parse_ss_shadow_tls(entry: &mut Entry<'_>) -> Result<SsShadowTls, ConfigError
     if block.get("alpn").is_none_or(serde_yaml::Value::is_null) {
         tls.alpn = vec!["h2".into(), "http/1.1".into()];
     }
-    Ok(SsShadowTls { tls, password, version: version as u8 })
+    Ok(SsPlugin::ShadowTls { tls, password, version: version as u8 })
+}
+
+fn parse_ss_restls(entry: &mut Entry<'_>) -> Result<SsPlugin, ConfigError> {
+    let client_fingerprint = entry.client_fingerprint()?;
+    let block = entry.block("plugin-opts")?.ok_or_else(|| {
+        entry.invalid("plugin 'restls' requires 'plugin-opts.host', 'plugin-opts.password' and 'plugin-opts.version-hint'")
+    })?;
+    let option = "plugin-opts";
+    for key in ["host", "password"] {
+        if block.get(key).is_none_or(serde_yaml::Value::is_null) {
+            return Err(entry.invalid(format!("plugin 'restls' requires 'plugin-opts.{key}'")));
+        }
+    }
+    if block_bool(entry, option, block, "force-tls12")? {
+        return Err(entry.unsupported("option 'plugin-opts.force-tls12' requires ResTLS TLS 1.2"));
+    }
+    let security = restls_settings(
+        entry, option, block_string(entry, option, block, "password")?,
+        &block_string(entry, option, block, "version-hint")?,
+        &block_string(entry, option, block, "restls-script")?,
+    )?;
+    let name_cert_verify = block_string(entry, option, block, "name-cert-verify")?;
+    let fingerprint = block_string(entry, option, block, "fingerprint")?;
+    let fingerprint = if fingerprint.is_empty() {
+        None
+    } else {
+        Some(parse_fingerprint(&fingerprint).map_err(|error| {
+            entry.invalid(format!("option 'plugin-opts.fingerprint': {error}"))
+        })?)
+    };
+    let tls = TlsSettings {
+        sni: Some(block_string(entry, option, block, "host")?),
+        skip_cert_verify: block_bool(entry, option, block, "skip-cert-verify")?,
+        name_cert_verify: (!name_cert_verify.is_empty()).then_some(name_cert_verify),
+        fingerprint,
+        client_fingerprint,
+        ..TlsSettings::default()
+    };
+    Ok(SsPlugin::Restls { tls, security })
 }
 
 fn parse_trojan(entry: &mut Entry<'_>) -> Result<TrojanOutbound, ConfigError> {
@@ -4178,17 +4224,8 @@ fn parse_tls_security(entry: &mut Entry<'_>, prefix: &str) -> Result<TlsSecurity
                     "options '{restls_option}' and '{conflict}' are mutually exclusive"
                 )));
             }
-            if !version.eq_ignore_ascii_case("tls13") {
-                return Err(entry.unsupported(format!(
-                    "option '{restls_option}' requires version-hint: tls13"
-                )));
-            }
-            let script = crate::outbound::restls::Script::parse(&script)
-                .map_err(|error| entry.invalid(format!("option '{restls_option}.restls-script': {error}")))?;
-            return Ok(TlsSecurity::Restls(Box::new(RestlsSettings {
-                password: Secret::new(password),
-                script,
-            })));
+            let settings = restls_settings(entry, &restls_option, password, &version, &script)?;
+            return Ok(TlsSecurity::Restls(Box::new(settings)));
         }
     }
     match (shadow, jls) {
@@ -4198,6 +4235,23 @@ fn parse_tls_security(entry: &mut Entry<'_>, prefix: &str) -> Result<TlsSecurity
             "option '{shadow_option}' and '{jls_option}' are mutually exclusive"
         ))),
     }
+}
+
+fn restls_settings(
+    entry: &Entry<'_>,
+    option: &str,
+    password: String,
+    version: &str,
+    script: &str,
+) -> Result<RestlsSettings, ConfigError> {
+    if !version.eq_ignore_ascii_case("tls13") {
+        return Err(entry.unsupported(format!(
+            "option '{option}' requires version-hint: tls13"
+        )));
+    }
+    let script = crate::outbound::restls::Script::parse(script)
+        .map_err(|error| entry.invalid(format!("option '{option}.restls-script': {error}")))?;
+    Ok(RestlsSettings { password: Secret::new(password), script })
 }
 
 fn reject_block_keys(

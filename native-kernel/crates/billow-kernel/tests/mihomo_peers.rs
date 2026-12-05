@@ -1032,9 +1032,16 @@ fn shadowsocks_outbound_reaches_the_receiving_side_through_mihomo() {
             ", cipher: aes-256-gcm, password: '{SS_PASSWORD}', udp: true, shadow-tls: {{enable: true, version: {version}, {credentials}, handshake: {{dest: '127.0.0.1:{cover}', proxy: DIRECT}}}}"
         )).replace("in-shadowsocks", &format!("in-shadow-{version}")));
     }
+    let restls_port = free_port();
+    let restls_password = "fixture-ss-restls";
+    let script = "97<2,113~11,180?14,200";
+    listeners.push_str(&listener("shadowsocks", restls_port, &format!(
+        ", cipher: aes-256-gcm, password: '{SS_PASSWORD}', udp: true, res-tls: {{enable: true, password: '{restls_password}', dest: '127.0.0.1:{cover}', proxy: DIRECT, restls-script: '{script}'}}"
+    )).replace("in-shadowsocks", "in-ss-restls"));
     let certs = cert_dir().unwrap();
     let fingerprint = certificate_pin(&certs);
-    with_peer("shadowsocks", &listeners, |sink, _, _| {
+    let rules = "NETWORK,udp,DIRECT\n  - MATCH,sink-http";
+    with_peer_rule("shadowsocks", &listeners, rules, |sink, _, _| {
         let target = format!("127.0.0.1:{}", sink.port);
         let client = |port, options: &str| format!(
             "  - {{name: p0, type: ss, server: 127.0.0.1, port: {port}, cipher: aes-256-gcm, password: '{SS_PASSWORD}'{options}}}\n"
@@ -1048,7 +1055,14 @@ fn shadowsocks_outbound_reaches_the_receiving_side_through_mihomo() {
                 ", plugin: shadow-tls, client-fingerprint: chrome, plugin-opts: {{host: localhost, password: '{password}'{version}, fingerprint: '{fingerprint}', alpn: []}}"
             )
         };
+        let restls = |password: &str| format!(
+            ", plugin: restls, client-fingerprint: chrome, plugin-opts: {{host: localhost, password: '{password}', version-hint: TLS13, fingerprint: '{fingerprint}', restls-script: '{script}'}}"
+        );
         let (wrong, _) = start_kernel(&client(shadow_ports[2], &shadow(3, "wrong")));
+        let (status, _) = connect(wrong.proxy, &target, b"must-not-arrive");
+        assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
+        assert_eq!(sink.accepted.load(Ordering::Relaxed), 0);
+        let (wrong, _) = start_kernel(&client(restls_port, &restls("wrong")));
         let (status, _) = connect(wrong.proxy, &target, b"must-not-arrive");
         assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
         assert_eq!(sink.accepted.load(Ordering::Relaxed), 0);
@@ -1078,22 +1092,44 @@ fn shadowsocks_outbound_reaches_the_receiving_side_through_mihomo() {
             });
             assert_eq!(status, "HTTP/1.1 200 Connection Established");
         }
+        {
+            // An explicit empty host suppresses SNI. A certificate pin
+            // still authenticates the cover without a certificate name.
+            use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+            let auth = URL_SAFE_NO_PAD.encode(format!("aes-256-gcm:{SS_PASSWORD}"));
+            let plugin = format!(
+                "restls;host=;password={restls_password};version-hint=tls13;fingerprint={fingerprint};restls-script={script};force-tls12=false"
+            );
+            let plugin: String = form_urlencoded::byte_serialize(plugin.as_bytes()).collect();
+            let running = start_kernel_with_subscription(
+                &certs, &format!("ss://{auth}@127.0.0.1:{restls_port}/?plugin={plugin}#restls\n"),
+            );
+            let marker = "marker-ss-restls-subscription";
+            let status = connect_while(running.proxy, &target, marker.as_bytes(), || {
+                expect_marker("shadowsocks", sink, marker)
+            });
+            assert_eq!(status, "HTTP/1.1 200 Connection Established");
+        }
 
-        let echo = UdpEcho::start();
-        let target = ([127, 0, 0, 1], echo.port).into();
-        let options = shadow(3, ANYTLS_SHADOW_TLS_PASSWORD);
         let udp_modes = [
             (b"native".as_slice(), ""),
             (b"uot-v1".as_slice(), ", udp-over-tcp: true"),
             (b"uot-v2".as_slice(), ", udp-over-tcp: true, udp-over-tcp-version: 2"),
         ];
-        for (payload, mode) in udp_modes {
-            let settings = format!("{options}, udp: true{mode}");
-            let (running, _) = start_kernel(&client(shadow_ports[2], &settings));
-            let (_control, relay) = udp_associate(running.proxy);
-            send_datagram(relay, target, payload);
+        for (port, plugin) in [
+            (shadow_ports[2], shadow(3, ANYTLS_SHADOW_TLS_PASSWORD)),
+            (restls_port, restls(restls_password)),
+        ] {
+            let echo = UdpEcho::start();
+            let target = ([127, 0, 0, 1], echo.port).into();
+            for (payload, mode) in udp_modes {
+                let settings = format!("{plugin}, udp: true{mode}");
+                let (running, _) = start_kernel(&client(port, &settings));
+                let (_control, relay) = udp_associate(running.proxy);
+                send_datagram(relay, target, payload);
+            }
+            assert_eq!(echo.received(), udp_modes.map(|(payload, _)| payload));
         }
-        assert_eq!(echo.received(), udp_modes.map(|(payload, _)| payload));
     });
 }
 

@@ -515,7 +515,7 @@ fn parse_ss(rest: &str) -> Result<Mapping, String> {
                         if matches!(
                             key,
                             "tls" | "mux" | "skip-cert-verify" | "v2ray-http-upgrade"
-                        ) {
+                        ) || normalized == "restls" && key == "force-tls12" {
                             match val.to_ascii_lowercase().as_str() {
                                 "1" | "true" | "yes" => set_bool(&mut opts, key, true),
                                 "0" | "false" | "no" => set_bool(&mut opts, key, false),
@@ -530,7 +530,9 @@ fn parse_ss(rest: &str) -> Result<Mapping, String> {
                         } else {
                             set_str(&mut opts, key, val);
                         }
-                    } else if matches!(kv, "tls" | "mux" | "skip-cert-verify") {
+                    } else if matches!(kv, "tls" | "mux" | "skip-cert-verify")
+                        || normalized == "restls" && kv == "force-tls12"
+                    {
                         set_bool(&mut opts, kv, true);
                     }
                 }

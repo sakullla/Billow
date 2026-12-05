@@ -453,18 +453,23 @@ pub(super) async fn connect_outbound<S>(
 where
     S: super::Stream + 'static,
 {
-    if let Some(plugin) = &option.shadow_tls {
-        let stream = Box::pin(super::shadow_tls::wrap_configured(
-            Box::new(inner),
-            &option.server,
-            &plugin.tls,
-            tls,
-            plugin.password.expose(),
-            plugin.version,
-        )).await?;
-        return connect_cipher(stream, option, target).await;
-    }
-    connect_cipher(inner, option, target).await
+    use crate::proxies::SsPlugin;
+
+    let stream = match option.plugin.as_deref() {
+        None => return connect_cipher(inner, option, target).await,
+        Some(SsPlugin::ShadowTls { tls: settings, password, version }) => {
+            Box::pin(super::shadow_tls::wrap_configured(
+                Box::new(inner), &option.server, settings, tls, password.expose(), *version,
+            )).await?
+        }
+        Some(SsPlugin::Restls { tls: settings, security }) => {
+            Box::pin(super::restls::connect(
+                Box::new(inner), &option.server, settings, tls,
+                security.password.expose(), &security.script,
+            )).await?
+        }
+    };
+    connect_cipher(stream, option, target).await
 }
 
 async fn connect_cipher<S>(

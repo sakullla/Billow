@@ -238,6 +238,7 @@ impl ServerCertVerifier for AcceptAny {
 struct PinnedVerifier {
     pins: Vec<Vec<u8>>,
     name_cert_verify: Option<String>,
+    verify_name: bool,
     provider: Arc<CryptoProvider>,
 }
 
@@ -273,6 +274,14 @@ impl ServerCertVerifier for PinnedVerifier {
             roots.add(cert.clone()).map_err(|error| {
                 rustls::Error::General(format!("pinned intermediate is not a CA: {error}"))
             })?;
+            if !self.verify_name {
+                let parsed = rustls::server::ParsedCertificate::try_from(end_entity)?;
+                rustls::client::verify_server_cert_signed_by_trust_anchor(
+                    &parsed, &roots, &intermediates[..index], now,
+                    self.provider.signature_verification_algorithms.all,
+                )?;
+                return Ok(ServerCertVerified::assertion());
+            }
             let verifier = WebPkiServerVerifier::builder_with_provider(
                 Arc::new(roots),
                 self.provider.clone(),
@@ -519,6 +528,7 @@ pub fn jls_tcp_client_config(
         Arc::new(PinnedVerifier {
             pins: vec![pins.clone()],
             name_cert_verify: settings.name_cert_verify.clone(),
+            verify_name: true,
             provider: provider.clone(),
         })
     } else if let Some(name) = &settings.name_cert_verify {
@@ -639,6 +649,7 @@ fn client_config_with_provider(
             .with_custom_certificate_verifier(Arc::new(PinnedVerifier {
                 pins: vec![pins.clone()],
                 name_cert_verify: settings.name_cert_verify.clone(),
+                verify_name: settings.name_cert_verify.is_some() || settings.sni.as_deref() != Some(""),
                 provider: provider.clone(),
             }))
     } else if let Some(name) = &settings.name_cert_verify {

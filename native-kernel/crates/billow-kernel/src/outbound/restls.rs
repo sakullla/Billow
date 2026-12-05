@@ -115,10 +115,23 @@ pub(super) async fn connect(
     password: &str,
     script: &Script,
 ) -> io::Result<BoxStream> {
-    let name = rustls_pki_types::ServerName::try_from(
-        settings.sni.as_deref().unwrap_or(server).to_owned(),
-    )
-    .map_err(|error| invalid(format!("ResTLS server name: {error}")))?;
+    let host = settings.sni.as_deref().unwrap_or(server);
+    let name = if host.is_empty() {
+        if !settings.skip_cert_verify
+            && settings.name_cert_verify.is_none()
+            && settings.fingerprint.is_none()
+        {
+            return Err(invalid(
+                "ResTLS needs a host or an explicit certificate verification option",
+            ));
+        }
+        // An explicit empty plugin host omits SNI. Rustls never sends SNI
+        // for an IP and the configured verifier does not use this address.
+        rustls_pki_types::ServerName::IpAddress(std::net::Ipv4Addr::UNSPECIFIED.into())
+    } else {
+        rustls_pki_types::ServerName::try_from(host.to_owned())
+            .map_err(|error| invalid(format!("ResTLS server name: {error}")))?
+    };
     let key = Arc::new(Zeroizing::new(blake3::derive_key(
         "restls-traffic-key",
         password.as_bytes(),

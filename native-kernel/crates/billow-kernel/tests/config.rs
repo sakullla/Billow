@@ -904,14 +904,19 @@ fn unimplemented_protocol_and_option_name_the_field() {
     );
     let e = proxy_err("proxies:\n  - {name: s, type: ss, server: x, port: 1, cipher: aes-256-gcm, password: p, plugin: obfs, plugin-opts: {mode: tls}}\nrules: ['MATCH,DIRECT']\n");
     assert!(e.contains("option 'plugin' value 'obfs'"), "{e}");
-    for (plugin, field) in [
-        ("{}", "plugin-opts.host"),
-        ("{host: cover.test, version: 4}", "plugin-opts.version"),
-        ("{host: cover.test, fingerprint: bad}", "fingerprint"),
+    for (plugin, options, field) in [
+        ("shadow-tls", "{}", "plugin-opts.host"),
+        ("shadow-tls", "{host: cover.test, version: 4}", "plugin-opts.version"),
+        ("shadow-tls", "{host: cover.test, fingerprint: bad}", "fingerprint"),
+        ("restls", "{host: cover.test, version-hint: tls13}", "plugin-opts.password"),
+        ("restls", "{password: p, version-hint: tls13}", "plugin-opts.host"),
+        ("restls", "{host: cover.test, password: p, version-hint: tls12}", "version-hint"),
+        ("restls", "{host: cover.test, password: p, version-hint: tls13, force-tls12: true}", "plugin-opts.force-tls12"),
+        ("restls", "{host: cover.test, password: p, version-hint: tls13, restls-script: '80<255'}", "plugin-opts.restls-script"),
     ] {
-        let yaml = format!("proxies:\n  - {{name: s, type: ss, server: x, port: 1, cipher: aes-256-gcm, password: p, plugin: shadow-tls, plugin-opts: {plugin}}}\nrules: ['MATCH,DIRECT']\n");
+        let yaml = format!("proxies:\n  - {{name: s, type: ss, server: x, port: 1, cipher: aes-256-gcm, password: p, plugin: {plugin}, plugin-opts: {options}}}\nrules: ['MATCH,DIRECT']\n");
         let error = proxy_err(&yaml);
-        assert!(error.contains(field), "{plugin}: {error}");
+        assert!(error.contains(field), "{plugin} {options}: {error}");
     }
     let e = proxy_err("proxies:\n  - {name: v, type: vless, server: x, port: 1, uuid: 9d0cb9d0964f4ef6897d6c6b3ccf9e68, flow: xtls-rprx-vision}\nrules: ['MATCH,DIRECT']\n");
     assert!(e.contains("option 'flow' value 'xtls-rprx-vision'"), "{e}");
