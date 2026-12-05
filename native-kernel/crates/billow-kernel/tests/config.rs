@@ -913,6 +913,9 @@ fn unimplemented_protocol_and_option_name_the_field() {
         ("restls", "{host: cover.test, password: p, version-hint: tls11}", "version-hint"),
         ("restls", "{host: cover.test, password: p, version-hint: tls13, force-tls12: true}", "plugin-opts.force-tls12"),
         ("restls", "{host: cover.test, password: p, version-hint: tls13, restls-script: '80<255'}", "plugin-opts.restls-script"),
+        ("jls", "{username: lab, password: p}", "plugin-opts.host"),
+        ("jls", "{host: cover.test, password: p}", "plugin-opts.username"),
+        ("jls", "{host: cover.test, username: lab, password: ''}", "plugin-opts.password"),
     ] {
         let yaml = format!("proxies:\n  - {{name: s, type: ss, server: x, port: 1, cipher: aes-256-gcm, password: p, plugin: {plugin}, plugin-opts: {options}}}\nrules: ['MATCH,DIRECT']\n");
         let error = proxy_err(&yaml);

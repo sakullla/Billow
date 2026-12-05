@@ -286,6 +286,11 @@ pub(crate) enum SsPlugin {
         tls: TlsSettings,
         security: RestlsSettings,
     },
+    Jls {
+        tls: TlsSettings,
+        username: Secret,
+        password: Secret,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3572,6 +3577,7 @@ fn parse_shadowsocks(entry: &mut Entry<'_>) -> Result<ShadowsocksOutbound, Confi
     let plugin = match plugin.as_deref() {
         Some("shadow-tls") => Some(Box::new(parse_ss_shadow_tls(entry)?)),
         Some("restls") => Some(Box::new(parse_ss_restls(entry)?)),
+        Some("jls") => Some(Box::new(parse_ss_jls(entry)?)),
         None | Some("") => {
             // The pinned client ignores plugin-opts when no plugin is set.
             let _ = entry.get("plugin-opts");
@@ -3686,6 +3692,36 @@ fn parse_ss_restls(entry: &mut Entry<'_>) -> Result<SsPlugin, ConfigError> {
         ..TlsSettings::default()
     };
     Ok(SsPlugin::Restls { tls, security })
+}
+
+fn parse_ss_jls(entry: &mut Entry<'_>) -> Result<SsPlugin, ConfigError> {
+    let client_fingerprint = entry.client_fingerprint()?;
+    let block = entry.block("plugin-opts")?.ok_or_else(|| {
+        entry.invalid("plugin 'jls' requires 'plugin-opts.host', 'plugin-opts.username' and 'plugin-opts.password'")
+    })?;
+    let required = |key| {
+        let value = block_string(entry, "plugin-opts", block, key)?;
+        if value.is_empty() {
+            return Err(entry.invalid(format!("plugin 'jls' requires 'plugin-opts.{key}'")));
+        }
+        Ok(value)
+    };
+    let alpn = if block.get("alpn").is_none_or(serde_yaml::Value::is_null) {
+        vec!["h2".into(), "http/1.1".into()]
+    } else {
+        block_string_list(entry, "plugin-opts", block, "alpn")?
+    };
+    let tls = TlsSettings {
+        sni: Some(required("host")?),
+        alpn,
+        client_fingerprint,
+        ..TlsSettings::default()
+    };
+    Ok(SsPlugin::Jls {
+        tls,
+        username: Secret::new(required("username")?),
+        password: Secret::new(required("password")?),
+    })
 }
 
 fn parse_trojan(entry: &mut Entry<'_>) -> Result<TrojanOutbound, ConfigError> {

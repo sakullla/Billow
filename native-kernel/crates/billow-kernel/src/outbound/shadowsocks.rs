@@ -455,7 +455,7 @@ where
 {
     use crate::proxies::SsPlugin;
 
-    let stream = match option.plugin.as_deref() {
+    let stream: super::BoxStream = match option.plugin.as_deref() {
         None => return connect_cipher(inner, option, target).await,
         Some(SsPlugin::ShadowTls { tls: settings, password, version }) => {
             Box::pin(super::shadow_tls::wrap_configured(
@@ -467,6 +467,15 @@ where
                 Box::new(inner), &option.server, settings, tls,
                 security,
             )).await?
+        }
+        Some(SsPlugin::Jls { tls: settings, username, password }) => {
+            let credentials = super::jls::JlsCredentials {
+                username: username.expose().to_owned(),
+                password: password.expose().to_owned(),
+            };
+            Box::new(Box::pin(super::tls_io::connect_jls(
+                Box::new(inner), &option.server, settings, tls, &credentials,
+            )).await?)
         }
     };
     connect_cipher(stream, option, target).await

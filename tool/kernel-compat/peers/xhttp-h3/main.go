@@ -16,6 +16,7 @@ import (
 	"github.com/metacubex/http"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/transport/jls"
+	"github.com/metacubex/mihomo/transport/restls"
 	"github.com/metacubex/mihomo/transport/shadowtls"
 	"github.com/metacubex/mihomo/transport/xhttp"
 	"github.com/metacubex/quic-go/http3"
@@ -24,8 +25,8 @@ import (
 )
 
 func main() {
-	if len(os.Args) != 5 && len(os.Args) != 7 && len(os.Args) != 9 {
-		log.Fatal("usage: xhttp-h3 LISTEN VLESS_TARGET CERT KEY [REALITY_LISTEN REALITY_KEY [SHADOWTLS_LISTEN JLS_LISTEN]]")
+	if len(os.Args) != 5 && len(os.Args) != 7 && len(os.Args) != 9 && len(os.Args) != 11 {
+		log.Fatal("usage: xhttp-h3 LISTEN VLESS_TARGET CERT KEY [REALITY_LISTEN REALITY_KEY [SHADOWTLS_LISTEN JLS_LISTEN [RESTLS13_LISTEN RESTLS12_LISTEN]]]")
 	}
 	addr, target, certFile, keyFile := os.Args[1], os.Args[2], os.Args[3], os.Args[4]
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
@@ -85,9 +86,22 @@ func main() {
 	if len(os.Args) >= 7 {
 		go serveReality(os.Args[5], os.Args[6], addr, traced)
 	}
-	if len(os.Args) == 9 {
+	if len(os.Args) >= 9 {
 		go serveShadowTLS(os.Args[7], addr, traced)
 		go serveJLS(os.Args[8], addr, traced)
+	}
+	if len(os.Args) == 11 {
+		legacy, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			log.Fatal(err)
+		}
+		legacyCover := &http.Server{Handler: traced, TLSConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			MaxVersion: tls.VersionTLS12,
+		}}
+		go func() { log.Fatal(legacyCover.ServeTLS(legacy, certFile, keyFile)) }()
+		go serveRestls("ResTLS13", os.Args[9], addr, "restls-upload-fixture", traced)
+		go serveRestls("ResTLS12", os.Args[10], legacy.Addr().String(), "restls-download-fixture", traced)
 	}
 	log.Fatal(h3.Serve(udp))
 }
@@ -134,6 +148,19 @@ func serveJLS(addr, cover string, handler http.Handler) {
 	}
 	serveProtectedTCP("JLS", addr, handler, func(ctx context.Context, conn net.Conn) (net.Conn, error) {
 		return jls.Server(ctx, conn, config)
+	})
+}
+
+func serveRestls(name, addr, cover, password string, handler http.Handler) {
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+	config := &restls.ServerConfig{
+		ServerHostname: cover,
+		Password:       password,
+		RestlsScript:   "350,400,800",
+		DialContext:    dialer.DialContext,
+	}
+	serveProtectedTCP(name, addr, handler, func(ctx context.Context, conn net.Conn) (net.Conn, error) {
+		return restls.Server(ctx, conn, config)
 	})
 }
 

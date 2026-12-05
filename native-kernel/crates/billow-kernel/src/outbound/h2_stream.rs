@@ -163,24 +163,33 @@ pub(super) async fn open<S>(stream: S) -> io::Result<(h2::client::SendRequest<By
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (sender, connection) = h2::client::handshake(stream)
-        .await
-        .map_err(io::Error::other)?;
+    open_with_builder(stream, &h2::client::Builder::new()).await
+}
+
+async fn open_with_builder<S>(
+    stream: S,
+    builder: &h2::client::Builder,
+) -> io::Result<(h2::client::SendRequest<Bytes>, Driver)>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (sender, connection) = builder.handshake(stream).await.map_err(io::Error::other)?;
     Ok((sender, Driver(tokio::spawn(connection))))
 }
 
 pub(super) async fn open_with_keep_alive<S>(
     stream: S,
+    builder: &h2::client::Builder,
     interval: Option<Duration>,
 ) -> io::Result<(h2::client::SendRequest<Bytes>, Driver)>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let Some(interval) = interval else {
-        return open(stream).await;
+        return open_with_builder(stream, builder).await;
     };
     let last_read = Arc::new(Mutex::new(Instant::now()));
-    let (sender, mut connection) = h2::client::handshake(ReadClock {
+    let (sender, mut connection) = builder.handshake(ReadClock {
         stream,
         last_read: Arc::clone(&last_read),
     })

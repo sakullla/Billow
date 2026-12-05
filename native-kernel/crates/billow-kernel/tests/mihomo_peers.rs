@@ -1036,6 +1036,7 @@ fn shadowsocks_outbound_reaches_the_receiving_side_through_mihomo() {
     let legacy_cover = tls12_cover(&certs);
     let restls_port = free_port();
     let legacy_port = free_port();
+    let jls_port = free_port();
     let restls_password = "fixture-ss-restls";
     let script = "97<2,113~11,180?14,200";
     for (port, cover, name) in [
@@ -1046,6 +1047,9 @@ fn shadowsocks_outbound_reaches_the_receiving_side_through_mihomo() {
             ", cipher: aes-256-gcm, password: '{SS_PASSWORD}', udp: true, res-tls: {{enable: true, password: '{restls_password}', dest: '127.0.0.1:{cover}', proxy: DIRECT, restls-script: '{script}'}}"
         )).replace("in-shadowsocks", name));
     }
+    listeners.push_str(&listener("shadowsocks", jls_port, &format!(
+        ", cipher: aes-256-gcm, password: '{SS_PASSWORD}', udp: true, jls-config: {{enable: true, users: [{{username: '{ANYTLS_JLS_USER}', password: '{ANYTLS_JLS_PASSWORD}'}}], sni: localhost, dest: '127.0.0.1:{cover}', proxy: DIRECT}}"
+    )).replace("in-shadowsocks", "in-ss-jls"));
     let fingerprint = certificate_pin(&certs);
     let rules = "NETWORK,udp,DIRECT\n  - MATCH,sink-http";
     with_peer_rule("shadowsocks", &listeners, rules, |sink, _, _| {
@@ -1065,6 +1069,9 @@ fn shadowsocks_outbound_reaches_the_receiving_side_through_mihomo() {
         let restls = |password: &str, version| format!(
             ", plugin: restls, client-fingerprint: chrome, plugin-opts: {{host: localhost, password: '{password}', version-hint: {version}, fingerprint: '{fingerprint}', restls-script: '{script}'}}"
         );
+        let jls = |password: &str| format!(
+            ", plugin: jls, plugin-opts: {{host: localhost, username: '{ANYTLS_JLS_USER}', password: '{password}'}}"
+        );
         let (wrong, _) = start_kernel(&client(shadow_ports[2], &shadow(3, "wrong")));
         let (status, _) = connect(wrong.proxy, &target, b"must-not-arrive");
         assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
@@ -1075,6 +1082,10 @@ fn shadowsocks_outbound_reaches_the_receiving_side_through_mihomo() {
             assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
             assert_eq!(sink.accepted.load(Ordering::Relaxed), 0);
         }
+        let (wrong, _) = start_kernel(&client(jls_port, &jls("wrong")));
+        let (status, _) = connect(wrong.proxy, &target, b"must-not-arrive");
+        assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
+        assert_eq!(sink.accepted.load(Ordering::Relaxed), 0);
 
         for (version, port) in (0..=3).zip(std::iter::once(port).chain(shadow_ports)) {
             let options = if version == 0 {
@@ -1101,21 +1112,25 @@ fn shadowsocks_outbound_reaches_the_receiving_side_through_mihomo() {
             });
             assert_eq!(status, "HTTP/1.1 200 Connection Established");
         }
-        {
+        for (port, name, plugin) in [
             // An explicit empty host suppresses SNI. A certificate pin
             // still authenticates the cover without a certificate name.
+            (restls_port, "restls", format!(
+                "restls;host=;password={restls_password};version-hint=tls13;fingerprint={fingerprint};restls-script={script};force-tls12=false"
+            )),
+            (jls_port, "jls", format!(
+                "jls;host=localhost;username={ANYTLS_JLS_USER};password={ANYTLS_JLS_PASSWORD}"
+            )),
+        ] {
             use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
             let auth = URL_SAFE_NO_PAD.encode(format!("aes-256-gcm:{SS_PASSWORD}"));
-            let plugin = format!(
-                "restls;host=;password={restls_password};version-hint=tls13;fingerprint={fingerprint};restls-script={script};force-tls12=false"
-            );
             let plugin: String = form_urlencoded::byte_serialize(plugin.as_bytes()).collect();
             let running = start_kernel_with_subscription(
-                &certs, &format!("ss://{auth}@127.0.0.1:{restls_port}/?plugin={plugin}#restls\n"),
+                &certs, &format!("ss://{auth}@127.0.0.1:{port}/?plugin={plugin}#{name}\n"),
             );
-            let marker = "marker-ss-restls-subscription";
+            let marker = format!("marker-ss-{name}-subscription");
             let status = connect_while(running.proxy, &target, marker.as_bytes(), || {
-                expect_marker("shadowsocks", sink, marker)
+                expect_marker("shadowsocks", sink, &marker)
             });
             assert_eq!(status, "HTTP/1.1 200 Connection Established");
         }
@@ -1147,6 +1162,7 @@ fn shadowsocks_outbound_reaches_the_receiving_side_through_mihomo() {
         for (port, plugin) in [
             (shadow_ports[2], shadow(3, ANYTLS_SHADOW_TLS_PASSWORD)),
             (restls_port, restls(restls_password, "tls13")),
+            (jls_port, jls(ANYTLS_JLS_PASSWORD)),
         ] {
             let echo = UdpEcho::start();
             let target = ([127, 0, 0, 1], echo.port).into();

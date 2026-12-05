@@ -876,16 +876,24 @@ async fn start_session(
     Ok(session)
 }
 
-async fn acquire_session(
+async fn dial_pooled_stream(
     option: &AnytlsOutbound,
+    target: &Target,
     tls: &ClientTls,
     via: &[&Proxy],
     timeout: Duration,
-) -> Result<(Arc<Session>, std::net::SocketAddr, DialSetup), DialError> {
+) -> Result<(AnytlsStream, std::net::SocketAddr, DialSetup), DialError> {
     let route = if via.len() > 1 { via } else { &[] };
     let reuse = if option.disable_reuse { None } else {
         if let Some((session, server)) = option.session_pool.take(route) {
-            return Ok((session, server, DialSetup::Reused));
+            match open_stream(session, target).await {
+                Ok(stream) => return Ok((stream, server, DialSetup::Reused)),
+                Err(error) => {
+                    // Only the SYN and destination have been sent. No app bytes
+                    // or UoT requests can have reached this carrier yet.
+                    tracing::debug!(%error, "AnyTLS reused carrier failed during stream open, dialing fresh");
+                }
+            }
         }
         let generation = option.session_pool.generation.load(Ordering::Acquire);
         Some((generation, route.iter().map(|node| node.instance_id()).collect()))
@@ -899,7 +907,7 @@ async fn acquire_session(
         (stream, super::peer_of(via[0]), DialSetup::Unknown)
     };
     let session = start_session(option, tls, stream, server, reuse).await?;
-    Ok((session, server, setup))
+    Ok((open_stream(session, target).await?, server, setup))
 }
 
 /// Open one stream on `session`, sending the destination first.
@@ -975,8 +983,7 @@ pub(super) async fn dial_via(
     timeout: Duration,
     via: &[&Proxy],
 ) -> Result<Dialed, DialError> {
-    let (session, server, setup) = acquire_session(option, tls, via, timeout).await?;
-    let stream = open_stream(session, target).await?;
+    let (stream, server, setup) = dial_pooled_stream(option, target, tls, via, timeout).await?;
     Ok(Dialed {
         setup,
         stream: Box::new(stream),
@@ -996,12 +1003,11 @@ pub async fn dial_uot(
     timeout: Duration,
     tls: &ClientTls,
 ) -> Result<(AnytlsStream, std::net::SocketAddr), DialError> {
-    let (session, server, _) = acquire_session(option, tls, via, timeout).await?;
     let magic = Target {
         host: UOT_MAGIC.to_string(),
         port: 0,
     };
-    let mut stream = open_stream(session, &magic).await?;
+    let (mut stream, server, _) = dial_pooled_stream(option, &magic, tls, via, timeout).await?;
     stream
         .write_all(&super::udp::uot_v2_request(target))
         .await
@@ -1069,6 +1075,43 @@ mod tests {
         let mut bytes = Vec::new();
         peer.read_to_end(&mut bytes).await.unwrap();
         assert_eq!(bytes, [CMD_SYN]);
+    }
+
+    #[tokio::test]
+    async fn carrier_lost_during_a_reused_open_redials_before_application_data() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = listener.local_addr().unwrap();
+        let config = crate::load_config(&format!(
+            "proxies: [{{name: exit, type: anytls, server: 127.0.0.1, port: {}, password: fixture, skip-cert-verify: true}}]",
+            server.port()
+        ), "test").unwrap().config;
+        let crate::proxies::Protocol::Anytls(option) = &config.proxies[0].protocol else {
+            panic!("expected AnyTLS outbound");
+        };
+        let (writes, mut commands) = mpsc::channel(1);
+        let stale = Arc::new(Session::new(writes, Box::default(), 0, None));
+        stale.next_sid.store(1, Ordering::Relaxed);
+        option.session_pool.put(stale.clone(), server, 0);
+        let target = Target { host: "example.test".into(), port: 443 };
+        let tls = ClientTls::new(&[]);
+        let close_during_open = async {
+            let opening = commands.recv().await.unwrap();
+            let mut expected = frame(CMD_SYN, 2, &[]);
+            expected.extend(frame(CMD_PSH, 2, &write_destination(&target)));
+            assert_eq!(opening.bytes, expected);
+            drop(opening);
+            drop(commands);
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut record_type = [0];
+            stream.read_exact(&mut record_type).await.unwrap();
+            assert_eq!(record_type, [22], "the replacement starts with TLS");
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(dial(option, &target, &tls, Duration::from_secs(3)), close_during_open)
+        }).await.expect("fresh connection after the reused open fails");
+        assert!(matches!(result, Err(DialError::Handshake { protocol: "anytls tls", .. })));
+        assert!(stale.is_closed());
+        assert!(option.session_pool.idle.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

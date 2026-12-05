@@ -175,8 +175,15 @@ impl Connection {
         match settings.version {
             HttpVersion::H1 => Ok(Self::H1(stream)),
             HttpVersion::H2 => {
+                // The default 64 KiB window starves bulk downloads over a
+                // delayed carrier. Keep a connection-level cap even when
+                // several XHTTP streams receive concurrently.
+                let mut builder = h2::client::Builder::new();
+                builder
+                    .initial_window_size(512 * 1024)
+                    .initial_connection_window_size(1024 * 1024);
                 let (sender, driver) =
-                    h2_stream::open_with_keep_alive(stream, settings.keep_alive())
+                    h2_stream::open_with_keep_alive(stream, &builder, settings.keep_alive())
                         .await
                         .map_err(|error| handshake(PROTOCOL, error))?;
                 Ok(Self::Mux(Multiplex::H2(sender, Arc::new(driver))))

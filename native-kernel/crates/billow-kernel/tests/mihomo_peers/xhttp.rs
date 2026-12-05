@@ -348,6 +348,8 @@ fn vless_xhttp_http3_reaches_pinned_peer() {
     let reality_port = free_port();
     let shadow_port = free_port();
     let jls_port = free_port();
+    let restls13_port = free_port();
+    let restls12_port = free_port();
     let peer_port = free_port();
     let peer_log = mihomo.dir.join("xhttp-h3.log");
     let log = std::fs::File::create(&peer_log).unwrap();
@@ -361,13 +363,15 @@ fn vless_xhttp_http3_reaches_pinned_peer() {
             .arg(private_key)
             .arg(format!("127.0.0.1:{shadow_port}"))
             .arg(format!("127.0.0.1:{jls_port}"))
+            .arg(format!("127.0.0.1:{restls13_port}"))
+            .arg(format!("127.0.0.1:{restls12_port}"))
             .stderr(log)
             .spawn()
             .expect("start pinned XHTTP H3 peer"),
     );
     let log = || std::fs::read_to_string(&peer_log).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while [peer_port, reality_port, shadow_port, jls_port]
+    while [peer_port, reality_port, shadow_port, jls_port, restls13_port, restls12_port]
         .iter()
         .any(|port| TcpStream::connect(("127.0.0.1", *port)).is_err())
     {
@@ -390,7 +394,7 @@ fn vless_xhttp_http3_reaches_pinned_peer() {
     let echo = std::thread::spawn(move || {
         // Two multiplexed cases each hold three TCP sessions concurrently.
         // The HTTP/1.1 case returns a completed packet upload between two sessions.
-        for _ in 0..cases.len() + 13 {
+        for _ in 0..cases.len() + 16 {
             let (mut reader, _) = tcp.accept().unwrap();
             std::thread::spawn(move || {
                 let mut writer = reader.try_clone().unwrap();
@@ -513,6 +517,22 @@ fn vless_xhttp_http3_reaches_pinned_peer() {
     let shadow = format!("shadow-tls-opts: {{password: '{ANYTLS_SHADOW_TLS_PASSWORD}'}}");
     let jls =
         format!("jls-opts: {{username: '{ANYTLS_JLS_USER}', password: '{ANYTLS_JLS_PASSWORD}'}}");
+    let restls = |version, password| format!(
+        "restls-opts: {{version-hint: {version}, password: '{password}', restls-script: '350,400,800'}}"
+    );
+    let restls13 = restls("tls13", "restls-upload-fixture");
+    let restls12 = restls("tls12", "restls-download-fixture");
+    let before = log().len();
+    let wrong = restls("tls12", "wrong-download-password");
+    let rejected = format!(
+        "  - {{name: p0, type: vless, server: 127.0.0.1, port: {restls13_port}, uuid: {UUID}, udp: true, tls: true, skip-cert-verify: true, servername: cover.test, alpn: ['http/1.1'], network: xhttp, {restls13}, xhttp-opts: {{mode: packet-up, host: xhttp.local, path: '/data path', download-settings: {{server: localhost, port: {restls12_port}, alpn: [h2], {wrong}}}}}}}\n"
+    );
+    let (rejected, _) = start_kernel(&rejected);
+    let (status, _) = connect(rejected.proxy, &target.to_string(), b"wrong-restls-download");
+    assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
+    let events = log();
+    assert!(!events[before..].contains("ResTLS13 HTTP/1.1 POST"), "{events}");
+    assert!(!events[before..].contains("ResTLS12 HTTP/2.0 GET"), "{events}");
     for (port, alpn, upload, download, up_request, down_request) in [
         (
             peer_port,
@@ -546,18 +566,46 @@ fn vless_xhttp_http3_reaches_pinned_peer() {
             "JLS HTTP/2.0 POST",
             "HTTP/3.0 GET",
         ),
+        (
+            restls13_port,
+            "http/1.1",
+            format!(", {restls13}"),
+            format!("server: localhost, port: {restls12_port}, alpn: [h2], {restls12}"),
+            "ResTLS13 HTTP/1.1 POST",
+            "ResTLS12 HTTP/2.0 GET",
+        ),
+        (
+            restls12_port,
+            "h2",
+            format!(", {restls12}"),
+            format!("server: localhost, port: {restls13_port}, alpn: ['http/1.1'], {restls13}"),
+            "ResTLS12 HTTP/2.0 POST",
+            "ResTLS13 HTTP/1.1 GET",
+        ),
+        (
+            restls13_port,
+            "http/1.1",
+            format!(", {restls13}"),
+            format!("port: {peer_port}, alpn: [h3], restls-opts: {{}}"),
+            "ResTLS13 HTTP/1.1 POST",
+            "HTTP/3.0 GET",
+        ),
     ] {
         let before = log().len();
         let proxies = format!(
             "  - {{name: p0, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, udp: true, tls: true, skip-cert-verify: true, servername: cover.test, alpn: ['{alpn}'], network: xhttp{upload}, xhttp-opts: {{mode: auto, host: xhttp.local, path: '/data path', sc-min-posts-interval-ms: 1, download-settings: {{{download}}}}}}}\n"
         );
         let (running, _) = start_kernel(&proxies);
-        close_gracefully(xmux_connect(
-            running.proxy,
-            target,
-            b"xhttp-mixed-security",
-            &log,
-        ));
+        if up_request.starts_with("ResTLS") {
+            assert_xhttp_bulk(running.proxy, target, &payload, &log);
+        } else {
+            close_gracefully(xmux_connect(
+                running.proxy,
+                target,
+                b"xhttp-mixed-security",
+                &log,
+            ));
+        }
         let (_control, relay) = udp_associate(running.proxy);
         let destination = ([127, 0, 0, 1], udp.port).into();
         let marker = b"xhttp-mixed-security-udp";

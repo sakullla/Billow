@@ -570,6 +570,344 @@
         "packet-up": 3
       }
     },
-    "remaining": "force-tls12: true, legacy cover cipher suites outside the Rustls provider, and XHTTP with an independent ResTLS download endpoint or password. Mihomo and Billow reject ResTLS with VMess mKCP during configuration."
+    "remaining": "force-tls12: true and legacy cover cipher suites outside the Rustls provider. Mihomo and Billow reject ResTLS with VMess mKCP during configuration."
+  },
+  "shadowsocksJls": {
+    "platform": "macOS arm64, debug CLI",
+    "sourceBase": "73f590c",
+    "candidateSha256": "70dee911e8cc8543027513749e8d36a9c3ea1c49414b72396c023fd4657f7e5c",
+    "method": "Pinned Mihomo v1.19.34 Shadowsocks listener with plugin: jls. Billow and Mihomo clients verify exact HTTP CONNECT and SOCKS5 UDP payloads, the UDP source address and origin digests.",
+    "aead2017UotV2At100msRtt": {
+      "ss-aes-256-gcm-uot2-tls13-billow": {
+        "samples": [
+          {
+            "tcpBytes": 33554432,
+            "udpBytes": 1200,
+            "tcpSeconds": 3.401,
+            "originTcpSha256": "b5f2515fa59a643fcbba35d84db0e0d2743031448835198187d1d8301a929fb4",
+            "originUdpSha256": "176cc66bbbf7c3ec4491bab282006883d88a8f3bc73f6d319b48f96074eb2f0f"
+          },
+          {
+            "tcpBytes": 33554432,
+            "udpBytes": 1200,
+            "tcpSeconds": 3.433,
+            "originTcpSha256": "b5f2515fa59a643fcbba35d84db0e0d2743031448835198187d1d8301a929fb4",
+            "originUdpSha256": "02d4cceed4148d15882dcdbbab63dc2d2424783bcd9193f1ddad54bd33aecc33"
+          },
+          {
+            "tcpBytes": 33554432,
+            "udpBytes": 1200,
+            "tcpSeconds": 3.424,
+            "originTcpSha256": "b5f2515fa59a643fcbba35d84db0e0d2743031448835198187d1d8301a929fb4",
+            "originUdpSha256": "733c09798d1e14bb02d8d40b77ed7cabb784a7432129b64004b2fc1bebf301a2"
+          }
+        ],
+        "before": {
+          "rssKiB": 31792,
+          "fds": 16,
+          "carriers": 0
+        },
+        "after": {
+          "rssKiB": 38944,
+          "fds": 16,
+          "carriers": 0
+        },
+        "settled": []
+      },
+      "ss-aes-256-gcm-uot2-tls13-mihomo": {
+        "samples": [
+          {
+            "tcpBytes": 33554432,
+            "udpBytes": 1200,
+            "tcpSeconds": 3.437,
+            "originTcpSha256": "b5f2515fa59a643fcbba35d84db0e0d2743031448835198187d1d8301a929fb4",
+            "originUdpSha256": "176cc66bbbf7c3ec4491bab282006883d88a8f3bc73f6d319b48f96074eb2f0f"
+          },
+          {
+            "tcpBytes": 33554432,
+            "udpBytes": 1200,
+            "tcpSeconds": 3.433,
+            "originTcpSha256": "b5f2515fa59a643fcbba35d84db0e0d2743031448835198187d1d8301a929fb4",
+            "originUdpSha256": "02d4cceed4148d15882dcdbbab63dc2d2424783bcd9193f1ddad54bd33aecc33"
+          },
+          {
+            "tcpBytes": 33554432,
+            "udpBytes": 1200,
+            "tcpSeconds": 3.433,
+            "originTcpSha256": "b5f2515fa59a643fcbba35d84db0e0d2743031448835198187d1d8301a929fb4",
+            "originUdpSha256": "733c09798d1e14bb02d8d40b77ed7cabb784a7432129b64004b2fc1bebf301a2"
+          }
+        ],
+        "before": {
+          "rssKiB": 33024,
+          "fds": 9,
+          "carriers": 0
+        },
+        "after": {
+          "rssKiB": 37472,
+          "fds": 12,
+          "carriers": 3
+        },
+        "settled": []
+      }
+    },
+    "aead2022UotV1Loopback": {
+      "ss-2022-blake3-aes-256-gcm-uot1-tls13-billow": {
+        "verifiedPairs": 6,
+        "tcpBytesPerPair": 1048576,
+        "udpBytesPerPair": 1200
+      },
+      "ss-2022-blake3-aes-256-gcm-uot1-tls13-mihomo": {
+        "verifiedPairs": 6,
+        "tcpBytesPerPair": 1048576,
+        "udpBytesPerPair": 1200
+      }
+    },
+    "concurrency": {
+      "waves": 24,
+      "concurrentTcpStreamsPerWave": 8,
+      "udpPerWave": 1200,
+      "start": {
+        "rssKiB": 31776,
+        "fds": 16,
+        "carriers": 0
+      },
+      "idleSamples": [
+        {
+          "wave": 6,
+          "rssKiB": 41008,
+          "fds": 16,
+          "carriers": 0
+        },
+        {
+          "wave": 12,
+          "rssKiB": 41392,
+          "fds": 16,
+          "carriers": 0
+        },
+        {
+          "wave": 18,
+          "rssKiB": 41632,
+          "fds": 16,
+          "carriers": 0
+        },
+        {
+          "wave": 24,
+          "rssKiB": 41664,
+          "fds": 16,
+          "carriers": 0
+        }
+      ]
+    },
+    "peerRegression": "Existing tests cover missing credentials, SIP002 import, native UDP, UoT v1/v2, and a wrong JLS password returning HTTP 502 with zero connections at the origin.",
+    "limits": "Exact ClientHello fingerprint fidelity and iOS VPN peak Physical Footprint remain open."
+  },
+  "independentXhttpRestls": {
+    "platform": "macOS arm64, debug CLI and pinned Mihomo v1.19.34",
+    "sourceBase": "73f590c",
+    "candidateSha256": "aa9fa227a91dc4d3539bb269f219c9eb16dcdeb6c8b8d1a356d05e64c692e2af",
+    "peerRegression": "Independent TLS 1.3/H1 upload to TLS 1.2/H2 download, reversed TLS 1.2/H2 upload to TLS 1.3/H1 download, and TLS 1.3/H1 upload to H3 download with ResTLS disabled on the download leg. Each case verifies a 768 KiB TCP echo, addressed UDP and separate authenticated requests. Wrong download password returns HTTP 502 with zero authenticated requests.",
+    "method": "ResTLS 1.3 over H1 upload and independent ResTLS 1.2 over H2 download, with 50 ms delay in each direction on each leg. Each HTTP CONNECT transfer verifies the exact TCP payload and a concurrent 1,200-byte SOCKS5 UDP reply, including the source address and origin receipt digests.",
+    "candidateReceiveWindows": {
+      "streamBytes": 524288,
+      "carrierBytes": 1048576
+    },
+    "download8MiB": {
+      "billowBefore": {
+        "seconds": [
+          17.659,
+          17.784,
+          18.098
+        ],
+        "before": {
+          "rssKiB": 32304,
+          "fds": 16,
+          "carriers": 0
+        },
+        "settled": {
+          "rssKiB": 41872,
+          "fds": 16,
+          "carriers": 0
+        },
+        "settledDownloadCarriers": 0
+      },
+      "billowAfter": {
+        "seconds": [
+          2.861,
+          2.72,
+          2.746
+        ],
+        "before": {
+          "rssKiB": 32352,
+          "fds": 16,
+          "carriers": 0
+        },
+        "settled": {
+          "rssKiB": 41744,
+          "fds": 16,
+          "carriers": 0
+        },
+        "settledDownloadCarriers": 0
+      },
+      "mihomo": {
+        "seconds": [
+          1.226,
+          1.126,
+          1.109
+        ],
+        "before": {
+          "rssKiB": 34704,
+          "fds": 9,
+          "carriers": 0
+        },
+        "settled": {
+          "rssKiB": 42128,
+          "fds": 15,
+          "carriers": 3
+        },
+        "settledDownloadCarriers": 3
+      },
+      "originTcpSha256": "d64a3bdadff54fca7d286d8995f1f997a53e2ea7f2f289f4a43935e54a3c0e12"
+    },
+    "download32MiB": {
+      "billowBefore": {
+        "seconds": [
+          70.635,
+          71.777,
+          69.671
+        ],
+        "before": {
+          "rssKiB": 32656,
+          "fds": 16,
+          "carriers": 0
+        },
+        "settled": {
+          "rssKiB": 41856,
+          "fds": 16,
+          "carriers": 0
+        },
+        "settledDownloadCarriers": 0
+      },
+      "billowAfter": {
+        "seconds": [
+          10.503,
+          10.247,
+          10.37
+        ],
+        "before": {
+          "rssKiB": 32240,
+          "fds": 16,
+          "carriers": 0
+        },
+        "settled": {
+          "rssKiB": 41616,
+          "fds": 16,
+          "carriers": 0
+        },
+        "settledDownloadCarriers": 0
+      },
+      "mihomo": {
+        "seconds": [
+          3.598,
+          3.507,
+          3.498
+        ],
+        "before": {
+          "rssKiB": 34832,
+          "fds": 9,
+          "carriers": 0
+        },
+        "settled": {
+          "rssKiB": 42816,
+          "fds": 15,
+          "carriers": 3
+        },
+        "settledDownloadCarriers": 3
+      },
+      "originTcpSha256": "b5f2515fa59a643fcbba35d84db0e0d2743031448835198187d1d8301a929fb4"
+    },
+    "streamUpEcho": {
+      "tcpBytesEachWay": 33554432,
+      "billow": {
+        "seconds": [
+          13.888,
+          13.859
+        ],
+        "before": {
+          "rssKiB": 32384,
+          "fds": 16,
+          "carriers": 0
+        },
+        "settled": {
+          "rssKiB": 35472,
+          "fds": 16,
+          "carriers": 0
+        },
+        "settledDownloadCarriers": 0
+      },
+      "mihomo": {
+        "seconds": [
+          6.752,
+          6.671
+        ],
+        "before": {
+          "rssKiB": 35168,
+          "fds": 9,
+          "carriers": 0
+        },
+        "settled": {
+          "rssKiB": 39712,
+          "fds": 13,
+          "carriers": 2
+        },
+        "settledDownloadCarriers": 2
+      },
+      "originTcpSha256": [
+        "9d12112ac7ab1686559f582f0413edd3fe21c9e1720c28bf61775072b3304aef",
+        "7d0ffcfddfa7047cd162b55f3a00478eac680ea7eed95f491f787a5895c65db3"
+      ]
+    },
+    "packetUpEcho": {
+      "tcpBytesEachWay": 4194304,
+      "billow": {
+        "seconds": [
+          9.439,
+          9.274
+        ],
+        "before": {
+          "rssKiB": 32528,
+          "fds": 16,
+          "carriers": 0
+        },
+        "settled": {
+          "rssKiB": 35600,
+          "fds": 16,
+          "carriers": 0
+        },
+        "settledDownloadCarriers": 0
+      },
+      "mihomo": {
+        "seconds": [
+          8.35,
+          8.151
+        ],
+        "before": {
+          "rssKiB": 35040,
+          "fds": 9,
+          "carriers": 0
+        },
+        "settled": {
+          "rssKiB": 38096,
+          "fds": 13,
+          "carriers": 2
+        },
+        "settledDownloadCarriers": 2
+      },
+      "originTcpSha256": [
+        "58e608a68eddf87c4d0e0ae10e72809f9bfbf10034aadf037dcc68002d7d9859",
+        "b3b81adeb372e559d9872ed0d9edc2fd822d183f73717abd819bda82572843a3"
+      ]
+    },
+    "limits": "Old-window 32 MiB timestamps were captured with debug logging. The 8 MiB old/new runs and both new-window runs used reduced logging. With 64 KiB POSTs, a 32 MiB packet-up round trip exceeded the 35-second socket timeout on both engines. These short desktop runs verify socket and descriptor return to the measured idle baseline on Billow. iOS peak Physical Footprint and longevity remain open."
   }
 }
