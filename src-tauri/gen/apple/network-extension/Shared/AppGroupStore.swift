@@ -140,6 +140,9 @@ final class AppGroupStore {
     /// Validates manifest.json and every listed file. Returns the manifest and
     /// the version directory.
     func validatedResources(_ version: String, expectedEngine: String) throws -> (SharedManifest, URL) {
+        guard !version.isEmpty, !version.contains("/"), !version.contains("..") else {
+            throw AppGroupError.corruptManifest
+        }
         let dir = versionURL(version)
         return try withResourceLock(LOCK_SH) {
             (try validate(dir, version: version, engine: expectedEngine), dir)
@@ -180,7 +183,8 @@ final class AppGroupStore {
     /// other engine needs.
     @discardableResult
     func prepareVersion(version: String, stagedDir: URL, engines: [String], options: SharedManifest.Options?,
-                        appVersion: String?) throws -> SharedManifest {
+                        appVersion: String?, makeActive: Bool = true,
+                        identifyByContents: Bool = false) throws -> SharedManifest {
         guard !version.isEmpty, !version.contains("/"), !version.contains("..") else {
             throw AppGroupError.corruptManifest
         }
@@ -189,15 +193,38 @@ final class AppGroupStore {
             throw AppGroupError.corruptManifest
         }
         guard let first = engines.first else { throw AppGroupError.engineMismatch }
-        return try withResourceLock(LOCK_EX) {
-            try publish(version: version, stagedDir: stagedDir, stagedFiles: stagedFiles, engines: engines,
-                        first: first, options: options, appVersion: appVersion)
+        let resourceVersion: String
+        if identifyByContents {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            let digest = try SHA256.hash(data: encoder.encode(stagedFiles))
+            resourceVersion = "rust-" + digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+        } else {
+            resourceVersion = version
         }
+        return try withResourceLock(LOCK_EX) {
+            try publish(version: resourceVersion, stagedDir: stagedDir, stagedFiles: stagedFiles, engines: engines,
+                        first: first, options: options, appVersion: appVersion, makeActive: makeActive)
+        }
+    }
+
+    func activateVersion(_ version: String, expectedEngine: String) throws {
+        guard !version.isEmpty, !version.contains("/"), !version.contains("..") else {
+            throw AppGroupError.corruptManifest
+        }
+        try withResourceLock(LOCK_EX) {
+            _ = try validate(versionURL(version), version: version, engine: expectedEngine)
+            try writeActiveVersion(version)
+        }
+    }
+
+    private func writeActiveVersion(_ version: String) throws {
+        try JSONEncoder().encode(ActiveVersionRecord(active: version)).write(to: currentURL, options: .atomic)
     }
 
     private func publish(version: String, stagedDir: URL, stagedFiles: [String: SharedManifest.FileEntry],
                          engines: [String], first: String, options: SharedManifest.Options?,
-                         appVersion: String?) throws -> SharedManifest {
+                         appVersion: String?, makeActive: Bool) throws -> SharedManifest {
         let target = versionURL(version)
         try fm.createDirectory(at: versionsURL, withIntermediateDirectories: true)
         let previous = (try? Data(contentsOf: target.appendingPathComponent(AppGroupLayout.manifestFile)))
@@ -205,7 +232,8 @@ final class AppGroupStore {
         let active = try? activeVersion()
         if let previous, previous.files == stagedFiles, previous.options == options,
            previous.appVersion == appVersion, engines.allSatisfy(previous.engines.contains),
-           active == version, (try? validate(target, version: version, engine: first)) != nil {
+           (try? validate(target, version: version, engine: first)) != nil {
+            if makeActive && active != version { try writeActiveVersion(version) }
             return previous
         }
 
@@ -250,9 +278,7 @@ final class AppGroupStore {
         } else {
             try fm.moveItem(at: candidate, to: target)
         }
-        if active != version {
-            try JSONEncoder().encode(ActiveVersionRecord(active: version)).write(to: currentURL, options: .atomic)
-        }
+        if makeActive && active != version { try writeActiveVersion(version) }
         return manifest
     }
 

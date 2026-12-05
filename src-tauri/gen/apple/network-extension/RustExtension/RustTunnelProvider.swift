@@ -27,11 +27,11 @@ final class RustTunnelProvider: NEPacketTunnelProvider {
                 return
             }
             self.pendingStart = completionHandler
-            self.start()
+            self.start(requestedVersion: options?[AppGroupLayout.versionKey] as? String)
         }
     }
 
-    private func start() {
+    private func start(requestedVersion: String?) {
         stopping = false
         let proto = protocolConfiguration as? NETunnelProviderProtocol
         groupId = BillowEngineIdentity.appGroup(from: proto)
@@ -49,7 +49,7 @@ final class RustTunnelProvider: NEPacketTunnelProvider {
             }
         }
         do {
-            try eng.start(store: store, requestedVersion: proto?.requestedVersion)
+            try eng.start(store: store, requestedVersion: requestedVersion)
         } catch {
             let ns = error as NSError
             let mapped = ns.domain == BillowVPNError.domain

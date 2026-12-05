@@ -63,9 +63,10 @@ final class BillowRustEngine {
 
     /// Validates the App Group version for this engine and starts libapp.a.
     func start(store: AppGroupStore, requestedVersion: String?) throws {
-        let (manifest, dir) = try store.validatedActiveResources(expectedEngine: BillowEngineIdentity.engine)
+        let id = BillowEngineIdentity.engine
+        let (manifest, dir) = try requestedVersion.map { try store.validatedResources($0, expectedEngine: id) }
+            ?? store.validatedActiveResources(expectedEngine: id)
         version = manifest.version
-        _ = requestedVersion
         guard let provider else {
             throw BillowVPNError.make(.tunnelSetupFailed, "provider deallocated")
         }

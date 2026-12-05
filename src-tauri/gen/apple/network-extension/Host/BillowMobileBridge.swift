@@ -547,12 +547,24 @@ enum BillowMobileHost {
                 }
                 let manifest = try installer.prepare(version: version,
                                                      engines: engines,
-                                                     stagedDir: URL(fileURLWithPath: staged))
+                                                     stagedDir: URL(fileURLWithPath: staged),
+                                                     makeActive: object["makeActive"] as? Bool ?? true)
                 return success([
                     "version": manifest.version,
                     "engines": manifest.engines,
                     "files": manifest.files.count,
                 ])
+
+            #if os(macOS)
+            case "activate":
+                let engine = try engine(object)
+                let version = try string(object, "version")
+                guard let store = AppGroupStore(groupId: BillowVPNManager.shared.appGroupId) else {
+                    throw BillowVPNError.make(.resourceInvalid, "App Group unavailable")
+                }
+                try store.activateVersion(version, expectedEngine: engine.rawValue)
+                return success([:])
+            #endif
 
             case "select":
                 let engine = try engine(object)

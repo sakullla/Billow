@@ -172,6 +172,8 @@ pub struct HostRequest {
     pub version: Option<String>,
     #[serde(rename = "stagedDir", skip_serializing_if = "Option::is_none")]
     pub staged_dir: Option<String>,
+    #[serde(rename = "makeActive", skip_serializing_if = "Option::is_none")]
+    pub make_active: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keeping: Option<Vec<String>>,
 }
@@ -183,6 +185,7 @@ impl HostRequest {
             engine: None,
             version: None,
             staged_dir: None,
+            make_active: None,
             keeping: None,
         }
     }
@@ -199,6 +202,12 @@ impl HostRequest {
 
     fn staged_dir(mut self, staged_dir: &str) -> Self {
         self.staged_dir = Some(staged_dir.to_string());
+        self
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn make_active(mut self, active: bool) -> Self {
+        self.make_active = Some(active);
         self
     }
 
@@ -400,28 +409,35 @@ pub(crate) fn apply_rust_tunnel(
     live_version: Option<&str>,
     force: bool,
 ) -> Result<(), IosVpnError> {
+    let prepared: IosPrepareResult = decode(dispatch(transport,
+        &HostRequest::new("prepare").engine("rust").version(version).staged_dir(staged).make_active(false),
+    )?)?;
+    let version = prepared.version.as_str();
     let reconnect = live_version.is_some_and(|live| live != version || force);
     if reconnect { disconnect_tunnel(transport)?; }
-    prepare_rust_resources(transport, version, staged)?;
     let start = live_version.is_none() || reconnect;
     let command = if start {
         HostRequest::new("connect").engine("rust").version(version)
     } else {
         HostRequest::new("reload").engine("rust")
     };
-    let result = dispatch(transport, &command).and_then(|_| {
-        let active = status(transport, "rust")?;
-        if active.is_some_and(|row| row.running && row.version.as_deref() == Some(version)) {
-            Ok(())
-        } else {
-            Err(IosVpnError::host(format!("Rust Packet Tunnel did not activate resources {version}")))
-        }
-    });
+    let result = dispatch(transport, &command)
+        .and_then(|_| confirm_rust_tunnel(transport, version))
+        .and_then(|_| activate_rust_resources(transport, version));
     if let Err(error) = result {
-        // startVPNTunnel may already have succeeded when verification fails.
         if start {
-            if let Err(cleanup) = disconnect_tunnel(transport) {
-                return Err(IosVpnError::new(error.code, format!("{error}. VPN disconnect: {cleanup}")));
+            let rollback = || {
+                // The system may have accepted a start before verification failed.
+                disconnect_tunnel(transport)?;
+                if let Some(previous) = live_version.filter(|version| !version.is_empty()) {
+                    dispatch(transport, &HostRequest::new("connect").engine("rust").version(previous))?;
+                    confirm_rust_tunnel(transport, previous)?;
+                    activate_rust_resources(transport, previous)?;
+                }
+                Ok::<(), IosVpnError>(())
+            };
+            if let Err(recovery) = rollback() {
+                return Err(IosVpnError::new(error.code, format!("{error}. VPN recovery: {recovery}")));
             }
         }
         return Err(error);
@@ -429,6 +445,22 @@ pub(crate) fn apply_rust_tunnel(
     // The active version and any other running session are also protected by Swift.
     let keeping = live_version.into_iter().map(str::to_string).collect();
     let _ = dispatch(transport, &HostRequest::new("prune").keeping(keeping));
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn confirm_rust_tunnel(transport: &impl HostTransport, version: &str) -> Result<(), IosVpnError> {
+    let active = status(transport, "rust")?;
+    if active.is_some_and(|row| row.running && row.version.as_deref() == Some(version)) {
+        Ok(())
+    } else {
+        Err(IosVpnError::host(format!("Rust Packet Tunnel did not activate resources {version}")))
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn activate_rust_resources(transport: &impl HostTransport, version: &str) -> Result<(), IosVpnError> {
+    dispatch(transport, &HostRequest::new("activate").engine("rust").version(version))?;
     Ok(())
 }
 
@@ -588,22 +620,68 @@ mod tests {
 
     #[test]
     fn mac_packet_tunnel_switches_resource_directories_and_confirms_the_provider_version() {
-        let mock = Mock::new(r#"{"ok":true,"data":{"engine":"rust","extensionId":"app.rust","running":true,"version":"new"}}"#);
-        for (live, force, commands) in [
-            (None, false, vec!["prepare", "connect", "status", "prune"]),
-            (Some("old"), false, vec!["disconnect", "prepare", "connect", "status", "prune"]),
-            (Some("new"), false, vec!["prepare", "reload", "status", "prune"]),
-            (Some("new"), true, vec!["disconnect", "prepare", "connect", "status", "prune"]),
-        ] {
-            mock.seen.borrow_mut().clear();
-            apply_rust_tunnel(&mock, "new", "/stage", live, force).unwrap();
-            let seen: Vec<HostRequest> = mock.seen.borrow().iter().map(|payload| serde_json::from_str(payload).unwrap()).collect();
-            assert_eq!(seen.iter().map(|r| r.command.as_str()).collect::<Vec<_>>(), commands);
+        use serde_json::json;
+
+        struct SwitchHost {
+            live: RefCell<Option<String>>,
+            active: RefCell<Option<String>>,
+            fail: Option<&'static str>,
+            commands: RefCell<Vec<HostRequest>>,
         }
-        assert!(apply_rust_tunnel(&mock, "other", "/stage", None, false).is_err());
-        let refused = Mock::new(r#"{"ok":false,"error":{"code":4,"message":"denied"}}"#);
-        assert_eq!(apply_rust_tunnel(&refused, "new", "/stage", Some("old"), false).unwrap_err().message, "denied");
-        assert_eq!(refused.seen.borrow().len(), 1);
+        impl HostTransport for SwitchHost {
+            fn request(&self, payload: &str) -> Result<String, IosVpnError> {
+                let request: HostRequest = serde_json::from_str(payload).unwrap();
+                self.commands.borrow_mut().push(request.clone());
+                let version = request.version.as_deref();
+                let fails = self.fail == Some(request.command.as_str());
+                let data = match request.command.as_str() {
+                    "prepare" => {
+                        assert_eq!(version, Some("profile"));
+                        assert_eq!(request.make_active, Some(false));
+                        if fails { return Err(IosVpnError::host("prepare failed")); }
+                        json!({"version":"new","engines":["rust"],"files":1})
+                    }
+                    "disconnect" => { self.live.replace(None); Value::Null }
+                    "connect" => {
+                        self.live.replace(request.version);
+                        if fails && self.live.borrow().as_deref() == Some("new") {
+                            return Err(IosVpnError::host("connect failed"));
+                        }
+                        Value::Null
+                    }
+                    "status" => json!({"engine":"rust","extensionId":"app.rust","running":true,"version":*self.live.borrow()}),
+                    "activate" => {
+                        assert_eq!(self.live.borrow().as_deref(), version);
+                        self.active.replace(request.version);
+                        Value::Null
+                    }
+                    _ => Value::Null,
+                };
+                Ok(json!({"ok":true,"data":data}).to_string())
+            }
+        }
+
+        for (live, force, fail, commands) in [
+            (None, false, None, vec!["prepare", "connect", "status", "activate", "prune"]),
+            (Some("old"), false, None, vec!["prepare", "disconnect", "connect", "status", "activate", "prune"]),
+            (Some("new"), false, None, vec!["prepare", "reload", "status", "activate", "prune"]),
+            (Some("new"), true, None, vec!["prepare", "disconnect", "connect", "status", "activate", "prune"]),
+            (Some("old"), false, Some("prepare"), vec!["prepare"]),
+            (Some("old"), false, Some("connect"), vec!["prepare", "disconnect", "connect", "disconnect", "connect", "status", "activate"]),
+        ] {
+            let host = SwitchHost {
+                live: RefCell::new(live.map(str::to_owned)),
+                active: RefCell::new(live.map(str::to_owned)),
+                fail,
+                commands: RefCell::default(),
+            };
+            let result = apply_rust_tunnel(&host, "profile", "/stage", live, force);
+            assert_eq!(result.is_err(), fail.is_some(), "{result:?}");
+            assert_eq!(host.commands.borrow().iter().map(|r| r.command.as_str()).collect::<Vec<_>>(), commands);
+            let expected = if fail.is_some() { live } else { Some("new") };
+            assert_eq!(host.live.borrow().as_deref(), expected);
+            assert_eq!(host.active.borrow().as_deref(), expected);
+        }
     }
 
     #[test]

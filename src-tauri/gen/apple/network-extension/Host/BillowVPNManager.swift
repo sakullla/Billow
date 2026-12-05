@@ -110,8 +110,17 @@ final class BillowVPNManager {
         try await manager.loadFromPreferences()
         try Task.checkCancellation()
         setSelected(engine)
-        try manager.connection.startVPNTunnel()
         let connection = manager.connection
+        #if os(macOS)
+        guard let session = connection as? NETunnelProviderSession else {
+            throw BillowVPNError.make(.configurationMissing, "Missing provider session")
+        }
+        // Only a host-initiated start pins a specific candidate. System
+        // starts use the last active resources, even if preferences are older.
+        try session.startTunnel(options: [AppGroupLayout.versionKey: requestedVersion as NSString])
+        #else
+        try connection.startVPNTunnel()
+        #endif
         do {
             let deadline = DispatchTime.now() + 30
             var sawActivity = false

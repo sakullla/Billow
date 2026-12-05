@@ -38,14 +38,22 @@ final class ResourcesInstaller {
     /// single engine never revokes the other engine's `validatedResources`.
     @discardableResult
     func prepare(version: String, engines: [BillowVPNManager.Engine], stagedDir: URL,
-                 appVersion: String? = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) throws -> SharedManifest {
+                 appVersion: String? = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+                 makeActive: Bool = true) throws -> SharedManifest {
         let names = engines.map(\.rawValue)
+        #if os(macOS)
+        let identifyByContents = engines == [.rust]
+        #else
+        let identifyByContents = false
+        #endif
         let manifest = try store.prepareVersion(version: version,
                                                 stagedDir: stagedDir,
                                                 engines: names,
                                                 options: nil,
-                                                appVersion: appVersion)
-        log.info("prepared \(names.joined(separator: ",")) resources \(version) (\(manifest.files.count) files, engines \(manifest.engines.joined(separator: ",")))")
+                                                appVersion: appVersion,
+                                                makeActive: makeActive,
+                                                identifyByContents: identifyByContents)
+        log.info("prepared \(names.joined(separator: ",")) resources \(manifest.version) (\(manifest.files.count) files, engines \(manifest.engines.joined(separator: ",")))")
         return manifest
     }
 

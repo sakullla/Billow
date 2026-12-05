@@ -79,6 +79,21 @@ enum ManifestSmoke {
         let preservedConfig = try Data(contentsOf: versionDir.appendingPathComponent("config.yaml"))
         check(preservedConfig == config, "failed upgrade keeps the active config")
 
+        let candidate = try store.prepareVersion(version: "profile", stagedDir: second, engines: ["rust"],
+                                                 options: nil, appVersion: "smoke", makeActive: false,
+                                                 identifyByContents: true)
+        let updated = try stage("stage-updated-rules", files: ["config.yaml": config, "rules/ads.mrs": Data("new rules".utf8)])
+        let next = try store.prepareVersion(version: "profile", stagedDir: updated, engines: ["rust"],
+                                            options: nil, appVersion: "smoke", makeActive: false,
+                                            identifyByContents: true)
+        check(candidate.version != next.version, "changed assets get another resource version")
+        check((try? store.activeVersion()) == "v1", "preparing a candidate leaves the current resources active")
+        _ = try store.validatedResources(candidate.version, expectedEngine: "rust")
+        try store.activateVersion(next.version, expectedEngine: "rust")
+        check((try? store.activeVersion()) == next.version, "confirmed candidate becomes active")
+        try store.activateVersion("v1", expectedEngine: "rust")
+        check((try? store.activeVersion()) == "v1", "previous resources can be restored")
+
         // A missing file is still a named validation failure.
         try Data("broken".utf8).write(to: versionDir.appendingPathComponent("Country.mmdb"))
         do {
