@@ -119,6 +119,7 @@ impl Security {
             Self::Tls(TlsSecurity::None) => None,
             Self::Tls(TlsSecurity::ShadowTls { .. }) => Some("shadow-tls-opts"),
             Self::Tls(TlsSecurity::Jls { .. }) => Some("jls-opts"),
+            Self::Tls(TlsSecurity::Restls(_)) => Some("restls-opts"),
             Self::Reality(_) => Some("reality-opts"),
         }
     }

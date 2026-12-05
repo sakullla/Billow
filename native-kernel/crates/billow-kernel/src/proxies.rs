@@ -351,7 +351,7 @@ pub enum VlessNetwork {
     Xhttp(Arc<XhttpSettings>),
 }
 
-/// TLS-layer security selected by `shadow-tls-opts` or `jls-opts`.
+/// TLS-layer security selected for a stream outbound.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TlsSecurity {
     None,
@@ -363,6 +363,13 @@ pub enum TlsSecurity {
     },
     /// `jls-opts`: the JLS-sealed ClientHello/ServerHello.
     Jls { username: Secret, password: Secret },
+    Restls(Box<RestlsSettings>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestlsSettings {
+    pub(crate) password: Secret,
+    pub(crate) script: crate::outbound::restls::Script,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3653,20 +3660,15 @@ fn parse_trojan(entry: &mut Entry<'_>) -> Result<TrojanOutbound, ConfigError> {
     let security = parse_tls_security(entry, "")?;
     let reality = parse_reality(entry, "reality-opts")?;
     if reality.is_some() {
-        if !matches!(security, TlsSecurity::None) {
-            return Err(
-                entry.invalid("option 'reality-opts' cannot be combined with ShadowTLS or JLS")
-            );
-        }
         if matches!(network, TrojanNetwork::Ws(_)) {
             return Err(entry.unsupported("option 'reality-opts' requires Trojan TCP or gRPC"));
         }
         validate_reality(entry, "reality-opts", &server, true, &tls_settings)?;
     }
-    if tls_settings.ech.is_some() && !matches!(security, TlsSecurity::None) {
-        return Err(entry.unsupported("option 'ech-opts' with ShadowTLS or JLS is not implemented"));
-    }
-    if matches!(network, TrojanNetwork::Grpc(_)) && !matches!(security, TlsSecurity::None) {
+    validate_stream_security(entry, &security, true, &tls_settings, reality.is_some())?;
+    if matches!(network, TrojanNetwork::Grpc(_))
+        && matches!(security, TlsSecurity::ShadowTls { .. } | TlsSecurity::Jls { .. })
+    {
         return Err(entry.unsupported("option 'network: grpc' with ShadowTLS or JLS is not implemented"));
     }
     let dialer_proxy = entry.string("dialer-proxy")?.filter(|s| !s.is_empty());
@@ -3808,7 +3810,7 @@ fn parse_vless(entry: &mut Entry<'_>) -> Result<VlessOutbound, ConfigError> {
         return Err(entry.unsupported("option 'flow' value 'xtls-rprx-vision' requires TCP with tls: true"));
     }
     if flow.is_some() && !matches!(security, TlsSecurity::None) {
-        return Err(entry.unsupported("option 'flow' value 'xtls-rprx-vision' with ShadowTLS or JLS is not implemented"));
+        return Err(entry.unsupported("option 'flow' value 'xtls-rprx-vision' cannot be combined with 'shadow-tls-opts', 'jls-opts' or 'restls-opts'"));
     }
     if reality.is_some() {
         match network {
@@ -4035,9 +4037,7 @@ fn parse_anytls(entry: &mut Entry<'_>) -> Result<AnytlsOutbound, ConfigError> {
     let udp = entry.bool("udp")?.unwrap_or(false);
     let client_metadata = entry.string("client-metadata")?.filter(|s| !s.is_empty());
     let security = parse_tls_security(entry, "")?;
-    if tls_settings.ech.is_some() && !matches!(security, TlsSecurity::None) {
-        return Err(entry.unsupported("option 'ech-opts' with ShadowTLS or JLS is not implemented"));
-    }
+    validate_stream_security(entry, &security, true, &tls_settings, false)?;
     let session_pool = crate::outbound::anytls::AnytlsPool::new(
         idle_session_check_interval,
         idle_session_timeout,
@@ -4100,6 +4100,7 @@ fn validate_stream_security(
         TlsSecurity::None => return Ok(()),
         TlsSecurity::ShadowTls { .. } => "shadow-tls-opts",
         TlsSecurity::Jls { .. } => "jls-opts",
+        TlsSecurity::Restls(_) => "restls-opts",
     };
     if !tls {
         return Err(entry.unsupported(format!("option '{key}' requires 'tls: true'")));
@@ -4165,12 +4166,30 @@ fn parse_tls_security(entry: &mut Entry<'_>, prefix: &str) -> Result<TlsSecurity
         }
     }
 
-    if entry
-        .mapping
-        .get("restls-opts")
-        .is_some_and(|value| !is_noop_value(value))
-    {
-        return Err(entry.unsupported(format!("option '{prefix}restls-opts' is not implemented")));
+    let restls_option = format!("{prefix}restls-opts");
+    if let Some(block) = entry.block("restls-opts")? {
+        reject_block_keys(entry, &restls_option, block, &["password", "version-hint", "restls-script"])?;
+        let password = block_string(entry, &restls_option, block, "password")?;
+        let version = block_string(entry, &restls_option, block, "version-hint")?;
+        let script = block_string(entry, &restls_option, block, "restls-script")?;
+        if !password.is_empty() || !version.is_empty() || !script.is_empty() {
+            if let Some(conflict) = shadow.as_ref().map(|_| &shadow_option).or(jls.as_ref().map(|_| &jls_option)) {
+                return Err(entry.unsupported(format!(
+                    "options '{restls_option}' and '{conflict}' are mutually exclusive"
+                )));
+            }
+            if !version.eq_ignore_ascii_case("tls13") {
+                return Err(entry.unsupported(format!(
+                    "option '{restls_option}' requires version-hint: tls13"
+                )));
+            }
+            let script = crate::outbound::restls::Script::parse(&script)
+                .map_err(|error| entry.invalid(format!("option '{restls_option}.restls-script': {error}")))?;
+            return Ok(TlsSecurity::Restls(Box::new(RestlsSettings {
+                password: Secret::new(password),
+                script,
+            })));
+        }
     }
     match (shadow, jls) {
         (None, None) => Ok(TlsSecurity::None),
@@ -4585,10 +4604,10 @@ fn parse_vmess(entry: &mut Entry<'_>) -> Result<VmessOutbound, ConfigError> {
     validate_stream_security(entry, &security, tls, &tls_settings, reality.is_some())?;
     if !matches!(security, TlsSecurity::None) {
         if tlsmirror.is_some() {
-            return Err(entry.invalid("option 'tlsmirror-opts' cannot be combined with ShadowTLS or JLS"));
+            return Err(entry.invalid("option 'tlsmirror-opts' cannot be combined with 'shadow-tls-opts', 'jls-opts' or 'restls-opts'"));
         }
         if matches!(network, VmessNetwork::Mkcp(_)) {
-            return Err(entry.unsupported("option 'network: mkcp' with ShadowTLS or JLS requires a TCP transport"));
+            return Err(entry.unsupported("option 'network: mkcp' cannot be combined with 'shadow-tls-opts', 'jls-opts' or 'restls-opts'"));
         }
     }
     if reality.is_some() {

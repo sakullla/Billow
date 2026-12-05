@@ -211,6 +211,98 @@
     "upstreamCoverage": "The pinned module's TLS 1.3, TLS 1.2, TLS 1.2 resumption, response wait and fake response tests pass. The main handshake tests include explicit record scripts and client profiles.",
     "mihomoLoopback": "Paired Mihomo AnyTLS client/listener with a local OpenSSL cover forced to TLS 1.3 or TLS 1.2 and the default ResTLS script. Each mode completed 3/3 byte-for-byte 1 MiB TCP echoes. A concurrent 1,200-byte SOCKS5 UDP echo timed out in all six trials.",
     "sequentialControl": "With a TLS 1.3 cover, an unwrapped AnyTLS control completed two sequential TCP and UDP pairs. ResTLS completed the first pair and hit a broken pipe during the second TCP in both the default reuse and disable-reuse runs. The observed failures do not establish a normative UDP behavior.",
-    "remaining": "Rust still rejects active restls-opts. Interoperability needs bidirectional record scripts, TLS 1.2 session resumption and bounded pending writes, in addition to the TLS 1.2 and TLS 1.3 handshake paths."
+    "fixtureCorrection": "The OpenSSL s_server fixture served one active cover session at a time. With a threaded TLS 1.3 cover, both clients completed concurrent AnyTLS TCP and UDP. The original timeouts are retained as fixture evidence."
+  },
+  "resTlsNative": {
+    "sourceBase": "40b95d96c7d6a123b76c917aa45fa456304369b8",
+    "reference": "Mihomo v1.19.34 with restls-client-go v0.1.9 and a local threaded OpenSSL TLS 1.3 cover.",
+    "build": "macOS arm64 debug CLI. Local suite records IPv6 origin payload digests, compares complete TCP replies, and verifies UDP payload and SOCKS5 reply address.",
+    "nativeCoverage": {
+      "parallelPairsPerTransport": {
+        "anytls-tcp": 3,
+        "trojan-grpc": 3,
+        "trojan-ws": 3,
+        "vless-tcp": 3,
+        "vless-grpc": 3,
+        "vless-ws": 3,
+        "vless-xhttp": 3,
+        "vmess-tcp": 3,
+        "vmess-grpc": 3,
+        "vmess-ws": 3,
+        "vmess-mekya": 3
+      },
+      "tcpBytesPerPair": 1048576,
+      "udpBytesPerPair": 1200,
+      "trojanTcpQualified": "Both clients completed 60 pairs with both scripts set to 350,400,800. Both clients also completed 60 pairs using ordinary TLS."
+    },
+    "anytlsScriptedHighRtt": {
+      "binarySha256": {
+        "billow": "3b836f9c686d42feab4aba77b5ab39969f22e5d074403421c58f3be1281bcad2",
+        "mihomo": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
+      },
+      "delayPerDirectionMs": 50,
+      "recordScriptBothDirections": "97<2,113~11,180?14,200",
+      "tcpBytes": 8388608,
+      "udpBytes": 1200,
+      "completedPairsPerClient": 3,
+      "billowSeconds": [
+        1.936,
+        1.752,
+        1.73
+      ],
+      "mihomoSeconds": [
+        1.96,
+        1.792,
+        1.796
+      ],
+      "originTcpSha256": [
+        "025d113f1a1b3082acff1bd8dcc1d8f4d027810b06fe322510a773c62b6317a7",
+        "3d1089bcd322021eeb7f0e6426ca4da757736257171f3c3fe0677947b3fc3a69",
+        "a368dc4fb1bc6c52050c5cc272aac785a5b8252ece8858de9019368d827bd8a4"
+      ],
+      "originUdpSha256": [
+        "8872899058f6c3703cf184999c2ce8088ef37f9e6b355588577a608e565e155b",
+        "5d2a1002c03046e7739d69526dc6ff800322581c4af16de40257e4542ff87b32",
+        "90ca9759bd2434df61d90824966aa75eed9d4a38ad0000c3792b069ae06067a5"
+      ]
+    },
+    "anytlsRepeat": {
+      "defaultScript": true,
+      "tcpBytes": 1048576,
+      "udpBytes": 1200,
+      "completedPairsPerClient": 40,
+      "billowBefore": {
+        "rssKiB": 31888,
+        "fds": 16,
+        "carriers": 0
+      },
+      "billowAtIdle": {
+        "rssKiB": 40144,
+        "fds": 16,
+        "carriers": 0
+      },
+      "resourceLimit": "One short macOS debug run. Open descriptors and established carriers reclaimed. Warm process RSS rose. Device longevity and iOS Physical Footprint remain pending."
+    },
+    "trojanTcpDefaultScript": {
+      "condition": "Both directions use the pinned default response script during concurrent TCP and UDP.",
+      "firstPrematureTcpCloseAfterExactPairs": {
+        "billow": 27,
+        "mihomo": 9
+      },
+      "conditionWithResponseRemovedFromOneDirection": {
+        "clientOnly": {
+          "billow": 48,
+          "mihomo": 40
+        },
+        "serverOnly": {
+          "billow": 48,
+          "mihomo": 28
+        }
+      },
+      "status": "Intermittent close also occurs with the reference client. Cause remains open."
+    },
+    "wrongPassword": "HTTP 502 with zero payloads reaching the test origins. The existing combined AnyTLS peer test also checks zero origin TCP connections.",
+    "regressions": "338 native unit tests, 66 config tests, 12 AnyTLS pinned-peer tests, and the existing REALITY peer matrix passed on macOS. iOS arm64 ios-vpn compiled.",
+    "remaining": "ResTLS TLS 1.2 (including resumption), the Shadowsocks plugin, VMess mKCP, and peer verification for HTTP, H2 and split XHTTP remain open. Browser ClientHello fingerprints remain approximations."
   }
 }

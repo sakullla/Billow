@@ -232,7 +232,7 @@ fn random_range(message: &[u8]) -> Option<std::ops::Range<usize>> {
 }
 
 /// Parse the extensions vector of a ClientHello/ServerHello body.
-fn extensions(body: &[u8]) -> Option<(usize, usize)> {
+pub(super) fn extensions(body: &[u8]) -> Option<(usize, usize)> {
     // legacy_version(2) + random(32) + session_id(1 + n) + cipher_suites(2 + n)
     // + compression_methods(1 + n) + extensions(2 + n)
     let mut at = 0usize;

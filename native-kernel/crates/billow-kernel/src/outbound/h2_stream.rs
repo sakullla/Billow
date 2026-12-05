@@ -34,7 +34,7 @@ impl<'a> ClientSecurity<'a> {
 
     pub(super) fn with_camouflage(self, security: &'a TlsSecurity) -> Self {
         match (self, security) {
-            (Self::Tls(tls), TlsSecurity::ShadowTls { .. } | TlsSecurity::Jls { .. }) => {
+            (Self::Tls(tls), TlsSecurity::ShadowTls { .. } | TlsSecurity::Jls { .. } | TlsSecurity::Restls(_)) => {
                 Self::Camouflage(tls, security)
             }
             _ => self,
@@ -111,6 +111,13 @@ impl<'a> ClientSecurity<'a> {
             Self::Camouflage(settings, TlsSecurity::ShadowTls { password, version }) => {
                 let stream = Box::pin(shadow_tls::wrap(
                     stream, server, &configure_alpn(settings), tls, password.expose(), *version,
+                )).await?;
+                Ok((stream, true))
+            }
+            Self::Camouflage(settings, TlsSecurity::Restls(security)) => {
+                let stream = Box::pin(super::restls::connect(
+                    stream, server, &configure_alpn(settings), tls,
+                    security.password.expose(), &security.script,
                 )).await?;
                 Ok((stream, true))
             }

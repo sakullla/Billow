@@ -801,6 +801,12 @@ async fn start_session(
             .await
             .map_err(|e| handshake("anytls shadow-tls", e))?
         }
+        crate::proxies::TlsSecurity::Restls(option_tls) => {
+            Box::pin(super::restls::connect(
+                stream, &option.server, &option.tls_settings, tls,
+                option_tls.password.expose(), &option_tls.script,
+            )).await.map_err(|e| handshake("anytls restls", e))?
+        }
         crate::proxies::TlsSecurity::Jls { username, password } => {
             let credentials = super::jls::JlsCredentials {
                 username: username.expose().to_string(),

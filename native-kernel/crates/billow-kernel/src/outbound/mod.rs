@@ -40,6 +40,7 @@ pub mod tcp;
 pub mod zerotier;
 pub mod shadowquic;
 pub mod shadow_tls;
+pub(crate) mod restls;
 pub mod snell;
 pub mod snell_v6;
 mod snell_v6_profile;

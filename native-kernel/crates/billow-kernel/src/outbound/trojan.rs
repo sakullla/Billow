@@ -57,7 +57,8 @@ pub(super) async fn start(
             host: option.server.clone(),
             port: option.port,
         };
-        let security = ClientSecurity::new(Some(&option.tls_settings), option.reality.as_ref());
+        let security = ClientSecurity::new(Some(&option.tls_settings), option.reality.as_ref())
+            .with_camouflage(&option.security);
         let stream = grpc::over_stream(settings, &address, security, stream, tls).await?;
         return start_grpc(stream, option, target, command).await;
     }
@@ -103,7 +104,8 @@ pub(super) async fn dial_grpc(
         host: option.server.clone(),
         port: option.port,
     };
-    let security = ClientSecurity::new(Some(&option.tls_settings), option.reality.as_ref());
+    let security = ClientSecurity::new(Some(&option.tls_settings), option.reality.as_ref())
+        .with_camouflage(&option.security);
     let (stream, server, setup) = grpc::dial(settings, &address, security, hops, timeout, tls).await?;
     let stream = start_grpc(stream, option, target, command).await?;
     Ok(Dialed {
@@ -169,6 +171,19 @@ pub async fn wrap_security(
             .await
             .map_err(|e| handshake("trojan shadow-tls", e))?,
         )),
+        TlsSecurity::Restls(security) => {
+            let settings = if matches!(option.network, TrojanNetwork::Ws(_)) {
+                let mut settings = option.tls_settings.clone();
+                settings.alpn = vec!["http/1.1".into()];
+                std::borrow::Cow::Owned(settings)
+            } else {
+                std::borrow::Cow::Borrowed(&option.tls_settings)
+            };
+            Box::pin(super::restls::connect(
+                stream, &option.server, &settings, tls,
+                security.password.expose(), &security.script,
+            )).await.map_err(|e| handshake("trojan restls", e))
+        }
         TlsSecurity::Jls { username, password } => {
             let credentials = super::jls::JlsCredentials {
                 username: username.expose().to_string(),

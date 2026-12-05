@@ -28,6 +28,8 @@ android-vpn = ["device-vpn"]
 desktop-tun = ["device-vpn"]
 
 [dependencies]
+blake3 = "1"
+subtle = "2"
 age = { version = "0.13", default-features = false, features = ["armor", "legacy-decrypt"] }
 base64 = "0.22"
 flate2 = "1.1"

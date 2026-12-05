@@ -2045,14 +2045,26 @@ fn anytls_over_shadow_tls_v1_reaches_the_receiving_side_through_mihomo() {
 
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
 #[test]
-fn anytls_over_shadow_tls_v2_and_v3_reaches_the_receiving_side_through_mihomo() {
-    for (version, client_version) in [(2, ""), (3, ", version: 3")] {
+fn anytls_over_shadow_tls_and_restls_reaches_the_receiving_side_through_mihomo() {
+    for security in ["shadow-tls-v2", "shadow-tls-v3", "restls-tls13"] {
         let port = free_port();
         let camo = free_port();
-        let credentials = if version == 3 {
-            format!("users: [{{name: shadow, password: \"{ANYTLS_SHADOW_TLS_PASSWORD}\"}}]")
-        } else {
-            format!("password: \"{ANYTLS_SHADOW_TLS_PASSWORD}\"")
+        let secret = ANYTLS_SHADOW_TLS_PASSWORD;
+        let script = "97<2,113~11,180?14,200";
+        let target = format!("dest: '127.0.0.1:{camo}', proxy: DIRECT");
+        let (peer_security, client_security) = match security {
+            "shadow-tls-v2" => (
+                format!("shadow-tls: {{enable: true, version: 2, password: '{secret}', handshake: {{{target}}}}}"),
+                "shadow-tls-opts: {password: SECRET}".to_owned(),
+            ),
+            "shadow-tls-v3" => (
+                format!("shadow-tls: {{enable: true, version: 3, users: [{{name: shadow, password: '{secret}'}}], handshake: {{{target}}}}}"),
+                "shadow-tls-opts: {password: SECRET, version: 3}".to_owned(),
+            ),
+            _ => (
+                format!("res-tls: {{enable: true, password: '{secret}', {target}, restls-script: '{script}'}}"),
+                format!("restls-opts: {{password: SECRET, version-hint: tls13, restls-script: '{script}'}}"),
+            ),
         };
         let listeners = format!(
             "{}{}",
@@ -2060,24 +2072,25 @@ fn anytls_over_shadow_tls_v2_and_v3_reaches_the_receiving_side_through_mihomo() 
             listener(
                 "anytls",
                 port,
-                &format!(
-                    ", users: {{user1: \"{ANYTLS_PASSWORD}\"}}, shadow-tls: {{enable: true, version: {version}, {credentials}, handshake: {{dest: \"127.0.0.1:{camo}\", proxy: DIRECT}}}}"
-                ),
+                &format!(", users: {{user1: '{ANYTLS_PASSWORD}'}}, {peer_security}"),
             )
         );
-        let test = format!("anytls-shadow-tls-v{version}");
+        let test = format!("anytls-{security}");
         with_peer(&test, &listeners, |sink, _, _| {
-            let client = |password| format!(
-                "  - {{name: p0, type: anytls, server: 127.0.0.1, port: {port}, password: \"{ANYTLS_PASSWORD}\", sni: localhost, skip-cert-verify: true, udp: true, shadow-tls-opts: {{password: \"{password}\"{client_version}}}}}\n"
-            );
+            let client = |password: &str| {
+                let security = client_security.replace("SECRET", &format!("'{password}'"));
+                format!(
+                    "  - {{name: p0, type: anytls, server: 127.0.0.1, port: {port}, password: '{ANYTLS_PASSWORD}', sni: localhost, skip-cert-verify: true, udp: true, {security}}}\n"
+                )
+            };
             let target = format!("127.0.0.1:{}", sink.port);
-            if version == 3 {
-                let (rejected, _) = start_kernel(&client("wrong-shadow-tls-password"));
+            if security != "shadow-tls-v2" {
+                let (rejected, _) = start_kernel(&client("wrong-carrier-password"));
                 let (status, _) = connect(rejected.proxy, &target, b"must-not-arrive");
                 assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
                 assert_eq!(sink.accepted.load(Ordering::Relaxed), 0);
             }
-            let (running, _) = start_kernel(&client(ANYTLS_SHADOW_TLS_PASSWORD));
+            let (running, _) = start_kernel(&client(secret));
             let marker = format!("marker-{test}-through-mihomo");
             let status = connect_while(running.proxy, &target, marker.as_bytes(), || {
                 expect_marker(&test, sink, &marker)

@@ -948,7 +948,7 @@ fn every_unimplemented_proxy_option_is_rejected_with_its_field() {
         (
             "anytls",
             "server: 127.0.0.1, port: 1, password: p",
-            "restls-opts: {password: p}",
+            "restls-opts: {password: p, version-hint: tls12}",
         ),
             ];
     for (kind, base, option) in cases {
