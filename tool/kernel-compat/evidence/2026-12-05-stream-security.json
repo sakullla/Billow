@@ -1242,5 +1242,40 @@
       }
     },
     "limits": "Short loopback client-process measurements. The configured WebSocket settings are shared and no carrier is opened for unselected nodes in these profiles. Configured health checks can use nodes independently of routing selection. This does not measure the iOS VPN extension or its longevity."
+  },
+  "release018Verification": {
+    "tag": "rust-v0.1.18",
+    "commit": "061ef894cbbba0ac1fb2096d05854a3b8ff5fd9b",
+    "macosPackagedWebSocket": {
+      "kernelSha256": "514551af14f902be97b0f317b10bad6325a1de59f39b45cd75a88290e8ad1b13",
+      "tcpBytesPerDownload": 33554432,
+      "concurrentUdpPayloadBytes": 1200,
+      "roundTripLatencyMs": 100,
+      "downloadSeconds": {
+        "v2rayPlugin": [3.403, 3.395, 3.398],
+        "gostPlugin": [3.508, 3.491, 3.517]
+      },
+      "receiverChecks": "All six Billow downloads matched their expected bytes, and the origin recorded the addressed UDP payload in every round. The pinned Mihomo V2Ray client intermittently truncated a download with the controlled peer. A separate 2 MiB case split the Mux.Cool status bytes between WebSocket messages. Billow received all 2,097,152 bytes and the pinned client received zero. This confirms the behavior under that split."
+    },
+    "iosSimulatorPathReset": {
+      "simulator": "iPhone 17, iOS 27.0, arm64",
+      "rustArchiveSha256": "0b4d7609ba7d39d82545dcdbf2f07ae2ad66b60632d358a4de28d14bec10591d",
+      "method": "The optimized iOS Rust tunnel C ABI sends a real UDP payload through pinned Mihomo v1.19.34, then performs 50 network-change resets in the same process. After every reset the previous UDP flow and outbound queue return to zero. The origin and tunnel verify one unique UDP payload in every round. Footprint values come from the process Mach ledger.",
+      "pathResetCountPerProtocol": 50,
+      "verifiedUdpPayloadsPerProtocol": 51,
+      "bytes": {
+        "anytls": {
+          "firstTenIdleMedian": 5081056,
+          "lastTenIdleMedian": 5081056,
+          "peakFootprint": 5179360
+        },
+        "vlessReality": {
+          "firstTenIdleMedian": 5097440,
+          "lastTenIdleMedian": 5113824,
+          "peakFootprint": 5179360
+        }
+      },
+      "limits": "The process runs the compiled iOS Rust tunnel in the simulator. The packet tunnel provider, system network switching, lock screen and long-running VPN extension still need physical-device measurements."
+    }
   }
 }
