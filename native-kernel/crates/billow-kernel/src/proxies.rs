@@ -495,7 +495,7 @@ pub enum VmessNetwork {
     Mkcp(MkcpOptions),
     /// `network: mekya` plus the `mekya-opts` block (whose KCP settings run
     /// over the HTTP bundle stream).
-    Mekya(MekyaOptions),
+    Mekya(Arc<MekyaOptions>),
 }
 
 /// VMess `mekya-opts` (pinned `MekyaOptions`). `kcp` reuses the mKCP tuning.
@@ -962,7 +962,7 @@ pub struct MasqueOutbound {
     /// outbound that refuses every dial explicitly.
     pub udp: bool,
     /// `Some` when the configuration carries the WARP CONNECT-IP shape.
-    pub connect_ip: Option<MasqueConnectIp>,
+    pub connect_ip: Option<Arc<MasqueConnectIp>>,
 }
 
 /// The pinned Cloudflare WARP CONNECT-IP configuration
@@ -1243,7 +1243,7 @@ pub struct Hysteria2Outbound {
     /// `bbr-profile`: conservative/standard/aggressive.
     pub bbr_profile: Option<String>,
     /// `realm-opts`: realm rendezvous configuration.
-    pub realm: Option<Hysteria2Realm>,
+    pub realm: Option<Arc<Hysteria2Realm>>,
     pub dialer_proxy: Option<String>,
     pub(crate) pool: Arc<crate::outbound::hysteria_pool::HysteriaPool>,
 }
@@ -4843,7 +4843,7 @@ fn parse_vmess(entry: &mut Entry<'_>) -> Result<VmessOutbound, ConfigError> {
         "h2" => VmessNetwork::H2(entry.h2_mask_settings()?),
         "grpc" => VmessNetwork::Grpc(entry.grpc_settings(&server, port, tls_settings.sni.as_deref())?),
         "mkcp" | "kcp" => VmessNetwork::Mkcp(parse_mkcp_options(entry)?),
-        "mekya" => VmessNetwork::Mekya(parse_mekya_options(entry)?),
+        "mekya" => VmessNetwork::Mekya(Arc::new(parse_mekya_options(entry)?)),
         other => {
             return Err(entry.unsupported(format!(
                 "option 'network' value '{other}' is not implemented (tcp, ws, http, h2, grpc, mkcp, mekya)"
@@ -5876,7 +5876,7 @@ fn parse_hysteria2(entry: &mut Entry<'_>) -> Result<Hysteria2Outbound, ConfigErr
 /// `realm.NewControlClient`.
 fn parse_hysteria2_realm(
     entry: &mut Entry<'_>,
-) -> Result<Option<Hysteria2Realm>, ConfigError> {
+) -> Result<Option<Arc<Hysteria2Realm>>, ConfigError> {
     let Some(block) = entry.block("realm-opts")? else {
         return Ok(None);
     };
@@ -5948,13 +5948,13 @@ fn parse_hysteria2_realm(
         tls_settings.private_key = Some(private_key);
     }
     validate_realm_tls_material(entry, &tls_settings)?;
-    Ok(Some(Hysteria2Realm {
+    Ok(Some(Arc::new(Hysteria2Realm {
         server_url,
         token,
         realm_id,
         stun_servers,
         tls_settings,
-    }))
+    })))
 }
 
 /// Validate the realm-control client identity at load, like the pinned
@@ -6521,7 +6521,7 @@ fn parse_masque(entry: &mut Entry<'_>) -> Result<MasqueOutbound, ConfigError> {
         } else {
             mtu
         };
-        Some(MasqueConnectIp {
+        Some(Arc::new(MasqueConnectIp {
             private_key: Secret::new(private_key),
             public_key: Secret::new(public_key),
             public_key_der,
@@ -6533,7 +6533,7 @@ fn parse_masque(entry: &mut Entry<'_>) -> Result<MasqueOutbound, ConfigError> {
             ip_stack_mode,
             remote_dns_resolve,
             dns: servers,
-        })
+        }))
     } else {
         None
     };
