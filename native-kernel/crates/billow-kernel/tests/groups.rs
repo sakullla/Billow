@@ -2680,12 +2680,18 @@ fn smart_profile_restart_reload_and_removed_members_have_separate_histories() {
 async fn smart_unreachable_ipv6_leaf_recovers_using_ipv4_in_the_same_client_request() {
     let node = spawn_http_proxy_node(ProxyNodeMode::Forward);
     let echo = spawn_endpoint(EchoMode::Echo).await;
-    // Both leaves name the very same port. The proxy listens only on IPv4;
-    // when the host has no IPv6 listener/route, the configured v6 leaf cannot answer.
-    let yaml = config_with(free_port(), &format!(
-        "  - {{name: Six, type: http, server: '::1', port: {0}}}\n  - {{name: Four, type: http, server: 127.0.0.1, port: {0}}}", node.port),
-        "  - {name: S, type: smart, proxies: [Six, Four], url: 'http://127.0.0.1:1/health', interval: 0}",
-        "  - MATCH,S");
+    // The proxy listens only on IPv4. The provider keeps startup probes out
+    // of this test so the real client request starts with the IPv6 leaf.
+    let yaml = format!(
+        concat!(
+            "mixed-port: {0}\nlog-level: silent\n",
+            "proxy-providers:\n  peers:\n    type: inline\n    payload:\n",
+            "      - {{name: Six, type: http, server: '::1', port: {1}}}\n",
+            "      - {{name: Four, type: http, server: 127.0.0.1, port: {1}}}\n",
+            "proxy-groups: [{{name: S, type: smart, use: [peers]}}]\nrules: ['MATCH,S']\n",
+        ),
+        free_port(), node.port,
+    );
     let dir = temp_dir("smart-v4-fallback");
     let (mut kernel, _) = start(&yaml, &dir, None);
     let initial = smart_plan(&kernel.groups(), "S", "127.0.0.1", false);
