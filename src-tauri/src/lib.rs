@@ -1415,8 +1415,9 @@ struct PacketStaging {
 impl PacketStaging {
     fn prepare_ios(&self, yaml: &str, version: Option<&str>, engine: Option<&str>, rust_tunnel: bool)
         -> Result<ios_vpn::IosPrepareResult, ios_vpn::IosVpnError> {
+        let identify_by_contents = rust_tunnel && !version.is_some_and(|value| !value.trim().is_empty());
         let (version, directory) = self.stage(yaml, version, rust_tunnel)?;
-        ios_vpn::prepare_staged(&version, &directory.path().to_string_lossy(), engine)
+        ios_vpn::prepare_staged(&version, &directory.path().to_string_lossy(), engine, identify_by_contents)
     }
 
     fn new(app: &AppHandle) -> Result<Self, ios_vpn::IosVpnError> {
@@ -1982,7 +1983,7 @@ async fn provider_detail(
 fn geo_files(app: AppHandle) -> Vec<resources::GeoFile> {
     let home = kernel_home(&app);
     #[cfg(any(target_os = "ios", target_os = "macos"))]
-    let home = with_profile(&app, |session| session.runtime.ios_resource_dir.clone()).or(home);
+    let home = with_profile(&app, |session| session.runtime.packet_geodata_dir()).or(home);
     #[cfg(target_os = "android")]
     if let (Some(apk), Some(dir)) = (kernel::android_app_dir("sourceDir"), home.as_deref()) {
         let _ = bundled_geo::seed(&apk, dir);
@@ -2026,7 +2027,7 @@ async fn upgrade_geo(app: AppHandle, key: Option<String>) -> Result<Vec<resource
                         }).map_err(|error| error.to_string())?;
                         session.runtime.refresh_mac_tunnel()?;
                     }
-                    return Ok(resources::geo_files(session.runtime.ios_resource_dir.as_deref()));
+                    return Ok(resources::geo_files(session.runtime.packet_geodata_dir().as_deref()));
                 }
                 Ok(files)
             });

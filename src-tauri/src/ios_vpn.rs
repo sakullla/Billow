@@ -174,6 +174,8 @@ pub struct HostRequest {
     pub staged_dir: Option<String>,
     #[serde(rename = "makeActive", skip_serializing_if = "Option::is_none")]
     pub make_active: Option<bool>,
+    #[serde(rename = "identifyByContents", skip_serializing_if = "Option::is_none")]
+    pub identify_by_contents: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keeping: Option<Vec<String>>,
 }
@@ -186,6 +188,7 @@ impl HostRequest {
             version: None,
             staged_dir: None,
             make_active: None,
+            identify_by_contents: None,
             keeping: None,
         }
     }
@@ -393,9 +396,9 @@ pub(crate) fn launch_ios_tunnel(
     if !rows.iter().any(|row| row.engine == engine && row.installed) {
         return Err(IosVpnError::host("Selected Packet Tunnel is unavailable"));
     }
-    dispatch(transport, &HostRequest::new("prepare").engine(&engine).version(&version).staged_dir(&directory.path().to_string_lossy()))?;
+    let prepared = prepare_with_transport(transport, &version, &directory.path().to_string_lossy(), Some(&engine), engine == "rust")?;
     dispatch(transport, &HostRequest::new("select").engine(&engine))?;
-    dispatch(transport, &HostRequest::new("connect").engine(&engine).version(&version))?;
+    dispatch(transport, &HostRequest::new("connect").engine(&engine).version(&prepared.version))?;
     Ok(())
 }
 
@@ -482,15 +485,20 @@ pub async fn ios_vpn_prepare(
     staged_dir: String,
     engine: Option<String>,
 ) -> Result<IosPrepareResult, IosVpnError> {
-    run(move || prepare_staged(&version, &staged_dir, engine.as_deref())).await
+    run(move || prepare_staged(&version, &staged_dir, engine.as_deref(), false)).await
 }
 
-pub(crate) fn prepare_staged(version: &str, directory: &str, engine: Option<&str>) -> Result<IosPrepareResult, IosVpnError> {
+pub(crate) fn prepare_staged(version: &str, directory: &str, engine: Option<&str>, identify_by_contents: bool) -> Result<IosPrepareResult, IosVpnError> {
+    prepare_with_transport(&PlatformTransport, version, directory, engine, identify_by_contents)
+}
+
+fn prepare_with_transport(transport: &impl HostTransport, version: &str, directory: &str, engine: Option<&str>, identify_by_contents: bool) -> Result<IosPrepareResult, IosVpnError> {
     let mut request = HostRequest::new("prepare").version(version).staged_dir(directory);
     if let Some(engine) = engine {
         request = request.engine(engine);
     }
-    decode(dispatch(&PlatformTransport, &request)?)
+    request.identify_by_contents = identify_by_contents.then_some(true);
+    decode(dispatch(transport, &request)?)
 }
 
 #[tauri::command]
@@ -674,23 +682,29 @@ mod tests {
 
     #[test]
     fn ios_native_auto_connect_stages_and_selects_the_persisted_extension() {
-        struct LaunchHost { connected: bool, commands: RefCell<Vec<HostRequest>> }
+        struct LaunchHost { engine: &'static str, connected: bool, commands: RefCell<Vec<HostRequest>> }
         impl HostTransport for LaunchHost {
             fn request(&self, payload: &str) -> Result<String, IosVpnError> {
                 let request: HostRequest = serde_json::from_str(payload).unwrap();
                 let data = match request.command.as_str() {
-                    "selected" => serde_json::json!({"selected": "mihomo"}),
-                    "engines" => serde_json::json!([{"engine":"mihomo","installed":true,"connected":self.connected}]),
+                    "selected" => serde_json::json!({"selected":self.engine}),
+                    "engines" => serde_json::json!([{"engine":self.engine,"installed":true,"connected":self.connected}]),
+                    "prepare" => {
+                        let version = if self.engine == "rust" { "rust-asset-version" } else { "v3" };
+                        serde_json::json!({"version":version,"engines":[self.engine],"files":1})
+                    }
                     _ => serde_json::Value::Null,
                 };
                 self.commands.borrow_mut().push(request);
                 Ok(serde_json::json!({"ok": true, "data": data}).to_string())
             }
         }
-        for connected in [false, true] {
-            let host = LaunchHost { connected, commands: RefCell::default() };
-            launch_ios_tunnel(&host, |engine| {
-                assert_eq!(engine, "mihomo");
+        for (engine, connected, prepared_version) in [
+            ("mihomo", false, "v3"), ("rust", false, "rust-asset-version"), ("rust", true, "rust-asset-version"),
+        ] {
+            let host = LaunchHost { engine, connected, commands: RefCell::default() };
+            launch_ios_tunnel(&host, |selected| {
+                assert_eq!(selected, engine);
                 Ok(("v3".into(), tempfile::tempdir().unwrap()))
             }).unwrap();
             let seen = host.commands.into_inner();
@@ -699,8 +713,9 @@ mod tests {
                 assert_eq!(commands, ["selected", "engines"]);
             } else {
                 assert_eq!(commands, ["selected", "engines", "prepare", "select", "connect"]);
-                assert!(seen[2..].iter().all(|r| r.engine.as_deref() == Some("mihomo")));
-                assert_eq!(seen[4].version.as_deref(), Some("v3"));
+                assert!(seen[2..].iter().all(|r| r.engine.as_deref() == Some(engine)));
+                assert_eq!(seen[2].identify_by_contents, (engine == "rust").then_some(true));
+                assert_eq!(seen[4].version.as_deref(), Some(prepared_version));
             }
         }
     }

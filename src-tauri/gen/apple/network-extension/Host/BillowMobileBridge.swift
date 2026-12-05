@@ -548,7 +548,8 @@ enum BillowMobileHost {
                 let manifest = try installer.prepare(version: version,
                                                      engines: engines,
                                                      stagedDir: URL(fileURLWithPath: staged),
-                                                     makeActive: object["makeActive"] as? Bool ?? true)
+                                                     makeActive: object["makeActive"] as? Bool ?? true,
+                                                     identifyByContents: object["identifyByContents"] as? Bool ?? false)
                 return success([
                     "version": manifest.version,
                     "engines": manifest.engines,

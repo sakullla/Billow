@@ -89,7 +89,7 @@ pub fn stage_config(home: &Path, yaml: &str, is_apple_tunnel: bool) -> Result<St
                     let Some(name) = relative.file_name() else { continue };
                     let cache_id = Sha256::digest(relative.as_os_str().as_encoded_bytes());
                     let cache = PathBuf::from(".billow-http-provider-caches").join(format!("{cache_id:x}")).join(name);
-                    crate::provider::seed_provider_cache(&file, &home.join(&cache))
+                    crate::provider::seed_resource_cache(&file, &home.join(&cache))
                         .map_err(|error| format!("device-staging: seed {}: {error}", source.display()))?;
                     cache
                 } else {

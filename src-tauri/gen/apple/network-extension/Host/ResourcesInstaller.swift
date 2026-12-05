@@ -39,12 +39,12 @@ final class ResourcesInstaller {
     @discardableResult
     func prepare(version: String, engines: [BillowVPNManager.Engine], stagedDir: URL,
                  appVersion: String? = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
-                 makeActive: Bool = true) throws -> SharedManifest {
+                 makeActive: Bool = true, identifyByContents: Bool = false) throws -> SharedManifest {
         let names = engines.map(\.rawValue)
         #if os(macOS)
-        let identifyByContents = engines == [.rust]
+        let immutableRustResources = engines == [.rust]
         #else
-        let identifyByContents = false
+        let immutableRustResources = identifyByContents && engines == [.rust]
         #endif
         let manifest = try store.prepareVersion(version: version,
                                                 stagedDir: stagedDir,
@@ -52,7 +52,7 @@ final class ResourcesInstaller {
                                                 options: nil,
                                                 appVersion: appVersion,
                                                 makeActive: makeActive,
-                                                identifyByContents: identifyByContents)
+                                                identifyByContents: immutableRustResources)
         log.info("prepared \(names.joined(separator: ",")) resources \(manifest.version) (\(manifest.files.count) files, engines \(manifest.engines.joined(separator: ",")))")
         return manifest
     }

@@ -1831,6 +1831,17 @@ impl ProcessRuntime {
         (engine, home.clone())
     }
 
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    pub(crate) fn packet_geodata_dir(&self) -> Option<PathBuf> {
+        let resources = self.ios_resource_dir.as_ref()?;
+        if self.launched_engine.unwrap_or(self.engine) == Engine::Rust {
+            // Matches the writable directory selected by the native Rust extension.
+            let cache = resources.join(".billow-geodata");
+            if cache.is_dir() { return Some(cache); }
+        }
+        Some(resources.clone())
+    }
+
     pub(crate) fn invalidate_node_catalog(&mut self) {
         self.catalog_updated = None;
         self.provider_catalog = None;

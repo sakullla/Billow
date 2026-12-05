@@ -209,6 +209,29 @@ fn stage_apple_config(home: &Path, yaml: &str) -> Result<Staged, String> {
     stage_config(home, yaml, true)
 }
 
+fn runtime_geodata(home: &Path) -> Result<PathBuf, String> {
+    // Keep the resource version verifiable for system starts and rollbacks.
+    // GEO also accepts named local lists without a fixed file extension.
+    let cache = home.join(".billow-geodata");
+    std::fs::create_dir_all(&cache)
+        .map_err(|error| format!("GEO cache {}: {error}", cache.display()))?;
+    let entries = std::fs::read_dir(home)
+        .map_err(|error| format!("GEO assets {}: {error}", home.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("GEO assets {}: {error}", home.display()))?;
+        let name = entry.file_name();
+        if matches!(name.to_str(), Some("config.yaml" | "config.rust.yaml" | "manifest.json")) {
+            continue;
+        }
+        let source = entry.path();
+        if source.is_file() {
+            crate::provider::seed_resource_cache(&source, &cache.join(name))
+                .map_err(|error| format!("GEO cache seed {}: {error}", source.display()))?;
+        }
+    }
+    Ok(cache)
+}
+
 /// `int32_t billow_ios_vpn_start(rust_tunnel_port_t *port, void *ctx, char *home, char **error)`.
 ///
 /// Reads `<home>/config.yaml`, starts the engine and the packet data plane.
@@ -300,7 +323,15 @@ unsafe fn start_with_sink(
         }
     };
     drop(yaml);
-    match Tunnel::start_at(&staged.yaml, staged.path, home.clone(), tunnel_options(&home), sink) {
+    let mut options = tunnel_options(&home);
+    options.geodata_dir = match runtime_geodata(&home) {
+        Ok(path) => Some(path),
+        Err(message) => {
+            set_error(error, &format!("billow_ios_vpn_start: {message}"));
+            return 1;
+        }
+    };
+    match Tunnel::start_at(&staged.yaml, staged.path, home.clone(), options, sink) {
         Ok(tunnel) => {
             let mut guard = lock();
             guard.home = Some(home);
@@ -816,6 +847,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn geodata_cache_keeps_the_resource_version_readable_after_updates() {
+        let home = stage_dir("geo-cache");
+        let source = home.join("GeoSite.dat");
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(12_345);
+        std::fs::write(&source, b"bundled GEO").unwrap();
+        std::fs::File::open(&source).unwrap().set_modified(modified).unwrap();
+        std::fs::write(home.join("custom-list"), b"local GEO").unwrap();
+        std::fs::write(home.join("config.yaml"), b"rules: []\n").unwrap();
+
+        let cache = runtime_geodata(&home).unwrap();
+        assert_eq!(std::fs::metadata(cache.join("GeoSite.dat")).unwrap().modified().unwrap(), modified);
+        assert_eq!(std::fs::read(cache.join("custom-list")).unwrap(), b"local GEO");
+        assert!(!cache.join("config.yaml").exists());
+
+        let updated = cache.join("GeoSite.dat");
+        std::fs::write(&updated, b"downloaded GEO").unwrap();
+        assert_eq!(runtime_geodata(&home).unwrap(), cache);
+        assert_eq!(std::fs::read(&updated).unwrap(), b"downloaded GEO");
+        assert_eq!(std::fs::read(&source).unwrap(), b"bundled GEO");
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[test]

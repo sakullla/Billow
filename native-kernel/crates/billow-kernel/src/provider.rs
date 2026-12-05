@@ -2245,7 +2245,7 @@ mod http_cache_tests {
 }
 
 #[cfg(feature = "device-vpn")]
-pub(crate) use cache_io::{copy_provider_file, seed_provider_cache};
+pub(crate) use cache_io::{copy_provider_file, seed_resource_cache};
 
 // The host also compiles provider_cache.rs for cache path lookup.
 mod cache_io {
@@ -2360,11 +2360,32 @@ mod cache_io {
     }
 
     #[cfg(feature = "device-vpn")]
-    pub(crate) fn seed_provider_cache(source: &Path, destination: &Path) -> io::Result<()> {
+    pub(crate) fn seed_resource_cache(source: &Path, destination: &Path) -> io::Result<()> {
         if destination.is_file() {
             return Ok(());
         }
-        let temporary = stage_provider_copy(source, destination)?;
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // std::fs::copy can clone APFS files without copying their blocks.
+        // Publish from a private copy so a competing download keeps its data.
+        let clone = TemporaryCache::beside(destination);
+        let temporary = match fs::copy(source, &clone.0) {
+            Ok(_) => clone,
+            Err(_) => {
+                drop(clone);
+                stage_provider_copy(source, destination)?
+            }
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&temporary.0, fs::Permissions::from_mode(0o600))?;
+        }
+        let modified = fs::metadata(source)?.modified()?;
+        if fs::metadata(&temporary.0)?.modified()? != modified {
+            OpenOptions::new().write(true).open(&temporary.0)?.set_modified(modified)?;
+        }
         match fs::hard_link(&temporary.0, destination) {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists && destination.is_file() => Ok(()),
             result => result,
