@@ -557,6 +557,13 @@ enum BillowMobileHost {
                 ])
 
             #if os(macOS)
+            case "setRecovery":
+                guard let enabled = object["enabled"] as? Bool else {
+                    throw BillowVPNError.make(.configurationMissing, "Recovery setting must be a Boolean")
+                }
+                try await BillowVPNManager.shared.setRecovery(enabled)
+                return success([:])
+
             case "activate":
                 let engine = try engine(object)
                 let version = try string(object, "version")

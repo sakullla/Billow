@@ -177,6 +177,8 @@ pub struct HostRequest {
     #[serde(rename = "identifyByContents", skip_serializing_if = "Option::is_none")]
     pub identify_by_contents: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub keeping: Option<Vec<String>>,
 }
 
@@ -189,6 +191,7 @@ impl HostRequest {
             staged_dir: None,
             make_active: None,
             identify_by_contents: None,
+            enabled: None,
             keeping: None,
         }
     }
@@ -462,6 +465,14 @@ pub(crate) fn prepare_rust_resources(transport: &impl HostTransport, version: &s
 
 pub(crate) fn disconnect_tunnel(transport: &impl HostTransport) -> Result<(), IosVpnError> {
     dispatch(transport, &HostRequest::new("disconnect"))?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn set_mac_recovery(enabled: bool) -> Result<(), IosVpnError> {
+    let mut request = HostRequest::new("setRecovery");
+    request.enabled = Some(enabled);
+    dispatch(&PlatformTransport, &request)?;
     Ok(())
 }
 

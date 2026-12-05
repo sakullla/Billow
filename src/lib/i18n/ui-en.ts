@@ -1585,6 +1585,7 @@ export const UI_EN: Record<string, string> = {
   '外观': 'Appearance',
   '启动': 'Startup',
   '打开 Billow 后自动连接；连续失败时会停下并恢复系统代理': 'Connect when Billow opens; after repeated failures it stops and restores the system proxy',
+  '打开 Billow 后自动连接。连接成功后由 macOS 在更新或断线后恢复连接；在 Billow 断开或退出会停止恢复。': 'Connect when Billow opens. macOS can restore a connected VPN after an update or interruption. Disconnecting in Billow or quitting cancels recovery.',
   '窗口': 'Window',
   '键盘': 'Keyboard',
   '运行与诊断': 'Runtime & diagnostics',

@@ -31,7 +31,17 @@ enum VPNManagerSmoke {
         }
         print("ok: manager selects only the host's exact packet tunnel identifiers")
 
-        for command in ["connect", "disconnect", "reload", "prepare", "prune", "select"] {
+        #if os(macOS)
+        let recovery = NETunnelProviderManager()
+        precondition(!BillowVPNManager.updateRecovery(false, on: recovery))
+        precondition(BillowVPNManager.updateRecovery(true, on: recovery))
+        precondition(recovery.isOnDemandEnabled && recovery.onDemandRules?.first is NEOnDemandRuleConnect)
+        precondition(!BillowVPNManager.updateRecovery(true, on: recovery))
+        precondition(BillowVPNManager.updateRecovery(false, on: recovery))
+        precondition(!recovery.isOnDemandEnabled && recovery.onDemandRules == nil)
+        #endif
+
+        for command in ["connect", "disconnect", "reload", "prepare", "prune", "select", "setRecovery"] {
             let signal = DispatchSemaphore(value: 0)
             DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(20)) { signal.signal() }
             let result = BillowMobileHost.waitForReply(command: command, semaphore: signal, timeout: 0)

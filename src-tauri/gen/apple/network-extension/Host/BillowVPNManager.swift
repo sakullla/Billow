@@ -148,11 +148,57 @@ final class BillowVPNManager {
 
     func disconnect() async throws {
         let managers = try await loadManagers()
+        #if os(macOS)
+        // Clear the saved trigger even when the extension already stopped.
+        for manager in managers where Engine.matching(manager.protocolConfiguration) == .rust {
+            try await saveRecovery(false, on: manager)
+        }
+        #endif
         for manager in managers where manager.connection.status != .invalid && manager.connection.status != .disconnected {
             guard Engine.matching(manager.protocolConfiguration) != nil else { continue }
             try await stop(manager.connection)
         }
     }
+
+    #if os(macOS)
+    func setRecovery(_ enabled: Bool) async throws {
+        let managers = try await loadManagers().filter { Engine.matching($0.protocolConfiguration) == .rust }
+        if !enabled {
+            for manager in managers { try await saveRecovery(false, on: manager) }
+            return
+        }
+        guard let connected = managers.first(where: { $0.connection.status == .connected }) else { return }
+        guard let live = try await status(connection: connected.connection),
+              let store = AppGroupStore(groupId: groupId),
+              live.version == (try store.activeVersion()) else {
+            throw BillowVPNError.make(.providerFailed, "VPN recovery requires an active resource version")
+        }
+        for manager in managers where manager !== connected { try await saveRecovery(false, on: manager) }
+        try await saveRecovery(true, on: connected)
+    }
+
+    private func saveRecovery(_ enabled: Bool, on manager: NETunnelProviderManager) async throws {
+        if Self.updateRecovery(enabled, on: manager) { try await manager.saveToPreferences() }
+    }
+
+    static func updateRecovery(_ enabled: Bool, on manager: NETunnelProviderManager) -> Bool {
+        if enabled {
+            if manager.isOnDemandEnabled, let rules = manager.onDemandRules, rules.count == 1,
+               rules[0] is NEOnDemandRuleConnect, rules[0].interfaceTypeMatch == .any,
+               rules[0].dnsSearchDomainMatch == nil, rules[0].dnsServerAddressMatch == nil,
+               rules[0].ssidMatch == nil, rules[0].probeURL == nil {
+                return false
+            }
+            manager.onDemandRules = [NEOnDemandRuleConnect()]
+            manager.isOnDemandEnabled = true
+        } else {
+            guard manager.isOnDemandEnabled || !(manager.onDemandRules?.isEmpty ?? true) else { return false }
+            manager.isOnDemandEnabled = false
+            manager.onDemandRules = nil
+        }
+        return true
+    }
+    #endif
 
     /// One preferences read supplies the system connection and live provider
     /// for all engines in this UI sample.

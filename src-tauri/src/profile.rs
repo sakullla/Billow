@@ -1087,6 +1087,10 @@ pub trait KernelLaunch {
         Err("Packet Tunnel unavailable".into())
     }
 
+    fn set_packet_recovery(&mut self, _enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Validates the YAML with the selected engine before any live session is
     /// torn down. `Ok(())` means the target engine accepted it.
     fn validate_config(&mut self, _config_yaml: &str) -> Result<(), String> {
@@ -1602,6 +1606,8 @@ enum PacketIntent {
 
 /// Spawns the already installed kernel. Tests inject [`KernelLaunch`] instead.
 pub struct ProcessRuntime {
+    #[cfg(target_os = "macos")]
+    pub(crate) mac_packet_recovery: bool,
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     pub(crate) packet_staging: Option<Result<crate::PacketStaging, crate::ios_vpn::IosVpnError>>,
     #[cfg(any(target_os = "ios", target_os = "macos", test))]
@@ -1699,6 +1705,8 @@ impl ProcessRuntime {
         #[cfg(not(target_os = "android"))]
         let home_dir = crate::resources::kernel_home().unwrap_or_else(|| work_dir.clone());
         Self {
+            #[cfg(target_os = "macos")]
+            mac_packet_recovery: false,
             #[cfg(any(target_os = "ios", target_os = "macos"))]
             packet_staging: None,
             #[cfg(any(target_os = "ios", target_os = "macos", test))]
@@ -2159,6 +2167,13 @@ impl ProcessRuntime {
                 apply_rust_tunnel(&PlatformTransport, version, directory, active_version, intent == PacketIntent::Restart)
             }
         });
+        if !prepare_only && self.mac_packet_recovery {
+            // A failed switch may have restored the previous version. Keep a
+            // working VPN even if saving the recovery rule fails.
+            if let Err(error) = crate::ios_vpn::set_mac_recovery(true) {
+                self.pending_logs.push(diagnostics::failure_log(&format!("VPN 自动恢复设置失败：{error}")));
+            }
+        }
         if intent == PacketIntent::SelectProfile && applied.is_ok() {
             // prepare has committed current.json. The caller records the same
             // selection even if its subsequent preference read is unavailable.
@@ -2604,6 +2619,13 @@ impl KernelLaunch for ProcessRuntime {
         result.map_err(|error| error.to_string())?;
         #[cfg(target_os = "macos")]
         refreshed?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_packet_recovery(&mut self, enabled: bool) -> Result<(), String> {
+        crate::ios_vpn::set_mac_recovery(enabled).map_err(|error| error.to_string())?;
+        self.mac_packet_recovery = enabled;
         Ok(())
     }
 
@@ -3660,6 +3682,11 @@ impl ProfileBook {
             && self.settings.auto_connect
             && !self.connected
             && self.active_id.is_some()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn auto_connect_enabled(&self) -> bool {
+        self.settings.auto_connect
     }
 
     fn begin_startup_guard(&mut self) -> Result<(), String> {
@@ -7360,6 +7387,12 @@ impl ProfileBook {
         if self.platform == ClientPlatform::Ios && self.active_id.is_some() && self.settings.allow_lan != settings.allow_lan {
             return self.save_ios_lan_settings(settings, kernel);
         }
+        if self.platform == ClientPlatform::MacPacketTunnel && self.settings.auto_connect != settings.auto_connect {
+            if let Err(error) = kernel.set_packet_recovery(settings.auto_connect) {
+                self.input_error = Some(error);
+                return self.publish(kernel);
+            }
+        }
         let restart = settings.kernel_part() != self.settings.kernel_part();
         let proxy_changed = settings.system_proxy != self.settings.system_proxy;
         self.settings = settings;
@@ -9388,7 +9421,7 @@ proxy-groups:
         book.tun_wanted = true;
         let id = book.add_local("one.yaml", &config(7890)).profiles[0].id.clone();
         #[derive(Default)]
-        struct TestTunnel { prepared: Vec<String>, starts: u32, reject_prepare: bool }
+        struct TestTunnel { prepared: Vec<String>, starts: u32, reject_prepare: bool, recovery: Vec<bool>, reject_recovery: bool }
         impl KernelLaunch for TestTunnel {
             fn select_packet_profile(&mut self, yaml: &str) -> Result<(), String> {
                 if self.reject_prepare { return Err("prepare failed".into()); }
@@ -9398,6 +9431,11 @@ proxy-groups:
             fn start_or_reload(&mut self, _: &str) -> Result<(), String> {
                 self.starts += 1;
                 Err("denied".into())
+            }
+            fn set_packet_recovery(&mut self, enabled: bool) -> Result<(), String> {
+                if self.reject_recovery { return Err("preferences denied".into()); }
+                self.recovery.push(enabled);
+                Ok(())
             }
         }
         let mut kernel = TestTunnel::default();
@@ -9421,6 +9459,22 @@ proxy-groups:
         assert!(custom.custom_profile_active && !custom.connected);
         assert!(kernel.prepared.last().unwrap().contains("node.example"));
         assert_eq!(kernel.starts, 0);
+        let mut settings = book.settings.clone();
+        settings.auto_connect = true;
+        let enabled = book.save_settings(settings, &mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert!(enabled.settings.auto_connect && !enabled.connected);
+        assert_eq!(kernel.recovery, [true]);
+        assert_eq!(kernel.starts, 0);
+        kernel.reject_recovery = true;
+        let mut settings = book.settings.clone();
+        settings.auto_connect = false;
+        let rejected = book.save_settings(settings.clone(), &mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert!(rejected.settings.auto_connect);
+        assert_eq!(rejected.input_error.as_deref(), Some("preferences denied"));
+        kernel.reject_recovery = false;
+        let disabled = book.save_settings(settings, &mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert!(!disabled.settings.auto_connect && !disabled.connected);
+        assert_eq!(kernel.recovery, [true, false]);
         book.settings.auto_connect = true;
         let denied = book.auto_connect_on_launch(&mut kernel, &mut proxy, &mut tun, &mut vpn).unwrap();
         assert!(denied.failure.is_some() && !denied.connected && !denied.vpn);

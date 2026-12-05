@@ -41,6 +41,11 @@ const LANGUAGES = computed<{ id: LanguagePreference; label: string }[]>(() => [
 ])
 
 const isMobile = computed(() => store.isAndroid.value || store.isIos.value)
+const autoConnectDescription = computed(() => {
+  if (isMobile.value) return tr('打开 Billow 后自动连接；连续失败时会停止重试')
+  if (store.snapshot.value.packet_tunnel) return tr('打开 Billow 后自动连接。连接成功后由 macOS 在更新或断线后恢复连接；在 Billow 断开或退出会停止恢复。')
+  return tr('打开 Billow 后自动连接；连续失败时会停下并恢复系统代理')
+})
 const desktopWindow = computed(() => Boolean(app.value && !isMobile.value))
 </script>
 
@@ -116,7 +121,7 @@ const desktopWindow = computed(() => Boolean(app.value && !isMobile.value))
   <SettingsSection :title="tr('启动')" data-testid="startup-settings">
     <SettingsRow
       :title="tr('打开时自动启动内核')"
-      :description="isMobile ? tr('打开 Billow 后自动连接；连续失败时会停止重试') : tr('打开 Billow 后自动连接；连续失败时会停下并恢复系统代理')"
+      :description="autoConnectDescription"
       setting="auto-connect"
     >
       <Toggle

@@ -331,6 +331,7 @@ fn prepare_runtime_paths(
 ) {
     #[cfg(target_os = "macos")]
     if ios_vpn::mac_packet_tunnel() {
+        session.runtime.mac_packet_recovery = session.book.auto_connect_enabled();
         sync_packet_session(session);
         return;
     }
@@ -357,6 +358,10 @@ fn prepare_profiles(app: &tauri::App) {
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     if cfg!(target_os = "ios") || ios_vpn::mac_packet_tunnel() {
         runtime.packet_staging = Some(PacketStaging::new(app.handle()));
+    }
+    #[cfg(target_os = "macos")]
+    if ios_vpn::mac_packet_tunnel() {
+        runtime.mac_packet_recovery = book.auto_connect_enabled();
     }
     runtime.set_rust_kernel_path(rust_kernel_path(app.handle()));
     runtime.set_engine(book.engine());
@@ -2671,7 +2676,15 @@ fn spawn_kernel_guardian(app: &AppHandle) {
                 tun,
                 vpn,
             } = session;
-            book.auto_connect_on_launch(runtime, proxy, tun, vpn)
+            let snapshot = book.auto_connect_on_launch(runtime, proxy, tun, vpn);
+            #[cfg(target_os = "macos")]
+            if ios_vpn::mac_packet_tunnel() && snapshot.is_none() {
+                // A system-initiated connection may predate this host launch.
+                if let Err(error) = runtime.set_packet_recovery(book.auto_connect_enabled()) {
+                    eprintln!("Packet Tunnel recovery preferences: {error}");
+                }
+            }
+            snapshot
         });
         if let Some(snapshot) = auto {
             if !shutdown::suppress_background_work() {
@@ -2684,13 +2697,15 @@ fn spawn_kernel_guardian(app: &AppHandle) {
             // A user can stop or start the VPN in System Settings while the
             // webview is closed. Never run the sidecar crash recovery here.
             let mut last = None;
-            while !shutdown::is_system_shutting_down() && !PACKET_TUNNEL_EXITING.load(Ordering::Acquire) {
-                let snapshot = profile_snapshot(&handle);
-                let state = (snapshot.connected, snapshot.active_id.clone(), snapshot.failure.clone());
-                if last.as_ref() != Some(&state) {
-                    last = Some(state);
-                    refresh_tray(&handle, &snapshot);
-                    let _ = handle.emit("profile-changed", snapshot);
+            while !shutdown::is_system_shutting_down() && !PACKET_TUNNEL_EXIT_READY.load(Ordering::Acquire) {
+                if !PACKET_TUNNEL_EXITING.load(Ordering::Acquire) {
+                    let snapshot = profile_snapshot(&handle);
+                    let state = (snapshot.connected, snapshot.active_id.clone(), snapshot.failure.clone());
+                    if last.as_ref() != Some(&state) {
+                        last = Some(state);
+                        refresh_tray(&handle, &snapshot);
+                        let _ = handle.emit("profile-changed", snapshot);
+                    }
                 }
                 std::thread::sleep(std::time::Duration::from_secs(10));
             }
@@ -3906,12 +3921,26 @@ pub fn run() {
                     if !PACKET_TUNNEL_EXITING.swap(true, Ordering::AcqRel) {
                         let app = app.clone();
                         tauri::async_runtime::spawn_blocking(move || {
-                            with_profile(&app, |session| {
-                                session.book.prepare_exit();
-                                if let Err(error) = session.runtime.disconnect_packet_tunnel() {
-                                    eprintln!("Packet Tunnel disconnect on quit: {error}");
+                            let failure = with_profile(&app, |session| {
+                                match session.runtime.disconnect_packet_tunnel() {
+                                    Ok(()) => session.book.prepare_exit(),
+                                    Err(error) if code.unwrap_or(0) == 0 => {
+                                        return Some(session.book.report_failure(error));
+                                    }
+                                    Err(error) => {
+                                        session.book.prepare_exit();
+                                        eprintln!("Packet Tunnel disconnect on quit: {error}");
+                                    }
                                 }
+                                None
                             });
+                            if let Some(snapshot) = failure {
+                                PACKET_TUNNEL_EXITING.store(false, Ordering::Release);
+                                refresh_tray(&app, &snapshot);
+                                show_main(&app);
+                                let _ = app.emit("profile-changed", snapshot);
+                                return;
+                            }
                             PACKET_TUNNEL_EXIT_READY.store(true, Ordering::Release);
                             app.exit(code.unwrap_or(0));
                         });
