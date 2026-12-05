@@ -1837,11 +1837,22 @@ pub fn load_profile_config(yaml: &str, path: &str) -> Result<LoadedConfig, Confi
     load_config_impl(yaml, path, true)
 }
 
+// The Apple host writes this YAML comment before compact JSON resources.
+// Keep it in sync with `serialize_packet_config` in the Tauri host.
+pub(crate) const PACKET_CONFIG_JSON: &str = "# Billow packet configuration JSON v1\n";
+
+pub(crate) fn parse_config_document(bytes: &[u8]) -> Result<serde_yaml::Value, String> {
+    if let Some(json) = bytes.strip_prefix(PACKET_CONFIG_JSON.as_bytes()) {
+        return serde_json::from_slice(json).map_err(|error| error.to_string());
+    }
+    serde_yaml::from_slice(bytes).map_err(|error| error.to_string())
+}
+
 fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedConfig, ConfigError> {
     let mut raw: serde_yaml::Value = {
         let bytes = crate::age_config::decrypt_armored(yaml.as_bytes(), None)
             .map_err(|error| ConfigError::Invalid(format!("{path}: {error}")))?;
-        serde_yaml::from_slice(&bytes).map_err(|e| ConfigError::Invalid(format!("{path}: {e}")))?
+        parse_config_document(&bytes).map_err(|e| ConfigError::Invalid(format!("{path}: {e}")))?
     };
     raw.apply_merge().map_err(|e| ConfigError::Invalid(format!("{path}: {e}")))?;
     let mapping = match raw {

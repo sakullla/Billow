@@ -1466,13 +1466,43 @@ impl PacketStaging {
         let staging = directory.path();
         stage_provider_files(&mut value, &self.home, staging)?;
         bundled_geo::stage_ios(&self.geo, &self.home, &self.cache.join("bundled-geo"), staging).map_err(ios_vpn::IosVpnError::host)?;
-        let staged_yaml = serde_yaml::to_string(&value).map_err(|error| {
-            ios_vpn::IosVpnError::host(format!("Packet Tunnel staging: serialize config: {error}"))
-        })?;
+        let staged_yaml = serialize_packet_config(&value, rust_tunnel)?;
         std::fs::write(staging.join("config.yaml"), staged_yaml).map_err(|error| {
             ios_vpn::IosVpnError::host(format!("Packet Tunnel staging: write config.yaml: {error}"))
         })?;
         Ok((version, directory))
+    }
+}
+
+fn serialize_packet_config(value: &serde_yaml::Value, rust_tunnel: bool) -> Result<String, ios_vpn::IosVpnError> {
+    if rust_tunnel && packet_config_is_json_compatible(value) {
+        // The comment preserves a valid YAML document for older extensions.
+        // Keep it in sync with the kernel's `PACKET_CONFIG_JSON` marker.
+        let json = serde_json::to_string(value).map_err(|error| {
+            ios_vpn::IosVpnError::host(format!("Packet Tunnel staging: serialize config: {error}"))
+        })?;
+        return Ok(format!("# Billow packet configuration JSON v1\n{json}\n"));
+    }
+    serde_yaml::to_string(value).map_err(|error| {
+        ios_vpn::IosVpnError::host(format!("Packet Tunnel staging: serialize config: {error}"))
+    })
+}
+
+fn packet_config_is_json_compatible(value: &serde_yaml::Value) -> bool {
+    use serde_yaml::Value;
+    match value {
+        Value::Tagged(_) => false,
+        Value::Mapping(mapping) => mapping.iter().all(|(key, value)| {
+            key.is_string() && packet_config_is_json_compatible(key) && packet_config_is_json_compatible(value)
+        }),
+        Value::Sequence(sequence) => sequence.iter().all(packet_config_is_json_compatible),
+        Value::Number(number) => !number.is_nan() && !number.is_infinite(),
+        // JSON writes these characters literally. YAML readers can reject
+        // the control characters or normalize the line breaks.
+        Value::String(text) => !text.contains(|character| matches!(character,
+            '\u{7f}'..='\u{9f}' | '\u{2028}' | '\u{2029}' | '\u{fffe}' | '\u{ffff}'
+        )),
+        _ => true,
     }
 }
 
@@ -3909,6 +3939,31 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packet_staging_uses_compact_json_when_it_preserves_yaml_values() {
+        let marker = "# Billow packet configuration JSON v1\n";
+        let value: serde_yaml::Value = serde_yaml::from_str(
+            "first: &original [1, true, '000001', 'é 🌊', 1.2345678901234567]\nsecond: *original\n",
+        ).unwrap();
+        let compact = serialize_packet_config(&value, true).unwrap();
+        assert!(compact.starts_with(marker));
+        let old_reader: serde_yaml::Value = serde_yaml::from_str(&compact).unwrap();
+        assert_eq!(old_reader, value);
+        assert!(!serialize_packet_config(&value, false).unwrap().starts_with(marker));
+
+        for yaml in [
+            "value: !tag example",
+            "value: {1: first, '1': second}",
+            "value: .inf",
+            "value: \"\\u2028\\u0080\"",
+        ] {
+            let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+            let staged = serialize_packet_config(&value, true).unwrap();
+            assert!(!staged.starts_with(marker), "{yaml}");
+            assert_eq!(serde_yaml::from_str::<serde_yaml::Value>(&staged).unwrap(), value, "{yaml}");
+        }
+    }
 
     #[test]
     fn packet_staging_keeps_same_named_providers_distinct_and_confines_paths() {

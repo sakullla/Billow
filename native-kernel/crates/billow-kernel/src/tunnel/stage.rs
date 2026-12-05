@@ -16,6 +16,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::config::{parse_config_document, PACKET_CONFIG_JSON};
+
 /// One Rust-specific view of the shared `config.yaml`.
 #[derive(Debug)]
 pub struct Staged {
@@ -26,7 +28,7 @@ pub struct Staged {
 /// Stages `yaml` into `home/config.rust.yaml` and returns both the in-memory
 /// text and the file path the tunnel reloads from.
 pub fn stage_config(home: &Path, yaml: &str, store_fake_ip_default: bool) -> Result<Staged, String> {
-    let mut value: serde_yaml::Value = serde_yaml::from_str(yaml)
+    let mut value = parse_config_document(yaml.as_bytes())
         .map_err(|error| format!("device-staging: config.yaml is not YAML: {error}"))?;
     let mapping = value
         .as_mapping_mut()
@@ -86,8 +88,18 @@ pub fn stage_config(home: &Path, yaml: &str, store_fake_ip_default: bool) -> Res
             }
         }
     }
-    let yaml = serde_yaml::to_string(&value)
-        .map_err(|error| format!("device-staging: serialize config: {error}"))?;
+    let yaml = if yaml.starts_with(PACKET_CONFIG_JSON) {
+        let mut output = Vec::with_capacity(yaml.len());
+        output.extend_from_slice(PACKET_CONFIG_JSON.as_bytes());
+        serde_json::to_writer(&mut output, &value)
+            .map_err(|error| format!("device-staging: serialize config: {error}"))?;
+        output.push(b'\n');
+        String::from_utf8(output)
+            .map_err(|error| format!("device-staging: serialize config: {error}"))?
+    } else {
+        serde_yaml::to_string(&value)
+            .map_err(|error| format!("device-staging: serialize config: {error}"))?
+    };
     let path = home.join("config.rust.yaml");
     std::fs::write(&path, &yaml)
         .map_err(|error| format!("device-staging: write {}: {error}", path.display()))?;

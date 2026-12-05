@@ -877,6 +877,26 @@ mod tests {
     }
 
     #[test]
+    fn compact_staging_preserves_device_overrides_and_config_values() {
+        use crate::config::{load_profile_config, parse_config_document, PACKET_CONFIG_JSON};
+
+        let home = stage_dir("compact");
+        let document = r#"{"mixed-port":17890,"tun":{"enable":true},"dns":{"enable":true,"enhanced-mode":"fake-ip"},"proxies":[{"name":"s 🌊","type":"ss","server":"example.com","port":443,"cipher":"aes-128-gcm","password":"000001"}],"meta":[1.2345678901234567,18446744073709551615],"rules":["MATCH,s 🌊"]}"#;
+        let staged = stage_apple_config(&home, &format!("{PACKET_CONFIG_JSON}{document}\n")).unwrap();
+        assert!(staged.yaml.starts_with(PACKET_CONFIG_JSON));
+        assert_eq!(std::fs::read_to_string(&staged.path).unwrap(), staged.yaml);
+        let value = parse_config_document(staged.yaml.as_bytes()).unwrap();
+        let mut expected: serde_yaml::Value = serde_yaml::from_str(document).unwrap();
+        expected.as_mapping_mut().unwrap().remove("tun");
+        expected["profile"]["store-fake-ip"] = serde_yaml::Value::Bool(true);
+        assert_eq!(value, expected);
+        let loaded = load_profile_config(&staged.yaml, "config.rust.yaml").unwrap();
+        assert_eq!(loaded.config.proxies[0].name, "s 🌊");
+        assert!(loaded.config.profile.store_fake_ip);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn staging_keeps_a_disabled_tun_block_for_the_config_loader() {
         let home = stage_dir("tun-off");
         let yaml = "mixed-port: 17891\ntun:\n  enable: false\nrules:\n  - MATCH,DIRECT\n";
