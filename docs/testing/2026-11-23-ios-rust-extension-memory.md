@@ -165,6 +165,19 @@ EasyTier 的出站配置单独分配，由配置快照共享。arm64 上的 `Pro
 
 macOS arm64 上用缩短到 30 ms 的空闲期限验证，开放的 UDP 套接字跨过期限仍有效，关闭后缓存自动释放。真实 wireguard-go 对端在同一进程的两次运行时启动中都收到了 TCP 载荷并返回完整回显，每次停止后栈都释放。OpenVPN 2.7.9 对端的栈在运行时关闭后也在两秒观察窗口内释放。OpenVPN 对端使用 `--dev null`，这次验证覆盖会话建立和栈释放。真机扩展的内存变化仍待测量。 [WireGuard 对端](../../native-kernel/crates/billow-kernel/tests/wireguard_peer.rs) · [OpenVPN 对端](../../native-kernel/crates/billow-kernel/tests/openvpn_peer.rs)
 
+### Rust 0.1.20 发布构建复测
+
+使用 0.1.19 基线和 `rust-v0.1.20` 的优化构建，在同一台 iPhone 17 模拟器上通过 Rust C ABI 交替运行四轮。每轮加载含 9,999 个 AnyTLS、VLESS REALITY 和 Shadowsocks WebSocket 节点的普通 YAML，空闲采样后用同规模的新节点列表重载。内核代次从 0 升至 1，采样中的 TCP 流、UDP 流和排队包均为零。
+
+| 中位数 | Rust 0.1.19 | Rust 0.1.20 |
+| --- | ---: | ---: |
+| 冷启动耗时 | 188.4 ms | 175.1 ms |
+| 冷启动峰值 Physical Footprint | 58,484,728 字节 | 21,202,912 字节 |
+| 冷启动后两秒 Physical Footprint | 21,497,872 字节 | 19,326,956 字节 |
+| 重载后进程峰值 Physical Footprint | 58,484,728 字节 | 34,269,176 字节 |
+
+0.1.20 冷启动峰值为 21,088,224–21,219,320 字节，有效重载后的进程峰值为 33,966,072–34,277,368 字节。同一份 0.1.20 模拟器 archive 另通过直连和真实 Mihomo AnyTLS 对端的 UDP、切网模拟和坏配置回滚 smoke。整机 VPN 扩展的峰值和长期回收仍待真机验证。
+
 ## 1. 被测对象与身份
 
 | 项 | 值 |
