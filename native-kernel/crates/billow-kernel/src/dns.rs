@@ -3197,6 +3197,10 @@ impl DnsService {
         &self.resolver.dial.ipv6
     }
 
+    pub(crate) fn ipv6_timeout(&self) -> Duration {
+        self.resolver.ipv6_timeout
+    }
+
     pub(crate) fn has_direct_resolver(&self) -> bool {
         !self.resolver.direct.is_empty()
     }

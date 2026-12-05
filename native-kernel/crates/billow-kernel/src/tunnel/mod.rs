@@ -481,8 +481,8 @@ impl Tunnel {
                 bus
             }).clone())
         });
-        let (kernel, warnings) = Kernel::start_with_options(
-            &loaded,
+        let (kernel, warnings) = Kernel::start_loaded(
+            loaded,
             Some(options.geodata_dir.clone().unwrap_or_else(|| base_dir.clone())),
             base_dir.clone(),
             options.limits,
@@ -864,7 +864,11 @@ impl Tunnel {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let kernel = guard.as_mut().ok_or_else(|| "kernel stopped".to_string())?;
-            kernel.reload(&yaml).map_err(|error| error.to_string())?
+            let loaded = crate::config::load_profile_config(&yaml, "<reload>")
+                .map_err(crate::StartError::from)
+                .map_err(|error| error.to_string())?;
+            drop(yaml);
+            kernel.control().reload_loaded(loaded).map_err(|error| error.to_string())?
         };
         self.inner.stats.reloads.fetch_add(1, Ordering::Relaxed);
         self.inner.stats.generation.fetch_add(1, Ordering::Relaxed);

@@ -13,17 +13,16 @@
 //! * at most [`UDP_SOCKETS`] UDP sockets, each with [`UDP_QUEUE_PACKETS`]
 //!   packets of [`UDP_PACKET_BYTES`];
 //! * the carrier queues in [`super::device`] are bounded too;
-//! * a stack that stays unused for [`IDLE_RECLAIM`] and owns no socket stops
-//!   its poller and is removed from the strong registry by the reaper;
-//!   [`forget`] is the explicit stop/reload hook. The active-stack count is
-//!   capped at [`MAX_STACKS`].
+//! * a stack that stays unused for [`IDLE_RECLAIM`] and owns no socket retires
+//!   with its poller. Runtime shutdown also removes the stack from the strong
+//!   registry. The active-stack count is capped at [`MAX_STACKS`].
 
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -38,7 +37,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 
 use super::device::{MemDevice, TX_QUEUE_PACKETS};
-use crate::outbound::BoxStream;
+use crate::outbound::{wireguard::WireguardCarrier, BoxStream};
 
 /// TCP sockets one stack may own. A dial that arrives while all slots are busy
 /// waits for one to be released (bounded by [`MAX_TCP_WAITERS`]) instead of
@@ -189,6 +188,7 @@ struct Core {
 pub struct Stack {
     core: Mutex<Core>,
     config: StackConfig,
+    runtime: tokio::runtime::Handle,
     /// Optional carrier-level route check. WireGuard installs one so a UDP
     /// destination outside every peer's `allowed-ips` is a named `NoRoute`
     /// error instead of a silent drop.
@@ -209,6 +209,17 @@ pub struct Stack {
 impl Drop for Stack {
     fn drop(&mut self) {
         self.ingress.notify_one();
+    }
+}
+
+struct PollerGuard(Weak<Stack>);
+
+impl Drop for PollerGuard {
+    fn drop(&mut self) {
+        if let Some(stack) = self.0.upgrade() {
+            stack.fail("the userspace IP stack runtime stopped");
+            remove_published(&stack);
+        }
     }
 }
 
@@ -251,11 +262,9 @@ impl Stack {
         if config.ipv4.is_none() && config.ipv6.is_none() {
             return Err(StackError::NoLocalAddress);
         }
-        if tokio::runtime::Handle::try_current().is_err() {
-            return Err(StackError::Failed(
-                "the stack poller needs a tokio runtime".to_string(),
-            ));
-        }
+        let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
+            StackError::Failed("the stack poller needs a tokio runtime".to_string())
+        })?;
         for addr in [config.ipv4.map(IpAddr::V4), config.ipv6.map(IpAddr::V6)]
             .into_iter()
             .flatten()
@@ -315,6 +324,7 @@ impl Stack {
                 next_port: start_port,
             }),
             config,
+            runtime,
             route_guard: Mutex::new(None),
             change: Notify::new(),
             ingress: Arc::new(Notify::new()),
@@ -325,7 +335,6 @@ impl Stack {
             last_used: AtomicU64::new(monotonic_millis()),
         });
         stack.ensure_poller();
-        spawn_reaper();
         Ok(stack)
     }
 
@@ -379,15 +388,25 @@ impl Stack {
     /// socket between the individual checks.
     fn should_stop(&self) -> bool {
         let core = self.lock();
-        core.tcp.is_empty()
-            && core.udp.is_empty()
-            && !core.device.has_tx()
-            && self.idle()
+        core.fatal.is_some() || self.is_idle(&core)
     }
 
-    pub(crate) fn idle(&self) -> bool {
-        monotonic_millis().saturating_sub(self.last_used.load(Ordering::Relaxed))
-            >= self.config.idle_reclaim.as_millis() as u64
+    fn is_idle(&self, core: &Core) -> bool {
+        core.tcp.is_empty() && core.udp.is_empty()
+            && monotonic_millis().saturating_sub(self.last_used.load(Ordering::Relaxed))
+                >= self.config.idle_reclaim.as_millis() as u64
+    }
+
+    fn retire_if_idle(&self) -> bool {
+        let mut core = self.lock();
+        if core.fatal.is_some() {
+            return true;
+        }
+        if !self.is_idle(&core) {
+            return false;
+        }
+        core.fatal = Some("the idle userspace IP stack was reclaimed".into());
+        true
     }
 
     /// Live TCP and UDP socket counts (zombies still count: their port is
@@ -421,7 +440,7 @@ impl Stack {
             waker.wake();
         }
         self.change.notify_waiters();
-        self.touch();
+        self.tcp_slot.notify_waiters();
         self.ingress.notify_one();
     }
 
@@ -432,7 +451,10 @@ impl Stack {
     /// Queue one IP packet received by the carrier. Restarts the poller if it
     /// had stopped after an idle period.
     pub fn push_rx_packet(self: &Arc<Self>, packet: &[u8]) -> bool {
-        let accepted = self.lock().device.push_rx(packet);
+        let accepted = {
+            let mut core = self.lock();
+            core.fatal.is_none() && core.device.push_rx(packet)
+        };
         if accepted {
             self.touch();
             self.ensure_poller();
@@ -474,8 +496,12 @@ impl Stack {
             return;
         }
         let weak = Arc::downgrade(self);
+        // Capture the guard before spawning. The runtime can cancel the task
+        // before its first poll.
+        let guard = PollerGuard(weak.clone());
         let ingress = self.ingress.clone();
-        tokio::spawn(async move {
+        self.runtime.spawn(async move {
+            let mut guard = guard;
             loop {
                 let Some(stack) = weak.upgrade() else {
                     return;
@@ -488,7 +514,13 @@ impl Stack {
                     // `ensure_poller` and observes `false`, starting a new
                     // poller. This closes the store/insert ordering window.
                     stack.poller_running.store(false, Ordering::SeqCst);
-                    if stack.should_stop() || stack.poller_running.swap(true, Ordering::SeqCst) {
+                    if stack.should_stop() {
+                        guard.0 = Weak::new();
+                        remove_idle_published(&stack);
+                        return;
+                    }
+                    if stack.poller_running.swap(true, Ordering::SeqCst) {
+                        guard.0 = Weak::new();
                         return;
                     }
                     continue;
@@ -534,7 +566,7 @@ impl Stack {
             }
         }
         let has_tx = core.device.has_tx();
-        let idle_delay = (core.tcp.is_empty() && core.udp.is_empty() && !has_tx).then(|| {
+        let idle_delay = (core.tcp.is_empty() && core.udp.is_empty()).then(|| {
             let idle = monotonic_millis().saturating_sub(self.last_used.load(Ordering::Relaxed));
             self.config.idle_reclaim.saturating_sub(Duration::from_millis(idle))
         });
@@ -792,6 +824,9 @@ impl Stack {
     pub fn udp_socket(self: &Arc<Stack>) -> io::Result<L3UdpSocket> {
         self.ensure_poller();
         let mut core = self.lock();
+        if let Some(fatal) = &core.fatal {
+            return Err(StackError::Failed(fatal.clone()).to_io());
+        }
         if core.udp.len() >= UDP_SOCKETS {
             return Err(StackError::TooManySockets(UDP_SOCKETS).to_io());
         }
@@ -812,6 +847,7 @@ impl Stack {
         let handle = core.sockets.add(socket);
         core.udp.insert(local_port, handle);
         self.touch();
+        drop(core);
         self.ensure_poller();
         self.ingress.notify_one();
         Ok(L3UdpSocket {
@@ -1110,8 +1146,30 @@ impl Drop for L3UdpSocket {
 // Registry
 // ---------------------------------------------------------------------------
 
-fn registry() -> &'static Mutex<HashMap<String, Arc<Stack>>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<String, Arc<Stack>>>> = OnceLock::new();
+enum PublishedStack {
+    Stack(Arc<Stack>),
+    Wireguard(Arc<WireguardCarrier>),
+}
+
+impl PublishedStack {
+    fn stack(&self) -> &Arc<Stack> {
+        match self {
+            Self::Stack(stack) => stack,
+            Self::Wireguard(carrier) => &carrier.stack,
+        }
+    }
+}
+
+impl Drop for PublishedStack {
+    fn drop(&mut self) {
+        if let Self::Wireguard(carrier) = self {
+            carrier.stop();
+        }
+    }
+}
+
+fn registry() -> &'static Mutex<HashMap<String, PublishedStack>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, PublishedStack>>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -1122,38 +1180,54 @@ pub fn registry_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-/// The live stack for `fingerprint`. Fatal or idle-and-empty stacks are
-/// forgotten here; the background reaper handles the passive case.
+/// The live stack for `fingerprint`.
 pub fn lookup(fingerprint: &str) -> Option<Arc<Stack>> {
-    let mut map = registry()
+    let stack = registry()
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let stack = map.get(fingerprint)?.clone();
-    if stack.fatal_error().is_some() || (stack.idle() && stack.socket_counts() == (0, 0)) {
-        map.remove(fingerprint);
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(fingerprint)?.stack().clone();
+    if stack.should_stop() && remove_idle_published(&stack) {
         return None;
     }
     Some(stack)
 }
 
-/// Publish a new stack. The registry holds a strong reference; `forget` and
-/// the idle reaper are the ways an entry leaves it. Returns `false` when the
-/// active-stack cap is already reached (a named refusal at the caller).
+pub(crate) fn lookup_wireguard(fingerprint: &str) -> Option<Arc<WireguardCarrier>> {
+    let carrier = match registry().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(fingerprint)? {
+        PublishedStack::Wireguard(carrier) => carrier.clone(),
+        PublishedStack::Stack(_) => return None,
+    };
+    if carrier.stack.should_stop() && remove_idle_published(&carrier.stack) {
+        return None;
+    }
+    Some(carrier)
+}
+
+/// Publish a new stack. The registry holds a strong reference until the
+/// poller retires it or the caller explicitly forgets it.
 pub fn publish(fingerprint: impl Into<String>, stack: &Arc<Stack>) -> bool {
+    publish_entry(fingerprint.into(), PublishedStack::Stack(stack.clone()))
+}
+
+pub(crate) fn publish_wireguard(fingerprint: String, carrier: &Arc<WireguardCarrier>) -> bool {
+    publish_entry(fingerprint, PublishedStack::Wireguard(carrier.clone()))
+}
+
+fn publish_entry(fingerprint: String, entry: PublishedStack) -> bool {
+    let stack = entry.stack().clone();
     let mut map = registry()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let fingerprint = fingerprint.into();
-    if !map.contains_key(&fingerprint) && map.len() >= MAX_STACKS {
+    if stack.fatal_error().is_some() || (!map.contains_key(&fingerprint) && map.len() >= MAX_STACKS) {
         return false;
     }
-    map.insert(fingerprint, stack.clone());
+    map.insert(fingerprint, entry);
+    drop(map);
+    stack.ensure_poller();
     true
 }
 
-/// Remove one entry. This is an API hook for a caller that owns the proxy
-/// lifecycle; the engine's reload/close path does not call it yet (the idle
-/// reaper is the automatic path).
+/// Remove one entry by fingerprint.
 pub fn forget(fingerprint: &str) {
     let mut map = registry()
         .lock()
@@ -1161,33 +1235,40 @@ pub fn forget(fingerprint: &str) {
     map.remove(fingerprint);
 }
 
-/// Drop every fatal, idle-and-socket-less stack. Returns how many were
-/// removed. Safe to call from tests and the background reaper.
+pub(crate) fn forget_wireguard(fingerprint: &str) {
+    let mut map = registry().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if matches!(map.get(fingerprint), Some(PublishedStack::Wireguard(_))) {
+        map.remove(fingerprint);
+    }
+}
+
+fn remove_published(stack: &Arc<Stack>) {
+    registry().lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|_, entry| !Arc::ptr_eq(entry.stack(), stack));
+}
+
+fn remove_idle_published(stack: &Arc<Stack>) -> bool {
+    let mut map = registry().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    // An unpublished stack can be used directly. The idle poller can stop
+    // and start again when its caller opens a socket.
+    if !map.values().any(|entry| Arc::ptr_eq(entry.stack(), stack)) {
+        return stack.fatal_error().is_some();
+    }
+    if !stack.retire_if_idle() {
+        return false;
+    }
+    map.retain(|_, entry| !Arc::ptr_eq(entry.stack(), stack));
+    true
+}
+
+/// Drop failed or idle-and-empty stacks and return the number removed.
 pub fn reap_idle() -> usize {
     let mut map = registry()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let before = map.len();
-    map.retain(|_, stack| {
-        stack.fatal_error().is_none() && !(stack.idle() && stack.socket_counts() == (0, 0))
-    });
+    map.retain(|_, entry| !entry.stack().retire_if_idle());
     before - map.len()
-}
-
-/// One process-wide reaper for entries no longer in use.
-fn spawn_reaper() {
-    static STARTED: OnceLock<()> = OnceLock::new();
-    if STARTED.set(()).is_err() {
-        return;
-    }
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(5));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tick.tick().await;
-            reap_idle();
-        }
-    });
 }
 
 /// Stable registry key for a set of configuration fields. The input may hold
@@ -1243,21 +1324,40 @@ mod tests {
         assert!(lookup("registry-test").is_none());
     }
 
-    #[tokio::test]
-    async fn idle_reap_removes_a_socket_less_stack() {
-        let config = StackConfig::new(
-            Some(Ipv4Addr::new(10, 0, 0, 3)),
-            None,
-            1408,
-            "idle-reap-test",
-        )
-        .with_idle_reclaim(Duration::from_millis(50));
-        let stack = Stack::new(config).expect("stack");
-        publish("idle-reap-test", &stack);
-        drop(stack);
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        assert!(reap_idle() >= 1, "the idle stack must be reaped");
-        assert!(lookup("idle-reap-test").is_none());
+    #[test]
+    fn published_stacks_are_reclaimed_on_runtime_shutdown_and_idle() {
+        let runtime = || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let publish_stack = |name, idle| {
+            let config = StackConfig::new(Some(Ipv4Addr::new(10, 0, 0, 3)), None, 1408, name)
+                .with_idle_reclaim(idle);
+            let stack = Stack::new(config).expect("stack");
+            assert!(publish(name, &stack));
+            Arc::downgrade(&stack)
+        };
+
+        let first_runtime = runtime();
+        let stopped = first_runtime.block_on(async {
+            let stack = publish_stack("stack-before-runtime-shutdown", Duration::from_secs(60));
+            tokio::task::yield_now().await;
+            stack
+        });
+        drop(first_runtime);
+        assert!(stopped.upgrade().is_none(), "stopped runtime left a cached stack");
+
+        runtime().block_on(async {
+            let idle = publish_stack("stack-after-runtime-restart", Duration::from_millis(30));
+            let socket = idle.upgrade().unwrap().udp_socket().unwrap();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let active = lookup("stack-after-runtime-restart").expect("an open UDP socket keeps the stack cached");
+            assert!(Weak::ptr_eq(&idle, &Arc::downgrade(&active)));
+            drop(active);
+            drop(socket);
+            tokio::time::timeout(Duration::from_millis(500), async {
+                while idle.upgrade().is_some() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.expect("idle stack was not reclaimed after restart");
+        });
     }
 
     #[tokio::test]

@@ -17,7 +17,9 @@ use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::config::{parse_config_document, PACKET_CONFIG_JSON};
+use crate::config::{packet::PacketDocument, parse_config_document, PACKET_CONFIG_JSON};
+
+mod legacy_yaml;
 
 /// One Rust-specific view of the shared `config.yaml`.
 #[derive(Debug)]
@@ -29,11 +31,27 @@ pub struct Staged {
 /// Stages `yaml` into `home/config.rust.yaml` and returns both the in-memory
 /// text and the file path the tunnel reloads from.
 pub fn stage_config(home: &Path, yaml: &str, is_apple_tunnel: bool) -> Result<Staged, String> {
-    let mut value = parse_config_document(yaml.as_bytes())
-        .map_err(|error| format!("device-staging: config.yaml is not YAML: {error}"))?;
-    let mapping = value
-        .as_mapping_mut()
-        .ok_or_else(|| "device-staging: config.yaml top level must be a mapping".to_string())?;
+    let invalid = |error| format!("device-staging: config.yaml is not YAML: {error}");
+    let compact = PacketDocument::parse(yaml.as_bytes()).map_err(|error| invalid(error.to_string()))?
+        .or_else(|| {
+            if is_apple_tunnel && !yaml.starts_with(PACKET_CONFIG_JSON) && yaml.contains("proxies") {
+                legacy_yaml::compact(yaml)
+            } else {
+                None
+            }
+        });
+    let write_json = compact.is_some() || yaml.starts_with(PACKET_CONFIG_JSON);
+    let mut document = match compact {
+        Some(document) => document,
+        None => {
+            let value = parse_config_document(yaml.as_bytes()).map_err(invalid)?;
+            let serde_yaml::Value::Mapping(fields) = value else {
+                return Err("device-staging: config.yaml top level must be a mapping".to_string());
+            };
+            PacketDocument { fields, proxies: None }
+        }
+    };
+    let mapping = &mut document.fields;
     if block_enabled(mapping.get(serde_yaml::Value::String("tun".into()))) {
         mapping.remove(serde_yaml::Value::String("tun".into()));
         tracing::warn!(
@@ -108,16 +126,16 @@ pub fn stage_config(home: &Path, yaml: &str, is_apple_tunnel: bool) -> Result<St
             }
         }
     }
-    let yaml = if yaml.starts_with(PACKET_CONFIG_JSON) {
+    let yaml = if write_json {
         let mut output = Vec::with_capacity(yaml.len());
         output.extend_from_slice(PACKET_CONFIG_JSON.as_bytes());
-        serde_json::to_writer(&mut output, &value)
+        serde_json::to_writer(&mut output, &document)
             .map_err(|error| format!("device-staging: serialize config: {error}"))?;
         output.push(b'\n');
         String::from_utf8(output)
             .map_err(|error| format!("device-staging: serialize config: {error}"))?
     } else {
-        serde_yaml::to_string(&value)
+        serde_yaml::to_string(&document.fields)
             .map_err(|error| format!("device-staging: serialize config: {error}"))?
     };
     let path = home.join("config.rust.yaml");

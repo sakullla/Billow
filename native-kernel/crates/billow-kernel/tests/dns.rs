@@ -108,6 +108,14 @@ fn spawn_udp_dns_with_silent_type(
     map: HashMap<(String, u16), (Vec<IpAddr>, u8, u32)>,
     silent_type: Option<u16>,
 ) -> UdpDns {
+    spawn_udp_dns_with_delays(map, silent_type, HashMap::new())
+}
+
+fn spawn_udp_dns_with_delays(
+    map: HashMap<(String, u16), (Vec<IpAddr>, u8, u32)>,
+    silent_type: Option<u16>,
+    delays: HashMap<(String, u16), Duration>,
+) -> UdpDns {
     let socket = common::bind_loopback_udp();
     socket.set_nonblocking(true).expect("nonblocking");
     let port = socket.local_addr().unwrap().port();
@@ -117,7 +125,7 @@ fn spawn_udp_dns_with_silent_type(
     let a_counter = a_queries.clone();
     let map: AnswerMap = Arc::new(map);
     std::mem::forget(tokio::spawn(async move {
-        let socket = UdpSocket::from_std(socket).unwrap();
+        let socket = Arc::new(UdpSocket::from_std(socket).unwrap());
         let mut buf = vec![0u8; 4096];
         loop {
             let Ok((len, peer)) = socket.recv_from(&mut buf).await else {
@@ -133,12 +141,21 @@ fn spawn_udp_dns_with_silent_type(
             if silent_type == Some(qtype) {
                 continue;
             }
+            let key = (name, qtype);
             let (ips, rcode, ttl) = map
-                .get(&(name, qtype))
+                .get(&key)
                 .cloned()
                 .unwrap_or_else(|| (Vec::new(), 3, 0));
             let answer = build_answer(&buf[..len], &ips, rcode, ttl);
-            let _ = socket.send_to(&answer, peer).await;
+            if let Some(&delay) = delays.get(&key) {
+                let socket = socket.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let _ = socket.send_to(&answer, peer).await;
+                });
+            } else {
+                let _ = socket.send_to(&answer, peer).await;
+            }
         }
     }));
     UdpDns { port, queries, a_queries }
@@ -1101,6 +1118,69 @@ dns:
         .await
         .unwrap_or_else(|_| panic!("CONNECT to {authority} timed out"));
     }
+    kernel.stop().unwrap();
+}
+
+#[tokio::test]
+async fn direct_connect_uses_late_dns_when_the_first_candidates_refuse() {
+    let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let cases = [
+        ("v6.builtin.test", v6, TYPE_AAAA),
+        ("v6.named.test", v6, TYPE_AAAA),
+        ("v4.builtin.test", v4, TYPE_A),
+        ("v4.named.test", v4, TYPE_A),
+    ];
+    let mut answers = HashMap::new();
+    let mut delays = HashMap::new();
+    for (host, _, delayed) in cases {
+        for (kind, ip) in [(TYPE_A, v4), (TYPE_AAAA, v6)] {
+            answers.insert((host.to_owned(), kind), (vec![ip], 0, 60));
+        }
+        delays.insert((host.to_owned(), delayed), Duration::from_millis(220));
+    }
+    let expired = "after-deadline.builtin.test";
+    answers.insert((expired.to_owned(), TYPE_A), (vec![v4], 0, 60));
+    answers.insert((expired.to_owned(), TYPE_AAAA), (vec![v6], 0, 60));
+    delays.insert((expired.to_owned(), TYPE_AAAA), Duration::from_millis(1200));
+    let upstream = spawn_udp_dns_with_delays(answers, None, delays);
+    let config = format!(
+        r#"mixed-port: {}
+ipv6: true
+proxies: [{{name: local, type: direct}}]
+rules: ['DOMAIN-SUFFIX,named.test,local', 'MATCH,DIRECT']
+dns:
+  enable: true
+  ipv6: true
+  ipv6-timeout: 40
+  nameserver: [rcode://refused]
+  direct-nameserver: ['udp://127.0.0.1:{}']
+"#,
+        free_port(), upstream.port,
+    );
+    let limits = Limits { dial_timeout: Duration::from_millis(700), ..Limits::default() };
+    let (mut kernel, _) = Kernel::start_from_yaml(&config, None, limits).unwrap();
+    for (host, expected_ip, _) in cases {
+        let listener = TcpListener::bind((expected_ip, 0)).await.unwrap();
+        let authority = format!("{host}:{}", listener.local_addr().unwrap().port());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (mut client, status) = http_connect(kernel.listen_addr(), &authority).await.unwrap();
+            assert!(status.starts_with("HTTP/1.1 200 "), "{authority}: {status}");
+            let (mut peer, _) = listener.accept().await.unwrap();
+            client.write_all(b"ping").await.unwrap();
+            let mut body = [0; 4];
+            peer.read_exact(&mut body).await.unwrap();
+            assert_eq!(&body, b"ping");
+            peer.write_all(b"pong").await.unwrap();
+            client.read_exact(&mut body).await.unwrap();
+            assert_eq!(&body, b"pong");
+        }).await.unwrap_or_else(|_| panic!("CONNECT to {authority} timed out"));
+    }
+    let listener = TcpListener::bind((v6, 0)).await.unwrap();
+    let authority = format!("{expired}:{}", listener.local_addr().unwrap().port());
+    let (_, status) = tokio::time::timeout(Duration::from_secs(3), http_connect(kernel.listen_addr(), &authority))
+        .await.expect("the original deadline ends the request").unwrap();
+    assert!(status.starts_with("HTTP/1.1 502 "), "{authority}: {status}");
     kernel.stop().unwrap();
 }
 

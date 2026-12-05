@@ -19,11 +19,12 @@
 //! items are GPL-derived; the rest of this file is original MIT code. See
 //! `native-kernel/THIRD_PARTY_NOTICES.md`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 pub(crate) mod xhttp;
 pub use xhttp::XhttpSettings;
@@ -125,6 +126,17 @@ pub struct TlsSettings {
     /// pinned `GetFingerprint` fallback. `None`/`none` is the standard client.
     pub client_fingerprint: Option<String>,
     pub ech: Option<EchSettings>,
+}
+
+impl TlsSettings {
+    fn shared(self) -> Arc<Self> {
+        static DEFAULT: LazyLock<Arc<TlsSettings>> = LazyLock::new(Arc::default);
+        if self == **DEFAULT {
+            DEFAULT.clone()
+        } else {
+            Arc::new(self)
+        }
+    }
 }
 
 /// Inline ECHConfigList or discovery via an HTTPS DNS record.
@@ -232,7 +244,7 @@ pub struct Socks5Outbound {
     pub username: Option<Secret>,
     pub password: Option<Secret>,
     pub tls: bool,
-    pub tls_settings: TlsSettings,
+    pub tls_settings: Arc<TlsSettings>,
     /// SOCKS5 `UDP ASSOCIATE` to this server (RFC 1928 datagram relay).
     pub udp: bool,
     /// `dialer-proxy`: reach this server through another configured proxy.
@@ -246,7 +258,7 @@ pub struct HttpOutbound {
     pub username: Option<Secret>,
     pub password: Option<Secret>,
     pub tls: bool,
-    pub tls_settings: TlsSettings,
+    pub tls_settings: Arc<TlsSettings>,
     /// Extra header lines on the CONNECT request (`headers`); `Host`, `User-Agent`
     /// and proxy authorization headers are fixed by the client.
     pub headers: Vec<(String, String)>,
@@ -316,7 +328,7 @@ pub struct TrojanOutbound {
     pub server: String,
     pub port: u16,
     pub password: Secret,
-    pub tls_settings: TlsSettings,
+    pub tls_settings: Arc<TlsSettings>,
     pub network: TrojanNetwork,
     pub udp: bool,
     /// `ss-opts: {enabled: true, ...}`: an extra Shadowsocks AEAD layer over
@@ -350,7 +362,7 @@ pub struct VlessOutbound {
     pub uuid: [u8; 16],
     pub flow: Option<String>,
     pub tls: bool,
-    pub tls_settings: TlsSettings,
+    pub tls_settings: Arc<TlsSettings>,
     pub security: TlsSecurity,
     pub reality: Option<RealitySettings>,
     pub network: VlessNetwork,
@@ -417,7 +429,7 @@ pub struct AnytlsOutbound {
     pub server: String,
     pub port: u16,
     pub password: Secret,
-    pub tls_settings: TlsSettings,
+    pub tls_settings: Arc<TlsSettings>,
     /// `shadow-tls-opts` / `jls-opts`; mutually exclusive in the pinned type.
     pub security: TlsSecurity,
     /// `udp: true`: datagrams travel as UoT over a dedicated AnyTLS stream.
@@ -549,7 +561,7 @@ pub struct VmessOutbound {
     pub global_padding: bool,
     pub authenticated_length: bool,
     pub tls: bool,
-    pub tls_settings: TlsSettings,
+    pub tls_settings: Arc<TlsSettings>,
     pub security: TlsSecurity,
     pub reality: Option<RealitySettings>,
     pub network: VmessNetwork,
@@ -571,7 +583,7 @@ pub struct TrustTunnelOutbound {
     pub port: u16,
     pub username: Secret,
     pub password: Secret,
-    pub tls_settings: TlsSettings,
+    pub tls_settings: Arc<TlsSettings>,
     /// `udp: true`: the `_udp2` h2 stream carries framed datagrams for one
     /// association serving every destination.
     pub udp: bool,
@@ -943,7 +955,7 @@ pub struct EasytierOutbound {
 pub struct MasqueOutbound {
     pub server: String,
     pub port: u16,
-    pub tls_settings: TlsSettings,
+    pub tls_settings: Arc<TlsSettings>,
     /// `handshake-timeout` in seconds; 0 keeps the dial timeout.
     pub handshake_timeout: u64,
     /// QUIC congestion controller selected by `congestion-controller`
@@ -1194,7 +1206,7 @@ pub struct GostRelayOutbound {
     /// uses its own configured forward target.
     pub forward: bool,
     pub tls: bool,
-    pub tls_settings: TlsSettings,
+    pub tls_settings: Arc<TlsSettings>,
     /// `mux: true` wraps the server connection in an smux session (one stream
     /// per dial).
     pub mux: bool,
@@ -1216,7 +1228,7 @@ pub struct Hysteria2Outbound {
     pub server: String,
     pub port: u16,
     pub password: Secret,
-    pub tls_settings: TlsSettings,
+    pub tls_settings: Arc<TlsSettings>,
     pub alpn: Vec<String>,
     /// `up`: the Brutal sender's TX rate hint (bytes/second).
     pub send_bps: u64,
@@ -1255,7 +1267,7 @@ pub struct Hysteria2Realm {
     pub token: Option<Secret>,
     pub realm_id: Option<String>,
     pub stun_servers: Vec<String>,
-    pub tls_settings: TlsSettings,
+    pub tls_settings: Arc<TlsSettings>,
 }
 
 /// Hysteria v1 (`adapter/outbound/hysteria.go`, `transport/hysteria/core`):
@@ -1270,7 +1282,7 @@ pub struct HysteriaOutbound {
     pub server: String,
     pub port: u16,
     pub auth: Vec<u8>,
-    pub tls_settings: TlsSettings,
+    pub tls_settings: Arc<TlsSettings>,
     pub alpn: Vec<String>,
     pub send_bps: u64,
     pub receive_bps: u64,
@@ -1313,7 +1325,7 @@ pub struct TuicOutbound {
     pub password: Secret,
     /// `ip`: dial this address while the certificate name stays `server`/`sni`.
     pub ip: Option<String>,
-    pub tls_settings: TlsSettings,
+    pub tls_settings: Arc<TlsSettings>,
     pub alpn: Vec<String>,
     pub disable_sni: bool,
     pub heartbeat_interval: u64,
@@ -1472,10 +1484,10 @@ pub enum Protocol {
     Masque(MasqueOutbound),
     ShadowQuic(ShadowQuicOutbound),
     Wireguard(WireguardOutbound),
-    OpenVpn(OpenVpnOutbound),
+    OpenVpn(Arc<OpenVpnOutbound>),
     Tailscale(TailscaleOutbound),
     Zerotier(ZerotierOutbound),
-    Easytier(EasytierOutbound),
+    Easytier(Arc<EasytierOutbound>),
 }
 
 impl Protocol {
@@ -1884,12 +1896,40 @@ fn parse_proxy_list(value: &serde_yaml::Value, importing: bool) -> Result<Vec<Pr
             "proxies must be a list".to_string(),
         ));
     };
-    if seq.is_empty() {
+    parse_proxy_sequence(seq.iter().map(|node| Ok(Cow::Borrowed(node))), importing)
+}
+
+pub(crate) fn parse_packet_proxy_entries(
+    raw: &serde_json::value::RawValue,
+    importing: bool,
+    path: &str,
+) -> Result<Vec<Proxy>, ConfigError> {
+    if raw.get() == "null" {
         return Ok(Vec::new());
     }
+    if !raw.get().starts_with('[') {
+        return Err(ConfigError::InvalidValue("proxies must be a list".to_string()));
+    }
+    let invalid = |index, error| ConfigError::Invalid(format!("{path}: proxies[{index}]: {error}"));
+    let nodes: Vec<&serde_json::value::RawValue> = serde_json::from_str(raw.get())
+        .map_err(|error| ConfigError::Invalid(format!("{path}: {error}")))?;
+    let seq = nodes.into_iter().enumerate().map(|(index, node)| {
+        let mut value: serde_yaml::Value = serde_json::from_str(node.get())
+            .map_err(|error| invalid(index, error.to_string()))?;
+        value.apply_merge().map_err(|error| invalid(index, error.to_string()))?;
+        Ok(Cow::Owned(value))
+    });
+    parse_proxy_sequence(seq, importing)
+}
+
+fn parse_proxy_sequence<'a>(
+    seq: impl ExactSizeIterator<Item = Result<Cow<'a, serde_yaml::Value>, ConfigError>>,
+    importing: bool,
+) -> Result<Vec<Proxy>, ConfigError> {
     let mut proxies: Vec<Proxy> = Vec::with_capacity(seq.len());
     let mut name_indexes = HashMap::with_capacity(seq.len());
-    for (index, item) in seq.iter().enumerate() {
+    for (index, item) in seq.enumerate() {
+        let item = item?;
         let mapping = item.as_mapping().ok_or_else(|| {
             ConfigError::InvalidValue(format!("proxies[{index}] must be a mapping"))
         })?;
@@ -2879,8 +2919,8 @@ fn parse_proxy(mapping: &serde_yaml::Mapping, index: usize) -> Result<Proxy, Con
         "wireguard" => Protocol::Wireguard(parse_wireguard(&mut entry)?),
         "tailscale" => Protocol::Tailscale(parse_tailscale(&mut entry)?),
         "zerotier" => Protocol::Zerotier(parse_zerotier(&mut entry)?),
-        "easytier" => Protocol::Easytier(parse_easytier(&mut entry)?),
-        "openvpn" => Protocol::OpenVpn(parse_openvpn(&mut entry)?),
+        "easytier" => Protocol::Easytier(Arc::new(parse_easytier(&mut entry)?)),
+        "openvpn" => Protocol::OpenVpn(Arc::new(parse_openvpn(&mut entry)?)),
 
         other => {
             return Err(ConfigError::Unsupported(format!(
@@ -3482,7 +3522,7 @@ fn parse_socks5(entry: &mut Entry<'_>) -> Result<Socks5Outbound, ConfigError> {
         username,
         password,
         tls,
-        tls_settings,
+        tls_settings: tls_settings.shared(),
         udp,
         dialer_proxy,
     })
@@ -3549,7 +3589,7 @@ fn parse_http(entry: &mut Entry<'_>) -> Result<HttpOutbound, ConfigError> {
         username,
         password,
         tls,
-        tls_settings,
+        tls_settings: tls_settings.shared(),
         headers,
         dialer_proxy,
     })
@@ -3969,7 +4009,7 @@ fn parse_trojan(entry: &mut Entry<'_>) -> Result<TrojanOutbound, ConfigError> {
         server,
         port,
         password,
-        tls_settings,
+        tls_settings: tls_settings.shared(),
         network,
         udp,
         ss_opts,
@@ -4160,7 +4200,7 @@ fn parse_vless(entry: &mut Entry<'_>) -> Result<VlessOutbound, ConfigError> {
         uuid,
         flow,
         tls,
-        tls_settings,
+        tls_settings: tls_settings.shared(),
         security,
         reality,
         network,
@@ -4341,7 +4381,7 @@ fn parse_anytls(entry: &mut Entry<'_>) -> Result<AnytlsOutbound, ConfigError> {
         server,
         port,
         password,
-        tls_settings,
+        tls_settings: tls_settings.shared(),
         security,
         udp,
         client_metadata,
@@ -4955,7 +4995,7 @@ fn parse_vmess(entry: &mut Entry<'_>) -> Result<VmessOutbound, ConfigError> {
         global_padding,
         authenticated_length,
         tls,
-        tls_settings,
+        tls_settings: tls_settings.shared(),
         security,
         network,
         udp,
@@ -5458,7 +5498,7 @@ fn parse_trusttunnel(entry: &mut Entry<'_>) -> Result<TrustTunnelOutbound, Confi
         port,
         username,
         password,
-        tls_settings,
+        tls_settings: tls_settings.shared(),
         udp,
         dialer_proxy,
     })
@@ -5659,7 +5699,7 @@ fn parse_gost_relay(entry: &mut Entry<'_>) -> Result<GostRelayOutbound, ConfigEr
         port,
         forward,
         tls,
-        tls_settings,
+        tls_settings: tls_settings.shared(),
         mux,
         udp,
         username,
@@ -5849,7 +5889,7 @@ fn parse_hysteria2(entry: &mut Entry<'_>) -> Result<Hysteria2Outbound, ConfigErr
         server,
         port,
         password,
-        tls_settings,
+        tls_settings: tls_settings.shared(),
         alpn,
         send_bps,
         receive_bps,
@@ -5953,7 +5993,7 @@ fn parse_hysteria2_realm(
         token,
         realm_id,
         stun_servers,
-        tls_settings,
+        tls_settings: tls_settings.shared(),
     })))
 }
 
@@ -6120,7 +6160,7 @@ fn parse_hysteria(entry: &mut Entry<'_>) -> Result<HysteriaOutbound, ConfigError
         server,
         port,
         auth,
-        tls_settings,
+        tls_settings: tls_settings.shared(),
         alpn,
         send_bps,
         receive_bps,
@@ -6342,7 +6382,7 @@ fn parse_tuic(entry: &mut Entry<'_>) -> Result<TuicOutbound, ConfigError> {
         uuid,
         password,
         ip,
-        tls_settings,
+        tls_settings: tls_settings.shared(),
         alpn: entry.string_list("alpn")?,
         disable_sni,
         heartbeat_interval,
@@ -6622,7 +6662,7 @@ fn parse_masque(entry: &mut Entry<'_>) -> Result<MasqueOutbound, ConfigError> {
     Ok(MasqueOutbound {
         server,
         port,
-        tls_settings,
+        tls_settings: tls_settings.shared(),
         handshake_timeout,
         congestion_controller,
         cwnd,

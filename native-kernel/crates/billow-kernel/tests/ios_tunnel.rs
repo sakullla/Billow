@@ -123,13 +123,21 @@ fn spawn_record_dns(
     a: Option<Ipv4Addr>,
     aaaa: Option<Ipv6Addr>,
 ) -> (u16, Arc<std::sync::atomic::AtomicU64>) {
+    spawn_record_dns_with_aaaa_delay(a, aaaa, Duration::ZERO)
+}
+
+fn spawn_record_dns_with_aaaa_delay(
+    a: Option<Ipv4Addr>,
+    aaaa: Option<Ipv6Addr>,
+    aaaa_delay: Duration,
+) -> (u16, Arc<std::sync::atomic::AtomicU64>) {
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("dns bind");
     socket.set_nonblocking(true).expect("nonblocking dns");
     let port = socket.local_addr().unwrap().port();
     let queries = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let counter = queries.clone();
     tokio::spawn(async move {
-        let socket = UdpSocket::from_std(socket).expect("dns socket");
+        let socket = Arc::new(UdpSocket::from_std(socket).expect("dns socket"));
         let mut buffer = vec![0u8; 2048];
         loop {
             let Ok((read, peer)) = socket.recv_from(&mut buffer).await else {
@@ -180,7 +188,15 @@ fn spawn_record_dns(
                     }
                 }
             }
-            let _ = socket.send_to(&reply, peer).await;
+            if qtype == 28 && !aaaa_delay.is_zero() {
+                let socket = Arc::clone(&socket);
+                tokio::spawn(async move {
+                    tokio::time::sleep(aaaa_delay).await;
+                    let _ = socket.send_to(&reply, peer).await;
+                });
+            } else {
+                let _ = socket.send_to(&reply, peer).await;
+            }
         }
     });
     (port, queries)
@@ -306,12 +322,12 @@ async fn ipv6_patch_keeps_established_tunnel_tcp_and_controls_new_flows() {
         device.send_tcp(port, target, 1000, 0, FLAG_SYN, &[]);
         let packets = device.wait_tcp(port, target, FLAG_SYN | FLAG_ACK).await;
         let ack = packet_for(&packets, port, target, FLAG_SYN | FLAG_ACK).unwrap().seq.wrapping_add(1);
-        device.send_tcp(port, target, 1001, ack, FLAG_ACK | FLAG_PSH, b"open");
         (port, ack, packets)
     };
 
     tokio::time::timeout(Duration::from_secs(8), async {
         let (port, ack, _) = begin().await;
+        device.send_tcp(port, target, 1001, ack, FLAG_ACK | FLAG_PSH, b"open");
         let (mut established, _) = listener.accept().await.unwrap();
         let mut marker = [0; 4];
         established.read_exact(&mut marker).await.unwrap();
@@ -328,7 +344,8 @@ async fn ipv6_patch_keeps_established_tunnel_tcp_and_controls_new_flows() {
         assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err());
 
         patch(true).await;
-        begin().await;
+        let (port, ack, _) = begin().await;
+        device.send_tcp(port, target, 1001, ack, FLAG_ACK | FLAG_PSH, b"open");
         let (mut fresh, _) = listener.accept().await.unwrap();
         fresh.read_exact(&mut marker).await.unwrap();
         assert_eq!(&marker, b"open");
@@ -556,7 +573,7 @@ fn tls_client_hello(host: &'static str) -> Vec<u8> {
 
 fn missing_fake_ip_sniffer_config(range: &str, sniffer: &str, rules: &str) -> String {
     format!(
-        r#"mixed-port: {}
+        r#"mixed-port: 0
 ipv6: true
 hosts: {{'sniff-v4.test': 127.0.0.1, 'sniff-v6.test': '::1'}}
 dns:
@@ -571,7 +588,6 @@ sniffer:
 {sniffer}
 rules: {rules}
 "#,
-        free_port(),
     )
 }
 
@@ -823,15 +839,20 @@ async fn sniffer_no_rewrite_keeps_original_dial_candidates_after_ip_rule() {
 #[tokio::test(flavor = "multi_thread")]
 async fn tcp_direct_uses_dedicated_dns_after_the_ip_rule_resolves_a_domain() {
     let (main_dns, main_queries) = spawn_record_dns(Some(Ipv4Addr::new(127, 0, 0, 2)), None);
-    let (direct_dns, direct_queries) = spawn_record_dns(None, Some(Ipv6Addr::LOCALHOST));
+    let (direct_dns, direct_queries) = spawn_record_dns_with_aaaa_delay(
+        Some(Ipv4Addr::new(127, 0, 0, 2)),
+        Some(Ipv6Addr::LOCALHOST),
+        Duration::from_millis(220),
+    );
     let listener = TcpListener::bind("[::1]:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let config = format!(
-        r#"mixed-port: {}
+        r#"mixed-port: 0
 ipv6: true
 dns:
   enable: true
   ipv6: true
+  ipv6-timeout: 40
   enhanced-mode: fake-ip
   fake-ip-range: 198.19.0.1/16
   fake-ip-range6: 'fd00:beef::1/96'
@@ -845,7 +866,6 @@ sniffer:
   sniff: {{HTTP: {{ports: [{port}]}}}}
 rules: ['IP-CIDR,127.0.0.2/32,DIRECT', 'IP-CIDR6,::1/128,DIRECT,no-resolve', 'MATCH,REJECT']
 "#,
-        free_port(),
     );
     let device = Device::start(&config, TunnelOptions::default());
     let mut question = vec![0x13, 0x37, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
@@ -1979,7 +1999,7 @@ async fn udp_direct_selects_one_peer_from_dedicated_dns_or_the_rule_address() {
             String::new()
         };
         let config = format!(
-            r#"mixed-port: {}
+            r#"mixed-port: 0
 ipv6: {enable_ipv6}
 dns:
   enable: true
@@ -1989,8 +2009,7 @@ dns:
   nameserver: ['udp://127.0.0.1:{main_dns}']
 {direct_config}proxies: [{{name: local, type: direct, ip-version: ipv6}}]
 rules: ['IP-CIDR,127.0.0.1/32,{outbound}', 'MATCH,REJECT']
-"#,
-            free_port(),
+"#
         );
         let device = Device::start(&config, TunnelOptions::default());
         let mut question = vec![0x13, 0x37, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];

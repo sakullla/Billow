@@ -1,0 +1,2138 @@
+{
+  "date": "2026-12-05",
+  "fixture": {
+    "ipv6TimeoutMs": 100,
+    "delayedUsableFamilyMs": 240,
+    "delayedUnusedAaaaMs": 1000,
+    "clientTimeoutMs": 3000,
+    "routes": {
+      "built.test": "DIRECT",
+      "named.test": "named direct"
+    },
+    "method": "HTTP CONNECT followed by an echoed target name",
+    "fixtureSha256": "f47e1badab6b8a9695b704e8ff0dd963da78c91129f4d0f397722316d9f28954"
+  },
+  "platforms": {
+    "macos-arm64": {
+      "engines": {
+        "before": {
+          "source": "runtime from the Rust 0.1.19 arm64 macOS GitHub release",
+          "sha256": "4957d8ce2d26ea82b70d87252d3d4896f4ed650b84b760b8aac511cdc567eaaf"
+        },
+        "after": {
+          "source": "local Billow debug candidate on top of rust-v0.1.19",
+          "sha256": "8a1192ddb518e4d4e0a64ef08fc320211c6277b7e9edc920625afc799057eb52"
+        },
+        "mihomo": {
+          "source": "desktop manifest v1.19.34 arm64 macOS baseline",
+          "sha256": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
+        }
+      },
+      "fastFamilyBehavior": "refuse",
+      "samples": [
+        {
+          "engine": "before",
+          "case": "late6",
+          "host": "before.late6.built.test",
+          "status": "HTTP/1.1 502 Bad Gateway",
+          "received": "",
+          "seconds": 0.10468958399724215,
+          "logs": [
+            "[07:43:26.826 DEBUG billow_kernel::engine] message=request matched session=2 peer=127.0.0.1:56856 protocol=\"http-connect\" target=before.late6.built.test:56829 rule=MATCH -> DIRECT config=sha256:d45f444557c6d8a809917f1b568871fd61623eb2809b48f324e30950d5f44673",
+            "[07:43:26.930 WARN  billow_kernel::engine] message=outbound dial failed: DIRECT before.late6.built.test:56829: connect 127.0.0.1:56829: Connection refused (os error 61) session=2 target=before.late6.built.test:56829 rule=MATCH -> DIRECT"
+          ],
+          "dns": [
+            [
+              28,
+              "received",
+              0.0
+            ],
+            [
+              1,
+              "received",
+              0.07
+            ],
+            [
+              1,
+              "answered",
+              0.09
+            ],
+            [
+              28,
+              "answered",
+              249.1
+            ]
+          ]
+        },
+        {
+          "engine": "before",
+          "case": "late6",
+          "host": "before.late6.named.test",
+          "status": "HTTP/1.1 502 Bad Gateway",
+          "received": "",
+          "seconds": 0.10417166698607616,
+          "logs": [
+            "[07:43:26.930 DEBUG billow_kernel::engine] message=request matched session=3 peer=127.0.0.1:56858 protocol=\"http-connect\" target=before.late6.named.test:56829 rule=DOMAIN-SUFFIX,named.test -> PROXY config=sha256:d45f444557c6d8a809917f1b568871fd61623eb2809b48f324e30950d5f44673",
+            "[07:43:27.034 WARN  billow_kernel::engine] message=outbound dial failed: named: connect 127.0.0.1:56829: Connection refused (os error 61) session=3 target=before.late6.named.test:56829 rule=DOMAIN-SUFFIX,named.test -> PROXY"
+          ],
+          "dns": [
+            [
+              1,
+              "received",
+              0.0
+            ],
+            [
+              1,
+              "answered",
+              0.02
+            ],
+            [
+              28,
+              "received",
+              0.08
+            ],
+            [
+              28,
+              "answered",
+              250.14
+            ]
+          ]
+        },
+        {
+          "engine": "before",
+          "case": "late4",
+          "host": "before.late4.built.test",
+          "status": "HTTP/1.1 502 Bad Gateway",
+          "received": "",
+          "seconds": 0.10407387500163168,
+          "logs": [
+            "[07:43:27.035 DEBUG billow_kernel::engine] message=request matched session=4 peer=127.0.0.1:56860 protocol=\"http-connect\" target=before.late4.built.test:56830 rule=MATCH -> DIRECT config=sha256:d45f444557c6d8a809917f1b568871fd61623eb2809b48f324e30950d5f44673",
+            "[07:43:27.138 WARN  billow_kernel::engine] message=outbound dial failed: DIRECT before.late4.built.test:56830: connect [::1]:56830: Connection refused (os error 61) session=4 target=before.late4.built.test:56830 rule=MATCH -> DIRECT"
+          ],
+          "dns": [
+            [
+              1,
+              "received",
+              0.0
+            ],
+            [
+              28,
+              "received",
+              0.06
+            ],
+            [
+              28,
+              "answered",
+              0.08
+            ],
+            [
+              1,
+              "answered",
+              242.26
+            ]
+          ]
+        },
+        {
+          "engine": "before",
+          "case": "late4",
+          "host": "before.late4.named.test",
+          "status": "HTTP/1.1 502 Bad Gateway",
+          "received": "",
+          "seconds": 0.10475216701161116,
+          "logs": [
+            "[07:43:27.139 DEBUG billow_kernel::engine] message=request matched session=5 peer=127.0.0.1:56862 protocol=\"http-connect\" target=before.late4.named.test:56830 rule=DOMAIN-SUFFIX,named.test -> PROXY config=sha256:d45f444557c6d8a809917f1b568871fd61623eb2809b48f324e30950d5f44673",
+            "[07:43:27.243 WARN  billow_kernel::engine] message=outbound dial failed: named: connect [::1]:56830: Connection refused (os error 61) session=5 target=before.late4.named.test:56830 rule=DOMAIN-SUFFIX,named.test -> PROXY"
+          ],
+          "dns": [
+            [
+              1,
+              "received",
+              0.0
+            ],
+            [
+              28,
+              "received",
+              0.09
+            ],
+            [
+              28,
+              "answered",
+              0.11
+            ],
+            [
+              1,
+              "answered",
+              241.05
+            ]
+          ]
+        },
+        {
+          "engine": "before",
+          "case": "fast4",
+          "host": "before.fast4.built.test",
+          "status": "HTTP/1.1 200 Connection Established",
+          "received": "before.fast4.built.test",
+          "seconds": 0.10462354100309312,
+          "logs": [
+            "[07:43:27.244 DEBUG billow_kernel::engine] message=request matched session=6 peer=127.0.0.1:56864 protocol=\"http-connect\" target=before.fast4.built.test:56830 rule=MATCH -> DIRECT config=sha256:d45f444557c6d8a809917f1b568871fd61623eb2809b48f324e30950d5f44673",
+            "[07:43:27.347 INFO  billow_kernel::engine] message=tunnel established session=6 target=before.fast4.built.test:56830 protocol=\"http-connect\" rule=MATCH -> DIRECT outbound=DIRECT 127.0.0.1:56830 config=sha256:d45f444557c6d8a809917f1b568871fd61623eb2809b48f324e30950d5f44673",
+            "[07:43:27.348 INFO  billow_kernel::engine] message=session closed session=6 target=before.fast4.built.test:56830 bytes_up=23 bytes_down=23"
+          ],
+          "dns": [
+            [
+              1,
+              "received",
+              0.0
+            ],
+            [
+              1,
+              "answered",
+              0.12
+            ],
+            [
+              28,
+              "received",
+              0.23
+            ]
+          ]
+        },
+        {
+          "engine": "before",
+          "case": "fast4",
+          "host": "before.fast4.named.test",
+          "status": "HTTP/1.1 200 Connection Established",
+          "received": "before.fast4.named.test",
+          "seconds": 0.10315995800192468,
+          "logs": [
+            "[07:43:27.348 DEBUG billow_kernel::engine] message=request matched session=7 peer=127.0.0.1:56871 protocol=\"http-connect\" target=before.fast4.named.test:56830 rule=DOMAIN-SUFFIX,named.test -> PROXY config=sha256:d45f444557c6d8a809917f1b568871fd61623eb2809b48f324e30950d5f44673",
+            "[07:43:27.450 INFO  billow_kernel::engine] message=tunnel established session=7 target=before.fast4.named.test:56830 protocol=\"http-connect\" rule=DOMAIN-SUFFIX,named.test -> PROXY outbound=proxy=named type=direct server=127.0.0.1:56830 chain=named setup=Fresh config=sha256:d45f444557c6d8a809917f1b568871fd61623eb2809b48f324e30950d5f44673",
+            "[07:43:27.451 INFO  billow_kernel::engine] message=session closed session=7 target=before.fast4.named.test:56830 bytes_up=23 bytes_down=23"
+          ],
+          "dns": [
+            [
+              28,
+              "received",
+              0.0
+            ],
+            [
+              1,
+              "received",
+              0.1
+            ],
+            [
+              1,
+              "answered",
+              0.13
+            ]
+          ]
+        },
+        {
+          "engine": "after",
+          "case": "late6",
+          "host": "after.late6.built.test",
+          "status": "HTTP/1.1 200 Connection Established",
+          "received": "after.late6.built.test",
+          "seconds": 0.2532919580116868,
+          "logs": [
+            "[07:43:29.137 DEBUG billow_kernel::engine] message=request matched session=2 peer=127.0.0.1:56933 protocol=\"http-connect\" target=after.late6.built.test:56829 rule=MATCH -> DIRECT config=sha256:ad74307d65cca7514ce85acd15da209b06aabbe18c14c686a20159746f259c6c",
+            "[07:43:29.389 INFO  billow_kernel::engine] message=tunnel established session=2 target=after.late6.built.test:56829 protocol=\"http-connect\" rule=MATCH -> DIRECT outbound=DIRECT [::1]:56829 config=sha256:ad74307d65cca7514ce85acd15da209b06aabbe18c14c686a20159746f259c6c",
+            "[07:43:29.389 INFO  billow_kernel::engine] message=session closed session=2 target=after.late6.built.test:56829 bytes_up=22 bytes_down=22"
+          ],
+          "dns": [
+            [
+              1,
+              "received",
+              0.0
+            ],
+            [
+              1,
+              "answered",
+              0.02
+            ],
+            [
+              28,
+              "received",
+              0.07
+            ],
+            [
+              28,
+              "answered",
+              250.13
+            ]
+          ]
+        },
+        {
+          "engine": "after",
+          "case": "late6",
+          "host": "after.late6.named.test",
+          "status": "HTTP/1.1 200 Connection Established",
+          "received": "after.late6.named.test",
+          "seconds": 0.2516405000060331,
+          "logs": [
+            "[07:43:29.389 DEBUG billow_kernel::engine] message=request matched session=3 peer=127.0.0.1:56936 protocol=\"http-connect\" target=after.late6.named.test:56829 rule=DOMAIN-SUFFIX,named.test -> PROXY config=sha256:ad74307d65cca7514ce85acd15da209b06aabbe18c14c686a20159746f259c6c",
+            "[07:43:29.640 INFO  billow_kernel::engine] message=tunnel established session=3 target=after.late6.named.test:56829 protocol=\"http-connect\" rule=DOMAIN-SUFFIX,named.test -> PROXY outbound=proxy=named type=direct server=[::1]:56829 chain=named setup=Fresh config=sha256:ad74307d65cca7514ce85acd15da209b06aabbe18c14c686a20159746f259c6c",
+            "[07:43:29.641 INFO  billow_kernel::engine] message=session closed session=3 target=after.late6.named.test:56829 bytes_up=22 bytes_down=22"
+          ],
+          "dns": [
+            [
+              28,
+              "received",
+              0.0
+            ],
+            [
+              1,
+              "received",
+              0.04
+            ],
+            [
+              1,
+              "answered",
+              0.05
+            ],
+            [
+              28,
+              "answered",
+              250.08
+            ]
+          ]
+        },
+        {
+          "engine": "after",
+          "case": "late4",
+          "host": "after.late4.built.test",
+          "status": "HTTP/1.1 200 Connection Established",
+          "received": "after.late4.built.test",
+          "seconds": 0.25156833400251344,
+          "logs": [
+            "[07:43:29.641 DEBUG billow_kernel::engine] message=request matched session=4 peer=127.0.0.1:56939 protocol=\"http-connect\" target=after.late4.built.test:56830 rule=MATCH -> DIRECT config=sha256:ad74307d65cca7514ce85acd15da209b06aabbe18c14c686a20159746f259c6c",
+            "[07:43:29.892 INFO  billow_kernel::engine] message=tunnel established session=4 target=after.late4.built.test:56830 protocol=\"http-connect\" rule=MATCH -> DIRECT outbound=DIRECT 127.0.0.1:56830 config=sha256:ad74307d65cca7514ce85acd15da209b06aabbe18c14c686a20159746f259c6c",
+            "[07:43:29.892 INFO  billow_kernel::engine] message=session closed session=4 target=after.late4.built.test:56830 bytes_up=22 bytes_down=22"
+          ],
+          "dns": [
+            [
+              1,
+              "received",
+              0.0
+            ],
+            [
+              28,
+              "received",
+              0.04
+            ],
+            [
+              28,
+              "answered",
+              0.05
+            ],
+            [
+              1,
+              "answered",
+              250.06
+            ]
+          ]
+        },
+        {
+          "engine": "after",
+          "case": "late4",
+          "host": "after.late4.named.test",
+          "status": "HTTP/1.1 200 Connection Established",
+          "received": "after.late4.named.test",
+          "seconds": 0.25143320800270885,
+          "logs": [
+            "[07:43:29.893 DEBUG billow_kernel::engine] message=request matched session=5 peer=127.0.0.1:56942 protocol=\"http-connect\" target=after.late4.named.test:56830 rule=DOMAIN-SUFFIX,named.test -> PROXY config=sha256:ad74307d65cca7514ce85acd15da209b06aabbe18c14c686a20159746f259c6c",
+            "[07:43:30.143 INFO  billow_kernel::engine] message=tunnel established session=5 target=after.late4.named.test:56830 protocol=\"http-connect\" rule=DOMAIN-SUFFIX,named.test -> PROXY outbound=proxy=named type=direct server=127.0.0.1:56830 chain=named setup=Fresh config=sha256:ad74307d65cca7514ce85acd15da209b06aabbe18c14c686a20159746f259c6c",
+            "[07:43:30.144 INFO  billow_kernel::engine] message=session closed session=5 target=after.late4.named.test:56830 bytes_up=22 bytes_down=22"
+          ],
+          "dns": [
+            [
+              1,
+              "received",
+              0.0
+            ],
+            [
+              28,
+              "received",
+              0.04
+            ],
+            [
+              28,
+              "answered",
+              0.05
+            ],
+            [
+              1,
+              "answered",
+              250.06
+            ]
+          ]
+        },
+        {
+          "engine": "after",
+          "case": "fast4",
+          "host": "after.fast4.built.test",
+          "status": "HTTP/1.1 200 Connection Established",
+          "received": "after.fast4.built.test",
+          "seconds": 0.10262866597622633,
+          "logs": [
+            "[07:43:30.144 DEBUG billow_kernel::engine] message=request matched session=6 peer=127.0.0.1:56945 protocol=\"http-connect\" target=after.fast4.built.test:56830 rule=MATCH -> DIRECT config=sha256:ad74307d65cca7514ce85acd15da209b06aabbe18c14c686a20159746f259c6c",
+            "[07:43:30.246 INFO  billow_kernel::engine] message=tunnel established session=6 target=after.fast4.built.test:56830 protocol=\"http-connect\" rule=MATCH -> DIRECT outbound=DIRECT 127.0.0.1:56830 config=sha256:ad74307d65cca7514ce85acd15da209b06aabbe18c14c686a20159746f259c6c",
+            "[07:43:30.246 INFO  billow_kernel::engine] message=session closed session=6 target=after.fast4.built.test:56830 bytes_up=22 bytes_down=22"
+          ],
+          "dns": [
+            [
+              28,
+              "received",
+              0.0
+            ],
+            [
+              1,
+              "received",
+              0.04
+            ],
+            [
+              1,
+              "answered",
+              0.06
+            ]
+          ]
+        },
+        {
+          "engine": "after",
+          "case": "fast4",
+          "host": "after.fast4.named.test",
+          "status": "HTTP/1.1 200 Connection Established",
+          "received": "after.fast4.named.test",
+          "seconds": 0.10436704201856628,
+          "logs": [
+            "[07:43:30.247 DEBUG billow_kernel::engine] message=request matched session=7 peer=127.0.0.1:56947 protocol=\"http-connect\" target=after.fast4.named.test:56830 rule=DOMAIN-SUFFIX,named.test -> PROXY config=sha256:ad74307d65cca7514ce85acd15da209b06aabbe18c14c686a20159746f259c6c",
+            "[07:43:30.350 INFO  billow_kernel::engine] message=tunnel established session=7 target=after.fast4.named.test:56830 protocol=\"http-connect\" rule=DOMAIN-SUFFIX,named.test -> PROXY outbound=proxy=named type=direct server=127.0.0.1:56830 chain=named setup=Fresh config=sha256:ad74307d65cca7514ce85acd15da209b06aabbe18c14c686a20159746f259c6c",
+            "[07:43:30.351 INFO  billow_kernel::engine] message=session closed session=7 target=after.fast4.named.test:56830 bytes_up=22 bytes_down=22"
+          ],
+          "dns": [
+            [
+              28,
+              "received",
+              0.0
+            ],
+            [
+              1,
+              "received",
+              0.04
+            ],
+            [
+              1,
+              "answered",
+              0.05
+            ]
+          ]
+        },
+        {
+          "engine": "mihomo",
+          "case": "late6",
+          "host": "mihomo.late6.built.test",
+          "status": "HTTP/1.1 200 Connection established",
+          "received": "mihomo.late6.built.test",
+          "seconds": 0.2556341669987887,
+          "logs": [
+            "time=\"2026-12-05T15:43:30.664019000+08:00\" level=debug msg=\"[DNS] resolve mihomo.late6.built.test A from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:30.664026000+08:00\" level=debug msg=\"[DNS] resolve mihomo.late6.built.test AAAA from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:30.664584000+08:00\" level=debug msg=\"[DNS] mihomo.late6.built.test --> [127.0.0.1] A from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:30.768539000+08:00\" level=warning msg=\"[TCP] dial DIRECT (match Match/) 127.0.0.1:56952 --> mihomo.late6.built.test:56829 error: dial tcp 127.0.0.1:56829: connect: connection refused\"",
+            "time=\"2026-12-05T15:43:30.780662000+08:00\" level=debug msg=\"[DNS] resolve mihomo.late6.built.test A from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:30.781070000+08:00\" level=debug msg=\"[DNS] mihomo.late6.built.test --> [127.0.0.1] A from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:30.883261000+08:00\" level=warning msg=\"[TCP] dial DIRECT (match Match/) 127.0.0.1:56952 --> mihomo.late6.built.test:56829 error: dial tcp 127.0.0.1:56829: connect: connection refused\"",
+            "time=\"2026-12-05T15:43:30.903149000+08:00\" level=debug msg=\"[DNS] resolve mihomo.late6.built.test A from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:30.903472000+08:00\" level=debug msg=\"[DNS] mihomo.late6.built.test --> [127.0.0.1] A from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:30.914506000+08:00\" level=debug msg=\"[DNS] mihomo.late6.built.test --> [::1] AAAA from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:30.914783000+08:00\" level=info msg=\"[TCP] 127.0.0.1:56952 --> mihomo.late6.built.test:56829 match Match using DIRECT\""
+          ],
+          "dns": [
+            [
+              28,
+              "received",
+              0.0
+            ],
+            [
+              1,
+              "received",
+              0.04
+            ],
+            [
+              1,
+              "answered",
+              0.05
+            ],
+            [
+              1,
+              "received",
+              116.58
+            ],
+            [
+              1,
+              "answered",
+              116.6
+            ],
+            [
+              1,
+              "received",
+              238.98
+            ],
+            [
+              1,
+              "answered",
+              239.0
+            ],
+            [
+              28,
+              "answered",
+              250.02
+            ]
+          ]
+        },
+        {
+          "engine": "mihomo",
+          "case": "late6",
+          "host": "mihomo.late6.named.test",
+          "status": "HTTP/1.1 200 Connection established",
+          "received": "mihomo.late6.named.test",
+          "seconds": 0.24840354200568981,
+          "logs": [
+            "time=\"2026-12-05T15:43:30.916807000+08:00\" level=debug msg=\"[DNS] resolve mihomo.late6.named.test A from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:30.916824000+08:00\" level=debug msg=\"[DNS] resolve mihomo.late6.named.test AAAA from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:30.917009000+08:00\" level=debug msg=\"[DNS] mihomo.late6.named.test --> [127.0.0.1] A from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:31.018940000+08:00\" level=warning msg=\"[TCP] dial named (match DomainSuffix/named.test) 127.0.0.1:56959 --> mihomo.late6.named.test:56829 error: dial tcp 127.0.0.1:56829: connect: connection refused\"",
+            "time=\"2026-12-05T15:43:31.029623000+08:00\" level=debug msg=\"[DNS] resolve mihomo.late6.named.test A from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:31.030000000+08:00\" level=debug msg=\"[DNS] mihomo.late6.named.test --> [127.0.0.1] A from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:31.132239000+08:00\" level=warning msg=\"[TCP] dial named (match DomainSuffix/named.test) 127.0.0.1:56959 --> mihomo.late6.named.test:56829 error: dial tcp 127.0.0.1:56829: connect: connection refused\"",
+            "time=\"2026-12-05T15:43:31.146427000+08:00\" level=debug msg=\"[DNS] resolve mihomo.late6.named.test A from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:31.146879000+08:00\" level=debug msg=\"[DNS] mihomo.late6.named.test --> [127.0.0.1] A from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:31.164035000+08:00\" level=debug msg=\"[DNS] mihomo.late6.named.test --> [::1] AAAA from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:31.164301000+08:00\" level=info msg=\"[TCP] 127.0.0.1:56959 --> mihomo.late6.named.test:56829 match DomainSuffix(named.test) using named\""
+          ],
+          "dns": [
+            [
+              1,
+              "received",
+              0.0
+            ],
+            [
+              1,
+              "answered",
+              0.02
+            ],
+            [
+              28,
+              "received",
+              0.12
+            ],
+            [
+              1,
+              "received",
+              112.96
+            ],
+            [
+              1,
+              "answered",
+              113.0
+            ],
+            [
+              1,
+              "received",
+              229.78
+            ],
+            [
+              1,
+              "answered",
+              229.86
+            ],
+            [
+              28,
+              "answered",
+              247.0
+            ]
+          ]
+        },
+        {
+          "engine": "mihomo",
+          "case": "late4",
+          "host": "mihomo.late4.built.test",
+          "status": "HTTP/1.1 200 Connection established",
+          "received": "mihomo.late4.built.test",
+          "seconds": 0.2509342500125058,
+          "logs": [
+            "time=\"2026-12-05T15:43:31.164678000+08:00\" level=debug msg=\"[DNS] resolve mihomo.late4.built.test A from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:31.164690000+08:00\" level=debug msg=\"[DNS] resolve mihomo.late4.built.test AAAA from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:31.164892000+08:00\" level=debug msg=\"[DNS] mihomo.late4.built.test --> [::1] AAAA from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:31.414963000+08:00\" level=debug msg=\"[DNS] mihomo.late4.built.test --> [127.0.0.1] A from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:31.415225000+08:00\" level=info msg=\"[TCP] 127.0.0.1:56964 --> mihomo.late4.built.test:56830 match Match using DIRECT\""
+          ],
+          "dns": [
+            [
+              1,
+              "received",
+              0.0
+            ],
+            [
+              28,
+              "received",
+              0.04
+            ],
+            [
+              28,
+              "answered",
+              0.05
+            ],
+            [
+              1,
+              "answered",
+              250.05
+            ]
+          ]
+        },
+        {
+          "engine": "mihomo",
+          "case": "late4",
+          "host": "mihomo.late4.named.test",
+          "status": "HTTP/1.1 200 Connection established",
+          "received": "mihomo.late4.named.test",
+          "seconds": 0.25096812497940846,
+          "logs": [
+            "time=\"2026-12-05T15:43:31.415616000+08:00\" level=debug msg=\"[DNS] resolve mihomo.late4.named.test A from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:31.415627000+08:00\" level=debug msg=\"[DNS] resolve mihomo.late4.named.test AAAA from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:31.415857000+08:00\" level=debug msg=\"[DNS] mihomo.late4.named.test --> [::1] AAAA from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:31.665915000+08:00\" level=debug msg=\"[DNS] mihomo.late4.named.test --> [127.0.0.1] A from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:31.666194000+08:00\" level=info msg=\"[TCP] 127.0.0.1:56967 --> mihomo.late4.named.test:56830 match DomainSuffix(named.test) using named\""
+          ],
+          "dns": [
+            [
+              1,
+              "received",
+              0.0
+            ],
+            [
+              28,
+              "received",
+              0.05
+            ],
+            [
+              28,
+              "answered",
+              0.06
+            ],
+            [
+              1,
+              "answered",
+              250.06
+            ]
+          ]
+        },
+        {
+          "engine": "mihomo",
+          "case": "fast4",
+          "host": "mihomo.fast4.built.test",
+          "status": "HTTP/1.1 200 Connection established",
+          "received": "mihomo.fast4.built.test",
+          "seconds": 0.10285420800209977,
+          "logs": [
+            "time=\"2026-12-05T15:43:31.666609000+08:00\" level=debug msg=\"[DNS] resolve mihomo.fast4.built.test A from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:31.666620000+08:00\" level=debug msg=\"[DNS] resolve mihomo.fast4.built.test AAAA from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:31.666794000+08:00\" level=debug msg=\"[DNS] mihomo.fast4.built.test --> [127.0.0.1] A from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:31.769060000+08:00\" level=info msg=\"[TCP] 127.0.0.1:56970 --> mihomo.fast4.built.test:56830 match Match using DIRECT\""
+          ],
+          "dns": [
+            [
+              1,
+              "received",
+              0.0
+            ],
+            [
+              1,
+              "answered",
+              0.01
+            ],
+            [
+              28,
+              "received",
+              0.09
+            ]
+          ]
+        },
+        {
+          "engine": "mihomo",
+          "case": "fast4",
+          "host": "mihomo.fast4.named.test",
+          "status": "HTTP/1.1 200 Connection established",
+          "received": "mihomo.fast4.named.test",
+          "seconds": 0.10291737498482689,
+          "logs": [
+            "time=\"2026-12-05T15:43:31.769466000+08:00\" level=debug msg=\"[DNS] resolve mihomo.fast4.named.test AAAA from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:31.769485000+08:00\" level=debug msg=\"[DNS] resolve mihomo.fast4.named.test A from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:31.769684000+08:00\" level=debug msg=\"[DNS] mihomo.fast4.named.test --> [127.0.0.1] A from udp://127.0.0.1:62130\"",
+            "time=\"2026-12-05T15:43:31.871958000+08:00\" level=info msg=\"[TCP] 127.0.0.1:56972 --> mihomo.fast4.named.test:56830 match DomainSuffix(named.test) using named\""
+          ],
+          "dns": [
+            [
+              28,
+              "received",
+              0.0
+            ],
+            [
+              1,
+              "received",
+              0.03
+            ],
+            [
+              1,
+              "answered",
+              0.05
+            ]
+          ]
+        }
+      ],
+      "receipts": {
+        "IPv4": [
+          "before.fast4.built.test",
+          "before.fast4.named.test",
+          "after.late4.built.test",
+          "after.late4.named.test",
+          "after.fast4.built.test",
+          "after.fast4.named.test",
+          "mihomo.late4.built.test",
+          "mihomo.late4.named.test",
+          "mihomo.fast4.built.test",
+          "mihomo.fast4.named.test"
+        ],
+        "IPv6": [
+          "after.late6.built.test",
+          "after.late6.named.test",
+          "mihomo.late6.built.test",
+          "mihomo.late6.named.test"
+        ]
+      }
+    },
+    "linux-arm64": {
+      "engines": {
+        "before": {
+          "source": "locked release build from rust-v0.1.19 (1ae7f8e7b8afcecb3b6a63b62f46cf93daad8024), desktop-tun",
+          "sha256": "e3f0c25d13eb5799794cdb98dd902e0b436259aabea6289e2ab16fd0b3130698"
+        },
+        "after": {
+          "source": "local locked release build on top of rust-v0.1.19, desktop-tun",
+          "sha256": "0fc52ffbedc93d300451c9442bb30a714673f31851d9e6913301098fb3ae5e84"
+        },
+        "mihomo": {
+          "source": "v1.19.34 arm64 Linux baseline",
+          "sha256": "022da41e03ce70641a2f50c485b4f69ade8f1c7aeeece2cf1ec45c614a029441"
+        }
+      },
+      "fastFamilyBehavior": "drop SYN",
+      "samples": [
+        {
+          "engine": "before",
+          "case": "late6",
+          "host": "before.late6.built.test",
+          "status": "no CONNECT response before fixture timeout",
+          "received": "",
+          "seconds": 3.0080909480000173,
+          "logs": [
+            "[07:46:46.937 DEBUG billow_kernel::engine] message=request matched session=2 peer=127.0.0.1:54942 protocol=\"http-connect\" target=before.late6.built.test:33521 rule=MATCH -> DIRECT config=sha256:b676f498195b111dfbe4f9388413c0657cfbcd9717631beba8538b6611213a64",
+            "[07:46:56.946 WARN  billow_kernel::engine] message=outbound dial failed: DIRECT before.late6.built.test:33521: DIRECT TCP connect timed out after 9.999858014s session=2 target=before.late6.built.test:33521 rule=MATCH -> DIRECT"
+          ],
+          "dns": [
+            [
+              1,
+              "received",
+              0.0
+            ],
+            [
+              1,
+              "answered",
+              0.06
+            ],
+            [
+              28,
+              "received",
+              0.12
+            ],
+            [
+              28,
+              "answered",
+              249.62
+            ]
+          ]
+        },
+        {
+          "engine": "before",
+          "case": "late6",
+          "host": "before.late6.named.test",
+          "status": "no CONNECT response before fixture timeout",
+          "received": "",
+          "seconds": 3.003813702000002,
+          "logs": [
+            "[07:46:49.944 DEBUG billow_kernel::engine] message=request matched session=3 peer=127.0.0.1:54954 protocol=\"http-connect\" target=before.late6.named.test:33521 rule=DOMAIN-SUFFIX,named.test -> PROXY config=sha256:b676f498195b111dfbe4f9388413c0657cfbcd9717631beba8538b6611213a64"
+          ],
+          "dns": [
+            [
+              28,
+              "received",
+              0.0
+            ],
+            [
+              1,
+              "received",
+              0.07
+            ],
+            [
+              1,
+              "answered",
+              0.09
+            ],
+            [
+              28,
+              "answered",
+              242.03
+            ]
+          ]
+        },
+        {
+          "engine": "before",
+          "case": "late4",
+          "host": "before.late4.built.test",
+          "status": "no CONNECT response before fixture timeout",
+          "received": "",
+          "seconds": 3.008481360000019,
+          "logs": [
+            "[07:46:52.948 DEBUG billow_kernel::engine] message=request matched session=4 peer=127.0.0.1:54968 protocol=\"http-connect\" target=before.late4.built.test:40571 rule=MATCH -> DIRECT config=sha256:b676f498195b111dfbe4f9388413c0657cfbcd9717631beba8538b6611213a64"
+          ],
+          "dns": [
+            [
+              28,
+              "received",
+              0.0
+            ],
+            [
+              1,
+              "received",
+              0.11
+            ],
+            [
+              28,
+              "answered",
+              0.12
+            ],
+            [
+              1,
+              "answered",
+              244.45
+            ]
+          ]
+        },
+        {
+          "engine": "before",
+          "case": "late4",
+          "host": "before.late4.named.test",
+          "status": "no CONNECT response before fixture timeout",
+          "received": "",
+          "seconds": 3.0134567789999664,
+          "logs": [
+            "[07:46:55.957 DEBUG billow_kernel::engine] message=request matched session=5 peer=127.0.0.1:55488 protocol=\"http-connect\" target=before.late4.named.test:40571 rule=DOMAIN-SUFFIX,named.test -> PROXY config=sha256:b676f498195b111dfbe4f9388413c0657cfbcd9717631beba8538b6611213a64"
+          ],
+          "dns": [
+            [
+              28,
+              "received",
+              0.0
+            ],
+            [
+              28,
+              "answered",
+              0.02
+            ],
+            [
+              1,
+              "received",
+              0.3
+            ],
+            [
+              1,
+              "answered",
+              250.47
+            ]
+          ]
+        },
+        {
+          "engine": "before",
+          "case": "fast4",
+          "host": "before.fast4.built.test",
+          "status": "HTTP/1.1 200 Connection Established",
+          "received": "before.fast4.built.test",
+          "seconds": 0.10465276700006143,
+          "logs": [
+            "[07:46:58.970 DEBUG billow_kernel::engine] message=request matched session=6 peer=127.0.0.1:55498 protocol=\"http-connect\" target=before.fast4.built.test:40571 rule=MATCH -> DIRECT config=sha256:b676f498195b111dfbe4f9388413c0657cfbcd9717631beba8538b6611213a64",
+            "[07:46:59.074 INFO  billow_kernel::engine] message=tunnel established session=6 target=before.fast4.built.test:40571 protocol=\"http-connect\" rule=MATCH -> DIRECT outbound=DIRECT 127.0.0.1:40571 config=sha256:b676f498195b111dfbe4f9388413c0657cfbcd9717631beba8538b6611213a64",
+            "[07:46:59.074 INFO  billow_kernel::engine] message=session closed session=6 target=before.fast4.built.test:40571 bytes_up=23 bytes_down=23"
+          ],
+          "dns": [
+            [
+              28,
+              "received",
+              0.0
+            ],
+            [
+              1,
+              "received",
+              0.11
+            ],
+            [
+              1,
+              "answered",
+              0.13
+            ]
+          ]
+        },
+        {
+          "engine": "before",
+          "case": "fast4",
+          "host": "before.fast4.named.test",
+          "status": "HTTP/1.1 200 Connection Established",
+          "received": "before.fast4.named.test",
+          "seconds": 0.10507701599999564,
+          "logs": [
+            "[07:46:59.074 DEBUG billow_kernel::engine] message=request matched session=7 peer=127.0.0.1:55514 protocol=\"http-connect\" target=before.fast4.named.test:40571 rule=DOMAIN-SUFFIX,named.test -> PROXY config=sha256:b676f498195b111dfbe4f9388413c0657cfbcd9717631beba8538b6611213a64",
+            "[07:46:59.179 INFO  billow_kernel::engine] message=tunnel established session=7 target=before.fast4.named.test:40571 protocol=\"http-connect\" rule=DOMAIN-SUFFIX,named.test -> PROXY outbound=proxy=named type=direct server=127.0.0.1:40571 chain=named setup=Fresh config=sha256:b676f498195b111dfbe4f9388413c0657cfbcd9717631beba8538b6611213a64",
+            "[07:46:59.179 INFO  billow_kernel::engine] message=session closed session=7 target=before.fast4.named.test:40571 bytes_up=23 bytes_down=23"
+          ],
+          "dns": [
+            [
+              28,
+              "received",
+              0.0
+            ],
+            [
+              1,
+              "received",
+              0.11
+            ],
+            [
+              1,
+              "answered",
+              0.12
+            ]
+          ]
+        },
+        {
+          "engine": "after",
+          "case": "late6",
+          "host": "after.late6.built.test",
+          "status": "HTTP/1.1 200 Connection Established",
+          "received": "after.late6.built.test",
+          "seconds": 0.2447405110000318,
+          "logs": [
+            "[07:46:59.488 DEBUG billow_kernel::engine] message=request matched session=2 peer=127.0.0.1:46272 protocol=\"http-connect\" target=after.late6.built.test:33521 rule=MATCH -> DIRECT config=sha256:5d164017879ad74de20bcfd862155c71136b5ab650232fb6e0b98b689b447d76",
+            "[07:46:59.730 INFO  billow_kernel::engine] message=tunnel established session=2 target=after.late6.built.test:33521 protocol=\"http-connect\" rule=MATCH -> DIRECT outbound=DIRECT [::1]:33521 config=sha256:5d164017879ad74de20bcfd862155c71136b5ab650232fb6e0b98b689b447d76",
+            "[07:46:59.730 INFO  billow_kernel::engine] message=session closed session=2 target=after.late6.built.test:33521 bytes_up=22 bytes_down=22"
+          ],
+          "dns": [
+            [
+              28,
+              "received",
+              0.0
+            ],
+            [
+              1,
+              "received",
+              0.06
+            ],
+            [
+              1,
+              "answered",
+              0.07
+            ],
+            [
+              28,
+              "answered",
+              240.41
+            ]
+          ]
+        },
+        {
+          "engine": "after",
+          "case": "late6",
+          "host": "after.late6.named.test",
+          "status": "HTTP/1.1 200 Connection Established",
+          "received": "after.late6.named.test",
+          "seconds": 0.24333444299998064,
+          "logs": [
+            "[07:46:59.731 DEBUG billow_kernel::engine] message=request matched session=3 peer=127.0.0.1:46288 protocol=\"http-connect\" target=after.late6.named.test:33521 rule=DOMAIN-SUFFIX,named.test -> PROXY config=sha256:5d164017879ad74de20bcfd862155c71136b5ab650232fb6e0b98b689b447d76",
+            "[07:46:59.973 INFO  billow_kernel::engine] message=tunnel established session=3 target=after.late6.named.test:33521 protocol=\"http-connect\" rule=DOMAIN-SUFFIX,named.test -> PROXY outbound=proxy=named type=direct server=[::1]:33521 chain=named setup=Fresh config=sha256:5d164017879ad74de20bcfd862155c71136b5ab650232fb6e0b98b689b447d76",
+            "[07:46:59.974 INFO  billow_kernel::engine] message=session closed session=3 target=after.late6.named.test:33521 bytes_up=22 bytes_down=22"
+          ],
+          "dns": [
+            [
+              1,
+              "received",
+              0.0
+            ],
+            [
+              1,
+              "answered",
+              0.01
+            ],
+            [
+              28,
+              "received",
+              0.08
+            ],
+            [
+              28,
+              "answered",
+              241.66
+            ]
+          ]
+        },
+        {
+          "engine": "after",
+          "case": "late4",
+          "host": "after.late4.built.test",
+          "status": "HTTP/1.1 200 Connection Established",
+          "received": "after.late4.built.test",
+          "seconds": 0.24582165399999667,
+          "logs": [
+            "[07:46:59.974 DEBUG billow_kernel::engine] message=request matched session=4 peer=127.0.0.1:46294 protocol=\"http-connect\" target=after.late4.built.test:40571 rule=MATCH -> DIRECT config=sha256:5d164017879ad74de20bcfd862155c71136b5ab650232fb6e0b98b689b447d76",
+            "[07:47:00.219 INFO  billow_kernel::engine] message=tunnel established session=4 target=after.late4.built.test:40571 protocol=\"http-connect\" rule=MATCH -> DIRECT outbound=DIRECT 127.0.0.1:40571 config=sha256:5d164017879ad74de20bcfd862155c71136b5ab650232fb6e0b98b689b447d76",
+            "[07:47:00.219 INFO  billow_kernel::engine] message=session closed session=4 target=after.late4.built.test:40571 bytes_up=22 bytes_down=22"
+          ],
+          "dns": [
+            [
+              1,
+              "received",
+              0.0
+            ],
+            [
+              28,
+              "received",
+              0.09
+            ],
+            [
+              28,
+              "answered",
+              0.1
+            ],
+            [
+              1,
+              "answered",
+              244.85
+            ]
+          ]
+        },
+        {
+          "engine": "after",
+          "case": "late4",
+          "host": "after.late4.named.test",
+          "status": "HTTP/1.1 200 Connection Established",
+          "received": "after.late4.named.test",
+          "seconds": 0.24791798699993706,
+          "logs": [
+            "[07:47:00.220 DEBUG billow_kernel::engine] message=request matched session=5 peer=127.0.0.1:46310 protocol=\"http-connect\" target=after.late4.named.test:40571 rule=DOMAIN-SUFFIX,named.test -> PROXY config=sha256:5d164017879ad74de20bcfd862155c71136b5ab650232fb6e0b98b689b447d76",
+            "[07:47:00.467 INFO  billow_kernel::engine] message=tunnel established session=5 target=after.late4.named.test:40571 protocol=\"http-connect\" rule=DOMAIN-SUFFIX,named.test -> PROXY outbound=proxy=named type=direct server=127.0.0.1:40571 chain=named setup=Fresh config=sha256:5d164017879ad74de20bcfd862155c71136b5ab650232fb6e0b98b689b447d76",
+            "[07:47:00.467 INFO  billow_kernel::engine] message=session closed session=5 target=after.late4.named.test:40571 bytes_up=22 bytes_down=22"
+          ],
+          "dns": [
+            [
+              28,
+              "received",
+              0.0
+            ],
+            [
+              1,
+              "received",
+              0.07
+            ],
+            [
+              28,
+              "answered",
+              0.08
+            ],
+            [
+              1,
+              "answered",
+              246.97
+            ]
+          ]
+        },
+        {
+          "engine": "after",
+          "case": "fast4",
+          "host": "after.fast4.built.test",
+          "status": "HTTP/1.1 200 Connection Established",
+          "received": "after.fast4.built.test",
+          "seconds": 0.10661507200006781,
+          "logs": [
+            "[07:47:00.467 DEBUG billow_kernel::engine] message=request matched session=6 peer=127.0.0.1:46324 protocol=\"http-connect\" target=after.fast4.built.test:40571 rule=MATCH -> DIRECT config=sha256:5d164017879ad74de20bcfd862155c71136b5ab650232fb6e0b98b689b447d76",
+            "[07:47:00.573 INFO  billow_kernel::engine] message=tunnel established session=6 target=after.fast4.built.test:40571 protocol=\"http-connect\" rule=MATCH -> DIRECT outbound=DIRECT 127.0.0.1:40571 config=sha256:5d164017879ad74de20bcfd862155c71136b5ab650232fb6e0b98b689b447d76",
+            "[07:47:00.574 INFO  billow_kernel::engine] message=session closed session=6 target=after.fast4.built.test:40571 bytes_up=22 bytes_down=22"
+          ],
+          "dns": [
+            [
+              28,
+              "received",
+              0.0
+            ],
+            [
+              1,
+              "received",
+              0.07
+            ],
+            [
+              1,
+              "answered",
+              0.1
+            ]
+          ]
+        },
+        {
+          "engine": "after",
+          "case": "fast4",
+          "host": "after.fast4.named.test",
+          "status": "HTTP/1.1 200 Connection Established",
+          "received": "after.fast4.named.test",
+          "seconds": 0.10530370200001471,
+          "logs": [
+            "[07:47:00.574 DEBUG billow_kernel::engine] message=request matched session=7 peer=127.0.0.1:46336 protocol=\"http-connect\" target=after.fast4.named.test:40571 rule=DOMAIN-SUFFIX,named.test -> PROXY config=sha256:5d164017879ad74de20bcfd862155c71136b5ab650232fb6e0b98b689b447d76",
+            "[07:47:00.679 INFO  billow_kernel::engine] message=tunnel established session=7 target=after.fast4.named.test:40571 protocol=\"http-connect\" rule=DOMAIN-SUFFIX,named.test -> PROXY outbound=proxy=named type=direct server=127.0.0.1:40571 chain=named setup=Fresh config=sha256:5d164017879ad74de20bcfd862155c71136b5ab650232fb6e0b98b689b447d76",
+            "[07:47:00.679 INFO  billow_kernel::engine] message=session closed session=7 target=after.fast4.named.test:40571 bytes_up=22 bytes_down=22"
+          ],
+          "dns": [
+            [
+              28,
+              "received",
+              0.0
+            ],
+            [
+              1,
+              "received",
+              0.08
+            ],
+            [
+              1,
+              "answered",
+              0.09
+            ]
+          ]
+        },
+        {
+          "engine": "mihomo",
+          "case": "late6",
+          "host": "mihomo.late6.built.test",
+          "status": "HTTP/1.1 200 Connection established",
+          "received": "",
+          "seconds": 3.0097090200000594,
+          "logs": [
+            "time=\"2026-12-05T15:47:01.063980731+08:00\" level=debug msg=\"[DNS] resolve mihomo.late6.built.test AAAA from udp://127.0.0.1:50978\"",
+            "time=\"2026-12-05T15:47:01.064041141+08:00\" level=debug msg=\"[DNS] resolve mihomo.late6.built.test A from udp://127.0.0.1:50978\"",
+            "time=\"2026-12-05T15:47:01.064256412+08:00\" level=debug msg=\"[DNS] mihomo.late6.built.test --> [127.0.0.1] A from udp://127.0.0.1:50978\"",
+            "time=\"2026-12-05T15:47:01.314438049+08:00\" level=debug msg=\"[DNS] mihomo.late6.built.test --> [::1] AAAA from udp://127.0.0.1:50978\"",
+            "time=\"2026-12-05T15:47:06.068072506+08:00\" level=warning msg=\"[TCP] dial DIRECT (match Match/) 127.0.0.1:33788 --> mihomo.late6.built.test:33521 error: dial tcp 127.0.0.1:33521: i/o timeout\""
+          ],
+          "dns": [
+            [
+              28,
+              "received",
+              0.0
+            ],
+            [
+              1,
+              "received",
+              0.05
+            ],
+            [
+              1,
+              "answered",
+              0.06
+            ],
+            [
+              28,
+              "answered",
+              250.16
+            ]
+          ]
+        },
+        {
+          "engine": "mihomo",
+          "case": "late6",
+          "host": "mihomo.late6.named.test",
+          "status": "HTTP/1.1 200 Connection established",
+          "received": "",
+          "seconds": 3.0152740890000587,
+          "logs": [
+            "time=\"2026-12-05T15:47:04.073467606+08:00\" level=debug msg=\"[DNS] resolve mihomo.late6.named.test A from udp://127.0.0.1:50978\"",
+            "time=\"2026-12-05T15:47:04.073504019+08:00\" level=debug msg=\"[DNS] resolve mihomo.late6.named.test AAAA from udp://127.0.0.1:50978\"",
+            "time=\"2026-12-05T15:47:04.073808447+08:00\" level=debug msg=\"[DNS] mihomo.late6.named.test --> [127.0.0.1] A from udp://127.0.0.1:50978\"",
+            "time=\"2026-12-05T15:47:04.318174829+08:00\" level=debug msg=\"[DNS] mihomo.late6.named.test --> [::1] AAAA from udp://127.0.0.1:50978\""
+          ],
+          "dns": [
+            [
+              1,
+              "received",
+              0.0
+            ],
+            [
+              1,
+              "answered",
+              0.07
+            ],
+            [
+              28,
+              "received",
+              0.12
+            ],
+            [
+              28,
+              "answered",
+              244.25
+            ]
+          ]
+        },
+        {
+          "engine": "mihomo",
+          "case": "late4",
+          "host": "mihomo.late4.built.test",
+          "status": "HTTP/1.1 200 Connection established",
+          "received": "mihomo.late4.built.test",
+          "seconds": 0.24470068100004028,
+          "logs": [
+            "time=\"2026-12-05T15:47:07.087062029+08:00\" level=debug msg=\"[DNS] resolve mihomo.late4.built.test A from udp://127.0.0.1:50978\"",
+            "time=\"2026-12-05T15:47:07.087103858+08:00\" level=debug msg=\"[DNS] resolve mihomo.late4.built.test AAAA from udp://127.0.0.1:50978\"",
+            "time=\"2026-12-05T15:47:07.087608099+08:00\" level=debug msg=\"[DNS] mihomo.late4.built.test --> [::1] AAAA from udp://127.0.0.1:50978\"",
+            "time=\"2026-12-05T15:47:07.329298538+08:00\" level=debug msg=\"[DNS] mihomo.late4.built.test --> [127.0.0.1] A from udp://127.0.0.1:50978\"",
+            "time=\"2026-12-05T15:47:07.329877231+08:00\" level=info msg=\"[TCP] 127.0.0.1:55836 --> mihomo.late4.built.test:40571 match Match using DIRECT\""
+          ],
+          "dns": [
+            [
+              1,
+              "received",
+              0.0
+            ],
+            [
+              28,
+              "received",
+              0.15
+            ],
+            [
+              28,
+              "answered",
+              0.2
+            ],
+            [
+              1,
+              "answered",
+              241.76
+            ]
+          ]
+        },
+        {
+          "engine": "mihomo",
+          "case": "late4",
+          "host": "mihomo.late4.named.test",
+          "status": "HTTP/1.1 200 Connection established",
+          "received": "mihomo.late4.named.test",
+          "seconds": 0.2516316180000331,
+          "logs": [
+            "time=\"2026-12-05T15:47:07.331792832+08:00\" level=debug msg=\"[DNS] resolve mihomo.late4.named.test A from udp://127.0.0.1:50978\"",
+            "time=\"2026-12-05T15:47:07.331848701+08:00\" level=debug msg=\"[DNS] resolve mihomo.late4.named.test AAAA from udp://127.0.0.1:50978\"",
+            "time=\"2026-12-05T15:47:07.332216248+08:00\" level=debug msg=\"[DNS] mihomo.late4.named.test --> [::1] AAAA from udp://127.0.0.1:50978\"",
+            "time=\"2026-12-05T15:47:07.582470544+08:00\" level=debug msg=\"[DNS] mihomo.late4.named.test --> [127.0.0.1] A from udp://127.0.0.1:50978\"",
+            "time=\"2026-12-05T15:47:07.582704521+08:00\" level=info msg=\"[TCP] 127.0.0.1:55850 --> mihomo.late4.named.test:40571 match DomainSuffix(named.test) using named\""
+          ],
+          "dns": [
+            [
+              1,
+              "received",
+              0.0
+            ],
+            [
+              28,
+              "received",
+              0.09
+            ],
+            [
+              28,
+              "answered",
+              0.11
+            ],
+            [
+              1,
+              "answered",
+              250.22
+            ]
+          ]
+        },
+        {
+          "engine": "mihomo",
+          "case": "fast4",
+          "host": "mihomo.fast4.built.test",
+          "status": "HTTP/1.1 200 Connection established",
+          "received": "mihomo.fast4.built.test",
+          "seconds": 0.10298947300009331,
+          "logs": [
+            "time=\"2026-12-05T15:47:07.583159059+08:00\" level=debug msg=\"[DNS] resolve mihomo.fast4.built.test A from udp://127.0.0.1:50978\"",
+            "time=\"2026-12-05T15:47:07.583201430+08:00\" level=debug msg=\"[DNS] resolve mihomo.fast4.built.test AAAA from udp://127.0.0.1:50978\"",
+            "time=\"2026-12-05T15:47:07.583310169+08:00\" level=debug msg=\"[DNS] mihomo.fast4.built.test --> [127.0.0.1] A from udp://127.0.0.1:50978\"",
+            "time=\"2026-12-05T15:47:07.685692661+08:00\" level=info msg=\"[TCP] 127.0.0.1:55862 --> mihomo.fast4.built.test:40571 match Match using DIRECT\""
+          ],
+          "dns": [
+            [
+              1,
+              "received",
+              0.0
+            ],
+            [
+              1,
+              "answered",
+              0.02
+            ],
+            [
+              28,
+              "received",
+              0.1
+            ]
+          ]
+        },
+        {
+          "engine": "mihomo",
+          "case": "fast4",
+          "host": "mihomo.fast4.named.test",
+          "status": "HTTP/1.1 200 Connection established",
+          "received": "mihomo.fast4.named.test",
+          "seconds": 0.10992436699996233,
+          "logs": [
+            "time=\"2026-12-05T15:47:07.686131576+08:00\" level=debug msg=\"[DNS] resolve mihomo.fast4.named.test A from udp://127.0.0.1:50978\"",
+            "time=\"2026-12-05T15:47:07.686201652+08:00\" level=debug msg=\"[DNS] resolve mihomo.fast4.named.test AAAA from udp://127.0.0.1:50978\"",
+            "time=\"2026-12-05T15:47:07.686305267+08:00\" level=debug msg=\"[DNS] mihomo.fast4.named.test --> [127.0.0.1] A from udp://127.0.0.1:50978\"",
+            "time=\"2026-12-05T15:47:07.795677730+08:00\" level=info msg=\"[TCP] 127.0.0.1:55874 --> mihomo.fast4.named.test:40571 match DomainSuffix(named.test) using named\""
+          ],
+          "dns": [
+            [
+              1,
+              "received",
+              0.0
+            ],
+            [
+              1,
+              "answered",
+              0.02
+            ],
+            [
+              28,
+              "received",
+              0.12
+            ]
+          ]
+        }
+      ],
+      "receipts": {
+        "IPv4": [
+          "before.fast4.built.test",
+          "before.fast4.named.test",
+          "after.late4.built.test",
+          "after.late4.named.test",
+          "after.fast4.built.test",
+          "after.fast4.named.test",
+          "mihomo.late4.built.test",
+          "mihomo.late4.named.test",
+          "mihomo.fast4.built.test",
+          "mihomo.fast4.named.test"
+        ],
+        "IPv6": [
+          "after.late6.built.test",
+          "after.late6.named.test"
+        ]
+      }
+    }
+  },
+  "dnsDifferential": {
+    "platform": "macos-arm64",
+    "harness": "tool/kernel-compat/t22-differential.mjs",
+    "candidateSha256": "8a1192ddb518e4d4e0a64ef08fc320211c6277b7e9edc920625afc799057eb52",
+    "countryMmdbSha256": "d76086d40c8c94c7bc3cedd27660dce5906be1d46a2848dacc7f2c0bfc3e69aa",
+    "summary": {
+      "cases": 192,
+      "pass": 192,
+      "differ": 0,
+      "knownDifference": 0,
+      "unexpected": 0,
+      "startupFailed": 0,
+      "skipped": 0
+    },
+    "cases": [
+      {
+        "id": "dns-interface-tcp",
+        "status": "pass"
+      },
+      {
+        "id": "dns-interface-udp",
+        "status": "pass"
+      },
+      {
+        "id": "dns-interface-dot",
+        "status": "pass"
+      },
+      {
+        "id": "dns-interface-h2",
+        "status": "pass"
+      },
+      {
+        "id": "dns-interface-doq",
+        "status": "pass"
+      },
+      {
+        "id": "dns-interface-h3",
+        "status": "pass"
+      },
+      {
+        "id": "dns-interface-proxy-name-priority",
+        "status": "pass"
+      },
+      {
+        "id": "dns-interface-truncated",
+        "status": "pass"
+      },
+      {
+        "id": "dns-interface-certificate-mismatch",
+        "status": "pass"
+      },
+      {
+        "id": "dns-interface-dual-stack",
+        "status": "pass"
+      },
+      {
+        "id": "dns-system-no-uplink-bare",
+        "status": "pass"
+      },
+      {
+        "id": "dns-system-no-uplink-url",
+        "status": "pass"
+      },
+      {
+        "id": "dns-system-no-uplink-dhcp-alias",
+        "status": "pass"
+      },
+      {
+        "id": "dns-system-no-uplink-explicit-alternative",
+        "status": "pass"
+      },
+      {
+        "id": "dns-system-bootstrap-bare",
+        "status": "pass"
+      },
+      {
+        "id": "dns-system-bootstrap-url",
+        "status": "pass"
+      },
+      {
+        "id": "dns-system-bootstrap-dhcp-alias",
+        "status": "pass"
+      },
+      {
+        "id": "doh-prefer-h3-routed-udp",
+        "status": "pass"
+      },
+      {
+        "id": "doh-prefer-h3-routed-tcp",
+        "status": "pass"
+      },
+      {
+        "id": "doh-prefer-h3-direct-single-submission",
+        "status": "pass"
+      },
+      {
+        "id": "doh-prefer-h3-named-group",
+        "status": "pass"
+      },
+      {
+        "id": "doh-prefer-h3-remote-only-host",
+        "status": "pass"
+      },
+      {
+        "id": "doh-h3-forced-multiplex",
+        "status": "pass"
+      },
+      {
+        "id": "doh-h3-forced-and-tcp-sessions-isolated",
+        "status": "pass"
+      },
+      {
+        "id": "doh-prefer-h3-certificate-rejection",
+        "status": "pass"
+      },
+      {
+        "id": "dns-address-dual-tcp",
+        "status": "pass"
+      },
+      {
+        "id": "dns-address-dual-dotV6",
+        "status": "pass"
+      },
+      {
+        "id": "dns-address-dual-dohV6",
+        "status": "pass"
+      },
+      {
+        "id": "dns-address-dual-h2V6",
+        "status": "pass"
+      },
+      {
+        "id": "dns-address-h2-session-reuse",
+        "status": "pass"
+      },
+      {
+        "id": "dns-address-h2-prefer-h3",
+        "status": "pass"
+      },
+      {
+        "id": "dns-address-reject-certificate",
+        "status": "pass"
+      },
+      {
+        "id": "dns-address-ipv4-serial",
+        "status": "pass"
+      },
+      {
+        "id": "dns-address-ipv4-concurrent",
+        "status": "pass"
+      },
+      {
+        "id": "dns-address-static-host-list",
+        "status": "pass"
+      },
+      {
+        "id": "dns-address-udp-truncated",
+        "status": "pass"
+      },
+      {
+        "id": "dns-address-single-global-ipv6-off",
+        "status": "pass"
+      },
+      {
+        "id": "dns-address-single-explicit-direct",
+        "status": "pass"
+      },
+      {
+        "id": "dns-address-single-explicit-rules",
+        "status": "pass"
+      },
+      {
+        "id": "dns-address-single-direct-group",
+        "status": "pass"
+      },
+      {
+        "id": "named-stream-remote-name-tcp",
+        "status": "pass"
+      },
+      {
+        "id": "named-stream-remote-name-dot",
+        "status": "pass"
+      },
+      {
+        "id": "named-stream-remote-name-doh",
+        "status": "pass"
+      },
+      {
+        "id": "named-stream-remote-name-h2",
+        "status": "pass"
+      },
+      {
+        "id": "named-stream-http-connect",
+        "status": "pass"
+      },
+      {
+        "id": "named-stream-proxy-endpoint-dns",
+        "status": "pass"
+      },
+      {
+        "id": "named-stream-policy-overrides-rules",
+        "status": "pass"
+      },
+      {
+        "id": "named-stream-local-DIRECT",
+        "status": "pass"
+      },
+      {
+        "id": "named-stream-local-local",
+        "status": "pass"
+      },
+      {
+        "id": "named-stream-selector-switch",
+        "status": "pass"
+      },
+      {
+        "id": "named-stream-reject-without-bootstrap",
+        "status": "pass"
+      },
+      {
+        "id": "named-stream-reject-certificate",
+        "status": "pass"
+      },
+      {
+        "id": "named-stream-truncated-udp",
+        "status": "pass"
+      },
+      {
+        "id": "named-stream-bootstrap-required-rules",
+        "status": "pass"
+      },
+      {
+        "id": "named-stream-bootstrap-required-udp",
+        "status": "pass"
+      },
+      {
+        "id": "named-stream-bootstrap-required-doq",
+        "status": "pass"
+      },
+      {
+        "id": "named-stream-bootstrap-required-h3",
+        "status": "pass"
+      },
+      {
+        "id": "bootstrap-cache-direct-reuse",
+        "status": "pass"
+      },
+      {
+        "id": "bootstrap-cache-direct-flush",
+        "status": "pass"
+      },
+      {
+        "id": "bootstrap-cache-direct-reload",
+        "status": "pass"
+      },
+      {
+        "id": "bootstrap-cache-routed-reuse",
+        "status": "pass"
+      },
+      {
+        "id": "bootstrap-cache-routed-flush",
+        "status": "pass"
+      },
+      {
+        "id": "bootstrap-cache-routed-reload",
+        "status": "pass"
+      },
+      {
+        "id": "bootstrap-cache-concurrent-questions",
+        "status": "pass"
+      },
+      {
+        "id": "bootstrap-cache-stale-address-then-negative-answer",
+        "status": "pass"
+      },
+      {
+        "id": "bootstrap-cache-negative-soa",
+        "status": "pass"
+      },
+      {
+        "id": "bootstrap-cache-disabled-ipv4",
+        "status": "pass"
+      },
+      {
+        "id": "bootstrap-cache-ipv6-only-direct",
+        "status": "pass"
+      },
+      {
+        "id": "bootstrap-cache-ipv6-only-routed",
+        "status": "pass"
+      },
+      {
+        "id": "bootstrap-cache-static-host-direct",
+        "status": "pass"
+      },
+      {
+        "id": "bootstrap-cache-static-host-routed",
+        "status": "pass"
+      },
+      {
+        "id": "bootstrap-cache-eviction-lru",
+        "status": "pass"
+      },
+      {
+        "id": "bootstrap-cache-eviction-arc",
+        "status": "pass"
+      },
+      {
+        "id": "bootstrap-cache-encrypted-dot",
+        "status": "pass"
+      },
+      {
+        "id": "bootstrap-cache-encrypted-h2",
+        "status": "pass"
+      },
+      {
+        "id": "bootstrap-cache-encrypted-h3",
+        "status": "pass"
+      },
+      {
+        "id": "bootstrap-cache-encrypted-doq",
+        "status": "pass"
+      },
+      {
+        "id": "dns-eviction-arc-scan",
+        "status": "pass"
+      },
+      {
+        "id": "dns-eviction-lru-scan",
+        "status": "pass"
+      },
+      {
+        "id": "dns-eviction-default-scan",
+        "status": "pass"
+      },
+      {
+        "id": "dns-eviction-uppercase-scan",
+        "status": "pass"
+      },
+      {
+        "id": "dns-eviction-unknown-scan",
+        "status": "pass"
+      },
+      {
+        "id": "dns-eviction-null-scan",
+        "status": "pass"
+      },
+      {
+        "id": "dns-eviction-boolean-scan",
+        "status": "pass"
+      },
+      {
+        "id": "dns-eviction-arc-capacity-one",
+        "status": "pass"
+      },
+      {
+        "id": "dns-eviction-arc-default-size",
+        "status": "pass"
+      },
+      {
+        "id": "dns-eviction-arc-changing-working-set",
+        "status": "pass"
+      },
+      {
+        "id": "dns-eviction-arc-negative-after-history-hit",
+        "status": "pass"
+      },
+      {
+        "id": "dns-cache-direct-shares-main",
+        "status": "pass"
+      },
+      {
+        "id": "dns-cache-direct-own-capacity",
+        "status": "pass"
+      },
+      {
+        "id": "dns-cache-proxy-shares-main",
+        "status": "pass"
+      },
+      {
+        "id": "dns-cache-proxy-own-capacity",
+        "status": "pass"
+      },
+      {
+        "id": "dns-stale-refresh-lru",
+        "status": "pass"
+      },
+      {
+        "id": "dns-stale-refresh-arc",
+        "status": "pass"
+      },
+      {
+        "id": "dns-stale-answer-survives-failed-refresh",
+        "status": "pass"
+      },
+      {
+        "id": "dns-acme-txt-bypasses-cache",
+        "status": "pass"
+      },
+      {
+        "id": "dns-single-failure-retries-without-client",
+        "status": "pass"
+      },
+      {
+        "id": "dns-retry-warms-cache-after-servfail",
+        "status": "pass"
+      },
+      {
+        "id": "dns-client-joins-inflight-retry",
+        "status": "pass"
+      },
+      {
+        "id": "dns-shared-failure-suppresses-retry",
+        "status": "pass"
+      },
+      {
+        "id": "dns-negative-answer-does-not-retry",
+        "status": "pass"
+      },
+      {
+        "id": "doh-http1-fallback-finishes-framed-body",
+        "status": "pass"
+      },
+      {
+        "id": "doh-h2-negotiates-and-multiplexes",
+        "status": "pass"
+      },
+      {
+        "id": "doh-h2-routed-domain",
+        "status": "pass"
+      },
+      {
+        "id": "doh-h2-isolates-certificate-policy",
+        "status": "pass"
+      },
+      {
+        "id": "doh-h2-status-and-transaction-id",
+        "status": "pass"
+      },
+      {
+        "id": "doh-h2-reconnects-after-goaway",
+        "status": "pass"
+      },
+      {
+        "id": "doh-h2-bootstrap-restores-id",
+        "status": "pass"
+      },
+      {
+        "id": "udp-dns-domain-inner-relay",
+        "status": "pass"
+      },
+      {
+        "id": "udp-dns-policy-named-group",
+        "status": "pass"
+      },
+      {
+        "id": "udp-dns-explicit-rules",
+        "status": "pass"
+      },
+      {
+        "id": "udp-dns-direct",
+        "status": "pass"
+      },
+      {
+        "id": "udp-dns-reject",
+        "status": "pass"
+      },
+      {
+        "id": "udp-dns-mode-direct",
+        "status": "pass"
+      },
+      {
+        "id": "udp-dns-skip-tcp-only",
+        "status": "pass"
+      },
+      {
+        "id": "udp-dns-forced-tcp-only",
+        "status": "pass"
+      },
+      {
+        "id": "udp-dns-truncated-tcp-direct",
+        "status": "pass"
+      },
+      {
+        "id": "udp-dns-truncated-tcp-reject",
+        "status": "pass"
+      },
+      {
+        "id": "udp-dns-truncated-tcp-relay",
+        "status": "pass"
+      },
+      {
+        "id": "udp-dns-stray-id-before-answer",
+        "status": "pass"
+      },
+      {
+        "id": "doq-dns-allow-name-reject-ip",
+        "status": "pass"
+      },
+      {
+        "id": "doq-dns-reject-name-relay-ip",
+        "status": "pass"
+      },
+      {
+        "id": "h3-dns-allow-name-reject-ip",
+        "status": "pass"
+      },
+      {
+        "id": "h3-dns-reject-name-relay-ip",
+        "status": "pass"
+      },
+      {
+        "id": "doq-dns-rule-relay",
+        "status": "pass"
+      },
+      {
+        "id": "h3-dns-rule-relay",
+        "status": "pass"
+      },
+      {
+        "id": "nameserver-policy-negated-geosite-and-attributes",
+        "status": "pass"
+      },
+      {
+        "id": "fallback-negated-geosite",
+        "status": "pass"
+      },
+      {
+        "id": "fake-ip-blacklist-geosite-and-rule-providers",
+        "status": "pass"
+      },
+      {
+        "id": "fake-ip-whitelist-geosite-and-rule-providers",
+        "status": "pass"
+      },
+      {
+        "id": "nameserver-policy-live-domain-provider",
+        "status": "pass"
+      },
+      {
+        "id": "nameserver-policy-live-classical-provider",
+        "status": "pass"
+      },
+      {
+        "id": "fake-ip-filter-rejects-ipcidr-provider",
+        "status": "pass"
+      },
+      {
+        "id": "a-record-udp",
+        "status": "pass"
+      },
+      {
+        "id": "nxdomain",
+        "status": "pass"
+      },
+      {
+        "id": "tcp-upstream",
+        "status": "pass"
+      },
+      {
+        "id": "main-nameserver-omitted",
+        "status": "pass"
+      },
+      {
+        "id": "main-nameserver-empty-enabled",
+        "status": "pass"
+      },
+      {
+        "id": "main-nameserver-empty-disabled",
+        "status": "pass"
+      },
+      {
+        "id": "nameserver-policy",
+        "status": "pass"
+      },
+      {
+        "id": "rcode-nameserver-policy",
+        "status": "pass"
+      },
+      {
+        "id": "rcode-first-bare-upstream",
+        "status": "pass"
+      },
+      {
+        "id": "rcode-wrapped-refused-race",
+        "status": "pass"
+      },
+      {
+        "id": "rcode-wrapped-refused-sole",
+        "status": "pass"
+      },
+      {
+        "id": "rcode-fallback-from-empty-main",
+        "status": "pass"
+      },
+      {
+        "id": "rcode-fallback-domain",
+        "status": "pass"
+      },
+      {
+        "id": "rcode-invalid-config",
+        "status": "pass"
+      },
+      {
+        "id": "rcode-url-parameters",
+        "status": "pass"
+      },
+      {
+        "id": "rcode-invalid-url-escape",
+        "status": "pass"
+      },
+      {
+        "id": "fallback-ipcidr",
+        "status": "pass"
+      },
+      {
+        "id": "fallback-geoip-code",
+        "status": "pass"
+      },
+      {
+        "id": "fallback-geoip-code-negated",
+        "status": "pass"
+      },
+      {
+        "id": "hosts-answer",
+        "status": "pass"
+      },
+      {
+        "id": "use-hosts-false",
+        "status": "pass"
+      },
+      {
+        "id": "hosts-redir-host",
+        "status": "pass"
+      },
+      {
+        "id": "hosts-fake-ip",
+        "status": "pass"
+      },
+      {
+        "id": "hosts-domain-alias",
+        "status": "pass"
+      },
+      {
+        "id": "hosts-domain-servfail-no-cname",
+        "status": "pass"
+      },
+      {
+        "id": "fallback-geoip-code-mmdb-positive",
+        "status": "pass"
+      },
+      {
+        "id": "fallback-geoip-code-mmdb-negated",
+        "status": "pass"
+      },
+      {
+        "id": "fallback-geoip-code-mmdb-lan",
+        "status": "pass"
+      },
+      {
+        "id": "fallback-geoip-code-mmdb-negated-lan",
+        "status": "pass"
+      },
+      {
+        "id": "fake-ip",
+        "status": "pass"
+      },
+      {
+        "id": "ipv6-disabled-aaaa",
+        "status": "pass"
+      },
+      {
+        "id": "dot-upstream",
+        "status": "pass"
+      },
+      {
+        "id": "doh-upstream",
+        "status": "pass"
+      },
+      {
+        "id": "dot-verify-name-preserves-sni",
+        "status": "pass"
+      },
+      {
+        "id": "doh-verify-ip-preserves-authority",
+        "status": "pass"
+      },
+      {
+        "id": "dot-pooled-stream-keeps-verification-name",
+        "status": "pass"
+      },
+      {
+        "id": "doh-verify-name-requires-trusted-chain",
+        "status": "pass"
+      },
+      {
+        "id": "tls-invalid-verify-name-escape",
+        "status": "pass"
+      },
+      {
+        "id": "dot-empty-verify-name-keeps-default",
+        "status": "pass"
+      },
+      {
+        "id": "doh-rejects-mismatched-response-id",
+        "status": "pass"
+      },
+      {
+        "id": "doh-bootstrap-restores-transaction-id",
+        "status": "pass"
+      },
+      {
+        "id": "h3-bootstrap-restores-transaction-id",
+        "status": "pass"
+      },
+      {
+        "id": "doq-bootstrap-restores-transaction-id",
+        "status": "pass"
+      },
+      {
+        "id": "h3-rejects-mismatched-response-id",
+        "status": "pass"
+      },
+      {
+        "id": "doq-verify-name-and-enforce-mismatch",
+        "status": "pass"
+      },
+      {
+        "id": "h3-verify-name-and-enforce-mismatch",
+        "status": "pass"
+      },
+      {
+        "id": "timeout-is-servfail",
+        "status": "pass"
+      },
+      {
+        "id": "respect-rules",
+        "status": "pass"
+      },
+      {
+        "id": "respect-rules-domain-socks",
+        "status": "pass"
+      },
+      {
+        "id": "respect-rules-bootstrap-ipv6-cidr",
+        "status": "pass"
+      },
+      {
+        "id": "respect-rules-bootstrap-zero-ipv6-timeout",
+        "status": "pass"
+      },
+      {
+        "id": "respect-rules-bootstrap-short-ipv6-timeout",
+        "status": "pass"
+      },
+      {
+        "id": "respect-rules-domain-reject",
+        "status": "pass"
+      },
+      {
+        "id": "respect-rules-domain-named-direct",
+        "status": "pass"
+      },
+      {
+        "id": "respect-rules-dot-identity",
+        "status": "pass"
+      },
+      {
+        "id": "respect-rules-doh-identity",
+        "status": "pass"
+      },
+      {
+        "id": "engine-ip-rule",
+        "status": "pass"
+      },
+      {
+        "id": "engine-no-resolve",
+        "status": "pass"
+      },
+      {
+        "id": "engine-fake-ip",
+        "status": "pass"
+      }
+    ]
+  }
+}

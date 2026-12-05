@@ -24,7 +24,7 @@
 //! `public-key`, `pre-shared-key`); `reserved` occupies the three reserved
 //! header bytes as the pinned `ClientBind` does for WARP-style endpoints.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -820,7 +820,7 @@ impl Shutdown {
 
 /// The userspace stack plus its lazily connected WireGuard peers.
 pub struct WireguardCarrier {
-    stack: Arc<Stack>,
+    pub(super) stack: Arc<Stack>,
     peers: Vec<PeerHandle>,
     /// Per-peer `allowed-ips`, aligned with `peers`.
     allowed: Vec<Vec<IpPrefix>>,
@@ -844,6 +844,10 @@ impl std::fmt::Debug for WireguardCarrier {
 }
 
 impl WireguardCarrier {
+    pub(super) fn stop(&self) {
+        self.shutdown.stop();
+    }
+
     pub fn stack(&self) -> Arc<Stack> {
         self.stack.clone()
     }
@@ -883,81 +887,17 @@ impl WireguardCarrier {
     }
 }
 
-fn carrier_registry() -> &'static std::sync::Mutex<HashMap<String, Arc<WireguardCarrier>>> {
-    static REGISTRY: std::sync::OnceLock<
-        std::sync::Mutex<HashMap<String, Arc<WireguardCarrier>>>,
-    > = std::sync::OnceLock::new();
-    REGISTRY.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
-
-fn lookup_carrier(fingerprint: &str) -> Option<Arc<WireguardCarrier>> {
-    let mut map = carrier_registry()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let carrier = map.get(fingerprint)?.clone();
-    if carrier.stack.fatal_error().is_some()
-        || (carrier.stack.idle() && carrier.stack.socket_counts() == (0, 0))
-    {
-        carrier.shutdown.stop();
-        map.remove(fingerprint);
-        return None;
-    }
-    Some(carrier)
-}
-
-fn publish_carrier(fingerprint: &str, carrier: &Arc<WireguardCarrier>) {
-    let mut map = carrier_registry()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    map.insert(fingerprint.to_string(), carrier.clone());
-}
-
-/// Passive idle reaping for the strong carrier registry (the l3 stack reaper
-/// cannot see this map).
-fn spawn_carrier_reaper() {
-    static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    if STARTED.set(()).is_err() {
-        return;
-    }
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(5));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tick.tick().await;
-            let mut map = carrier_registry()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            map.retain(|_, carrier| {
-                let keep = carrier.stack.fatal_error().is_none()
-                    && !(carrier.stack.idle() && carrier.stack.socket_counts() == (0, 0));
-                if !keep {
-                    carrier.shutdown.stop();
-                }
-                keep
-            });
-        }
-    });
-}
-
 /// Explicit teardown API for one configured WireGuard outbound: stops its
-/// actors, drops the carrier and removes the shared stack entry. This is not
-/// wired into engine reload/close yet; the idle check and carrier reaper cover
-/// the automatic path.
+/// actors and removes the carrier and stack together.
 pub fn forget(outbound: &WireguardOutbound) {
     for ip4p in [false, true] {
         let fingerprint = stack_fingerprint(outbound, ip4p);
         forget_carrier(&fingerprint);
-        l3::forget(&fingerprint);
     }
 }
 
 pub fn forget_carrier(fingerprint: &str) {
-    let mut map = carrier_registry()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(carrier) = map.remove(fingerprint) {
-        carrier.shutdown.stop();
-    }
+    l3::forget_wireguard(fingerprint);
 }
 
 /// Resolve every peer and build the stack. No handshake happens here: each
@@ -968,7 +908,7 @@ pub async fn connect_carrier(
     timeout: Duration,
 ) -> Result<Arc<WireguardCarrier>, WireguardError> {
     let fingerprint = stack_fingerprint(outbound, super::experimental().dialer_ip4p_convert);
-    if let Some(carrier) = lookup_carrier(&fingerprint) {
+    if let Some(carrier) = l3::lookup_wireguard(&fingerprint) {
         return Ok(carrier);
     }
     if outbound.peers.is_empty() {
@@ -1051,19 +991,15 @@ pub async fn connect_carrier(
     // published first. The loser's carrier is dropped and its actor tasks exit
     // when their `Weak<Stack>` no longer upgrades.
     let _guard = l3::registry_lock().lock().await;
-    if let Some(existing) = lookup_carrier(&fingerprint) {
+    if let Some(existing) = l3::lookup_wireguard(&fingerprint) {
         return Ok(existing);
     }
-    publish_carrier(&fingerprint, &carrier);
-    if !l3::publish(fingerprint.clone(), &carrier.stack) {
-        carrier.shutdown.stop();
-        forget_carrier(&fingerprint);
+    if !l3::publish_wireguard(fingerprint, &carrier) {
         return Err(WireguardError::Stack(format!(
             "the userspace stack registry already holds the maximum of {} active stacks",
             l3::MAX_STACKS
         )));
     }
-    spawn_carrier_reaper();
     Ok(carrier)
 }
 
@@ -1262,8 +1198,6 @@ async fn peer_task(
                 if let Some(active) = tunnel.as_mut() {
                     if active.send_keepalive().await.is_err() {
                         drop_tunnel(&mut tunnel, &mut retry_after);
-                    } else if let Some(stack) = weak.upgrade() {
-                        stack.touch();
                     }
                 }
             }

@@ -216,7 +216,7 @@ pub(super) async fn dial_xhttp(
     let VlessNetwork::Xhttp(settings) = &option.network else {
         unreachable!()
     };
-    let secure = option.tls.then_some(&option.tls_settings);
+    let secure = option.tls.then_some(option.tls_settings.as_ref());
     let connect = |server, port, request, secure| {
         connect_xhttp(server, port, request, secure, hops, timeout, tls)
     };
@@ -339,7 +339,7 @@ struct XhttpRoute {
     hops: Vec<Proxy>,
     timeout: Duration,
     tls: ClientTls,
-    secure: Option<crate::proxies::TlsSettings>,
+    secure: Option<Arc<crate::proxies::TlsSettings>>,
     security: crate::proxies::xhttp::Security,
     dial_context: super::DialContext,
 }
@@ -355,7 +355,7 @@ impl XhttpRoute {
             Box::pin(xhttp::wrap_tls(
                 stream,
                 &self.target.host,
-                self.secure.as_ref(),
+                self.secure.as_deref(),
                 &self.security,
                 HttpVersion::H1,
                 &self.tls,

@@ -424,6 +424,14 @@ struct Resolution<'a> {
     data_plane: bool,
 }
 
+/// Search the names on the proxies themselves. The sorted indexes preserve
+/// configuration order in the runtime list and keep the last duplicate.
+fn find_inline_proxy(proxies: &[Arc<Proxy>], ordered: &[usize], name: &str) -> Option<usize> {
+    let end = ordered.partition_point(|&index| proxies[index].name.as_str() <= name);
+    let &index = ordered.get(end.checked_sub(1)?)?;
+    (proxies[index].name == name).then_some(index)
+}
+
 /// The group runtime of one kernel instance.
 pub struct GroupRegistry {
     base_dir: PathBuf,
@@ -432,7 +440,7 @@ pub struct GroupRegistry {
     has_group_pass: bool,
     pass: OnceLock<Arc<Proxy>>,
     pass_rule: OnceLock<Arc<Proxy>>,
-    inline_index: BTreeMap<String, usize>,
+    inline_index: Vec<usize>,
     providers: Arc<RuleProviders>,
     tls: Arc<ClientTls>,
     dial_timeout: Duration,
@@ -589,10 +597,8 @@ impl GroupRegistry {
         hosts: Arc<crate::dns::HostsTable>,
     ) -> Result<Arc<Self>, ConfigError> {
         let inline = config.proxies.iter().cloned().map(Arc::new).collect::<Vec<_>>();
-        let mut inline_index = BTreeMap::new();
-        for (index, proxy) in inline.iter().enumerate() {
-            inline_index.insert(proxy.name.clone(), index);
-        }
+        let mut inline_index = (0..inline.len()).collect::<Vec<_>>();
+        inline_index.sort_unstable_by_key(|&index| (&inline[index].name, index));
         let groups = config
             .proxy_groups
             .iter()
@@ -613,7 +619,7 @@ impl GroupRegistry {
                 let Some(target) = proxy.dialer_proxy() else {
                     continue;
                 };
-                if target.is_empty() || inline_index.contains_key(target) || index.contains_key(target)
+                if target.is_empty() || find_inline_proxy(&inline, &inline_index, target).is_some() || index.contains_key(target)
                     || matches!(target, "DIRECT" | "REJECT" | "REJECT-DROP" | "COMPATIBLE" | "PASS" | "PASS-RULE")
                 {
                     continue;
@@ -831,10 +837,14 @@ impl GroupRegistry {
             "REJECT" => Some(MemberRef::Builtin(Builtin::Reject)),
             "REJECT-DROP" => Some(MemberRef::Builtin(Builtin::RejectDrop)),
             "PASS" | "PASS-RULE" => self.pass_adapter(name).cloned().map(MemberRef::Proxy),
-            other => self.inline_index.get(other)
-                .map(|&index| MemberRef::Proxy(self.inline[index].clone()))
+            other => self.inline_position(other)
+                .map(|index| MemberRef::Proxy(self.inline[index].clone()))
                 .or_else(|| self.group_index(other).map(MemberRef::Group)),
         }
+    }
+
+    fn inline_position(&self, name: &str) -> Option<usize> {
+        find_inline_proxy(&self.inline, &self.inline_index, name)
     }
 
     fn resolve_inline_name(&self, name: &str) -> MemberRef {
@@ -1701,7 +1711,7 @@ impl GroupRegistry {
                 return Err(outbound::DialError::Chain(format!("{}: {reason}", current.name)));
             }
             let Some(name) = current.dialer_proxy().filter(|name| !name.is_empty()) else { break };
-            let next = if let Some(&index) = self.inline_index.get(name) {
+            let next = if let Some(index) = self.inline_position(name) {
                 self.inline[index].clone()
             } else if let Some(&position) = self.index.get(name) {
                 let (host, port) = current.server();

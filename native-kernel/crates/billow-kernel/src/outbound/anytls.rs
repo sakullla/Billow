@@ -19,7 +19,7 @@ use std::io;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
 
@@ -470,7 +470,7 @@ where
     if let Some(pool) = pool.upgrade() {
         // The sweep can stop at the minimum idle count. Remove a terminated
         // carrier as soon as the worker exits, even when no client redials.
-        pool.idle
+        pool.state().idle
             .lock()
             .expect("anytls pool")
             .remove(&Reverse(session.sequence));
@@ -611,15 +611,21 @@ struct IdleSession {
 /// and closes idle sessions.
 #[derive(Default)]
 pub struct AnytlsPool {
+    check_interval: u64,
+    timeout: u64,
+    min_idle: usize,
+    // A subscription can contain many AnyTLS nodes that are never dialed.
+    state: OnceLock<Box<PoolState>>,
+}
+
+#[derive(Default)]
+struct PoolState {
     generation: AtomicU64,
     next_sequence: AtomicU64,
     padding: Arc<padding::Padding>,
     // The reference prefers the newest carrier by creation order, even if
     // an older carrier finished its last request more recently.
     idle: Mutex<BTreeMap<Reverse<u64>, IdleSession>>,
-    check_interval: u64,
-    timeout: u64,
-    min_idle: usize,
     /// The pinned background ticker (`util.StartRoutine`). It is started on
     /// the first pooled session, because configuration parsing may run outside
     /// a Tokio runtime, and aborted when the pool is dropped.
@@ -652,15 +658,15 @@ impl AnytlsPool {
         _disable_reuse: bool,
     ) -> Arc<AnytlsPool> {
         Arc::new(AnytlsPool {
-            generation: AtomicU64::new(0),
-            next_sequence: AtomicU64::new(0),
-            padding: Arc::default(),
-            idle: Mutex::new(BTreeMap::new()),
             check_interval,
             timeout,
             min_idle,
-            ticker: Mutex::new(None),
+            state: OnceLock::new(),
         })
+    }
+
+    fn state(&self) -> &PoolState {
+        self.state.get_or_init(Box::default)
     }
 
     /// The pinned check interval decides how often the background ticker
@@ -672,7 +678,7 @@ impl AnytlsPool {
     fn sweep(&self) {
         let now = Instant::now();
         let timeout = Duration::from_secs(self.timeout);
-        let mut idle = self.idle.lock().expect("anytls pool");
+        let mut idle = self.state().idle.lock().expect("anytls pool");
         let mut index = 0;
         idle.retain(|_, entry| {
             if entry.session.is_closed() { return false }
@@ -690,8 +696,11 @@ impl AnytlsPool {
     }
 
     pub(crate) fn invalidate(&self) {
-        let mut idle = self.idle.lock().expect("anytls pool");
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        let Some(state) = self.state.get() else {
+            return;
+        };
+        let mut idle = state.idle.lock().expect("anytls pool");
+        state.generation.fetch_add(1, Ordering::AcqRel);
         let retired = std::mem::take(&mut *idle);
         drop(idle);
         for entry in retired.into_values() {
@@ -700,7 +709,7 @@ impl AnytlsPool {
     }
 
     fn take(&self, route: &[&Proxy]) -> Option<(Arc<Session>, std::net::SocketAddr)> {
-        let mut idle = self.idle.lock().expect("anytls pool");
+        let mut idle = self.state.get()?.idle.lock().expect("anytls pool");
         let sequence = *idle.iter().find(|(_, entry)| {
             !entry.session.is_closed()
                 && entry.session.route.iter().copied().eq(route.iter().map(|node| node.instance_id()))
@@ -710,8 +719,9 @@ impl AnytlsPool {
     }
 
     fn put(self: &Arc<Self>, session: Arc<Session>, server: std::net::SocketAddr, generation: u64) {
-        let mut idle = self.idle.lock().expect("anytls pool");
-        if generation != self.generation.load(Ordering::Acquire) || session.is_closed() {
+        let state = self.state();
+        let mut idle = state.idle.lock().expect("anytls pool");
+        if generation != state.generation.load(Ordering::Acquire) || session.is_closed() {
             session.close();
             return;
         }
@@ -724,7 +734,7 @@ impl AnytlsPool {
     /// otherwise only a stored number; the ticker makes it decide how often
     /// expired sessions are actually closed.
     fn ensure_ticker(self: &Arc<Self>) {
-        let mut ticker = self.ticker.lock().expect("anytls ticker");
+        let mut ticker = self.state().ticker.lock().expect("anytls ticker");
         if ticker.is_some() {
             return;
         }
@@ -739,8 +749,9 @@ impl AnytlsPool {
                 match weak.upgrade() {
                     Some(pool) => {
                         pool.sweep();
-                        let mut ticker = pool.ticker.lock().expect("anytls ticker");
-                        if pool.idle.lock().expect("anytls pool").len() <= pool.min_idle {
+                        let state = pool.state();
+                        let mut ticker = state.ticker.lock().expect("anytls ticker");
+                        if state.idle.lock().expect("anytls pool").len() <= pool.min_idle {
                             ticker.take();
                             break;
                         }
@@ -752,7 +763,7 @@ impl AnytlsPool {
     }
 }
 
-impl Drop for AnytlsPool {
+impl Drop for PoolState {
     fn drop(&mut self) {
         let handle = self
             .ticker
@@ -825,7 +836,8 @@ async fn start_session(
             )
         }
     };
-    let padding = option.session_pool.padding.clone();
+    let pool = option.session_pool.state();
+    let padding = pool.padding.clone();
     let scheme = padding.current();
     let opening = hello(option.password.expose(), scheme.authentication_size());
     stream
@@ -840,7 +852,7 @@ async fn start_session(
         || (None, Box::default()),
         |(generation, route)| (Some(generation), route),
     );
-    let sequence = generation.map_or(0, |_| option.session_pool.next_sequence.fetch_add(1, Ordering::Relaxed));
+    let sequence = generation.map_or(0, |_| pool.next_sequence.fetch_add(1, Ordering::Relaxed));
     let initial_settings = frame(
         CMD_SETTINGS,
         0,
@@ -895,7 +907,7 @@ async fn dial_pooled_stream(
                 }
             }
         }
-        let generation = option.session_pool.generation.load(Ordering::Acquire);
+        let generation = option.session_pool.state().generation.load(Ordering::Acquire);
         Some((generation, route.iter().map(|node| node.instance_id()).collect()))
     };
     let (stream, server, setup): (BoxStream, _, _) = if route.is_empty() {
@@ -1035,7 +1047,7 @@ mod tests {
         let (client, peer) = tokio::io::duplex(capacity);
         let (reader, writer) = tokio::io::split(client);
         let (tx, rx) = mpsc::channel(1);
-        let sequence = pool.upgrade().map_or(0, |pool| pool.next_sequence.fetch_add(1, Ordering::Relaxed));
+        let sequence = pool.upgrade().map_or(0, |pool| pool.state().next_sequence.fetch_add(1, Ordering::Relaxed));
         let session = Arc::new(Session::new(tx, Box::default(), sequence, None));
         let worker = tokio::spawn(run_session(reader, writer, rx, session.clone(), pool, Vec::new()));
         (session, peer, worker)
@@ -1058,13 +1070,13 @@ mod tests {
         tokio::task::yield_now().await;
         older_worker.await.unwrap();
         assert!(older.is_closed());
-        assert_eq!(pool.idle.lock().unwrap().len(), 1);
-        assert!(pool.ticker.lock().unwrap().is_none());
+        assert_eq!(pool.state().idle.lock().unwrap().len(), 1);
+        assert!(pool.state().ticker.lock().unwrap().is_none());
 
         drop(newer_peer);
         newer_worker.await.unwrap();
         assert!(newer.is_closed());
-        assert!(pool.idle.lock().unwrap().is_empty());
+        assert!(pool.state().idle.lock().unwrap().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1093,6 +1105,9 @@ mod tests {
         let crate::proxies::Protocol::Anytls(option) = &config.proxies[0].protocol else {
             panic!("expected AnyTLS outbound");
         };
+        assert!(option.session_pool.take(&[]).is_none());
+        option.session_pool.invalidate();
+        assert!(option.session_pool.state.get().is_none());
         let (writes, mut commands) = mpsc::channel(1);
         let stale = Arc::new(Session::new(writes, Box::default(), 0, None));
         stale.next_sid.store(1, Ordering::Relaxed);
@@ -1116,7 +1131,7 @@ mod tests {
         }).await.expect("fresh connection after the reused open fails");
         assert!(matches!(result, Err(DialError::Handshake { protocol: "anytls tls", .. })));
         assert!(stale.is_closed());
-        assert!(option.session_pool.idle.lock().unwrap().is_empty());
+        assert!(option.session_pool.state().idle.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

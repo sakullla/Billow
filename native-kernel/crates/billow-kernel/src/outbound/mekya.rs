@@ -446,7 +446,7 @@ pub(super) async fn connect(
     timeout: Duration,
 ) -> io::Result<(BoxStream, SocketAddr)> {
     let uri = uri_for(&options.url, &outbound.server, outbound.port)?;
-    let mut settings = outbound.tls_settings.clone();
+    let mut settings = outbound.tls_settings.as_ref().clone();
     if outbound.tls && settings.alpn.is_empty() {
         settings.alpn = vec!["h2".to_owned(), "http/1.1".to_owned()];
     }

@@ -369,6 +369,12 @@ sniffer:
         assert_eq!(inverted, negated);
         tunnel.stop();
     }
+    // Use a readable local bundle to exercise the missing-category error offline.
+    std::fs::write(
+        dir.join("GeoSite.dat"),
+        b"\x0a\x1b\x0a\x07fixture\x12\x10\x08\x03\x12\x0cfixture.test",
+    )
+    .unwrap();
     for filter in ["unknown@missing", "known/unknown@missing"] {
         let result = Tunnel::start(&config(filter), dir.clone(), TunnelOptions::default(), None);
         let error = result.err().expect("a missing GEOSITE category or tag rejects startup");

@@ -34,7 +34,7 @@ node tool/kernel-performance/benchmark.mjs --collect --rust-013 <runtime-0.1.3> 
 
 回环脚本的延迟加在实际出站字节流，系统 TCP 的拥塞窗口、包丢失和重传仍需在受控网络或网卡上测量。HTTP 流量基线只代表这个协议和入口。真实系统代理与 TUN/VPN、UDP、设备切网、休眠和 App 正常入口的操作时间需另取相应平台证据。生产规则集、真实持续在线及周期资源回收需加实际任务负载。iOS 真机的扩展峰值使用 `Physical Footprint`，复用 [设备验证入口](../ios/verify-device.md) 和 [内存测量场景](../../docs/testing/2026-11-23-ios-rust-extension-memory.md)。
 
-## Reality + Vision 与 AnyTLS 的高延迟对照
+## 加密出站的高延迟对照
 
 在 Linux 上准备同架构 release 二进制，安装 Python 3.11+、iproute2、ethtool 和 OpenSSL。用该平台锁定的 Mihomo 并记录构建来源和校验值。
 
@@ -42,7 +42,9 @@ node tool/kernel-performance/benchmark.mjs --collect --rust-013 <runtime-0.1.3> 
 sudo unshare -n python3 tool/kernel-performance/tls-wan.py <Billow候选> <Rust-0.1.3> <Mihomo> > tls-wan.json
 ```
 
-脚本在独立网络命名空间用 `tc netem` 对节点 TCP 连接的两个方向分别限速到 24 Mbit/s，比较 2 ms RTT、200 ms RTT、叠加单向 20 ms 抖动及 0.2% 随机丢包。短时断流场景在首个响应块到达后双向丢包 1.2 秒。每轮走 HTTP CONNECT 并验证源站 TLS，下载 8 MiB 后按 SHA-256 校验，同时记录并发 1 KiB 请求的首字节耗时、节点转发记录、RSS、CPU 时间和文件描述符。该采集按需执行。
+脚本在独立网络命名空间用 `tc netem` 对节点 TCP 连接的两个方向分别限速到 24 Mbit/s，比较 2 ms RTT、200 ms RTT、叠加单向 20 ms 抖动及 0.2% 随机丢包。短时断流场景在首个载荷块到达后双向丢包 1.2 秒。每轮走 HTTP CONNECT 并验证源站 TLS，传输 8 MiB 后按 SHA-256 校验，同时记录并发 1 KiB 请求的首字节耗时、节点转发记录、RSS、CPU 时间和文件描述符。该采集按需执行。
+
+加上 `--protocols shadowsocks` 可使用 Shadowsocks AES-256-GCM。`--direction upload` 切换到长上传，源站计算已接收数据的摘要并返回给客户端，源站首次读到载荷后触发并发短下载和断流。客户端每次最多写 64 KiB。客户端写完后，测试最多等待 60 秒收取源站确认，并记录源站读取进度及最长块间停顿。`--outage-rounds` 可单独指定断流轮数，默认每种协议、每个内核做一次。
 
 节点连接使用 `127.0.0.2`，源站连接使用 `127.0.0.1`。共用地址的额外压测捕获了 Mihomo 对端环路保护造成的五次握手失败。分开地址后，两侧各 2,400 次请求均通过校验。 [夹具对照数据](evidence/2026-12-05-anytls-reuse-recovery.json)
 
@@ -53,6 +55,32 @@ sudo unshare -n python3 tool/kernel-performance/tls-wan.py <Billow候选> <Rust-
 AnyTLS 复用故障实验只丢弃一条已缓存 TCP 连接双向的包，节点仍能接收新连接。旧 Billow 等到客户端 12 秒超时，旧连接仍在。修复版在 3.01 秒结束受影响的请求并回收旧连接，后续请求通过新连接完成并通过载荷校验。连续六轮资源回收对照中，本地 FIN 修复前有两轮分别耗时 33.99 秒和 35.07 秒，修复后六轮均在 6.71–11.33 秒内清空连接并回到初始文件描述符数。修复后 1,440 个请求有两次在源站 TLS 握手阶段提前结束。 [复用与回收记录](evidence/2026-12-05-anytls-reuse-recovery.json)
 
 带 `--rounds 3 --protocols trojan-reality --profiles local high-rtt` 可复跑 Trojan Reality 对照。200 ms RTT 下两侧各完成 3 次 8 MiB 下载和 24 次短请求，载荷校验全部通过。Billow 与 Mihomo 的下载吞吐中位数分别为 1.681 和 1.687 MiB/s，进程峰值 RSS 分别为 14.37 和 38.83 MiB。 [Trojan Reality 逐轮数据](evidence/2026-12-05-trojan-reality.json)
+
+### 12-05 Shadowsocks 长传输
+
+Linux arm64 上以 Rust 0.1.3 与随包 Mihomo v1.19.34 对照当前候选。HTTP CONNECT 入口下，候选和 Mihomo 分别完成 11/11 次 8 MiB 下载与 88/88 次短请求。0.1.3 的 11 次长请求均到达源站，客户端未收到正文，短请求为 88/88。200 ms RTT 无配置丢包时，候选和 Mihomo 的下载吞吐中位数分别为 1.788 和 1.794 MiB/s。在成功开始下载后施加两次 1.2 秒双向断流，候选恢复后首个成功短请求耗时 0.607–0.613 秒，Mihomo 为 0.607–0.610 秒。0.1.3 在断流触发前已结束长请求。
+
+三个内核各通过 11 次上传与 88 次并发短请求。丢包上传核对采用单独的回执等待窗口，Mihomo 有一轮在客户端写完后，源站继续读取了 15.11 秒才收齐正文。200 ms RTT 无配置丢包时，候选与 Mihomo 的上传吞吐中位数分别为 1.789 与 1.793 MiB/s。叠加丢包的上传吞吐中位数为候选 0.591、0.1.3 为 0.854、Mihomo 为 0.419 MiB/s，三轮的观测范围有重叠，上传吞吐改善仍待验证。200 ms RTT 下并行短请求的首字节 P95，候选下载负载下为 1.675 秒，Mihomo 为 1.478 秒。 [逐轮数据与校验值](evidence/2026-12-05-shadowsocks-wan.json)
+
+另通过 Linux 实际 TUN 设备，以两端独立命名空间的 veth 施加 200 ms RTT。路由表、TUN 接口收发计数及 Mihomo 对端转发记录均确认该路径。无丢包下载和短时断流下载各跑一次，候选与 Mihomo 都通过 8 MiB 校验，0.1.3 两次均未收到正文。断流上传各跑一次，三个内核的源站都收到完整 8 MiB，候选与 Mihomo 的客户端收到正确摘要，0.1.3 客户端在收到确认前断开。三种 TUN 负载下每个内核各 24 次并发短请求均通过。此处断流由 `netem` 施加，真机无线切网另作验收。
+
+#### 短请求分段与加密缓冲
+
+保持 200 ms RTT 和每方向 24 Mbit/s 重跑八组下载，记录本地 TCP 建连、CONNECT 响应、TLS 握手、首个 HTTP 响应及每批短请求开始时的整形队列。改动前候选和 Mihomo 均通过 8 次长下载及 64 次短请求。只取与长下载重叠的样本，首字节 P95 分别为 1.165 和 1.530 秒，范围分别为 0.629–1.697 和 0.707–1.548 秒，前次候选 P95 更高的顺序未稳定复现。Billow 在出站拨号后返回 CONNECT 成功，Mihomo 先回复再拨号。分段用于定位各内核自身的等待，客户端首字节用端到端时间比较。一批较慢的请求开始时，节点回程共享整形队列积压 1,847,080 字节。
+
+Shadowsocks AEAD-2017 将每帧正文直接加密进复用的发送队列，非流式 UDP 也直接在输出缓冲中加密正文。macOS arm64 使用 AES-256-GCM 对内存传输交替测五轮。缓冲预热后封装 64 MiB 的分配和扩容次数从 40,960 次降为 0；5,000 条每条写入 1 KiB 的短连接从 220,000 次降为 105,000 次；50,000 个 1 KiB 数据报从 1,000,000 次降为 900,000 次。这项计数只覆盖编解码及缓冲路径。
+
+以改动前的同版 Billow 和 Mihomo 交替对照，三个内核各完成十一轮 200 ms RTT 下载、四轮高 RTT 或叠加丢包上传，以及一轮 240 Mbit/s 下的 64 MiB 上传，全部通过源站或客户端摘要核对及并发短请求校验。八轮复测中，下载吞吐中位数分别为候选 1.751、改动前 1.776、Mihomo 1.776 MiB/s。候选与改动前的下载并行短请求首字节 P95 在三轮试采中分别为 1.608 和 0.965 秒，在八轮复测中分别为 1.342 和 1.535 秒。尾延迟的排序随轮次变化，丢包上传吞吐的观测范围也有重叠。 [分配计数、分段时延与真实对端对照](evidence/2026-12-05-shadowsocks-send-queue.json)
+
+### 12-05 双栈直连 DNS 回退
+
+本地 DNS 对可用地址族延迟 240 ms，超过配置的 100 ms `ipv6-timeout`。内置 `DIRECT` 和命名直连各发一次 HTTP CONNECT，再核对对端回显。macOS arm64 上较早解析出的地址拒绝连接。Rust 0.1.19 发布包的四次请求均在约 104–105 ms 返回 502。候选和 Mihomo v1.19.34 均完成四次转发，分别耗时 251–253 ms 和 248–256 ms。较早返回的 IPv4 地址可用而 AAAA 延迟 1 秒时，候选的两次请求在 103–104 ms 完成。另有集成用例把可用地址推迟到原拨号期限之后，确认请求返回 502。 [逐次 DNS 查询、转发结果和二进制哈希](evidence/2026-12-05-direct-dns-fallback.json)
+
+Linux arm64 在隔离网络命名空间丢弃较早地址的 SYN。按 `rust-v0.1.19` 构建的基线四次均触及客户端 3 秒等待上限。候选四次均完成回显，耗时 243–248 ms。Mihomo 在 IPv4 答案迟到时两次均成功，在 IPv6 答案迟到时两次均触及等待上限。较早返回的 IPv4 地址可用时，三方均在 103–110 ms 内完成。 [Linux 逐次结果](evidence/2026-12-05-direct-dns-fallback.json)
+
+现有 iOS 隧道回归用 40 ms 的 `ipv6-timeout` 和延迟 220 ms 的可用 AAAA，覆盖 Fake-IP 恢复域名、HTTP 嗅探改写和显式 IP。规则先在主 DNS 解析 IPv4，出站再通过专用 DNS 获得可用的 IPv6。三个请求均核对双向载荷，显式 IP 分支同时核对 DNS 计数未增加。 [隧道回归](../../native-kernel/crates/billow-kernel/tests/ios_tunnel.rs)
+
+同一回归在 `rust-v0.1.19` 内核上等不到 IPv6 对端，候选的 40 项隧道测试全部通过。使用 QUIC 对端和 Country.mmdb 运行 macOS 上的 T22 DNS 对照，192 项均与 Mihomo 一致。 [DNS 对照结果](evidence/2026-12-05-direct-dns-fallback.json)
 
 ## Windows x64 实测基线
 

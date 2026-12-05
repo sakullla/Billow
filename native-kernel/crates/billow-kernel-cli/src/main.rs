@@ -458,8 +458,8 @@ fn start(
     options: &billow_kernel::KernelOptions,
     limits: Limits,
 ) -> Result<(Kernel, Vec<String>), String> {
-    let (mut kernel, warnings) = Kernel::start_with_options(
-        &loaded,
+    let (mut kernel, warnings) = Kernel::start_loaded(
+        loaded,
         args.geosite_dir.clone(),
         base_dir.to_path_buf(),
         limits,

@@ -1564,14 +1564,11 @@ fn anytls_session_intervals_match_the_pinned_normalisation() {
 
 #[test]
 fn optional_transport_settings_do_not_size_every_proxy() {
-    use billow_kernel::proxies::{Protocol, VlessOutbound, VmessNetwork, VmessOutbound, WsSettings};
+    use billow_kernel::proxies::{Protocol, VmessNetwork, WsSettings};
     use std::mem::{align_of, size_of};
 
     assert!(size_of::<VmessNetwork>() <= size_of::<WsSettings>() + align_of::<VmessNetwork>());
-    assert!(
-        size_of::<Protocol>()
-            <= size_of::<VlessOutbound>().max(size_of::<VmessOutbound>()) + align_of::<Protocol>()
-    );
+    assert!(size_of::<Protocol>() <= 384, "protocol options are {} bytes", size_of::<Protocol>());
 }
 
 #[test]

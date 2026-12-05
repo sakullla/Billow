@@ -374,7 +374,7 @@ impl GroupRegistry {
             if !seen.insert(name.clone()) {
                 continue;
             }
-            if let Some(&i) = self.inline_index.get(&name) {
+            if let Some(i) = self.inline_position(&name) {
                 let p = &self.inline[i];
                 facts.insert(digest(format_args!("inline {name:?} {p:?}")));
                 if let Some(v) = p.dialer_proxy() {

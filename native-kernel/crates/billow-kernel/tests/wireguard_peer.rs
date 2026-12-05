@@ -386,31 +386,38 @@ async fn multiple_peers_select_by_allowed_ips() {
 /// Real TCP through the userspace L3 stack and the locked wireguard-go device.
 /// The peer's fake TUN runs a minimal TCP responder, so the SYN/SYN-ACK,
 /// data, ACK and echo all cross the real WireGuard transport.
-#[tokio::test(flavor = "multi_thread")]
+#[test]
 #[ignore]
-async fn tcp_round_trip_through_the_locked_peer_and_l3_stack() {
+fn tcp_round_trip_through_the_locked_peer_and_l3_stack() {
     let Some(peer) = start_peer(&client_public_key()) else {
         return skip("tcp_round_trip_through_the_locked_peer_and_l3_stack");
     };
     let outbound = wireguard_outbound(&[(peer.endpoint, &peer.public_key, "10.13.13.1/32")]);
-    let stack = connect_stack(&outbound, Duration::from_secs(3))
-        .await
-        .expect("stack + handshake");
-    let mut stream = stack
-        .dial_tcp(
-            SocketAddr::from(([10, 13, 13, 1], 8080)),
-            Duration::from_secs(3),
-        )
-        .await
-        .expect("tcp connect through wireguard");
-    let payload = b"tcp-through-wireguard";
-    stream.write_all(payload).await.expect("write");
-    let mut echo = vec![0u8; payload.len()];
-    tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut echo))
-        .await
-        .expect("echo within 3s")
-        .expect("read echo");
-    assert_eq!(&echo, payload);
+    for payload in [b"before-runtime-restart", b"after-runtime-restart".as_slice()] {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let retired = runtime.block_on(async {
+            let stack = connect_stack(&outbound, Duration::from_secs(3))
+                .await
+                .expect("stack + handshake");
+            let mut stream = stack
+                .dial_tcp(
+                    SocketAddr::from(([10, 13, 13, 1], 8080)),
+                    Duration::from_secs(3),
+                )
+                .await
+                .expect("tcp connect through wireguard");
+            stream.write_all(payload).await.expect("write");
+            let mut echo = vec![0u8; payload.len()];
+            tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut echo))
+                .await
+                .expect("echo within 3s")
+                .expect("read echo");
+            assert_eq!(&echo, payload);
+            std::sync::Arc::downgrade(&stack)
+        });
+        drop(runtime);
+        assert!(retired.upgrade().is_none(), "stopped runtime retained the WireGuard stack");
+    }
 }
 
 /// One live peer and one dead endpoint: building the stack and using the live

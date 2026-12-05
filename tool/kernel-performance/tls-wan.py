@@ -1,4 +1,4 @@
-"""Compare long TLS-proxied downloads and simultaneous short HTTPS requests.
+"""Compare long TLS-proxied transfers and simultaneous short HTTPS requests.
 
 Run in a fresh Linux network namespace with only lo, for example with
 sudo unshare -n python3 tls-wan.py CURRENT BASELINE MIHOMO > results.json.
@@ -30,6 +30,7 @@ import uuid
 MIB = 1024 * 1024
 BULK = 8 * MIB
 SHORT = 1024
+UPLOAD_RESPONSE_TIMEOUT = 60
 PEER_ADDRESS = "127.0.0.2"
 PASSWORD = "local-anytls"
 VLESS_ID = "9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68"
@@ -73,7 +74,7 @@ def shape(peer, profile):
 
 def counters():
     return [
-        {key: row[key] for key in ("handle", "bytes", "packets", "drops")}
+        {key: row[key] for key in ("handle", "bytes", "packets", "drops", "backlog", "qlen")}
         for row in json.loads(run("tc", "-j", "-s", "qdisc", "show", "dev", "lo"))
         if row["kind"] == "netem"
     ]
@@ -130,6 +131,40 @@ class Origin(BaseHTTPRequestHandler):
         except (ConnectionError, ssl.SSLError):
             pass
 
+    def do_POST(self):
+        size_text, token = self.path.strip("/").split("/")
+        size = int(size_text)
+        upload = self.server.uploads.get(token)
+        if upload is None or self.headers.get("Content-Length") != size_text:
+            self.send_error(400)
+            return
+        self.server.receipts.add(token)
+        received = hashlib.sha256()
+        last = time.monotonic()
+        count = 0
+        gap = 0
+        try:
+            while count < size:
+                block = self.rfile.read(min(65536, size - count))
+                if not block:
+                    return
+                now = time.monotonic()
+                if count == 0:
+                    upload["firstRead"] = now
+                    upload["started"].set()
+                gap = max(gap, now - last)
+                last = now
+                received.update(block)
+                count += len(block)
+                upload.update(receivedBytes=count, lastRead=now, maxBodyReadGapMs=gap * 1000)
+            response = received.hexdigest().encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+        except (ConnectionError, ssl.SSLError):
+            pass
+
     def setup(self):
         self.request = self.server.tls.wrap_socket(self.request, server_side=True)
         self.connection = self.request
@@ -139,40 +174,71 @@ class Origin(BaseHTTPRequestHandler):
         pass
 
 
-def request(origin, context, proxy, size, digest, started=None):
+def request(origin, context, proxy, size, digest, started=None, upload=False):
     token = uuid.uuid4().hex
     address = f"127.0.0.1:{origin.server_port}"
     start = last = time.monotonic()
     count = 0
     received = hashlib.sha256()
     result = {"ttfbMs": None, "maxBodyReadGapMs": None, "status": None, "error": None}
+    if upload:
+        origin.uploads[token] = {"started": started, "receivedBytes": 0}
     try:
         with socket.create_connection(("127.0.0.1", proxy), timeout=12) as raw:
+            result["proxyTcpReadyMs"] = (time.monotonic() - start) * 1000
             raw.sendall(f"CONNECT {address} HTTP/1.1\r\nHost: {address}\r\n\r\n".encode())
             with http.client.HTTPResponse(raw, method="CONNECT") as reply:
                 reply.begin()
                 if reply.status != 200:
                     raise OSError(f"HTTP CONNECT status {reply.status}")
+            result["tunnelReadyMs"] = (time.monotonic() - start) * 1000
             with context.wrap_socket(raw, server_hostname="127.0.0.1") as tls:
-                tls.sendall(f"GET /{size}/{token} HTTP/1.1\r\nHost: {address}\r\n"
-                            "Connection: close\r\n\r\n".encode())
+                result["originTlsReadyMs"] = (time.monotonic() - start) * 1000
+                method = "POST" if upload else "GET"
+                length = f"Content-Length: {size}\r\n" if upload else ""
+                tls.sendall(f"{method} /{size}/{token} HTTP/1.1\r\nHost: {address}\r\n"
+                            f"{length}Connection: close\r\n\r\n".encode())
+                if upload:
+                    payload = memoryview(origin.payload)[:size]
+                    for offset in range(0, size, 65536):
+                        tls.sendall(payload[offset:offset + 65536])
+                    result["uploadWrittenMs"] = (time.monotonic() - start) * 1000
+                    # The proxy can still have queued bytes when the client
+                    # finishes sending. The response waits for the origin hash.
+                    tls.settimeout(UPLOAD_RESPONSE_TIMEOUT)
                 with http.client.HTTPResponse(tls) as response:
                     response.begin()
                     last = time.monotonic()
                     result.update(ttfbMs=(last - start) * 1000, status=response.status)
-                    max_gap = 0
-                    while block := response.read(65536):
-                        now = time.monotonic()
-                        max_gap = max(max_gap, now - last)
-                        last = now
-                        received.update(block)
-                        count += len(block)
-                        if started:
-                            started.set()
-                    result["maxBodyReadGapMs"] = max_gap * 1000
+                    if upload:
+                        result["sha256"] = response.read(64).decode("ascii", errors="replace")
+                    else:
+                        max_gap = 0
+                        while block := response.read(65536):
+                            now = time.monotonic()
+                            max_gap = max(max_gap, now - last)
+                            last = now
+                            received.update(block)
+                            count += len(block)
+                            if started:
+                                started.set()
+                        result["maxBodyReadGapMs"] = max_gap * 1000
     except (OSError, http.client.HTTPException) as exc:
         result["error"] = f"{type(exc).__name__}: {exc}"
-    delivered = received.hexdigest()
+        if not upload and result["status"] == 200 and isinstance(exc, http.client.IncompleteRead):
+            received.update(exc.partial)
+            count += len(exc.partial)
+    if upload:
+        receipt = origin.uploads.pop(token)
+        count = receipt["receivedBytes"]
+        delivered = result.get("sha256")
+        result["maxBodyReadGapMs"] = receipt.get("maxBodyReadGapMs")
+        first = receipt.get("firstRead")
+        result["originFirstReadMs"] = (first - start) * 1000 if first is not None else None
+        last_read = receipt.get("lastRead")
+        result["originLastReadMs"] = (last_read - start) * 1000 if last_read is not None else None
+    else:
+        delivered = received.hexdigest()
     result.update(seconds=time.monotonic() - start, requestedBytes=size, receivedBytes=count,
                   sha256=delivered, originReceived=token in origin.receipts)
     result["verified"] = (result["error"] is None and result["status"] == 200 and size == count
@@ -191,11 +257,12 @@ def resources(pid):
     }
 
 
-def measure(origin, context, mixed_port, profile, digest, pid):
+def measure(origin, context, mixed_port, profile, digest, pid, direction):
     first_body_read = Event()
     initial = resources(pid)
     with ThreadPoolExecutor(max_workers=3) as pool:
-        bulk = pool.submit(request, origin, context, mixed_port, BULK, digest[BULK], first_body_read)
+        bulk = pool.submit(request, origin, context, mixed_port, BULK, digest[BULK],
+                           first_body_read, upload=direction == "upload")
         while not bulk.done() and not first_body_read.wait(0.05):
             pass
         overlap = first_body_read.is_set() and not bulk.done()
@@ -208,7 +275,9 @@ def measure(origin, context, mixed_port, profile, digest, pid):
                 netem(band, PROFILES[profile])
         resumed = time.monotonic()
         short = []
+        short_queues = []
         for _ in range(4):
+            short_queues.append(counters())
             during_bulk = not bulk.done()
             elapsed = time.monotonic() - resumed
             pair = [pool.submit(request, origin, context, mixed_port, SHORT, digest[SHORT])
@@ -223,7 +292,7 @@ def measure(origin, context, mixed_port, profile, digest, pid):
     return {"before": initial, "after": resources(pid), "bulk": bulk_result, "short": short,
             "outageApplied": interrupted,
             "secondsToFirstSuccessAfterRestore": min(recovery) if interrupted and recovery else None,
-            "shapedTraffic": counters()}
+            "shortWaveQueues": short_queues, "shapedTraffic": counters()}
 
 
 def endpoint_configs(peer_ports, cover, certificate, key):
@@ -263,6 +332,13 @@ def endpoint_configs(peer_ports, cover, certificate, key):
         nodes["trojan-reality"] = {"name": "node", "type": "trojan", "server": PEER_ADDRESS, "port": trojan,
                                   "password": PASSWORD, "sni": "cover.test", "client-fingerprint": "chrome",
                                   "reality-opts": client_reality}
+    if "shadowsocks" in peer_ports:
+        shadowsocks = peer_ports["shadowsocks"]
+        cipher = {"cipher": "aes-256-gcm", "password": PASSWORD}
+        listeners.append({"name": "shadowsocks-peer", "type": "shadowsocks", "listen": PEER_ADDRESS,
+                          "port": shadowsocks, **cipher})
+        nodes["shadowsocks"] = {"name": "node", "type": "ss", "server": PEER_ADDRESS,
+                                 "port": shadowsocks, **cipher}
     return listeners, nodes
 
 
@@ -271,17 +347,19 @@ def main():
     for name in ("candidate", "baseline", "mihomo"):
         parser.add_argument(name, type=lambda path: Path(path).resolve(strict=True))
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--outage-rounds", type=int, default=1)
     parser.add_argument("--profiles", nargs="+", choices=PROFILES, default=list(PROFILES))
-    parser.add_argument("--protocols", nargs="+", choices=("reality-vision", "anytls", "trojan-reality"),
+    parser.add_argument("--protocols", nargs="+", choices=("reality-vision", "anytls", "trojan-reality", "shadowsocks"),
                         default=["reality-vision", "anytls"])
+    parser.add_argument("--direction", choices=("download", "upload"), default="download")
     args = parser.parse_args()
     if (sys.platform != "linux"
             or [link["ifname"] for link in json.loads(run("ip", "-j", "link", "show"))] != ["lo"]
             or any(row["kind"] != "noqueue"
                    for row in json.loads(run("tc", "-j", "qdisc", "show", "dev", "lo")))):
         parser.error("use a fresh Linux network namespace with only an unshaped loopback interface")
-    if args.rounds < 1:
-        parser.error("--rounds must be positive")
+    if args.rounds < 1 or args.outage_rounds < 1:
+        parser.error("--rounds and --outage-rounds must be positive")
     run("ip", "link", "set", "dev", "lo", "mtu", "1500", "up")
     # The inbound carrier and the peer's connection to the origin must have
     # different source addresses for Mihomo's loopback detector.
@@ -308,7 +386,7 @@ def main():
         origin.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         origin.tls.minimum_version = ssl.TLSVersion.TLSv1_3
         origin.tls.load_cert_chain(cert, key)
-        origin.payload, origin.receipts = payload, set()
+        origin.payload, origin.receipts, origin.uploads = payload, set(), {}
         context = ssl.create_default_context(cafile=str(cert))
         context.minimum_version = ssl.TLSVersion.TLSv1_3
         thread = Thread(target=origin.serve_forever, daemon=True)
@@ -319,7 +397,7 @@ def main():
             origin.shutdown()
             thread.join()
     print(json.dumps({"platform": platform.platform(), "enginesSha256": identity,
-                      "expectedPayloadSha256": digest, "profiles": PROFILES,
+                      "expectedPayloadSha256": digest, "profiles": PROFILES, "direction": args.direction,
                       "unsupportedByBaseline": unsupported, "samples": rows}, indent=2))
 
 
@@ -340,9 +418,10 @@ def measure_all(args, work, cert, key, origin, context, engines, digest, rows, u
                work, "cover", cover), child(
         [args.mihomo, "-d", peer_home, "-f", peer_config], peer_home, "peer", peer_mixed
     ):
-        for profile, protocol, round_no in itertools.product(args.profiles, args.protocols, range(args.rounds)):
-            if profile == "outage" and round_no:
-                continue
+        cases = ((profile, protocol, round_no)
+                 for profile, protocol in itertools.product(args.profiles, args.protocols)
+                 for round_no in range(args.outage_rounds if profile == "outage" else args.rounds))
+        for profile, protocol, round_no in cases:
             order = [engine for engine in engines if engine != "baseline" or protocol not in unsupported]
             for engine in order[round_no % len(order):] + order[:round_no % len(order)]:
                 if engine == "baseline" and protocol in unsupported:
@@ -359,7 +438,7 @@ def measure_all(args, work, cert, key, origin, context, engines, digest, rows, u
                         with (peer_home / "peer.log").open("rb") as log:
                             log.seek(0, os.SEEK_END)
                             with child(command, home, "client", mixed) as proc:
-                                outcome = measure(origin, context, mixed, profile, digest, proc.pid)
+                                outcome = measure(origin, context, mixed, profile, digest, proc.pid, args.direction)
                             outcome["peerForwardedConnections"] = len(receipt.findall(log.read()))
                 except KernelExited as error:
                     if engine != "baseline" or "[unsupported]" not in str(error):

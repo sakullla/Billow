@@ -1036,7 +1036,7 @@ async fn open_transport(
     }) {
         let mut h2_tls;
         let settings = if matches!(&option.network, VmessNetwork::H2(_)) {
-            h2_tls = option.tls_settings.clone();
+            h2_tls = option.tls_settings.as_ref().clone();
             h2_tls.alpn = vec!["h2".into()];
             &h2_tls
         } else {
@@ -1052,7 +1052,7 @@ async fn open_transport(
         }
         return Ok(stream);
     }
-    let secure = option.tls.then_some(&option.tls_settings);
+    let secure = option.tls.then_some(option.tls_settings.as_ref());
     let security = ClientSecurity::new(secure, option.reality.as_ref()).with_camouflage(&option.security);
     match &option.network {
         VmessNetwork::Grpc(settings) => {

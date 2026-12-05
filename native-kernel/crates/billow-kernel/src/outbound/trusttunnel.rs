@@ -43,7 +43,7 @@ async fn open(
     user_agent: &str,
     tls: &ClientTls,
 ) -> Result<H2Tunnel, DialError> {
-    let mut settings = option.tls_settings.clone();
+    let mut settings = option.tls_settings.as_ref().clone();
     if settings.alpn.is_empty() {
         settings.alpn = vec!["h2".to_string()];
     }

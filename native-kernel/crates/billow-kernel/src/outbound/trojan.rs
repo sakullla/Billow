@@ -173,11 +173,11 @@ pub async fn wrap_security(
         )),
         TlsSecurity::Restls(security) => {
             let settings = if matches!(option.network, TrojanNetwork::Ws(_)) {
-                let mut settings = option.tls_settings.clone();
+                let mut settings = option.tls_settings.as_ref().clone();
                 settings.alpn = vec!["http/1.1".into()];
                 std::borrow::Cow::Owned(settings)
             } else {
-                std::borrow::Cow::Borrowed(&option.tls_settings)
+                std::borrow::Cow::Borrowed(option.tls_settings.as_ref())
             };
             Box::pin(super::restls::connect(
                 stream, &option.server, &settings, tls,

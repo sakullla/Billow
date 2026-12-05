@@ -1267,6 +1267,7 @@ pub struct Config {
 }
 
 pub(crate) mod extra_inbound;
+pub(crate) mod packet;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InboundAdmission {
@@ -1849,11 +1850,29 @@ pub(crate) fn parse_config_document(bytes: &[u8]) -> Result<serde_yaml::Value, S
 }
 
 fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedConfig, ConfigError> {
-    let mut raw: serde_yaml::Value = {
-        let bytes = crate::age_config::decrypt_armored(yaml.as_bytes(), None)
-            .map_err(|error| ConfigError::Invalid(format!("{path}: {error}")))?;
-        parse_config_document(&bytes).map_err(|e| ConfigError::Invalid(format!("{path}: {e}")))?
-    };
+    let bytes = crate::age_config::decrypt_armored(yaml.as_bytes(), None)
+        .map_err(|error| ConfigError::Invalid(format!("{path}: {error}")))?;
+    let digest = format!("sha256:{}", hex_digest(yaml.as_bytes()));
+    let invalid = |error| ConfigError::Invalid(format!("{path}: {error}"));
+    if let Some(packet) = packet::PacketDocument::parse(&bytes).map_err(|error| invalid(error.to_string()))? {
+        // A root merge can supply proxies as well as other fields. The normal
+        // merge pass owns the entire document for that case.
+        if !packet.fields.contains_key("<<") {
+            return compile_config(serde_yaml::Value::Mapping(packet.fields), packet.proxies.as_deref(), digest, path, importing);
+        }
+    }
+    let raw = parse_config_document(&bytes).map_err(invalid)?;
+    drop(bytes);
+    compile_config(raw, None, digest, path, importing)
+}
+
+fn compile_config(
+    mut raw: serde_yaml::Value,
+    packet_proxies: Option<&serde_json::value::RawValue>,
+    digest: String,
+    path: &str,
+    importing: bool,
+) -> Result<LoadedConfig, ConfigError> {
     raw.apply_merge().map_err(|e| ConfigError::Invalid(format!("{path}: {e}")))?;
     let mapping = match raw {
         serde_yaml::Value::Mapping(m) => m,
@@ -1864,7 +1883,6 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
             )))
         }
     };
-    let digest = format!("sha256:{}", hex_digest(yaml.as_bytes()));
     let mut warnings = Vec::new();
 
     let mut rules_value = None;
@@ -2178,10 +2196,11 @@ fn load_config_impl(yaml: &str, path: &str, importing: bool) -> Result<LoadedCon
         }
     }
 
-    let proxies = match proxies_value {
-        None => Vec::new(),
-        Some(value) if importing => crate::proxies::parse_imported_proxy_entries(value)?,
-        Some(value) => crate::proxies::parse_proxy_entries(value)?,
+    let proxies = match (packet_proxies, proxies_value) {
+        (Some(raw), _) => crate::proxies::parse_packet_proxy_entries(raw, importing, path)?,
+        (None, None) => Vec::new(),
+        (None, Some(value)) if importing => crate::proxies::parse_imported_proxy_entries(value)?,
+        (None, Some(value)) => crate::proxies::parse_proxy_entries(value)?,
     };
     let proxy_providers = match proxy_providers_value {
         None => Vec::new(),

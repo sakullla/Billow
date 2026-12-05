@@ -935,9 +935,10 @@ mod tests {
         use crate::config::{load_profile_config, parse_config_document, PACKET_CONFIG_JSON};
 
         let home = stage_dir("compact");
-        let document = r#"{"mixed-port":17890,"tun":{"enable":true},"dns":{"enable":true,"enhanced-mode":"fake-ip"},"proxies":[{"name":"s 🌊","type":"ss","server":"example.com","port":443,"cipher":"aes-128-gcm","password":"000001"}],"meta":[1.2345678901234567,18446744073709551615],"rules":["MATCH,s 🌊"]}"#;
+        let document = r#"{"mixed-port":17890,"tun":{"enable":true},"dns":{"enable":true,"enhanced-mode":"fake-ip"},"proxies":[ {"name":"s 🌊","<<":{"type":"ss","server":"example.com","port":443,"cipher":"aes-128-gcm","password":"000001"}}, {"name":"unknown","type":"unavailable-example"} ],"meta":[1.2345678901234567,18446744073709551615],"rules":["MATCH,s 🌊"]}"#;
         let staged = stage_apple_config(&home, &format!("{PACKET_CONFIG_JSON}{document}\n")).unwrap();
         assert!(staged.yaml.starts_with(PACKET_CONFIG_JSON));
+        assert!(staged.yaml.contains(r#""proxies":[ {"name":"s 🌊","<<":"#));
         assert_eq!(std::fs::read_to_string(&staged.path).unwrap(), staged.yaml);
         let value = parse_config_document(staged.yaml.as_bytes()).unwrap();
         let mut expected: serde_yaml::Value = serde_yaml::from_str(document).unwrap();
@@ -945,9 +946,50 @@ mod tests {
         expected["profile"]["store-fake-ip"] = serde_yaml::Value::Bool(true);
         assert_eq!(value, expected);
         let loaded = load_profile_config(&staged.yaml, "config.rust.yaml").unwrap();
-        assert_eq!(loaded.config.proxies[0].name, "s 🌊");
+        let yaml = serde_yaml::to_string(&expected).unwrap();
+        let reference = load_profile_config(&yaml, "config.yaml").unwrap();
+        assert_eq!(loaded.config.proxies, reference.config.proxies);
         assert!(loaded.config.profile.store_fake_ip);
+
+        let inherited = r#"{"<<":{"proxies":[{"name":"inherited","type":"direct"}]},"rules":["MATCH,inherited"]}"#;
+        let loaded = load_profile_config(&format!("{PACKET_CONFIG_JSON}{inherited}"), "config.rust.yaml").unwrap();
+        assert_eq!(loaded.config.proxies[0].name, "inherited");
+
+        for (invalid, diagnostic) in [
+            (r#"{"proxies":[],"proxies":[]}"#, "duplicate entry"),
+            (r#"{"proxies":[{"name":"a","name":"b","type":"direct"}]}"#, "duplicate entry"),
+            (r#"{"proxies":[{"name":"a","type":"direct"},{"name":"a","type":"direct"}]}"#, "duplicate proxy name"),
+        ] {
+            let error = load_profile_config(&format!("{PACKET_CONFIG_JSON}{invalid}"), "config.rust.yaml").unwrap_err();
+            assert!(error.to_string().contains(diagnostic), "{error}");
+        }
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn legacy_staging_compacts_proxy_lists_and_preserves_yaml_aliases() {
+        use crate::config::{PACKET_CONFIG_JSON, load_config, parse_config_document};
+
+        let home = stage_dir("legacy-node-list");
+        for yaml in [
+            "mixed-port: 0\r\nproxies:\r\n- name: 西 Ω\r\n  type: direct\r\n- {name: '0123', type: direct}\r\nrules: ['MATCH,西 Ω']\r\n",
+            "{proxies: [{name: '🌊', type: direct}], rules: ['MATCH,🌊']}\n",
+            "  proxies:\n    - name: example\n      type: direct\n  rules: ['MATCH,example']\n",
+        ] {
+            let staged = stage_apple_config(&home, yaml).unwrap();
+            assert!(staged.yaml.starts_with(PACKET_CONFIG_JSON), "{yaml}");
+            assert_eq!(parse_config_document(staged.yaml.as_bytes()).unwrap(), parse_config_document(yaml.as_bytes()).unwrap());
+            let actual = load_config(&staged.yaml, "staged.yaml").unwrap().config;
+            let expected = load_config(yaml, "source.yaml").unwrap().config;
+            assert_eq!(actual.proxies, expected.proxies);
+            assert_eq!(actual.rules, expected.rules);
+        }
+
+        let alias = "base: &node {type: direct}\nproxies:\n  - {name: inherited, <<: *node}\nrules: ['MATCH,inherited']\n";
+        let staged = stage_apple_config(&home, alias).unwrap();
+        assert!(!staged.yaml.starts_with(PACKET_CONFIG_JSON));
+        assert_eq!(load_config(&staged.yaml, "staged.yaml").unwrap().config.proxies[0].name, "inherited");
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[test]
@@ -1010,7 +1052,12 @@ mod tests {
         assert!(cache.starts_with(".billow-http-provider-caches"));
         assert_eq!(std::fs::read(home.join(cache)).unwrap(), b"proxies: []\n");
         std::fs::write(home.join(cache), b"updated cache").unwrap();
-        stage_apple_config(&home, &yaml).unwrap();
+        let with_nodes = format!("{yaml}proxies: [{{name: fixture, type: direct}}]\n");
+        let staged = stage_apple_config(&home, &with_nodes).unwrap();
+        assert!(staged.yaml.starts_with(crate::config::PACKET_CONFIG_JSON));
+        let staged = crate::config::parse_config_document(staged.yaml.as_bytes()).unwrap();
+        assert_eq!(staged["rule-providers"], value["rule-providers"]);
+        assert_eq!(staged["proxy-providers"], value["proxy-providers"]);
         assert_eq!(std::fs::read(home.join(cache)).unwrap(), b"updated cache");
         assert_eq!(std::fs::read(home.join("seed.yaml")).unwrap(), b"proxies: []\n");
         let _ = std::fs::remove_dir_all(&root);

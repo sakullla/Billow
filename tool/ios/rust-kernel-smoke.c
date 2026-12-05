@@ -113,21 +113,30 @@ static size_t build_udp(uint8_t *out, const uint8_t dst[4], uint16_t src_port,
     return total;
 }
 
-static char *write_config(const char *dir, uint16_t mixed_port, uint16_t anytls_port) {
+static int write_config(const char *dir, uint16_t mixed_port, uint16_t anytls_port,
+                        int disable_ipv6, int duplicate_nodes) {
     char path[1024];
     snprintf(path, sizeof(path), "%s/config.yaml", dir);
     FILE *file = fopen(path, "w");
     if (file == NULL) {
-        return NULL;
+        return 0;
     }
-    fprintf(file, "mixed-port: %u\n", mixed_port);
-    if (anytls_port != 0) {
-        fprintf(file, "proxies:\n  - {name: smoke-peer, type: anytls, server: 127.0.0.1, port: %u, udp: true, password: ios-smoke-peer, skip-cert-verify: true}\nrules: ['MATCH,smoke-peer']\n", anytls_port);
+    fprintf(file, "# Billow packet configuration JSON v1\n{\"mixed-port\":%u,", mixed_port);
+    if (disable_ipv6) {
+        fputs("\"ipv6\":false,", file);
+    }
+    if (duplicate_nodes) {
+        fputs("\"proxies\":[{\"name\":\"duplicate\",\"type\":\"direct\"},"
+              "{\"name\":\"duplicate\",\"type\":\"direct\"}],\"rules\":[\"MATCH,DIRECT\"]", file);
+    } else if (anytls_port != 0) {
+        fprintf(file, "\"proxies\":[{\"name\":\"smoke-peer\",\"type\":\"anytls\",\"server\":\"127.0.0.1\",\"port\":%u,"
+                      "\"udp\":true,\"password\":\"ios-smoke-peer\",\"skip-cert-verify\":true}],\"rules\":[\"MATCH,smoke-peer\"]", anytls_port);
     } else {
-        fprintf(file, "rules: ['MATCH,DIRECT']\n");
+        fputs("\"rules\":[\"MATCH,DIRECT\"]", file);
     }
-    fclose(file);
-    return strdup(path);
+    fputs("}\n", file);
+    int written = !ferror(file);
+    return fclose(file) == 0 && written;
 }
 
 int main(int argc, char **argv) {
@@ -188,7 +197,7 @@ int main(int argc, char **argv) {
         close(probe_fd);
     }
     uint16_t anytls_port = argc > 2 ? (uint16_t)atoi(argv[2]) : 0;
-    CHECK(write_config(dir, mixed_port, anytls_port) != NULL, "config.yaml written");
+    CHECK(write_config(dir, mixed_port, anytls_port, 0, 0), "config.yaml written");
 
     rust_tunnel_port_t port;
     port.start = NULL;
@@ -210,9 +219,9 @@ int main(int argc, char **argv) {
 
     CHECK(billow_ios_vpn_ipv6_enabled() == 1, "IPv6 is enabled by default");
     uint16_t echo_port = argc > 1 ? (uint16_t)atoi(argv[1]) : 0;
+    uint8_t packet[256];
+    uint8_t target[4] = {127, 0, 0, 1};
     if (echo_port != 0) {
-        uint8_t packet[256];
-        uint8_t target[4] = {127, 0, 0, 1};
         size_t packet_length = build_udp(packet, target, 51000, echo_port,
                                          (const uint8_t *)"billow-tunnel", 13);
         emitted = 0;
@@ -254,14 +263,7 @@ int main(int argc, char **argv) {
         free(stats);
     }
 
-    char config_path[1024];
-    snprintf(config_path, sizeof(config_path), "%s/config.yaml", dir);
-    FILE *config = fopen(config_path, "a");
-    CHECK(config != NULL, "can update the IPv6 setting");
-    if (config != NULL) {
-        fputs("ipv6: false\n", config);
-        fclose(config);
-    }
+    CHECK(write_config(dir, mixed_port, anytls_port, 1, 0), "can update the IPv6 setting");
     rc = billow_ios_vpn_reload(&error);
     CHECK(rc == 0, "reload succeeds");
     CHECK(billow_ios_vpn_ipv6_enabled() == 0, "the provider sees the reloaded IPv6 setting");
@@ -269,6 +271,31 @@ int main(int argc, char **argv) {
         printf("reload error: %s\n", error);
         billow_ios_vpn_free_error(error);
         error = NULL;
+    }
+
+    int invalid_written = write_config(dir, mixed_port, anytls_port, 0, 1);
+    CHECK(invalid_written, "can write an invalid replacement");
+    if (invalid_written) {
+        rc = billow_ios_vpn_reload(&error);
+        CHECK(rc != 0 && error != NULL && strstr(error, "duplicate proxy name") != NULL,
+              "replacement with duplicate nodes is rejected");
+        billow_ios_vpn_free_error(error);
+        error = NULL;
+        CHECK(billow_ios_vpn_ipv6_enabled() == 0, "invalid replacement preserves IPv6 policy");
+        char current[2048];
+        int written = billow_ios_vpn_stats(current, sizeof(current));
+        CHECK(written > 0 && written < sizeof(current) &&
+                  strstr(current, "\"generation\":1") != NULL,
+              "invalid replacement preserves the running generation");
+        CHECK(write_config(dir, mixed_port, anytls_port, 1, 0), "can restore the valid configuration file");
+        if (echo_port != 0) {
+            size_t packet_length = build_udp(packet, target, 51000, echo_port, (const uint8_t *)"kept", 4);
+            emitted = 0;
+            CHECK(billow_ios_vpn_write(packet, (uint32_t)packet_length) == 0, "packet accepted after rejected reload");
+            for (int attempt = 0; attempt < 200 && emitted == 0; attempt++) { usleep(10000); }
+            CHECK(emitted > 0 && last_length == 32 && memcmp(last_packet + 28, "kept", 4) == 0,
+                  "the retained configuration still routes UDP");
+        }
     }
 
     billow_ios_vpn_stop();

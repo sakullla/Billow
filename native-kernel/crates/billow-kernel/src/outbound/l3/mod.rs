@@ -9,7 +9,7 @@
 //!
 //! * one stack per proxy-configuration fingerprint, kept in a strong registry
 //!   ([`lookup`], [`publish`], [`forget`]) capped at [`MAX_STACKS`]; idle
-//!   stacks are reaped after 60 s and stop/reload can call [`forget`];
+//!   stacks retire after 60 s or when their runtime stops;
 //! * `smoltcp` owns the TCP state machine; the module never reimplements RFC
 //!   793;
 //! * the carrier is swappable: it pushes received IP packets with
@@ -27,6 +27,7 @@
 mod device;
 mod stack;
 
+pub(crate) use stack::{forget_wireguard, lookup_wireguard, publish_wireguard};
 pub use device::{
     MemDevice, RX_QUEUE_PACKETS, TX_QUEUE_PACKETS,
 };

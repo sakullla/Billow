@@ -302,7 +302,7 @@ fn openvpn_option(yaml: &str) -> billow_kernel::proxies::OpenVpnOutbound {
         .find(|proxy| proxy.name == "ov")
         .expect("proxy");
     match &proxy.protocol {
-        Protocol::OpenVpn(option) => option.clone(),
+        Protocol::OpenVpn(option) => option.as_ref().clone(),
         other => panic!("unexpected protocol: {other:?}"),
     }
 }
@@ -430,9 +430,9 @@ fn no_common_data_cipher_is_a_named_failure() {
 /// from PUSH_REPLY and opens a UDP socket. `--dev null` discards every IP
 /// packet, so this is a wiring/lifecycle check, not an end-to-end datapath
 /// proof; that limitation is recorded in the task evidence.
-#[tokio::test(flavor = "multi_thread")]
+#[test]
 #[ignore]
-async fn connect_stack_uses_the_pushed_ifconfig() {
+fn connect_stack_uses_the_pushed_ifconfig() {
     if skip("connect_stack_uses_the_pushed_ifconfig") {
         return;
     }
@@ -442,18 +442,28 @@ async fn connect_stack_uses_the_pushed_ifconfig() {
     let key = std::fs::read_to_string(server.dir.join("client.key")).unwrap();
     let yaml = config_yaml(&server, &ca, Some(&cert), Some(&key));
     let option = openvpn_option(&yaml);
-    let stack = billow_kernel::outbound::openvpn::connect_stack(&option, Duration::from_secs(15))
-        .await
-        .expect("openvpn stack");
-    assert!(
-        stack.ipv4().is_some() || stack.ipv6().is_some(),
-        "PUSH_REPLY must provide a local address"
-    );
-    let socket = stack.udp_socket().expect("udp socket");
-    let remote = std::net::SocketAddr::from(([10, 8, 0, 1], 53));
-    // The server is `--dev null`: the datagram is discarded, but it must leave
-    // the stack without an error.
-    socket.send(remote, b"wiring").await.expect("send");
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let retired = runtime.block_on(async {
+        let stack = billow_kernel::outbound::openvpn::connect_stack(&option, Duration::from_secs(15))
+            .await
+            .expect("openvpn stack");
+        assert!(
+            stack.ipv4().is_some() || stack.ipv6().is_some(),
+            "PUSH_REPLY must provide a local address"
+        );
+        let socket = stack.udp_socket().expect("udp socket");
+        let remote = std::net::SocketAddr::from(([10, 8, 0, 1], 53));
+        // The server is `--dev null`: the datagram is discarded, but it must leave
+        // the stack without an error.
+        socket.send(remote, b"wiring").await.expect("send");
+        std::sync::Arc::downgrade(&stack)
+    });
+    drop(runtime);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while retired.upgrade().is_some() {
+        assert!(Instant::now() < deadline, "OpenVPN data thread retained a stopped stack");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 

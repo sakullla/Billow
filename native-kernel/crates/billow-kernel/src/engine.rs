@@ -1022,6 +1022,13 @@ impl ControlCore {
     /// `PUT /configs` implementation: build first, then swap.
     pub fn reload(self: &Arc<Self>, yaml: &str) -> Result<Vec<String>, StartError> {
         let loaded = crate::config::load_profile_config(yaml, "<reload>")?;
+        self.reload_loaded(loaded)
+    }
+
+    pub(crate) fn reload_loaded(
+        self: &Arc<Self>,
+        loaded: LoadedConfig,
+    ) -> Result<Vec<String>, StartError> {
         let warnings = loaded.warnings.clone();
         let next = self.build_reload(loaded)?;
         self.install_reload(next)?;
@@ -1045,7 +1052,8 @@ impl Kernel {
             .filter(|parent| !parent.as_os_str().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
-        Kernel::start_with_dir(&loaded, geodata_dir, base_dir, limits)
+        drop(yaml);
+        Kernel::start_loaded(loaded, geodata_dir, base_dir, limits, &KernelOptions::default())
     }
 
     /// Start from YAML text (embedding hosts such as the iOS extension use this entry).
@@ -1056,7 +1064,7 @@ impl Kernel {
     ) -> Result<(Kernel, Vec<String>), StartError> {
         let loaded = crate::config::load_profile_config(yaml, "<inline>")?;
         let base_dir = geodata_dir.clone().unwrap_or_else(|| PathBuf::from("."));
-        Kernel::start_with_dir(&loaded, geodata_dir, base_dir, limits)
+        Kernel::start_loaded(loaded, geodata_dir, base_dir, limits, &KernelOptions::default())
     }
 
     /// Start from a [`LoadedConfig`]; returns warnings so hosts can surface them.
@@ -1109,6 +1117,17 @@ impl Kernel {
         limits: Limits,
         options: &KernelOptions,
     ) -> Result<(Kernel, Vec<String>), StartError> {
+        Self::start_loaded(loaded.clone(), geodata_dir, base_dir, limits, options)
+    }
+
+    /// Start with a configuration the caller can transfer to the runtime.
+    pub fn start_loaded(
+        loaded: LoadedConfig,
+        geodata_dir: Option<PathBuf>,
+        base_dir: PathBuf,
+        limits: Limits,
+        options: &KernelOptions,
+    ) -> Result<(Kernel, Vec<String>), StartError> {
         let supervisor_runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("billow-kernel")
@@ -1118,8 +1137,8 @@ impl Kernel {
         let runtime_handle = supervisor_runtime.handle().clone();
         let (scheduler_stop, scheduler_rx) = watch::channel(false);
         let built = build_runtime(
-            Arc::new(loaded.config.clone()),
-            loaded.warnings.clone(),
+            Arc::new(loaded.config),
+            loaded.warnings,
             &geodata_dir,
             &base_dir,
             limits,
@@ -2442,21 +2461,21 @@ pub(crate) async fn direct_stream(
     port: u16,
 ) -> Result<TcpStream, DialError> {
     let ipv6 = context.runtime.groups.ipv6.enabled();
+    let options = Default::default();
+    let Some(ip) = ip.or_else(|| host.parse::<IpAddr>().ok()) else {
+        return outbound::connect_direct_host(
+            host, port, &options, Some(&context.runtime.hosts), context.runtime.dns.as_deref(),
+            ipv6, outbound::TcpDestination::Client,
+        ).await;
+    };
     let candidates = outbound::with_direct_stage(DirectStage::Resolve, async {
-        let mut addrs = if let Some(ip) = ip.or_else(|| host.parse::<IpAddr>().ok()) {
-            vec![SocketAddr::new(ip.to_canonical(), port)]
-        } else {
-            outbound::resolve_direct_addresses(
-                host, port, IpVersion::Dual, Some(&context.runtime.hosts),
-                context.runtime.dns.as_deref(), ipv6,
-            ).await?
-        };
+        let mut addrs = vec![SocketAddr::new(ip.to_canonical(), port)];
         if !ipv6 {
             outbound::retain_ipv4(&mut addrs, host)?;
         }
         Ok::<_, DialError>(addrs)
     }).await?;
-    outbound::with_direct_stage(DirectStage::Connect, outbound::connect_bound_candidates(candidates, &Default::default()))
+    outbound::with_direct_stage(DirectStage::Connect, outbound::connect_bound_candidates(candidates, &options))
         .await
 }
 

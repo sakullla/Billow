@@ -65,14 +65,15 @@ impl Aead {
         Self::RingAes(Box::new(ring_aead::LessSafeKey::new(key)))
     }
 
-    /// Seal `buffer` in place under `nonce` with no associated data (Mihomo's
-    /// writer seals `length || payload` as the plaintext of one record).
-    fn seal(&self, nonce: &[u8], buffer: &mut Vec<u8>) -> Result<(), io::Error> {
+    /// Seal one record in place and return its tag separately so the stream
+    /// writer can encrypt directly into its existing output queue.
+    fn seal_detached(&self, nonce: &[u8], buffer: &mut [u8]) -> Result<[u8; TAG_LEN], io::Error> {
         let aad: &[u8] = &[];
         let failed = || io::Error::other("shadowsocks seal failed");
         let tag = match self {
             Aead::RingAes(key) => return key
-                .seal_in_place_append_tag(ring_nonce(nonce), ring_aead::Aad::empty(), buffer)
+                .seal_in_place_separate_tag(ring_nonce(nonce), ring_aead::Aad::empty(), buffer)
+                .map(|tag| tag.as_ref().try_into().expect("AEAD tag length"))
                 .map_err(|_| failed()),
             Aead::Aes192(c) => c
                 .encrypt_in_place_detached(GenericArray::from_slice(nonce), aad, buffer)
@@ -84,8 +85,7 @@ impl Aead {
                 .encrypt_in_place_detached(GenericArray::from_slice(nonce), aad, buffer)
                 .map_err(|_| failed())?,
         };
-        buffer.extend_from_slice(&tag);
-        Ok(())
+        Ok(tag.into())
     }
 
     fn open(&self, nonce: &[u8], buffer: &mut Vec<u8>) -> Result<(), io::Error> {
@@ -157,11 +157,13 @@ fn session_aead(cipher: SsCipher, password: &str, salt: &[u8]) -> Aead {
 fn seal_datagram(cipher: SsCipher, password: &str, plaintext: &[u8]) -> Vec<u8> {
     let salt = random_bytes(cipher.key_len());
     let aead = session_aead(cipher, password, &salt);
+    let salt_len = salt.len();
     let mut out = salt;
-    let mut body = plaintext.to_vec();
+    out.reserve(plaintext.len() + TAG_LEN);
+    out.extend_from_slice(plaintext);
     let nonce = vec![0u8; cipher.nonce_len()];
-    aead.seal(&nonce, &mut body).expect("datagram seal");
-    out.extend_from_slice(&body);
+    let tag = aead.seal_detached(&nonce, &mut out[salt_len..]).expect("datagram seal");
+    out.extend_from_slice(&tag);
     out
 }
 
@@ -239,29 +241,29 @@ enum ReadState {
 impl<S> SsStream<S> {
     /// Seal one chunk: `AEAD(u16-BE length)` and `AEAD(payload)` under
     /// consecutive nonces, as Mihomo's `shadowaead.Writer.Write` writes it.
-    fn seal_chunk(&mut self, payload: &[u8]) -> Vec<u8> {
+    fn queue_chunk(&mut self, payload: &[u8]) {
         debug_assert!(payload.len() <= MAX_PAYLOAD);
-        let mut out = Vec::with_capacity(2 + TAG_LEN + payload.len() + TAG_LEN);
-        let mut length = (payload.len() as u16).to_be_bytes().to_vec();
-        self.write_aead
-            .seal(&self.write_nonce, &mut length)
+        self.write_buf.reserve(SEALED_LENGTH + payload.len() + TAG_LEN);
+        let mut length = (payload.len() as u16).to_be_bytes();
+        let length_tag = self.write_aead
+            .seal_detached(&self.write_nonce, &mut length)
             .expect("seal length record");
         increment(&mut self.write_nonce);
-        out.extend_from_slice(&length);
-        let mut body = payload.to_vec();
-        self.write_aead
-            .seal(&self.write_nonce, &mut body)
+        self.write_buf.extend_from_slice(&length);
+        self.write_buf.extend_from_slice(&length_tag);
+        let start = self.write_buf.len();
+        self.write_buf.extend_from_slice(payload);
+        let body_tag = self.write_aead
+            .seal_detached(&self.write_nonce, &mut self.write_buf[start..])
             .expect("seal payload record");
         increment(&mut self.write_nonce);
-        out.extend_from_slice(&body);
-        out
+        self.write_buf.extend_from_slice(&body_tag);
     }
 
     /// Queue the target address as the first chunk; it travels with the next
     /// write so a request reaches the server with its first payload.
     pub fn queue_address(&mut self, address: &[u8]) {
-        let chunk = self.seal_chunk(address);
-        self.write_buf.extend_from_slice(&chunk);
+        self.queue_chunk(address);
     }
 }
 
@@ -305,8 +307,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SsStream<S> {
         // chunk is appended behind it instead of replacing it.
         let resumed = this.pending_len == len && !this.write_buf.is_empty();
         if !resumed {
-            let chunk = this.seal_chunk(&buf[..len]);
-            this.write_buf.extend_from_slice(&chunk);
+            this.queue_chunk(&buf[..len]);
             this.pending_len = len;
         }
         match flush_queue(&mut this.inner, &this.write_buf, &mut this.write_pos, cx) {
@@ -686,11 +687,12 @@ pub(super) fn layer_with_sent_salt<S>(
     password: &str,
     salt: &[u8],
 ) -> SsStream<S> {
-    let psk = crate::keys::evp_bytes_to_key(password.as_bytes(), cipher.psk_len());
+    let psk = evp_bytes_to_key(password.as_bytes(), cipher.psk_len());
+    let write_subkey = hkdf_sha1_with_salt(salt, &psk, cipher.key_len());
     SsStream {
         inner,
         cipher,
-        write_aead: session_aead(cipher, password, salt),
+        write_aead: Aead::new(cipher, &write_subkey),
         psk,
         read_aead: None,
         read_salt: vec![0u8; cipher.key_len()],

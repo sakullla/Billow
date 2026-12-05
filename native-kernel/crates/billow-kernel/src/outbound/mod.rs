@@ -1101,28 +1101,125 @@ fn dial_ipv6(dns: Option<&crate::dns::DnsService>) -> bool {
 
 pub(crate) async fn dial_direct(target: &Target, destination: TcpDestination) -> Result<Dialed, DialError> {
     let options = current_dialer().unwrap_or_default();
+    // Android DIRECT may have to read a server greeting before it has
+    // anything to write. TCP_FASTOPEN_CONNECT can defer its SYN until write.
+    #[cfg(target_os = "android")]
+    let options = DialerOptions { tfo: false, ..options };
     let hosts = DIRECT_HOSTS.try_with(Arc::clone).ok();
     let dns = PROXY_DNS.try_with(Arc::clone).ok();
     let ipv6 = dial_ipv6(dns.as_deref());
+    let stream = connect_direct_host(
+        &target.host, target.port, &options, hosts.as_deref(), dns.as_deref(), ipv6, destination,
+    ).await?;
+    let server = stream.peer_addr().map_err(|source| handshake("direct", source))?;
+    let _ = stream.set_nodelay(true);
+    Ok(Dialed { setup: DialSetup::Fresh, stream: Box::new(stream), server })
+}
+
+pub(crate) async fn connect_direct_host(
+    host: &str,
+    port: u16,
+    options: &DialerOptions,
+    hosts: Option<&crate::dns::HostsTable>,
+    dns: Option<&crate::dns::DnsService>,
+    ipv6: bool,
+    destination: TcpDestination,
+) -> Result<TcpStream, DialError> {
+    let is_literal = host.parse::<IpAddr>().is_ok();
+    if let Some(dns) = dns.filter(|_| {
+        ipv6 && !is_literal
+            && !matches!(options.ip_version, IpVersion::V4Only | IpVersion::V6Only)
+            && hosts.is_none_or(|hosts| hosts.lookup_ips(host).is_empty())
+    }) {
+        // This can run inside an already nested DNS or proxy dial. Keep the
+        // two live family queries out of the caller's inline future.
+        return Box::pin(connect_direct_dns_families(host, port, options, dns)).await;
+    }
     let mut addrs = with_direct_stage(
         DirectStage::Resolve,
-        resolve_direct_addresses(
-            &target.host,
-            target.port,
-            options.ip_version,
-            hosts.as_deref(),
-            dns.as_deref(),
-            ipv6,
-        ),
+        resolve_direct_addresses(host, port, options.ip_version, hosts, dns, ipv6),
     ).await?;
-    if !ipv6 && (matches!(destination, TcpDestination::Client) || target.host.parse::<IpAddr>().is_ok()) {
-        retain_ipv4(&mut addrs, &target.host)?;
+    if !ipv6 && (matches!(destination, TcpDestination::Client) || is_literal) {
+        retain_ipv4(&mut addrs, host)?;
     }
-    let dial = dial_tcp_addresses(&addrs, options.ip_version, |addr| {
-        let options = options.clone();
-        async move { dial_named_direct_address(addr, &options).await }
-    });
-    with_direct_stage(DirectStage::Connect, dial).await
+    with_direct_stage(DirectStage::Connect, connect_direct_candidates(addrs, options, options.ip_version)).await
+}
+
+async fn connect_direct_dns_families(
+    host: &str,
+    port: u16,
+    options: &DialerOptions,
+    dns: &crate::dns::DnsService,
+) -> Result<TcpStream, DialError> {
+    let query = |family| async move {
+        let resolve_error = |source| DialError::Resolve { host: host.to_owned(), source };
+        let ips = Box::pin(dns.lookup_direct_name(host, family)).await
+            .map_err(|error| resolve_error(io::Error::other(error.to_string())))?;
+        if ips.is_empty() {
+            return Err(resolve_error(io::Error::new(io::ErrorKind::NotFound, "resolved to no address")));
+        }
+        Ok(ips.into_iter().map(|ip| SocketAddr::new(ip.to_canonical(), port)).collect::<Vec<_>>())
+    };
+    let v4 = query(IpVersion::V4Only);
+    let v6 = query(IpVersion::V6Only);
+    tokio::pin!(v4, v6);
+    let (v4, v6) = (v4.as_mut(), v6.as_mut());
+    let ip_version = options.ip_version;
+    let (addresses, late, prefer_first) = with_direct_stage(DirectStage::Resolve, async move {
+        let (mut v4, mut v6) = (v4, v6);
+        let (first, mut pending) = tokio::select! {
+            result = &mut v4 => (result, v6),
+            result = &mut v6 => (result, v4),
+        };
+        let mut addresses = match first {
+            Ok(addresses) => addresses,
+            Err(first_error) => return pending.await.or(Err(first_error)).map(|addresses| (addresses, None, false)),
+        };
+        match tokio::time::timeout(dns.ipv6_timeout(), &mut pending).await {
+            Ok(Ok(other)) => {
+                addresses.extend(other);
+                Ok((addresses, None, false))
+            }
+            Ok(Err(_)) => Ok((addresses, None, false)),
+            Err(_) => {
+                let preferred = match ip_version {
+                    IpVersion::V4Prefer => addresses.iter().any(SocketAddr::is_ipv4),
+                    IpVersion::V6Prefer => addresses.iter().any(SocketAddr::is_ipv6),
+                    _ => false,
+                };
+                Ok((addresses, Some(pending), preferred))
+            }
+        }
+    }).await?;
+
+    let primary = connect_direct_candidates(addresses, options, ip_version);
+    let Some(mut late) = late else {
+        return with_direct_stage(DirectStage::Connect, primary).await;
+    };
+    tokio::pin!(primary);
+    // Begin dialing when the grace window ends while keeping the other DNS
+    // query alive. A successful dial drops the unused query and connection.
+    let (result, pending) = with_direct_stage(DirectStage::Connect, async {
+        tokio::select! {
+            result = &mut primary => (result, true),
+            other = &mut late => {
+                let result = match other {
+                    Ok(addresses) => race_tcp_families(
+                        primary.as_mut(), connect_direct_candidates(addresses, options, ip_version), prefer_first,
+                    ).await,
+                    Err(_) => primary.as_mut().await,
+                };
+                (result, false)
+            }
+        }
+    }).await;
+    if result.is_err() && pending {
+        // Once the first socket has failed, any remaining wait is DNS again.
+        if let Ok(addresses) = with_direct_stage(DirectStage::Resolve, late).await {
+            return with_direct_stage(DirectStage::Connect, connect_direct_candidates(addresses, options, ip_version)).await;
+        }
+    }
+    result
 }
 
 /// Keep each racing dial bounded. Dropping the set cancels outstanding
@@ -1208,22 +1305,6 @@ where
         }
     }
     Err(last.expect("resolver returns at least one address"))
-}
-
-async fn dial_named_direct_address(
-    addr: SocketAddr,
-    options: &DialerOptions,
-) -> Result<Dialed, DialError> {
-    // Android DIRECT may have to read a server greeting before it has
-    // anything to write. TCP_FASTOPEN_CONNECT can defer its SYN until write.
-    #[cfg(target_os = "android")]
-    let options = &DialerOptions { tfo: false, ..options.clone() };
-    let stream = connect_resolved(addr, options)
-        .await
-        .map_err(|source| DialError::Connect { addr: addr.to_string(), source })?;
-    let _ = stream.set_nodelay(true);
-    let server = convert_ip4p(addr);
-    Ok(Dialed { setup: DialSetup::Fresh, stream: Box::new(stream), server })
 }
 
 /// Each address family dials independently. When a family is preferred,
@@ -1340,8 +1421,16 @@ pub(crate) async fn connect_bound(addr: SocketAddr) -> io::Result<TcpStream> {
 /// Dial a nonempty set of built-in DIRECT targets with the same socket
 /// controls as a single bound connection.
 pub(crate) async fn connect_bound_candidates(
+    addrs: Vec<SocketAddr>,
+    options: &DialerOptions,
+) -> Result<TcpStream, DialError> {
+    connect_direct_candidates(addrs, options, IpVersion::Dual).await
+}
+
+async fn connect_direct_candidates(
     mut addrs: Vec<SocketAddr>,
     options: &DialerOptions,
+    ip_version: IpVersion,
 ) -> Result<TcpStream, DialError> {
     for addr in &mut addrs {
         let ip = addr.ip().to_canonical();
@@ -1349,7 +1438,7 @@ pub(crate) async fn connect_bound_candidates(
             addr.set_ip(ip);
         }
     }
-    order_addresses(&mut addrs, IpVersion::Dual);
+    order_addresses(&mut addrs, ip_version);
     addrs.dedup();
     let connect = |addr: SocketAddr| {
         let options = options.clone();
@@ -1358,7 +1447,7 @@ pub(crate) async fn connect_bound_candidates(
                 .map_err(|source| DialError::Connect { addr: addr.to_string(), source })
         }
     };
-    dial_tcp_addresses(&addrs, IpVersion::Dual, connect).await
+    dial_tcp_addresses(&addrs, ip_version, connect).await
 }
 
 /// Bind a UDP socket with the in-scope BasicOption knobs (interface-name and

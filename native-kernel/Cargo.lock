@@ -350,6 +350,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "typenum",
+ "unsafe-libyaml",
  "uuid",
  "windows-sys 0.61.2",
  "x25519-dalek 2.0.1",

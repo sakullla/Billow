@@ -721,7 +721,7 @@ pub async fn connect_stack(
     let ping_restart = option.ping_restart;
     let (init_tx, init_rx) = tokio::sync::oneshot::channel::<Result<OpenVpnInit, OpenVpnError>>();
     let (stack_tx, stack_rx) =
-        std::sync::mpsc::channel::<Arc<crate::outbound::l3::Stack>>();
+        std::sync::mpsc::channel::<std::sync::Weak<crate::outbound::l3::Stack>>();
     std::thread::Builder::new()
         .name("openvpn-datapath".to_string())
         .spawn(move || {
@@ -781,7 +781,7 @@ pub async fn connect_stack(
     }
     // The thread handoff is outside the registry lock; the thread is blocked on
     // this channel, so a failed send means it already exited.
-    if stack_tx.send(stack.clone()).is_err() {
+    if stack_tx.send(Arc::downgrade(&stack)).is_err() {
         l3::forget(&fingerprint);
         return Err(OpenVpnError::Control(
             "openvpn data-path thread is gone".to_string(),
@@ -822,17 +822,19 @@ fn keepalive_action(
 
 fn run_datapath(
     mut tunnel: OpenVpnTunnel,
-    stack: Arc<crate::outbound::l3::Stack>,
+    stack: std::sync::Weak<crate::outbound::l3::Stack>,
     ping: u16,
     ping_restart: u16,
 ) {
-    let weak = Arc::downgrade(&stack);
     let mut last_inbound = Instant::now();
     let mut last_sent = Instant::now();
     loop {
-        let Some(stack) = weak.upgrade() else {
+        let Some(stack) = stack.upgrade() else {
             return;
         };
+        if stack.fatal_error().is_some() {
+            return;
+        }
         let now = Instant::now();
         match keepalive_action(now, last_inbound, last_sent, ping, ping_restart) {
             KeepaliveAction::Restart => {
@@ -846,7 +848,6 @@ fn run_datapath(
                     stack.fail(format!("openvpn keepalive send: {error}"));
                     return;
                 }
-                stack.touch();
                 last_sent = Instant::now();
             }
             KeepaliveAction::None => {}
@@ -870,7 +871,6 @@ fn run_datapath(
                     stack.fail(format!("openvpn keepalive send: {error}"));
                     return;
                 }
-                stack.touch();
                 last_sent = Instant::now();
             }
             Ok(None) => {}
@@ -883,9 +883,7 @@ fn run_datapath(
 }
 
 /// Explicit teardown API for one configured OpenVPN outbound: removes the
-/// shared stack entry; the data-path thread sees the last strong reference go
-/// away and exits. This is not wired into engine reload/close yet (the idle
-/// reaper is the automatic path).
+/// shared stack entry. The data-path thread exits when the stack is released.
 pub fn forget(option: &OpenVpnOutbound) {
     for ip4p in [false, true] {
         crate::outbound::l3::forget(&stack_fingerprint(option, ip4p));

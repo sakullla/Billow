@@ -597,8 +597,8 @@ fn http_gzip_proxy_provider_load_and_update_keep_the_last_valid_snapshot() {
     server.set_gzip(gzip_bytes(body("first").as_bytes()));
     let directory = temp_dir("gzip-proxy-provider");
     let yaml = format!(
-        "mixed-port: {}\nproxy-providers:\n  sub:\n    type: http\n    url: http://127.0.0.1:{}/nodes.yaml\n    path: nodes.yaml\nrules: ['MATCH,DIRECT']\n",
-        free_port(), server.port,
+        "mixed-port: 0\nproxy-providers:\n  sub:\n    type: http\n    url: http://127.0.0.1:{}/nodes.yaml\n    path: nodes.yaml\nrules: ['MATCH,DIRECT']\n",
+        server.port,
     );
     let kernel = start_with_base(&yaml, None, directory.clone());
     let providers = kernel.providers();
