@@ -154,7 +154,7 @@ const valueFor = (key) => {
   if (key === 'client-metadata') return 'm'
   if (key === 'idle-session-check-interval' || key === 'idle-session-timeout') return '30'
   if (key === 'min-idle-session') return '1'
-  if (key === 'ech-opts') return '{enable: true, config: x}'
+  if (key === 'ech-opts') return '{enable: true, query-server-name: cover.test}'
   if (key === 'packet-encoding') return 'xudp'
   if (key === 'ws-headers') return '{X-Probe: yes}'
   if (key === 'network') return 'grpc'
@@ -209,17 +209,6 @@ for (const [type, entry] of Object.entries(mapping.proxies)) {
 }
 const uniqueEnabled = [...new Map(enabled.map((entry) => [`${entry.type}/${entry.key}`, entry])).values()]
 
-// T10 QUIC families: explicit forms because their bases/values differ from the
-// generic shapes (`protocol` is a transport name, `ports` is a range, ...).
-const t10Enabled = [
-  // T32 implemented token/udp-relay-mode/fast-open/udp-over-stream/bbr-profile/
-  // datagram sizing/client-fingerprint, `reduce-rtt` (the pinned TUIC adapter
-  // has no TLS session cache either) and the hysteria v1 transport options;
-  // their `impl` rows below keep the load contract.
-  ['tuic', 'ech-opts', 'ech-opts: {enable: true, config: x}'],
-  ['hysteria', 'ech-opts', 'ech-opts: {enable: true, config: x}'],
-  ['hysteria2', 'ech-opts', 'ech-opts: {enable: true, config: x}'],
-].map(([type, key, option]) => ({ type, key, base: bases[type].on, option }))
 // T13/T17 families: explicit forms, because some rejected values are not
 // booleans (`multiplexing: MULTIPLEXING_LOW`, `http-mask-mode: stream`) and
 // the generic `{enabled: true}` shape would be a YAML type error.
@@ -302,7 +291,7 @@ const t20Enabled = [
   ['easytier', 'enable-encryption', 'enable-encryption: true'],
   ['easytier', 'local-private-key', 'local-private-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='],
 ].map(([type, key, option]) => ({ type, key, base: bases[type].off, option }))
-const allEnabled = [...uniqueEnabled, ...t10Enabled, ...t13Enabled, ...t15Enabled, ...t16Enabled, ...t18Enabled, ...t20Enabled]
+const allEnabled = [...uniqueEnabled, ...t13Enabled, ...t15Enabled, ...t16Enabled, ...t18Enabled, ...t20Enabled]
 
 // No-op forms Mihomo accepts (checked against the binary when provided).
 const noops = []
@@ -564,6 +553,9 @@ for (const type of tlsFamilies) {
   implemented.push({ type, key: 'fingerprint', base: bases[type].on, option: `fingerprint: ${pin}` })
   implemented.push({ type, key: 'name-cert-verify', base: bases[type].on, option: 'name-cert-verify: example.org' })
 }
+for (const type of ['tuic', 'hysteria', 'hysteria2']) {
+  implemented.push({ type, key: 'ech-opts', base: bases[type].on, option: `sni: cover.test, ech-opts: ${valueFor('ech-opts')}` })
+}
 for (const [type, key, option] of [
   ['tuic', 'congestion-controller', 'congestion-controller: bbr'],
   ['tuic', 'cwnd', 'cwnd: 32'],
@@ -793,12 +785,26 @@ function runImplemented({ type, key, base, option, extra = '' }) {
   if (rustRejected) {
     problems.push(`${type}/${key}: an implemented option was rejected (${`${rust.stderr}`.trim().split('\n')[0] ?? ''})`)
   }
+  if (mihomo && mihomoVerdict !== 'accept') {
+    problems.push(`${type}/${key}: Mihomo rejects a case listed as implemented`)
+  }
   lines.push(`impl    ${type.padEnd(7)} ${key.padEnd(28)} rust=${rustRejected ? 'reject' : 'accept'} mihomo=${mihomoVerdict}`)
 }
 
-for (const entry of noops) runCase(entry, false, 'noop')
-for (const entry of implemented) runImplemented(entry)
-for (const entry of allEnabled) runCase(entry, true, 'enabled')
+// Rows can enter through both the general option table and a family table.
+// Keep different values for a field, but launch each identical probe once.
+function uniqueCases(cases) {
+  return [...new Map(cases.map((entry) => [
+    JSON.stringify([entry.type, entry.key, entry.base, entry.option, entry.extra ?? '']), entry,
+  ])).values()]
+}
+
+const noopCases = uniqueCases(noops)
+const implementedCases = uniqueCases(implemented)
+const enabledCases = uniqueCases(allEnabled)
+for (const entry of noopCases) runCase(entry, false, 'noop')
+for (const entry of implementedCases) runImplemented(entry)
+for (const entry of enabledCases) runCase(entry, true, 'enabled')
 
 // A family the matrix cannot compare: its pinned base configuration itself
 // selects behaviour this kernel rejects, so every row would report the base's
@@ -809,7 +815,7 @@ const header = [
   '# Proxy option matrix: no-op forms must load, enabled forms must be rejected.',
   `# rust: ${binary}`,
   `# mihomo: ${mihomo ?? '(not provided: only the Rust verdict was checked)'}`,
-  `# no-op cases: ${noops.length}, implemented cases: ${implemented.length}, enabled cases: ${allEnabled.length}, problems: ${problems.length}`,
+  `# no-op cases: ${noopCases.length}, implemented cases: ${implementedCases.length}, enabled cases: ${enabledCases.length}, problems: ${problems.length}`,
   '# note: client-fingerprint `impl` rows are approximations (closest rustls profile, no uTLS ClientHello); see t30-option-closure.json `approximations_counted_as_residual`.',
   '# command: node tool/kernel-compat/option-probe.mjs --rust <billow-kernel> --mihomo <mihomo>',
   ...skipped.map(([type, reason]) => `# skipped: ${type} (- ${reason})`),

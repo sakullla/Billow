@@ -1,9 +1,8 @@
 # Proxy option matrix: no-op forms must load, enabled forms must be rejected.
-# rust: /var/folders/vy/lszwy3c52plgsr4_19b2pxvh0000gn/T/billow-t33-a1-target/debug/billow-kernel
+# rust: /tmp/billow-strict-option-candidate
 # mihomo: /Users/yanggeng/github/Billow/tool/kernel-compat/.cache/baseline/mihomo-a55a9073f9b7
-# no-op cases: 291, implemented cases: 119, enabled cases: 90, problems: 0
+# no-op cases: 288, implemented cases: 128, enabled cases: 63, problems: 0
 # note: client-fingerprint `impl` rows are approximations (closest rustls profile, no uTLS ClientHello); see t30-option-closure.json `approximations_counted_as_residual`.
-# T35: wireguard/openvpn terminate TCP/UDP in a shared smoltcp stack; `ip-stack` (no value) stays a no-op and `ip-stack.mode: mips|gvisor` stays rust=reject with a smoltcp-specific reason. wireguard handshakes peers lazily and openvpn `proto: tcp` is verified against the real 2.7.9 TCP server. No row semantics changed, so the rows below are unchanged.
 # command: node tool/kernel-compat/option-probe.mjs --rust <billow-kernel> --mihomo <mihomo>
 
 noop    socks5  skip-cert-verify             rust=accept mihomo=accept
@@ -60,9 +59,6 @@ noop    trojan  smux                         rust=accept mihomo=accept
 noop    vless   smux                         rust=accept mihomo=accept
 noop    anytls  smux                         rust=accept mihomo=accept
 noop    vmess   smux                         rust=accept mihomo=accept
-noop    socks5  smux                         rust=accept mihomo=accept
-noop    trojan  smux                         rust=accept mihomo=accept
-noop    vless   smux                         rust=accept mihomo=accept
 noop    socks5  grpc-opts                    rust=accept mihomo=accept
 noop    trojan  grpc-opts                    rust=accept mihomo=accept
 noop    vless   grpc-opts                    rust=accept mihomo=accept
@@ -334,6 +330,9 @@ impl    hysteria fingerprint                  rust=accept mihomo=accept
 impl    hysteria name-cert-verify             rust=accept mihomo=accept
 impl    hysteria2 fingerprint                  rust=accept mihomo=accept
 impl    hysteria2 name-cert-verify             rust=accept mihomo=accept
+impl    tuic    ech-opts                     rust=accept mihomo=accept
+impl    hysteria ech-opts                     rust=accept mihomo=accept
+impl    hysteria2 ech-opts                     rust=accept mihomo=accept
 impl    tuic    congestion-controller        rust=accept mihomo=accept
 impl    tuic    cwnd                         rust=accept mihomo=accept
 impl    tuic    recv-window-conn             rust=accept mihomo=accept
@@ -363,6 +362,8 @@ impl    anytls  jls-opts                     rust=accept mihomo=accept
 impl    anytls  shadow-tls-opts              rust=accept mihomo=accept
 impl    ss      udp-over-tcp                 rust=accept mihomo=accept
 impl    ss      udp-over-tcp-version         rust=accept mihomo=accept
+impl    ss      plugin: obfs/http            rust=accept mihomo=accept
+impl    ss      plugin: obfs/tls             rust=accept mihomo=accept
 impl    vmess   udp                          rust=accept mihomo=accept
 impl    vmess   packet-addr                  rust=accept mihomo=accept
 impl    vmess   xudp                         rust=accept mihomo=accept
@@ -407,6 +408,9 @@ impl    sudoku  basic-options                rust=accept mihomo=accept
 impl    shadowquic basic-options                rust=accept mihomo=accept
 impl    masque  congestion-controller        rust=accept mihomo=accept
 impl    trojan  ss-opts                      rust=accept mihomo=accept
+impl    trojan  reality-opts                 rust=accept mihomo=accept
+impl    vless   reality-opts                 rust=accept mihomo=accept
+impl    vmess   reality-opts                 rust=accept mihomo=accept
 impl    trojan  shadow-tls-opts              rust=accept mihomo=accept
 impl    trojan  jls-opts                     rust=accept mihomo=accept
 impl    trojan  client-fingerprint           rust=accept mihomo=accept
@@ -416,27 +420,7 @@ impl    gost-relay client-fingerprint           rust=accept mihomo=accept
 impl    masque  bbr-profile                  rust=accept mihomo=accept
 impl    masque  congestion-controller:bbr_meta_v1 rust=accept mihomo=accept
 impl    sudoku  udp                          rust=accept mihomo=accept
-enabled ss      plugin                       rust=reject mihomo=reject
-enabled trojan  reality-opts                 rust=reject mihomo=reject
-enabled trojan  ech-opts                     rust=reject mihomo=reject
-enabled trojan  restls-opts                  rust=reject mihomo=reject
-enabled vless   reality-opts                 rust=reject mihomo=reject
-enabled vless   ech-opts                     rust=reject mihomo=reject
-enabled vless   shadow-tls-opts              rust=reject mihomo=reject
-enabled vless   restls-opts                  rust=reject mihomo=reject
-enabled vless   jls-opts                     rust=reject mihomo=reject
-enabled anytls  ech-opts                     rust=reject mihomo=reject
-enabled anytls  restls-opts                  rust=reject mihomo=reject
-enabled vmess   global-padding               rust=reject mihomo=reject
-enabled vmess   authenticated-length         rust=reject mihomo=reject
-enabled vmess   reality-opts                 rust=reject mihomo=reject
-enabled vmess   ech-opts                     rust=reject mihomo=reject
-enabled vmess   shadow-tls-opts              rust=reject mihomo=reject
-enabled vmess   restls-opts                  rust=reject mihomo=reject
-enabled vmess   jls-opts                     rust=reject mihomo=reject
-enabled snell   udp                          rust=reject mihomo=reject
-enabled snell   reuse                        rust=reject mihomo=reject
-enabled snell   mode                         rust=reject mihomo=reject
+impl    mieru   udp                          rust=accept mihomo=accept
 enabled trusttunnel quic                         rust=reject mihomo=reject
 enabled trusttunnel health-check                 rust=reject mihomo=reject
 enabled trusttunnel max-connections              rust=reject mihomo=reject
@@ -445,13 +429,7 @@ enabled trusttunnel max-streams                  rust=reject mihomo=reject
 enabled trusttunnel congestion-controller        rust=reject mihomo=reject
 enabled trusttunnel cwnd                         rust=reject mihomo=reject
 enabled trusttunnel bbr-profile                  rust=reject mihomo=reject
-enabled trusttunnel ech-opts                     rust=reject mihomo=reject
-enabled mieru   udp                          rust=reject mihomo=accept
 enabled mieru   traffic-pattern              rust=reject mihomo=reject
-enabled tuic    ech-opts                     rust=reject mihomo=reject
-enabled hysteria ech-opts                     rust=reject mihomo=reject
-enabled hysteria2 ech-opts                     rust=reject mihomo=reject
-enabled mieru   udp                          rust=reject mihomo=accept
 enabled mieru   multiplexing                 rust=reject mihomo=accept
 enabled mieru   traffic-pattern              rust=reject mihomo=reject
 enabled sudoku  http-mask-mode               rust=reject mihomo=accept
