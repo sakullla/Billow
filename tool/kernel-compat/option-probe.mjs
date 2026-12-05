@@ -188,9 +188,8 @@ for (const [type, entry] of Object.entries(mapping.proxies)) {
     const parsed = /^([a-z0-9.-]+)(?::\s*true)?$/.exec(option)
     if (!parsed) continue
     const key = parsed[1]
-    // Sub-options (`ws-opts.…`) are exercised by the transport tests, and
-    // `plugin-opts` is a no-op unless a plugin is configured (which is itself
-    // rejected), so neither can be enabled at the proxy level.
+    // Transport sub-options are exercised by their peer tests. Plugin
+    // options require a valid plugin and are covered by explicit forms below.
     if (key.includes('.')) continue
     if (transportBlocks.has(key) || key === 'plugin-opts') continue
     // Families without a comparable base (masque) are named in `skipped`.
@@ -603,6 +602,8 @@ for (const [type, key, base, option] of [
   ['anytls', 'shadow-tls-opts', bases.anytls.off, 'shadow-tls-opts: {password: p, version: 1}'],
   ['ss', 'udp-over-tcp', bases.ss.off, 'udp-over-tcp: true'],
   ['ss', 'udp-over-tcp-version', bases.ss.off, 'udp-over-tcp: true, udp-over-tcp-version: 2'],
+  ['ss', 'plugin: obfs/http', bases.ss.off, 'plugin: obfs, plugin-opts: {mode: http, host: cover.test}'],
+  ['ss', 'plugin: obfs/tls', bases.ss.off, 'plugin: obfs, plugin-opts: {mode: tls}'],
   ['vmess', 'udp', bases.vmess.off, 'udp: true'],
   ['vmess', 'packet-addr', bases.vmess.off, 'udp: true, packet-encoding: packetaddr'],
   ['vmess', 'xudp', bases.vmess.off, 'udp: true, packet-encoding: xudp'],

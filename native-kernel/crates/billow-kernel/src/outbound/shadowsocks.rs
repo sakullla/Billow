@@ -457,6 +457,12 @@ where
 
     let stream: super::BoxStream = match option.plugin.as_deref() {
         None => return connect_cipher(inner, option, target).await,
+        Some(SsPlugin::ObfsHttp { host }) => {
+            Box::new(super::simple_obfs::HttpObfs::with_host(inner, host, option.port))
+        }
+        Some(SsPlugin::ObfsTls { host }) => {
+            Box::new(super::simple_obfs::TlsObfs::new(inner, host))
+        }
         Some(SsPlugin::ShadowTls { tls: settings, password, version }) => {
             Box::pin(super::shadow_tls::wrap_configured(
                 Box::new(inner), &option.server, settings, tls, password.expose(), *version,

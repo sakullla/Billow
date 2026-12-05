@@ -902,9 +902,9 @@ fn unimplemented_protocol_and_option_name_the_field() {
         e.contains("option 'cipher' value 'rc4-md5' is not implemented"),
         "{e}"
     );
-    let e = proxy_err("proxies:\n  - {name: s, type: ss, server: x, port: 1, cipher: aes-256-gcm, password: p, plugin: obfs, plugin-opts: {mode: tls}}\nrules: ['MATCH,DIRECT']\n");
-    assert!(e.contains("option 'plugin' value 'obfs'"), "{e}");
     for (plugin, options, field) in [
+        ("obfs", "{}", "plugin-opts.mode"),
+        ("obfs", "{mode: websocket}", "plugin-opts.mode"),
         ("shadow-tls", "{}", "plugin-opts.host"),
         ("shadow-tls", "{host: cover.test, version: 4}", "plugin-opts.version"),
         ("shadow-tls", "{host: cover.test, fingerprint: bad}", "fingerprint"),
@@ -1129,7 +1129,7 @@ fn noop_option_forms_mihomo_accepts_are_loaded() {
         // there (covered by the no-op list), so they cannot be "enabled".
         // ShadowTLS and JLS are mutually exclusive in the pinned type.
         ("anytls", "server: 127.0.0.1, port: 1, password: p", "shadow-tls-opts: {password: p}, jls-opts: {username: u, password: p}"),
-        ("ss", "server: 127.0.0.1, port: 1, cipher: aes-256-gcm, password: p", "plugin: obfs"),
+        ("ss", "server: 127.0.0.1, port: 1, cipher: aes-256-gcm, password: p", "plugin: kcptun"),
     ];
     for (kind, base, option) in enabled {
         let key = option.split(':').next().unwrap_or_default();

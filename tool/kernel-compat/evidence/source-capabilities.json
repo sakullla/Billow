@@ -2659,6 +2659,7 @@
           "ip-version",
           "udp-over-tcp",
           "udp-over-tcp-version: 1|2",
+          "plugin: obfs (HTTP and TLS modes, optional host defaults to bing.com)",
           "plugin: shadow-tls versions 1–3",
           "shadow-tls plugin-opts (host, password, version, alpn and TLS certificate identity)",
           "plugin: restls (TLS 1.2 and TLS 1.3, including TLS 1.2 ticket resumption)",
@@ -2666,11 +2667,11 @@
           "plugin: jls (host, username, password and ALPN)",
           "client-fingerprint with plugin: shadow-tls, restls or jls (rustls approximation)"
         ],
-        "udp": "AEAD 2017 and 2022 datagrams require udp: true. udp-over-tcp selects sing UoT (v1 by default, optional v2). Ordinary SOCKS5 UDP routing shares one stream for destinations using the same selected Shadowsocks outbound. A single SOCKS5 dialer hop can carry native UDP. ShadowTLS, ResTLS and JLS apply to TCP and UDP-over-TCP. Native UDP datagrams use the same Shadowsocks packet codec as an outbound without a plugin.",
+        "udp": "AEAD 2017 and 2022 datagrams require udp: true. udp-over-tcp selects sing UoT (v1 by default, optional v2). Ordinary SOCKS5 UDP routing shares one stream for destinations using the same selected Shadowsocks outbound. A single SOCKS5 dialer hop can carry native UDP. Simple-obfs, ShadowTLS, ResTLS and JLS apply to TCP and UDP-over-TCP. Native UDP datagrams use the same Shadowsocks packet codec as an outbound without a plugin.",
         "cipherNamedRejections": "Unsupported methods are rejected by name, including stream ciphers, none, extra AEADs, Shadowsocks 2022 ChaCha8 and AES-CCM.",
         "notImplemented": [
           "ResTLS force-tls12: true, legacy cover cipher suites outside the Rustls provider",
-          "plugins other than shadow-tls, restls and jls"
+          "plugin: v2ray-plugin, gost-plugin, kcptun"
         ],
         "evidence": [
           "tests/protocols.rs::shadowsocks_aes_128_gcm_wrong_password_fails_authentication",
@@ -2692,7 +2693,7 @@
           "tests/mihomo_peers.rs::subscription_transport_ss2022_tcp_through_mihomo",
           "tests/mihomo_peers.rs::subscription_transport_ss2022_udp_through_mihomo"
         ],
-        "notes": "The shared dialer applies tfo, mptcp, interface-name, routing-mark and ip-version. Shadowsocks 2022 uses the upstream shadowsocks crate for the wire protocol. SIP002 accepts percent-encoded ShadowTLS, ResTLS and JLS plugin options. The ResTLS plugin honors an explicit empty host with a certificate pin, name override or skip-cert-verify, omitting SNI."
+        "notes": "The shared dialer applies tfo, mptcp, interface-name, routing-mark and ip-version. Shadowsocks 2022 uses the upstream shadowsocks crate for the wire protocol. SIP002 accepts percent-encoded obfs-local, simple-obfs, ShadowTLS, ResTLS and JLS plugin options. The ResTLS plugin honors an explicit empty host with a certificate pin, name override or skip-cert-verify, omitting SNI."
       }
     },
     {

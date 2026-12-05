@@ -277,6 +277,8 @@ pub struct ShadowsocksOutbound {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SsPlugin {
+    ObfsHttp { host: String },
+    ObfsTls { host: String },
     ShadowTls {
         tls: TlsSettings,
         password: Secret,
@@ -3575,6 +3577,7 @@ fn parse_shadowsocks(entry: &mut Entry<'_>) -> Result<ShadowsocksOutbound, Confi
     let dialer_proxy = entry.string("dialer-proxy")?.filter(|s| !s.is_empty());
     let plugin = entry.string("plugin")?;
     let plugin = match plugin.as_deref() {
+        Some("obfs") => Some(Box::new(parse_ss_obfs(entry)?)),
         Some("shadow-tls") => Some(Box::new(parse_ss_shadow_tls(entry)?)),
         Some("restls") => Some(Box::new(parse_ss_restls(entry)?)),
         Some("jls") => Some(Box::new(parse_ss_jls(entry)?)),
@@ -3615,6 +3618,27 @@ fn parse_shadowsocks(entry: &mut Entry<'_>) -> Result<ShadowsocksOutbound, Confi
         plugin,
         dialer_proxy,
     })
+}
+
+fn parse_ss_obfs(entry: &mut Entry<'_>) -> Result<SsPlugin, ConfigError> {
+    let block = entry.block("plugin-opts")?.ok_or_else(|| {
+        entry.invalid("plugin 'obfs' requires 'plugin-opts.mode'")
+    })?;
+    let mode = block_string(entry, "plugin-opts", block, "mode")?;
+    let host = match block.get("host") {
+        None | Some(serde_yaml::Value::Null) => "bing.com".into(),
+        _ => block_string(entry, "plugin-opts", block, "host")?,
+    };
+    if host.bytes().any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control()) {
+        return Err(entry.invalid("option 'plugin-opts.host' contains whitespace or control bytes"));
+    }
+    match mode.as_str() {
+        "http" => Ok(SsPlugin::ObfsHttp { host }),
+        // The pinned simple-obfs receiver reads the server name into a 256-byte buffer.
+        "tls" if host.len() <= 256 => Ok(SsPlugin::ObfsTls { host }),
+        "tls" => Err(entry.invalid("option 'plugin-opts.host' exceeds 256 bytes for simple-obfs TLS")),
+        _ => Err(entry.invalid("option 'plugin-opts.mode' must be http or tls")),
+    }
 }
 
 fn parse_ss_shadow_tls(entry: &mut Entry<'_>) -> Result<SsPlugin, ConfigError> {

@@ -918,5 +918,134 @@
       "after33SecondsIdle": {"rssKiB": 45104, "fds": 16, "carriers": 0}
     },
     "limits": "Old-window 32 MiB timestamps were captured with debug logging. The 8 MiB old/new runs and both new-window runs used reduced logging. With 64 KiB POSTs, a 32 MiB packet-up round trip exceeded the 35-second socket timeout on both engines. The short desktop tests verify socket and descriptor return to baseline on Billow. RSS in the paused-reader test remained above its cold-start baseline after the sockets closed. iOS peak Physical Footprint and longevity remain open."
+  },
+  "shadowsocksSimpleObfs": {
+    "platform": "macOS arm64, debug CLI",
+    "sourceBase": "029bcb60493558facc375d6579dbc43fbfacb17a",
+    "candidateSha256": "4d849a1f2d055f66f68d4645d2ebdb1fbec5ec91d80afc9d49e5c4d21fd46ff2",
+    "reference": "Mihomo v1.19.34",
+    "peerRegression": "The existing Shadowsocks peer suite imports SIP002 obfs-local/http and simple-obfs/tls links against pinned Mihomo listeners, then verifies native UDP and UoT v1/v2 in both modes. The existing Snell v3 HTTP simple-obfs test verifies the shared wrapper.",
+    "method": "Exact TCP payloads through HTTP CONNECT and a parallel addressed 1,200-byte SOCKS5 UDP exchange, with origin receipts and a check of the UDP reply source address. Compare both clients against the same pinned Mihomo listeners.",
+    "aead2017DownloadAt100msRtt": {
+      "tcpBytes": 33554432,
+      "tcpSha256": "b5f2515fa59a643fcbba35d84db0e0d2743031448835198187d1d8301a929fb4",
+      "elapsedSeconds": {
+        "http-billow": [
+          3.314,
+          3.299,
+          3.262
+        ],
+        "http-mihomo": [
+          3.294,
+          3.318,
+          3.319
+        ],
+        "tls-billow": [
+          3.351,
+          3.313,
+          3.309
+        ],
+        "tls-mihomo": [
+          3.311,
+          3.345,
+          3.333
+        ]
+      },
+      "billowIdle": {
+        "http-billow": {
+          "rssKiB": 37952,
+          "fds": 16,
+          "carriers": 0
+        },
+        "tls-billow": {
+          "rssKiB": 38128,
+          "fds": 16,
+          "carriers": 0
+        }
+      }
+    },
+    "aead2022TcpEchoAndUotV1": {
+      "tcpBytesEachWayPerStream": 1048576,
+      "loopsPerClientAndMode": 12,
+      "tcpStreamsPerLoop": 8,
+      "udpBytesPerLoop": 1200,
+      "elapsedSecondsRange": {
+        "http-billow": [
+          0.013,
+          0.021
+        ],
+        "http-mihomo": [
+          0.011,
+          0.02
+        ],
+        "tls-billow": [
+          0.014,
+          0.02
+        ],
+        "tls-mihomo": [
+          0.011,
+          0.021
+        ]
+      },
+      "billowBefore": {
+        "http-billow": {
+          "rssKiB": 33008,
+          "fds": 16,
+          "carriers": 0
+        },
+        "tls-billow": {
+          "rssKiB": 32928,
+          "fds": 16,
+          "carriers": 0
+        }
+      },
+      "billowIdleEveryThreeLoops": {
+        "http-billow": [
+          {
+            "rssKiB": 39648,
+            "fds": 16,
+            "carriers": 0
+          },
+          {
+            "rssKiB": 39840,
+            "fds": 16,
+            "carriers": 0
+          },
+          {
+            "rssKiB": 39952,
+            "fds": 16,
+            "carriers": 0
+          },
+          {
+            "rssKiB": 39984,
+            "fds": 16,
+            "carriers": 0
+          }
+        ],
+        "tls-billow": [
+          {
+            "rssKiB": 39504,
+            "fds": 16,
+            "carriers": 0
+          },
+          {
+            "rssKiB": 39616,
+            "fds": 16,
+            "carriers": 0
+          },
+          {
+            "rssKiB": 39744,
+            "fds": 16,
+            "carriers": 0
+          },
+          {
+            "rssKiB": 39824,
+            "fds": 16,
+            "carriers": 0
+          }
+        ]
+      }
+    },
+    "limits": "Short macOS CLI experiments. Billow returned to its initial descriptor count with no established TCP carriers after each sampled pause. Warm process RSS remained above its cold start value. Device VPN peak Physical Footprint and longevity require separate measurements."
   }
 }

@@ -1039,6 +1039,13 @@ fn shadowsocks_outbound_reaches_the_receiving_side_through_mihomo() {
     let restls_port = free_port();
     let legacy_port = free_port();
     let jls_port = free_port();
+    let obfs_http_port = free_port();
+    let obfs_tls_port = free_port();
+    for (mode, port) in [("http", obfs_http_port), ("tls", obfs_tls_port)] {
+        listeners.push_str(&listener("shadowsocks", port, &format!(
+            ", cipher: aes-256-gcm, password: '{SS_PASSWORD}', udp: true, simple-obfs: {{enable: true, mode: {mode}}}"
+        )).replace("in-shadowsocks", &format!("in-ss-obfs-{mode}")));
+    }
     let restls_password = "fixture-ss-restls";
     let script = "97<2,113~11,180?14,200";
     for (port, cover, name) in [
@@ -1123,6 +1130,8 @@ fn shadowsocks_outbound_reaches_the_receiving_side_through_mihomo() {
             (jls_port, "jls", format!(
                 "jls;host=localhost;username={ANYTLS_JLS_USER};password={ANYTLS_JLS_PASSWORD}"
             )),
+            (obfs_http_port, "obfs-http", "obfs-local;obfs=http;obfs-host=cover.test".into()),
+            (obfs_tls_port, "obfs-tls", "simple-obfs;obfs=tls".into()),
         ] {
             use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
             let auth = URL_SAFE_NO_PAD.encode(format!("aes-256-gcm:{SS_PASSWORD}"));
@@ -1165,6 +1174,8 @@ fn shadowsocks_outbound_reaches_the_receiving_side_through_mihomo() {
             (shadow_ports[2], shadow(3, ANYTLS_SHADOW_TLS_PASSWORD)),
             (restls_port, restls(restls_password, "tls13")),
             (jls_port, jls(ANYTLS_JLS_PASSWORD)),
+            (obfs_http_port, ", plugin: obfs, plugin-opts: {mode: http, host: cover.test}".into()),
+            (obfs_tls_port, ", plugin: obfs, plugin-opts: {mode: tls}".into()),
         ] {
             let echo = UdpEcho::start();
             let target = ([127, 0, 0, 1], echo.port).into();
