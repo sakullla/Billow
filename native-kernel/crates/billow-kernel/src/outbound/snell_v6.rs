@@ -19,7 +19,7 @@ use aes_gcm::{
 use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use super::snell::{increment, read_reply, request_header, snell_key};
+use super::snell::{increment, read_reply, request_header, snell_key, PendingReply};
 use super::snell_v6_profile::Profile;
 use super::{connect_tcp, handshake, BoxStream, DialError, DialSetup, Dialed, SocksAddr, Target};
 use crate::{keys::Secret, proxies::SnellOutbound};
@@ -506,54 +506,6 @@ struct Connection {
     stream: Option<RecordStream>,
     pool: Option<(Arc<Pool>, u64)>,
     reply: Option<PendingReply>,
-}
-
-#[derive(Default)]
-struct PendingReply {
-    head: [u8; 3],
-    filled: usize,
-    message: Vec<u8>,
-}
-
-impl PendingReply {
-    fn poll(&mut self, stream: &mut RecordStream, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        loop {
-            if self.filled != 0 {
-                match self.head[0] {
-                    0 => return Poll::Ready(Ok(())),
-                    2 => {}
-                    cmd => {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("unsupported Snell reply {cmd}"),
-                        )))
-                    }
-                }
-            }
-            let end = if self.filled == 0 { 1 } else { self.head.len() };
-            let buffer = if self.filled < end {
-                &mut self.head[self.filled..end]
-            } else {
-                let len = usize::from(self.head[2]);
-                self.message.resize(len, 0);
-                let read = self.filled - self.head.len();
-                if read == len {
-                    return Poll::Ready(Err(io::Error::other(format!(
-                        "Snell server error {}: {}",
-                        self.head[1],
-                        String::from_utf8_lossy(&self.message),
-                    ))));
-                }
-                &mut self.message[read..]
-            };
-            let mut read = ReadBuf::new(buffer);
-            ready!(Pin::new(&mut *stream).poll_read(cx, &mut read))?;
-            if read.filled().is_empty() {
-                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-            }
-            self.filled += read.filled().len();
-        }
-    }
 }
 
 impl Drop for Connection {

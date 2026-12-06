@@ -239,7 +239,7 @@ mod desktop {
 
     impl SystemDnsChanges {
         fn observe(&mut self, mut next: Vec<SocketAddr>) -> bool {
-            next.retain(|addr| !addr.ip().is_loopback() && !addr.ip().is_unspecified());
+            next.retain(crate::dns::system::usable_uplink);
             // System DNS races all usable endpoints. Enumeration order has no routing meaning.
             next.sort_unstable();
             next.dedup();
@@ -462,6 +462,10 @@ mod desktop {
             assert!(system.observe(vec![b]));
             assert!(system.observe(vec![]));
             assert!(!system.observe(vec![]));
+            let first_stub = "127.0.0.53:53".parse().unwrap();
+            let next_stub = "127.0.0.54:53".parse().unwrap();
+            assert_eq!(system.observe(vec![first_stub]), cfg!(target_os = "linux"));
+            assert_eq!(system.observe(vec![next_stub]), cfg!(target_os = "linux"));
             assert!(system.observe(vec![a]));
         }
 

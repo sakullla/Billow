@@ -12,17 +12,17 @@
 
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{ready, Context, Poll};
 
 use aes_gcm::aead::{Aead as _, KeyInit, Payload};
 use aes_gcm::Aes128Gcm;
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::ChaCha20Poly1305;
 use rand::RngCore;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use super::{connect_tcp, handshake, BoxStream, DialError, DialSetup, Dialed, Target};
 pub use super::simple_obfs::HttpObfs;
+use super::{connect_tcp, handshake, BoxStream, DialError, DialSetup, Dialed, Target};
 use crate::proxies::{SnellObfs, SnellOutbound};
 
 impl<S> HttpObfs<S> {
@@ -132,9 +132,19 @@ pub fn request_header(version: u8, target: &Target) -> Vec<u8> {
 }
 
 enum ReadState {
-    Salt { buf: Vec<u8>, filled: usize },
-    Length { buf: [u8; 2 + TAG_LEN], filled: usize },
-    Payload { size: usize, buf: Vec<u8>, filled: usize },
+    Salt {
+        buf: Vec<u8>,
+        filled: usize,
+    },
+    Length {
+        buf: [u8; 2 + TAG_LEN],
+        filled: usize,
+    },
+    Payload {
+        size: usize,
+        buf: Vec<u8>,
+        filled: usize,
+    },
 }
 
 /// AEAD record stream over an established byte stream. The salt is written
@@ -152,6 +162,8 @@ pub struct SnellStream<S> {
     read_pos: usize,
     write_buf: Vec<u8>,
     write_pos: usize,
+    peer_end: bool,
+    sent_end: bool,
 }
 
 impl<S> SnellStream<S> {
@@ -172,9 +184,10 @@ impl<S> SnellStream<S> {
             read_pos: 0,
             write_buf: Vec::new(),
             write_pos: 0,
+            peer_end: false,
+            sent_end: false,
         }
     }
-
 }
 
 impl<S: AsyncWrite + Unpin> SnellStream<S> {
@@ -234,6 +247,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for SnellStream<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if self.peer_end || buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         loop {
             if self.read_pos < self.read_buf.len() {
                 let available = &self.read_buf[self.read_pos..];
@@ -277,7 +293,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for SnellStream<S> {
                         }
                     }
                 }
-                ReadState::Length { buf: record, filled } => {
+                ReadState::Length {
+                    buf: record,
+                    filled,
+                } => {
                     let this = &mut *self;
                     match poll_fill(cx, &mut this.inner, record, filled) {
                         Poll::Ready(Ok(())) => {
@@ -292,8 +311,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for SnellStream<S> {
                                             "snell record length is not two bytes",
                                         )));
                                     }
-                                    let size =
-                                        u16::from_be_bytes([length[0], length[1]]) as usize;
+                                    let size = u16::from_be_bytes([length[0], length[1]]) as usize;
+                                    // v2's logical EOF is just a sealed length of zero.
+                                    if size == 0 && this.version == 2 {
+                                        this.peer_end = true;
+                                        return Poll::Ready(Ok(()));
+                                    }
                                     if size == 0 || size > MAX_PAYLOAD {
                                         return Poll::Ready(Err(io::Error::new(
                                             io::ErrorKind::InvalidData,
@@ -364,6 +387,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SnellStream<S> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        if self.sent_end {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
         if self.queued() > WRITE_QUEUE_LIMIT {
             match self.drain(cx) {
                 Poll::Ready(Ok(())) => {}
@@ -421,40 +447,120 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SnellStream<S> {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.drain(cx) {
-            Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_shutdown(cx),
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Pending => Poll::Pending,
+        ready!(self.drain(cx))?;
+        if self.version != 2 {
+            return Pin::new(&mut self.inner).poll_shutdown(cx);
+        }
+        if !self.sent_end {
+            let aead = self.write_aead.as_ref().expect("request already written");
+            let end = aead.seal(&self.write_nonce, &[0, 0])?;
+            increment(&mut self.write_nonce);
+            self.write_buf.extend(end);
+            self.sent_end = true;
+        }
+        self.poll_flush(cx)
+    }
+}
+
+/// The reply prefix is consumed incrementally, leaving any payload for the caller.
+#[derive(Default)]
+pub(super) struct PendingReply {
+    head: [u8; 3],
+    filled: usize,
+    message: Vec<u8>,
+}
+
+impl PendingReply {
+    pub(super) fn poll<S: AsyncRead + Unpin>(
+        &mut self,
+        stream: &mut S,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        loop {
+            if self.filled != 0 {
+                match self.head[0] {
+                    COMMAND_TUNNEL => return Poll::Ready(Ok(())),
+                    COMMAND_ERROR => {}
+                    cmd => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("snell server sent unknown command {cmd}"),
+                        )))
+                    }
+                }
+            }
+            let end = if self.filled == 0 { 1 } else { self.head.len() };
+            let buffer = if self.filled < end {
+                &mut self.head[self.filled..end]
+            } else {
+                let len = usize::from(self.head[2]);
+                self.message.resize(len, 0);
+                let read = self.filled - self.head.len();
+                if read == len {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        format!(
+                            "snell server reported code {}: {}",
+                            self.head[1],
+                            String::from_utf8_lossy(&self.message),
+                        ),
+                    )));
+                }
+                &mut self.message[read..]
+            };
+            let mut read = ReadBuf::new(buffer);
+            ready!(Pin::new(&mut *stream).poll_read(cx, &mut read))?;
+            if read.filled().is_empty() {
+                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+            }
+            self.filled += read.filled().len();
         }
     }
 }
 
-/// Read the server's one-byte reply and the error body when it is an error.
 pub(super) async fn read_reply<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<()> {
-    let mut command = [0u8; 1];
-    stream.read_exact(&mut command).await?;
-    match command[0] {
-        COMMAND_TUNNEL => Ok(()),
-        COMMAND_ERROR => {
-            let mut code = [0u8; 1];
-            stream.read_exact(&mut code).await?;
-            let mut length = [0u8; 1];
-            stream.read_exact(&mut length).await?;
-            let mut message = vec![0u8; length[0] as usize];
-            stream.read_exact(&mut message).await?;
-            Err(io::Error::new(
-                io::ErrorKind::ConnectionRefused,
-                format!(
-                    "snell server reported code {}: {}",
-                    code[0],
-                    String::from_utf8_lossy(&message)
-                ),
-            ))
+    let mut reply = PendingReply::default();
+    std::future::poll_fn(|cx| reply.poll(stream, cx)).await
+}
+
+struct Connection<S> {
+    stream: SnellStream<S>,
+    reply: Option<PendingReply>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Connection<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
         }
-        other => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("snell server sent unknown command {other}"),
-        )),
+        let connection = &mut *self;
+        if let Some(reply) = &mut connection.reply {
+            ready!(reply.poll(&mut connection.stream, cx))?;
+            connection.reply = None;
+        }
+        Pin::new(&mut connection.stream).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Connection<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
 
@@ -465,7 +571,11 @@ pub async fn dial(option: &SnellOutbound, target: &Target) -> Result<Dialed, Dia
     let tcp = connect_tcp(&option.server, option.port).await?;
     let server = tcp.peer_addr().map_err(|e| handshake("snell", e))?;
     let stream = connect_stream(Box::new(tcp), server, option, target).await?;
-    Ok(Dialed { stream, server, setup: DialSetup::Fresh })
+    Ok(Dialed {
+        stream,
+        server,
+        setup: DialSetup::Fresh,
+    })
 }
 
 pub(crate) async fn connect_stream(
@@ -479,24 +589,24 @@ pub(crate) async fn connect_stream(
     }
     let psk = option.psk.expose().as_bytes().to_vec();
 
+    // The peer may send CommandTunnel with the first downstream bytes. Let
+    // client-first protocols write as soon as the request header is flushed.
+    let reply = Some(PendingReply::default());
     let mut stream: BoxStream = match &option.obfs {
-        Some(obfs) => Box::new(SnellStream::new(
-            HttpObfs::new(tcp, obfs, option.port),
-            option.version,
-            psk,
-        )),
-        None => Box::new(SnellStream::new(tcp, option.version, psk)),
+        Some(obfs) => Box::new(Connection {
+            stream: SnellStream::new(HttpObfs::new(tcp, obfs, option.port), option.version, psk),
+            reply,
+        }),
+        None => Box::new(Connection {
+            stream: SnellStream::new(tcp, option.version, psk),
+            reply,
+        }),
     };
     stream
         .write_all(&request_header(option.version, target))
         .await
         .map_err(|e| handshake("snell", e))?;
     stream.flush().await.map_err(|e| handshake("snell", e))?;
-    // The reply is one byte on the same AEAD stream; reading it here turns a
-    // rejected psk into a failed dial instead of a silent empty tunnel.
-    read_reply(&mut stream)
-        .await
-        .map_err(|e| handshake("snell reply", e))?;
     Ok(stream)
 }
 

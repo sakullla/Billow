@@ -30,6 +30,8 @@ import uuid
 MIB = 1024 * 1024
 BULK = 8 * MIB
 SHORT = 1024
+SHORT_WAVE_OFFSETS = (0, 0.7, 1.4, 2.1)
+SHORT_REQUESTS_PER_WAVE = 2
 UPLOAD_RESPONSE_TIMEOUT = 60
 PEER_ADDRESS = "127.0.0.2"
 PASSWORD = "local-anytls"
@@ -260,7 +262,8 @@ def resources(pid):
 def measure(origin, context, mixed_port, profile, digest, pid, direction):
     first_body_read = Event()
     initial = resources(pid)
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    workers = 1 + len(SHORT_WAVE_OFFSETS) * SHORT_REQUESTS_PER_WAVE
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         bulk = pool.submit(request, origin, context, mixed_port, BULK, digest[BULK],
                            first_body_read, upload=direction == "upload")
         while not bulk.done() and not first_body_read.wait(0.05):
@@ -274,16 +277,19 @@ def measure(origin, context, mixed_port, profile, digest, pid, direction):
             for band in (2, 3):
                 netem(band, PROFILES[profile])
         resumed = time.monotonic()
-        short = []
+        launched = []
         short_queues = []
-        for _ in range(4):
+        # Keep the offered load on the same schedule when a request stalls.
+        for offset in SHORT_WAVE_OFFSETS:
+            time.sleep(max(0, resumed + offset - time.monotonic()))
             short_queues.append(counters())
             during_bulk = not bulk.done()
             elapsed = time.monotonic() - resumed
-            pair = [pool.submit(request, origin, context, mixed_port, SHORT, digest[SHORT])
-                    for _ in range(2)]
-            short.extend(dict(f.result(), duringBulk=during_bulk, secondsFromRestore=elapsed)
-                         for f in pair)
+            for _ in range(SHORT_REQUESTS_PER_WAVE):
+                future = pool.submit(request, origin, context, mixed_port, SHORT, digest[SHORT])
+                launched.append((future, during_bulk, elapsed))
+        short = [dict(future.result(), duringBulk=during_bulk, secondsFromRestore=elapsed)
+                 for future, during_bulk, elapsed in launched]
         bulk_result = bulk.result()
     recovery = [row["secondsFromRestore"] + row["seconds"] for row in short if row["verified"]]
     for row in short:

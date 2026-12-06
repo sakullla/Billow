@@ -3186,20 +3186,51 @@ fn snell_v1_reaches_the_receiving_side_through_mihomo() {
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
 #[test]
 fn snell_v2_reaches_the_receiving_side_through_mihomo() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     let port = free_port();
     let listeners = snell_listener(port, 2, SNELL_PSK, "");
-    with_peer("snell-v2", &listeners, |sink, _mihomo, _| {
+    with_peer_rule("snell-v2", &listeners, "MATCH,DIRECT", |_, _, _| {
         let (running, _) = start_kernel(&format!(
             "  - {{name: p0, type: snell, server: 127.0.0.1, port: {port}, psk: \"{SNELL_PSK}\", version: 2}}\n"
         ));
-        let marker = "marker-snell-v2-through-mihomo";
-        let status = connect_while(
-            running.proxy,
-            &format!("127.0.0.1:{}", sink.port),
-            marker.as_bytes(),
-            || expect_marker("snell-v2", sink, marker),
-        );
-        assert_eq!(status, "HTTP/1.1 200 Connection Established");
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                const REQUEST: &[u8] = b"snell v2 client-first request";
+                const TRAILER: &[u8] = b"response after client FIN";
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let target = listener.local_addr().unwrap().to_string();
+                let origin = async {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut request = [0; REQUEST.len()];
+                    stream.read_exact(&mut request).await.unwrap();
+                    assert_eq!(request, REQUEST);
+                    stream.write_all(REQUEST).await.unwrap();
+                    assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+                    stream.write_all(TRAILER).await.unwrap();
+                    stream.shutdown().await.unwrap();
+                };
+                let client = async {
+                    let (mut stream, status) = common::http_connect(running.proxy, &target).await.unwrap();
+                    assert_eq!(status, "HTTP/1.1 200 Connection Established");
+                    stream.write_all(REQUEST).await.unwrap();
+                    let mut response = [0; REQUEST.len()];
+                    stream.read_exact(&mut response).await.unwrap();
+                    assert_eq!(response, REQUEST);
+                    stream.shutdown().await.unwrap();
+                    let mut trailing = Vec::new();
+                    stream.read_to_end(&mut trailing).await.unwrap();
+                    assert_eq!(trailing, TRAILER);
+                };
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(origin, client);
+                })
+                .await
+                .expect("Snell v2 echo and half-close timed out");
+            });
     });
 }
 

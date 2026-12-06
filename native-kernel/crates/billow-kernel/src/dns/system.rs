@@ -52,12 +52,7 @@ impl Uplinks {
             .get_or_init(|| async {
                 let mut servers = discover().await;
                 let mut seen = std::collections::HashSet::new();
-                servers.retain(|addr| {
-                    let ip = addr.ip().to_canonical();
-                    !ip.is_unspecified()
-                        && (cfg!(target_os = "linux") || !ip.is_loopback())
-                        && seen.insert(*addr)
-                });
+                servers.retain(|addr| usable_uplink(addr) && seen.insert(*addr));
                 if let Some(listener) = listener {
                     exclude_listener(&mut servers, listener);
                 }
@@ -69,6 +64,12 @@ impl Uplinks {
             .await;
         value.servers.clone()
     }
+}
+
+pub(crate) fn usable_uplink(addr: &SocketAddr) -> bool {
+    let ip = addr.ip().to_canonical();
+    // Linux can use a loopback system resolver such as systemd-resolved.
+    !ip.is_unspecified() && (cfg!(target_os = "linux") || !ip.is_loopback())
 }
 
 fn exclude_listener(servers: &mut Vec<SocketAddr>, listener: SocketAddr) {

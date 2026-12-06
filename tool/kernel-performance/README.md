@@ -15,7 +15,7 @@ sudo unshare -n python3 tool/kernel-performance/tls-wan.py \
   --protocols shadowsocks reality-vision anytls > "$work/tls-wan.json"
 ```
 
-Linux 网络对照需要 iproute2、ethtool 和 OpenSSL，且必须使用独立网络命名空间。流量默认走 HTTP CONNECT，使用 `--direction upload` 复测长上传。需要低频采样和真实系统 VPN 数据时，在同一款设备上完成锁屏、切网与恢复。iOS 的验收使用整个扩展的 [Physical Footprint](../../docs/testing/2026-11-23-ios-rust-extension-memory.md)。
+Linux 网络对照需要 iproute2、ethtool 和 OpenSSL，且必须使用独立网络命名空间。流量默认走 HTTP CONNECT，使用 `--direction upload` 复测长上传。大传输开始后按固定间隔发出短请求，断网场景则从链路恢复起计时。需要低频采样和真实系统 VPN 数据时，在同一款设备上完成锁屏、切网与恢复。iOS 的验收使用整个扩展的 [Physical Footprint](../../docs/testing/2026-11-23-ios-rust-extension-memory.md)。
 
 ## 原生 Smart
 
