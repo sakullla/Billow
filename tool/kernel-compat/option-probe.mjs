@@ -22,13 +22,12 @@
 // enabled form is accepted, or (with `--mihomo`) when the two engines disagree
 // on a no-op or Mihomo rejects a case this matrix calls valid.
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { loadRustMapping } from './capability.mjs'
 
-const here = fileURLToPath(new URL('.', import.meta.url))
-const mapping = JSON.parse(readFileSync(join(here, 'evidence', 'rust-mapping.json'), 'utf8'))
+const mapping = loadRustMapping()
 
 // Bases per family: `off` has no TLS, `on` turns it on (null when the family has
 // no TLS at all, which makes TLS-only options permanent no-ops there).

@@ -16,7 +16,7 @@ import { startEcho } from './endpoint.mjs'
 import { killProcess, openSocksTunnel, openTunnel, runJson, runOnce, waitConnectable, waitPortFree } from './process.mjs'
 import { loadFixture, requestIdentity, withHosts, withPorts, tagHost } from './fixture.mjs'
 import { probeSource } from './source.mjs'
-import { readManifests, sha256 } from './manifest.mjs'
+import { defaultCacheDir, readManifests, sha256 } from './manifest.mjs'
 
 const maxLogChars = 4000
 
@@ -680,8 +680,8 @@ async function main() {
   const result = await runDifferential({
     kernels: options.kernels,
     fixtures: options.fixtures,
-    reportDir: options.reportDir ?? resolve('tool/kernel-compat/evidence'),
-    cacheDir: options.cacheDir,
+    reportDir: options.reportDir ?? join(options.cacheDir ?? defaultCacheDir, 'reports'),
+    cacheDir: options.cacheDir ?? defaultCacheDir,
     onlyFixture: options.only,
     reportName: options.reportName,
     log: (line) => console.error(line),

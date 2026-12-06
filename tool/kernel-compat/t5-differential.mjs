@@ -579,7 +579,7 @@ function combinedConfig({ mixed, dns, controller, providerPort, healthPort, port
   return [
     `mixed-port: ${mixed}`,
     'mode: rule',
-    'log-level: warning',
+    'log-level: info',
     `external-controller: 127.0.0.1:${controller}`,
     `secret: ${SECRET}`,
     'profile:',
@@ -981,7 +981,7 @@ function parseArgs(argv) {
     mihomo: null,
     rust: null,
     out: null,
-    effectiveDir: join(here, 'evidence', 't5-effective'),
+    effectiveDir: null,
   }
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
@@ -994,6 +994,7 @@ function parseArgs(argv) {
   if (!args.mihomo || !args.rust || !args.out) {
     throw new Error('usage: --mihomo <binary> --rust <binary> --out <json> [--effective-dir <dir>]')
   }
+  args.effectiveDir ??= join(dirname(args.out), 't5-effective')
   return args
 }
 
