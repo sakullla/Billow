@@ -1,0 +1,21 @@
+# Each request uses a different listener or wire protocol from the same config.
+mixed-port: 0
+port: 0
+socks-port: 0
+allow-lan: true
+lan-allowed-ips: [0.0.0.0/0, "::/0"]
+proxies:
+  - {name: loopback, type: direct}
+rules:
+  - MATCH,loopback
+x-kernel-compat:
+  requests:
+    - {id: http-connect, inbound: http, method: connect, value-of: true, outcome: echo}
+    - {id: http-forward, inbound: http, method: forward, value-of: true, outcome: echo}
+    - {id: socks, inbound: socks, protocol: socks5, value-of: true, outcome: echo}
+    - {id: mixed-socks, protocol: socks5, value-of: true, outcome: echo}
+  expect:
+    accept: true
+    proxyAccepted: true
+    echoSawMarkers: 4
+    markersSent: 4

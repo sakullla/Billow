@@ -1,0 +1,1670 @@
+{
+  "format": "kernel-rust-mapping",
+  "version": 3,
+  "engine": "rust",
+  "kernel": "billow-kernel",
+  "generatedFrom": "native-kernel/crates/billow-kernel/src/{config.rs,dns.rs,proxies.rs,inbound.rs,groups.rs,engine.rs,controller.rs,ios_vpn.rs,android_vpn.rs,desktop_tun/*.rs,tunnel/*.rs,outbound/*.rs} and tests/{config,dns,groups,controller,protocols,mihomo_peers,quic_peers,resources,ios_tunnel,android_tunnel,desktop_tunnel}.rs",
+  "platform": {
+    "verified": [
+      "macos-aarch64"
+    ],
+    "compilesButNotRun": [
+      "linux-x86_64",
+      "linux-aarch64",
+      "android",
+      "ios-simulator"
+    ],
+    "notImplementedOnPlatform": {
+      "windows": "sessions compile but the Windows session/TUN path (Wintun) has no recorded run; desktop-tun device code is cfg-gated and its real-device acceptance is pending"
+    },
+    "note": "Every runtime result here comes from macOS arm64, including the UDP and private-CA cases. A platform difference must be reproduced against the same-platform Mihomo; nothing is claimed for a platform that was not run. The Android VpnService fd data plane (feature `android-vpn`) is exercised on macOS arm64 through a packet-preserving UnixDatagram descriptor; the Android target build (NDK absent in this environment) and real-device traffic remain unverified — see the local verification report"
+  },
+  "statusVocabulary": {
+    "implemented": "the Rust kernel performs the behaviour and a loopback or pinned-Mihomo test observes it",
+    "partial": "part of the upstream shape works; the missing options are named and rejected explicitly",
+    "unimplemented": "the Rust kernel rejects the entry/field instead of ignoring it"
+  },
+  "optionPolicy": "proxies.rs accepts only the keys its parser read and honoured, plus values Mihomo accepts and ignores: disabled booleans (`udp: false`, `disable-reuse: false`, `packet-addr: false`, `xudp: false`, `v2ray-http-upgrade-fast-open: false`), empty blocks (`grpc-opts: {}`, `ech-opts: {enable: false}`, `smux: {enabled: false}`, `ss-opts: {}`, `shadow-tls-opts: {}`, `restls-opts: {}`, `plugin-opts: {}`) and TLS-only options with TLS off (`skip-cert-verify`, `sni`, `alpn`, `fingerprint`, `certificate`, `private-key`, `name-cert-verify`, `client-fingerprint`, `ech-opts`, `reality-opts`). `reality-opts` and `jls-opts` require fields even when empty (Mihomo's `-t` rejects them), so their empty form fails here too. Every behaviour-changing form that is still a gap fails with the key named; the T27 batch (BasicOption knobs, TLS certificate identities, QUIC congestion/window tuning, socks5 UDP) is implemented and no longer listed as `notImplemented`. tool/kernel-compat/option-probe.mjs compares the no-op and enabled forms against the pinned Mihomo `-t` and writes the local verification report A native UDP proxy needs a packet-capable dialer hop. Hysteria v1, Hysteria2, TUIC and ShadowQUIC use the packet path for both TCP and UDP sessions. Groups are resolved for the network used by each proxy server connection. `reality-opts`, `shadow-tls-opts`, `restls-opts` and `jls-opts` require `tls: true` (Mihomo rejects them without TLS), so with TLS off a non-empty block fails; with TLS on, supported combinations are listed under each proxy type. Keys the pinned type does not declare at all (`smux`, `ss-opts` on vless, `udp` on http, any unknown name) are ignored exactly as Mihomo ignores them.",
+  "configFields": {
+    "find-process-mode": {
+      "status": "partial",
+      "reason": "Profile loading and PATCH /configs support strict, always and off. Linux, Windows, macOS and the Android VPN host support local socket owner lookup. iOS lacks a socket-owner source.",
+      "evidence": [
+        "tool/kernel-compat/process-mode.py"
+      ]
+    },
+    "mixed-port": {
+      "status": "implemented",
+      "reason": "Mixed TCP accepts HTTP, SOCKS4/4a CONNECT and SOCKS5. SOCKS5 datagrams use the configured UDP port or a negotiated relay. A wildcard LAN bind accepts IPv4 and IPv6 TCP and UDP on the same port.",
+      "evidence": [
+        "tool/kernel-compat/inbound-ports.py"
+      ]
+    },
+    "port": {
+      "status": "implemented",
+      "reason": "An independent HTTP listener accepts CONNECT and forward requests with DEFAULT-HTTP routing identity. Zero disables the listener, including through PATCH /configs.",
+      "evidence": [
+        "tool/kernel-compat/inbound-ports.py"
+      ]
+    },
+    "socks-port": {
+      "status": "implemented",
+      "reason": "SOCKS4/4a and SOCKS5 CONNECT, UDP ASSOCIATE and address-framed UDP on the configured port use DEFAULT-SOCKS routing identity.",
+      "evidence": [
+        "tool/kernel-compat/inbound-ports.py"
+      ]
+    },
+    "listeners": {
+      "status": "partial",
+      "reason": "Named mixed, SOCKS, HTTP and TCP/UDP tunnel listeners are available, with REDIR and TPROXY on Linux. Named listeners accept numeric and string ports, lists, inclusive ranges and ephemeral ports. One name and rule scope are shared across the expanded ports. Known rule scopes replace the global rules in rule mode and fall through to DIRECT when exhausted. Unknown scopes use the global rules. Live reload updates the policy for new flows and preserves active TCP flows. Linux and Android apply routing-mark to the mixed, SOCKS, HTTP and tunnel listener sockets and to Billow's private SOCKS UDP relay. It is a no-op for REDIR and TPROXY and on other hosts. Billow limits the combined listeners and tunnels to 64 additional port entries and rejects duplicates within a list. Named mixed, HTTP and SOCKS listeners support TLS with client certificates, and rotate matching file pairs without closing active streams. The ordinary named listeners accept an empty or omitted listen address as a dual-stack wildcard. An explicit 0.0.0.0 also accepts both families, with IPv4 fallback if IPv6 sockets are unavailable.",
+      "notImplemented": [
+        "listener ECH and Reality",
+        "additional listener types listed in the capability index"
+      ]
+    },
+    "tunnels": {
+      "status": "partial",
+      "reason": "TCP and UDP forwarding accept the compact list and mapping forms, an optional forced outbound, hostname or IP listen addresses, and host or IP destinations. A hostless address or explicit 0.0.0.0 uses both address families where available. The OS resolves each distinct bind hostname on startup and full reload. The first IPv4 address is preferred and an IPv6-only name binds IPv6. A failed resolution or bind preserves the active configuration. Configuration reload preserves active TCP tunnels. Forwarding and named listeners share a 64-port budget."
+    },
+    "redir-port": {
+      "status": "partial",
+      "reason": "On Linux the standard port receives REDIRECT TCP and TPROXY UDP, recovers the original IPv4 or IPv6 destination, and supports runtime port changes. Other hosts reject enabled Rust REDIR ports."
+    },
+    "tproxy-port": {
+      "status": "partial",
+      "reason": "On Linux the standard port accepts transparent IPv4 and IPv6 TCP and UDP, reports ingress metadata and supports runtime port changes. Each original UDP destination receives its own routing decision, including packets from a reused client port."
+    },
+    "allow-lan": {
+      "status": "implemented",
+      "reason": "Startup, PATCH and full profile reload control the actual bind address for the standard proxy ports. An overlapping wildcard change on the same port retires the old listening sockets before rebinding. Established TCP connections keep their sockets. A failed bind preserves the previous config generation and restores its listeners when the ports remain available. The management listener keeps its own bind address."
+    },
+    "bind-address": {
+      "status": "implemented"
+    },
+    "tcp-concurrent": {
+      "status": "partial",
+      "reason": "Startup and PATCH /configs select same-family serial or parallel address attempts for new TCP dials, including local proxy-server connections. Dual-stack dials can use either family and preserve explicit family preference for a 300 ms fallback window. Billow bounds racing attempts to eight candidates per address race and keeps all configured hosts addresses for DIRECT, where Mihomo can reduce the list to a random address."
+    },
+    "unified-delay": {
+      "status": "partial",
+      "reason": "Startup and GET /configs expose the setting. A probe uses the second successful HEAD on the same HTTP connection, including held-open HTTP/1.0 and HTTP/1.1 responses. Interim status lines are skipped. Billow also applies PATCH /configs live, while pinned Mihomo keeps the configured startup value on PATCH."
+    },
+    "keep-alive-idle": {
+      "status": "partial",
+      "reason": "A configured value applies to TCP sockets and is reported by GET /configs; zero uses Billow's 15-second fallback when keep-alive is on. Billow uses the socket default when all keep-alive keys are absent and rejects negative durations. Explicit settings apply to Android Billow, while pinned Mihomo disables TCP keep-alive on Android."
+    },
+    "keep-alive-interval": {
+      "status": "partial",
+      "reason": "A configured value applies to TCP sockets and is reported by GET /configs; zero uses Billow's 15-second fallback when keep-alive is on. Billow uses the socket default when all keep-alive keys are absent and rejects negative durations. Explicit settings apply to Android Billow, while pinned Mihomo disables TCP keep-alive on Android."
+    },
+    "disable-keep-alive": {
+      "status": "partial",
+      "reason": "The configured switch controls TCP socket keep-alive and is reported by GET /configs. Billow uses platform socket behavior with all keep-alive keys omitted. Android Billow honors explicit settings, while pinned Mihomo forces keep-alive off there."
+    },
+    "external-doh-server": {
+      "status": "implemented",
+      "reason": "A configured controller mount answers DNS wire messages via GET and POST, including paths under the mount. It uses the profile resolver and works independently of controller bearer authentication. Ordinary protected controller routes still require their token."
+    },
+    "global-client-fingerprint": {
+      "status": "implemented",
+      "reason": "The removed key is still accepted with a diagnostic for nonempty values, matching Mihomo. Fingerprints are configured on individual proxies through client-fingerprint."
+    },
+    "lan-allowed-ips": {
+      "status": "partial",
+      "reason": "Inherited HTTP, mixed and SOCKS TCP listeners apply the startup and live allowlist. GET /configs reports both address families by default and PATCH supports empty lists. Billow also applies admission to SOCKS UDP, where the pinned engine does not filter datagrams."
+    },
+    "lan-disallowed-ips": {
+      "status": "partial",
+      "reason": "Deny prefixes take precedence over allow prefixes and authentication exemptions. Listeners with explicit credentials have their own admission, and established TCP sessions remain active. Billow additionally revokes SOCKS UDP admission."
+    },
+    "skip-auth-prefixes": {
+      "status": "partial",
+      "reason": "Inherited HTTP, mixed and SOCKS TCP listeners apply exemptions at startup and through PATCH /configs. Exemptions never override explicit listener credentials. Billow also enforces authentication on SOCKS UDP."
+    },
+    "mode": {
+      "status": "implemented",
+      "reason": "rule, global and direct modes load and switch live. Global mode dials the configured or automatic GLOBAL group's selected outbound. In rule mode disable-udp skips an ordinary group for UDP rules. Global dispatch dials the selected adapter without that rule check. Native Smart continues to check its own UDP restrictions."
+    },
+    "log-level": {
+      "status": "implemented",
+      "reason": "The console level applies at startup and after PATCH or profile reload. An open /logs subscription has its own threshold. YAML also accepts the Billow warn alias.",
+      "evidence": [
+        "tool/kernel-compat/log-runtime.mjs"
+      ]
+    },
+    "rules": {
+      "status": "implemented",
+      "reason": "Rules run in order, including after a MATCH that selects PASS. Direct and group-selected PASS continue the enclosing route list. PASS-RULE continues the list called through an explicit SUB-RULE and closes when selected in the top-level or rematch-selected rule list."
+    },
+    "proxies": {
+      "status": "partial",
+      "reason": "twelve protocol types with their implemented transports, options and UDP associations (ss/trojan); every other type or option is rejected by name"
+    },
+    "authentication": {
+      "status": "implemented",
+      "reason": "Global credentials apply to new HTTP and SOCKS sessions. Billow also accepts credential changes through PATCH /configs with the LAN admission fields. Named listeners with explicit users keep their own policy. Existing SOCKS5 UDP associations must renegotiate when their old authentication no longer satisfies the active policy."
+    },
+    "tls": {
+      "status": "partial",
+      "reason": "Inline PEM entries in tls.custom-certifactes extend client trust. The Rust custom-cert input also accepts PEM files. tls.certificate and tls.private-key configure the controller identity. tls.client-auth-type supports request, require-any, verify-if-given and require-and-verify. tls.client-auth-cert accepts inline PEM or a safe profile path. The server-side ECH key is still unsupported.",
+      "evidence": [
+        "tool/kernel-compat/t25-differential.mjs"
+      ]
+    },
+    "global-ua": {
+      "status": "implemented",
+      "reason": "External resource downloads use the bundled Mihomo User-Agent by default and honor the configured value. Explicit provider User-Agent takes precedence, including routed downloads. GET /configs reports the configured value."
+    },
+    "etag-support": {
+      "status": "implemented",
+      "reason": "Enabled by default for manual and scheduled HTTP provider updates. Records are scoped to accepted bytes, request options and the final redirect target. A verified 304 retains the snapshot; a missing or changed cache triggers a complete download. The previous usable snapshot remains installed when an update fails."
+    },
+    "rule-providers": {
+      "status": "partial",
+      "reason": "file/http/inline vehicles; yaml/text/mrs; domain/ipcidr/classical; MRS domain providers use the packed trie including Unicode case matching, and MRS IP providers binary-search the serialized ranges. They report the header rule count. provider paths are lexically confined to the configuration root or SAFE_PATHS (pinned IsSafePath); a classical provider rejects an unsupported/malformed entry by name instead of dropping it; path-in-bundle seeds missing or invalid rule files and HTTP caches from the local BundleMRS.7z. The decoder reads Copy, LZMA, LZMA2 and Deflate blocks with bounded memory; unsupported archive methods follow the normal provider fallback. Explicit update swaps snapshots and keeps the old generation on failure. Classical provider refreshes load new GEOSITE, GEOIP and IP-ASN dependencies after startup. GEO and provider caches are staged together and the live snapshot is published only after both validate. HTTP subscriptions with a positive interval refresh in the background, retain valid snapshots on failure and retry. File subscriptions watch writes, atomic replacements and recreation, including when interval is absent or zero. Complete gzip responses are decoded using Content-Encoding even when Accept-Encoding was set in header. The compressed transfer and decoded provider payload have separate size bounds. HTTP providers follow the active routing mode and rules as INNER traffic by default. A configured proxy overrides that policy and uses its named outbound or the group's current member. Cold startup uses a valid local cache even when the interval is omitted or zero. An explicit route can wait for the active generation. Pre-install default downloads can use local files, cached providers and inline data for policy evaluation. Dependencies on uncached providers can require a later refresh. New downloads are committed only after configuration compilation and required listener binding. Reload and stop close requests from the retired generation."
+    },
+    "proxy-providers": {
+      "status": "partial",
+      "reason": "File, HTTP and inline vehicles. File and HTTP node payloads accept plain and Base64 share links through the shared importer. Duplicate names receive Mihomo-style numeric suffixes. Failed link updates keep the previous snapshot and cached bytes. Backtick-separated filters emit each expression's matches in payload order before the next expression. Exclude-type splits on |. Scalar network and TLS overrides apply through the normal node parsers, and dialer-proxy can clear the hop. Name rewrites, prefix and suffix apply after filtering. Override expressions remain unsupported. File and HTTP providers read ASCII-armored age X25519 and hybrid ML-KEM-768/X25519 payloads using age-secret-key or CLASH_AGE_SECRET_KEY. HTTP stores the original ciphertext and rejects malformed updates before publishing a new snapshot or replacing the cache. The shared key also decrypts an ASCII-armored top-level configuration. File subscriptions watch edits and replacements. HTTP subscriptions with a positive interval refresh membership automatically. HTTP proxy providers expose quota and expiration from Subscription-Userinfo. Verified 304 responses can update these values, and missing headers, failed updates and offline starts retain the last accepted values for the same request scope. Manual and scheduled proxy-provider refreshes with identical bytes update the check timestamp and retain the current snapshot. A new payload with equivalent nodes keeps the cached group members and still publishes a health-check generation. Complete gzip responses are decoded using Content-Encoding even when Accept-Encoding was set in header. The compressed transfer and decoded provider payload have separate size bounds. HTTP providers follow the active routing mode and rules as INNER traffic by default. A configured proxy overrides that policy and uses its named outbound or the group's current member. Cold startup uses a valid local cache even when the interval is omitted or zero. An explicit route can wait for the active generation. Pre-install default downloads can use local files, cached providers and inline data for policy evaluation. Dependencies on uncached providers can require a later refresh. New downloads are committed only after configuration compilation and required listener binding. Reload and stop close requests from the retired generation. T23 health-check: an enabled provider probes once at startup and after every snapshot swap even with the default lazy flag; lazy ticks use the provider's own lastTouch. An explicit group URL registration creates one `HealthCheck` ticker per provider (deduped by URL, first expected-status kept, filters merged); it also activates a disabled provider and its `check()` probes the provider's own `hc.url` alongside the registered URLs."
+    },
+    "sub-rules": {
+      "status": "implemented",
+      "reason": "SUB-RULE can nest explicit lists. A PASS-RULE leaf continues its current list, including through nested groups with disable-udp. A PASS leaf returns control to the enclosing route list. Circular references are rejected at load. A named listener can select a list for the whole flow. REMATCH can replace that selection, and a REMATCH that changes only the rematch name retains it."
+    },
+    "geodata-mode": {
+      "status": "implemented",
+      "reason": "true reads GeoIP.dat, false reads Country.mmdb; GeoSite.dat is read in both modes"
+    },
+    "geodata-loader": {
+      "status": "implemented",
+      "reason": "standard/memconservative/memc accepted; both use the same read-only decoders and matching semantics"
+    },
+    "geosite-matcher": {
+      "status": "implemented",
+      "reason": "succinct/mph/hybrid accepted; matching semantics are shared"
+    },
+    "geo-auto-update": {
+      "status": "implemented",
+      "reason": "Opt-in scheduler refreshes referenced databases, checks their age on start and cancels retired downloads on reload or stop.",
+      "evidence": [
+        "tool/kernel-compat/geodata-update.mjs"
+      ]
+    },
+    "geo-update-interval": {
+      "status": "implemented",
+      "reason": "Hours between updates, default 24. Zero disables the timer. Expired files can refresh immediately.",
+      "evidence": [
+        "tool/kernel-compat/geodata-update.mjs"
+      ]
+    },
+    "tun": {
+      "status": "partial",
+      "reason": "parsed strictly (enable/device/stack/mtu/auto-route/auto-detect-interface/strict-route/dns-hijack/dns-mode/inet6-address/iproute2-table-index (default 2022; 0 and reserved 253/254/255 rejected)/iproute2-rule-index (default 9000; 0 rejected)/route-address/route-exclude-address plus their inet4/inet6 spellings; unknown keys, tun.file-descriptor, dns-mode outside disabled/native/hijack, non-53 dns-hijack entries and non-IPv6 inet6-address are named rejections). `stack: system` maps to `mixed`; `mips|mixed|gvisor` is recorded and served by this kernel's in-tree userspace IP stack, not the pinned MipsSoft/gVisor implementation. dns-hijack is a parsed address-port set with pinned ShouldHijackDns matching (exact target or unspecified entry on any target port 53); unlisted targets use the normal flow. dns-hijack also appends the device DNS addresses (tun4+1:53, tun6+1:53) as pinned does. With `--features desktop-tun` and CLI `--tun` the kernel creates macOS utun (4-byte AF framing; tun.device: utunN maps to Darwin sc_unit N+1, empty/non-matching = auto), Linux /dev/net/tun (IFF_TUN|IFF_NO_PI) or Windows Wintun (open then create; a full send ring is a counted drop). The IPv4 device address follows dns.fake-ip-range (address narrowed to /30; absent = 198.18.0.1/30), IPv6 uses tun.inet6-address (default fdfe:dcba:9876::1/126) and ipv6:false clears IPv6 address/routes/DNS; mtu absent = 9000. Routes follow pinned BuildAutoRouteRanges: a non-empty route-address installs only those prefixes (macOS adds the TUN subnet), otherwise macOS uses 1.0.0.0/8..128.0.0.0/1 (IPv6 100::/8..8000::/1). Linux installs the ranges in a dedicated policy table (default 2022) with rule priorities based at 9000. Its selectors preserve specific main-table routes for non-DNS traffic and honor explicitly bound physical sources. Linux strict-route with auto-route installs an unreachable IPv6 rule if the TUN has no IPv6 address. linux-tun-policy.py --strict compares IPv4 forwarding, rejected IPv6 TCP/UDP, relaxed and manual routing, reloads and teardown. Occupied policy priorities and tables are checked before device creation; Windows sets interface metric 0 and installs prefix=/interface=/metric=0 routes. route-exclude-address is a CIDR set difference that stays covered by the main table, not a gateway route. dns-mode native|hijack points the system resolver at tun4+1/tun6+1 (Linux resolvectl, Windows netsh with saved restore, macOS networksetup service lookup/save; utun has no service so it warns and leaves DNS unchanged). Kernel-originated sockets (proxy-server dials, DIRECT TCP/UDP, DNS queries, mKCP, provider downloads and group/controller DIRECT probes) bind the auto-detected physical interface; WireGuard/OpenVPN/Tailscale/EasyTier server/control connections still use their own direct sockets and remain T35 work, so no blanket all-proxy-server-dials claim is made. The host keeps the tun block for desktop Engine::Rust, writes enable from its switch and passes --tun; --check never creates a device. Tested on macOS arm64 without root: strict config, utun framing, UnixDatagram fd pump, UDP/TCP DNS-hijack targeting, pinned route planning and set-difference exclusion, DNS command/restore plans, Linux policy-table precheck, Windows metric planning, blocking-socket helpers and lo0 binding, and --check/--tun --check; real utun creation is #[ignore]d (needs root or the TunGrant setuid authorization) and Windows device execution remains unverified here. Linux arm64 namespace tests compare IPv4/IPv6 route selection, exclusions, controller readback and TCP delivery across route reloads against v1.19.34 (tool/kernel-compat/tun-route-prefixes.py). linux-tun-policy.py additionally compares real dual-stack LAN and proxy receipts, TCP/UDP DNS answers, live host route changes and policy cleanup. Its --handover case compares real IPv4 DIRECT traffic before and after changing the physical default interface and verifies route cleanup, with auto-detection enabled in a profile without Smart or system DNS. Its --patch probe covers live MTU, strict-route and exclusion changes, failures, TUN disable/resume and rollback on an active desktop device.",
+      "evidence": [
+        "src-tauri/src/profile.rs::tests::desktop_rust_keeps_the_tun_block_and_follows_the_launcher_switch",
+        "src-tauri/src/profile.rs::tests::android_rust_still_strips_the_tun_block_for_the_vpn_fd",
+        "src-tauri/src/profile.rs::tests::android_rust_connect_passes_the_vpn_fd_to_the_launcher_not_yaml"
+      ]
+    },
+    "sniffer": {
+      "status": "partial",
+      "reason": "HTTP/1 Host and request-target authority, cleartext HTTP/2 authority and TLS SNI inspection on SOCKS, HTTP, TCP forwarding and TUN. HTTP/2 decodes HPACK literals, indexed fields, Huffman strings and the bounded dynamic table across HEADERS and CONTINUATION frames. Raw IP and DNS-mapping switches follow the pinned defaults. Empty port lists select 80 for HTTP and 443 for TLS and QUIC. Port and domain filters apply before routing, and override-destination controls whether the sniffed name changes the outbound dial. TCP read-ahead is bounded and replayed. QUIC Initial inspection covers TUN, SOCKS5 UDP and fixed UDP forwarding. UDP reassembles fragmented ClientHello per ingress destination, replays in order after a result or timeout, and restores the SOCKS reply address when the target was rewritten. The controller reports sniffHost and can toggle sniffing while the profile enables it. Source and destination exclusions support CIDR, GeoIP and rule-set references. They use the supplied IP and the latest accepted provider or GEO data, without DNS or process lookup."
+    },
+    "geox-url": {
+      "status": "implemented",
+      "reason": "Four source URLs cover bootstrap, reload repair, and manual or scheduled refresh. Validation precedes disk and live matcher replacement.",
+      "evidence": [
+        "tool/kernel-compat/geodata-update.mjs"
+      ]
+    },
+    "external-controller": {
+      "status": "implemented",
+      "reason": "TCP RESTful controller on the configured host:port; starts automatically when set. Billow-consumed endpoints and pinned status/JSON shapes are implemented (see controller).",
+      "evidence": [
+        "tool/kernel-compat/t25-differential.mjs"
+      ]
+    },
+    "dns": {
+      "status": "partial",
+      "reason": "The encrypted DNS transports support name-cert-verify, custom trust roots, DoT pool isolation, and zero wire IDs for DoH and DoQ. Domain policies and Fake-IP filters can reference GEOSITE and live rule providers. DNS upstreams follow routing mode and rules across UDP, TCP, DoT, DoQ and forced HTTP/3. Truncated UDP replies retry under TCP rules, and QUIC routes its payload using the resolved IP. HTTPS negotiates HTTP/2 or HTTP/1.1 on the selected TCP route. Direct HTTP/2 sessions multiplex queries. Direct HTTP/1.1 DNS over cleartext or TLS reuses one idle connection per upstream within the same bounded DoH pool. HTTP/1.1 reuse requires a complete, explicitly framed response and honors Connection: close. An idle socket closed by the peer is retried once within the query deadline. Cache flush and network invalidation release idle sessions and prevent older exchanges from repopulating the pool. Certificate policies remain isolated. Concurrent top-level DNS misses share an exchange. Unshared failures retry once in the background, expired answers are served during refresh and ACME challenge TXT queries bypass the cache. The main, dedicated direct and dedicated proxy-server resolvers each apply their configured LRU or ARC capacity. Unconfigured roles share the main cache. Bootstrap A and AAAA lookups share a dedicated cache with stale refresh and negative answers. Client cache flush preserves bootstrap answers, while a configuration reload or Billow network invalidation starts fresh. Explicit stream proxies receive the original upstream hostname. DIRECT and layer-3 selections use bootstrap resolution. Direct TCP, DoT and DoH dial the full bootstrap address list with the configured TCP concurrency. Ordinary UDP and rule-selected routes use a single address. Direct or interface-bound DoQ and HTTP/3 try alternate bootstrap addresses when the first QUIC handshake stalls or fails. With prefer-h3, direct and routed upstreams negotiate QUIC and TLS before sending the DNS request once on the selected session. Direct HTTP/3 and DoQ sessions multiplex requests and release their connections on pool eviction. An explicit DNS egress name selects a proxy or group first, otherwise the interface. System bootstrap accepts all three system spellings. Configured system DNS does not substitute bootstrap servers when OS uplinks are missing. Desktop system-DNS profiles track resolver changes independently of Smart. Uplinks are read from macOS, Linux and iOS resolver settings and Windows active gateway adapters. Linux keeps loopback resolvers from resolv.conf, including the systemd-resolved stub. The local DNS listener is excluded for both explicit and wildcard addresses. Android 10+ submits DNS packets to the platform resolver with Private DNS. The VPN follows the selected non-VPN Internet network and invalidates cached answers after a handover or Private DNS change, exercised on APIs 30 and 31. Android 7–9 and Android network-change invalidation outside the VPN remain open. Linux and macOS named DHCP DNS binds discovery, UDP replies and TCP retries to the configured interface. The kernel reads the offered DNS option without installing a lease. A named interface can differ from the default route, and link changes invalidate discovery and cached DNS answers. Linux network-namespace probes verify this with and without TUN. Windows uses the DHCP Client API to read Option 6 for the selected adapter and binds the DNS exchanges to that adapter. Its SDK calls have a bounded concurrency and caller timeout. DNS listeners preserve request EDNS options on a cache miss. An upstream with ecs adds or replaces Client Subnet according to ecs-override. Invalid or empty configured prefixes leave the upstream active. Replies to EDNS clients include a per-query OPT advertising 1232 bytes and carrying the requested DNSSEC OK bit. Named DHCP on mobile and overlay nameservers remain open."
+    },
+    "proxy-groups": {
+      "status": "implemented",
+      "reason": "T23: select/url-test/fallback/load-balance with nested groups, `proxies` (inline/DIRECT/REJECT/REJECT-DROP/COMPATIBLE/PASS/PASS-RULE), `use` providers, include-all/include-all-proxies/include-all-providers (an empty include-all-proxies expansion uses the configured empty-fallback name (REJECT blocks instead of dialing COMPATIBLE, and DIRECT keeps the DIRECT member name; the default is COMPATIBLE)), backtick-separated filter/exclude-filter, `|`-separated exclude-type compared against the pinned adapter name, interval/timeout/lazy/max-failed-times/expected-status/tolerance, default-selected, disable-udp/hidden/icon and empty-fallback. Health checks probe once at startup and again after a provider snapshot swap regardless of lazy; group tasks use the group lastTouch, provider tasks use the provider's own lazy/lastTouch, real dials touch every group on the path (including nested groups) and their use providers. An explicit group URL registers on each `use` provider's single `HealthCheck` (one interval/ticker per provider, extra URLs deduped by URL with merged filters); registration activates a provider whose `health-check.enable` is false and the same check also probes the provider's own `hc.url`. `relay` is rejected with the pinned v1.19.34 removal message. Load-balance supports round-robin, consistent hashing and sticky sessions. Verified inbound users can pin their exit across destinations with hash-key: in-user. Anonymous flows use the default key for their strategy. Rule targets may name a group. Dials, status and probes share an immutable member list for the current provider versions. Automatic inline expansion preserves proxy-name order through multiple filters.",
+      "evidence": [
+        "native-kernel/README.md#t23-proxy-groups-selection-and-health-checks"
+      ]
+    },
+    "profile": {
+      "status": "partial",
+      "reason": "`store-selected` restores selections from `<cache-dir>/cache.yaml`. With `store-fake-ip`, Billow restores IPv4 and IPv6 from its snapshot and a bounded allocation journal. A newly issued mapping is appended before its DNS response, and forced process exit recovery replays the journal. Cache hits stay in memory. Lifecycle checkpoints and explicit flush publish the saved mappings or reservations. The host supplies the cache directory. Mihomo uses bbolt cache.db and the files are not interchangeable."
+    },
+    "hosts": {
+      "status": "implemented",
+      "reason": "Domain trie with the pinned exact / `*.x` (one label) / `.x` (subdomains) / `+.x` (name and any depth) / `sub.*.x` semantics and the pinned static > `*` > `.` priority; IP lists, domain-valued entries with cycle rejection, the built-in `localhost -> 127.0.0.1`, and `use-system-hosts` for rule-time and DNS-server lookups. On dns.listen an IP entry answers directly and a domain-valued entry replaces the question name, resolves the target and prepends a CNAME (TTL 10), as pinned `withHosts` does in every enhanced mode. `lan` (scalar or singleton list) snapshots interface IPs at load, omitting loopback and link-local addresses. Empty snapshots fail validation. Linux namespace tests compare DNS and IP rule forwarding, address changes, and failed reloads."
+    },
+    "ipv6": {
+      "status": "implemented",
+      "reason": "The general IPv6 switch controls IPv6 routing and rule-time AAAA lookups. The DNS listener answers an empty AAAA when either the general switch or dns.ipv6 is off. With IPv6 routing enabled, rule-time and bootstrap lookups start A and AAAA together and wait for AAAA for up to ipv6-timeout after A finishes, defaulting to 100 ms."
+    },
+    "experimental": {
+      "status": "partial",
+      "reason": "An empty block and the legacy fingerprints list load. The QUIC socket honors quic-go-disable-gso and quic-go-disable-ecn, with GSO available where supported and ECN disabled by default. Billow applies the new profile to fresh carriers on reload, and keeps the previous policy on established carriers. Mihomo sets process environment flags and preserves them when a later profile clears the switches. The dialer-ip4p-convert option rewrites TCP dial endpoints and applicable UDP server endpoints while preserving DNS answers, rule metadata and DIRECT UDP destinations. The two engines agree on the observed TCP, DNS, Shadowsocks UDP, TUIC and Hysteria2 paths on macOS and Linux and the WireGuard peer path on macOS. Mobile and Windows runtime evidence is pending.",
+      "notImplemented": [
+        "IP4P for tunnel-internal DNS-resolved TCP destinations in WireGuard and OpenVPN"
+      ]
+    },
+    "inbound-tfo": {
+      "status": "partial",
+      "reason": "The top-level option applies at bind time to supported TCP listeners, named forwarding, TCP DNS and the TCP/TLS controllers. Same-address reloads keep their sockets. PATCH leaves the option unchanged; PUT changes it for newly bound listeners. Linux verifies the listener's TFO setting and echo traffic with payload in SYN. macOS verifies startup and forwarding. Windows and mobile still need runtime verification."
+    },
+    "inbound-mptcp": {
+      "status": "partial",
+      "reason": "Linux and Android try native MPTCP for supported TCP listeners, named forwarding, TCP DNS and TCP/TLS controllers. Linux verifies negotiated MPTCP forwarding, fallback when MPTCP is unavailable, and same-address reloads. macOS uses standard TCP. Billow applies the options before binding the controller; the observed Mihomo controller bound before global options took effect. Android and Windows need runtime verification."
+    },
+    "external-controller-unix": {
+      "status": "implemented",
+      "reason": "Unix socket listener; starts with the pinned empty secret semantics (socket permission 0666) and is removed before binding.",
+      "evidence": [
+        "tool/kernel-compat/t25-differential.mjs"
+      ]
+    },
+    "external-controller-tls": {
+      "status": "implemented",
+      "reason": "Negotiates HTTP/2 and HTTP/1.1 with ALPN using the top-level server identity and client certificate policy. Both use the same controller routes and authentication. HTTP/2 multiplexes REST and NDJSON streams.",
+      "evidence": [
+        "tool/kernel-compat/t25-differential.mjs"
+      ]
+    },
+    "external-controller-cors": {
+      "status": "implemented",
+      "reason": "allow-origins/allow-private-network; defaults match pinned (['*'], true). Preflight is unauthenticated and always adds Vary: Origin.",
+      "evidence": [
+        "tool/kernel-compat/t25-differential.mjs"
+      ]
+    },
+    "secret": {
+      "status": "implemented",
+      "reason": "Bearer authentication on TCP/TLS plus ?token= for WebSocket upgrades; 401 {\"message\":\"Unauthorized\"} before route handlers. Routing precedes auth, like pinned chi.",
+      "evidence": [
+        "tool/kernel-compat/t25-differential.mjs"
+      ]
+    },
+    "external-controller-pipe": {
+      "status": "implemented",
+      "reason": "Windows named pipe using the operating system's local access controls. The pipe address is set at startup.",
+      "evidence": [
+        "tool/kernel-compat/t25-differential.mjs"
+      ]
+    },
+    "interface-name": {
+      "status": "partial",
+      "reason": "Per-profile default for shared TCP, UDP, QUIC and DNS socket paths and HTTP provider downloads. An explicit node or DNS interface wins, then the profile default, then the desktop TUN uplink. GET and PATCH /configs expose the live value. Linux arm64 verifies the default, the failed connection on an unavailable interface, the node override and clearing the interface. Other platforms and adapters with independent devices have not all been verified."
+    },
+    "routing-mark": {
+      "status": "partial",
+      "reason": "Per-profile default Linux SO_MARK for shared outbound socket paths. A nonzero node mark takes precedence. The mark is exposed by GET /configs and applied on profile load or replacement. Linux arm64 confirms the mark on real TCP and UDP DNS traffic and observes successful traffic for a node with a different mark. Adapters that maintain independent devices or their own sockets have remaining gaps."
+    },
+    "external-controller-routing-mark": {
+      "status": "implemented",
+      "reason": "TCP and TLS controllers apply the mark when binding on Linux and Android. Reloads that retain the socket keep its mark. Other platforms accept the setting without modifying their sockets.",
+      "evidence": [
+        "tool/kernel-compat/linux-dns-listen-mark.py"
+      ]
+    },
+    "external-ui": {
+      "status": "implemented",
+      "reason": "Serves static dashboard assets at /ui/ from a directory under the profile or SAFE_PATHS."
+    },
+    "external-ui-name": {
+      "status": "implemented",
+      "reason": "Selects a dashboard subdirectory for the static file server and archive installation."
+    },
+    "external-ui-url": {
+      "status": "implemented",
+      "reason": "Uses the pinned MetaCubeXD URL when omitted. An explicit empty URL disables downloading. Startup, reload and POST /upgrade/ui use the active profile's routing rules. Downloads stream to a bounded temporary archive and only a complete dashboard can replace the installed one."
+    }
+  },
+  "proxies": {
+    "dns": {
+      "status": "partial",
+      "reason": "A named DNS adapter relays TCP frames and UDP datagrams from the mixed listener and TUN to the current DNS service without opening the advertised destination. Existing relay connections use the replacement DNS service after reload. Oversized UDP input and malformed packets are dropped. UDP replies respect EDNS and the 2048-byte limit. Disabled DNS and an upstream route back into the same relay yield SERVFAIL. Mixed listener behavior was compared on macOS and TUN was exercised with an in-process device. Physical-device behavior and use as a transport hop for another adapter remain unverified."
+    },
+    "reject": {
+      "status": "implemented",
+      "reason": "Named reject adapters keep their configured name and expose type Reject. TCP returns a closed stream and UDP is discarded before transport setup. The mixed listener was compared against the pinned binary. The in-process TUN test verifies the target socket receives no UDP datagram."
+    },
+    "rematch": {
+      "status": "partial",
+      "reason": "Sets the optional connection tag and rule-list name, then reruns rule matching before any dial. Groups can select the adapter, including during UDP rule matching through a group with disable-udp. A repeated adapter stops forwarding. Mixed TCP and SOCKS5 UDP outcomes match the pinned engine on macOS. Device TUN execution has not been independently compared.",
+      "options": [
+        "target-rematch-name",
+        "target-sub-rule"
+      ],
+      "evidence": [
+        "tool/kernel-compat/t24-differential.mjs"
+      ]
+    },
+    "socks5": {
+      "status": "implemented",
+      "options": [
+        "server",
+        "port",
+        "username",
+        "password",
+        "tls",
+        "sni",
+        "skip-cert-verify",
+        "alpn",
+        "dialer-proxy",
+        "tfo",
+        "mptcp",
+        "interface-name",
+        "routing-mark",
+        "ip-version",
+        "name-cert-verify",
+        "fingerprint",
+        "certificate",
+        "private-key",
+        "udp"
+      ],
+      "udp": "implemented: RFC 1928 `UDP ASSOCIATE`; the control connection stays open and datagrams carry the SOCKS5 address header to the server relay (a `dialer-proxy` chain is rejected for this UDP form because the association dials the server directly); the same association is the packet-tunnel (iOS/Android TUN) UDP transport, so device flows use the SOCKS5 relay rather than a DIRECT fallback",
+      "notImplemented": [],
+      "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name)."
+    },
+    "http": {
+      "status": "implemented",
+      "options": [
+        "server",
+        "port",
+        "username",
+        "password",
+        "tls",
+        "sni",
+        "skip-cert-verify",
+        "alpn",
+        "headers",
+        "dialer-proxy",
+        "tfo",
+        "mptcp",
+        "interface-name",
+        "routing-mark",
+        "ip-version",
+        "name-cert-verify",
+        "fingerprint",
+        "certificate",
+        "private-key"
+      ],
+      "udp": "not applicable: Mihomo's HTTP outbound has no UDP option, so any `udp` key is rejected as a non-Mihomo option",
+      "notImplemented": [],
+      "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name)."
+    },
+    "ss": {
+      "status": "implemented",
+      "options": [
+        "server",
+        "port",
+        "cipher (AES-GCM, ChaCha20-Poly1305, XChaCha20-Poly1305 and Shadowsocks 2022 AES-GCM or ChaCha20-Poly1305)",
+        "password",
+        "udp",
+        "dialer-proxy (one socks5 hop for UDP)",
+        "tfo",
+        "mptcp",
+        "interface-name",
+        "routing-mark",
+        "ip-version",
+        "udp-over-tcp",
+        "udp-over-tcp-version: 1|2",
+        "plugin: obfs (HTTP and TLS modes, optional host defaults to bing.com)",
+        "plugin: v2ray-plugin or gost-plugin (WebSocket/WSS, path, headers, TLS verification and DNS/inline ECH options, default mux on)",
+        "v2ray-plugin URL ed, v2ray-http-upgrade and v2ray-http-upgrade-fast-open; gost-plugin URL ed and smux v1",
+        "plugin: shadow-tls versions 1–3",
+        "shadow-tls plugin-opts (host, password, version, alpn and TLS certificate identity)",
+        "plugin: restls (TLS 1.2 and TLS 1.3, including TLS 1.2 ticket resumption)",
+        "restls plugin-opts (host, password, version-hint, restls-script, certificate pin or name, skip-cert-verify)",
+        "plugin: jls (host, username, password and ALPN)",
+        "client-fingerprint with plugin: shadow-tls, restls or jls (rustls approximation)"
+      ],
+      "udp": "AEAD 2017 and 2022 datagrams require udp: true. udp-over-tcp selects sing UoT (v1 by default, optional v2). Ordinary SOCKS5 UDP routing shares one stream for destinations using the same selected Shadowsocks outbound. A single SOCKS5 dialer hop can carry native UDP. Simple-obfs, v2ray-plugin, gost-plugin, ShadowTLS, ResTLS and JLS apply to TCP and UDP-over-TCP. Native UDP datagrams use the same Shadowsocks packet codec as an outbound without a plugin.",
+      "cipherNamedRejections": "Unsupported methods are rejected by name, including stream ciphers, none, extra AEADs, Shadowsocks 2022 ChaCha8 and AES-CCM.",
+      "notImplemented": [
+        "ResTLS force-tls12: true, legacy cover cipher suites outside the Rustls provider",
+        "plugin: kcptun",
+        "WebSocket plugin WSS with an explicitly empty TLS name and no Host header"
+      ],
+      "notes": "The shared dialer applies tfo, mptcp, interface-name, routing-mark and ip-version. Shadowsocks 2022 uses the upstream shadowsocks crate for the wire protocol. SIP002 accepts percent-encoded obfs-local, simple-obfs, ShadowTLS, ResTLS and JLS plugin options. The ResTLS plugin honors an explicit empty host with a certificate pin, name override or skip-cert-verify, omitting SNI."
+    },
+    "trojan": {
+      "status": "implemented",
+      "options": [
+        "server",
+        "port",
+        "password",
+        "sni",
+        "skip-cert-verify",
+        "alpn",
+        "network: tcp|ws|grpc",
+        "ws-opts.path",
+        "ws-opts.headers (Host override)",
+        "ws-opts.v2ray-http-upgrade",
+        "udp",
+        "ss-opts (enabled/method/password; aes-128/192/256-gcm, chacha20-ietf-poly1305, xchacha20-ietf-poly1305)",
+        "dialer-proxy",
+        "tfo",
+        "mptcp",
+        "interface-name",
+        "routing-mark",
+        "ip-version",
+        "name-cert-verify",
+        "fingerprint",
+        "certificate",
+        "private-key",
+        "shadow-tls-opts (versions 1, 2 and 3)",
+        "jls-opts (shared T31 JLS client)",
+        "client-fingerprint (rustls approximation)",
+        "reality-opts.public-key and short-id (TCP and gRPC with DNS SNI, including UDP commands)",
+        "reality-opts.support-x25519mlkem768",
+        "WebSocket with reality-opts (configured TLS and certificate verification apply, with a diagnostic that reality-opts are inactive)",
+        "ech-opts",
+        "ws-opts.max-early-data",
+        "ws-opts.early-data-header-name",
+        "ws-opts.path ?ed=",
+        "ws-opts.v2ray-http-upgrade-fast-open",
+        "grpc-opts (grpc-service-name, grpc-user-agent, ping-interval, max-connections, min-streams, max-streams)",
+        "restls-opts (TLS 1.2 and TLS 1.3, TCP, WebSocket and gRPC)"
+      ],
+      "udp": "implemented: command 3 over TLS with `addr|length|CRLF|payload` frames; the server connection is established through the `dialer-proxy` chain exactly like TCP (one socks5 hop)",
+      "ssOptsCipherNamedRejections": "Pinned `core.PickCipher` accepts 21 method names for `ss-opts.method`: the five implemented AEADs, `chacha8-ietf-poly1305`, `xchacha8-ietf-poly1305`, `aes-128/192/256-ccm`, the ten shadowstream ciphers and the `DUMMY` passthrough. The other 16 are rejected by name: chacha8-ietf-poly1305, xchacha8-ietf-poly1305, aes-128/192/256-ccm, shadowstream (aes-128/192/256-ctr, aes-128/192/256-cfb, rc4-md5, chacha20-ietf, xchacha20, chacha20) and `DUMMY` (case-insensitive). `core.PickCipher` also rejects rabbit128-poly1305, aes-128/256-gcm-siv, aegis-128l, aegis-256, aez-384, deoxys-ii-256-128, lea-128/192/256-gcm, ascon128 and ascon128a (`mihomo -t` reports `cipher not supported` for each), as well as `none` and the six 2022-blake3-* methods; this kernel rejects those too. The full value matrix is in the local verification report,json}.",
+      "notImplemented": [
+        "active REALITY with certificate pins, name verification or client certificates",
+        "ResTLS default-script reliability on Trojan TCP (also reproduced with the pinned client)",
+        "ech-opts with ShadowTLS or JLS",
+        "network: grpc with ShadowTLS or JLS"
+      ],
+      "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). T33: shadow-tls-opts/jls-opts reuse the T31 anytls security layer (parse_tls_security, shadow_tls::wrap, tls_io::connect_jls) and are verified against the pinned trojan listener with jls-config and shadow-tls; client-fingerprint is the T30 rustls approximation. ECH cannot be combined with ShadowTLS or JLS.",
+      "reason": "TCP, WebSocket and gRPC carry Trojan commands. TCP and gRPC also use REALITY with destination authentication shared by the TCP and UDP paths. The subscription importer maps the REALITY public key, short ID and X25519MLKEM768 setting from Trojan links. An explicit REALITY link requires a public key. The pinned peer fixture forwards TCP and UDP from the imported link and rejects a wrong short ID before forwarding. The enabled ss-opts cipher matrix is recorded in the local verification report,json}."
+    },
+    "vless": {
+      "status": "implemented",
+      "options": [
+        "server",
+        "port",
+        "uuid",
+        "tls",
+        "sni",
+        "skip-cert-verify",
+        "alpn",
+        "encryption: none",
+        "network: tcp|ws|http|h2|grpc|xhttp (WebSocket honors explicit tls: false)",
+        "reality-opts.public-key and short-id (TCP, HTTP, H2, gRPC or XHTTP HTTP/1.1 and HTTP/2 with TLS and DNS SNI)",
+        "reality-opts.support-x25519mlkem768",
+        "WebSocket with reality-opts (configured TLS and certificate verification apply, with a diagnostic that reality-opts are inactive)",
+        "flow: xtls-rprx-vision (TCP with TLS, UDP via XUDP)",
+        "ws-opts.path",
+        "ws-opts.headers (Host override)",
+        "ws-opts.v2ray-http-upgrade",
+        "dialer-proxy",
+        "tfo",
+        "mptcp",
+        "interface-name",
+        "routing-mark",
+        "ip-version",
+        "name-cert-verify",
+        "fingerprint",
+        "certificate",
+        "private-key",
+        "ws-headers",
+        "udp (XUDP default, packet-addr via packet-encoding)",
+        "packet-encoding: packetaddr|packet|xudp",
+        "client-fingerprint (approximation: closest rustls profile, counted as residual)",
+        "ech-opts",
+        "ws-opts.max-early-data",
+        "ws-opts.early-data-header-name",
+        "ws-opts.path ?ed=",
+        "ws-opts.v2ray-http-upgrade-fast-open",
+        "grpc-opts (grpc-service-name, grpc-user-agent, ping-interval, max-connections, min-streams, max-streams)",
+        "http-opts (method, path, headers)",
+        "h2-opts (host, path)",
+        "xhttp-opts (HTTP/1.1, HTTP/2 and HTTP/3 stream-one, stream-up, packet-up and auto)",
+        "xhttp-opts.path, host, headers, no-grpc-header, uplink-http-method",
+        "xhttp-opts.session-placement, session-key, session-table, session-length, seq-placement, seq-key",
+        "xhttp-opts.x-padding-bytes, x-padding-obfs-mode, x-padding-key, x-padding-header, x-padding-placement, x-padding-method (repeat-x or tokenish)",
+        "xhttp-opts.uplink-data-placement, uplink-data-key, uplink-chunk-size, sc-max-each-post-bytes, sc-min-posts-interval-ms",
+        "xhttp-opts.reuse-settings and download-settings.reuse-settings (XMUX with per-route carriers, bounded idle lifetime and network-change invalidation)",
+        "xhttp-opts.download-settings.reality-opts (inherited, overridden or disabled with an empty public-key)",
+        "xhttp-opts.download-settings.reality-opts.support-x25519mlkem768",
+        "shadow-tls-opts versions 1, 2 and 3 and jls-opts (TCP, WebSocket, HTTP, H2, gRPC, or XHTTP HTTP/1.1 and HTTP/2 with TLS)",
+        "xhttp-opts.download-settings.shadow-tls-opts and jls-opts (inherit, override or disable independently)",
+        "xhttp-opts.download-settings (separate HTTP/1.1, HTTP/2 or HTTP/3 connection with path, host, headers, server, port and ordinary TLS overrides)",
+        "restls-opts (TLS 1.2 and TLS 1.3 for TCP, WebSocket, HTTP, H2, gRPC and XHTTP over HTTP/1.1 and HTTP/2)",
+        "xhttp-opts.download-settings.restls-opts (inherit, independently override credentials and TLS version, or disable for a separate endpoint)"
+      ],
+      "udp": "implemented: `udp: true` uses XUDP by default (pinned `NewVless`), `packet-encoding: packetaddr|packet` selects packet-addr framing; tested against the pinned vless listener (XUDP and packet-addr)",
+      "notImplemented": [
+        "active REALITY with certificate pins, name verification or client certificates",
+        "flow: xtls-rprx-vision with transports other than TCP, UDP packet-addr, ShadowTLS, or JLS",
+        "ech-opts with REALITY, ShadowTLS or JLS"
+      ],
+      "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). `ws-headers` is declared by the pinned VlessOption but never read (WSOpts.Headers is the applied map), so it is accepted as the same inert key. ECH cannot be combined with REALITY. The peer tests exercise XHTTP REALITY over HTTP/1.1 and HTTP/2, inherited and overridden download authentication, incorrect short IDs with certificate skipping enabled, packet redial and separate ordinary QUIC endpoints in both directions. XHTTP supports HTTP/1.1 and HTTP/2 over TLS or cleartext and HTTP/3 over QUIC with TLS, with bounded packet batching and ordered POST acknowledgements. The pinned peer tests cover TCP and UDP, mixed upload and download protocols, dialer-proxy, separate destinations and HTTP/1.1 packet redial on Connection: close. The HTTP/3 fixture runs the pinned Mihomo XHTTP handler over QUIC and forwards the resulting stream to the pinned VLESS listener. It records physical connection reuse and rotation over HTTP/2 and HTTP/3, completed packet uploads over HTTP/1.1, and separate upload and download pools. The XHTTP peer tests also check custom session IDs and tokenish padding over HTTP/1.1, HTTP/2 and HTTP/3. The HTTP/2 peer case loads a VLESS share link through a file provider and applies Xray extra settings for session headers, padding, XMUX and split download. The peer tests exercise ShadowTLS v1 and v2 and JLS over XHTTP, including a ShadowTLS v2 packet redial through a SOCKS hop, rejection of incorrect JLS credentials, and split sessions with different security modes."
+    },
+    "anytls": {
+      "status": "implemented",
+      "options": [
+        "server",
+        "port",
+        "password",
+        "sni",
+        "skip-cert-verify",
+        "alpn",
+        "dialer-proxy",
+        "tfo",
+        "mptcp",
+        "interface-name",
+        "routing-mark",
+        "ip-version",
+        "name-cert-verify",
+        "fingerprint",
+        "certificate",
+        "private-key",
+        "udp (UoT over an AnyTLS stream)",
+        "client-metadata",
+        "idle-session-check-interval",
+        "idle-session-timeout",
+        "min-idle-session",
+        "disable-reuse",
+        "jls-opts (username, password)",
+        "client-fingerprint (approximation: closest rustls profile, counted as residual)",
+        "shadow-tls-opts version 1 (password)",
+        "shadow-tls-opts version 2 (password; the pinned default)",
+        "shadow-tls-opts version 3 (password)",
+        "ech-opts",
+        "restls-opts (TLS 1.2 and TLS 1.3, including configured record scripts and UoT)"
+      ],
+      "udp": "`udp: true` opens an unconnected UoT v2 stream through the TCP dialer-proxy chain. Each frame carries its own address. Ordinary SOCKS5 UDP routing shares a stream for destinations using the same selected outbound, and the idle-session pool follows the configured reuse options.",
+      "notImplemented": [
+        "ech-opts with ShadowTLS, JLS or ResTLS",
+        "peer padding rules exceeding one TLS record for authentication or 65,542 encoded padding bytes for a session write"
+      ],
+      "notes": "Idle sessions are pooled per outbound and dialer route. Reuse selects the newest carrier by creation order, matching transport/anytls/session/client.go. disable-reuse closes the carrier when its stream ends. The periodic sweep uses min-idle-session and idle-session-timeout, and a closed carrier removes itself from the pool even at the minimum count. Intervals and timeouts at or below 5 seconds normalise to 30 seconds. A v2 peer has 3 seconds to acknowledge a stream on a reused carrier. If the caller drops the stream before acknowledgement, the carrier is retired immediately. Peer FIN ends the logical stream, preserves buffered data for the reader, and leaves the carrier available for reuse without a reciprocal FIN. The settings frame carries client-metadata and the padding scheme digest. Authentication and early session writes use the default scheme or the last valid update received from that peer. The configured outbound shares updates with reused and fresh carriers. SOCKS5 UDP uses one addressed UoT association per selected outbound and sends the source address in each reply. BasicOption stream socket settings and the selected dialer-proxy apply when establishing the connection. The share-link importer accepts hpkp certificate pins, disable-reuse and client-metadata. Pinned Mihomo v1.19.34 does not declare reality-opts for AnyTLS.",
+      "security": "AnyTLS with an explicit REALITY requirement is rejected in YAML and share links. JLS seals the TLS handshake randoms. ShadowTLS v1 uses TLS 1.2 then returns the raw stream. ShadowTLS v2 hashes the received handshake and authenticates the transition in the first application record. ShadowTLS v3 authenticates the ClientHello session ID and chains HMAC tags on application records. ResTLS uses TLS 1.2 or TLS 1.3 for the cover handshake, then authenticates its application records and applies its configured response script. The pinned AnyTLS listener verifies these modes."
+    },
+    "vmess": {
+      "status": "implemented",
+      "options": [
+        "server",
+        "port",
+        "uuid",
+        "alterId",
+        "cipher",
+        "tls",
+        "network (tcp, ws, http, h2, grpc, mkcp, mekya; WebSocket honors explicit tls: false)",
+        "sni",
+        "servername",
+        "skip-cert-verify",
+        "alpn",
+        "ws-opts (path, headers)",
+        "dialer-proxy",
+        "tfo",
+        "mptcp",
+        "interface-name",
+        "routing-mark",
+        "ip-version",
+        "name-cert-verify",
+        "fingerprint",
+        "certificate",
+        "private-key",
+        "udp",
+        "packet-addr",
+        "xudp",
+        "packet-encoding: packetaddr|packet|xudp",
+        "client-fingerprint (approximation: closest rustls profile, counted as residual)",
+        "global-padding",
+        "authenticated-length",
+        "mkcp-opts",
+        "mekya-opts.url, kcp, h2-pool-size, max-request-size, max-write-delay, polling-interval-initial",
+        "reality-opts.public-key and short-id (TCP, HTTP, H2, gRPC, mKCP and Mekya HTTP/1.1 and HTTP/2)",
+        "reality-opts.support-x25519mlkem768",
+        "WebSocket with reality-opts (configured TLS and certificate verification apply, with a diagnostic that reality-opts are inactive)",
+        "tlsmirror-opts (primary-key)",
+        "shadow-tls-opts versions 1, 2 and 3 and jls-opts (TCP, WebSocket, HTTP, H2, gRPC and Mekya with TLS)",
+        "ech-opts",
+        "ws-opts.v2ray-http-upgrade",
+        "ws-opts.max-early-data",
+        "ws-opts.early-data-header-name",
+        "ws-opts.path ?ed=",
+        "ws-opts.v2ray-http-upgrade-fast-open",
+        "grpc-opts (grpc-service-name, grpc-user-agent, ping-interval, max-connections, min-streams, max-streams)",
+        "http-opts (method, path, headers)",
+        "h2-opts (host, path)",
+        "restls-opts (TLS 1.2 and TLS 1.3, TCP, WebSocket, HTTP, H2, gRPC and Mekya)"
+      ],
+      "tcp": "TCP allows the client to send application data before the VMess response header arrives. Rust authenticates the response header on first read, including headers split across transport reads. global-padding and authenticated-length work separately and together for AES-GCM and ChaCha20-Poly1305. Both options are inactive with cipher none, matching the pinned client. The mKCP release-client comparison also covers both options with and without REALITY.",
+      "udp": "implemented: `command 2` UDP with one record per datagram, plus packet-addr (magic destination) and XUDP (mux frames); plain `command 2` opens one association per destination (pinned packet conn), and the server connection uses the selected `dialer-proxy` chain (UDP carrier for mKCP, TCP carrier for the stream transports); tested against the pinned vmess listener",
+      "notImplemented": [
+        "alterId > 0",
+        "reality-opts with TLSMirror or active REALITY with certificate pins, name verification or client certificates",
+        "ech-opts with REALITY, ShadowTLS or JLS"
+      ],
+      "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name).",
+      "reason": " `network: mkcp`/`kcp` uses KCP over UDP, seed AES-128-GCM or FNV-1a auth and all six camouflage headers. Both application TCP and UDP require a UDP-capable next hop, with bounded carrier queues and no direct fallback. The pinned adapter and Billow reject mKCP with ResTLS, ShadowTLS, and JLS. The pinned-peer regression exercises SOCKS5 UDP, a UDP-disabled group, association refusal, host TUN and mKCP with AnyTLS in both hop orders. Selective ACKs accelerate retransmission of older sent segments at most once per transmission in the shared KCP worker. The worker stages application writes in a 64 KiB pipe behind the configured send window. VMess applies backpressure when its preceding record is still pending. The shared KCP receive window advances as applications read and uses the configured read-buffer (2 MiB by default). It retains contiguous data for the reader after the worker exits. `network: mekya` runs KCP on Tokio with independent receive polls, upload requests and bounded packet queues. Application writes and carrier packets wake the KCP task, and its timer handles retransmission. After an upload, bounded supplemental receive polls use spare stream capacity on cached HTTP/2 carriers; the ordinary lanes retain room to run. Cleartext uses HTTP/2. TLS honors an explicit ALPN list, defaults to h2 and http/1.1, and re-evaluates the version on redial within the same KCP session. Per-outbound h2-pool-size controls physical HTTP/2 slots shared by TCP and UDP sessions on the same resolved dialer-proxy chain. The slots open on demand and expire after 30 seconds of idle time, checked every five seconds. The HTTP/1.1 lanes reuse connections while the peer keeps them open. Redials preserve the session's resolved proxy hops, authentication, and socket and DNS policy. ShadowTLS carriers use HTTP/2 prior knowledge, and JLS uses the negotiated ALPN on each new carrier. Uploads aggregate without splitting KCP bundles. The pinned-peer comparison covers large TCP echoes, short sessions and UDP, including Reality. `tlsmirror-opts` provides the pinned carrier-TLS + hidden AES-GCM record layer (primary-key; TLS 1.3; padding/enrollment/traffic-generation extras stay named)."
+    },
+    "snell": {
+      "status": "implemented",
+      "options": [
+        "server",
+        "port",
+        "psk",
+        "version (1, 2, 3, 6)",
+        "obfs-opts (mode http, host)",
+        "dialer-proxy",
+        "tfo",
+        "mptcp",
+        "interface-name",
+        "routing-mark",
+        "ip-version",
+        "mode (v6 default, unshaped or unsafe-raw)",
+        "reuse (v6)"
+      ],
+      "udp": "Snell v6 supports UDP over the TCP record stream.",
+      "notImplemented": [
+        "version 4 or 5",
+        "udp: true on version 3",
+        "reuse on legacy versions",
+        "obfs-opts.mode: tls"
+      ],
+      "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name)."
+    },
+    "trusttunnel": {
+      "status": "implemented",
+      "options": [
+        "server",
+        "port",
+        "username",
+        "password",
+        "tls",
+        "sni",
+        "skip-cert-verify",
+        "alpn (h2)",
+        "dialer-proxy",
+        "tfo",
+        "mptcp",
+        "interface-name",
+        "routing-mark",
+        "ip-version",
+        "name-cert-verify",
+        "fingerprint",
+        "certificate",
+        "private-key",
+        "udp (the `_udp2` h2 packet stream)",
+        "client-fingerprint (rustls approximation)",
+        "ech-opts"
+      ],
+      "udp": "implemented: `udp: true` opens the pinned `_udp2` h2 packet stream (u32 length | source 16+2 | destination 16+2 | app name | payload, replies without the app name); one association serves every destination and a non-IP destination is resolved first, as the pinned ResolveUDP does",
+      "notImplemented": [
+        "quic",
+        "health-check",
+        "max-connections",
+        "min-streams",
+        "max-streams",
+        "congestion-controller",
+        "cwnd",
+        "bbr-profile"
+      ],
+      "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). T33: the `_udp2` packet stream is implemented and verified against the pinned trusttunnel listener with `network: [tcp, udp]`; client-fingerprint is the T30 rustls approximation. A dialer-proxy chain loads but the UDP association refuses it by name (the TCP transport refuses the chained exit at dial time)."
+    },
+    "gost-relay": {
+      "status": "implemented",
+      "reason": "TCP relay with optional TLS, username/password authentication, `forward`, the UDP association and the version-1 smux session. The controlled peer is the loopback relay v2 server in tests/protocols.rs, written from transport/gost/relay.go; the smux frame layout is pinned by a unit test. The controlled peer is also driven by the pinned `gost.NewRelayDialer` (`tool/kernel-compat/peers/gost-relay-harness`, with mux and UDP), so the UDP association and the smux session are not only checked against our own client.",
+      "options": [
+        "server",
+        "port",
+        "forward",
+        "tls",
+        "sni",
+        "skip-cert-verify",
+        "username",
+        "password",
+        "udp (one association bound to one target; `length(u16 BE) || payload` frames)",
+        "mux (smux DefaultConfig version 1, keep-alive disabled, one stream per dial)",
+        "dialer-proxy",
+        "tfo",
+        "mptcp",
+        "interface-name",
+        "routing-mark",
+        "ip-version",
+        "name-cert-verify",
+        "fingerprint",
+        "certificate",
+        "private-key",
+        "client-fingerprint (rustls approximation)"
+      ],
+      "udp": "implemented: `udp: true` opens the pinned association (command 0x81, network feature 1, address feature = the bound target); a server that refuses it produces no reply and no DIRECT fallback",
+      "notImplemented": [],
+      "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name)."
+    },
+    "ssh": {
+      "status": "partial",
+      "reason": "Password and inline-PEM public-key authentication, host-key pinning, and a direct-tcpip channel per dial. Concurrent and sequential channels reuse the authenticated carrier for their selected dialer-proxy route. Transport failure rebuilds the carrier before any application payload has been sent on the new channel. Idle carriers expire after 60 seconds, and network and interface changes invalidate the previous carrier, and a profile reload lets established channels drain while new routes authenticate independently. Private-key file paths remain unsupported.",
+      "options": [
+        "server",
+        "port",
+        "username",
+        "password",
+        "private-key (inline PEM)",
+        "private-key-passphrase",
+        "host-key",
+        "host-key-algorithms",
+        "dialer-proxy",
+        "tfo",
+        "mptcp",
+        "interface-name",
+        "routing-mark",
+        "ip-version"
+      ],
+      "udp": "not applicable: Mihomo's SSH outbound reports UDP false; any `udp` key is rejected as a non-Mihomo option",
+      "notImplemented": [
+        "private-key file paths",
+        "shared client/multiplexing across dials"
+      ],
+      "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). The SSH server connection is dialled by the shared outbound dialer (`connect_tcp` then `russh::client::connect_stream`), so these knobs are applied to the real socket instead of a `TcpStream` created inside russh."
+    },
+    "ssr": {
+      "status": "implemented",
+      "reason": "every pinned stream cipher plus every protocol plugin (origin, auth_sha1_v4, auth_aes128_md5, auth_aes128_sha1, auth_chain_a, auth_chain_b), every obfs plugin (plain, http_simple, http_post, random_head, tls1.2_ticket_auth, tls1.2_ticket_fastauth) and the UDP association. The wire format is checked against an independent Go peer built from the pinned packages (`tool/kernel-compat/peers/ssr-plugins`), which also runs the pinned client packages against itself. random_head locates the peer head by scanning the CRC from the longest candidate: the pinned CRC check is not unique for every length (crc32(head[:n-1]) can match the four bytes at n-1), and an ascending scan occasionally took the head one byte short and misaligned the cipher stream.",
+      "options": [
+        "server",
+        "port",
+        "password",
+        "cipher (rc4-md5, aes-128/192/256-cfb, aes-128/192/256-ctr, chacha20, chacha20-ietf, xchacha20, none)",
+        "protocol: origin/auth_sha1_v4/auth_aes128_md5/auth_aes128_sha1/auth_chain_a/auth_chain_b",
+        "protocol-param (user id and key; the plugin's own parsing)",
+        "obfs: plain/http_simple/http_post/random_head/tls1.2_ticket_auth/tls1.2_ticket_fastauth",
+        "obfs-param (http host/body, tls SNI)",
+        "udp (the pinned cipher.PacketConn + protocol.PacketConn association; no obfs layer, as in the pinned outbound)",
+        "dialer-proxy",
+        "tfo",
+        "mptcp",
+        "interface-name",
+        "routing-mark",
+        "ip-version"
+      ],
+      "udp": "implemented: `udp: true` opens the pinned association (IV || cipher(protocol packet), SOCKS5 address inside, no obfs). Every protocol is verified against the Go peer and a wrong password is rejected. Limit inherited from the pinned client: `auth_aes128_*` datagrams are sealed with the derived user key but opened with the cipher key, so a `protocol-param` breaks the UDP path in both directions; the UDP tests therefore use no protocol-param (TCP with `protocol-param` is covered).",
+      "notImplemented": [],
+      "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name)."
+    },
+    "mieru": {
+      "status": "partial",
+      "reason": "TCP single sessions and SOCKS5 UDP ASSOCIATE over `transport: TCP` use the shared stream dialer. The UDP path carries a SOCKS5 datagram inside the pinned packet-over-stream frame and resolves names through the configured session DNS before dispatch. The stream wakes readers on incoming data, bounds queued receive data and stops its internal tasks on drop. The native UDP transport, enabled multiplexing levels and traffic-pattern are rejected at load.",
+      "options": [
+        "server",
+        "port",
+        "port-range",
+        "transport",
+        "udp",
+        "username",
+        "password",
+        "multiplexing",
+        "handshake-mode",
+        "dialer-proxy",
+        "tfo",
+        "mptcp",
+        "interface-name",
+        "routing-mark",
+        "ip-version"
+      ],
+      "udp": "`udp: true` with `transport: TCP` opens a UDP association. The SOCKS5 UDP source address and payload survive the packet-over-stream framing. One mixed-listener association serves multiple targets. The device path uses the shared framed UDP reader and writer.",
+      "notImplemented": [
+        "transport: UDP",
+        "multiplexing: MULTIPLEXING_LOW/MIDDLE/HIGH",
+        "traffic-pattern",
+        "Mieru server connections through a dialer-proxy hop"
+      ],
+      "notes": [
+        "the mieru module is GPL-3.0, so the client is an independent implementation of docs/protocol.md (PBKDF2-SHA256 time salt, XChaCha20-Poly1305 implicit nonce with the user hint, 32-byte metadata, session/data segments, one TCP session per underlay); no mieru code is vendored or linked",
+        "handshake-mode values load: HANDSHAKE_NO_WAIT only defers the same handshake, and the kernel dials eagerly",
+        "port-range picks a random member per dial (up to four tries) because any port in the range is a valid server endpoint"
+      ]
+    },
+    "masque": {
+      "status": "partial",
+      "reason": "T18 implements both shapes the pinned adapter serves; T21 adds TCP termination for CONNECT-IP. (1) RFC 9484 CONNECT-IP over HTTP/3 for the Cloudflare WARP configuration: the base64 SEC1 P-256 client key generates the pinned adapter's self-signed client certificate, `public-key` (a DER SubjectPublicKeyInfo) pins the endpoint certificate, and the request is `:method CONNECT`, `:protocol cf-connect-ip`, `:scheme https`, `:authority`/`:path` from `uri` (default https://cloudflareaccess.com) with `capsule-protocol: ?1`. ROUTE_ADVERTISEMENT is sent and ADDRESS_ASSIGN/ROUTE_ADVERTISEMENT are read; whole IPv4/IPv6 packets travel as HTTP Datagrams. UDP is served by the in-tree UDP codec and TCP by the in-tree minimal TCP client (`outbound/tcp.rs`: active open, SYN/SYN-ACK/ACK, data/ACK, FIN/RST, MSS and peer-window limits, retransmission with RFC 6298-style backoff, fast retransmit, in-order delivery with bounded reordering, half-close); one tunnel and one TCP connection per `dial`. the `ip`, `ipv6`, `mtu`, `ip-stack`, `remote-dns-resolve` and `dns` options keep their T18 semantics. (2) The RFC 9298 CONNECT-UDP subset from T14 still serves a plain server with `udp: true`; it carries UDP only (RFC 9298 has no TCP path), so a TCP dial through that shape is refused by name. `network: h2|h3-l4proxy`, `dialer-proxy`, gVisor and passive/simultaneous-open TCP are named. T33: `bbr-profile` and `congestion-controller: bbr_meta_v1` load; both select quinn's BBR sender (the pinned meta BBR v1 sender has no quinn equivalent) and the profile maps to its initial window, the T31/T32 documented approximation, effective only with a bbr controller as in the pinned switch.",
+      "options": [
+        "server",
+        "port",
+        "sni",
+        "skip-cert-verify",
+        "handshake-timeout",
+        "udp",
+        "name-cert-verify",
+        "private-key",
+        "public-key",
+        "uri",
+        "ip",
+        "ipv6",
+        "mtu",
+        "ip-stack",
+        "remote-dns-resolve",
+        "dns",
+        "congestion-controller",
+        "cwnd",
+        "bbr-profile (conservative/standard/aggressive; initial-window approximation)",
+        "congestion-controller: bbr_meta_v1 (quinn BBR approximation)"
+      ],
+      "udp": "implemented in both shapes. CONNECT-IP: one UDP flow (local source port) per destination, at most 32 flows per association (least-recently-used eviction beyond that), packets built with IPv4 header/UDP checksums or the mandatory IPv6 UDP checksum, `mtu` (pinned default 1280) bounding one datagram, replies matched by (local address, local port, remote address); tunnel DNS is a UDP A/AAAA query to the configured name servers. CONNECT-UDP: one request stream per destination, DATAGRAM capsules with context ID 0, closed flows reclaimed before the cap is enforced.",
+      "rejectedAtLoad": [
+        "network: h2",
+        "network: h3-l4proxy",
+        "ip-stack.mode: gvisor",
+        "dialer-proxy",
+        "dns: non-udp scheme",
+        "uri: template variable"
+      ],
+      "notImplemented": [
+        "TCP over CONNECT-UDP (RFC 9298 carries UDP only; TCP needs the CONNECT-IP/WARP shape)",
+        "passive TCP (the kernel only initiates), simultaneous open, TCP urgent data",
+        "window scaling (RFC 7323), SACK and timestamps are not negotiated",
+        "network",
+        "HTTP/2 CONNECT-IP (`network: h2`)",
+        "h3-l4proxy (`network: h3-l4proxy`)",
+        "ip-stack.mode: gvisor (the pinned build-tagged gVisor dependency)",
+        "dialer-proxy",
+        "remote-dns-resolve with DNS over TCP/DoT/DoH or `#param` name servers",
+        "URI templates / IP flow forwarding (RFC 9484 §8.2)",
+        "ADDRESS_REQUEST from the peer (no address-assignment policy)",
+        "IPv6 extension headers and IPv4 fragments (reported and dropped, not reassembled)",
+        "ICMP error generation",
+        "server push",
+        "WebTransport",
+        "0-RTT",
+        "connection pooling",
+        "DATA frames larger than 2 KiB, capsules larger than 1536 bytes and more than 32 UDP flows per association (local bounds)",
+        "TCP retransmission is go-back-N on the oldest unacked segment with a fixed 1 s initial RTO (no RTT estimation), a 64 KiB send/receive buffer and no persist timer on a zero window"
+      ],
+      "notes": "the client is written from RFC 9484, 9298, 9297, 9220, 9114 and 793/1122/6298 plus the pinned adapter's recorded configuration shape; no pinned Go code (metacubex/connect-ip-go, mipstack, gVisor, quic-go, metacubex/http) is vendored, linked or copied. DER/base64/calendar helpers, the IP/UDP codec and the TCP state machine are original code; the ECDSA signature comes from `ring`, already the TLS provider,the controlled CONNECT-IP peer in tests/quic_peers.rs is an independent quinn HTTP/3 server with its own IPv4/IPv6 TCP and UDP codecs; it requires the WARP client certificate, advertises 0x08/0x33/0x276, answers `cf-connect-ip`, assigns addresses and echoes tunnelled TCP (SYN-ACK, data, FIN) and UDP,no pinned-binary masque interop is claimed: the pinned adapter has no listener and a WARP registration endpoint is not reachable offline,T7 memory: a UDP association is ~5.14 MB decimal and a TCP dial (one tunnel + one connection) ~5.2 MB decimal analytic worst case, both dominated by T10's 4.7 MB of QUIC windows; see t18-feasibility.json and t21-feasibility.json. The engine opens one tunnel per UDP ASSOCIATE and one per TCP dial, so T7 must cap concurrent masque sessions,`name-cert-verify` is a pinned placeholder that verifies nothing, so it is accepted as a no-op; `skip-cert-verify` drops the endpoint-key pin exactly like the pinned option,the shipped CLI process is covered: cli.rs::process_loads_outbounds_and_reports_a_failed_dial, cli/family.rs::cli_process_tunnels_udp_through_masque_connect_ip and cli/family.rs::cli_process_tunnels_tcp_through_masque_connect_ip T33: bbr-profile and congestion-controller bbr_meta_v1 load; both select quinn BBR (the profile maps to the initial window, the T32 approximation). network h2/h3-l4proxy and ip-stack.mode gvisor stay named residuals."
+    },
+    "sudoku": {
+      "status": "partial",
+      "reason": "TCP sessions with the legacy HTTP mask, the pure and packed downlink codecs, table rotation, all three record AEAD methods, the session mux (`multiplex: on`) and `dialer-proxy` (the exit's server connection is carried by a socks5 hop chain, repaired in T17-A3) are translated from the pinned GPL-3.0 `transport/sudoku` (T17); the HTTP tunnel modes (`stream`/`poll`/`auto`/`ws`) are rejected at load with the reason recorded, and T33 implements the UoT association (`udp: true`) verified against the pinned sudoku listener. T28: the shared stream dialer applies `tfo`/`mptcp`/`interface-name`/`routing-mark`/`ip-version`.",
+      "license": "GPL-3.0-derived translation of Mihomo `transport/sudoku` v1.19.34 (commit 0455d0d28c4526937380505153e65a843d8612e8); the kernel workspace is GPL-3.0-only, any distribution of the combined work must follow GPL-3.0 (source availability etc.), see native-kernel/COPYING.GPL-3.0 and THIRD_PARTY_NOTICES.md",
+      "options": [
+        "server",
+        "port",
+        "key",
+        "aead-method",
+        "padding-min",
+        "padding-max",
+        "table-type",
+        "custom-table",
+        "custom-tables",
+        "enable-pure-downlink",
+        "http-mask",
+        "http-mask-mode",
+        "path-root",
+        "multiplex",
+        "httpmask",
+        "dialer-proxy",
+        "tfo",
+        "mptcp",
+        "interface-name",
+        "routing-mark",
+        "ip-version",
+        "udp: true (KIP StartUoT; u16 addr len | u16 payload len | addr | payload frames, one association per proxy)"
+      ],
+      "udp": "implemented: `udp: true` opens the KIP `StartUoT` session (features OPEN_TCP|UOT, `KIPTypeStartUoT` after the rekey) and frames every datagram as `u16 address length | u16 payload length | SOCKS5 address | payload` (`transport/sudoku/uot.go`); one association serves every destination, through one socks5 `dialer-proxy` hop like TCP, and both the mixed inbound and the TUN data plane build it.",
+      "notImplemented": [
+        "http-mask-mode: stream/poll/auto/ws"
+      ],
+      "notes": "the module files carry `SPDX-License-Identifier: GPL-3.0-only` and the upstream version/commit; `src/keys.rs` (`sudoku_seed`) and `src/proxies.rs` (`SudokuOutbound`, `parse_sudoku`) are mixed files with the same header on the derived item and the scope stated in their module docs; distribution must follow GPL-3.0 (native-kernel/COPYING.GPL-3.0),`dialer-proxy`: the dispatch builds the exit's server connection through the hop chain (`src/outbound/mod.rs::connect_via_hops`) and runs the sudoku handshake over it; the exit is never dropped, and exits other than socks5/sudoku (whose protocols cannot run over a stream) fail with a named chain error instead of letting a hop dial the target. The mux session cache key includes the hop chain and is cleared when the engine stops; with `multiplex: on` a new session performs the KIP `StartMux` handshake over the hop tunnel and a cache hit reuses the session without opening a hop connection (T17-A4),multiplex is the translated client side of `transport/sudoku/multiplex/session.go` (frames open/data/close/reset/ping/pong, one shared session per configuration, recreated after failure); frames are queued whole so streams do not interleave,the HTTP tunnel modes are a mihomo extension (`transport/sudoku/obfs/httpmask/tunnel_*`, ~1.8k lines) and stay rejected by name; the legacy header mask is implemented,tables are built once per configuration (288-grid shuffle, 1820 puzzle candidates per byte) and cached in-process,`multiplex: auto` behaves like `off`: the pinned mode only reuses an HTTP tunnel connection, and the HTTP tunnel layer is rejected T33: the UoT association is implemented (KIP StartUoT plus the pinned uot.go framing) and verified against the pinned sudoku listener; the HTTP tunnel modes stream/poll/auto/ws remain a named residual."
+    },
+    "tuic": {
+      "status": "partial",
+      "reason": "TUIC over QUIC. v5 (`uuid`/`password`, TLS-exporter token) and v4 (`token`, BLAKE3 TKN) authentication, one TCP stream per session, the v4 connect response (`0x04 0xff rep`) and `fast-open`'s lazy response are implemented. The UDP relay is implemented in both pinned carriers (`udp-relay-mode: native` QUIC datagrams with v5 fragmentation, `udp-relay-mode: quic` one packet per uni stream), and `udp-over-stream` uses addressed frames in both UoT versions. UoT v2 starts with an unconnected request and a SOCKS-encoded initial destination. Datagram sizing follows the pinned `NewTuic` derivation; congestion-controller/cwnd/bbr-profile map onto quinn; client-fingerprint is a rustls approximation. `reduce-rtt` is parsed: the pinned adapter passes quic-go `DialEarly` but never sets `tls.Config.ClientSessionCache`, so it always falls back to a full handshake (shadowquic sets the cache explicitly). `congestion-controller` accepts `bbr_meta_v1`/`bbr_meta_v2` as aliases of quinn's BBR sender. `udp-over-stream` also works in the TUN data plane. TCP, both UDP relay modes and UoT can connect to the TUIC server via a packet-capable `dialer-proxy` hop. Ordinary SOCKS5 UDP routing shares a UoT stream for destinations using the same selected outbound. Independent TCP and UoT sessions reuse authenticated QUIC connections per outbound. Native UDP and QUIC uni-stream associations use a separate pool and demultiplex by association ID. Closed carriers are replaced, and idle carriers expire.",
+      "options": [
+        "alpn",
+        "bbr-profile",
+        "certificate",
+        "client-fingerprint",
+        "congestion-controller",
+        "cwnd",
+        "dialer-proxy",
+        "disable-mtu-discovery",
+        "disable-sni",
+        "fast-open",
+        "fingerprint",
+        "heartbeat-interval",
+        "interface-name",
+        "ip",
+        "ip-version",
+        "max-datagram-frame-size",
+        "max-open-streams",
+        "max-udp-relay-packet-size",
+        "mptcp",
+        "name-cert-verify",
+        "password",
+        "port",
+        "private-key",
+        "recv-window",
+        "recv-window-conn",
+        "reduce-rtt",
+        "request-timeout",
+        "routing-mark",
+        "server",
+        "skip-cert-verify",
+        "sni",
+        "tfo",
+        "token",
+        "udp-over-stream",
+        "udp-over-stream-version",
+        "udp-relay-mode",
+        "uuid",
+        "ech-opts"
+      ],
+      "udp": "Native QUIC datagrams, QUIC uni-stream relay and addressed UDP-over-stream v1/v2 are verified against the pinned TUIC listener. UoT uses one stream per selected outbound for ordinary SOCKS5 UDP traffic. All modes use the configured packet-capable dialer chain.",
+      "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). T32: BLAKE3 vectors were generated with the pinned `github.com/metacubex/blake3` v0.1.1 module; v4 packet layout (u32 assoc, u16 length) and the 3-byte connect response are covered by the pinned listener tests. ECH requires SNI and cannot be combined with disable-sni."
+    },
+    "hysteria": {
+      "status": "partial",
+      "reason": "Hysteria v1 over QUIC: TCP with the binary control hello (auth/auth-str, up/down) and one stream per session. TCP and UDP reuse the same authenticated QUIC carrier per route. The peer receive rate selects the Brutal QUIC send rate, with the configured upload rate as a fallback for a zero reply. A UDP request stream can close its own association without closing the carrier, and unfragmented replies skip the intermediate payload allocation. The recv-window-conn/recv-window and disable-mtu-discovery options are applied to quinn's transport config. T32 implements port hopping (`ports`/`hop-interval`, comma/range expansion with the pinned default 10 s), the XPlus obfuscator (`obfs` as the key; 16-byte salt + SHA-256(key||salt)), the `wechat[-video]` transport (13-byte header, optional XPlus inside) and `fast-open` (the response is replayed on the first read). `faketcp` loads like the pinned decoder but needs a raw-socket TCP stack (CAP_NET_RAW + iptables + a gopacket TCP implementation; the pinned Linux-only build) and is refused by name at dial time on every platform. The `udp=1` session (server-assigned session id plus session|host|port|msg/frag|data datagrams with message-id fragmentation) is implemented for both the mixed inbound and the TUN data plane. The QUIC server connection can use packet-capable `dialer-proxy` hops for TCP and UDP traffic. Port hopping opens a new direct socket or relay association per tick, retains the current socket on a failed replacement and preserves the authenticated QUIC carrier and its pacing budget.",
+      "options": [
+        "alpn",
+        "auth",
+        "auth-str",
+        "certificate",
+        "client-fingerprint",
+        "dialer-proxy",
+        "disable-mtu-discovery",
+        "down",
+        "down-speed",
+        "fast-open",
+        "fingerprint",
+        "hop-interval",
+        "interface-name",
+        "ip-version",
+        "mptcp",
+        "name-cert-verify",
+        "obfs",
+        "port",
+        "ports",
+        "private-key",
+        "protocol",
+        "recv-window",
+        "recv-window-conn",
+        "routing-mark",
+        "server",
+        "skip-cert-verify",
+        "sni",
+        "tfo",
+        "up",
+        "up-speed",
+        "ech-opts"
+      ],
+      "udp": "implemented: the pinned Hysteria v1 `udp=1` session (one bidi stream for the session id, QUIC datagrams for session|host|port|msg/frag|data) in the mixed and TUN paths; enabled like the pinned outbound, with server-assigned association IDs demultiplexed on a shared carrier",
+      "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). T32: the pinned v1.19.34 binary has no Hysteria v1 listener, so the transport features are verified by the pinned Go XPlus algorithm (frames generated and cross-checked with the pinned `Deobfuscate`), the local protocol peer for TCP, and load tests; no end-to-end pinned v1 listener exists; the UDP session is covered by a local protocol peer and TUN/mixed execution tests instead. The controlled Go listener uses the pinned Mihomo Hysteria codec to compare both clients on the same delayed loopback link."
+    },
+    "hysteria2": {
+      "status": "partial",
+      "reason": "Hysteria2 over QUIC: HTTP/3 authentication (`/auth`, status 233), one TCP stream per session with the 0x401 request frame and a response parsed on the first read. Concurrent TCP and UDP sessions share an authenticated carrier for the same outbound and route. UDP replies are dispatched by session ID, without copying unfragmented payloads into intermediate buffers. QUIC tuning includes BBR with `cwnd` as the initial window (pinned default 32 packets), the initial/max stream/connection receive windows mapped to quinn, `up` as a Brutal sender with the pinned window and ACK-rate formulas plus QUIC send pacing. After HTTP/3 authentication, a positive `Hysteria-CC-RX` caps the local upload rate, and `auto` keeps BBR, `bbr-profile` mapped to the BBR initial window (quinn has no profile selector; the profile now takes precedence over `cwnd`), `udp-mtu` mapped to the QUIC initial path MTU, Salamander and Gecko obfuscation, `ports`/`hop-interval` port hopping on a wrapped `quinn::AsyncUdpSocket`, and the realm rendezvous client (HTTP control `/connect`, STUN discovery, HYRLMv1 hole punching, then QUIC over the punched socket). The realm control TLS block keeps its `fingerprint` (SHA-256 certificate DER pin, enforced even with `skip-cert-verify`) and presents `certificate`/`private-key` as the control mTLS identity; both are validated at load, and `realm-opts` with a non-empty `ports` pool is the pinned `realm and port hopping are mutually exclusive` error. UDP is implemented as the pinned QUIC datagram session (`udp.rs::Hysteria2Udp`: session/packet/fragment header, `host:port` address field, fragmentation at `udp-mtu`, packet-id reassembly with the pinned 10 s age on incomplete messages) and is relayed on both the mixed SOCKS5 and TUN paths; the pinned outbound enables UDP unconditionally, so `udp: true|false` is a tolerated no-op. The QUIC server connection can use packet-capable `dialer-proxy` hops for TCP and UDP traffic. Port hopping changes only the destination port on the existing socket or UDP association. A multi-port pool requires an addressed relay; plain VMess UDP and Gost Relay are bound to one destination. Realm supports direct connections and dialer-proxy routes whose UDP relay supports different destinations. STUN discovery, hole punching, and QUIC share the same UDP association, while the control request uses TCP through the selected dialer, with HTTP/1.1 or HTTP/2 over TLS. `ech-opts` uses TLS 1.3 and requires server acceptance.",
+      "options": [
+        "server",
+        "port",
+        "password",
+        "down",
+        "sni",
+        "skip-cert-verify",
+        "alpn",
+        "handshake-timeout",
+        "dialer-proxy",
+        "tfo",
+        "mptcp",
+        "interface-name",
+        "routing-mark",
+        "ip-version",
+        "name-cert-verify",
+        "fingerprint",
+        "certificate",
+        "private-key",
+        "cwnd",
+        "initial-stream-receive-window",
+        "max-stream-receive-window",
+        "initial-connection-receive-window",
+        "max-connection-receive-window",
+        "client-fingerprint (approximation: closest rustls profile, counted as residual)",
+        "up",
+        "ports",
+        "hop-interval",
+        "realm-opts",
+        "udp-mtu",
+        "bbr-profile",
+        "obfs: salamander",
+        "up (Brutal)",
+        "obfs: gecko",
+        "udp",
+        "ech-opts"
+      ],
+      "udp": "Addressed Hysteria2 QUIC datagram sessions (mixed SOCKS5 and TUN). The server must enable UDP in its HTTP/3 authentication response and negotiate QUIC datagrams.",
+      "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). Realm ECH applies to the peer QUIC session."
+    },
+    "shadowquic": {
+      "status": "partial",
+      "reason": "TCP and UDP (QUIC datagrams and `udp-over-stream`) are implemented against the pinned listener with an independent JLS random seal and a protocol-level transport; provenance is in the local verification report TCP streams and both UDP modes share one authenticated QUIC carrier per route. The optional mihomo extension negotiates Brutal on a background stream and applies the peer receive cap with QUIC send pacing. The client selects cubic/new_reno/bbr (with `bbr_meta_v1` and `bbr_meta_v2` mapped onto quinn's one BBR sender), applies `cwnd` and maps `bbr-profile` onto the BBR initial window. `zero-rtt` and QUIC `v2` remain named residuals (no JLS session-ticket cache / quinn 0.11 supports v1 only). The QUIC server connection can use packet-capable `dialer-proxy` hops for TCP and both UDP modes. T28: the QUIC endpoint applies `interface-name`/`routing-mark`/`ip-version`; `tfo`/`mptcp` are accepted no-ops because the pinned packet dialer cannot apply TCP options to a QUIC UDP socket.",
+      "options": [
+        "alpn",
+        "bbr-profile",
+        "congestion-controller",
+        "cwnd",
+        "dialer-proxy",
+        "disable-mtu-discovery",
+        "down",
+        "interface-name",
+        "ip-version",
+        "keep-alive-interval",
+        "max-datagram-frame-size",
+        "max-open-streams",
+        "mptcp",
+        "password",
+        "port",
+        "quic-versions",
+        "recv-window",
+        "recv-window-conn",
+        "routing-mark",
+        "server",
+        "sni",
+        "tfo",
+        "udp-over-stream",
+        "up",
+        "username"
+      ],
+      "notImplemented": [
+        "zero-rtt: true",
+        "quic-versions: v2"
+      ],
+      "notes": "recv-window defaults follow the kernel T7 budget (512 KiB stream / 2 MiB connection) rather than the pinned 1.57 MiB / 6.4 MiB initial windows; those are local flow-control choices, not wire fields. max-datagram-frame-size sizes the datagram buffers; the usable datagram payload is also path-MTU-bound, so larger UDP packets use udp-over-stream. The configured congestion controller stays active during negotiation and after an extension failure. A successful reply selects the configured positive upload rate capped by the peer, or BBR on auto/no transmit rate. Receive IDs are dispatched independently of association lifetimes, including packets or streams that reach the carrier ahead of their address mapping.",
+      "license": "JLS vectors: BSD-3-Clause (Copyright 2009 The Go Authors), full text in native-kernel/THIRD_PARTY_NOTICES.md. ShadowQUIC transport: no GPL-3.0 source copied; provenance and the residual source-consultation caveat are recorded in the local verification report"
+    },
+    "wireguard": {
+      "status": "partial",
+      "reason": "The WireGuard transport (Noise IK, cookie reply, pre-shared key, transport keys, padding, replay window, initiator rekey, keepalive) and TCP/UDP through the shared smoltcp userspace stack (src/outbound/l3/) are implemented. Peers are lazy: connect_carrier only resolves endpoints and binds sockets, each peer handshakes on first use, and a failed peer drops only its own packets; dial() selects the peer by allowed-ips and calls ensure_peer without fallback. Verified against the locked metacubex/wireguard-go device: ICMP/UDP/TCP echo, one live peer with one dead endpoint, and two live peers by longest prefix. TCP admission waits for a slot (max 64 waiters) instead of failing at 16; sockets have a 60 s timeout and 30 s keepalive; the strong stack registry caps active stacks at 64 and reaps idle stacks. AmneziaWG, an explicit ip-stack mode, the stack resolver and endpoint refresh are rejected by name.",
+      "options": [
+        "private-key",
+        "ip",
+        "ipv6",
+        "workers",
+        "mtu",
+        "udp",
+        "persistent-keepalive",
+        "peers",
+        "server",
+        "port",
+        "public-key",
+        "pre-shared-key",
+        "reserved",
+        "allowed-ips"
+      ],
+      "notImplemented": [
+        "amnezia-wg-option",
+        "ip-stack.mode: mips|gvisor",
+        "ip-stack.congestion-controller",
+        "remote-dns-resolve",
+        "dns",
+        "refresh-server-ip-interval",
+        "dialer-proxy",
+        "tfo",
+        "mptcp",
+        "interface-name",
+        "routing-mark",
+        "ip-version"
+      ],
+      "notes": "Both peer forms load: `peers:` and the embedded top-level server/port/public-key form. `allowed-ips` defaults to 0.0.0.0/0 and/or ::/0 from ip/ipv6 in the single-peer form; `mtu` defaults to 1408. TCP/UDP terminate in the shared smoltcp stack (16 concurrent TCP sockets with a 64-dial bounded admission queue, 32 UDP sockets of 2048-byte datagrams, 32 KiB per TCP direction). Peers connect lazily; a peer that fails backs off for 1 s and is retried by the next packet or dial. The carriers bind through `outbound::bind_udp` so a desktop TUN cannot capture them. The transport is initiator-only for rekeys; answering a server-initiated handshake is not implemented.",
+      "license": "No wireguard/boringtun crate; no Go source vendored, linked, or translated. The locked MIT wireguard-go device is a test peer only. The pinned adapter/outbound/wireguard.go (GPL-3.0) was read for option names/defaults; this is source consultation, not a certified clean-room. Audit and limits: the local verification report"
+    },
+    "tailscale": {
+      "status": "partial",
+      "reason": "The control-base Noise IK transport, the HTTP/2 /machine/map request and the DERP greeting/client-info/ping/packet frames are implemented in src/outbound/tailscale.rs and verified against a controlled peer built from the locked BSD-3-Clause tailscale module. Node registration is not implemented, so hostname/auth-key/state-dir/ephemeral/accept-routes:true/exit-node/exit-node-allow-lan-access:true are rejected at load. TCP/UDP through the tunnel needs the T6/T7 userspace IP stack and TUN device, so dial() refuses with that gap named.",
+      "options": [
+        "hostname",
+        "auth-key",
+        "control-url",
+        "state-dir",
+        "ephemeral",
+        "udp",
+        "accept-routes",
+        "exit-node",
+        "exit-node-allow-lan-access"
+      ],
+      "notes": "control-url is used by the protocol layer; the control server key is a library parameter. Registration-only options are explicit rejections, not silently accepted. Basic socket-shaping options and dialer-proxy are rejected with the T6/T7 boundary.",
+      "license": "No Tailscale source is copied or linked; the locked BSD-3-Clause module is a test peer only. See the local verification report"
+    },
+    "zerotier": {
+      "status": "partial",
+      "reason": "Identity generation/parsing (address proof of work), planet/moon parsing, VL1 packet armor (Salsa20/12 + Poly1305 and protocol-13 extended HELLO), HELLO/OK/WHOIS/ECHO and the VL2 frame payload are implemented in src/outbound/zerotier.rs and verified against a controlled peer built from the locked MPL-2.0 zerotier-go module. An explicit ip-stack, remote-dns-resolve/dns, remote trace and the TCP fallback transport (force/non-empty relay) are rejected with the T6/T7/T5 boundary. TCP/UDP through the network needs the T6/T7 userspace IP stack, and the controller membership exchange is T5, so dial() refuses with that gap named.",
+      "options": [
+        "network",
+        "state-dir",
+        "identity-secret",
+        "planet",
+        "mtu",
+        "physical-mtu",
+        "udp",
+        "low-bandwidth",
+        "encrypted-hello",
+        "primary-port",
+        "secondary-port",
+        "tcp-fallback-mode",
+        "tcp-fallback-relay",
+        "orbit"
+      ],
+      "notes": "tcp-fallback-mode auto/disable with an empty relay is accepted because it asks for no transport; force or a non-empty relay is rejected. The controller membership/config verbs are T5.",
+      "license": "No ZeroTier source is copied or linked; the locked MPL-2.0 module is a test peer only. See the local verification report"
+    },
+    "easytier": {
+      "status": "partial",
+      "reason": "T20 translated the locked EasyTier LGPL-3.0-or-later source: the real DefaultHasher network_secret_digest, 16-byte little-endian PeerManagerHeader/TCP frame, HandshakeRequest/PingPong, Noise XX handshake (msg1/2/3, secret proof, root key) and the secure-datagram AES-GCM/ChaCha20 data path are implemented in src/outbound/easytier.rs and verified against the pinned wasm core with enable_encryption=false and with SecureMode()+Encryption(true). TCP/UDP through the tunnel and OSPF/route host identity need T6/T7; hostname/ipv4/dhcp and the remaining options are rejected by name.",
+      "options": [
+        "network-name",
+        "network-secret",
+        "peers",
+        "listeners",
+        "no-listener",
+        "instance-name",
+        "state-dir",
+        "udp",
+        "enable-encryption",
+        "secure-mode",
+        "encryption-algorithm",
+        "local-private-key",
+        "local-public-key",
+        "disable-p2p"
+      ],
+      "notImplemented": [
+        "hostname",
+        "ipv4",
+        "dhcp",
+        "mapped-listeners",
+        "exit-nodes",
+        "proxy-networks",
+        "accept-dns",
+        "enable-exit-node",
+        "private-mode",
+        "latency-first",
+        "enable-kcp-proxy",
+        "enable-quic-proxy",
+        "tld-dns-zone",
+        "tfo",
+        "mptcp",
+        "interface-name",
+        "routing-mark",
+        "ip-version",
+        "dialer-proxy",
+        "enable-encryption: true without secure-mode",
+        "local-private-key: without secure-mode"
+      ],
+      "notes": "Secure-datagram/Noise XX is now implemented and verified; OSPF/route host identity (hostname/ipv4/dhcp), KCP/QUIC, private-mode, exit-node/DNS, mapped-listeners and proxied networks are rejected by name. `enable-encryption: true` is accepted only with `secure-mode: true` (the source encrypts only through the Noise/secure-datagram session); the pair is implemented, `enable-encryption` alone is rejected by name. Device/TUN is T6/T7. Public translation revision 45a6b6f1769f95590a396f4962e58d654b6e0380; pinned wasm reports 5f1eaa7c9f9d3e89e9b75a6d87531a436fae40c4 (not public).",
+      "license": "LGPL-3.0-or-later translation of the locked EasyTier source; the workspace is distributed under GPL-3.0-only. See native-kernel/THIRD_PARTY_NOTICES.md and native-kernel/third_party/EasyTier-LGPL-3.0.txt."
+    },
+    "openvpn": {
+      "status": "partial",
+      "reason": "The control channel (UDP and TCP framing, hard reset, reliable ACKs, TLS 1.2/1.3 client authentication, key-method 2) and the AEAD data channel are implemented in src/outbound/openvpn.rs. TCP/UDP run through the shared smoltcp userspace stack (src/outbound/l3/) with the local address from PUSH_REPLY (multi-segment push-continuation follows the pinned wire format (2=intermediate, 1/absent=final)). Real payload delivery is verified end-to-end against a routable Docker peer (Ubuntu OpenVPN --dev tun0, 10.8.0.1/24): connect_stack assigned 10.8.0.2, TCP echo on 10.8.0.1:7777 and UDP echo on 10.8.0.1:7778 both matched. OpenVPN 2.7.9 --dev null cases still verify control/TLS/key-method/PUSH_REPLY and AEAD keepalives. PUSH_REPLY also parses routes, dns/dhcp-option DNS, redirect-gateway, block-outside-dns, block-ipv6, push-continuation, auth-token (recognized) and ping/ping-restart; the data path sends keepalives on ping, fails on ping-restart silence, drops replayed/out-of-window packets, starts packet-id at 1 and buffers TCP length prefixes. tls-auth/tls-crypt, compression, CBC data ciphers and an explicit mips/gVisor ip-stack are rejected by name.",
+      "options": [
+        "server",
+        "port",
+        "proto",
+        "dev",
+        "cipher",
+        "data-ciphers",
+        "data-ciphers-fallback",
+        "auth",
+        "comp-lzo",
+        "ca",
+        "cert",
+        "key",
+        "username",
+        "password",
+        "peer-info",
+        "ping",
+        "ping-restart",
+        "tran-window",
+        "handshake-timeout",
+        "mtu",
+        "udp"
+      ],
+      "notImplemented": [
+        "tls-auth",
+        "tls-crypt",
+        "tls-crypt-v2",
+        "comp-lzo: yes|adaptive",
+        "cipher: CBC",
+        "data-ciphers: CBC",
+        "dev: non-tun",
+        "ip-stack.mode: mips|gvisor",
+        "ip-stack.congestion-controller",
+        "remote-dns-resolve",
+        "dns",
+        "dialer-proxy",
+        "tran-window (accepted at load, not enforced)",
+        "handshake-timeout (accepted at load; the dial timeout bounds the handshake)",
+        "renegotiation (reneg-sec)"
+      ],
+      "notes": "`ca` is an inline PEM and is required; the server chain is verified against it without a hostname check (matching the pinned client). `cert`/`key` are inline PEM and optional. Data ciphers: AES-128-GCM, AES-256-GCM and CHACHA20-POLY1305. The data-channel actor is one dedicated OS thread; control handshake and stack handoff happen outside the registry lock. `ping`/`ping-restart` are enforced from pushed/config values; multi-segment PUSH_REPLY is accumulated (up to 8 segments). `tran-window`, `handshake-timeout` and renegotiation are accepted/recorded but not enforced, as listed in notImplemented. The Docker payload test is default-skipped (KC_OPENVPN_DOCKER=1) and removes its container/certs on success or panic.",
+      "license": "No OpenVPN crate; no OpenVPN/Mihomo source vendored, linked, or copied line-by-line. The GPL-2.0 OpenVPN binary is a test peer only. The pinned transport/openvpn (GPL-3.0) was read for functional wire facts; this is not a certified clean-room. Audit and limits: the local verification report",
+      "evidence": [
+        "tool/kernel-compat/peers/openvpn-docker/Dockerfile"
+      ]
+    }
+  },
+  "listeners": {
+    "tunnel": {
+      "status": "partial",
+      "reason": "Named tunnels forward raw TCP and UDP to a fixed target and apply the listener name and rule scope. They share the 64-port budget and IP listen-address requirement of named mixed listeners. Linux and Android apply per-listener routing-mark to both transports, including after same-address reload."
+    },
+    "redir": {
+      "status": "partial",
+      "reason": "Named Linux REDIR listeners accept TCP and expose the configured inbound name and original IP and port. Per-listener routing-mark is accepted without setting a socket mark, matching the pinned constructor. Native PF REDIR on macOS and FreeBSD is outside this implementation."
+    },
+    "tproxy": {
+      "status": "partial",
+      "reason": "Named Linux TPROXY listeners accept IPv4 and IPv6 TCP and UDP. The UDP path retains destination-specific policy and returns replies from the original destination. Per-listener routing-mark is accepted without setting a socket mark, matching the pinned constructor."
+    },
+    "mixed": {
+      "status": "partial",
+      "reason": "Named and standard mixed listeners accept HTTP CONNECT and forward requests, SOCKS4/4a CONNECT and SOCKS5 CONNECT and UDP. Named listeners can set their own users, proxy or rule scope. Linux and Android apply listener routing-mark to TCP and UDP. Named listeners accept TLS, client certificates and file-backed server key rotation. Mandatory client certificates require a negotiated UDP relay.",
+      "notImplemented": [
+        "ECH",
+        "reality-config"
+      ]
+    },
+    "socks": {
+      "status": "partial",
+      "reason": "Dedicated and named SOCKS listeners accept SOCKS4/4a CONNECT, SOCKS5 CONNECT and SOCKS5 UDP. Named listeners can set their own users, proxy or rule scope. Linux and Android apply listener routing-mark to TCP, UDP and the negotiated relay. Named listeners accept TLS, client certificates and file-backed server key rotation. Mandatory client certificates require a negotiated UDP relay.",
+      "notImplemented": [
+        "ECH",
+        "reality-config"
+      ]
+    },
+    "http": {
+      "status": "partial",
+      "reason": "Named HTTP listeners and the standard HTTP port serve CONNECT and plain HTTP forward requests. Named listeners can set their own users, proxy or rule scope. Linux and Android apply listener routing-mark to TCP. Named listeners accept TLS, client certificates and file-backed server key rotation.",
+      "notImplemented": [
+        "ECH",
+        "reality-config"
+      ]
+    }
+  },
+  "groups": {
+    "select": {
+      "status": "implemented",
+      "reason": "first member unless `default-selected`/API/cache fixes one; `fixed` selection survives provider updates; `disable-udp` drops UDP datagrams (pinned SupportUDP)."
+    },
+    "url-test": {
+      "status": "implemented",
+      "reason": "pinned fast()-algorithm: first member until probes exist, then lowest LastDelayForTestUrl among alive members, `tolerance` keeps the current node (on a later resolution; the pinned `fastNotExist` first-member quirk is reproduced), fixed selection wins while alive, on-dial-failure thresholds trigger a health check. The startup check runs immediately even with the default lazy/interval config, and probes dial through the member's full dialer-proxy chain. A stable `now`/dial resolution reuses the previous computation for ten seconds (pinned `URLTest.fastSingle`); `select` (pinned `ForceSet`, which resets only `fastSingle`) and a dial-failure-triggered check reset it, the periodic probe does not. `fastNode` survives `ForceSet`, so the tolerance baseline still applies when the fixed selection is unavailable. Provider membership changes invalidate the cached choice. A confirmed route change drops the old ranking and a provisional choice cannot mask fresh probe results. Configured health checks for recently used adaptive groups can be advanced after a route change. A provisional TCP route can also trigger configured probes and try one other proxy leaf within the group and the original dial budget. This recovery requires an automatic choice and runs before forwarding application bytes."
+    },
+    "fallback": {
+      "status": "implemented",
+      "reason": "first member AliveForTestUrl; a fixed selection that died is cleared and scanning continues; members with no probe record yet are alive (pinned initial alive=true)."
+    },
+    "load-balance": {
+      "status": "partial",
+      "reason": "Consistent hashing and sticky sessions accept hash-key: in-user and fall back to their destination or source-plus-destination key when no verified inbound user is present. Keys use registrable domains and a per-process seed. Sticky sessions retain up to 1,000 entries by recent use for ten minutes from assignment. Round-robin skips dead members and rejects a nonempty hash key. Bucket identities are process-local. The Rust inbound only uses verified credentials for user metadata."
+    },
+    "relay": {
+      "status": "unimplemented",
+      "reason": "pinned v1.19.34 removed the relay type (`unsupported type: The group [x] with relay type was removed, please using dialer-proxy instead`); the Rust kernel reproduces that named rejection instead of implementing a type the pinned engine refuses."
+    }
+  },
+  "rules": {
+    "DOMAIN": {
+      "status": "implemented"
+    },
+    "DOMAIN-SUFFIX": {
+      "status": "implemented"
+    },
+    "GEOSITE": {
+      "status": "implemented"
+    },
+    "IP-CIDR": {
+      "status": "implemented"
+    },
+    "IP-CIDR6": {
+      "status": "implemented"
+    },
+    "MATCH": {
+      "status": "implemented"
+    },
+    "DOMAIN-KEYWORD": {
+      "status": "implemented"
+    },
+    "DOMAIN-REGEX": {
+      "status": "partial",
+      "reason": "Case-insensitive matching supports lookaround, backreferences and comma quantifiers in profile and classical provider rules. Ordinary regexes use the linear-time matcher. Advanced matches have a backtracking limit. The pinned regexp2 accepts additional constructs such as balancing groups.",
+      "evidence": [
+        "tool/kernel-compat/t24-differential.mjs"
+      ]
+    },
+    "DOMAIN-WILDCARD": {
+      "status": "implemented"
+    },
+    "GEOIP": {
+      "status": "implemented"
+    },
+    "SRC-GEOIP": {
+      "status": "implemented"
+    },
+    "IP-ASN": {
+      "status": "implemented"
+    },
+    "SRC-IP-ASN": {
+      "status": "implemented"
+    },
+    "SRC-IP-CIDR": {
+      "status": "implemented"
+    },
+    "IP-SUFFIX": {
+      "status": "implemented"
+    },
+    "SRC-IP-SUFFIX": {
+      "status": "implemented"
+    },
+    "SRC-PORT": {
+      "status": "implemented"
+    },
+    "DST-PORT": {
+      "status": "implemented"
+    },
+    "IN-PORT": {
+      "status": "implemented"
+    },
+    "PROCESS-NAME": {
+      "status": "partial",
+      "reason": "Linux, Windows and macOS resolve the executable name. The Android VPN host can resolve a unique package. iOS lacks process lookup.",
+      "evidence": [
+        "tool/kernel-compat/t24-differential.mjs",
+        "tool/kernel-compat/linux-process-tun.py"
+      ]
+    },
+    "PROCESS-PATH": {
+      "status": "partial",
+      "reason": "Linux, Windows and macOS resolve executable paths. Android supplies a package and UID. iOS lacks process lookup.",
+      "evidence": [
+        "tool/kernel-compat/process-mode.py"
+      ]
+    },
+    "PROCESS-NAME-REGEX": {
+      "status": "partial",
+      "reason": "Desktop executable names and Android package names can be matched with case-insensitive regexes, including lookaround and backreferences. Advanced matching is bounded and iOS lacks process lookup.",
+      "evidence": [
+        "tool/kernel-compat/process-mode.py"
+      ]
+    },
+    "PROCESS-PATH-REGEX": {
+      "status": "partial",
+      "reason": "Linux, Windows and macOS supply executable paths for case-insensitive regexes, including lookaround and backreferences. Advanced matching is bounded. Android and iOS lack native executable paths.",
+      "evidence": [
+        "tool/kernel-compat/process-mode.py"
+      ]
+    },
+    "NETWORK": {
+      "status": "implemented"
+    },
+    "IN-TYPE": {
+      "status": "implemented"
+    },
+    "SUB-RULE": {
+      "status": "implemented"
+    },
+    "AND": {
+      "status": "implemented"
+    },
+    "OR": {
+      "status": "implemented"
+    },
+    "NOT": {
+      "status": "implemented"
+    },
+    "RULE-SET": {
+      "status": "implemented"
+    },
+    "UID": {
+      "status": "partial",
+      "reason": "Linux reads the UID of verified socket owners. Android 10+ VpnService supplies the flow UID. Zero does not match. Unsupported platforms reject UID rules at load time, as in Mihomo.",
+      "evidence": [
+        "tool/kernel-compat/linux-process-udp.py"
+      ]
+    },
+    "DSCP": {
+      "status": "implemented",
+      "evidence": [
+        "tool/kernel-compat/t24-differential.mjs"
+      ]
+    },
+    "IN-USER": {
+      "status": "partial",
+      "reason": "Authenticated TCP HTTP and SOCKS5 users are available to the matcher and connection API. Unverified HTTP credentials do not supply metadata.",
+      "evidence": [
+        "tool/kernel-compat/t24-differential.mjs"
+      ]
+    },
+    "IN-NAME": {
+      "status": "partial",
+      "reason": "Matches the default mixed and TUN names and configured listener names. The legacy HTTP and SOCKS ports share the primary mixed listener.",
+      "evidence": [
+        "tool/kernel-compat/t24-differential.mjs"
+      ]
+    },
+    "REMATCH-NAME": {
+      "status": "implemented",
+      "reason": "A case-sensitive, slash-separated list of connection tags. Available in main rules, sub-rules and classical rule providers, including after a rematch selects another rule list. A missing or differently cased tag falls through."
+    },
+    "PROCESS-NAME-WILDCARD": {
+      "status": "partial",
+      "reason": "Linux, Windows and macOS supply executable names, and Android supplies a package where the UID has a unique owner. iOS lacks process lookup."
+    },
+    "PROCESS-PATH-WILDCARD": {
+      "status": "partial",
+      "reason": "Linux, Windows and macOS supply executable paths for wildcard matching. Android and iOS lack native executable paths."
+    }
+  },
+  "familiesNotImplemented": {
+    "note": "T4 delivered 9 outbound types; T11 added gost-relay/ssh/ssr; T10 added tuic/hysteria/hysteria2 (QUIC); T14 added masque (CONNECT-UDP); T15 added shadowquic; T16 added the wireguard/openvpn transport adapters; T17/T18 added sudoku/masque-CONNECT-IP; T19 added tailscale/zerotier (partial; device/TUN remains T6/T7); T20 added the LGPL-3.0-or-later EasyTier cleartext + Noise XX/secure-datagram translation; OSPF/route and device/TUN remain out of scope. T5 owns the built-in direct/reject adapters.",
+    "entries": {
+      "direct": {
+        "owner": "T5",
+        "reason": "built-in; DIRECT is already a rule action"
+      },
+      "reject": {
+        "owner": "T5",
+        "reason": "built-in; REJECT is already a rule action"
+      }
+    }
+  },
+  "unmappedNotes": [
+    "DNS/hosts (T22) resolve names for GEOIP/IP-ASN/IP-CIDR/IP-SUFFIX/RULE-SET IP rules lazily in rule order and honor `no-resolve`; DIRECT and proxy-server names use direct-nameserver/proxy-server-nameserver when `dns.enable` is true. With DNS disabled the OS resolver is the pinned `SystemResolver` equivalent.",
+    "Every proxy type outside the implemented ones is rejected at load time with its type named, never ignored; familiesNotImplemented records the task that implements it.",
+    "geodata-mode false uses Country.mmdb; geodata-mode true uses GeoIP.dat; GEOSITE always uses GeoSite.dat. The MRS listing decoder mirrors the Tauri preview. Runtime routing reads the packed MRS domain and range indexes directly.",
+    "Proxy-provider health-check fields are parsed and exposed but latency probing is T23; provider updates are exposed through Kernel::update_*_provider for T25.",
+    "Proxy groups support rule targets and dialer-proxy references. Groups may explicitly contain PASS and PASS-RULE and use them as empty fallbacks.",
+    "`profile.store-selected` persists fixed group selections; the file is `<cache-dir>/cache.yaml` and hosts must provide a cache directory (the CLI uses the configuration directory). Pinned writes bbolt cache.db, so the file is not interchangeable; the selected-map semantics are.",
+    "See the DNS and profile entries for current coverage. Fake-IP filters support rule mode. Named DHCP on mobile and overlay nameservers remain open."
+  ],
+  "ignoredByPinnedVersion": {
+    "note": "Keys the pinned type does not declare (or declares only as a no-op in the given configuration) are accepted and ignored, exactly as Mihomo ignores them. They are not compatibility gaps.",
+    "byType": {
+      "socks5": [
+        "udp-over-tcp",
+        "udp-over-tcp-version",
+        "ech-opts",
+        "shadow-tls-opts",
+        "restls-opts",
+        "jls-opts"
+      ],
+      "http": [
+        "ech-opts",
+        "shadow-tls-opts",
+        "restls-opts",
+        "jls-opts"
+      ],
+      "vless": [
+        "flow (xtls-rprx-vision)"
+      ],
+      "ss": [
+        "client-fingerprint without a plugin that reads it"
+      ]
+    },
+    "global": [
+      "any key no proxy type declares (a typo or a newer option)",
+      "global-client-fingerprint (removed; emits a warning)"
+    ]
+  },
+  "quicProfile": {
+    "crate": "quinn 0.11.12 (quinn-proto 0.11.19, quinn-udp 0.5.16)",
+    "features": "default-features = false, runtime-tokio + rustls-ring + log",
+    "tls": "rustls 0.23, TLS 1.3 only, ALPN per family (h3 for TUIC/Hysteria2/masque/shadowquic, hysteria for Hysteria v1); shadowquic seals the ClientHello/ServerHello random with JLS and verifies the server random before certificate verification",
+    "offlineSource": "local cargo registry cache; no h3/qpack/connect-ip/IP-stack/wireguard/mesh/OpenVPN crate is cached. JLS has no Rust crate: T15 implements the random seal in-tree and uses the locked jls-tls package only as a vector generator (tool/kernel-compat/peers/shadowquic-jls-vectors). quinn-proto and typenum became direct dependencies for the session wrapper and the 32-byte GCM nonce; both were already in the lockfile.",
+    "memory": "one Endpoint + one Connection per dial (masque: per UDP association); transport windows capped to stream receive 512 KiB, connection receive 2 MiB, send 2 MiB, datagram buffers 64 KiB (quinn defaults: 1.25 MB / VarInt::MAX / 10 MB / ~1 MB). masque adds at most 32 request streams per association, each with a 2 x 65,535 B outbound queue and at most 131,102 B of pending capsule data; its per-association worst case (~19 MB decimal, including the QUIC windows) is recorded in t14-feasibility.json. shadowquic uses the same endpoint/connection profile plus one control stream and a 32-packet receive queue per UDP association; its `max-datagram-frame-size` (default 1400) sizes the datagram buffers. T7 must measure the whole iOS extension against the 40,000,000-byte budget; these tasks record the dependency and the caps, not a device measurement.",
+    "platform": "macOS arm64 loopback and pinned-Mihomo runs; Linux/Android/iOS compile from the same code path; Windows compiles but no run is recorded"
+  },
+  "groupPolicy": "Member expansion follows outboundgroup.GroupBase.GetProxies: inline `proxies` block first, then `use` provider snapshots; filter pieces split on backticks and matched case-sensitively like regexp2.None; multiple providers/filters reorder the combined list by filter; exclude-filter then exclude-type are applied; an empty list becomes `empty-fallback` (default COMPATIBLE). Health state is per (member source, name, test URL): a URL with no record yet is alive and LastDelayForTestUrl is 65535, matching the pinned adapter's initial state. Interval checks run on each task's own interval boundary (select has no automatic check; other types default to 300 s; `lazy: true` skips an interval when the group was not touched recently). A real dial touches every group on the resolved path and its `use` providers; a probe of a nested group also touches it (pinned `Proxy.URLTest` -> `DialContext` -> `GetProxies(true)`), so nested lazy ticks keep probing, while `now`/status reads never touch. Provider `health-check` drives provider members; an explicit group URL registers an extra probe on its `use` providers with the provider's `health-check.timeout` (not the group's), and is ignored when equal to the provider's `health-check.url`. `filter` on a group only filters named providers (the inline/compatible block is never filtered), as in pinned GetProxies.",
+  "dns": {
+    "status": "partial",
+    "transports": {
+      "udp": "implemented (default port 53; a TC=1 reply is retried over TCP, like the pinned client)",
+      "tcp": "implemented (default port 53, length-prefixed)",
+      "dot": "implemented (default port 853; SNI is the nameserver host, platform and custom roots, skip-cert-verify and name-cert-verify)",
+      "doh": "DNS GET over negotiated HTTP/2 or HTTP/1.1, with connection reuse for eligible direct upstreams. #h3=true requires HTTP/3. prefer-h3 races candidate transports, then sends one DNS request over the selected transport. Both work through the selected rule or proxy route.",
+      "doq": "Length-prefixed DNS over QUIC with zero wire ID, TLS verification and rule-based UDP routing. Direct upstreams share one authenticated session for concurrent queries. If a reused session closes cleanly, resets or times out during an exchange, the caller can retry once within its original deadline. Idle and flushed sessions release their sockets, and subsequent queries on a changed network open a fresh session.",
+      "others": "System and synthetic RCODE resolvers are implemented. Linux and macOS named DHCP DNS discovers Option 6 from a matching offer. Windows reads Option 6 through the DHCP Client API for the named adapter. DNS UDP/TCP stays on the configured interface, and link changes invalidate discovery and the DNS answer cache. Mobile named DHCP and overlay resolvers remain outstanding."
+    },
+    "resolverSemantics": {
+      "batch": "all servers of a list race and the first successful message wins; SERVFAIL/REFUSED answers count as failures (pinned batchExchange)",
+      "fallback": "nameserver-policy wins first. A matching fallback-filter.domain or fallback-filter.geosite, including a negated GeoSite selector, sends only the fallback. Otherwise main and fallback race and a main answer whose IP is LAN is never replaced. An IP in fallback-filter.ipcidr or failing the fallback-filter.geoip matcher falls back. The pinned GeoIP matcher makes !CN use fallback for a CN answer and CN use fallback for a non-CN answer.",
+      "fallbackHandover": "Queries started within 30 seconds of a confirmed online path change can take a positive fallback after giving the main resolver one second. During that window, lazy fallback can start after the same grace if main is still pending. A fallback accepted before the main result carries a TTL of at most five seconds. The named resolver policies and domain filters run first.",
+      "cache": "question-keyed cache using the minimum TTL over answer, authority and additional records. Negative NXDOMAIN and NODATA answers can cache through their SOA. Synthetic SERVFAIL caches for 5 seconds. cache-max-size applies per configured resolver. LRU is the default and arc selects adaptive replacement. The Rust resolver caps active flight keys at 4096 while still serving cache hits and sharing already active questions. A new foreground question at capacity reports a resolver error. Nested bootstrap lookups can run inline so admitted queries can finish.",
+      "networkPath": "Confirmed host path changes, resolver changes and system wake cancel outstanding exchanges before clients can receive obsolete answers. A pending foreground query can restart up to twice within its original deadline. Clients waiting for the same question in one generation share an upstream exchange. Resolver changes and wake preserve established proxy flows, the last confirmed reachability and any existing fallback recovery window. Manual cache flushes leave active exchanges running.",
+      "edns": "Cache misses preserve the first request's EDNS options. Upstream ecs and ecs-override apply to each server's copy. UDP replies respect the current client's advertised size and carry its DNSSEC OK bit in an OPT advertising 1232 bytes.",
+      "policies": "plain-domain keys use the pinned trie (specificity within a contiguous group), `geosite:` and `rule-set:` (domain behavior) use their domain sets in declaration order",
+      "quicAddressFallback": "Direct or interface-bound DoQ and HTTP/3 stagger QUIC handshakes across the bootstrap address list. An alternative starts after 300 ms of silence or immediately on failure, with at most four active handshakes inside the DNS deadline. The winning session sends one query and can be reused. Pinned Mihomo chooses one numeric address for these transports. Billow keeps the selected address for rule and named-proxy routes.",
+      "respectRules": "UDP, TCP, TLS, DoH, DoQ and forced HTTP/3 upstreams use the applicable rule or proxy route. Truncated UDP responses re-evaluate the route for TCP.",
+      "defaultNameserver": "Literal-IP bootstrap servers resolve named upstreams after a hosts lookup. They share a generation-local LRU or ARC, independent of the client cache flush. Negative answers use authority TTLs and expired answers trigger a background refresh."
+    },
+    "fakeIp": {
+      "pool": "Gateway at network+1, first allocation at network+4, wrap at the broadcast address, and fixed-size LRU of 1000 host mappings per address family. Reload carries over eligible leases and reserves overlapping synthetic ranges still advertised to clients. Explicit Fake-IP flush clears mappings and reserves previously issued slots until their advertised TTL expires.",
+      "filter": "Blacklist, whitelist and rule modes select between synthetic and real answers. Supported domain selectors include GeoSite and compatible rule providers.",
+      "ttl": "fake-ip-ttl is clamped to at least one second on synthetic A and AAAA answers.",
+      "rebuild": "A mapped synthetic destination is restored to its host before rules. A missing mapping follows the transport-specific TUN recovery and failure paths.",
+      "persistence": "profile.store-fake-ip restores the IPv4 and IPv6 allocator state with fake-ip.json and fake-ip.journal. New allocations are journaled, including the mapping evicted by the LRU if applicable. A completed checkpoint subsumes earlier records. Mihomo uses its own cache.db."
+    },
+    "server": {
+      "listen": "UDP and TCP on dns.listen; middleware order hosts -> fake-ip -> mapping -> resolver in every enhanced mode. A hosts IP entry answers directly (TTL 10 and a 10s mapping) and a domain-valued entry replaces Question[0].Name with the target, resolves it through the remaining middleware and prepends a CNAME (TTL 10), like pinned withHosts",
+      "tcp-lifecycle": "The explicit TCP DNS listener waits up to two seconds for the first query and eight seconds between queries. It closes after 128 responses on the same connection, matching the pinned Mihomo listener.",
+      "tun-tcp-backpressure": "Hijacked TCP DNS preserves response boundaries and order across a constrained send window. The worker resumes a partially enqueued reply on ACK and drains complete queries before replying to FIN. An empty frame terminates the flow and an incomplete trailing frame has no effect on preceding replies.",
+      "listen-routing-mark": "Linux and Android apply SO_MARK to both listener sockets. A reload on the same address retains the current socket mark. Platforms without SO_MARK accept the setting without a socket effect.",
+      "qtypes": "Ordinary DNS record types use the same upstream resolver and policy path. Unknown RDATA is preserved, compressed names in standard records are expanded before re-encoding, and authority and additional records are returned."
+    },
+    "engineIntegration": {
+      "ruleResolution": "GEOIP/IP-ASN/IP-CIDR/IP-SUFFIX/RULE-SET IP rules resolve lazily in first-match order. A failing resolution is remembered, and no-resolve skips the query. Configured hosts can prefill the address. A and AAAA start together, the IPv6 grace period begins after A finishes, and a usable IPv4 answer takes precedence.",
+      "direct": "DIRECT dials resolve a domain through direct-nameserver (or the main list) when DNS is on, the OS resolver otherwise",
+      "proxyServer": "proxy server names resolve through proxy-server-nameserver(+policy) when configured, otherwise the main list",
+      "hosts": "configured hosts are applied to a domain destination before the first rule (pinned `resolveMetadata` sets DstIP from DefaultHosts), so an IP rule matches through hosts even with `no-resolve`; hosts are also consulted by rule-time lookups, DIRECT dials and the DNS server even when dns.enable is false",
+      "udp": "SOCKS5 UDP destinations follow the same pre-handle/rule/resolve path before a DIRECT send; proxy datagrams keep the domain"
+    },
+    "notImplemented": [
+      "Named-interface dhcp:// on mobile and overlay ts://, et:// nameservers",
+      "Android 7–9 platform DNS and Android network-change invalidation outside the VPN"
+    ]
+  },
+  "controller": {
+    "status": "implemented",
+    "listeners": [
+      "external-controller (TCP; a hostless ':PORT' binds [::]:PORT with an IPv4 wildcard fallback; a busy port logs and skips that listener without failing kernel start)",
+      "external-controller-unix",
+      "external-controller-tls (HTTP/2 and HTTP/1.1 via ALPN)"
+    ],
+    "endpoints": {
+      "/dns/query": {
+        "status": "partial",
+        "reason": "Authenticated GET queries the main DNS resolver. All 87 pinned query mnemonics, header flags, optional sections, root lookup, and tested DNSSEC, TXT, CAA and URI data match. EDNS and TSIG transaction records are excluded. Remaining RDATA without a dedicated formatter is exposed as generic RFC 3597 text, which can differ from the reference's display text."
+      },
+      "/version": {
+        "status": "implemented"
+      },
+      "/configs": {
+        "status": "implemented",
+        "reason": "GET/PATCH/PUT; PUT builds a replacement generation before swapping. PATCH can merge supported desktop TUN settings under the same reload lock as PUT and prepares listener changes before applying TUN changes. Only a CLI that manages the desktop device can apply live TUN settings; embedded hosts must update their device. Failed updates retain the previous settings, and TUN-only patches preserve the mixed listener and its UDP associations."
+      },
+      "/proxies": {
+        "status": "implemented",
+        "reason": "list/detail/select/clear/delay; provider nodes are only under /providers/proxies like pinned"
+      },
+      "/group": {
+        "status": "implemented",
+        "reason": "List, detail, and batch delay. Batch delay clears persisted URLTest and Fallback overrides before validating parameters, retains manual Selector choices, and tests nested groups and provider-expanded members. Adapter readbacks expose the last ten overall and per-URL samples, keeping at most 32 ad hoc URLs per adapter alongside scheduled URLs."
+      },
+      "/rules": {
+        "status": "partial",
+        "reason": "index/type/payload/proxy/size match; pinned `extra` hit counters are not tracked and omitted"
+      },
+      "/connections": {
+        "status": "implemented",
+        "reason": "Live TCP and tracked UDP tunnels expose metadata, byte counts, chains and rule fields. DELETE closes one or all. Billow's opt-in traffic history groups cumulative counters by subscription, exit and policy group, retaining closed TCP and UDP traffic. Independent route and unattributed counters preserve attribution across batched aggregate updates and profile reloads. The ordinary and legacy grouped response shapes are preserved."
+      },
+      "/providers/proxies": {
+        "status": "implemented",
+        "reason": "real providers plus each group's inline Compatible provider and the reserved default provider. The default provider uses configuration order and includes a custom GLOBAL when declared. Node detail and healthcheck require actual provider membership. Failed updates preserve the previous snapshot."
+      },
+      "/providers/rules": {
+        "status": "implemented",
+        "reason": "list/update; inline providers report format \"\" and payload like pinned"
+      },
+      "/logs": {
+        "status": "partial",
+        "reason": "NDJSON/WebSocket stream carries controller events plus host-forwarded tracing events (the CLI forwards all tracing); library hosts must wire KernelOptions::log_bus to their logger; `level` is validated against the pinned keys before the stream starts (400 Body invalid otherwise)"
+      },
+      "/traffic": {
+        "status": "implemented",
+        "reason": "Default traffic streams report one-second rates and cumulative byte counts. The Billow HTTP summary adds active connection count, the elapsed subscription interval, and the monotonic sample time shared across subscriptions. Android uses it with interval=2000 for the widget and preserves traffic across cadence changes. Periodic HTTP and WebSocket traffic streams reuse their serialization buffer."
+      },
+      "/memory": {
+        "status": "implemented",
+        "reason": "inuse reports current process RSS on Linux, Android and Apple platforms, and the current working set on Windows. Other Unix targets use peak RSS from getrusage. oslimit is zero."
+      },
+      "websocket /connections/logs/memory/traffic": {
+        "status": "implemented",
+        "reason": "Text streams respond to masked Ping and Close frames, preserving partial reads between updates. Periodic streams stop on peer close or read failure and reuse the frame buffer. Connection snapshots release large buffers after the connection list shrinks."
+      },
+      "/configs/geo": {
+        "status": "implemented",
+        "reason": "POST returns 204 after updating active GEO consumers, or 500 on failure or concurrent update."
+      },
+      "/upgrade/geo": {
+        "status": "implemented",
+        "reason": "POST returns 204 after updating active GEO consumers, or 500 on failure or concurrent update."
+      },
+      "/upgrade/ui": {
+        "status": "implemented",
+        "reason": "Authenticated POST installs a complete dashboard from the configured or default URL and returns HTTP 200 with status ok. A failed download or invalid archive leaves the current dashboard available and returns HTTP 500."
+      }
+    },
+    "notImplemented": {
+      "/cache": {
+        "status": "unimplemented",
+        "reason": "explicit 404"
+      },
+      "/storage": {
+        "status": "unimplemented",
+        "reason": "explicit 404"
+      },
+      "/restart": {
+        "status": "unimplemented",
+        "reason": "process restart belongs to the host (T6)"
+      }
+    },
+    "knownDivergences": [
+      "PUT /configs can rebind TCP/TLS listeners, but control Unix socket and Windows pipe address changes require a restart. Moving a listener onto an overlapping live socket can fail while preparing its replacement.",
+      "TUN PATCH supports only settings the desktop runner can apply. GET reports the effective Linux policy table and priority defaults (2022 and 9000); stack names remain compatibility labels for the Billow userspace stack.",
+      "GET /configs reports the current sniffing switch and routing mark. PATCH /configs can change the switch when the profile enables the sniffer.",
+      "Rule hit statistics (`extra` in /rules) are not tracked.",
+      "Server-side ECH through tls.ech-key is unsupported.",
+      "A control listener that cannot bind is logged and skipped without failing kernel start (pinned behaviour); the mixed inbound and the other control listeners keep running.",
+      "PUT /providers/{proxies,rules}/:name and PUT /configs perform blocking provider I/O on spawn_blocking workers, so the control runtime keeps serving while a provider stalls."
+    ]
+  }
+}

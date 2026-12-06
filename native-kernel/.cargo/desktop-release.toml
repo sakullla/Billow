@@ -1,0 +1,4 @@
+# Split code generation for the largest crate. Desktop packaging and its
+# benchmark builds both opt in to this override.
+[profile.release.package.billow-kernel]
+codegen-units = 4
