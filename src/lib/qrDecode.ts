@@ -7,9 +7,23 @@
  */
 
 export const MAX_QR_IMAGE_DIMENSION = 1440
+export const MAX_QR_IMAGE_BYTES = 20 * 1024 * 1024
 
 export interface QrDecodeOptions {
   maxDimension?: number
+  maxBytes?: number
+}
+
+export class QrImageTooLargeError extends Error {
+  readonly size: number
+  readonly maxBytes: number
+
+  constructor(size: number, maxBytes: number) {
+    super(`QR image size (${size} bytes) exceeds limit (${maxBytes} bytes)`)
+    this.name = 'QrImageTooLargeError'
+    this.size = size
+    this.maxBytes = maxBytes
+  }
 }
 
 interface BarcodeDetectorResultLike {
@@ -187,6 +201,13 @@ async function decodeViaHtmlImage(blob: Blob, maxDimension: number): Promise<str
  * on a canvas bounded to `MAX_QR_IMAGE_DIMENSION` pixels on its longest edge.
  */
 export async function decodeQrFromBlob(blob: Blob, options: QrDecodeOptions = {}): Promise<string | null> {
+  const maxBytes =
+    options.maxBytes !== undefined && Number.isFinite(options.maxBytes) && options.maxBytes > 0
+      ? options.maxBytes
+      : MAX_QR_IMAGE_BYTES
+  if (blob.size > maxBytes) {
+    throw new QrImageTooLargeError(blob.size, maxBytes)
+  }
   const maxDimension = options.maxDimension ?? MAX_QR_IMAGE_DIMENSION
   if (typeof createImageBitmap === 'function') {
     try {

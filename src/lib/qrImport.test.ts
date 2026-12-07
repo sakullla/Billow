@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { looksLikeCustomNodeInput } from './links'
 import {
+  MAX_QR_IMAGE_BYTES,
   MAX_QR_IMAGE_DIMENSION,
+  QrImageTooLargeError,
   clampImageDimensions,
   decodeQrFromBlob,
   decodeQrRgba,
@@ -158,6 +160,24 @@ describe('qrEncode & qrDecode', () => {
     expect(createdCanvases).toHaveLength(1)
     expect(createdCanvases[0]!.width).toBe(0)
     expect(createdCanvases[0]!.height).toBe(0)
+  })
+
+  it('rejects oversized blobs before createImageBitmap or Image decoding', async () => {
+    expect(MAX_QR_IMAGE_BYTES).toBe(20 * 1024 * 1024)
+    const createImageBitmapSpy = vi.fn()
+    globalThis.createImageBitmap = createImageBitmapSpy
+    const createObjectUrlSpy = vi.spyOn(URL, 'createObjectURL')
+
+    const oversized = new Blob([new Uint8Array(64)], { type: 'image/png' })
+    await expect(decodeQrFromBlob(oversized, { maxBytes: 32 })).rejects.toSatisfy((error: unknown) => {
+      return (
+        error instanceof QrImageTooLargeError &&
+        error.size === 64 &&
+        error.maxBytes === 32
+      )
+    })
+    expect(createImageBitmapSpy).not.toHaveBeenCalled()
+    expect(createObjectUrlSpy).not.toHaveBeenCalled()
   })
 
   it('prefers native BarcodeDetector when available and still closes ImageBitmap', async () => {
@@ -400,6 +420,98 @@ describe('native camera, image, and clipboard QR import', () => {
       })
     })
     await expect(importQrFromCamera()).resolves.toEqual({ status: 'cancelled', source: 'camera' })
+  })
+
+  it('recovers cleanly when BillowQr.scan throws synchronously, postIosNativeMessage returns false, or callback fires synchronously', async () => {
+    // 1. Synchronous throw from Android bridge must not hit TDZ or wedge activeNativeScan.
+    let attempt = 0
+    window.BillowQr = {
+      scan: vi.fn(() => {
+        attempt += 1
+        if (attempt === 1) throw new Error('camera launch crashed')
+        queueMicrotask(() => {
+          window.__billowQrCallback?.({ ok: true, status: 'ok', text: 'https://sub.example.com/after-throw' })
+        })
+      }),
+    }
+    await expect(scanNativeQr()).resolves.toEqual({ status: 'error', message: 'camera launch crashed' })
+    expect(window.__billowQrCallback).toBeUndefined()
+    await expect(scanNativeQr()).resolves.toEqual({
+      status: 'ok',
+      text: 'https://sub.example.com/after-throw',
+    })
+
+    // 2. Synchronous callback inside BillowQr.scan must not wedge subsequent scans.
+    let syncCall = 0
+    window.BillowQr = {
+      scan: vi.fn(() => {
+        syncCall += 1
+        window.__billowQrCallback?.({
+          ok: true,
+          status: 'ok',
+          text: `https://sub.example.com/sync-${syncCall}`,
+        })
+      }),
+    }
+    await expect(scanNativeQr()).resolves.toEqual({ status: 'ok', text: 'https://sub.example.com/sync-1' })
+    expect(window.__billowQrCallback).toBeUndefined()
+    await expect(scanNativeQr()).resolves.toEqual({ status: 'ok', text: 'https://sub.example.com/sync-2' })
+
+    // 3. iOS postMessage throwing makes postIosNativeMessage return false synchronously.
+    delete window.BillowQr
+    let iosCall = 0
+    window.webkit = {
+      messageHandlers: {
+        billowNative: {
+          postMessage: vi.fn(() => {
+            iosCall += 1
+            if (iosCall === 1) throw new Error('WKWebView detached')
+            queueMicrotask(() => {
+              window.__billowQrCallback?.({ ok: true, status: 'ok', text: 'https://sub.example.com/ios-ok' })
+            })
+          }),
+        },
+      },
+    }
+    await expect(scanNativeQr()).resolves.toEqual({ status: 'unavailable' })
+    expect(window.__billowQrCallback).toBeUndefined()
+    await expect(scanNativeQr()).resolves.toEqual({
+      status: 'ok',
+      text: 'https://sub.example.com/ios-ok',
+    })
+  })
+
+  it('returns dedicated too_large outcome for oversized image and clipboard imports without decoding', async () => {
+    const createImageBitmapSpy = vi.fn()
+    globalThis.createImageBitmap = createImageBitmapSpy
+
+    const oversizedBlob = new Blob([new Uint8Array(128)], { type: 'image/png' })
+    await expect(importQrFromImage(oversizedBlob, { maxBytes: 64 })).resolves.toEqual({
+      status: 'too_large',
+      source: 'image',
+      size: 128,
+      maxBytes: 64,
+    })
+
+    const oversizedFile = new File([new Uint8Array(128)], 'huge.png', { type: 'image/png' })
+    await expect(
+      importQrFromClipboardEvent(
+        {
+          clipboardData: {
+            items: [{ type: 'image/png', getAsFile: () => oversizedFile }],
+            files: [oversizedFile],
+          } as unknown as DataTransfer,
+        },
+        { maxBytes: 64 },
+      ),
+    ).resolves.toEqual({
+      status: 'too_large',
+      source: 'clipboard',
+      size: 128,
+      maxBytes: 64,
+    })
+
+    expect(createImageBitmapSpy).not.toHaveBeenCalled()
   })
 
   it('routes image file imports and clipboard paste/read images', async () => {

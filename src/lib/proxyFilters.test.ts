@@ -176,6 +176,24 @@ describe('favorite nodes persistence', () => {
     }
     expect(Object.keys(normalizeFavoriteNodes(manyGroups))).toHaveLength(MAX_FAVORITE_GROUPS)
   })
+
+  it('handles prototype-named group keys safely without prototype pollution', () => {
+    const parsed = JSON.parse('{"__proto__":["evil"],"prototype":["evil2"],"constructor":["HK-01"],"toString":["JP-01"]}')
+    const normalized = normalizeFavoriteNodes(parsed)
+    expect(Object.keys(normalized)).toEqual(['constructor', 'toString'])
+    expect(isFavoriteNode(normalized, 'constructor', 'HK-01')).toBe(true)
+    expect(isFavoriteNode(normalized, 'toString', 'JP-01')).toBe(true)
+    expect(isFavoriteNode(normalized, '__proto__', 'evil')).toBe(false)
+
+    const empty: FavoriteNodesMap = {}
+    expect(isFavoriteNode(empty, 'toString', 'HK-01')).toBe(false)
+    expect(Array.from(getGroupFavorites(empty, 'toString'))).toEqual([])
+
+    const added = toggleFavoriteNode(empty, 'toString', 'HK-01')
+    expect(isFavoriteNode(added, 'toString', 'HK-01')).toBe(true)
+    expect(toggleFavoriteNode(added, 'toString', 'HK-01')).toEqual({})
+    expect(toggleFavoriteNode(empty, '__proto__', 'evil')).toEqual({})
+  })
 })
 
 describe('sortProxyNodes', () => {

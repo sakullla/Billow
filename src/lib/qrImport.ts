@@ -1,5 +1,9 @@
 import { HTTP_PROXY_CRED_RE, NODE_SCHEME_RE } from './links'
+import type { QrDecodeOptions } from './qrDecode'
 import { postIosNativeMessage } from './ui/haptics'
+
+/** Default byte cap mirrored from `qrDecode.ts` so oversized images fail before loading the lazy chunk. */
+export const MAX_QR_IMAGE_BYTES = 20 * 1024 * 1024
 
 /**
  * Unified QR import & content routing across mobile native cameras, image files,
@@ -56,6 +60,7 @@ export type QrImportOutcome =
       reason: QrUnsupportedReason
     }
   | { status: 'not_found'; source: QrImportSource }
+  | { status: 'too_large'; source: 'image' | 'clipboard'; size: number; maxBytes: number }
   | { status: 'cancelled'; source: 'camera' }
   | { status: 'denied'; source: 'camera' | 'clipboard'; message?: string }
   | { status: 'unavailable'; source: QrImportSource; message?: string }
@@ -298,8 +303,10 @@ export function scanNativeQr(options: { timeoutMs?: number } = {}): Promise<Nati
   }
   if (activeNativeScan) return activeNativeScan
 
-  const promise = new Promise<NativeQrScanResult>((resolve) => {
-    let settled = false
+  let settled = false
+  let promise: Promise<NativeQrScanResult> | null = null
+
+  promise = new Promise<NativeQrScanResult>((resolve) => {
     let timer: ReturnType<typeof setTimeout> | null = null
 
     const finish = (result: NativeQrScanResult) => {
@@ -312,7 +319,7 @@ export function scanNativeQr(options: { timeoutMs?: number } = {}): Promise<Nati
       if (typeof window !== 'undefined' && window.__billowQrCallback === onResult) {
         delete window.__billowQrCallback
       }
-      if (activeNativeScan === promise) {
+      if (promise !== null && activeNativeScan === promise) {
         activeNativeScan = null
       }
       resolve(result)
@@ -344,7 +351,9 @@ export function scanNativeQr(options: { timeoutMs?: number } = {}): Promise<Nati
     }
   })
 
-  activeNativeScan = promise
+  if (!settled) {
+    activeNativeScan = promise
+  }
   return promise
 }
 
@@ -359,11 +368,29 @@ function routeDecodedText(source: QrImportSource, raw: string | null): QrImportO
   return { status: 'ok', source, raw: route.raw, route }
 }
 
-async function decodeAndRouteBlob(source: 'image' | 'clipboard', blob: Blob): Promise<QrImportOutcome> {
+async function decodeAndRouteBlob(
+  source: 'image' | 'clipboard',
+  blob: Blob,
+  options: QrDecodeOptions = {},
+): Promise<QrImportOutcome> {
+  const maxBytes =
+    options.maxBytes !== undefined && Number.isFinite(options.maxBytes) && options.maxBytes > 0
+      ? options.maxBytes
+      : MAX_QR_IMAGE_BYTES
+  if (blob.size > maxBytes) {
+    return { status: 'too_large', source, size: blob.size, maxBytes }
+  }
   try {
-    const { decodeQrFromBlob } = await import('./qrDecode')
-    const decoded = await decodeQrFromBlob(blob)
-    return routeDecodedText(source, decoded)
+    const { QrImageTooLargeError, decodeQrFromBlob } = await import('./qrDecode')
+    try {
+      const decoded = await decodeQrFromBlob(blob, options)
+      return routeDecodedText(source, decoded)
+    } catch (error) {
+      if (error instanceof QrImageTooLargeError) {
+        return { status: 'too_large', source, size: error.size, maxBytes: error.maxBytes }
+      }
+      throw error
+    }
   } catch (error) {
     return {
       status: 'error',
@@ -397,8 +424,8 @@ export async function importQrFromCamera(options: { timeoutMs?: number } = {}): 
 }
 
 /** Decode and classify a QR code from a local image `File` or `Blob`. */
-export async function importQrFromImage(blob: Blob): Promise<QrImportOutcome> {
-  return decodeAndRouteBlob('image', blob)
+export async function importQrFromImage(blob: Blob, options?: QrDecodeOptions): Promise<QrImportOutcome> {
+  return decodeAndRouteBlob('image', blob, options)
 }
 
 /** Extract the first `image/*` file from a `paste` event's `DataTransfer`, if present. */
@@ -430,14 +457,15 @@ export function extractImageFromClipboardData(data: DataTransfer | null | undefi
  */
 export async function importQrFromClipboardEvent(
   event: Pick<ClipboardEvent, 'clipboardData'>,
+  options?: QrDecodeOptions,
 ): Promise<QrImportOutcome | null> {
   const image = extractImageFromClipboardData(event.clipboardData)
   if (!image) return null
-  return decodeAndRouteBlob('clipboard', image)
+  return decodeAndRouteBlob('clipboard', image, options)
 }
 
 /** Read an image from `navigator.clipboard.read()`, decode its QR code, and route the content. */
-export async function importQrFromClipboard(): Promise<QrImportOutcome> {
+export async function importQrFromClipboard(options?: QrDecodeOptions): Promise<QrImportOutcome> {
   const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined
   if (!clipboard || typeof clipboard.read !== 'function') {
     return { status: 'unavailable', source: 'clipboard' }
@@ -451,7 +479,7 @@ export async function importQrFromClipboard(): Promise<QrImportOutcome> {
         types.find((type) => type.startsWith('image/'))
       if (imageType) {
         const blob = await item.getType(imageType)
-        return await decodeAndRouteBlob('clipboard', blob)
+        return await decodeAndRouteBlob('clipboard', blob, options)
       }
     }
     return { status: 'not_found', source: 'clipboard' }

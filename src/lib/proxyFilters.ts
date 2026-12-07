@@ -270,14 +270,26 @@ export const MAX_FAVORITES_PER_GROUP = 200
 /** Per-group favorited node names persisted in `localStorage['billow:favorite-nodes']`. */
 export type FavoriteNodesMap = Record<string, string[]>
 
+const FORBIDDEN_FAVORITE_GROUP_KEYS = new Set(['__proto__', 'prototype'])
+
+function hasOwnGroup(map: FavoriteNodesMap, groupName: string): boolean {
+  return typeof Object.hasOwn === 'function'
+    ? Object.hasOwn(map, groupName)
+    : Object.prototype.hasOwnProperty.call(map, groupName)
+}
+
 export function normalizeFavoriteNodes(raw: unknown): FavoriteNodesMap {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
-  const normalized: FavoriteNodesMap = {}
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return Object.create(null) as FavoriteNodesMap
+  }
+  const normalized = Object.create(null) as FavoriteNodesMap
   let groupCount = 0
 
   for (const [groupName, value] of Object.entries(raw as Record<string, unknown>)) {
     if (groupCount >= MAX_FAVORITE_GROUPS) break
-    if (!groupName || !groupName.trim() || !Array.isArray(value)) continue
+    if (!groupName || !groupName.trim() || FORBIDDEN_FAVORITE_GROUP_KEYS.has(groupName) || !Array.isArray(value)) {
+      continue
+    }
     const deduped: string[] = []
     const seen = new Set<string>()
     for (const item of value) {
@@ -330,11 +342,13 @@ export function saveFavoriteNodes(
 }
 
 export function isFavoriteNode(map: FavoriteNodesMap, groupName: string, nodeName: string): boolean {
+  if (!hasOwnGroup(map, groupName)) return false
   const list = map[groupName]
   return Array.isArray(list) && list.includes(nodeName)
 }
 
 export function getGroupFavorites(map: FavoriteNodesMap, groupName: string): ReadonlySet<string> {
+  if (!hasOwnGroup(map, groupName)) return new Set()
   const list = map[groupName]
   return new Set(Array.isArray(list) ? list : [])
 }
@@ -344,9 +358,12 @@ export function toggleFavoriteNode(
   groupName: string,
   nodeName: string,
 ): FavoriteNodesMap {
-  if (!groupName.trim() || !nodeName.trim()) return normalizeFavoriteNodes(map)
+  if (!groupName.trim() || !nodeName.trim() || FORBIDDEN_FAVORITE_GROUP_KEYS.has(groupName)) {
+    return normalizeFavoriteNodes(map)
+  }
   const next = normalizeFavoriteNodes(map)
-  const current = next[groupName] ?? []
+  const hasGroup = hasOwnGroup(next, groupName)
+  const current = hasGroup ? next[groupName]! : []
 
   if (current.includes(nodeName)) {
     const remaining = current.filter((item) => item !== nodeName)
@@ -358,7 +375,7 @@ export function toggleFavoriteNode(
     return next
   }
 
-  if (!(groupName in next) && Object.keys(next).length >= MAX_FAVORITE_GROUPS) {
+  if (!hasGroup && Object.keys(next).length >= MAX_FAVORITE_GROUPS) {
     return next
   }
 
