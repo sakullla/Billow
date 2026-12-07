@@ -3025,6 +3025,9 @@ enum BackendAction {
     Engine(String),
     Profile(String),
     Node { group: String, node: String },
+    TestAll,
+    RefreshAllProfiles,
+    CopyProxyEnv,
 }
 
 #[cfg(desktop)]
@@ -3041,6 +3044,9 @@ impl BackendAction {
             TrayCommand::Engine(id) => Self::Engine(id),
             TrayCommand::Profile(id) => Self::Profile(id),
             TrayCommand::Node { group, node } => Self::Node { group, node },
+            TrayCommand::TestAll => Self::TestAll,
+            TrayCommand::RefreshAllProfiles => Self::RefreshAllProfiles,
+            TrayCommand::CopyProxyEnv => Self::CopyProxyEnv,
             TrayCommand::Quit => Self::Quit,
         }
     }
@@ -3110,6 +3116,11 @@ fn dispatch(app: &AppHandle, action: BackendAction, notify_failure: bool) {
             release_proxy_on_exit(app);
             app.exit(0);
         }
+        BackendAction::TestAll
+        | BackendAction::RefreshAllProfiles
+        | BackendAction::CopyProxyEnv => {
+            // Runtime execution and notification feedback are wired in T6.
+        }
         action => {
             // Connecting, switching profiles (which may download) and node
             // selection talk to the kernel; keep them off the menu thread so the
@@ -3170,6 +3181,9 @@ fn apply_action(app: &AppHandle, action: BackendAction) -> Result<ProfileSnapsho
         BackendAction::Show
         | BackendAction::Navigate(_)
         | BackendAction::ToggleWindow
+        | BackendAction::TestAll
+        | BackendAction::RefreshAllProfiles
+        | BackendAction::CopyProxyEnv
         | BackendAction::Quit => unreachable!("handled synchronously"),
     }
 }

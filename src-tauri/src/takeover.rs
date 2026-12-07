@@ -610,8 +610,13 @@ fn open_proxy(model: &mut LinkModel, host: &str, port: u16, proxy: &mut dyn Syst
         host: normalize_proxy_host(host),
         port,
     };
-    if proxy.set_http_https(&endpoint).is_err() {
-        model.failure = Some("系统代理没有打开".to_string());
+    if let Err(message) = proxy.set_http_https(&endpoint) {
+        let trimmed = message.trim();
+        model.failure = Some(if trimmed.is_empty() {
+            "系统代理没有打开".to_string()
+        } else {
+            trimmed.to_string()
+        });
         return false;
     }
     model.endpoint = Some(endpoint);
@@ -2736,6 +2741,42 @@ pub enum LinuxDesktop {
     Unknown,
 }
 
+/// Resolved Linux system proxy backend choice (no cross-DE fallback).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxBackendKind {
+    Kde,
+    Gnome,
+}
+
+/// Strictly dispatches each detected Linux desktop to its native system proxy backend.
+/// Unknown desktops return an explicit actionable error instead of probing `gsettings`.
+pub fn resolve_linux_backend_kind(
+    desktop: LinuxDesktop,
+    has_kde_tools: bool,
+    has_gsettings: bool,
+) -> Result<LinuxBackendKind, String> {
+    match desktop {
+        LinuxDesktop::Kde => {
+            if has_kde_tools {
+                Ok(LinuxBackendKind::Kde)
+            } else {
+                Err("当前 KDE Plasma 桌面环境缺少 kwriteconfig6/5 或 kreadconfig6/5，无法设置系统代理".to_string())
+            }
+        }
+        LinuxDesktop::Gnome => {
+            if has_gsettings {
+                Ok(LinuxBackendKind::Gnome)
+            } else {
+                Err("当前 GNOME 桌面环境缺少 gsettings，无法设置系统代理".to_string())
+            }
+        }
+        LinuxDesktop::Unknown => Err(
+            "当前 Linux 桌面环境暂不支持自动设置系统代理（仅支持 GNOME 与 KDE Plasma），请改用 TUN 模式或复制终端代理命令"
+                .to_string(),
+        ),
+    }
+}
+
 /// Detects KDE Plasma vs GNOME from standard freedesktop session environment values.
 pub fn detect_linux_desktop_from(
     xdg_current_desktop: Option<&str>,
@@ -3381,9 +3422,10 @@ mod host_proxy {
         use std::process::Command;
 
         use super::super::{
-            LinuxDesktop, ProxyEndpoint, SystemProxySettings, detect_linux_desktop_from,
+            LinuxBackendKind, ProxyEndpoint, SystemProxySettings, detect_linux_desktop_from,
             ensure_pac_server, find_executable, format_kde_proxy_url, gnome_proxy_matches,
             is_billow_pac_url, kde_proxy_matches, parse_kde_proxy_endpoint,
+            resolve_linux_backend_kind,
         };
 
         #[derive(Debug, Clone)]
@@ -3414,25 +3456,18 @@ mod host_proxy {
                 std::env::var("DESKTOP_SESSION").ok().as_deref(),
                 std::env::var("KDE_FULL_SESSION").ok().as_deref(),
             );
-            match desktop {
-                LinuxDesktop::Kde => {
-                    if let Some((write, read)) = kde_tools() {
-                        return Ok(LinuxBackend::Kde { write, read });
-                    }
-                    if let Some(gs) = find_executable(&["gsettings"]) {
-                        return Ok(LinuxBackend::Gnome(gs));
-                    }
+            let kde = kde_tools();
+            let gnome = find_executable(&["gsettings"]);
+            match resolve_linux_backend_kind(desktop, kde.is_some(), gnome.is_some())? {
+                LinuxBackendKind::Kde => {
+                    let (write, read) = kde.expect("verified kde tools present");
+                    Ok(LinuxBackend::Kde { write, read })
                 }
-                LinuxDesktop::Gnome | LinuxDesktop::Unknown => {
-                    if let Some(gs) = find_executable(&["gsettings"]) {
-                        return Ok(LinuxBackend::Gnome(gs));
-                    }
-                    if let Some((write, read)) = kde_tools() {
-                        return Ok(LinuxBackend::Kde { write, read });
-                    }
+                LinuxBackendKind::Gnome => {
+                    let gs = gnome.expect("verified gsettings present");
+                    Ok(LinuxBackend::Gnome(gs))
                 }
             }
-            Err("当前 Linux 桌面环境缺少可用的系统代理工具（需要 GNOME gsettings 或 KDE kwriteconfig6/5）".to_string())
         }
 
         pub fn set(endpoint: &ProxyEndpoint, settings: &SystemProxySettings) -> Result<(), String> {
@@ -3557,14 +3592,20 @@ mod host_proxy {
         }
 
         fn gsettings(bin: &PathBuf, args: &[&str]) -> Result<(), String> {
-            let status = Command::new(bin)
+            let output = Command::new(bin)
                 .args(args)
-                .status()
-                .map_err(|_| "系统代理没有打开".to_string())?;
-            if status.success() {
+                .output()
+                .map_err(|error| format!("无法执行 gsettings 设置 GNOME 系统代理：{error}"))?;
+            if output.status.success() {
                 Ok(())
             } else {
-                Err("系统代理没有打开".to_string())
+                let detail = String::from_utf8_lossy(&output.stderr);
+                let detail = detail.trim();
+                if detail.is_empty() {
+                    Err("GNOME 系统代理设置失败（gsettings 返回错误）".to_string())
+                } else {
+                    Err(format!("GNOME 系统代理设置失败：{detail}"))
+                }
             }
         }
 
@@ -3577,7 +3618,7 @@ mod host_proxy {
         }
 
         fn kde_write(bin: &PathBuf, key: &str, value: &str) -> Result<(), String> {
-            let status = Command::new(bin)
+            let output = Command::new(bin)
                 .args([
                     "--file",
                     "kioslaverc",
@@ -3587,12 +3628,18 @@ mod host_proxy {
                     key,
                     value,
                 ])
-                .status()
-                .map_err(|_| "系统代理没有打开".to_string())?;
-            if status.success() {
+                .output()
+                .map_err(|error| format!("无法执行 KDE 系统代理工具：{error}"))?;
+            if output.status.success() {
                 Ok(())
             } else {
-                Err("系统代理没有打开".to_string())
+                let detail = String::from_utf8_lossy(&output.stderr);
+                let detail = detail.trim();
+                if detail.is_empty() {
+                    Err("KDE Plasma 系统代理设置失败".to_string())
+                } else {
+                    Err(format!("KDE Plasma 系统代理设置失败：{detail}"))
+                }
             }
         }
 
@@ -3615,26 +3662,24 @@ mod host_proxy {
         }
 
         fn notify_kde_kio() {
+            const SIGNALS: [&str; 2] = [
+                "org.kde.KIO.Scheduler.reparseSlaveConfiguration",
+                "org.kde.KIO.Scheduler.reparseWorkerConfiguration",
+            ];
             if let Some(dbus_send) = find_executable(&["dbus-send"]) {
-                let _ = Command::new(dbus_send)
-                    .args([
-                        "--type=signal",
-                        "/KIO/Scheduler",
-                        "org.kde.KIO.Scheduler.reparseSlaveConfiguration",
-                        "string:",
-                    ])
-                    .status();
+                for signal in SIGNALS {
+                    let _ = Command::new(&dbus_send)
+                        .args(["--type=signal", "/KIO/Scheduler", signal, "string:"])
+                        .status();
+                }
                 return;
             }
             if let Some(qdbus) = find_executable(&["qdbus6", "qdbus-qt6", "qdbus"]) {
-                let _ = Command::new(qdbus)
-                    .args([
-                        "org.kde.kded6",
-                        "/KIO/Scheduler",
-                        "org.kde.KIO.Scheduler.reparseSlaveConfiguration",
-                        "",
-                    ])
-                    .status();
+                for signal in SIGNALS {
+                    let _ = Command::new(&qdbus)
+                        .args(["org.kde.kded6", "/KIO/Scheduler", signal, ""])
+                        .status();
+                }
             }
         }
 
@@ -5478,6 +5523,68 @@ mod tests {
             detect_linux_desktop_from(Some("sway"), Some("wayland"), None),
             LinuxDesktop::Unknown
         );
+
+        // Strict dispatch: KDE never falls back to gsettings; GNOME never falls back to KDE;
+        // Unknown always returns an actionable unsupported-DE error.
+        assert_eq!(
+            resolve_linux_backend_kind(LinuxDesktop::Kde, true, true),
+            Ok(LinuxBackendKind::Kde)
+        );
+        let kde_missing = resolve_linux_backend_kind(LinuxDesktop::Kde, false, true).unwrap_err();
+        assert!(kde_missing.contains("KDE Plasma") && kde_missing.contains("kwriteconfig"));
+
+        assert_eq!(
+            resolve_linux_backend_kind(LinuxDesktop::Gnome, true, true),
+            Ok(LinuxBackendKind::Gnome)
+        );
+        let gnome_missing =
+            resolve_linux_backend_kind(LinuxDesktop::Gnome, true, false).unwrap_err();
+        assert!(gnome_missing.contains("GNOME") && gnome_missing.contains("gsettings"));
+
+        let unknown_err =
+            resolve_linux_backend_kind(LinuxDesktop::Unknown, true, true).unwrap_err();
+        assert!(unknown_err.contains("GNOME") && unknown_err.contains("KDE Plasma"));
+        assert!(unknown_err.contains("TUN") && unknown_err.contains("终端代理命令"));
+    }
+
+    struct FailingProxy(String);
+
+    impl SystemProxy for FailingProxy {
+        fn set_http_https(&mut self, _endpoint: &ProxyEndpoint) -> Result<(), String> {
+            Err(self.0.clone())
+        }
+
+        fn clear_if_pointing_at(&mut self, _endpoint: &ProxyEndpoint) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn open_proxy_preserves_specific_backend_error_and_falls_back_when_empty() {
+        let mut model = LinkModel {
+            platform: ClientPlatform::Desktop,
+            capture_ipv6: false,
+            tun_wanted: false,
+            excluded: Vec::new(),
+            included: Vec::new(),
+            app_mode: APP_MODE_EXCLUDE.to_string(),
+            system_proxy: false,
+            tun: false,
+            vpn: false,
+            connected: false,
+            failure: None,
+            endpoint: None,
+        };
+        let specific = "当前 Linux 桌面环境暂不支持自动设置系统代理（仅支持 GNOME 与 KDE Plasma），请改用 TUN 模式或复制终端代理命令";
+        let mut failing = FailingProxy(specific.to_string());
+        set_system_proxy(&mut model, true, Some(7890), &mut failing);
+        assert!(!model.system_proxy);
+        assert_eq!(model.failure.as_deref(), Some(specific));
+
+        let mut empty_err = FailingProxy("   ".to_string());
+        set_system_proxy(&mut model, true, Some(7890), &mut empty_err);
+        assert!(!model.system_proxy);
+        assert_eq!(model.failure.as_deref(), Some("系统代理没有打开"));
     }
 
     #[test]

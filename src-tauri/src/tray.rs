@@ -276,7 +276,12 @@ pub fn format_tray_speed(upload_bps: u64, download_bps: u64) -> String {
 
 /// Builds a shell snippet exporting the active local proxy endpoint for terminal sessions.
 pub fn proxy_env_command(host: &str, port: u16, windows: bool) -> String {
-    let host = if host.trim().is_empty() { "127.0.0.1" } else { host.trim() };
+    let raw_host = if host.trim().is_empty() { "127.0.0.1" } else { host.trim() };
+    let host = if raw_host.contains(':') && !raw_host.starts_with('[') {
+        format!("[{raw_host}]")
+    } else {
+        raw_host.to_string()
+    };
     if windows {
         format!(
             "$env:HTTP_PROXY=\"http://{host}:{port}\"; $env:HTTPS_PROXY=\"http://{host}:{port}\"; $env:ALL_PROXY=\"socks5://{host}:{port}\""
@@ -311,6 +316,9 @@ pub enum TrayCommand {
     Mode(String),
     Profile(String),
     Node { group: String, node: String },
+    TestAll,
+    RefreshAllProfiles,
+    CopyProxyEnv,
     Quit,
 }
 
@@ -502,8 +510,27 @@ fn profiles_menu(snapshot: &ProfileSnapshot, locale: Locale) -> Option<TrayEntry
     Some(TrayEntry::Submenu { text, enabled: true, items })
 }
 
+fn quick_action_label(id: &str, locale: Locale) -> &'static str {
+    match (id, locale) {
+        ("test-all", Locale::ZhCn) => "全部测速",
+        ("test-all", Locale::En) => "Test all delays",
+        ("refresh-profiles", Locale::ZhCn) => "更新全部订阅",
+        ("refresh-profiles", Locale::En) => "Update all subscriptions",
+        ("copy-proxy-env", Locale::ZhCn) => "复制终端代理命令",
+        ("copy-proxy-env", Locale::En) => "Copy proxy env command",
+        _ => "",
+    }
+}
+
+fn has_remote_subscription(snapshot: &ProfileSnapshot) -> bool {
+    snapshot
+        .profiles
+        .iter()
+        .any(|profile| profile.kind == "subscription")
+}
+
 /// The whole tray menu, top to bottom: state, the one primary action, quick
-/// switches (mode, nodes, profile), traffic takeover, then window and quit.
+/// switches (mode, nodes, profile), quick utilities, traffic takeover, then window and quit.
 pub fn model(snapshot: &ProfileSnapshot, locale: Locale) -> Vec<TrayEntry> {
     let mut entries = vec![
         TrayEntry::Label(status_line(snapshot, locale)),
@@ -511,7 +538,9 @@ pub fn model(snapshot: &ProfileSnapshot, locale: Locale) -> Vec<TrayEntry> {
         TrayEntry::Separator,
     ];
 
-    if snapshot.profiles.is_empty() && snapshot.active_id.is_none() && !snapshot.connected {
+    let empty_install =
+        snapshot.profiles.is_empty() && snapshot.active_id.is_none() && !snapshot.connected;
+    if empty_install {
         entries.push(action(format!("nav{SEP}add-profile"), i18n::tr_at(locale, Key::TrayAddProfile), true));
     } else {
         let label = if snapshot.connected { Key::TrayDisconnect } else { Key::TrayConnect };
@@ -541,6 +570,24 @@ pub fn model(snapshot: &ProfileSnapshot, locale: Locale) -> Vec<TrayEntry> {
     if let Some(profiles) = profiles_menu(snapshot, locale) {
         entries.push(profiles);
     }
+    if !empty_install {
+        entries.push(TrayEntry::Separator);
+        entries.push(action(
+            "test-all",
+            quick_action_label("test-all", locale),
+            snapshot.connected,
+        ));
+        entries.push(action(
+            "refresh-profiles",
+            quick_action_label("refresh-profiles", locale),
+            has_remote_subscription(snapshot),
+        ));
+        entries.push(action(
+            "copy-proxy-env",
+            quick_action_label("copy-proxy-env", locale),
+            snapshot.connected,
+        ));
+    }
     if !snapshot.packet_tunnel && !snapshot.profiles.is_empty() {
         entries.push(TrayEntry::Separator);
         entries.push(check("proxy", i18n::tr_at(locale, Key::TraySystemProxy), snapshot.system_proxy, true));
@@ -560,6 +607,9 @@ pub fn parse(id: &str) -> Option<TrayCommand> {
         "connect" => return Some(TrayCommand::ToggleConnection),
         "proxy" => return Some(TrayCommand::SystemProxy),
         "tun" => return Some(TrayCommand::Tun),
+        "test-all" => return Some(TrayCommand::TestAll),
+        "refresh-profiles" => return Some(TrayCommand::RefreshAllProfiles),
+        "copy-proxy-env" => return Some(TrayCommand::CopyProxyEnv),
         _ => {}
     }
     let mut parts = id.split(SEP);
@@ -853,5 +903,57 @@ mod tests {
             proxy_env_command("", 7890, true),
             "$env:HTTP_PROXY=\"http://127.0.0.1:7890\"; $env:HTTPS_PROXY=\"http://127.0.0.1:7890\"; $env:ALL_PROXY=\"socks5://127.0.0.1:7890\""
         );
+        // Raw IPv6 literals are bracketed; already-bracketed literals are preserved.
+        assert_eq!(
+            proxy_env_command("::1", 7890, false),
+            "export http_proxy=http://[::1]:7890 https_proxy=http://[::1]:7890 all_proxy=socks5://[::1]:7890"
+        );
+        assert_eq!(
+            proxy_env_command("[::1]", 7890, true),
+            "$env:HTTP_PROXY=\"http://[::1]:7890\"; $env:HTTPS_PROXY=\"http://[::1]:7890\"; $env:ALL_PROXY=\"socks5://[::1]:7890\""
+        );
+    }
+
+    #[test]
+    fn quick_actions_parse_and_follow_connection_and_subscription_state() {
+        assert_eq!(parse("test-all"), Some(TrayCommand::TestAll));
+        assert_eq!(parse("refresh-profiles"), Some(TrayCommand::RefreshAllProfiles));
+        assert_eq!(parse("copy-proxy-env"), Some(TrayCommand::CopyProxyEnv));
+
+        // Connected with local-only profiles: TestAll and CopyProxyEnv enabled, RefreshAllProfiles disabled.
+        let mut local_connected = connected();
+        local_connected.profiles[0].kind = "local".to_string();
+        local_connected.profiles[1].kind = "local".to_string();
+        let zh_entries = model(&local_connected, Locale::ZhCn);
+        assert!(matches!(
+            find(&zh_entries, "全部测速"),
+            Some(TrayEntry::Action { id, enabled: true, .. }) if id == "test-all"
+        ));
+        assert!(matches!(
+            find(&zh_entries, "更新全部订阅"),
+            Some(TrayEntry::Action { id, enabled: false, .. }) if id == "refresh-profiles"
+        ));
+        assert!(matches!(
+            find(&zh_entries, "复制终端代理命令"),
+            Some(TrayEntry::Action { id, enabled: true, .. }) if id == "copy-proxy-env"
+        ));
+
+        // Disconnected with a remote subscription: RefreshAllProfiles enabled, TestAll & CopyProxyEnv disabled.
+        let mut sub_disconnected = connected();
+        sub_disconnected.connected = false;
+        sub_disconnected.profiles[0].kind = "subscription".to_string();
+        let en_entries = model(&sub_disconnected, Locale::En);
+        assert!(matches!(
+            find(&en_entries, "Test all delays"),
+            Some(TrayEntry::Action { id, enabled: false, .. }) if id == "test-all"
+        ));
+        assert!(matches!(
+            find(&en_entries, "Update all subscriptions"),
+            Some(TrayEntry::Action { id, enabled: true, .. }) if id == "refresh-profiles"
+        ));
+        assert!(matches!(
+            find(&en_entries, "Copy proxy env command"),
+            Some(TrayEntry::Action { id, enabled: false, .. }) if id == "copy-proxy-env"
+        ));
     }
 }
