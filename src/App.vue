@@ -109,7 +109,7 @@ function pageKeyLabel(id: PageId): string | null {
 /** Nav tooltip: the keycap always; the label and live count only when the rail hides them. */
 function navTitle(item: { id: PageId; label: string }): string {
   const key = pageKeyLabel(item.id)
-  const count = sidebarCollapsed.value && item.id === 'connections' && snap.value.connected ? `（${snap.value.connections.length}）` : ''
+  const count = sidebarCollapsed.value && item.id === 'connections' && snap.value.connected ? `（${snap.value.connection_total}）` : ''
   return `${item.label}${count}${key ? ` (${key})` : ''}`
 }
 const TOOL_PAGES: readonly PageId[] = ['connections', 'rules', 'resources', 'logs', 'apps']
@@ -908,7 +908,7 @@ defineExpose({ store })
           >
             <Icon :name="item.icon" />
             <span class="nav-item-label">{{ item.label }}</span>
-            <span v-if="item.id === 'connections' && snap.connected" class="nav-count">{{ snap.connections.length }}</span>
+            <span v-if="item.id === 'connections' && snap.connected" class="nav-count">{{ snap.connection_total }}</span>
           </button>
         </div>
       </nav>

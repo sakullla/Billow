@@ -2320,6 +2320,21 @@ describe('App', () => {
     expect(fail.wrapper.findAll('[data-testid="connection-row"]')).toHaveLength(0)
   })
 
+  it('counts kernel connections in the sidebar even when the list is not loaded', async () => {
+    const demo = createDemoBackend()
+    const read = demo.state
+    demo.state = async () => ({
+      ...(await read.call(demo)),
+      connected: true,
+      kernel_running: true,
+      connections: [],
+      connection_total: 15,
+    })
+    const wrapper = await mountWith(demo)
+    await settle(1100)
+    expect(wrapper.find('.sidebar [data-page="connections"] .nav-count').text()).toBe('15')
+  })
+
   it('shows a rule skeleton before the first payload arrives', async () => {
     const { wrapper } = await mountApp()
     await wrapper.find('[data-testid="power"]').trigger('click')
