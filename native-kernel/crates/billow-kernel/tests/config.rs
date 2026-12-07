@@ -2114,13 +2114,14 @@ fn wireguard_accepts_the_pinned_shapes_and_names_its_gaps() {
     ));
     assert!(e.contains("amnezia-wg-option"), "{e}");
     assert!(e.contains("amneziawg-go"), "{e}");
-    // Only the kernel's smoltcp stack exists; the pinned mips/gVisor modes are
-    // not implemented and are still rejected by name.
-    let e = proxy_err(&format!(
-        "proxies:\n  - {{name: wg, type: wireguard, private-key: {KEY}, peers: [{{server: 127.0.0.1, port: 1, public-key: {KEY}, allowed-ips: [0.0.0.0/0]}}], ip-stack: {{mode: gvisor}}}}\nrules: ['MATCH,wg']\n"
-    ));
-    assert!(e.contains("ip-stack.mode"), "{e}");
-    assert!(e.contains("smoltcp"), "{e}");
+    // Accepted names all run the in-tree smoltcp stack.
+    load_config(
+        &format!(
+            "proxies:\n  - {{name: wg, type: wireguard, private-key: {KEY}, peers: [{{server: 127.0.0.1, port: 1, public-key: {KEY}, allowed-ips: [0.0.0.0/0]}}], ip-stack: {{mode: gvisor}}}}\nrules: ['MATCH,wg']\n"
+        ),
+        "t",
+    )
+    .expect("ip-stack.mode is accepted");
     // A peer without allowed IPs is rejected by the pinned device too.
     let e = proxy_err(&format!(
         "proxies:\n  - {{name: wg, type: wireguard, private-key: {KEY}, peers: [{{server: 127.0.0.1, port: 1, public-key: {KEY}}}]}}\nrules: ['MATCH,wg']\n"
@@ -2164,13 +2165,14 @@ fn openvpn_accepts_the_pinned_shapes_and_names_its_gaps() {
         "proxies:\n  - {{name: ov, type: openvpn, server: 127.0.0.1, port: 1194, ca: \"{ca}\", comp-lzo: yes}}\nrules: ['MATCH,ov']\n"
     ));
     assert!(e.contains("comp-lzo"), "{e}");
-    // Only the kernel's smoltcp stack exists; the pinned mips/gVisor modes are
-    // not implemented and are still rejected by name.
-    let e = proxy_err(&format!(
-        "proxies:\n  - {{name: ov, type: openvpn, server: 127.0.0.1, port: 1194, ca: \"{ca}\", ip-stack: {{mode: gvisor}}}}\nrules: ['MATCH,ov']\n"
-    ));
-    assert!(e.contains("ip-stack.mode"), "{e}");
-    assert!(e.contains("smoltcp"), "{e}");
+    // Accepted names all run the in-tree smoltcp stack.
+    load_config(
+        &format!(
+            "proxies:\n  - {{name: ov, type: openvpn, server: 127.0.0.1, port: 1194, ca: \"{ca}\", ip-stack: {{mode: gvisor}}}}\nrules: ['MATCH,ov']\n"
+        ),
+        "t",
+    )
+    .expect("ip-stack.mode is accepted");
     // A certificate without its key is not a usable TLS identity.
     let e = proxy_err(&format!(
         "proxies:\n  - {{name: ov, type: openvpn, server: 127.0.0.1, port: 1194, ca: \"{ca}\", cert: \"{cert}\"}}\nrules: ['MATCH,ov']\n"

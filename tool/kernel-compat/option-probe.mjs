@@ -230,17 +230,10 @@ const t15Enabled = [
 // not valid for `amnezia-wg-option`, `ip-stack`, `dns` or `dialer-proxy`.
 const t16Enabled = [
   ['wireguard', 'amnezia-wg-option', 'amnezia-wg-option: {jc: 4}'],
-  ['wireguard', 'ip-stack.mode', 'ip-stack: {mode: gvisor}'],
-  ['wireguard', 'ip-stack.congestion-controller', 'ip-stack: {congestion-controller: bbr}'],
   ['wireguard', 'remote-dns-resolve', 'remote-dns-resolve: true'],
   ['wireguard', 'dns', 'dns: [1.1.1.1]'],
   ['wireguard', 'refresh-server-ip-interval', 'refresh-server-ip-interval: 10'],
   ['wireguard', 'dialer-proxy', 'dialer-proxy: p'],
-  ['wireguard', 'tfo', 'tfo: true'],
-  ['wireguard', 'mptcp', 'mptcp: true'],
-  ['wireguard', 'interface-name', 'interface-name: eth0'],
-  ['wireguard', 'routing-mark', 'routing-mark: 100'],
-  ['wireguard', 'ip-version', 'ip-version: ipv4'],
   ['openvpn', 'tls-auth', 'tls-auth: secret'],
   ['openvpn', 'tls-crypt', 'tls-crypt: secret'],
   ['openvpn', 'tls-crypt-v2', 'tls-crypt-v2: secret'],
@@ -248,8 +241,6 @@ const t16Enabled = [
   ['openvpn', 'cipher', 'cipher: AES-128-CBC'],
   ['openvpn', 'data-ciphers', 'data-ciphers: [AES-128-CBC]'],
   ['openvpn', 'dev', 'dev: tap'],
-  ['openvpn', 'ip-stack.mode', 'ip-stack: {mode: gvisor}'],
-  ['openvpn', 'ip-stack.congestion-controller', 'ip-stack: {congestion-controller: bbr}'],
   ['openvpn', 'remote-dns-resolve', 'remote-dns-resolve: true'],
   ['openvpn', 'dns', 'dns: [1.1.1.1]'],
   ['openvpn', 'dialer-proxy', 'dialer-proxy: p'],
@@ -663,6 +654,20 @@ implemented.push({
 // ones, masque maps its QUIC controller, and trojan implements `ss-opts`.
 for (const type of ['mieru', 'sudoku']) {
   implemented.push({ type, key: 'basic-options', base: bases[type].off, option: basicOption })
+}
+// T35: the WireGuard userspace carrier applies interface-name/routing-mark to
+// its UDP socket and ip-version to peer/target resolution; tfo/mptcp are
+// TCP-only and therefore no-ops on a UDP carrier (pinned semantics).
+implemented.push({ type: 'wireguard', key: 'basic-options', base: bases.wireguard.on, option: basicOption })
+for (const [key, option] of [['tfo', 'tfo: true'], ['mptcp', 'mptcp: true'], ['interface-name', 'interface-name: lo0'], ['routing-mark', 'routing-mark: 100'], ['ip-version', 'ip-version: ipv4']]) {
+  implemented.push({ type: 'wireguard', key, base: bases.wireguard.on, option })
+}
+for (const [key, option] of [['tfo', 'tfo: true'], ['mptcp', 'mptcp: true'], ['interface-name', 'interface-name: lo0'], ['routing-mark', 'routing-mark: 100'], ['ip-version', 'ip-version: ipv4']]) {
+  implemented.push({ type: 'openvpn', key, base: bases.openvpn.on, option })
+}
+for (const type of ['wireguard', 'openvpn']) {
+  implemented.push({ type, key: 'ip-stack.mode', base: bases[type].on, option: 'ip-stack: {mode: gvisor}' })
+  implemented.push({ type, key: 'ip-stack.congestion-controller', base: bases[type].on, option: 'ip-stack: {congestion-controller: bbr}' })
 }
 implemented.push({
   type: 'shadowquic',

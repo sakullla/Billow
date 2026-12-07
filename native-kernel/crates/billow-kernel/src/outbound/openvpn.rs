@@ -171,7 +171,7 @@ impl OpenVpnTunnel {
     /// packets; no IP stack is involved.
     pub fn connect(option: &OpenVpnOutbound, timeout: Duration) -> Result<Self, OpenVpnError> {
         let address = resolve(&option.server, option.port)?;
-        Self::connect_at(option, address, timeout)
+        Self::connect_at(option, address, timeout, &crate::proxies::DialerOptions::default())
     }
 
     /// Connect to an already-resolved server address. The data-path entry
@@ -181,6 +181,7 @@ impl OpenVpnTunnel {
         option: &OpenVpnOutbound,
         address: SocketAddr,
         timeout: Duration,
+        dialer: &crate::proxies::DialerOptions,
     ) -> Result<Self, OpenVpnError> {
         if option.tls_auth.is_some() || option.tls_crypt.is_some() || option.tls_crypt_v2.is_some()
         {
@@ -189,7 +190,7 @@ impl OpenVpnTunnel {
             ));
         }
         let deadline = Instant::now() + timeout;
-        let link = Link::connect_address(option, address, timeout)?;
+        let link = Link::connect_address(option, address, timeout, dialer)?;
         let local_session = random_session();
         let mut control = Control::new(link, local_session);
         control.handshake(deadline)?;
@@ -525,9 +526,10 @@ impl Link {
         option: &OpenVpnOutbound,
         address: SocketAddr,
         timeout: Duration,
+        dialer: &crate::proxies::DialerOptions,
     ) -> Result<Self, OpenVpnError> {
         if option.proto == "tcp" {
-            let stream = crate::outbound::tcp_stream_std_blocking(address, timeout)
+            let stream = crate::outbound::tcp_stream_std_blocking_with_options(address, timeout, dialer)
                 .map_err(|error| OpenVpnError::Connect(address.to_string(), error))?;
             stream
                 .set_read_timeout(Some(timeout))
@@ -544,10 +546,7 @@ impl Link {
             };
             // Bound through the process-wide physical interface so a desktop
             // TUN does not capture the control channel again.
-            let socket = crate::outbound::udp_socket_std_blocking(
-                bind,
-                &crate::proxies::DialerOptions::default(),
-            )
+            let socket = crate::outbound::udp_socket_std_blocking(bind, dialer)
             .map_err(|error| OpenVpnError::Connect(address.to_string(), error))?;
             socket
                 .connect(address)
@@ -721,6 +720,7 @@ pub async fn connect_stack(
         .map_err(|error| OpenVpnError::Connect(address.to_string(), error))?;
     let mtu = if option.mtu == 0 { 1500 } else { option.mtu as usize };
     let option_for_thread = option.clone();
+    let dialer_for_thread = crate::outbound::current_dialer_options();
     let ping = option.ping;
     let ping_restart = option.ping_restart;
     let (init_tx, init_rx) = tokio::sync::oneshot::channel::<Result<OpenVpnInit, OpenVpnError>>();
@@ -729,7 +729,7 @@ pub async fn connect_stack(
     std::thread::Builder::new()
         .name("openvpn-datapath".to_string())
         .spawn(move || {
-            let tunnel = match OpenVpnTunnel::connect_at(&option_for_thread, address, timeout) {
+            let tunnel = match OpenVpnTunnel::connect_at(&option_for_thread, address, timeout, &dialer_for_thread) {
                 Ok(tunnel) => tunnel,
                 Err(error) => {
                     let _ = init_tx.send(Err(error));

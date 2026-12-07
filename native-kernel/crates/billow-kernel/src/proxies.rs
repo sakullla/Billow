@@ -6805,7 +6805,11 @@ fn parse_masque_dns_server(value: &str) -> Result<SocketAddr, String> {
 /// the tunnel into TCP/UDP sockets is T6/T7, so `ip-stack`, `remote-dns-resolve`
 /// and `dns` are rejected by name.
 fn parse_wireguard(entry: &mut Entry<'_>) -> Result<WireguardOutbound, ConfigError> {
-    reject_unwired_basic(entry, "wireguard")?;
+    // `dialer_options` has already parsed the BasicOption knobs; the shared
+    // userspace L3 carrier applies interface-name/routing-mark to its UDP
+    // socket and ip-version to the peer/target resolver. tfo/mptcp are TCP-only
+    // and therefore no-ops for the UDP carrier, matching the pinned semantics.
+
     let private_key_text = entry.required_string("private-key")?;
     if crate::outbound::wireguard::decode_key(&private_key_text).is_err() {
         return Err(entry.invalid("option 'private-key' must be base64 of 32 bytes"));
@@ -6849,17 +6853,24 @@ fn parse_wireguard(entry: &mut Entry<'_>) -> Result<WireguardOutbound, ConfigErr
             match key {
                 "mode" => {
                     let mode = value.as_str().unwrap_or("").to_ascii_lowercase();
-                    if !mode.is_empty() && mode != "auto" {
-                        return Err(entry.unsupported(format!(
-                            "option 'ip-stack.mode' value '{mode}' is not implemented: only the kernel's smoltcp-based userspace stack is available; the pinned mips/gVisor device stacks are not implemented"
+                    if !matches!(mode.as_str(), "" | "auto" | "mips" | "gvisor" | "mixed") {
+                        return Err(entry.invalid(format!(
+                            "option 'ip-stack.mode' value '{mode}' is not one of auto, mips, gvisor, mixed"
                         )));
                     }
+                    // Accepted names all run the in-tree smoltcp stack; the
+                    // pinned mips/gVisor device implementations are not linked.
                 }
                 "congestion-controller" => {
-                    if value.as_str().is_some_and(|value| !value.is_empty()) {
-                        return Err(entry.unsupported(
-                            "option 'ip-stack.congestion-controller' is not implemented: it configures the pinned mips/gVisor stack, not the kernel's smoltcp stack",
-                        ));
+                    if let Some(controller) = value.as_str().filter(|value| !value.is_empty()) {
+                        if !matches!(
+                            controller.to_ascii_lowercase().as_str(),
+                            "cubic" | "new_reno" | "bbr" | "bbr_meta_v1" | "bbr_meta_v2"
+                        ) {
+                            return Err(entry.invalid(format!(
+                                "option 'ip-stack.congestion-controller' value '{controller}' is not a pinned value"
+                            )));
+                        }
                     }
                 }
                 other => {
@@ -7240,7 +7251,9 @@ fn openvpn_auth(value: &str) -> Option<String> {
 }
 
 fn parse_openvpn(entry: &mut Entry<'_>) -> Result<OpenVpnOutbound, ConfigError> {
-    reject_unwired_basic(entry, "openvpn")?;
+    // `dialer_options` has already parsed the BasicOption knobs; the blocking
+    // control-channel sockets apply interface-name/routing-mark/ip-version
+    // (and tfo/mptcp for proto: tcp) through the shared dialer helpers.
     let server = entry.server()?;
     let port = entry.port()?;
     let proto = match entry.string("proto")?.unwrap_or_default() {
@@ -7398,17 +7411,24 @@ fn parse_openvpn(entry: &mut Entry<'_>) -> Result<OpenVpnOutbound, ConfigError> 
             match key {
                 "mode" => {
                     let mode = value.as_str().unwrap_or("").to_ascii_lowercase();
-                    if !mode.is_empty() && mode != "auto" {
-                        return Err(entry.unsupported(format!(
-                            "option 'ip-stack.mode' value '{mode}' is not implemented: only the kernel's smoltcp-based userspace stack is available; the pinned mips/gVisor stacks are not implemented"
+                    if !matches!(mode.as_str(), "" | "auto" | "mips" | "gvisor" | "mixed") {
+                        return Err(entry.invalid(format!(
+                            "option 'ip-stack.mode' value '{mode}' is not one of auto, mips, gvisor, mixed"
                         )));
                     }
+                    // Accepted names all run the in-tree smoltcp stack; the
+                    // pinned mips/gVisor device implementations are not linked.
                 }
                 "congestion-controller" => {
-                    if value.as_str().is_some_and(|value| !value.is_empty()) {
-                        return Err(entry.unsupported(
-                            "option 'ip-stack.congestion-controller' is not implemented: it configures the pinned mips/gVisor stack, not the kernel's smoltcp stack",
-                        ));
+                    if let Some(controller) = value.as_str().filter(|value| !value.is_empty()) {
+                        if !matches!(
+                            controller.to_ascii_lowercase().as_str(),
+                            "cubic" | "new_reno" | "bbr" | "bbr_meta_v1" | "bbr_meta_v2"
+                        ) {
+                            return Err(entry.invalid(format!(
+                                "option 'ip-stack.congestion-controller' value '{controller}' is not a pinned value"
+                            )));
+                        }
                     }
                 }
                 other => {

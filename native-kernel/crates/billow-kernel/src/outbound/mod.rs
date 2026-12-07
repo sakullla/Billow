@@ -825,6 +825,11 @@ fn current_dialer() -> Option<DialerOptions> {
     DIALER.try_with(|options| options.clone()).ok()
 }
 
+/// The BasicOption dialer knobs in scope for the current async dial.
+pub(crate) fn current_dialer_options() -> DialerOptions {
+    current_dialer().unwrap_or_default()
+}
+
 /// Retain the original socket and resolution policy for background redials.
 struct DialContext {
     dialer: DialerOptions,
@@ -1648,7 +1653,17 @@ pub(crate) fn tcp_stream_std_blocking(
     addr: SocketAddr,
     timeout: Duration,
 ) -> io::Result<std::net::TcpStream> {
-    let options = tcp_options(&DialerOptions::default(), addr.ip());
+    tcp_stream_std_blocking_with_options(addr, timeout, &DialerOptions::default())
+}
+
+/// Blocking TCP connection with explicit BasicOption knobs (OpenVPN's control
+/// channel and other synchronous carriers).
+pub(crate) fn tcp_stream_std_blocking_with_options(
+    addr: SocketAddr,
+    timeout: Duration,
+    options: &DialerOptions,
+) -> io::Result<std::net::TcpStream> {
+    let options = tcp_options(options, addr.ip());
     let domain = if addr.is_ipv4() {
         socket2::Domain::IPV4
     } else {

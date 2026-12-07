@@ -714,7 +714,7 @@ fn stats_json() -> String {
 }
 
 /// Peak resident set size of this process in bytes (`ru_maxrss` is bytes on
-/// Darwin and KiB on Linux; the value is reported in bytes here).
+/// Darwin and KiB on Linux/Android; the value is reported in bytes here).
 fn peak_rss_bytes() -> u64 {
     #[cfg(unix)]
     {
@@ -722,11 +722,12 @@ fn peak_rss_bytes() -> u64 {
         let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
         if rc == 0 {
             let usage = unsafe { usage.assume_init() };
-            #[cfg(target_os = "linux")]
+            // Linux and Android report ru_maxrss in KiB; macOS reports bytes.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             {
                 return usage.ru_maxrss.max(0) as u64 * 1024;
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
             {
                 return usage.ru_maxrss.max(0) as u64;
             }
