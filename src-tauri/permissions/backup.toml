@@ -9,6 +9,11 @@ description = "Enables the restore_backup_text command without any pre-configure
 commands.allow = ["restore_backup_text"]
 
 [[permission]]
+identifier = "allow-inspect-backup-text"
+description = "Enables the inspect_backup_text command without any pre-configured scope."
+commands.allow = ["inspect_backup_text"]
+
+[[permission]]
 identifier = "allow-webdav-settings"
 description = "Enables the webdav_settings command without any pre-configured scope."
 commands.allow = ["webdav_settings"]

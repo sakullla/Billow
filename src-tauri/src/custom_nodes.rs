@@ -279,6 +279,58 @@ pub struct StandaloneResult {
     pub rule_count: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomNodeShare {
+    pub id: String,
+    pub name: String,
+    pub protocol: String,
+    pub uri: Option<String>,
+    pub reason: Option<String>,
+    pub yaml: String,
+}
+
+/// Export a custom node as a standard share URI when losslessly representable,
+/// or return a clear fallback reason alongside the node YAML (R7).
+pub fn export_node_share(node: &CustomNode) -> CustomNodeShare {
+    let yaml = node.raw_yaml.clone();
+    let parsed = serde_yaml::from_str::<Value>(&node.raw_yaml)
+        .ok()
+        .and_then(|value| value.as_mapping().cloned());
+    let Some(mut map) = parsed else {
+        return CustomNodeShare {
+            id: node.id.clone(),
+            name: node.name.clone(),
+            protocol: node.protocol.clone(),
+            uri: None,
+            reason: Some("节点 YAML 无法解析，请直接复制 YAML 分享".to_string()),
+            yaml,
+        };
+    };
+    if !node.name.trim().is_empty() {
+        set_str(&mut map, "name", node.name.trim());
+    }
+    // Strip dialer-proxy from the exported YAML mapping (chaining is local to the user's profile).
+    map.remove(Value::String("dialer-proxy".to_string()));
+    match share_links::serialize_node_to_uri(&map) {
+        Ok(uri) => CustomNodeShare {
+            id: node.id.clone(),
+            name: node.name.clone(),
+            protocol: node.protocol.clone(),
+            uri: Some(uri),
+            reason: None,
+            yaml,
+        },
+        Err(reason) => CustomNodeShare {
+            id: node.id.clone(),
+            name: node.name.clone(),
+            protocol: node.protocol.clone(),
+            uri: None,
+            reason: Some(reason),
+            yaml,
+        },
+    }
+}
+
 // ============================================================================
 // Simple SOCKS5 / HTTP Form Helpers
 // ============================================================================
@@ -1015,6 +1067,73 @@ fn is_leading_private_rule(rule: &str) -> bool {
 // Subscription Overlay Injection (R4, R3, R6)
 // ============================================================================
 
+struct OverlayNameAllocation<'a> {
+    primary_group: Option<String>,
+    reserved_names: HashSet<String>,
+    node_name_map: HashMap<String, String>,
+    ordered_valid_nodes: Vec<&'a CustomNode>,
+    warnings: Vec<CustomNodeWarning>,
+}
+
+fn allocate_overlay_node_names<'a>(
+    root_map: &Mapping,
+    state: &'a CustomNodesState,
+) -> Result<OverlayNameAllocation<'a>, String> {
+    let (existing_names, primary_group, has_proxy_providers) =
+        inspect_subscription_targets(root_map);
+    let context = DialerContext {
+        primary_group: primary_group.clone(),
+        available_targets: existing_names.clone(),
+        is_standalone: false,
+        has_proxy_providers,
+    };
+
+    let (valid_ids, warnings) = resolve_enabled_nodes_dialers(&state.nodes, &context);
+    let valid_set: HashSet<&str> = valid_ids.iter().map(String::as_str).collect();
+    let mut reserved_names = existing_names;
+    for builtin in ["DIRECT", "REJECT", "COMPATIBLE", "PASS"] {
+        reserved_names.insert(builtin.to_string());
+    }
+
+    let mut node_name_map: HashMap<String, String> = HashMap::new();
+    let mut ordered_valid_nodes: Vec<&CustomNode> = Vec::new();
+    for node in &state.nodes {
+        if !valid_set.contains(node.id.as_str()) {
+            continue;
+        }
+        let final_name = resolve_collision_name(&node.name, &reserved_names);
+        reserved_names.insert(final_name.clone());
+        node_name_map.insert(node.id.clone(), final_name);
+        ordered_valid_nodes.push(node);
+    }
+
+    Ok(OverlayNameAllocation {
+        primary_group,
+        reserved_names,
+        node_name_map,
+        ordered_valid_nodes,
+        warnings,
+    })
+}
+
+/// Deterministically computes the injected runtime proxy name (`CustomNode.id -> runtime_name`)
+/// for subscription overlay mode using the exact same collision logic as [`inject_overlay`].
+pub fn resolve_overlay_runtime_names(
+    base_yaml: &str,
+    state: &CustomNodesState,
+) -> Result<HashMap<String, String>, String> {
+    if !state.overlay_enabled || !state.has_enabled_nodes() {
+        return Ok(HashMap::new());
+    }
+    validate_dialer_cycles(&state.nodes)?;
+    let root: Value = serde_yaml::from_str(base_yaml)
+        .map_err(|err| format!("订阅配置 YAML 解析失败：{err}"))?;
+    let root_map = root
+        .as_mapping()
+        .ok_or_else(|| "订阅配置根节点必须是 YAML 映射对象".to_string())?;
+    Ok(allocate_overlay_node_names(root_map, state)?.node_name_map)
+}
+
 pub fn inject_overlay(base_yaml: &str, state: &CustomNodesState) -> Result<OverlayResult, String> {
     // Strict no-op when overlay is disabled or no custom nodes are enabled.
     if !state.overlay_enabled || !state.has_enabled_nodes() {
@@ -1034,42 +1153,20 @@ pub fn inject_overlay(base_yaml: &str, state: &CustomNodesState) -> Result<Overl
         .as_mapping_mut()
         .ok_or_else(|| "订阅配置根节点必须是 YAML 映射对象".to_string())?;
 
-    let (existing_names, primary_group, has_proxy_providers) =
-        inspect_subscription_targets(root_map);
-    let context = DialerContext {
-        primary_group: primary_group.clone(),
-        available_targets: existing_names.clone(),
-        is_standalone: false,
-        has_proxy_providers,
-    };
-
-    let (valid_ids, mut warnings) = resolve_enabled_nodes_dialers(&state.nodes, &context);
-    if valid_ids.is_empty() {
+    let OverlayNameAllocation {
+        primary_group,
+        mut reserved_names,
+        node_name_map,
+        ordered_valid_nodes,
+        mut warnings,
+    } = allocate_overlay_node_names(root_map, state)?;
+    if ordered_valid_nodes.is_empty() {
         return Ok(OverlayResult {
             yaml: base_yaml.to_string(),
             warnings,
             injected_count: 0,
             injected_rule_count: 0,
         });
-    }
-
-    let valid_set: HashSet<&str> = valid_ids.iter().map(String::as_str).collect();
-    let mut reserved_names = existing_names;
-    for builtin in ["DIRECT", "REJECT", "COMPATIBLE", "PASS"] {
-        reserved_names.insert(builtin.to_string());
-    }
-
-    // Assign collision-free final names for all valid custom nodes.
-    let mut node_name_map: HashMap<String, String> = HashMap::new();
-    let mut ordered_valid_nodes: Vec<&CustomNode> = Vec::new();
-    for node in &state.nodes {
-        if !valid_set.contains(node.id.as_str()) {
-            continue;
-        }
-        let final_name = resolve_collision_name(&node.name, &reserved_names);
-        reserved_names.insert(final_name.clone());
-        node_name_map.insert(node.id.clone(), final_name);
-        ordered_valid_nodes.push(node);
     }
 
     let landing_group_name = resolve_collision_name(LANDING_GROUP_NAME, &reserved_names);
@@ -1467,7 +1564,15 @@ fn compile_custom_node_value(
 // Standalone Zero-YAML Generator (R5)
 // ============================================================================
 
-pub fn generate_standalone_yaml(state: &CustomNodesState) -> Result<StandaloneResult, String> {
+struct StandaloneNameAllocation<'a> {
+    node_name_map: HashMap<String, String>,
+    ordered_nodes: Vec<&'a CustomNode>,
+    warnings: Vec<CustomNodeWarning>,
+}
+
+fn allocate_standalone_node_names<'a>(
+    state: &'a CustomNodesState,
+) -> Result<StandaloneNameAllocation<'a>, String> {
     if !state.has_enabled_nodes() {
         return Err("还没有启用的自建节点，请先导入或启用至少一个节点".to_string());
     }
@@ -1481,7 +1586,7 @@ pub fn generate_standalone_yaml(state: &CustomNodesState) -> Result<StandaloneRe
         has_proxy_providers: false,
     };
 
-    let (valid_ids, mut warnings) = resolve_enabled_nodes_dialers(&state.nodes, &context);
+    let (valid_ids, warnings) = resolve_enabled_nodes_dialers(&state.nodes, &context);
     if valid_ids.is_empty() {
         let detail = warnings
             .first()
@@ -1514,6 +1619,31 @@ pub fn generate_standalone_yaml(state: &CustomNodesState) -> Result<StandaloneRe
         node_name_map.insert(node.id.clone(), final_name);
         ordered_nodes.push(node);
     }
+
+    Ok(StandaloneNameAllocation {
+        node_name_map,
+        ordered_nodes,
+        warnings,
+    })
+}
+
+/// Deterministically computes the runtime proxy name (`CustomNode.id -> runtime_name`)
+/// for standalone custom-profile mode using the exact same logic as [`generate_standalone_yaml`].
+pub fn resolve_standalone_runtime_names(
+    state: &CustomNodesState,
+) -> Result<HashMap<String, String>, String> {
+    if !state.has_enabled_nodes() {
+        return Ok(HashMap::new());
+    }
+    Ok(allocate_standalone_node_names(state)?.node_name_map)
+}
+
+pub fn generate_standalone_yaml(state: &CustomNodesState) -> Result<StandaloneResult, String> {
+    let StandaloneNameAllocation {
+        node_name_map,
+        ordered_nodes,
+        mut warnings,
+    } = allocate_standalone_node_names(state)?;
 
     let mut proxies_seq = Vec::new();
     let mut proxy_names = Vec::new();
@@ -2596,5 +2726,89 @@ rules:
         let middle = groups.iter().find(|g| g["name"].as_str() == Some("中间分流 · 前置")).unwrap();
         assert_eq!(middle["proxies"][0].as_str(), Some(CHAIN_RELAY_GROUP_NAME));
         assert_eq!(middle["proxies"][1].as_str(), Some("DIRECT"));
+    }
+
+    #[test]
+    fn runtime_name_resolvers_match_overlay_and_standalone_yaml_and_export_share() {
+        let parsed = parse_nodes_input(
+            "vless://11111111-1111-1111-1111-111111111111@vless.example.com:443?security=tls&sni=vless.example.com#香港 01\n\
+             socks5://user:pass@socks.example.com:1080#节点选择",
+            &[],
+        );
+        assert_eq!(parsed.parsed.len(), 2);
+
+        let mut state = CustomNodesState::default();
+        let id1 = state.alloc_node_id();
+        let id2 = state.alloc_node_id();
+        let id3 = state.alloc_node_id();
+        state.nodes.push(CustomNode {
+            id: id1.clone(),
+            name: parsed.parsed[0].name.clone(),
+            enabled: true,
+            protocol: parsed.parsed[0].protocol.clone(),
+            raw_yaml: parsed.parsed[0].raw_yaml.clone(),
+            ..Default::default()
+        });
+        state.nodes.push(CustomNode {
+            id: id2.clone(),
+            name: parsed.parsed[1].name.clone(),
+            enabled: true,
+            protocol: parsed.parsed[1].protocol.clone(),
+            raw_yaml: parsed.parsed[1].raw_yaml.clone(),
+            ..Default::default()
+        });
+        state.nodes.push(CustomNode {
+            id: id3.clone(),
+            name: "WG".to_string(),
+            enabled: false,
+            protocol: "wireguard".to_string(),
+            raw_yaml: "name: WG\ntype: wireguard\nserver: wg.example.com\nport: 51820\n".to_string(),
+            ..Default::default()
+        });
+
+        // Overlay mode: collisions with subscription node `香港 01` and group `节点选择` get ` · 自建`.
+        let overlay_names = resolve_overlay_runtime_names(sample_subscription_yaml(), &state).unwrap();
+        let overlay = inject_overlay(sample_subscription_yaml(), &state).unwrap();
+        let overlay_doc: Value = serde_yaml::from_str(&overlay.yaml).unwrap();
+        let overlay_proxy_names: Vec<String> = overlay_doc["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["name"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(overlay_names.get(&id1).map(String::as_str), Some("香港 01 · 自建"));
+        assert_eq!(overlay_names.get(&id2).map(String::as_str), Some("节点选择 · 自建"));
+        assert!(!overlay_names.contains_key(&id3));
+        assert!(overlay_proxy_names.contains(&overlay_names[&id1]));
+        assert!(overlay_proxy_names.contains(&overlay_names[&id2]));
+
+        // Standalone mode: `节点选择` collides with STANDALONE_SELECT_GROUP -> `节点选择 (2)`.
+        let standalone_names = resolve_standalone_runtime_names(&state).unwrap();
+        let standalone = generate_standalone_yaml(&state).unwrap();
+        let standalone_doc: Value = serde_yaml::from_str(&standalone.yaml).unwrap();
+        let standalone_proxy_names: Vec<String> = standalone_doc["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["name"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(standalone_names.get(&id1).map(String::as_str), Some("香港 01"));
+        assert_eq!(standalone_names.get(&id2).map(String::as_str), Some("节点选择 (2)"));
+        assert!(standalone_proxy_names.contains(&standalone_names[&id1]));
+        assert!(standalone_proxy_names.contains(&standalone_names[&id2]));
+
+        // Export share: supported protocol round-trips, unsupported wireguard degrades cleanly.
+        let vless_share = export_node_share(&state.nodes[0]);
+        assert!(vless_share.reason.is_none());
+        let uri = vless_share.uri.expect("vless should produce URI");
+        assert!(uri.starts_with("vless://"));
+        let reparsed = parse_nodes_input(&uri, &[]);
+        assert_eq!(reparsed.parsed.len(), 1);
+        assert_eq!(reparsed.parsed[0].server, "vless.example.com");
+
+        let wg_share = export_node_share(&state.nodes[2]);
+        assert!(wg_share.uri.is_none());
+        assert!(wg_share.reason.is_some());
+        assert!(wg_share.yaml.contains("wireguard"));
     }
 }

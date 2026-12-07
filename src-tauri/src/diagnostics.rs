@@ -2232,11 +2232,33 @@ pub(crate) fn encode_path(value: &str) -> String {
     out
 }
 
+/// Cross-platform network/sleep recovery event dispatched to the active kernel
+/// controller (R4, desktop Sidecar & mobile).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkRecoveryEvent {
+    Dns,
+    Changed,
+    Offline,
+    Resume,
+    Sleep,
+}
+
+impl NetworkRecoveryEvent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dns => "dns",
+            Self::Changed => "changed",
+            Self::Offline => "offline",
+            Self::Resume => "resume",
+            Self::Sleep => "sleep",
+        }
+    }
+}
+
 #[cfg(any(target_os = "android", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AndroidRecovery { Check, Dns, Route, Offline, Resume, Sleep }
 
-#[cfg(any(target_os = "android", test))]
 pub fn controller_responds(endpoint: &ControllerEndpoint) -> bool {
     if !loopback(&endpoint.host) || endpoint.port == 0 { return false; }
     let url = format!("http://{}:{}/version", endpoint.host, endpoint.port);
@@ -2248,6 +2270,51 @@ pub fn controller_responds(endpoint: &ControllerEndpoint) -> bool {
         .try_proxy_from_env(false)
         .build();
     authorize(agent.get(&url), endpoint).call().is_ok()
+}
+
+/// Dispatches a network/sleep recovery signal to the running kernel controller.
+///
+/// For Billow Rust kernels, posts to `/network/{dns|changed|offline|resume|sleep}`
+/// and falls back when the controller replies `404`/`405`. For Mihomo (or older
+/// kernels without `/network/*`), `Changed` and `Resume` close active connections
+/// and flush DNS cache to shorten post-wake/post-roam stalls (R4).
+pub fn dispatch_network_recovery(
+    endpoint: &ControllerEndpoint,
+    event: NetworkRecoveryEvent,
+    rust: bool,
+    id: Option<u64>,
+    instance: Option<&str>,
+) -> bool {
+    if !loopback(&endpoint.host) || endpoint.port == 0 {
+        return false;
+    }
+    if rust {
+        let url = format!("http://{}:{}/network/{}", endpoint.host, endpoint.port, event.as_str());
+        let mut request = authorize(controller_agent(Duration::from_millis(1500)).post(&url), endpoint);
+        if let Some(id) = id {
+            request = request.set("X-Billow-Network-Event", &id.to_string());
+        }
+        if let Some(instance) = instance {
+            request = request.set("X-Billow-Instance", instance);
+        }
+        match request.call() {
+            Ok(response) => return response.status() == 204,
+            Err(ureq::Error::Status(404 | 405, _)) => {}
+            Err(_) => return false,
+        }
+    }
+    match event {
+        NetworkRecoveryEvent::Sleep => true,
+        NetworkRecoveryEvent::Offline => controller_responds(endpoint),
+        NetworkRecoveryEvent::Dns => {
+            flush_cache(endpoint, "dns").is_ok() || controller_responds(endpoint)
+        }
+        NetworkRecoveryEvent::Changed | NetworkRecoveryEvent::Resume => {
+            let closed = close_connections(endpoint, None).is_ok();
+            let flushed = flush_cache(endpoint, "dns").is_ok();
+            closed || flushed || controller_responds(endpoint)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2263,14 +2330,14 @@ pub fn android_event_acknowledged(
     if rust && !matches!(change, AndroidRecovery::Check) {
         if !loopback(&endpoint.host) || endpoint.port == 0 { return false; }
         let event = match change {
-            AndroidRecovery::Offline => "offline",
-            AndroidRecovery::Dns => "dns",
-            AndroidRecovery::Route => "changed",
-            AndroidRecovery::Resume => "resume",
-            AndroidRecovery::Sleep => "sleep",
+            AndroidRecovery::Offline => NetworkRecoveryEvent::Offline,
+            AndroidRecovery::Dns => NetworkRecoveryEvent::Dns,
+            AndroidRecovery::Route => NetworkRecoveryEvent::Changed,
+            AndroidRecovery::Resume => NetworkRecoveryEvent::Resume,
+            AndroidRecovery::Sleep => NetworkRecoveryEvent::Sleep,
             AndroidRecovery::Check => unreachable!(),
         };
-        let url = format!("http://{}:{}/network/{event}", endpoint.host, endpoint.port);
+        let url = format!("http://{}:{}/network/{}", endpoint.host, endpoint.port, event.as_str());
         let mut request = authorize(controller_agent(Duration::from_millis(1500)).post(&url), endpoint);
         if let Some(id) = id { request = request.set("X-Billow-Network-Event", &id.to_string()); }
         if let Some(instance) = instance { request = request.set("X-Billow-Instance", instance); }
@@ -2730,7 +2797,7 @@ impl AndroidTrafficWindow {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrafficCadence {
     Live,
     #[cfg(any(target_os = "android", test))]
@@ -2768,6 +2835,10 @@ pub(crate) async fn watch_traffic(
                 if cadence == TrafficCadence::Widget && _sample.has_kernel_interval() {
                     crate::wake_android_status();
                 }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                crate::macos_tray_speed_sample(_sample.up, _sample.down);
             }
         },
         move |text| {
@@ -4268,6 +4339,45 @@ rules:
         });
         assert!(android_controller_ready(&endpoint, AndroidRecovery::Dns, false));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn dispatch_network_recovery_handles_rust_endpoints_and_mihomo_fallback() {
+        // Rust kernel receives direct /network/{resume|changed} POSTs.
+        for (event, route) in [
+            (NetworkRecoveryEvent::Resume, "resume"),
+            (NetworkRecoveryEvent::Changed, "changed"),
+            (NetworkRecoveryEvent::Dns, "dns"),
+        ] {
+            let (endpoint, server) = scripted_controller(1, |_| Some((204, String::new())));
+            assert!(dispatch_network_recovery(&endpoint, event, true, Some(7), Some("inst-1")));
+            let requests = server.join().unwrap();
+            assert!(requests[0].starts_with(&format!("POST /network/{route} HTTP")), "{requests:?}");
+        }
+
+        // Rust kernel returning 404 falls back to DELETE /connections + POST /cache/dns/flush.
+        let (endpoint, server) = scripted_controller(3, |line| {
+            if line.contains("/network/") {
+                Some((404, String::new()))
+            } else {
+                Some((204, String::new()))
+            }
+        });
+        assert!(dispatch_network_recovery(&endpoint, NetworkRecoveryEvent::Resume, true, None, None));
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests.iter().any(|r| r.starts_with("POST /network/resume HTTP")), "{requests:?}");
+        assert!(requests.iter().any(|r| r.starts_with("DELETE /connections HTTP")), "{requests:?}");
+        assert!(requests.iter().any(|r| r.starts_with("POST /cache/dns/flush HTTP")), "{requests:?}");
+
+        // Mihomo kernel directly closes connections and flushes DNS on Resume / Changed.
+        for event in [NetworkRecoveryEvent::Resume, NetworkRecoveryEvent::Changed] {
+            let (endpoint, server) = scripted_controller(2, |_| Some((204, String::new())));
+            assert!(dispatch_network_recovery(&endpoint, event, false, None, None));
+            let requests = server.join().unwrap();
+            assert!(requests[0].starts_with("DELETE /connections HTTP"));
+            assert!(requests[1].starts_with("POST /cache/dns/flush HTTP"));
+        }
     }
 
     #[test]

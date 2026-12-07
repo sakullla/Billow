@@ -64,6 +64,9 @@
     "allow-set-custom-nodes-overlay",
     "allow-save-landing-rules",
     "allow-use-custom-profile",
+    "allow-test-custom-node",
+    "allow-test-all-custom-nodes",
+    "allow-export-node-share",
     "allow-set-outbound-mode",
     "allow-delete-profile",
     "allow-rename-profile",
@@ -91,6 +94,7 @@
     "allow-clear-logs",
     "allow-export-logs",
     "allow-export-backup",
+    "allow-inspect-backup-text",
     "allow-restore-backup-text",
     "allow-webdav-settings",
     "allow-set-webdav-settings",
@@ -121,6 +125,9 @@
     "allow-open-uwp-tool",
     "allow-list-uwp-apps",
     "allow-save-uwp-exemptions",
+    "allow-set-runtime-log-level",
+    "allow-linux-tun-status",
+    "allow-authorize-linux-tun",
     { "identifier": "opener:allow-open-url", "allow": [{ "url": "https://github.com/sakullla/Billow" }] }
   ]
 }

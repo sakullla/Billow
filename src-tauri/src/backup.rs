@@ -458,6 +458,8 @@ pub fn merge_platform(
     // Lightweight mode is a desktop window behaviour like the tray flags, so an
     // Android backup must not switch it on or off here (R44).
     backup.shell.release_ui_on_close = local_shell.release_ui_on_close;
+    // Menu bar speed display is a desktop-only tray preference (R3).
+    backup.shell.show_tray_speed = local_shell.show_tray_speed;
     // Global shortcuts belong to this keyboard and this desktop's other apps,
     // so a restore from the other platform keeps the local bindings (R39).
     backup.shell.hotkeys = local_shell.hotkeys.clone();
@@ -1099,6 +1101,7 @@ mod tests {
     fn restoring_another_platform_keeps_this_machines_platform_settings() {
         let mut file = sample_file();
         file.platform = "android".to_string();
+        file.shell.show_tray_speed = true;
         let mut local = sample_profile_backup();
         local.settings.tun.mtu = 1420;
         local.settings.tun.device = "BillowTest".to_string();
@@ -1111,6 +1114,7 @@ mod tests {
             close_to_tray: true,
             silent_start: false,
             release_ui_on_close: false,
+            show_tray_speed: false,
             auto_exit_ip: false,
             hotkeys: [("tun".to_string(), "Ctrl+Alt+T".to_string())].into_iter().collect(),
             ..sample_shell()
@@ -1127,6 +1131,8 @@ mod tests {
         assert!(!file.shell.silent_start);
         // Lightweight mode is a desktop window behaviour and stays this machine's.
         assert!(!file.shell.release_ui_on_close);
+        // Menu bar speed display is desktop-only and stays this machine's.
+        assert!(!file.shell.show_tray_speed);
         // Auto-query is a plain preference, so the backup keeps its value.
         assert!(file.shell.auto_exit_ip);
         // Shortcuts are this machine's, so the file's binding is replaced (R39).

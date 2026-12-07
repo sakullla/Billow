@@ -152,3 +152,18 @@ commands.allow = ["save_landing_rules"]
 identifier = "allow-use-custom-profile"
 description = "Enables the use_custom_profile command without any pre-configured scope."
 commands.allow = ["use_custom_profile"]
+
+[[permission]]
+identifier = "allow-test-custom-node"
+description = "Enables the test_custom_node command without any pre-configured scope."
+commands.allow = ["test_custom_node"]
+
+[[permission]]
+identifier = "allow-test-all-custom-nodes"
+description = "Enables the test_all_custom_nodes command without any pre-configured scope."
+commands.allow = ["test_all_custom_nodes"]
+
+[[permission]]
+identifier = "allow-export-node-share"
+description = "Enables the export_node_share command without any pre-configured scope."
+commands.allow = ["export_node_share"]
