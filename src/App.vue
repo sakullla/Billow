@@ -344,7 +344,7 @@ async function handleAddQrOutcome(outcome: QrImportOutcome) {
     outcome.route.kind === 'install-link'
       ? outcome.route.raw
       : `billow://install-config?url=${encodeURIComponent(outcome.route.url)}`
-  addErrorCleared.value = false
+  addErrorCleared.value = true
   const res = await store.stageInstallLink(installLink)
   if (res?.pending_url) {
     url.value = ''

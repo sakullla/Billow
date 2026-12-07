@@ -553,6 +553,14 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     const delayB = find(`[data-testid="custom-node-delay-${nodeB!.id}"]`)
     expect(delayB.textContent).toMatch(/\d+\s*ms/)
 
+    // Non-injected node (overlay off) surfaces distinct unavailable label instead of timeout
+    await finishDemo(store.setCustomNodesOverlay(false))
+    await click(`[data-testid="test-custom-node-${nodeA!.id}"]`)
+    await waitDemo(200)
+    const unavailableDelay = find(`[data-testid="custom-node-delay-${nodeA!.id}"]`)
+    expect(unavailableDelay.textContent).toContain('当前不可用')
+    expect(unavailableDelay.textContent).not.toContain('超时')
+
     // Share button opens NodeShareModal with QR SVG and URI
     vi.useRealTimers()
     await click(`[data-testid="share-custom-node-${nodeA!.id}"]`)

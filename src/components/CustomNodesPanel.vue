@@ -57,6 +57,13 @@ function nodeDelayTone(result: CustomNodeDelayResult | null): string {
   return result ? delayTone(result.delay_ms, result.failed) : 'none'
 }
 
+function nodeDelayLabel(result: CustomNodeDelayResult | null): string {
+  if (!result) return ''
+  if (result.error) return tr('当前不可用')
+  if (result.failed) return t('customNodes.timeout')
+  return result.delay_ms != null ? `${result.delay_ms} ms` : ''
+}
+
 async function testSingleNode(node: CustomNode) {
   if (!kernelConnected.value) {
     store.toast(t('customNodes.connectFirst'), 'info')
@@ -288,7 +295,7 @@ async function confirmDelete() {
 <template>
   <section
     class="custom-nodes-workspace"
-    :class="{ 'standalone-active': store.customProfileActive.value }"
+    :class="{ 'is-compact': compact, 'standalone-active': store.customProfileActive.value }"
     data-testid="custom-nodes-panel"
   >
     <div class="custom-workspace-bar">
@@ -488,14 +495,10 @@ async function confirmDelete() {
                 v-else-if="nodeDelay(node.id)"
                 class="custom-node-delay mono"
                 :class="nodeDelayTone(nodeDelay(node.id))"
-                :title="nodeDelay(node.id)?.error ?? undefined"
+                :title="nodeDelay(node.id)?.error ? tr(nodeDelay(node.id)!.error!) : undefined"
                 :data-testid="`custom-node-delay-${node.id}`"
               >
-                {{
-                  nodeDelay(node.id)?.failed
-                    ? t('customNodes.timeout')
-                    : `${nodeDelay(node.id)?.delay_ms} ms`
-                }}
+                {{ nodeDelayLabel(nodeDelay(node.id)) }}
               </span>
               <span v-if="!node.enabled" class="custom-node-note-tag">{{ tr('已停用') }}</span>
               <span v-else-if="node.note" class="custom-node-note-tag ellipsis" :title="node.note">{{ node.note }}</span>
@@ -721,5 +724,30 @@ async function confirmDelete() {
 .custom-node-delay.fail {
   background: var(--poor-soft);
   color: var(--poor-ink);
+}
+
+:global(.compact .custom-nodes-workspace .custom-hero-actions),
+.custom-nodes-workspace.is-compact .custom-hero-actions {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+:global(.compact .custom-nodes-workspace .custom-hero-actions > .btn.sm),
+.custom-nodes-workspace.is-compact .custom-hero-actions > .btn.sm {
+  flex: 1 1 auto;
+}
+
+:global(.compact .custom-nodes-workspace .custom-hero-actions > .menu-anchor),
+.custom-nodes-workspace.is-compact .custom-hero-actions > .menu-anchor {
+  margin-left: auto;
+  flex: none;
+}
+
+:global(.compact .custom-nodes-workspace .custom-node-card-top),
+.custom-nodes-workspace.is-compact .custom-node-card-top {
+  flex-wrap: wrap;
 }
 </style>
