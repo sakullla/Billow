@@ -1,6 +1,15 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { t, tr } from '../lib/i18n'
+import {
+  canScanNativeQr,
+  extractImageFromClipboardData,
+  importQrFromCamera,
+  importQrFromClipboard,
+  importQrFromClipboardEvent,
+  importQrFromImage,
+  type QrImportOutcome,
+} from '../lib/qrImport'
 import { useStore } from '../lib/store'
 import { LANDING_GROUP_NAME, type DialerTarget, type ParseNodesResult } from '../lib/types'
 import Icon from './Icon.vue'
@@ -24,12 +33,120 @@ const raw = ref('')
 const dialerChoice = ref('direct')
 const preview = ref<ParseNodesResult>({ parsed: [], errors: [] })
 const previewing = ref(false)
+const qrBusy = ref(false)
 const submitError = ref<string | null>(null)
 let previewSeq = 0
 let previewTimer: ReturnType<typeof setTimeout> | null = null
 
 const hasSubscription = computed(() => store.snapshot.value.profiles.length > 0 && !store.customProfileActive.value)
 const isChainedMode = computed(() => dialerChoice.value !== 'direct')
+const nativeQrAvailable = ref(canScanNativeQr())
+const showCameraScan = computed(() => nativeQrAvailable.value || store.isAndroid.value || store.isIos.value)
+const showClipboardScan = computed(() => !store.isAndroid.value && !store.isIos.value)
+
+function formatQrOutcomeError(outcome: Exclude<QrImportOutcome, { status: 'ok' }>): string | null {
+  switch (outcome.status) {
+    case 'cancelled':
+      return null
+    case 'denied':
+      return outcome.source === 'camera'
+        ? tr('未获得相机权限，请在系统设置中允许访问相机，或改为从图片识别')
+        : tr('无法读取剪贴板图片，请直接粘贴截图或选择本地图片')
+    case 'unavailable':
+      return outcome.source === 'camera'
+        ? tr('当前设备不支持相机扫码，请改为从图片识别')
+        : tr('无法读取剪贴板图片，请直接粘贴截图或选择本地图片')
+    case 'not_found':
+      if (outcome.source === 'clipboard') {
+        return store.isMac.value
+          ? tr('剪贴板中没有图片，也可直接按 ⌘V 粘贴截图')
+          : tr('剪贴板中没有图片，也可直接按 Ctrl+V 粘贴截图')
+      }
+      return tr('图片中未识别到二维码')
+    case 'too_large':
+      return tr('图片体积超过限制，请选择更小的二维码图片')
+    case 'unsupported':
+      return outcome.reason === 'invalid_install_link'
+        ? tr('二维码中的导入链接格式无效')
+        : tr('二维码内容不是受支持的订阅链接或节点分享链接')
+    case 'error':
+      return tr('二维码识别失败：{0}', { 0: outcome.message || tr('操作没有完成') })
+  }
+}
+
+async function handleQrOutcome(outcome: QrImportOutcome) {
+  if (outcome.status !== 'ok') {
+    const message = formatQrOutcomeError(outcome)
+    if (message) submitError.value = message
+    return
+  }
+  submitError.value = null
+  if (outcome.route.kind === 'nodes') {
+    raw.value = outcome.route.raw
+    await runPreview(raw.value)
+    return
+  }
+  const installLink =
+    outcome.route.kind === 'install-link'
+      ? outcome.route.raw
+      : `billow://install-config?url=${encodeURIComponent(outcome.route.url)}`
+  const res = await store.stageInstallLink(installLink)
+  if (res?.pending_url) {
+    emit('close')
+  } else if (res?.input_error) {
+    submitError.value = tr(res.input_error)
+  }
+}
+
+async function scanFromCamera() {
+  if (qrBusy.value) return
+  qrBusy.value = true
+  submitError.value = null
+  try {
+    await handleQrOutcome(await importQrFromCamera())
+  } finally {
+    qrBusy.value = false
+  }
+}
+
+async function onQrImageChange(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file || qrBusy.value) return
+  qrBusy.value = true
+  submitError.value = null
+  try {
+    await handleQrOutcome(await importQrFromImage(file))
+  } finally {
+    qrBusy.value = false
+  }
+}
+
+async function scanFromClipboard() {
+  if (qrBusy.value) return
+  qrBusy.value = true
+  submitError.value = null
+  try {
+    await handleQrOutcome(await importQrFromClipboard())
+  } finally {
+    qrBusy.value = false
+  }
+}
+
+async function onPaste(event: ClipboardEvent) {
+  if (qrBusy.value) return
+  if (!extractImageFromClipboardData(event.clipboardData)) return
+  event.preventDefault()
+  qrBusy.value = true
+  submitError.value = null
+  try {
+    const outcome = await importQrFromClipboardEvent(event)
+    if (outcome) await handleQrOutcome(outcome)
+  } finally {
+    qrBusy.value = false
+  }
+}
 
 function selectRouteMode(mode: 'chain' | 'direct') {
   if (mode === 'direct') {
@@ -142,6 +259,7 @@ watch(
       previewTimer = null
     }
     if (!open) return
+    nativeQrAvailable.value = canScanNativeQr()
     submitError.value = null
     dialerChoice.value = hasSubscription.value ? 'profile_group:' : 'direct'
     raw.value = props.initialText?.trim() ?? ''
@@ -194,7 +312,7 @@ async function submit() {
     :subtitle="tr('支持主流协议分享链接、Base64 列表或单节点 YAML')"
     @close="emit('close')"
   >
-    <div class="stack custom-import-body">
+    <div class="stack custom-import-body" @paste="onPaste">
       <div class="field">
         <div class="field-label-row">
           <span>{{ t('customNodes.import') }}</span>
@@ -241,6 +359,49 @@ async function submit() {
           <span class="custom-proto-mini">SOCKS5 / HTTP</span>
           <span class="custom-proto-mini">YAML</span>
         </div>
+        <div class="custom-qr-actions" data-testid="custom-import-qr-actions">
+          <button
+            v-if="showCameraScan"
+            type="button"
+            class="btn ghost sm"
+            :disabled="qrBusy"
+            data-testid="custom-import-qr-camera"
+            @click="scanFromCamera"
+          >
+            <Icon name="locate" :size="14" /> {{ tr('相机扫码') }}
+          </button>
+          <label
+            class="btn ghost sm custom-qr-file-btn"
+            :class="{ disabled: qrBusy }"
+            data-testid="custom-import-qr-image"
+          >
+            <Icon name="grid" :size="14" /> {{ tr('从图片识别') }}
+            <input
+              type="file"
+              accept="image/*"
+              hidden
+              :disabled="qrBusy"
+              data-testid="custom-import-qr-file"
+              @change="onQrImageChange"
+            />
+          </label>
+          <button
+            v-if="showClipboardScan"
+            type="button"
+            class="btn ghost sm"
+            :disabled="qrBusy"
+            :title="tr('从剪贴板识别二维码')"
+            data-testid="custom-import-qr-clipboard"
+            @click="scanFromClipboard"
+          >
+            <Icon name="clipboard" :size="14" /> {{ tr('粘贴二维码截图') }}
+          </button>
+        </div>
+      </div>
+
+      <div v-if="qrBusy" class="muted small custom-preview-status" data-testid="custom-import-qr-busy">
+        <span class="spinner xs" aria-hidden="true" />
+        <span>{{ tr('正在识别二维码…') }}</span>
       </div>
 
       <!-- Instant Live Preview directly beneath input -->
@@ -375,3 +536,22 @@ async function submit() {
     </template>
   </Modal>
 </template>
+
+<style scoped>
+.custom-qr-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.custom-qr-file-btn {
+  cursor: pointer;
+}
+
+.custom-qr-file-btn.disabled {
+  opacity: 0.5;
+  pointer-events: none;
+}
+</style>

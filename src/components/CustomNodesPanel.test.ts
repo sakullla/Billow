@@ -16,6 +16,9 @@ afterEach(() => {
   cleanups.splice(0).forEach((stop) => stop())
   document.body.innerHTML = ''
   localStorage.clear()
+  delete window.BillowQr
+  delete window.__billowQrCallback
+  vi.restoreAllMocks()
   vi.useRealTimers()
 })
 
@@ -499,5 +502,152 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     await finishDemo(store.setCustomNodesFeatureEnabled(true))
     await flushPromises()
     expect(document.querySelector('[data-testid="profiles-tabs"]')).not.toBeNull()
+  })
+
+  it('upgrades YAML mode in CustomNodeEditModal to lazy CodeMirror YamlEditor and preserves save flow (R7)', async () => {
+    const { store } = await setupProfiles()
+    await finishDemo(
+      store.importCustomNodes(
+        'anytls://pw@edit.example.com:443?sni=edit.example.com#Edit-AnyTLS',
+        { kind: 'direct' },
+      ),
+    )
+    const node = store.customNodes.value.nodes[0]!
+
+    await click(`[data-testid="edit-custom-node-${node.id}"]`)
+    await waitDemo(120)
+
+    const yamlWrap = find('[data-testid="custom-node-yaml-input"]')
+    expect(yamlWrap.querySelector('[data-testid="yaml-editor"]')).not.toBeNull()
+    expect(yamlWrap.querySelector('textarea.custom-yaml-textarea')).toBeNull()
+  })
+
+  it('supports single/all direct latency testing with disconnected hint and opens NodeShareModal from card action (R7)', async () => {
+    const { store } = await setupProfiles()
+    await finishDemo(
+      store.importCustomNodes(
+        [
+          'anytls://pw@us.example.com:443?sni=us.example.com#Test-US',
+          'trojan://pw@jp.example.com:443#Test-JP',
+        ].join('\n'),
+        { kind: 'direct' },
+      ),
+    )
+    const [nodeA, nodeB] = store.customNodes.value.nodes
+
+    // Disconnected: clicking single or all test prompts user to connect first
+    await click(`[data-testid="test-custom-node-${nodeA!.id}"]`)
+    expect(store.toasts.value.some((toast) => toast.text.includes('请先连接代理后再测速'))).toBe(true)
+
+    // Connect kernel, then test single node and test all nodes
+    await Promise.all([store.connect(), waitDemo(700)])
+    expect(store.connected.value).toBe(true)
+
+    await click(`[data-testid="test-custom-node-${nodeA!.id}"]`)
+    await waitDemo(200)
+    const delayA = find(`[data-testid="custom-node-delay-${nodeA!.id}"]`)
+    expect(delayA.textContent).toMatch(/\d+\s*ms/)
+
+    await click('[data-testid="test-all-custom-nodes"]')
+    await waitDemo(250)
+    const delayB = find(`[data-testid="custom-node-delay-${nodeB!.id}"]`)
+    expect(delayB.textContent).toMatch(/\d+\s*ms/)
+
+    // Share button opens NodeShareModal with QR SVG and URI
+    vi.useRealTimers()
+    await click(`[data-testid="share-custom-node-${nodeA!.id}"]`)
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="node-share-qr-svg"]')).not.toBeNull()
+    })
+    expect(find('[data-testid="node-share-qr-svg"]')).toBeTruthy()
+    expect(find('[data-testid="node-share-uri"]').textContent).toContain('anytls://')
+  })
+
+  it('routes QR camera scans on ProfilesView & CustomNodeImportModal and shows pending_name in App confirmation modal (R1, R2)', async () => {
+    const backend = createDemoBackend()
+    const wrapper = mount(App, { props: { backend, width: 1200 }, attachTo: document.body })
+    cleanups.push(() => wrapper.unmount())
+    await waitDemo(150)
+
+    const store = (wrapper.vm as unknown as { store: ReturnType<typeof createStore> }).store
+    store.go('profiles')
+    await flushPromises()
+
+    // Mock Android native camera scanner bridge
+    let nextPayload: Record<string, unknown> = {
+      status: 'ok',
+      text: 'clash://install-config?url=https%3A%2F%2Fsub.example.com%2Fclash&name=Star%20Sub',
+    }
+    window.BillowQr = {
+      isAvailable: () => true,
+      scan: () => {
+        window.__billowQrCallback?.(nextPayload)
+      },
+    }
+
+    // 1. Camera scan clash:// link -> App install confirmation modal shows pending_name & URL
+    await click('[data-testid="profiles-qr-trigger"]')
+    await click('[data-menu-item="camera"]')
+    await waitDemo(150)
+
+    expect(find('[data-testid="pending-install-name"]').textContent).toContain('Star Sub')
+    expect(find('[data-testid="pending-install-url"]').textContent).toContain('https://sub.example.com/clash')
+
+    await click('[data-testid="confirm-install"]')
+    await waitDemo(200)
+    expect(store.snapshot.value.profiles.some((p) => p.name === 'Star Sub' && p.source === 'https://sub.example.com/clash')).toBe(true)
+
+    // 2. Camera scan node URI -> automatically routes to CustomNodeImportModal with live preview
+    nextPayload = {
+      status: 'ok',
+      text: 'vless://11111111-1111-1111-1111-111111111111@qr.example.com:443?security=tls#QR-VLESS',
+    }
+    await click('[data-testid="profiles-qr-trigger"]')
+    await click('[data-menu-item="camera"]')
+    await waitDemo(160)
+
+    expect(find('[data-testid="custom-import-preview"]').textContent).toContain('QR-VLESS')
+
+    // 3. Inside CustomNodeImportModal, scanning a subscription URL stages install confirmation and closes modal
+    nextPayload = {
+      status: 'ok',
+      text: 'https://qr-sub.example.com/feed.yaml',
+    }
+    await click('[data-testid="custom-import-qr-camera"]')
+    await waitDemo(150)
+    expect(find('[data-testid="pending-install-url"]').textContent).toContain('https://qr-sub.example.com/feed.yaml')
+    await click('[data-testid="cancel-install"]')
+    await waitDemo(150)
+
+    // 4. Camera permission denied shows friendly fallback hint without crashing
+    nextPayload = { status: 'denied' }
+    await click('[data-testid="profiles-qr-trigger"]')
+    await click('[data-menu-item="camera"]')
+    await waitDemo(100)
+    expect(find('#quick-import-error').textContent).toContain('未获得相机权限')
+
+    // 5. Add Profile modal in App.vue exposes QR import actions and routes clipboard QR errors & clash:// links
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        read: vi.fn().mockResolvedValue([]),
+      },
+    })
+    await click('[data-testid="add-profile"]')
+    await flushPromises()
+    expect(find('[data-testid="add-qr-camera"]')).toBeTruthy()
+    expect(find('[data-testid="add-qr-image"]')).toBeTruthy()
+    expect(find('[data-testid="add-qr-clipboard"]')).toBeTruthy()
+
+    await click('[data-testid="add-qr-clipboard"]')
+    await waitDemo(80)
+    expect(find('[data-testid="add-qr-error"]').textContent).toContain('剪贴板中没有图片')
+
+    // Submitting a clash:// install link in Add Profile URL form stages confirmation modal with pending_name
+    await setInput('[data-testid="add-url"] input', 'clash://install-config?url=https%3A%2F%2Fmodal.example.com%2Fsub&name=ModalSub')
+    find<HTMLFormElement>('[data-testid="add-url"]').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await waitDemo(150)
+    expect(find('[data-testid="pending-install-name"]').textContent).toContain('ModalSub')
+    expect(find('[data-testid="pending-install-url"]').textContent).toContain('https://modal.example.com/sub')
   })
 })
