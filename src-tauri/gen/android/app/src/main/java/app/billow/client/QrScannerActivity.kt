@@ -67,6 +67,7 @@ import kotlin.math.roundToInt
  */
 class QrScannerActivity : AppCompatActivity() {
     private val cameraLock = Any()
+    private val imageLock = Any()
     private val finished = AtomicBoolean(false)
 
     private lateinit var rootLayout: FrameLayout
@@ -85,7 +86,7 @@ class QrScannerActivity : AppCompatActivity() {
 
     private var surfaceReady = false
     private var activityResumed = false
-    private var cameraActive = false
+    @Volatile private var cameraActive = false
     @Volatile private var torchEnabled = false
 
     private var cameraThread: HandlerThread? = null
@@ -386,14 +387,29 @@ class QrScannerActivity : AppCompatActivity() {
             }
         }
 
+    private fun currentDisplayDegrees(): Int {
+        val rotation = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display?.rotation ?: Surface.ROTATION_0
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay?.rotation ?: Surface.ROTATION_0
+        }
+        return when (rotation) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+    }
+
     private fun updatePreviewLayout() {
         val rootW = rootLayout.width
         val rootH = rootLayout.height
         if (rootW <= 0 || rootH <= 0) return
 
-        val isPortrait = resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
-        val sensorSwapped = (sensorOrientation == 90 || sensorOrientation == 270)
-        val swapAxes = isPortrait == sensorSwapped
+        val displayDegrees = currentDisplayDegrees()
+        val relativeRotation = (sensorOrientation - displayDegrees + 360) % 360
+        val swapAxes = relativeRotation == 90 || relativeRotation == 270
         val contentW = if (swapAxes) previewSize.height else previewSize.width
         val contentH = if (swapAxes) previewSize.width else previewSize.height
         if (contentW <= 0 || contentH <= 0) return
@@ -493,6 +509,7 @@ class QrScannerActivity : AppCompatActivity() {
                         } catch (_: Exception) {
                         }
                         releaseCamera()
+                        if (finished.get()) return
                         runOnUiThread {
                             deliverFailure(STATUS_UNAVAILABLE, "Camera error ($error)")
                         }
@@ -543,6 +560,7 @@ class QrScannerActivity : AppCompatActivity() {
 
             override fun onConfigureFailed(session: CameraCaptureSession) {
                 releaseCamera()
+                if (finished.get()) return
                 runOnUiThread {
                     deliverFailure(STATUS_UNAVAILABLE, "Camera session configuration failed")
                 }
@@ -574,6 +592,7 @@ class QrScannerActivity : AppCompatActivity() {
             }
         } catch (e: Exception) {
             releaseCamera()
+            if (finished.get()) return
             runOnUiThread {
                 deliverFailure(STATUS_UNAVAILABLE, e.message ?: "Failed to start camera preview")
             }
@@ -620,32 +639,35 @@ class QrScannerActivity : AppCompatActivity() {
     }
 
     private fun onImageAvailable(reader: ImageReader) {
-        val image: Image = try {
-            reader.acquireLatestImage()
-        } catch (_: Exception) {
-            null
-        } ?: return
+        var decodedText: String? = null
+        synchronized(imageLock) {
+            if (!cameraActive || finished.get()) return
+            var image: Image? = null
+            try {
+                image = reader.acquireLatestImage() ?: return
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastDecodeElapsedMs < DECODE_INTERVAL_MS) return
+                lastDecodeElapsedMs = now
 
-        try {
-            if (finished.get()) return
-            val now = SystemClock.elapsedRealtime()
-            if (now - lastDecodeElapsedMs < DECODE_INTERVAL_MS) return
-            lastDecodeElapsedMs = now
-
-            val decoded = decodeYPlane(image)
-            if (!decoded.isNullOrEmpty() && finished.compareAndSet(false, true)) {
+                val decoded = decodeYPlane(image)
+                if (!decoded.isNullOrEmpty() && finished.compareAndSet(false, true)) {
+                    decodedText = decoded
+                    try {
+                        reader.setOnImageAvailableListener(null, null)
+                    } catch (_: Exception) {
+                    }
+                }
+            } catch (_: Exception) {
+                // Ignore transient frame/reader errors during teardown or malformed frames.
+            } finally {
                 try {
-                    reader.setOnImageAvailableListener(null, null)
+                    image?.close()
                 } catch (_: Exception) {
                 }
-                runOnUiThread { deliverSuccess(decoded) }
-            }
-        } finally {
-            try {
-                image.close()
-            } catch (_: Exception) {
             }
         }
+        val text = decodedText ?: return
+        runOnUiThread { deliverSuccess(text) }
     }
 
     /**
@@ -748,10 +770,6 @@ class QrScannerActivity : AppCompatActivity() {
             deviceToClose?.close()
         } catch (_: Exception) {
         }
-        try {
-            readerToClose?.close()
-        } catch (_: Exception) {
-        }
 
         if (threadToQuit != null) {
             threadToQuit.quitSafely()
@@ -764,7 +782,13 @@ class QrScannerActivity : AppCompatActivity() {
             }
         }
 
-        yBuffer = null
+        synchronized(imageLock) {
+            try {
+                readerToClose?.close()
+            } catch (_: Exception) {
+            }
+            yBuffer = null
+        }
     }
 
     private fun deliverSuccess(text: String) {
@@ -780,7 +804,7 @@ class QrScannerActivity : AppCompatActivity() {
     }
 
     private fun deliverCancel() {
-        finished.set(true)
+        if (!finished.compareAndSet(false, true)) return
         releaseCamera()
         setResult(
             RESULT_CANCELED,
@@ -792,7 +816,7 @@ class QrScannerActivity : AppCompatActivity() {
     }
 
     private fun deliverFailure(status: String, error: String) {
-        finished.set(true)
+        if (!finished.compareAndSet(false, true)) return
         releaseCamera()
         setResult(
             RESULT_CANCELED,
