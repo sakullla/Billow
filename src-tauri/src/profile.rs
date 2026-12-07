@@ -3662,12 +3662,12 @@ impl ProfileBook {
             self.input_error = Some(content_error());
             return self.snapshot();
         }
-        let stored = if parse_config(content).is_ok() {
-            content.to_string()
-        } else if let Ok((wrapped, _)) = parse_subscription_content(content.to_string()) {
-            wrapped
-        } else {
-            content.to_string()
+        let stored = match parse_config(content) {
+            Ok(value) if !is_uri_list_mapping(&value) => content.to_string(),
+            _ => match parse_subscription_content(content.to_string()) {
+                Ok((wrapped, _)) => wrapped,
+                Err(_) => content.to_string(),
+            },
         };
         let name = clean_name(name, "本地配置");
         self.push_profile(ProfileKind::Local, name, String::new(), stored);
@@ -7287,8 +7287,48 @@ fn ensure_tun_dns(yaml: &str, settings: &KernelSettings) -> Result<String, Strin
     serde_yaml::to_string(&value).map_err(|_| content_error())
 }
 
+fn is_uri_list_mapping(value: &Value) -> bool {
+    let Some(map) = value.as_mapping() else {
+        return false;
+    };
+    if map.is_empty() {
+        return false;
+    }
+    const CLASH_KEYS: &[&str] = &[
+        "proxies",
+        "proxy-providers",
+        "proxy-groups",
+        "rules",
+        "rule-providers",
+        "mixed-port",
+        "port",
+        "socks-port",
+        "mode",
+        "dns",
+        "tun",
+        "listeners",
+        "allow-lan",
+        "external-controller",
+        "hosts",
+        "sniffer",
+    ];
+    if map
+        .keys()
+        .filter_map(Value::as_str)
+        .any(|key| CLASH_KEYS.contains(&key))
+    {
+        return false;
+    }
+    map.keys()
+        .filter_map(Value::as_str)
+        .any(|key| key.contains("://"))
+}
+
 fn subscription_proxy_count(text: &str) -> Option<usize> {
     let value = parse_config(text).ok()?;
+    if is_uri_list_mapping(&value) {
+        return None;
+    }
     Some(mapping_get(&value, "proxies").and_then(Value::as_sequence).map_or(0, Vec::len))
 }
 
@@ -9457,8 +9497,114 @@ fn clean_name(name: &str, fallback: &str) -> String {
     }
 }
 
+fn looks_like_html_document(raw: &str) -> bool {
+    let lower = raw.trim_start().to_ascii_lowercase();
+    lower.starts_with("<!doctype html")
+        || lower.starts_with("<html")
+        || lower.starts_with("<?xml")
+        || lower.contains("</html>")
+        || lower.contains("</body>")
+}
+
+/// Validates that an `http://` or `https://` line inside a pure-node subscription
+/// has strict proxy-URI shape (no non-root path, no HTML/prose wrapper, and either
+/// explicit credentials `user:pass@` or an explicit non-zero `:port`), preventing
+/// web URLs in HTTP 200 error/notice pages from being misparsed as HTTP proxies.
+fn is_strict_http_proxy_uri(line: &str) -> bool {
+    let Some((scheme, rest)) = line.split_once("://") else {
+        return false;
+    };
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return false;
+    }
+    let before_frag = rest.split_once('#').map_or(rest, |(left, _)| left);
+    if before_frag.is_empty()
+        || before_frag
+            .chars()
+            .any(|ch| ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\''))
+    {
+        return false;
+    }
+    let authority_and_path = before_frag.split_once('?').map_or(before_frag, |(left, _)| left);
+    let authority = match authority_and_path.split_once('/') {
+        Some((auth, path)) => {
+            if !path.is_empty() {
+                return false;
+            }
+            auth
+        }
+        None => authority_and_path,
+    };
+    if authority.is_empty() {
+        return false;
+    }
+    let (has_userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((user, hp)) => (!user.is_empty(), hp),
+        None => (false, authority),
+    };
+    if hostport.is_empty() {
+        return false;
+    }
+    let (host, explicit_port) = if let Some(stripped) = hostport.strip_prefix('[') {
+        let Some((h, after)) = stripped.split_once(']') else {
+            return false;
+        };
+        let port = match after.strip_prefix(':') {
+            Some(raw_port) => match raw_port.parse::<u16>() {
+                Ok(p) if p > 0 => Some(p),
+                _ => return false,
+            },
+            None if after.is_empty() => None,
+            None => return false,
+        };
+        (h, port)
+    } else if let Some((h, raw_port)) = hostport.rsplit_once(':') {
+        if h.contains(':') {
+            return false;
+        }
+        match raw_port.parse::<u16>() {
+            Ok(p) if p > 0 => (h, Some(p)),
+            _ => return false,
+        }
+    } else {
+        (hostport, None)
+    };
+    if host.is_empty() {
+        return false;
+    }
+    has_userinfo || explicit_port.is_some()
+}
+
+fn is_subscription_node_uri_line(line: &str) -> bool {
+    let Some((scheme, rest)) = line.split_once("://") else {
+        return false;
+    };
+    if rest.trim().is_empty() {
+        return false;
+    }
+    match scheme.to_ascii_lowercase().as_str() {
+        "vless" | "vmess" | "trojan" | "ss" | "hysteria" | "hysteria2" | "hy2" | "tuic"
+        | "anytls" | "socks5" | "socks5h" | "socks" => true,
+        "http" | "https" => is_strict_http_proxy_uri(line),
+        _ => false,
+    }
+}
+
 fn wrap_nodes_as_subscription_yaml(raw: &str) -> Option<(String, usize)> {
-    let parsed = custom_nodes::parse_nodes_input(raw, &[]);
+    if looks_like_html_document(raw) {
+        return None;
+    }
+    let candidates: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter(|line| is_subscription_node_uri_line(line))
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let filtered = candidates.join("\n");
+    let parsed = custom_nodes::parse_nodes_input(&filtered, &[]);
     if parsed.parsed.is_empty() {
         return None;
     }
@@ -17363,6 +17509,62 @@ rules:
         let local_enabled = book.enable(&local_id, &RejectSource, &mut kernel);
         assert_eq!(local_enabled.active_id.as_deref(), Some(local_id.as_str()));
         assert!(local_enabled.failure.is_none());
+
+        // Regression (a): URI remarks containing `: ` (which serde_yaml would otherwise
+        // parse as a YAML mapping with 0 proxies) must wrap cleanly in plaintext, Base64,
+        // and `add_local`.
+        let colon_remark_nodes = "\
+            vless://11111111-1111-1111-1111-111111111111@hk.example.com:443?security=tls#HK: 01\n\
+            trojan://secret@jp.example.com:443#剩余流量: 120 GB\n";
+        let (wrapped_colon_plain, count_colon_plain) =
+            parse_subscription_content(colon_remark_nodes.to_string()).unwrap();
+        assert_eq!(count_colon_plain, 2);
+        assert!(wrapped_colon_plain.contains("proxies:"));
+        assert!(wrapped_colon_plain.contains("HK: 01"));
+        assert!(wrapped_colon_plain.contains("剩余流量: 120 GB"));
+
+        let colon_b64 = base64::engine::general_purpose::STANDARD.encode(colon_remark_nodes);
+        let (wrapped_colon_b64, count_colon_b64) = parse_subscription_content(colon_b64).unwrap();
+        assert_eq!(count_colon_b64, 2);
+        assert!(wrapped_colon_b64.contains("hk.example.com"));
+
+        let local_colon = book.add_local("colon-nodes", colon_remark_nodes);
+        let local_colon_id = local_colon.profiles.last().unwrap().id.clone();
+        let local_colon_enabled = book.enable(&local_colon_id, &RejectSource, &mut kernel);
+        assert_eq!(local_colon_enabled.active_id.as_deref(), Some(local_colon_id.as_str()));
+        assert!(local_colon_enabled.failure.is_none());
+        let local_colon_yaml = book.effective_config().unwrap();
+        assert!(local_colon_yaml.contains("proxies:"));
+        assert!(local_colon_yaml.contains("HK: 01"));
+
+        // Regression (b): HTTP 200 expired-subscription notice / HTML error pages containing
+        // plain web URLs must NOT be misparsed as `type: http` proxy nodes, and refresh must
+        // preserve the previous working subscription.
+        let html_error_page = "\
+            <!DOCTYPE html><html><body>\n\
+            <p>Your subscription has expired. Renew at:</p>\n\
+            https://airport.example.com/panel\n\
+            </body></html>\n";
+        assert!(parse_subscription_content(html_error_page.to_string()).is_err());
+
+        let text_notice = "您的订阅已过期，请续费：\nhttps://airport.example.com/panel\n";
+        assert!(parse_subscription_content(text_notice.to_string()).is_err());
+        assert!(parse_subscription_content("https://airport.example.com".to_string()).is_err());
+
+        // Strict HTTP/HTTPS proxy URIs (credentials or explicit port, no non-root path) still work.
+        let strict_http_proxies = "\
+            http://user:pass@proxy.example.com:8080#US-HTTP\n\
+            https://proxy.example.com:8443#US-HTTPS\n";
+        let (_, http_proxy_count) =
+            parse_subscription_content(strict_http_proxies.to_string()).unwrap();
+        assert_eq!(http_proxy_count, 2);
+
+        // Re-enable the working remote subscription and verify HTTP 200 notice page does not overwrite it.
+        book.enable(&id, &source, &mut kernel);
+        *source.body.borrow_mut() = Ok(text_notice.to_string());
+        let refreshed_notice = book.refresh_profile(&id, &source, &mut kernel);
+        assert!(refreshed_notice.profiles[0].failure.is_some());
+        assert_eq!(book.effective_config().unwrap(), before_yaml);
     }
 
     #[test]

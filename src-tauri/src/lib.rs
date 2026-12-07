@@ -3764,6 +3764,16 @@ fn tray_menu(app: &AppHandle, snapshot: &ProfileSnapshot) -> tauri::Result<tauri
 #[cfg(desktop)]
 static LAST_TRAY_STATE: Mutex<Option<tray::TrayVisualState>> = Mutex::new(None);
 
+#[cfg(desktop)]
+static TRAY_CONNECTED: AtomicBool = AtomicBool::new(false);
+
+/// macOS menu bar live speed text is only shown while the setting is enabled AND
+/// Billow is actively connected (R3, R10).
+#[cfg(any(desktop, test))]
+fn macos_tray_speed_active(show_tray_speed: bool, connected: bool) -> bool {
+    show_tray_speed && connected
+}
+
 #[cfg(target_os = "macos")]
 static MACOS_TRAY_APP: Mutex<Option<AppHandle>> = Mutex::new(None);
 
@@ -3797,7 +3807,10 @@ pub(crate) fn macos_tray_speed_sample(up: u64, down: u64) {
     let Some(app) = app else {
         return;
     };
-    if !SHOW_TRAY_SPEED.load(Ordering::Relaxed) {
+    if !macos_tray_speed_active(
+        SHOW_TRAY_SPEED.load(Ordering::Relaxed),
+        TRAY_CONNECTED.load(Ordering::Relaxed),
+    ) {
         clear_macos_tray_title(&app);
         return;
     }
@@ -3815,6 +3828,18 @@ pub(crate) fn macos_tray_speed_sample(up: u64, down: u64) {
     let mut guard = LAST_TRAY_TITLE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Re-check under the title lock so a concurrent disconnect/clear cannot be overwritten.
+    if !macos_tray_speed_active(
+        SHOW_TRAY_SPEED.load(Ordering::Relaxed),
+        TRAY_CONNECTED.load(Ordering::Relaxed),
+    ) {
+        if guard.take().is_some() {
+            if let Some(tray) = app.tray_by_id("billow") {
+                let _ = tray.set_title(None::<&str>);
+            }
+        }
+        return;
+    }
     if guard.as_deref() == Some(formatted.as_str()) {
         return;
     }
@@ -3826,6 +3851,10 @@ pub(crate) fn macos_tray_speed_sample(up: u64, down: u64) {
 
 #[cfg(desktop)]
 fn refresh_tray(app: &AppHandle, snapshot: &ProfileSnapshot) {
+    let prev_connected = TRAY_CONNECTED.swap(snapshot.connected, Ordering::Relaxed);
+    if prev_connected != snapshot.connected {
+        sync_desktop_controller_metrics(app);
+    }
     let Some(tray) = app.tray_by_id("billow") else {
         return;
     };
@@ -3849,7 +3878,10 @@ fn refresh_tray(app: &AppHandle, snapshot: &ProfileSnapshot) {
     }
     drop(last);
     #[cfg(target_os = "macos")]
-    if !snapshot.connected || !SHOW_TRAY_SPEED.load(Ordering::Relaxed) {
+    if !macos_tray_speed_active(
+        SHOW_TRAY_SPEED.load(Ordering::Relaxed),
+        snapshot.connected,
+    ) {
         clear_macos_tray_title(app);
     }
 }
@@ -3884,6 +3916,7 @@ fn prepare_tray(app: &tauri::App) {
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     let handle = app.handle().clone();
     let snapshot = with_profile(&handle, |session| session.book.snapshot());
+    TRAY_CONNECTED.store(snapshot.connected, Ordering::Relaxed);
     let Ok(menu) = tray_menu(&handle, &snapshot) else {
         return;
     };
@@ -4166,19 +4199,21 @@ static SHOW_TRAY_SPEED: AtomicBool = AtomicBool::new(false);
 /// On-demand desktop controller stream policy (R10):
 /// - Visible main window: live traffic + memory watch.
 /// - Hidden or released (`release_ui_on_close`) window: stop memory watch and
-///   keep traffic watch only when traffic history or (macOS) menu bar live speed
-///   is enabled.
+///   keep traffic watch only when traffic history is enabled, or on macOS when
+///   menu bar live speed is enabled and Billow is actively connected.
 #[cfg(any(desktop, test))]
 fn desktop_metric_demand(
     window_visible: bool,
     traffic_history: bool,
     show_tray_speed: bool,
+    connected: bool,
     is_macos: bool,
 ) -> (Option<diagnostics::TrafficCadence>, bool) {
     if window_visible {
         (Some(diagnostics::TrafficCadence::Live), true)
     } else {
-        let traffic = (traffic_history || (is_macos && show_tray_speed))
+        let traffic = (traffic_history
+            || (is_macos && macos_tray_speed_active(show_tray_speed, connected)))
             .then_some(diagnostics::TrafficCadence::Live);
         (traffic, false)
     }
@@ -4214,6 +4249,7 @@ fn controller_metrics_requested() -> (Option<diagnostics::TrafficCadence>, bool)
             DESKTOP_WINDOW_VISIBLE.load(Ordering::Relaxed),
             TRAFFIC_HISTORY_ENABLED.load(Ordering::Relaxed),
             SHOW_TRAY_SPEED.load(Ordering::Relaxed),
+            TRAY_CONNECTED.load(Ordering::Relaxed),
             cfg!(target_os = "macos"),
         )
     }
@@ -5274,25 +5310,38 @@ mod tests {
     #[test]
     fn desktop_metric_demand_stops_streams_when_window_released_without_background_need() {
         use diagnostics::TrafficCadence;
+        // Guard helper: macOS tray speed requires BOTH setting enabled AND active connection.
+        assert!(!macos_tray_speed_active(false, false));
+        assert!(!macos_tray_speed_active(false, true));
+        assert!(!macos_tray_speed_active(true, false));
+        assert!(macos_tray_speed_active(true, true));
+
         // Visible window always requests live traffic + memory.
         assert_eq!(
-            desktop_metric_demand(true, false, false, false),
+            desktop_metric_demand(true, false, false, false, false),
             (Some(TrafficCadence::Live), true)
         );
         // Hidden or destroyed (release_ui_on_close) with no history and no tray speed -> stops both.
-        assert_eq!(desktop_metric_demand(false, false, false, true), (None, false));
-        assert_eq!(desktop_metric_demand(false, false, false, false), (None, false));
+        assert_eq!(desktop_metric_demand(false, false, false, true, true), (None, false));
+        assert_eq!(desktop_metric_demand(false, false, false, true, false), (None, false));
         // Traffic history enabled -> keeps traffic stream, pauses memory watch.
         assert_eq!(
-            desktop_metric_demand(false, true, false, false),
+            desktop_metric_demand(false, true, false, true, false),
             (Some(TrafficCadence::Live), false)
         );
-        // macOS show_tray_speed enabled -> keeps traffic stream on macOS only.
+        // macOS show_tray_speed enabled -> keeps traffic stream ONLY while connected on macOS.
         assert_eq!(
-            desktop_metric_demand(false, false, true, true),
+            desktop_metric_demand(false, false, true, true, true),
             (Some(TrafficCadence::Live), false)
         );
-        assert_eq!(desktop_metric_demand(false, false, true, false), (None, false));
+        assert_eq!(
+            desktop_metric_demand(false, false, true, false, true),
+            (None, false)
+        );
+        assert_eq!(
+            desktop_metric_demand(false, false, true, true, false),
+            (None, false)
+        );
     }
 
     #[test]
