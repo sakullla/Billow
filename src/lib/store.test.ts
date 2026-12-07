@@ -2,10 +2,21 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { effectScope } from 'vue'
 import App from '../App.vue'
-import { createDemoBackend } from './demo'
+import { createDemoBackend, encryptDemoBackupText } from './demo'
+import { applyLocale, t, tr } from './i18n'
 import { looksLikeCustomNodeInput } from './links'
+import { FAVORITE_NODES_STORAGE_KEY } from './proxyFilters'
+import { searchSettings } from './settings/catalog'
 import { createStore, type Store } from './store'
-import { CUSTOM_PROFILE_ID, LANDING_GROUP_NAME, emptySnapshot, type Snapshot, type TrafficHistoryView } from './types'
+import {
+  CUSTOM_PROFILE_ID,
+  LANDING_GROUP_NAME,
+  defaultSystemProxy,
+  emptySnapshot,
+  normalizeSnapshot,
+  type Snapshot,
+  type TrafficHistoryView,
+} from './types'
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -41,6 +52,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup.splice(0).forEach((stop) => stop())
+  localStorage.clear()
+  applyLocale('zh-CN')
   vi.restoreAllMocks()
   vi.useRealTimers()
 })
@@ -574,7 +587,7 @@ describe('store lifecycle', () => {
     store.app.value = {
       version: '0.1.33', platform: 'ios', autostart: false,
       close_to_tray: true, silent_start: false, release_ui_on_close: false,
-      auto_exit_ip: false, traffic_history: false, data_dir: null,
+      auto_exit_ip: false, traffic_history: false, show_tray_speed: false, data_dir: null,
     }
     vi.spyOn(backend, 'iosEngines').mockResolvedValue([
       { engine: 'mihomo', installed: true, connected: true, version: 'v1', engineVersion: null, lastError: null },
@@ -845,5 +858,340 @@ describe('custom nodes & chain proxy store + demo parity', () => {
     await rulesP
     expect(store.customNodes.value.rules).toHaveLength(2)
     expect(store.customNodes.value.rules[0]?.id).toBeTruthy()
+  })
+})
+
+describe('UX parity & polish store + demo contract (T7)', () => {
+  it('decouples manual exit IP lookup from autoExitIp and tracks stale state on switches', async () => {
+    const { backend, store } = setupLiveDemo(true)
+    await store.start()
+    await flushPromises()
+    const exitSpy = vi.spyOn(backend, 'exitIp')
+
+    expect(store.autoExitIp.value).toBe(false)
+    // Disconnected manual lookup never invokes backend.
+    expect(await store.queryExitIp({ manual: true })).toBeUndefined()
+    expect(exitSpy).not.toHaveBeenCalled()
+
+    // Connect: autoExitIp is false so no background lookup occurs.
+    const connecting = store.connect()
+    await vi.advanceTimersByTimeAsync(700)
+    await connecting
+    await flushPromises()
+    expect(store.connected.value).toBe(true)
+    expect(exitSpy).not.toHaveBeenCalled()
+
+    // Non-manual call stays gated on autoExitIp.
+    expect(await store.queryExitIp()).toBeUndefined()
+    expect(exitSpy).not.toHaveBeenCalled()
+
+    // Manual call succeeds while autoExitIp is false.
+    const manualLookup = store.queryExitIp({ manual: true })
+    await vi.advanceTimersByTimeAsync(400)
+    const info = await manualLookup
+    expect(info?.ip).toBe('203.0.113.42')
+    expect(store.exitIp.value?.ip).toBe('203.0.113.42')
+    expect(store.exitIpStale.value).toBe(false)
+    expect(exitSpy).toHaveBeenCalledTimes(1)
+
+    // Switching nodes marks stale without triggering an automatic re-query.
+    const switching = store.selectNode('节点选择', '日本 01')
+    await vi.advanceTimersByTimeAsync(200)
+    await switching
+    await flushPromises()
+    expect(store.exitIpStale.value).toBe(true)
+    expect(exitSpy).toHaveBeenCalledTimes(1)
+
+    // Manual refresh clears stale state and returns updated region.
+    const refreshLookup = store.queryExitIp({ manual: true })
+    await vi.advanceTimersByTimeAsync(400)
+    await refreshLookup
+    expect(store.exitIpStale.value).toBe(false)
+    expect(store.exitIp.value?.region).toBe('Japan')
+    expect(exitSpy).toHaveBeenCalledTimes(2)
+  })
+
+  it('persists reactive per-group favorite nodes across store instances', () => {
+    const { store } = setupLiveDemo(true)
+    expect(store.isFavoriteNode('节点选择', '香港 01')).toBe(false)
+    expect(store.toggleFavoriteNode('节点选择', '香港 01')).toBe(true)
+    expect(store.isFavoriteNode('节点选择', '香港 01')).toBe(true)
+    expect(store.groupFavorites('节点选择').has('香港 01')).toBe(true)
+    expect(localStorage.getItem(FAVORITE_NODES_STORAGE_KEY)).toContain('香港 01')
+
+    // Second store instance loads persisted favorites on creation.
+    const { store: reloaded } = setupLiveDemo(true)
+    expect(reloaded.isFavoriteNode('节点选择', '香港 01')).toBe(true)
+
+    expect(store.toggleFavoriteNode('节点选择', '香港 01')).toBe(false)
+    expect(store.isFavoriteNode('节点选择', '香港 01')).toBe(false)
+  })
+
+  it('stages clash:// install links with pending_name and confirms or cancels cleanly', async () => {
+    const { store } = setupLiveDemo(true)
+    await store.start()
+    await flushPromises()
+
+    const stageP = store.stageInstallLink(
+      'clash://install-config?url=https%3A%2F%2Fsub.example.org%2Fclash&name=My+Airport',
+    )
+    await vi.advanceTimersByTimeAsync(100)
+    await stageP
+    expect(store.snapshot.value.pending_url).toBe('https://sub.example.org/clash')
+    expect(store.snapshot.value.pending_name).toBe('My Airport')
+
+    const confirmP = store.confirmInstall()
+    await vi.advanceTimersByTimeAsync(200)
+    await confirmP
+    expect(store.snapshot.value.pending_url).toBeNull()
+    expect(store.snapshot.value.pending_name).toBeNull()
+    expect(store.snapshot.value.profiles.some((p) => p.name === 'My Airport' && p.source === 'https://sub.example.org/clash')).toBe(true)
+
+    // Invalid scheme is rejected without setting pending_url.
+    const badP = store.stageInstallLink('clash://install-config?url=javascript%3Aalert(1)')
+    await vi.advanceTimersByTimeAsync(100)
+    await badP
+    expect(store.snapshot.value.pending_url).toBeNull()
+    expect(store.snapshot.value.input_error).toBeTruthy()
+  })
+
+  it('hot-switches runtime log level offline and live, and persists show_tray_speed behavior', async () => {
+    const { store } = setupLiveDemo(true)
+    await store.start()
+    await flushPromises()
+
+    // Offline log level change saves without live application.
+    const offlineP = store.setRuntimeLogLevel('warning')
+    await vi.advanceTimersByTimeAsync(100)
+    const offline = await offlineP
+    expect(offline?.applied_live).toBe(false)
+    expect(store.snapshot.value.settings.log_level).toBe('warning')
+
+    // Connect and hot-switch to debug so gcKernel immediately succeeds.
+    const connP = store.connect()
+    await vi.advanceTimersByTimeAsync(700)
+    await connP
+    const liveP = store.setRuntimeLogLevel('debug')
+    await vi.advanceTimersByTimeAsync(100)
+    const live = await liveP
+    expect(live?.applied_live).toBe(true)
+    expect(store.snapshot.value.settings.log_level).toBe('debug')
+
+    const gcP = store.gcKernel()
+    await vi.advanceTimersByTimeAsync(120)
+    expect(await gcP).toBe(true)
+
+    // macOS tray speed preference roundtrips via setBehavior.
+    expect(store.showTraySpeed.value).toBe(false)
+    await store.setBehavior(true, false, false, true)
+    expect(store.showTraySpeed.value).toBe(true)
+    expect(store.app.value?.show_tray_speed).toBe(true)
+  })
+
+  it('tests custom nodes directly and exports share URI or YAML fallback', async () => {
+    const { store } = setupLiveDemo(true)
+    await store.start()
+    await flushPromises()
+
+    const imp = store.importCustomNodes(
+      'anytls://secret@anytls.example.com:443?sni=anytls.example.com#US-AnyTLS',
+    )
+    await vi.advanceTimersByTimeAsync(200)
+    const imported = await imp
+    const anytlsId = imported!.imported[0]!.id
+
+    const saveWg = store.saveCustomNode({
+      raw_yaml: 'name: WG-Node\ntype: wireguard\nserver: 198.51.100.2\nport: 51820\nip: 10.0.0.2/32',
+    })
+    await vi.advanceTimersByTimeAsync(200)
+    await saveWg
+    const wgId = store.customNodes.value.nodes.find((n) => n.name === 'WG-Node')!.id
+
+    // Disconnected test reports clear error.
+    expect(await store.testCustomNode(anytlsId)).toBeUndefined()
+    expect(store.lastRunError.value).toContain('连接')
+
+    // Share URI succeeds for AnyTLS and degrades cleanly for WireGuard.
+    const anytlsShare = await store.exportNodeShare(anytlsId)
+    expect(anytlsShare?.uri).toContain('anytls://')
+    expect(anytlsShare?.reason).toBeNull()
+    expect(anytlsShare?.yaml).toContain('anytls')
+
+    const wgShare = await store.exportNodeShare(wgId)
+    expect(wgShare?.uri).toBeNull()
+    expect(wgShare?.reason).toContain('wireguard')
+    expect(wgShare?.yaml).toContain('wireguard')
+
+    // Connected direct tests populate customNodeDelays.
+    const connP = store.connect()
+    await vi.advanceTimersByTimeAsync(700)
+    await connP
+
+    const oneP = store.testCustomNode(anytlsId)
+    await vi.advanceTimersByTimeAsync(200)
+    const one = await oneP
+    expect(one?.failed).toBe(false)
+    expect(typeof one?.delay_ms).toBe('number')
+    expect(store.customNodeDelays.value[anytlsId]?.delay_ms).toBe(one?.delay_ms)
+
+    const allP = store.testAllCustomNodes()
+    await vi.advanceTimersByTimeAsync(250)
+    const all = await allP
+    expect(all?.length).toBe(2)
+  })
+
+  it('supports encrypted backup v2 roundtrip locally and via WebDAV without leaking secrets or corrupting state', async () => {
+    const { backend, store } = setupLiveDemo(true)
+    await store.start()
+    await flushPromises()
+
+    await backend.setWebdav('https://dav.example.com/billow', 'me', 'pw')
+    const testP = backend.testWebdav()
+    await vi.advanceTimersByTimeAsync(200)
+    expect((await testP).available).toBe(true)
+
+    const uploadP = store.uploadBackup('s3cret-pass')
+    await vi.advanceTimersByTimeAsync(250)
+    const remoteName = await uploadP
+    expect(remoteName).toBeTruthy()
+
+    // Inspecting remote encrypted backup without passphrase shows metadata only, zero profiles.
+    const metaP = store.inspectRemoteBackup(remoteName!)
+    await vi.advanceTimersByTimeAsync(150)
+    const meta = await metaP
+    expect(meta.encrypted).toBe(true)
+    expect(meta.profiles).toEqual([])
+    expect(meta.device).toBe('demo')
+
+    // Wrong passphrase is rejected cleanly without altering current profiles.
+    const beforeNames = store.snapshot.value.profiles.map((p) => p.name)
+    const badInspectP = store.inspectRemoteBackup(remoteName!, 'wrong-pass')
+    const badInspectResult = badInspectP.catch((error: Error) => error)
+    await vi.advanceTimersByTimeAsync(150)
+    const badInspectErr = await badInspectResult
+    expect(badInspectErr).toBeInstanceOf(Error)
+    expect((badInspectErr as Error).message).toContain('口令不正确')
+
+    const badRestoreP = store.restoreRemoteBackup(remoteName!, 'wrong-pass')
+    await vi.advanceTimersByTimeAsync(200)
+    expect(await badRestoreP).toBeUndefined()
+    expect(store.lastRunError.value).toContain('口令不正确')
+    expect(store.snapshot.value.profiles.map((p) => p.name)).toEqual(beforeNames)
+
+    // Correct passphrase decrypts details and restores state.
+    const okMetaP = store.inspectRemoteBackup(remoteName!, 's3cret-pass')
+    await vi.advanceTimersByTimeAsync(150)
+    const okMeta = await okMetaP
+    expect(okMeta.encrypted).toBe(true)
+    expect(okMeta.profiles.length).toBeGreaterThan(0)
+
+    // Local encrypted backup text roundtrip & tamper detection.
+    const plainLocal = JSON.stringify({
+      format: 'billow-backup',
+      version: 1,
+      app_version: '0.2.0',
+      platform: 'desktop',
+      device: 'local-pc',
+      created_ms: 1_700_000_000_000,
+      profiles: {
+        next_id: 2,
+        active_id: 'p1',
+        profiles: [
+          {
+            id: 'p1',
+            name: 'Encrypted Local Sub',
+            kind: 'subscription',
+            source: 'https://secret-sub.example.com/token=xyz',
+            user_agent: '',
+            content: '',
+            override_text: '',
+          },
+        ],
+        settings: {},
+        tun_wanted: false,
+        excluded_packages: [],
+        included_packages: [],
+        app_mode: 'exclude',
+        chosen_mode: 'rule',
+      },
+      shell: { theme: 'dark', close_to_tray: true, silent_start: false, language: 'zh-CN' },
+    })
+    const encryptedLocal = encryptDemoBackupText(plainLocal, 'local-secret')
+    expect(encryptedLocal).not.toContain('secret-sub.example.com')
+    expect(encryptedLocal).not.toContain('Encrypted Local Sub')
+
+    const localMetaP = store.inspectBackupText(encryptedLocal)
+    await vi.advanceTimersByTimeAsync(100)
+    const localMeta = await localMetaP
+    expect(localMeta.encrypted).toBe(true)
+    expect(localMeta.profiles).toEqual([])
+
+    // Tampered payload is reported as damaged, distinct from wrong passphrase.
+    const parsedEnv = JSON.parse(encryptedLocal) as Record<string, unknown>
+    parsedEnv.payload = String(parsedEnv.payload).replace(
+      'BEGIN AGE ENCRYPTED FILE-----\n',
+      'BEGIN AGE ENCRYPTED FILE-----\nXXXX',
+    )
+    const tampered = JSON.stringify(parsedEnv)
+    const tamperP = store.inspectBackupText(tampered, 'local-secret').catch((error: Error) => error)
+    await vi.advanceTimersByTimeAsync(100)
+    expect(((await tamperP) as Error).message).toContain('已损坏')
+
+    // Valid local encrypted restore replaces profiles cleanly.
+    const restoreLocalP = store.restoreBackup(encryptedLocal, 'local-secret')
+    await vi.advanceTimersByTimeAsync(200)
+    await restoreLocalP
+    expect(store.snapshot.value.profiles.map((p) => p.name)).toEqual(['Encrypted Local Sub'])
+  })
+
+  it('checks and authorizes Linux TUN status, bounds DNS session history, and indexes new settings & i18n', async () => {
+    const linuxBackend = createDemoBackend({ os: 'linux', linuxTunReady: false, linuxPkexecAvailable: true })
+    const scope = effectScope()
+    const linuxStore = scope.run(() => createStore(linuxBackend))!
+    cleanup.push(() => { linuxStore.stop(); scope.stop() })
+    await linuxStore.start()
+    await flushPromises()
+
+    const beforeTun = await linuxStore.linuxTunStatus()
+    expect(beforeTun.supported).toBe(true)
+    expect(beforeTun.ready).toBe(false)
+    expect(beforeTun.sudo_command).toContain('setcap')
+
+    const authP = linuxStore.authorizeLinuxTun()
+    await vi.advanceTimersByTimeAsync(200)
+    const afterTun = await authP
+    expect(afterTun?.ready).toBe(true)
+
+    // Bounded DNS session history (max 20, deduped, newest first).
+    for (let i = 1; i <= 25; i += 1) {
+      linuxStore.recordDnsHistory(`host-${i}.example.com`, 'A')
+    }
+    linuxStore.recordDnsHistory('host-10.example.com', 'A')
+    expect(linuxStore.dnsQueryHistory.value).toHaveLength(20)
+    expect(linuxStore.dnsQueryHistory.value[0]?.name).toBe('host-10.example.com')
+    linuxStore.clearDnsHistory()
+    expect(linuxStore.dnsQueryHistory.value).toHaveLength(0)
+
+    // SystemProxySettings.guard defaults & normalization.
+    expect(defaultSystemProxy().guard).toBe(false)
+    expect(normalizeSnapshot({ settings: { system_proxy: { guard: true } } }).settings.system_proxy.guard).toBe(true)
+
+    // Settings catalog platform visibility for new entries.
+    const macCtx = { android: false, ios: false, windows: false, linux: false, mac: true }
+    const linuxCtx = { android: false, ios: false, windows: false, linux: true, mac: false }
+    expect(searchSettings('状态栏', macCtx).map((e) => e.id)).toContain('tray-speed')
+    expect(searchSettings('状态栏', linuxCtx).map((e) => e.id)).not.toContain('tray-speed')
+    expect(searchSettings('守卫', linuxCtx).map((e) => e.id)).toContain('proxy-guard')
+    expect(searchSettings('pkexec', linuxCtx).map((e) => e.id)).toContain('tun-linux-auth')
+    expect(searchSettings('pkexec', macCtx).map((e) => e.id)).not.toContain('tun-linux-auth')
+
+    // Bilingual i18n coverage for new keys and UI strings.
+    applyLocale('en')
+    expect(t('backup.encrypt.toggle')).toBe('Encrypt backup with passphrase')
+    expect(t('exitIp.detect')).toBe('Detect exit IP')
+    expect(t('customNodes.share.title')).toBe('Share custom node')
+    expect(tr('系统代理守卫')).toBe('System proxy guard')
+    expect(tr('状态栏显示实时速率')).toBe('Show live speed in menu bar')
+    expect(tr('Linux TUN 权限授权')).toBe('Linux TUN permissions')
   })
 })

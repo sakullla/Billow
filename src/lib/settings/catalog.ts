@@ -110,6 +110,8 @@ export interface SettingsEntry {
 }
 
 const windows = (ctx: PlatformContext) => ctx.windows
+const mac = (ctx: PlatformContext) => ctx.mac
+const linuxTakeover = (ctx: PlatformContext) => desktopTakeover(ctx) && ctx.linux
 
 export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   // 通用
@@ -122,9 +124,11 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   { id: 'silent-start', tab: 'general', title: () => tr('静默启动'), keywords: 'silent tray 托盘', when: desktop },
   { id: 'close-to-tray', tab: 'general', title: () => tr('关闭时最小化到托盘'), keywords: 'tray close minimize 托盘', when: desktop },
   { id: 'release-ui', tab: 'general', title: () => tr('关闭窗口时释放界面'), keywords: 'lightweight memory 轻量 内存', when: desktop },
+  { id: 'tray-speed', tab: 'general', title: () => tr('状态栏显示实时速率'), description: () => tr('连接后在 macOS 菜单栏显示简洁的实时下行与上行速率'), keywords: 'tray menu bar speed traffic macos 状态栏 菜单栏 速率 网速', when: mac },
   { id: 'custom-nodes', tab: 'general', title: () => tr('自建节点与落地'), description: () => tr('在配置页管理独立自建节点、链式代理与落地分流规则；关闭后隐藏入口并停止注入'), keywords: 'custom node chain landing 自建 节点 链式 落地 分流' },
   // 系统代理
   { id: 'system-proxy', tab: 'proxy', title: () => tr('启用系统代理'), keywords: 'system proxy 系统代理', when: desktopTakeover },
+  { id: 'proxy-guard', tab: 'proxy', title: () => tr('系统代理守卫'), description: () => tr('定期核查系统代理是否被外部修改并自动恢复'), keywords: 'system proxy guard protect restore 守卫 守护 保护 恢复', when: desktopTakeover },
   { id: 'proxy-mode', tab: 'proxy', title: () => tr('代理模式'), description: () => tr('手动或 PAC'), keywords: 'pac manual mode', when: desktopTakeover },
   { id: 'pac-script', tab: 'proxy', title: () => tr('PAC 脚本'), keywords: 'pac script', when: desktopTakeover },
   { id: 'proxy-host', tab: 'proxy', title: () => tr('代理主机'), keywords: 'host 127.0.0.1', when: desktopTakeover },
@@ -132,6 +136,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   { id: 'uwp', tab: 'proxy', title: () => tr('UWP 工具'), keywords: 'uwp loopback windows store 回环', when: windows },
   // TUN
   { id: 'tun', tab: 'tun', title: () => tr('启用 TUN'), keywords: 'tun vpn 虚拟网卡', when: desktopTakeover },
+  { id: 'tun-linux-auth', tab: 'tun', title: () => tr('Linux TUN 权限授权'), description: () => tr('检查 /dev/net/tun 与内核网络能力，支持图形授权或复制终端命令'), keywords: 'linux tun pkexec setcap getcap cap_net_admin 权限 授权 提权', when: linuxTakeover },
   { id: 'tun-stack', tab: 'tun', title: () => tr('协议栈'), keywords: 'stack gvisor system mixed mips', when: desktopTakeover },
   { id: 'tun-auto-route', tab: 'tun', title: () => tr('自动设置路由'), keywords: 'auto-route route 路由', when: desktopTakeover },
   { id: 'tun-strict-route', tab: 'tun', title: () => tr('严格路由'), keywords: 'strict-route dns leak 泄漏', when: desktopTakeover },
@@ -185,17 +190,17 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   // 内核
   { id: 'kernel-channel', tab: 'kernel', title: () => tr('更新渠道'), keywords: 'channel stable preview alpha 预览' },
   { id: 'kernel-update', tab: 'kernel', title: () => tr('检查更新'), keywords: 'kernel update mihomo 内核 更新' },
-  { id: 'log-level', tab: 'kernel', title: () => tr('日志级别'), keywords: 'log-level debug 日志' },
+  { id: 'log-level', tab: 'kernel', title: () => tr('日志级别'), keywords: 'log-level debug info warning error silent 日志 静默' },
   { id: 'effective-config', tab: 'kernel', title: () => tr('生效配置'), keywords: 'config yaml effective 配置' },
   { id: 'kernel-restart', tab: 'kernel', title: () => tr('重启内核'), keywords: 'restart 重启' },
   { id: 'kernel-gc', tab: 'kernel', title: () => tr('回收内存'), keywords: 'gc memory 内存' },
   { id: 'kernel-reset', tab: 'kernel', title: () => tr('全部跟随配置'), keywords: 'reset follow 恢复 覆盖' },
   // 通用（首页与统计）
-  { id: 'exit-ip', tab: 'general', title: () => tr('自动查询出口 IP'), keywords: 'exit ip 出口 ip.sb' },
-  { id: 'traffic-history', tab: 'general', title: () => tr('流量历史'), keywords: 'traffic history stats usage 流量 统计' },
+  { id: 'exit-ip', tab: 'general', title: () => tr('自动查询出口 IP'), description: () => tr('关闭时仍可在首页手动点击检测当前出口 IP'), keywords: 'exit ip manual 出口 手动 ip.sb ipinfo' },
+  { id: 'traffic-history', tab: 'general', title: () => tr('流量历史'), keywords: 'traffic history stats usage export csv json 流量 统计 导出' },
   // 备份与同步
-  { id: 'backup-file', tab: 'backup', title: () => tr('备份文件'), keywords: 'backup export import restore 备份 导出 导入 恢复' },
-  { id: 'webdav', tab: 'backup', title: () => 'WebDAV', keywords: 'webdav cloud sync 云端 同步' },
+  { id: 'backup-file', tab: 'backup', title: () => tr('备份文件'), keywords: 'backup export import restore encrypt passphrase password 备份 导出 导入 恢复 加密 口令' },
+  { id: 'webdav', tab: 'backup', title: () => 'WebDAV', keywords: 'webdav cloud sync encrypt passphrase 云端 同步 加密 口令' },
   // 关于
   { id: 'app-update', tab: 'about', title: () => tr('应用更新'), keywords: 'update version 更新 版本' },
   { id: 'about', tab: 'about', title: () => tr('关于 Billow'), keywords: 'about github license 版本' },

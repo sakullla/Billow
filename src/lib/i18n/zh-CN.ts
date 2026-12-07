@@ -102,6 +102,22 @@ export const ZH_CN = {
   'backup.confirm.cancel': '取消',
   'backup.confirm.restore': '覆盖并恢复',
   'backup.restored': '已恢复备份',
+  'backup.encrypt.toggle': '使用口令加密备份',
+  'backup.encrypt.hint': '使用 age scrypt 加密，仅本机使用口令加解密，不会保存口令',
+  'backup.encrypt.passphrase': '备份口令',
+  'backup.encrypt.passphrasePlaceholder': '输入用于加密的口令',
+  'backup.encrypt.confirm': '确认口令',
+  'backup.encrypt.confirmPlaceholder': '再次输入口令以确认',
+  'backup.encrypt.mismatch': '两次输入的口令不一致',
+  'backup.encrypt.required': '请输入备份口令',
+  'backup.encrypt.badge': '已加密',
+  'backup.encrypt.plainWarning': '当前未开启口令加密：云端将以明文保存订阅链接、配置与 age 私钥，建议开启加密后再上传',
+  'backup.encrypt.decryptTitle': '输入备份口令',
+  'backup.encrypt.decryptBody': '这份备份已加密，请输入导出或上传时设置的口令以解密查看并恢复。',
+  'backup.encrypt.decryptAction': '解密并继续',
+  'backup.encrypt.decrypting': '正在解密…',
+  'backup.encrypt.lockedDetail': '已加密备份：未输入口令前不显示包含的配置列表',
+  'backup.encrypt.unlock': '输入口令查看配置',
 
   // 全局快捷键 (R39)
   'settings.hotkey.title': '全局快捷键',
@@ -126,15 +142,20 @@ export const ZH_CN = {
   'hotkey.inWindow.save': '保存设置',
   'hotkey.inactive': '未生效：{reason}',
 
-  // 轻量模式 (R44)
+  // 轻量模式与托盘 (R44, R3)
   'settings.behavior.releaseUi': '关闭窗口时释放界面',
   'settings.behavior.releaseUiDetail': '关闭窗口后释放界面内存，托盘与后台任务照常运行',
+  'settings.behavior.traySpeed': '状态栏显示实时速率',
+  'settings.behavior.traySpeedDetail': '连接后在 macOS 菜单栏显示简洁的实时下行与上行速率，断开或空闲时自动收敛更新',
 
-  // 出口 IP (R40；不检测流媒体解锁 R47)
+  // 出口 IP (R40, R5；不检测流媒体解锁 R47)
   'settings.exitIp.auto': '自动查询出口 IP',
-  'settings.exitIp.detail': '连接或切换节点后在首页显示，经当前代理查询 ip.sb（备用 ipinfo.io）',
+  'settings.exitIp.detail': '连接或切换节点后自动在首页查询 ip.sb（备用 ipinfo.io）；关闭时仍可手动点击检测',
   'exitIp.title': '出口 IP',
   'exitIp.query': '查询出口 IP',
+  'exitIp.detect': '检测出口 IP',
+  'exitIp.onDemandHint': '点击检测当前代理出口 IP、地区与运营商，不会在后台自动请求',
+  'exitIp.retry': '重试',
   'exitIp.querying': '查询中…',
   'exitIp.refresh': '刷新',
   'exitIp.changed': '可能已变化',
@@ -151,6 +172,7 @@ export const ZH_CN = {
   'settings.traffic.detail': '按天、配置、代理组和节点统计用量，保留 {days} 天',
   'settings.traffic.record': '记录流量历史',
   'settings.traffic.open': '查看统计',
+  'settings.traffic.viewButton': '查看流量统计',
   'settings.traffic.retention': '只保留最近 {days} 天',
   'traffic.title': '流量统计',
   'traffic.subtitle': '按天汇总的上传与下载；关闭记录后仍可查看和清除',
@@ -187,6 +209,10 @@ export const ZH_CN = {
   'traffic.cleared': '已清除流量统计',
   'traffic.recordStarted': '已开始记录流量历史',
   'traffic.recordStopped': '已停止记录，已有记录保留',
+  'traffic.exportCsv': '导出 CSV',
+  'traffic.exportJson': '导出 JSON',
+  'traffic.exported': '已导出流量统计',
+  'traffic.viewStats': '流量统计',
 
   // 自建节点与链式代理 (R1–R7, R9)
   'customNodes.title': '自建节点与落地',
@@ -236,6 +262,22 @@ export const ZH_CN = {
   'customNodes.rules.addDomain': '添加域名',
   'customNodes.rules.targetGroup': '自建落地（默认）',
   'customNodes.rules.save': '保存规则',
+  'customNodes.test': '测速',
+  'customNodes.testAll': '全部测速',
+  'customNodes.testing': '测速中…',
+  'customNodes.timeout': '超时',
+  'customNodes.connectFirst': '请先连接代理后再测速',
+  'customNodes.share': '分享 / 导出',
+  'customNodes.share.title': '分享自建节点',
+  'customNodes.share.uri': '分享链接 (URI)',
+  'customNodes.share.copyUri': '复制链接',
+  'customNodes.share.uriCopied': '已复制节点分享链接',
+  'customNodes.share.copyYaml': '复制 YAML',
+  'customNodes.share.yamlCopied': '已复制节点 YAML',
+  'customNodes.share.qrHint': '使用另一台设备的 Billow 扫码即可导入此节点',
+  'customNodes.share.qrFailed': '二维码生成失败',
+  'customNodes.share.fallbackTitle': '无法导出为标准 URI',
+  'customNodes.share.fallbackHint': '可复制下方完整 YAML 配置用于备份或手动导入',
 } as const
 
 export type MessageKey = keyof typeof ZH_CN

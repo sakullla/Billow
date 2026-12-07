@@ -1950,4 +1950,150 @@ export const UI_EN: Record<string, string> = {
   '添加后会下载订阅内容，并读取流量与到期信息。': 'Downloads the subscription and reads its usage and expiry.',
   '选择 YAML 配置文件': 'Choose YAML config file',
   '支持 .yaml / .yml / .txt 文件': 'Supports .yaml / .yml / .txt files',
+
+  // R1–R10: clash://, QR import, tray speed, proxy guard, Linux TUN, exit IP, favorites/regions, custom node test/share, diagnostics, encrypted backup
+  '配置名称': 'Profile name',
+  '导入链接格式无效': 'Invalid install link format',
+  '导入链接缺少订阅地址': 'Install link is missing the subscription URL',
+  '不支持的导入链接类型': 'Unsupported install link action',
+  '导入链接必须包含唯一的订阅地址': 'Install link must include exactly one subscription URL',
+  '订阅地址必须以 http:// 或 https:// 开头': 'Subscription URL must start with http:// or https://',
+  '支持订阅链接、节点分享链接列表与 Clash / Mihomo YAML 文件；也可直接将配置文件拖入此处。':
+    'Supports subscription URLs, node share link lists, and Clash / Mihomo YAML files; you can also drop a config file here.',
+  '支持订阅链接（含 billow:// / clash://）、节点分享链接列表与 Clash / Mihomo YAML 文件':
+    'Supports subscription URLs (including billow:// / clash://), node share link lists, and Clash / Mihomo YAML files',
+
+  // R2: QR code import
+  '扫码导入': 'Scan QR code',
+  '相机扫码': 'Camera scan',
+  '从图片识别': 'Scan from image',
+  '从剪贴板识别二维码': 'Scan QR from clipboard',
+  '从图片或剪贴板识别二维码': 'Scan QR from image or clipboard',
+  '粘贴二维码截图': 'Paste QR screenshot',
+  '正在识别二维码…': 'Decoding QR code…',
+  '未获得相机权限，请在系统设置中允许访问相机，或改为从图片识别':
+    'Camera permission denied. Allow camera access in system settings or choose an image instead.',
+  '当前设备不支持相机扫码，请改为从图片识别':
+    'Camera scanning is unavailable on this device. Choose an image instead.',
+  '图片中未识别到二维码': 'No QR code found in the image',
+  '剪贴板中没有图片，也可直接按 Ctrl+V 粘贴截图':
+    'No image found in the clipboard; you can also press Ctrl+V to paste a screenshot',
+  '剪贴板中没有图片，也可直接按 ⌘V 粘贴截图':
+    'No image found in the clipboard; you can also press ⌘V to paste a screenshot',
+  '无法读取剪贴板图片，请直接粘贴截图或选择本地图片':
+    'Could not read clipboard image; paste a screenshot directly or pick a local image',
+  '图片体积超过限制，请选择更小的二维码图片':
+    'Image exceeds the size limit; choose a smaller QR image',
+  '二维码中的导入链接格式无效': 'The install link in the QR code is invalid',
+  '二维码内容不是受支持的订阅链接或节点分享链接':
+    'QR code content is not a supported subscription or node share link',
+  '二维码识别失败：{0}': 'Failed to decode QR code: {0}',
+
+  // R3: macOS menu bar speed
+  '状态栏显示实时速率': 'Show live speed in menu bar',
+  '连接后在 macOS 菜单栏显示简洁的实时下行与上行速率':
+    'Show compact live download and upload speed in the macOS menu bar while connected',
+  '连接后在状态栏显示实时速率，断开或空闲时自动收敛更新':
+    'Displays live speed in the status bar while connected and throttles when idle or disconnected',
+
+  // R4: System proxy guard & Linux TUN authorization
+  '系统代理守卫': 'System proxy guard',
+  '定期核查系统代理是否被外部修改并自动恢复':
+    'Periodically check whether the system proxy was modified externally and restore it automatically',
+  '仅在 Billow 主动开启系统代理时生效；手动关闭或断开后立即停止守护':
+    'Active only while Billow has system proxy enabled; stops immediately when turned off or disconnected',
+  'Linux TUN 权限授权': 'Linux TUN permissions',
+  '检查 /dev/net/tun 与内核网络能力，支持图形授权或复制终端命令':
+    'Check /dev/net/tun and kernel network capabilities, with graphical authorization or copyable terminal command',
+  '权限已就绪': 'Permissions ready',
+  '缺少网络权限': 'Missing network capabilities',
+  '图形授权': 'Authorize',
+  '正在授权…': 'Authorizing…',
+  '复制授权命令': 'Copy command',
+  '已复制授权命令': 'Authorization command copied',
+  'TUN 权限授权成功': 'TUN permissions granted',
+  '重新检测': 'Recheck',
+  '当前内核缺少网络权限，请授权后再启用 TUN':
+    'The active kernel lacks network capabilities; authorize it before enabling TUN',
+  '未找到 pkexec，请复制下方命令在终端中执行授权':
+    'pkexec was not found; copy the command below and run it in a terminal',
+  '当前平台不需要 Linux TUN 权限授权': 'Linux TUN authorization is not needed on this platform',
+  '/dev/net/tun 不可访问': '/dev/net/tun is not accessible',
+  '内核已具备 TUN 所需网络能力': 'Kernel has the required network capabilities for TUN',
+  '无法使用图形提权，请复制终端命令手动执行':
+    'Graphical elevation unavailable; copy and run the terminal command manually',
+
+  // R5: On-demand exit IP
+  '关闭时仍可在首页手动点击检测当前出口 IP':
+    'When off, you can still check the current exit IP manually on Home',
+
+  // R6: Node favorites, region chips & picker alignment
+  '香港': 'Hong Kong',
+  '台湾': 'Taiwan',
+  '日本': 'Japan',
+  '新加坡': 'Singapore',
+  '美国': 'United States',
+  '英国': 'United Kingdom',
+  '韩国': 'South Korea',
+  '德国': 'Germany',
+  '法国': 'France',
+  '加拿大': 'Canada',
+  '澳大利亚': 'Australia',
+  '俄罗斯': 'Russia',
+  '印度': 'India',
+  '荷兰': 'Netherlands',
+  '其他': 'Other',
+  '收藏节点': 'Favorite node',
+  '取消收藏': 'Unfavorite',
+  '已收藏': 'Favorited',
+  '仅看收藏': 'Favorites only',
+  '按地区筛选': 'Filter by region',
+  '全部地区': 'All regions',
+  '全部协议': 'All protocols',
+  '按名称': 'By name',
+  '按延迟': 'By delay',
+  '默认排序': 'Default order',
+  '清除筛选': 'Clear filters',
+  '一键清除筛选': 'Clear all filters',
+  '当前筛选条件没有匹配节点': 'No nodes match the current filters',
+  '已收藏节点将置顶显示': 'Favorited nodes stay pinned at the top',
+
+  // R7: Custom node direct test & share
+  '请先连接代理后再测速': 'Connect first before testing latency',
+  '未找到该自建节点': 'Custom node not found',
+  '节点已停用，启用后才能测速': 'Node is disabled; enable it to test latency',
+  '节点未注入当前运行配置，请检查叠加开关或前置节点配置':
+    'Node is not injected into the active runtime config; check overlay toggle or transit dialer',
+  '节点缺少有效的服务器或端口，请改为复制节点 YAML':
+    'Node is missing a valid server or port; copy the node YAML instead',
+
+  // R8: Connections aggregation, live log level, DNS history, traffic stats export
+  '明细': 'Details',
+  '按应用': 'By app',
+  '按域名': 'By domain',
+  '未知进程': 'Unknown process',
+  '连接数': 'Connections',
+  '实时速率': 'Live speed',
+  '总流量': 'Total traffic',
+  '点击切回明细并按此筛选': 'Click to filter details by this item',
+  '{0} 条连接': '{0} connections',
+  '内核日志级别': 'Kernel log level',
+  '内核日志级别已切换为 {0}': 'Kernel log level switched to {0}',
+  '已保存日志级别为 {0}，当前内核不支持热切换，将在下次重载或重启生效':
+    'Saved log level as {0}; live switching is unsupported by this kernel and will apply on next reload or restart',
+  '已保存日志级别为 {0}，连接后生效': 'Saved log level as {0}; will apply on next connect',
+  '不支持的日志级别': 'Unsupported log level',
+  '复制结果': 'Copy results',
+  '已复制 DNS 解析结果': 'DNS results copied',
+  '在规则页测试': 'Test in Rules',
+  '最近查询': 'Recent queries',
+  '清空历史': 'Clear history',
+  '流量统计': 'Traffic stats',
+  '导出 CSV': 'Export CSV',
+  '导出 JSON': 'Export JSON',
+
+  // R9: Passphrase-encrypted backups
+  '请输入备份口令后再加密': 'Enter a passphrase before encrypting the backup',
+  '这份备份已加密，请输入备份口令': 'This backup is encrypted; enter the backup passphrase',
+  '备份口令不正确，无法解密，请重新输入': 'Incorrect backup passphrase; check it and try again',
 }
