@@ -78,9 +78,9 @@ bounded queue and sockets carry a 60 s timeout/30 s keepalive. TCP and UDP
 round trips are verified against the locked `wireguard-go` device, including
 two peers selected by `allowed-ips` and a live/dead peer pair. OpenVPN is
 verified against 2.7.9 over both UDP and TCP framing, with `PUSH_REPLY`
-timers/DNS and `ping`/`ping-restart`; that server runs `--dev null`, so stack
-wiring and the local address are covered but payload delivery through a real
-tunnel is not claimed. Device/TUN ownership stays with the device layer. T20 translates EasyTier's locked LGPL-3.0-or-later source for the
+timers/DNS and `ping`/`ping-restart`; the default `--dev null` peer covers the
+control/key path, and an opt-in Docker peer runs a real `--dev tun0` server with
+TCP/UDP echo, verified end to end (see `tests/openvpn_docker.rs`). Device/TUN ownership stays with the device layer. T20 translates EasyTier's locked LGPL-3.0-or-later source for the
 cleartext host/discovery path: the real `DefaultHasher`-based
 `network_secret_digest`, peer-manager frame, `HandshakeRequest`,
 `PeerManagerHeader` and PingPong are implemented and verified against the
@@ -1272,7 +1272,7 @@ is silently reduced:
 
 | families | why not here | task / decision |
 | --- | --- | --- |
-| `wireguard`, `openvpn` (residual options) | the protocol halves are implemented (`src/outbound/wireguard.rs`, `src/outbound/openvpn.rs`) and TCP/UDP terminate in the shared smoltcp stack (`src/outbound/l3/`). AmneziaWG, mips/gVisor stack modes, stack DNS and endpoint refresh remain rejected by name; the OpenVPN datapath has no end-to-end server test (`--dev null` only) | **T16** transport; **T35** userspace TCP/UDP stack, multi-peer `allowed-ips` selection and both UDP consumers. WireGuard is verified end to end against the locked device; OpenVPN payload delivery is not claimed |
+| `wireguard`, `openvpn` (residual options) | the protocol halves are implemented (`src/outbound/wireguard.rs`, `src/outbound/openvpn.rs`) and TCP/UDP terminate in the shared smoltcp stack (`src/outbound/l3/`). AmneziaWG, stack DNS and endpoint refresh remain rejected by name; `ip-stack.mode`/congestion-controller names load and map to the in-tree smoltcp stack; the OpenVPN payload path is verified against an opt-in Docker `--dev tun0` peer | **T16** transport; **T35** userspace TCP/UDP stack, multi-peer `allowed-ips` selection and both UDP consumers. WireGuard is verified end to end against the locked device; OpenVPN payload delivery is not claimed |
 | `tailscale`, `zerotier` | the protocol/configuration adapters are implemented in `src/outbound/{tailscale,zerotier}.rs` and verified against controlled peers built from the locked Go modules; the tunnel's TCP/UDP socket layer needs the T6/T7 userspace IP stack and TUN device | **T19 partial**: control/DERP and identity/planet/VL1/VL2 are available to T6/T7/T22/T23; `dial()` names the device gap; registration-only Tailscale prefs and ZeroTier TCP fallback are rejected by name |
 | `easytier` | `src/outbound/easytier.rs` is an LGPL-3.0-or-later translation of the locked EasyTier source: cleartext host/discovery, Noise XX and secure-datagram AES-GCM/ChaCha20; the userspace IP stack/TUN and OSPF/route identity belong to T6/T7 | **T20 partial**: cleartext and secure handshakes/encrypted data verified against the pinned core; distribution must honor LGPL |
 
