@@ -2838,7 +2838,9 @@ pub(crate) async fn watch_traffic(
             }
             #[cfg(target_os = "macos")]
             {
-                crate::macos_tray_speed_sample(_sample.up, _sample.down);
+                if let Some((up, down)) = _sample.recent(Instant::now()) {
+                    crate::macos_tray_speed_sample(up, down);
+                }
             }
         },
         move |text| {
