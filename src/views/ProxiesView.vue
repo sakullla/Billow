@@ -1,4 +1,4 @@
-<script setup lang="ts">import { tr } from '../lib/i18n'
+<script setup lang="ts">import { locale, tr } from '../lib/i18n'
 
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ChainPath from '../components/ChainPath.vue'
@@ -10,6 +10,15 @@ import Icon from '../components/Icon.vue'
 import type { MenuItem } from '../components/Menu.vue'
 import Segmented from '../components/Segmented.vue'
 import { autoTypeLabel, canPickNode, compareText, delayText, delayTone, effectiveGroupDelay, formatRelative, groupStrategy, groupTypeLabel, isInfoNode, isSmartGroup, listedGroups, parseSubscriptionInfo, protocolLabel, resolveChain, splitNodePrefix, type SubscriptionInfo } from '../lib/format'
+import {
+  collectNodeRegions,
+  matchesNodeRegion,
+  nodeRegionLabel,
+  sortProxyNodes,
+  type NodeRegionCount,
+  type NodeRegionId,
+  type ProxyNodeSort,
+} from '../lib/proxyFilters'
 import { highlightTokens, matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore } from '../lib/store'
 import type { Mode, NodeGroup, NodeItem } from '../lib/types'
@@ -35,7 +44,7 @@ const modeListed = computed(() => {
 })
 const busyKeys = computed(() => Object.keys(store.busy).join('\0'))
 
-type Sort = 'default' | 'delay' | 'name'
+type Sort = ProxyNodeSort
 const SORTS: { id: Sort; label: string }[] = [
   { id: 'default', get label() { return tr('默认') } },
   { id: 'delay', get label() { return tr('延迟') } },
@@ -199,6 +208,9 @@ const NON_PROTOCOL_TYPES = new Set([
 const MAX_PROTOCOL_QUICK_FILTERS = 4
 
 const activeTag = ref<string | null>(null)
+const activeRegion = ref<NodeRegionId | null>(null)
+const favoritesOnly = ref(false)
+const regionRowLabel = computed(() => (locale.value === 'en' ? 'Region' : '地区'))
 
 function isUdpNode(node: NodeItem): boolean {
   return node.tags.some((tag) => tag.toUpperCase() === 'UDP')
@@ -206,6 +218,14 @@ function isUdpNode(node: NodeItem): boolean {
 
 function isChainedNode(node: NodeItem): boolean {
   return Boolean(node.dialer_proxy) || node.tags.some((tag) => tag === 'chained' || tag === '链式')
+}
+
+function isFilterableProxyNode(node: NodeItem): boolean {
+  return (
+    !groupNamesSet.value.has(node.name) &&
+    !BUILTIN_POLICIES.has(node.name.toUpperCase()) &&
+    !isInfoNode(node.name)
+  )
 }
 
 const quickFilters = computed<QuickFilter[]>(() => {
@@ -217,12 +237,7 @@ const quickFilters = computed<QuickFilter[]>(() => {
   for (const group of modeListed.value) {
     if (autoHidden(group)) continue
     for (const node of group.nodes) {
-      if (
-        groupNamesSet.value.has(node.name) ||
-        BUILTIN_POLICIES.has(node.name.toUpperCase()) ||
-        isInfoNode(node.name) ||
-        seen.has(node.name)
-      ) {
+      if (!isFilterableProxyNode(node) || seen.has(node.name)) {
         continue
       }
       seen.add(node.name)
@@ -248,14 +263,59 @@ const quickFilters = computed<QuickFilter[]>(() => {
   return chips
 })
 
+const regionFilters = computed<NodeRegionCount[]>(() => {
+  const names: string[] = []
+  for (const group of modeListed.value) {
+    if (autoHidden(group)) continue
+    for (const node of group.nodes) {
+      if (!isFilterableProxyNode(node)) continue
+      names.push(node.name)
+    }
+  }
+  return collectNodeRegions(names)
+})
+
+const favoriteCount = computed(() => {
+  const seen = new Set<string>()
+  for (const group of modeListed.value) {
+    if (autoHidden(group)) continue
+    const favs = store.groupFavorites(group.name)
+    if (favs.size === 0) continue
+    for (const node of group.nodes) {
+      if (favs.has(node.name)) seen.add(`${group.name}::${node.name}`)
+    }
+  }
+  return seen.size
+})
+
 watch(quickFilters, (chips) => {
   if (activeTag.value && !chips.some((chip) => chip.id === activeTag.value)) {
     activeTag.value = null
   }
 })
 
+watch(regionFilters, (regions) => {
+  if (activeRegion.value && !regions.some((region) => region.id === activeRegion.value)) {
+    activeRegion.value = null
+  }
+})
+
+watch(favoriteCount, (count) => {
+  if (count === 0 && favoritesOnly.value) {
+    favoritesOnly.value = false
+  }
+})
+
 function toggleQuickTag(id: string) {
   activeTag.value = activeTag.value === id ? null : id
+}
+
+function toggleRegionFilter(id: NodeRegionId) {
+  activeRegion.value = activeRegion.value === id ? null : id
+}
+
+function toggleNodeFavorite(groupName: string, nodeName: string) {
+  store.toggleFavoriteNode(groupName, nodeName)
 }
 
 function matchesQuickTag(node: NodeItem): boolean {
@@ -270,18 +330,31 @@ function matchesQuickTag(node: NodeItem): boolean {
   return true
 }
 
-const hasSearchOrTag = computed(() => Boolean(needle.value || activeTag.value))
+const hasSearchOrTag = computed(() =>
+  Boolean(needle.value || activeTag.value || activeRegion.value || (favoritesOnly.value && favoriteCount.value > 0)),
+)
 const hasActiveFilter = computed(() => Boolean(hasSearchOrTag.value || (hideFailed.value && failedNodeCount.value > 0)))
 const activeQuickFilter = computed(() =>
   activeTag.value ? (quickFilters.value.find((chip) => chip.id === activeTag.value) ?? null) : null,
 )
+const activeRegionFilter = computed(() =>
+  activeRegion.value ? (regionFilters.value.find((region) => region.id === activeRegion.value) ?? null) : null,
+)
 const totalVisibleGroups = computed(() => modeListed.value.filter((group) => !autoHidden(group)).length)
-const canToggleFilters = computed(() => quickFilters.value.length > 0 || totalVisibleGroups.value > 2)
+const canToggleFilters = computed(
+  () =>
+    quickFilters.value.length > 0 ||
+    regionFilters.value.length > 0 ||
+    favoriteCount.value > 0 ||
+    totalVisibleGroups.value > 2,
+)
 const drawerExpanded = computed(() => (props.compact ? optionsOpen.value : filtersOpen.value))
 
 function resetFilters() {
   query.value = ''
   activeTag.value = null
+  activeRegion.value = null
+  favoritesOnly.value = false
   hideFailed.value = false
 }
 
@@ -426,15 +499,15 @@ function dialerTargetLabel(node: NodeItem): string {
   return dp
 }
 
-function sorted(nodes: NodeItem[]): NodeItem[] {
-  if (sort.value === 'default') return nodes
-  const list = nodes.map((node, index) => ({ node, index }))
-  if (sort.value === 'name') list.sort((a, b) => compareText(a.node.name, b.node.name) || a.index - b.index)
-  if (sort.value === 'delay') {
-    const key = (node: NodeItem) => (node.failed ? 2e9 : node.delay_ms == null ? 1e9 : node.delay_ms)
-    list.sort((a, b) => key(a.node) - key(b.node) || a.index - b.index)
-  }
-  return list.map((item) => item.node)
+function sorted(groupName: string, nodes: NodeItem[]): NodeItem[] {
+  return sortProxyNodes(nodes, {
+    sort: sort.value,
+    favorites: store.groupFavorites(groupName),
+    getDelayState: (node) => {
+      const state = nodeState(node)
+      return { delay_ms: state.delay, failed: state.failed }
+    },
+  })
 }
 
 const groups = computed(() => {
@@ -445,12 +518,17 @@ const groups = computed(() => {
       let nodes = group.nodes
       if (needle.value) nodes = nodes.filter(matches)
       if (activeTag.value) nodes = nodes.filter(matchesQuickTag)
+      if (activeRegion.value) nodes = nodes.filter((node) => isFilterableProxyNode(node) && matchesNodeRegion(node.name, activeRegion.value))
+      if (favoritesOnly.value && favoriteCount.value > 0) {
+        const favs = store.groupFavorites(group.name)
+        nodes = nodes.filter((node) => favs.has(node.name))
+      }
       const beforeHideFailed = nodes.length
       if (hideFailed.value && failedNodeCount.value > 0) {
         nodes = nodes.filter((node) => node.selected || !nodeState(node).failed)
       }
       const hiddenFailedCount = beforeHideFailed - nodes.length
-      nodes = sorted(nodes)
+      nodes = sorted(group.name, nodes)
       // Quota/expiry pseudo-nodes leave the grid unless selected or searched for (R11).
       const info = needle.value ? [] : nodes.filter((node) => !node.selected && isInfoNode(node.name))
       if (info.length) nodes = nodes.filter((node) => !info.includes(node))
@@ -466,7 +544,7 @@ const groups = computed(() => {
       (group) =>
         !hasSearchOrTag.value ||
         group.nodes.length > 0 ||
-        (!activeTag.value && matchesTokens(group.name, queryTokens.value)),
+        (!activeTag.value && !activeRegion.value && !favoritesOnly.value && matchesTokens(group.name, queryTokens.value)),
     )
 })
 
@@ -641,6 +719,12 @@ function openNodeContextMenu(event: MouseEvent, group: NodeGroup, node: NodeItem
     disabled: !snap.value.kernel_running || testBusy,
     reason: !snap.value.kernel_running ? tr('未连接') : testBusy ? tr('测速中') : undefined,
   })
+  const favorited = store.isFavoriteNode(group.name, node.name)
+  items.push({
+    id: 'favorite',
+    label: favorited ? tr('取消收藏') : tr('收藏节点'),
+    icon: 'sparkles',
+  })
   items.push({
     id: 'copy',
     label: tr('复制节点名称'),
@@ -663,6 +747,7 @@ function onNodeContextSelect(item: MenuItem) {
   if (!target) return
   if (item.id === 'pick') pick(target.group, target.node)
   else if (item.id === 'test') void store.testNode(target.node.name)
+  else if (item.id === 'favorite') toggleNodeFavorite(target.group.name, target.node.name)
   else if (item.id === 'copy') copyNodeName(target.node)
   else if (item.id === 'open-auto') openAuto(target.node.name)
 }
@@ -775,6 +860,8 @@ async function locateActiveNode() {
   revealAuto(preferred)
   if (query.value) query.value = ''
   if (activeTag.value) activeTag.value = null
+  if (activeRegion.value) activeRegion.value = null
+  if (favoritesOnly.value) favoritesOnly.value = false
   if (!open.value.has(preferred.name)) {
     open.value = new Set([...open.value, preferred.name])
     persistOpen()
@@ -806,6 +893,8 @@ async function locate(name: string | null, behavior: ScrollBehavior = 'instant')
   // A search or quick tag could hide the group or its nodes; the deep link wins.
   if (query.value) query.value = ''
   if (activeTag.value) activeTag.value = null
+  if (activeRegion.value) activeRegion.value = null
+  if (favoritesOnly.value) favoritesOnly.value = false
   if (!open.value.has(name)) {
     open.value = new Set([...open.value, name])
     persistOpen()
@@ -1124,6 +1213,33 @@ onBeforeUnmount(() => {
         <Icon name="x" :size="12" />
       </button>
       <button
+        v-if="!drawerExpanded && activeRegionFilter"
+        type="button"
+        class="chip-btn active proxy-active-filter-pill"
+        :aria-label="tr('清除筛选：{0}', { 0: nodeRegionLabel(activeRegionFilter.id) })"
+        :title="tr('点击清除筛选')"
+        data-testid="active-region-filter-pill"
+        @click="activeRegion = null"
+      >
+        <span class="region-flag" aria-hidden="true">{{ activeRegionFilter.flag }}</span>
+        <span>{{ nodeRegionLabel(activeRegionFilter.id) }}</span>
+        <span class="proxy-quick-count mono">{{ activeRegionFilter.count }}</span>
+        <Icon name="x" :size="12" />
+      </button>
+      <button
+        v-if="!drawerExpanded && favoritesOnly && favoriteCount > 0"
+        type="button"
+        class="chip-btn active proxy-active-filter-pill"
+        :aria-label="tr('清除筛选：{0}', { 0: tr('仅看收藏') })"
+        :title="tr('点击清除筛选')"
+        data-testid="active-favorites-filter-pill"
+        @click="favoritesOnly = false"
+      >
+        <span>{{ tr('仅看收藏') }}</span>
+        <span class="proxy-quick-count mono">{{ favoriteCount }}</span>
+        <Icon name="x" :size="12" />
+      </button>
+      <button
         v-if="compact && !drawerExpanded && hideFailed && failedNodeCount > 0"
         type="button"
         class="chip-btn active proxy-active-filter-pill"
@@ -1233,13 +1349,13 @@ onBeforeUnmount(() => {
       </div>
 
       <div
-        v-if="drawerExpanded && (quickFilters.length || (compact && failedNodeCount > 0) || (groups.length > 2 && !hasSearchOrTag))"
+        v-if="drawerExpanded && (quickFilters.length || regionFilters.length || favoriteCount > 0 || (compact && failedNodeCount > 0) || (groups.length > 2 && !hasSearchOrTag))"
         id="proxy-filter-drawer"
         class="proxy-filter-drawer"
         data-testid="proxy-filter-drawer"
       >
         <div
-          v-if="quickFilters.length || (compact && failedNodeCount > 0)"
+          v-if="quickFilters.length || favoriteCount > 0 || (compact && failedNodeCount > 0)"
           class="proxy-quick-row"
         >
           <span v-if="!compact" class="drawer-row-label">{{ tr('标签') }}</span>
@@ -1260,6 +1376,21 @@ onBeforeUnmount(() => {
             >
               <span>{{ tr('隐藏超时') }}</span>
               <span class="proxy-quick-count mono">{{ failedNodeCount }}</span>
+            </button>
+            <button
+              v-if="favoriteCount > 0"
+              type="button"
+              class="chip-btn proxy-quick-chip proxy-fav-chip"
+              :class="{ active: favoritesOnly }"
+              :aria-pressed="favoritesOnly"
+              data-testid="quick-filter-favorites"
+              @click="favoritesOnly = !favoritesOnly"
+            >
+              <svg class="icon star-icon" width="12" height="12" viewBox="0 0 24 24" :fill="favoritesOnly ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m12 2.6 2.9 5.88 6.5.95-4.7 4.58 1.11 6.47L12 17.42 6.19 20.48 7.3 14.01 2.6 9.43l6.5-.95Z" />
+              </svg>
+              <span>{{ tr('仅看收藏') }}</span>
+              <span class="proxy-quick-count mono">{{ favoriteCount }}</span>
             </button>
             <button
               v-for="chip in quickFilters"
@@ -1287,6 +1418,52 @@ onBeforeUnmount(() => {
           </div>
           <button
             v-if="!compact"
+            type="button"
+            class="icon-btn sm drawer-close-btn"
+            :aria-label="tr('收起筛选与分组导航')"
+            :title="tr('收起筛选与分组导航')"
+            data-testid="close-proxy-filters"
+            @click="filtersOpen = false"
+          >
+            <Icon name="x" :size="14" />
+          </button>
+        </div>
+
+        <div v-if="regionFilters.length" class="proxy-quick-row proxy-region-row">
+          <span v-if="!compact" class="drawer-row-label">{{ regionRowLabel }}</span>
+          <div
+            class="proxy-quick-filters proxy-region-filters"
+            role="group"
+            :aria-label="tr('按地区筛选')"
+            data-testid="proxy-region-filters"
+          >
+            <button
+              v-for="region in regionFilters"
+              :key="region.id"
+              type="button"
+              class="chip-btn proxy-quick-chip proxy-region-chip"
+              :class="{ active: activeRegion === region.id }"
+              :aria-pressed="activeRegion === region.id"
+              :data-testid="`region-filter-${region.id}`"
+              @click="toggleRegionFilter(region.id)"
+            >
+              <span class="region-flag" aria-hidden="true">{{ region.flag }}</span>
+              <span>{{ nodeRegionLabel(region.id) }}</span>
+              <span class="proxy-quick-count mono">{{ region.count }}</span>
+            </button>
+            <button
+              v-if="hasActiveFilter && !quickFilters.length && favoriteCount === 0 && !(compact && failedNodeCount > 0)"
+              type="button"
+              class="btn ghost sm proxy-quick-reset"
+              data-testid="clear-proxy-quick-filters"
+              @click="resetFilters"
+            >
+              <Icon name="x" :size="13" />
+              {{ tr('重置筛选') }}
+            </button>
+          </div>
+          <button
+            v-if="!compact && !quickFilters.length && favoriteCount === 0"
             type="button"
             class="icon-btn sm drawer-close-btn"
             :aria-label="tr('收起筛选与分组导航')"
@@ -1329,7 +1506,7 @@ onBeforeUnmount(() => {
             </button>
           </nav>
           <button
-            v-if="!compact && !quickFilters.length"
+            v-if="!compact && !quickFilters.length && !regionFilters.length && favoriteCount === 0"
             type="button"
             class="icon-btn sm drawer-close-btn"
             :aria-label="tr('收起筛选与分组导航')"
@@ -1370,7 +1547,7 @@ onBeforeUnmount(() => {
       compact
       variant="no-match"
       :title="tr('没有匹配的节点')"
-      :description="tr('换一个关键词或关闭「隐藏超时」筛选。')"
+      :description="tr('换一个关键词或筛选条件，或清空当前筛选。')"
       data-testid="no-match"
     >
       <template #action>
@@ -1379,14 +1556,14 @@ onBeforeUnmount(() => {
           class="btn ghost sm"
           data-testid="reset-proxy-filters"
           @click="resetFilters"
-        >{{ (hideFailed || activeTag) && !needle ? tr('重置筛选') : tr('清空筛选') }}</button>
+        >{{ (hideFailed || activeTag || activeRegion || favoritesOnly) && !needle ? tr('重置筛选') : tr('清空筛选') }}</button>
       </template>
     </EmptyState>
 
     <section
       v-for="(group, index) in groups"
       :key="group.name"
-      v-memo="[group, autoNowKey, isOpen(group.name), view, needle, activeTag, store.focusGroup.value, locatedNodeKey, snap.kernel_running, store.testProgress.value, store.testResults.value, store.activeTest.value, store.pendingTests.value.size, groupTestedAt(group), busyKeys]"
+      v-memo="[group, autoNowKey, isOpen(group.name), view, needle, activeTag, activeRegion, favoritesOnly, store.favoriteNodes.value, store.focusGroup.value, locatedNodeKey, snap.kernel_running, store.testProgress.value, store.testResults.value, store.activeTest.value, store.pendingTests.value.size, groupTestedAt(group), busyKeys]"
       class="card group"
       :class="{ open: isOpen(group.name), located: store.focusGroup.value === group.name }"
       :data-group-card="group.name"
@@ -1539,6 +1716,7 @@ onBeforeUnmount(() => {
             class="node"
             :class="{
               selected: node.selected,
+              favorited: store.isFavoriteNode(group.name, node.name),
               locked: !canPickNode(group),
               located: locatedNodeKey === `${group.name}::${node.name}`,
               'failed-node': nodeState(node).failed,
@@ -1589,6 +1767,31 @@ onBeforeUnmount(() => {
                   :class="{ udp: tag === 'UDP', chained: tag === 'chained' }"
                 >{{ tag === 'chained' ? (node.dialer_proxy ? tr('链式 · {0}', { 0: node.dialer_proxy }) : tr('链式')) : tag }}</span>
               </span>
+            </button>
+            <button
+              type="button"
+              class="icon-btn xs node-fav"
+              :class="{ active: store.isFavoriteNode(group.name, node.name) }"
+              :aria-pressed="store.isFavoriteNode(group.name, node.name)"
+              :aria-label="store.isFavoriteNode(group.name, node.name) ? tr('取消收藏') : tr('收藏节点')"
+              :title="store.isFavoriteNode(group.name, node.name) ? tr('取消收藏') : tr('收藏节点')"
+              :data-testid="`fav-node-${node.name}`"
+              @click.stop="toggleNodeFavorite(group.name, node.name)"
+            >
+              <svg
+                class="icon star-icon"
+                width="13"
+                height="13"
+                viewBox="0 0 24 24"
+                :fill="store.isFavoriteNode(group.name, node.name) ? 'currentColor' : 'none'"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="m12 2.6 2.9 5.88 6.5.95-4.7 4.58 1.11 6.47L12 17.42 6.19 20.48 7.3 14.01 2.6 9.43l6.5-.95Z" />
+              </svg>
             </button>
             <button
               v-if="autoOf(node) && !autoOf(node)!.hidden"
@@ -1816,9 +2019,63 @@ onBeforeUnmount(() => {
   font-size: var(--text-xs);
 }
 
+.region-flag {
+  font-size: 13px;
+  line-height: 1;
+}
+
+.proxy-fav-chip.active .star-icon {
+  color: var(--fair-ink);
+}
+
+.node-fav {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  color: var(--text-3);
+  opacity: 0;
+  transition: color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
+}
+
+.node:hover .node-fav,
+.node:focus-within .node-fav,
+.node-fav.active {
+  opacity: 1;
+}
+
+.node-fav:hover {
+  color: var(--fair-ink);
+  background: var(--hover);
+}
+
+.node-fav.active {
+  color: var(--fair-ink);
+}
+
+.node-fav:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 1px;
+}
+
+@media (hover: none) {
+  .node-fav {
+    opacity: 0.48;
+  }
+  .node-fav.active {
+    opacity: 1;
+  }
+}
+
+:global(.nodes.dense .node-fav) {
+  width: 22px;
+  height: 22px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .proxy-quick-chip,
-  .proxy-quick-reset {
+  .proxy-quick-reset,
+  .node-fav {
     transition: none;
   }
 }

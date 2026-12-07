@@ -1,12 +1,18 @@
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { h, nextTick } from 'vue'
-import ProxyNodeGrid from './ProxyNodeGrid.vue'
+import { createDemoBackend } from '../lib/demo'
+import { FAVORITE_NODES_STORAGE_KEY } from '../lib/proxyFilters'
+import { createStore, STORE } from '../lib/store'
 import type { NodeItem } from '../lib/types'
+import ProxiesView from '../views/ProxiesView.vue'
+import ProxyNodeGrid from './ProxyNodeGrid.vue'
 
 const cleanups: (() => void)[] = []
 afterEach(() => {
   cleanups.splice(0).forEach((cleanup) => cleanup())
+  document.body.innerHTML = ''
+  localStorage.clear()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
@@ -137,5 +143,177 @@ describe('off-screen grids', () => {
     notify!([{ isIntersecting: true }])
     await nextTick()
     expect(wrapper.findAll('.node')).toHaveLength(40)
+  })
+
+  it('unparks immediately when filtering shrinks a parked grid to or below PARK_MIN', async () => {
+    vi.stubGlobal('IntersectionObserver', class {
+      observe() {}
+      disconnect() {}
+    })
+    const host = document.createElement('main')
+    host.className = 'main'
+    document.body.append(host)
+    Object.defineProperty(host, 'clientHeight', { value: 600 })
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      return (this === host ? { top: 0, bottom: 600, height: 600 } : { top: 3000, bottom: 3400, height: 400 }) as DOMRect
+    })
+    const nodes = Array.from({ length: 40 }, (_, i) => ({ name: `n${i}`, node_type: 'ss', tags: [], selected: false, delay_ms: null, failed: false }))
+    const wrapper = mount(ProxyNodeGrid, {
+      attachTo: host,
+      props: { nodes, dense: false },
+      slots: { default: ({ nodes }: { nodes: NodeItem[] }) => nodes.map((node) => h('div', { class: 'node', 'data-node': node.name })) },
+    })
+    cleanups.push(() => { wrapper.unmount(); host.remove() })
+    await nextTick()
+    expect(wrapper.find('[data-testid="node-grid-parked"]').exists()).toBe(true)
+
+    await wrapper.setProps({ nodes: nodes.slice(0, 3) })
+    await nextTick()
+    expect(wrapper.find('[data-testid="node-grid-parked"]').exists()).toBe(false)
+    expect(wrapper.findAll('.node')).toHaveLength(3)
+  })
+
+  it('reflects pinned favorite re-ordering immediately inside a windowed grid', async () => {
+    const { wrapper, nodes } = setup(120)
+    await nextTick()
+    expect(wrapper.findAll('.node')[0]!.attributes('data-node')).toBe('node 0')
+
+    const reordered = [nodes[119]!, ...nodes.slice(0, 119)]
+    await wrapper.setProps({ nodes: reordered })
+    await nextTick()
+    expect(wrapper.findAll('.node')[0]!.attributes('data-node')).toBe('node 119')
+  })
+})
+
+describe('ProxiesView favorites, region filter chips & live latency sort (R6)', () => {
+  async function mountProxies() {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      connected: true,
+      kernel_running: true,
+      node_catalog: [
+        {
+          name: '节点选择',
+          kind: 'manual',
+          group_type: 'select',
+          now: '🇭🇰 香港 01',
+          sort: 'default',
+          pinnable: false,
+          fixed: null,
+          hidden: false,
+          icon: null,
+          nodes: [
+            { name: '🇭🇰 香港 01', node_type: 'ss', tags: ['UDP'], selected: true, delay_ms: 180, failed: false },
+            { name: '🇯🇵 日本 01', node_type: 'vless', tags: ['UDP'], selected: false, delay_ms: 95, failed: false },
+            { name: '🇺🇸 美国 01', node_type: 'trojan', tags: [], selected: false, delay_ms: 220, failed: false },
+            { name: '🇸🇬 新加坡 01', node_type: 'vless', tags: ['UDP'], selected: false, delay_ms: null, failed: true },
+          ],
+        },
+        {
+          name: '流媒体',
+          kind: 'manual',
+          group_type: 'select',
+          now: '🇯🇵 日本 01',
+          sort: 'default',
+          pinnable: false,
+          fixed: null,
+          hidden: false,
+          icon: null,
+          nodes: [
+            { name: '🇭🇰 香港 01', node_type: 'ss', tags: ['UDP'], selected: false, delay_ms: 180, failed: false },
+            { name: '🇯🇵 日本 01', node_type: 'vless', tags: ['UDP'], selected: true, delay_ms: 95, failed: false },
+          ],
+        },
+      ],
+    }
+    const wrapper = mount(ProxiesView, {
+      attachTo: document.body,
+      global: { provide: { [STORE]: store } },
+    })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    await flushPromises()
+    return { wrapper, store }
+  }
+
+  function groupNodeOrder(wrapper: ReturnType<typeof mount>, groupName: string): string[] {
+    return wrapper
+      .findAll(`[data-group-card="${groupName}"] .node[data-node]`)
+      .map((el) => el.attributes('data-node') ?? '')
+  }
+
+  it('pins favorites per group via inline star and context menu, and sorts by live testResults latency', async () => {
+    const { wrapper, store } = await mountProxies()
+
+    expect(groupNodeOrder(wrapper, '节点选择')).toEqual(['🇭🇰 香港 01', '🇯🇵 日本 01', '🇺🇸 美国 01', '🇸🇬 新加坡 01'])
+
+    // Favorite US node in 节点选择 via inline star button -> pinned to top in 节点选择 only.
+    await wrapper.find('[data-group-card="节点选择"] [data-testid="fav-node-🇺🇸 美国 01"]').trigger('click')
+    await flushPromises()
+    expect(groupNodeOrder(wrapper, '节点选择')[0]).toBe('🇺🇸 美国 01')
+    expect(JSON.parse(localStorage.getItem(FAVORITE_NODES_STORAGE_KEY) ?? '{}')).toEqual({
+      节点选择: ['🇺🇸 美国 01'],
+    })
+
+    // Switch to delay sort -> favorite stays pinned first; remaining sort by live testResults latency.
+    await wrapper.find('[data-value="delay"]').trigger('click')
+    await flushPromises()
+    expect(groupNodeOrder(wrapper, '节点选择')).toEqual(['🇺🇸 美国 01', '🇯🇵 日本 01', '🇭🇰 香港 01', '🇸🇬 新加坡 01'])
+
+    // Live streamed testResults re-orders non-favorited nodes immediately without waiting for snapshot.
+    store.testResults.value = { '🇭🇰 香港 01': { delay: 25, failed: false } }
+    await flushPromises()
+    expect(groupNodeOrder(wrapper, '节点选择')).toEqual(['🇺🇸 美国 01', '🇭🇰 香港 01', '🇯🇵 日本 01', '🇸🇬 新加坡 01'])
+
+    // Unfavorite via desktop right-click ContextMenu.
+    await wrapper.find('[data-group-card="节点选择"] [data-node="🇺🇸 美国 01"]').trigger('contextmenu')
+    await flushPromises()
+    const favMenuItem = document.querySelector<HTMLElement>('[data-testid="context-menu"] [data-menu-item="favorite"]')
+    expect(favMenuItem?.textContent).toContain('取消收藏')
+    favMenuItem?.click()
+    await flushPromises()
+    expect(store.isFavoriteNode('节点选择', '🇺🇸 美国 01')).toBe(false)
+    expect(groupNodeOrder(wrapper, '节点选择')).toEqual(['🇭🇰 香港 01', '🇯🇵 日本 01', '🇺🇸 美国 01', '🇸🇬 新加坡 01'])
+  })
+
+  it('renders dynamic region filter chips, combines with protocol filter, and clears empty results in one click', async () => {
+    const { wrapper } = await mountProxies()
+
+    await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
+    await flushPromises()
+
+    const regionBar = wrapper.find('[data-testid="proxy-region-filters"]')
+    expect(regionBar.exists()).toBe(true)
+    expect(regionBar.find('[data-testid="region-filter-HK"]').exists()).toBe(true)
+    expect(regionBar.find('[data-testid="region-filter-JP"]').exists()).toBe(true)
+    expect(regionBar.find('[data-testid="region-filter-US"]').exists()).toBe(true)
+    expect(regionBar.find('[data-testid="region-filter-SG"]').exists()).toBe(true)
+    expect(regionBar.find('[data-testid="region-filter-DE"]').exists()).toBe(false)
+
+    // Select JP region -> both groups keep only JP nodes.
+    await regionBar.find('[data-testid="region-filter-JP"]').trigger('click')
+    await flushPromises()
+    expect(groupNodeOrder(wrapper, '节点选择')).toEqual(['🇯🇵 日本 01'])
+
+    // Collapse drawer -> removable inline active region pill appears in toolbar.
+    await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="active-region-filter-pill"]').exists()).toBe(true)
+
+    // Re-open drawer and combine JP region with Trojan protocol (only US is Trojan) -> empty state with one-click reset.
+    await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="quick-filter-proto:Trojan"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="no-match"]').exists()).toBe(true)
+
+    await wrapper.find('[data-testid="reset-proxy-filters"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="no-match"]').exists()).toBe(false)
+    expect(groupNodeOrder(wrapper, '节点选择')).toHaveLength(4)
   })
 })

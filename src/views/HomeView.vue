@@ -593,6 +593,17 @@ onBeforeUnmount(() => {
           </span>
           <div class="hero-pills-right">
             <button
+              type="button"
+              class="hero-stats-btn"
+              :title="t('settings.traffic.viewButton')"
+              :aria-label="t('settings.traffic.viewButton')"
+              data-testid="home-traffic-stats"
+              @click="store.openTrafficStats()"
+            >
+              <Icon name="activity" :size="13" />
+              <span>{{ t('traffic.viewStats') }}</span>
+            </button>
+            <button
               v-if="desktop && snap.mixed_port"
               type="button"
               class="hero-port-btn mono"
@@ -753,9 +764,9 @@ onBeforeUnmount(() => {
                 :collecting="store.trafficSamples.value < MIN_CHART_SAMPLES"
                 hide-legend
               >
-                <!-- History lives one click away from the live chart, but only once recording is on (R43). -->
-                <template v-if="store.app.value?.traffic_history" #head-end>
-                  <button type="button" class="chart-link" data-testid="open-traffic-stats" @click="store.openTrafficStats">
+                <!-- History lives one click away from the live chart, even before recording is turned on (R43, R8). -->
+                <template #head-end>
+                  <button type="button" class="chart-link" data-testid="open-traffic-stats" @click="store.openTrafficStats()">
                     {{ t('settings.traffic.open') }}<Icon name="chevron-right" :size="12" />
                   </button>
                 </template>
@@ -958,8 +969,16 @@ onBeforeUnmount(() => {
             <p v-else class="empty-line muted">{{ tr('还没有启用配置，去配置页选择一份') }}</p>
           </section>
 
-          <!-- Exit IP (R40): absent while auto-query is off, so nothing is requested. -->
-          <section v-if="store.autoExitIp.value" class="card exit-ip-card" :class="{ stale: store.exitIpStale.value }" data-testid="exit-ip-card">
+          <!-- Exit IP (R40, R5): always shown while connected (on-demand when auto-query is off), or when auto-query is enabled. -->
+          <section
+            v-if="snap.connected || store.autoExitIp.value"
+            class="card exit-ip-card"
+            :class="{
+              stale: store.exitIpStale.value,
+              'on-demand': snap.connected && !store.autoExitIp.value && !store.exitIp.value,
+            }"
+            data-testid="exit-ip-card"
+          >
             <header class="card-head">
               <h2>
                 {{ t('exitIp.title') }}
@@ -973,7 +992,7 @@ onBeforeUnmount(() => {
                 :disabled="!snap.connected || store.exitIpBusy.value"
                 :aria-busy="store.exitIpBusy.value || undefined"
                 data-testid="exit-ip-refresh"
-                @click="store.queryExitIp()"
+                @click="store.queryExitIp({ manual: true })"
               >
                 <span v-if="store.exitIpBusy.value" class="spinner xs" aria-hidden="true" />
                 <Icon v-else name="refresh" :size="14" />
@@ -1003,6 +1022,13 @@ onBeforeUnmount(() => {
             <p v-if="store.exitIp.value" class="muted small exit-ip-meta" data-testid="exit-ip-meta">
               {{ t('exitIp.meta', { service: store.exitIp.value.service, time: formatClock(store.exitIp.value.time_ms) }) }}
             </p>
+            <p
+              v-if="snap.connected && !store.exitIp.value && !store.autoExitIp.value"
+              class="muted small exit-ip-on-demand-hint"
+              data-testid="exit-ip-on-demand-hint"
+            >
+              {{ t('exitIp.onDemandHint') }}
+            </p>
             <p v-if="store.exitIpError.value" class="field-error small exit-ip-note" role="alert" data-testid="exit-ip-error">
               <Icon name="alert" :size="13" />{{ tr(store.exitIpError.value) }}
             </p>
@@ -1016,11 +1042,19 @@ onBeforeUnmount(() => {
               :disabled="!snap.connected || store.exitIpBusy.value"
               :aria-busy="store.exitIpBusy.value || undefined"
               data-testid="exit-ip-query"
-              @click="store.queryExitIp()"
+              @click="store.queryExitIp({ manual: true })"
             >
               <span v-if="store.exitIpBusy.value" class="spinner xs" aria-hidden="true" />
               <Icon v-else name="globe" :size="14" />
-              {{ store.exitIpBusy.value ? t('exitIp.querying') : t('exitIp.query') }}
+              {{
+                store.exitIpBusy.value
+                  ? t('exitIp.querying')
+                  : store.exitIpError.value
+                    ? t('exitIp.retry')
+                    : !store.autoExitIp.value
+                      ? t('exitIp.detect')
+                      : t('exitIp.query')
+              }}
             </button>
           </section>
         </div>
@@ -1294,6 +1328,52 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.hero-stats-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  flex: none;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  -webkit-tap-highlight-color: transparent;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+
+.hero-stats-btn .icon {
+  flex: none;
+  color: var(--text-3);
+}
+
+.hero-stats-btn:hover {
+  background: var(--hover);
+  border-color: var(--border-input);
+  color: var(--text);
+}
+
+.hero-stats-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+:global(.compact .hero-stats-btn) {
+  padding: 0 8px;
+}
+
+.exit-ip-card.on-demand .card-head {
+  margin-bottom: 6px;
+}
+
+.exit-ip-on-demand-hint {
+  margin: 0;
+  line-height: 1.45;
+}
+
 .exit-ip-result {
   margin-bottom: 0;
 }
