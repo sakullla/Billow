@@ -295,6 +295,17 @@ export function inTauri(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 }
 
+/**
+ * Normalize an optional backup write passphrase fail-closed (R9):
+ * `undefined`/`null` means plaintext v1, non-empty string means encrypted v2,
+ * and an explicit empty string `''` is rejected instead of silently downgrading to plaintext.
+ */
+export function normalizeBackupWritePassphrase(passphrase?: string | null): string | null {
+  if (passphrase === undefined || passphrase === null) return null
+  if (passphrase === '') throw new Error('请输入备份口令后再加密')
+  return passphrase
+}
+
 export function normalizeWebdav(raw: unknown): WebdavSettings {
   const value = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
   return {
@@ -586,8 +597,8 @@ function createTauriBackend(): Backend {
       await call('sync_tray').catch(() => undefined)
     },
 
-    exportBackup: (passphrase) =>
-      call<string>('export_backup', { passphrase: passphrase || null }),
+    exportBackup: async (passphrase) =>
+      call<string>('export_backup', { passphrase: normalizeBackupWritePassphrase(passphrase) }),
     inspectBackupText: async (text, passphrase) =>
       normalizeRemoteBackupDetail(
         await call<unknown>('inspect_backup_text', { text, passphrase: passphrase || null }),
@@ -605,8 +616,8 @@ function createTauriBackend(): Backend {
         error: typeof raw?.error === 'string' ? raw.error : null,
       }
     },
-    uploadBackup: (passphrase) =>
-      call<string>('upload_backup', { passphrase: passphrase || null }),
+    uploadBackup: async (passphrase) =>
+      call<string>('upload_backup', { passphrase: normalizeBackupWritePassphrase(passphrase) }),
     listRemoteBackups: async () => {
       const raw = await call<unknown>('list_remote_backups')
       return Array.isArray(raw) ? raw.map(normalizeRemoteBackup) : []

@@ -618,7 +618,7 @@ export function createStore(backend: Backend) {
       exitIpStale.value = signature !== exitIpSignature.value
       return result
     } catch (error) {
-      if (isCurrent(session) && (manual || autoExitIp.value)) {
+      if (isCurrent(session) && snapshot.value.connected && (manual || autoExitIp.value)) {
         exitIpError.value = error instanceof Error ? error.message : String(error)
       }
       return undefined
@@ -1168,6 +1168,7 @@ export function createStore(backend: Backend) {
     (connected, was) => {
       if (connected && !was && autoExitIp.value) void queryExitIp()
       if (!connected && was) {
+        exitIp.value = null
         exitIpStale.value = false
         exitIpError.value = null
       }
@@ -1977,12 +1978,20 @@ export function createStore(backend: Backend) {
         if (results.length > 0) {
           const ok = results.filter((item) => !item.failed && item.delay_ms != null).length
           const failed = results.length - ok
-          toast(
-            failed
-              ? tr('测速完成：{0} 个可用，{1} 个超时', { 0: ok, 1: failed })
-              : tr('测速完成：{0} 个节点全部可用', { 0: ok }),
-            'success',
-          )
+          const explicitError =
+            ok === 0 && results.every((item) => Boolean(item.error))
+              ? results.find((item) => item.error)?.error ?? null
+              : null
+          if (explicitError) {
+            toast(explicitError, 'info')
+          } else {
+            toast(
+              failed
+                ? tr('测速完成：{0} 个可用，{1} 个超时', { 0: ok, 1: failed })
+                : tr('测速完成：{0} 个节点全部可用', { 0: ok }),
+              'success',
+            )
+          }
         }
         return results
       } catch (error) {

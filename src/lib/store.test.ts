@@ -2,6 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { effectScope } from 'vue'
 import App from '../App.vue'
+import { createBackend, normalizeBackupWritePassphrase } from './backend'
 import { createDemoBackend, encryptDemoBackupText } from './demo'
 import { applyLocale, t, tr } from './i18n'
 import { looksLikeCustomNodeInput } from './links'
@@ -909,6 +910,46 @@ describe('UX parity & polish store + demo contract (T7)', () => {
     expect(store.exitIpStale.value).toBe(false)
     expect(store.exitIp.value?.region).toBe('Japan')
     expect(exitSpy).toHaveBeenCalledTimes(2)
+
+    // Disconnecting clears previous session's exit IP so reconnecting never displays a stale session as fresh.
+    const disconnecting = store.disconnect()
+    await vi.advanceTimersByTimeAsync(400)
+    await disconnecting
+    await flushPromises()
+    expect(store.connected.value).toBe(false)
+    expect(store.exitIp.value).toBeNull()
+    expect(store.exitIpStale.value).toBe(false)
+    expect(store.exitIpError.value).toBeNull()
+
+    const reconnecting = store.connect()
+    await vi.advanceTimersByTimeAsync(700)
+    await reconnecting
+    await flushPromises()
+    expect(store.connected.value).toBe(true)
+    expect(store.exitIp.value).toBeNull()
+    expect(exitSpy).toHaveBeenCalledTimes(2)
+
+    // A rejection from an in-flight manual query after disconnecting must not populate exitIpError.
+    let rejectInFlight!: (reason: Error) => void
+    exitSpy.mockReturnValueOnce(
+      new Promise((_, reject) => {
+        rejectInFlight = reject
+      }),
+    )
+    const inFlight = store.queryExitIp({ manual: true })
+    await flushPromises()
+    expect(store.exitIpBusy.value).toBe(true)
+    const disc2 = store.disconnect()
+    await vi.advanceTimersByTimeAsync(400)
+    await disc2
+    await flushPromises()
+    rejectInFlight(new Error('网络中断'))
+    await inFlight
+    await flushPromises()
+    expect(store.connected.value).toBe(false)
+    expect(store.exitIpBusy.value).toBe(false)
+    expect(store.exitIp.value).toBeNull()
+    expect(store.exitIpError.value).toBeNull()
   })
 
   it('persists reactive per-group favorite nodes across store instances', () => {
@@ -1038,6 +1079,20 @@ describe('UX parity & polish store + demo contract (T7)', () => {
     await vi.advanceTimersByTimeAsync(250)
     const all = await allP
     expect(all?.length).toBe(2)
+
+    // When overlay is disabled so no custom node is injected, testAllCustomNodes toasts the explicit reason as info (not green timeout summary).
+    const offOverlayP = store.setCustomNodesOverlay(false)
+    await vi.advanceTimersByTimeAsync(120)
+    await offOverlayP
+    store.toasts.value = []
+    const blockedAllP = store.testAllCustomNodes()
+    await vi.advanceTimersByTimeAsync(250)
+    const blockedAll = await blockedAllP
+    expect(blockedAll?.every((item) => item.failed && Boolean(item.error))).toBe(true)
+    expect(store.toasts.value).toHaveLength(1)
+    expect(store.toasts.value[0]?.tone).toBe('info')
+    expect(store.toasts.value[0]?.text).toContain('未注入')
+    expect(store.toasts.value[0]?.text).not.toContain('超时')
   })
 
   it('supports encrypted backup v2 roundtrip locally and via WebDAV without leaking secrets or corrupting state', async () => {
@@ -1142,6 +1197,31 @@ describe('UX parity & polish store + demo contract (T7)', () => {
     await vi.advanceTimersByTimeAsync(200)
     await restoreLocalP
     expect(store.snapshot.value.profiles.map((p) => p.name)).toEqual(['Encrypted Local Sub'])
+
+    // Empty-string passphrase fails closed instead of silently downgrading to plaintext on both Tauri and Demo backends.
+    expect(normalizeBackupWritePassphrase(undefined)).toBeNull()
+    expect(normalizeBackupWritePassphrase(null)).toBeNull()
+    expect(normalizeBackupWritePassphrase('secret')).toBe('secret')
+    expect(() => normalizeBackupWritePassphrase('')).toThrow('口令')
+
+    await expect(backend.exportBackup('')).rejects.toThrow('口令')
+    await expect(backend.uploadBackup('')).rejects.toThrow('口令')
+
+    const hadTauri = '__TAURI_INTERNALS__' in window
+    const prevTauri = (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {}
+    try {
+      const tauriBackend = createBackend()
+      expect(tauriBackend.live).toBe(true)
+      await expect(tauriBackend.exportBackup('')).rejects.toThrow('口令')
+      await expect(tauriBackend.uploadBackup('')).rejects.toThrow('口令')
+    } finally {
+      if (hadTauri) {
+        ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = prevTauri
+      } else {
+        delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+      }
+    }
   })
 
   it('checks and authorizes Linux TUN status, bounds DNS session history, and indexes new settings & i18n', async () => {
