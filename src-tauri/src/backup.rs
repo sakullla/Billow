@@ -21,6 +21,14 @@ use crate::shell::{ShellBackup, ShellState};
 
 pub const FORMAT: &str = "billow-backup";
 pub const VERSION: u32 = 1;
+pub const ENCRYPTED_VERSION: u32 = 2;
+pub const CIPHER: &str = "age-scrypt-v1";
+/// Scrypt work factor (`N = 2^15`, ~32 MiB peak memory) so mobile and
+/// low-memory devices can encrypt and decrypt safely without 256 MiB spikes.
+pub const SCRYPT_WORK_FACTOR: u8 = 15;
+/// Upper bound accepted when decrypting a v2 backup (~256 MiB peak memory),
+/// compatible with standard age passphrase files while blocking DoS inputs.
+const SCRYPT_MAX_WORK_FACTOR: u8 = 18;
 /// Remote folder inside the user's WebDAV space; created on demand.
 pub const REMOTE_DIR: &str = "billow";
 /// Refuse a listing or download larger than this; a real backup stays far below.
@@ -41,6 +49,30 @@ pub struct BackupFile {
     pub created_ms: u64,
     pub profiles: ProfileBackup,
     pub shell: ShellBackup,
+}
+
+/// Version 2 encrypted backup envelope. Non-sensitive metadata stays readable
+/// at the outer layer so WebDAV inspection does not require the passphrase,
+/// while the serialized `BackupFile` lives inside an ASCII-armored `age`
+/// scrypt ciphertext in `payload`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncryptedBackupEnvelope {
+    pub format: String,
+    pub version: u32,
+    pub encrypted: bool,
+    pub cipher: String,
+    pub app_version: String,
+    pub platform: String,
+    #[serde(default)]
+    pub device: String,
+    #[serde(default)]
+    pub created_ms: u64,
+    pub payload: String,
+}
+
+enum ParsedEnvelope {
+    Plain(BackupFile),
+    Encrypted(EncryptedBackupEnvelope),
 }
 
 /// Build the document from live state.
@@ -68,10 +100,126 @@ pub fn to_text(file: &BackupFile) -> Result<String, String> {
     serde_json::to_string_pretty(file).map_err(|_| i18n::tr(Key::BackupExportFailed).to_string())
 }
 
-/// Read and validate a backup. Every rejection happens before any state
-/// changes. The backup schema version controls compatibility; the exporting
-/// app version is metadata.
-pub fn parse(text: &str) -> Result<BackupFile, String> {
+/// Encrypt a backup into a version 2 JSON envelope using `age` scrypt with
+/// `SCRYPT_WORK_FACTOR` (15, ~32 MiB peak memory). Outer metadata stays
+/// readable without exposing subscription URLs, configs, or age keys.
+pub fn to_encrypted_text(file: &BackupFile, passphrase: &str) -> Result<String, String> {
+    if passphrase.is_empty() {
+        return Err(empty_passphrase_error());
+    }
+    let plaintext =
+        serde_json::to_vec(file).map_err(|_| i18n::tr(Key::BackupExportFailed).to_string())?;
+    let payload = encrypt_payload(&plaintext, passphrase)?;
+    let envelope = EncryptedBackupEnvelope {
+        format: FORMAT.to_string(),
+        version: ENCRYPTED_VERSION,
+        encrypted: true,
+        cipher: CIPHER.to_string(),
+        app_version: file.app_version.clone(),
+        platform: file.platform.clone(),
+        device: file.device.clone(),
+        created_ms: file.created_ms,
+        payload,
+    };
+    serde_json::to_string_pretty(&envelope)
+        .map_err(|_| i18n::tr(Key::BackupExportFailed).to_string())
+}
+
+/// Serialize a backup as v1 plaintext when `passphrase` is `None` or empty, or
+/// as a v2 encrypted JSON envelope when a non-empty passphrase is provided.
+pub fn to_text_with_passphrase(
+    file: &BackupFile,
+    passphrase: Option<&str>,
+) -> Result<String, String> {
+    match passphrase.filter(|secret| !secret.is_empty()) {
+        Some(secret) => to_encrypted_text(file, secret),
+        None => to_text(file),
+    }
+}
+
+fn encrypt_payload(plaintext: &[u8], passphrase: &str) -> Result<String, String> {
+    let mut recipient = age::scrypt::Recipient::new(age::secrecy::SecretString::from(
+        passphrase.to_owned(),
+    ));
+    recipient.set_work_factor(SCRYPT_WORK_FACTOR);
+    let encryptor =
+        age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
+            .map_err(|_| i18n::tr(Key::BackupExportFailed).to_string())?;
+    let mut armored_bytes = Vec::new();
+    {
+        let armor = age::armor::ArmoredWriter::wrap_output(
+            &mut armored_bytes,
+            age::armor::Format::AsciiArmor,
+        )
+        .map_err(|_| i18n::tr(Key::BackupExportFailed).to_string())?;
+        let mut writer = encryptor
+            .wrap_output(armor)
+            .map_err(|_| i18n::tr(Key::BackupExportFailed).to_string())?;
+        writer
+            .write_all(plaintext)
+            .map_err(|_| i18n::tr(Key::BackupExportFailed).to_string())?;
+        writer
+            .finish()
+            .map_err(|_| i18n::tr(Key::BackupExportFailed).to_string())?
+            .finish()
+            .map_err(|_| i18n::tr(Key::BackupExportFailed).to_string())?;
+    }
+    String::from_utf8(armored_bytes).map_err(|_| i18n::tr(Key::BackupExportFailed).to_string())
+}
+
+fn normalize_armored(armored: &str) -> Result<String, String> {
+    let trimmed = armored.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Err(i18n::tr(Key::BackupDamaged).to_string());
+    }
+    let mut normalized = trimmed.replace("\r\n", "\n");
+    if !normalized.ends_with('\n') {
+        normalized.push('\n');
+    }
+    Ok(normalized)
+}
+
+fn open_scrypt_decryptor(
+    normalized: &[u8],
+) -> Result<age::Decryptor<age::armor::ArmoredReader<std::io::BufReader<&[u8]>>>, String> {
+    let reader = age::armor::ArmoredReader::new(normalized);
+    let decryptor =
+        age::Decryptor::new(reader).map_err(|_| i18n::tr(Key::BackupDamaged).to_string())?;
+    if !decryptor.is_scrypt() {
+        return Err(i18n::tr(Key::BackupDamaged).to_string());
+    }
+    Ok(decryptor)
+}
+
+fn decrypt_payload(armored: &str, passphrase: &str) -> Result<Vec<u8>, String> {
+    if passphrase.is_empty() {
+        return Err(passphrase_required_error());
+    }
+    let normalized = normalize_armored(armored)?;
+    let decryptor = open_scrypt_decryptor(normalized.as_bytes())?;
+    let mut identity =
+        age::scrypt::Identity::new(age::secrecy::SecretString::from(passphrase.to_owned()));
+    identity.set_max_work_factor(SCRYPT_MAX_WORK_FACTOR);
+    let mut stream = decryptor
+        .decrypt(std::iter::once(&identity as &dyn age::Identity))
+        .map_err(|error| match error {
+            age::DecryptError::DecryptionFailed | age::DecryptError::NoMatchingKeys => {
+                wrong_passphrase_error()
+            }
+            _ => i18n::tr(Key::BackupDamaged).to_string(),
+        })?;
+    let mut plain = Vec::new();
+    (&mut stream)
+        .take(MAX_BODY + 1)
+        .read_to_end(&mut plain)
+        .map_err(|_| i18n::tr(Key::BackupDamaged).to_string())?;
+    if plain.len() as u64 > MAX_BODY {
+        return Err(i18n::tr(Key::BackupDamaged).to_string());
+    }
+    Ok(plain)
+}
+
+fn parse_envelope(text: &str) -> Result<ParsedEnvelope, String> {
     let value: serde_json::Value =
         serde_json::from_str(text).map_err(|_| i18n::tr(Key::BackupUnknown))?;
     let Some(object) = value.as_object() else {
@@ -85,7 +233,7 @@ pub fn parse(text: &str) -> Result<BackupFile, String> {
         .get("app_version")
         .and_then(|version| version.as_str())
         .unwrap_or_default();
-    if version > u64::from(VERSION) {
+    if version > u64::from(ENCRYPTED_VERSION) {
         let reported = if app_version.is_empty() {
             version.to_string()
         } else {
@@ -93,26 +241,122 @@ pub fn parse(text: &str) -> Result<BackupFile, String> {
         };
         return Err(newer_version(&reported));
     }
-    if version < u64::from(VERSION) {
+    if version == u64::from(VERSION) {
+        let file = serde_json::from_value::<BackupFile>(value)
+            .map_err(|_| i18n::tr(Key::BackupDamaged).to_string())?;
+        return Ok(ParsedEnvelope::Plain(file));
+    }
+    if version == u64::from(ENCRYPTED_VERSION) {
+        let envelope = serde_json::from_value::<EncryptedBackupEnvelope>(value)
+            .map_err(|_| i18n::tr(Key::BackupDamaged).to_string())?;
+        if !envelope.encrypted || envelope.cipher != CIPHER {
+            return Err(i18n::tr(Key::BackupDamaged).to_string());
+        }
+        let normalized = normalize_armored(&envelope.payload)?;
+        let _ = open_scrypt_decryptor(normalized.as_bytes())?;
+        return Ok(ParsedEnvelope::Encrypted(envelope));
+    }
+    Err(i18n::tr(Key::BackupDamaged).to_string())
+}
+
+fn decrypt_envelope(
+    envelope: &EncryptedBackupEnvelope,
+    passphrase: &str,
+) -> Result<BackupFile, String> {
+    let plain = decrypt_payload(&envelope.payload, passphrase)?;
+    let inner_text =
+        String::from_utf8(plain).map_err(|_| i18n::tr(Key::BackupDamaged).to_string())?;
+    let inner_value: serde_json::Value =
+        serde_json::from_str(&inner_text).map_err(|_| i18n::tr(Key::BackupDamaged).to_string())?;
+    let Some(object) = inner_value.as_object() else {
+        return Err(i18n::tr(Key::BackupDamaged).to_string());
+    };
+    if object.get("format").and_then(|format| format.as_str()) != Some(FORMAT)
+        || object.get("version").and_then(|version| version.as_u64()) != Some(u64::from(VERSION))
+    {
         return Err(i18n::tr(Key::BackupDamaged).to_string());
     }
-    serde_json::from_value::<BackupFile>(value).map_err(|_| i18n::tr(Key::BackupDamaged).to_string())
+    serde_json::from_value::<BackupFile>(inner_value)
+        .map_err(|_| i18n::tr(Key::BackupDamaged).to_string())
+}
+
+/// Check whether a valid backup text is a passphrase-encrypted v2 envelope.
+#[allow(dead_code)]
+pub fn is_encrypted(text: &str) -> Result<bool, String> {
+    Ok(matches!(parse_envelope(text)?, ParsedEnvelope::Encrypted(_)))
+}
+
+/// Read and validate a backup. Every rejection happens before any state
+/// changes. The backup schema version controls compatibility; the exporting
+/// app version is metadata.
+pub fn parse(text: &str) -> Result<BackupFile, String> {
+    parse_with_passphrase(text, None)
+}
+
+/// Read and validate either a v1 plaintext backup or a v2 passphrase-encrypted
+/// backup. Rejects encrypted backups without a passphrase, distinguishes wrong
+/// passphrases from tampered or malformed files, and keeps v1 100% compatible.
+pub fn parse_with_passphrase(
+    text: &str,
+    passphrase: Option<&str>,
+) -> Result<BackupFile, String> {
+    match parse_envelope(text)? {
+        ParsedEnvelope::Plain(file) => Ok(file),
+        ParsedEnvelope::Encrypted(envelope) => {
+            let secret = passphrase
+                .filter(|value| !value.is_empty())
+                .ok_or_else(passphrase_required_error)?;
+            decrypt_envelope(&envelope, secret)
+        }
+    }
 }
 
 fn newer_version(version: &str) -> String {
     i18n::tr_args(Key::BackupNewer, &[("version", version)])
 }
 
+fn empty_passphrase_error() -> String {
+    match i18n::locale() {
+        i18n::Locale::En => "Enter a passphrase before encrypting the backup".to_string(),
+        i18n::Locale::ZhCn => "请输入备份口令后再加密".to_string(),
+    }
+}
+
+fn passphrase_required_error() -> String {
+    match i18n::locale() {
+        i18n::Locale::En => "This backup is encrypted; enter the backup passphrase".to_string(),
+        i18n::Locale::ZhCn => "这份备份已加密，请输入备份口令".to_string(),
+    }
+}
+
+fn wrong_passphrase_error() -> String {
+    match i18n::locale() {
+        i18n::Locale::En => "Incorrect backup passphrase; check it and try again".to_string(),
+        i18n::Locale::ZhCn => "备份口令不正确，无法解密，请重新输入".to_string(),
+    }
+}
+
 /// Write a backup next to the other exports and return its full path.
 pub fn export(directory: &Path, file: &BackupFile, now_ms: u64) -> Result<PathBuf, String> {
+    export_with_passphrase(directory, file, now_ms, None)
+}
+
+/// Write a v1 plaintext or v2 passphrase-encrypted backup next to the other
+/// exports and return its full path.
+pub fn export_with_passphrase(
+    directory: &Path,
+    file: &BackupFile,
+    now_ms: u64,
+    passphrase: Option<&str>,
+) -> Result<PathBuf, String> {
+    let text = to_text_with_passphrase(file, passphrase)?;
     let write_error = |_| i18n::tr(Key::BackupExportFailed).to_string();
     fs::create_dir_all(directory).map_err(write_error)?;
     let path = directory.join(local_file_name(now_ms));
     let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(write_error)?;
     {
         let mut writer = BufWriter::new(temporary.as_file_mut());
-        serde_json::to_writer_pretty(&mut writer, file)
-            .map_err(|_| i18n::tr(Key::BackupExportFailed).to_string())?;
+        writer.write_all(text.as_bytes()).map_err(write_error)?;
         writer.flush().map_err(write_error)?;
     }
     temporary.persist(&path).map_err(|err| write_error(err.error))?;
@@ -482,6 +726,7 @@ pub struct BackupProfileSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BackupDetail {
     pub name: String,
+    pub encrypted: bool,
     pub app_version: String,
     pub platform: String,
     pub device: String,
@@ -491,18 +736,16 @@ pub struct BackupDetail {
     pub profiles: Vec<BackupProfileSummary>,
 }
 
-/// Validate a backup text and summarise it; secrets such as subscription links
-/// and age identities stay out of the summary.
-pub fn describe(name: &str, text: &str) -> Result<BackupDetail, String> {
-    let file = parse(text)?;
+fn detail_of_file(name: &str, size: u64, encrypted: bool, file: BackupFile) -> BackupDetail {
     let active = file.profiles.active_id.as_deref();
-    Ok(BackupDetail {
+    BackupDetail {
         name: name.to_string(),
+        encrypted,
         app_version: file.app_version,
         platform: file.platform,
         device: file.device,
         created_ms: file.created_ms,
-        size: text.len() as u64,
+        size,
         profiles: file
             .profiles
             .profiles
@@ -513,13 +756,61 @@ pub fn describe(name: &str, text: &str) -> Result<BackupDetail, String> {
                 active: active == Some(entry.id.as_str()),
             })
             .collect(),
-    })
+    }
+}
+
+/// Validate a backup text and summarise it; secrets such as subscription links
+/// and age identities stay out of the summary. Encrypted v2 backups return
+/// their outer non-sensitive metadata with an empty `profiles` list so no
+/// passphrase is required to inspect them.
+#[allow(dead_code)]
+pub fn describe(name: &str, text: &str) -> Result<BackupDetail, String> {
+    describe_with_passphrase(name, text, None)
+}
+
+/// Validate a backup text and summarise it, optionally decrypting an encrypted
+/// v2 backup when a passphrase is supplied.
+pub fn describe_with_passphrase(
+    name: &str,
+    text: &str,
+    passphrase: Option<&str>,
+) -> Result<BackupDetail, String> {
+    let size = text.len() as u64;
+    match parse_envelope(text)? {
+        ParsedEnvelope::Plain(file) => Ok(detail_of_file(name, size, false, file)),
+        ParsedEnvelope::Encrypted(envelope) => match passphrase.filter(|value| !value.is_empty()) {
+            Some(secret) => {
+                let file = decrypt_envelope(&envelope, secret)?;
+                Ok(detail_of_file(name, size, true, file))
+            }
+            None => Ok(BackupDetail {
+                name: name.to_string(),
+                encrypted: true,
+                app_version: envelope.app_version,
+                platform: envelope.platform,
+                device: envelope.device,
+                created_ms: envelope.created_ms,
+                size,
+                profiles: Vec::new(),
+            }),
+        },
+    }
 }
 
 /// Download one backup and summarise it without restoring it.
 pub fn inspect(account: &WebDavAccount, name: &str) -> Result<BackupDetail, String> {
+    inspect_with_passphrase(account, name, None)
+}
+
+/// Download one backup and summarise it, optionally decrypting an encrypted v2
+/// backup when a passphrase is provided.
+pub fn inspect_with_passphrase(
+    account: &WebDavAccount,
+    name: &str,
+    passphrase: Option<&str>,
+) -> Result<BackupDetail, String> {
     let text = download(account, name)?;
-    describe(name, &text)
+    describe_with_passphrase(name, &text, passphrase)
 }
 
 /// Collect `response` blocks from a `multistatus` answer, keeping only Billow
@@ -772,9 +1063,14 @@ mod tests {
         let array = parse("[1,2,3]").unwrap_err();
         assert!(array.contains("无法识别"), "{array}");
 
-        let newer = text.replace("\"version\": 1", "\"version\": 2");
+        let newer = text.replace("\"version\": 1", "\"version\": 3");
         let reason = parse(&newer).unwrap_err();
         assert!(reason.contains("更新的版本"), "{reason}");
+
+        // Plaintext v1 content marked as version 2 lacks the encrypted v2 envelope fields.
+        let malformed_v2 = text.replace("\"version\": 1", "\"version\": 2");
+        let reason = parse(&malformed_v2).unwrap_err();
+        assert!(reason.contains("损坏"), "{reason}");
 
         let newer_app = text.replace("\"app_version\": \"0.1.33\"", "\"app_version\": \"0.2.0\"");
         let accepted = parse(&newer_app).unwrap();
@@ -1114,6 +1410,7 @@ mod tests {
 
         let detail = inspect(&account, &name).unwrap();
         assert_eq!(detail.name, name);
+        assert!(!detail.encrypted);
         assert_eq!(detail.app_version, "0.1.33");
         assert_eq!(detail.platform, "desktop");
         assert_eq!(detail.device, "test-pc");
@@ -1261,5 +1558,286 @@ mod tests {
         assert_eq!(text, to_text(&file).unwrap());
         assert_eq!(parse(&text).unwrap().profiles.profiles.len(), 1);
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    fn decode_armored_bytes(armored: &str) -> Vec<u8> {
+        let mut reader = age::armor::ArmoredReader::new(armored.as_bytes());
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn rearmor_bytes(bytes: &[u8]) -> String {
+        let mut out = Vec::new();
+        {
+            let mut writer = age::armor::ArmoredWriter::wrap_output(
+                &mut out,
+                age::armor::Format::AsciiArmor,
+            )
+            .unwrap();
+            writer.write_all(bytes).unwrap();
+            writer.finish().unwrap();
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn encrypted_backup_exports_v2_envelope_with_capped_work_factor_and_round_trips() {
+        let file = sample_file();
+        let passphrase = "correct horse battery staple";
+        let encrypted_text = to_encrypted_text(&file, passphrase).unwrap();
+
+        assert!(is_encrypted(&encrypted_text).unwrap());
+        assert!(!is_encrypted(&to_text(&file).unwrap()).unwrap());
+
+        let envelope: EncryptedBackupEnvelope = serde_json::from_str(&encrypted_text).unwrap();
+        assert_eq!(envelope.format, FORMAT);
+        assert_eq!(envelope.version, ENCRYPTED_VERSION);
+        assert!(envelope.encrypted);
+        assert_eq!(envelope.cipher, CIPHER);
+        assert_eq!(envelope.app_version, "0.1.33");
+        assert_eq!(envelope.platform, "desktop");
+        assert_eq!(envelope.device, "test-pc");
+        assert_eq!(envelope.created_ms, 1_700_000_000_000);
+        assert!(envelope.payload.starts_with("-----BEGIN AGE ENCRYPTED FILE-----"));
+
+        // Ciphertext JSON must not expose subscription links, config YAML, age keys,
+        // profile names, or hotkeys in plaintext.
+        for secret in [
+            "example.com/sub",
+            "AGE-SECRET-KEY",
+            "mixed-port",
+            "机场 A",
+            "香港 01",
+            "Ctrl+Alt+P",
+            "MATCH,DIRECT",
+        ] {
+            assert!(
+                !encrypted_text.contains(secret),
+                "{secret} must not appear in plaintext inside encrypted backup"
+            );
+        }
+
+        // Verify the age scrypt header explicitly uses the capped work_factor=15 (~32 MiB).
+        let raw_age = decode_armored_bytes(&envelope.payload);
+        let header_end = raw_age
+            .windows(4)
+            .position(|window| window == b"\n---")
+            .expect("age header MAC separator");
+        let header_text = String::from_utf8_lossy(&raw_age[..header_end]);
+        let scrypt_line = header_text
+            .lines()
+            .find(|line| line.starts_with("-> scrypt "))
+            .expect("scrypt stanza");
+        assert!(
+            scrypt_line.ends_with(&format!(" {SCRYPT_WORK_FACTOR}")),
+            "expected work factor {SCRYPT_WORK_FACTOR}, got: {scrypt_line}"
+        );
+
+        // Correct passphrase restores the exact BackupFile.
+        let restored = parse_with_passphrase(&encrypted_text, Some(passphrase)).unwrap();
+        assert_eq!(restored, file);
+
+        // Local file export with passphrase writes an encrypted v2 file atomically.
+        let directory = std::env::temp_dir().join(format!(
+            "billow-backup-encrypted-export-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = export_with_passphrase(&directory, &file, 1_700_000_000_000, Some(passphrase))
+            .unwrap();
+        let disk_text = fs::read_to_string(&path).unwrap();
+        assert!(is_encrypted(&disk_text).unwrap());
+        assert_eq!(parse_with_passphrase(&disk_text, Some(passphrase)).unwrap(), file);
+        let _ = fs::remove_dir_all(&directory);
+
+        // Empty passphrase is rejected by to_encrypted_text, while optional None/Some("") stays v1.
+        assert!(to_encrypted_text(&file, "").is_err());
+        assert!(!is_encrypted(&to_text_with_passphrase(&file, None).unwrap()).unwrap());
+        assert!(!is_encrypted(&to_text_with_passphrase(&file, Some("")).unwrap()).unwrap());
+    }
+
+    #[test]
+    fn encrypted_backup_distinguishes_missing_passphrase_wrong_passphrase_and_tampering() {
+        let file = sample_file();
+        let passphrase = "right-passphrase-123";
+        let encrypted_text = to_encrypted_text(&file, passphrase).unwrap();
+
+        // Missing or empty passphrase requests a passphrase rather than claiming corruption.
+        let missing = parse(&encrypted_text).unwrap_err();
+        assert!(missing.contains("口令"), "{missing}");
+        assert!(!missing.contains("损坏"), "{missing}");
+        assert!(!missing.contains("不正确"), "{missing}");
+        assert_eq!(parse_with_passphrase(&encrypted_text, Some("")).unwrap_err(), missing);
+
+        // Wrong passphrase is reported distinctly from file corruption.
+        let wrong = parse_with_passphrase(&encrypted_text, Some("wrong-passphrase")).unwrap_err();
+        assert!(wrong.contains("口令不正确"), "{wrong}");
+        assert!(!wrong.contains("损坏"), "{wrong}");
+
+        // Tampering with the encrypted ciphertext body is reported as damaged, not wrong passphrase.
+        let mut envelope: EncryptedBackupEnvelope = serde_json::from_str(&encrypted_text).unwrap();
+        let mut tampered_body = decode_armored_bytes(&envelope.payload);
+        let last = tampered_body.len() - 1;
+        tampered_body[last] ^= 0xFF;
+        envelope.payload = rearmor_bytes(&tampered_body);
+        let tampered_body_text = serde_json::to_string_pretty(&envelope).unwrap();
+        let err = parse_with_passphrase(&tampered_body_text, Some(passphrase)).unwrap_err();
+        assert!(err.contains("损坏"), "tampered body must report damaged: {err}");
+        assert!(!err.contains("口令不正确"), "{err}");
+
+        // Tampering with the header MAC is reported as damaged, not wrong passphrase.
+        let mut envelope: EncryptedBackupEnvelope = serde_json::from_str(&encrypted_text).unwrap();
+        let mut tampered_mac = decode_armored_bytes(&envelope.payload);
+        let mac_pos = tampered_mac
+            .windows(5)
+            .position(|window| window == b"\n--- ")
+            .unwrap()
+            + 6;
+        tampered_mac[mac_pos] = if tampered_mac[mac_pos] == b'A' { b'B' } else { b'A' };
+        envelope.payload = rearmor_bytes(&tampered_mac);
+        let tampered_mac_text = serde_json::to_string_pretty(&envelope).unwrap();
+        let err = parse_with_passphrase(&tampered_mac_text, Some(passphrase)).unwrap_err();
+        assert!(err.contains("损坏"), "tampered MAC must report damaged: {err}");
+        assert!(!err.contains("口令不正确"), "{err}");
+
+        // Truncated payload is rejected as damaged.
+        let mut envelope: EncryptedBackupEnvelope = serde_json::from_str(&encrypted_text).unwrap();
+        let mut truncated = decode_armored_bytes(&envelope.payload);
+        truncated.truncate(truncated.len() - 10);
+        envelope.payload = rearmor_bytes(&truncated);
+        let truncated_text = serde_json::to_string_pretty(&envelope).unwrap();
+        let err = parse_with_passphrase(&truncated_text, Some(passphrase)).unwrap_err();
+        assert!(err.contains("损坏"), "truncated payload must report damaged: {err}");
+
+        // Excessive scrypt work factor (>18) is rejected immediately as damaged without hanging.
+        let mut envelope: EncryptedBackupEnvelope = serde_json::from_str(&encrypted_text).unwrap();
+        let raw_age = decode_armored_bytes(&envelope.payload);
+        let needle = format!(" {SCRYPT_WORK_FACTOR}\n");
+        let idx = raw_age
+            .windows(needle.len())
+            .position(|window| window == needle.as_bytes())
+            .unwrap();
+        let mut high_wf_bytes = raw_age.clone();
+        high_wf_bytes.splice(idx..idx + needle.len(), b" 22\n".iter().copied());
+        envelope.payload = rearmor_bytes(&high_wf_bytes);
+        let high_wf_text = serde_json::to_string_pretty(&envelope).unwrap();
+        let err = parse_with_passphrase(&high_wf_text, Some(passphrase)).unwrap_err();
+        assert!(err.contains("损坏"), "excessive work factor must report damaged: {err}");
+
+        // Malformed envelope fields (wrong cipher, encrypted=false, garbage payload, non-scrypt age)
+        // and invalid decrypted inner JSON are all rejected as damaged.
+        let mut bad_cipher: EncryptedBackupEnvelope = serde_json::from_str(&encrypted_text).unwrap();
+        bad_cipher.cipher = "aes-256-gcm".to_string();
+        assert!(
+            parse_with_passphrase(&serde_json::to_string(&bad_cipher).unwrap(), Some(passphrase))
+                .unwrap_err()
+                .contains("损坏")
+        );
+
+        let mut not_encrypted: EncryptedBackupEnvelope =
+            serde_json::from_str(&encrypted_text).unwrap();
+        not_encrypted.encrypted = false;
+        assert!(
+            parse_with_passphrase(
+                &serde_json::to_string(&not_encrypted).unwrap(),
+                Some(passphrase)
+            )
+            .unwrap_err()
+            .contains("损坏")
+        );
+
+        let mut garbage_payload: EncryptedBackupEnvelope =
+            serde_json::from_str(&encrypted_text).unwrap();
+        garbage_payload.payload = "not-an-age-payload".to_string();
+        assert!(
+            describe("x.json", &serde_json::to_string(&garbage_payload).unwrap())
+                .unwrap_err()
+                .contains("损坏")
+        );
+
+        let identity = age::x25519::Identity::generate();
+        let x25519_armored =
+            age::encrypt_and_armor(&identity.to_public(), b"{}").unwrap();
+        let mut wrong_stanza: EncryptedBackupEnvelope =
+            serde_json::from_str(&encrypted_text).unwrap();
+        wrong_stanza.payload = x25519_armored;
+        assert!(
+            describe("x.json", &serde_json::to_string(&wrong_stanza).unwrap())
+                .unwrap_err()
+                .contains("损坏")
+        );
+
+        let mut invalid_inner: EncryptedBackupEnvelope =
+            serde_json::from_str(&encrypted_text).unwrap();
+        invalid_inner.payload = encrypt_payload(br#"{"not":"a-backup"}"#, passphrase).unwrap();
+        let err = parse_with_passphrase(
+            &serde_json::to_string(&invalid_inner).unwrap(),
+            Some(passphrase),
+        )
+        .unwrap_err();
+        assert!(err.contains("损坏"), "invalid inner JSON must report damaged: {err}");
+    }
+
+    #[test]
+    fn webdav_inspect_reads_encrypted_outer_metadata_without_passphrase_and_keeps_v1_compatible() {
+        let server = MockDav::start();
+        let account = account(&server, "pw");
+        test_connection(&account).unwrap();
+
+        let file = sample_file();
+        let passphrase = "cloud-secret-passphrase";
+        let encrypted_text = to_encrypted_text(&file, passphrase).unwrap();
+        let encrypted_name = upload(&account, &encrypted_text, 1_700_000_000_000).unwrap();
+
+        // Inspecting an encrypted remote backup works without a passphrase and reveals
+        // only outer non-sensitive metadata (no profiles, no URLs, no keys).
+        let outer = inspect(&account, &encrypted_name).unwrap();
+        assert_eq!(outer.name, encrypted_name);
+        assert!(outer.encrypted);
+        assert_eq!(outer.app_version, "0.1.33");
+        assert_eq!(outer.platform, "desktop");
+        assert_eq!(outer.device, "test-pc");
+        assert_eq!(outer.created_ms, 1_700_000_000_000);
+        assert_eq!(outer.size, encrypted_text.len() as u64);
+        assert!(outer.profiles.is_empty());
+        let outer_json = serde_json::to_string(&outer).unwrap();
+        for absent in ["机场 A", "example.com/sub", "AGE-SECRET-KEY", "mixed-port"] {
+            assert!(!outer_json.contains(absent), "{absent} must not leak in outer inspect: {outer_json}");
+        }
+
+        // Supplying a wrong passphrase to inspect_with_passphrase fails cleanly.
+        let wrong = inspect_with_passphrase(&account, &encrypted_name, Some("wrong")).unwrap_err();
+        assert!(wrong.contains("口令不正确"), "{wrong}");
+
+        // Supplying the right passphrase decrypts the profile summary while still keeping secrets out.
+        let unlocked =
+            inspect_with_passphrase(&account, &encrypted_name, Some(passphrase)).unwrap();
+        assert!(unlocked.encrypted);
+        assert_eq!(
+            unlocked.profiles,
+            [BackupProfileSummary {
+                name: "机场 A".to_string(),
+                kind: ProfileKind::Subscription,
+                active: true,
+            }]
+        );
+        let unlocked_json = serde_json::to_string(&unlocked).unwrap();
+        for absent in ["example.com/sub", "AGE-SECRET-KEY", "mixed-port"] {
+            assert!(!unlocked_json.contains(absent), "{absent} must not leak in detail: {unlocked_json}");
+        }
+
+        // Plaintext v1 backups remain 100% compatible with both parse/parse_with_passphrase and inspect.
+        let plain_text = to_text(&file).unwrap();
+        let plain_name = upload(&account, &plain_text, 1_700_000_100_000).unwrap();
+        let plain_detail = inspect(&account, &plain_name).unwrap();
+        assert!(!plain_detail.encrypted);
+        assert_eq!(plain_detail.profiles.len(), 1);
+        assert_eq!(parse(&plain_text).unwrap(), file);
+        assert_eq!(parse_with_passphrase(&plain_text, None).unwrap(), file);
+        assert_eq!(parse_with_passphrase(&plain_text, Some("unused")).unwrap(), file);
     }
 }
