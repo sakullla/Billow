@@ -305,7 +305,13 @@ fn run_android_tunnel(
     println!("features: {}", identity.features);
     println!("tun_fd: {fd}");
 
-    let reason = runtime.block_on(wait_for_android_stop(&vpn, &mut stop));
+    let reason = runtime.block_on(async {
+        tokio::select! {
+            biased;
+            reason = stop.wait() => reason,
+            _ = vpn.wait_for_pump_stop() => FD_LOST,
+        }
+    });
     let fd_lost = reason == FD_LOST;
     tracing::info!(reason, "stop requested");
     vpn.stop();
@@ -343,24 +349,6 @@ fn run_android_tunnel(
 /// for a signal with a dead data plane.
 #[cfg(feature = "android-vpn")]
 const FD_LOST: &str = "tun-fd closed";
-
-#[cfg(feature = "android-vpn")]
-async fn wait_for_android_stop(
-    vpn: &billow_kernel::android_vpn::AndroidVpn,
-    stop: &mut StopSignals,
-) -> &'static str {
-    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(250));
-    loop {
-        tokio::select! {
-            reason = stop.wait() => return reason,
-            _ = ticker.tick() => {
-                if !vpn.stats().running {
-                    return FD_LOST;
-                }
-            }
-        }
-    }
-}
 
 /// Runs the desktop TUN data plane (`--tun`).
 /// Apply scripted selections, wait for health checks, then print the group

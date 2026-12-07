@@ -23,13 +23,13 @@
 //! dialer, including stream-framed protocols such as AnyTLS. Stream-framed
 //! exits use the chain's TCP dialer to reach their server.
 
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::UdpSocket;
 
 use super::tls::ClientTls;
@@ -225,6 +225,10 @@ enum PacketSocket {
 }
 
 impl PacketTransport {
+    pub(crate) fn is_direct(&self) -> bool {
+        matches!(self.0, PacketSocket::Direct { .. })
+    }
+
     async fn connect(
         target: &Target,
         hops: &[&Proxy],
@@ -376,7 +380,14 @@ impl PacketTransport {
     pub(crate) async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         match &mut self.0 {
             PacketSocket::Direct { socket, server } => loop {
-                let (read, from) = socket.recv_from(buffer).await?;
+                // Register the waker on the socket so it survives dropping
+                // this read when the TUN shares scratch between polls.
+                let (read, from) = poll_fn(|cx| {
+                    let mut buffer = ReadBuf::new(buffer);
+                    socket.poll_recv_from(cx, &mut buffer)
+                        .map(|result| result.map(|from| (buffer.filled().len(), from)))
+                })
+                .await?;
                 if from == *server {
                     return Ok(read);
                 }
@@ -658,6 +669,10 @@ enum SsUdpCodec {
 }
 
 impl SsUdp {
+    pub(crate) fn is_socket_backed(&self) -> bool {
+        self.transport.is_direct()
+    }
+
     pub async fn connect(
         option: &ShadowsocksOutbound,
         via: &[&crate::proxies::Proxy],

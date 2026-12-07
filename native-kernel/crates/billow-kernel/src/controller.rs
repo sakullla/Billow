@@ -9,7 +9,8 @@
 //! (see `engine::ControlCore`); the previous one is released by its last
 //! session, so no rule/provider/DNS object leaks across reloads.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -18,6 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -25,12 +27,14 @@ use tokio::sync::broadcast;
 
 use crate::config::{Action, ControllerConfig, NetworkKind, ProviderVehicle};
 use crate::engine::{
-    rule_payload_text, rule_type_name, ControlCore, Kernel, OpenConnection, VERSION,
+    rule_payload_text, rule_type_name, ControlCore, Kernel, OpenConnection, RuntimeSnapshot, VERSION,
 };
+use crate::provider::ProxyProviderSnapshot;
 use crate::proxies::Proxy;
 use crate::rules::Target;
 
 mod http2;
+mod memory;
 #[cfg(windows)]
 mod pipe;
 mod storage;
@@ -1143,14 +1147,22 @@ impl Route {
                 if runtime.config.log_level.as_deref() != Some("debug") {
                     return Response::not_found();
                 }
-                if let Some(dns) = &runtime.dns {
-                    dns.reclaim_expired_cache();
+                let dns = runtime.dns.clone();
+                drop(runtime);
+                let result = tokio::task::spawn_blocking(move || {
+                    if let Some(dns) = dns {
+                        dns.reclaim_expired_cache();
+                    }
+                    memory::reclaim_allocator_memory();
+                }).await;
+                if result.is_err() {
+                    return Response::message(500, "Internal Server Error", "memory reclaim worker stopped");
                 }
                 Response::empty(204, "No Content")
             }
             Route::Proxies => {
                 let runtime = core.runtime.snapshot();
-                Response::json(200, "OK", json!({ "proxies": proxies_map(&runtime) }))
+                Response::json(200, "OK", BTreeMap::from([("proxies", ProxyCatalog(&runtime))]))
             }
             Route::ProxyGet(name) => {
                 let runtime = core.runtime.snapshot();
@@ -1330,11 +1342,11 @@ impl Route {
             }
             Route::ProxyProviders => {
                 let runtime = core.runtime.snapshot();
-                Response::json(200, "OK", json!({ "providers": proxy_providers_map(&runtime) }))
+                Response::json(200, "OK", BTreeMap::from([("providers", ProxyProviders(&runtime))]))
             }
             Route::ProxyProviderGet(name) => {
                 let runtime = core.runtime.snapshot();
-                match proxy_provider_value(&runtime, name) {
+                match proxy_provider(&runtime, name) {
                     Some(value) => Response::json(200, "OK", value),
                     None => Response::message(404, "Not Found", "Resource not found"),
                 }
@@ -2091,23 +2103,47 @@ fn group_json(
     Value::Object(object)
 }
 
-fn proxies_map(runtime: &crate::engine::RuntimeSnapshot) -> Map<String, Value> {
-    let mut map = Map::new();
-    for name in ["DIRECT", "REJECT", "REJECT-DROP", "COMPATIBLE"] {
-        map.insert(name.to_string(), builtin_json(runtime, name));
-    }
-    for name in ["PASS", "PASS-RULE"] {
-        if let Some(proxy) = runtime.groups.pass_adapter(name) {
-            map.insert(name.to_owned(), proxy_json(proxy, None));
+struct ProxyCatalog<'a>(&'a RuntimeSnapshot);
+
+impl Serialize for ProxyCatalog<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        enum Entry<'a> {
+            Builtin,
+            Proxy(&'a Proxy),
+            Group(&'a crate::groups::GroupStatus),
         }
+
+        let runtime = self.0;
+        let groups = runtime.groups.snapshot();
+        // Keep the same key order and overwrite precedence as the JSON map,
+        // but encode each adapter before materializing the next one.
+        let mut entries = BTreeMap::new();
+        for name in ["DIRECT", "REJECT", "REJECT-DROP", "COMPATIBLE"] {
+            entries.insert(name, Entry::Builtin);
+        }
+        for name in ["PASS", "PASS-RULE"] {
+            if let Some(proxy) = runtime.groups.pass_adapter(name) {
+                entries.insert(name, Entry::Proxy(proxy));
+            }
+        }
+        for proxy in &runtime.config.proxies {
+            entries.insert(proxy.name.as_str(), Entry::Proxy(proxy));
+        }
+        for status in &groups {
+            entries.insert(status.name.as_str(), Entry::Group(status));
+        }
+
+        let mut map = serializer.serialize_map(Some(entries.len()))?;
+        for (name, entry) in entries {
+            let value = match entry {
+                Entry::Builtin => builtin_json(runtime, name),
+                Entry::Proxy(proxy) => proxy_json(proxy, None),
+                Entry::Group(status) => group_json(runtime, status),
+            };
+            map.serialize_entry(name, &value)?;
+        }
+        map.end()
     }
-    for proxy in &runtime.config.proxies {
-        map.insert(proxy.name.clone(), proxy_json(proxy, None));
-    }
-    for status in runtime.groups.snapshot() {
-        map.insert(status.name.clone(), group_json(runtime, &status));
-    }
-    map
 }
 
 fn builtin_json(runtime: &crate::engine::RuntimeSnapshot, name: &str) -> Value {
@@ -2206,51 +2242,79 @@ fn rule_format_name(format: crate::config::RuleFormat) -> &'static str {
     }
 }
 
-fn proxy_provider_value(
-    runtime: &crate::engine::RuntimeSnapshot,
-    provider: &str,
-) -> Option<Value> {
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProxyProvider<'a> {
+    expected_status: Cow<'a, str>,
+    name: &'a str,
+    proxies: ProviderProxyRows<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subscription_info: Option<Value>,
+    test_url: &'a str,
+    #[serde(rename = "type")]
+    provider_type: &'static str,
+    updated_at: Cow<'a, str>,
+    vehicle_type: &'static str,
+}
+
+enum ProviderProxyRows<'a> {
+    Configured { provider: &'a str, snapshot: Arc<ProxyProviderSnapshot> },
+    Default(&'a RuntimeSnapshot),
+    Group(&'a RuntimeSnapshot, &'a [String]),
+}
+
+impl Serialize for ProviderProxyRows<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Configured { provider, snapshot } => {
+                serializer.collect_seq(snapshot.proxies.iter().map(|proxy| proxy_json(proxy, Some(provider))))
+            }
+            Self::Default(runtime) => {
+                let builtins = crate::config::DEFAULT_PROXY_PROVIDER_BUILTINS.into_iter()
+                    .map(|name| builtin_json(runtime, name));
+                let proxies = runtime.config.proxies.iter().map(|proxy| proxy_json(proxy, None));
+                let groups = runtime.config.proxy_groups.iter().filter(|group| !group.synthetic)
+                    .filter_map(|group| runtime.groups.group_status(&group.name))
+                    .map(|status| group_json(runtime, &status));
+                serializer.collect_seq(builtins.chain(proxies).chain(groups))
+            }
+            Self::Group(runtime, members) => {
+                serializer.collect_seq(members.iter().filter_map(|name| proxy_value(runtime, name)))
+            }
+        }
+    }
+}
+
+fn proxy_provider<'a>(runtime: &'a RuntimeSnapshot, provider: &'a str) -> Option<ProxyProvider<'a>> {
     if let Some(slot) = runtime.providers.proxy_provider(provider) {
         let snapshot = slot.snapshot();
         let (updated_at, subscription) = runtime.providers.proxy_refresh_info(provider, snapshot.updated_at);
-        let mut value = json!({
-            "name": provider,
-            "type": "Proxy",
-            "vehicleType": provider_vehicle(&slot.config.vehicle),
-            "proxies": snapshot.proxies.iter().map(|proxy| proxy_json(proxy, Some(provider))).collect::<Vec<_>>(),
-            "testUrl": slot.config.health_check.url.clone().unwrap_or_default(),
-            "expectedStatus": slot.config.health_check.expected_status.clone(),
-            "updatedAt": system_time_rfc3339(updated_at),
+        return Some(ProxyProvider {
+            expected_status: Cow::Borrowed(&slot.config.health_check.expected_status),
+            name: provider,
+            proxies: ProviderProxyRows::Configured { provider, snapshot },
+            subscription_info: subscription.map(|info| json!(info)),
+            test_url: slot.config.health_check.url.as_deref().unwrap_or_default(),
+            provider_type: "Proxy",
+            updated_at: Cow::Owned(system_time_rfc3339(updated_at)),
+            vehicle_type: provider_vehicle(&slot.config.vehicle),
         });
-        if let Some(info) = subscription {
-            value["subscriptionInfo"] = json!(info);
-        }
-        return Some(value);
     }
-    if provider == "default" {
-        let builtins = crate::config::DEFAULT_PROXY_PROVIDER_BUILTINS.into_iter()
-            .map(|name| builtin_json(runtime, name));
-        let proxies = runtime.config.proxies.iter().map(|proxy| proxy_json(proxy, None));
-        let groups = runtime.config.proxy_groups.iter().filter(|group| !group.synthetic)
-            .filter_map(|group| runtime.groups.group_status(&group.name))
-            .map(|status| group_json(runtime, &status));
-        let nodes = builtins.chain(proxies).chain(groups).collect();
-        return Some(compatible_provider_json(provider, nodes, "", "*"));
-    }
-    let group = runtime.groups.compatible_provider_group(provider)?;
-    let nodes = group.proxies.iter().filter_map(|name| proxy_value(runtime, name)).collect();
-    Some(compatible_provider_json(provider, nodes, &group.url, &group.expected_status.as_spec()))
-}
-
-fn compatible_provider_json(name: &str, nodes: Vec<Value>, url: &str, expected_status: &str) -> Value {
-    json!({
-        "name": name,
-        "type": "Proxy",
-        "vehicleType": "Compatible",
-        "proxies": nodes,
-        "testUrl": url,
-        "expectedStatus": expected_status,
-        "updatedAt": "0001-01-01T00:00:00Z",
+    let (proxies, test_url, expected_status) = if provider == "default" {
+        (ProviderProxyRows::Default(runtime), "", Cow::Borrowed("*"))
+    } else {
+        let group = runtime.groups.compatible_provider_group(provider)?;
+        (ProviderProxyRows::Group(runtime, &group.proxies), group.url.as_str(), Cow::Owned(group.expected_status.as_spec()))
+    };
+    Some(ProxyProvider {
+        expected_status,
+        name: provider,
+        proxies,
+        subscription_info: None,
+        test_url,
+        provider_type: "Proxy",
+        updated_at: Cow::Borrowed("0001-01-01T00:00:00Z"),
+        vehicle_type: "Compatible",
     })
 }
 
@@ -2271,25 +2335,25 @@ fn compatible_provider_has_node(
         .is_some_and(|group| group.proxies.iter().any(|member| member == name))
 }
 
-fn proxy_providers_map(runtime: &crate::engine::RuntimeSnapshot) -> Map<String, Value> {
-    let mut map = Map::new();
-    for provider in runtime.providers.proxy_provider_names() {
-        if let Some(value) = proxy_provider_value(runtime, provider) {
-            map.insert(provider.to_string(), value);
+struct ProxyProviders<'a>(&'a RuntimeSnapshot);
+
+impl Serialize for ProxyProviders<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let runtime = self.0;
+        let mut names: BTreeSet<_> = runtime.providers.proxy_provider_names().into_iter().collect();
+        names.insert("default");
+        names.extend(runtime.config.proxy_groups.iter()
+            .filter(|group| !group.synthetic && !group.proxies.is_empty())
+            .map(|group| group.name.as_str()));
+
+        let mut map = serializer.serialize_map(None)?;
+        for name in names {
+            if let Some(provider) = proxy_provider(runtime, name) {
+                map.serialize_entry(name, &provider)?;
+            }
         }
+        map.end()
     }
-    for group in &runtime.config.proxy_groups {
-        if group.synthetic || group.proxies.is_empty() || group.name == "default" {
-            continue;
-        }
-        if let Some(value) = proxy_provider_value(runtime, &group.name) {
-            map.insert(group.name.clone(), value);
-        }
-    }
-    if let Some(value) = proxy_provider_value(runtime, "default") {
-        map.insert("default".to_string(), value);
-    }
-    map
 }
 
 fn provider_node(

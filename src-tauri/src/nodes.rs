@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::{BufReader, Read};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Machine tag for a `dialer-proxy` hop. The UI translates it; config values stay English-free (T8).
@@ -56,10 +57,10 @@ pub struct ParsedGroup {
 pub struct RuntimeCatalog {
     pub members: BTreeMap<String, Vec<String>>,
     pub now: BTreeMap<String, String>,
-    pub types: BTreeMap<String, String>,
-    pub tags: BTreeMap<String, Vec<String>>,
-    pub providers: BTreeMap<String, String>,
-    pub dialers: BTreeMap<String, String>,
+    types: BTreeMap<String, String>,
+    tags: BTreeMap<String, Vec<&'static str>>,
+    dialers: BTreeMap<String, String>,
+    providers: ProviderCatalog,
     /// Node pinned on a `url-test` / `fallback` group; absent or empty means automatic.
     pub fixed: BTreeMap<String, String>,
     /// Controller-reported `hidden` per group.
@@ -67,15 +68,68 @@ pub struct RuntimeCatalog {
 }
 
 impl RuntimeCatalog {
-    pub fn merge_providers(&mut self, other: &Self) {
-        for (name, provider) in &other.providers {
-            // Inline proxies and groups use /proxies, even if a provider repeats their name.
-            if self.types.contains_key(name) { continue; }
-            self.providers.insert(name.clone(), provider.clone());
-            if let Some(kind) = other.types.get(name) { self.types.insert(name.clone(), kind.clone()); }
-            if let Some(tags) = other.tags.get(name) { self.tags.insert(name.clone(), tags.clone()); }
-            if let Some(dialer) = other.dialers.get(name) { self.dialers.insert(name.clone(), dialer.clone()); }
+    pub fn with_selection(now: BTreeMap<String, String>) -> Self {
+        Self { now, ..Self::default() }
+    }
+
+    pub fn set_provider_catalog(&mut self, providers: &ProviderCatalog) {
+        self.providers = providers.clone();
+    }
+
+    pub fn proxy(&self, name: &str) -> RuntimeProxyView<'_> {
+        let kind = self.types.get(name).map(String::as_str);
+        let remote = self.providers.lookup(name, kind.is_some()).map(|proxy| &proxy.metadata);
+        RuntimeProxyView {
+            kind: kind.or_else(|| remote.and_then(|item| item.kind.as_deref())),
+            tags: remote.filter(|item| !item.tags.is_empty()).map(|item| &item.tags)
+                .or_else(|| self.tags.get(name)).map_or(&[], Vec::as_slice),
+            dialer: remote.and_then(|item| item.dialer.as_deref())
+                .or_else(|| self.dialers.get(name).map(String::as_str)),
         }
+    }
+
+    fn provider_for(&self, name: &str) -> Option<&str> {
+        self.providers.lookup(name, self.types.contains_key(name)).map(|item| item.provider.as_ref())
+    }
+
+    pub fn forget_smart_selection(&mut self) {
+        self.now.retain(|name, _| {
+            let kind = self.types.get(name).map(String::as_str)
+                .or_else(|| self.providers.lookup(name, false).and_then(|item| item.metadata.kind.as_deref()));
+            !kind.is_some_and(|kind| kind.eq_ignore_ascii_case("smart"))
+        });
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct RuntimeProxy {
+    kind: Option<String>,
+    tags: Vec<&'static str>,
+    dialer: Option<String>,
+}
+
+pub struct RuntimeProxyView<'a> {
+    pub kind: Option<&'a str>,
+    pub tags: &'a [&'static str],
+    pub dialer: Option<&'a str>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct ProviderProxy {
+    provider: Arc<str>,
+    metadata: RuntimeProxy,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProviderCatalog(Option<Arc<BTreeMap<String, ProviderProxy>>>);
+
+impl ProviderCatalog {
+    fn lookup(&self, name: &str, typed_inline: bool) -> Option<&ProviderProxy> {
+        // Typed entries from /proxies take precedence over provider entries.
+        if typed_inline {
+            return None;
+        }
+        self.0.as_ref()?.get(name)
     }
 }
 
@@ -105,44 +159,58 @@ struct ControllerProxy {
 }
 
 #[derive(Deserialize)]
-struct ProviderCatalog { providers: BTreeMap<String, ProviderNodes> }
+struct ProviderCatalogResponse { providers: BTreeMap<String, ProviderNodes> }
 
 #[derive(Deserialize)]
 struct ProviderNodes { proxies: Vec<ControllerProxy> }
 
-fn providers_from_reader(reader: impl Read) -> Result<RuntimeCatalog, String> {
-    let response: ProviderCatalog = serde_json::from_reader(reader)
+fn providers_from_reader(reader: impl Read) -> Result<ProviderCatalog, String> {
+    let response: ProviderCatalogResponse = serde_json::from_reader(reader)
         .map_err(|_| "订阅节点资料没有读取".to_string())?;
-    let mut catalog = RuntimeCatalog::default();
+    let mut proxies = BTreeMap::new();
     for (provider, nodes) in response.providers {
-        for item in nodes.proxies {
-            let Some(name) = item.name.clone() else { continue; };
-            if catalog.providers.contains_key(&name) { continue; }
-            catalog.providers.insert(name.clone(), provider.clone());
-            add_proxy_metadata(&mut catalog, &name, &item);
+        let provider: Arc<str> = provider.into();
+        for mut item in nodes.proxies {
+            let Some(name) = item.name.take() else { continue; };
+            proxies.entry(name).or_insert_with(|| ProviderProxy {
+                provider: provider.clone(),
+                metadata: item.take_metadata(),
+            });
         }
     }
-    Ok(catalog)
+    Ok(ProviderCatalog((!proxies.is_empty()).then(|| Arc::new(proxies))))
 }
 
-fn add_proxy_metadata(catalog: &mut RuntimeCatalog, name: &str, item: &ControllerProxy) {
-    let mut tags: Vec<String> = [(item.udp, "UDP"), (item.xudp, "XUDP"), (item.smux, "Mux"),
-        (item.tfo, "TFO"), (item.mptcp, "MPTCP")].into_iter()
-        .filter(|(on, _)| *on == Some(true)).map(|(_, tag)| tag.to_string()).collect();
-    if let Some(dialer) = item.dialer_proxy.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
-        tags.push(CHAINED_TAG.to_string());
-        catalog.dialers.insert(name.to_string(), dialer.to_string());
+impl ControllerProxy {
+    fn take_metadata(&mut self) -> RuntimeProxy {
+        let mut tags: Vec<_> = [(self.udp, "UDP"), (self.xudp, "XUDP"), (self.smux, "Mux"),
+            (self.tfo, "TFO"), (self.mptcp, "MPTCP")].into_iter()
+            .filter_map(|(enabled, tag)| (enabled == Some(true)).then_some(tag))
+            .collect();
+        let dialer = self.dialer_proxy.as_deref().map(str::trim)
+            .filter(|name| !name.is_empty()).map(str::to_owned);
+        if dialer.is_some() {
+            tags.push(CHAINED_TAG);
+        }
+        RuntimeProxy { kind: self.kind.take(), tags, dialer }
     }
-    if !tags.is_empty() { catalog.tags.insert(name.to_string(), tags); }
-    if let Some(kind) = &item.kind { catalog.types.insert(name.to_string(), kind.clone()); }
 }
 
 fn catalog_from_reader(reader: impl Read) -> Result<RuntimeCatalog, String> {
     let response: ControllerCatalog = serde_json::from_reader(reader)
         .map_err(|_| "节点列表没有读取".to_string())?;
     let mut catalog = RuntimeCatalog::default();
-    for (name, item) in response.proxies {
-        add_proxy_metadata(&mut catalog, &name, &item);
+    for (name, mut item) in response.proxies {
+        let RuntimeProxy { kind, tags, dialer } = item.take_metadata();
+        if let Some(kind) = kind {
+            catalog.types.insert(name.clone(), kind);
+        }
+        if !tags.is_empty() {
+            catalog.tags.insert(name.clone(), tags);
+        }
+        if let Some(dialer) = dialer {
+            catalog.dialers.insert(name.clone(), dialer);
+        }
         if let Some(all) = item.all {
             catalog.members.insert(name.clone(), all);
         }
@@ -239,7 +307,7 @@ pub fn merge_runtime_groups(mut groups: Vec<ParsedGroup>, runtime: &RuntimeCatal
     groups
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Default)]
+#[derive(Debug, Clone, PartialEq, Hash, Serialize, Default)]
 pub struct NodeItemView {
     pub name: String,
     pub delay_ms: Option<u64>,
@@ -254,7 +322,7 @@ pub struct NodeItemView {
     pub dialer_proxy: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Default)]
+#[derive(Debug, Clone, PartialEq, Hash, Serialize, Default)]
 pub struct NodeGroupView {
     pub name: String,
     pub kind: String,
@@ -882,13 +950,13 @@ pub fn fetch_delays_with_progress(
     nodes: &[String],
     on_result: &mut dyn FnMut(&str, Option<u64>, bool),
 ) -> Result<Vec<NodeDelay>, String> {
-    fetch_provider_delays(endpoint, nodes, &BTreeMap::new(), on_result)
+    fetch_provider_delays(endpoint, nodes, &RuntimeCatalog::default(), on_result)
 }
 
 pub fn fetch_provider_delays(
     endpoint: &ControllerEndpoint,
     nodes: &[String],
-    providers: &BTreeMap<String, String>,
+    catalog: &RuntimeCatalog,
     on_result: &mut dyn FnMut(&str, Option<u64>, bool),
 ) -> Result<Vec<NodeDelay>, String> {
     if !loopback(&endpoint.host) || endpoint.port == 0 {
@@ -909,7 +977,7 @@ pub fn fetch_provider_delays(
             scope.spawn(move || loop {
                 let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some(name) = nodes.get(index) else { break };
-                let outcome = delay_one(endpoint, name, providers.get(name).map(String::as_str));
+                let outcome = delay_one(endpoint, name, catalog.provider_for(name));
                 if sender.send((index, outcome)).is_err() { break; }
             });
         }
@@ -955,7 +1023,7 @@ pub fn fetch_catalog(endpoint: &ControllerEndpoint) -> Result<RuntimeCatalog, St
     catalog_from_reader(BufReader::new(response.into_reader().take(8_000_000)))
 }
 
-pub fn fetch_provider_catalog(endpoint: &ControllerEndpoint) -> Result<RuntimeCatalog, String> {
+pub fn fetch_provider_catalog(endpoint: &ControllerEndpoint) -> Result<ProviderCatalog, String> {
     if !loopback(&endpoint.host) || endpoint.port == 0 { return Err(KERNEL_DOWN.to_string()); }
     let url = format!("http://{}:{}/providers/proxies", endpoint.host, endpoint.port);
     let response = agent(Duration::from_millis(800)).get(&url)
@@ -1171,22 +1239,35 @@ mod tests {
 
     #[test]
     fn provider_nodes_keep_protocol_and_use_the_provider_healthcheck_endpoint() {
-        let providers = providers_from_reader(br#"{"providers":{"local source":{"proxies":[{"name":"HK/1","type":"Shadowsocks","udp":true,"history":[{"delay":999}]}]}}}"#.as_slice()).unwrap();
+        let providers = providers_from_reader(br#"{"providers":{
+            "local source":{"proxies":[{"name":"HK/1","type":"Shadowsocks","udp":true,"dialer-proxy":" Transit ","history":[{"delay":999}]}]},
+            "z-other":{"proxies":[{"name":"HK/1","type":"VLESS"}]}
+        }}"#.as_slice()).unwrap();
         let mut catalog = RuntimeCatalog::default();
-        catalog.merge_providers(&providers);
-        assert_eq!(catalog.types["HK/1"], "Shadowsocks");
-        assert_eq!(catalog.tags["HK/1"], ["UDP"]);
+        catalog.set_provider_catalog(&providers);
+        assert!(Arc::ptr_eq(catalog.providers.0.as_ref().unwrap(), providers.0.as_ref().unwrap()));
+        let proxy = catalog.proxy("HK/1");
+        assert_eq!(proxy.kind, Some("Shadowsocks"));
+        assert_eq!(proxy.tags, ["UDP", CHAINED_TAG]);
+        assert_eq!(proxy.dialer, Some("Transit"));
         let (port, server) = serve(vec![http_response("200 OK", r#"{"delay":169}"#)]);
         let endpoint = ControllerEndpoint { host: "127.0.0.1".to_string(), port, secret: String::new() };
-        let result = fetch_provider_delays(&endpoint, &["HK/1".to_string()], &catalog.providers, &mut |_, _, _| {}).unwrap();
+        let result = fetch_provider_delays(&endpoint, &["HK/1".to_string()], &catalog, &mut |_, _, _| {}).unwrap();
         assert_eq!(result[0].delay_ms, Some(169));
         let requests = server.join().unwrap();
         assert!(requests[0].starts_with("GET /providers/proxies/local%20source/HK%2F1/healthcheck?"));
-        let mut inline = RuntimeCatalog::default();
-        inline.types.insert("HK/1".to_string(), "VLESS".to_string());
-        inline.merge_providers(&providers);
-        assert!(inline.providers.is_empty());
-        assert_eq!(inline.types["HK/1"], "VLESS");
+        let mut inline = catalog_from_reader(br#"{"proxies":{"HK/1":{"type":"VLESS","xudp":true}}}"#.as_slice()).unwrap();
+        inline.set_provider_catalog(&providers);
+        assert_eq!(inline.provider_for("HK/1"), None);
+        let proxy = inline.proxy("HK/1");
+        assert_eq!(proxy.kind, Some("VLESS"));
+        assert_eq!(proxy.tags, ["XUDP"]);
+        assert_eq!(proxy.dialer, None);
+
+        let mut untyped = catalog_from_reader(br#"{"proxies":{"HK/1":{"xudp":true}}}"#.as_slice()).unwrap();
+        untyped.set_provider_catalog(&providers);
+        assert_eq!(untyped.provider_for("HK/1"), Some("local source"));
+        assert_eq!(untyped.proxy("HK/1").tags, ["UDP", CHAINED_TAG]);
     }
 
     #[test]
@@ -1249,7 +1330,7 @@ mod tests {
         let body = format!(r#"{{"proxies":{{"a":{{"type":"VLESS","history":[{}{{"delay":0}}]}},"group":{{"all":["a"],"now":"a","type":"Selector"}}}}}}"#, history);
         let parsed = catalog_from_reader(body.as_bytes()).unwrap();
         assert_eq!(parsed.members["group"], ["a"]);
-        assert_eq!(parsed.types["a"], "VLESS");
+        assert_eq!(parsed.proxy("a").kind, Some("VLESS"));
         assert_eq!(parsed.now["group"], "a");
         assert!(catalog_from_reader(&body.as_bytes()[..body.len() - 1]).is_err());
         assert!(catalog_from_reader(br#"{"message":"unauthorized"}"#.as_slice()).is_err());
@@ -1267,7 +1348,7 @@ mod tests {
         assert_eq!(groups[0].proxies, ["HK 1", "JP 1"]);
         assert_eq!(groups[1].proxies, ["HK 1"]);
         assert_eq!(runtime.now["Available"], "JP 1");
-        assert_eq!(runtime.types["JP 1"], "VLESS");
+        assert_eq!(runtime.proxy("JP 1").kind, Some("VLESS"));
         assert!(runtime_catalog(&serde_json::json!({"message":"unauthorized"})).is_err());
     }
     #[test]

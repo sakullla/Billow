@@ -1259,10 +1259,13 @@ describe('App', () => {
     expect(wrapper.find('[data-testid="mode-segmented"] [data-value="direct"]').attributes('aria-checked')).toBe('true')
   })
 
-  it('hides runtime rows the kernel does not report and never shows a dash', async () => {
+  it('hides unavailable runtime rows and distinguishes missing rates from idle', async () => {
     const demo = createDemoBackend()
     const readState = demo.state
-    demo.state = async () => ({ ...(await readState.call(demo)), kernel_memory: null, kernel_uptime_secs: null })
+    let rate: number | null = null
+    demo.state = async () => ({
+      ...(await readState.call(demo)), kernel_memory: null, kernel_uptime_secs: null, upload: rate, download: rate,
+    })
     vi.useFakeTimers()
     const wrapper = mount(App, { props: { backend: demo, width: 1200 }, attachTo: document.body })
     mounted.push(wrapper)
@@ -1275,6 +1278,11 @@ describe('App', () => {
     expect(wrapper.find('[data-testid="runtime-memory"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="runtime-uptime"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="runtime"]').text()).not.toContain('—')
+    const rates = () => wrapper.findAll('[data-testid="rates"] .rate-value').map((item) => item.text())
+    expect(rates()).toEqual(['—', '—'])
+    rate = 0
+    await settle(1200)
+    expect(rates()).toEqual(['0B/s', '0B/s'])
     wrapper.unmount()
 
     const full = await mountApp()

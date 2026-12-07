@@ -434,7 +434,7 @@ const heroEyebrow = computed(() => {
 
 /** "930 KB/s" → value + unit, so the number carries the weight and the unit stays quiet. */
 function speedParts(value: number | null | undefined): { value: string; unit: string } {
-  const text = formatSpeed(value ?? 0)
+  const text = formatSpeed(value)
   const cut = text.lastIndexOf(' ')
   return cut > 0 ? { value: text.slice(0, cut), unit: text.slice(cut + 1) } : { value: text, unit: '' }
 }

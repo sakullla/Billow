@@ -571,6 +571,18 @@ impl Tunnel {
     /// Feed one IP packet from the device. Never blocks: work is queued to the
     /// flow tasks and a full queue is a counted drop.
     pub fn ingest(&self, packet: &[u8]) -> Ingest {
+        self.ingest_packet(packet, None)
+    }
+
+    #[cfg(feature = "android-vpn")]
+    pub(crate) fn ingest_android(&self, packet: &[u8]) -> Ingest {
+        // The VpnService keeps both default routes until the fd is replaced.
+        // Apply the active profile's policy even during a controller reload.
+        const ROUTER: std::net::Ipv6Addr = std::net::Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 2);
+        self.ingest_packet(packet, Some(ROUTER))
+    }
+
+    fn ingest_packet(&self, packet: &[u8], ipv6_router: Option<std::net::Ipv6Addr>) -> Ingest {
         let stats = &self.inner.stats;
         stats.in_packets.fetch_add(1, Ordering::Relaxed);
         stats
@@ -598,12 +610,19 @@ impl Tunnel {
                 return Ingest::Dropped("unsupported or malformed IP packet");
             }
         };
+        if let Some(router) = ipv6_router.filter(|_| parsed.src.is_ipv6() && !self.ipv6_enabled()) {
+            stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
+            if let Some(reply) = build_icmpv6_no_route(packet, &parsed, router) {
+                self.inner.emit(reply);
+            }
+            return Ingest::Dropped("IPv6 disabled");
+        }
         match parsed.protocol {
             ipstack::IPPROTO_TCP => self.ingest_tcp(&parsed),
             ipstack::IPPROTO_UDP => self.ingest_udp(&parsed),
             // ICMP is not answered by this stack (the pinned adapter answers
             // ping through gVisor); it is counted and dropped by name.
-            1 | 58 => {
+            1 | ipstack::IPPROTO_ICMPV6 => {
                 stats.icmp_dropped.fetch_add(1, Ordering::Relaxed);
                 Ingest::Dropped("ICMP")
             }
@@ -914,9 +933,8 @@ impl Tunnel {
         (address.ip().is_loopback() || address.ip().is_unspecified()).then_some(address.port())
     }
 
-    #[cfg(feature = "ios-vpn")]
     pub(crate) fn ipv6_enabled(&self) -> bool {
-        self.inner.core.upgrade().is_some_and(|core| core.runtime.snapshot().config.ipv6)
+        self.inner.core.upgrade().is_some_and(|core| core.runtime.snapshot().groups.ipv6.enabled())
     }
 
     /// Proxy payload bytes, using the same counters as the controller.
@@ -1143,6 +1161,27 @@ fn build_icmp_unreachable(original: &[u8], code: u8) -> Option<Vec<u8>> {
         original[15],
     ));
     ipstack::build_packet(src, dst, 1, &icmp, 64).ok()
+}
+
+fn build_icmpv6_no_route(
+    original: &[u8],
+    parsed: &ipstack::IpPacket<'_>,
+    router: std::net::Ipv6Addr,
+) -> Option<Vec<u8>> {
+    if !matches!(parsed.protocol, ipstack::IPPROTO_TCP | ipstack::IPPROTO_UDP)
+        || parsed.src.is_unspecified() || parsed.src.is_multicast() || parsed.dst.is_multicast()
+    {
+        return None;
+    }
+    // RFC 4443 quotes the packet without exceeding IPv6's minimum MTU.
+    let quote_end = original.len().min(1280 - 40 - 8);
+    let mut icmp = Vec::with_capacity(8 + quote_end);
+    icmp.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
+    icmp.extend_from_slice(&original[..quote_end]);
+    let src = IpAddr::V6(router);
+    let checksum = ipstack::transport_checksum(src, parsed.src, ipstack::IPPROTO_ICMPV6, &icmp);
+    icmp[2..4].copy_from_slice(&checksum.to_be_bytes());
+    ipstack::build_packet(src, parsed.src, ipstack::IPPROTO_ICMPV6, &icmp, HOP_LIMIT).ok()
 }
 
 /// A RST for a segment that no flow accepts.

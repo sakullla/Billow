@@ -56,12 +56,14 @@ rule-providers:
         "sniffer.yaml",
     )
     .unwrap();
+    let requirements = loaded.config.geodata_requirements();
     assert_eq!(
-        loaded.config.geodata_requirements().geosite_keys.into_iter().collect::<Vec<_>>(),
+        requirements.geosite_keys.into_iter().collect::<Vec<_>>(),
         ["!listb", "lista@flag,extra"],
     );
     assert!(loaded.warnings.iter().any(|warning| warning.contains("Mixed") && warning.contains("classical")));
-    assert!(loaded.config.geodata_requirements().geoip);
+    assert!(requirements.geoip);
+    assert_eq!(requirements.geoip_keys.into_iter().collect::<Vec<_>>(), ["yy", "zz"]);
     let lan = load_config("sniffer: {enable: true, skip-dst-address: ['GeoIP:LAN']}\n", "lan.yaml").unwrap();
     assert!(!lan.config.geodata_requirements().geoip);
 

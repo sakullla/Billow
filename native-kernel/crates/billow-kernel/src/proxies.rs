@@ -23,6 +23,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
@@ -1396,11 +1397,32 @@ impl TuicRelayMode {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Proxy {
     instance: ProxyInstance,
+    config: Arc<ProxyConfig>,
+}
+
+/// Outbound settings shared by copies of a node in the parsed configuration
+/// and the running groups. Provider overrides make a private copy on write.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProxyConfig {
     pub name: String,
     pub protocol: Protocol,
     /// `BasicOption` socket-shaping options (tfo/mptcp/interface-name/
     /// routing-mark/ip-version), parsed once for every outbound type.
     pub dialer: DialerOptions,
+}
+
+impl Deref for Proxy {
+    type Target = ProxyConfig;
+
+    fn deref(&self) -> &Self::Target {
+        &self.config
+    }
+}
+
+impl DerefMut for Proxy {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.config)
+    }
 }
 
 impl fmt::Debug for Proxy {
@@ -1579,7 +1601,25 @@ impl Protocol {
 impl Proxy {
     pub fn new(name: String, protocol: Protocol, dialer: DialerOptions) -> Self {
         let instance = ProxyInstance::new(Arc::default(), port_pool_key(protocol.port_pool()));
-        Self { instance, name, protocol, dialer }
+        Self { instance, config: Arc::new(ProxyConfig { name, protocol, dialer }) }
+    }
+
+    pub(crate) fn isolate_anytls_pool(&mut self) {
+        // Clone shared settings only for AnyTLS. Its pool belongs to a single
+        // running kernel even when several kernels start from one LoadedConfig.
+        if !matches!(&self.protocol, Protocol::Anytls(_)) {
+            return;
+        }
+        if let Protocol::Anytls(option) = &mut self.protocol {
+            if option.session_pool.is_retired() || Arc::get_mut(&mut option.session_pool).is_none() {
+                option.session_pool = crate::outbound::anytls::AnytlsPool::new(
+                    option.idle_session_check_interval,
+                    option.idle_session_timeout,
+                    option.min_idle_session,
+                    option.disable_reuse,
+                );
+            }
+        }
     }
 
     pub(crate) fn instance_id(&self) -> u64 { self.instance.id }
@@ -7701,4 +7741,23 @@ pub fn unsupported_common_options() -> BTreeMap<&'static str, &'static str> {
         .into_iter()
         .map(|key| (key, "no implementation in the Rust runtime (T4)"))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_copies_share_settings_until_overridden() {
+        let original = Proxy::new("original".into(), Protocol::Direct, DialerOptions::default());
+        let mut member = original.clone();
+        assert!(Arc::ptr_eq(&original.config, &member.config));
+        assert_ne!(original.instance_id(), member.instance_id());
+
+        member.name = "provider-prefix original".into();
+        member.protocol = Protocol::Reject;
+        assert_eq!(original.name, "original");
+        assert_eq!(original.protocol, Protocol::Direct);
+        assert_eq!(member.protocol, Protocol::Reject);
+    }
 }

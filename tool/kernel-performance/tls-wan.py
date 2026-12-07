@@ -404,6 +404,7 @@ def main():
             thread.join()
     print(json.dumps({"platform": platform.platform(), "enginesSha256": identity,
                       "expectedPayloadSha256": digest, "profiles": PROFILES, "direction": args.direction,
+                      "resetTcpMetricsBetweenTrials": True,
                       "unsupportedByBaseline": unsupported, "samples": rows}, indent=2))
 
 
@@ -434,6 +435,9 @@ def measure_all(args, work, cert, key, origin, context, engines, digest, rows, u
                     continue
                 shape(ports[protocol], profile)
                 try:
+                    # All engines use the same peer addresses. Do not let the
+                    # previous trial's TCP metrics seed the next engine's sockets.
+                    run("ip", "tcp_metrics", "flush", "all")
                     with tempfile.TemporaryDirectory(dir=work) as temp:
                         home = Path(temp)
                         client_config = write_config(home, config(

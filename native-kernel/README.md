@@ -478,9 +478,10 @@ flow without sending traffic to the target.
 or the text `domain`/`sub_domain`/`domain_keyword` form from `--geosite-dir`.
 `GEOIP,<country>` reads `GeoIP.dat` when `geodata-mode: true` (the default is
 `false`, which reads `Country.mmdb`); `GEOIP,lan` is built in.
-`geodata-loader` accepts `standard`/`memconservative`/`memc` (the read-only
-decoders have identical match semantics) and `geosite-matcher` accepts
-`succinct`/`mph`/`hybrid`. `IP-ASN,<number>` reads `ASN.mmdb`. The `.mmdb`
+`geodata-loader` accepts `standard`/`memconservative`/`memc` for profile
+compatibility. All three values use the same loader, which only opens GEO
+resources when referenced and only decodes the required lists in DAT files.
+`geosite-matcher` accepts `succinct`/`mph`/`hybrid`. `IP-ASN,<number>` reads `ASN.mmdb`. The `.mmdb`
 reader is a minimal MaxMind DB v2 implementation (Country/ASN shapes,
 `Meta-geoip0` and `sing-geoip` country shapes); malformed files are reported,
 never treated as empty data.
@@ -1028,6 +1029,7 @@ Implemented endpoints (statuses and JSON shapes follow pinned v1.19.34):
 | `/logs` | GET (stream/WS) | NDJSON `{"type","payload"}` (or `format=structured`), level filter; `level` is validated against the pinned `error`/`warning`/`info`/`debug`/`silent` keys before the 200 stream starts (a bogus level is the pinned 400 `Body invalid`), and the CLI forwards tracing events to the bus |
 | `/traffic` | GET (stream/WS) | `{"up","down","upTotal","downTotal"}` each second |
 | `/memory` | GET (stream/WS) | `{"inuse","oslimit"}`; `inuse` is the current process RSS or working set on Linux, Android, Apple and Windows |
+| `/debug/gc` | PUT | Available with `log-level: debug`. Reclaims expired DNS state and asks the allocator to release unused pages on glibc Linux, Android API 28 or newer, and Windows. |
 
 The traffic, memory, connections and logs WebSockets answer client Ping
 frames and acknowledge Close frames. A closed dashboard releases its stream
@@ -1118,7 +1120,7 @@ identities of the servers are logged as the session exit.
 | `ss` | AEAD 2017 AES-GCM, ChaCha20-Poly1305 and XChaCha20-Poly1305. AEAD 2022 `2022-blake3-aes-128-gcm`, `2022-blake3-aes-256-gcm` and `2022-blake3-chacha20-poly1305` | `udp: true` enables encrypted datagrams. `udp-over-tcp` carries datagrams over TCP (UoT v1/v2) | Mihomo Shadowsocks TCP and UDP listeners |
 | `trojan` | TLS, `network: tcp` / `ws` (`ws-opts.path`, `headers`, `v2ray-http-upgrade`), optional `ss-opts` Shadowsocks AEAD layer (`aes-128/192/256-gcm`, `chacha20-ietf-poly1305`, `xchacha20-ietf-poly1305`; every other name the pinned `core.PickCipher` accepts, including `DUMMY`, is rejected by name; the legacy AEAD names it does not accept are rejected by both engines) | `udp: true`: `addr|len|CRLF|payload` frames over the TLS stream | `listeners: type: trojan`, wrong password, untrusted certificate (TCP and UDP) |
 | `vless` | `tls: true`, `network: tcp` / `ws` (`ws-opts.path`), `encryption: none`, `udp` with XUDP (pinned default) or `packet-encoding: packetaddr\|packet` | `udp: true`: XUDP mux frames, packet-addr records; `udp: false` is TCP-only | `listeners: type: vless` (tcp, `ws-path`, XUDP and packet-addr UDP echo), wrong uuid |
-| `anytls` | TLS, protocol version 2, idle-session pool (`client-metadata`, `idle-session-*`, `min-idle-session`, `disable-reuse`) | `udp: true`: UoT v2 carries an address in every frame. Ordinary SOCKS5 UDP routing shares a stream for destinations using the same selected outbound. The server connection follows the TCP `dialer-proxy` chain | `listeners: type: anytls` TCP/UoT echo, two destinations on one stream through a SOCKS5 hop, dead-hop chain, wrong password, untrusted certificate |
+| `anytls` | TLS, protocol version 2, idle-session pool (`client-metadata`, `idle-session-*`, `min-idle-session`, `disable-reuse`). Per outbound, keep up to 16 idle carriers or a larger configured `min-idle-session` | `udp: true`: UoT v2 carries an address in every frame. Ordinary SOCKS5 UDP routing shares a stream for destinations using the same selected outbound. The server connection follows the TCP `dialer-proxy` chain | `listeners: type: anytls` TCP/UoT echo, two destinations on one stream through a SOCKS5 hop, dead-hop chain, wrong password, untrusted certificate |
 | `vmess` | AEAD request header (`alterId: 0`), `cipher: auto`/`aes-128-gcm`/`chacha20-poly1305`/`none`, `tls: true`, `tlsmirror-opts` (carrier TLS + hidden AES-GCM records), `network: tcp`/`ws` (`ws-opts.path`, `headers`)/`mkcp`/`kcp`/`mekya`, `mkcp-opts` (MTU/TTI/capacity/buffers, `seed` AES-128-GCM, all six camouflage headers), `mekya-opts` (HTTP/2 bundle requests + nested KCP), `sni`/`servername`, `udp` with plain `command 2`, packet-addr or XUDP | `udp: true`: one record per datagram in all three pinned modes; plain `command 2` opens one association per destination and the server connection follows the single-SOCKS5 `dialer-proxy` hop like TCP | `listeners: type: vmess` (aes-128-gcm, chacha20-poly1305, domain target, plain/packet-addr/XUDP UDP echo, one association with two destinations, dead-hop chain, `mkcp-config` and `mekya-config`), wrong uuid |
 | `snell` | v1–v3 with optional HTTP obfuscation on v2/v3. v6 supports `default`, `unshaped`, `unsafe-raw` and `reuse` | v6 supports UDP over its TCP record stream | Mihomo Snell listeners, including v6 default TCP and UDP |
 | `trusttunnel` | TLS + HTTP/2 `CONNECT`, Basic `Proxy-Authorization`, ALPN `h2`, `sni`, `skip-cert-verify` | no | `listeners: type: trusttunnel` (`network: [tcp]`), wrong password |

@@ -2351,8 +2351,8 @@ pub fn flush_cache(endpoint: &ControllerEndpoint, which: &str) -> Result<(), Str
         .map_err(|_| "缓存没有清除".to_string())
 }
 
-/// Asks the kernel to run Go's garbage collector (`PUT /debug/gc`). mihomo only
-/// mounts the debug routes when its log level is debug.
+/// Asks the kernel to reclaim memory. The full profile must enable debug
+/// logging to expose `PUT /debug/gc`.
 pub fn kernel_gc(endpoint: Option<&ControllerEndpoint>) -> Result<(), String> {
     let Some(endpoint) = endpoint.filter(|endpoint| loopback(&endpoint.host) && endpoint.port != 0) else {
         return Err("内核没有运行".to_string());
@@ -2578,7 +2578,6 @@ fn traffic_from_text(text: &str, observed: Instant) -> Option<TrafficRate> {
         up_total: Option<u64>,
         down_total: Option<u64>,
         connection_count: Option<usize>,
-        #[cfg(any(target_os = "android", test))]
         elapsed_micros: Option<u64>,
         #[cfg(any(target_os = "android", test))]
         sampled_micros: Option<u64>,
@@ -2596,7 +2595,6 @@ fn traffic_from_text(text: &str, observed: Instant) -> Option<TrafficRate> {
         connection_count: rates.connection_count,
         #[cfg(any(target_os = "android", test))]
         android_bytes_per_second: (rates.up, rates.down),
-        #[cfg(any(target_os = "android", test))]
         elapsed: rates.elapsed_micros.map(Duration::from_micros),
         #[cfg(any(target_os = "android", test))]
         sampled_at: rates.sampled_micros.map(Duration::from_micros),
@@ -2613,26 +2611,29 @@ pub struct TrafficRate {
     connection_count: Option<usize>,
     #[cfg(any(target_os = "android", test))]
     android_bytes_per_second: (u64, u64),
-    #[cfg(any(target_os = "android", test))]
     elapsed: Option<Duration>,
     #[cfg(any(target_os = "android", test))]
     sampled_at: Option<Duration>,
 }
 
 impl TrafficRate {
+    pub(crate) fn is_fresh(self, now: Instant) -> bool {
+        now.duration_since(self.observed) < TRAFFIC_FRESHNESS
+    }
+
     pub fn recent(self, now: Instant) -> Option<(u64, u64)> {
-        (now.duration_since(self.observed) < TRAFFIC_FRESHNESS).then_some(self.bytes_per_second)
+        // The initial Rust frame carries totals but has no measured rate yet.
+        (self.is_fresh(now) && self.elapsed != Some(Duration::ZERO)).then_some(self.bytes_per_second)
     }
 
     pub fn summary(self, now: Instant) -> Option<(TrafficTotals, usize)> {
-        self.recent(now)?;
-        self.totals.zip(self.connection_count)
+        self.is_fresh(now).then(|| self.totals.zip(self.connection_count)).flatten()
     }
 
     #[cfg(any(target_os = "android", test))]
     pub fn android_rate(self, now: Instant) -> Option<(u64, u64)> {
         self.recent(now)?;
-        (self.elapsed != Some(Duration::ZERO)).then_some(self.android_bytes_per_second)
+        Some(self.android_bytes_per_second)
     }
 
     #[cfg(target_os = "android")]
@@ -2642,7 +2643,7 @@ impl TrafficRate {
 
     #[cfg(any(target_os = "android", test))]
     fn resumes_stream(self, previous: Option<Self>) -> bool {
-        previous.and_then(|sample| sample.recent(self.observed)).is_none()
+        previous.is_none_or(|sample| !sample.is_fresh(self.observed))
     }
 }
 
@@ -3627,6 +3628,11 @@ mod tests {
         assert_eq!(rate.recent(now + Duration::from_secs(3)), None);
         assert_eq!(rate.summary(now), Some((TrafficTotals { upload: 80, download: 100 }, 0)));
         assert_eq!(rate.summary(now + Duration::from_secs(3)), None);
+        let seed = parse(r#"{"up":0,"down":0,"upTotal":80,"downTotal":100,"connectionCount":0,"elapsedMicros":0}"#).unwrap();
+        assert_eq!(seed.recent(now), None);
+        assert_eq!(seed.summary(now), rate.summary(now));
+        assert!(!rate.resumes_stream(Some(seed)));
+        assert_eq!(rates(r#"{"up":0,"down":0,"elapsedMicros":1000000}"#), Some((0, 0)));
 
         // A two-second status poll can see only the first and third frames.
         // Both Billow and the legacy Mihomo stream carry cumulative bytes.

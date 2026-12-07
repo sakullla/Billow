@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -188,7 +188,7 @@ pub trait TunGrant: Send {
 /// Android VPN. `authorize` asks the system. `establish` starts the service and returns the TUN fd.
 pub trait VpnGrant: Send {
     fn authorize(&mut self) -> Result<bool, String>;
-    fn establish(&mut self, filter: &AppFilter) -> Result<i32, String>;
+    fn establish(&mut self, filter: &AppFilter, capture_ipv6: bool) -> Result<i32, String>;
     fn close(&mut self) -> Result<(), String>;
 }
 
@@ -296,6 +296,7 @@ pub fn host_installed_apps() -> Result<Vec<InstalledApp>, String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkModel {
     pub platform: ClientPlatform,
+    pub capture_ipv6: bool,
     pub tun_wanted: bool,
     pub excluded: Vec<String>,
     /// Allowlist used when `app_mode` is include.
@@ -581,7 +582,7 @@ fn refresh_vpn(
     // The host descriptor is about to be replaced (or the connect attempt will
     // fail): release anyone still reading the previous one first.
     before_replace();
-    match vpn.establish(&model.app_filter()) {
+    match vpn.establish(&model.app_filter(), model.capture_ipv6) {
         Ok(fd) => Some(fd),
         Err(_) => {
             let _ = vpn.close();
@@ -688,6 +689,7 @@ pub struct MemoryVpn {
     pub open: bool,
     pub last_excluded: Vec<String>,
     pub last_filter: AppFilter,
+    pub last_capture_ipv6: bool,
     pub establish_calls: u32,
 }
 
@@ -696,10 +698,11 @@ impl VpnGrant for MemoryVpn {
         Ok(self.grant)
     }
 
-    fn establish(&mut self, filter: &AppFilter) -> Result<i32, String> {
+    fn establish(&mut self, filter: &AppFilter, capture_ipv6: bool) -> Result<i32, String> {
         self.establish_calls += 1;
         self.last_excluded = filter.bypassed().to_vec();
         self.last_filter = filter.clone();
+        self.last_capture_ipv6 = capture_ipv6;
         self.open = true;
         Ok(1)
     }
@@ -1127,7 +1130,7 @@ pub struct HostVpn {
 
 pub trait VpnBridge: Send {
     fn prepare(&mut self) -> Result<bool, String>;
-    fn start(&mut self, filter: &AppFilter) -> Result<i32, String>;
+    fn start(&mut self, filter: &AppFilter, capture_ipv6: bool) -> Result<i32, String>;
     fn stop(&mut self) -> Result<(), String>;
 }
 
@@ -1160,10 +1163,10 @@ impl VpnGrant for HostVpn {
         self.bridge.prepare()
     }
 
-    fn establish(&mut self, filter: &AppFilter) -> Result<i32, String> {
+    fn establish(&mut self, filter: &AppFilter, capture_ipv6: bool) -> Result<i32, String> {
         self.calls.push("start".to_string());
         self.last_excluded = filter.bypassed().to_vec();
-        let fd = self.bridge.start(filter)?;
+        let fd = self.bridge.start(filter, capture_ipv6)?;
         if fd < 0 {
             return Err("VPN 没有建立".to_string());
         }
@@ -1203,7 +1206,7 @@ impl VpnBridge for RecordingVpn {
         Ok(self.grant)
     }
 
-    fn start(&mut self, filter: &AppFilter) -> Result<i32, String> {
+    fn start(&mut self, filter: &AppFilter, _capture_ipv6: bool) -> Result<i32, String> {
         self.calls.push("start".to_string());
         self.excluded = filter.bypassed().to_vec();
         if self.fail_start {
@@ -1232,14 +1235,14 @@ impl VpnBridge for OsVpnBridge {
         }
     }
 
-    fn start(&mut self, filter: &AppFilter) -> Result<i32, String> {
+    fn start(&mut self, filter: &AppFilter, capture_ipv6: bool) -> Result<i32, String> {
         #[cfg(target_os = "android")]
         {
-            return android_start(filter);
+            return android_start(filter, capture_ipv6);
         }
         #[cfg(not(target_os = "android"))]
         {
-            let _ = filter;
+            let _ = (filter, capture_ipv6);
             Err("VPN 没有建立".to_string())
         }
     }
@@ -1258,21 +1261,105 @@ static VPN_CONSENT: AtomicBool = AtomicBool::new(false);
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 static VPN_CONSENT_READY: AtomicBool = AtomicBool::new(false);
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-static VPN_FD: AtomicI32 = AtomicI32::new(-1);
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-static VPN_FD_READY: AtomicBool = AtomicBool::new(false);
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 static VPN_READY: Condvar = Condvar::new();
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 static VPN_LOCK: Mutex<()> = Mutex::new(());
 
+#[cfg(any(target_os = "android", test))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VpnFdStatus {
+    Idle,
+    Starting,
+    Open(i32),
+    Failed,
+    Closed,
+}
+
+#[cfg(any(target_os = "android", test))]
+struct VpnFdTransfer {
+    state: Mutex<(i64, VpnFdStatus)>,
+    ready: Condvar,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl VpnFdTransfer {
+    const fn new() -> Self {
+        Self { state: Mutex::new((0, VpnFdStatus::Idle)), ready: Condvar::new() }
+    }
+
+    fn begin(&self) -> i64 {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.0 = state.0.checked_add(1).unwrap_or(1);
+        state.1 = VpnFdStatus::Starting;
+        self.ready.notify_all();
+        state.0
+    }
+
+    fn is(&self, request: i64, status: VpnFdStatus) -> bool {
+        *self.state.lock().unwrap_or_else(|error| error.into_inner()) == (request, status)
+    }
+
+    fn report(&self, request: i64, fd: i32) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if *state != (request, VpnFdStatus::Starting) {
+            return false;
+        }
+        state.1 = if fd >= 0 { VpnFdStatus::Open(fd) } else { VpnFdStatus::Failed };
+        self.ready.notify_all();
+        true
+    }
+
+    fn closed(&self, request: i64) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.0 == request && matches!(state.1, VpnFdStatus::Open(_)) {
+            state.1 = VpnFdStatus::Closed;
+            self.ready.notify_all();
+        }
+    }
+
+    fn cancel(&self, request: Option<i64>) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if request.is_none_or(|request| request == state.0) {
+            state.1 = VpnFdStatus::Idle;
+            self.ready.notify_all();
+        }
+    }
+
+    fn fd(&self) -> Option<i32> {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if let VpnFdStatus::Open(fd) = state.1 { Some(fd) } else { None }
+    }
+
+    fn wait(&self, request: i64, timeout: std::time::Duration) -> Result<i32, String> {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let (mut state, _) = self.ready
+            .wait_timeout_while(state, timeout, |state| *state == (request, VpnFdStatus::Starting))
+            .unwrap_or_else(|error| error.into_inner());
+        if state.0 == request {
+            if let VpnFdStatus::Open(fd) = state.1 {
+                return Ok(fd);
+            }
+            // An Intent may arrive after the waiter times out. Retire it before
+            // Kotlin can publish a descriptor for the timed-out launch.
+            state.1 = VpnFdStatus::Idle;
+        }
+        Err("VPN 没有建立".to_string())
+    }
+}
+
+#[cfg(target_os = "android")]
+static VPN_FD_TRANSFER: VpnFdTransfer = VpnFdTransfer::new();
+
+#[cfg(target_os = "android")]
+pub(crate) fn android_vpn_was_closed(request: i64) -> bool {
+    VPN_FD_TRANSFER.is(request, VpnFdStatus::Closed)
+}
+
 #[cfg(target_os = "android")]
 pub fn inherit_vpn_tunnel(command: &mut std::process::Command, configured_fd: Option<i64>) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
-    let fd = VPN_FD.load(Ordering::SeqCst);
-    if fd < 0 || configured_fd != Some(i64::from(fd)) {
-        return Err("VPN 没有建立".to_string());
-    }
+    let fd = VPN_FD_TRANSFER.fd().filter(|fd| configured_fd == Some(i64::from(*fd)))
+        .ok_or_else(|| "VPN 没有建立".to_string())?;
     // Only the kernel that uses this tunnel may inherit it. An idle kernel started
     // during disconnect would otherwise keep Android's VPN and its service bound.
     unsafe {
@@ -1362,49 +1449,8 @@ fn android_prepare() -> Result<bool, String> {
     Ok(VPN_CONSENT.load(Ordering::SeqCst))
 }
 
-#[cfg(any(target_os = "android", test))]
-fn clear_written_vpn_fd() {
-    let reset = || {
-        VPN_FD.store(-1, Ordering::SeqCst);
-        VPN_FD_READY.store(false, Ordering::SeqCst);
-    };
-    match VPN_LOCK.lock() {
-        Ok(guard) => {
-            reset();
-            drop(guard);
-        }
-        Err(_) => reset(),
-    }
-}
-
-/// The service may write the fd before waiting starts. Return as soon as that write is visible.
-#[cfg(any(target_os = "android", test))]
-fn wait_for_written_vpn_fd(timeout: std::time::Duration) -> Result<i32, String> {
-    let deadline = std::time::Instant::now() + timeout;
-    let mut guard = VPN_LOCK.lock().map_err(|_| "VPN 没有建立".to_string())?;
-    loop {
-        if VPN_FD_READY.load(Ordering::SeqCst) {
-            let fd = VPN_FD.load(Ordering::SeqCst);
-            return if fd >= 0 {
-                Ok(fd)
-            } else {
-                Err("VPN 没有建立".to_string())
-            };
-        }
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            return Err("VPN 没有建立".to_string());
-        }
-        let (next, _) = VPN_READY
-            .wait_timeout(guard, deadline - now)
-            .map_err(|_| "VPN 没有建立".to_string())?;
-        guard = next;
-    }
-}
-
 #[cfg(target_os = "android")]
-fn android_start(filter: &AppFilter) -> Result<i32, String> {
-    clear_written_vpn_fd();
+fn android_start(filter: &AppFilter, capture_ipv6: bool) -> Result<i32, String> {
     let ctx = ndk_context::android_context();
     let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }
         .map_err(|_| "VPN 没有建立".to_string())?;
@@ -1428,22 +1474,29 @@ fn android_start(filter: &AppFilter) -> Result<i32, String> {
     }
     let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
     let bridge = vpn_bridge_class(&mut env, &context)?;
-    env.call_static_method(
+    let request = VPN_FD_TRANSFER.begin();
+    if env.call_static_method(
         bridge,
         "start",
-        "(Landroid/content/Context;Ljava/util/List;Z)V",
+        "(Landroid/content/Context;Ljava/util/List;ZZJ)V",
         &[
             jni::objects::JValue::Object(&context),
             jni::objects::JValue::Object(&list),
             jni::objects::JValue::Bool(u8::from(filter.only)),
+            jni::objects::JValue::Bool(u8::from(capture_ipv6)),
+            jni::objects::JValue::Long(request),
         ],
-    )
-    .map_err(|_| { let _ = env.exception_clear(); "VPN 没有建立".to_string() })?;
-    wait_for_written_vpn_fd(std::time::Duration::from_secs(15))
+    ).is_err() {
+        let _ = env.exception_clear();
+        VPN_FD_TRANSFER.cancel(Some(request));
+        return Err("VPN 没有建立".to_string());
+    }
+    VPN_FD_TRANSFER.wait(request, std::time::Duration::from_secs(15))
 }
 
 #[cfg(target_os = "android")]
 fn android_stop() {
+    VPN_FD_TRANSFER.cancel(None);
     let _ = (|| -> Result<(), ()> {
         let ctx = ndk_context::android_context();
         let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.map_err(|_| ())?;
@@ -1475,22 +1528,6 @@ pub fn report_vpn_consent(granted: bool) {
     VPN_CONSENT_READY.store(true, Ordering::SeqCst);
     #[cfg(target_os = "android")]
     signal_vpn();
-}
-
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-pub fn report_vpn_fd(fd: i32) {
-    let publish = || {
-        VPN_FD.store(fd, Ordering::SeqCst);
-        VPN_FD_READY.store(true, Ordering::SeqCst);
-    };
-    match VPN_LOCK.lock() {
-        Ok(guard) => {
-            publish();
-            VPN_READY.notify_all();
-            drop(guard);
-        }
-        Err(_) => publish(),
-    }
 }
 
 /// Kotlin `BillowVpnBridge.nativeConsent` reports the system dialog here.
@@ -1614,9 +1651,30 @@ fn java_string(
 pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeTunFd(
     _env: *mut std::ffi::c_void,
     _class: *mut std::ffi::c_void,
+    request: i64,
     fd: i32,
+) -> jni::sys::jboolean {
+    u8::from(VPN_FD_TRANSFER.report(request, fd))
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeExpectsTun(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    request: i64,
+) -> jni::sys::jboolean {
+    u8::from(VPN_FD_TRANSFER.is(request, VpnFdStatus::Starting))
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeTunClosed(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    request: i64,
 ) {
-    report_vpn_fd(fd);
+    VPN_FD_TRANSFER.closed(request);
 }
 
 // ---------------------------------------------------------------------------
@@ -3223,7 +3281,7 @@ mod tests {
             Ok(true)
         }
 
-        fn establish(&mut self, filter: &AppFilter) -> Result<i32, String> {
+        fn establish(&mut self, filter: &AppFilter, _capture_ipv6: bool) -> Result<i32, String> {
             self.establish_calls += 1;
             self.last_excluded = filter.bypassed().to_vec();
             let fd = self.fds[self.cursor];
@@ -3428,40 +3486,49 @@ mod tests {
     }
 
     #[test]
-    fn written_vpn_fd_returns_without_burning_the_timeout() {
-        clear_written_vpn_fd();
-        let started = std::time::Instant::now();
-        let missing = wait_for_written_vpn_fd(std::time::Duration::from_millis(80));
-        assert_eq!(missing.unwrap_err(), "VPN 没有建立");
-        assert!(started.elapsed() >= std::time::Duration::from_millis(40));
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    fn vpn_fd_transfer_ignores_callbacks_from_earlier_launches() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
 
-        report_vpn_fd(-1);
+        let transfer = Arc::new(VpnFdTransfer::new());
+        let expired = transfer.begin();
         let started = std::time::Instant::now();
+        let missing = transfer.wait(expired, Duration::from_millis(40));
+        assert_eq!(missing.unwrap_err(), "VPN 没有建立");
+        assert!(started.elapsed() >= Duration::from_millis(40));
+        assert!(!transfer.report(expired, 6));
+
+        let failed = transfer.begin();
+        assert!(transfer.report(failed, -1));
+        let started = Instant::now();
         assert_eq!(
-            wait_for_written_vpn_fd(std::time::Duration::from_secs(15)).unwrap_err(),
+            transfer.wait(failed, Duration::from_secs(2)).unwrap_err(),
             "VPN 没有建立"
         );
-        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        assert!(started.elapsed() < Duration::from_millis(500));
 
-        clear_written_vpn_fd();
-        report_vpn_fd(6);
-        let started = std::time::Instant::now();
-        assert_eq!(
-            wait_for_written_vpn_fd(std::time::Duration::from_secs(15)).unwrap(),
-            6
-        );
-        assert!(started.elapsed() < std::time::Duration::from_millis(500));
-
-        clear_written_vpn_fd();
-        let started = std::time::Instant::now();
-        let waiting =
-            std::thread::spawn(|| wait_for_written_vpn_fd(std::time::Duration::from_secs(15)));
-        std::thread::sleep(std::time::Duration::from_millis(40));
-        report_vpn_fd(9);
+        let old = transfer.begin();
+        assert!(transfer.report(old, 6));
+        assert_eq!(transfer.wait(old, Duration::ZERO).unwrap(), 6);
+        let current = transfer.begin();
+        let waiter = Arc::clone(&transfer);
+        let waiting = std::thread::spawn(move || waiter.wait(current, Duration::from_secs(2)));
+        transfer.closed(old);
+        transfer.cancel(Some(old));
+        assert!(!transfer.report(old, -1));
+        assert!(!transfer.report(expired, 7));
+        assert!(transfer.is(current, VpnFdStatus::Starting));
+        assert!(transfer.report(current, 9));
         assert_eq!(waiting.join().unwrap().unwrap(), 9);
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
-        clear_written_vpn_fd();
+        transfer.closed(old);
+        assert_eq!(transfer.fd(), Some(9));
+        assert!(!transfer.is(old, VpnFdStatus::Closed));
+
+        transfer.closed(current);
+        assert_eq!(transfer.fd(), None);
+        assert!(transfer.is(current, VpnFdStatus::Closed));
+        transfer.cancel(None);
+        assert!(!transfer.is(current, VpnFdStatus::Closed));
     }
 
     #[test]
@@ -3930,6 +3997,7 @@ mod tests {
     fn fail_kernel_keeps_system_proxy_and_endpoint_when_clear_fails() {
         let mut model = LinkModel {
             platform: ClientPlatform::Desktop,
+            capture_ipv6: false,
             tun_wanted: true,
             excluded: Vec::new(),
             included: Vec::new(),

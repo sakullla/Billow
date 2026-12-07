@@ -45,6 +45,8 @@ pub const IPV6_TCP_OVERHEAD: usize = 60;
 
 /// IP protocol number of TCP (RFC 793).
 pub const IPPROTO_TCP: u8 = 6;
+/// IP protocol number of ICMPv6 (RFC 4443).
+pub const IPPROTO_ICMPV6: u8 = 58;
 /// IP protocol number of UDP.
 pub const IPPROTO_UDP: u8 = 17;
 
@@ -230,7 +232,7 @@ fn parse_ipv6(bytes: &[u8]) -> Result<IpPacket<'_>, IpError> {
         )));
     }
     let next_header = bytes[6];
-    if next_header != IPPROTO_UDP && next_header != IPPROTO_TCP && next_header != 58 {
+    if !matches!(next_header, IPPROTO_UDP | IPPROTO_TCP | IPPROTO_ICMPV6) {
         // 58 == ICMPv6 is kept so the caller can report it; every other value
         // (extension headers, ESP) is unsupported, but the message names what
         // was seen instead of guessing.

@@ -73,7 +73,7 @@ pub(super) async fn start(
             let tunnel = ws::connect_with_prefix(stream, host, settings, &salt)
                 .await
                 .map_err(|e| handshake("trojan ws", e))?;
-            Box::new(super::shadowsocks::layer_with_sent_salt(
+            Box::new(super::shadowsocks::layer_with_salt(
                 tunnel,
                 ss.cipher,
                 ss.password.expose(),

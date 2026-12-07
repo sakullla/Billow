@@ -21,6 +21,7 @@ use crate::groups::{DialCandidate, DialPlan, GroupRegistry, Selected, SmartObser
 use crate::outbound::{self, BoxStream, DialError, DialSetup, LocalHopStage, LocalHopTrace};
 
 const MAX_COOLING_BACKUP_WAIT: Duration = Duration::from_millis(500);
+const COLD_BACKUP_WAIT: Duration = Duration::from_millis(750);
 const URL_TEST_RECOVERY_WAIT: Duration = Duration::from_millis(250);
 
 /// The snapshot clone and the stream share only a phase byte. Both the winner
@@ -234,16 +235,21 @@ fn hedge_wake(primary: &DialCandidate, backup: &DialCandidate, started: Instant,
     if backup.recovers_url_test() {
         return (started + URL_TEST_RECOVERY_WAIT).min(deadline);
     }
-    primary.smart.iter().filter_map(|token| token.dial_baseline).max().map_or(deadline, |baseline| {
-        let cooldown_limit = MAX_COOLING_BACKUP_WAIT.min(deadline.saturating_duration_since(started) / 2);
-        let cooldown = backup.smart.iter()
-            .map(|token| token.cooldown_remaining)
-            .max()
-            .unwrap_or_default()
-            .min(cooldown_limit);
-        let wait = baseline.saturating_mul(2).max(Duration::from_millis(50)).max(cooldown);
-        (started + wait).min(deadline)
-    })
+    let half_budget = deadline.saturating_duration_since(started) / 2;
+    let cooldown = backup.smart.iter()
+        .map(|token| token.cooldown_remaining)
+        .max()
+        .unwrap_or_default()
+        .min(MAX_COOLING_BACKUP_WAIT.min(half_budget));
+    // On a cold path give the primary time for a multi-round-trip handshake
+    // and leave part of the original deadline for one spare if it stalls.
+    let wait = primary.smart.iter()
+        .filter_map(|token| token.dial_baseline)
+        .max()
+        .map_or(COLD_BACKUP_WAIT.min(half_budget), |baseline| {
+            baseline.saturating_mul(2).max(Duration::from_millis(50))
+        });
+    (started + wait.max(cooldown)).min(deadline)
 }
 
 async fn dial_via_smart_hop(
@@ -960,7 +966,7 @@ mod tests {
         }
         assert!(
             baseline().is_none(),
-            "reused opens cannot enable a cold hedge"
+            "reused opens cannot establish a learned baseline"
         );
         observe_setup(&groups, &inner.primary, DialSetup::Fresh, millis(160));
         assert!(baseline().unwrap() >= millis(160));

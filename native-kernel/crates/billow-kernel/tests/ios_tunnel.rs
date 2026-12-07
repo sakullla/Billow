@@ -587,13 +587,13 @@ rules: ['MATCH,adaptive']
     device.send_tcp(client_port, target, 1001, ack, FLAG_ACK | FLAG_PSH, payload);
 
     tokio::time::timeout(Duration::from_secs(5), async {
-        let (first_name, mut rejected) = accepted.recv().await.unwrap();
-        rejected.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await.unwrap();
+        // The first exit accepts the CONNECT and leaves its response pending.
+        let (first_name, mut losing) = accepted.recv().await.unwrap();
         let (winner_name, mut winner) = accepted.recv().await.unwrap();
         assert_ne!(first_name, winner_name);
         winner.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
         let mut lost_bytes = Vec::new();
-        rejected.read_to_end(&mut lost_bytes).await.unwrap();
+        losing.read_to_end(&mut lost_bytes).await.unwrap();
         assert!(lost_bytes.is_empty(), "the failed exit saw business bytes");
         let mut received = vec![0; payload.len()];
         winner.read_exact(&mut received).await.unwrap();
@@ -1881,8 +1881,8 @@ async fn socks5_udp_datagrams_cross_the_tunnel_in_both_directions() {
     let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let echo_addr = echo.local_addr().unwrap();
     tokio::spawn(async move {
-        let mut buffer = [0u8; 128];
-        if let Ok((read, from)) = echo.recv_from(&mut buffer).await {
+        let mut buffer = vec![0; 8192];
+        while let Ok((read, from)) = echo.recv_from(&mut buffer).await {
             let _ = echo.send_to(&buffer[..read], from).await;
         }
     });
@@ -1908,46 +1908,51 @@ rules: ['IP-CIDR,127.0.0.1/32,outer', 'IP-CIDR,127.0.0.1/32,fallback', 'MATCH,RE
     drop(control);
     let device = Device::start(&config, TunnelOptions::default());
     let port = device.next_port();
-    let query = ipstack::build_udp_packet(
-        DEVICE_IP,
-        echo_addr.ip(),
-        port,
-        echo_addr.port(),
-        b"tun-socks5",
-        64,
-    )
-    .unwrap();
-    device.send(&query);
-    let packets = device
-        .sink
-        .wait_for(|packets| {
-            packets.iter().any(|packet| {
-                ipstack::parse_ip_packet(packet).map(|p| p.protocol) == Ok(ipstack::IPPROTO_UDP)
+    let large = vec![0xa5; 8192];
+    let mut total = 0;
+    for payload in [b"tun-socks5".as_slice(), &large] {
+        let query = ipstack::build_udp_packet(
+            DEVICE_IP,
+            echo_addr.ip(),
+            port,
+            echo_addr.port(),
+            payload,
+            64,
+        )
+        .unwrap();
+        device.send(&query);
+        let packets = device
+            .sink
+            .wait_for(|packets| {
+                packets.iter().any(|packet| {
+                    ipstack::parse_ip_packet(packet).map(|p| p.protocol) == Ok(ipstack::IPPROTO_UDP)
+                })
             })
-        })
-        .await;
-    let reply = packets
-        .iter()
-        .find_map(|packet| ipstack::parse_ip_packet(packet).ok())
-        .expect("UDP reply");
-    assert_eq!(reply.protocol, ipstack::IPPROTO_UDP);
-    assert_eq!(reply.src, echo_addr.ip());
-    assert_eq!(reply.dst, DEVICE_IP);
-    let udp = ipstack::parse_udp(&reply).expect("UDP datagram");
-    assert_eq!(udp.payload, b"tun-socks5");
-    assert_eq!(udp.dst_port, port);
-    assert_eq!(udp.src_port, echo_addr.port());
+            .await;
+        let reply = packets
+            .iter()
+            .filter_map(|packet| ipstack::parse_ip_packet(packet).ok())
+            .find(|packet| packet.protocol == ipstack::IPPROTO_UDP)
+            .expect("UDP reply");
+        assert_eq!(reply.src, echo_addr.ip());
+        assert_eq!(reply.dst, DEVICE_IP);
+        let udp = ipstack::parse_udp(&reply).expect("UDP datagram");
+        assert_eq!(udp.payload, payload);
+        assert_eq!(udp.dst_port, port);
+        assert_eq!(udp.src_port, echo_addr.port());
+        total += payload.len();
+    }
     let stats = device.tunnel.stats();
-    assert_eq!(stats.udp_replies, 1, "{stats:?}");
+    assert_eq!(stats.udp_replies, 2, "{stats:?}");
     assert_eq!(stats.unsupported_protocols, 0, "{stats:?}");
     let traffic = smart_udp_control(controller, "GET", "/connections?traffic=true&byChain=true").await;
     let (headers, body) = traffic.split_once("\r\n\r\n").unwrap();
     assert!(headers.starts_with("HTTP/1.1 200 "));
     assert_eq!(serde_json::from_str::<serde_json::Value>(body).unwrap(), serde_json::json!({
-        "byChain": true, "uploadTotal": 10, "downloadTotal": 10,
+        "byChain": true, "uploadTotal": total, "downloadTotal": total,
         "connections": [{
             "id": "chain-0", "chains": ["s5", "fallback"], "profile": {"id": "p2", "name": "视频"},
-            "upload": 10, "download": 10
+            "upload": total, "download": total
         }]
     }));
     device.tunnel.stop();

@@ -997,20 +997,30 @@ impl Default for GeoUrls {
 pub struct GeodataRequirements {
     pub geosite_keys: BTreeSet<String>,
     pub geoip: bool,
+    pub geoip_keys: BTreeSet<String>,
     pub asn: bool,
 }
 
 impl GeodataRequirements {
+    pub(crate) fn add_geoip(&mut self, selector: &str) {
+        let selector = selector.trim();
+        let code = selector.strip_prefix('!').unwrap_or(selector);
+        if !code.eq_ignore_ascii_case("lan") {
+            self.add_geoip_list(code);
+        }
+    }
+
+    pub(crate) fn add_geoip_list(&mut self, code: &str) {
+        self.geoip = true;
+        self.geoip_keys.insert(code.to_ascii_lowercase());
+    }
+
     fn visit_matcher(&mut self, matcher: &Matcher) {
         match matcher {
             Matcher::GeoSite(value) => {
                 self.geosite_keys.insert(value.clone());
             }
-            Matcher::GeoIp { country, .. } => {
-                if country.trim_start_matches('!').to_ascii_lowercase() != "lan" {
-                    self.geoip = true;
-                }
-            }
+            Matcher::GeoIp { country, .. } => self.add_geoip(country),
             Matcher::IpAsn { .. } => self.asn = true,
             Matcher::And(rules) | Matcher::Or(rules) => {
                 for rule in rules {
@@ -1026,6 +1036,7 @@ impl GeodataRequirements {
 
     pub fn merge(&mut self, other: GeodataRequirements) {
         self.geosite_keys.extend(other.geosite_keys);
+        self.geoip_keys.extend(other.geoip_keys);
         self.geoip |= other.geoip;
         self.asn |= other.asn;
     }
@@ -1331,7 +1342,9 @@ impl Config {
     /// provider payloads add their references when the providers are read.
     pub fn geodata_requirements(&self) -> GeodataRequirements {
         let mut requirements = GeodataRequirements::default();
-        requirements.geoip = self.sniffer.needs_geoip();
+        for code in self.sniffer.geoip_selectors() {
+            requirements.add_geoip_list(code.strip_prefix('!').unwrap_or(code));
+        }
         requirements.geosite_keys.extend(self.sniffer.geosite_keys().map(str::to_owned));
         for rule in &self.rules {
             requirements.visit_matcher(&rule.matcher);
@@ -1368,10 +1381,8 @@ impl Config {
             }
             let filter = &self.dns.fallback_filter;
             if !self.dns.fallback.is_empty() {
-                if filter.geoip
-                    && filter.geoip_code.trim_start_matches('!').to_ascii_lowercase() != "lan"
-                {
-                    requirements.geoip = true;
+                if filter.geoip {
+                    requirements.add_geoip(&filter.geoip_code);
                 }
                 for key in &filter.geosite {
                     requirements.geosite_keys.insert(key.clone());

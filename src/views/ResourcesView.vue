@@ -418,8 +418,10 @@ const geodataModeId = computed(() => {
   return mode == null ? '' : mode ? 'dat' : 'db'
 })
 const shownGeoFiles = computed(() => geoFiles.value)
+const rustGeoLoader = computed(() => store.displayedKernel.value.id === 'rust')
 const geodataLoaderId = computed(() => geoSettings.value.geodata_loader ?? '')
 const geodataLoaderHint = computed(() => {
+  if (rustGeoLoader.value) return tr('按规则加载所需的 GEO 数据')
   if (geodataLoaderId.value === 'standard') return tr('一次读入整个 GEO 文件，内存占用更高')
   if (geodataLoaderId.value === 'memconservative') return tr('按需读取 GEO 文件，适合手机与路由器')
   return tr('沿用配置；未设置时内核默认低内存模式')
@@ -1074,6 +1076,7 @@ onMounted(() => {
               <p class="muted small">{{ geodataLoaderHint }}</p>
             </div>
             <Segmented
+              v-if="!rustGeoLoader"
               :model-value="geodataLoaderId"
               :options="GEODATA_LOADERS"
               size="sm"

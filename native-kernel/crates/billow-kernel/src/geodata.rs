@@ -23,15 +23,16 @@ pub use live::GeoMatch;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, BufReader, Read, Seek};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
 use serde::Deserialize;
 
 use crate::config::ipnet_like::IpNet;
-use crate::config::ConfigError;
+use crate::config::{ConfigError, GeodataRequirements};
 
 // ---------------------------------------------------------------------------
 // MRS (Mihomo rule set, MRSv1)
@@ -518,13 +519,13 @@ impl DomainSet {
 // GeoIP matching
 // ---------------------------------------------------------------------------
 
-/// A compiled GEOIP target: a list of networks, an `mmdb` country code,
+/// A compiled GEOIP target: an index of IP ranges or an `mmdb` country code,
 /// optionally negated (`!cn`).
 #[derive(Debug, Clone)]
 pub enum GeoIpMatcher {
     Lan,
     NotLan,
-    Nets { nets: Vec<IpNet>, negate: bool },
+    Nets { ranges: Arc<GeoIpRanges>, negate: bool },
     Mmdb {
         code: String,
         negate: bool,
@@ -537,16 +538,79 @@ impl GeoIpMatcher {
         match self {
             GeoIpMatcher::Lan => is_lan(ip),
             GeoIpMatcher::NotLan => !is_lan(ip),
-            GeoIpMatcher::Nets { nets, negate } => {
-                let hit = nets.iter().any(|net| net.contains(ip));
-                hit != *negate
-            }
+            GeoIpMatcher::Nets { ranges, negate } => ranges.contains(ip) != *negate,
             GeoIpMatcher::Mmdb { code, negate, db } => {
                 let hit = db.country_codes(ip).iter().any(|found| found == code);
                 hit != *negate
             }
         }
     }
+}
+
+/// Sorted, disjoint ranges per address family. Keeping the families separate
+/// preserves CIDR semantics and lets IPv4 bounds use 32-bit integers.
+#[derive(Debug, Clone, Default)]
+pub struct GeoIpRanges {
+    ipv4: Vec<(u32, u32)>,
+    ipv6: Vec<(u128, u128)>,
+}
+
+impl GeoIpRanges {
+    fn insert(&mut self, net: IpNet) {
+        let net = net.masked();
+        let prefix = u32::from(net.prefix());
+        match net.network() {
+            IpAddr::V4(ip) => {
+                let first = u32::from(ip);
+                let host = u32::MAX.checked_shr(prefix).unwrap_or(0);
+                self.ipv4.push((first, first | host));
+            }
+            IpAddr::V6(ip) => {
+                let first = u128::from(ip);
+                let host = u128::MAX.checked_shr(prefix).unwrap_or(0);
+                self.ipv6.push((first, first | host));
+            }
+        }
+    }
+
+    fn extend(&mut self, other: Self) {
+        self.ipv4.extend(other.ipv4);
+        self.ipv6.extend(other.ipv6);
+    }
+
+    fn compact(&mut self) {
+        compact_ranges(&mut self.ipv4, |end| end.saturating_add(1));
+        compact_ranges(&mut self.ipv6, |end| end.saturating_add(1));
+    }
+
+    fn contains(&self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(ip) => contains_range(&self.ipv4, u32::from(ip)),
+            IpAddr::V6(ip) => contains_range(&self.ipv6, u128::from(ip)),
+        }
+    }
+}
+
+fn compact_ranges<T: Copy + Ord>(ranges: &mut Vec<(T, T)>, next: impl Fn(T) -> T) {
+    ranges.sort_unstable();
+    let mut written = 0;
+    for read in 0..ranges.len() {
+        let (start, end) = ranges[read];
+        if written != 0 && start <= next(ranges[written - 1].1) {
+            let previous = &mut ranges[written - 1].1;
+            *previous = (*previous).max(end);
+        } else {
+            ranges[written] = (start, end);
+            written += 1;
+        }
+    }
+    ranges.truncate(written);
+    ranges.shrink_to_fit();
+}
+
+fn contains_range<T: Copy + Ord>(ranges: &[(T, T)], address: T) -> bool {
+    let next = ranges.partition_point(|(start, _)| *start <= address);
+    next != 0 && address <= ranges[next - 1].1
 }
 
 pub fn is_lan(ip: IpAddr) -> bool {
@@ -571,6 +635,71 @@ pub fn is_lan(ip: IpAddr) -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct GeoSiteEntry {
     pub patterns: Vec<(DomainPattern, Vec<String>)>,
+    // Literal names without attributes share one allocation. Both indexes
+    // sort their ranges by name so live matchers can search the shared entry.
+    names: String,
+    exact: Vec<Range<usize>>,
+    suffix: Vec<Range<usize>>,
+}
+
+impl GeoSiteEntry {
+    fn push_literal(&mut self, name: &str, suffix: bool) {
+        let start = self.names.len();
+        self.names.push_str(name);
+        self.names[start..].make_ascii_lowercase();
+        let index = if suffix { &mut self.suffix } else { &mut self.exact };
+        index.push(start..self.names.len());
+    }
+
+    fn sort_literals(&mut self) {
+        let names = &self.names;
+        for index in [&mut self.exact, &mut self.suffix] {
+            index.sort_unstable_by_key(|span| &names[span.clone()]);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.names.is_empty() && self.patterns.is_empty()
+    }
+
+    fn matches(&self, host: &str) -> bool {
+        let contains = |index: &[Range<usize>], name: &str| {
+            index.binary_search_by(|span| self.names[span.clone()].cmp(name)).is_ok()
+        };
+        contains(&self.exact, host)
+            || (!self.suffix.is_empty()
+                && std::iter::once(host)
+                    .chain(host.match_indices('.').map(|(dot, _)| &host[dot + 1..]))
+                    .any(|suffix| contains(&self.suffix, suffix)))
+            || self.patterns.iter().any(|(pattern, _)| pattern.matches(host))
+    }
+
+    fn append_to(&self, set: &mut DomainSet) {
+        for span in &self.exact {
+            set.insert(DomainPattern::Exact(self.names[span.clone()].to_owned()));
+        }
+        for span in &self.suffix {
+            set.insert(DomainPattern::SuffixAndExact(self.names[span.clone()].to_owned()));
+        }
+        for (pattern, _) in &self.patterns {
+            set.insert(pattern.clone());
+        }
+    }
+}
+
+#[derive(Debug)]
+enum GeoSiteMatcher {
+    Lists(Vec<Arc<GeoSiteEntry>>),
+    Filtered(DomainSet),
+}
+
+impl GeoSiteMatcher {
+    fn matches(&self, host: &str) -> bool {
+        match self {
+            Self::Lists(entries) => entries.iter().any(|entry| entry.matches(host)),
+            Self::Filtered(set) => set.matches(host),
+        }
+    }
 }
 
 /// `GeoSite.dat` entries keyed by `(list, tag)`; text databases keep their tag
@@ -578,6 +707,7 @@ pub struct GeoSiteEntry {
 #[derive(Debug, Clone, Default)]
 pub struct GeoSiteDatabase {
     entries: Arc<BTreeMap<(String, String), Arc<GeoSiteEntry>>>,
+    source: Option<Arc<DatSource>>,
 }
 
 impl GeoSiteDatabase {
@@ -586,52 +716,61 @@ impl GeoSiteDatabase {
     }
 
     pub fn merge_dat(&mut self, bytes: &[u8]) -> Result<(), ConfigError> {
+        self.merge_selected_dat(bytes, bytes.len() as u64, None)
+    }
+
+    fn merge_selected_dat(
+        &mut self,
+        input: impl Read,
+        len: u64,
+        lists: Option<&BTreeSet<String>>,
+    ) -> Result<(), ConfigError> {
+        self.source = None;
         let entries = Arc::make_mut(&mut self.entries);
-        let list = ProtoReader::new(bytes)
-            .message_fields(|field, wire, value, _at| {
-                if field == 1 && wire == 2 {
-                    Ok(Some(value))
-                } else {
-                    Ok(None)
-                }
-            })
-            .map_err(|e| ConfigError::Unsupported(format!("GeoSite.dat is not readable: {e}")))?;
         let mut found = 0usize;
-        for site in list {
-            let site = ProtoReader::new(site);
+        visit_dat_records(input, len, "GeoSite.dat", |site| {
             let mut code = String::new();
-            let mut domains = Vec::new();
-            site.message_fields(|field, wire, value, _at| {
-                match (field, wire) {
-                    (1, 2) => code = String::from_utf8_lossy(value).to_string(),
-                    (2, 2) => domains.push(value),
-                    _ => {}
+            ProtoReader::new(site).visit_fields(|field, wire, value| {
+                if (field, wire) == (1, 2) {
+                    code = String::from_utf8_lossy(value).to_ascii_lowercase();
                 }
-                Ok(None)
+                Ok(())
             })
             .map_err(|e| ConfigError::Unsupported(format!("GeoSite.dat is not readable: {e}")))?;
             if code.is_empty() {
-                continue;
+                return Ok(());
             }
             found += 1;
-            for domain in domains {
+            if lists.is_some_and(|lists| !lists.contains(&code)) {
+                return Ok(());
+            }
+            let mut slot = entries.entry((code.clone(), String::new()));
+            let mut new_entry = GeoSiteEntry::default();
+            let entry = match &mut slot {
+                std::collections::btree_map::Entry::Vacant(_) => &mut new_entry,
+                std::collections::btree_map::Entry::Occupied(slot) => Arc::make_mut(slot.get_mut()),
+            };
+            ProtoReader::new(site).visit_fields(|field, wire, domain| {
+                if (field, wire) != (2, 2) {
+                    return Ok(());
+                }
                 let reader = ProtoReader::new(domain);
                 let mut kind = 0u64;
-                let mut text = String::new();
+                let mut text = std::borrow::Cow::Borrowed("");
                 let mut attrs = Vec::new();
                 reader
-                    .message_fields(|field, wire, value, _at| {
+                    .visit_fields(|field, wire, value| {
                         match (field, wire) {
                             (1, 0) => kind = read_varint(value).unwrap_or(0),
-                            (2, 2) => text = String::from_utf8_lossy(value).to_string(),
+                            (2, 2) => text = String::from_utf8_lossy(value),
                             (3, 2) => {
                                 let attr = ProtoReader::new(value);
                                 let mut key = String::new();
-                                attr.message_fields(|field, wire, value, _at| {
+                                attr.visit_fields(|field, wire, value| {
                                     if field == 1 && wire == 2 {
                                         key = String::from_utf8_lossy(value).to_string();
                                     }
-                                    Ok(None)
+                                    Ok(())
                                 })
                                 .map_err(|e| {
                                     ConfigError::Unsupported(format!(
@@ -644,16 +783,20 @@ impl GeoSiteDatabase {
                             }
                             _ => {}
                         }
-                        Ok(None)
+                        Ok(())
                     })
                     .map_err(|e| {
                         ConfigError::Unsupported(format!("GeoSite.dat is not readable: {e}"))
                     })?;
                 if text.is_empty() {
-                    continue;
+                    return Ok(());
+                }
+                if attrs.is_empty() && matches!(kind, 2 | 3) {
+                    entry.push_literal(&text, kind == 2);
+                    return Ok(());
                 }
                 let pattern = match kind {
-                    0 => DomainPattern::Substring(text),
+                    0 => DomainPattern::Substring(text.into_owned()),
                     1 => {
                         // Mihomo compiles geosite regex entries with Go's
                         // regexp; the Rust engine rejects look-around and
@@ -673,12 +816,18 @@ impl GeoSiteDatabase {
                         )))
                     }
                 };
-                let entry = entries
-                    .entry((code.to_ascii_lowercase(), String::new()))
-                    .or_default();
-                Arc::make_mut(entry).patterns.push((pattern, attrs));
+                entry.patterns.push((pattern, attrs));
+                Ok(())
+            })
+            .map_err(|e| ConfigError::Unsupported(format!("GeoSite.dat is not readable: {e}")))?;
+            entry.sort_literals();
+            if let std::collections::btree_map::Entry::Vacant(slot) = slot {
+                if !new_entry.is_empty() {
+                    slot.insert(Arc::new(new_entry));
+                }
             }
-        }
+            Ok(())
+        })?;
         if found == 0 {
             return Err(ConfigError::Unsupported(
                 "GeoSite.dat contains no lists".to_string(),
@@ -689,6 +838,21 @@ impl GeoSiteDatabase {
 
     /// Resolve `list`, `list/tag`, `!list` and `list@attr` into one matcher.
     pub fn matcher(&self, value: &str) -> Result<(DomainSet, bool), ConfigError> {
+        let (matcher, negate) = self.compile_matcher(value)?;
+        let set = match matcher {
+            GeoSiteMatcher::Lists(entries) => {
+                let mut set = DomainSet::default();
+                for entry in entries {
+                    entry.append_to(&mut set);
+                }
+                set
+            }
+            GeoSiteMatcher::Filtered(set) => set,
+        };
+        Ok((set, negate))
+    }
+
+    fn compile_matcher(&self, value: &str) -> Result<(GeoSiteMatcher, bool), ConfigError> {
         let mut text = value.trim();
         let negate = text.starts_with('!');
         if negate {
@@ -706,47 +870,35 @@ impl GeoSiteDatabase {
             None => (text, Vec::new()),
         };
         let list = list.trim().to_ascii_lowercase();
-        let mut set = DomainSet::default();
-        let mut found = false;
-        if let Some((key, tag)) = list.split_once('/') {
-            if let Some(entry) = self.entries.get(&(key.to_string(), tag.to_string())) {
-                found = true;
-                for (pattern, keys) in &entry.patterns {
-                    if attrs.is_empty()
-                        || attrs
-                            .iter()
-                            .all(|wanted| keys.iter().any(|key| key.eq_ignore_ascii_case(wanted)))
-                    {
-                        set.insert(pattern.clone());
-                    }
-                }
+        let (key, tag) = list.split_once('/').map_or((list.as_str(), None), |(k, t)| (k, Some(t)));
+        let entries: Vec<_> = self.entries.iter()
+            .filter(|((name, entry_tag), _)| name == key && tag.is_none_or(|tag| tag == entry_tag))
+            .map(|(_, entry)| entry.clone())
+            .collect();
+        let missing = || ConfigError::Unsupported(format!(
+            "GEOSITE list '{value}' has no matching entry in the loaded database"
+        ));
+        if attrs.is_empty() {
+            if entries.iter().all(|entry| entry.is_empty()) {
+                return Err(missing());
             }
-        } else {
-            for ((key, _), entry) in self.entries.iter() {
-                if key != &list {
-                    continue;
-                }
-                found = true;
-                for (pattern, keys) in &entry.patterns {
-                    if attrs.is_empty()
-                        || attrs
-                            .iter()
-                            .all(|wanted| keys.iter().any(|key| key.eq_ignore_ascii_case(wanted)))
-                    {
-                        set.insert(pattern.clone());
-                    }
-                }
-            }
+            return Ok((GeoSiteMatcher::Lists(entries), negate));
         }
-        if set.is_empty() && !(found && !attrs.is_empty()) {
-            return Err(ConfigError::Unsupported(format!(
-                "GEOSITE list '{value}' has no matching entry in the loaded database"
-            )));
+        if entries.is_empty() {
+            return Err(missing());
+        }
+        let mut set = DomainSet::default();
+        for entry in entries {
+            for (pattern, keys) in &entry.patterns {
+                if attrs.iter().all(|wanted| keys.iter().any(|key| key.eq_ignore_ascii_case(wanted))) {
+                    set.insert(pattern.clone());
+                }
+            }
         }
         if set.is_empty() {
             tracing::warn!(value, "GEOSITE attribute selector matched no domains");
         }
-        Ok((set, negate))
+        Ok((GeoSiteMatcher::Filtered(set), negate))
     }
 
     // -- the text database kept for tests and small offline fixtures --------
@@ -792,6 +944,7 @@ impl GeoSiteDatabase {
                 }
             }
         }
+        self.source = None;
         let entries = Arc::make_mut(&mut self.entries);
         for site in raw {
             for tag in site.tags {
@@ -851,7 +1004,8 @@ impl GeoSiteDatabase {
         keys: &std::collections::BTreeSet<String>,
     ) -> Result<Self, ConfigError> {
         if let Some(path) = find_case_insensitive(dir, &["GeoSite.dat"]) {
-            let mut db = Self::read_dat(&path)?;
+            let selected = (!keys.is_empty()).then_some(keys);
+            let mut db = Self::read_dat(&path, selected, None)?;
             db.add_local_lists(dir, keys)?;
             db.validate_keys(keys, &path)?;
             return Ok(db);
@@ -859,10 +1013,15 @@ impl GeoSiteDatabase {
         Self::load_text(dir, keys)
     }
 
-    fn read_dat(path: &Path) -> Result<Self, ConfigError> {
-        let bytes = std::fs::read(path).map_err(|e| ConfigError::Unsupported(format!("cannot read {}: {e}", path.display())))?;
-        let mut db = Self::default();
-        db.merge_dat(&bytes)?;
+    fn read_dat(path: &Path, keys: Option<&BTreeSet<String>>, previous: Option<&Self>) -> Result<Self, ConfigError> {
+        let lists = keys.into_iter().flatten().map(|key| site_list_name(key).to_ascii_lowercase()).collect();
+        let previous = previous.and_then(|db| db.source.as_ref().map(|source| (db, source)));
+        let (mut db, source) = read_dat(path, lists, previous, |input, len, lists| {
+            let mut db = Self::default();
+            db.merge_selected_dat(input, len, (!lists.is_empty()).then_some(lists))?;
+            Ok(db)
+        })?;
+        db.source = Some(source);
         Ok(db)
     }
 
@@ -886,7 +1045,10 @@ impl GeoSiteDatabase {
         let paths: BTreeSet<_> = keys.iter().filter(|key| !self.has_list(key))
             .filter_map(|key| site_text_path(dir, key)).collect();
         let extra = Self::load_text_files(paths)?;
-        if !extra.is_empty() { extend_catalog(&mut self.entries, extra.entries); }
+        if !extra.is_empty() {
+            self.source = None;
+            extend_catalog(&mut self.entries, extra.entries);
+        }
         Ok(())
     }
 
@@ -956,7 +1118,8 @@ struct RawGeoSiteRule {
 /// `GeoIP.dat` entries keyed by lowercase country code.
 #[derive(Debug, Clone, Default)]
 pub struct GeoIpDatabase {
-    entries: Arc<BTreeMap<String, Arc<Vec<IpNet>>>>,
+    entries: Arc<BTreeMap<String, Arc<GeoIpRanges>>>,
+    source: Option<Arc<DatSource>>,
 }
 
 impl GeoIpDatabase {
@@ -965,48 +1128,51 @@ impl GeoIpDatabase {
     }
 
     pub fn merge_dat(&mut self, bytes: &[u8]) -> Result<(), ConfigError> {
-        let entries = Arc::make_mut(&mut self.entries);
-        let list = ProtoReader::new(bytes)
-            .message_fields(|field, wire, value, _at| {
-                if field == 1 && wire == 2 {
-                    Ok(Some(value))
-                } else {
-                    Ok(None)
-                }
-            })
-            .map_err(|e| ConfigError::Unsupported(format!("GeoIP.dat is not readable: {e}")))?;
+        self.merge_selected_dat(bytes, bytes.len() as u64, |_| true)
+    }
+
+    fn merge_selected_dat(
+        &mut self,
+        input: impl Read,
+        len: u64,
+        include_country: impl Fn(&str) -> bool,
+    ) -> Result<(), ConfigError> {
+        let mut additions = BTreeMap::<String, GeoIpRanges>::new();
         let mut found = 0usize;
-        for entry in list {
+        visit_dat_records(input, len, "GeoIP.dat", |entry| {
             let mut code = String::new();
-            let mut nets = Vec::new();
             ProtoReader::new(entry)
-                .message_fields(|field, wire, value, _at| {
-                    match (field, wire) {
-                        (1, 2) => code = String::from_utf8_lossy(value).to_string(),
-                        (2, 2) => nets.push(value),
-                        _ => {}
+                .visit_fields(|field, wire, value| {
+                    if (field, wire) == (1, 2) {
+                        code = String::from_utf8_lossy(value).to_ascii_lowercase();
                     }
-                    Ok(None)
+                    Ok(())
                 })
                 .map_err(|e| {
                     ConfigError::Unsupported(format!("GeoIP.dat is not readable: {e}"))
                 })?;
             if code.is_empty() {
-                continue;
+                return Ok(());
             }
             found += 1;
-            let mut parsed = Vec::new();
-            for cidr in nets {
+            if !include_country(&code) {
+                return Ok(());
+            }
+            let parsed = additions.entry(code.clone()).or_default();
+            ProtoReader::new(entry).visit_fields(|field, wire, cidr| {
+                if (field, wire) != (2, 2) {
+                    return Ok(());
+                }
                 let mut ip: &[u8] = &[];
                 let mut prefix = 0u64;
                 ProtoReader::new(cidr)
-                    .message_fields(|field, wire, value, _at| {
+                    .visit_fields(|field, wire, value| {
                         match (field, wire) {
                             (1, 2) => ip = value,
                             (2, 0) => prefix = read_varint(value).unwrap_or(0),
                             _ => {}
                         }
-                        Ok(None)
+                        Ok(())
                     })
                     .map_err(|e| {
                         ConfigError::Unsupported(format!("GeoIP.dat CIDR is not readable: {e}"))
@@ -1026,19 +1192,46 @@ impl GeoIpDatabase {
                 let net = IpNet::new(addr, prefix).map_err(|e| {
                     ConfigError::Unsupported(format!("GeoIP.dat {code} CIDR: {e}"))
                 })?;
-                parsed.push(net);
-            }
-            let nets = entries
-                .entry(code.to_ascii_lowercase())
-                .or_default();
-            Arc::make_mut(nets).extend(parsed);
-        }
+                parsed.insert(net);
+                Ok(())
+            })
+            .map_err(|e| ConfigError::Unsupported(format!("GeoIP.dat is not readable: {e}")))?;
+            Ok(())
+        })?;
         if found == 0 {
             return Err(ConfigError::Unsupported(
                 "GeoIP.dat contains no countries".to_string(),
             ));
         }
+        if !additions.is_empty() {
+            self.source = None;
+            let entries = Arc::make_mut(&mut self.entries);
+            for (code, mut ranges) in additions {
+                match entries.entry(code) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        ranges.compact();
+                        entry.insert(Arc::new(ranges));
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut entry) => {
+                        let index = Arc::make_mut(entry.get_mut());
+                        index.extend(ranges);
+                        index.compact();
+                    }
+                }
+            }
+        }
         Ok(())
+    }
+
+    fn read_dat(path: &Path, keys: BTreeSet<String>, previous: Option<&Self>) -> Result<Self, ConfigError> {
+        let previous = previous.and_then(|db| db.source.as_ref().map(|source| (db, source)));
+        let (mut db, source) = read_dat(path, keys, previous, |input, len, keys| {
+            let mut db = Self::default();
+            db.merge_selected_dat(input, len, |key| keys.is_empty() || keys.contains(key))?;
+            Ok(db)
+        })?;
+        db.source = Some(source);
+        Ok(db)
     }
 
     pub fn matcher(&self, country: &str) -> Result<GeoIpMatcher, ConfigError> {
@@ -1058,13 +1251,13 @@ impl GeoIpDatabase {
     }
 
     fn listed_matcher(&self, country: &str, name: &str, negate: bool) -> Result<GeoIpMatcher, ConfigError> {
-        let nets = self.entries.get(name).ok_or_else(|| {
+        let ranges = self.entries.get(name).ok_or_else(|| {
             ConfigError::Unsupported(format!(
                 "GEOIP country '{country}' is not present in GeoIP.dat"
             ))
         })?;
         Ok(GeoIpMatcher::Nets {
-            nets: nets.as_ref().clone(),
+            ranges: ranges.clone(),
             negate,
         })
     }
@@ -1073,6 +1266,111 @@ impl GeoIpDatabase {
 // ---------------------------------------------------------------------------
 // A tiny protobuf reader for the geodata messages above
 // ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct DatSource {
+    keys: BTreeSet<String>,
+    len: u64,
+    digest: blake3::Hash,
+}
+
+fn read_dat<T: Clone>(
+    path: &Path,
+    keys: BTreeSet<String>,
+    previous: Option<(&T, &Arc<DatSource>)>,
+    decode: impl FnOnce(&mut dyn Read, u64, &BTreeSet<String>) -> Result<T, ConfigError>,
+) -> Result<(T, Arc<DatSource>), ConfigError> {
+    let unreadable = |err| ConfigError::Unsupported(format!("cannot read {}: {err}", path.display()));
+    let file = File::open(path).map_err(unreadable)?;
+    let len = file.metadata().map_err(unreadable)?.len();
+    let mut input = BufReader::new(file);
+    if let Some((db, source)) = previous.filter(|(_, source)| source.len == len && source.keys == keys) {
+        let mut digest = blake3::Hasher::new();
+        let counted = io::copy(&mut input, &mut digest).map_err(unreadable)?;
+        if counted == len && digest.finalize() == source.digest {
+            return Ok((db.clone(), source.clone()));
+        }
+        input.rewind().map_err(unreadable)?;
+    }
+    // Compute the proof from the bytes handed to the parser on this descriptor.
+    let mut reader = DatReader { input, digest: blake3::Hasher::new() };
+    let value = decode(&mut reader, len, &keys)?;
+    let source = Arc::new(DatSource { keys, len, digest: reader.digest.finalize() });
+    Ok((value, source))
+}
+
+struct DatReader {
+    input: BufReader<File>,
+    digest: blake3::Hasher,
+}
+
+impl Read for DatReader {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        let count = self.input.read(output)?;
+        self.digest.update(&output[..count]);
+        Ok(count)
+    }
+}
+
+/// Walk the outer list without copying the whole database to the heap. One
+/// buffer stays available for the next site/country, and nested fields borrow it.
+fn visit_dat_records(
+    input: impl Read,
+    len: u64,
+    name: &str,
+    mut visit: impl FnMut(&[u8]) -> Result<(), ConfigError>,
+) -> Result<(), ConfigError> {
+    let unreadable = |err| ConfigError::Unsupported(format!("{name} is not readable: {err}"));
+    let mut input = input.take(len);
+    let mut record = Vec::new();
+    while input.limit() != 0 {
+        let key = read_stream_varint(&mut input).map_err(unreadable)?;
+        let wire = key & 7;
+        let size = match wire {
+            0 => {
+                read_stream_varint(&mut input).map_err(unreadable)?;
+                continue;
+            }
+            1 => 8,
+            2 => read_stream_varint(&mut input).map_err(unreadable)?,
+            5 => 4,
+            _ => return Err(ConfigError::Unsupported(format!("{name} has unsupported protobuf wire type {wire}"))),
+        };
+        if size > input.limit() {
+            return Err(unreadable(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated protobuf field")));
+        }
+        if key == 10 {
+            let size = usize::try_from(size)
+                .map_err(|_| ConfigError::Unsupported(format!("{name} record is too large")))?;
+            if record.len() < size {
+                record.resize(size, 0);
+            }
+            let record = &mut record[..size];
+            input.read_exact(record).map_err(unreadable)?;
+            visit(record)?;
+        } else {
+            let skipped = io::copy(&mut input.by_ref().take(size), &mut io::sink()).map_err(unreadable)?;
+            if skipped != size {
+                return Err(unreadable(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated protobuf field")));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_stream_varint(input: &mut impl Read) -> io::Result<u64> {
+    let mut value = 0;
+    for shift in (0..64).step_by(7) {
+        let mut byte = [0];
+        input.read_exact(&mut byte)?;
+        let byte = byte[0];
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::InvalidData, "varint is too long"))
+}
 
 struct ProtoReader<'a> {
     data: &'a [u8],
@@ -1083,64 +1381,39 @@ impl<'a> ProtoReader<'a> {
         ProtoReader { data }
     }
 
-    /// Walk length-delimited message fields, calling `visit(field, wire, value, at)`.
+    /// Walk message fields, calling `visit(field, wire, value)`.
     /// `value` is the raw field bytes for wire type 2 and the raw varint bytes
-    /// for wire type 0; only fields the caller needs are returned.
-    fn message_fields<F>(self, mut visit: F) -> Result<Vec<&'a [u8]>, String>
+    /// for wire type 0.
+    fn visit_fields<F>(self, mut visit: F) -> Result<(), String>
     where
-        F: FnMut(u64, u8, &'a [u8], usize) -> Result<Option<&'a [u8]>, ConfigError>,
+        F: FnMut(u64, u8, &'a [u8]) -> Result<(), ConfigError>,
     {
-        let mut out = Vec::new();
         let mut at = 0usize;
         while at < self.data.len() {
             let (key, used) = read_varint_at(self.data, at)?;
             at += used;
             let field = key >> 3;
             let wire = (key & 7) as u8;
-            match wire {
+            let end = match wire {
                 0 => {
                     let (_, used) = read_varint_at(self.data, at)?;
-                    if let Some(value) = visit(field, wire, &self.data[at..at + used], at)
-                        .map_err(|e| e.to_string())?
-                    {
-                        out.push(value);
-                    }
-                    at += used;
+                    at + used
                 }
-                1 => {
-                    if at + 8 > self.data.len() {
-                        return Err("truncated fixed64 field".to_string());
-                    }
-                    visit(field, wire, &self.data[at..at + 8], at)
-                        .map_err(|e| e.to_string())?;
-                    at += 8;
-                }
+                1 => at + 8,
                 2 => {
                     let (len, used) = read_varint_at(self.data, at)?;
                     at += used;
-                    let end = at
-                        .checked_add(len as usize)
-                        .filter(|end| *end <= self.data.len())
-                        .ok_or_else(|| "truncated length-delimited field".to_string())?;
-                    if let Some(value) = visit(field, wire, &self.data[at..end], at)
-                        .map_err(|e| e.to_string())?
-                    {
-                        out.push(value);
-                    }
-                    at = end;
+                    usize::try_from(len).ok().and_then(|len| at.checked_add(len))
+                        .ok_or_else(|| "truncated length-delimited field".to_string())?
                 }
-                5 => {
-                    if at + 4 > self.data.len() {
-                        return Err("truncated fixed32 field".to_string());
-                    }
-                    visit(field, wire, &self.data[at..at + 4], at)
-                        .map_err(|e| e.to_string())?;
-                    at += 4;
-                }
+                5 => at + 4,
                 other => return Err(format!("unsupported protobuf wire type {other}")),
-            }
+            };
+            let value = self.data.get(at..end).ok_or_else(|| "truncated protobuf field".to_string())?;
+            visit(field, wire, value).map_err(|e| e.to_string())?;
+            at = end;
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -1813,30 +2086,36 @@ impl Geodata {
         need_asn: bool,
         geosite_keys: &std::collections::BTreeSet<String>,
     ) -> Result<Geodata, ConfigError> {
-        Self::load_resources(dir, mode, need_geosite, need_geoip, need_asn, geosite_keys, None)
+        let requirements = GeodataRequirements {
+            geosite_keys: geosite_keys.clone(),
+            geoip: need_geoip,
+            asn: need_asn,
+            ..GeodataRequirements::default()
+        };
+        Self::load_resources(dir, mode, need_geosite, &requirements, None, None)
     }
 
     pub(crate) fn load_resources(
         dir: &Path,
         mode: GeoIpSource,
         need_geosite: bool,
-        need_geoip: bool,
-        need_asn: bool,
-        geosite_keys: &std::collections::BTreeSet<String>,
+        requirements: &GeodataRequirements,
+        previous: Option<&Self>,
         mut download: Option<GeoDownload<'_>>,
     ) -> Result<Self, ConfigError> {
         let mut data = Self { mode: Some(mode), ..Self::default() };
-        let files = GeoFiles::resolve(dir, mode, need_geosite, need_geoip, need_asn, geosite_keys);
+        let geosite_keys = &requirements.geosite_keys;
+        let files = GeoFiles::resolve(dir, mode, need_geosite, requirements.geoip, requirements.asn, geosite_keys);
         if files.local_sites {
             data.geosite = GeoSiteDatabase::load_text(dir, geosite_keys)?;
         }
         for (kind, path) in files.remote {
-            if let Err(local_error) = kind.read_into(&path, &mut data, false) {
+            if let Err(local_error) = kind.read_into(&path, &mut data, false, requirements, previous) {
                 let Some(download) = &mut download else { return Err(local_error) };
                 let (stage, _) = download.caches.download_geo(
                     path.clone(), kind.url(download.urls), download.tls, download.user_agent, download.transfer,
                 ).map_err(|e| ConfigError::Unsupported(format!("{}: {local_error}; download failed: {e}", path.display())))?;
-                kind.read_into(&stage, &mut data, false)
+                kind.read_into(&stage, &mut data, false, requirements, None)
                     .map_err(|e| ConfigError::Unsupported(format!("invalid replacement for {}: {e}", path.display())))?;
             }
             if kind == GeoFile::Site {
@@ -1871,6 +2150,7 @@ impl Geodata {
                 }).collect();
                 let local = GeoSiteDatabase::load_text_files(paths)?;
                 if !local.is_empty() {
+                    data.geosite.source = None;
                     extend_catalog(&mut data.geosite.entries, local.entries);
                 }
                 missing.retain(|key| !key.is_available(&data));
@@ -1879,17 +2159,17 @@ impl Geodata {
 
             let read = |path: &Path, replacing: bool| {
                 let mut new = Self { mode: Some(mode), ..Self::default() };
-                kind.read_into(path, &mut new, false)?;
                 let retained = active.iter().filter(|selector| {
                     replacing && GeoFile::for_selector(selector, mode) == kind
                 });
                 let required = missing.iter().copied().chain(retained);
+                let mut requirements = GeodataRequirements::default();
+                for selector in required.clone() {
+                    selector.add_requirements(&mut requirements);
+                }
+                kind.read_into(path, &mut new, false, &requirements, None)?;
                 if kind == GeoFile::Site {
-                    let keys = required.clone().filter_map(|key| match key {
-                        live::Selector::Site(key) => Some(key.clone()),
-                        _ => None,
-                    }).collect();
-                    new.geosite.add_local_lists(dir, &keys)?;
+                    new.geosite.add_local_lists(dir, &requirements.geosite_keys)?;
                 }
                 if let Some(key) = required.into_iter().find(|selector| !selector.is_available(&new)) {
                     return Err(ConfigError::Unsupported(format!("{} does not contain GEO selector {key:?}", path.display())));
@@ -1907,8 +2187,14 @@ impl Geodata {
                 }
             };
             match kind {
-                GeoFile::Site => extend_catalog(&mut data.geosite.entries, new.geosite.entries),
-                GeoFile::CountryDat => extend_catalog(&mut data.geoip_dat.entries, new.geoip_dat.entries),
+                GeoFile::Site => {
+                    data.geosite.source = None;
+                    extend_catalog(&mut data.geosite.entries, new.geosite.entries);
+                }
+                GeoFile::CountryDat => {
+                    data.geoip_dat.source = None;
+                    extend_catalog(&mut data.geoip_dat.entries, new.geoip_dat.entries);
+                }
                 GeoFile::CountryMmdb => data.mmdb = new.mmdb,
                 GeoFile::Asn => data.asn = new.asn,
             }
@@ -2033,19 +2319,46 @@ impl GeoFile {
             Self::CountryMmdb => &urls.mmdb, Self::Asn => &urls.asn }
     }
 
-    fn read_into(self, path: &Path, data: &mut Geodata, verify_cn: bool) -> Result<(), ConfigError> {
+    fn read_into(
+        self,
+        path: &Path,
+        data: &mut Geodata,
+        verify_cn: bool,
+        requirements: &GeodataRequirements,
+        previous: Option<&Geodata>,
+    ) -> Result<(), ConfigError> {
         match self {
             Self::Site => {
-                let db = GeoSiteDatabase::read_dat(path)?;
-                if verify_cn { db.validate_keys(&["cn".to_string()].into(), path)?; }
+                let geosite_keys = &requirements.geosite_keys;
+                let db = if verify_cn {
+                    let cn = BTreeSet::from(["cn".to_string()]);
+                    let keys = geosite_keys.union(&cn).cloned().collect();
+                    let mut db = GeoSiteDatabase::read_dat(path, Some(&keys), None)?;
+                    db.validate_keys(&cn, path)?;
+                    if !geosite_keys.iter().any(|key| site_list_name(key).eq_ignore_ascii_case("cn")) {
+                        Arc::make_mut(&mut db.entries).remove(&("cn".to_string(), String::new()));
+                        db.source = None;
+                    }
+                    db
+                } else {
+                    let selected = (!geosite_keys.is_empty()).then_some(geosite_keys);
+                    GeoSiteDatabase::read_dat(path, selected, previous.map(|data| &data.geosite))?
+                };
                 data.geosite = db;
             }
             Self::CountryDat => {
-                let bytes = std::fs::read(path).map_err(|e| ConfigError::Unsupported(format!("cannot read {}: {e}", path.display())))?;
-                let mut db = GeoIpDatabase::default();
-                db.merge_dat(&bytes)?;
+                let keys = &requirements.geoip_keys;
+                let mut selected = keys.clone();
+                if verify_cn && !keys.is_empty() {
+                    selected.insert("cn".to_owned());
+                }
+                let mut db = GeoIpDatabase::read_dat(path, selected, previous.map(|data| &data.geoip_dat))?;
                 if verify_cn && !db.entries.contains_key("cn") {
                     return Err(ConfigError::Unsupported("GeoIP.dat does not contain cn".into()));
+                }
+                if verify_cn && !keys.is_empty() && !keys.contains("cn") {
+                    Arc::make_mut(&mut db.entries).remove("cn");
+                    db.source = None;
                 }
                 data.geoip_dat = db;
             }
@@ -2114,6 +2427,53 @@ mod tests {
     const DOMAIN_MRS: &[u8] = include_bytes!("../../../../src-tauri/testdata/domain.mrs");
     const DOMAIN_COMPLEX_MRS: &[u8] = include_bytes!("../../../../src-tauri/testdata/domain-complex.mrs");
     const IP_MRS: &[u8] = include_bytes!("../../../../src-tauri/testdata/ipcidr.mrs");
+
+    #[test]
+    fn geodata_loads_only_referenced_lists() {
+        let folder = std::env::temp_dir().join(format!("billow-geo-select-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&folder).unwrap();
+        let bytes = [
+            &b"\x18\x85\x01\x21\x00\x00\x00\x00\x00\x00\x00\x00\x2a\x03tag\x35\x00\x00\x00\x00"[..],
+            &b"\x0a\x12\x0a\x02CN\x12\x0c\x08\x03\x12\x08one.test"[..],
+            &b"\x0a\x12\x0a\x02US\x12\x0c\x08\x03\x12\x08two.test"[..],
+        ].concat();
+        let lists = BTreeSet::from(["cn".to_string()]);
+        let site = folder.join("GeoSite.dat");
+        std::fs::write(&site, &bytes).unwrap();
+        let db = GeoSiteDatabase::read_dat(&site, Some(&lists), None).unwrap();
+        let (domains, negated) = db.matcher("!cn").unwrap();
+        assert!(negated && domains.matches("one.test"));
+        assert!(db.matcher("us").is_err());
+        let same = GeoSiteDatabase::read_dat(&site, Some(&lists), Some(&db)).unwrap();
+        assert!(Arc::ptr_eq(&db.entries, &same.entries));
+        let other = BTreeSet::from(["us".to_string()]);
+        let other = GeoSiteDatabase::read_dat(&site, Some(&other), Some(&db)).unwrap();
+        assert!(!Arc::ptr_eq(&db.entries, &other.entries));
+        assert!(other.matcher("us").unwrap().0.matches("two.test"));
+        let mut truncated = bytes.clone();
+        truncated.pop();
+        assert!(GeoSiteDatabase::default().merge_dat(&truncated).is_err());
+
+        let bytes = [
+            &b"\x0a\x0e\x0a\x02CN\x12\x08\x0a\x04\xc0\x00\x02\x00\x10\x18"[..],
+            &b"\x0a\x0e\x0a\x02US\x12\x08\x0a\x04\xcb\x00\x71\x00\x10\x18"[..],
+            &b"\x0a\x0e\x0a\x02CN\x12\x08\x0a\x04\xc0\x00\x03\x00\x10\x18"[..],
+        ].concat();
+        let country = folder.join("GeoIP.dat");
+        std::fs::write(&country, bytes).unwrap();
+        let db = GeoIpDatabase::read_dat(&country, lists.clone(), None).unwrap();
+        let matcher = db.matcher("!CN").unwrap();
+        assert!(!matcher.matches("192.0.2.1".parse().unwrap()));
+        assert!(!matcher.matches("192.0.3.255".parse().unwrap()));
+        assert_eq!(db.entries["cn"].ipv4.len(), 1);
+        assert!(matcher.matches("203.0.113.1".parse().unwrap()));
+        assert!(db.matcher("us").is_err());
+        let same = GeoIpDatabase::read_dat(&country, lists, Some(&db)).unwrap();
+        assert!(Arc::ptr_eq(&db.entries, &same.entries));
+        let GeoIpMatcher::Nets { ranges, .. } = matcher else { panic!("expected a CIDR matcher") };
+        assert!(Arc::ptr_eq(&ranges, &same.entries["cn"]));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn mrs_domain_sets_dump_like_mihomo() {
@@ -2233,12 +2593,44 @@ mod tests {
         assert!(!GeoIpMatcher::Lan.matches("1.1.1.1".parse().unwrap()));
         let mut db = GeoIpDatabase::default();
         let ip = IpAddr::from([10, 0, 0, 0]);
-        let cidr = IpNet::new(ip, 8).unwrap();
-        Arc::make_mut(&mut db.entries).insert("cn".to_string(), Arc::new(vec![cidr]));
+        let cidrs: Vec<IpNet> = [
+            "203.0.113.128/25", "10.1.2.3/8", "203.0.113.5/25",
+            "10.0.0.1/32", "255.255.255.255/32", "255.255.255.255/32",
+            "2001:db8::1234/112", "2001:db8::1:0/112", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128",
+        ].into_iter().map(|cidr| cidr.parse().unwrap()).collect();
+        let mut ranges = GeoIpRanges::default();
+        for net in &cidrs {
+            ranges.insert(*net);
+        }
+        ranges.compact();
+        assert_eq!(ranges.ipv4.len(), 3);
+        assert_eq!(ranges.ipv6.len(), 2);
+        Arc::make_mut(&mut db.entries).insert("cn".to_string(), Arc::new(ranges));
         assert!(db.matcher("CN").unwrap().matches(ip));
         assert!(db.matcher("!cn").unwrap().matches("1.1.1.1".parse().unwrap()));
         assert!(db.matcher("lan").unwrap().matches(ip));
         assert!(db.matcher("!lan").unwrap().matches("1.1.1.1".parse().unwrap()));
+        let hit = db.matcher("CN").unwrap();
+        let miss = db.matcher("!CN").unwrap();
+        for address in [
+            "9.255.255.255", "10.0.0.0", "10.255.255.255", "11.0.0.0",
+            "203.0.113.0", "203.0.113.255", "203.0.114.0", "255.255.255.255",
+            "::", "::ffff:10.0.0.1", "2001:db8::", "2001:db8::1:ffff",
+            "2001:db8::2:0", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        ] {
+            let addr = address.parse().unwrap();
+            let expected = cidrs.iter().any(|cidr| cidr.contains(addr));
+            assert_eq!(hit.matches(addr), expected, "{address}");
+            assert_eq!(miss.matches(addr), !expected, "{address}");
+        }
+        let mut default_routes = GeoIpRanges::default();
+        default_routes.insert("::/0".parse().unwrap());
+        default_routes.compact();
+        assert!(!default_routes.contains(ip));
+        assert!(default_routes.contains(Ipv6Addr::from(u128::MAX).into()));
+        default_routes.insert("0.0.0.0/0".parse().unwrap());
+        default_routes.compact();
+        assert!(default_routes.contains(Ipv4Addr::BROADCAST.into()));
     }
 
     fn minimal_country_mmdb(code: &str) -> Vec<u8> {

@@ -17,16 +17,18 @@
 //! Memory is bounded: at most [`MAX_ASSOCIATIONS`] live proxy associations and
 //! at most [`crate::tunnel::TunnelOptions::max_udp_flows`] tracked device
 //! flows. Each flow owns its DIRECT socket or proxy association so replies are
-//! delivered by the exact `(device src, device dst)` key. DIRECT readers share
-//! receive scratch per worker thread. Proxy associations own their receive
-//! buffers. Expired flows abort their reader and drop the association channel.
+//! delivered by the exact `(device src, device dst)` key. DIRECT, socket-backed
+//! SOCKS5 and Shadowsocks readers share receive scratch per worker thread.
+//! Expired flows abort their reader and drop the association channel.
 
 use std::cell::RefCell;
-use std::future::poll_fn;
+use std::future::{poll_fn, Future};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::pin;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::task::{ready, Poll};
 
 use tokio::io::ReadBuf;
 use tokio::sync::mpsc;
@@ -48,6 +50,18 @@ use crate::proxies::{Protocol, Proxy};
 use crate::smart_udp::PreparedAssociation;
 
 use crate::tunnel::{udp_flow::Feedback, udp_sniff::QueueReservation, Inner, UdpEpoch};
+
+fn with_udp_read_buffer<T>(read: impl FnOnce(&mut [u8]) -> T) -> T {
+    thread_local! {
+        static BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+    BUFFER.with_borrow_mut(|scratch| {
+        if scratch.is_empty() {
+            scratch.resize(MAX_DATAGRAM, 0);
+        }
+        read(scratch)
+    })
+}
 
 pub(super) fn remote_io_failure(error: &io::Error) -> bool {
     matches!(
@@ -449,6 +463,14 @@ enum Transport {
 }
 
 impl Transport {
+    fn is_socket_backed(&self) -> bool {
+        match self {
+            Self::Socks5(transport) => transport.is_socket_backed(),
+            Self::Ss(transport) => transport.is_socket_backed(),
+            _ => false,
+        }
+    }
+
     async fn send(&mut self, target: &outbound::Target, payload: &[u8]) -> io::Result<()> {
         match self {
             Transport::Socks5(transport) => transport.send(target, payload).await,
@@ -528,6 +550,39 @@ impl Transport {
             // the association available for subsequent valid replies.
         }
     }
+}
+
+async fn forward_reply(
+    transport: &mut Transport,
+    owned_buffer: &mut Option<Vec<u8>>,
+    replies: &ReplySender,
+    fake_host: Option<&str>,
+    resolved_peer: Option<IpAddr>,
+) -> io::Result<Option<bool>> {
+    let destination = replies.flow.1;
+    if let Some(buffer) = owned_buffer {
+        return transport
+            .recv(buffer, destination, fake_host, resolved_peer)
+            .await
+            .map(|reply| reply.map(|(source, len)| replies.send(source, &buffer[..len])));
+    }
+    // A pending socket or SOCKS5 control read has consumed no partial
+    // datagram. Decode and enqueue a ready reply before releasing the scratch.
+    poll_fn(|cx| {
+        with_udp_read_buffer(|buffer| loop {
+            let packet = match transport {
+                Transport::Socks5(transport) => ready!(pin!(transport.recv(buffer)).poll(cx))?,
+                Transport::Ss(transport) => ready!(pin!(transport.recv(buffer)).poll(cx))?,
+                _ => unreachable!("only socket-backed SOCKS5 and Shadowsocks share scratch"),
+            };
+            if let Some((target, len)) = packet {
+                if let Some(source) = reply_source(destination, fake_host, resolved_peer, &target) {
+                    return Poll::Ready(Ok(Some(replies.send(source, &buffer[..len]))));
+                }
+            }
+        })
+    })
+    .await
 }
 
 /// IP-only packet formats (`trusttunnel`'s `_udp2`) need a resolved
@@ -748,18 +803,18 @@ pub(super) async fn association_task(
         }
     };
     inner.note_udp_association_ready(name);
-    let mut buffer = vec![0u8; MAX_DATAGRAM];
+    let mut buffer = (!transport.is_socket_backed()).then(|| vec![0u8; MAX_DATAGRAM]);
     let mut resolved_peer = None;
     let idle_limit = inner.udp_idle();
     let mut idle = tokio::time::Instant::now() + idle_limit;
     loop {
         tokio::select! {
             biased;
-            reply = transport.recv(&mut buffer, flow.1, fake_host.as_deref(), resolved_peer) => match reply {
-                Ok(Some((source, read))) => {
+            reply = forward_reply(&mut transport, &mut buffer, &replies, fake_host.as_deref(), resolved_peer) => match reply {
+                Ok(Some(true)) => {
                     idle = tokio::time::Instant::now() + idle_limit;
-                    if !replies.send(source, &buffer[..read]) { break; }
                 }
+                Ok(Some(false)) => break,
                 Ok(None) => {
                     replies.read_failed();
                     break;
@@ -829,15 +884,9 @@ pub(super) async fn direct_reader(
     peer: SocketAddr,
     replies: ReplySender,
 ) {
-    thread_local! {
-        static DIRECT_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    }
     loop {
         let received = poll_fn(|cx| {
-            DIRECT_BUFFER.with_borrow_mut(|scratch| {
-                if scratch.is_empty() {
-                    scratch.resize(MAX_DATAGRAM, 0);
-                }
+            with_udp_read_buffer(|scratch| {
                 // The scratch is borrowed during a single poll only. Pending
                 // readers keep their socket and waker without a packet buffer.
                 let mut buffer = ReadBuf::new(scratch);

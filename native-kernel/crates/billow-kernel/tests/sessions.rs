@@ -1023,6 +1023,12 @@ async fn smart_connect_aborts_on_client_reset_and_fin_still_receives_the_respons
 
 #[tokio::test]
 async fn smart_rescues_one_http_forward_submission_and_reports_the_actual_backup() {
+    for warm_dials in [0, 2] {
+        verify_smart_http_forward_backup(warm_dials).await;
+    }
+}
+
+async fn verify_smart_http_forward_backup(warm_dials: usize) {
     tokio::time::timeout(Duration::from_secs(8), async {
         let primary = loopback_listener();
         let backup = spawn_socks5_node();
@@ -1036,10 +1042,10 @@ async fn smart_rescues_one_http_forward_submission_and_reports_the_actual_backup
             },
         );
 
-        // Prime the primary's dial time through the real SOCKS and HTTP CONNECT
-        // entry points. The third handshake will receive no response at all.
+        // The final handshake receives no response, both on a clean start and
+        // after the primary has samples from SOCKS and HTTP CONNECT clients.
         let peer = tokio::spawn(async move {
-            for _ in 0..2 {
+            for _ in 0..warm_dials {
                 let (mut stream, _) = primary.accept().await.unwrap();
                 assert!(read_http_head(&mut stream).await.starts_with("CONNECT "));
                 stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
@@ -1062,7 +1068,11 @@ async fn smart_rescues_one_http_forward_submission_and_reports_the_actual_backup
                 "loser received application data"
             );
         });
-        for (i, host) in ["warm-one.test", "warm-two.test"].into_iter().enumerate() {
+        for (i, host) in ["warm-one.test", "warm-two.test"]
+            .into_iter()
+            .take(warm_dials)
+            .enumerate()
+        {
             let mut client = if i == 0 {
                 socks5_connect(running.proxy, host, 443).await.unwrap()
             } else {
@@ -1080,7 +1090,10 @@ async fn smart_rescues_one_http_forward_submission_and_reports_the_actual_backup
         client.write_all(format!(
             "POST http://{addr}/submit HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 5\r\n\r\norder"
         ).as_bytes()).await.unwrap();
-        let (mut received, _) = origin.accept().await.unwrap();
+        let (mut received, _) = tokio::time::timeout(Duration::from_millis(1500), origin.accept())
+            .await
+            .expect("the spare reaches the origin within the original dialing budget")
+            .unwrap();
         assert!(
             read_http_head(&mut received)
                 .await

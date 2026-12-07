@@ -1064,6 +1064,7 @@ export const UI_EN: Record<string, string> = {
   '按侧边栏顺序：首页、代理、配置、连接、规则、资源、日志': 'In sidebar order: Home, Proxies, Profiles, Connections, Rules, Resources, Logs',
   '按配置中的规则分流': 'Routes traffic by the rules in the config',
   '按需读取 GEO 文件，适合手机与路由器': 'Reads the GEO file on demand; suited to phones and routers',
+  '按规则加载所需的 GEO 数据': 'Loads the GEO data required by your rules',
   '按顺序使用第一个可用的节点；前面的节点恢复后自动切回。': 'Uses the first available node in order and switches back when earlier nodes recover.',
   '换一个关键词或级别，或清空当前筛选。': 'Try another keyword or level, or clear the filters.',
   '换一个关键词，或清空当前筛选。': 'Try another keyword, or clear the filters.',

@@ -22,6 +22,14 @@ Use absolute paths for the two executables. The baseline command verifies the pi
 - [Real Mihomo peers](../../native-kernel/crates/billow-kernel/tests/mihomo_peers.rs) check protocol interoperability. The kernel integration suites in the same directory also exercise the Android, iOS and desktop tunnel data planes. [Linux TUN policy](linux-tun-policy.py) exercises actual routes and interface handover in a disposable network namespace.
 - [Client workflow tests](../../src/App.daily-workflows.test.ts) exercise the UI with the demo backend. The [engine switching guide](../engine-switch.md) and [Apple device guide](../ios/verify-device.md) cover packaged application checks.
 
+On Linux, run the TUN scenarios with a CLI built with `desktop-tun`.
+
+```sh
+sudo unshare -n python3 tool/kernel-compat/linux-tun-policy.py "$BILLOW_KERNEL"
+sudo unshare -n python3 tool/kernel-compat/linux-tun-policy.py "$BILLOW_KERNEL" --patch
+sudo unshare -n python3 tool/kernel-compat/linux-tun-policy.py "$BILLOW_KERNEL" --proxy-handover "$MIHOMO"
+```
+
 Generate a fresh inventory and keep any runtime reports in a local directory:
 
 ```sh

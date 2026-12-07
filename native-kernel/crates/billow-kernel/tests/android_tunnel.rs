@@ -528,6 +528,56 @@ fn udp_datagrams_cross_the_fd_in_both_directions() {
     assert_eq!(grouped(), sample);
 }
 
+#[test]
+fn ipv6_follows_the_live_policy_on_the_same_android_fd() {
+    let (config, controller) = controller_config();
+    let device = Device::start(&format!("ipv6: false\n{config}"), TunnelOptions::default());
+    let ipv4 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let ipv6 = UdpSocket::bind("[::1]:0").unwrap();
+    let target = ipv6.local_addr().unwrap();
+    let source = "fdfe:dcba:9876::1".parse::<IpAddr>().unwrap();
+    let udp = ipstack::build_udp_packet(source, target.ip(), device.next_port(), target.port(), b"ipv6", 64).unwrap();
+    let tcp = tcp_packet(source, target.ip(), device.next_port(), target.port(), 1, 0, FLAG_SYN, &[]);
+
+    let assert_no_route = |packet: &[u8]| {
+        device.send(packet);
+        let packets = device.wait_for(|packets| !packets.is_empty());
+        let reply = ipstack::parse_ip_packet(&packets[0]).unwrap();
+        assert_eq!(reply.dst, source);
+        assert_eq!(reply.src, "fdfe:dcba:9876::2".parse::<IpAddr>().unwrap());
+        assert_eq!(reply.protocol, ipstack::IPPROTO_ICMPV6);
+        assert!(ipstack::transport_checksum_valid(reply.src, reply.dst, reply.protocol, reply.payload));
+        assert_eq!(&reply.payload[..2], &[1, 0]);
+        assert_eq!(&reply.payload[8..], packet);
+    };
+    assert_no_route(&udp);
+    assert_no_route(&tcp);
+    assert_eq!(device.vpn.stats().tunnel.tcp_flows, 0);
+    assert_eq!(device.vpn.stats().tunnel.udp_flows, 0);
+
+    let v4_target = ipv4.local_addr().unwrap();
+    let v4 = ipstack::build_udp_packet(DEVICE_IP, v4_target.ip(), device.next_port(), v4_target.port(), b"ipv4", 64).unwrap();
+    let echo = |socket: &UdpSocket, packet: &[u8], expected: &[u8]| {
+        socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        device.send(packet);
+        let mut buf = [0; 16];
+        let (read, peer) = socket.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..read], expected);
+        socket.send_to(expected, peer).unwrap();
+        let packets = device.wait_for(|packets| !packets.is_empty());
+        let reply = ipstack::parse_ip_packet(&packets[0]).unwrap();
+        assert_eq!(ipstack::parse_udp(&reply).unwrap().payload, expected);
+    };
+    echo(&ipv4, &v4, b"ipv4");
+
+    patch_inbound_config(controller, serde_json::json!({"ipv6": true}));
+    echo(&ipv6, &udp, b"ipv6");
+    patch_inbound_config(controller, serde_json::json!({"ipv6": false}));
+    assert_no_route(&udp);
+    echo(&ipv4, &v4, b"ipv4");
+    assert_controller_totals(controller, 12, 12);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_packet_exceeding_the_fd_send_limit_does_not_stop_the_vpn() {
@@ -811,8 +861,8 @@ fn an_invalid_fd_is_refused_before_anything_starts() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn a_revoked_device_fd_stops_the_pump_and_is_visible_to_the_host() {
+#[tokio::test]
+async fn a_revoked_device_fd_stops_the_pump_and_is_visible_to_the_host() {
     let dir = test_dir("revoked");
     // A stream socket signals hangup on peer close, including on Linux.
     let (host, peer) = std::os::unix::net::UnixStream::pair().expect("socketpair");
@@ -825,17 +875,22 @@ fn a_revoked_device_fd_stops_the_pump_and_is_visible_to_the_host() {
     .expect("android tunnel starts");
     let _fd = host.into_raw_fd();
     assert!(vpn.stats().running);
+    let mut stopped = std::pin::pin!(vpn.wait_for_pump_stop());
+    tokio::select! {
+        biased;
+        _ = &mut stopped => panic!("an idle live pump must keep waiting"),
+        _ = std::future::ready(()) => {}
+    }
     // The VpnService side closing the descriptor (a revoke) ends the pump; a
     // host that only samples process liveness must still be able to notice.
     drop(peer);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while vpn.stats().running && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(
-        !vpn.stats().running,
-        "a closed peer must stop the fd pump instead of polling forever"
-    );
+    tokio::time::timeout(Duration::from_secs(5), stopped)
+        .await
+        .expect("the pump must notify an existing waiter");
+    assert!(!vpn.stats().running);
+    tokio::time::timeout(Duration::ZERO, vpn.wait_for_pump_stop())
+        .await
+        .expect("a waiter added after the revoke must return immediately");
     vpn.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }

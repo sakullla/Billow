@@ -414,16 +414,7 @@ fn own_runtime_config(mut config: Config) -> Arc<Config> {
     // Embedders can start multiple kernels from the same loaded configuration.
     // A replaced profile must only retire pools belonging to its own runtime.
     for proxy in &mut config.proxies {
-        if let Protocol::Anytls(option) = &mut proxy.protocol {
-            if option.session_pool.is_retired() || Arc::get_mut(&mut option.session_pool).is_none() {
-                option.session_pool = outbound::anytls::AnytlsPool::new(
-                    option.idle_session_check_interval,
-                    option.idle_session_timeout,
-                    option.min_idle_session,
-                    option.disable_reuse,
-                );
-            }
-        }
+        proxy.isolate_anytls_pool();
     }
     Arc::new(config)
 }
@@ -446,7 +437,7 @@ struct PreparedReload {
 struct StartupDownloads<'a> {
     handle: &'a tokio::runtime::Handle,
     stop: watch::Receiver<bool>,
-    previous: Option<&'a GroupRegistry>,
+    previous: Option<&'a RuntimeSnapshot>,
 }
 
 impl RuntimeSnapshot {
@@ -840,7 +831,7 @@ impl ControlCore {
             self.limits,
             &self.options,
             Preparation::Reload,
-            Some(StartupDownloads { handle: &handle, stop, previous: Some(&current.groups) }),
+            Some(StartupDownloads { handle: &handle, stop, previous: Some(&current) }),
         )?;
         Ok(PreparedReload { next, caches, base_providers, base_cache_revision })
     }
@@ -1707,7 +1698,7 @@ fn build_runtime(
                 config.clone(), Vec::new(), geodata_dir, base_dir, limits, options, Preparation::Bootstrap, None,
             ).map_err(|error| error.to_string())?;
             if let Some(previous) = downloads.previous {
-                bootstrap.groups.inherit_selections(previous);
+                bootstrap.groups.inherit_selections(&previous.groups);
             }
             let router = Router::new(&bootstrap, downloads.handle.clone(), downloads.stop.clone());
             Ok::<_, String>((router, bootstrap, caches))
@@ -1741,13 +1732,14 @@ fn build_runtime(
             ))
         })?;
         caches.uses_cache = true;
+        let previous = downloads.as_ref().and_then(|downloads| downloads.previous)
+            .map(|runtime| runtime.providers.geodata.snapshot());
         Arc::new(prepared.egress.in_thread(|| crate::geodata::Geodata::load_resources(
             dir,
             crate::provider::geodata_source(&config),
             !requirements.geosite_keys.is_empty(),
-            requirements.geoip,
-            requirements.asn,
-            &requirements.geosite_keys,
+            &requirements,
+            previous.as_deref(),
             (mode != Preparation::Check).then_some(crate::geodata::GeoDownload {
                 urls: &config.geox_url, tls: &tls, user_agent: &config.resource_http.user_agent,
                 caches: &mut caches, transfer: None,

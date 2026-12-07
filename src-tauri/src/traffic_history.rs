@@ -103,21 +103,71 @@ struct DayBuckets {
 
 #[derive(Default)]
 struct ProfileBuckets {
-    groups: BTreeMap<String, BTreeMap<String, TrafficEntry>>,
-    unattributed: Option<Box<TrafficEntry>>,
+    groups: BTreeMap<String, BTreeMap<String, BucketTraffic>>,
+    unattributed: Option<TrafficTotals>,
 }
 
-fn day_entries(day: &DayBuckets) -> impl Iterator<Item = &TrafficEntry> {
+struct BucketTraffic {
+    direct: bool,
+    totals: TrafficTotals,
+}
+
+#[derive(Serialize)]
+struct TrafficEntryRef<'a> {
+    profile: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile_id: Option<&'a str>,
+    group: &'a str,
+    node: &'a str,
+    direct: bool,
+    upload: u64,
+    download: u64,
+}
+
+impl TrafficEntryRef<'_> {
+    fn into_owned(self) -> TrafficEntry {
+        TrafficEntry {
+            profile: self.profile.to_owned(),
+            profile_id: self.profile_id.map(str::to_owned),
+            group: self.group.to_owned(),
+            node: self.node.to_owned(),
+            direct: self.direct,
+            upload: self.upload,
+            download: self.download,
+        }
+    }
+}
+
+// The bucket keys already own the names. Borrow them for persistence and copy
+// them only for the requested dates when sending owned rows to the stats view.
+fn day_entries(day: &DayBuckets) -> impl Iterator<Item = TrafficEntryRef<'_>> {
     day.profiles
-        .values()
-        .chain(std::iter::once(&day.legacy))
-        .flat_map(|names| names.values())
-        .flat_map(|profile| {
-            profile
-                .groups
-                .values()
-                .flat_map(|nodes| nodes.values())
-                .chain(profile.unattributed.as_deref())
+        .iter()
+        .map(|(id, names)| (Some(id.as_str()), names))
+        .chain(std::iter::once((None, &day.legacy)))
+        .flat_map(|(profile_id, names)| {
+            names.iter().flat_map(move |(profile, buckets)| {
+                let entry = move |group, node, direct, TrafficTotals { upload, download }| {
+                    TrafficEntryRef {
+                        profile,
+                        profile_id,
+                        group,
+                        node,
+                        direct,
+                        upload,
+                        download,
+                    }
+                };
+                buckets
+                    .groups
+                    .iter()
+                    .flat_map(move |(group, nodes)| {
+                        nodes.iter().map(move |(node, traffic)| {
+                            entry(group.as_str(), node.as_str(), traffic.direct, traffic.totals)
+                        })
+                    })
+                    .chain(buckets.unattributed.map(|totals| entry("", "", false, totals)))
+            })
         })
 }
 
@@ -128,25 +178,21 @@ fn traffic_bucket<'a>(
     group: &str,
     node: &str,
     direct: bool,
-) -> &'a mut TrafficEntry {
+) -> &'a mut TrafficTotals {
     let names = match profile_id {
         Some(id) => named_entry(&mut day.profiles, id, ProfileNames::new),
         None => &mut day.legacy,
     };
     let profile_buckets = named_entry(names, profile, ProfileBuckets::default);
-    let new = || TrafficEntry {
-        profile: profile.to_owned(),
-        profile_id: profile_id.map(str::to_owned),
-        group: group.to_owned(),
-        node: node.to_owned(),
-        direct,
-        ..TrafficEntry::default()
-    };
     if group.is_empty() && node.is_empty() && !direct {
-        return profile_buckets.unattributed.get_or_insert_with(|| Box::new(new()));
+        return profile_buckets.unattributed.get_or_insert_default();
     }
     let nodes = named_entry(&mut profile_buckets.groups, group, BTreeMap::new);
-    named_entry(nodes, node, new)
+    &mut named_entry(nodes, node, || BucketTraffic {
+        direct,
+        totals: TrafficTotals::default(),
+    })
+    .totals
 }
 
 fn named_entry<'a, V>(
@@ -207,7 +253,7 @@ pub struct TrafficHistory {
     /// Last upload/download counter per connection id. Never persisted: a new
     /// process cannot see the counters of connections the old one sampled.
     baselines: HashMap<String, Baseline>,
-    by_chain: bool,
+    by_chain: Option<bool>,
     aggregate: Option<AggregateBaseline>,
     unattributed_baseline: TrafficTotals,
     // Flipped each sample so absent connections can be removed in place.
@@ -239,7 +285,7 @@ impl TrafficHistory {
             session: None,
             days: BTreeMap::new(),
             baselines: HashMap::new(),
-            by_chain: false,
+            by_chain: None,
             aggregate: None,
             unattributed_baseline: TrafficTotals::default(),
             sample_mark: false,
@@ -379,9 +425,9 @@ impl TrafficHistory {
         sample: &crate::diagnostics::TrafficHistorySample,
     ) {
         if self.is_reserved_sample(revision) {
-            if self.by_chain != sample.by_chain {
+            if self.by_chain != Some(sample.by_chain) {
                 self.baselines.clear();
-                self.by_chain = sample.by_chain;
+                self.by_chain = Some(sample.by_chain);
             }
             self.record_sample_with_unattributed(
                 date, profile, &sample.connections, sample.totals, sample.unattributed,
@@ -393,6 +439,11 @@ impl TrafficHistory {
         self.enabled && self.sample_revision == revision
     }
 
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn uses_cumulative_routes(&self) -> bool {
+        self.by_chain == Some(true)
+    }
+
     pub(crate) fn end_session(&mut self) {
         if self.session.take().is_some() {
             self.reset_baselines();
@@ -402,9 +453,12 @@ impl TrafficHistory {
 
     /// Housekeeping can proceed without rows after the aggregate catches up.
     pub fn idle_baseline(&self) -> Option<TrafficTotals> {
+        // Ask a new kernel for one full read even when both totals are zero.
+        // An early 204 would leave its counter format unknown.
+        let by_chain = self.by_chain?;
         let sample = self.aggregate.as_ref()?;
         (self.seed_since.is_none()
-            && (self.by_chain || self.baselines.is_empty())
+            && (by_chain || self.baselines.is_empty())
             && sample.recorded == TrafficTotals::default())
             .then_some(sample.totals)
     }
@@ -415,7 +469,7 @@ impl TrafficHistory {
     /// pre-enable bytes.
     pub fn reset_baselines(&mut self) {
         self.baselines = HashMap::new();
-        self.by_chain = false;
+        self.by_chain = None;
         self.aggregate = Some(AggregateBaseline::default());
         self.unattributed_baseline = TrafficTotals::default();
         self.sample_revision = self.sample_revision.wrapping_add(1);
@@ -450,6 +504,7 @@ impl TrafficHistory {
         if !self.enabled || parse_date(date).is_none() {
             return false;
         }
+        let by_chain = *self.by_chain.get_or_insert(false);
         // The first successful sample after the switch went on only adopts the
         // open connections (a closer included), so pre-enable bytes add nothing.
         let seeding = self.seed_since.take().is_some();
@@ -519,7 +574,7 @@ impl TrafficHistory {
             let (route_id, route_profile) = connection
                 .profile
                 .as_ref()
-                .filter(|identity| self.by_chain && Some(identity.id.as_str()) != active_id)
+                .filter(|identity| by_chain && Some(identity.id.as_str()) != active_id)
                 .map_or((active_id, profile), |identity| {
                     (
                         Some(identity.id.as_str()),
@@ -547,7 +602,7 @@ impl TrafficHistory {
         }
         // Only live connection IDs expire. Cumulative chain IDs remain
         // stable until a kernel restart resets the entire baseline.
-        if !self.by_chain {
+        if !by_chain {
             self.baselines.retain(|_, counter| counter.mark == mark);
             if self.baselines.capacity() > self.baselines.len().saturating_mul(4).max(64) {
                 self.baselines.shrink_to_fit();
@@ -612,7 +667,7 @@ impl TrafficHistory {
             for entry in day_entries(buckets) {
                 rows.push(DatedTrafficEntry {
                     date: date.clone(),
-                    entry: entry.clone(),
+                    entry: entry.into_owned(),
                 });
             }
         }

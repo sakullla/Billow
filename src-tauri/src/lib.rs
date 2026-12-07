@@ -134,6 +134,15 @@ impl TrafficStore {
         }
     }
 
+    #[cfg(any(target_os = "android", test))]
+    fn request_foreground_sample(&self) {
+        let mut state = self.lock();
+        if state.can_sample() && state.history.uses_cumulative_routes() {
+            state.schedule_revision = state.schedule_revision.wrapping_add(1);
+            self.changed.notify_one();
+        }
+    }
+
     fn wait_for_sample(&self, revision: u64, interval: std::time::Duration) -> u64 {
         let mut state = self.lock();
         loop {
@@ -579,14 +588,14 @@ fn spawn_traffic_recorder(app: &AppHandle) {
                 let read = read.map(|read| (read, session.runtime.streamed_idle_traffic()));
                 (connected, read)
             });
-            next_sleep = if connected {
-                traffic_sample_interval()
-            } else {
-                std::time::Duration::from_secs(5)
-            };
             if let Some((read, idle_totals)) = read {
                 sample_traffic_history(&store, &read.endpoint, &read.name, idle_totals, read.revision);
             }
+            next_sleep = if connected {
+                traffic_sample_interval(&store)
+            } else {
+                std::time::Duration::from_secs(5)
+            };
         }
     });
 }
@@ -1053,8 +1062,9 @@ fn with_session(
 }
 
 #[tauri::command(async)]
-fn profile_state(app: AppHandle, connection_details: Option<bool>) -> ProfileSnapshot {
+fn profile_state(app: AppHandle, connection_details: Option<bool>, node_catalog_revision: Option<String>) -> ProfileSnapshot {
     profile_snapshot(&app, connection_details.unwrap_or(true))
+        .with_node_catalog_revision(node_catalog_revision.as_deref())
 }
 
 #[tauri::command(async)]
@@ -1226,19 +1236,15 @@ fn connect_session(app: AppHandle) -> Result<ProfileSnapshot, String> {
 
 #[tauri::command(async)]
 fn disconnect_session(app: AppHandle) -> ProfileSnapshot {
-    let snapshot = with_session(&app, |session| {
-        checkpoint_traffic_history(&app, session);
-        let ProfileSession {
-            book,
-            runtime,
-            proxy,
-            tun,
-            vpn,
-        } = session;
-        book.disconnect(runtime, proxy, tun, vpn)
-    });
+    let snapshot = with_session(&app, |session| disconnect_profile_session(&app, session));
     publish_android(&app);
     snapshot
+}
+
+fn disconnect_profile_session(app: &AppHandle, session: &mut ProfileSession) -> ProfileSnapshot {
+    checkpoint_traffic_history(app, session);
+    let ProfileSession { book, runtime, proxy, tun, vpn } = session;
+    book.disconnect(runtime, proxy, tun, vpn)
 }
 
 /// The tray, a global shortcut and the Android tile all toggle the same way
@@ -3521,19 +3527,27 @@ fn controller_metrics_requested() -> (Option<diagnostics::TrafficCadence>, bool)
     }
 }
 
-fn traffic_sample_interval() -> std::time::Duration {
-    #[cfg(target_os = "android")]
-    {
-        if android_screen_interactive() {
-            std::time::Duration::from_secs(3)
-        } else {
-            std::time::Duration::from_secs(15)
-        }
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        std::time::Duration::from_secs(1)
-    }
+#[cfg(any(target_os = "android", test))]
+fn android_history_interval(interactive: bool, visible: bool, cumulative: bool) -> std::time::Duration {
+    // Legacy controllers only give a node breakdown for open connections.
+    // Keep their interactive cadence until the current kernel confirms
+    // cumulative counters that include closed sessions.
+    let seconds = if interactive && (visible || !cumulative) { 3 } else { 15 };
+    std::time::Duration::from_secs(seconds)
+}
+
+#[cfg(target_os = "android")]
+fn traffic_sample_interval(store: &TrafficStore) -> std::time::Duration {
+    android_history_interval(
+        android_screen_interactive(),
+        ANDROID_ACTIVITY_VISIBLE.load(Ordering::Relaxed),
+        store.lock().history.uses_cumulative_routes(),
+    )
+}
+
+#[cfg(not(target_os = "android"))]
+fn traffic_sample_interval(_: &TrafficStore) -> std::time::Duration {
+    std::time::Duration::from_secs(1)
 }
 
 fn kernel_guardian_interval(connected: bool, guard_pending: bool) -> std::time::Duration {
@@ -3557,6 +3571,7 @@ fn kernel_guardian_interval(connected: bool, guard_pending: bool) -> std::time::
 #[cfg(target_os = "android")]
 fn spawn_android_status(app: &AppHandle) {
     let handle = app.clone();
+    let mut was_foreground = false;
     std::thread::spawn(move || loop {
         let demand = current_android_metric_demand();
         let wait = with_profile(&handle, |session| {
@@ -3568,6 +3583,12 @@ fn spawn_android_status(app: &AppHandle) {
             demand.widget_refresh_interval(connected, native_widget_stream)
         });
         publish_android(&handle);
+        // A visible, interactive activity requests live metrics. Resume the
+        // independent recorder promptly when it enters that state as well.
+        if demand.memory && !was_foreground {
+            handle.state::<TrafficStore>().request_foreground_sample();
+        }
+        was_foreground = demand.memory;
         let (pending, wake) = &ANDROID_STATUS_WAKE;
         let pending = pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut pending = if let Some(wait) = wait {
@@ -3669,18 +3690,27 @@ pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeTap(
 pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeRevoked(
     _env: *mut std::ffi::c_void,
     _class: *mut std::ffi::c_void,
+    request: i64,
 ) {
     let Some(app) = android_app() else {
         return;
     };
     tauri::async_runtime::spawn_blocking(move || {
-        ANDROID_CONNECTING.store(false, Ordering::SeqCst);
-        let text = i18n::tr(i18n::Key::AndroidVpnRevoked).to_string();
-        with_profile(&app, |session| session.book.record_failure_log(&text));
-        let snapshot = disconnect_session(app.clone());
-        publish_android(&app);
-        refresh_tray(&app, &snapshot);
-        let _ = app.emit("profile-changed", snapshot);
+        let _guard = ANDROID_RECOVERY.lock().unwrap_or_else(|err| err.into_inner());
+        let snapshot = with_session_raw(&app, |session| {
+            if !takeover::android_vpn_was_closed(request) {
+                return None;
+            }
+            ANDROID_CONNECTING.store(false, Ordering::SeqCst);
+            let text = i18n::tr(i18n::Key::AndroidVpnRevoked).to_string();
+            session.book.record_failure_log(&text);
+            Some(disconnect_profile_session(&app, session))
+        });
+        if let Some(snapshot) = snapshot {
+            publish_android(&app);
+            refresh_tray(&app, &snapshot);
+            let _ = app.emit("profile-changed", snapshot);
+        }
     });
 }
 
@@ -3690,22 +3720,19 @@ pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeRevoked(
 pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeServiceDestroyed(
     _env: *mut std::ffi::c_void,
     _class: *mut std::ffi::c_void,
+    request: i64,
 ) {
     let Some(app) = android_app() else {
         return;
     };
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = ANDROID_RECOVERY.lock().unwrap_or_else(|err| err.into_inner());
-        let still_connected = with_profile(&app, |session| session.book.is_connected());
-        if !still_connected {
-            return;
-        }
-        let text = i18n::tr(i18n::Key::AndroidVpnServiceDestroyed).to_string();
         let snapshot = with_session_raw(&app, |session| {
             let ProfileSession { book, runtime, proxy, tun, vpn } = session;
-            if !book.is_connected() {
+            if !book.is_connected() || !takeover::android_vpn_was_closed(request) {
                 return None;
             }
+            let text = i18n::tr(i18n::Key::AndroidVpnServiceDestroyed).to_string();
             book.record_failure_log(&text);
             if runtime.running() {
                 book.restart_kernel(runtime, proxy, tun, vpn).ok()
@@ -4225,6 +4252,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn profile_poll_skips_unchanged_node_rows_and_sends_live_changes() {
+        let mut snapshot = ProfileSnapshot {
+            node_catalog: vec![nodes::NodeGroupView {
+                name: "Daily".into(),
+                now: "Node 0".into(),
+                nodes: (0..1000).map(|index| nodes::NodeItemView {
+                    name: format!("Node {index}"),
+                    selected: index == 0,
+                    ..Default::default()
+                }).collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let full = snapshot.clone().with_node_catalog_revision(None);
+        let revision = full.node_catalog_revision.as_deref().unwrap();
+
+        snapshot.download = Some(4224);
+        let update = snapshot.clone().with_node_catalog_revision(Some(revision));
+        assert!(update.node_catalog.is_empty());
+        assert_eq!(update.node_catalog_revision.as_deref(), Some(revision));
+        assert_eq!(update.download, Some(4224));
+        let full_bytes = serde_json::to_vec(&full).unwrap().len();
+        let update_bytes = serde_json::to_vec(&update).unwrap().len();
+        assert!(update_bytes < full_bytes / 10, "full={full_bytes}, update={update_bytes}");
+
+        snapshot.node_catalog[0].nodes[0].delay_ms = Some(46);
+        let changed = snapshot.with_node_catalog_revision(Some(revision));
+        assert_ne!(changed.node_catalog_revision.as_deref(), Some(revision));
+        assert_eq!(changed.node_catalog[0].nodes[0].delay_ms, Some(46));
+
+        let removed = ProfileSnapshot::default().with_node_catalog_revision(Some(revision));
+        assert!(removed.node_catalog.is_empty());
+        assert_ne!(removed.node_catalog_revision.as_deref(), Some(revision));
+    }
+
+    #[test]
     fn packet_staging_uses_compact_json_when_it_preserves_yaml_values() {
         let marker = "# Billow packet configuration JSON v1\n";
         let value: serde_yaml::Value = serde_yaml::from_str(
@@ -4362,7 +4426,7 @@ mod tests {
             let store = store.clone();
             std::thread::spawn(move || {
                 let mut revision = 0;
-                for _ in 0..3 {
+                for _ in 0..4 {
                     revision = store.wait_for_sample(revision, Duration::from_secs(60));
                     if samples.send(revision).is_err() { break; }
                 }
@@ -4378,9 +4442,26 @@ mod tests {
         let kernel = |seconds| Some(profile::KernelSession::Process(first + Duration::from_secs(seconds)));
         store.observe_android_vpn(true, kernel(0));
         let first_revision = expect_sample();
+        store.request_foreground_sample();
+        expect_parked();
+        {
+            let mut state = store.lock();
+            let sample = state.history.begin_sample("p1".into(), kernel(0)).unwrap();
+            assert!(state.history.idle_baseline().is_none());
+            state.history.record_reserved_sample(sample, "2026-11-20", "A", &diagnostics::TrafficHistorySample {
+                connections: Vec::new(),
+                totals: Some(diagnostics::TrafficTotals::default()),
+                by_chain: true,
+                unattributed: Some(diagnostics::TrafficTotals::default()),
+            });
+            assert_eq!(state.history.idle_baseline(), Some(diagnostics::TrafficTotals::default()));
+        }
+        store.request_foreground_sample();
+        assert_ne!(expect_sample(), first_revision);
         let stale = store.lock().history.begin_sample("p1".into(), kernel(0)).unwrap();
         store.observe_android_vpn(false, None);
         assert!(!store.lock().history.is_reserved_sample(stale));
+        assert!(!store.lock().history.uses_cumulative_routes());
         expect_parked();
 
         store.set_enabled(false);
@@ -4398,6 +4479,12 @@ mod tests {
         assert_ne!(expect_sample(), resumed_revision);
         assert!(!store.lock().history.is_reserved_sample(stale));
         worker.join().unwrap();
+
+        assert_eq!(android_history_interval(true, true, true), Duration::from_secs(3));
+        assert_eq!(android_history_interval(true, false, true), Duration::from_secs(15));
+        assert_eq!(android_history_interval(true, false, false), Duration::from_secs(3));
+        assert_eq!(android_history_interval(false, true, true), Duration::from_secs(15));
+        assert_eq!(android_history_interval(false, false, false), Duration::from_secs(15));
     }
 
     #[test]

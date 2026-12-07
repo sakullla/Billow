@@ -15,6 +15,20 @@ import {
 import { resolvePage } from './store'
 
 describe('normalizeSnapshot', () => {
+  it('reuses a catalog at the same revision and clears it when the new revision is empty', () => {
+    const previous = normalizeSnapshot({
+      node_catalog: [{ name: 'Group', nodes: [{ name: 'Node' }] }],
+      node_catalog_revision: 'first',
+    })
+    const update = normalizeSnapshot({ node_catalog: [], node_catalog_revision: 'first', download: 4224 }, previous)
+    expect(update.node_catalog).toBe(previous.node_catalog)
+    expect(update.download).toBe(4224)
+
+    const removed = normalizeSnapshot({ node_catalog: [], node_catalog_revision: 'second' }, update)
+    expect(removed.node_catalog).toEqual([])
+    expect(normalizeSnapshot({ node_catalog: [] }, update).node_catalog).toEqual([])
+  })
+
   it('fills every field from an empty or hostile payload', () => {
     for (const raw of [undefined, null, 42, 'x', [], {}]) {
       const snapshot = normalizeSnapshot(raw)

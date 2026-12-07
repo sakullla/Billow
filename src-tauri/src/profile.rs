@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::future::Future;
+use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -894,6 +895,8 @@ pub struct ProfileSnapshot {
     pub app_mode: String,
     pub installed: Vec<crate::takeover::InstalledApp>,
     pub node_catalog: Vec<NodeGroupView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_catalog_revision: Option<String>,
     pub node_query: String,
     pub nodes_notice: Option<String>,
     pub nodes_error: Option<String>,
@@ -931,6 +934,20 @@ pub struct ProfileSnapshot {
     pub custom_nodes_warnings: Vec<CustomNodeWarning>,
     pub custom_profile_active: bool,
     pub landing_presets: Vec<LandingPresetInfo>,
+}
+
+impl ProfileSnapshot {
+    pub fn with_node_catalog_revision(mut self, known: Option<&str>) -> Self {
+        // Revisions are app-process-local and cover the displayed catalog, including
+        // active choices, delay results and flags that can change without a reload.
+        static HASHER: OnceLock<RandomState> = OnceLock::new();
+        let revision = format!("{:016x}", HASHER.get_or_init(RandomState::new).hash_one(&self.node_catalog));
+        if known == Some(revision.as_str()) {
+            self.node_catalog = Vec::new();
+        }
+        self.node_catalog_revision = Some(revision);
+        self
+    }
 }
 
 fn default_true() -> bool {
@@ -1169,8 +1186,8 @@ pub trait KernelLaunch {
         BTreeMap::new()
     }
 
-    fn node_catalog(&mut self) -> nodes::RuntimeCatalog {
-        nodes::RuntimeCatalog { now: self.auto_now(), ..Default::default() }
+    fn node_catalog(&mut self) -> Arc<nodes::RuntimeCatalog> {
+        Arc::new(nodes::RuntimeCatalog::with_selection(self.auto_now()))
     }
 
     fn connections(&mut self) -> Vec<ConnectionView> {
@@ -1678,9 +1695,10 @@ pub struct ProcessRuntime {
     config_path: Option<PathBuf>,
     last_requested_yaml: Option<String>,
     controller: Option<ControllerEndpoint>,
-    cached_catalog: nodes::RuntimeCatalog,
+    // The profile book shares this snapshot across status polls.
+    cached_catalog: Arc<nodes::RuntimeCatalog>,
     catalog_updated: Option<Instant>,
-    provider_catalog: Option<(Instant, nodes::RuntimeCatalog)>,
+    provider_catalog: Option<(Instant, nodes::ProviderCatalog)>,
     launched_kernel: Option<PathBuf>,
     launched_engine: Option<Engine>,
     /// Instance identity line reported by the native Rust kernel.
@@ -1785,7 +1803,7 @@ impl ProcessRuntime {
             config_path: None,
             last_requested_yaml: None,
             controller: None,
-            cached_catalog: nodes::RuntimeCatalog::default(),
+            cached_catalog: Arc::default(),
             catalog_updated: None,
             provider_catalog: None,
             launched_kernel: None,
@@ -1856,7 +1874,7 @@ impl ProcessRuntime {
         if changed || self.controller != endpoint {
             self.halt_metrics();
             self.totals = None;
-            self.cached_catalog = nodes::RuntimeCatalog::default();
+            self.cached_catalog = Arc::default();
             self.invalidate_node_catalog();
             self.last_requested_yaml = None;
             self.started = None;
@@ -1921,10 +1939,7 @@ impl ProcessRuntime {
     fn clear_smart_history(&mut self, endpoint: &ControllerEndpoint, profile: &str) -> Result<(), String> {
         diagnostics::clear_smart_cache(endpoint, Some(profile))?;
         // Reset the local summary even if the next /proxies read fails.
-        let catalog = &mut self.cached_catalog;
-        catalog.now.retain(|group, _| {
-            !catalog.types.get(group).is_some_and(|kind| kind.eq_ignore_ascii_case("smart"))
-        });
+        Arc::make_mut(&mut self.cached_catalog).forget_smart_selection();
         self.catalog_updated = None;
         Ok(())
     }
@@ -1942,9 +1957,9 @@ impl ProcessRuntime {
                 }
             }
             if let Some((_, providers)) = &self.provider_catalog {
-                catalog.merge_providers(providers);
+                catalog.set_provider_catalog(providers);
             }
-            self.cached_catalog = catalog;
+            self.cached_catalog = Arc::new(catalog);
             self.catalog_updated = Some(Instant::now());
         }
     }
@@ -2054,7 +2069,7 @@ impl ProcessRuntime {
         self.tun_active = false;
         // `launch` calls `stop` before spawning and must still see the fd the
         // caller handed over for this launch; only `set_tun_fd(None)` clears it.
-        self.cached_catalog = nodes::RuntimeCatalog::default();
+        self.cached_catalog = Arc::default();
         self.invalidate_node_catalog();
         self.log_buffer = None;
         self.exit_detail = None;
@@ -2149,7 +2164,7 @@ impl ProcessRuntime {
         if !self.running() {
             return None;
         }
-        self.live_traffic_sample().filter(|sample| sample.recent(Instant::now()).is_some())
+        self.live_traffic_sample().filter(|sample| sample.is_fresh(Instant::now()))
     }
 }
 
@@ -2388,7 +2403,7 @@ impl ProcessRuntime {
                             self.config_path = Some(next_path);
                             self.last_requested_yaml = Some(config_yaml.to_string());
                             self.tun_active = tun;
-                            self.cached_catalog = nodes::RuntimeCatalog::default();
+                            self.cached_catalog = Arc::default();
                             self.invalidate_node_catalog();
                             return Ok(());
                         }
@@ -2581,7 +2596,7 @@ impl ProcessRuntime {
         self.config_path = Some(config_path);
         self.last_requested_yaml = Some(config_yaml.to_string());
         self.controller = controller;
-        self.cached_catalog = nodes::RuntimeCatalog::default();
+        self.cached_catalog = Arc::default();
         self.log_buffer = Some(match reused_logs {
             // Same pipe, new kernel: start from an empty log like a fresh spawn would.
             Some(logs) => {
@@ -2862,7 +2877,7 @@ impl KernelLaunch for ProcessRuntime {
             self.launched_engine = None;
             self.launched_identity = None;
             self.launched_version = None;
-            self.cached_catalog = nodes::RuntimeCatalog::default();
+            self.cached_catalog = Arc::default();
             self.invalidate_node_catalog();
             self.halt_metrics();
         }
@@ -2906,7 +2921,7 @@ impl KernelLaunch for ProcessRuntime {
             return Err(KERNEL_DOWN.to_string());
         };
         self.catalog_updated = None;
-        nodes::fetch_provider_delays(&endpoint, names, &self.cached_catalog.providers, &mut |_, _, _| {})
+        nodes::fetch_provider_delays(&endpoint, names, &self.cached_catalog, &mut |_, _, _| {})
     }
 
     fn probe_delays_with_progress(
@@ -2922,7 +2937,7 @@ impl KernelLaunch for ProcessRuntime {
             return Err(KERNEL_DOWN.to_string());
         };
         self.catalog_updated = None;
-        nodes::fetch_provider_delays(&endpoint, names, &self.cached_catalog.providers, on_result)
+        nodes::fetch_provider_delays(&endpoint, names, &self.cached_catalog, on_result)
     }
 
     fn reload_config(&mut self, config_yaml: &str) -> Result<(), String> {
@@ -2944,7 +2959,7 @@ impl KernelLaunch for ProcessRuntime {
         let put = if self.engine == Engine::Rust { nodes::put_rust_config } else { nodes::put_config };
         put(&endpoint, &effective_yaml)?;
         self.last_requested_yaml = Some(config_yaml.to_string());
-        self.cached_catalog = nodes::RuntimeCatalog::default();
+        self.cached_catalog = Arc::default();
         self.invalidate_node_catalog();
         Ok(())
     }
@@ -2968,9 +2983,9 @@ impl KernelLaunch for ProcessRuntime {
         nodes::fetch_configs(endpoint, Duration::from_secs(2))
     }
 
-    fn node_catalog(&mut self) -> nodes::RuntimeCatalog {
+    fn node_catalog(&mut self) -> Arc<nodes::RuntimeCatalog> {
         if !self.running() {
-            return nodes::RuntimeCatalog::default();
+            return Arc::default();
         }
         if let Some(endpoint) = self.controller.clone() {
             self.refresh_node_catalog(&endpoint);
@@ -3267,7 +3282,7 @@ pub struct ProfileBook {
     node_sort: BTreeMap<String, String>,
     delays: BTreeMap<String, BTreeMap<String, BTreeMap<String, DelayMark>>>,
     auto_now: BTreeMap<String, String>,
-    runtime_catalog: nodes::RuntimeCatalog,
+    runtime_catalog: Arc<nodes::RuntimeCatalog>,
     nodes_error: Option<String>,
     kernel_running: bool,
     kernel_memory: Option<u64>,
@@ -3378,7 +3393,7 @@ impl ProfileBook {
             node_sort: BTreeMap::new(),
             delays: BTreeMap::new(),
             auto_now: BTreeMap::new(),
-            runtime_catalog: nodes::RuntimeCatalog::default(),
+            runtime_catalog: Arc::default(),
             nodes_error: None,
             kernel_running: false,
             kernel_memory: None,
@@ -3477,6 +3492,7 @@ impl ProfileBook {
             app_mode: self.app_mode.clone(),
             installed: self.installed.clone(),
             node_catalog,
+            node_catalog_revision: None,
             node_query: self.node_query.clone(),
             nodes_notice,
             nodes_error: self.nodes_error.clone(),
@@ -3964,7 +3980,7 @@ impl ProfileBook {
         } else if can_silent_restart_android {
             self.crash_recoveries = 1;
             let model = self.link_model();
-            if let Ok(fd) = vpn.establish(&model.app_filter()) {
+            if let Ok(fd) = vpn.establish(&model.app_filter(), model.capture_ipv6) {
                 if self.reload(kernel, true, Some(fd)).is_ok() && kernel.running() {
                     self.kernel_running = true;
                     self.takeover.vpn = true;
@@ -4051,7 +4067,7 @@ impl ProfileBook {
         // the old process must not keep polling the one it inherits via `--tun-fd`.
         self.stop_android_rust_kernel(kernel);
         let model = self.link_model();
-        match vpn.establish(&model.app_filter()) {
+        match vpn.establish(&model.app_filter(), model.capture_ipv6) {
             Ok(fd) => self.finish_android_fd(kernel, vpn, model, fd),
             Err(_) => {
                 // Dropping TUN is a plain hot reload; the forced respawn was meant for the new fd.
@@ -4462,7 +4478,8 @@ impl ProfileBook {
         // ParcelFileDescriptor), so stop an Android Rust child before its
         // inherited copy loses the peer.
         self.stop_android_rust_kernel(kernel);
-        let fd = match vpn.establish(&self.link_model().app_filter()) {
+        let model = self.link_model();
+        let fd = match vpn.establish(&model.app_filter(), model.capture_ipv6) {
             Ok(fd) => fd,
             Err(_) => {
                 // A re-connect replaces the host descriptor first; keep no Rust
@@ -4478,7 +4495,6 @@ impl ProfileBook {
                 return self.publish(kernel);
             }
         };
-        let model = self.link_model();
         self.finish_android_fd(kernel, vpn, model, fd)
     }
 
@@ -4675,7 +4691,7 @@ impl ProfileBook {
             }
         };
         let yaml = self.finish_yaml(&settled, &selected);
-        self.runtime_catalog = nodes::RuntimeCatalog::default();
+        self.runtime_catalog = Arc::default();
         self.auto_now.clear();
         kernel.set_engine(self.engine);
         let launch = self.apply_selected_profile(kernel, &yaml);
@@ -4790,7 +4806,7 @@ impl ProfileBook {
             None => settled,
         };
         let yaml = self.finish_yaml(&settled, &self.custom_selected);
-        self.runtime_catalog = nodes::RuntimeCatalog::default();
+        self.runtime_catalog = Arc::default();
         self.auto_now.clear();
         kernel.set_engine(self.engine);
         let launch = self.apply_selected_profile(kernel, &yaml);
@@ -4947,7 +4963,7 @@ impl ProfileBook {
                 .map_err(StartError::Failed)?;
             &filtered
         };
-        self.runtime_catalog = nodes::RuntimeCatalog::default();
+        self.runtime_catalog = Arc::default();
         self.auto_now.clear();
         kernel.set_engine(self.engine);
         // Only the Android Rust launch takes the VpnService fd as an argument.
@@ -5182,6 +5198,9 @@ impl ProfileBook {
     fn link_model(&self) -> takeover::LinkModel {
         takeover::LinkModel {
             platform: self.platform,
+            // A Rust Android tunnel keeps its routes across hot reloads. The
+            // kernel checks the current IPv6 setting at the packet boundary.
+            capture_ipv6: self.platform == ClientPlatform::Android && self.engine == Engine::Rust,
             tun_wanted: self.tun_wanted,
             excluded: self.excluded.clone(),
             included: self.included.clone(),
@@ -5749,7 +5768,7 @@ impl ProfileBook {
             }
         } else {
             self.auto_now.clear();
-            self.runtime_catalog = nodes::RuntimeCatalog::default();
+            self.runtime_catalog = Arc::default();
             self.connections.clear();
             self.smart_events.clear();
             self.kernel_memory = None;
@@ -5760,17 +5779,10 @@ impl ProfileBook {
             // A stopped kernel is not connected. The system-proxy switch may stay on.
             self.connected = false;
         }
-        if self.connected {
-            if let Some((upload, download)) = kernel.traffic() {
-                self.upload = Some(upload);
-                self.download = Some(download);
-            } else if self.platform == ClientPlatform::Android {
-                self.upload = None;
-                self.download = None;
-            }
-        } else {
-            self.upload = None;
-            self.download = None;
+        let traffic = self.connected.then(|| kernel.traffic()).flatten();
+        self.upload = traffic.map(|(upload, _)| upload);
+        self.download = traffic.map(|(_, download)| download);
+        if !self.connected {
             self.totals = None;
         }
     }
@@ -6011,8 +6023,9 @@ impl ProfileBook {
         }
         self.target_fixed_mut(target)
             .insert(group.name.clone(), node.to_string());
-        self.runtime_catalog.fixed.insert(group.name.clone(), node.to_string());
-        self.runtime_catalog.now.insert(group.name.clone(), node.to_string());
+        let catalog = Arc::make_mut(&mut self.runtime_catalog);
+        catalog.fixed.insert(group.name.clone(), node.to_string());
+        catalog.now.insert(group.name.clone(), node.to_string());
         self.auto_now.insert(group.name.clone(), node.to_string());
         self.nodes_error = None;
         // A partial-switch notice is a flag, never matched by its translated text (T8).
@@ -6060,7 +6073,9 @@ impl ProfileBook {
         self.nodes_error = None;
         // The group picks again by its own strategy; read what it chose.
         self.runtime_catalog = kernel.node_catalog();
-        self.runtime_catalog.fixed.remove(group_name);
+        if self.runtime_catalog.fixed.contains_key(group_name) {
+            Arc::make_mut(&mut self.runtime_catalog).fixed.remove(group_name);
+        }
         self.auto_now = self.runtime_catalog.now.clone();
         self.persist();
         self.snapshot()
@@ -6300,6 +6315,14 @@ impl ProfileBook {
     ) -> NodeGroupView {
         let sort = self.sort_of(&group.name);
         let hidden = self.runtime_catalog.hidden.get(&group.name).copied().unwrap_or(group.hidden);
+        let profile_id = match target {
+            NodesTarget::Profile(index) => self.profiles[index].id.as_str(),
+            NodesTarget::Custom => CUSTOM_PROFILE_ID,
+        };
+        let delays = self.delays.get(profile_id).and_then(|groups| groups.get(&group.name));
+        let present_node = |name: &String, selected| {
+            self.node_item(name, selected, types, delays.and_then(|marks| marks.get(name)))
+        };
         if !group.manual {
             // A running controller reports the live pin (it can drop a dead node by
             // itself); a stopped kernel shows the pin Billow will replay on start.
@@ -6316,7 +6339,7 @@ impl ProfileBook {
             let extra = (!now.is_empty() && !members.contains(&now)).then_some(&now);
             let nodes = members
                 .iter().chain(extra)
-                .map(|name| self.node_item(target, &group.name, name, !now.is_empty() && *name == now, types))
+                .map(|name| present_node(name, !now.is_empty() && *name == now))
                 .collect();
             return NodeGroupView {
                 name: group.name.clone(),
@@ -6345,7 +6368,7 @@ impl ProfileBook {
                     Some(choice) => choice == name,
                     None => members.first() == Some(name),
                 };
-                self.node_item(target, &group.name, name, selected, types)
+                present_node(name, selected)
             })
             .collect();
         NodeGroupView {
@@ -6364,39 +6387,29 @@ impl ProfileBook {
 
     fn node_item(
         &self,
-        target: NodesTarget,
-        group: &str,
         name: &str,
         selected: bool,
         types: &BTreeMap<String, nodes::ProxyInfo>,
+        mark: Option<&DelayMark>,
     ) -> nodes::NodeItemView {
-        let profile_id = self.target_id(target);
-        let mark = self
-            .delays
-            .get(&profile_id)
-            .and_then(|groups| groups.get(group))
-            .and_then(|nodes| nodes.get(name));
-        let mut tags = types.get(name).map(|info| info.tags.clone()).unwrap_or_default();
-        if let Some(runtime_tags) = self.runtime_catalog.tags.get(name) {
-            for tag in runtime_tags {
-                if !tags.contains(tag) { tags.push(tag.clone()); }
+        let configured = types.get(name);
+        let runtime = self.runtime_catalog.proxy(name);
+        let mut tags = configured.map(|info| info.tags.clone()).unwrap_or_default();
+        for &tag in runtime.tags {
+            if !tags.iter().any(|existing| existing == tag) {
+                tags.push(tag.to_owned());
             }
         }
-        let dialer_proxy = self
-            .runtime_catalog
-            .dialers
-            .get(name)
-            .cloned()
-            .or_else(|| types.get(name).and_then(|info| info.dialer_proxy.clone()));
+        let dialer_proxy = runtime.dialer.or_else(|| configured.and_then(|info| info.dialer_proxy.as_deref()));
         nodes::NodeItemView {
             name: name.to_string(),
             delay_ms: mark.and_then(|item| item.delay_ms),
             failed: mark.is_some_and(|item| item.failed),
             selected,
-            node_type: self.runtime_catalog.types.get(name).cloned()
-                .or_else(|| types.get(name).map(|info| info.kind.clone())).unwrap_or_default(),
+            node_type: runtime.kind.or_else(|| configured.map(|info| info.kind.as_str()))
+                .unwrap_or_default().to_owned(),
             tags,
-            dialer_proxy,
+            dialer_proxy: dialer_proxy.map(str::to_owned),
         }
     }
 
@@ -6456,14 +6469,17 @@ impl ProfileBook {
             }
         }
         // Keep the saved pin even when the kernel refuses it now; the next reload tries again.
-        for (group, node) in pinned {
-            self.runtime_catalog.fixed.insert(group.clone(), node.clone());
-            self.runtime_catalog.now.insert(group.clone(), node.clone());
-            self.auto_now.insert(group, node);
-        }
-        for (group, node) in selected_applied {
-            self.runtime_catalog.now.insert(group.clone(), node.clone());
-            self.auto_now.insert(group, node);
+        if !pinned.is_empty() || !selected_applied.is_empty() {
+            let catalog = Arc::make_mut(&mut self.runtime_catalog);
+            for (group, node) in pinned {
+                catalog.fixed.insert(group.clone(), node.clone());
+                catalog.now.insert(group.clone(), node.clone());
+                self.auto_now.insert(group, node);
+            }
+            for (group, node) in selected_applied {
+                catalog.now.insert(group.clone(), node.clone());
+                self.auto_now.insert(group, node);
+            }
         }
     }
 
@@ -10300,7 +10316,7 @@ proxy-groups:
         // Seed the controller response without starting a child or talking to a real socket.
         runtime.controller = book.effective_config().ok().and_then(|yaml| nodes::controller_from_yaml(&yaml));
         runtime.launched_engine = Some(Engine::Rust);
-        runtime.cached_catalog = catalog;
+        runtime.cached_catalog = Arc::new(catalog);
         runtime.catalog_updated = Some(Instant::now());
         book.sync_packet_tunnel(&mut runtime, Some(&live));
         let state = book.snapshot();
@@ -10744,6 +10760,15 @@ proxy-groups:
             bytes = serde_json::to_vec(&book.snapshot()).unwrap().len();
         }
         eprintln!("8000-node snapshot+JSON: {:.2} ms/op, {bytes} bytes", start.elapsed().as_secs_f64() * 10.0);
+        let first = book.snapshot().with_node_catalog_revision(None);
+        let known = first.node_catalog_revision.as_deref();
+        let start = Instant::now();
+        let mut compact_bytes = 0;
+        for _ in 0..100 {
+            let snapshot = book.snapshot().with_node_catalog_revision(known);
+            compact_bytes = serde_json::to_vec(&snapshot).unwrap().len();
+        }
+        eprintln!("8000-node unchanged poll: {:.2} ms/op, {compact_bytes} bytes", start.elapsed().as_secs_f64() * 10.0);
         let start = Instant::now();
         for _ in 0..100 {
             book.profiles[0].node_metadata.take();
@@ -12257,10 +12282,10 @@ rules:\n  - MATCH,pick\n",
                 .collect())
         }
 
-        fn node_catalog(&mut self) -> nodes::RuntimeCatalog {
+        fn node_catalog(&mut self) -> Arc<nodes::RuntimeCatalog> {
             let mut catalog = self.catalog.clone();
             catalog.now.extend(self.auto_now());
-            catalog
+            Arc::new(catalog)
         }
 
         fn auto_now(&mut self) -> BTreeMap<String, String> {
@@ -13168,16 +13193,20 @@ proxy-groups:
             }
         });
         let mut runtime = ProcessRuntime::new(&dir.0);
+        // An attached Packet Tunnel lets the normal catalog entry point use
+        // the fixture controller without spawning a child process.
+        runtime.packet_tunnel_attached = true;
+        runtime.controller = Some(endpoint.clone());
+        let first = runtime.node_catalog();
         for _ in 0..3 {
-            runtime.refresh_node_catalog(&endpoint);
-            assert_eq!(runtime.cached_catalog.now["group"], "one");
+            assert!(Arc::ptr_eq(&first, &runtime.node_catalog()));
         }
+        assert_eq!(first.now["group"], "one");
         runtime.catalog_updated = Some(Instant::now() - Duration::from_secs(6));
-        runtime.refresh_node_catalog(&endpoint);
-        assert_eq!(runtime.cached_catalog.now["group"], "two");
+        assert_eq!(runtime.node_catalog().now["group"], "two");
+        assert_eq!(first.now["group"], "one");
         runtime.invalidate_node_catalog();
-        runtime.refresh_node_catalog(&endpoint);
-        assert_eq!(runtime.cached_catalog.now["group"], "three");
+        assert_eq!(runtime.node_catalog().now["group"], "three");
         server.join().unwrap();
     }
 
@@ -13786,11 +13815,11 @@ proxy-groups:
             Ok(true)
         }
 
-        fn establish(&mut self, filter: &crate::takeover::AppFilter) -> Result<i32, String> {
+        fn establish(&mut self, filter: &crate::takeover::AppFilter, capture_ipv6: bool) -> Result<i32, String> {
             if self.inner.establish_calls > 0 {
                 return Err("refused".to_string());
             }
-            self.inner.establish(filter)
+            self.inner.establish(filter, capture_ipv6)
         }
 
         fn close(&mut self) -> Result<(), String> {
@@ -13863,15 +13892,12 @@ proxy-groups:
         assert_eq!(sampled.download, Some(8));
 
         kernel.sample = None;
-        book.sync_runtime(&mut kernel);
-        let held = book.snapshot();
-        assert_eq!(held.upload, Some(7));
-        assert_eq!(held.download, Some(8));
-
-        book.set_platform(ClientPlatform::Android);
-        book.sync_runtime(&mut kernel);
-        let stale = book.snapshot();
-        assert_eq!((stale.upload, stale.download), (None, None));
+        for platform in [ClientPlatform::Desktop, ClientPlatform::Android] {
+            book.set_platform(platform);
+            book.sync_runtime(&mut kernel);
+            let stale = book.snapshot();
+            assert_eq!((stale.upload, stale.download), (None, None));
+        }
         book.set_platform(ClientPlatform::Desktop);
 
         kernel.sample = Some((1, 2));
@@ -15677,6 +15703,7 @@ proxy-groups:
             .unwrap();
         let snapshot = book.connect(&mut kernel, &mut proxy, &mut tun, &mut vpn);
         assert!(snapshot.connected && snapshot.vpn, "{snapshot:?}");
+        assert!(vpn.last_capture_ipv6);
         assert_eq!(
             kernel.tun_fd,
             Some(1),
@@ -15864,7 +15891,7 @@ proxy-groups:
             fn authorize(&mut self) -> Result<bool, String> {
                 Ok(true)
             }
-            fn establish(&mut self, _filter: &crate::takeover::AppFilter) -> Result<i32, String> {
+            fn establish(&mut self, _filter: &crate::takeover::AppFilter, _capture_ipv6: bool) -> Result<i32, String> {
                 self.log.lock().unwrap().push("establish");
                 self.open = true;
                 Ok(9)
@@ -15986,6 +16013,7 @@ proxy-groups:
         book.enable("p1", &RejectSource, &mut kernel);
         let snapshot = book.connect(&mut kernel, &mut proxy, &mut tun, &mut vpn);
         assert!(snapshot.connected && snapshot.vpn, "{snapshot:?}");
+        assert!(!vpn.last_capture_ipv6);
         assert_eq!(kernel.tun_fd, None, "Mihomo takes the fd through the YAML");
         let yaml: Value = serde_yaml::from_str(&kernel.last).unwrap();
         assert_eq!(yaml["tun"]["enable"].as_bool(), Some(true));
@@ -16004,7 +16032,7 @@ proxy-groups:
             Ok(true)
         }
 
-        fn establish(&mut self, _filter: &takeover::AppFilter) -> Result<i32, String> {
+        fn establish(&mut self, _filter: &takeover::AppFilter, _capture_ipv6: bool) -> Result<i32, String> {
             self.log.push("establish");
             self.open = true;
             Ok(7)
@@ -16051,7 +16079,7 @@ proxy-groups:
             Ok(true)
         }
 
-        fn establish(&mut self, _filter: &takeover::AppFilter) -> Result<i32, String> {
+        fn establish(&mut self, _filter: &takeover::AppFilter, _capture_ipv6: bool) -> Result<i32, String> {
             self.0.store(true, Ordering::SeqCst);
             Ok(9)
         }
@@ -16073,7 +16101,7 @@ proxy-groups:
             Ok(true)
         }
 
-        fn establish(&mut self, _filter: &takeover::AppFilter) -> Result<i32, String> {
+        fn establish(&mut self, _filter: &takeover::AppFilter, _capture_ipv6: bool) -> Result<i32, String> {
             self.calls += 1;
             if self.calls > 1 {
                 return Err("VPN 没有建立".to_string());
@@ -16305,9 +16333,9 @@ proxy-groups:
                 }
                 Ok(())
             }
-            fn node_catalog(&mut self) -> nodes::RuntimeCatalog {
+            fn node_catalog(&mut self) -> Arc<nodes::RuntimeCatalog> {
                 if !self.running {
-                    return nodes::RuntimeCatalog::default();
+                    return Arc::default();
                 }
                 let mut catalog = nodes::RuntimeCatalog::default();
                 catalog.members.insert(
@@ -16317,7 +16345,7 @@ proxy-groups:
                 catalog.now.insert("GLOBAL".to_string(), self.global_now.clone());
                 catalog.members.insert("Proxy".to_string(), vec!["HK".into(), "JP".into()]);
                 catalog.now.insert("Proxy".to_string(), "HK".to_string());
-                catalog
+                Arc::new(catalog)
             }
             fn probe_delays(&mut self, _group: &str, nodes: &[String]) -> Result<Vec<nodes::NodeDelay>, String> {
                 Ok(nodes

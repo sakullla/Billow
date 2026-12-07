@@ -268,7 +268,7 @@ describe('options aligned with mihomo v1.19.34', () => {
     expect(phone.wrapper.text()).not.toContain('保活')
   })
 
-  it('R25: GEO files load low-memory by default and the loader can be pinned', async () => {
+  it('R25: shows the effective GEO loading behavior for both engines', async () => {
     const { wrapper, saved } = await mountApp()
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
@@ -290,6 +290,14 @@ describe('options aligned with mihomo v1.19.34', () => {
     const row = body().find('.cfg-row[data-path="geodata-loader"]')
     expect(row.text()).toContain('标准')
     expect(row.attributes('data-source')).toBe('billow')
+
+    const store = storeOf(wrapper)
+    store.snapshot.value = { ...store.snapshot.value, engine: 'rust', running_engine: 'rust' }
+    await flushPromises()
+    expect(loader().exists()).toBe(false)
+    expect(row.text()).toContain('按规则加载所需的 GEO 数据')
+    expect(row.text()).not.toContain('标准')
+    expect(store.snapshot.value.settings.geodata_loader).toBe('standard')
   })
 
   it('R26: TUN defaults to the kernel stack (Mips), and a removed global fingerprint is called out', async () => {

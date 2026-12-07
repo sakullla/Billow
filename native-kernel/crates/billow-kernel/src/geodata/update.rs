@@ -243,7 +243,7 @@ impl RuntimeSnapshot {
         }
         for (kind, source, changed) in sources {
             transfer.active().map_err(ConfigError::InvalidValue)?;
-            kind.read_into(&source, &mut data, changed)?;
+            kind.read_into(&source, &mut data, changed, &requirements, None)?;
         }
         data.geosite
             .add_local_lists(dir, &requirements.geosite_keys)?;

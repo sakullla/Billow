@@ -29,7 +29,9 @@ import android.os.SystemClock
  * foreground notification from Rust state (R41).
  */
 class BillowVpnService : VpnService() {
-    private var tunnel: ParcelFileDescriptor? = null
+    private data class Tunnel(val request: Long, val descriptor: ParcelFileDescriptor)
+
+    private var tunnel: Tunnel? = null
     private var ownerLookup: ConnectionOwnerLookup? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var networkCallback: DefaultNetworkCallback? = null
@@ -65,11 +67,11 @@ class BillowVpnService : VpnService() {
     }
 
     override fun onDestroy() {
-        val hadActiveTunnel = closeTunnel()
+        val closed = closeTunnel()
         stopForeground(STOP_FOREGROUND_REMOVE)
         if (BillowStatus.service === this) BillowStatus.service = null
-        if (hadActiveTunnel) {
-            BillowVpnBridge.reportServiceDestroyed()
+        if (closed != null) {
+            BillowVpnBridge.reportServiceDestroyed(closed)
         }
         super.onDestroy()
     }
@@ -96,27 +98,40 @@ class BillowVpnService : VpnService() {
         // System restarts or Always-on VPN probes carry no Billow extras; never
         // clobber a live tunnel or open an orphan TUN without the core.
         if (intent == null || intent.action == VpnService.SERVICE_INTERFACE) {
-            if (tunnel == null) stopSelf()
+            stopIfNoTunnel(startId)
+            return START_NOT_STICKY
+        }
+        val request = intent.getLongExtra(EXTRA_REQUEST, 0L)
+        if (!BillowVpnBridge.expectsTun(request)) {
+            stopIfNoTunnel(startId)
             return START_NOT_STICKY
         }
         val packages = intent.getStringArrayListExtra(EXTRA_EXCLUDED) ?: arrayListOf()
         val only = intent.getBooleanExtra(EXTRA_ONLY, false)
-        val fd = establishTun(packages, only)
-        if (fd == null) {
-            BillowVpnBridge.reportFd(-1)
-            stopSelf()
-            return START_NOT_STICKY
+        val captureIpv6 = intent.getBooleanExtra(EXTRA_CAPTURE_IPV6, false)
+        val established = try {
+            establishTun(packages, only, captureIpv6, request)
+        } catch (_: RuntimeException) {
+            false
         }
-        BillowVpnBridge.reportFd(fd)
+        if (!established) {
+            BillowVpnBridge.reportFd(request, -1)
+            stopIfNoTunnel(startId)
+        }
         return START_NOT_STICKY
+    }
+
+    @Synchronized
+    private fun stopIfNoTunnel(startId: Int) {
+        if (tunnel == null) stopSelf(startId)
     }
 
     override fun onRevoke() {
         // Close the tunnel first so onDestroy can distinguish revocation from
         // system teardown. Rust then updates the shared connection state (R41).
-        closeTunnel()
+        val closed = closeTunnel()
         BillowVpnBridge.reportConsent(false)
-        BillowVpnBridge.reportRevoked()
+        if (closed != null) BillowVpnBridge.reportRevoked(closed)
         stopSelf()
     }
 
@@ -155,25 +170,28 @@ class BillowVpnService : VpnService() {
     }
 
     @Synchronized
-    fun closeTunnel(): Boolean {
+    fun closeTunnel(): Long? {
         ownerLookup?.close()
         ownerLookup = null
         unregisterNetworkMonitors()
-        val opened = tunnel ?: return false
-        opened.close()
+        val opened = tunnel ?: return null
         tunnel = null
-        BillowVpnBridge.reportFd(-1)
-        return true
+        BillowVpnBridge.reportClosed(opened.request)
+        runCatching { opened.descriptor.close() }
+        return opened.request
     }
 
     @Synchronized
-    fun establishTun(packages: List<String>, only: Boolean): Int? {
+    private fun establishTun(packages: List<String>, only: Boolean, captureIpv6: Boolean, request: Long): Boolean {
         val builder = Builder()
             .setSession("Billow")
             .setMtu(1500)
             .addAddress("172.19.0.1", 30)
             .addRoute("0.0.0.0", 0)
             .addDnsServer("172.19.0.2")
+        if (captureIpv6) {
+            builder.addAddress("fdfe:dcba:9876::1", 126).addRoute("::", 0)
+        }
         if (Build.VERSION.SDK_INT >= 29) {
             builder.setMetered(false)
         }
@@ -192,13 +210,26 @@ class BillowVpnService : VpnService() {
             }
         }
         // An empty Builder allowlist would tunnel every UID, including the core.
-        if (only && !hasAllowedApp) return null
-        val opened = builder.establish() ?: return null
-        android.system.Os.fcntlInt(opened.fileDescriptor, android.system.OsConstants.F_SETFD, android.system.OsConstants.FD_CLOEXEC)
-        tunnel?.close()
-        tunnel = opened
-        registerNetworkMonitors()
-        return opened.fd
+        if (only && !hasAllowedApp) return false
+        val opened = builder.establish() ?: return false
+        try {
+            android.system.Os.fcntlInt(opened.fileDescriptor, android.system.OsConstants.F_SETFD, android.system.OsConstants.FD_CLOEXEC)
+        } catch (_: android.system.ErrnoException) {
+            runCatching { opened.close() }
+            return false
+        }
+        runCatching { tunnel?.descriptor?.close() }
+        tunnel = Tunnel(request, opened)
+        val accepted = try {
+            registerNetworkMonitors()
+            BillowVpnBridge.reportFd(request, opened.fd)
+        } catch (_: RuntimeException) {
+            false
+        }
+        if (accepted) return true
+        // A timed-out start may have completed inside Builder.establish.
+        closeTunnel()
+        return false
     }
 
     private fun registerNetworkMonitors() {
@@ -344,6 +375,8 @@ class BillowVpnService : VpnService() {
     companion object {
         const val EXTRA_EXCLUDED = "excluded_packages"
         const val EXTRA_ONLY = "only_listed_packages"
+        const val EXTRA_CAPTURE_IPV6 = "capture_ipv6"
+        const val EXTRA_REQUEST = "tun_request"
         private const val NETWORK_CHANGE_DEBOUNCE_MS = 1200L
     }
 }
@@ -401,10 +434,12 @@ class BillowVpnBridge {
         }
 
         @JvmStatic
-        fun start(context: Context, packages: List<String>, only: Boolean) {
+        fun start(context: Context, packages: List<String>, only: Boolean, captureIpv6: Boolean, request: Long) {
             val intent = Intent(context, BillowVpnService::class.java)
             intent.putStringArrayListExtra(BillowVpnService.EXTRA_EXCLUDED, ArrayList(packages))
             intent.putExtra(BillowVpnService.EXTRA_ONLY, only)
+            intent.putExtra(BillowVpnService.EXTRA_CAPTURE_IPV6, captureIpv6)
+            intent.putExtra(BillowVpnService.EXTRA_REQUEST, request)
             if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent) else context.startService(intent)
         }
 
@@ -421,21 +456,27 @@ class BillowVpnBridge {
         }
 
         @JvmStatic
-        fun reportFd(fd: Int) {
-            nativeTunFd(fd)
+        fun expectsTun(request: Long): Boolean = nativeExpectsTun(request)
+
+        @JvmStatic
+        fun reportFd(request: Long, fd: Int): Boolean = nativeTunFd(request, fd)
+
+        @JvmStatic
+        fun reportClosed(request: Long) {
+            nativeTunClosed(request)
         }
 
         /** `onRevoke` reached Rust: disconnect and republish every surface (R41). */
         @JvmStatic
-        fun reportRevoked() {
-            nativeRevoked()
+        fun reportRevoked(request: Long) {
+            nativeRevoked(request)
         }
 
         /** System destroyed the VPN service while its tunnel was still open. */
         @JvmStatic
-        fun reportServiceDestroyed() {
+        fun reportServiceDestroyed(request: Long) {
             try {
-                nativeServiceDestroyed()
+                nativeServiceDestroyed(request)
             } catch (_: Throwable) {
             }
         }
@@ -487,16 +528,22 @@ class BillowVpnBridge {
         private external fun nativeConsent(granted: Int)
 
         @JvmStatic
-        private external fun nativeTunFd(fd: Int)
+        private external fun nativeExpectsTun(request: Long): Boolean
+
+        @JvmStatic
+        private external fun nativeTunFd(request: Long, fd: Int): Boolean
+
+        @JvmStatic
+        private external fun nativeTunClosed(request: Long)
 
         @JvmStatic
         private external fun nativeTap(inApp: Int): Int
 
         @JvmStatic
-        private external fun nativeRevoked()
+        private external fun nativeRevoked(request: Long)
 
         @JvmStatic
-        private external fun nativeServiceDestroyed()
+        private external fun nativeServiceDestroyed(request: Long)
 
         @JvmStatic
         private external fun nativeNetworkChanged(kind: Int, elapsedNanos: Long)

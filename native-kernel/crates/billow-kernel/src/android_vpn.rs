@@ -31,6 +31,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use tokio::sync::Notify;
+
 use crate::identity::Identity;
 use crate::tunnel::stage::stage_config;
 use crate::tunnel::{PacketSink, Tunnel, TunnelOptions, TunnelStats};
@@ -113,6 +115,7 @@ impl PacketSink for FdSink {
 /// A single stop signal for the fd pollers and the idle writer queue.
 struct PumpControl {
     stopped: AtomicBool,
+    stopped_event: Notify,
     notify: UnixStream,
     wake: UnixStream,
     writer: SyncSender<Option<Vec<u8>>>,
@@ -126,6 +129,7 @@ impl PumpControl {
             // A full queue already wakes the writer, which checks stopped
             // before writing the next packet.
             let _ = self.writer.try_send(None);
+            self.stopped_event.notify_waiters();
         }
     }
 
@@ -202,6 +206,7 @@ impl AndroidVpn {
             .map_err(|error| format!("android-vpn: create pump wake socket: {error}"))?;
         let control = Arc::new(PumpControl {
             stopped: AtomicBool::new(false),
+            stopped_event: Notify::new(),
             notify,
             wake,
             writer: tx,
@@ -240,9 +245,10 @@ impl AndroidVpn {
         let writer = {
             let control = control.clone();
             let counters = counters.clone();
+            let tunnel = tunnel.clone();
             std::thread::Builder::new()
                 .name("billow-tun-write".to_string())
-                .spawn(move || writer_loop(fd, control, counters, rx))
+                .spawn(move || writer_loop(fd, control, counters, tunnel, rx))
         };
         let writer = match writer {
             Ok(handle) => handle,
@@ -270,6 +276,16 @@ impl AndroidVpn {
     /// Engine identity of the running generation.
     pub fn identity(&self) -> Option<Identity> {
         self.tunnel.identity()
+    }
+
+    /// Resolves when fd pump shutdown begins, including for late waiters.
+    pub async fn wait_for_pump_stop(&self) {
+        // notify_waiters covers a future as soon as it is created. Create it
+        // before checking the flag so a revoke in between cannot be missed.
+        let stopped = self.control.stopped_event.notified();
+        if !self.control.is_stopped() {
+            stopped.await;
+        }
     }
 
     /// Tunnel and fd counters.
@@ -353,7 +369,7 @@ fn reader_loop(fd: RawFd, control: Arc<PumpControl>, counters: Arc<FdCounters>, 
         let read = unsafe { libc::read(fd, buffer.as_mut_ptr() as *mut c_void, buffer.len()) };
         if read > 0 {
             counters.reads.fetch_add(1, Ordering::Relaxed);
-            let _ = tunnel.ingest(&buffer[..read as usize]);
+            let _ = tunnel.ingest_android(&buffer[..read as usize]);
         } else if read == 0 {
             break;
         } else if would_block() {
@@ -375,9 +391,15 @@ fn reader_loop(fd: RawFd, control: Arc<PumpControl>, counters: Arc<FdCounters>, 
     control.stop();
 }
 
-fn writer_loop(fd: RawFd, control: Arc<PumpControl>, counters: Arc<FdCounters>, rx: Receiver<Option<Vec<u8>>>) {
+fn writer_loop(
+    fd: RawFd,
+    control: Arc<PumpControl>,
+    counters: Arc<FdCounters>,
+    tunnel: Arc<Tunnel>,
+    rx: Receiver<Option<Vec<u8>>>,
+) {
     while let Ok(Some(packet)) = rx.recv() {
-        match write_packet(fd, &packet, &control, &counters) {
+        match write_packet(fd, &packet, &control, &counters, &tunnel) {
             PacketWrite::Written => {
                 counters.written.fetch_add(1, Ordering::Relaxed);
             }
@@ -398,10 +420,23 @@ enum PacketWrite {
 
 /// Writes one whole packet. Retries `EINTR`/`EAGAIN` and leaves the VPN
 /// running after a packet-specific error.
-fn write_packet(fd: RawFd, packet: &[u8], control: &PumpControl, counters: &FdCounters) -> PacketWrite {
+fn write_packet(
+    fd: RawFd,
+    packet: &[u8],
+    control: &PumpControl,
+    counters: &FdCounters,
+    tunnel: &Tunnel,
+) -> PacketWrite {
+    // A reload can disable IPv6 with a reply still queued or backpressured.
+    // Locally generated ICMPv6 no-route replies remain available.
+    let ipv6_payload = packet.first().is_some_and(|first| first >> 4 == 6)
+        && packet.get(6) != Some(&crate::outbound::ipstack::IPPROTO_ICMPV6);
     loop {
         if control.is_stopped() {
             return PacketWrite::Stopped;
+        }
+        if ipv6_payload && !tunnel.ipv6_enabled() {
+            return PacketWrite::Dropped;
         }
         let written = unsafe { libc::write(fd, packet.as_ptr() as *const c_void, packet.len()) };
         if written == packet.len() as isize {
@@ -752,7 +787,13 @@ mod pump_tests {
         }
         let (notify, wake) = UnixStream::pair().unwrap();
         let (writer, _queued) = sync_channel(1);
-        let control = PumpControl { stopped: AtomicBool::new(false), notify, wake, writer };
+        let control = PumpControl {
+            stopped: AtomicBool::new(false),
+            stopped_event: Notify::new(),
+            notify,
+            wake,
+            writer,
+        };
         std::thread::scope(|scope| {
             let (entered, started) = mpsc::channel();
             let (finished, results) = mpsc::channel();

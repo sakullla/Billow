@@ -305,6 +305,10 @@ export function buildOverview(data: ConfigOverview, options: { android?: boolean
         rows.push({ path: field.path, label: field.label, value: tr('Rust 内置用户态 IP 协议栈'), source: 'default', to: field.to })
         continue
       }
+      if (options.rust && field.path === 'geodata-loader') {
+        rows.push({ path: field.path, label: field.label, value: tr('按规则加载所需的 GEO 数据'), source: 'default', to: field.to })
+        continue
+      }
       const { source, before } = sourceOf(data, field.path)
       if (value === undefined && field.fallback == null) continue
       const format = field.format ?? formatValue

@@ -32,6 +32,8 @@ use crate::outbound::tcp::{
 
 /// Bytes the application may queue for transmission.
 pub const SEND_BUFFER: usize = 64 * 1024;
+/// Keep space for an ordinary relay read on established, drained connections.
+const RETAINED_SEND_BUFFER: usize = 16 * 1024;
 /// Bytes buffered for the application.
 pub const RECEIVE_BUFFER: usize = 64 * 1024;
 /// Advertised receive window (no window scaling is negotiated).
@@ -274,6 +276,15 @@ impl ServerTcp {
     /// send buffer is full or the connection cannot carry data).
     pub fn enqueue(&mut self, data: &[u8]) -> usize {
         let accepted = data.len().min(self.send_capacity());
+        let queued = self.send_queue.len();
+        let capacity = self.send_queue.capacity();
+        if queued + accepted > capacity {
+            // Geometric growth can otherwise allocate nearly twice the
+            // configured send limit when a nearly full queue grows once.
+            let limit = self.buffer_limit.unwrap_or(SEND_BUFFER);
+            let next = capacity.saturating_mul(2).max(8).max(queued + accepted).min(limit);
+            self.send_queue.reserve_exact(next - queued);
+        }
         self.send_queue.extend(&data[..accepted]);
         accepted
     }
@@ -429,6 +440,13 @@ impl ServerTcp {
             self.dup_acks = 0;
             for sent in self.unacked.iter_mut() {
                 sent.retransmits = 0;
+            }
+            // A slow device can grow the send queue to its full window. Free
+            // that extra capacity once all data was delivered, without a timer.
+            if self.unacked.is_empty() && self.send_queue.is_empty()
+                && self.send_queue.capacity() > RETAINED_SEND_BUFFER
+            {
+                self.send_queue = VecDeque::new();
             }
         } else if segment.ack == self.snd_una
             && segment.flags & (FLAG_SYN | FLAG_FIN) == 0
@@ -883,7 +901,7 @@ mod tests {
     async fn upstream_read_leaves_excess_data_upstream_until_the_queue_drains() {
         let syn = syn_packet(1, Some(1460));
         let mut connection = ServerTcp::accept(config(), &parse_segment(&syn).unwrap());
-        permissive_peer(&mut connection);
+        let seq = permissive_peer(&mut connection);
         assert_eq!(connection.enqueue(&vec![0; SEND_BUFFER - 3]), SEND_BUFFER - 3);
 
         let mut upstream = b"hello".as_slice();
@@ -900,6 +918,23 @@ mod tests {
             .unwrap();
         assert_eq!(read, 2);
         assert!(upstream.is_empty());
+
+        let now = Instant::now();
+        let ack = |ack| IncomingSegment {
+            seq, ack, flags: FLAG_ACK, window: u16::MAX, payload: Vec::new(),
+        };
+        let first_end = connection.snd_nxt;
+        connection.on_segment(ack(first_end), now);
+        assert_eq!(connection.send_queue.capacity(), SEND_BUFFER);
+        while connection.poll_transmit(now).is_some() {}
+        assert!(connection.send_queue.is_empty());
+        assert_eq!(connection.send_queue.capacity(), SEND_BUFFER);
+        let end = connection.snd_nxt;
+        connection.on_segment(ack(end), now);
+        assert_eq!(connection.send_queue.capacity(), 0);
+        assert_eq!(connection.enqueue(b"next response"), 13);
+        let response = connection.poll_transmit(now).unwrap();
+        assert_eq!(parse_segment(&response).unwrap().payload, b"next response");
     }
 
     #[test]

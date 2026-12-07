@@ -222,16 +222,21 @@ pub struct SsStream<S> {
     read_salt_filled: usize,
     write_nonce: Vec<u8>,
     read_nonce: Vec<u8>,
-    /// Sealed bytes waiting to be written (address chunk first, then payload).
+    /// Bytes waiting to be sent. The first write can include the salt, target
+    /// and payload.
     write_buf: Vec<u8>,
     write_pos: usize,
-    /// Caller-buffer length encoded at the end of `write_buf`; reported once
-    /// the whole queue is written.
-    pending_len: usize,
+    write_state: WriteState,
     /// One buffer for the sealed length, sealed payload and remaining plaintext.
     read_buf: Vec<u8>,
     read_state: ReadState,
     read_pos: usize,
+}
+
+enum WriteState {
+    Ready,
+    DrainingPayload,
+    Failed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -263,34 +268,37 @@ impl<S> SsStream<S> {
         self.write_buf.extend_from_slice(&body_tag);
     }
 
-    /// Queue the target address as the first chunk; it travels with the next
-    /// write so a request reaches the server with its first payload.
+    /// Queue the target address as the first encrypted chunk.
     pub fn queue_address(&mut self, address: &[u8]) {
         self.queue_chunk(address);
     }
 }
 
-/// Write every queued byte to the transport, reporting what is left.
-fn flush_queue<S: AsyncWrite + Unpin>(
-    inner: &mut S,
-    queue: &[u8],
-    pos: &mut usize,
-    cx: &mut Context<'_>,
-) -> Poll<io::Result<()>> {
-    while *pos < queue.len() {
-        match Pin::new(&mut *inner).poll_write(cx, &queue[*pos..]) {
-            Poll::Ready(Ok(0)) => {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "shadowsocks peer closed",
-                )))
-            }
-            Poll::Ready(Ok(n)) => *pos += n,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Pending => return Poll::Pending,
+impl<S: AsyncWrite + Unpin> SsStream<S> {
+    fn poll_write_queue(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if matches!(self.write_state, WriteState::Failed) {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
+        while self.write_pos < self.write_buf.len() {
+            let result = ready!(Pin::new(&mut self.inner).poll_write(cx, &self.write_buf[self.write_pos..]));
+            let error = match result {
+                Ok(n) if n != 0 => {
+                    self.write_pos += n;
+                    continue;
+                }
+                Ok(_) => io::Error::new(io::ErrorKind::WriteZero, "shadowsocks peer closed"),
+                Err(error) => error,
+            };
+            // A failed record may already be partially on the wire. Any
+            // subsequent attempt must fail instead of sending it again.
+            self.write_state = WriteState::Failed;
+            return Poll::Ready(Err(error));
+        }
+        self.write_buf.clear();
+        self.write_pos = 0;
+        self.write_state = WriteState::Ready;
+        Poll::Ready(Ok(()))
     }
-    Poll::Ready(Ok(()))
 }
 
 impl<S: AsyncWrite + Unpin> AsyncWrite for SsStream<S> {
@@ -303,39 +311,25 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SsStream<S> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        // Drain the previously accepted payload before accepting another. A
+        // queued opener can share the first record's write to the transport.
+        if !matches!(this.write_state, WriteState::Ready) {
+            ready!(this.poll_write_queue(cx))?;
+        }
         let len = buf.len().min(MAX_PAYLOAD);
-        // `poll_write` is polled again with the same buffer after returning
-        // `Pending`; only then is the caller's chunk already sealed. A queued
-        // address chunk is not part of the caller's buffer, so the caller's
-        // chunk is appended behind it instead of replacing it.
-        let resumed = this.pending_len == len && !this.write_buf.is_empty();
-        if !resumed {
-            this.queue_chunk(&buf[..len]);
-            this.pending_len = len;
+        this.queue_chunk(&buf[..len]);
+        this.write_state = WriteState::DrainingPayload;
+        if let Poll::Ready(Err(error)) = this.poll_write_queue(cx) {
+            return Poll::Ready(Err(error));
         }
-        match flush_queue(&mut this.inner, &this.write_buf, &mut this.write_pos, cx) {
-            Poll::Ready(Ok(())) => {
-                this.write_buf.clear();
-                this.write_pos = 0;
-                this.pending_len = 0;
-                Poll::Ready(Ok(len))
-            }
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => Poll::Pending,
-        }
+        // Once sealed, the bytes belong to the writer even if the transport
+        // is blocked. Pending always leaves the current caller buffer untouched.
+        Poll::Ready(Ok(len))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = &mut *self;
-        match flush_queue(&mut this.inner, &this.write_buf, &mut this.write_pos, cx) {
-            Poll::Ready(Ok(())) => {
-                this.write_buf.clear();
-                this.write_pos = 0;
-                this.pending_len = 0;
-                Pin::new(&mut this.inner).poll_flush(cx)
-            }
-            other => other,
-        }
+        ready!(self.poll_write_queue(cx))?;
+        Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -441,9 +435,8 @@ fn read_exact_poll<R: AsyncRead + Unpin>(
     Poll::Ready(Ok(true))
 }
 
-/// Dial the Shadowsocks server for `target`: sends the salt, queues the
-/// address frame and returns the AEAD stream (the frame is flushed with the
-/// first payload write, or by `flush`).
+/// Dial the Shadowsocks server for `target`. The SIP004 opener is sent on the
+/// first payload write or flush.
 pub async fn dial(
     option: &ShadowsocksOutbound,
     target: &super::Target,
@@ -644,7 +637,7 @@ impl Ss2022Datagram {
     }
 }
 
-/// Wrap an established TCP stream: sends the salt and queues the address frame.
+/// Wrap an established stream and queue the SIP004 salt and address together.
 pub async fn connect<S>(
     inner: S,
     cipher: SsCipher,
@@ -673,7 +666,7 @@ where
 }
 
 async fn connect_inner<S>(
-    mut inner: S,
+    inner: S,
     cipher: SsCipher,
     password: &str,
     address: Option<&[u8]>,
@@ -682,18 +675,21 @@ where
     S: AsyncWrite + AsyncRead + Unpin,
 {
     let salt = random_bytes(cipher.key_len());
-    inner.write_all(&salt).await?;
-    let _ = flash(&mut inner).await;
-
-    let mut stream = layer_with_sent_salt(inner, cipher, password, &salt);
+    let mut stream = layer_with_salt(inner, cipher, password, &salt);
     if let Some(address) = address {
+        // A dial may be abandoned or superseded before the relay is used.
+        // Queue the whole opener for its first write or server-first flush.
+        stream.write_buf = salt;
         stream.queue_address(address);
+    } else {
+        stream.inner.write_all(&salt).await?;
+        stream.inner.flush().await?;
     }
     Ok(stream)
 }
 
-/// Initialize the AEAD layer after the carrier has sent the client salt.
-pub(super) fn layer_with_sent_salt<S>(
+/// Initialize the AEAD layer with a salt sent by the carrier or queued by the caller.
+pub(super) fn layer_with_salt<S>(
     inner: S,
     cipher: SsCipher,
     password: &str,
@@ -713,18 +709,11 @@ pub(super) fn layer_with_sent_salt<S>(
         read_nonce: vec![0u8; cipher.nonce_len()],
         write_buf: Vec::new(),
         write_pos: 0,
-        pending_len: 0,
+        write_state: WriteState::Ready,
         read_buf: Vec::new(),
         read_state: ReadState::Length,
         read_pos: 0,
     }
-}
-
-/// Push queued bytes to the transport before the caller continues. For TLS
-/// this writes the queued salt record now; for a plain socket it is a no-op
-/// (the bytes already went out with `write_all`).
-async fn flash<S: AsyncWrite + Unpin>(stream: &mut S) -> io::Result<()> {
-    std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_flush(cx)).await
 }
 
 /// Read helper for the tests: consume one `AsyncRead` fully.
@@ -737,6 +726,59 @@ pub async fn read_to_end<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
+
+    #[tokio::test]
+    async fn target_opener_is_sent_on_first_write_or_flush() {
+        let cipher = SsCipher::Aes128Gcm;
+        let password = "fixture";
+        let address = b"\x01\x7f\x00\x00\x01\x01\xbb";
+        for payload in [b"".as_slice(), b"first request"] {
+            let (client, mut peer) = tokio::io::duplex(256);
+            let mut stream = connect(client, cipher, password, address).await.unwrap();
+            let mut first_byte = [0; 1];
+            assert!(peer.read_exact(&mut first_byte).now_or_never().is_none());
+
+            if payload.is_empty() {
+                stream.flush().await.unwrap();
+            } else {
+                stream.write_all(payload).await.unwrap();
+            }
+
+            let mut peer = layer_with_salt(peer, cipher, password, &[0; 16]);
+            let mut received = vec![0; address.len() + payload.len()];
+            tokio::time::timeout(std::time::Duration::from_secs(1), peer.read_exact(&mut received))
+                .await.unwrap().unwrap();
+            assert_eq!(&received[..address.len()], address);
+            assert_eq!(&received[address.len()..], payload);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_write_does_not_send_or_replace_the_next_payload() {
+        let cipher = SsCipher::Aes128Gcm;
+        let password = "fixture";
+        let address = b"\x01\x7f\x00\x00\x01\x01\xbb";
+        let (client, peer) = tokio::io::duplex(1);
+        let mut stream = connect(client, cipher, password, address).await.unwrap();
+        let mut expected = address.to_vec();
+        if let Some(accepted) = stream.write(b"sent").now_or_never() {
+            assert_eq!(accepted.unwrap(), 4);
+            expected.extend_from_slice(b"sent");
+        }
+        assert!(stream.write(b"drop").now_or_never().is_none());
+        expected.extend_from_slice(b"next");
+
+        let mut peer = layer_with_salt(peer, cipher, password, &[0; 16]);
+        let received = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            let ((), bytes) = tokio::join!(async {
+                stream.write_all(b"next").await.unwrap();
+                stream.shutdown().await.unwrap();
+            }, read_to_end(&mut peer));
+            bytes.unwrap()
+        }).await.unwrap();
+        assert_eq!(received, expected);
+    }
 
     /// Server side of the bare AEAD layer: read the client salt, derive the
     /// read cipher, then open one chunk. Proves `connect_layer` emits no
@@ -768,7 +810,7 @@ mod tests {
             sealed.truncate(len);
             let salt = [0x42; 16];
             server.write_all(&salt).await.expect("server salt");
-            let mut server = layer_with_sent_salt(server, cipher, password, &salt);
+            let mut server = layer_with_salt(server, cipher, password, &salt);
             // A near-maximum first chunk followed by full-size chunks must
             // not make the receiver keep an oversized per-connection buffer.
             let (first, rest) = response.split_at(12 * 1024);

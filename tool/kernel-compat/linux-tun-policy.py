@@ -26,6 +26,12 @@ LAN4, LAN6 = "192.0.2.2", "2001:db8:a::2"
 PUBLIC4, PUBLIC6 = route["TARGET"], common["IPV6_TARGET"]
 
 
+def links():
+    # Query the current network namespace. An inherited sysfs mount can still
+    # show the host interfaces after unshare -n.
+    return {link["ifname"]: link for link in json.loads(route["ip"]("-j", "link", "show"))}
+
+
 class Peer(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -295,8 +301,7 @@ def patch_case(binary, args, cfg, config, before, mihomo):
             assert tun["enable"] == (label != "omittedEnable") and tun["device"] == "billow0", row
             assert row["mtu"] == (1400 if label == "strict" else 1440), row
             if tun["enable"]:
-                system_mtu = Path("/sys/class/net/billow0/mtu").read_text().strip()
-                assert int(system_mtu) == row["mtu"]
+                assert links()["billow0"]["mtu"] == row["mtu"]
             rows[label] = row
         if not mihomo:
             api, ip = control["api"], route["ip"]
@@ -452,9 +457,10 @@ def handover_case(binary, args, cfg, config, peer_namespace, proxy_peer=None):
 
 
 def exercise(binary, mihomo, strict=False, patch=False, handover=False, proxy_peer=None):
-    if {p.name for p in Path("/sys/class/net").iterdir()} != {"lo"}:
+    if links().keys() != {"lo"}:
         raise RuntimeError("requires an isolated Linux network namespace with only loopback")
     ip = route["ip"]
+    ip("link", "set", "dev", "lo", "up")
     with ExitStack() as stack:
         peer = stack.enter_context(control["child"](["unshare", "-n", "sleep", "120"]))
         peer_ns = Path(f"/proc/{peer.pid}/ns/net")
@@ -540,7 +546,7 @@ def exercise(binary, mihomo, strict=False, patch=False, handover=False, proxy_pe
                 try:
                     denied = subprocess.run([binary, *args], capture_output=True, text=True, timeout=4)
                     assert denied.returncode != 0 and "refusing to overwrite" in denied.stderr, denied.stderr
-                    assert snapshot() == occupied and not Path("/sys/class/net/billow0").exists()
+                    assert snapshot() == occupied and "billow0" not in links()
                     assert request(LAN4) == request(LAN6) == "physical"
                 finally:
                     ip(family, "rule", "del", "priority", priority, "lookup", "3100")

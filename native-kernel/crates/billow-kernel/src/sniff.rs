@@ -283,9 +283,10 @@ impl Sniffer {
         })
     }
 
-    pub(crate) fn needs_geoip(&self) -> bool {
-        self.skip_src.iter().chain(&self.skip_dst).any(|filter| {
-            matches!(filter, AddressFilter::GeoIp { code, .. } if code != "lan")
+    pub(crate) fn geoip_selectors(&self) -> impl Iterator<Item = &str> {
+        self.skip_src.iter().chain(&self.skip_dst).filter_map(|filter| match filter {
+            AddressFilter::GeoIp { code, .. } if code != "lan" => Some(code.as_str()),
+            _ => None,
         })
     }
 

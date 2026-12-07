@@ -637,6 +637,7 @@ export interface Snapshot {
   app_mode: AppMode
   installed: InstalledApp[]
   node_catalog: NodeGroup[]
+  node_catalog_revision?: string
   nodes_notice: string | null
   nodes_error: string | null
   kernel_running: boolean
@@ -1722,9 +1723,10 @@ function normalizeSmartDecision(raw: unknown): SmartDecision | undefined {
   }
 }
 
-export function normalizeSnapshot(raw: unknown): Snapshot {
+export function normalizeSnapshot(raw: unknown, previous?: Pick<Snapshot, 'node_catalog' | 'node_catalog_revision'>): Snapshot {
   const source = obj(raw)
   const config = obj(source.config_values)
+  const nodeCatalogRevision = optStr(source.node_catalog_revision) ?? undefined
   return {
     profiles: list(source.profiles).map((item) => {
       const profile = obj(item)
@@ -1774,7 +1776,10 @@ export function normalizeSnapshot(raw: unknown): Snapshot {
     installed: list(source.installed)
       .map((item) => ({ name: str(obj(item).name), package_name: str(obj(item).package_name), system: Boolean(obj(item).system) }))
       .filter((app) => app.package_name),
-    node_catalog: list(source.node_catalog).map(normalizeGroup).filter((group) => group.name),
+    node_catalog: nodeCatalogRevision && previous?.node_catalog_revision === nodeCatalogRevision
+      ? previous.node_catalog
+      : list(source.node_catalog).map(normalizeGroup).filter((group) => group.name),
+    node_catalog_revision: nodeCatalogRevision,
     nodes_notice: optStr(source.nodes_notice),
     nodes_error: optStr(source.nodes_error),
     kernel_running: Boolean(source.kernel_running),

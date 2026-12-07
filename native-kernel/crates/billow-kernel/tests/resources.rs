@@ -1435,8 +1435,8 @@ fn geosite_and_geoip_dat_rules_match_the_pinned_forms() {
 mixed-port: {}
 geodata-mode: true
 rules:
+  - GEOSITE,test@ads,DIRECT
   - GEOSITE,test,REJECT
-  - GEOSITE,test@ads,REJECT
   - GEOIP,zz,REJECT
   - GEOIP,lan,DIRECT
   - MATCH,DIRECT
@@ -1445,7 +1445,10 @@ rules:
     );
     let kernel = start(&yaml, Some(dir.clone()));
     assert_eq!(domain_eval(&kernel, "a.example.test"), Action::Reject);
+    assert_eq!(domain_eval(&kernel, "example.test"), Action::Reject);
     assert_eq!(domain_eval(&kernel, "only.test"), Action::Reject);
+    assert_eq!(domain_eval(&kernel, "child.only.test"), Action::Direct);
+    assert_eq!(domain_eval(&kernel, "attr.test"), Action::Direct);
     assert_eq!(domain_eval(&kernel, "notexample.test"), Action::Direct);
     assert_eq!(domain_eval(&kernel, "keyword.example"), Action::Reject);
     assert_eq!(ip_eval(&kernel, "10.9.8.7"), Action::Reject);
@@ -1514,6 +1517,28 @@ fn geo_repair_commits_validated_files_only_after_successful_start_or_reload() {
     assert_eq!(domain_eval(&kernel, "only.test"), Action::Reject);
     kernel.reload(&yaml).unwrap();
     assert_eq!(std::fs::read(&geoip).unwrap(), geoip_dat());
+    let mut updated_site = geosite_dat();
+    let name = updated_site.windows(b"only.test".len()).position(|field| field == b"only.test").unwrap();
+    updated_site[name..name + b"only.test".len()].copy_from_slice(b"next.test");
+    std::fs::write(&site, &updated_site).unwrap();
+    let mut updated_country = geoip_dat();
+    let address = updated_country.windows(4).position(|field| field == [10, 0, 0, 0]).unwrap();
+    updated_country[address] = 11;
+    std::fs::write(&geoip, &updated_country).unwrap();
+    let before = requests();
+    kernel.reload(&yaml).unwrap();
+    assert_eq!(requests(), before, "valid local replacements require no network");
+    assert_eq!(domain_eval(&kernel, "next.test"), Action::Reject);
+    assert_eq!(domain_eval(&kernel, "only.test"), Action::Direct);
+    assert_eq!(ip_eval(&kernel, "11.1.2.3"), Action::Reject);
+    assert_eq!(ip_eval(&kernel, "10.1.2.3"), Action::Direct);
+    sites.set(503, "");
+    updated_site[0] = 0x0f; // Invalid protobuf wire type, with unchanged file length.
+    std::fs::write(&site, &updated_site).unwrap();
+    assert!(kernel.reload(&yaml).is_err());
+    assert_eq!(domain_eval(&kernel, "next.test"), Action::Reject);
+    assert_eq!(ip_eval(&kernel, "11.1.2.3"), Action::Reject);
+    std::fs::write(&site, geosite_dat()).unwrap();
     drop(kernel);
     // An offline restart reuses both validated files.
     countries.set(503, "");
@@ -1535,7 +1560,19 @@ fn provider_publishes_new_geo_dependencies_with_the_rules_and_cache() {
     let rules = TestServer::start(new_payload);
     let site = TestServer::start("");
     let country = TestServer::start("damaged database");
-    site.set_gzip(gzip_bytes(&geosite_dat()));
+    let mut site_database = geosite_dat();
+    let mut later = field_bytes(1, b"later");
+    let mut domain = field_varint(1, 3);
+    domain.extend(field_bytes(2, b"later.example"));
+    later.extend(field_bytes(2, &domain));
+    site_database.extend(field_bytes(1, &later));
+    site.set_gzip(gzip_bytes(&site_database));
+    let mut country_database = geoip_dat();
+    let mut later_country = field_bytes(1, b"later");
+    let mut cidr = field_bytes(1, &[203, 0, 113, 0]);
+    cidr.extend(field_varint(2, 24));
+    later_country.extend(field_bytes(2, &cidr));
+    country_database.extend(field_bytes(1, &later_country));
     let yaml = format!(r#"
 mixed-port: 0
 geodata-mode: true
@@ -1569,7 +1606,7 @@ rules: ['GEOSITE,pinned,REJECT', 'RULE-SET,remote,REJECT', 'MATCH,DIRECT']
     assert!(error.contains("invalid replacement") && error.contains("GeoIP.dat"), "{error}");
     unchanged();
 
-    country.set_gzip(gzip_bytes(&geoip_dat()));
+    country.set_gzip(gzip_bytes(&country_database));
     rules.set(200, "payload: ['GEOSITE,test', 'GEOIP,zz', 'RULE-SET,remote']\n");
     let error = kernel.update_rule_provider("remote").unwrap_err().to_string();
     assert!(error.contains("circular reference"), "{error}");
@@ -1596,8 +1633,8 @@ rules: ['GEOSITE,pinned,REJECT', 'RULE-SET,remote,REJECT', 'MATCH,DIRECT']
     assert_eq!(eval(&kernel, &tcp_v4), Action::Reject);
     assert_eq!(eval(&kernel, &tcp_v6), Action::Reject);
     assert_eq!(eval(&kernel, &tcp_v4.with_network(NetworkKind::Udp)), Action::Direct);
-    assert_eq!(std::fs::read(dir.join("GeoSite.dat")).unwrap(), geosite_dat());
-    assert_eq!(std::fs::read(dir.join("GeoIP.dat")).unwrap(), geoip_dat());
+    assert_eq!(std::fs::read(dir.join("GeoSite.dat")).unwrap(), site_database);
+    assert_eq!(std::fs::read(dir.join("GeoIP.dat")).unwrap(), country_database);
     assert_eq!(std::fs::read_to_string(dir.join("rules.yaml")).unwrap(), new_payload);
     drop(kernel);
     std::fs::write(dir.join("pinned.yaml"), old_site).unwrap();
@@ -1605,6 +1642,18 @@ rules: ['GEOSITE,pinned,REJECT', 'RULE-SET,remote,REJECT', 'MATCH,DIRECT']
     assert_eq!(domain_eval(&restarted, "pinned.example"), Action::Reject);
     assert_eq!(domain_eval(&restarted, "child.example.test"), Action::Reject);
     assert_eq!(eval(&restarted, &tcp_v6), Action::Reject);
+    assert_eq!(domain_eval(&restarted, "later.example"), Action::Direct);
+    let later_ip = Target::new("203.0.113.1", None).with_network(NetworkKind::Tcp);
+    assert_eq!(eval(&restarted, &later_ip), Action::Direct);
+    site.set(503, "no replacement needed");
+    country.set(503, "no replacement needed");
+    rules.set(200, "payload: ['GEOSITE,test', 'GEOSITE,later', 'GEOIP,zz,no-resolve', 'GEOIP,later,no-resolve']\n");
+    restarted.update_rule_provider("remote").unwrap();
+    assert_eq!(domain_eval(&restarted, "later.example"), Action::Reject);
+    assert_eq!(domain_eval(&restarted, "pinned.example"), Action::Reject);
+    assert_eq!(domain_eval(&restarted, "child.example.test"), Action::Reject);
+    assert_eq!(eval(&restarted, &tcp_v6), Action::Reject);
+    assert_eq!(eval(&restarted, &later_ip), Action::Reject);
     drop(restarted);
     std::fs::remove_dir_all(dir).unwrap();
 }

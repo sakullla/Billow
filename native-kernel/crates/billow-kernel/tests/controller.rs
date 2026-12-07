@@ -399,6 +399,11 @@ fn auth_routes_and_config_shapes_match_the_pinned_api() {
     let default_nodes = ordered(&providers["default"]);
     assert_eq!(default_nodes, ["DIRECT", "REJECT", "n1", "n2", "Sel", "Fast"]);
     assert_eq!(proxies["GLOBAL"]["all"], serde_json::json!(default_nodes));
+    for name in ["pp", "Sel", "default"] {
+        let detail = harness.authed("GET", &format!("/providers/proxies/{name}"), "", skill);
+        assert_eq!(detail.status, 200, "{name}");
+        assert_eq!(detail.json(), providers[name], "{name}");
+    }
     for path in ["/providers/proxies/GLOBAL", "/providers/proxies/default/GLOBAL", "/providers/proxies/default/COMPATIBLE", "/providers/proxies/default/REJECT-DROP"] {
         assert_eq!(harness.authed("GET", path, "", skill).status, 404, "{path}");
     }
@@ -2099,6 +2104,12 @@ fn log_level_patch_is_per_kernel_and_only_committed_with_a_valid_patch() {
     assert_eq!(level(&first), "debug");
     assert_eq!(put_reload_resources(&first, &yaml).status, 204);
     assert_eq!(level(&first), "info");
+
+    let debug = yaml.replace("log-level: info", "log-level: debug");
+    assert_eq!(put_reload_resources(&first, &debug).status, 204);
+    assert_eq!(first.authed("PUT", "/debug/gc", "", "wrong").status, 401);
+    assert_eq!(first.authed("PUT", "/debug/gc", "", SECRET).status, 204);
+    assert_eq!(level(&first), "debug");
 }
 
 #[test]

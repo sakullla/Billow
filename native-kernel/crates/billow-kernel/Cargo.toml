@@ -100,7 +100,7 @@ zeroize = "1"
 der = { version = "0.7", features = ["oid"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_NetworkManagement_Dhcp", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_SystemInformation"] }
+windows-sys = { version = "0.61", features = ["Win32_NetworkManagement_Dhcp", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_SystemServices"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 rustls-platform-verifier = "0.7"

@@ -468,9 +468,9 @@ describe('store lifecycle', () => {
     expect(store.snapshot.value.connection_total).toBe(10)
   })
 
-  it('counts measured traffic samples while connected, including an idle reading', async () => {
+  it('counts measured rates and resets the chart when a running kernel is replaced', async () => {
     const { store, state } = setup()
-    const connected = { ...emptySnapshot(), connected: true, kernel_running: true }
+    const connected = { ...emptySnapshot(), connected: true, kernel_running: true, engine_identity: 'first' }
     state.mockResolvedValue(connected)
     await store.start()
     await vi.advanceTimersByTimeAsync(2000)
@@ -481,6 +481,14 @@ describe('store lifecycle', () => {
     state.mockResolvedValue({ ...connected, upload: 123, download: 456 })
     await vi.advanceTimersByTimeAsync(1000)
     expect(store.traffic.value.down.at(-1)).toBe(456)
+    const replacement = { ...connected, engine_identity: 'replacement' }
+    state.mockResolvedValue(replacement)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(store.trafficSamples.value).toBe(0)
+    expect(store.traffic.value.down).not.toContain(456)
+    state.mockResolvedValue({ ...replacement, upload: 0, download: 0 })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(store.trafficSamples.value).toBe(1)
   })
 
   it('does not publish or schedule a poll that finishes after stop', async () => {

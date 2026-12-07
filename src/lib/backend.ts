@@ -114,7 +114,7 @@ export interface Backend {
   iosReload(engine: KernelEngine): Promise<void>
   iosPrune(keeping: string[]): Promise<void>
 
-  state(connectionDetails?: boolean): Promise<Snapshot>
+  state(connectionDetails?: boolean, previousCatalog?: Pick<Snapshot, 'node_catalog' | 'node_catalog_revision'>): Promise<Snapshot>
   addSubscription(url: string): Promise<Snapshot>
   addLocal(name: string, content: string): Promise<Snapshot>
   confirmInstall(): Promise<Snapshot>
@@ -426,7 +426,13 @@ function createTauriBackend(): Backend {
     iosReload: (engine) => call<void>('ios_vpn_reload', { engine }),
     iosPrune: (keeping) => call<void>('ios_vpn_prune', { keeping }),
 
-    state: (connectionDetails) => snap('profile_state', { connectionDetails }),
+    async state(connectionDetails, previousCatalog) {
+      const raw = await call<unknown>('profile_state', {
+        connectionDetails,
+        nodeCatalogRevision: previousCatalog?.node_catalog_revision,
+      })
+      return normalizeSnapshot(raw, previousCatalog)
+    },
     addSubscription: (url) => snap('add_subscription_profile', { url }),
     addLocal: (name, content) => snap('add_local_profile', { name, content }),
     confirmInstall: () => snap('confirm_install_link'),

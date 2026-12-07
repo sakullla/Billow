@@ -55,6 +55,7 @@ const MAX_FRAME: usize = 0xFF_FF;
 const RECEIVE_BUFFER: usize = MAX_FRAME + 1;
 const WRITE_FRAME: usize = 16 * 1024;
 const REUSED_STREAM_ACK_TIMEOUT: Duration = Duration::from_secs(3);
+const DEFAULT_MAX_IDLE_SESSIONS: usize = 16;
 
 fn frame(cmd: u8, sid: u32, data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER + data.len());
@@ -678,8 +679,9 @@ struct IdleSession {
 /// `disable-reuse` never pools (a stream's session is closed when it ends);
 /// a background ticker sweeps expired sessions every
 /// `idle-session-check-interval`, and `idle-session-timeout` / `min-idle-session`
-/// decide which idle sessions are kept. The pool is runtime state, not part of
-/// the configuration, so equality ignores it and dropping it aborts the ticker
+/// decide which idle sessions are kept. After a burst the pool retains the
+/// newest idle sessions up to the default limit or a larger configured minimum.
+/// Equality ignores runtime pool state. Dropping the pool aborts the ticker
 /// and closes idle sessions. A replaced configuration retires its pools while
 /// active streams continue forwarding against their original snapshot.
 #[derive(Default)]
@@ -838,7 +840,17 @@ impl AnytlsPool {
             return;
         }
         idle.entries.insert(Reverse(session.sequence), IdleSession { session, server, since: Instant::now() });
+        let max_idle = DEFAULT_MAX_IDLE_SESSIONS.max(self.min_idle);
+        let excess = if idle.entries.len() > max_idle {
+            idle.entries.pop_last()
+        } else {
+            None
+        };
         self.ensure_ticker(&mut idle);
+        drop(idle);
+        if let Some((_, entry)) = excess {
+            entry.session.close();
+        }
     }
 
     fn remove_closed(self: &Arc<Self>, session: &Session) {
@@ -846,18 +858,14 @@ impl AnytlsPool {
         let mut idle = state.idle.lock().expect("anytls pool");
         // Close notifications must evict even the minimum idle carriers, when
         // the sweep is parked and might never run again.
-        let removed = idle.entries.remove(&Reverse(session.sequence)).is_some();
-        if idle.entries.len() <= self.min_idle {
-            if idle.ticker.as_ref().is_some_and(|(owner, _)| *owner == session.runtime.id()) {
-                idle.stop_ticker();
-            }
-        } else if removed {
+        if idle.entries.remove(&Reverse(session.sequence)).is_some() {
             self.ensure_ticker(&mut idle);
         }
     }
 
     fn ensure_ticker(self: &Arc<Self>, idle: &mut IdleCarriers) {
         if idle.entries.len() <= self.min_idle {
+            idle.stop_ticker();
             return;
         }
         if idle.ticker.as_ref().is_some_and(|(owner, task)| {
@@ -1163,6 +1171,36 @@ mod tests {
             reader, writer, rx, SessionWorker { session: session.clone(), pool }, Vec::new(),
         ));
         (session, peer, worker)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_bursts_keep_the_newest_sessions_and_honor_a_larger_minimum() {
+        for min_idle in [0, DEFAULT_MAX_IDLE_SESSIONS + 2] {
+            let pool = AnytlsPool::new(30, 30, min_idle, false);
+            let server = ([127, 0, 0, 1], 443).into();
+            let limit = DEFAULT_MAX_IDLE_SESSIONS.max(min_idle);
+            let sessions: Vec<_> = (0..limit + 3)
+                .map(|_| start_mock_session(1024, Arc::downgrade(&pool)))
+                .collect();
+            // Connect order takes priority even if old sessions finish last.
+            for (session, _, _) in sessions.iter().rev() {
+                pool.put(session.clone(), server, 0);
+            }
+            for (index, (session, _, _)) in sessions.iter().enumerate() {
+                assert_eq!(session.is_closed(), index < 3);
+            }
+            let (chosen, _) = pool.take(&[]).unwrap();
+            assert!(Arc::ptr_eq(&chosen, &sessions.last().unwrap().0));
+            let idle = pool.state().idle.lock().unwrap();
+            assert_eq!(idle.entries.len(), limit - 1);
+            assert_eq!(idle.ticker.is_none(), min_idle == limit);
+            drop(idle);
+            chosen.close();
+            pool.invalidate();
+            for (_, _peer, worker) in sessions {
+                worker.await.unwrap();
+            }
+        }
     }
 
     #[test]

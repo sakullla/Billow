@@ -504,21 +504,12 @@ export function createStore(backend: Backend) {
   }
 
   function pushTraffic(next: Snapshot) {
-    if (!next.connected) {
-      trafficSamples.value = 0
-    } else if (next.upload == null && next.download == null) {
-      return
-    } else if (trafficSamples.value === 0) {
-      // A new session starts from a clean history instead of the previous curve (R2).
-      traffic.value = { up: Array(HISTORY).fill(0), down: Array(HISTORY).fill(0) }
-    }
-    const up = next.connected ? next.upload ?? 0 : 0
-    const down = next.connected ? next.download ?? 0 : 0
+    if (!next.connected || (next.upload == null && next.download == null)) return
     traffic.value = {
-      up: [...traffic.value.up.slice(1), up],
-      down: [...traffic.value.down.slice(1), down],
+      up: [...traffic.value.up.slice(1), next.upload ?? 0],
+      down: [...traffic.value.down.slice(1), next.download ?? 0],
     }
-    if (next.connected) trafficSamples.value = Math.min(HISTORY, trafficSamples.value + 1)
+    trafficSamples.value = Math.min(HISTORY, trafficSamples.value + 1)
   }
 
   /**
@@ -735,6 +726,12 @@ export function createStore(backend: Backend) {
       }
     }
     const wasConnected = Boolean(snapshot.value.connected)
+    const previousEngine = snapshot.value.engine_identity
+    const kernelReplaced = previousEngine != null && next.engine_identity != null && previousEngine !== next.engine_identity
+    if (Boolean(next.connected) !== wasConnected || kernelReplaced) {
+      traffic.value = { up: Array(HISTORY).fill(0), down: Array(HISTORY).fill(0) }
+      trafficSamples.value = 0
+    }
     const prevActiveId = snapshot.value.active_id
     const disconnected = wasConnected && !next.connected
     const profileSwitched = prevActiveId !== null && next.active_id !== prevActiveId
@@ -1157,7 +1154,11 @@ export function createStore(backend: Backend) {
     if (pollingSession !== session && (watchConnections || Object.keys(busy).length === 0)) {
       pollingSession = session
       try {
-        const next = await backend.state(page.value === 'connections')
+        const current = nativeSnapshot.value
+        const connectionDetails = page.value === 'connections'
+        const next = current.node_catalog_revision
+          ? await backend.state(connectionDetails, current)
+          : await backend.state(connectionDetails)
         const previousEngine = iosEngines.value.find((row) => row.connected)
         const needsIosRows = isIos.value && next.packet_session_state == null && (source !== 'timer' || next.platform !== 'ios' || !iosEngines.value.length
           || (previousEngine?.engine ?? null) !== next.running_engine
@@ -1168,10 +1169,10 @@ export function createStore(backend: Backend) {
           apply(next)
           if (iosRows) iosEngines.value = iosRows
         } else if (watchConnections && connectionSession === connectionSessionId.value) {
-          const current = snapshot.value
-          if (next.connected && current.active_id === next.active_id && current.engine_identity === next.engine_identity) {
+          const live = snapshot.value
+          if (next.connected && live.active_id === next.active_id && live.engine_identity === next.engine_identity) {
             apply({
-              ...current,
+              ...live,
               connections: next.connections,
               connection_total: next.connection_total,
               connections_error: next.connections_error,

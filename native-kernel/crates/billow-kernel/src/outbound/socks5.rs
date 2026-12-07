@@ -80,6 +80,38 @@ async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(
     request(stream, 0x01, target).await.map(|_| ())
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn negotiation_flushes_each_request_on_a_buffered_hop() {
+    let loaded = crate::config::load_profile_config(
+        "proxies: [{name: exit, type: socks5, server: 127.0.0.1, port: 1080, username: u, password: p}]",
+        "fixture",
+    ).unwrap();
+    let crate::proxies::Protocol::Socks5(option) = &loaded.config.proxies[0].protocol else {
+        panic!("expected SOCKS5 outbound");
+    };
+    let target = Target { host: "127.0.0.1".into(), port: 443 };
+    let (client, mut peer) = tokio::io::duplex(64);
+    let mut client = tokio::io::BufWriter::new(client);
+    let exchange = async {
+        for (request, response) in [
+            (b"\x05\x02\x00\x02".as_slice(), b"\x05\x02".as_slice()),
+            (b"\x01\x01u\x01p".as_slice(), b"\x01\x00".as_slice()),
+            (b"\x05\x01\x00\x01\x7f\x00\x00\x01\x01\xbb".as_slice(),
+             b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00".as_slice()),
+        ] {
+            let mut received = vec![0; request.len()];
+            peer.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, request);
+            peer.write_all(response).await.unwrap();
+        }
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        tokio::join!(negotiate(&mut client, option, &target), exchange)
+    }).await.expect("SOCKS5 negotiation stalled");
+    result.unwrap();
+}
+
 /// RFC 1928 method negotiation plus RFC 1929 authentication.
 async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
@@ -90,6 +122,7 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
     } else {
         stream.write_all(&[0x05, 0x01, 0x00]).await?;
     }
+    stream.flush().await?;
     let mut selection = [0u8; 2];
     stream.read_exact(&mut selection).await?;
     if selection[0] != 0x05 {
@@ -113,6 +146,7 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
             auth.push(password.len() as u8);
             auth.extend_from_slice(password.as_bytes());
             stream.write_all(&auth).await?;
+            stream.flush().await?;
             let mut status = [0u8; 2];
             stream.read_exact(&mut status).await?;
             if status[1] != 0x00 {
@@ -148,6 +182,7 @@ async fn request<S: AsyncRead + AsyncWrite + Unpin>(
     request.extend_from_slice(&[0x05, command, 0x00]);
     request.extend_from_slice(&SocksAddr::encode(target));
     stream.write_all(&request).await?;
+    stream.flush().await?;
     let mut reply = [0u8; 4];
     stream.read_exact(&mut reply).await?;
     if reply[0] != 0x05 {
@@ -234,6 +269,10 @@ struct AssociationFeedback {
 }
 
 impl Socks5Udp {
+    pub(crate) fn is_socket_backed(&self) -> bool {
+        self.transport.is_direct()
+    }
+
     pub async fn connect(
         option: &Socks5Outbound,
         timeout: Duration,

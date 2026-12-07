@@ -1,6 +1,6 @@
 //! All GEO consumers in one configuration share one set of compiled selectors.
 //! Only currently referenced selectors have to survive a database replacement.
-use super::{DomainSet, GeoIpMatcher, GeoIpSource, Geodata, Mmdb};
+use super::{GeoIpMatcher, GeoIpSource, GeoSiteMatcher, Geodata, Mmdb};
 use crate::config::{ConfigError, GeodataRequirements, Matcher};
 use crate::provider::ReloadCaches;
 use std::collections::BTreeMap;
@@ -18,7 +18,7 @@ pub(crate) enum Selector {
 
 #[derive(Debug)]
 enum Value {
-    Domains(DomainSet, bool),
+    Domains(GeoSiteMatcher, bool),
     Ips(GeoIpMatcher),
     Asn(Arc<Mmdb>),
 }
@@ -26,6 +26,15 @@ enum Value {
 impl Selector {
     pub(crate) fn is_available(&self, db: &Geodata) -> bool {
         self.compile(db).is_ok()
+    }
+
+    pub(super) fn add_requirements(&self, result: &mut GeodataRequirements) {
+        match self {
+            Self::Site(site) => { result.geosite_keys.insert(site.clone()); }
+            Self::Country(code) | Self::DnsCountry(code) => result.add_geoip(code),
+            Self::AddressCountry(code) => result.add_geoip_list(code.strip_prefix('!').unwrap_or(code)),
+            Self::Asn => result.asn = true,
+        }
     }
 
     pub(crate) fn visit(matcher: &Matcher, visit: &mut impl FnMut(Self)) {
@@ -48,7 +57,7 @@ impl Selector {
     fn compile(&self, db: &Geodata) -> Result<Value, ConfigError> {
         match self {
             Self::Site(key) => {
-                let (set, negate) = db.geosite_matcher(key)?;
+                let (set, negate) = db.geosite.compile_matcher(key)?;
                 Ok(Value::Domains(set, negate))
             }
             Self::DnsCountry(code)
@@ -178,18 +187,8 @@ impl LiveGeodata {
         let mut result = GeodataRequirements::default();
         let state = self.0.read().unwrap_or_else(|e| e.into_inner());
         for (key, entry) in &state.entries {
-            if entry.key.strong_count() == 0 {
-                continue;
-            }
-            match key {
-                Selector::Site(site) => {
-                    result.geosite_keys.insert(site.clone());
-                }
-                Selector::Country(code) | Selector::DnsCountry(code) => {
-                    result.geoip |= !code.trim_start_matches('!').eq_ignore_ascii_case("lan");
-                }
-                Selector::AddressCountry(_) => result.geoip = true,
-                Selector::Asn => result.asn = true,
+            if entry.key.strong_count() != 0 {
+                key.add_requirements(&mut result);
             }
         }
         result
