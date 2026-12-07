@@ -55,6 +55,10 @@ pub struct ShellState {
     /// default; turning it off leaves the existing history in place.
     #[serde(default)]
     pub traffic_history: bool,
+    /// Show live upload/download speed next to the macOS menu bar icon (R3).
+    /// Off by default to avoid unnecessary background polling when idle.
+    #[serde(default)]
+    pub show_tray_speed: bool,
 }
 
 fn default_true() -> bool {
@@ -103,6 +107,7 @@ impl Default for ShellState {
             hotkeys: BTreeMap::new(),
             auto_exit_ip: false,
             traffic_history: false,
+            show_tray_speed: false,
         }
     }
 }
@@ -131,6 +136,8 @@ pub struct ShellBackup {
     /// The traffic-recording switch, not its rows (R43). Only the switch is an
     /// app setting; the history data stays out of every backup (R38).
     pub traffic_history: bool,
+    /// macOS menu bar live speed toggle (R3).
+    pub show_tray_speed: bool,
 }
 
 impl Default for ShellBackup {
@@ -145,6 +152,7 @@ impl Default for ShellBackup {
             auto_exit_ip: false,
             hotkeys: BTreeMap::new(),
             traffic_history: false,
+            show_tray_speed: false,
         }
     }
 }
@@ -161,6 +169,7 @@ impl ShellBackup {
             auto_exit_ip: state.auto_exit_ip,
             hotkeys: state.hotkeys.clone(),
             traffic_history: state.traffic_history,
+            show_tray_speed: state.show_tray_speed,
         }
     }
 
@@ -180,6 +189,7 @@ impl ShellBackup {
             // state matches what `write_shell_state` saves (R39).
             hotkeys: crate::hotkeys::clean_bindings(&self.hotkeys),
             traffic_history: self.traffic_history,
+            show_tray_speed: self.show_tray_speed,
             ..current.clone()
         }
     }
@@ -339,6 +349,8 @@ mod tests {
         assert!(!state.auto_exit_ip);
         // Traffic history is recorded only after the user opts in (R43).
         assert!(!state.traffic_history);
+        // Tray live speed is off until the user opts in (R3).
+        assert!(!state.show_tray_speed);
     }
 
     #[test]
@@ -404,6 +416,7 @@ mod tests {
             hotkeys: [("proxy".to_string(), "Ctrl+Alt+P".to_string())].into_iter().collect(),
             auto_exit_ip: true,
             traffic_history: true,
+            show_tray_speed: true,
         };
         write_shell_state(&path, &state).unwrap();
         let loaded = read_shell_state(&path);
@@ -416,6 +429,7 @@ mod tests {
         assert!(loaded.release_ui_on_close);
         assert!(loaded.auto_exit_ip);
         assert!(loaded.traffic_history);
+        assert!(loaded.show_tray_speed);
         assert_eq!(loaded.language, "en");
         assert_eq!(loaded.hotkeys.get("proxy").map(String::as_str), Some("Ctrl+Alt+P"));
         // Saved as typed, trimmed, with spaces inside the password kept.
@@ -443,7 +457,7 @@ mod tests {
             ..ShellState::default()
         };
         let backup: ShellBackup = serde_json::from_str(
-            r#"{"theme":"dark","close_to_tray":false,"silent_start":true,"release_ui_on_close":true,"language":"en","auto_exit_ip":true,"hotkeys":{"proxy":"Ctrl+Alt+P"},"traffic_history":true}"#,
+            r#"{"theme":"dark","close_to_tray":false,"silent_start":true,"release_ui_on_close":true,"language":"en","auto_exit_ip":true,"hotkeys":{"proxy":"Ctrl+Alt+P"},"traffic_history":true,"show_tray_speed":true}"#,
         )
         .unwrap();
         let restored = backup.apply(&current);
@@ -451,10 +465,11 @@ mod tests {
         assert!(!restored.close_to_tray);
         assert!(restored.silent_start);
         assert_eq!(restored.language, "en");
-        // Every behaviour switch travels with the backup (R38, R40, R43, R44).
+        // Every behaviour switch travels with the backup (R38, R40, R43, R44, R3).
         assert!(restored.release_ui_on_close);
         assert!(restored.auto_exit_ip);
         assert!(restored.traffic_history, "the recording switch is an app setting (R43)");
+        assert!(restored.show_tray_speed);
         // The same-platform restore takes the file's bindings; only a file from
         // the other platform keeps this machine's (R39, backup::merge_platform).
         assert_eq!(restored.hotkeys, backup.hotkeys);
@@ -471,6 +486,7 @@ mod tests {
         assert!(reimported.release_ui_on_close);
         assert!(reimported.auto_exit_ip);
         assert!(reimported.traffic_history);
+        assert!(reimported.show_tray_speed);
         assert_eq!(reimported.hotkeys, backup.hotkeys);
         assert_eq!(reimported.theme, "dark");
 
@@ -487,12 +503,14 @@ mod tests {
             release_ui_on_close: true,
             auto_exit_ip: true,
             traffic_history: true,
+            show_tray_speed: true,
             hotkeys: [("tun".to_string(), "Ctrl+Alt+T".to_string())].into_iter().collect(),
             ..current.clone()
         };
         assert!(!odd.apply(&switched).release_ui_on_close);
         assert!(!odd.apply(&switched).auto_exit_ip);
         assert!(!odd.apply(&switched).traffic_history);
+        assert!(!odd.apply(&switched).show_tray_speed);
         assert!(odd.apply(&switched).hotkeys.is_empty());
         assert_eq!(ShellBackup::of(&current).theme, "system");
     }
@@ -595,5 +613,24 @@ mod tests {
 
         let invalid: ShellBackup = serde_json::from_str(r#"{"palette":"rainbow"}"#).unwrap();
         assert_eq!(invalid.apply(&state).palette, "teal");
+    }
+
+    #[test]
+    fn show_tray_speed_defaults_off_and_round_trips_in_state_and_backup() {
+        let defaults = ShellState::default();
+        assert!(!defaults.show_tray_speed);
+        assert!(!ShellBackup::default().show_tray_speed);
+
+        let enabled = ShellState { show_tray_speed: true, ..defaults };
+        let encoded = serde_json::to_string(&ShellBackup::of(&enabled)).unwrap();
+        assert!(encoded.contains("\"show_tray_speed\":true"), "{encoded}");
+        let restored = serde_json::from_str::<ShellBackup>(&encoded)
+            .unwrap()
+            .apply(&ShellState::default());
+        assert!(restored.show_tray_speed);
+
+        let legacy: ShellBackup = serde_json::from_str(r#"{"theme":"light"}"#).unwrap();
+        assert!(!legacy.show_tray_speed);
+        assert!(!legacy.apply(&enabled).show_tray_speed);
     }
 }

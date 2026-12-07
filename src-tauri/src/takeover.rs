@@ -70,6 +70,8 @@ pub struct SystemProxySettings {
     pub pac_script: String,
     /// Domains/IP ranges that bypass system proxy in manual mode.
     pub bypass: Vec<String>,
+    /// Periodically verify and restore OS system proxy when externally modified (R4).
+    pub guard: bool,
 }
 
 impl Default for SystemProxySettings {
@@ -79,6 +81,7 @@ impl Default for SystemProxySettings {
             mode: "manual".to_string(),
             pac_script: DEFAULT_PAC_SCRIPT.to_string(),
             bypass: default_proxy_bypass(),
+            guard: false,
         }
     }
 }
@@ -174,6 +177,14 @@ pub trait SystemProxy: Send {
     fn set_http_https(&mut self, endpoint: &ProxyEndpoint) -> Result<(), String>;
     /// Clear a protocol only when it still points at `endpoint`.
     fn clear_if_pointing_at(&mut self, endpoint: &ProxyEndpoint) -> Result<(), String>;
+    /// Check whether the host system proxy still matches `endpoint` and `settings`.
+    fn matches(
+        &self,
+        _endpoint: &ProxyEndpoint,
+        _settings: &SystemProxySettings,
+    ) -> Result<bool, String> {
+        Ok(true)
+    }
 }
 
 /// Desktop TUN authorization. A denial must not be treated as success.
@@ -650,6 +661,20 @@ impl SystemProxy for MemoryProxy {
         }
         Ok(())
     }
+
+    fn matches(
+        &self,
+        endpoint: &ProxyEndpoint,
+        settings: &SystemProxySettings,
+    ) -> Result<bool, String> {
+        let mode_ok = self
+            .settings
+            .as_ref()
+            .is_none_or(|saved| saved.mode == settings.mode);
+        Ok(mode_ok
+            && self.http.as_ref() == Some(endpoint)
+            && self.https.as_ref() == Some(endpoint))
+    }
 }
 
 #[derive(Debug)]
@@ -887,6 +912,10 @@ impl TunGrant for HostTun {
         if let Some(path) = self.kernel_path.clone() {
             return macos_authorize_kernel(&path);
         }
+        #[cfg(all(target_os = "linux", not(target_os = "android")))]
+        if let Some(path) = self.kernel_path.clone() {
+            return linux_authorize_kernel_for_grant(&path);
+        }
         Ok(tun_allowed(TunHost::current(), (self.evidence)()))
     }
 
@@ -936,6 +965,304 @@ fn linux_tun_node_open() -> bool {
             .write(true)
             .open("/dev/tun")
             .is_ok()
+}
+
+/// Snapshot of Linux desktop TUN readiness and elevation options (R4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinuxTunStatus {
+    pub supported: bool,
+    pub tun_device_accessible: bool,
+    pub kernel_path: Option<String>,
+    pub has_capabilities: bool,
+    pub ready: bool,
+    pub pkexec_available: bool,
+    pub sudo_command: Option<String>,
+    pub message: Option<String>,
+}
+
+/// Builds a copyable `sudo setcap` command for granting Linux TUN capabilities
+/// (`cap_net_admin` and `cap_net_bind_service`) to the active kernel binary.
+pub fn build_linux_setcap_command(kernel_path: &Path) -> Result<String, String> {
+    let raw = kernel_path
+        .to_str()
+        .filter(|text| {
+            !text.is_empty()
+                && !text.contains('\0')
+                && !text.contains('\n')
+                && !text.contains('\r')
+        })
+        .ok_or_else(|| "内核路径包含无效字符，无法构造授权命令".to_string())?;
+    let quoted = format!("'{}'", raw.replace('\'', "'\\''"));
+    Ok(format!(
+        "sudo setcap cap_net_admin,cap_net_bind_service=+ep {quoted}"
+    ))
+}
+
+/// Parses `getcap` output (both old `= cap...+ep` and modern `cap...=ep` formats)
+/// and returns `true` when both `cap_net_admin` and `cap_net_bind_service` are
+/// effective and permitted.
+pub fn parse_getcap_has_tun_caps(output: &str) -> bool {
+    let mut has_net_admin = false;
+    let mut has_net_bind_service = false;
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let clauses_slice = if let Some((_, rhs)) = trimmed.split_once(" = ") {
+            rhs
+        } else {
+            trimmed
+        };
+        for token in clauses_slice.split(|ch: char| ch.is_whitespace() || ch == ';') {
+            if token.is_empty() || token == "=" {
+                continue;
+            }
+            let Some(op_idx) = token.find(['=', '+']) else {
+                continue;
+            };
+            let (names, ops) = token.split_at(op_idx);
+            if ops.len() < 2
+                || !ops
+                    .bytes()
+                    .all(|b| matches!(b, b'=' | b'+' | b'-' | b'e' | b'i' | b'p'))
+            {
+                continue;
+            }
+            let mut eff = false;
+            let mut perm = false;
+            let mut mode = b'=';
+            for b in ops.bytes() {
+                match b {
+                    b'=' => {
+                        mode = b'=';
+                        eff = false;
+                        perm = false;
+                    }
+                    b'+' | b'-' => mode = b,
+                    b'e' => eff = mode != b'-',
+                    b'p' => perm = mode != b'-',
+                    b'i' => {}
+                    _ => {}
+                }
+            }
+            if !(eff && perm) {
+                continue;
+            }
+            if names.is_empty() || names.eq_ignore_ascii_case("all") {
+                has_net_admin = true;
+                has_net_bind_service = true;
+                continue;
+            }
+            for cap in names.split(',') {
+                let cap = cap.trim();
+                if cap.eq_ignore_ascii_case("cap_net_admin") {
+                    has_net_admin = true;
+                } else if cap.eq_ignore_ascii_case("cap_net_bind_service") {
+                    has_net_bind_service = true;
+                }
+            }
+        }
+    }
+
+    has_net_admin && has_net_bind_service
+}
+
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+fn find_executable(names: &[&str]) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).collect())
+        .unwrap_or_default();
+    for extra in ["/usr/sbin", "/sbin", "/usr/bin", "/bin"] {
+        let p = PathBuf::from(extra);
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    for name in names {
+        for dir in &dirs {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+fn linux_is_root() -> bool {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return false;
+    };
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            // Fields: real, effective, saved, fs
+            if let Some(effective) = rest.split_whitespace().nth(1) {
+                return effective == "0";
+            }
+        }
+    }
+    false
+}
+
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+pub fn linux_kernel_has_tun_caps(kernel_path: &Path) -> bool {
+    if !kernel_path.is_file() {
+        return false;
+    }
+    let Some(getcap) = find_executable(&["getcap"]) else {
+        return false;
+    };
+    let Ok(output) = std::process::Command::new(getcap).arg(kernel_path).output() else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    parse_getcap_has_tun_caps(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Checks Linux TUN device accessibility, kernel `getcap` capabilities, `pkexec`
+/// availability, and generates a copyable `sudo setcap` command.
+pub fn linux_tun_status(kernel_path: Option<&Path>) -> LinuxTunStatus {
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    {
+        let tun_device_accessible = linux_tun_node_open();
+        let pkexec_available = find_executable(&["pkexec"]).is_some();
+        let path_string = kernel_path.map(|path| path.display().to_string());
+        let sudo_command = kernel_path.and_then(|path| build_linux_setcap_command(path).ok());
+        let is_root = linux_is_root();
+        let (has_capabilities, mut message) = match kernel_path {
+            Some(path) if path.is_file() => {
+                let caps = is_root || linux_kernel_has_tun_caps(path);
+                let msg = if !caps {
+                    Some("内核尚未获得 CAP_NET_ADMIN / CAP_NET_BIND_SERVICE 权限".to_string())
+                } else {
+                    None
+                };
+                (caps, msg)
+            }
+            _ => (
+                false,
+                Some("还没有可用内核，请先等待内核准备完成".to_string()),
+            ),
+        };
+        if !tun_device_accessible && message.is_none() {
+            message = Some("无法访问 /dev/net/tun，请确认已加载 tun 内核模块".to_string());
+        }
+        let ready = tun_device_accessible && has_capabilities;
+        LinuxTunStatus {
+            supported: true,
+            tun_device_accessible,
+            kernel_path: path_string,
+            has_capabilities,
+            ready,
+            pkexec_available,
+            sudo_command,
+            message: if ready { None } else { message },
+        }
+    }
+    #[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+    {
+        LinuxTunStatus {
+            supported: false,
+            tun_device_accessible: false,
+            kernel_path: kernel_path.map(|path| path.display().to_string()),
+            has_capabilities: false,
+            ready: false,
+            pkexec_available: false,
+            sudo_command: None,
+            message: None,
+        }
+    }
+}
+
+/// Grants `cap_net_admin,cap_net_bind_service=+ep` on `kernel_path` via `pkexec setcap`
+/// and re-verifies the resulting status.
+pub fn authorize_linux_tun(kernel_path: &Path) -> Result<LinuxTunStatus, String> {
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    {
+        if !kernel_path.is_file() {
+            return Err("还没有可用内核，请先等待内核准备完成".to_string());
+        }
+        let sudo_cmd = build_linux_setcap_command(kernel_path)?;
+        let before = linux_tun_status(Some(kernel_path));
+        if before.ready {
+            return Ok(before);
+        }
+        if !before.tun_device_accessible {
+            return Err("无法访问 /dev/net/tun，请确认系统已加载 tun 模块且允许当前用户访问".to_string());
+        }
+        let Some(pkexec) = find_executable(&["pkexec"]) else {
+            return Err(format!("未找到 pkexec 图形提权工具，请在终端手动运行：{sudo_cmd}"));
+        };
+        let Some(setcap) = find_executable(&["setcap"]) else {
+            return Err(format!("未找到 setcap 工具（libcap），请在终端手动运行：{sudo_cmd}"));
+        };
+        let output = std::process::Command::new(pkexec)
+            .arg(setcap)
+            .arg("cap_net_admin,cap_net_bind_service=+ep")
+            .arg(kernel_path)
+            .output()
+            .map_err(|error| format!("无法拉起系统授权窗口：{error}"))?;
+        if !output.status.success() {
+            let code = output.status.code();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let lower = stderr.to_ascii_lowercase();
+            if matches!(code, Some(126 | 127))
+                || lower.contains("dismissed")
+                || lower.contains("canceled")
+                || lower.contains("cancelled")
+                || stderr.contains("取消")
+            {
+                return Err(TUN_AUTHORIZATION_FAILED.to_string());
+            }
+            let detail = stderr.trim();
+            return if detail.is_empty() {
+                Err(format!("Linux TUN 授权失败，请在终端手动运行：{sudo_cmd}"))
+            } else {
+                Err(format!("Linux TUN 授权失败：{detail}"))
+            };
+        }
+        let after = linux_tun_status(Some(kernel_path));
+        if after.has_capabilities {
+            Ok(after)
+        } else {
+            Err(format!(
+                "Linux TUN 授权未生效，请在终端手动运行：{sudo_cmd}"
+            ))
+        }
+    }
+    #[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+    {
+        let _ = kernel_path;
+        Err("Linux TUN 授权仅适用于 Linux 系统".to_string())
+    }
+}
+
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+fn linux_authorize_kernel_for_grant(kernel_path: &Path) -> Result<bool, String> {
+    if !kernel_path.is_file() {
+        return Err("还没有可用内核，请先等待内核准备完成".to_string());
+    }
+    if !linux_tun_node_open() {
+        return Ok(false);
+    }
+    if linux_is_root() || linux_kernel_has_tun_caps(kernel_path) {
+        return Ok(true);
+    }
+    let has_gui = std::env::var_os("DISPLAY").is_some()
+        || std::env::var_os("WAYLAND_DISPLAY").is_some();
+    if !has_gui || find_executable(&["pkexec"]).is_none() || find_executable(&["setcap"]).is_none() {
+        return Ok(false);
+    }
+    match authorize_linux_tun(kernel_path) {
+        Ok(status) => Ok(status.ready),
+        Err(err) if err == TUN_AUTHORIZATION_FAILED => Ok(false),
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1918,6 +2245,14 @@ impl SystemProxy for HostSystemProxy {
     fn clear_if_pointing_at(&mut self, endpoint: &ProxyEndpoint) -> Result<(), String> {
         host_proxy::clear_if_matches(endpoint)
     }
+
+    fn matches(
+        &self,
+        endpoint: &ProxyEndpoint,
+        settings: &SystemProxySettings,
+    ) -> Result<bool, String> {
+        host_proxy::matches(endpoint, settings)
+    }
 }
 
 pub fn host_proxy() -> HostSystemProxy {
@@ -2393,6 +2728,187 @@ fn parse_network_services(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Desktop environment detected on Linux for system proxy backend selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxDesktop {
+    Kde,
+    Gnome,
+    Unknown,
+}
+
+/// Detects KDE Plasma vs GNOME from standard freedesktop session environment values.
+pub fn detect_linux_desktop_from(
+    xdg_current_desktop: Option<&str>,
+    desktop_session: Option<&str>,
+    kde_full_session: Option<&str>,
+) -> LinuxDesktop {
+    if kde_full_session.is_some_and(|val| {
+        let trimmed = val.trim();
+        trimmed.eq_ignore_ascii_case("true") || trimmed == "1"
+    }) {
+        return LinuxDesktop::Kde;
+    }
+    for raw in [xdg_current_desktop, desktop_session].into_iter().flatten() {
+        for token in raw.split([':', ';', ',', '/']) {
+            let lower = token.trim().to_ascii_lowercase();
+            if lower.is_empty() {
+                continue;
+            }
+            if lower.contains("kde") || lower.contains("plasma") {
+                return LinuxDesktop::Kde;
+            }
+            if lower.contains("gnome")
+                || lower.contains("ubuntu")
+                || lower.contains("cinnamon")
+                || lower.contains("mate")
+                || lower.contains("pantheon")
+                || lower.contains("budgie")
+                || lower.contains("unity")
+                || lower == "pop"
+            {
+                return LinuxDesktop::Gnome;
+            }
+        }
+    }
+    LinuxDesktop::Unknown
+}
+
+/// Formats a KDE KIO proxy endpoint string (`http://host:port` or `socks://host:port`).
+pub fn format_kde_proxy_url(scheme: &str, endpoint: &ProxyEndpoint) -> String {
+    if endpoint.host.contains(':') && !endpoint.host.starts_with('[') {
+        format!("{scheme}://[{}]:{}", endpoint.host, endpoint.port)
+    } else {
+        format!("{scheme}://{}:{}", endpoint.host, endpoint.port)
+    }
+}
+
+/// Parses KDE KIO `kioslaverc` proxy values, accepting both Plasma 6 (`http://127.0.0.1:7890`)
+/// and Plasma 5 (`http://127.0.0.1 7890`) representations.
+pub fn parse_kde_proxy_endpoint(raw: &str) -> Option<ProxyEndpoint> {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    // Plasma 5 space-separated format: `127.0.0.1 7890` or `[::1] 7890`
+    if let Some((host_raw, port_raw)) = without_scheme.rsplit_once(char::is_whitespace) {
+        let host = host_raw.trim().trim_start_matches('[').trim_end_matches(']');
+        let port = port_raw.trim().parse::<u16>().ok().filter(|port| *port > 0)?;
+        if !host.is_empty() {
+            return Some(ProxyEndpoint {
+                host: host.to_string(),
+                port,
+            });
+        }
+    }
+    // Bracketed IPv6 `host:port`: `[::1]:7890`
+    if let Some(rest) = without_scheme.strip_prefix('[') {
+        let (host, port_part) = rest.split_once("]:")?;
+        let port = port_part.trim().parse::<u16>().ok().filter(|port| *port > 0)?;
+        if !host.is_empty() {
+            return Some(ProxyEndpoint {
+                host: host.to_string(),
+                port,
+            });
+        }
+        return None;
+    }
+    // Standard `host:port`: `127.0.0.1:7890`
+    let (host, port_raw) = without_scheme.rsplit_once(':')?;
+    let host = host.trim();
+    let port = port_raw.trim().parse::<u16>().ok().filter(|port| *port > 0)?;
+    if host.is_empty() {
+        return None;
+    }
+    Some(ProxyEndpoint {
+        host: host.to_string(),
+        port,
+    })
+}
+
+fn is_reg_dword_one(raw: Option<&str>) -> bool {
+    let Some(val) = raw.map(str::trim) else {
+        return false;
+    };
+    if let Some(hex) = val.strip_prefix("0x").or_else(|| val.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok() == Some(1)
+    } else {
+        val.parse::<u32>().ok() == Some(1)
+    }
+}
+
+/// Pure Windows registry match verifier for [`SystemProxy::matches`].
+pub fn windows_proxy_matches(
+    proxy_enable: Option<&str>,
+    proxy_server: Option<&str>,
+    auto_config_url: Option<&str>,
+    endpoint: &ProxyEndpoint,
+    settings: &SystemProxySettings,
+) -> bool {
+    if settings.mode == "pac" {
+        return !is_reg_dword_one(proxy_enable)
+            && auto_config_url.is_some_and(is_billow_pac_url);
+    }
+    let expected = format!("{}:{}", endpoint.host, endpoint.port);
+    is_reg_dword_one(proxy_enable)
+        && proxy_server.map(str::trim) == Some(expected.as_str())
+        && auto_config_url.is_none_or(|url| url.trim().is_empty())
+}
+
+/// Pure GNOME `gsettings` match verifier for [`SystemProxy::matches`].
+pub fn gnome_proxy_matches(
+    mode: Option<&str>,
+    http_host: Option<&str>,
+    http_port: Option<&str>,
+    https_host: Option<&str>,
+    https_port: Option<&str>,
+    autoconfig_url: Option<&str>,
+    endpoint: &ProxyEndpoint,
+    settings: &SystemProxySettings,
+) -> bool {
+    fn strip(raw: Option<&str>) -> Option<&str> {
+        raw.map(|s| s.trim().trim_matches('\'').trim_matches('"'))
+    }
+    if settings.mode == "pac" {
+        return strip(mode) == Some("auto")
+            && autoconfig_url.is_some_and(is_billow_pac_url);
+    }
+    let port = endpoint.port.to_string();
+    strip(mode) == Some("manual")
+        && strip(http_host) == Some(endpoint.host.as_str())
+        && http_port.map(str::trim) == Some(port.as_str())
+        && strip(https_host) == Some(endpoint.host.as_str())
+        && https_port.map(str::trim) == Some(port.as_str())
+}
+
+/// Pure KDE `kioslaverc` match verifier for [`SystemProxy::matches`].
+pub fn kde_proxy_matches(
+    proxy_type: Option<&str>,
+    http_proxy: Option<&str>,
+    https_proxy: Option<&str>,
+    pac_script_url: Option<&str>,
+    endpoint: &ProxyEndpoint,
+    settings: &SystemProxySettings,
+) -> bool {
+    let kind = proxy_type.map(str::trim);
+    if settings.mode == "pac" {
+        return kind == Some("2") && pac_script_url.is_some_and(is_billow_pac_url);
+    }
+    kind == Some("1")
+        && http_proxy
+            .and_then(parse_kde_proxy_endpoint)
+            .as_ref()
+            == Some(endpoint)
+        && https_proxy
+            .and_then(parse_kde_proxy_endpoint)
+            .as_ref()
+            == Some(endpoint)
+}
+
 mod host_proxy {
     use super::{ProxyEndpoint, SystemProxySettings};
 
@@ -2441,6 +2957,33 @@ mod host_proxy {
         {
             let _ = endpoint;
             Ok(())
+        }
+    }
+
+    pub fn matches(
+        endpoint: &ProxyEndpoint,
+        settings: &SystemProxySettings,
+    ) -> Result<bool, String> {
+        #[cfg(target_os = "macos")]
+        {
+            return macos::matches(endpoint, settings);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            return windows::matches(endpoint, settings);
+        }
+        #[cfg(all(target_os = "linux", not(target_os = "android")))]
+        {
+            return linux::matches(endpoint, settings);
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "windows",
+            all(target_os = "linux", not(target_os = "android"))
+        )))]
+        {
+            let _ = (endpoint, settings);
+            Ok(true)
         }
     }
 
@@ -2591,6 +3134,32 @@ mod host_proxy {
             Ok(())
         }
 
+        pub fn matches(
+            endpoint: &ProxyEndpoint,
+            settings: &SystemProxySettings,
+        ) -> Result<bool, String> {
+            let services = services()?;
+            if settings.mode == "pac" {
+                for service in &services {
+                    let auto_text = run_text(&["-getautoproxyurl", service])?;
+                    if !parse_macos_autoproxy(&auto_text)
+                        .is_some_and(|url| is_billow_pac_url(&url))
+                    {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+            for service in &services {
+                if read_service(service, "-getwebproxy")?.as_ref() != Some(endpoint)
+                    || read_service(service, "-getsecurewebproxy")?.as_ref() != Some(endpoint)
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+
         fn services() -> Result<Vec<String>, String> {
             let text = run_text(&["-listallnetworkservices"])?;
             let services = parse_network_services(&text);
@@ -2731,6 +3300,22 @@ mod host_proxy {
             Ok(())
         }
 
+        pub fn matches(
+            endpoint: &ProxyEndpoint,
+            settings: &SystemProxySettings,
+        ) -> Result<bool, String> {
+            let enable = reg_query("ProxyEnable");
+            let server = reg_query("ProxyServer");
+            let auto_url = reg_query("AutoConfigURL");
+            Ok(super::super::windows_proxy_matches(
+                enable.as_deref(),
+                server.as_deref(),
+                auto_url.as_deref(),
+                endpoint,
+                settings,
+            ))
+        }
+
         fn notify_wininet() {
             use core::ffi::c_void;
             #[link(name = "wininet")]
@@ -2792,25 +3377,108 @@ mod host_proxy {
 
     #[cfg(all(target_os = "linux", not(target_os = "android")))]
     mod linux {
+        use std::path::PathBuf;
         use std::process::Command;
 
         use super::super::{
-            ProxyEndpoint, SystemProxySettings, ensure_pac_server, is_billow_pac_url,
+            LinuxDesktop, ProxyEndpoint, SystemProxySettings, detect_linux_desktop_from,
+            ensure_pac_server, find_executable, format_kde_proxy_url, gnome_proxy_matches,
+            is_billow_pac_url, kde_proxy_matches, parse_kde_proxy_endpoint,
         };
 
+        #[derive(Debug, Clone)]
+        enum LinuxBackend {
+            Gnome(PathBuf),
+            Kde { write: PathBuf, read: PathBuf },
+        }
+
+        fn kde_tools() -> Option<(PathBuf, PathBuf)> {
+            if let (Some(write), Some(read)) = (
+                find_executable(&["kwriteconfig6"]),
+                find_executable(&["kreadconfig6"]),
+            ) {
+                return Some((write, read));
+            }
+            if let (Some(write), Some(read)) = (
+                find_executable(&["kwriteconfig5"]),
+                find_executable(&["kreadconfig5"]),
+            ) {
+                return Some((write, read));
+            }
+            None
+        }
+
+        fn resolve_backend() -> Result<LinuxBackend, String> {
+            let desktop = detect_linux_desktop_from(
+                std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
+                std::env::var("DESKTOP_SESSION").ok().as_deref(),
+                std::env::var("KDE_FULL_SESSION").ok().as_deref(),
+            );
+            match desktop {
+                LinuxDesktop::Kde => {
+                    if let Some((write, read)) = kde_tools() {
+                        return Ok(LinuxBackend::Kde { write, read });
+                    }
+                    if let Some(gs) = find_executable(&["gsettings"]) {
+                        return Ok(LinuxBackend::Gnome(gs));
+                    }
+                }
+                LinuxDesktop::Gnome | LinuxDesktop::Unknown => {
+                    if let Some(gs) = find_executable(&["gsettings"]) {
+                        return Ok(LinuxBackend::Gnome(gs));
+                    }
+                    if let Some((write, read)) = kde_tools() {
+                        return Ok(LinuxBackend::Kde { write, read });
+                    }
+                }
+            }
+            Err("当前 Linux 桌面环境缺少可用的系统代理工具（需要 GNOME gsettings 或 KDE kwriteconfig6/5）".to_string())
+        }
+
         pub fn set(endpoint: &ProxyEndpoint, settings: &SystemProxySettings) -> Result<(), String> {
+            match resolve_backend()? {
+                LinuxBackend::Gnome(gs) => gnome_set(&gs, endpoint, settings),
+                LinuxBackend::Kde { write, .. } => kde_set(&write, endpoint, settings),
+            }
+        }
+
+        pub fn clear_if_matches(endpoint: &ProxyEndpoint) -> Result<(), String> {
+            match resolve_backend() {
+                Ok(LinuxBackend::Gnome(gs)) => gnome_clear_if_matches(&gs, endpoint),
+                Ok(LinuxBackend::Kde { write, read }) => {
+                    kde_clear_if_matches(&write, &read, endpoint)
+                }
+                Err(err) => Err(err),
+            }
+        }
+
+        pub fn matches(
+            endpoint: &ProxyEndpoint,
+            settings: &SystemProxySettings,
+        ) -> Result<bool, String> {
+            match resolve_backend()? {
+                LinuxBackend::Gnome(gs) => Ok(gnome_matches(&gs, endpoint, settings)),
+                LinuxBackend::Kde { read, .. } => Ok(kde_matches(&read, endpoint, settings)),
+            }
+        }
+
+        fn gnome_set(
+            gs: &PathBuf,
+            endpoint: &ProxyEndpoint,
+            settings: &SystemProxySettings,
+        ) -> Result<(), String> {
             if settings.mode == "pac" {
                 let pac_url = ensure_pac_server(&endpoint.host, endpoint.port, &settings.pac_script)?;
-                gsettings(&["set", "org.gnome.system.proxy", "autoconfig-url", &pac_url])?;
-                gsettings(&["set", "org.gnome.system.proxy", "mode", "auto"])?;
+                gsettings(gs, &["set", "org.gnome.system.proxy", "autoconfig-url", &pac_url])?;
+                gsettings(gs, &["set", "org.gnome.system.proxy", "mode", "auto"])?;
                 return Ok(());
             }
             let port = endpoint.port.to_string();
-            gsettings(&["set", "org.gnome.system.proxy", "mode", "manual"])?;
+            gsettings(gs, &["set", "org.gnome.system.proxy", "mode", "manual"])?;
             for proto in ["http", "https", "socks"] {
                 let schema = format!("org.gnome.system.proxy.{proto}");
-                let _ = gsettings(&["set", &schema, "host", &endpoint.host]);
-                let _ = gsettings(&["set", &schema, "port", &port]);
+                let _ = gsettings(gs, &["set", &schema, "host", &endpoint.host]);
+                let _ = gsettings(gs, &["set", &schema, "port", &port]);
             }
             let bypass_items: Vec<String> = settings
                 .bypass
@@ -2819,54 +3487,77 @@ mod host_proxy {
                 .map(|item| format!("'{}'", item.replace('\'', "")))
                 .collect();
             let variant = format!("[{}]", bypass_items.join(", "));
-            let _ = gsettings(&["set", "org.gnome.system.proxy", "ignore-hosts", &variant]);
+            let _ = gsettings(gs, &["set", "org.gnome.system.proxy", "ignore-hosts", &variant]);
             Ok(())
         }
 
-        pub fn clear_if_matches(endpoint: &ProxyEndpoint) -> Result<(), String> {
-            let http_host = gsettings_get(&["get", "org.gnome.system.proxy.http", "host"]);
-            let http_port = gsettings_get(&["get", "org.gnome.system.proxy.http", "port"]);
-            let https_host = gsettings_get(&["get", "org.gnome.system.proxy.https", "host"]);
-            let https_port = gsettings_get(&["get", "org.gnome.system.proxy.https", "port"]);
+        fn gnome_clear_if_matches(gs: &PathBuf, endpoint: &ProxyEndpoint) -> Result<(), String> {
+            let http_host = gsettings_get(gs, &["get", "org.gnome.system.proxy.http", "host"]);
+            let http_port = gsettings_get(gs, &["get", "org.gnome.system.proxy.http", "port"]);
+            let https_host = gsettings_get(gs, &["get", "org.gnome.system.proxy.https", "host"]);
+            let https_port = gsettings_get(gs, &["get", "org.gnome.system.proxy.https", "port"]);
             let port = endpoint.port.to_string();
             let host = format!("'{}'", endpoint.host);
             if http_host.as_deref() == Some(host.as_str())
                 && http_port.as_deref() == Some(port.as_str())
             {
-                gsettings(&["set", "org.gnome.system.proxy.http", "host", ""])?;
+                gsettings(gs, &["set", "org.gnome.system.proxy.http", "host", ""])?;
             }
             if https_host.as_deref() == Some(host.as_str())
                 && https_port.as_deref() == Some(port.as_str())
             {
-                gsettings(&["set", "org.gnome.system.proxy.https", "host", ""])?;
+                gsettings(gs, &["set", "org.gnome.system.proxy.https", "host", ""])?;
             }
-            let socks_host = gsettings_get(&["get", "org.gnome.system.proxy.socks", "host"]);
-            let socks_port = gsettings_get(&["get", "org.gnome.system.proxy.socks", "port"]);
+            let socks_host = gsettings_get(gs, &["get", "org.gnome.system.proxy.socks", "host"]);
+            let socks_port = gsettings_get(gs, &["get", "org.gnome.system.proxy.socks", "port"]);
             if socks_host.as_deref() == Some(host.as_str())
                 && socks_port.as_deref() == Some(port.as_str())
             {
-                let _ = gsettings(&["set", "org.gnome.system.proxy.socks", "host", ""]);
+                let _ = gsettings(gs, &["set", "org.gnome.system.proxy.socks", "host", ""]);
             }
-            let mode = gsettings_get(&["get", "org.gnome.system.proxy", "mode"]);
+            let mode = gsettings_get(gs, &["get", "org.gnome.system.proxy", "mode"]);
             if mode.as_deref() == Some("'manual'")
-                && gsettings_get(&["get", "org.gnome.system.proxy.http", "host"]).as_deref()
+                && gsettings_get(gs, &["get", "org.gnome.system.proxy.http", "host"]).as_deref()
                     != Some(host.as_str())
-                && gsettings_get(&["get", "org.gnome.system.proxy.https", "host"]).as_deref()
+                && gsettings_get(gs, &["get", "org.gnome.system.proxy.https", "host"]).as_deref()
                     != Some(host.as_str())
             {
-                gsettings(&["set", "org.gnome.system.proxy", "mode", "none"])?;
+                gsettings(gs, &["set", "org.gnome.system.proxy", "mode", "none"])?;
             } else if mode.as_deref() == Some("'auto'")
-                && gsettings_get(&["get", "org.gnome.system.proxy", "autoconfig-url"])
+                && gsettings_get(gs, &["get", "org.gnome.system.proxy", "autoconfig-url"])
                     .is_some_and(|url| is_billow_pac_url(&url))
             {
-                let _ = gsettings(&["set", "org.gnome.system.proxy", "autoconfig-url", ""]);
-                gsettings(&["set", "org.gnome.system.proxy", "mode", "none"])?;
+                let _ = gsettings(gs, &["set", "org.gnome.system.proxy", "autoconfig-url", ""]);
+                gsettings(gs, &["set", "org.gnome.system.proxy", "mode", "none"])?;
             }
             Ok(())
         }
 
-        fn gsettings(args: &[&str]) -> Result<(), String> {
-            let status = Command::new("gsettings")
+        fn gnome_matches(
+            gs: &PathBuf,
+            endpoint: &ProxyEndpoint,
+            settings: &SystemProxySettings,
+        ) -> bool {
+            let mode = gsettings_get(gs, &["get", "org.gnome.system.proxy", "mode"]);
+            let http_host = gsettings_get(gs, &["get", "org.gnome.system.proxy.http", "host"]);
+            let http_port = gsettings_get(gs, &["get", "org.gnome.system.proxy.http", "port"]);
+            let https_host = gsettings_get(gs, &["get", "org.gnome.system.proxy.https", "host"]);
+            let https_port = gsettings_get(gs, &["get", "org.gnome.system.proxy.https", "port"]);
+            let auto_url = gsettings_get(gs, &["get", "org.gnome.system.proxy", "autoconfig-url"]);
+            gnome_proxy_matches(
+                mode.as_deref(),
+                http_host.as_deref(),
+                http_port.as_deref(),
+                https_host.as_deref(),
+                https_port.as_deref(),
+                auto_url.as_deref(),
+                endpoint,
+                settings,
+            )
+        }
+
+        fn gsettings(bin: &PathBuf, args: &[&str]) -> Result<(), String> {
+            let status = Command::new(bin)
                 .args(args)
                 .status()
                 .map_err(|_| "系统代理没有打开".to_string())?;
@@ -2877,12 +3568,173 @@ mod host_proxy {
             }
         }
 
-        fn gsettings_get(args: &[&str]) -> Option<String> {
-            let output = Command::new("gsettings").args(args).output().ok()?;
+        fn gsettings_get(bin: &PathBuf, args: &[&str]) -> Option<String> {
+            let output = Command::new(bin).args(args).output().ok()?;
             if !output.status.success() {
                 return None;
             }
             Some(String::from_utf8(output.stdout).ok()?.trim().to_string())
+        }
+
+        fn kde_write(bin: &PathBuf, key: &str, value: &str) -> Result<(), String> {
+            let status = Command::new(bin)
+                .args([
+                    "--file",
+                    "kioslaverc",
+                    "--group",
+                    "Proxy Settings",
+                    "--key",
+                    key,
+                    value,
+                ])
+                .status()
+                .map_err(|_| "系统代理没有打开".to_string())?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err("系统代理没有打开".to_string())
+            }
+        }
+
+        fn kde_read(bin: &PathBuf, key: &str) -> Option<String> {
+            let output = Command::new(bin)
+                .args([
+                    "--file",
+                    "kioslaverc",
+                    "--group",
+                    "Proxy Settings",
+                    "--key",
+                    key,
+                ])
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            Some(String::from_utf8(output.stdout).ok()?.trim().to_string())
+        }
+
+        fn notify_kde_kio() {
+            if let Some(dbus_send) = find_executable(&["dbus-send"]) {
+                let _ = Command::new(dbus_send)
+                    .args([
+                        "--type=signal",
+                        "/KIO/Scheduler",
+                        "org.kde.KIO.Scheduler.reparseSlaveConfiguration",
+                        "string:",
+                    ])
+                    .status();
+                return;
+            }
+            if let Some(qdbus) = find_executable(&["qdbus6", "qdbus-qt6", "qdbus"]) {
+                let _ = Command::new(qdbus)
+                    .args([
+                        "org.kde.kded6",
+                        "/KIO/Scheduler",
+                        "org.kde.KIO.Scheduler.reparseSlaveConfiguration",
+                        "",
+                    ])
+                    .status();
+            }
+        }
+
+        fn kde_set(
+            write: &PathBuf,
+            endpoint: &ProxyEndpoint,
+            settings: &SystemProxySettings,
+        ) -> Result<(), String> {
+            if settings.mode == "pac" {
+                let pac_url = ensure_pac_server(&endpoint.host, endpoint.port, &settings.pac_script)?;
+                kde_write(write, "ProxyType", "2")?;
+                kde_write(write, "Proxy Config Script", &pac_url)?;
+                notify_kde_kio();
+                return Ok(());
+            }
+            let http = format_kde_proxy_url("http", endpoint);
+            let socks = format_kde_proxy_url("socks", endpoint);
+            let bypass: Vec<&str> = settings
+                .bypass
+                .iter()
+                .map(String::as_str)
+                .filter(|item| *item != "<local>")
+                .collect();
+            kde_write(write, "ProxyType", "1")?;
+            kde_write(write, "httpProxy", &http)?;
+            kde_write(write, "httpsProxy", &http)?;
+            let _ = kde_write(write, "socksProxy", &socks);
+            let _ = kde_write(write, "NoProxyFor", &bypass.join(","));
+            let _ = kde_write(write, "ReversedException", "false");
+            notify_kde_kio();
+            Ok(())
+        }
+
+        fn kde_clear_if_matches(
+            write: &PathBuf,
+            read: &PathBuf,
+            endpoint: &ProxyEndpoint,
+        ) -> Result<(), String> {
+            let proxy_type = kde_read(read, "ProxyType");
+            let mut changed = false;
+            if proxy_type.as_deref() == Some("1") {
+                let http = kde_read(read, "httpProxy");
+                let https = kde_read(read, "httpsProxy");
+                let socks = kde_read(read, "socksProxy");
+                let http_ours = http.as_deref().and_then(parse_kde_proxy_endpoint).as_ref()
+                    == Some(endpoint);
+                let https_ours = https.as_deref().and_then(parse_kde_proxy_endpoint).as_ref()
+                    == Some(endpoint);
+                let socks_ours = socks.as_deref().and_then(parse_kde_proxy_endpoint).as_ref()
+                    == Some(endpoint);
+                if http_ours {
+                    kde_write(write, "httpProxy", "")?;
+                    changed = true;
+                }
+                if https_ours {
+                    kde_write(write, "httpsProxy", "")?;
+                    changed = true;
+                }
+                if socks_ours {
+                    let _ = kde_write(write, "socksProxy", "");
+                    changed = true;
+                }
+                let http_left_other = !http_ours
+                    && http.as_deref().and_then(parse_kde_proxy_endpoint).is_some();
+                let https_left_other = !https_ours
+                    && https.as_deref().and_then(parse_kde_proxy_endpoint).is_some();
+                if changed && !http_left_other && !https_left_other {
+                    kde_write(write, "ProxyType", "0")?;
+                }
+            } else if proxy_type.as_deref() == Some("2")
+                && kde_read(read, "Proxy Config Script")
+                    .is_some_and(|url| is_billow_pac_url(&url))
+            {
+                let _ = kde_write(write, "Proxy Config Script", "");
+                kde_write(write, "ProxyType", "0")?;
+                changed = true;
+            }
+            if changed {
+                notify_kde_kio();
+            }
+            Ok(())
+        }
+
+        fn kde_matches(
+            read: &PathBuf,
+            endpoint: &ProxyEndpoint,
+            settings: &SystemProxySettings,
+        ) -> bool {
+            let proxy_type = kde_read(read, "ProxyType");
+            let http = kde_read(read, "httpProxy");
+            let https = kde_read(read, "httpsProxy");
+            let pac = kde_read(read, "Proxy Config Script");
+            kde_proxy_matches(
+                proxy_type.as_deref(),
+                http.as_deref(),
+                https.as_deref(),
+                pac.as_deref(),
+                endpoint,
+                settings,
+            )
         }
     }
 }
@@ -3832,6 +4684,14 @@ mod tests {
             }
             self.inner.clear_if_pointing_at(endpoint)
         }
+
+        fn matches(
+            &self,
+            endpoint: &ProxyEndpoint,
+            settings: &SystemProxySettings,
+        ) -> Result<bool, String> {
+            self.inner.matches(endpoint, settings)
+        }
     }
 
     #[test]
@@ -4250,12 +5110,19 @@ mod tests {
             mode: "PAC".to_string(),
             pac_script: String::new(),
             bypass: vec![" localhost ".to_string(), "127.*".to_string(), "localhost".to_string(), "bad;item".to_string()],
+            guard: true,
         }
         .normalized();
         assert_eq!(settings.host, "");
         assert_eq!(settings.effective_host(), "127.0.0.1");
         assert_eq!(settings.mode, "pac");
+        assert!(settings.guard);
         assert_eq!(settings.bypass, vec!["localhost", "127.*", "baditem"]);
+
+        // Legacy settings JSON without `guard` defaults cleanly to false.
+        let legacy: SystemProxySettings = serde_json::from_str(r#"{"mode":"manual"}"#).unwrap();
+        assert!(!legacy.guard);
+        assert!(!SystemProxySettings::default().guard);
 
         let url = ensure_pac_server("127.0.0.1", 7891, &settings.pac_script).unwrap();
         assert!(is_billow_pac_url(&url));
@@ -4467,5 +5334,189 @@ mod tests {
         assert_eq!(failed.state, LinkState::Disconnected);
         assert_eq!(failed.reason.as_deref(), Some(VPN_DENIED));
         assert!(failed.upload.is_none() && failed.download.is_none(), "未连接 shows no speed");
+    }
+
+    #[test]
+    fn system_proxy_matches_verifies_memory_windows_gnome_and_kde() {
+        let ep = ProxyEndpoint {
+            host: "127.0.0.1".to_string(),
+            port: 7890,
+        };
+        let other = ProxyEndpoint {
+            host: "127.0.0.1".to_string(),
+            port: 9999,
+        };
+        let manual = SystemProxySettings::default();
+        let pac = SystemProxySettings {
+            mode: "pac".to_string(),
+            ..SystemProxySettings::default()
+        };
+
+        // MemoryProxy matches when pointing at endpoint and fails when overwritten.
+        let mut mem = MemoryProxy::default();
+        assert!(!mem.matches(&ep, &manual).unwrap());
+        mem.configure(&manual);
+        mem.set_http_https(&ep).unwrap();
+        assert!(mem.matches(&ep, &manual).unwrap());
+        assert!(!mem.matches(&other, &manual).unwrap());
+        mem.https = Some(other.clone());
+        assert!(!mem.matches(&ep, &manual).unwrap());
+
+        // Windows registry verifier (manual & PAC).
+        assert!(windows_proxy_matches(Some("0x1"), Some("127.0.0.1:7890"), None, &ep, &manual));
+        assert!(!windows_proxy_matches(Some("0x0"), Some("127.0.0.1:7890"), None, &ep, &manual));
+        assert!(!windows_proxy_matches(Some("0x1"), Some("127.0.0.1:9999"), None, &ep, &manual));
+        assert!(windows_proxy_matches(
+            Some("0x0"),
+            None,
+            Some("http://127.0.0.1:45678/billow.pac"),
+            &ep,
+            &pac
+        ));
+        assert!(!windows_proxy_matches(
+            Some("0x1"),
+            Some("127.0.0.1:7890"),
+            Some("http://127.0.0.1:45678/billow.pac"),
+            &ep,
+            &pac
+        ));
+
+        // GNOME gsettings verifier (manual & PAC).
+        assert!(gnome_proxy_matches(
+            Some("'manual'"),
+            Some("'127.0.0.1'"),
+            Some("7890"),
+            Some("'127.0.0.1'"),
+            Some("7890"),
+            None,
+            &ep,
+            &manual
+        ));
+        assert!(!gnome_proxy_matches(
+            Some("'none'"),
+            Some("'127.0.0.1'"),
+            Some("7890"),
+            Some("'127.0.0.1'"),
+            Some("7890"),
+            None,
+            &ep,
+            &manual
+        ));
+        assert!(gnome_proxy_matches(
+            Some("'auto'"),
+            None,
+            None,
+            None,
+            None,
+            Some("'http://127.0.0.1:41234/billow.pac'"),
+            &ep,
+            &pac
+        ));
+
+        // KDE kioslaverc verifier (Plasma 5 space format & Plasma 6 colon format, manual & PAC).
+        assert_eq!(
+            parse_kde_proxy_endpoint("http://127.0.0.1:7890"),
+            Some(ep.clone())
+        );
+        assert_eq!(
+            parse_kde_proxy_endpoint("http://127.0.0.1 7890"),
+            Some(ep.clone())
+        );
+        assert_eq!(
+            parse_kde_proxy_endpoint("socks://[::1]:7890"),
+            Some(ProxyEndpoint {
+                host: "::1".to_string(),
+                port: 7890
+            })
+        );
+        assert_eq!(format_kde_proxy_url("http", &ep), "http://127.0.0.1:7890");
+        assert!(kde_proxy_matches(
+            Some("1"),
+            Some("http://127.0.0.1:7890"),
+            Some("http://127.0.0.1 7890"),
+            None,
+            &ep,
+            &manual
+        ));
+        assert!(!kde_proxy_matches(
+            Some("0"),
+            Some("http://127.0.0.1:7890"),
+            Some("http://127.0.0.1:7890"),
+            None,
+            &ep,
+            &manual
+        ));
+        assert!(kde_proxy_matches(
+            Some("2"),
+            None,
+            None,
+            Some("http://127.0.0.1:41234/billow.pac"),
+            &ep,
+            &pac
+        ));
+    }
+
+    #[test]
+    fn linux_desktop_detection_identifies_kde_gnome_and_unknown() {
+        assert_eq!(
+            detect_linux_desktop_from(Some("KDE"), None, None),
+            LinuxDesktop::Kde
+        );
+        assert_eq!(
+            detect_linux_desktop_from(Some("ubuntu:GNOME"), None, None),
+            LinuxDesktop::Gnome
+        );
+        assert_eq!(
+            detect_linux_desktop_from(None, Some("plasma"), None),
+            LinuxDesktop::Kde
+        );
+        assert_eq!(
+            detect_linux_desktop_from(None, None, Some("true")),
+            LinuxDesktop::Kde
+        );
+        assert_eq!(
+            detect_linux_desktop_from(Some("sway"), Some("wayland"), None),
+            LinuxDesktop::Unknown
+        );
+    }
+
+    #[test]
+    fn linux_tun_getcap_parser_and_sudo_command_builder_handle_all_formats() {
+        // Modern libcap format
+        assert!(parse_getcap_has_tun_caps(
+            "/home/user/.local/share/billow/mihomo cap_net_bind_service,cap_net_admin=ep\n"
+        ));
+        // Older libcap format
+        assert!(parse_getcap_has_tun_caps(
+            "/usr/local/bin/billow core = cap_net_admin,cap_net_bind_service+eip\n"
+        ));
+        // Split clauses
+        assert!(parse_getcap_has_tun_caps(
+            "/opt/billow/core cap_net_admin=ep cap_net_bind_service=eip\n"
+        ));
+        // Missing one capability or missing effective bit
+        assert!(!parse_getcap_has_tun_caps("/opt/billow/core cap_net_admin=ep\n"));
+        assert!(!parse_getcap_has_tun_caps(
+            "/opt/billow/core cap_net_admin,cap_net_bind_service=p\n"
+        ));
+        assert!(!parse_getcap_has_tun_caps(
+            "/opt/billow/core cap_net_admin,cap_net_bind_service=ep-e\n"
+        ));
+        assert!(!parse_getcap_has_tun_caps(""));
+
+        let cmd = build_linux_setcap_command(Path::new("/home/a'b/billow kernel")).unwrap();
+        assert_eq!(
+            cmd,
+            "sudo setcap cap_net_admin,cap_net_bind_service=+ep '/home/a'\\''b/billow kernel'"
+        );
+        assert!(build_linux_setcap_command(Path::new("")).is_err());
+        assert!(build_linux_setcap_command(Path::new("/bad\npath")).is_err());
+
+        let status = linux_tun_status(Some(Path::new("/nonexistent/billow-core")));
+        assert_eq!(status.supported, cfg!(all(target_os = "linux", not(target_os = "android"))));
+        assert!(!status.ready);
+        if status.supported {
+            assert!(status.sudo_command.as_deref().is_some_and(|c| c.contains("setcap")));
+        }
     }
 }
