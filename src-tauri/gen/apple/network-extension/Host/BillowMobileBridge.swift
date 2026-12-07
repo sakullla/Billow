@@ -6,6 +6,7 @@ import Carbon
 import ServiceManagement
 #endif
 #if os(iOS)
+import AVFoundation
 import UIKit
 import WebKit
 
@@ -45,6 +46,7 @@ private final class BillowIOSWebShell: NSObject, WKScriptMessageHandler, UIGestu
     private var followSystem = false
     private var backdropColor: UIColor?
     private var backThresholdCrossed = false
+    private var qrScanInProgress = false
 
     private lazy var selectionFeedback = UISelectionFeedbackGenerator()
     private lazy var notificationFeedback = UINotificationFeedbackGenerator()
@@ -220,6 +222,9 @@ private final class BillowIOSWebShell: NSObject, WKScriptMessageHandler, UIGestu
         case "requestInsets":
             pushInsets(force: true)
 
+        case "scanQr":
+            startQrScan()
+
         default:
             break
         }
@@ -353,6 +358,490 @@ private final class BillowIOSWebShell: NSObject, WKScriptMessageHandler, UIGestu
         let g = CGFloat((value >> 8) & 0xff) / 255.0
         let b = CGFloat(value & 0xff) / 255.0
         return UIColor(red: r, green: g, blue: b, alpha: 1.0)
+    }
+
+    // MARK: - Native QR Scanner (host app only; zero Packet Tunnel delta)
+
+    private func startQrScan() {
+        guard !qrScanInProgress else { return }
+        guard AVCaptureDevice.default(for: .video) != nil else {
+            pushQrResult(ok: false, status: "unavailable", error: "No camera available")
+            return
+        }
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            qrScanInProgress = true
+            presentQrScanner()
+        case .notDetermined:
+            qrScanInProgress = true
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if granted {
+                        self.presentQrScanner()
+                    } else {
+                        self.qrScanInProgress = false
+                        self.pushQrResult(ok: false, status: "denied")
+                    }
+                }
+            }
+        case .denied, .restricted:
+            pushQrResult(ok: false, status: "denied")
+        @unknown default:
+            pushQrResult(ok: false, status: "denied")
+        }
+    }
+
+    private func presentQrScanner() {
+        guard let presenter = topViewController() else {
+            qrScanInProgress = false
+            pushQrResult(ok: false, status: "unavailable", error: "Unable to present camera scanner")
+            return
+        }
+        let scanner = BillowQRScannerViewController { [weak self] outcome in
+            guard let self else { return }
+            self.qrScanInProgress = false
+            switch outcome {
+            case .ok(let text):
+                self.pushQrResult(ok: true, status: "ok", text: text)
+            case .cancelled:
+                self.pushQrResult(ok: false, status: "cancelled")
+            case .unavailable(let message):
+                self.pushQrResult(ok: false, status: "unavailable", error: message)
+            }
+        }
+        scanner.modalPresentationStyle = .fullScreen
+        presenter.present(scanner, animated: true)
+    }
+
+    private func topViewController() -> UIViewController? {
+        let root: UIViewController? = webView?.window?.rootViewController ?? {
+            for scene in UIApplication.shared.connectedScenes {
+                guard let windowScene = scene as? UIWindowScene else { continue }
+                if let keyRoot = windowScene.keyWindow?.rootViewController {
+                    return keyRoot
+                }
+            }
+            return nil
+        }()
+        var top = root
+        while let presented = top?.presentedViewController {
+            top = presented
+        }
+        return top
+    }
+
+    private func pushQrResult(ok: Bool, status: String, text: String? = nil, error: String? = nil) {
+        guard let view = webView else { return }
+        var object: [String: Any] = [
+            "ok": ok,
+            "status": status,
+        ]
+        if let text {
+            object["text"] = text
+        }
+        if let error, !error.isEmpty {
+            object["error"] = error
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: object),
+              var json = String(data: data, encoding: .utf8) else {
+            return
+        }
+        json = json
+            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+        view.evaluateJavaScript("window.__billowQrCallback&&window.__billowQrCallback(\(json))", completionHandler: nil)
+    }
+}
+
+private enum BillowQRScanOutcome {
+    case ok(String)
+    case cancelled
+    case unavailable(String)
+}
+
+private final class BillowQRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+    private let onComplete: (BillowQRScanOutcome) -> Void
+    private let sessionQueue = DispatchQueue(label: "app.billow.client.qr.session")
+    private var captureSession: AVCaptureSession?
+    private var captureDevice: AVCaptureDevice?
+    private var previewLayer: AVCaptureVideoPreviewLayer?
+    private var pendingFailure: String?
+    private var completed = false
+    private var torchOn = false
+
+    private let overlayLayer = CAShapeLayer()
+    private let cornerLayer = CAShapeLayer()
+    private let closeButton = UIButton(type: .system)
+    private let torchButton = UIButton(type: .system)
+    private let hintLabel = UILabel()
+    private let feedback = UINotificationFeedbackGenerator()
+
+    private static var isChinese: Bool {
+        Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") == true
+    }
+
+    init(onComplete: @escaping (BillowQRScanOutcome) -> Void) {
+        self.onComplete = onComplete
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var preferredStatusBarStyle: UIStatusBarStyle {
+        .lightContent
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        configureCaptureSession()
+        configureOverlayUI()
+
+        let center = NotificationCenter.default
+        center.addObserver(self,
+                           selector: #selector(handleDidEnterBackground),
+                           name: UIApplication.didEnterBackgroundNotification,
+                           object: nil)
+        center.addObserver(self,
+                           selector: #selector(handleWillEnterForeground),
+                           name: UIApplication.willEnterForegroundNotification,
+                           object: nil)
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        feedback.prepare()
+        guard pendingFailure == nil, !completed, let session = captureSession else { return }
+        sessionQueue.async {
+            if !session.isRunning {
+                session.startRunning()
+            }
+        }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        if let failure = pendingFailure {
+            finish(.unavailable(failure))
+        }
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        stopAndReleaseSession()
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if isBeingDismissed && !completed {
+            completed = true
+            onComplete(.cancelled)
+        }
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        if let session = captureSession {
+            sessionQueue.async {
+                if session.isRunning {
+                    session.stopRunning()
+                }
+            }
+        }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        previewLayer?.frame = view.bounds
+        updateVideoOrientation()
+        updateOverlayPaths()
+    }
+
+    private func configureCaptureSession() {
+        guard let device = AVCaptureDevice.default(for: .video) else {
+            pendingFailure = "No camera available"
+            return
+        }
+        let session = AVCaptureSession()
+        if session.canSetSessionPreset(.hd1280x720) {
+            session.sessionPreset = .hd1280x720
+        }
+        guard let input = try? AVCaptureDeviceInput(device: device),
+              session.canAddInput(input) else {
+            pendingFailure = "Unable to access camera"
+            return
+        }
+        session.addInput(input)
+
+        let output = AVCaptureMetadataOutput()
+        guard session.canAddOutput(output) else {
+            pendingFailure = "Unable to configure QR scanner"
+            return
+        }
+        session.addOutput(output)
+        output.setMetadataObjectsDelegate(self, queue: DispatchQueue.main)
+        guard output.availableMetadataObjectTypes.contains(.qr) else {
+            pendingFailure = "QR scanning unsupported"
+            return
+        }
+        output.metadataObjectTypes = [.qr]
+
+        captureDevice = device
+        captureSession = session
+
+        let preview = AVCaptureVideoPreviewLayer(session: session)
+        preview.videoGravity = .resizeAspectFill
+        preview.frame = view.bounds
+        view.layer.addSublayer(preview)
+        previewLayer = preview
+    }
+
+    private func configureOverlayUI() {
+        overlayLayer.fillRule = .evenOdd
+        overlayLayer.fillColor = UIColor.black.withAlphaComponent(0.54).cgColor
+        view.layer.addSublayer(overlayLayer)
+
+        cornerLayer.strokeColor = UIColor.white.cgColor
+        cornerLayer.fillColor = UIColor.clear.cgColor
+        cornerLayer.lineWidth = 3
+        cornerLayer.lineCap = .round
+        cornerLayer.lineJoin = .round
+        view.layer.addSublayer(cornerLayer)
+
+        let zh = Self.isChinese
+        styleActionPill(closeButton, title: zh ? "取消" : "Cancel")
+        closeButton.addTarget(self, action: #selector(handleCloseTap), for: .touchUpInside)
+        view.addSubview(closeButton)
+
+        NSLayoutConstraint.activate([
+            closeButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
+            closeButton.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+        ])
+
+        if captureDevice?.hasTorch == true {
+            styleActionPill(torchButton, title: zh ? "手电筒" : "Flash")
+            torchButton.addTarget(self, action: #selector(handleTorchTap), for: .touchUpInside)
+            view.addSubview(torchButton)
+            NSLayoutConstraint.activate([
+                torchButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
+                torchButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            ])
+        }
+
+        let hintPill = UIView()
+        hintPill.translatesAutoresizingMaskIntoConstraints = false
+        hintPill.backgroundColor = UIColor.black.withAlphaComponent(0.45)
+        hintPill.layer.cornerRadius = 17
+        hintPill.clipsToBounds = true
+
+        hintLabel.translatesAutoresizingMaskIntoConstraints = false
+        hintLabel.text = zh ? "将二维码置于框内自动扫描" : "Align QR code within frame"
+        hintLabel.textColor = .white
+        hintLabel.font = .systemFont(ofSize: 14, weight: .medium)
+        hintLabel.textAlignment = .center
+        hintPill.addSubview(hintLabel)
+        view.addSubview(hintPill)
+
+        NSLayoutConstraint.activate([
+            hintLabel.topAnchor.constraint(equalTo: hintPill.topAnchor, constant: 8),
+            hintLabel.bottomAnchor.constraint(equalTo: hintPill.bottomAnchor, constant: -8),
+            hintLabel.leadingAnchor.constraint(equalTo: hintPill.leadingAnchor, constant: 18),
+            hintLabel.trailingAnchor.constraint(equalTo: hintPill.trailingAnchor, constant: -18),
+            hintPill.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -44),
+            hintPill.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+        ])
+    }
+
+    private func styleActionPill(_ button: UIButton, title: String) {
+        button.translatesAutoresizingMaskIntoConstraints = false
+        var config = UIButton.Configuration.plain()
+        config.title = title
+        config.baseForegroundColor = .white
+        config.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16)
+        config.background.backgroundColor = UIColor.black.withAlphaComponent(0.48)
+        config.background.cornerRadius = 18
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = .systemFont(ofSize: 15, weight: .medium)
+            return out
+        }
+        button.configuration = config
+    }
+
+    private func updateTorchButtonTitle() {
+        let title: String
+        if Self.isChinese {
+            title = torchOn ? "关闭手电筒" : "手电筒"
+        } else {
+            title = torchOn ? "Flash On" : "Flash"
+        }
+        if var config = torchButton.configuration {
+            config.title = title
+            torchButton.configuration = config
+        } else {
+            torchButton.setTitle(title, for: .normal)
+        }
+    }
+
+    private func updateOverlayPaths() {
+        let bounds = view.bounds
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let boxSize = min(min(bounds.width, bounds.height) * 0.68, 280)
+        let box = CGRect(
+            x: (bounds.width - boxSize) * 0.5,
+            y: (bounds.height - boxSize) * 0.5,
+            width: boxSize,
+            height: boxSize
+        )
+
+        let maskPath = UIBezierPath(rect: bounds)
+        maskPath.append(UIBezierPath(roundedRect: box, cornerRadius: 12))
+        overlayLayer.frame = bounds
+        overlayLayer.path = maskPath.cgPath
+
+        let corner: CGFloat = 24
+        let brackets = UIBezierPath()
+        // Top-left
+        brackets.move(to: CGPoint(x: box.minX, y: box.minY + corner))
+        brackets.addLine(to: CGPoint(x: box.minX, y: box.minY))
+        brackets.addLine(to: CGPoint(x: box.minX + corner, y: box.minY))
+        // Top-right
+        brackets.move(to: CGPoint(x: box.maxX - corner, y: box.minY))
+        brackets.addLine(to: CGPoint(x: box.maxX, y: box.minY))
+        brackets.addLine(to: CGPoint(x: box.maxX, y: box.minY + corner))
+        // Bottom-left
+        brackets.move(to: CGPoint(x: box.minX, y: box.maxY - corner))
+        brackets.addLine(to: CGPoint(x: box.minX, y: box.maxY))
+        brackets.addLine(to: CGPoint(x: box.minX + corner, y: box.maxY))
+        // Bottom-right
+        brackets.move(to: CGPoint(x: box.maxX - corner, y: box.maxY))
+        brackets.addLine(to: CGPoint(x: box.maxX, y: box.maxY))
+        brackets.addLine(to: CGPoint(x: box.maxX, y: box.maxY - corner))
+        cornerLayer.frame = bounds
+        cornerLayer.path = brackets.cgPath
+    }
+
+    private func updateVideoOrientation() {
+        guard let connection = previewLayer?.connection,
+              let orientation = view.window?.windowScene?.interfaceOrientation else {
+            return
+        }
+        if #available(iOS 17.0, *) {
+            let angle: CGFloat
+            switch orientation {
+            case .portraitUpsideDown: angle = 270
+            case .landscapeLeft: angle = 180
+            case .landscapeRight: angle = 0
+            default: angle = 90
+            }
+            if connection.isVideoRotationAngleSupported(angle) {
+                connection.videoRotationAngle = angle
+            }
+        } else if connection.isVideoOrientationSupported {
+            switch orientation {
+            case .portraitUpsideDown: connection.videoOrientation = .portraitUpsideDown
+            case .landscapeLeft: connection.videoOrientation = .landscapeLeft
+            case .landscapeRight: connection.videoOrientation = .landscapeRight
+            default: connection.videoOrientation = .portrait
+            }
+        }
+    }
+
+    @objc private func handleCloseTap() {
+        finish(.cancelled)
+    }
+
+    @objc private func handleTorchTap() {
+        setTorch(!torchOn)
+    }
+
+    @objc private func handleDidEnterBackground() {
+        setTorch(false)
+        guard let session = captureSession else { return }
+        sessionQueue.async {
+            if session.isRunning {
+                session.stopRunning()
+            }
+        }
+    }
+
+    @objc private func handleWillEnterForeground() {
+        guard !completed, pendingFailure == nil, let session = captureSession else { return }
+        sessionQueue.async {
+            if !session.isRunning {
+                session.startRunning()
+            }
+        }
+    }
+
+    private func setTorch(_ on: Bool) {
+        guard let device = captureDevice, device.hasTorch else { return }
+        do {
+            try device.lockForConfiguration()
+            device.torchMode = on ? .on : .off
+            device.unlockForConfiguration()
+            torchOn = on
+            updateTorchButtonTitle()
+        } catch {
+            // Ignore torch hardware errors.
+        }
+    }
+
+    func metadataOutput(_ output: AVCaptureMetadataOutput,
+                        didOutput metadataObjects: [AVMetadataObject],
+                        from connection: AVCaptureConnection) {
+        guard !completed else { return }
+        for object in metadataObjects {
+            guard let readable = object as? AVMetadataMachineReadableCodeObject,
+                  readable.type == .qr,
+                  let text = readable.stringValue,
+                  !text.isEmpty else {
+                continue
+            }
+            feedback.notificationOccurred(.success)
+            finish(.ok(text))
+            return
+        }
+    }
+
+    private func stopAndReleaseSession() {
+        let session = captureSession
+        captureSession = nil
+        captureDevice = nil
+        previewLayer?.session = nil
+        if let session {
+            sessionQueue.async {
+                if session.isRunning {
+                    session.stopRunning()
+                }
+                session.beginConfiguration()
+                for input in session.inputs {
+                    session.removeInput(input)
+                }
+                for output in session.outputs {
+                    session.removeOutput(output)
+                }
+                session.commitConfiguration()
+            }
+        }
+    }
+
+    private func finish(_ outcome: BillowQRScanOutcome) {
+        guard !completed else { return }
+        completed = true
+        setTorch(false)
+        stopAndReleaseSession()
+        if presentingViewController != nil {
+            dismiss(animated: true) { [onComplete] in
+                onComplete(outcome)
+            }
+        } else {
+            onComplete(outcome)
+        }
     }
 }
 

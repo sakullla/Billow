@@ -74,6 +74,7 @@ targets:
             CFBundleURLName: app.billow.client.billow
             CFBundleURLSchemes:
               - billow
+              - clash
         CFBundleDocumentTypes:
           - CFBundleTypeName: YAML Configuration
             CFBundleTypeRole: Viewer
@@ -98,6 +99,7 @@ targets:
         # networking enabled for the host and both extensions.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+        NSCameraUsageDescription: Billow uses the camera to scan subscription and node QR codes.
     entitlements:
       path: billow_iOS/billow_iOS.entitlements
       # xcodegen writes this file from here on every generate.
@@ -133,6 +135,7 @@ targets:
         codeSign: true
       - framework: libapp.a
         embed: false
+      - sdk: AVFoundation.framework
       - sdk: CoreGraphics.framework
       - sdk: Metal.framework
       - sdk: MetalKit.framework

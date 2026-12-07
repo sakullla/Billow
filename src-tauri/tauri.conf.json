@@ -30,13 +30,15 @@
     "deep-link": {
       "desktop": {
         "schemes": [
-          "billow"
+          "billow",
+          "clash"
         ]
       },
       "mobile": [
         {
           "scheme": [
-            "billow"
+            "billow",
+            "clash"
           ],
           "host": "install-config"
         }

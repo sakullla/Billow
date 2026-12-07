@@ -11,9 +11,11 @@ import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import org.json.JSONObject
 
 class MainActivity : TauriActivity() {
     /** Latest insets in CSS pixels; read by the page on load and pushed on every change. */
@@ -27,6 +29,18 @@ class MainActivity : TauriActivity() {
     private val tapRetry = Runnable { runPendingTap() }
     /** Last OS night mode pushed to the page; uiMode changes keep this activity alive. */
     private var lastSystemDark: Boolean? = null
+    /** Guards against overlapping native QR scanner launches. */
+    @Volatile private var qrScanPending = false
+    private val cameraPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (!qrScanPending) return@registerForActivityResult
+            if (granted) {
+                launchQrScannerActivity()
+            } else {
+                qrScanPending = false
+                pushQrResult(ok = false, status = QrScannerActivity.STATUS_DENIED)
+            }
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         pendingTap = takeTap(intent)
@@ -94,11 +108,13 @@ class MainActivity : TauriActivity() {
 
     override fun onDestroy() {
         pendingTap = false
+        qrScanPending = false
         window.decorView.removeCallbacks(tapRetry)
         insetsTarget?.let { ViewCompat.setOnApplyWindowInsetsListener(it, null) }
         insetsTarget = null
         webView?.removeJavascriptInterface("BillowInsets")
         webView?.removeJavascriptInterface("BillowApps")
+        webView?.removeJavascriptInterface("BillowQr")
         webView = null
         super.onDestroy()
     }
@@ -141,6 +157,7 @@ class MainActivity : TauriActivity() {
         webView.settings.builtInZoomControls = false
         webView.addJavascriptInterface(InsetsBridge(), "BillowInsets")
         webView.addJavascriptInterface(AppIconBridge(), "BillowApps")
+        webView.addJavascriptInterface(QrBridge(), "BillowQr")
         // Edge-to-edge windows no longer resize for the keyboard, and some WebView
         // builds report env(safe-area-inset-*) as 0. Measure the insets here, hand
         // them to CSS, and shrink the WebView by the IME height so the page layout
@@ -229,9 +246,96 @@ class MainActivity : TauriActivity() {
         }
     }
 
+    /** Native camera QR scanner bridge backed by QrScannerActivity. */
+    private inner class QrBridge {
+        @JavascriptInterface
+        fun isAvailable(): Boolean =
+            packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
+
+        @JavascriptInterface
+        fun scan() {
+            runOnUiThread { startQrScan() }
+        }
+    }
+
+    private fun startQrScan() {
+        if (isFinishing || isDestroyed || qrScanPending) return
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
+            pushQrResult(
+                ok = false,
+                status = QrScannerActivity.STATUS_UNAVAILABLE,
+                error = "No camera available",
+            )
+            return
+        }
+        qrScanPending = true
+        if (checkSelfPermission(android.Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            launchQrScannerActivity()
+        } else {
+            cameraPermissionLauncher.launch(android.Manifest.permission.CAMERA)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun launchQrScannerActivity() {
+        if (isFinishing || isDestroyed) {
+            qrScanPending = false
+            return
+        }
+        try {
+            startActivityForResult(Intent(this, QrScannerActivity::class.java), REQUEST_QR_SCAN)
+        } catch (e: Exception) {
+            qrScanPending = false
+            pushQrResult(
+                ok = false,
+                status = QrScannerActivity.STATUS_ERROR,
+                error = e.message ?: "Failed to open QR scanner",
+            )
+        }
+    }
+
+    private fun handleQrActivityResult(resultCode: Int, data: Intent?) {
+        qrScanPending = false
+        val status = data?.getStringExtra(QrScannerActivity.EXTRA_STATUS)
+        val text = data?.getStringExtra(QrScannerActivity.EXTRA_TEXT)
+        val error = data?.getStringExtra(QrScannerActivity.EXTRA_ERROR)
+        when {
+            resultCode == RESULT_OK && !text.isNullOrEmpty() ->
+                pushQrResult(ok = true, status = QrScannerActivity.STATUS_OK, text = text)
+            status == QrScannerActivity.STATUS_DENIED ->
+                pushQrResult(ok = false, status = QrScannerActivity.STATUS_DENIED, error = error)
+            status == QrScannerActivity.STATUS_UNAVAILABLE ->
+                pushQrResult(ok = false, status = QrScannerActivity.STATUS_UNAVAILABLE, error = error)
+            status == QrScannerActivity.STATUS_ERROR ->
+                pushQrResult(ok = false, status = QrScannerActivity.STATUS_ERROR, error = error)
+            else ->
+                pushQrResult(ok = false, status = QrScannerActivity.STATUS_CANCELLED)
+        }
+    }
+
+    private fun pushQrResult(ok: Boolean, status: String, text: String? = null, error: String? = null) {
+        val view = webView ?: return
+        val payload = JSONObject().apply {
+            put("ok", ok)
+            put("status", status)
+            if (text != null) put("text", text)
+            if (!error.isNullOrEmpty()) put("error", error)
+        }.toString()
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        val script = "window.__billowQrCallback&&window.__billowQrCallback($payload)"
+        view.post {
+            if (view === webView) view.evaluateJavascript(script, null)
+        }
+    }
+
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (requestCode == BillowVpnBridge.REQUEST_CONSENT) {
             BillowVpnBridge.onActivityResult(resultCode)
+            return
+        }
+        if (requestCode == REQUEST_QR_SCAN) {
+            handleQrActivityResult(resultCode, data)
             return
         }
         super.onActivityResult(requestCode, resultCode, data)
@@ -242,5 +346,6 @@ class MainActivity : TauriActivity() {
         const val TAP_ATTEMPTS = 40
         const val TAP_RETRY_MS = 250L
         const val REQUEST_NOTIFICATIONS = 45
+        const val REQUEST_QR_SCAN = 46
     }
 }
