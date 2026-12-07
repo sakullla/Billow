@@ -2854,6 +2854,63 @@ fn clear_traffic_history(app: AppHandle) {
     store.lock().history.clear();
 }
 
+const MAX_TRAFFIC_EXPORT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TRAFFIC_EXPORT_NAME_LEN: usize = 128;
+
+fn validate_traffic_export_filename(filename: &str) -> Result<&str, String> {
+    let name = filename.trim();
+    if name.len() > MAX_TRAFFIC_EXPORT_NAME_LEN
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.contains('\0')
+    {
+        return Err("导出文件名无效".to_string());
+    }
+    let Some(rest) = name.strip_prefix("billow-traffic-") else {
+        return Err("导出文件名无效".to_string());
+    };
+    let stem = rest
+        .strip_suffix(".csv")
+        .or_else(|| rest.strip_suffix(".json"))
+        .ok_or_else(|| "导出文件名无效".to_string())?;
+    if stem.is_empty()
+        || !stem
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err("导出文件名无效".to_string());
+    }
+    Ok(name)
+}
+
+fn write_traffic_stats_export(
+    directory: &std::path::Path,
+    filename: &str,
+    content: &str,
+) -> Result<std::path::PathBuf, String> {
+    let safe_name = validate_traffic_export_filename(filename)?;
+    if content.len() > MAX_TRAFFIC_EXPORT_BYTES {
+        return Err("导出内容过大".to_string());
+    }
+    std::fs::create_dir_all(directory).map_err(|_| "流量统计没有导出".to_string())?;
+    let path = directory.join(safe_name);
+    std::fs::write(&path, content).map_err(|_| "流量统计没有导出".to_string())?;
+    Ok(path)
+}
+
+/// Writes exported CSV/JSON traffic stats to Downloads (desktop) or Documents (mobile).
+#[tauri::command(async)]
+fn export_traffic_stats(
+    app: AppHandle,
+    filename: String,
+    content: String,
+) -> Result<String, String> {
+    let directory = export_directory(&app).map_err(|_| "流量统计没有导出".to_string())?;
+    write_traffic_stats_export(&directory, &filename, &content)
+        .map(|path| path.display().to_string())
+}
+
 fn with_session_raw<T>(app: &AppHandle, change: impl FnOnce(&mut ProfileSession) -> T) -> T {
     let (mihomo, rust) = engine_paths(app);
     let store = app.state::<ProfileStore>();
@@ -4847,6 +4904,7 @@ pub fn run() {
             traffic_history,
             set_traffic_history,
             clear_traffic_history,
+            export_traffic_stats,
             sync_tray,
             hotkey_settings,
             set_hotkey,
@@ -5371,5 +5429,66 @@ mod tests {
         // After >= 3s stable -> fires once and updates baseline.
         assert!(debouncer.poll(Some("v4:10.0.0.5".into()), t0 + Duration::from_secs(13)));
         assert!(!debouncer.poll(Some("v4:10.0.0.5".into()), t0 + Duration::from_secs(20)));
+    }
+
+    #[test]
+    fn export_traffic_stats_validates_filename_size_and_writes_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Valid CSV and JSON filenames succeed and write exact content.
+        let csv_path = write_traffic_stats_export(
+            dir.path(),
+            "billow-traffic-2026-11-20.csv",
+            "date,total\r\n2026-11-20,100\r\n",
+        )
+        .expect("csv export");
+        assert_eq!(csv_path, dir.path().join("billow-traffic-2026-11-20.csv"));
+        assert_eq!(
+            std::fs::read_to_string(&csv_path).expect("read csv"),
+            "date,total\r\n2026-11-20,100\r\n"
+        );
+
+        let json_path = write_traffic_stats_export(
+            dir.path(),
+            "billow-traffic-2026-11-14_2026-11-20.json",
+            "{\"ok\":true}",
+        )
+        .expect("json export");
+        assert_eq!(
+            json_path,
+            dir.path().join("billow-traffic-2026-11-14_2026-11-20.json")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&json_path).expect("read json"),
+            "{\"ok\":true}"
+        );
+
+        // Unsafe / invalid filenames are rejected.
+        for bad in [
+            "../billow-traffic-2026.csv",
+            "billow-traffic-../evil.csv",
+            "billow-traffic-a/b.csv",
+            "billow-traffic-a\\b.json",
+            "other-2026.csv",
+            "billow-traffic-2026.txt",
+            "billow-traffic-.csv",
+            "billow-traffic-2026;rm.csv",
+            "billow-traffic-2026\0.csv",
+        ] {
+            assert!(
+                write_traffic_stats_export(dir.path(), bad, "data").is_err(),
+                "expected invalid filename to be rejected: {bad}"
+            );
+        }
+
+        // Oversize payloads (> 16 MiB) are rejected without creating a file.
+        let oversize = "a".repeat(MAX_TRAFFIC_EXPORT_BYTES + 1);
+        assert!(write_traffic_stats_export(
+            dir.path(),
+            "billow-traffic-oversize.csv",
+            &oversize
+        )
+        .is_err());
+        assert!(!dir.path().join("billow-traffic-oversize.csv").exists());
     }
 }

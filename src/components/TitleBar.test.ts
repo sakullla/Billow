@@ -87,7 +87,7 @@ describe('desktop window chrome', () => {
     expect(wrapper.find('.main').attributes('data-page')).toBe('settings')
     navigate!('add-profile')
     await flushPromises()
-    expect(document.body.textContent).toContain('订阅链接或 Clash / Mihomo YAML 文件')
+    expect(document.body.textContent).toContain('支持订阅链接（含 billow:// / clash://）、节点分享链接列表与 Clash / Mihomo YAML 文件')
   })
 
   it('detects the platform chrome only inside Tauri', () => {

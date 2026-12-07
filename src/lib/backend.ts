@@ -215,6 +215,8 @@ export interface Backend {
   setTrafficRecording(enabled: boolean): Promise<AppInfo>
   /** Delete every recorded row; recording may continue afterwards. */
   clearTrafficHistory(): Promise<void>
+  /** Export traffic stats CSV/JSON to a native file (returns saved path) or null in browser/demo mode (R8). */
+  exportTrafficStats(filename: string, content: string): Promise<string | null>
   rules(): Promise<RulesSnapshot>
   setRuleDisabled(key: string, disabled: boolean): Promise<RulesSnapshot>
   /** Read-only static rule match evaluation against live rules and cached rule-sets. */
@@ -558,6 +560,8 @@ function createTauriBackend(): Backend {
       ),
     setTrafficRecording: (enabled) => call<AppInfo>('set_traffic_history', { enabled }),
     clearTrafficHistory: () => call<void>('clear_traffic_history'),
+    exportTrafficStats: (filename, content) =>
+      call<string>('export_traffic_stats', { filename, content }),
     rules: () => rules('kernel_rules'),
     setRuleDisabled: (key, disabled) =>
       rules('set_rule_disabled', { command: { key, disabled } }),

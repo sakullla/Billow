@@ -1518,6 +1518,9 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       // again; the next poll only seeds the id table.
       trafficSeed = trafficRecording
     },
+    async exportTrafficStats() {
+      return null
+    },
     async hotkeySettings() {
       return hotkeySettings()
     },

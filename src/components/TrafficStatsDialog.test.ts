@@ -32,7 +32,10 @@ function view(overrides: Partial<TrafficHistoryView> = {}): TrafficHistoryView {
   }
 }
 
-async function setup(initial: TrafficHistoryView) {
+async function setup(
+  initial: TrafficHistoryView,
+  overrides: Partial<Pick<Backend, 'exportTrafficStats'>> = {},
+) {
   const demo = createDemoBackend()
   let current = initial
   const calls: { range: string; from?: string | null; to?: string | null }[] = []
@@ -54,6 +57,7 @@ async function setup(initial: TrafficHistoryView) {
       cleared()
       current = { ...current, entries: [] }
     },
+    ...overrides,
   }
   const store = createStore(backend)
   store.openTrafficStats()
@@ -228,12 +232,13 @@ describe('TrafficStatsDialog (R43)', () => {
     expect(find('[data-testid="traffic-empty"]')).toBeTruthy()
   })
 
-  it('exports CSV with formula and comma escaping and JSON, revoking object URLs immediately', async () => {
+  it('exports CSV with formula and comma escaping and JSON via browser fallback with deferred revoke', async () => {
+    vi.useFakeTimers()
     const entries: TrafficHistoryEntry[] = [
       { date: '2026-11-20', profile: '=CMD("calc")', group: '节点,选择', node: '香港 "01"', direct: false, upload: 12, download: 120 },
       { date: '2026-11-20', profile: '+SUM(A1)', group: '-bad', node: '@evil', direct: false, upload: 5, download: 50 },
     ]
-    await setup(view({ entries }))
+    const { wrapper } = await setup(view({ entries }))
 
     const blobs: Blob[] = []
     const downloads: string[] = []
@@ -250,6 +255,9 @@ describe('TrafficStatsDialog (R43)', () => {
       await click('traffic-export-csv')
       expect(blobs).toHaveLength(1)
       expect(downloads[0]).toBe('billow-traffic-2026-11-20.csv')
+      // Revocation is deferred so browser downloads do not race the blob URL.
+      expect(revokeSpy).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1000)
       expect(revokeSpy).toHaveBeenCalledWith('blob:mock-1')
       const csvText = await blobs[0]!.text()
       expect(csvText.startsWith('\uFEFFdate,profile,group,node,direct,download,upload,total')).toBe(true)
@@ -260,6 +268,9 @@ describe('TrafficStatsDialog (R43)', () => {
       await click('traffic-export-json')
       expect(blobs).toHaveLength(2)
       expect(downloads[1]).toBe('billow-traffic-2026-11-20.json')
+      expect(revokeSpy).not.toHaveBeenCalledWith('blob:mock-2')
+      // Unmounting flushes pending deferred revocations immediately without leaking timers.
+      wrapper.unmount()
       expect(revokeSpy).toHaveBeenCalledWith('blob:mock-2')
       const parsed = JSON.parse(await blobs[1]!.text())
       expect(parsed.from).toBe('2026-11-20')
@@ -270,6 +281,35 @@ describe('TrafficStatsDialog (R43)', () => {
       createSpy.mockRestore()
       revokeSpy.mockRestore()
       clickSpy.mockRestore()
+    }
+  })
+
+  it('uses native Tauri file export when the backend returns a saved path and skips browser blob download', async () => {
+    const exported: { filename: string; content: string }[] = []
+    const { store } = await setup(view(), {
+      async exportTrafficStats(filename, content) {
+        exported.push({ filename, content })
+        return `/Users/demo/Downloads/${filename}`
+      },
+    })
+    const createSpy = vi.spyOn(URL, 'createObjectURL')
+
+    try {
+      await click('traffic-export-csv')
+      expect(exported).toHaveLength(1)
+      expect(exported[0]!.filename).toBe('billow-traffic-2026-11-20.csv')
+      expect(exported[0]!.content).toContain('date,profile,group,node,direct,download,upload,total')
+      expect(createSpy).not.toHaveBeenCalled()
+      expect(store.toasts.value.at(-1)?.text).toContain('/Users/demo/Downloads/billow-traffic-2026-11-20.csv')
+
+      await click('traffic-export-json')
+      expect(exported).toHaveLength(2)
+      expect(exported[1]!.filename).toBe('billow-traffic-2026-11-20.json')
+      expect(JSON.parse(exported[1]!.content).entries).toHaveLength(3)
+      expect(createSpy).not.toHaveBeenCalled()
+      expect(store.toasts.value.at(-1)?.text).toContain('/Users/demo/Downloads/billow-traffic-2026-11-20.json')
+    } finally {
+      createSpy.mockRestore()
     }
   })
 

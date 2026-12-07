@@ -6,7 +6,7 @@ import Icon from './Icon.vue'
 import Modal from './Modal.vue'
 import Segmented from './Segmented.vue'
 import { formatBytes } from '../lib/format'
-import { t } from '../lib/i18n'
+import { t, tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
 import { useVirtualList } from '../lib/ui/virtual'
 import { localDateKey, shiftDateKey, type TrafficGrouping, type TrafficRange } from '../lib/types'
@@ -225,9 +225,21 @@ function exportFilename(ext: 'csv' | 'json'): string {
   return `billow-traffic-${span}.${ext}`
 }
 
-function triggerDownload(content: string, mime: string, filename: string) {
+const pendingRevokes = new Map<ReturnType<typeof setTimeout>, string>()
+const REVOKE_DELAY_MS = 1000
+
+function flushPendingRevokes() {
+  for (const [timer, url] of pendingRevokes) {
+    clearTimeout(timer)
+    URL.revokeObjectURL(url)
+  }
+  pendingRevokes.clear()
+}
+
+function triggerBrowserDownload(content: string, mime: string, filename: string) {
   const blob = new Blob([content], { type: mime })
   const url = URL.createObjectURL(blob)
+  let clicked = false
   try {
     const link = document.createElement('a')
     link.href = url
@@ -236,12 +248,38 @@ function triggerDownload(content: string, mime: string, filename: string) {
     document.body.appendChild(link)
     link.click()
     link.remove()
+    clicked = true
   } finally {
-    URL.revokeObjectURL(url)
+    if (clicked) {
+      const timer = setTimeout(() => {
+        pendingRevokes.delete(timer)
+        URL.revokeObjectURL(url)
+      }, REVOKE_DELAY_MS)
+      pendingRevokes.set(timer, url)
+    } else {
+      URL.revokeObjectURL(url)
+    }
   }
 }
 
-function exportCsv() {
+async function exportFile(content: string, mime: string, filename: string) {
+  try {
+    const savedPath = await store.exportTrafficStats(filename, content)
+    if (savedPath) {
+      store.toast(tr('已导出到 {0}', { 0: savedPath }), 'success')
+      return
+    }
+    triggerBrowserDownload(content, mime, filename)
+    store.toast(t('traffic.exported'), 'success')
+  } catch (error) {
+    store.toast(
+      tr('导出失败：{0}', { 0: error instanceof Error ? error.message : String(error) }),
+      'error',
+    )
+  }
+}
+
+async function exportCsv() {
   const current = view.value
   if (!current || !current.entries.length) return
   const header = ['date', 'profile', 'group', 'node', 'direct', 'download', 'upload', 'total']
@@ -262,11 +300,10 @@ function exportCsv() {
         .join(','),
     ),
   ]
-  triggerDownload(`\uFEFF${lines.join('\r\n')}\r\n`, 'text/csv;charset=utf-8', exportFilename('csv'))
-  store.toast(t('traffic.exported'), 'success')
+  await exportFile(`\uFEFF${lines.join('\r\n')}\r\n`, 'text/csv;charset=utf-8', exportFilename('csv'))
 }
 
-function exportJson() {
+async function exportJson() {
   const current = view.value
   if (!current || !current.entries.length) return
   const payload = {
@@ -289,14 +326,16 @@ function exportJson() {
     daily: days.value,
     entries: current.entries,
   }
-  triggerDownload(JSON.stringify(payload, null, 2), 'application/json;charset=utf-8', exportFilename('json'))
-  store.toast(t('traffic.exported'), 'success')
+  await exportFile(JSON.stringify(payload, null, 2), 'application/json;charset=utf-8', exportFilename('json'))
 }
 
 onMounted(() => {
   void load()
 })
-onBeforeUnmount(store.releaseTrafficStats)
+onBeforeUnmount(() => {
+  flushPendingRevokes()
+  store.releaseTrafficStats()
+})
 </script>
 
 

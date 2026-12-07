@@ -1,6 +1,6 @@
 <script setup lang="ts">import { tr } from '../lib/i18n'
 
-import { computed, inject, ref } from 'vue'
+import { computed, inject, onBeforeUnmount, ref } from 'vue'
 import { STORE, type DnsHistoryItem } from '../lib/store'
 import { DNS_QUERY_TYPES, isValidDnsName, type DnsQueryResult, type DnsQueryType } from '../lib/types'
 import Icon from './Icon.vue'
@@ -160,6 +160,13 @@ async function submit() {
 function setType(value: string | number) {
   qtype.value = String(value) as DnsQueryType
 }
+
+onBeforeUnmount(() => {
+  if (copyTimer) {
+    clearTimeout(copyTimer)
+    copyTimer = null
+  }
+})
 </script>
 
 <template>

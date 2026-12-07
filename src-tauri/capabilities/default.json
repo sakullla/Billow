@@ -16,6 +16,7 @@
     "allow-traffic-history",
     "allow-set-traffic-history",
     "allow-clear-traffic-history",
+    "allow-export-traffic-stats",
     "allow-kernel-state",
     "allow-kernel-engines",
     "allow-ios-vpn-engines",

@@ -723,6 +723,10 @@ export function createStore(backend: Backend) {
     }
   }
 
+  function exportTrafficStats(filename: string, content: string): Promise<string | null> {
+    return backend.exportTrafficStats(filename, content)
+  }
+
   function shareCatalog(previous: NodeGroup[], incoming: NodeGroup[]) {
     // Polling changes traffic every second, but usually leaves the node catalog intact.
     // Preserve its identity so proxy cards do not sort/render again on every tick.
@@ -2110,6 +2114,7 @@ export function createStore(backend: Backend) {
     openTrafficStats,
     setTrafficRecording,
     clearTrafficHistory,
+    exportTrafficStats,
     clearLogs: () => act(null, () => backend.clearLogs()),
     async setRuntimeLogLevel(level: RuntimeLogLevel): Promise<RuntimeLogLevelResult | undefined> {
       lastRunError.value = null
