@@ -40,6 +40,9 @@ private final class BillowIOSWebShell: NSObject, WKScriptMessageHandler, UIGestu
     private var lastInsetsJson: String?
     private var lastForegroundPush: Date = .distantPast
     private var darkMode: Bool?
+    /// The web theme is "自动": leave the interface style unspecified so WKWebView keeps
+    /// tracking the OS appearance through `prefers-color-scheme`.
+    private var followSystem = false
     private var backdropColor: UIColor?
     private var backThresholdCrossed = false
 
@@ -206,6 +209,7 @@ private final class BillowIOSWebShell: NSObject, WKScriptMessageHandler, UIGestu
             let dark = (body["dark"] as? Bool) ?? false
             let color = (body["background"] as? String).flatMap(Self.parseHexColor)
             darkMode = dark
+            followSystem = (body["system"] as? Bool) ?? false
             if let color { backdropColor = color }
             applyTheme(dark: dark, backgroundColor: color ?? backdropColor)
 
@@ -223,7 +227,9 @@ private final class BillowIOSWebShell: NSObject, WKScriptMessageHandler, UIGestu
 
     private func applyTheme(dark: Bool, backgroundColor: UIColor?) {
         guard let view = webView else { return }
-        let style: UIUserInterfaceStyle = dark ? .dark : .light
+        // Forcing .light/.dark while following the system would pin the WebView's
+        // prefers-color-scheme, so later OS appearance changes never reach the page.
+        let style: UIUserInterfaceStyle = followSystem ? .unspecified : (dark ? .dark : .light)
         view.overrideUserInterfaceStyle = style
         view.window?.overrideUserInterfaceStyle = style
         let fill = backgroundColor ?? (dark ? UIColor(red: 21.0 / 255.0, green: 24.0 / 255.0, blue: 25.0 / 255.0, alpha: 1)

@@ -22,12 +22,15 @@ export interface Insets {
 interface InsetsBridge {
   get(): string
   setLightBars?(light: boolean): void
+  /** Current OS night mode; the WebView's own `prefers-color-scheme` goes stale on uiMode changes. */
+  isSystemDark?(): boolean
 }
 
 declare global {
   interface Window {
     BillowInsets?: InsetsBridge
     __billowInsets?: (insets: Partial<Insets>) => void
+    __billowSystemDark?: (dark: boolean) => void
   }
 }
 
@@ -89,8 +92,32 @@ export function installInsets(): () => void {
   }
 }
 
-/** Keep the system bar icons and native backdrop readable against the app's own background. */
-export function syncSystemBars(dark: boolean, background?: string): void {
+/** OS night mode as reported by the Android shell, or null when the shell cannot tell. */
+export function readNativeSystemDark(): boolean | null {
+  try {
+    const value = bridge()?.isSystemDark?.()
+    return typeof value === 'boolean' ? value : null
+  } catch {
+    return null
+  }
+}
+
+/** Subscribe to OS night-mode pushes from the Android shell. Returns a disposer. */
+export function onNativeSystemDark(listener: (dark: boolean) => void): () => void {
+  if (typeof window === 'undefined') return () => {}
+  const handler = (dark: boolean) => listener(dark === true)
+  window.__billowSystemDark = handler
+  return () => {
+    if (window.__billowSystemDark === handler) delete window.__billowSystemDark
+  }
+}
+
+/**
+ * Keep the system bar icons and native backdrop readable against the app's own background.
+ * `followSystem` lets the iOS shell drop its interface-style override, so the WebView keeps
+ * tracking the OS appearance instead of freezing on the last resolved theme.
+ */
+export function syncSystemBars(dark: boolean, background?: string, followSystem = false): void {
   try {
     bridge()?.setLightBars?.(!dark)
   } catch {
@@ -99,6 +126,7 @@ export function syncSystemBars(dark: boolean, background?: string): void {
   postIosNativeMessage({
     type: 'theme',
     dark,
+    system: followSystem,
     ...(background ? { background } : {}),
   })
 }

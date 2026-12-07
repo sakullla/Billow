@@ -1,13 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { haptic, postIosNativeMessage } from './haptics'
-import { applyInsets, installInsets, syncSystemBars } from './insets'
+import { applyTheme, setNativeSystemDark } from '../store'
+import { applyInsets, installInsets, onNativeSystemDark, readNativeSystemDark, syncSystemBars } from './insets'
 
 const root = () => document.documentElement
 
 afterEach(() => {
   delete window.BillowInsets
   delete window.__billowInsets
+  delete window.__billowSystemDark
   delete window.webkit
+  setNativeSystemDark(null)
+  root().removeAttribute('data-theme')
   root().removeAttribute('style')
   root().removeAttribute('data-keyboard')
 })
@@ -45,6 +49,43 @@ describe('insets bridge', () => {
     expect(() => syncSystemBars(true)).not.toThrow()
   })
 
+  it('follows Android night-mode switches while the theme is automatic', () => {
+    let dark = false
+    window.BillowInsets = { get: () => '{}', isSystemDark: () => dark }
+    expect(readNativeSystemDark()).toBe(false)
+
+    const seen: boolean[] = []
+    const dispose = onNativeSystemDark((value) => {
+      seen.push(value)
+      setNativeSystemDark(value)
+    })
+    applyTheme('system')
+    setNativeSystemDark(readNativeSystemDark())
+    expect(root().getAttribute('data-theme')).toBe('light')
+
+    dark = true
+    window.__billowSystemDark?.(true)
+    expect(seen).toEqual([true])
+    expect(root().getAttribute('data-theme')).toBe('dark')
+
+    // An explicit choice still wins over the OS mode.
+    applyTheme('light')
+    expect(root().getAttribute('data-theme')).toBe('light')
+    applyTheme('system')
+    expect(root().getAttribute('data-theme')).toBe('dark')
+
+    dispose()
+    expect(window.__billowSystemDark).toBeUndefined()
+    setNativeSystemDark(null)
+    expect(root().hasAttribute('data-theme')).toBe(false)
+  })
+
+  it('reports no native night mode without an Android shell', () => {
+    expect(readNativeSystemDark()).toBeNull()
+    window.BillowInsets = { get: () => '{}', isSystemDark: () => { throw new Error('gone') } }
+    expect(readNativeSystemDark()).toBeNull()
+  })
+
   it('asks for dark system bar icons on a light page', () => {
     const setLightBars = vi.fn()
     window.BillowInsets = { get: () => '{}', setLightBars }
@@ -62,7 +103,11 @@ describe('insets bridge', () => {
     expect(postMessage).toHaveBeenCalledWith({ type: 'requestInsets' })
 
     syncSystemBars(true, '#0b1113')
-    expect(postMessage).toHaveBeenLastCalledWith({ type: 'theme', dark: true, background: '#0b1113' })
+    expect(postMessage).toHaveBeenLastCalledWith({ type: 'theme', dark: true, system: false, background: '#0b1113' })
+
+    // The automatic theme asks the shell to drop its style override and keep following iOS.
+    syncSystemBars(false, '#f4f6f7', true)
+    expect(postMessage).toHaveBeenLastCalledWith({ type: 'theme', dark: false, system: true, background: '#f4f6f7' })
 
     haptic('selection')
     expect(postMessage).toHaveBeenLastCalledWith({ type: 'haptic', style: 'selection' })

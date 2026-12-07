@@ -2,6 +2,7 @@ package app.billow.client
 
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
@@ -24,6 +25,8 @@ class MainActivity : TauriActivity() {
     private var tapAttempts = 0
     private var tapping = false
     private val tapRetry = Runnable { runPendingTap() }
+    /** Last OS night mode pushed to the page; uiMode changes keep this activity alive. */
+    private var lastSystemDark: Boolean? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         pendingTap = takeTap(intent)
@@ -65,6 +68,28 @@ class MainActivity : TauriActivity() {
         getSystemService(PowerManager::class.java)?.let { BillowVpnBridge.reportScreenInteractive(it.isInteractive) }
         runPendingTap()
         BillowVpnBridge.checkHealthOnResume()
+        pushSystemDark()
+    }
+
+    // The manifest handles uiMode itself, so the WebView's prefers-color-scheme keeps
+    // the value it started with. Report night-mode switches to the page instead.
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        pushSystemDark(newConfig)
+    }
+
+    private fun isSystemDark(config: Configuration = resources.configuration): Boolean =
+        (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+    private fun pushSystemDark(config: Configuration = resources.configuration) {
+        val dark = isSystemDark(config)
+        if (dark == lastSystemDark) return
+        val view = webView ?: return
+        lastSystemDark = dark
+        val script = "window.__billowSystemDark&&window.__billowSystemDark($dark)"
+        view.post {
+            if (view === webView) view.evaluateJavascript(script, null)
+        }
     }
 
     override fun onDestroy() {
@@ -155,6 +180,9 @@ class MainActivity : TauriActivity() {
     private inner class InsetsBridge {
         @JavascriptInterface
         fun get(): String = insetsJson
+
+        @JavascriptInterface
+        fun isSystemDark(): Boolean = this@MainActivity.isSystemDark()
 
         /** Light page → dark status/navigation icons, and the reverse. */
         @JavascriptInterface

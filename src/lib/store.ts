@@ -214,10 +214,23 @@ export type DiagnosticTarget =
 const HISTORY = 60
 const MAX_CLOSED_CONNECTIONS = 200
 
+// OS night mode reported by a native shell whose WebView cannot track it through
+// `prefers-color-scheme` (Android keeps the scheme it started with). Null = trust CSS.
+let nativeSystemDark: boolean | null = null
+let appliedTheme: ThemePreference = 'system'
+
 export function applyTheme(preference: ThemePreference) {
+  appliedTheme = preference
   const root = document.documentElement
-  if (preference === 'system') root.removeAttribute('data-theme')
-  else root.setAttribute('data-theme', preference)
+  const effective = preference === 'system' && nativeSystemDark !== null ? (nativeSystemDark ? 'dark' : 'light') : preference
+  if (effective === 'system') root.removeAttribute('data-theme')
+  else root.setAttribute('data-theme', effective)
+}
+
+/** Pin the 'system' theme to the OS mode reported natively; null returns to the media query. */
+export function setNativeSystemDark(dark: boolean | null) {
+  nativeSystemDark = dark
+  applyTheme(appliedTheme)
 }
 
 export function applyPalette(preference: PalettePreference) {

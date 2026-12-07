@@ -13,11 +13,11 @@ import { createBackend, type Backend } from './lib/backend'
 import { formatSpeed, formatSpeedCompact } from './lib/format'
 import { looksLikeCustomNodeInput } from './lib/links'
 import { getPaletteMeta } from './lib/palettes'
-import { createStore, PAGES, resolvePage, STORE, type PageId, type SettingsTab, type Toast } from './lib/store'
+import { createStore, PAGES, resolvePage, setNativeSystemDark, STORE, type PageId, type SettingsTab, type Toast } from './lib/store'
 import { closeTopLayer as dismissTopLayer, layerDepth, onLayerChange } from './lib/ui/focus'
 import { haptic } from './lib/ui/haptics'
 import { useHotkeys } from './lib/ui/hotkeys'
-import { installInsets, syncSystemBars } from './lib/ui/insets'
+import { installInsets, onNativeSystemDark, readNativeSystemDark, syncSystemBars } from './lib/ui/insets'
 import { detectChrome, isWindowDecorated, type WindowChrome } from './lib/ui/windowChrome'
 import { getShortcut, pageShortcutCombo, SHORTCUTS, shortcutBindings, shortcutKeyLabel } from './lib/ui/shortcuts'
 import AppsView from './views/AppsView.vue'
@@ -168,14 +168,16 @@ provide('connectionBack', goBack)
 provide('ruleBack', goBack)
 
 // ── System bars & theme-color meta follow the effective theme & palette ──
-const prefersDark = ref(typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches === true)
+// Android reports the OS night mode natively: its WebView keeps a stale prefers-color-scheme.
+const nativeDark = typeof window !== 'undefined' ? readNativeSystemDark() : null
+const prefersDark = ref(nativeDark ?? (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches === true))
 const darkTheme = computed(() => store.theme.value === 'dark' || (store.theme.value === 'system' && prefersDark.value))
 watch(
-  [darkTheme, store.palette],
-  ([dark, palette]) => {
+  [darkTheme, store.palette, store.theme],
+  ([dark, palette, theme]) => {
     const meta = getPaletteMeta(palette)
     const content = dark ? meta.dark.bg : meta.light.bg
-    syncSystemBars(dark, content)
+    syncSystemBars(dark, content, theme === 'system')
     document.querySelectorAll('meta[name="theme-color"]').forEach((metaEl) => {
       metaEl.setAttribute('content', content)
     })
@@ -183,8 +185,15 @@ watch(
   { immediate: true },
 )
 let darkQuery: MediaQueryList | null = null
+let nativeSchemeKnown = nativeDark !== null
+let releaseNativeScheme: (() => void) | null = null
 function onSchemeChange(event: MediaQueryListEvent) {
-  prefersDark.value = event.matches
+  if (!nativeSchemeKnown) prefersDark.value = event.matches
+}
+function onNativeScheme(dark: boolean) {
+  nativeSchemeKnown = true
+  prefersDark.value = dark
+  setNativeSystemDark(dark)
 }
 
 // Add-profile dialog
@@ -793,6 +802,8 @@ onMounted(async () => {
   })
   darkQuery = window.matchMedia?.('(prefers-color-scheme: dark)') ?? null
   darkQuery?.addEventListener?.('change', onSchemeChange)
+  releaseNativeScheme = onNativeSystemDark(onNativeScheme)
+  if (nativeDark !== null) setNativeSystemDark(nativeDark)
   window.addEventListener('resize', onResize)
   window.addEventListener('popstate', onPopState)
   document.addEventListener('contextmenu', onGlobalContextMenu)
@@ -823,6 +834,9 @@ onBeforeUnmount(() => {
   releaseTray?.()
   releaseTray = null
   darkQuery?.removeEventListener?.('change', onSchemeChange)
+  releaseNativeScheme?.()
+  releaseNativeScheme = null
+  if (nativeSchemeKnown) setNativeSystemDark(null)
   store.stop()
 })
 
