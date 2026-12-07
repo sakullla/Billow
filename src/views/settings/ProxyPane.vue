@@ -194,6 +194,20 @@ const uwpOpen = ref(false)
         <template #description>{{ statusText }}</template>
         <Toggle :model-value="snap.system_proxy" :busy="store.busy.proxy" :label="tr('启用系统代理')" @update:model-value="store.setSystemProxy" />
       </SettingsRow>
+      <SettingsRow
+        :title="tr('系统代理守卫')"
+        :description="proxy.guard ? tr('仅在 Billow 主动开启系统代理时生效；手动关闭或断开后立即停止守护') : tr('定期核查系统代理是否被外部修改并自动恢复')"
+        setting="proxy-guard"
+        data-testid="proxy-guard-setting"
+      >
+        <Toggle
+          :model-value="Boolean(proxy.guard)"
+          :disabled="busy"
+          :label="tr('系统代理守卫')"
+          data-testid="proxy-guard-toggle"
+          @update:model-value="(on) => saveProxy({ guard: on })"
+        />
+      </SettingsRow>
     </SettingsSection>
 
     <SettingsSection :title="tr('代理方式')">

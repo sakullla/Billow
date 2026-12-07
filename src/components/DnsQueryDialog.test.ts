@@ -1,6 +1,8 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { defineComponent, h, provide } from 'vue'
 import { createDemoBackend } from '../lib/demo'
+import { createStore, STORE } from '../lib/store'
 import type { DnsQueryResult, DnsQueryType } from '../lib/types'
 import DnsQueryDialog from './DnsQueryDialog.vue'
 
@@ -139,5 +141,138 @@ describe('DnsQueryDialog', () => {
     await typeName('example.com')
     await submit()
     expect(query).toHaveBeenCalledWith('example.com', 'AAAA')
+  })
+
+  it('copies formatted DNS results to the clipboard', async () => {
+    const writeText = vi.fn(async (_text: string) => undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+    const query = vi.fn(async (name: string, qtype: DnsQueryType) => ({
+      name,
+      qtype,
+      status: 0,
+      answers: [
+        { type: 'A', value: '93.184.216.34', ttl: 300 },
+        { type: 'A', value: '93.184.216.35', ttl: 120 },
+      ],
+      elapsed_ms: 14,
+      error: null,
+    }))
+    mountDialog({ running: true, query })
+    await flushPromises()
+
+    await typeName('example.com')
+    await submit()
+    find('[data-testid="dns-query-copy"]')!.click()
+    await flushPromises()
+
+    expect(writeText).toHaveBeenCalledTimes(1)
+    const copied = writeText.mock.calls[0]![0] as string
+    expect(copied).toContain('example.com (A)')
+    expect(copied).toContain('93.184.216.34')
+    expect(copied).toContain('TTL 300s')
+  })
+
+  it('maintains a deduplicated 20-item session history in store without persisting to localStorage', async () => {
+    localStorage.clear()
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem')
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    const query = vi.fn(async (name: string, qtype: DnsQueryType) => ({
+      name,
+      qtype,
+      status: 0,
+      answers: [{ type: qtype, value: '1.1.1.1', ttl: 60 }],
+      elapsed_ms: 5,
+      error: null,
+    }))
+    const mountWithStore = () => {
+      const Harness = defineComponent({
+        setup() {
+          provide(STORE, store)
+          return () => h(DnsQueryDialog, { running: true, query, onClose: () => undefined })
+        },
+      })
+      return mount(Harness, { attachTo: body() })
+    }
+
+    const wrapper = mountWithStore()
+    await flushPromises()
+
+    for (let i = 1; i <= 22; i += 1) {
+      await typeName(`host${i}.example.com`)
+      await submit()
+    }
+    // Re-querying an existing item deduplicates and moves it to the top.
+    await typeName('host5.example.com')
+    await submit()
+
+    const items = [...body().querySelectorAll('[data-testid="dns-history-item"]')]
+    expect(items).toHaveLength(20)
+    expect(items[0]!.textContent).toContain('host5.example.com')
+    // The two oldest (host1 and host2) were evicted.
+    expect(items.some((el) => el.textContent?.includes('host1.example.com'))).toBe(false)
+    expect(items.some((el) => el.textContent?.includes('host2.example.com'))).toBe(false)
+    expect(setItemSpy).not.toHaveBeenCalled()
+
+    // Remounting keeps session history via store, and clicking a history chip re-runs it.
+    wrapper.unmount()
+    const wrapper2 = mountWithStore()
+    await flushPromises()
+    const itemsAfterRemount = [...body().querySelectorAll('[data-testid="dns-history-item"]')]
+    expect(itemsAfterRemount).toHaveLength(20)
+    query.mockClear()
+    ;(itemsAfterRemount[1] as HTMLButtonElement).click()
+    await flushPromises()
+    expect(query).toHaveBeenCalledWith('host22.example.com', 'A')
+
+    find('[data-testid="dns-history-clear"]')!.click()
+    await flushPromises()
+    expect(body().querySelector('[data-testid="dns-history"]')).toBeNull()
+
+    wrapper2.unmount()
+    store.stop()
+    setItemSpy.mockRestore()
+  })
+
+  it('jumps directly to the Rules page rule matcher and closes the dialog', async () => {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    const onClose = vi.fn()
+    const query = vi.fn(async (name: string, qtype: DnsQueryType) => ({
+      name,
+      qtype,
+      status: 0,
+      answers: [{ type: 'A', value: '93.184.216.34', ttl: 60 }],
+      elapsed_ms: 9,
+      error: null,
+    }))
+    const Harness = defineComponent({
+      setup() {
+        provide(STORE, store)
+        return () => h(DnsQueryDialog, { running: true, query, onClose })
+      },
+    })
+    const wrapper = mount(Harness, { attachTo: body() })
+    await flushPromises()
+
+    await typeName('api.github.com')
+    await submit()
+    find('[data-testid="dns-query-test-rule"]')!.click()
+    await flushPromises()
+
+    expect(store.page.value).toBe('rules')
+    expect(store.diagnosticTarget.value).toEqual({
+      kind: 'rule-match',
+      target: 'api.github.com',
+      dstPort: null,
+      process: null,
+    })
+    expect(onClose).toHaveBeenCalledTimes(1)
+
+    wrapper.unmount()
+    store.stop()
   })
 })

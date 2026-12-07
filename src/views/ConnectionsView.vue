@@ -33,8 +33,11 @@ const store = useStore()
 const snap = computed(() => store.snapshot.value)
 
 type ConnTab = 'active' | 'closed'
+type ViewMode = 'details' | 'app' | 'domain'
 type RouteFilter = ConnectionRouteFilter
 type SortKey = 'time' | 'speed' | 'download' | 'upload' | 'host'
+type AggregateSortKey = 'total' | 'count' | 'speed' | 'download' | 'upload'
+const UNKNOWN_PROCESS_KEY = '__unknown__'
 const SORTS: { id: SortKey; label: string }[] = [
   { id: 'time', get label() { return tr('时间') } },
   { id: 'speed', get label() { return tr('速度') } },
@@ -47,6 +50,19 @@ const CLOSED_SORTS: { id: SortKey; label: string }[] = [
   { id: 'download', get label() { return tr('下载') } },
   { id: 'upload', get label() { return tr('上传') } },
   { id: 'host', get label() { return tr('主机') } },
+]
+const AGG_SORTS: { id: AggregateSortKey; label: string }[] = [
+  { id: 'total', get label() { return tr('总流量') } },
+  { id: 'count', get label() { return tr('连接数') } },
+  { id: 'speed', get label() { return tr('实时速率') } },
+  { id: 'download', get label() { return tr('下载') } },
+  { id: 'upload', get label() { return tr('上传') } },
+]
+const AGG_CLOSED_SORTS: { id: AggregateSortKey; label: string }[] = [
+  { id: 'total', get label() { return tr('总流量') } },
+  { id: 'count', get label() { return tr('连接数') } },
+  { id: 'download', get label() { return tr('下载') } },
+  { id: 'upload', get label() { return tr('上传') } },
 ]
 
 const TABLE_ROW = 40
@@ -118,6 +134,7 @@ const connTableStyle = computed(() => {
 })
 
 const tab = ref<ConnTab>('active')
+const viewMode = ref<ViewMode>('details')
 const routeFilter = ref<RouteFilter>('all')
 const protocolFilter = ref<ConnectionProtocolFilter>('all')
 const activeOnly = ref(false)
@@ -127,6 +144,14 @@ const filtersOpen = ref<boolean>(readConnFiltersOpen())
 const query = ref('')
 const sortKey = ref<SortKey>('time')
 const sortDir = ref<'asc' | 'desc'>('desc')
+const aggSortKey = ref<AggregateSortKey>('total')
+const aggSortDir = ref<'asc' | 'desc'>('desc')
+
+const viewModeOptions = computed<{ id: ViewMode; label: string }[]>(() => [
+  { id: 'details', label: tr('明细') },
+  { id: 'app', label: tr('按应用') },
+  { id: 'domain', label: tr('按域名') },
+])
 
 function toggleFiltersDrawer() {
   filtersOpen.value = !filtersOpen.value
@@ -136,9 +161,15 @@ function toggleFiltersDrawer() {
 function setTab(next: ConnTab) {
   if (tab.value === next) return
   tab.value = next
-  if (next === 'closed' && sortKey.value === 'speed') {
-    sortKey.value = 'time'
-    sortDir.value = 'desc'
+  if (next === 'closed') {
+    if (sortKey.value === 'speed') {
+      sortKey.value = 'time'
+      sortDir.value = 'desc'
+    }
+    if (aggSortKey.value === 'speed') {
+      aggSortKey.value = 'total'
+      aggSortDir.value = 'desc'
+    }
   }
 }
 
@@ -158,6 +189,24 @@ function toggleColumnSort(key: SortKey) {
 function ariaSortOf(key: SortKey): 'ascending' | 'descending' | 'none' {
   if (sortKey.value !== key) return 'none'
   return sortDir.value === 'asc' ? 'ascending' : 'descending'
+}
+
+function setAggSort(key: AggregateSortKey) {
+  aggSortKey.value = key
+  aggSortDir.value = 'desc'
+}
+
+function toggleAggSort(key: AggregateSortKey) {
+  if (aggSortKey.value === key) {
+    aggSortDir.value = aggSortDir.value === 'desc' ? 'asc' : 'desc'
+  } else {
+    setAggSort(key)
+  }
+}
+
+function ariaAggSortOf(key: AggregateSortKey): 'ascending' | 'descending' | 'none' {
+  if (aggSortKey.value !== key) return 'none'
+  return aggSortDir.value === 'asc' ? 'ascending' : 'descending'
 }
 
 const paused = ref(false)
@@ -348,10 +397,17 @@ function topBuckets(counts: Map<string, number>, selected: string | null, max = 
 
 const topProcesses = computed(() => {
   const counts = new Map<string, number>()
+  let unknownCount = 0
   for (const row of sourceRows.value) {
     const name = processBasename(row.process).trim()
-    if (!name) continue
+    if (!name) {
+      unknownCount += 1
+      continue
+    }
     counts.set(name, (counts.get(name) ?? 0) + 1)
+  }
+  if (quickProcess.value === UNKNOWN_PROCESS_KEY) {
+    counts.set(UNKNOWN_PROCESS_KEY, unknownCount)
   }
   return topBuckets(counts, quickProcess.value)
 })
@@ -411,7 +467,14 @@ const rows = computed(() => {
       const r = rateOf(row)
       if (r.down + r.up < 1) return false
     }
-    if (proc && processBasename(row.process).trim() !== proc) return false
+    if (proc) {
+      const rowProc = processBasename(row.process).trim()
+      if (proc === UNKNOWN_PROCESS_KEY) {
+        if (rowProc) return false
+      } else if (rowProc !== proc) {
+        return false
+      }
+    }
     if (host && (row.host || '').trim() !== host) return false
     if (!tokens.length) return true
     return matchesTokens(
@@ -446,6 +509,143 @@ const rows = computed(() => {
   }
   return list
 })
+
+interface AggregatedConnectionRow {
+  key: string
+  label: string
+  filterValue: string
+  unknown: boolean
+  hasHost: boolean
+  count: number
+  speedDown: number
+  speedUp: number
+  speedTotal: number
+  download: number
+  upload: number
+  total: number
+}
+
+const aggregatedRows = computed<AggregatedConnectionRow[]>(() => {
+  const mode = viewMode.value
+  if (mode === 'details') return []
+  const buckets = new Map<string, AggregatedConnectionRow>()
+  const isActive = tab.value === 'active'
+  for (const row of rows.value) {
+    let key: string
+    let label: string
+    let filterValue: string
+    let unknown = false
+    let hasHost = false
+    if (mode === 'app') {
+      const proc = processBasename(row.process).trim()
+      unknown = !proc
+      key = proc || UNKNOWN_PROCESS_KEY
+      label = proc || tr('未知进程')
+      filterValue = proc || UNKNOWN_PROCESS_KEY
+    } else {
+      const host = (row.host || '').trim()
+      const fallback = extractEndpointIp(row.destination)?.ip || row.destination.trim()
+      const name = host || fallback || '—'
+      hasHost = Boolean(host)
+      key = host ? `host:${host}` : `dest:${name}`
+      label = name
+      filterValue = name
+    }
+    let bucket = buckets.get(key)
+    if (!bucket) {
+      bucket = {
+        key,
+        label,
+        filterValue,
+        unknown,
+        hasHost,
+        count: 0,
+        speedDown: 0,
+        speedUp: 0,
+        speedTotal: 0,
+        download: 0,
+        upload: 0,
+        total: 0,
+      }
+      buckets.set(key, bucket)
+    }
+    bucket.count += 1
+    bucket.download += row.download
+    bucket.upload += row.upload
+    bucket.total += row.download + row.upload
+    if (isActive) {
+      const r = rateOf(row)
+      bucket.speedDown += r.down
+      bucket.speedUp += r.up
+      bucket.speedTotal += r.down + r.up
+    }
+  }
+  const list = [...buckets.values()]
+  const dir = aggSortDir.value === 'asc' ? -1 : 1
+  list.sort((a, b) => {
+    let diff = 0
+    switch (aggSortKey.value) {
+      case 'count':
+        diff = b.count - a.count
+        break
+      case 'speed':
+        diff = isActive ? b.speedTotal - a.speedTotal : b.total - a.total
+        break
+      case 'download':
+        diff = b.download - a.download
+        break
+      case 'upload':
+        diff = b.upload - a.upload
+        break
+      default:
+        diff = b.total - a.total
+    }
+    if (diff !== 0) return dir * diff
+    if (b.total !== a.total) return b.total - a.total
+    return compareText(a.label, b.label)
+  })
+  return list
+})
+
+function selectAggregate(item: AggregatedConnectionRow) {
+  const mode = viewMode.value
+  viewMode.value = 'details'
+  if (mode === 'app') {
+    quickProcess.value = item.filterValue
+    quickHost.value = null
+    filtersOpen.value = true
+  } else if (mode === 'domain') {
+    if (item.hasHost) {
+      quickHost.value = item.filterValue
+      quickProcess.value = null
+      filtersOpen.value = true
+    } else {
+      query.value = item.filterValue
+      quickHost.value = null
+      quickProcess.value = null
+    }
+  }
+}
+
+function aggSpeedDisplay(item: AggregatedConnectionRow): { text: string; idle: boolean; upOnly: boolean; title: string } {
+  if (item.speedTotal < 1) {
+    return { text: '—', idle: true, upOnly: false, title: tr('当前无活动传输') }
+  }
+  if (item.speedDown < 1 && item.speedUp >= 1) {
+    return {
+      text: `↑ ${formatSpeed(item.speedUp)}`,
+      idle: false,
+      upOnly: true,
+      title: tr('上传 {0} · 下载 {1}', { 0: formatSpeed(item.speedUp), 1: formatSpeed(item.speedDown) }),
+    }
+  }
+  return {
+    text: formatSpeed(item.speedDown),
+    idle: false,
+    upOnly: false,
+    title: item.speedUp >= 1 ? tr('下载 {0} · 上传 {1}', { 0: formatSpeed(item.speedDown), 1: formatSpeed(item.speedUp) }) : tr('下载 {0}', { 0: formatSpeed(item.speedDown) }),
+  }
+}
 
 const tableScroll = ref<HTMLElement | null>(null)
 const cardScroll = ref<HTMLElement | null>(null)
@@ -491,6 +691,7 @@ function applyDiagnosticTarget() {
   const target = store.diagnosticTarget.value
   if (!target || target.kind !== 'connection-search') return
   store.diagnosticTarget.value = null
+  viewMode.value = 'details'
   query.value = target.query
   routeFilter.value = 'all'
   protocolFilter.value = 'all'
@@ -658,6 +859,9 @@ const hiddenRows = computed(() =>
 const sortOptions = computed(() =>
   (tab.value === 'closed' ? CLOSED_SORTS : SORTS).map((item) => ({ value: item.id, label: tr('按{0}', { 0: item.label }) })),
 )
+const aggSortOptions = computed(() =>
+  (tab.value === 'closed' ? AGG_CLOSED_SORTS : AGG_SORTS).map((item) => ({ value: item.id, label: tr('按{0}', { 0: item.label }) })),
+)
 
 const tabOptions = computed<{ id: ConnTab; label: string }[]>(() => [
   { id: 'active', label: tr('活动 {0}', { 0: displayTotal.value }) },
@@ -724,6 +928,7 @@ watch(
   ([connected]) => {
     if (connected) return
     tab.value = 'active'
+    viewMode.value = 'details'
     routeFilter.value = 'all'
     protocolFilter.value = 'all'
     activeOnly.value = false
@@ -1217,6 +1422,13 @@ function speedDisplay(row: ConnectionRow): { text: string; idle: boolean; upOnly
         data-testid="connection-tab"
         @update:model-value="setTab"
       />
+      <Segmented
+        v-model="viewMode"
+        :options="viewModeOptions"
+        size="sm"
+        :label="tr('查看方式')"
+        data-testid="connection-view-mode"
+      />
       <div class="search grow">
         <Icon name="search" :size="16" />
         <input v-model="query" type="search" :placeholder="tr('按主机、进程、规则或节点筛选')" data-testid="connection-search" data-page-search />
@@ -1271,7 +1483,7 @@ function speedDisplay(row: ConnectionRow): { text: string; idle: boolean; upOnly
       > {{ tr('重置') }} </button>
       <!-- The desktop table sorts from its column headers; phone cards have none, so they keep the switch. -->
       <SelectField
-        v-if="compact"
+        v-if="compact && viewMode === 'details'"
         :model-value="sortKey"
         :options="sortOptions"
         sheet
@@ -1280,6 +1492,17 @@ function speedDisplay(row: ConnectionRow): { text: string; idle: boolean; upOnly
         class="conn-sort"
         data-testid="connection-sort"
         @update:model-value="(key) => setSort(key as SortKey)"
+      />
+      <SelectField
+        v-else-if="compact"
+        :model-value="aggSortKey"
+        :options="aggSortOptions"
+        sheet
+        size="sm"
+        :label="tr('排序方式')"
+        class="conn-sort"
+        data-testid="connection-agg-sort"
+        @update:model-value="(key) => setAggSort(key as AggregateSortKey)"
       />
     </div>
 
@@ -1352,10 +1575,10 @@ function speedDisplay(row: ConnectionRow): { text: string; idle: boolean; upOnly
             :class="{ active: quickProcess === item.name }"
             :aria-pressed="quickProcess === item.name"
             :data-testid="`conn-filter-process-${item.name}`"
-            :title="`${item.name} · ${item.count}`"
+            :title="`${item.name === UNKNOWN_PROCESS_KEY ? tr('未知进程') : item.name} · ${item.count}`"
             @click="quickProcess = quickProcess === item.name ? null : item.name"
           >
-            <span class="conn-quick-label">{{ item.name }}</span>
+            <span class="conn-quick-label">{{ item.name === UNKNOWN_PROCESS_KEY ? tr('未知进程') : item.name }}</span>
             <span class="proxy-quick-count mono">{{ item.count }}</span>
           </button>
         </div>
@@ -1468,6 +1691,126 @@ function speedDisplay(row: ConnectionRow): { text: string; idle: boolean; upOnly
         <button type="button" class="btn ghost sm" @click="store.refresh()">{{ tr('刷新') }}</button>
       </template>
     </EmptyState>
+
+    <div
+      v-else-if="viewMode !== 'details' && !compact"
+      class="card table-card conn-table conn-agg-table"
+      :class="{ paused: paused && tab === 'active' }"
+      data-testid="connection-aggregate-table"
+    >
+      <table class="table">
+        <thead>
+          <tr>
+            <th>{{ viewMode === 'app' ? tr('进程') : tr('域名') }}</th>
+            <th class="num" :aria-sort="ariaAggSortOf('count')">
+              <button type="button" class="th-sort num" :class="{ active: aggSortKey === 'count' }" data-testid="agg-sort-count" @click="toggleAggSort('count')">
+                {{ tr('连接数') }}
+                <Icon v-if="aggSortKey === 'count'" :name="aggSortDir === 'asc' ? 'up' : 'down'" :size="11" />
+              </button>
+            </th>
+            <th v-if="tab === 'active'" class="num" :aria-sort="ariaAggSortOf('speed')">
+              <button type="button" class="th-sort num" :class="{ active: aggSortKey === 'speed' }" data-testid="agg-sort-speed" @click="toggleAggSort('speed')">
+                {{ tr('实时速率') }}
+                <Icon v-if="aggSortKey === 'speed'" :name="aggSortDir === 'asc' ? 'up' : 'down'" :size="11" />
+              </button>
+            </th>
+            <th class="num" :aria-sort="ariaAggSortOf('download')">
+              <button type="button" class="th-sort num" :class="{ active: aggSortKey === 'download' }" data-testid="agg-sort-download" @click="toggleAggSort('download')">
+                {{ tr('下载') }}
+                <Icon v-if="aggSortKey === 'download'" :name="aggSortDir === 'asc' ? 'up' : 'down'" :size="11" />
+              </button>
+            </th>
+            <th class="num" :aria-sort="ariaAggSortOf('upload')">
+              <button type="button" class="th-sort num" :class="{ active: aggSortKey === 'upload' }" data-testid="agg-sort-upload" @click="toggleAggSort('upload')">
+                {{ tr('上传') }}
+                <Icon v-if="aggSortKey === 'upload'" :name="aggSortDir === 'asc' ? 'up' : 'down'" :size="11" />
+              </button>
+            </th>
+            <th class="num" :aria-sort="ariaAggSortOf('total')">
+              <button type="button" class="th-sort num" :class="{ active: aggSortKey === 'total' }" data-testid="agg-sort-total" @click="toggleAggSort('total')">
+                {{ tr('总流量') }}
+                <Icon v-if="aggSortKey === 'total'" :name="aggSortDir === 'asc' ? 'up' : 'down'" :size="11" />
+              </button>
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr
+            v-for="item in aggregatedRows"
+            :key="item.key"
+            class="conn-agg-row"
+            tabindex="0"
+            :title="tr('点击切回明细并按此筛选')"
+            :data-aggregate-key="item.key"
+            data-testid="connection-aggregate-row"
+            @click="selectAggregate(item)"
+            @keydown.enter.prevent="selectAggregate(item)"
+            @keydown.space.prevent="selectAggregate(item)"
+          >
+            <td>
+              <div class="cell-host">
+                <span class="ellipsis" :class="{ muted: item.unknown }" :title="item.label">{{ item.label }}</span>
+              </div>
+            </td>
+            <td class="num mono">{{ item.count }}</td>
+            <td
+              v-if="tab === 'active'"
+              class="num mono"
+              :class="{
+                muted: aggSpeedDisplay(item).idle,
+                'conn-rate-up': aggSpeedDisplay(item).upOnly,
+                'conn-rate-down': !aggSpeedDisplay(item).idle && !aggSpeedDisplay(item).upOnly,
+              }"
+              :title="aggSpeedDisplay(item).title"
+            >
+              {{ aggSpeedDisplay(item).text }}
+            </td>
+            <td class="num mono">{{ formatBytes(item.download) }}</td>
+            <td class="num mono muted">{{ formatBytes(item.upload) }}</td>
+            <td class="num mono strong">{{ formatBytes(item.total) }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div v-else-if="viewMode !== 'details'" class="conn-list-scroll" data-testid="connection-aggregate-list">
+      <ul class="conn-list">
+        <li
+          v-for="item in aggregatedRows"
+          :key="item.key"
+          class="card conn conn-agg-card"
+          tabindex="0"
+          :title="tr('点击切回明细并按此筛选')"
+          :data-aggregate-key="item.key"
+          data-testid="connection-aggregate-row"
+          @click="selectAggregate(item)"
+          @keydown.enter.prevent="selectAggregate(item)"
+          @keydown.space.prevent="selectAggregate(item)"
+        >
+          <div class="conn-top">
+            <strong class="ellipsis grow" :class="{ muted: item.unknown }">{{ item.label }}</strong>
+            <span class="tag sm mono">{{ tr('{0} 条连接', { 0: item.count }) }}</span>
+            <span
+              v-if="tab === 'active'"
+              class="mono small"
+              :class="{
+                muted: aggSpeedDisplay(item).idle,
+                'conn-rate-up': aggSpeedDisplay(item).upOnly,
+                'conn-rate-down': !aggSpeedDisplay(item).idle && !aggSpeedDisplay(item).upOnly,
+              }"
+            >
+              {{ aggSpeedDisplay(item).text }}
+            </span>
+          </div>
+          <div class="conn-meta small muted">
+            <span class="mono">↓{{ formatBytes(item.download) }}</span>
+            <span class="mono">↑{{ formatBytes(item.upload) }}</span>
+            <span class="grow" />
+            <strong class="mono conn-agg-total">{{ tr('总流量') }} {{ formatBytes(item.total) }}</strong>
+          </div>
+        </li>
+      </ul>
+    </div>
 
     <div v-else-if="!compact" ref="tableScroll" class="card table-card conn-table" :class="{ paused: paused && tab === 'active' }" data-testid="connection-scroll" @scroll="table.onScroll">
       <table class="table virtual resizable-table" :class="{ 'custom-cols': connCols.customized.value }" :style="connTableStyle">
@@ -1943,3 +2286,19 @@ function speedDisplay(row: ConnectionRow): { text: string; idle: boolean; upOnly
     />
   </div>
 </template>
+
+<style scoped>
+.conn-agg-row {
+  cursor: pointer;
+}
+.conn-agg-table td.strong {
+  font-weight: 600;
+  color: var(--text);
+}
+.conn-agg-card {
+  cursor: pointer;
+}
+.conn-agg-total {
+  color: var(--text);
+}
+</style>

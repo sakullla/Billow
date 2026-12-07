@@ -145,7 +145,7 @@ const desktopWindow = computed(() => Boolean(app.value && !isMobile.value))
         <Toggle
           :model-value="app.silent_start"
           :label="tr('静默启动')"
-          @update:model-value="(on) => store.setBehavior(app!.close_to_tray, on, app!.release_ui_on_close)"
+          @update:model-value="(on) => store.setBehavior(app!.close_to_tray, on, app!.release_ui_on_close, app!.show_tray_speed)"
         />
       </SettingsRow>
     </template>
@@ -156,7 +156,7 @@ const desktopWindow = computed(() => Boolean(app.value && !isMobile.value))
       <Toggle
         :model-value="app.close_to_tray"
         :label="tr('关闭时最小化到托盘')"
-        @update:model-value="(on) => store.setBehavior(on, app!.silent_start, app!.release_ui_on_close)"
+        @update:model-value="(on) => store.setBehavior(on, app!.silent_start, app!.release_ui_on_close, app!.show_tray_speed)"
       />
     </SettingsRow>
     <!-- Lightweight mode only exists while the window stays in the tray (R44). -->
@@ -172,7 +172,21 @@ const desktopWindow = computed(() => Boolean(app.value && !isMobile.value))
         :model-value="app.release_ui_on_close"
         :label="t('settings.behavior.releaseUi')"
         data-testid="release-ui-toggle"
-        @update:model-value="(on) => store.setBehavior(app!.close_to_tray, app!.silent_start, on)"
+        @update:model-value="(on) => store.setBehavior(app!.close_to_tray, app!.silent_start, on, app!.show_tray_speed)"
+      />
+    </SettingsRow>
+    <SettingsRow
+      v-if="store.isMac.value"
+      :title="t('settings.behavior.traySpeed')"
+      :description="t('settings.behavior.traySpeedDetail')"
+      setting="tray-speed"
+      data-testid="tray-speed-setting"
+    >
+      <Toggle
+        :model-value="Boolean(app.show_tray_speed)"
+        :label="t('settings.behavior.traySpeed')"
+        data-testid="tray-speed-toggle"
+        @update:model-value="(on) => store.setBehavior(app!.close_to_tray, app!.silent_start, app!.release_ui_on_close, on)"
       />
     </SettingsRow>
   </SettingsSection>
@@ -188,19 +202,27 @@ const desktopWindow = computed(() => Boolean(app.value && !isMobile.value))
     </SettingsRow>
     <SettingsRow
       :title="t('settings.traffic.title')"
+      :description="t('settings.traffic.detail', { days: store.trafficStats.value?.retention_days ?? 90 })"
       setting="traffic-history"
+      :stacked="compact"
       data-testid="traffic-history-setting"
     >
-      <template #description>
-        {{ t('settings.traffic.detail', { days: store.trafficStats.value?.retention_days ?? 90 }) }} ·
-        <button type="button" class="link-btn" data-testid="open-traffic-stats" @click="store.openTrafficStats">{{ t('settings.traffic.open') }}</button>
-      </template>
-      <Toggle
-        :model-value="app.traffic_history"
-        :label="t('settings.traffic.record')"
-        data-testid="traffic-history-toggle"
-        @update:model-value="store.setTrafficRecording"
-      />
+      <div class="traffic-row-actions">
+        <button
+          type="button"
+          class="btn ghost sm"
+          data-testid="open-traffic-stats"
+          @click="store.openTrafficStats"
+        >
+          <Icon name="activity" :size="14" />{{ t('settings.traffic.viewButton') }}
+        </button>
+        <Toggle
+          :model-value="app.traffic_history"
+          :label="t('settings.traffic.record')"
+          data-testid="traffic-history-toggle"
+          @update:model-value="store.setTrafficRecording"
+        />
+      </div>
     </SettingsRow>
   </SettingsSection>
 
@@ -232,3 +254,12 @@ const desktopWindow = computed(() => Boolean(app.value && !isMobile.value))
     />
   </SettingsSection>
 </template>
+
+<style scoped>
+.traffic-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+</style>

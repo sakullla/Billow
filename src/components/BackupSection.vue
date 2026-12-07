@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
+import Toggle from './Toggle.vue'
 import SettingsRow from './settings/SettingsRow.vue'
 import SettingsSection from './settings/SettingsSection.vue'
 import { formatRelative } from '../lib/format'
@@ -25,11 +26,94 @@ const exported = ref<string | null>(null)
 const copiedPath = ref(false)
 const localError = ref<string | null>(null)
 
+// Optional passphrase encryption for local export and WebDAV upload (R9); never persisted.
+const encryptEnabled = ref(false)
+const encryptPassphrase = ref('')
+const encryptConfirm = ref('')
+const showEncryptPassphrase = ref(false)
+const encryptError = ref<string | null>(null)
+const encryptedRemote = ref<Record<string, boolean>>({})
+
+const encryptValidationError = computed(() => {
+  if (!encryptEnabled.value) return null
+  if (encryptConfirm.value && encryptPassphrase.value !== encryptConfirm.value) {
+    return t('backup.encrypt.mismatch')
+  }
+  return null
+})
+
+function onToggleEncrypt(on: boolean) {
+  encryptEnabled.value = on
+  encryptError.value = null
+  if (!on) {
+    encryptPassphrase.value = ''
+    encryptConfirm.value = ''
+    showEncryptPassphrase.value = false
+  }
+}
+
+function resolveWritePassphrase(): { ok: true; passphrase: string | null } | { ok: false } {
+  if (!encryptEnabled.value) {
+    encryptError.value = null
+    return { ok: true, passphrase: null }
+  }
+  if (!encryptPassphrase.value) {
+    encryptError.value = t('backup.encrypt.required')
+    return { ok: false }
+  }
+  if (encryptPassphrase.value !== encryptConfirm.value) {
+    encryptError.value = t('backup.encrypt.mismatch')
+    return { ok: false }
+  }
+  encryptError.value = null
+  return { ok: true, passphrase: encryptPassphrase.value }
+}
+
 type PendingRestore =
-  | { kind: 'local'; name: string; file: File }
-  | { kind: 'remote'; name: string; device?: string; modified?: string | null; size?: number | null }
+  | {
+      kind: 'local'
+      name: string
+      file: File
+      text?: string
+      encrypted?: boolean
+      passphrase?: string | null
+      detail?: RemoteBackupDetail | null
+    }
+  | {
+      kind: 'remote'
+      name: string
+      device?: string
+      modified?: string | null
+      size?: number | null
+      encrypted?: boolean
+      passphrase?: string | null
+      detail?: RemoteBackupDetail | null
+    }
 const pending = ref<PendingRestore | null>(null)
 const restoring = ref(false)
+
+type DecryptPrompt =
+  | {
+      kind: 'local'
+      name: string
+      file: File
+      text: string
+      detail: RemoteBackupDetail | null
+      error: string | null
+    }
+  | {
+      kind: 'remote'
+      name: string
+      device?: string
+      modified?: string | null
+      size?: number | null
+      detail: RemoteBackupDetail | null
+      error: string | null
+    }
+const decryptPrompt = ref<DecryptPrompt | null>(null)
+const decryptPassphrase = ref('')
+const showDecryptPassphrase = ref(false)
+const decrypting = ref(false)
 
 const form = ref<WebdavSettings>({ url: '', username: '', password: '', folder: null, available: false })
 const available = ref(false)
@@ -53,12 +137,30 @@ type WebdavDialog =
   | { kind: 'account' }
   | { kind: 'clear-account'; error: string | null }
   | { kind: 'delete-all'; error: string | null }
-  | { kind: 'backup'; item: RemoteBackup; detail: RemoteBackupDetail | null; error: string | null }
+  | {
+      kind: 'backup'
+      item: RemoteBackup
+      detail: RemoteBackupDetail | null
+      error: string | null
+      unlocked: boolean
+      passphrase: string | null
+      unlockError: string | null
+      unlocking: boolean
+    }
   | { kind: 'delete-backup'; item: RemoteBackup; error: string | null }
 const dialog = ref<WebdavDialog | null>(null)
 const dialogBusy = ref(false)
 const detailPassword = ref(false)
+const detailUnlockPassphrase = ref('')
+const showDetailUnlockPassphrase = ref(false)
 const hasAccount = computed(() => Boolean(form.value.url || form.value.username || form.value.password))
+
+onBeforeUnmount(() => {
+  encryptPassphrase.value = ''
+  encryptConfirm.value = ''
+  decryptPassphrase.value = ''
+  detailUnlockPassphrase.value = ''
+})
 
 function reason(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -95,11 +197,13 @@ const endpointLabel = computed(() => {
 
 async function onExport() {
   if (exporting.value) return
+  const resolved = resolveWritePassphrase()
+  if (!resolved.ok) return
   exporting.value = true
   localError.value = null
   copiedPath.value = false
   try {
-    const path = await store.exportBackup()
+    const path = await store.exportBackup(resolved.passphrase)
     if (path) exported.value = path
   } finally {
     exporting.value = false
@@ -212,6 +316,7 @@ async function confirmClearAccount(withCloud = false) {
     testError.value = null
     uploaded.value = null
     remote.value = []
+    encryptedRemote.value = {}
     listed.value = false
     listError.value = null
     dialog.value = null
@@ -226,16 +331,76 @@ async function confirmClearAccount(withCloud = false) {
 
 async function openBackupDetails(item: RemoteBackup) {
   uploaded.value = null
-  dialog.value = { kind: 'backup', item, detail: null, error: null }
+  detailUnlockPassphrase.value = ''
+  showDetailUnlockPassphrase.value = false
+  dialog.value = {
+    kind: 'backup',
+    item,
+    detail: null,
+    error: null,
+    unlocked: false,
+    passphrase: null,
+    unlockError: null,
+    unlocking: false,
+  }
   try {
-    const detail = await store.backend.inspectRemoteBackup(item.name)
+    const detail = await store.inspectRemoteBackup(item.name)
+    encryptedRemote.value = { ...encryptedRemote.value, [item.name]: detail.encrypted }
     // Only fill the dialog that is still showing this backup.
     if (dialog.value?.kind === 'backup' && dialog.value.item.name === item.name) {
-      dialog.value = { kind: 'backup', item, detail, error: null }
+      dialog.value = {
+        kind: 'backup',
+        item,
+        detail,
+        error: null,
+        unlocked: !detail.encrypted,
+        passphrase: null,
+        unlockError: null,
+        unlocking: false,
+      }
     }
   } catch (error) {
     if (dialog.value?.kind === 'backup' && dialog.value.item.name === item.name) {
-      dialog.value = { kind: 'backup', item, detail: null, error: reason(error) }
+      dialog.value = {
+        kind: 'backup',
+        item,
+        detail: null,
+        error: reason(error),
+        unlocked: false,
+        passphrase: null,
+        unlockError: null,
+        unlocking: false,
+      }
+    }
+  }
+}
+
+async function unlockBackupDetails() {
+  const current = dialog.value
+  if (!current || current.kind !== 'backup' || current.unlocking) return
+  if (!detailUnlockPassphrase.value) {
+    dialog.value = { ...current, unlockError: t('backup.encrypt.required') }
+    return
+  }
+  const passphrase = detailUnlockPassphrase.value
+  dialog.value = { ...current, unlocking: true, unlockError: null }
+  try {
+    const detail = await store.inspectRemoteBackup(current.item.name, passphrase)
+    encryptedRemote.value = { ...encryptedRemote.value, [current.item.name]: detail.encrypted }
+    if (dialog.value?.kind === 'backup' && dialog.value.item.name === current.item.name) {
+      dialog.value = {
+        ...dialog.value,
+        detail,
+        unlocked: true,
+        passphrase,
+        unlockError: null,
+        unlocking: false,
+      }
+      detailUnlockPassphrase.value = ''
+    }
+  } catch (error) {
+    if (dialog.value?.kind === 'backup' && dialog.value.item.name === current.item.name) {
+      dialog.value = { ...dialog.value, unlockError: reason(error), unlocking: false }
     }
   }
 }
@@ -246,8 +411,21 @@ function askDeleteBackup(item: RemoteBackup) {
 }
 
 function restoreFromDetails(item: RemoteBackup) {
+  const current = dialog.value
+  const detail = current?.kind === 'backup' ? current.detail : null
+  const passphrase = current?.kind === 'backup' && current.unlocked ? current.passphrase : null
   dialog.value = null
-  askRestore({ kind: 'remote', name: item.name, device: item.device, modified: item.modified, size: item.size })
+  detailUnlockPassphrase.value = ''
+  askRestore({
+    kind: 'remote',
+    name: item.name,
+    device: item.device,
+    modified: item.modified,
+    size: item.size,
+    encrypted: detail?.encrypted,
+    passphrase,
+    detail: passphrase ? detail : null,
+  })
 }
 
 async function confirmDeleteBackup() {
@@ -290,7 +468,11 @@ async function confirmDeleteAll() {
 }
 
 function closeDialog() {
-  if (!dialogBusy.value) dialog.value = null
+  if (!dialogBusy.value) {
+    dialog.value = null
+    detailUnlockPassphrase.value = ''
+    showDetailUnlockPassphrase.value = false
+  }
 }
 
 function platformLabel(value: string): string {
@@ -331,11 +513,16 @@ async function onTest() {
 
 async function onUpload() {
   if (uploading.value || !available.value) return
+  const resolved = resolveWritePassphrase()
+  if (!resolved.ok) return
   uploading.value = true
   testError.value = null
   try {
     await saveAccount()
-    const name = await store.backend.uploadBackup()
+    const name = await store.backend.uploadBackup(resolved.passphrase)
+    if (resolved.passphrase) {
+      encryptedRemote.value = { ...encryptedRemote.value, [name]: true }
+    }
     uploaded.value = name
     await refreshList()
   } catch (error) {
@@ -357,7 +544,81 @@ async function onAccountChange() {
 
 function askRestore(item: PendingRestore) {
   uploaded.value = null
+  if (
+    item.kind === 'remote' &&
+    !item.passphrase &&
+    (item.encrypted || encryptedRemote.value[item.name])
+  ) {
+    decryptPassphrase.value = ''
+    showDecryptPassphrase.value = false
+    decryptPrompt.value = {
+      kind: 'remote',
+      name: item.name,
+      device: item.device,
+      modified: item.modified,
+      size: item.size,
+      detail: item.detail ?? null,
+      error: null,
+    }
+    return
+  }
   pending.value = item
+}
+
+function closeDecryptPrompt() {
+  if (decrypting.value) return
+  decryptPrompt.value = null
+  decryptPassphrase.value = ''
+  showDecryptPassphrase.value = false
+}
+
+async function submitDecrypt() {
+  const target = decryptPrompt.value
+  if (!target || decrypting.value) return
+  if (!decryptPassphrase.value) {
+    decryptPrompt.value = { ...target, error: t('backup.encrypt.required') }
+    return
+  }
+  const passphrase = decryptPassphrase.value
+  decrypting.value = true
+  decryptPrompt.value = { ...target, error: null }
+  try {
+    const detail =
+      target.kind === 'local'
+        ? await store.inspectBackupText(target.text, passphrase)
+        : await store.inspectRemoteBackup(target.name, passphrase)
+    if (target.kind === 'remote') {
+      encryptedRemote.value = { ...encryptedRemote.value, [target.name]: detail.encrypted }
+    }
+    decryptPrompt.value = null
+    decryptPassphrase.value = ''
+    showDecryptPassphrase.value = false
+    pending.value =
+      target.kind === 'local'
+        ? {
+            kind: 'local',
+            name: target.name,
+            file: target.file,
+            text: target.text,
+            encrypted: true,
+            passphrase,
+            detail,
+          }
+        : {
+            kind: 'remote',
+            name: target.name,
+            device: target.device ?? detail.device,
+            modified: target.modified,
+            size: target.size ?? detail.size,
+            encrypted: true,
+            passphrase,
+            detail,
+          }
+  } catch (error) {
+    decryptPrompt.value = { ...target, error: reason(error) }
+  } finally {
+    decrypting.value = false
+  }
 }
 
 async function confirmRestore() {
@@ -366,16 +627,64 @@ async function confirmRestore() {
   restoring.value = true
   try {
     if (target.kind === 'local') {
-      let text: string
+      if (target.text !== undefined) {
+        await store.restoreBackup(target.text, target.passphrase)
+      } else {
+        let text: string
+        try {
+          text = await target.file.text()
+        } catch (error) {
+          pending.value = null
+          localError.value = t('backup.readError', { reason: reason(error) })
+          return
+        }
+        let inspected: RemoteBackupDetail | null = null
+        try {
+          inspected = await store.inspectBackupText(text)
+        } catch {
+          inspected = null
+        }
+        if (inspected?.encrypted) {
+          pending.value = null
+          decryptPassphrase.value = ''
+          showDecryptPassphrase.value = false
+          decryptPrompt.value = {
+            kind: 'local',
+            name: target.name,
+            file: target.file,
+            text,
+            detail: inspected,
+            error: null,
+          }
+          return
+        }
+        await store.restoreBackup(text)
+      }
+    } else if (target.passphrase) {
+      await store.restoreRemoteBackup(target.name, target.passphrase)
+    } else {
+      let inspected: RemoteBackupDetail | null = null
       try {
-        text = await target.file.text()
-      } catch (error) {
+        inspected = await store.inspectRemoteBackup(target.name)
+        encryptedRemote.value = { ...encryptedRemote.value, [target.name]: inspected.encrypted }
+      } catch {
+        inspected = null
+      }
+      if (inspected?.encrypted) {
         pending.value = null
-        localError.value = t('backup.readError', { reason: reason(error) })
+        decryptPassphrase.value = ''
+        showDecryptPassphrase.value = false
+        decryptPrompt.value = {
+          kind: 'remote',
+          name: target.name,
+          device: target.device ?? inspected.device,
+          modified: target.modified,
+          size: target.size ?? inspected.size,
+          detail: inspected,
+          error: null,
+        }
         return
       }
-      await store.restoreBackup(text)
-    } else {
       await store.restoreRemoteBackup(target.name)
     }
     pending.value = null
@@ -438,6 +747,65 @@ function backupTitle(item: RemoteBackup): string {
         <Icon name="upload" :size="15" />{{ t('backup.importShort') }}
       </button>
     </SettingsRow>
+    <SettingsRow
+      :title="t('backup.encrypt.toggle')"
+      :description="t('backup.encrypt.hint')"
+      data-testid="backup-encrypt-row"
+    >
+      <Toggle
+        :model-value="encryptEnabled"
+        :label="t('backup.encrypt.toggle')"
+        data-testid="backup-encrypt-toggle"
+        @update:model-value="onToggleEncrypt"
+      />
+    </SettingsRow>
+    <div v-if="encryptEnabled" class="srow srow-form backup-grid backup-encrypt-form" data-testid="backup-encrypt-fields">
+      <label class="field">
+        <span>{{ t('backup.encrypt.passphrase') }}</span>
+        <div class="input-with-action">
+          <input
+            v-model="encryptPassphrase"
+            class="input"
+            :type="showEncryptPassphrase ? 'text' : 'password'"
+            autocomplete="new-password"
+            :placeholder="t('backup.encrypt.passphrasePlaceholder')"
+            data-testid="backup-passphrase"
+            @input="encryptError = null"
+          />
+          <button
+            type="button"
+            class="icon-btn xs"
+            :title="showEncryptPassphrase ? t('backup.webdav.hidePassword') : t('backup.webdav.showPassword')"
+            :aria-label="showEncryptPassphrase ? t('backup.webdav.hidePassword') : t('backup.webdav.showPassword')"
+            :aria-pressed="showEncryptPassphrase"
+            data-testid="backup-toggle-passphrase"
+            @click="showEncryptPassphrase = !showEncryptPassphrase"
+          >
+            <Icon :name="showEncryptPassphrase ? 'eye-off' : 'eye'" :size="15" />
+          </button>
+        </div>
+      </label>
+      <label class="field">
+        <span>{{ t('backup.encrypt.confirm') }}</span>
+        <input
+          v-model="encryptConfirm"
+          class="input"
+          :type="showEncryptPassphrase ? 'text' : 'password'"
+          autocomplete="new-password"
+          :placeholder="t('backup.encrypt.confirmPlaceholder')"
+          data-testid="backup-passphrase-confirm"
+          @input="encryptError = null"
+        />
+      </label>
+      <p
+        v-if="encryptError || encryptValidationError"
+        class="field-error small backup-note backup-toolbar"
+        role="alert"
+        data-testid="backup-encrypt-error"
+      >
+        <Icon name="alert" :size="14" /><span>{{ encryptError || encryptValidationError }}</span>
+      </p>
+    </div>
     <div v-if="exported || localError" class="srow srow-info backup-feedback-row">
       <div v-if="exported" class="backup-banner ok small" data-testid="backup-exported">
         <Icon name="check" :size="14" />
@@ -640,6 +1008,12 @@ function backupTitle(item: RemoteBackup): string {
       </div>
     </div>
 
+    <div v-if="available && !encryptEnabled" class="srow srow-info backup-feedback-row">
+      <p class="backup-note warn small" data-testid="webdav-plain-warning">
+        <Icon name="alert" :size="14" /><span>{{ t('backup.encrypt.plainWarning') }}</span>
+      </p>
+    </div>
+
     <!-- Cloud backups only appear once the account works; restoring always asks first. -->
     <template v-if="available || listed">
       <div class="srow backup-cloud-head">
@@ -695,6 +1069,7 @@ function backupTitle(item: RemoteBackup): string {
             <span class="srow-title backup-item-title" :title="item.name">
               <span class="ellipsis">{{ backupTitle(item) }}</span>
               <span v-if="index === 0" class="srow-badge">{{ t('backup.webdav.latest') }}</span>
+              <span v-if="encryptedRemote[item.name]" class="srow-badge accent" data-testid="webdav-item-encrypted">{{ t('backup.encrypt.badge') }}</span>
             </span>
             <span class="srow-desc backup-item-meta" :title="item.name">
               <template v-if="item.modified">
@@ -880,10 +1255,52 @@ function backupTitle(item: RemoteBackup): string {
           </div>
           <div>
             <dt>{{ t('backup.webdav.size') }}</dt>
-            <dd>{{ formatSize(dialog.detail.size) }}</dd>
+            <dd>
+              <span>{{ formatSize(dialog.detail.size) }}</span>
+              <span v-if="dialog.detail.encrypted" class="srow-badge accent" data-testid="webdav-detail-encrypted">{{ t('backup.encrypt.badge') }}</span>
+            </dd>
           </div>
         </dl>
-        <div class="backup-confirm-card">
+        <div v-if="dialog.detail.encrypted && !dialog.unlocked" class="backup-confirm-card" data-testid="webdav-detail-locked">
+          <p class="backup-note small muted">
+            <Icon name="shield" :size="14" /><span>{{ t('backup.encrypt.lockedDetail') }}</span>
+          </p>
+          <form class="backup-unlock-row" @submit.prevent="unlockBackupDetails">
+            <div class="input-with-action grow">
+              <input
+                v-model="detailUnlockPassphrase"
+                class="input sm"
+                :type="showDetailUnlockPassphrase ? 'text' : 'password'"
+                autocomplete="off"
+                :placeholder="t('backup.encrypt.passphrasePlaceholder')"
+                :aria-label="t('backup.encrypt.passphrase')"
+                data-testid="webdav-detail-passphrase"
+              />
+              <button
+                type="button"
+                class="icon-btn xs"
+                :title="showDetailUnlockPassphrase ? t('backup.webdav.hidePassword') : t('backup.webdav.showPassword')"
+                :aria-label="showDetailUnlockPassphrase ? t('backup.webdav.hidePassword') : t('backup.webdav.showPassword')"
+                @click="showDetailUnlockPassphrase = !showDetailUnlockPassphrase"
+              >
+                <Icon :name="showDetailUnlockPassphrase ? 'eye-off' : 'eye'" :size="14" />
+              </button>
+            </div>
+            <button
+              type="submit"
+              class="btn sm"
+              :disabled="dialog.unlocking"
+              data-testid="webdav-detail-unlock"
+            >
+              <span v-if="dialog.unlocking" class="spinner xs" aria-hidden="true" />
+              {{ dialog.unlocking ? t('backup.encrypt.decrypting') : t('backup.encrypt.unlock') }}
+            </button>
+          </form>
+          <p v-if="dialog.unlockError" class="field-error small backup-note" role="alert" data-testid="webdav-detail-unlock-error">
+            <Icon name="alert" :size="14" /><span>{{ dialog.unlockError }}</span>
+          </p>
+        </div>
+        <div v-else class="backup-confirm-card">
           <div class="backup-confirm-head small">
             <span class="backup-confirm-device">{{ t('backup.webdav.profiles', { count: dialog.detail.profiles.length }) }}</span>
           </div>
@@ -968,18 +1385,83 @@ function backupTitle(item: RemoteBackup): string {
     </template>
   </Modal>
 
+  <Modal
+    v-if="decryptPrompt"
+    :title="t('backup.encrypt.decryptTitle')"
+    :before-close="() => !decrypting"
+    @close="closeDecryptPrompt"
+  >
+    <form class="backup-confirm" data-testid="backup-decrypt-modal" @submit.prevent="submitDecrypt">
+      <p>{{ t('backup.encrypt.decryptBody') }}</p>
+      <div class="backup-confirm-card">
+        <div class="backup-confirm-head small">
+          <span class="srow-badge">{{ decryptPrompt.kind === 'remote' ? t('backup.confirm.sourceRemote') : t('backup.confirm.sourceLocal') }}</span>
+          <span class="srow-badge accent">{{ t('backup.encrypt.badge') }}</span>
+          <span v-if="decryptPrompt.detail?.device" class="backup-confirm-device ellipsis">{{ decryptPrompt.detail.device }}</span>
+        </div>
+        <p class="backup-confirm-file small">
+          <Icon name="file" :size="14" /><span class="ellipsis mono" :title="decryptPrompt.name">{{ t('backup.confirm.file', { name: decryptPrompt.name }) }}</span>
+        </p>
+      </div>
+      <label class="field">
+        <span>{{ t('backup.encrypt.passphrase') }}</span>
+        <div class="input-with-action">
+          <input
+            v-model="decryptPassphrase"
+            class="input"
+            :type="showDecryptPassphrase ? 'text' : 'password'"
+            autocomplete="off"
+            :placeholder="t('backup.encrypt.passphrasePlaceholder')"
+            data-testid="backup-decrypt-passphrase"
+          />
+          <button
+            type="button"
+            class="icon-btn xs"
+            :title="showDecryptPassphrase ? t('backup.webdav.hidePassword') : t('backup.webdav.showPassword')"
+            :aria-label="showDecryptPassphrase ? t('backup.webdav.hidePassword') : t('backup.webdav.showPassword')"
+            @click="showDecryptPassphrase = !showDecryptPassphrase"
+          >
+            <Icon :name="showDecryptPassphrase ? 'eye-off' : 'eye'" :size="15" />
+          </button>
+        </div>
+      </label>
+      <p v-if="decryptPrompt.error" class="field-error small backup-note" role="alert" data-testid="backup-decrypt-error">
+        <Icon name="alert" :size="14" /><span>{{ decryptPrompt.error }}</span>
+      </p>
+    </form>
+    <template #footer>
+      <button type="button" class="btn ghost" data-testid="backup-decrypt-cancel" :disabled="decrypting" @click="closeDecryptPrompt">
+        {{ t('backup.confirm.cancel') }}
+      </button>
+      <button
+        type="button"
+        class="btn primary"
+        data-testid="backup-decrypt-submit"
+        :disabled="decrypting"
+        @click="submitDecrypt"
+      >
+        <span v-if="decrypting" class="spinner xs" aria-hidden="true" />
+        {{ decrypting ? t('backup.encrypt.decrypting') : t('backup.encrypt.decryptAction') }}
+      </button>
+    </template>
+  </Modal>
+
   <Modal v-if="pending" :title="t('backup.confirm.title')" :before-close="() => !restoring" @close="pending = null">
     <div class="backup-confirm">
       <p>{{ t('backup.confirm.body') }}</p>
       <div class="backup-confirm-card" data-testid="backup-confirm-file">
         <div class="backup-confirm-head small">
           <span class="srow-badge">{{ pending.kind === 'remote' ? t('backup.confirm.sourceRemote') : t('backup.confirm.sourceLocal') }}</span>
+          <span v-if="pending.encrypted" class="srow-badge accent" data-testid="backup-confirm-encrypted">{{ t('backup.encrypt.badge') }}</span>
           <span v-if="pending.kind === 'remote' && pending.device" class="backup-confirm-device ellipsis">{{ pending.device }}</span>
           <span v-if="pending.kind === 'remote' && pending.modified" class="muted">{{ formatModified(pending.modified) }}</span>
           <span v-if="pending.kind === 'remote' && pending.size != null" class="muted">{{ formatSize(pending.size) }}</span>
         </div>
         <p class="backup-confirm-file small">
           <Icon name="file" :size="14" /><span class="ellipsis mono" :title="pending.name">{{ t('backup.confirm.file', { name: pending.name }) }}</span>
+        </p>
+        <p v-if="pending.detail?.profiles.length" class="muted small" data-testid="backup-confirm-profiles">
+          {{ t('backup.webdav.profiles', { count: pending.detail.profiles.length }) }}: {{ pending.detail.profiles.map((p) => p.name).join('、') }}
         </p>
       </div>
       <p class="backup-note warn small" data-testid="backup-confirm-warning">
@@ -1265,6 +1747,16 @@ function backupTitle(item: RemoteBackup): string {
 .backup-confirm-file > span {
   flex: 1;
   min-width: 0;
+}
+.backup-unlock-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.srow-badge.accent {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
 }
 @media (max-width: 560px) {
   .backup-grid {

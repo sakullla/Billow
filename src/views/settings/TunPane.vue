@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import Icon from '../../components/Icon.vue'
 import Modal from '../../components/Modal.vue'
 import Segmented from '../../components/Segmented.vue'
@@ -10,7 +10,7 @@ import SettingsSection from '../../components/settings/SettingsSection.vue'
 import { tr } from '../../lib/i18n'
 import { listSummary, useSettingsSave } from '../../lib/settings/save'
 import { useStore } from '../../lib/store'
-import { defaultTun, isCidrEntry, type TunSettings } from '../../lib/types'
+import { defaultTun, isCidrEntry, type LinuxTunStatus, type TunSettings } from '../../lib/types'
 
 defineProps<{ compact?: boolean }>()
 const store = useStore()
@@ -144,6 +144,80 @@ async function resetTun() {
   confirmReset.value = false
   await save({ tun: defaultTun() }, tr('已恢复默认设置'))
 }
+
+// ── Linux TUN permissions & graphical pkexec elevation (R4)
+const linuxStatus = ref<LinuxTunStatus | null>(null)
+const linuxChecking = ref(false)
+const linuxError = ref<string | null>(null)
+const showLinuxAuth = computed(() => store.isLinux.value && !store.snapshot.value.packet_tunnel)
+
+async function refreshLinuxTunStatus() {
+  if (!showLinuxAuth.value || linuxChecking.value) return
+  linuxChecking.value = true
+  linuxError.value = null
+  try {
+    linuxStatus.value = await store.linuxTunStatus()
+  } catch (error) {
+    linuxError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    linuxChecking.value = false
+  }
+}
+
+async function authorizeLinux() {
+  if (!showLinuxAuth.value || store.busy.linuxTun) return
+  linuxError.value = null
+  const updated = await store.authorizeLinuxTun()
+  if (updated) {
+    linuxStatus.value = updated
+  } else if (store.lastRunError.value) {
+    linuxError.value = store.lastRunError.value
+  }
+}
+
+async function copyLinuxCommand() {
+  const cmd = linuxStatus.value?.sudo_command
+  if (!cmd) return
+  await store.copyText(cmd, tr('已复制授权命令'))
+}
+
+const linuxAuthBadge = computed(() => {
+  if (!linuxStatus.value) return undefined
+  return linuxStatus.value.ready ? tr('权限已就绪') : tr('缺少网络权限')
+})
+
+const linuxAuthDescription = computed(() => {
+  const status = linuxStatus.value
+  if (!status) return tr('检查 /dev/net/tun 与内核网络能力，支持图形授权或复制终端命令')
+  if (status.message) return tr(status.message)
+  if (!status.tun_device_accessible) return tr('/dev/net/tun 不可访问')
+  return status.ready
+    ? tr('内核已具备 TUN 所需网络能力')
+    : tr('当前内核缺少网络权限，请授权后再启用 TUN')
+})
+
+const tunDeniedHint = computed(() => {
+  if (!showLinuxAuth.value || snap.value.tun) return null
+  if (snap.value.failure_hint === 'tun' && snap.value.failure) return tr(snap.value.failure)
+  return null
+})
+
+onMounted(() => {
+  if (showLinuxAuth.value) void refreshLinuxTunStatus()
+})
+
+watch(
+  () => [showLinuxAuth.value, snap.value.engine, snap.value.failure_hint, snap.value.failure] as const,
+  ([visible], [wasVisible, prevEngine, prevHint, prevFailure]) => {
+    if (!visible) {
+      linuxStatus.value = null
+      return
+    }
+    if (!wasVisible || snap.value.engine !== prevEngine || (snap.value.failure_hint === 'tun' && (snap.value.failure_hint !== prevHint || snap.value.failure !== prevFailure))) {
+      void refreshLinuxTunStatus()
+    }
+  },
+)
 </script>
 
 <template>
@@ -152,6 +226,61 @@ async function resetTun() {
       <SettingsRow :title="tr('启用 TUN')" setting="tun" class="srow-master" :class="{ on: snap.tun }">
         <template #description>{{ statusText }}</template>
         <Toggle :model-value="snap.tun" :busy="store.busy.tun" :label="tr('启用 TUN')" @update:model-value="store.setTun" />
+      </SettingsRow>
+      <SettingsRow
+        v-if="showLinuxAuth"
+        :title="tr('Linux TUN 权限授权')"
+        :description="linuxAuthDescription"
+        :badge="linuxAuthBadge"
+        setting="tun-linux-auth"
+        :stacked="compact"
+        data-testid="linux-tun-auth"
+      >
+        <template #below>
+          <p v-if="tunDeniedHint" class="field-error small linux-tun-note" role="alert" data-testid="linux-tun-denied">
+            <Icon name="alert" :size="13" /><span>{{ tunDeniedHint }}</span>
+          </p>
+          <p v-if="linuxError" class="field-error small linux-tun-note" role="alert" data-testid="linux-tun-error">
+            <Icon name="alert" :size="13" /><span>{{ tr(linuxError) }}</span>
+          </p>
+          <p v-else-if="linuxStatus && !linuxStatus.ready && !linuxStatus.pkexec_available" class="muted small linux-tun-note" data-testid="linux-tun-no-pkexec">
+            <Icon name="info" :size="13" /><span>{{ tr('未找到 pkexec，请复制下方命令在终端中执行授权') }}</span>
+          </p>
+          <code v-if="linuxStatus?.sudo_command && !linuxStatus.ready" class="linux-tun-cmd mono small" data-testid="linux-tun-command">{{ linuxStatus.sudo_command }}</code>
+        </template>
+        <div class="linux-tun-actions">
+          <button
+            v-if="linuxStatus && !linuxStatus.ready && linuxStatus.pkexec_available"
+            type="button"
+            class="btn primary sm"
+            :disabled="Boolean(store.busy.linuxTun) || linuxChecking"
+            data-testid="linux-tun-authorize"
+            @click="authorizeLinux"
+          >
+            <span v-if="store.busy.linuxTun" class="spinner xs" aria-hidden="true" />
+            <Icon v-else name="shield" :size="14" />{{ store.busy.linuxTun ? tr('正在授权…') : tr('图形授权') }}
+          </button>
+          <button
+            v-if="linuxStatus?.sudo_command"
+            type="button"
+            class="btn sm"
+            data-testid="linux-tun-copy-cmd"
+            @click="copyLinuxCommand"
+          >
+            <Icon name="copy" :size="14" />{{ tr('复制授权命令') }}
+          </button>
+          <button
+            type="button"
+            class="icon-btn sm"
+            :disabled="linuxChecking || Boolean(store.busy.linuxTun)"
+            :title="tr('重新检测')"
+            :aria-label="tr('重新检测')"
+            data-testid="linux-tun-recheck"
+            @click="refreshLinuxTunStatus"
+          >
+            <Icon name="refresh" :size="14" :class="{ spin: linuxChecking }" />
+          </button>
+        </div>
       </SettingsRow>
     </SettingsSection>
 
@@ -270,3 +399,32 @@ async function resetTun() {
     </Modal>
   </div>
 </template>
+
+<style scoped>
+.linux-tun-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.linux-tun-note {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 6px;
+}
+.linux-tun-note > svg {
+  flex: none;
+  margin-top: 2px;
+}
+.linux-tun-cmd {
+  display: block;
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-control);
+  background: var(--sunken);
+  border: 1px solid var(--border);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+</style>

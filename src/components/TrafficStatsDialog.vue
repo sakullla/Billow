@@ -207,6 +207,92 @@ async function clearAll() {
   await store.clearTrafficHistory()
 }
 
+function escapeCsvCell(value: string | number | boolean): string {
+  let text = String(value)
+  // Guard against spreadsheet formula injection (=, +, -, @, tab, CR) even after leading whitespace.
+  if (/^[\t\r ]*[=+\-@\t\r]/.test(text)) {
+    text = `'${text}`
+  }
+  if (/[",\r\n]/.test(text)) {
+    return `"${text.replace(/"/g, '""')}"`
+  }
+  return text
+}
+
+function exportFilename(ext: 'csv' | 'json'): string {
+  const current = view.value
+  const span = current ? (current.from === current.to ? current.from : `${current.from}_${current.to}`) : today.value
+  return `billow-traffic-${span}.${ext}`
+}
+
+function triggerDownload(content: string, mime: string, filename: string) {
+  const blob = new Blob([content], { type: mime })
+  const url = URL.createObjectURL(blob)
+  try {
+    const link = document.createElement('a')
+    link.href = url
+    link.download = filename
+    link.style.display = 'none'
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+  } finally {
+    URL.revokeObjectURL(url)
+  }
+}
+
+function exportCsv() {
+  const current = view.value
+  if (!current || !current.entries.length) return
+  const header = ['date', 'profile', 'group', 'node', 'direct', 'download', 'upload', 'total']
+  const lines = [
+    header.join(','),
+    ...current.entries.map((entry) =>
+      [
+        entry.date,
+        entry.profile,
+        entry.group,
+        entry.node,
+        entry.direct ? 'true' : 'false',
+        entry.download,
+        entry.upload,
+        entry.download + entry.upload,
+      ]
+        .map(escapeCsvCell)
+        .join(','),
+    ),
+  ]
+  triggerDownload(`\uFEFF${lines.join('\r\n')}\r\n`, 'text/csv;charset=utf-8', exportFilename('csv'))
+  store.toast(t('traffic.exported'), 'success')
+}
+
+function exportJson() {
+  const current = view.value
+  if (!current || !current.entries.length) return
+  const payload = {
+    exported_at: new Date().toISOString(),
+    range: range.value,
+    from: current.from,
+    to: current.to,
+    grouping: grouping.value,
+    totals: {
+      download: totals.value.download,
+      upload: totals.value.upload,
+      total: totals.value.download + totals.value.upload,
+    },
+    grouped: rows.value.map((row) => ({
+      label: row.label,
+      download: row.download,
+      upload: row.upload,
+      total: row.download + row.upload,
+    })),
+    daily: days.value,
+    entries: current.entries,
+  }
+  triggerDownload(JSON.stringify(payload, null, 2), 'application/json;charset=utf-8', exportFilename('json'))
+  store.toast(t('traffic.exported'), 'success')
+}
+
 onMounted(() => {
   void load()
 })
@@ -358,16 +444,35 @@ onBeforeUnmount(store.releaseTrafficStats)
     <template v-if="view && (enabled || view.entries.length)" #footer>
       <div v-if="!confirmingClear" class="traffic-foot">
         <span class="muted small" data-testid="traffic-retention">{{ t('settings.traffic.retention', { days: retention }) }}</span>
-        <button
-          v-if="view.entries.length"
-          type="button"
-          class="btn ghost sm danger-text"
-          :disabled="busy"
-          data-testid="traffic-clear"
-          @click="confirmingClear = true"
-        >
-          <Icon name="trash" :size="14" />{{ t('traffic.clear') }}
-        </button>
+        <span v-if="view.entries.length" class="traffic-foot-actions">
+          <button
+            type="button"
+            class="btn ghost sm"
+            :disabled="busy"
+            data-testid="traffic-export-csv"
+            @click="exportCsv"
+          >
+            <Icon name="download" :size="14" />{{ t('traffic.exportCsv') }}
+          </button>
+          <button
+            type="button"
+            class="btn ghost sm"
+            :disabled="busy"
+            data-testid="traffic-export-json"
+            @click="exportJson"
+          >
+            <Icon name="download" :size="14" />{{ t('traffic.exportJson') }}
+          </button>
+          <button
+            type="button"
+            class="btn ghost sm danger-text"
+            :disabled="busy"
+            data-testid="traffic-clear"
+            @click="confirmingClear = true"
+          >
+            <Icon name="trash" :size="14" />{{ t('traffic.clear') }}
+          </button>
+        </span>
       </div>
       <div v-else class="traffic-foot" role="alertdialog" data-testid="traffic-clear-confirm-box">
         <span class="small">{{ t('traffic.clearConfirm') }}</span>
