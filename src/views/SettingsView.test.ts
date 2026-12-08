@@ -348,4 +348,68 @@ describe('SettingsView & panes (T7)', () => {
       store.stop()
     }
   })
+
+  it('preserves dirty ListEditorDialog input across background snapshot polls and marks partial/invalid DNS KV input dirty', async () => {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: store } },
+    })
+    try {
+      store.start()
+      await flushPromises()
+      await wrapper.get('[data-testid="open-dns"]').trigger('click')
+      await flushPromises()
+
+      // Open DNS nameserver list editor and type an unsaved draft.
+      await wrapper.get('[data-testid="open-dns-nameserver"]').trigger('click')
+      await flushPromises()
+      const textarea = document.body.querySelector<HTMLTextAreaElement>('[data-testid="dns-nameserver-input"]')!
+      expect(textarea).not.toBeNull()
+      textarea.value = 'https://dns.quad9.net/dns-query\n1.1.1.1'
+      textarea.dispatchEvent(new Event('input', { bubbles: true }))
+      await flushPromises()
+
+      // Simulate a background store poll delivering a fresh snapshot object with cloned settings/dns arrays.
+      const prev = store.snapshot.value
+      store.snapshot.value = {
+        ...prev,
+        settings: {
+          ...prev.settings,
+          dns: {
+            ...prev.settings.dns,
+            nameserver: [...prev.settings.dns.nameserver],
+          },
+        },
+      }
+      await flushPromises()
+      expect(textarea.value).toBe('https://dns.quad9.net/dns-query\n1.1.1.1')
+
+      // Discard edits and verify dialog closes cleanly.
+      document.body.querySelector<HTMLElement>('[data-testid="editor-cancel"]')?.click()
+      await flushPromises()
+      document.body.querySelector<HTMLElement>('[data-testid="discard-edits"]')?.click()
+      await flushPromises()
+      expect(document.body.querySelector('[data-testid="dns-nameserver-input"]')).toBeNull()
+
+      // Partial un-added key in DNS policy editor counts as dirty and triggers discard confirmation on cancel.
+      await wrapper.get('[data-testid="open-dns-policy"]').trigger('click')
+      await flushPromises()
+      const patternInput = document.body.querySelector<HTMLInputElement>('[data-testid="policy-pattern-input"]')!
+      patternInput.value = '+.partial-only.example'
+      patternInput.dispatchEvent(new Event('input', { bubbles: true }))
+      await flushPromises()
+      document.body.querySelector<HTMLElement>('[data-testid="editor-cancel"]')?.click()
+      await flushPromises()
+      expect(document.body.querySelector('[data-testid="discard-edits"]')).not.toBeNull()
+      document.body.querySelector<HTMLElement>('[data-testid="discard-edits"]')?.click()
+      await flushPromises()
+      expect(document.body.querySelector('[data-testid="policy-pattern-input"]')).toBeNull()
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
 })

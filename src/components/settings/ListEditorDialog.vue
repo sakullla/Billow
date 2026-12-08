@@ -39,12 +39,13 @@ function syncFromProps() {
 }
 
 watch(
-  () => [props.open, props.items, props.title] as const,
-  ([open], [wasOpen]) => {
-    if (open && !wasOpen) {
+  () => [props.open, props.title, props.testid] as const,
+  ([open, title, testid], [wasOpen, prevTitle, prevTestid]) => {
+    if (!open) return
+    if (!wasOpen) {
       syncFromProps()
       void nextTick(() => requestAnimationFrame(() => area.value?.focus()))
-    } else if (open) {
+    } else if (title !== prevTitle || testid !== prevTestid) {
       syncFromProps()
     }
   },

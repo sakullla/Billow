@@ -612,6 +612,16 @@ function formatCreated(ms: number): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
+async function restorePreviousWebdav(previous: WebdavSettings) {
+  try {
+    await store.backend.setWebdav(previous.url, previous.username, previous.password)
+    const restored = await store.backend.testWebdav().catch(() => null)
+    available.value = Boolean(restored?.available)
+  } catch {
+    available.value = false
+  }
+}
+
 async function onTest() {
   if (testing.value) return
   testing.value = true
@@ -631,9 +641,8 @@ async function onTest() {
     } else {
       testError.value = result.error
       if (previous.available) {
-        // Restore previously verified credentials in backend so Cancel keeps working without wiping cloud list.
-        await store.backend.setWebdav(previous.url, previous.username, previous.password).catch(() => undefined)
-        available.value = true
+        // Restore and re-verify previous credentials so backend webdavVerified and frontend available stay in sync.
+        await restorePreviousWebdav(previous)
       } else {
         available.value = false
         remote.value = []
@@ -642,8 +651,7 @@ async function onTest() {
   } catch (error) {
     testError.value = reason(error)
     if (previous.available) {
-      await store.backend.setWebdav(previous.url, previous.username, previous.password).catch(() => undefined)
-      available.value = true
+      await restorePreviousWebdav(previous)
     } else {
       available.value = false
     }

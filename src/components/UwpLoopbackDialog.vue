@@ -172,9 +172,10 @@ function requestClose() {
   if (beforeClose()) emit('close')
 }
 
-function discardChanges() {
+async function discardChanges() {
   discardOpen.value = false
   syncSelected(apps.value)
+  await nextTick()
   emit('close')
 }
 

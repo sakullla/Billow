@@ -272,8 +272,13 @@ function buildKvMap(): Record<string, string[]> {
   return out
 }
 const kvDraft = computed(() => buildKvMap())
-const kvDirty = computed(() => JSON.stringify(kvDraft.value) !== JSON.stringify(kvSaved.value))
 const kvInvalid = computed(() => (kvBatch.value && kvOpen.value ? invalidLines(kvBatchText.value, kvParse.value) : []))
+const kvDirty = computed(
+  () =>
+    JSON.stringify(kvDraft.value) !== JSON.stringify(kvSaved.value) ||
+    kvInvalid.value.length > 0 ||
+    Boolean(newKey.value.trim() || newVal.value.trim()),
+)
 watch(kvBatchText, (text) => {
   if (kvBatch.value && kvOpen.value) kvRows.value = mapToRows(kvParse.value(text))
 })

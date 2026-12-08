@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { tr } from '../../lib/i18n'
 import Modal from '../Modal.vue'
 
@@ -48,8 +48,9 @@ function keepEditing() {
   discardOpen.value = false
 }
 
-function discardChanges() {
+async function discardChanges() {
   discardOpen.value = false
+  await nextTick()
   emit('close')
 }
 

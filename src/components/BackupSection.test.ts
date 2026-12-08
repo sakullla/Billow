@@ -629,4 +629,40 @@ describe('BackupSection', () => {
     expect(find('[data-testid="webdav-status"]').textContent).toContain('连接可用')
     expect(document.querySelectorAll('[data-testid="webdav-item"]')).toHaveLength(1)
   })
+
+  it('re-verifies previous WebDAV credentials after a failed edit test so cancel followed by upload succeeds', async () => {
+    await setup()
+    await type('webdav-url', 'https://dav.example.com/billow')
+    await type('webdav-username', 'me')
+    await type('webdav-password', 'pw')
+    await click('webdav-test')
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="webdav-summary"]')).not.toBeNull()
+    })
+    await click('webdav-upload')
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('[data-testid="webdav-item"]')).toHaveLength(1)
+    })
+
+    // Edit credentials with a bad password and run Test (401 failure).
+    await click('webdav-edit')
+    await type('webdav-password', 'bad')
+    await click('webdav-test')
+    await vi.waitFor(() => {
+      expect(find('[data-testid="webdav-error"]').textContent).toContain('401')
+    })
+
+    // Cancel edit: returns to verified summary bar with previous credentials re-verified in backend.
+    await click('webdav-collapse')
+    expect(find('[data-testid="webdav-summary"]').textContent).toContain('dav.example.com/billow')
+    expect(find('[data-testid="webdav-status"]').textContent).toContain('连接可用')
+
+    // Subsequent upload must succeed against the restored verified backend state.
+    vi.setSystemTime(Date.now() + 2000)
+    await click('webdav-upload')
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('[data-testid="webdav-item"]')).toHaveLength(2)
+    })
+    expect(document.querySelector('[data-testid="webdav-error"]')).toBeNull()
+  })
 })
