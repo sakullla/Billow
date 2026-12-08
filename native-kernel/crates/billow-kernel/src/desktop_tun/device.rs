@@ -45,13 +45,6 @@ pub enum Framing {
 
 #[cfg(unix)]
 impl Framing {
-    fn encode<'a>(&self, packet: &'a [u8]) -> Result<std::borrow::Cow<'a, [u8]>, UtunError> {
-        match self {
-            Framing::Raw => Ok(std::borrow::Cow::Borrowed(packet)),
-            Framing::Utun => super::framing::with_utun_header(packet).map(std::borrow::Cow::Owned),
-        }
-    }
-
     fn decode<'a>(&self, packet: &'a [u8]) -> Result<&'a [u8], UtunError> {
         match self {
             Framing::Raw => Ok(packet),
@@ -183,23 +176,44 @@ impl TunDevice for FdDevice {
             ));
         }
         loop {
+            // utun: scatter the 4-byte family header away from the packet so
+            // the IP packet lands at the start of `buf` without a memmove.
+            let mut header = [0u8; super::framing::UTUN_HEADER];
             let read = unsafe {
-                libc::read(
-                    self.fd,
-                    buf.as_mut_ptr().cast(),
-                    buf.len(),
-                )
+                match self.framing {
+                    Framing::Raw => libc::read(self.fd, buf.as_mut_ptr().cast(), buf.len()),
+                    Framing::Utun => {
+                        let iov = [
+                            libc::iovec { iov_base: header.as_mut_ptr().cast(), iov_len: header.len() },
+                            libc::iovec {
+                                iov_base: buf.as_mut_ptr().cast(),
+                                iov_len: buf.len() - super::framing::UTUN_HEADER,
+                            },
+                        ];
+                        libc::readv(self.fd, iov.as_ptr(), iov.len() as libc::c_int)
+                    }
+                }
             };
             if read > 0 {
                 let read = read as usize;
-                let payload = self
-                    .framing
-                    .decode(&buf[..read])
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
-                let length = payload.len();
-                if self.framing == Framing::Utun {
-                    buf.copy_within(super::framing::UTUN_HEADER..super::framing::UTUN_HEADER + length, 0);
-                }
+                let length = match self.framing {
+                    Framing::Raw => read,
+                    Framing::Utun => {
+                        let length = read.saturating_sub(super::framing::UTUN_HEADER);
+                        let mut prefix = [0u8; super::framing::UTUN_HEADER + 1];
+                        prefix[..super::framing::UTUN_HEADER].copy_from_slice(&header);
+                        let checked = if length > 0 {
+                            prefix[super::framing::UTUN_HEADER] = buf[0];
+                            &prefix[..]
+                        } else {
+                            &prefix[..super::framing::UTUN_HEADER]
+                        };
+                        self.framing
+                            .decode(checked)
+                            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+                        length
+                    }
+                };
                 return Ok(Some(length));
             }
             if read == 0 {
@@ -215,25 +229,36 @@ impl TunDevice for FdDevice {
     }
 
     fn write_packet(&self, packet: &[u8]) -> io::Result<()> {
-        let framed = self
-            .framing
-            .encode(packet)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+        // utun: gather the family header and the packet instead of copying
+        // every packet into a new framed buffer.
+        let header = match self.framing {
+            Framing::Raw => None,
+            Framing::Utun => Some(
+                super::framing::utun_header(packet)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?,
+            ),
+        };
+        let total = packet.len() + header.map_or(0, |header| header.len());
         loop {
             let written = unsafe {
-                libc::write(
-                    self.fd,
-                    framed.as_ptr().cast(),
-                    framed.len(),
-                )
+                match &header {
+                    None => libc::write(self.fd, packet.as_ptr().cast(), packet.len()),
+                    Some(header) => {
+                        let iov = [
+                            libc::iovec { iov_base: header.as_ptr() as *mut _, iov_len: header.len() },
+                            libc::iovec { iov_base: packet.as_ptr() as *mut _, iov_len: packet.len() },
+                        ];
+                        libc::writev(self.fd, iov.as_ptr(), iov.len() as libc::c_int)
+                    }
+                }
             };
-            if written == framed.len() as isize {
+            if written == total as isize {
                 return Ok(());
             }
             if written >= 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::WriteZero,
-                    format!("short TUN write: {} of {} bytes", written, framed.len()),
+                    format!("short TUN write: {} of {} bytes", written, total),
                 ));
             }
             let error = io::Error::last_os_error();
@@ -367,7 +392,65 @@ mod platform {
     const SOCK_DGRAM: libc::c_int = 2;
     const CTLIOCGINFO: libc::c_ulong = 0xc0644e03;
     const UTUN_OPT_IFNAME: libc::c_int = 2;
+    /// Packets the interface may queue on the control socket before it
+    /// pauses until the socket is read (`if_utun.c`).
+    const UTUN_OPT_MAX_PENDING_PACKETS: libc::c_int = 16;
     const CONTROL_NAME: &[u8] = b"com.apple.net.utun_control";
+    /// Control-socket receive buffer requested first, then halved down to
+    /// the minimum while the system refuses (`kern.ipc.maxsockbuf`).
+    const RECEIVE_BUFFER_TARGET: libc::c_int = 8 << 20;
+    const RECEIVE_BUFFER_MINIMUM: libc::c_int = 1 << 20;
+    const MAX_PENDING_PACKETS: usize = 64;
+
+    /// The kernel default lets the interface hold about one packet: each
+    /// outgoing packet then waits for this process to read the previous one,
+    /// so the device's own TCP sender is paced by one wakeup per packet.
+    /// Queue a burst instead. The byte limit (`SO_RCVBUF`, where a full
+    /// socket drops with ENOBUFS) is raised first and bounds the packet
+    /// count, so reaching the count pauses the interface instead of dropping.
+    fn raise_pending_packets(fd: libc::c_int, mtu: usize) {
+        let mut size = RECEIVE_BUFFER_TARGET;
+        while size >= RECEIVE_BUFFER_MINIMUM {
+            let set = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    (&size as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            if set == 0 {
+                break;
+            }
+            size /= 2;
+        }
+        let mut current: libc::c_int = 0;
+        let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let read = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&mut current as *mut libc::c_int).cast(),
+                &mut length,
+            )
+        };
+        let buffer = if read == 0 && current > 0 { current as usize } else { 512 << 10 };
+        let pending = (buffer / 8 * 7 / (mtu + super::super::framing::UTUN_HEADER)).clamp(1, MAX_PENDING_PACKETS) as libc::c_int;
+        let set = unsafe {
+            libc::setsockopt(
+                fd,
+                SYSPROTO_CONTROL,
+                UTUN_OPT_MAX_PENDING_PACKETS,
+                (&pending as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if set != 0 {
+            tracing::warn!(error = %io::Error::last_os_error(), "desktop-tun: utun keeps one pending packet");
+        }
+    }
 
     #[repr(C)]
     struct CtlInfo {
@@ -480,6 +563,7 @@ mod platform {
             unsafe { libc::close(fd) };
             return Err(format!("desktop-tun: utun UTUN_OPT_IFNAME: {error}"));
         };
+        raise_pending_packets(fd, tun.effective_mtu());
         let device = FdDevice::from_owned(fd, name, Framing::Utun)
             .map_err(|error| format!("desktop-tun: configure utun: {error}"))?;
         Ok(Arc::new(device))
@@ -770,5 +854,71 @@ mod tests {
         assert_eq!(utun_unit(""), None);
         assert_eq!(utun_unit("utun"), None);
         assert_eq!(utun_unit("billow0"), None);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod fd_tests {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixDatagram;
+
+    use super::{FdDevice, Framing, TunDevice, MAX_PACKET};
+    use crate::desktop_tun::framing::UTUN_HEADER;
+
+    fn ipv4_packet(len: usize) -> Vec<u8> {
+        let mut packet = vec![0xabu8; len];
+        packet[0] = 0x45;
+        packet
+    }
+
+    #[test]
+    fn utun_framing_is_gathered_on_write_and_scattered_on_read() {
+        let (device_end, peer) = UnixDatagram::pair().unwrap();
+        let device = FdDevice::borrowed(device_end.as_raw_fd(), "utun-test", Framing::Utun).unwrap();
+        let packet = ipv4_packet(1400);
+
+        // Write: the peer sees the AF_INET header followed by the packet.
+        device.write_packet(&packet).unwrap();
+        let mut framed = vec![0u8; 2048];
+        let read = peer.recv(&mut framed).unwrap();
+        assert_eq!(read, UTUN_HEADER + packet.len());
+        assert_eq!(&framed[..UTUN_HEADER], &2u32.to_be_bytes());
+        assert_eq!(&framed[UTUN_HEADER..read], &packet[..]);
+
+        // Read: the IP packet lands at the start of the buffer.
+        peer.send(&framed[..read]).unwrap();
+        let mut buffer = vec![0u8; MAX_PACKET + UTUN_HEADER];
+        let length = device.read_packet(&mut buffer).unwrap().unwrap();
+        assert_eq!(&buffer[..length], &packet[..]);
+
+        // Nothing queued is a non-blocking empty read.
+        assert!(device.read_packet(&mut buffer).unwrap().is_none());
+    }
+
+    #[test]
+    fn utun_read_rejects_a_family_that_does_not_match_the_packet() {
+        let (device_end, peer) = UnixDatagram::pair().unwrap();
+        let device = FdDevice::borrowed(device_end.as_raw_fd(), "utun-test", Framing::Utun).unwrap();
+        let mut framed = 30u32.to_be_bytes().to_vec(); // AF_INET6 header
+        framed.extend_from_slice(&ipv4_packet(60));
+        peer.send(&framed).unwrap();
+        let mut buffer = vec![0u8; MAX_PACKET + UTUN_HEADER];
+        let error = device.read_packet(&mut buffer).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn raw_framing_passes_packets_through() {
+        let (device_end, peer) = UnixDatagram::pair().unwrap();
+        let device = FdDevice::borrowed(device_end.as_raw_fd(), "tun-test", Framing::Raw).unwrap();
+        let packet = ipv4_packet(100);
+        device.write_packet(&packet).unwrap();
+        let mut received = vec![0u8; 256];
+        assert_eq!(peer.recv(&mut received).unwrap(), packet.len());
+        assert_eq!(&received[..packet.len()], &packet[..]);
+        peer.send(&packet).unwrap();
+        let mut buffer = vec![0u8; MAX_PACKET];
+        let length = device.read_packet(&mut buffer).unwrap().unwrap();
+        assert_eq!(&buffer[..length], &packet[..]);
     }
 }

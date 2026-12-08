@@ -14,11 +14,11 @@
 //! TUN transport; that is registered in the
 //! evidence rather than silently accepted.
 //!
-//! Memory is bounded: at most [`MAX_ASSOCIATIONS`] live proxy associations and
-//! at most [`crate::tunnel::TunnelOptions::max_udp_flows`] tracked device
-//! flows. Each flow owns its DIRECT socket or proxy association so replies are
-//! delivered by the exact `(device src, device dst)` key. DIRECT, socket-backed
-//! SOCKS5 and Shadowsocks readers share receive scratch per worker thread.
+//! Memory is bounded: at most [`crate::tunnel::TunnelOptions::max_udp_flows`]
+//! tracked device flows. Each flow owns its DIRECT socket or at most one
+//! proxy association, so replies are delivered by the exact
+//! `(device src, device dst)` key. DIRECT, socket-backed SOCKS5 and
+//! Shadowsocks readers share receive scratch per worker thread.
 //! Expired flows abort their reader and drop the association channel.
 
 use std::cell::RefCell;
@@ -283,11 +283,6 @@ impl L3Association {
     }
 }
 
-/// One association per device UDP flow (see [`UdpReply::flow`]); a
-/// configuration with more concurrently active UDP flows than this drops the
-/// excess by name. Bounded, never unbounded.
-pub(crate) const MAX_ASSOCIATIONS: usize = 32;
-
 /// Device 4-tuple of one UDP flow.
 pub(crate) type UdpFlowKey = (SocketAddr, SocketAddr);
 
@@ -403,8 +398,12 @@ impl ReplySender {
         }
     }
 
-    /// A full device queue is a local drop. An actual upstream reply still
-    /// rules out a black hole even when the device cannot consume it.
+    /// Emit the reply on the device directly from the reader task. A full
+    /// device queue is a local drop. An actual upstream reply still rules out
+    /// a black hole even when the device cannot consume it.
+    ///
+    /// The flow index check in [`ReplyPath::received`] is the only state the
+    /// reply needs, so it does not serialize through the UDP control task.
     pub(super) fn send(&self, source: ReplySource, payload: &[u8]) -> bool {
         // Count the payload read from the outbound once, before the
         // device queue can discard it. Forwarding and Smart feedback are separate.
@@ -419,19 +418,10 @@ impl ReplySender {
             epoch: self.epoch.clone(),
             source,
         };
-        match self.replies.try_reserve() {
-            Ok(slot) => slot.send(UdpReply {
-                path,
-                payload: payload.to_vec(),
-            }),
-            Err(mpsc::error::TrySendError::Full(())) => {
-                self.inner.stats.dropped_egress.fetch_add(1, Ordering::Relaxed);
-                if self.smart.is_some() {
-                    let _ = path.received(&self.inner, payload);
-                }
-            }
-            Err(mpsc::error::TrySendError::Closed(())) => return false,
+        if self.replies.is_closed() {
+            return false;
         }
+        super::emit_udp_reply(&self.inner, &path, payload);
         true
     }
 }

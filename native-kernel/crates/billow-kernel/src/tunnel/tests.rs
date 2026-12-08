@@ -246,14 +246,15 @@ fn egress_queue_is_bounded() {
 
 #[test]
 fn downloaded_udp_bytes_include_replies_dropped_at_the_device_queue() {
-    let tunnel = test_tunnel(TunnelOptions::default());
+    // No sink is installed, so the one-packet host queue is the device queue.
+    let tunnel = test_tunnel(TunnelOptions { packet_queue: 1, ..TunnelOptions::default() });
     let inner = &tunnel.inner;
     let session = inner.session().unwrap();
     let key: UdpFlowKey = ("198.18.0.2:51000".parse().unwrap(), "127.0.0.1:53000".parse().unwrap());
     let mut state = UdpState::new(inner, mpsc::channel(1).0);
     let target = crate::rules::Target::new("", Some(key.1.ip()));
     let (_, id) = state.touch(inner, key, &target, tokio::time::Instant::now()).unwrap();
-    let (replies, mut receiver) = mpsc::channel(1);
+    let (replies, _receiver) = mpsc::channel(1);
     let sender = udp::ReplySender {
         inner: inner.clone(), flow: key, id, smart: None,
         fixed_traffic: None,
@@ -261,13 +262,12 @@ fn downloaded_udp_bytes_include_replies_dropped_at_the_device_queue() {
         epoch: inner.udp_epoch().unwrap(), replies,
     };
     let source = udp::ReplySource::verified(key.1);
+    // Replies reach the device straight from the reader, without a
+    // per-tunnel reply channel in between.
     assert!(sender.send(source, b"sent"));
     assert!(sender.send(source, b"dropped"));
-    let reply = receiver.try_recv().unwrap();
-    assert_eq!(reply.payload, b"sent");
-    assert!(receiver.try_recv().is_err());
-    emit_udp_reply(inner, &reply);
-    assert_eq!(tunnel.stats().udp_replies, 1);
+    assert_eq!(tunnel.stats().udp_replies, 2);
+    assert_eq!(tunnel.stats().queued_packets, 1);
     assert_eq!(tunnel.stats().dropped_egress, 1);
     assert_eq!(session.counters.bytes_down.load(Ordering::Relaxed), 11);
     assert_eq!(session.counters.unattributed_traffic().download, 11);

@@ -164,12 +164,35 @@ pub(crate) fn build_segment(
     mss: Option<u16>,
     payload: &[u8],
 ) -> Vec<u8> {
-    let header_len = 20 + 4 * usize::from(mss.is_some());
-    let mut segment = Vec::with_capacity(header_len + payload.len());
+    build_segment_with_ws(src, dst, src_port, dst_port, seq, ack, flags, window, mss, None, payload)
+}
+
+/// [`build_segment`] with an optional window-scale option (RFC 7323).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_segment_with_ws(
+    src: IpAddr,
+    dst: IpAddr,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    mss: Option<u16>,
+    ws: Option<u8>,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut segment = Vec::with_capacity(options_header_len(mss, ws) + payload.len());
     append_segment(
-        &mut segment, src, dst, src_port, dst_port, seq, ack, flags, window, mss, payload,
+        &mut segment, src, dst, src_port, dst_port, seq, ack, flags, window, mss, ws, payload,
     );
     segment
+}
+
+/// TCP header length with the MSS and window-scale options this stack emits.
+fn options_header_len(mss: Option<u16>, ws: Option<u8>) -> usize {
+    20 + 4 * usize::from(mss.is_some()) + 4 * usize::from(ws.is_some())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -186,7 +209,27 @@ pub(crate) fn build_tcp_packet(
     payload: &[u8],
     hop_limit: u8,
 ) -> Result<Vec<u8>, ipstack::IpError> {
-    let segment_len = 20 + 4 * usize::from(mss.is_some()) + payload.len();
+    build_tcp_packet_with_ws(src, dst, src_port, dst_port, seq, ack, flags, window, mss, None, payload, hop_limit)
+}
+
+/// [`build_tcp_packet`] with an optional window-scale option (RFC 7323),
+/// which only a SYN or SYN-ACK carries.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_tcp_packet_with_ws(
+    src: IpAddr,
+    dst: IpAddr,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    mss: Option<u16>,
+    ws: Option<u8>,
+    payload: &[u8],
+    hop_limit: u8,
+) -> Result<Vec<u8>, ipstack::IpError> {
+    let segment_len = options_header_len(mss, ws) + payload.len();
     ipstack::build_packet_with(
         src,
         dst,
@@ -195,7 +238,7 @@ pub(crate) fn build_tcp_packet(
         hop_limit,
         |packet| {
             append_segment(
-                packet, src, dst, src_port, dst_port, seq, ack, flags, window, mss, payload,
+                packet, src, dst, src_port, dst_port, seq, ack, flags, window, mss, ws, payload,
             );
         },
     )
@@ -213,6 +256,7 @@ fn append_segment(
     flags: u8,
     window: u16,
     mss: Option<u16>,
+    ws: Option<u8>,
     payload: &[u8],
 ) {
     let start = packet.len();
@@ -220,13 +264,17 @@ fn append_segment(
     packet.extend_from_slice(&dst_port.to_be_bytes());
     packet.extend_from_slice(&seq.to_be_bytes());
     packet.extend_from_slice(&ack.to_be_bytes());
-    packet.push(if mss.is_some() { 6 << 4 } else { 5 << 4 });
+    packet.push(((options_header_len(mss, ws) / 4) as u8) << 4);
     packet.push(flags);
     packet.extend_from_slice(&window.to_be_bytes());
     packet.extend_from_slice(&[0; 4]); // checksum and urgent pointer
     if let Some(mss) = mss {
         let [high, low] = mss.to_be_bytes();
         packet.extend_from_slice(&[2, 4, high, low]);
+    }
+    if let Some(shift) = ws {
+        // NOP pad keeps the following data 32-bit aligned.
+        packet.extend_from_slice(&[1, 3, 3, shift]);
     }
     packet.extend_from_slice(payload);
     let segment = &mut packet[start..];

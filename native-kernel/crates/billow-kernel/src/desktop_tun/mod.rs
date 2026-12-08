@@ -51,9 +51,19 @@ impl Default for DesktopTunOptions {
                 // segments on a 1500-byte MTU.
                 inbound_queue: 64,
                 max_tcp_flows: 4096,
+                // Desktop hosts are not memory-capped like the mobile
+                // extensions; match the TCP flow budget.
+                max_udp_flows: 4096,
+                datagram_queue: 2048,
+                // Window scaling lets one flow keep more than 64 KiB in
+                // flight; the buffers only grow while data is queued.
+                tcp_window: 1024 * 1024,
+                buffer_size: 64 * 1024,
                 ..TunnelOptions::default()
             },
-            egress_queue: 256,
+            // Absorbs a burst of full-size replies while the writer thread
+            // is inside a device write.
+            egress_queue: 4096,
         }
     }
 }

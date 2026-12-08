@@ -1641,10 +1641,29 @@ fn udp_socket_with_options(addr: SocketAddr, options: &DialerOptions) -> io::Res
         socket2::Domain::IPV6
     };
     let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    enlarge_udp_buffers(&socket);
     apply_interface(&socket, addr, options.interface_name.as_deref())?;
     apply_routing_mark(&socket, options.routing_mark)?;
     socket.bind(&addr.into())?;
     Ok(socket)
+}
+
+/// Kernel buffer requested for each outbound UDP socket on desktop hosts.
+/// The default (~200-800 KiB) overflows during a burst while the reader task
+/// is descheduled, which a tunnel then reports as UDP loss.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+const UDP_SOCKET_BUFFER: usize = 4 * 1024 * 1024;
+
+/// Best effort: the system clamps the request to its maximum (and Linux
+/// doubles it); a refusal keeps the default.
+fn enlarge_udp_buffers(socket: &socket2::Socket) {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        let _ = socket.set_recv_buffer_size(UDP_SOCKET_BUFFER);
+        let _ = socket.set_send_buffer_size(UDP_SOCKET_BUFFER);
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    let _ = socket;
 }
 
 /// A blocking TCP connection with the process-wide interface binding (provider

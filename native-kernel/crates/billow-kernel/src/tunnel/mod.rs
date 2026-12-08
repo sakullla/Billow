@@ -56,7 +56,7 @@ use crate::outbound::tcp::{
 };
 use crate::sniff::Inspection;
 use crate::tunnel::tcp_server::{IncomingSegment, ServerConfig, ServerTcp};
-use crate::tunnel::udp::{direct_reader, AssocCommand, UdpFlowKey, UdpReply, MAX_ASSOCIATIONS};
+use crate::tunnel::udp::{direct_reader, AssocCommand, UdpFlowKey, UdpReply};
 
 /// Default tunnel MTU: the extension configures 9000 for the Mihomo (gVisor)
 /// stack, but this stack advertises a conservative Ethernet-sized MSS so the
@@ -68,6 +68,8 @@ const HOP_LIMIT: u8 = 64;
 const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// DNS queries answered concurrently (each is one UDP packet in flight).
 const DNS_SLOTS: usize = 32;
+/// Upper bound on one TCP flow's inbound segment queue.
+const MAX_FLOW_QUEUE: usize = 4096;
 
 // The bytes go into the flow's send queue within the same poll. Idle reads
 // release the scratch buffer immediately, so each tunnel worker only needs one.
@@ -107,6 +109,9 @@ pub struct TunnelOptions {
     pub buffer_size: usize,
     /// Optional cap for device-side TCP send (queued + in-flight) and receive bytes.
     pub tcp_buffer_limit: Option<usize>,
+    /// Per-flow device-side TCP window (send and receive buffer). Above
+    /// 64 KiB it needs the device to negotiate window scaling.
+    pub tcp_window: usize,
     /// GEO data directory, falling back to the tunnel home.
     pub geodata_dir: Option<PathBuf>,
     /// Persistent runtime state, falling back to the tunnel home.
@@ -132,6 +137,7 @@ impl Default for TunnelOptions {
             ipv4_broadcast: None,
             buffer_size: 16 * 1024,
             tcp_buffer_limit: None,
+            tcp_window: tcp_server::SEND_BUFFER,
             geodata_dir: None,
             cache_dir: None,
             limits: Limits {
@@ -703,8 +709,16 @@ impl Tunnel {
             initial_seq: rand::random::<u32>(),
             hop_limit: HOP_LIMIT,
         };
-        let tcp = ServerTcp::accept_with_buffer_limit(config, &segment, self.inner.options.tcp_buffer_limit);
-        let (sender, receiver) = mpsc::channel(self.inner.options.inbound_queue.max(1));
+        let tcp = ServerTcp::accept_with_window(
+            config, &segment, self.inner.options.tcp_buffer_limit, self.inner.options.tcp_window,
+        );
+        // A full queue drops the segment and, without reordering, costs the
+        // device a retransmission of everything after it. Hold one window of
+        // full-size segments (plus their ACKs) so a window above 64 KiB is
+        // not cut back by the queue.
+        let window_segments = self.inner.options.tcp_window.div_ceil(usize::from(config.mss.max(1))) + 16;
+        let queue = self.inner.options.inbound_queue.max(window_segments.min(MAX_FLOW_QUEUE));
+        let (sender, receiver) = mpsc::channel(queue.max(1));
         let id = self.inner.stats.tcp_opened.fetch_add(1, Ordering::Relaxed);
         map.insert(key, TcpFlowEntry { id, sender });
         let len = map.len();
@@ -1489,7 +1503,7 @@ async fn tcp_flow(
     let (read_half, write_half) = tokio::io::split(routed.stream);
     let mut read_half = Some(read_half);
     let mut write_half = Some(write_half);
-    let buffer_size = inner.options.buffer_size.clamp(1, tcp_server::SEND_BUFFER);
+    let buffer_size = inner.options.buffer_size.clamp(1, inner.options.tcp_window.clamp(1, tcp_server::MAX_WINDOW));
     // Hold at most one bounded upload batch while the upstream write is blocked.
     // Keep processing device packets, reads and deadlines during that wait.
     let mut pending_write = None;
@@ -1879,7 +1893,8 @@ impl UdpState {
             quic_relays: HashMap::new(),
             pending_associations: HashMap::new(),
             association_ready,
-            proxy_slots: Arc::new(tokio::sync::Semaphore::new(MAX_ASSOCIATIONS)),
+            // Each tracked flow owns at most one association.
+            proxy_slots: Arc::new(tokio::sync::Semaphore::new(inner.options.max_udp_flows.max(1))),
             sniffs: udp_sniff::UdpSniffs::default(),
             next_expiry: None,
         }
@@ -1984,7 +1999,7 @@ async fn udp_task(
         return;
     };
     let mut epoch = UdpEpoch::from_session(generation, &session);
-    let (ready_tx, mut ready_rx) = mpsc::channel(MAX_ASSOCIATIONS);
+    let (ready_tx, mut ready_rx) = mpsc::channel(inner.options.max_udp_flows.max(1));
     let mut state = UdpState::new(&inner, ready_tx);
     enum Event {
         Command(Option<UdpCommand>),
@@ -2032,7 +2047,7 @@ async fn udp_task(
                 }
             }
             Event::Command(Some(UdpCommand::Reload)) | Event::ConfigChanged => {}
-            Event::Reply(Some(reply)) => emit_udp_reply(&inner, &reply),
+            Event::Reply(Some(reply)) => emit_udp_reply(&inner, &reply.path, &reply.payload),
             Event::AssociationReady(ready) => {
                 finish_association(&inner, &session, ready, &mut state, &reply_tx).await;
             }
@@ -2597,7 +2612,11 @@ async fn forward_routed_udp(
                 relay.proxy = None;
             }
             let outgoing = udp_outgoing(target.host, target.ip, datagram.dst);
-            let queue = if datagram.reservation.is_some() { udp_sniff::MAX_FLOW_DATAGRAMS } else { 32 };
+            // One eighth of the tunnel datagram queue per association: the
+            // mobile default keeps 32, desktop absorbs a burst instead of
+            // dropping while the association task is inside a send.
+            let burst = (inner.options.datagram_queue / 8).max(32);
+            let queue = if datagram.reservation.is_some() { udp_sniff::MAX_FLOW_DATAGRAMS.max(burst) } else { burst };
             let mut command = AssocCommand::Send {
                 target: outgoing,
                 payload: datagram.payload,
@@ -2653,10 +2672,10 @@ async fn forward_routed_udp(
     true
 }
 
-fn emit_udp_reply(inner: &Inner, reply: &UdpReply) {
-    let (src, _) = reply.path.flow;
-    let Some(from) = reply.path.received(inner, &reply.payload) else {
-        tracing::debug!(from = %reply.path.source.address, src = %src, "UDP reply for a retired device flow dropped");
+fn emit_udp_reply(inner: &Inner, path: &udp::ReplyPath, payload: &[u8]) {
+    let (src, _) = path.flow;
+    let Some(from) = path.received(inner, payload) else {
+        tracing::debug!(from = %path.source.address, src = %src, "UDP reply for a retired device flow dropped");
         return;
     };
     match ipstack::build_udp_packet(
@@ -2664,7 +2683,7 @@ fn emit_udp_reply(inner: &Inner, reply: &UdpReply) {
         src.ip(),
         from.port(),
         src.port(),
-        &reply.payload,
+        payload,
         HOP_LIMIT,
     ) {
         Ok(packet) => {
